@@ -228,6 +228,7 @@ impl Cx<'_> {
                 x.op,
                 "cmp" | "extract" | "insert" | "slli" | "srli" | "srai" | "extractf128" | "extracti128" | "insertf128" | "inserti128" | "shufflelo" | "shufflehi"
                     | "alignr" | "blend" | "bslli" | "bsrli" | "permute" | "permute2f128" | "permute2x128" | "permute4x64" | "dp" | "prefetch" | "sha1rnds4" | "extracti32x4" | "clmulepi64"
+                    | "aeskeygenassist"
             ) || (x.op == "shuffle" && x.suffix != "epi8")
                 || (x.op == "cvtps" && x.suffix == "ph")
                 || crate::simd_sig::x86_gather(x).is_some()
@@ -566,6 +567,11 @@ fn x86_emit(m: &mut crate::ir::Recorder, x: X86, imm: u32, v: &[Value]) -> R<Opt
     if let Some(conversion) = half_conversion {
         return Ok(Some(m.simd(Shape::new(Lane::F32, w), conversion, v)));
     }
+    // (`_mm512_broadcast_i32x4(a)`: the 128-bit vector in each of the four parts)
+    if (x.op, x.suffix) == ("broadcast", "i32x4") && w == VBits::B512 {
+        let pair = m.simd(Shape::new(Lane::I8, VBits::B256), VOp::Concat, &[v[0], v[0]]);
+        return Ok(Some(m.simd(Shape::new(Lane::I8, w), VOp::Concat, &[pair, pair])));
+    }
     // (the scalar forms, `_ss` / `_sd`: lane 0 only. A load reads one element into a vector of zeros, a store writes
     // one; arithmetic and compares put lane 0 of the packed result into a's lanes)
     // (the low 64 bits of a 128-bit vector: stored alone, or loaded into a vector of zeros)
@@ -663,6 +669,7 @@ fn x86_emit(m: &mut crate::ir::Recorder, x: X86, imm: u32, v: &[Value]) -> R<Opt
         }
         "sha1msg1" | "sha1msg2" | "sha1nexte" | "sha1rnds4" => sha1_emit(m, x.op, imm, v[0], v[1]),
         "sha256msg1" | "sha256msg2" | "sha256rnds2" => sha256_emit(m, x.op, v),
+        "aesenc" | "aesenclast" | "aesdec" | "aesdeclast" | "aesimc" | "aeskeygenassist" => aes_emit(m, w, x.op, imm, v),
         "add" => m.simd(sh, VOp::Add, v),
         "sub" => m.simd(sh, VOp::Sub, v),
         // (pmuludq / pmuldq: the even 32-bit lanes (the low half of each 64-bit lane) widened and multiplied: they are
@@ -1182,6 +1189,132 @@ fn sha1_emit(m: &mut crate::ir::Recorder, op: &str, imm: u32, a: Value, b: Value
         result = m.simd(shape, VOp::Replace(index as u8), &[result, word]);
     }
     result
+}
+
+/// AES's S-box (`inverse`: its inverse): the multiplicative inverse in GF(2^8) (x^8 + x^4 + x^3 + x + 1), then the
+/// affine map
+fn aes_sbox(inverse: bool) -> [u8; 256] {
+    let mul = |mut a: u8, mut b: u8| {
+        let mut p = 0u8;
+        while b != 0 {
+            if b & 1 != 0 {
+                p ^= a;
+            }
+            a = (a << 1) ^ if a & 0x80 != 0 { 0x1b } else { 0 };
+            b >>= 1;
+        }
+        p
+    };
+    let mut table = [0u8; 256];
+    for x in 0..=255u8 {
+        // (x^254 = x^-1, and 0 for 0)
+        let mut inv = 1u8;
+        for _ in 0..254 {
+            inv = mul(inv, x);
+        }
+        let s = inv ^ inv.rotate_left(1) ^ inv.rotate_left(2) ^ inv.rotate_left(3) ^ inv.rotate_left(4) ^ 0x63;
+        if inverse {
+            table[s as usize] = x;
+        } else {
+            table[x as usize] = s;
+        }
+    }
+    table
+}
+
+/// AES-NI (`aesenc`, `aesenclast`, `aesdec`, `aesdeclast`, `aesimc`, `aeskeygenassist`; VAES's 256- and 512-bit forms
+/// on each 128-bit part) in byte-lane instructions, as Intel defines them. The state's bytes are column-major (byte
+/// `4c + r` is row r of column c). SubBytes is 16 swizzles of the table's 16-byte rows, each by the bytes less the
+/// row's start (a byte outside the row gives an index of 16 or more, which swizzles to 0); ShiftRows a byte shuffle;
+/// MixColumns `xtime(a ^ r1) ^ r1 ^ r2 ^ r3`, rk the column rotated by k rows; InvMixColumns MixColumns after
+/// `a ^= xtime(xtime(a ^ r2))`
+fn aes_emit(m: &mut crate::ir::Recorder, w: VBits, op: &str, imm: u32, v: &[Value]) -> Value {
+    if let Some(half_width) = w.half().filter(|_| w != VBits::B128) {
+        let s = Shape::new(Lane::I8, w);
+        let mut parts = Vec::with_capacity(2);
+        for high in [false, true] {
+            let operands: Vec<Value> = v.iter().map(|&x| m.simd(s, VOp::Half(high), &[x])).collect();
+            parts.push(aes_emit(m, half_width, op, imm, &operands));
+        }
+        return m.simd(s, VOp::Concat, &parts);
+    }
+    let bytes = Shape::I8X16;
+    let shuffle = |m: &mut crate::ir::Recorder, a: Value, picks: [u8; 16]| m.simd(bytes, VOp::Shuffle(u128::from_le_bytes(picks)), &[a, a]);
+    let sub_bytes = |m: &mut crate::ir::Recorder, a: Value, inverse: bool| {
+        let table = aes_sbox(inverse);
+        let mut r = None;
+        for row in 0..16 {
+            let entries = m.vconst(u128::from_le_bytes(table[16 * row..16 * row + 16].try_into().unwrap()));
+            let index = if row == 0 {
+                a
+            } else {
+                let start = m.vconst(u128::from_le_bytes([16 * row as u8; 16]));
+                m.simd(bytes, VOp::Sub, &[a, start])
+            };
+            let picked = m.simd(bytes, VOp::Swizzle, &[entries, index]);
+            r = Some(match r {
+                Some(r) => m.simd(bytes, VOp::Or, &[r, picked]),
+                None => picked,
+            });
+        }
+        r.unwrap()
+    };
+    let rows = |k: usize| -> [u8; 16] { std::array::from_fn(|i| (i / 4 * 4 + (i % 4 + k) % 4) as u8) };
+    // (2 * b in GF(2^8): b + b, and 0x1b where the top bit was set)
+    let xtime = |m: &mut crate::ir::Recorder, a: Value| {
+        let zero = m.vconst(0);
+        let top = m.simd(bytes, VOp::Icmp(IntCC::SignedLessThan), &[a, zero]);
+        let poly = m.vconst(u128::from_le_bytes([0x1b; 16]));
+        let reduce = m.simd(bytes, VOp::And, &[top, poly]);
+        let doubled = m.simd(bytes, VOp::Add, &[a, a]);
+        m.simd(bytes, VOp::Xor, &[doubled, reduce])
+    };
+    let mix_columns = |m: &mut crate::ir::Recorder, a: Value| {
+        let [r1, r2, r3] = [1, 2, 3].map(|k| shuffle(m, a, rows(k)));
+        let pair = m.simd(bytes, VOp::Xor, &[a, r1]);
+        let twice = xtime(m, pair);
+        let rest = m.simd(bytes, VOp::Xor, &[r1, r2]);
+        let rest = m.simd(bytes, VOp::Xor, &[rest, r3]);
+        m.simd(bytes, VOp::Xor, &[twice, rest])
+    };
+    let inv_mix_columns = |m: &mut crate::ir::Recorder, a: Value| {
+        let r2 = shuffle(m, a, rows(2));
+        let pair = m.simd(bytes, VOp::Xor, &[a, r2]);
+        let twice = xtime(m, pair);
+        let four = xtime(m, twice);
+        let a = m.simd(bytes, VOp::Xor, &[a, four]);
+        mix_columns(m, a)
+    };
+    // (ShiftRows: row r of column c from column c + r; InvShiftRows from column c - r)
+    let shift_rows = |inverse: bool| -> [u8; 16] {
+        std::array::from_fn(|i| {
+            let (c, r) = (i / 4, i % 4);
+            let from = if inverse { (c + 4 - r) % 4 } else { (c + r) % 4 };
+            (4 * from + r) as u8
+        })
+    };
+    match op {
+        "aesimc" => inv_mix_columns(m, v[0]),
+        "aeskeygenassist" => {
+            // ([SubWord(X1), RotWord(SubWord(X1)) ^ RCON, SubWord(X3), RotWord(SubWord(X3)) ^ RCON], X1 and X3 a's
+            // 32-bit lanes 1 and 3, RotWord a rotation right by 8 bits)
+            let s = sub_bytes(m, v[0], false);
+            let picked = shuffle(m, s, [4, 5, 6, 7, 5, 6, 7, 4, 12, 13, 14, 15, 13, 14, 15, 12]);
+            let rcon = m.vconst(((imm & 0xff) as u128) << 32 | ((imm & 0xff) as u128) << 96);
+            m.simd(bytes, VOp::Xor, &[picked, rcon])
+        }
+        _ => {
+            let decrypt = op.starts_with("aesdec");
+            let shifted = shuffle(m, v[0], shift_rows(decrypt));
+            let substituted = sub_bytes(m, shifted, decrypt);
+            let mixed = match op {
+                "aesenc" => mix_columns(m, substituted),
+                "aesdec" => inv_mix_columns(m, substituted),
+                _ => substituted,
+            };
+            m.simd(bytes, VOp::Xor, &[mixed, v[1]])
+        }
+    }
 }
 
 /// Emit the three SHA-256 operations in 32-bit lanes, with wrapping addition.

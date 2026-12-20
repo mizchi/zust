@@ -183,8 +183,8 @@ rustc's wasm32-wasip1 builds (tests/wasm/README.md). Left:
   has no ymm registers yet): real AVX2 code when Cranelift has it. 512-bit vectors (four halves) are not tested, and
   nothing produces them while AVX-512 is skipped.
 - `core::arch::x86_64`: rounding-mode forms (`round_ps`, `floor_ps`), `rcp_ps` /
-  `rsqrt_ps`, `sign_epi*`, SSE4.2's string and CRC instructions, AES (tests/simd/README.md has the subset done, F16C,
-  SHA and carry-less multiplication among it). Integer `hadd` is
+  `rsqrt_ps`, `sign_epi*`, SSE4.2's string and CRC instructions (tests/simd/README.md has the subset done, F16C,
+  SHA, AES and carry-less multiplication among it). Integer `hadd` is
   two `pshufb`s and an add, not `phaddw`; gathers and `sllv` are lane by lane, not `vpgatherdd` / `vpsllvd`.
 - AVX-512 (intrinsics, 512-bit registers): skipped for now. Few machines have it and implementations of it differ in
   problems; the Cranelift ISA leaves it out.
