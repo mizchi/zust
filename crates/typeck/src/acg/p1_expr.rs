@@ -5214,6 +5214,7 @@ impl Cx<'_> {
                 Some((self.root, k + 1)),
                 &[],
                 None,
+                None,
             );
             if sol[ri].is_none() {
                 sol[ri] = r;

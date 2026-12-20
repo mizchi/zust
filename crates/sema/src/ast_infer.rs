@@ -637,7 +637,24 @@ pub fn infer_ctx(
     ret: Option<Ty>,
     root: Option<(u32, u32)>,
 ) -> Full {
-    infer_ctx_margs(prog, recv, params, body, sig, env, extra, ret, root, &[], None).0
+    infer_ctx_margs(prog, recv, params, body, sig, env, extra, ret, root, &[], None, None).0
+}
+
+/// infer_ctx of a fn whose result is written as an `impl Trait` (`written`): the bindings of its bounds constrain the
+/// hidden type, as rustc's (`-> impl Iterator<Item = u32> { (0..).step_by(2) }` has u32 literals)
+#[allow(clippy::too_many_arguments)]
+pub fn infer_ctx_opaque(
+    prog: &Program,
+    recv: bool,
+    params: &[(Pat, PTy)],
+    body: &Block,
+    sig: &FnSig,
+    env: &TyEnv,
+    ret: Option<Ty>,
+    written: Option<&PTy>,
+    root: Option<(u32, u32)>,
+) -> Full {
+    infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, &[], (ret, written), root, &[], false, None).0
 }
 
 /// infer_ctx と同じで、読んだマクロの引数も返す
@@ -654,9 +671,13 @@ pub fn infer_ctx_margs(
     root: Option<(u32, u32)>,
     gen_params: &[(String, Ty)],
     source_origin: Option<(u32, u32)>,
+    written: Option<&PTy>,
 ) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
-
-    let run = |ordered| infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, (ret, None), root, gen_params, ordered, source_origin);
+    // (a result written with an `impl Trait` in it, `-> Option<impl Iterator<Item = u32>>` too: its bindings
+    // constrain the body's types, as the hidden type's inference has them, infer_ctx_opaque. The program's own fns
+    // only: the prelude's are written with their literals' types)
+    let written = written.filter(|ty| crate::ast_summary::has_impl(ty, 0) && root.is_some_and(|(fn_id, _)| prog.is_user_fn(fn_id)));
+    let run = |ordered| infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, (ret, written), root, gen_params, ordered, source_origin);
     let mut result = run(false);
     if result.3.is_some() { result.3 = run(true).3; }
     result
@@ -7396,6 +7417,26 @@ impl Inf<'_> {
         None
     }
 
+    /// The `Box<[T]>` that r is, also behind references
+    fn box_slice_of(&mut self, r: u32) -> Option<u32> {
+        let mut x = self.find(r);
+        for _ in 0..8 {
+            match self.shape[x as usize] {
+                Some(Shape::Ref(_, i)) => x = self.find(i),
+                Some(Shape::Bx(i)) => {
+                    let i = self.find(i);
+                    return matches!(self.shape[i as usize], Some(Shape::Slc(_)) | Some(Shape::Known(Ty::Slice(_)))).then_some(x);
+                }
+                Some(Shape::Known(t)) => {
+                    let t = Self::strip_refs_ty(t);
+                    return matches!(t, Ty::Box(Ty::Slice(_))).then(|| self.known(t));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// A method n with `self` of an impl for `Box<dyn tr>` (`impl MyTrait for Box<dyn O>`), where the receiver r is
     /// such a Box (also behind references)
     fn boxed_dyn_method(&mut self, r: u32, tr: &'static String, n: &str) -> Option<u32> {
@@ -8455,6 +8496,12 @@ impl Inf<'_> {
         // numbers take)
         if self.named_trait.is_none() && self.has_user_seq_impls() {
             self.narrow_literal_elems(r, n);
+        }
+        // (a `Box<[T]>`'s, also behind references: std's `Clone for Box<[T]>` and the ToOwned of it give the Box, not the slice's to_vec)
+        if args.is_empty() && matches!(n, "clone" | "to_owned") {
+            if let Some(b) = self.box_slice_of(r) {
+                return b;
+            }
         }
         if let Some(Shape::Arr(el, _) | Shape::Slc(el)) = self.shape[root as usize] {
             return self.seq_method(r, el, n, tf, args);

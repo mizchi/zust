@@ -6906,7 +6906,10 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                 prog.instantiate(rid, vec![it]).ok().map(Ty::Struct)
             });
             let _scope = prog.scope_guard(id);
-            let (_, r, _) = crate::ast_infer::infer_ctx(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &[], decl, Some((id, 0)));
+            // (the bindings of the result's `impl Trait`, which the hidden type's inference unifies with its
+            // projections: the program's own fns only, as infer_ctx_margs)
+            let written = f.sig.ret.as_ref().filter(|t| ii < prog.prelude_from && crate::ast_summary::has_impl(t, 0));
+            let (_, r, _) = crate::ast_infer::infer_ctx_opaque(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, decl, written, Some((id, 0)));
             let sig = match decl {
                 Some(d) => crate::program::FnSig { ret: d, ..sig },
                 None => sig,
@@ -9589,7 +9592,7 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
                 let sig = prog.sigs[id as usize].clone();
                 let env = TyEnv { self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty.filter(|t| !prog.has_param(*t)) };
                 let _scope = prog.scope_guard(id);
-                let ((lets, _, _), _, texts, _) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &[], Some(sig.ret), Some((id, 0)), &[], None);
+                let ((lets, _, _), _, texts, _) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &[], Some(sig.ret), Some((id, 0)), &[], None, f.sig.ret.as_ref());
                 let mut env: FxMap<String, *const Expr> = FxMap::default();
                 let mut twice: Vec<String> = vec![];
                 fn lets_of<'b>(e: &'b Expr, env: &mut FxMap<String, *const Expr>, twice: &mut Vec<String>) {

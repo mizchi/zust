@@ -24367,6 +24367,11 @@ impl Program {
         Some(!matches!(self.structs[base as usize].name.as_str(), "Cell" | "RefCell" | "UnsafeCell" | "Mutex" | "RwLock" | "OnceCell" | "OnceLock" | "AtomicPtr" | "MutexGuard"))
     }
 
+    /// Whether the fn is the program's own, not the prelude's
+    pub fn is_user_fn(&self, id: u32) -> bool {
+        self.item_of.get(id as usize).copied().flatten().is_some_and(|item| item < self.prelude_from)
+    }
+
     /// Whether the struct (an instance of one) is the prelude's, not a program's own of the name
     pub fn is_prelude_struct(&self, sid: u32) -> bool {
         self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)

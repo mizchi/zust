@@ -36,7 +36,7 @@ fn block_type_keys(block: &crate::parse::Block, keys: &mut Vec<usize>) {
     }
 }
 
-fn expr_type_keys(expr: &Expr, keys: &mut Vec<usize>) {
+pub(crate) fn expr_type_keys(expr: &Expr, keys: &mut Vec<usize>) {
     keys.push(expr as *const Expr as usize);
     match expr {
         Expr::Block(_, _, block) | Expr::Const(block) | Expr::Loop(_, block) => block_type_keys(block, keys),
@@ -59,7 +59,7 @@ fn expr_type_keys(expr: &Expr, keys: &mut Vec<usize>) {
     }
 }
 
-fn copy_types(types: &mut crate::ast_infer::LetTypes, original: Vec<usize>, copied: Vec<usize>) {
+pub(crate) fn copy_types(types: &mut crate::ast_infer::LetTypes, original: Vec<usize>, copied: Vec<usize>) {
     debug_assert_eq!(original.len(), copied.len());
     for (from, to) in original.into_iter().zip(copied) {
         if let Some(&ty) = types.get(&from) {

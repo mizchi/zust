@@ -8205,6 +8205,46 @@ impl FromStr for bool {
     }
 }
 
+// (std's `impl FromStr for char`, `"x".parse::<char>()`: exactly one char, else a ParseCharError of its kind)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum __CharErrorKind {
+    EmptyString,
+    TooManyChars,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseCharError {
+    kind: __CharErrorKind,
+}
+
+impl Display for ParseCharError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        match self.kind {
+            __CharErrorKind::EmptyString => f.pad("cannot parse char from empty string"),
+            __CharErrorKind::TooManyChars => f.pad("too many characters in string"),
+        }
+    }
+}
+
+impl FromStr for char {
+    type Err = ParseCharError;
+    fn from_str(s: &str) -> Result<char, ParseCharError> {
+        if s.len() == 0 {
+            return Err(ParseCharError { kind: __CharErrorKind::EmptyString });
+        }
+        // (the first char and its length, without the iterator's parts)
+        let (c, n) = __exr_decode_at::<()>(s.as_ptr(), 0);
+        if n == s.len() { Ok(c) } else { Err(ParseCharError { kind: __CharErrorKind::TooManyChars }) }
+    }
+}
+
+// (std's `impl FromStr for String`, `s.parse::<String>()`, which cannot fail; an OsString is a String here)
+impl FromStr for String {
+    type Err = Infallible;
+    fn from_str(s: &str) -> Result<String, Infallible> {
+        Ok(String::from(s))
+    }
+}
+
 impl FromStr for f64 {
     type Err = ParseFloatError;
     fn from_str(s: &str) -> Result<f64, ParseFloatError> {
@@ -12269,6 +12309,13 @@ impl<T: __AsPathStr + ?Sized> From<&T> for PathBuf {
     }
 }
 
+// (std's `impl FromStr for PathBuf`, `"/a/b".parse::<PathBuf>()`, which cannot fail)
+impl FromStr for PathBuf {
+    type Err = Infallible;
+    fn from_str(s: &str) -> Result<PathBuf, Infallible> {
+        Ok(PathBuf { s: String::from(s) })
+    }
+}
 impl From<String> for PathBuf {
     fn from(s: String) -> PathBuf {
         PathBuf { s: s }
@@ -20693,6 +20740,9 @@ impl Error for ParseFloatError {
 impl Error for ParseBoolError {
     fn __err_mark(&self) {}
 }
+impl Error for ParseCharError {
+    fn __err_mark(&self) {}
+}
 impl Error for TryFromIntError {
     fn __err_mark(&self) {}
 }
@@ -21068,8 +21118,13 @@ trait __WrapSat {
     fn __s_mul(self, o: Self) -> Self;
     fn __w_shl(self, n: u32) -> Self;
     fn __w_shr(self, n: u32) -> Self;
+    // (the start of a sum and of a product, std's `impl Sum for Wrapping<T>`'s 0 and Product's 1)
+    fn __w_zero() -> Self;
+    fn __w_one() -> Self;
 }
 impl __WrapSat for u8 {
+    fn __w_zero() -> u8 { 0 }
+    fn __w_one() -> u8 { 1 }
     fn __w_shl(self, n: u32) -> u8 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> u8 { self.wrapping_shr(n) }
     fn __w_add(self, o: u8) -> u8 { self.wrapping_add(o) }
@@ -21080,6 +21135,8 @@ impl __WrapSat for u8 {
     fn __s_mul(self, o: u8) -> u8 { self.saturating_mul(o) }
 }
 impl __WrapSat for u16 {
+    fn __w_zero() -> u16 { 0 }
+    fn __w_one() -> u16 { 1 }
     fn __w_shl(self, n: u32) -> u16 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> u16 { self.wrapping_shr(n) }
     fn __w_add(self, o: u16) -> u16 { self.wrapping_add(o) }
@@ -21090,6 +21147,8 @@ impl __WrapSat for u16 {
     fn __s_mul(self, o: u16) -> u16 { self.saturating_mul(o) }
 }
 impl __WrapSat for u32 {
+    fn __w_zero() -> u32 { 0 }
+    fn __w_one() -> u32 { 1 }
     fn __w_shl(self, n: u32) -> u32 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> u32 { self.wrapping_shr(n) }
     fn __w_add(self, o: u32) -> u32 { self.wrapping_add(o) }
@@ -21100,6 +21159,8 @@ impl __WrapSat for u32 {
     fn __s_mul(self, o: u32) -> u32 { self.saturating_mul(o) }
 }
 impl __WrapSat for u64 {
+    fn __w_zero() -> u64 { 0 }
+    fn __w_one() -> u64 { 1 }
     fn __w_shl(self, n: u32) -> u64 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> u64 { self.wrapping_shr(n) }
     fn __w_add(self, o: u64) -> u64 { self.wrapping_add(o) }
@@ -21110,6 +21171,8 @@ impl __WrapSat for u64 {
     fn __s_mul(self, o: u64) -> u64 { self.saturating_mul(o) }
 }
 impl __WrapSat for u128 {
+    fn __w_zero() -> u128 { 0 }
+    fn __w_one() -> u128 { 1 }
     fn __w_shl(self, n: u32) -> u128 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> u128 { self.wrapping_shr(n) }
     fn __w_add(self, o: u128) -> u128 { self.wrapping_add(o) }
@@ -21120,6 +21183,8 @@ impl __WrapSat for u128 {
     fn __s_mul(self, o: u128) -> u128 { self.saturating_mul(o) }
 }
 impl __WrapSat for usize {
+    fn __w_zero() -> usize { 0 }
+    fn __w_one() -> usize { 1 }
     fn __w_shl(self, n: u32) -> usize { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> usize { self.wrapping_shr(n) }
     fn __w_add(self, o: usize) -> usize { self.wrapping_add(o) }
@@ -21130,6 +21195,8 @@ impl __WrapSat for usize {
     fn __s_mul(self, o: usize) -> usize { self.saturating_mul(o) }
 }
 impl __WrapSat for i8 {
+    fn __w_zero() -> i8 { 0 }
+    fn __w_one() -> i8 { 1 }
     fn __w_shl(self, n: u32) -> i8 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> i8 { self.wrapping_shr(n) }
     fn __w_add(self, o: i8) -> i8 { self.wrapping_add(o) }
@@ -21140,6 +21207,8 @@ impl __WrapSat for i8 {
     fn __s_mul(self, o: i8) -> i8 { self.saturating_mul(o) }
 }
 impl __WrapSat for i16 {
+    fn __w_zero() -> i16 { 0 }
+    fn __w_one() -> i16 { 1 }
     fn __w_shl(self, n: u32) -> i16 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> i16 { self.wrapping_shr(n) }
     fn __w_add(self, o: i16) -> i16 { self.wrapping_add(o) }
@@ -21150,6 +21219,8 @@ impl __WrapSat for i16 {
     fn __s_mul(self, o: i16) -> i16 { self.saturating_mul(o) }
 }
 impl __WrapSat for i32 {
+    fn __w_zero() -> i32 { 0 }
+    fn __w_one() -> i32 { 1 }
     fn __w_shl(self, n: u32) -> i32 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> i32 { self.wrapping_shr(n) }
     fn __w_add(self, o: i32) -> i32 { self.wrapping_add(o) }
@@ -21160,6 +21231,8 @@ impl __WrapSat for i32 {
     fn __s_mul(self, o: i32) -> i32 { self.saturating_mul(o) }
 }
 impl __WrapSat for i64 {
+    fn __w_zero() -> i64 { 0 }
+    fn __w_one() -> i64 { 1 }
     fn __w_shl(self, n: u32) -> i64 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> i64 { self.wrapping_shr(n) }
     fn __w_add(self, o: i64) -> i64 { self.wrapping_add(o) }
@@ -21170,6 +21243,8 @@ impl __WrapSat for i64 {
     fn __s_mul(self, o: i64) -> i64 { self.saturating_mul(o) }
 }
 impl __WrapSat for i128 {
+    fn __w_zero() -> i128 { 0 }
+    fn __w_one() -> i128 { 1 }
     fn __w_shl(self, n: u32) -> i128 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> i128 { self.wrapping_shr(n) }
     fn __w_add(self, o: i128) -> i128 { self.wrapping_add(o) }
@@ -21180,6 +21255,8 @@ impl __WrapSat for i128 {
     fn __s_mul(self, o: i128) -> i128 { self.saturating_mul(o) }
 }
 impl __WrapSat for isize {
+    fn __w_zero() -> isize { 0 }
+    fn __w_one() -> isize { 1 }
     fn __w_shl(self, n: u32) -> isize { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> isize { self.wrapping_shr(n) }
     fn __w_add(self, o: isize) -> isize { self.wrapping_add(o) }
@@ -21188,6 +21265,73 @@ impl __WrapSat for isize {
     fn __s_add(self, o: isize) -> isize { self.saturating_add(o) }
     fn __s_sub(self, o: isize) -> isize { self.saturating_sub(o) }
     fn __s_mul(self, o: isize) -> isize { self.saturating_mul(o) }
+}
+// (std's `impl Sum for Wrapping<T>` and `impl<'a> Sum<&'a Wrapping<T>> for Wrapping<T>`, Product's and
+// Saturating's, which the Iterator's numeric sum is not: acg's lowering of `ws.iter().sum::<Wrapping<u8>>()`, as the
+// Duration's)
+fn __exr_sum_wrapping<T: __WrapSat + Copy, I: Iterator<Item = Wrapping<T>>>(it: I) -> Wrapping<T> {
+    let mut it = it;
+    let mut acc: T = T::__w_zero();
+    while let Some(x) = it.next() {
+        acc = acc.__w_add(x.0);
+    }
+    Wrapping(acc)
+}
+fn __exr_sum_wrapping_ref<'a, T: __WrapSat + Copy + 'a, I: Iterator<Item = &'a Wrapping<T>>>(it: I) -> Wrapping<T> {
+    let mut it = it;
+    let mut acc: T = T::__w_zero();
+    while let Some(x) = it.next() {
+        acc = acc.__w_add(x.0);
+    }
+    Wrapping(acc)
+}
+fn __exr_product_wrapping<T: __WrapSat + Copy, I: Iterator<Item = Wrapping<T>>>(it: I) -> Wrapping<T> {
+    let mut it = it;
+    let mut acc: T = T::__w_one();
+    while let Some(x) = it.next() {
+        acc = acc.__w_mul(x.0);
+    }
+    Wrapping(acc)
+}
+fn __exr_product_wrapping_ref<'a, T: __WrapSat + Copy + 'a, I: Iterator<Item = &'a Wrapping<T>>>(it: I) -> Wrapping<T> {
+    let mut it = it;
+    let mut acc: T = T::__w_one();
+    while let Some(x) = it.next() {
+        acc = acc.__w_mul(x.0);
+    }
+    Wrapping(acc)
+}
+fn __exr_sum_saturating<T: __WrapSat + Copy, I: Iterator<Item = Saturating<T>>>(it: I) -> Saturating<T> {
+    let mut it = it;
+    let mut acc: T = T::__w_zero();
+    while let Some(x) = it.next() {
+        acc = acc.__s_add(x.0);
+    }
+    Saturating(acc)
+}
+fn __exr_sum_saturating_ref<'a, T: __WrapSat + Copy + 'a, I: Iterator<Item = &'a Saturating<T>>>(it: I) -> Saturating<T> {
+    let mut it = it;
+    let mut acc: T = T::__w_zero();
+    while let Some(x) = it.next() {
+        acc = acc.__s_add(x.0);
+    }
+    Saturating(acc)
+}
+fn __exr_product_saturating<T: __WrapSat + Copy, I: Iterator<Item = Saturating<T>>>(it: I) -> Saturating<T> {
+    let mut it = it;
+    let mut acc: T = T::__w_one();
+    while let Some(x) = it.next() {
+        acc = acc.__s_mul(x.0);
+    }
+    Saturating(acc)
+}
+fn __exr_product_saturating_ref<'a, T: __WrapSat + Copy + 'a, I: Iterator<Item = &'a Saturating<T>>>(it: I) -> Saturating<T> {
+    let mut it = it;
+    let mut acc: T = T::__w_one();
+    while let Some(x) = it.next() {
+        acc = acc.__s_mul(x.0);
+    }
+    Saturating(acc)
 }
 impl<T: __WrapSat + Copy> Add for Wrapping<T> {
     type Output = Wrapping<T>;
