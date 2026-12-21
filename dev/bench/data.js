@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797869869177,
+  "lastUpdate": 1797869879416,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -571100,6 +571100,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/2be45416e049f5846d6a6ffe1fa17122f08838a9"
         },
         "date": 1797868070610,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 93.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2238,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 94.04,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1705,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 90.54,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6687,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7e1583f0fd9ce99534fec2f12e570ea0fa38bc82",
+          "message": "Prove std-macro and Arc::clone handlers nonsuspending, and check their captures against F: 'static (#2347)\n\naxum shares state with `move || { let state = state.clone(); async\nmove { .. } }`. Such a handler stopped with `cannot infer type parameter\nT`: only a closure whose body is the async block itself was known to\nreturn a nonsuspending future.\n\n- A closure whose body only binds clones of captures (`x.clone()`,\n  `Arc::clone(&x)`, or a clone of such a local) before a nonsuspending\n  async block is tracked as well. Its future holds those clones, which\n  have the captures' types when no capture is a reference, so the\n  inputs-and-captures Send/Sync check covers it.\n- A std macro left in the tree (`format!`, `println!`, `vec!`, ..)\n  whose arguments contain no `await` and invoke no macro is no\n  suspension point. Before, any macro counted as one, so\n  `|| async { format!(\"..\") }` stopped too.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-21T15:54:25Z",
+          "tree_id": "b67ec385273217f2d8a57c98ba99f87536bfd26e",
+          "url": "https://github.com/mizchi/zust/commit/7e1583f0fd9ce99534fec2f12e570ea0fa38bc82"
+        },
+        "date": 1797869877785,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
