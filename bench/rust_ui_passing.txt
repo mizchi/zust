@@ -2042,6 +2042,7 @@ check-pass	const-generics/const-param-after-const-literal-arg.rs
 compile-fail	const-generics/const-param-before-other-params.rs
 check-pass	const-generics/const-param-in-async.rs
 compile-fail	const-generics/const-param-type-depends-on-type-param-ungated.rs
+compile-fail	const-generics/const-parameter-uppercase-lint.rs
 check-pass	const-generics/const_eval_unchecked_doesnt_fire_patterns.rs
 compile-fail	const-generics/default-ty-closure.rs
 run-pass	const-generics/defaults/complex-unord-param.rs
@@ -5271,6 +5272,7 @@ compile-fail	lint/issue-106991.rs
 check-pass	lint/issue-108155.rs
 compile-fail	lint/issue-109152.rs
 check-pass	lint/issue-110573.rs
+compile-fail	lint/issue-111359.rs
 check-pass	lint/issue-121070-let-range.rs
 check-pass	lint/issue-14837.rs
 build-pass	lint/issue-1866.rs
@@ -5320,6 +5322,7 @@ compile-fail	lint/lint-match-arms-2.rs
 compile-fail	lint/lint-match-arms.rs
 compile-fail	lint/lint-misplaced-attr.rs
 check-pass	lint/lint-missing-copy-implementations-allow.rs
+compile-fail	lint/lint-missing-copy-implementations.rs
 compile-fail	lint/lint-missing-doc-crate-attr.rs
 check-pass	lint/lint-missing-doc-test.rs
 compile-fail	lint/lint-non-camel-case-types.rs
@@ -5340,6 +5343,7 @@ compile-fail	lint/lint-removed-allow.rs
 compile-fail	lint/lint-removed.rs
 compile-fail	lint/lint-renamed-allow.rs
 compile-fail	lint/lint-renamed.rs
+compile-fail	lint/lint-shorthand-field.rs
 compile-fail	lint/lint-struct-necessary.rs
 compile-fail	lint/lint-type-overflow.rs
 compile-fail	lint/lint-unconditional-recursion.rs
@@ -5368,6 +5372,7 @@ check-pass	lint/non-snake-case/field-lint-expectation-issue-159323.rs
 compile-fail	lint/non-snake-case/lint-non-snake-case-functions.rs
 compile-fail	lint/non-snake-case/lint-non-snake-case-identifiers-suggestion-reserved.rs
 compile-fail	lint/non-snake-case/lint-non-snake-case-lifetimes.rs
+compile-fail	lint/non-snake-case/lint-non-snake-case-modules.rs
 check-pass	lint/non-snake-case/lint-non-snake-case-no-lowercase-equivalent.rs
 compile-fail	lint/non-snake-case/lint-nonstandard-style-unicode-2.rs
 compile-fail	lint/non-snake-case/lint-uppercase-variables.rs
@@ -5375,6 +5380,7 @@ compile-fail	lint/non-snake-case/no-snake-case-warning-for-field-puns-issue-6636
 check-pass	lint/non-snake-case/non-snake-ffi-issue-31924.rs
 run-pass	lint/overflowing-literals-valid.rs
 check-pass	lint/pre-expansion-expect.rs
+compile-fail	lint/pre-expansion-parsing.rs
 check-pass	lint/reasons.rs
 compile-fail	lint/recommend-literal.rs
 check-pass	lint/removed-lints/ptr_cast_add_auto_to_object.rs
@@ -5406,6 +5412,8 @@ check-pass	lint/runtime-symbols-no-std.rs
 compile-fail	lint/rustdoc-renamed.rs
 compile-fail	lint/semicolon-in-expressions-from-macros/warn-semicolon-in-expressions-from-macros.rs
 check-pass	lint/special-upper-lower-cases.rs
+compile-fail	lint/static-mut-refs-interior-mutability-no-sugg.rs
+compile-fail	lint/static-mut-refs-interior-mutability.rs
 compile-fail	lint/suggestions.rs
 run-pass	lint/test-allow-dead-extern-static-no-warning.rs
 check-pass	lint/trivial-casts-dyn-any-issue-148219.rs
