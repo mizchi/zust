@@ -1473,6 +1473,8 @@ pub struct Program {
     pub future_collision_lints: Vec<crate::lexer::UseScope>,
     /// Source scopes for the ptr_to_integer_transmute_in_consts lint.
     pub const_transmute_lints: Vec<LintScope>,
+    pub range_gap_lints: Vec<LintScope>,
+    pub range_overlap_lints: Vec<LintScope>,
     pub future_imports: Vec<crate::lexer::UseScope>,
     /// the program's `#[must_use]` fns (by name), for unused_must_use
     pub must_use_fns: Vec<String>,
@@ -4479,6 +4481,8 @@ impl Program {
             deny_future_prelude_collision: false,
             future_collision_lints: vec![],
             const_transmute_lints: vec![],
+            range_gap_lints: vec![],
+            range_overlap_lints: vec![],
             future_imports: vec![],
             must_use_fns: vec![],
             must_use_type_items: Default::default(),

@@ -4583,6 +4583,10 @@ impl Session {
             }
         }
         prog.path_lts = crate::regions::src_path_lts(src0);
+        if attrs_deny && own_src0.contains("range_endpoints") {
+            prog.range_gap_lints = self.lint_scopes_by_part(src0, dep_part_of(), "non_contiguous_range_endpoints", "");
+            prog.range_overlap_lints = self.lint_scopes_by_part(src0, dep_part_of(), "overlapping_range_endpoints", "");
+        }
         prog.capture_migration_lints = if attrs_deny && self.edition() < 2021
             && (memchr::memmem::find(own_src0.as_bytes(), b"rust_2021_incompatible_closure_captures").is_some() || memchr::memmem::find(own_src0.as_bytes(), b"rust_2021_compatibility").is_some())
         {
@@ -21913,6 +21917,10 @@ impl Session {
                 }
                 false
             };
+            if ii < pf && (!a.prog.range_gap_lints.is_empty() || !a.prog.range_overlap_lints.is_empty()) {
+                h.add(&a.prog.range_gap_lints);
+                h.add(&a.prog.range_overlap_lints);
+            }
             if ii < pf && !a.prog.capture_migration_lints.is_empty() {
                 h.add(&a.prog.capture_migration_lints);
             }
@@ -27582,7 +27590,7 @@ impl Session {
         let mut done: FxSet<u32> = FxSet::default();
         // 前回の check の記録: 宣言の指紋が同じなら、本体のアイテムが変わっていない関数は検査済み (キーも読み戻しも要らない)。
         // 要求していたインスタンスは名前で辿り、本体が変わったものだけを要求し直す
-        let memo_fp = if a.prog.deny_unused_alloc.is_empty() && a.prog.capture_migration_lints.is_empty() && a.prog.const_transmute_lints.is_empty() && a.trait_import_scope_key.is_none()
+        let memo_fp = if a.prog.deny_unused_alloc.is_empty() && a.prog.capture_migration_lints.is_empty() && a.prog.range_gap_lints.is_empty() && a.prog.range_overlap_lints.is_empty() && a.prog.const_transmute_lints.is_empty() && a.trait_import_scope_key.is_none()
             && a.os_string_ext_scope_key.is_none() && a.must_use_key.is_none()
         {
             a.iface_fp
@@ -27591,6 +27599,8 @@ impl Session {
             h.add(&a.iface_fp);
             h.add(&a.prog.deny_unused_alloc);
             h.add(&a.prog.const_transmute_lints);
+            h.add(&a.prog.range_gap_lints);
+            h.add(&a.prog.range_overlap_lints);
             h.add(&a.prog.capture_migration_lints);
             h.add(&a.trait_import_scope_key);
             h.add(&a.os_string_ext_scope_key);
@@ -37165,6 +37175,25 @@ fn const_parameter_in_pattern(pat: &crate::parse::Pat, names: &[&str], at: crate
         Pat::Tuple(pats) | Pat::TupleStruct(_, pats) | Pat::Slice(pats) | Pat::Or(pats, _) => pats.iter().find_map(nested),
         Pat::Struct(_, fields, _) => fields.iter().find_map(|(_, pat)| nested(pat)),
         Pat::Ref(_, pat) => nested(pat),
+        Pat::Lit(e) => {
+            let path = match &**e {
+                Expr::Path(Some(owner), _) => match &**owner {
+                    crate::parse::Ty::Path(None, path) => path,
+                    _ => return None,
+                },
+                Expr::Path(None, path) if path.segs.len() > 1 => path,
+                _ => return None,
+            };
+            let depends = path.segs.iter().flat_map(|seg| &seg.args).any(|arg| {
+                let path = match arg {
+                    crate::parse::GArg::Ty(crate::parse::Ty::Path(None, p))
+                    | crate::parse::GArg::Const(Expr::Path(None, p)) => p,
+                    _ => return false,
+                };
+                !path.global && path.segs.len() == 1 && names.contains(&path.segs[0].name.as_str())
+            });
+            depends.then_some((path.pos, "constant pattern cannot depend on generic parameters (E0158)"))
+        }
         Pat::Range(lo, hi, _) => lo.iter().chain(hi).find_map(|bound| match &**bound {
             Expr::Path(None, path) if !path.global && path.segs.len() == 1 && path.segs[0].args.is_empty()
                 && names.contains(&path.segs[0].name.as_str()) => Some((if path.pos.line > 0 { path.pos } else { at }, REFERENCE)),

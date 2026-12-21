@@ -14152,3 +14152,27 @@ fn configured_impl_blocks_and_renamed_derive_attributes() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn pattern_type_context_and_range_endpoint_lints() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("#![deny(non_contiguous_range_endpoints)]\nfn main() { match 0u8 { 1..4 => (), 5..=10 => (), _ => () } }", "one apart"),
+        ("#![deny(overlapping_range_endpoints)]\nfn main() { match 0i8 { -4..=0 => (), 0..=3 => (), _ => () } }", "overlap"),
+        ("union U { x: u8, b: bool }\nfn main() { unsafe { match (U { x: 1 }) { U { b: true } => (), U { x: 1.. } => () } } }", "not covered"),
+        ("#[derive(PartialEq)] struct S<const N: usize>; impl<const N: usize> S<N> { const A: Self = S; }\nfn f<const N: usize>(x: S<N>) { match x { <S<N>>::A => (), _ => () } } fn main() {}", "generic parameters"),
+        ("\nfn f() where &str: {} fn main() {}", "explicit lifetime"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "#![deny(non_contiguous_range_endpoints)] fn main() { match 0u8 { 1..4 => (), 4 => (), 5..=10 => (), _ => () } }",
+        "#![deny(overlapping_range_endpoints)] fn main() { match 0u8 { 1..4 => (), 4..=10 => (), _ => () } }",
+        "trait Zero { const Z: Self; } impl Zero for i32 { const Z: Self = 0; } fn main() { match 1 { Zero::Z..=1 => (), _ => () } }",
+        "union U { x: u8, b: bool } fn main() { unsafe { match (U { x: 1 }) { U { b: true } => (), U { b: false } => (), U { x: 1.. } => () } } }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
