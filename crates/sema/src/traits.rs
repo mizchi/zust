@@ -3862,10 +3862,44 @@ impl Cx<'_> {
             if !arguments.iter().zip(args).all(|(&formal, &actual)| mtch(p, formal, actual, &mut substitutions, false, 0)) {
                 continue;
             }
-            if !clause.exact || !clause.where_ok {
+            if !clause.where_ok {
                 return None;
             }
-            self.infer_projection_parameters(clause, &mut substitutions);
+            let mut checked;
+            let clause = if clause.exact {
+                self.infer_projection_parameters(clause, &mut substitutions);
+                clause
+            } else if clause.loose && p.is_tuple(base) && !self.db.user.contains("Iterator") {
+                // A tuple implementation may be determined by a standard
+                // Iterator::Item equality. Check every omitted binding
+                // against the actual iterator before testing the rest.
+                checked = clause.clone();
+                let binding = |pred: &Pred| pred.raw.contains('=') && !self.db.user.contains(&pred.tr);
+                for pred in clause.body.iter().filter(|pred| binding(pred)) {
+                    let [(member, pattern)] = pred.eqs.as_slice() else { return None };
+                    if pred.tr != "Iterator" || member != "Item" || !pred.eqs_read || pred.hr.is_some() { return None; }
+                    let input = self.isubst(pred.ty, &substitutions, 0)?;
+                    let item = self.std_iterator_item(input, "Iterator").or_else(|| {
+                        // Filter and other standard adapters forward an Item projection.
+                        let Ty::Struct(id) = input else { return None };
+                        p.is_prelude_struct(id).then(|| p.assoc_of(input, "Item")).flatten()
+                    })?;
+                    if !p.match_ty_exact(*pattern, item, &mut substitutions)
+                        || self.isubst(*pattern, &substitutions, 0)? != item
+                    {
+                        return None;
+                    }
+                    for other in &mut checked.body {
+                        if matches!(other.ty, Ty::Assoc(a) if a.base == pred.ty && matches!(a.name.as_str(), "Item" | "#tr:Iterator:Item")) {
+                            other.ty = item;
+                        }
+                    }
+                }
+                checked.body.retain(|pred| !binding(pred));
+                &checked
+            } else {
+                return None;
+            };
             let this = clause.self_ty?;
             if let Ty::Param(param) = this
                 && substitutions.get(param as usize).is_some_and(Option::is_none)
@@ -5710,6 +5744,12 @@ impl Cx<'_> {
             if value.is_int() || value.is_float() || matches!(value, Ty::Bool | Ty::Char | Ty::Str) {
                 return Ans::Yes;
             }
+        }
+        // A shared slice iterator clones its cursor independently of T.
+        if tr == "Clone" && raw.trim() == tr && !self.db.user.contains(tr)
+            && (matches!(t, Ty::Ref(false, _)) || matches!(t, Ty::Struct(id) if prelude_struct_name(self.p, self.p.base_of(id)) == "Iter"))
+        {
+            return Ans::Yes;
         }
         if matches!(tr, "Copy" | "Clone") && raw.trim() == tr
             && (matches!(t, Ty::Fn(_)) || matches!(t, Ty::Struct(sid)

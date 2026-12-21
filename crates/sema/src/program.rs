@@ -9809,6 +9809,9 @@ impl Program {
             {
                 self.structs[sid as usize].args.iter().all(|&a| self.implements(a, tr))
             }
+            // A slice iterator copies its cursor, even for non-Clone elements.
+            Ty::Struct(sid) if tr == "Clone" && self.is_prelude_struct(sid)
+                && self.structs[self.base_of(sid) as usize].name == "Iter" => true,
             // (std's shared pointers are Clone whatever they hold, and RefCell / OnceCell when what they hold is: the
             // prelude's `clone` is an inherent method, which a program that calls none of them does not keep)
             Ty::Struct(sid)
@@ -14878,6 +14881,16 @@ impl Program {
         self.eval_const_as(expr, ty)
     }
 
+    /// Bind scalar const parameters before evaluating a promoted expression.
+    pub fn instantiate_const_operands(&self, root: u32, e: &crate::parse::Expr, env: &TyEnv) -> Option<crate::parse::Expr> {
+        let values: Vec<_> = env.params.iter().filter_map(|(name, ty)| {
+            let value = ty.const_argument_bits()?;
+            let ty = self.const_generic_type(root, name).unwrap_or(Ty::Usize);
+            Some((name.clone(), value as i128, It::of_ty(ty), None))
+        }).collect();
+        (!values.is_empty()).then(|| subst_consts(e, &values))
+    }
+
     /// e's value as type t (an integer type: unsuffixed literals in e are t's, the value is wrapped to t)
     pub fn eval_const_as(&self, e: &crate::parse::Expr, t: Ty) -> R<i128> {
         self.eval_const_placed(e, t).map_err(unplaced)
@@ -16262,7 +16275,7 @@ impl Program {
                 })
             }
             // (`{ 3 }` / `{ let x = ..; }` is not: a block of one expression; `if c { a } else { b }`)
-            Expr::Block(None, _, b) => match b.stmts.as_slice() {
+            Expr::Block(None, _, b) | Expr::Const(b) => match b.stmts.as_slice() {
                 [crate::parse::Stmt::Expr(x, false)] => eval(x, depth, want),
                 _ => self.eval_block_env(b, &mut vec![], depth + 1, want, false, env),
             },
@@ -21563,9 +21576,10 @@ impl Program {
         let id = self.blanket_method(adapter)?;
         let sig = &self.sigs[id as usize];
         let Ty::Struct(ret) = sig.ret else { return None };
-        if sig.generics.len() != 2 || !sig.generics[0].1.iter().any(|b| b.contains("Item") && b.contains("::")) {
-            return None;
-        }
+        if sig.generics.len() != 2 { return None; }
+        let by_projection = sig.generics[0].1.iter().any(|b| b.contains("Item") && b.contains("::"));
+        let by_trait = sig.generics[1].1.iter().any(|b| b.contains('<') && b.contains("Self"));
+        if !by_projection && !by_trait { return None; }
         let yields_param = self.assocs.iter().any(|def| {
             def.trait_name == "Iterator" && def.name == "Item"
                 && matches!(def.self_ty, Ty::Struct(s) if self.base_of(s) == self.base_of(ret))
@@ -21585,6 +21599,18 @@ impl Program {
         if !prog.is_tuple(tuple) { return None; }
         let names: Vec<_> = sig.generics.iter().map(|g| g.0.as_str()).collect();
         let mut answer = None;
+        // An adapter can express the same dependency through a trait
+        // argument: T: Pairs<Self>, with an impl for (A, A) where
+        // Self: Iterator<Item = A>. The pattern supplies the tuple arity.
+        if let Some(Some(receiver)) = sol.first() && index == 1 && sig.has_self {
+            for bound in &sig.generics[index].1 {
+                let Some((tr, args)) = crate::ast_summary::bound_args(bound) else { continue };
+                if !matches!(args.as_slice(), [TySyn::Named(n)] if n == "Self" || n == names[0]) { continue; }
+                let Some(value) = prog.tdb.infer_nominal_bound_subject(prog, prog.base_of(tuple), &tr, &[*receiver]) else { continue };
+                if !prog.fits_holes(hint, value, 0) || answer.is_some_and(|ty| ty != value) { return None; }
+                answer = Some(value);
+            }
+        }
         for ((_, bounds), &subject) in sig.generics.iter().zip(sol) {
             let Some(subject) = subject.filter(|&t| !prog.has_param(t)) else { continue };
             for bound in bounds {

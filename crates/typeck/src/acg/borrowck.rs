@@ -683,6 +683,14 @@ pub(crate) fn rustc_promotable_call(p: &crate::parse::Path) -> bool {
     n >= 2 && p.segs[n - 2].name == "RawWakerVTable" && p.segs[n - 1].name == "new"
 }
 
+/// A standard layout query with a written type is evaluated at compile time.
+pub(crate) fn promotable_layout_query(prog: &Program, p: &crate::parse::Path) -> bool {
+    matches!(p.segs.as_slice(), [root, module, method]
+        if matches!(root.name.as_str(), "std" | "core") && module.name == "mem"
+            && matches!(method.name.as_str(), "size_of" | "align_of") && method.args.len() == 1)
+        && prog.fn_by_p(&crate::program::PPath::of(p), None).is_none()
+}
+
 fn made_temp(prog: &Program, x: &Expr) -> bool {
     let mut x = x;
     while let Expr::Paren(p) = x {
@@ -693,6 +701,7 @@ fn made_temp(prog: &Program, x: &Expr) -> bool {
         // (a fn's call; a constructor's (`Some(v)`, `W(v)`) is promoted to a static only when its arguments are
         // constants, as a tuple literal is)
         Expr::Call(f, args) => match &**f {
+            Expr::Path(None, p) if args.is_empty() && promotable_layout_query(prog, p) => false,
             Expr::Path(_, p) if rustc_promotable_call(p) => args.iter().any(|a| runtime_value(prog, a)),
             Expr::Path(_, p) if p.segs.last().is_some_and(|s| s.name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')) => true,
             // (`AddFlags(1)` of a fn named so, beside a braced `struct AddFlags`: a call, as the lowering takes it)
@@ -7592,7 +7601,7 @@ impl Cx<'_> {
         if let Expr::Ref(m, t) = x {
             let made = match &**t {
                 Expr::MethodCall(..) => true,
-                Expr::Call(f, _) => matches!(&**f, Expr::Path(_, p) if !rustc_promotable_call(p) && p.segs.last().is_some_and(|s| s.name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_'))),
+                Expr::Call(f, _) => matches!(&**f, Expr::Path(_, p) if !rustc_promotable_call(p) && !promotable_layout_query(self.prog, p) && p.segs.last().is_some_and(|s| s.name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_'))),
                 Expr::Macro(p, ..) => p.segs.last().is_some_and(|s| s.name == "vec" || s.name == "format"),
                 _ => false,
             };

@@ -480,7 +480,8 @@ impl Cx<'_> {
             Some(q) if pre.len() == 1 && matches!((pre[0].name.as_str(), m.name.as_str()), ("From", "from") | ("TryFrom", "try_from")) => q.clone(),
             _ => return None,
         };
-        let t = self.parse_ty(&ty).ok().filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t))?;
+        let t = self.bound_projection(q.is_some(), pre)
+            .or_else(|| self.parse_ty(&ty).ok().filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)))?;
         // (`<u16>::from` parses as `u16::from`)
         let Ok(Expr::Path(qt, mut qp)) = crate::parse::parse_expr(&format!("<{}>::{}", self.prog.tn(t), m.name)) else { return None };
         // (the method's own arguments: `<T as Foo>::U::gm::<f64>()`)
@@ -4000,8 +4001,34 @@ impl Cx<'_> {
             (Some(Ty::Slice(et)), Expr::Repeat(_, n)) => Some(Ty::Array(et, u32::try_from(self.prog.eval_const(n, 0).ok()?).ok()?)),
             _ => None,
         });
+        // The evaluator constructs a trait object's data and vtable
+        // from the borrow and the already checked target type.
+        let rexpr = match (strip_paren(rexpr), t) {
+            (Expr::Cast(source, _), Some(Ty::Ref(false, Ty::Dyn(_))))
+                if matches!(strip_paren(source), Expr::Ref(false, _)) => strip_paren(source),
+            _ => rexpr,
+        };
+        // Substitute const parameters only for scalar expressions. The
+        // instance tables for aggregates use the original nodes' addresses.
+        let instantiated = if t.is_some_and(Ty::is_int) && !self.env.params.is_empty()
+            && matches!(strip_paren(rexpr), Expr::Binary(..) | Expr::Unary(..) | Expr::Path(..) | Expr::Cast(..))
+        {
+            self.prog.instantiate_const_operands(self.root, rexpr, &self.env)
+        } else { None };
+        let rexpr = instantiated.as_ref().unwrap_or(rexpr);
         let t = t.filter(|&t| !self.promote_blocked_val(rexpr, t, 0))?;
-        let dv = if self.promote_fns.is_empty() && self.promote_consts.is_empty() {
+        // Query the layout with the current instance's type arguments.
+        // The standalone evaluator has no substitution for a generic T.
+        let dv = if t == Ty::Usize && let Expr::Call(f, args) = strip_paren(rexpr)
+            && args.is_empty() && let Expr::Path(None, p) = &**f
+            && borrowck::promotable_layout_query(self.prog, p)
+        {
+            let method = p.segs.last()?;
+            let GArg::Ty(ty) = method.args.first()? else { return None };
+            let (size, align) = self.queried_layout(ty).ok()?;
+            let value = if method.name == "size_of" { size } else { u64::from(align) };
+            crate::ast_consteval::eval_src(self.prog, &value.to_string(), t).ok()?
+        } else if self.promote_fns.is_empty() && self.promote_consts.is_empty() {
             crate::ast_consteval::eval(self.prog, rexpr, t).ok()?
         } else {
             crate::ast_consteval::eval_with_instances(self.prog, rexpr, t, self.promote_fns.clone(), self.promote_consts.clone()).ok()?
@@ -4912,7 +4939,7 @@ impl Cx<'_> {
     }
 
     /// Resolve a struct literal such as `Self::Output { .. }` in its enclosing trait impl.
-    fn impl_record_projection(&self, member: &crate::parse::Seg) -> Option<Ty> {
+    pub(super) fn impl_record_projection(&self, member: &crate::parse::Seg) -> Option<Ty> {
         if !member.args.is_empty() {
             return None;
         }

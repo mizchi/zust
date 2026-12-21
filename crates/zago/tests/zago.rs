@@ -86,6 +86,34 @@ fn cargo(args: &[&str], manifest: &Path, target_dir: &Path) -> (bool, String, St
 }
 
 #[test]
+fn dependency_raw_format_captures() {
+    let project = Scratch::new("raw-captures");
+    project.write(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"lib\"]\nresolver = \"2\"\n"),
+        ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncfglib = { path = \"../lib\" }\n"),
+        ("lib/Cargo.toml", "[package]\nname = \"cfglib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("lib/src/lib.rs", r####"
+pub const ASSET_ROOT_ENV: &str = "DIOXUS_ASSET_ROOT";
+pub const FIRST: &str = "first";
+pub const LAST: &str = "last";
+pub fn meta(path: &str) -> String {
+    let start = format!(r"{FIRST}");
+    let end = format!(r###"{LAST}"###);
+    format!(r#"{start} <meta name="{ASSET_ROOT_ENV}" content="{path}"> {end}"#,)
+}
+"####),
+        ("app/src/main.rs", r#"fn main() { println!("{}", cfglib::meta("/app")); }"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    let args = ["run", "-p", "app"];
+    let (ok, expected, err) = cargo(&args, &manifest, &project.0.join("cargo"));
+    assert!(ok, "{err}");
+    let (ok, actual, err) = zago(&args, &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn tokio_pinned_read_infers_callback_output_with_futures_io_present() {
     let project = Scratch::new("tokio-pinned-read");
     project.write(&[

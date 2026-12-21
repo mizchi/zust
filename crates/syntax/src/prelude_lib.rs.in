@@ -5057,7 +5057,7 @@ pub struct __IterRepeat<T> {
 impl<T> Iterator for __IterRepeat<T> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
-        Some(self.v.clone())
+        Some(__exr_clone(&self.v))
     }
 }
 pub fn __core_repeat<T: Clone>(v: T) -> __IterRepeat<T> {

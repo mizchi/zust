@@ -3634,7 +3634,7 @@ impl Cx<'_> {
 
     /// A layout query does not materialize its argument type. Compute array
     /// layouts in the target's word size even when Ty::Array cannot store the length.
-    fn queried_layout(&self, syntax: &crate::parse::Ty) -> R<(u64, u32)> {
+    pub(super) fn queried_layout(&self, syntax: &crate::parse::Ty) -> R<(u64, u32)> {
         if let Some(layout) = self.wide_array_layout(syntax)? {
             return Ok(layout);
         }

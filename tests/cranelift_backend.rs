@@ -7,12 +7,17 @@ use std::path::PathBuf;
 #[path = "common/par.rs"]
 mod par;
 
-fn build(src: &str, out: &PathBuf, opt: bool, cl: bool) -> Result<zustc::session::BuildReport, String> {
+fn build(src: &str, path: &std::path::Path, out: &PathBuf, opt: bool, cl: bool) -> Result<zustc::session::BuildReport, String> {
     let mut o = zustc::session::Options { opt, no_cache: true, jobs: 1, ..Default::default() };
     if cl {
         o.backend = Some(zustc::clif_backend::compile);
     }
-    zustc::session::Session::new(o).build(src, out)
+    let mut session = zustc::session::Session::new(o);
+    if src.contains("include!") {
+        session.build_path(path, &path.display().to_string(), out)
+    } else {
+        session.build(src, out)
+    }
 }
 
 // (in 8 parts, each a test of its own: all of it is ~510 CPU-seconds, the most of any test)
@@ -47,10 +52,10 @@ fn cranelift_backend_matches_minclif(part: usize, parts: usize) {
         let sub = dir.join(p.parent().unwrap().file_name().unwrap());
         std::fs::create_dir_all(&sub).unwrap();
         let (a, b) = (sub.join(format!("{name}.{opt}.m")), sub.join(format!("{name}.{opt}.c")));
-        if build(&src, &a, opt, false).is_err() {
+        if build(&src, p, &a, opt, false).is_err() {
             return None;
         }
-        if let Err(e) = build(&src, &b, opt, true) {
+        if let Err(e) = build(&src, p, &b, opt, true) {
             return Some(Err(format!("{name} (opt {opt}): cranelift build failed: {}", e.lines().next().unwrap_or(""))));
         }
         let run = |e: &PathBuf| std::process::Command::new(e).stdin(std::process::Stdio::null()).output().unwrap();

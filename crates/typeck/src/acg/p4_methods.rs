@@ -121,11 +121,17 @@ impl Cx<'_> {
         let name = mc_name.to_string();
         // (an array's `map(f)`: the prelude's `__exr_array_map(a, f)`, which moves the array in)
         if name == "map" && mc_args.len() == 1 && self.prog.index.contains_key("__exr_array_map")
-            && (matches!(self.peek(mc_recv), Some(Ty::Array(..)))
+            && (matches!(self.peek(mc_recv).map(|t| self.strip_refs(t)), Some(Ty::Array(..)))
                 || matches!(strip_paren(mc_recv), Expr::MethodCall(array, m, g, a, _)
                     if m == "clone" && g.is_empty() && a.is_empty() && matches!(self.peek(array), Some(Ty::Array(..)))))
         {
-            let call: &Expr = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_array_map")), vec![mc_recv.clone(), mc_args[0].clone()]));
+            let mut array = mc_recv.clone();
+            let mut receiver = self.peek(mc_recv);
+            while let Some(Ty::Ref(_, inner)) = receiver {
+                array = Expr::Unary("*".into(), Box::new(Expr::Paren(Box::new(array))), Default::default());
+                receiver = Some(*inner);
+            }
+            let call: &Expr = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_array_map")), vec![array, mc_args[0].clone()]));
             // (the closure's types that inference gave the written one, by its address and its parameters' (the
             // return type from the expected array: `let r: [u32; 2] = a.map(|_| mk())`), now the copy's)
             if let (Expr::Call(_, ca), Expr::Closure(_, ps, ..)) = (call, &mc_args[0]) {

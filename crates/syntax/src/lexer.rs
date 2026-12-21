@@ -1702,6 +1702,22 @@ mod caller {
     }
 
     #[test]
+    fn a_globbed_module_precedes_an_external_crate() {
+        let src = "
+            pub mod codec { pub struct External; }
+            pub mod app {
+                pub mod formats { pub mod codec { pub struct Decoder; } }
+                pub mod reader {
+                    use crate::formats::*;
+                    pub fn new() -> codec::Decoder { codec::Decoder }
+                }
+            }
+        ";
+        let out = flatten_modules_in(src, &["app".into(), "codec".into()]).unwrap();
+        assert!(out.contains("new() -> app__formats__codec__Decoder { app__formats__codec__Decoder }"), "{out}");
+    }
+
+    #[test]
     fn a_glob_uses_the_deferred_module_alias_before_the_extern_crate() {
         for dep_body in [
             "pub use other as dep;",
@@ -8617,7 +8633,7 @@ fn rename_module_collisions_pass(
         return None;
     }
     let s = src.as_bytes();
-    let raw_alias_tokens = if variant_aliases {
+    let raw_alias_tokens = if has_mod || variant_aliases {
         src.contains("r#")
     } else {
         src.match_indices('#').any(|(at, _)| {
@@ -8829,7 +8845,8 @@ fn rename_module_collisions_pass(
             v.extend_from_slice(p);
             v.extend_from_slice(b"__");
         }
-        v.extend_from_slice(n);
+        // A keyword needs its raw prefix only as a standalone name.
+        v.extend_from_slice(n.strip_prefix(b"r#").unwrap_or(n));
         v
     };
     // 名前を変える定義: (スコープ, 元の名前) → 新しい名前
@@ -9331,7 +9348,16 @@ fn rename_module_collisions_pass(
         if let Some(m) = alias {
             return if segs.len() == 1 { Some(m) } else { trie.get(trie.node(m), &segs[1..]) };
         }
-        resolve_mod(from, segs)
+        let direct = resolve_mod(from, segs);
+        // A glob can import a module named like an external crate. Look
+        // for the lexical binding before falling back to the extern prelude.
+        if !names.globs.is_empty() && !segs.is_empty()
+            && direct.is_some_and(|m| in_crate(m) && crate_root(m) != crate_root(from))
+            && let ModHit::One(m) = names.module_via_globs(from, from, &segs[0])
+        {
+            return names.walk(from, m, &segs[1..]);
+        }
+        direct
     };
     // (the namespaces of each definition: a fn / const / static is a value, an enum / trait / type alias a type, a
     //  struct / union both (a tuple struct's constructor); one defined twice under a name, both)
@@ -10373,7 +10399,7 @@ fn rename_module_collisions_pass(
         // (a format string's inline capture of a renamed const or static, `format!("{TZ}/{n}")` in a crate's module:
         // the capture names the item as a path would. Only a name in upper case: a lower-case capture is far more often
         // a local, which this pass does not see inside the string)
-        if toks[k].0 == 2 && !skip[k] && s[toks[k].1] == b'"' && format_string_arg(&toks, s, k) {
+        if toks[k].0 == 2 && !skip[k] && matches!(s[toks[k].1], b'"' | b'r') && format_string_arg(&toks, s, k) {
             let lit = tok(k);
             let mut out: Vec<u8> = Vec::with_capacity(lit.len());
             let (mut i, mut changed) = (0, false);
