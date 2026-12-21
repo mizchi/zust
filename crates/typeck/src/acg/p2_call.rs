@@ -534,6 +534,34 @@ impl Cx<'_> {
         }
         // (`s[r].copy_from_slice(..)` with a Range value: the receiver as its written range, #304)
         if let Expr::MethodCall(r, m, g, a, sp) = e {
+            if self.user_code && !self.concrete_generic_inst && g.is_empty() && a.len() == 1
+                && matches!(m.as_str(), "get" | "get_mut" | "get_key_value" | "contains_key" | "remove")
+            {
+                // An inferred slice index may be a range or a single offset.
+                // Resolving the call as a usize index would hide that choice.
+                if let Expr::Cast(x, ty) = strip_paren(&a[0])
+                    && matches!(&**ty, crate::parse::Ty::Infer) && matches!(m.as_str(), "get" | "get_mut")
+                    && self.peek(r).is_some_and(|t| match self.strip_refs(t) {
+                        Ty::Array(..) | Ty::Slice(..) => true,
+                        Ty::Struct(s) => self.vec_fields(s).is_some(),
+                        _ => false,
+                    })
+                {
+                    return err(err_pos(x), "type annotations needed for the slice index (E0282)");
+                }
+                // A String key supports lookup by both String and str. Borrow
+                // does not supply a unique target for an unqualified Into.
+                if let Expr::Ref(false, key) = strip_paren(&a[0])
+                    && let Expr::MethodCall(x, method, args, inputs, span) = strip_paren(key)
+                    && method == "into" && args.is_empty() && inputs.is_empty()
+                    && let Some(Ty::Struct(s)) = self.peek(r).map(|t| self.strip_refs(t))
+                    && matches!(self.std_struct_name(s), "HashMap" | "BTreeMap")
+                    && matches!(self.prog.structs[s as usize].args.first(), Some(Ty::Struct(k)) if self.std_struct_name(*k) == "String")
+                    && matches!(self.peek(x), Some(Ty::Ref(_, Ty::Str)))
+                {
+                    return err(span.at, "type annotations needed for the borrowed key (E0283)");
+                }
+            }
             if matches!(&**r, Expr::Index(..) | Expr::Paren(..)) {
                 if let Some(nr) = self.range_value_index(strip_paren(r)) {
                     let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(nr), m.clone(), g.clone(), a.clone(), *sp));
@@ -4410,6 +4438,16 @@ impl Cx<'_> {
         if margs.len() == 1 && matches!(&*method, "eq" | "ne" | "lt" | "le" | "gt" | "ge") {
             if let Some(r) = self.derived_cmp_method(recv, method, &margs[0], expected, msp.start)? {
                 return Ok(r);
+            }
+            // Raw-pointer ordering compares both data and metadata, just
+            // like the built-in ordering operators on these same pointers.
+            if matches!(&*method, "lt" | "le" | "gt" | "ge")
+                && gargs.is_empty() && self.explicit_trait.is_none()
+                && let Some(pointer @ Ty::Ptr(..)) = self.peek(recv).map(|ty| self.strip_refs(ty))
+                && self.peek(&margs[0]).is_some_and(|ty| matches!(ty, Ty::Ref(..)) && self.strip_refs(ty) == pointer)
+                && !user_trait_method(self, method)
+            {
+                return self.cmp_method_as_op(recv, method, &margs[0]);
             }
             // (`a.eq(&b)` / `a.lt(&b)` .. of std's Rc / Arc / Box, whose PartialEq and PartialOrd are by the targets':
             // the comparison of the two, where the argument is a reference to the same type. Not where a trait of

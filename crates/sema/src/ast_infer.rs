@@ -2866,6 +2866,19 @@ impl Inf<'_> {
                     self.pat_fields(v, sid, Some(vi));
                 }
             }
+            // A slice constant is a pattern of its declared type. Its byte
+            // string initializer can have a narrower array type before coercion.
+            Pat::Ident(false, false, n, None) if item_like_name(n)
+                && self.lookup(n).is_none()
+                && self.prog.const_index.get(n.as_str()).is_some_and(|&ci| {
+                    let c = &self.prog.consts[ci as usize];
+                    c.stat.is_none() && matches!(c.ty, Ty::Ref(_, Ty::Slice(_)))
+                }) =>
+            {
+                let ty = self.prog.consts[self.prog.const_index[n.as_str()] as usize].ty;
+                let k = self.known(ty);
+                self.unify(v, k);
+            }
             Pat::Ident(r, m, n, sub) if self.const_lit(*r, *m, n, sub).is_some() => {
                 let t = self.const_lit(*r, *m, n, sub).unwrap();
                 let (v, _) = self.auto_deref(v, mode);

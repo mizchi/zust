@@ -13234,3 +13234,552 @@ fn macro_template_diagnostics_use_the_selected_arm_and_opaque_fragment_kind() {
         assert!(errors.is_empty(), "{source}\n{errors:?}");
     }
 }
+
+#[test]
+fn item_style_and_static_borrow_lints_respect_scope_and_edition() {
+    let check = |src: &str, edition| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
+    for (src, expected) in [
+        ("#![deny(nonstandard_style)]\nmod Upper {} fn main() {}", "snake case"),
+        ("#![deny(non_upper_case_globals)]\nstruct Array<const size: usize>; fn main() {}", "upper case"),
+        ("#![deny(non_shorthand_field_patterns)] struct S { x: u8 }\nfn f(s: S) { let S { x: ref x } = s; } fn main() {}", "redundant"),
+        ("static mut X: u32 = 0;\nfn main() { unsafe { let _ = &X; } }", "shared reference"),
+        ("static mut X: u32 = 0;\nfn main() { unsafe { let _ = &mut X; } }", "mutable reference"),
+    ] {
+        let ds = check(src, 2024);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    for (src, edition) in [
+        ("#![deny(nonstandard_style)] #[allow(non_snake_case)] mod Upper {} fn main() {}", 2024),
+        ("#![deny(non_shorthand_field_patterns)] struct S { x: u8 } fn main() { let x = 0; let S { x: y } = S { x: x }; }", 2024),
+        ("static mut X: u32 = 0; fn main() { unsafe { let _ = &X; } }", 2021),
+        ("static mut X: u32 = 0; #[allow(static_mut_refs)] fn main() { unsafe { let _ = &X; } }", 2024),
+        ("static mut X: u32 = 0; fn main() { let _ = &raw mut X; }", 2024),
+    ] {
+        let ds = check(src, edition);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn public_copy_suggestions_and_cfg_expectations() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    for (src, expected) in [
+        ("#![deny(missing_copy_implementations)]\nmod m { pub struct Pair(i32, bool); } pub fn f(p: m::Pair) {} fn main() {}", "could implement"),
+        ("#[expect(unused(unused_mut))]\n#[cfg(any())] fn f() {} fn main() {}", "malformed lint"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    for src in [
+        "#![deny(missing_copy_implementations)] mod m { pub struct Private; } fn main() {}",
+        "#![deny(missing_copy_implementations)] #[derive(Clone, Copy)] pub struct S(u8); fn main() {}",
+        "#![deny(missing_copy_implementations)] pub struct Handle(*mut ()); fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn import_visibility_preludes_and_method_only_trait_uses() {
+    let check = |src: &str, edition| Session::new(Options { jobs: 1, edition, ..Options::default() }).check(src);
+    for (src, edition, expected) in [
+        ("mod m { pub struct S {} } mod n { use crate::m::*; }\nuse crate::n::S; fn main() {}", 2021, "private"),
+        ("use std::time::{Instant, InvalidTime}; fn main() {}", 2021, "unresolved import"),
+        ("static x: u8 = 1; fn f(x: u8) {} fn main() {}", 2021, "shadow statics"),
+        ("pub use core as _; fn main() {}", 2015, "unresolved import"),
+        ("#![deny(unused_imports)] use std::io::BufRead; fn main() {}", 2021, "unused import"),
+        ("#![deny(redundant_imports)] use std::primitive::u8; fn main() {}", 2021, "redundantly"),
+        ("#![deny(redundant_imports)] struct S; fn main() { use S; let _ = S; }", 2015, "redundantly"),
+    ] {
+        let ds = check(src, edition);
+        assert!(ds.iter().any(|d| d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    for src in [
+        "mod m { pub struct S {} } mod n { pub use crate::m::*; } use n::S; fn main() {}",
+        "use std::time::{Instant, Duration as D, UNIX_EPOCH}; fn main() {}",
+        "fn f(x: u8) {} fn main() { static x: u8 = 0; f(x); }",
+        "pub use core as _; fn main() {}",
+        "#![deny(unused_imports)] use std::io::BufRead; fn main() { let mut b = std::io::stdin().lock(); let _ = b.read_line(&mut String::new()); }",
+        "#![deny(redundant_imports)] use std::primitive::u8 as Byte; fn main() { let _: Byte = 0; }",
+    ] {
+        let ds = check(src, 2021);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn macro_expanded_externs_use_ordinary_aliases_and_check_root_conflicts() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, expected) in [
+        ("macro_rules! m { () => {\nextern crate std as core; } }\nm!(); fn main() {}", "cannot shadow"),
+        ("extern crate core; macro_rules! m { () => {\nextern crate std as core; } }\nm!(); fn main() {}", "defined multiple times"),
+        ("macro_rules! m { ($name:ident) => {\nextern crate core as $name; } }\nm!(std); fn main() {}", "cannot shadow"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    for src in [
+        "thread_local! { static S: u8 = 0; } fn main() { let a = S; let b = S; }",
+        "macro_rules! alias { ($n:ident) => { extern crate self as $n; } } alias!(local); fn f() {} fn main() { local::f(); }",
+        "macro_rules! m { () => { extern crate core; } } m!(); fn main() {}",
+        "macro_rules! m { () => {}; (bad) => { extern crate std as core; } } m!(); fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn representation_checks_follow_by_value_fields() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, line, msg) in [
+        ("#[repr(C)]\n#[repr(u8)] enum E { A, B } fn main() {}", 1, "conflicting representation"),
+        ("#[repr(transparent, C)] struct T(u8); fn main() {}", 1, "other repr"),
+        ("#[repr(transparent)]\nenum E { A(u8), B(u8) } fn main() {}", 2, "exactly one variant"),
+        ("#[repr(C)] struct Z(());\n#[repr(transparent)] struct T(u8, Z); fn main() {}", 2, "non-trivial field"),
+        ("#[repr(align(8))] struct A(u8); struct B(A);\n#[repr(packed)] struct C(B); fn main() {}", 2, "transitively contain"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+    for src in [
+        "#[repr(C, u8)] enum E { A(u8), B } fn main() {}",
+        "#[repr(transparent)] struct T((), u32); fn main() {}",
+        "#[repr(align(8))] struct A(u8); #[repr(packed)] struct B(*const A); fn main() {}",
+        "#[allow(conflicting_repr_hints)] #[repr(C, u8)] enum E { A, B } fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn unsafe_function_values_and_raw_address_cancellation() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, expected) in [
+        ("unsafe fn f() {} fn main() { let p = f; p(); }", "call to unsafe function"),
+        ("fn main() { let p = std::ptr::null::<u8>(); let _ = &raw mut *p; }", "cannot borrow"),
+        ("fn main() { let p = std::ptr::null::<*const u8>(); let _ = &raw const **p; }", "dereference of raw pointer"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    for src in [
+        "unsafe fn f() {} fn main() { let p = f; unsafe { p(); } }",
+        "fn main() { let p = std::ptr::null::<u8>(); let _ = &raw const *p; }",
+        "fn main() { let p = std::ptr::null_mut::<u8>(); let _ = &raw mut *p; }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn unused_unsafe_distinguishes_empty_blocks_from_raw_reads() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for src in [
+        "#![deny(unused_unsafe)]\nfn main() { unsafe {} }",
+        "#![deny(unused_unsafe)]\nfn main() { unsafe { println!(\"hello\"); } }",
+        "#![deny(unused_unsafe)]\nasync fn f() { unsafe { async {}.await; } } fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("unnecessary `unsafe`")), "{src}: {ds:?}");
+    }
+    for src in [
+        "#![deny(unused_unsafe)] fn main() { let x = 0; let p = &x as *const i32; let _ = unsafe { *p }; }",
+        "#![deny(unused_unsafe)] unsafe fn f() {} fn main() { unsafe { f(); } }",
+        "#![deny(unused_unsafe)] #[allow(unused_unsafe)] fn main() { unsafe {} }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn const_pointer_operations_retain_their_location_and_borrow_origin() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, message, line) in [
+        ("fn main() { let _ = [0; {\n(&0 as *const i32) as usize\n}]; }", "cannot be cast to integers", 2),
+        ("const C: bool = 0 as *const i32 == 0 as *const i32; fn main() {}", "cannot be reliably compared", 1),
+        ("const S: *const [u8] = 1usize as *const [i32; 0] as *const [u8]; fn main() {}", "thin pointer", 1),
+        ("static mut A: &[u32] = &[1];\nstatic B: [u32; 1] = [0; unsafe { A.len() }]; fn main() {}", "mutable global memory", 2),
+        ("const C: () = unsafe { let x = 0; let p = &x as *const i32 as *mut i32;\n*p = 3; }; fn main() {}", "immutable memory", 2),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(message)), "{src}: {ds:?}");
+    }
+    for src in [
+        "fn main() { let p = &1 as *const i32; let _ = p == p; let _ = p as usize; }",
+        "const S: *const [u8] = 1usize as *const [u8; 0] as *const [u8]; fn main() {}",
+        "const C: () = unsafe { let mut x = 0i32; let p = &mut x as *mut i32; *p = 1; }; fn main() {}",
+        "const C: () = unsafe { let x = 0; let p = &x as *const i32 as *mut i32; if false { *p = 3; } }; fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn foreign_entry_points_and_function_attributes() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, message) in [
+        (r#"extern "C" fn main() {}"#, "wrong type"),
+        (r#"#[no_mangle] pub fn other() {} extern "C" fn main() {}"#, "wrong type"),
+        ("extern { fn main(); }", "cannot be declared"),
+        ("#[track_caller] extern fn f() {} fn main() {}", "Rust ABI"),
+        ("#[target_feature(enable = \"sse2\")] fn main() {}", "target_feature"),
+        ("trait T { #[target_feature(enable = \"sse2\")] fn f() {} } fn main() {}", "safe trait method"),
+        ("#[deny(improper_ctypes_definitions)] type F = extern \"C\" fn(&[i32]); fn main() {}", "not FFI-safe"),
+        ("#![deny(c_void_returns)] use std::ffi::c_void; fn f() -> c_void { loop {} } fn main() {}", "return type"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(message)), "{src}: {ds:?}");
+    }
+    for src in [
+        r#"#[track_caller] extern "Rust" fn f() {} fn main() {}"#,
+        r#"#[no_mangle] pub extern "C" fn main() -> i32 { 0 }"#,
+        "mod m { pub extern \"C\" fn main() {} } fn main() {}",
+        "trait T { #[target_feature(enable = \"sse2\")] unsafe fn f() {} } fn main() {}",
+        "#![deny(c_void_returns)] use std::ffi::c_void; fn f() -> *mut c_void { loop {} } fn main() {}",
+        "#![allow(improper_ctypes_definitions)] type F = extern \"C\" fn(&[i32]); fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn slice_patterns_use_the_declared_type_and_check_enum_coverage() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, message) in [
+        ("#![deny(unreachable_patterns)] const C: &[u8] = b\"ab\"; fn main() { match &[0; 2][..] { C => (), [97, 98] => (), _ => () } }", "unreachable pattern"),
+        ("#[derive(PartialEq)] enum E { A } const C: &[E] = &[E::A]; fn main() { match &[][..] { C => () } }", "non-exhaustive"),
+        ("#![deny(irrefutable_let_patterns)] fn main() { if let _ = 3 {} }", "irrefutable"),
+        ("struct Z; impl Into<[u8; 2]> for Z { fn into(self) -> [u8; 2] { [0; 2] } } fn main() { if let [a, b] = Z.into() {} }", "type annotations"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(message)), "{src}: {ds:?}");
+    }
+    for src in [
+        "#![deny(unreachable_patterns)] const C: &[u32] = &[3, 5]; fn main() { match &[0; 2][..] { C => (), [3, 4] => (), _ => () } }",
+        "struct Z; impl Z { fn into(self) -> [u8; 2] { [0; 2] } } fn main() { if let [a, b] = Z.into() {} }",
+        "#![deny(irrefutable_let_patterns)] fn main() { if let Some(x) = Some(3) {} }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn sibling_modules_do_not_share_unqualified_constructors() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, message) in [
+        ("mod a { pub struct S(pub u8); } mod b { fn f() { S(1); } } fn main() {}", "cannot find function"),
+        ("mod a { pub enum E { Item } } fn main() { Item; }", "cannot find value"),
+        ("mod a { struct S; } mod b { use crate::a::*; type T = S; } fn main() {}", "cannot find type"),
+        ("mod a { use std::mem; } fn main() { use crate::a::mem; }", "private"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(message)), "{src}: {ds:?}");
+    }
+    for src in [
+        "mod a { pub struct S(pub u8); } mod b { use crate::a::S; fn f() { S(1); } } fn main() {}",
+        "mod a { pub enum E { Item } } use a::E::*; fn main() { Item; }",
+        "mod a { pub struct S; } mod b { use crate::a::*; type T = S; } fn main() {}",
+        "mod a { pub use std::mem; } fn main() { use crate::a::mem; }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn symbolic_const_arguments_are_checked_before_instantiation() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, expected) in [
+        ("fn f<const A: usize, const B: usize>() -> [u8; A] { [0; B] } fn main() {}", "different array length"),
+        ("struct X<const N: usize>; fn f<const N: usize>() -> X<{ N }> { X::<2> } fn main() {}", "different const argument"),
+        ("struct X<const N: usize = { (||1usize)() }>; fn main() {}", "non-const closure"),
+        ("type N = i32; struct X<const V: usize>; fn f<const N: usize>() -> X<N> { X } fn main() {}", "type provided"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    let src = "macro_rules! arg { () => { { N } }; }\nstruct X<const N: usize>;\nfn f<const N: usize>() -> X<{ arg!() }> { loop {} } fn main() {}";
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 1 && d.msg.contains("generic parameters")), "{ds:?}");
+    for src in [
+        "fn f<const N: usize>() -> [u8; N] { [0; N] } fn main() {}",
+        "type N = i32; struct X<const V: usize>; fn f<const N: usize>() -> X<{ N }> { X } fn main() {}",
+        "macro_rules! arg { () => { N }; } struct X<const N: usize>; fn f<const N: usize>() -> X<{ arg!() }> { loop {} } fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn macro_syntax_diagnostics_keep_pattern_and_rule_locations() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, line, expected) in [
+        ("macro_rules! m {\n (0o98) => {} } fn main() {}", 2, "invalid digit"),
+        ("macro_rules! m { ($p:pat) => { if let $p = 1 {} } }\nfn main() { m!(0X1); }", 2, "invalid base prefix"),
+        ("macro_rules! m { ($e:expr) => {}; (box $e:expr) => {} }\nm!(box 1); fn main() {}", 2, "reserved keyword"),
+        ("macro_rules! m { ($e:expr) => { $e } }\nfn main() { m!(#[test] 3); }", 2, "macro attributes"),
+        ("macro_rules! m { () => {\n let } }\nextern \"C\" { m!(); } fn main() {}", 2, "macro expansion ignores"),
+        ("macro_rules! m { ($i:ident) => {\n $i as u32 < 3 } }\nfn main() { let n = 0; m!(n); }", 2, "generic arguments"),
+        ("fn main() {\n panic!(@); }", 2, "arguments"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    for src in [
+        "macro_rules! m { (box $e:expr) => {}; ($e:expr) => {} } m!(box 1); fn main() {}",
+        "fn main() { match 1i32 { -0x1i32 | 0b11 => {}, _ => {} } let _ = (2i32 as u32) < 3; }",
+        "fn main() { if false { panic!(); } }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn ambiguous_conversions_and_pointer_method_receivers() {
+    let check = |edition, src: &str| Session::new(Options { jobs: 1, edition, ..Options::default() }).check(src);
+    for src in [
+        "fn main() { let x: u8 = 1; let _: u32 = 4u32 + x.into(); }",
+        "fn main() { let v = vec![1u8]; let _: Option<&u8> = v.get(0u32 as _); }",
+        "fn main() { let v: std::collections::HashMap<String, i32> = std::collections::HashMap::new(); let _ = v.get(&\"k\".into()); }",
+        "fn main() { panic!(std::default::Default::default()); }",
+    ] {
+        let ds = check(2018, src);
+        assert!(ds.iter().any(|d| d.msg.contains("type annotations needed")), "{src}: {ds:?}");
+    }
+    let ds = check(2021, "const INVALID: char = 0x100 as char; fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("only `u8`")), "{ds:?}");
+    let ptr = "fn main() { let x = 1;\nlet p = &x as *const _;\nlet _ = p.is_null(); }";
+    assert!(check(2015, ptr).is_empty());
+    for (edition, line) in [(2015, 3), (2018, 2), (2021, 2)] {
+        let ds = check(edition, &format!("#[deny(warnings)] {ptr}"));
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains("type annotations needed")), "{edition}: {ds:?}");
+    }
+    for src in [
+        "fn main() { let x: u8 = 1; let y: u32 = x.into(); let _ = 4u32 + y; }",
+        "fn main() { let v = vec![0u8]; let _ = v.get(0u32 as usize); }",
+        "fn main() { let x = 1; let p: *const i32 = &x as *const _; let _ = p.is_null(); }",
+        "const C: char = 255 as char; fn main() {}",
+    ] {
+        let ds = check(2021, src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn anonymous_array_lengths_preserve_blocks_and_local_patterns() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for src in [
+        "struct A([(); match || 0 { _f => 5 }]); type B = [(); { let _ = || 3; 7 }]; fn main() {}",
+        "fn main() { let _: [i32; 3] = [0; { let a = 2; let addr = &raw const a; 3 }]; }",
+        "fn main() { let _: [(); { let r = Ok(3); let (Ok(y) | Err(y)) = r; y }]; }",
+        "fn main() { let _: [u8; 3] = [0; { let a = 2; if let Some(n) = Some(a) { n + 1 } else { 1 } }]; }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+    for src in [
+        "fn main() { let _: [u8; 4] = [0; { let a = 2; if let Some(n) = Some(a) { n + 1 } else { 1 } }]; }",
+        "fn main() { let _: [u8; 3] = [0; { let a = 1; let addr = &raw const a; 4 }]; }",
+        "fn main() { let _ = [0u8; { let x = 1 / 0; 5 }]; }",
+        "fn f() -> [u8; { () }] { loop {} } fn main() {}",
+        "struct S<T = [(); { let a = [1u8; !0usize]; 3 }]>(T); fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(!ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn async_lints_and_bounds_distinguish_callables_from_their_futures() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2024, ..Options::default() }).check(src);
+    for (src, error) in [
+        ("#![deny(async_fn_in_trait)] pub trait T { async fn foo(); } fn main() {}", "public traits"),
+        ("#![deny(closure_returning_async_block)] fn main() { let c = move || async move {}; }", "async closure"),
+        ("macro_rules! take { ($x:item) => {} } take! { fn f() -> impl async Fn() {} } fn main() {}", "trait bounds"),
+        ("async fn f<O>() -> O { Ok::<(), ()>(())?; loop {} } fn main() {}", "operator"),
+        ("fn send<T: Send>(_: T) {} fn f<F: AsyncFn() + Send>(g: F) { send(g()); } fn main() {}", "cannot be sent"),
+        ("use std::pin::Pin; struct S(std::marker::PhantomPinned); fn main() { let s = S(std::marker::PhantomPinned); let _ = Pin::new(&s); }", "unpinned"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(error)), "{src}: {ds:?}");
+    }
+    for src in [
+        "#![deny(async_fn_in_trait)] trait Private { async fn f(); } fn main() {}",
+        "#![deny(async_fn_in_trait)] mod m { pub trait T { async fn f(); } } fn main() {}",
+        "#![deny(closure_returning_async_block)] fn main() { let _c = async || {}; }",
+        "macro_rules! take { ($x:tt) => {} } take! { (impl async Fn()) } fn main() {}",
+        "async fn f<T>(t: T) -> Result<T, ()> { Ok::<(), ()>(())?; Ok(t) } fn main() {}",
+        "use std::pin::Pin; fn main() { let mut v = 0; let _ = Pin::new(&mut v); }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn borrowed_const_calls_evaluate_unconditional_panics_with_opaque_arguments() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let errors = check(r#"
+const X: &() = &f(&|_| {});
+const fn f<F>(_: &F) where F: FnMut(&u8) { panic!() }
+fn main() {}
+"#);
+    assert!(errors.iter().any(|e| e.line == 2 && e.msg.contains("explicit panic") && e.msg.contains("E0080")), "{errors:?}");
+    let errors = check(r#"
+const OK: &() = &f(false);
+const fn f(p: bool) { if p { panic!() } }
+fn main() {}
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn expression_fragments_in_patterns_keep_input_spans_and_allow_guards() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    for (src, line, msg) in [
+        ("macro_rules! p { ($e:expr) => { if let $e = Some(1) {} } }\nfn main() { p!(Some(2)); }", 2, "arbitrary expressions"),
+        ("macro_rules! p { ($($e:expr),*) => { match 3 { $($e => {},)* _ => {} } } }\nfn main() { p!(1,\n 2 + 3); }", 3, "arbitrary expressions"),
+        ("fn main() { match 1 { x if x == 1 {\nself.f();\n} } }", 2, "expected identifier"),
+        ("struct S;\nimpl S {\ndefault do\n} fn main() {}", 3, "not followed by an item"),
+        ("impl ! {}\nimpl Tr S {} fn main() {}", 2, "missing `for`"),
+        ("impl ! {} fn main() {}", 1, "E0390"),
+    ] {
+        let errors = check(src);
+        assert!(errors.iter().any(|e| e.line == line && e.msg.contains(msg)), "{src}: {errors:?}");
+    }
+    let errors = check("macro_rules! g { ($p:pat if $e:expr) => { match 2 { $p if $e => {}, _ => {} } } } fn main() { g!(x if x > 1); }");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn recursive_box_assignments_point_to_unification() {
+    for src in [
+        "fn main(){let x;\nx = Box::new(x);}",
+        "fn main(){let x; let y;\ny = x;\nx = Box::new(y);}",
+        "fn main(){let mut x; loop {\nx = Box::new(x); }}",
+    ] {
+        let ds = Session::new(Options::default()).check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("overflow assigning")), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn auto_object_sets_and_blanket_conversions_check_for_overlap() {
+    let check = |src: &str| Session::new(Options::default()).check(src);
+    for src in [
+        "trait X {} impl X for dyn Sync + Send {} impl X for dyn Send + Sync {} fn main() {}",
+        "trait X {} impl X for dyn Unpin {} impl X for dyn Unpin + Unpin {} fn main() {}",
+        "struct S; impl From<()> for S { fn from(_: ()) -> Self { S } } impl<I: Iterator> From<I> for S { fn from(_: I) -> Self { S } } fn main() {}",
+        "struct Wrapper<T>(T); impl<T> Into<T> for Wrapper<T> { fn into(self) -> T { self.0 } } fn main() {}",
+    ] {
+        let errors = check(src);
+        assert!(errors.iter().any(|d| d.msg.contains("E0119")), "{src}: {errors:?}");
+    }
+    for src in [
+        "trait X {} impl X for dyn Sync {} impl X for dyn Send + Sync {} impl X for dyn Send + Unpin {} impl X for dyn Send {} fn main() {}",
+        "trait Local {} struct S; impl From<()> for S { fn from(_: ()) -> Self { S } } impl<I: Local> From<I> for S { fn from(_: I) -> Self { S } } fn main() {}",
+    ] {
+        let errors = check(src);
+        assert!(errors.is_empty(), "{src}: {errors:?}");
+    }
+}
+
+#[test]
+fn written_lints_respect_expression_context_and_aliases() {
+    let check = |src: &str| Session::new(Options::default()).check(src);
+    for (src, msg) in [
+        ("#![deny(redundant_semicolons)] fn main() { fn inside() {}; }", "unnecessary trailing semicolon"),
+        ("#![deny(unused_parens)] macro_rules! m { () => { 1 } } fn main() { let _ = (m!{}); }", "parentheses"),
+        ("fn main() { unsafe { let _ = *(0 as *const u8); } }", "dereferencing a null pointer"),
+        ("fn main() { unsafe { let _ = *std::ptr::null_mut::<i32>(); } }", "dereferencing a null pointer"),
+        ("fn main() { for _ in 0..256 as u8 {} }", "out of range"),
+        ("#![deny(non_upper_case_globals)]\n#[allow(non_upper_case_globals)] const low: u8 = 1;\nfn main() { match 1u8 { low => (), _ => () } }", "constant in pattern"),
+        ("#![deny(unused_imports)] use std::io::BufRead; fn f(s: &str) { let _ = s.lines(); } fn main() {}", "unused import"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+    for src in [
+        "#![deny(redundant_semicolons)] fn main() { struct S(i32); let _ = S(1); }",
+        "#![deny(unused_parens)] macro_rules! m { () => { Some(1) } } fn main() { let Some(x) = (m!{}) else { return }; }",
+        "#![allow(deref_nullptr)] fn main() { unsafe { let _ = *(0 as *const u8); } }",
+        "fn main() { let _ = 256i32 as u8; }",
+        "#![deny(non_upper_case_globals)] mod m { #[allow(non_upper_case_globals)] pub const low: u8 = 1; }\nuse m::low as HIGH;\nfn main() { match 1u8 { HIGH => (), _ => () } }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn pre_2021_capture_changes_follow_lint_scopes_and_move_semantics() {
+    let source = r#"#![deny(rust_2021_incompatible_closure_captures)]
+struct X;
+impl Drop for X { fn drop(&mut self) {} }
+fn main() {
+    let x = X;
+    let c = move || { let _ = x; };
+    c();
+}"#;
+    for edition in [2018, 2021] {
+        let mut sess = Session::new(Options { edition, jobs: 1, ..Options::default() });
+        let errors = sess.check(source);
+        if edition == 2018 {
+            assert!(errors.iter().any(|d| d.line == 6 && d.msg.contains("affect drop order")), "{errors:?}");
+        } else { assert!(errors.is_empty(), "{errors:?}"); }
+        let errors = sess.check(&source.replace("deny(", "allow("));
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    let src = r#"#![deny(rust_2021_incompatible_closure_captures)]
+struct Pair(String, String);
+fn main() {
+    let p = Pair(String::new(), String::new());
+    let _ = move || p.0;
+}"#;
+    let mut sess = Session::new(Options { edition: 2018, jobs: 1, ..Options::default() });
+    let errors = sess.check(src);
+    assert!(errors.iter().any(|d| d.msg.contains("affect drop order")), "{errors:?}");
+    let errors = sess.check(&src.replace("|| p.0", "|| p"));
+    assert!(!errors.iter().any(|d| d.msg.contains("changes to closure capture")), "{errors:?}");
+}
+
+#[test]
+fn shared_const_referents_must_be_copy_to_move_into_calls() {
+    let src = "struct X(u8); const A: X = X(2); const fn take(x: X) -> u8 { x.0 }\nstatic Y: u8 = take(*&A); fn main() {}";
+    let mut sess = Session::new(Options::default());
+    let errors = sess.check(src);
+    assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("E0507")), "{errors:?}");
+    let errors = sess.check(&format!("#[derive(Copy, Clone)] {src}"));
+    assert!(!errors.iter().any(|d| d.msg.contains("E0507")), "{errors:?}");
+}
+
+#[test]
+fn proc_macro_exports_check_attribute_grammar_scope_and_duplicates() {
+    let check = |body: &str| {
+        let source = format!("#![crate_type = \"proc-macro\"]\nextern crate proc_macro;\nuse proc_macro::TokenStream;\n{body}");
+        Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&source)
+    };
+    let valid = check("#[proc_macro_derive(A, attributes(b, c))] pub fn derive_a(_: TokenStream) -> TokenStream { TokenStream::new() }");
+    assert!(valid.is_empty(), "{valid:?}");
+    for (body, line, msg) in [
+        ("#[proc_macro()] pub fn a(t: TokenStream) -> TokenStream { t }", 4, "malformed"),
+        ("#[proc_macro_derive(A, attributes(foo = 1))] pub fn a(t: TokenStream) -> TokenStream { t }", 4, "malformed"),
+        ("#[proc_macro_derive(A)] pub fn a(t: TokenStream) -> TokenStream { t }\n#[proc_macro_derive(A)] pub fn b(t: TokenStream) -> TokenStream { t }", 5, "defined multiple times"),
+        ("fn f() { #[proc_macro]\npub fn nested(t: TokenStream) -> TokenStream { t } }", 5, "root of the crate"),
+        ("#[proc_macro_attribute] pub fn cfg(a: TokenStream, b: TokenStream) -> TokenStream { a }", 4, "reserved"),
+        ("#[proc_macro] pub fn a(t: TokenStream) -> TokenStream { t }\nfn f(){ crate::a!(); }", 5, "same crate"),
+    ] {
+        let errors = check(body);
+        assert!(errors.iter().any(|d| d.line == line && d.msg.contains(msg)), "{body}: {errors:?}");
+    }
+}

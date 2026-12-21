@@ -598,6 +598,9 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
                     let col = std::str::from_utf8(&s[s[..sp].iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1)..sp]).map_or(1, |l| l.chars().count() + 1);
                     return Err(format!("{}:{col}: expected item after attributes", st.line_at(sp)));
                 }
+                if s[sp..start].strip_prefix(b"default").is_some_and(|rest| rest.first().is_some_and(u8::is_ascii_whitespace)) {
+                    return Err(format!("{}:1: `default` is not followed by an item", st.line_at(sp)));
+                }
                 return Err(format!(
                     "{}:1: unterminated item in impl block",
                     st.line_at(start)
@@ -2944,7 +2947,7 @@ fn qualify_crate_std_aliases_with_spans(
     }
     // (one pass over the `crate::`s: the name after one, followed by `::`)
     let used = !names.is_empty()
-        && src.match_indices("crate::").any(|(i, m)| {
+        && match_indices_mm(src, "crate::").any(|(i, m)| {
             let r = &src[i + m.len()..];
             let n = r.bytes().take_while(|&c| word(c)).count();
             r[n..].starts_with("::") && names.contains(&&r[..n])
@@ -3097,7 +3100,7 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
 pub(crate) fn qualify_glob_variants_with_spans(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, spans: Option<&mut MacroSpans>) -> Option<String> {
     // (a glob, or a list through a type's name, `use Item::{Literal, Space};`: a module's list, `std::io::{..}`, has
     // a lowercase segment before it)
-    let type_list = || src.match_indices("::{").any(|(i, _)| {
+    let type_list = || match_indices_mm(src, "::{").any(|(i, _)| {
         let head = &src.as_bytes()[..i];
         let start = head.iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |p| p + 1);
         head.get(start).is_some_and(|c| c.is_ascii_uppercase())
@@ -5720,6 +5723,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
     // (and its namespace: HOIST_NS_VALUE (fn / static / const), HOIST_NS_TYPE (a braced struct, enum, trait, ..), or HOIST_NS_BOTH (a
     // tuple or unit struct, and the rest))
     let mut pattern_items = Vec::new();
+    let mut local_statics = Vec::new();
     let mut format_values = vec![];
     let mut nested_names: Vec<(Vec<u8>, usize, u8)> = vec![];
     let mut bodies: Vec<(usize, usize)> = vec![];
@@ -6032,6 +6036,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                         if t == b"const" || (t == b"struct" && ns == HOIST_NS_BOTH) {
                             pattern_items.push((tok(nk), block));
                         }
+                        if t == b"static" && redo == 0 { local_statics.push(nested_names.len()); }
                         if matches!(t, b"const" | b"static") {
                             format_values.push((tok(nk), block));
                         }
@@ -6167,6 +6172,19 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
     for (j, (m, c, _)) in nested_names.iter().enumerate() {
         same_name.entry(m.as_slice()).or_default().push((j, *c));
     }
+    // Leave non-conflicting names alone so the original columns in
+    // initializers are retained. Collect simple parameter names once.
+    if !local_statics.is_empty() {
+        let mut params = LSet::default();
+        for k in 1..toks.len().saturating_sub(1) {
+            if toks[k].0 == 0 && tok(k + 1) == b":" && matches!(tok(k - 1), b"(" | b"," | b"mut" | b"ref")
+                && (k + 2 == toks.len() || tok(k + 2) != b":")
+            {
+                params.insert(tok(k));
+            }
+        }
+        local_statics.retain(|&i| params.contains(nested_names[i].0.as_slice()));
+    }
     let mut body_close: Option<LMap<usize, usize>> = None;
     for (i, (n, b, ns)) in nested_names.iter().enumerate() {
         if owner_names.is_some_and(|names| *ns == HOIST_NS_VALUE || !names.contains(n.as_slice())) { continue; }
@@ -6174,7 +6192,12 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         // (an item of a crate's item: named from its place, whether or not another has its name here)
         let dup = same.iter().any(|&(_, c)| c != *b) || top_names.contains(n.as_slice()) || prefix.is_some_and(|p| p.top.contains(n.as_slice()));
         let stable = stable_names.suffix(same, i, dup, n, *b);
-        if owner_names.is_none() && stable.is_none() && !dup && !(redo == 0 && lifted_anons.contains(b)) {
+        // Lifting a local static under its original name would make a parameter
+        // of another function appear to shadow it (E0530). Use the same scoped
+        // renaming as for statics with duplicate names in different blocks.
+        if owner_names.is_none() && stable.is_none() && !dup && local_statics.binary_search(&i).is_err()
+            && !(redo == 0 && lifted_anons.contains(b))
+        {
             continue;
         }
         // (the block's `}`: a fn body's is known, another block's is found forward from its `{`)
@@ -6667,8 +6690,8 @@ fn note_blanking(old: &[u8], new: &[u8], mut ranges: Vec<(usize, usize)>) {
     note_rewrite(old, new, &edits);
 }
 
-/// `thread_local! { static N: T = init; }` を、スレッドごとの値 (`__exr_tls_slot`、遅延初期化) を指す鍵と `N.with(|v| ..)` を持つ unit struct にする
-/// (zustc の生成するプログラムはスレッドを作らないので、スレッドごとの値は 1 つでよい)。
+/// `thread_local! { static N: T = init; }` を、スレッドごとの値を遅延初期化する関数と
+/// 公開用の `const N: LocalKey<T>` に展開する。スロットを識別する内部キーだけを static にする。
 /// 展開は 1 行に収め、後ろの行番号は変えない
 pub fn expand_thread_local(src: &str) -> Option<String> {
     expand_thread_local_with_spans(src, None)
@@ -6782,7 +6805,7 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
             // Replay the initializer without comments so the expansion stays on one line.
             expanded.push_str(&format!(
                 "static {name}__tk: __TlsKey = __TlsKey::new(); \
-                 {vis} static {name}: ::std::thread::LocalKey<{ty}> = unsafe {{ ::std::thread::LocalKey::__new({name}__get) }}; \
+                 {vis} const {name}: ::std::thread::LocalKey<{ty}> = unsafe {{ ::std::thread::LocalKey::__new({name}__get) }}; \
                  #[allow(non_snake_case)] fn {name}__get({local}input: Option<&mut Option<{ty}>>) -> *const {ty} \
                  {{ let {local}slot = __exr_tls_slot::<{ty}>(&{name}__tk); if {local}slot.is_null() {{ return ::std::ptr::null(); }} \
                  unsafe {{ if (*{local}slot).is_none() {{ \
@@ -6908,7 +6931,7 @@ pub fn trait_scopes_for_crate(src: &str, has_mod: bool, src_toks: Option<&[(u8, 
         let b = src.as_bytes();
         let mut names: Vec<&str> = vec![];
         let mut unsure = false;
-        for (i, _) in src.match_indices("trait") {
+        for (i, _) in match_indices_mm(src, "trait") {
             let before_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
             let after = &src[i + 5..];
             if !before_ok || !after.starts_with(|c: char| c.is_whitespace() || c == '/') {
@@ -8668,9 +8691,9 @@ fn rename_module_collisions_pass(
     src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, rename_local_owners: bool, mut spans: Option<&mut MacroSpans>,
 ) -> Option<String> {
     let has_mod = src.contains("mod");
-    let variant_aliases = src.contains("enum") && src.match_indices('u').any(|(i, _)| {
+    let variant_aliases = src.contains("enum") && memchr::memmem::find_iter(src.as_bytes(), b"use").any(|i| {
         let b = src.as_bytes();
-        if !b[i..].starts_with(b"use") || (i != 0 && is_ident_cont(b[i - 1]))
+        if (i != 0 && is_ident_cont(b[i - 1]))
             || b.get(i + 3).is_none_or(|&c| is_ident_cont(c))
         {
             return false;
@@ -9112,13 +9135,8 @@ fn rename_module_collisions_pass(
     let mut sync_uses = Vec::new();
     let mut deferred_module_imports = Vec::new();
     let module_names: LSet<&[u8]> = mods.iter().filter_map(|m| m.0.last().map(Vec::as_slice)).collect();
-    // A single-byte search skips most of the source before comparing either name.
-    let uses_spin_hint = src.match_indices('_').any(|(at, _)| {
-        at.checked_sub(4).is_some_and(|start| s[start..].starts_with(b"spin_loop_hint"))
-    });
-    let uses_atomic = uses_spin_hint || src.match_indices('c').any(|(at, _)| {
-        at.checked_sub(5).is_some_and(|start| &s[start..=at] == b"atomic")
-    });
+    let uses_spin_hint = memchr::memmem::find(s, b"spin_loop_hint").is_some();
+    let uses_atomic = uses_spin_hint || memchr::memmem::find(s, b"atomic").is_some();
     let mut k = 0;
     while k < toks.len() {
         // Precise capture bounds (`impl Trait + use<T>`) do not introduce an import range.

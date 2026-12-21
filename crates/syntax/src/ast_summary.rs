@@ -184,6 +184,11 @@ pub fn const_int(e: &Expr) -> R<i64> {
             crate::parse::Stmt::Expr(x, false) => const_int(x),
             _ => err("only integer literals are supported as discriminants"),
         },
+        // Constructing a capture-free closure does not execute its body.
+        Expr::Match(value, arms) if let Expr::Closure(_, _, _, body, _) = &**value
+            && matches!(**body, Expr::Lit(..))
+            && let [arm] = arms.as_slice() && arm.guard.is_none()
+            && matches!(arm.pat, crate::parse::Pat::Wild | crate::parse::Pat::Ident(_, _, _, None)) => const_int(&arm.body),
         Expr::Binary(op, a, b, _) => {
             let (a, b) = (const_int(a)?, const_int(b)?);
             Ok(match op.as_str() {
@@ -6634,6 +6639,14 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
         sm.impl_self_ty = Some(tysyn(self_ty, None)?);
         return Ok(());
     }
+    if matches!(self_path, PTy::Never) {
+        if tr.is_none() && matches!(self_ty, PTy::Never) {
+            sm.adt_err = Some("cannot define inherent `impl` for primitive types (E0390)".to_string());
+        }
+        sm.impl_self = Some("!".to_string());
+        sm.impl_self_ty = Some(tysyn(self_ty, None)?);
+        return Ok(());
+    }
     let PTy::Path(None, tp) = self_path else {
         return err("unsupported impl self type");
     };
@@ -6702,6 +6715,7 @@ fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver:
     }
     let ps: Option<Vec<String>> = fs.params.iter().map(|(p, _)| match p {
         Pat::Ident(false, _, n, None) => Some(n.clone()),
+        Pat::Wild => Some("_".to_string()),
         _ => None,
     }).collect();
     let Some(mut ps) = ps else { return };

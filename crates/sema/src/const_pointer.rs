@@ -8,12 +8,13 @@ struct Address {
     align: u32,
     offset: i128,
     pointee: Ty,
+    shared: bool,
 }
 
 #[derive(Clone, Copy)]
 enum Value {
     Stored(Ty),
-    Borrowed(Ty),
+    Borrowed(Ty, bool),
     Pointer(Address),
     Unspecified,
 }
@@ -21,8 +22,48 @@ enum Value {
 struct InvalidAccess(Pos, String);
 type Check = Result<Option<Value>, InvalidAccess>;
 
+/// Expressions like repeat counts may be folded without lowering the casts.
+/// Validate casts and pointer operations before integer evaluation erases them.
+pub fn illegal_operation(program: &Program, expr: &Expr) -> Option<(Pos, &'static str)> {
+    let written = |mut e: &Expr| {
+        while let Expr::Paren(inner) = e { e = inner; }
+        let Expr::Cast(_, ty) = e else { return None };
+        program.resolve(&crate::ast_types::tysyn(ty, None).ok()?).ok()
+    };
+    let pointer = |e| matches!(written(e), Some(Ty::Ptr(..) | Ty::Fn(_)));
+    match expr {
+        Expr::Closure(..) | Expr::Lit(..) | Expr::Path(..) => return None,
+        Expr::Cast(from, _) if let Expr::Lit(text, pos) = &**from
+            && written(expr) == Some(Ty::Char) && let Some(crate::lit::Lit::Int(i)) = crate::lit::lit(text)
+            && (i.suffix().is_empty() && i.base10_digits().parse::<u8>().is_err()
+                || !matches!(i.suffix(), "" | "u8")) => {
+            return Some((*pos, "only `u8` can be cast into `char` (E0604)"));
+        }
+        Expr::Cast(from, _) if pointer(from) && written(expr).is_some_and(|ty| ty.is_int()) => {
+            return Some((crate::parse::expr_pos(expr), "pointers cannot be cast to integers during const eval"));
+        }
+        Expr::Binary(op, lhs, rhs, span) if matches!(op.as_str(), "==" | "!=" | "<" | ">" | "<=" | ">=")
+            && pointer(lhs) && pointer(rhs) => {
+            return Some((span.start, "pointers cannot be reliably compared during const eval"));
+        }
+        Expr::Cast(from, _) if let (Some(Ty::Ptr(_, Ty::Array(a, _))), Some(Ty::Ptr(_, Ty::Slice(b)))) = (written(from), written(expr))
+            && a != b && !program.has_param(**a) && !program.has_param(**b) => {
+            return Some((crate::parse::expr_pos(expr), "cannot cast thin pointer to wide pointer with a different slice element type (E0607)"));
+        }
+        _ => {}
+    }
+    let mut result = None;
+    crate::ast_closure::each_child_pub(expr, &mut |child| {
+        if result.is_none() { result = illegal_operation(program, child); }
+    });
+    result
+}
+
 /// Check raw pointer operations whose allocation and access type are known from the initializer.
 pub fn invalid_access(program: &Program, expression: &Expr) -> Option<String> {
+    if let Some((pos, message)) = illegal_operation(program, expression) {
+        return Some(format!("{}:{}: {message}", pos.line, pos.col + 1));
+    }
     let InvalidAccess(pos, message) = evaluate(program, expression, &mut Vec::new(), 0).err()?;
     Some(format!("{}:{}: {message} (E0080)", pos.line, pos.col + 1))
 }
@@ -108,30 +149,49 @@ fn evaluate<'a>(program: &Program, expression: &'a Expr, bindings: &mut Vec<(&'a
             Value::Stored(Ty::Array(intern(element_type), elements.len() as u32))
         }
         Expr::Repeat(value, length) => {
+            // A repeat count is evaluated even when its array is never read.
+            evaluate(program, length, bindings, depth + 1)?;
             let Some(Value::Stored(ty)) = evaluate(program, value, bindings, depth + 1)? else { return Ok(None) };
             let Some(count) = integer(program, length, bindings).and_then(|n| u32::try_from(n).ok()).filter(|&n| n < CONST_LEN_BASE) else { return Ok(None) };
             Value::Stored(Ty::Array(intern(ty), count))
         }
-        Expr::Ref(_, value) => {
-            let Some(Value::Stored(ty)) = evaluate(program, value, bindings, depth + 1)? else { return Ok(None) };
-            Value::Borrowed(ty)
+        Expr::Ref(mutable, value) => {
+            let ty = match evaluate(program, value, bindings, depth + 1)? {
+                Some(Value::Stored(ty)) => ty,
+                Some(Value::Unspecified) => return Ok(Some(Value::Unspecified)),
+                _ => return Ok(None),
+            };
+            Value::Borrowed(ty, !mutable)
         }
         Expr::Cast(value, ty) => {
             let Some(Ty::Ptr(_, pointee)) = resolve(ty) else { return Ok(None) };
             let address = match evaluate(program, value, bindings, depth + 1)? {
                 Some(Value::Pointer(address)) => Address { pointee: *pointee, ..address },
-                Some(Value::Borrowed(referent)) => {
+                Some(Value::Borrowed(referent, shared)) => {
                     let Some(address) = address_of(program, referent, *pointee) else { return Ok(None) };
-                    address
+                    Address { shared: shared && (referent.is_int() || referent.is_float() || matches!(referent, Ty::Char | Ty::Bool)), ..address }
+                }
+                Some(Value::Unspecified) if pointee.is_int() && matches!(&**value, Expr::Ref(false, _)) => {
+                    let Some(address) = address_of(program, *pointee, *pointee) else { return Ok(None) };
+                    Address { shared: true, ..address }
                 }
                 _ => return Ok(None),
             };
             Value::Pointer(address)
         }
         Expr::MethodCall(receiver, name, types, args, span) => {
+            if name == "len" && args.is_empty() && let Expr::Path(None, path) = &**receiver
+                && let [seg] = path.segs.as_slice()
+                && !bindings.iter().any(|(local, _)| *local == seg.name)
+                && let Some(&index) = program.const_index.get(&seg.name)
+                && program.consts[index as usize].stat == Some(true)
+                && matches!(program.consts[index as usize].ty, Ty::Ref(_, Ty::Slice(_) | Ty::Str))
+            {
+                return Err(InvalidAccess(path.pos, "constant accesses mutable global memory".into()));
+            }
             let Some(receiver) = evaluate(program, receiver, bindings, depth + 1)? else { return Ok(None) };
             let address = match receiver {
-                Value::Stored(ty @ Ty::Array(element, _)) | Value::Borrowed(ty @ Ty::Array(element, _))
+                Value::Stored(ty @ Ty::Array(element, _)) | Value::Borrowed(ty @ Ty::Array(element, _), _)
                     if matches!(name.as_str(), "as_ptr" | "as_mut_ptr") && types.is_empty() && args.is_empty() => {
                     let Some(address) = address_of(program, ty, *element) else { return Ok(None) };
                     return Ok(Some(Value::Pointer(address)));
@@ -181,6 +241,12 @@ fn evaluate<'a>(program: &Program, expression: &'a Expr, bindings: &mut Vec<(&'a
             // A write can invalidate local values. Report a proven invalid access,
             // then stop following this execution when the write is otherwise valid.
             if evaluate(program, value, bindings, depth + 1)?.is_some() {
+                if let Expr::Unary(op, raw, span) = &**place && op == "*"
+                    && let Some(Value::Pointer(address)) = evaluate(program, raw, bindings, depth + 1)?
+                    && address.shared && layout(program, address.pointee).is_some_and(|(size, _)| size > 0)
+                {
+                    return Err(InvalidAccess(span.at, "writing to immutable memory through a shared reference".into()));
+                }
                 evaluate(program, place, bindings, depth + 1)?;
             }
             return Ok(None);
@@ -214,7 +280,7 @@ fn layout(program: &Program, ty: Ty) -> Option<(i128, u32)> {
 
 fn address_of(program: &Program, allocation: Ty, pointee: Ty) -> Option<Address> {
     let (bytes, align) = layout(program, allocation)?;
-    i64::try_from(bytes).ok().map(|_| Address { bytes, align, offset: 0, pointee })
+    i64::try_from(bytes).ok().map(|_| Address { bytes, align, offset: 0, pointee, shared: false })
 }
 
 fn check_access(program: &Program, address: Address, position: Pos, aligned: bool) -> Result<(), InvalidAccess> {

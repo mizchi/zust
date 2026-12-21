@@ -691,6 +691,18 @@ impl Cx<'_> {
             }
             return err(pos, format!("binary operation `{op}` cannot be applied to type `{}` (E0369)", self.fn_item_ty_shown(item)));
         }
+        // Primitive arithmetic is overloaded for both owned and borrowed
+        // operands. The result type cannot select the RHS of an Into call.
+        if !assign && self.user_code && !self.concrete_generic_inst && matches!(op, "+" | "-" | "*" | "/" | "%" | "<<" | ">>" | "&" | "|" | "^")
+            && let Expr::MethodCall(x, method, args, inputs, span) = strip_paren(right)
+            && method == "into" && args.is_empty() && inputs.is_empty()
+            && self.peek(left).is_some_and(|t| t.is_int() || t.is_float())
+            && self.peek(x).is_some_and(|t| t.is_int() || t.is_float())
+            && matches!(strip_paren(x), Expr::Path(..) | Expr::Lit(..))
+            && !matches!(self.gen_ty(x, 0), Some(Ty::Param(_)))
+        {
+            return Err(self.at(span.at, "type annotations needed for the conversion target (E0283)".to_owned()));
+        }
         // (`s == x.try_into().unwrap()` / `s == x.into()` with s a String: its PartialEq impls are several (`str`,
         // `&str`, `String`, `Path`, ..), so nothing chooses the conversion's target (E0283 at the conversion). Not in
         // a concrete instance of a generic fn: there `x: T` is a String, but the body's `T: Into<String>` chose it)
@@ -1271,7 +1283,7 @@ impl Cx<'_> {
                 self.prog.subst(left, arguments) == lt && self.prog.subst(right, arguments) == rt
             })
         {
-            if self.user_code && self.const_fn {
+            if self.user_code && (self.const_fn || self.const_initializer) {
                 return err(self.op_pos(e), NON_CONST_REF_EQ);
             }
             return Ok((Some(self.b.ins().iconst(types::I8, 0)), Ty::Bool));
@@ -1420,7 +1432,7 @@ impl Cx<'_> {
         // addresses of the pairs that hold them)
         if lt.is_fat() && matches!(lt, Ty::Ptr(..)) && lt == rt && is_cmp(op) {
             // (pointers cannot be compared in a `const fn`, as below for thin ones)
-            if self.user_code && self.const_fn {
+            if self.user_code && (self.const_fn || self.const_initializer) {
                 let pos = if let Expr::Binary(_, _, _, sp) = e { sp.start } else { SP };
                 return err(pos, "pointers cannot be reliably compared during const eval");
             }
@@ -1672,7 +1684,7 @@ impl Cx<'_> {
                 }
             }
             // (pointers cannot be compared in a `const fn`: their addresses are not known during const eval)
-            if matches!(lt, Ty::Ptr(..) | Ty::Fn(_)) && self.user_code && self.const_fn {
+            if matches!(lt, Ty::Ptr(..) | Ty::Fn(_)) && self.user_code && (self.const_fn || self.const_initializer) {
                 let pos = if let Expr::Binary(_, _, _, sp) = e { sp.start } else { SP };
                 return err(pos, "pointers cannot be reliably compared during const eval");
             }
@@ -2065,7 +2077,7 @@ impl Cx<'_> {
                 let m = self.b.ins().icmp(IntCC::Equal, ma, mb);
                 Ok(self.b.ins().band(d, m))
             }
-            Ty::Fn(_) if self.user_code && self.const_fn => err(span, "pointers cannot be reliably compared during const eval"),
+            Ty::Fn(_) if self.user_code && (self.const_fn || self.const_initializer) => err(span, "pointers cannot be reliably compared during const eval"),
             t if t.is_int() || matches!(t, Ty::Bool | Ty::Char | Ty::Ptr(..) | Ty::Fn(_)) => Ok(self.b.ins().icmp(IntCC::Equal, a, b)),
             t if t.is_float() => Ok(self.b.ins().fcmp(FloatCC::Equal, a, b)),
             // `&str` / `&[T]`: compare by length and contents
@@ -3935,6 +3947,9 @@ impl Cx<'_> {
 
     /// An array's length (a literal or a const)
     pub(crate) fn array_len(&self, e: &Expr) -> R<u32> {
+        if self.user_code && let Some((pos, message)) = crate::const_pointer::illegal_operation(self.prog, e) {
+            return err(pos, self.item_line_err(format!("{}:{}: {message}", pos.line, pos.col + 1)));
+        }
         let alias_const = if let Expr::Path(owner, path) = e {
             let parts = match (owner.as_deref(), path.segs.as_slice()) {
                 (None, [alias, name]) => Some((alias, name)),

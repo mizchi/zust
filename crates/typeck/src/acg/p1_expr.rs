@@ -2564,6 +2564,21 @@ impl Cx<'_> {
             Expr::Ref(..) => self.reference(e, expected),
             // `&raw const p` / `&raw mut p`: the address of the place, as a raw pointer (also of a `static mut`)
             Expr::RawRef(m, x) => {
+                // A raw borrow directly cancelling a dereference forms a
+                // pointer without accessing its pointee. Evaluate the operand
+                // normally: an inner dereference in `&raw const **pp` still reads.
+                if let Expr::Unary(op, ptr, _) = strip_paren(x)
+                    && op == "*" && matches!(self.peek(ptr), Some(Ty::Ptr(..)))
+                {
+                    let (v, ty) = self.read_no_move(ptr)?;
+                    if let Ty::Ptr(mutable, pointee) = ty {
+                        if *m && !mutable {
+                            return err(expr_start(x), "cannot borrow as mutable behind a `*const` pointer (E0596)");
+                        }
+                        return Ok((v, Ty::Ptr(*m, pointee)));
+                    }
+                    return err(expr_start(ptr), "expected raw pointer");
+                }
                 let r = self.keep_expr(Expr::Ref(*m, x.clone()));
                 self.raw_ref += 1;
                 let v = self.reference(r, None);
@@ -3178,9 +3193,20 @@ impl Cx<'_> {
                     && matches!(strip_paren(value), Expr::Array(elements) if elements.is_empty())
                 {
                     Some(Ty::Ref(*mutable, intern(Ty::Array(elem, 0))))
+                } else if let Ty::Ptr(_, target) = to
+                    && !target.is_unsized() && !has_hole(self.prog, *target)
+                    && let Expr::MethodCall(receiver, name, generics, args, _) = strip_paren(x)
+                    && name == "cast" && generics.is_empty() && args.is_empty()
+                    && let Some(Ty::Ptr(mutable, _)) = self.peek(receiver)
+                {
+                    Some(Ty::Ptr(mutable, target))
                 } else if int_lit && matches!(to, Ty::Ptr(..)) {
                     // (`0 as *mut u8`: an address)
                     Some(Ty::Usize)
+                } else if int_lit && to.is_int() {
+                    // A literal without a suffix takes the integer cast's
+                    // target type. A suffixed value can still truncate.
+                    Some(to)
                 } else if int_lit && to == Ty::Char {
                     // (`0x51 as char`: the literal is a `u8`; a larger one is the deny-by-default `overflowing_literals`)
                     if let Expr::Lit(l, _) = strip_paren(x) {
@@ -5064,6 +5090,47 @@ impl Cx<'_> {
         !inputs.is_empty() && tail(body, &inputs) && explicit_returns(body, &inputs)
     }
 
+    /// Before edition 2021 a capture could move a whole aggregate even
+    /// though the closure only consumed one of its fields.
+    #[cold]
+    fn capture_migration(&self, c: &Expr, name: &str, owner: Ty) -> Option<&'static str> {
+        let Expr::Closure(by_move, _, _, body, _) = c else { return None };
+        let Ty::Struct(sid) = owner else { return None };
+        let prog = self.prog;
+        let base = prog.base_of(sid);
+        let names = [name.to_string()];
+        if *by_move && prog.needs_drop(owner)
+            && let Expr::Block(_, _, block) = &**body
+            && let [Stmt::Let(Pat::Wild, None, Some(Expr::Path(None, p)), None, _)] = block.stmts.as_slice()
+            && ident_of(p) == Some(name)
+        {
+            return Some("drop order");
+        }
+        let mut paths = Vec::new();
+        let mut whole = false;
+        crate::ast_closure::capture_fields(body, &names, &mut |_, field| match field {
+            Some((path, _)) => paths.push(path.to_string()),
+            None => whole = true,
+        });
+        if whole || paths.is_empty() { return None; }
+        let mut moved = Vec::new();
+        for path in &paths {
+            let first = path.split('.').next()?;
+            let ty = prog.capture_field_path_ty(owner, first)?;
+            if *by_move && matches!(ty, Ty::Ptr(..)) && prog.impls.contains(&(base, "Send".to_string())) {
+                return Some("which traits the closure implements");
+            }
+            if *by_move || prog.closure_capture_field(c, name, owner, first, false, 2021).is_some() {
+                moved.push(first);
+            }
+        }
+        if !moved.is_empty() && prog.structs[sid as usize].fields.iter().any(|(f, t, _)| !moved.contains(&f.as_str()) && prog.needs_drop(*t)) {
+            return Some("drop order");
+        }
+        None
+    }
+
+
     /// `|..| ..`: the captures packed in a struct. Its type arguments (capture, argument, return types) are set here
     pub(crate) fn closure_value(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Closure(by_move, inputs, _, body, pos) = c else { return err(SP, "internal: expected a closure") };
@@ -5151,6 +5218,18 @@ impl Cx<'_> {
                 let mut g = self.insts.lock().unwrap();
                 g.kind_free.insert(cid);
                 g.fx_log.push(cid);
+            }
+        }
+        if !prog.capture_migration_lints.is_empty() && self.edition() < 2021 {
+            let (line, column) = self.origin.diagnostic_pos(*pos);
+            if crate::program::Program::denied_at(&prog.capture_migration_lints, (line, column.saturating_sub(1))) {
+                for name in &cd.captures {
+                    if let Some((_, owner)) = self.lookup(name)
+                        && let Some(change) = self.capture_migration(c, name, owner)
+                    {
+                        return Err(self.at(*pos, format!("changes to closure capture in Rust 2021 will affect {change}")));
+                    }
+                }
             }
         }
         let mut caps = vec![];
@@ -9131,6 +9210,9 @@ impl Cx<'_> {
                     let context = if self.const_initializer { "constants" } else { "constant functions" };
                     return Err(self.at(expr_start(func), format!("function pointer calls are not allowed in {context}")));
                 }
+                if f.is_unsafe && self.user_code && self.unsafe_ok == 0 {
+                    return Err(self.at(expr_start(func), "call to unsafe function is unsafe and requires unsafe block (E0133)".into()));
+                }
                 let r = self.indirect_call(Indirect::Ptr(v, f.foreign_abi), &f.params, f.ret, &args, SP);
                 self.rg_fnptr_call(func, t, &args);
                 self.rg_took_call(c);
@@ -9881,6 +9963,17 @@ impl Cx<'_> {
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
+        // Pin::new requires the dereference target to implement Unpin.
+        // A reference itself is Unpin even when its referent is not.
+        if self.user_code && let [Expr::Ref(_, place)] = cargs.as_slice()
+            && let Expr::Path(None, path) = strip_paren(func)
+            && matches!(path.segs.as_slice(), [.., owner, method] if owner.name == "Pin" && method.name == "new")
+            && self.prog.struct_index.get("Pin").is_some_and(|&pin| self.prog.is_prelude_pin(pin))
+            && let Some(target) = self.peek(place)
+            && let Some(bad) = self.prog.not_unpin(target, 0)
+        {
+            return err(path.pos, format!("`{}` cannot be unpinned (E0277)", self.prog.tn(bad)));
+        }
         if let Expr::Path(None, path) = strip_paren(func)
             && matches!(path.segs.as_slice(), [.., owner, method] if owner.name == "OsString" && method.name == "from_vec")
             && self.prog.index.contains_key("__exr_os_string_from_vec")
