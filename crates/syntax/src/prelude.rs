@@ -5070,8 +5070,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if (need.contains("BufReader") || need.contains("Cursor")) && need.contains("BufRead") {
         need.extend(["fill_buf", "consume"]);
     }
-    if need.contains("Read") && need.contains("take") {
-        need.extend(["__IoTake", "read"]);
+    if need.contains("Read") && need.contains("by_ref") && need.contains("take") {
+        need.extend(["__IoTake", "__exr_read_take", "read"]);
     }
     if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
         need.insert("IoBytes");

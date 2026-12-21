@@ -39,7 +39,38 @@ trait GroupIter: Iterator {
     }
 }
 impl<I: Iterator> GroupIter for I {}
+use std::ops::BitOr;
+#[derive(Clone, Copy)]
+struct V(u32);
+struct Start(V);
+enum Relation {
+    Less,
+}
+impl BitOr<Relation> for V {
+    type Output = Start;
+    fn bitor(self, _: Relation) -> Start {
+        Start(self)
+    }
+}
+impl BitOr<f64> for Start {
+    type Output = u32;
+    fn bitor(self, _: f64) -> u32 {
+        0
+    }
+}
+impl BitOr<V> for Start {
+    type Output = u32;
+    fn bitor(self, rhs: V) -> u32 {
+        self.0.0 + rhs.0
+    }
+}
+fn check(vs: &[V]) {
+    for (&a, &b) in vs.iter().skip(1).groups() {
+        println!("{}", a | Relation::Less | b);
+    }
+}
 fn main() {
+    check(&[V(1), V(2), V(3)]);
     let data = [1u32, 2, 3, 4];
     for (&a, &b) in data.iter().skip(1).groups() {
         println!("{}", a + b);

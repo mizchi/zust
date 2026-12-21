@@ -934,7 +934,7 @@ impl<'p> Cx<'p> {
             generic_args: vec![],
             gen_params: vec![],
             closure_body: false,
-            borrowing_closure: false,
+            borrowing_closure: None,
             gen_lets: vec![],
             gen_pending: None,
             gen_iter_lets: vec![],
@@ -1439,8 +1439,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.concrete_generic_inst = !placeholder && prog.sigs[root as usize].is_generic();
     cx.closure_body = root != body_id;
     // A returned future retains the async closure's capture loans.
-    cx.borrowing_closure = cx.closure_body && !matches!(sig.ret, Ty::Struct(s) if prog.is_async_fut(s))
-        && prog.closures.get(&body_id).is_some_and(|cd| !cd.by_move);
+    cx.borrowing_closure = (cx.closure_body && !matches!(sig.ret, Ty::Struct(s) if prog.is_async_fut(s))
+        && prog.closures.get(&body_id).is_some_and(|cd| !cd.by_move)).then_some(body_id);
     cx.edition = prog.edition_of_fn(root);
     cx.generic_args = {
         let mut g = generic_args_of(prog, &f.sig.params, root, root == body_id);
@@ -1582,6 +1582,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     let mut bound_eqs: Vec<&str> = vec![];
     let mut bound_params: Vec<String> = vec![];
     if placeholder && r.is_err() {
+        // Instantiation clears the generic parameter list. Read equations
+        // from the declaration, just as for the where predicates below.
+        let sig = &prog.sigs[body_id as usize];
         bound_eqs.extend(sig.generics.iter().flat_map(|(_, bs)| bs.iter().map(|b| b.as_str())).filter(|b| b.contains('=')));
         // (a parameter with an equation in its bounds (`T: Deref<Target = i32>`): its mismatches may be the projection's)
         // (behind a reference only: `&T` to `&i32` through `T: Deref<Target = i32>`, not `T` to `i32`)
@@ -2579,7 +2582,7 @@ pub struct Cx<'p> {
     pub fake_reads: Vec<String>,
     /// The body being lowered is a closure's (its parameters may be of inferred types: an opaque type's values)
     pub closure_body: bool,
-    pub borrowing_closure: bool,
+    pub borrowing_closure: Option<u32>,
     pub root: u32,
     edition: u16,
     /// The fn's parameters declared as one of its type parameters (`x: T` / `x: &T`): (name, type parameter)

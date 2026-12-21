@@ -8830,6 +8830,9 @@ impl<R: Read> Read for __IoTake<R> {
         Ok(read)
     }
 }
+pub fn __exr_read_take<R: Read>(inner: R, limit: u64) -> __IoTake<R> {
+    __IoTake { inner, remaining: limit }
+}
 pub trait Read {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError>;
     fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize, IoError> {
@@ -8857,9 +8860,6 @@ pub trait Read {
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize, IoError> { __exr_read_to_end(self, buf) }
     fn read_to_string(&mut self, buf: &mut String) -> Result<usize, IoError> { __exr_read_to_string(self, buf) }
     fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
-    fn take(self, limit: u64) -> __IoTake<Self> where Self: Sized {
-        __IoTake { inner: self, remaining: limit }
-    }
     fn bytes(self) -> IoBytes<Self> where Self: Sized { IoBytes { inner: self } }
 }
 

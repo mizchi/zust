@@ -5982,6 +5982,20 @@ impl Inf<'_> {
             } else {
                 None
             };
+            // A tuple pattern can select a generic adapter's item before
+            // uses of its bindings constrain them (e.g. heterogeneous BitOr).
+            let own_item = own_item.or_else(|| {
+                let Pat::Tuple(parts) = p else { return None };
+                let [adapter] = adapters.as_slice() else { return None };
+                let Expr::MethodCall(_, _, tf, _, _) = it else { return None };
+                if !tf.is_empty() || parts.is_empty() || parts.iter().any(|p| matches!(p, Pat::Rest)) { return None; }
+                let sig = prog.tuple_adapter_signature(adapter)?;
+                let source = self.resolve(bv)?;
+                let base = prog.tuple_base(parts.len());
+                let tuple = prog.instantiate(base, vec![Ty::Param(crate::program::HOLE); parts.len()]).ok()?;
+                let item = prog.tuple_from_projection(Ty::Struct(tuple), sig, 1, &[Some(source), None])?;
+                Some(self.known(item))
+            });
             // (the base's element only through adapters that keep it, `v.iter().rev()`: not through `v.iter().flatten()`,
             // whose Item is the elements' own, `&u8` of a `Vec<Option<u8>>`, nor `keys`, `values` or `chars`)
             let keeps = adapters.iter().all(|a| matches!(a.as_str(), "iter" | "iter_mut" | "into_iter" | "copied" | "cloned" | "rev" | "enumerate"));
@@ -7881,6 +7895,29 @@ impl Inf<'_> {
                 return result;
             }
         }
+        // A byte reader can implement the same extension trait for several
+        // integer widths. Only the error type is common to all results. Leave
+        // the success type open for constraints on the value after `?`.
+        if args.is_empty() && tf.is_empty() && named.is_none()
+            && let Some(&id) = self.prog.blanket.get(n)
+            && self.prog.blanket_all.contains_key(n)
+            && let sig = &self.prog.sigs[id as usize]
+            && sig.generics.first().is_some_and(|(_, bs)| bs.iter().any(|b| b == "Read"))
+            && let Ty::Struct(sid) = sig.ret
+            && let Some(&result) = self.prog.struct_index.get("Result")
+            && self.prog.base_of(sid) == result
+            && let [_, error] = self.prog.structs[sid as usize].args.as_slice()
+            && !self.prog.has_param(*error)
+        {
+            let r = self.expr(recv);
+            if !matches!(self.resolve(r), Some(Ty::Ref(false, Ty::Slice(Ty::U8)))) {
+                self.pre_recv = Some((recv as *const Expr as usize, r));
+            } else {
+                let error = self.known(*error);
+                let value = self.var();
+                return self.adt(result, vec![value, error]);
+            }
+        }
         // (#360: a receiver of a number, a char, a bool, a str, a slice or an array under references, beside a method of
         // the program's traits of the name: rustc's probe, Program::prim_probe, as the code generator's)
         let of_param = |this: &Self| {
@@ -8704,25 +8741,6 @@ impl Inf<'_> {
             None
         };
         let r = receiver.unwrap_or_else(|| self.expr(recv));
-        // A byte reader can implement the same extension trait for several
-        // integer widths. Only the error type is common to all results. Leave
-        // the success type open for constraints on the value after `?`.
-        if args.is_empty() && tf.is_empty() && named_trait.is_none()
-            && let Some(&id) = self.prog.blanket.get(n)
-            && self.prog.blanket_all.contains_key(n)
-            && matches!(self.resolve(r), Some(Ty::Ref(false, Ty::Slice(Ty::U8))))
-            && let sig = &self.prog.sigs[id as usize]
-            && sig.generics.first().is_some_and(|(_, bs)| bs.iter().any(|b| b == "Read"))
-            && let Ty::Struct(sid) = sig.ret
-            && let Some(&result) = self.prog.struct_index.get("Result")
-            && self.prog.base_of(sid) == result
-            && let [_, error] = self.prog.structs[sid as usize].args.as_slice()
-            && !self.prog.has_param(*error)
-        {
-            let error = self.known(*error);
-            let value = self.var();
-            return self.adt(result, vec![value, error]);
-        }
         // Box<[T]>::into_vec preserves T for the rest of an iterator chain.
         if n == "into_vec" && args.is_empty() && tf.is_empty()
             && let Some(item) = self.box_slice_item(r)
