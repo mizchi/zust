@@ -71,6 +71,121 @@ fn item_compile_error_reports_its_message_at_the_macro_name() {
 }
 
 #[test]
+fn imports_of_keywords_and_std_crates_resolve_as_rustc_does() {
+    let check = |edition: u16, source: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+    let first = |edition: u16, source: &str| check(edition, source).first().map(|d| (d.line, d.col, d.msg.clone()));
+    // (E0433: a global path cannot start with a keyword, in a `use` or not)
+    for (edition, source, col, kw) in [
+        (2021, "struct S;\nmod m {\n    use ::super::S;\n}\nfn main() {}\n", 11, "super"),
+        (2015, "fn f() {}\nmod m {\n    fn g() { ::crate::f(); }\n}\nfn main() {}\n", 16, "crate"),
+        (2021, "struct S;\nmod m {\n    fn g() { let _: ::super::S = todo!(); }\n}\nfn main() {}\n", 23, "super"),
+    ] {
+        assert_eq!(first(edition, source), Some((3, col, format!("global paths cannot start with `{kw}` (E0433)"))), "{source}");
+    }
+    let global_std = "macro_rules! mk { () => { ::std::vec::Vec::<u8>::new() } }\nfn g(x: ::std::string::String) -> usize { x.len() }\nfn main() { let v: Vec<u8> = mk!(); let _ = (v, g(String::new())); }\n";
+    assert!(check(2021, global_std).is_empty(), "{:?}", check(2021, global_std));
+
+    // (E0365: a module re-exported by `self` / `super` wider than it is declared)
+    let reexports = [
+        ("mod foo { pub mod bar { pub use self::super as p; } }\nfn main() {}\n", 33, "`super` is only public within the crate, and cannot be re-exported outside"),
+        ("mod foo { pub use self::{self as t}; }\nfn main() {}\n", 26, "`self` is only public within the crate, and cannot be re-exported outside"),
+        ("mod foo { mod inner {} pub use self::inner::{self as t}; }\nfn main() {}\n", 46, "`self` is private, and cannot be re-exported"),
+        ("mod a { pub mod b { pub use super::{self as up}; } }\npub use a::b::up;\nfn main() {}\n", 37, "`self` is only public within the crate, and cannot be re-exported outside"),
+    ];
+    for (source, col, msg) in reexports {
+        assert_eq!(first(2021, source), Some((1, col, format!("{msg} (E0365)"))), "{source}");
+    }
+    for source in [
+        "pub mod foo { pub use self::{self as this}; }\nfn main() {}\n",
+        "mod foo { pub(crate) use self::{self as this}; }\nfn main() {}\n",
+        "pub mod a { pub use super as root; pub use crate::{self as root2}; }\nfn main() {}\n",
+        "pub mod a { pub mod b { pub use super::super as root; pub use self::super::{self as a}; } }\nfn main() {}\n",
+        "mod foo { pub mod inner {} pub use self::inner::{self as t}; }\nfn main() {}\n",
+    ] {
+        assert!(check(2021, source).is_empty(), "{source}: {:?}", check(2021, source));
+    }
+
+    // (edition 2015's `use` paths start at the crate root: `core` is there only by an `extern crate` or `#![no_std]`)
+    let core = "use core::mem;\nfn main() { let _ = mem::size_of::<u8>(); }\n";
+    assert_eq!(first(2015, core), Some((1, 1, "unresolved import `core` (E0432)".to_string())));
+    // (an `extern crate` binds its name where it is, and only a crate there is: not another module's, not a missing one)
+    for (edition, source, line, name) in [
+        (2015, "mod a {\n    extern crate alloc;\n    use alloc::vec::Vec;\n    pub fn f() -> Vec<u8> { Vec::new() }\n}\nfn main() { let _ = a::f(); }\n", 3, "alloc"),
+        (2015, "fn main() {\n    extern crate core;\n    use core::mem;\n    let _ = mem::size_of::<u8>();\n}\n", 3, "core"),
+        (2021, "extern crate fake_crate as extra;\nfn main() {}\n", 1, "fake_crate"),
+    ] {
+        assert!(first(edition, source).is_some_and(|d| d.0 == line && d.2.contains(&format!("unresolved import `{name}`"))), "{source}: {:?}", check(edition, source));
+    }
+    for (edition, source) in [
+        (2018, core.to_string()),
+        (2015, format!("extern crate core;\n{core}")),
+        (2015, format!("#![no_std]\n{core}")),
+        (2015, "extern crate alloc;\nuse alloc::vec::Vec;\nfn main() { let v: Vec<u8> = Vec::new(); let _ = v; }\n".to_string()),
+        (2021, "extern crate alloc;\nuse alloc::vec::Vec;\nfn main() { let v: Vec<u8> = Vec::new(); let _ = v; }\n".to_string()),
+        // (an `extern crate`'s `#[macro_use]`, its macros invoked: no attribute of the next item, under `deny(unused)`)
+        (2021, "#![deny(warnings)]\n#[macro_use]\nextern crate core;\nfn main() { assert!(true); }\n".to_string()),
+        (2015, "#![deny(unused)]\n#[macro_use] extern crate alloc;\nstruct S;\nfn main() { let v = vec![S]; let _ = v; }\n".to_string()),
+        (2021, "#![deny(unused)]\n#[macro_use]\nextern crate core;\n#[derive(Debug, Clone)]\nstruct S;\nfn main() { let _ = S.clone(); }\n".to_string()),
+        (2021, "#![deny(unused)]\n#[macro_use]\nextern crate core;\n#[cfg_attr(all(), derive(Clone))]\nstruct S;\nfn main() { let _ = S; }\n".to_string()),
+    ] {
+        assert!(check(edition, &source).is_empty(), "{edition} {source}: {:?}", check(edition, &source));
+    }
+    // (unused_extern_crates, in the `unused` group: an `extern crate` of std's that nothing needs)
+    for (edition, source, msg) in [
+        (2018, "#![deny(unused)]\nextern crate core;\nuse core::mem;\nfn main() { mem::drop(1); }\n", "unused extern crate"),
+        (2015, "#![deny(unused_extern_crates)]\nextern crate alloc;\nfn main() {}\n", "unused extern crate"),
+        (2018, "#![deny(unused)]\nextern crate std;\nfn main() {}\n", "`extern crate` is not idiomatic in the new edition"),
+    ] {
+        assert_eq!(first(edition, source), Some((2, 1, msg.to_string())), "{source}");
+    }
+    for (edition, source) in [
+        (2018, "#![deny(unused)]\nextern crate alloc;\nmod m { pub use alloc::vec::Vec; }\nfn main() { let _ = m::Vec::<u8>::new(); }\n"),
+        (2015, "#![deny(unused)]\nextern crate core;\nuse core::mem;\nfn main() { mem::drop(1); }\n"),
+        (2018, "#![deny(warnings)]\nextern crate core;\nfn main() {}\n"),
+    ] {
+        assert!(check(edition, source).is_empty(), "{edition} {source}: {:?}", check(edition, source));
+    }
+    // (an `extern crate`'s `#[macro_use]` that brings none of the macros the program invokes)
+    for source in [
+        "#![deny(unused)]\n#[macro_use]\nextern crate core;\nfn main() { println!(\"x\"); }\n",
+        "#![deny(unused)]\n#[macro_use(panic, assert)]\nextern crate core;\nfn main() { if false { panic!() } }\n",
+    ] {
+        assert_eq!(first(2021, source).map(|d| (d.0, d.2)), Some((2, "unused `#[macro_use]` import".to_string())), "{source}");
+    }
+    // (on an item that is not one, still `unused_attributes`)
+    let misplaced = "#![deny(unused)]\n#[macro_use]\nfn f() {}\nfn main() { f(); }\n";
+    assert_eq!(first(2021, misplaced).map(|d| d.2), Some("the `macro_use` attribute cannot be used on functions".to_string()));
+}
+
+#[test]
+fn unused_io_trait_imports_and_the_test_harness() {
+    let check = |test: bool, source: &str| {
+        let source = if test { zustc::test_harness::apply(source) } else { source.to_string() };
+        Session::new(Options { edition: 2021, jobs: 1, test, ..Options::default() }).check(&source)
+    };
+    // (std's io traits: unused when nothing names the trait or a method of it)
+    let unused = "#![deny(unused_imports)]\nuse std::io::BufRead;\nfn main() { println!(\"x\"); }\n";
+    for test in [false, true] {
+        let diagnostics = check(test, unused);
+        assert!(diagnostics.first().is_some_and(|d| d.line == 2 && d.msg == "unused import: `std::io::BufRead`"), "{test}: {diagnostics:?}");
+    }
+    for source in [
+        unused.replace("println!(\"x\")", "for l in std::io::stdin().lock().lines() { let _ = l; }"),
+        unused.replace("BufRead;", "Write;").replace("println!(\"x\")", "std::io::stdout().flush().unwrap()"),
+        unused.replace("BufRead;", "Write as _W;").replace("println!(\"x\")", "std::io::stdout().flush().unwrap()"),
+        unused.replace("fn main()", "fn f<R: BufRead>(_r: R) {}\nfn main()"),
+        unused.replace("BufRead;", "{self, Write};").replace("println!(\"x\")", "writeln!(io::stdout(), \"x\").unwrap()"),
+    ] {
+        assert!(check(false, &source).is_empty(), "{source}: {:?}", check(false, &source));
+    }
+    // (`--test`'s harness calls each test by its path, past the privacy of its module)
+    let tests = "fn a() -> i32 { 1 }\nmod tests {\n    use super::a;\n    #[test]\n    fn adds() { assert_eq!(a(), 1); }\n    mod inner { #[test] fn deeper() {} }\n}\nfn main() {}\n";
+    assert!(check(true, tests).is_empty(), "{:?}", check(true, tests));
+    let private = "mod a { fn f() {} }\nfn main() { a::f(); }\n";
+    assert!(check(true, private).first().is_some_and(|d| d.msg.contains("function `f` is private (E0603)")), "{:?}", check(true, private));
+}
+
+#[test]
 fn into_option_infers_the_payload_of_none_when_unique() {
     let source = r#"
 struct Id;
@@ -9191,6 +9306,24 @@ fn a_trait_object_of_auto_traits_alone() {
     assert!(errs(src).is_empty(), "{:?}", errs(src));
     // (a `dyn` with no trait at all stays an error)
     assert!(!errs("type Z = dyn 'static;\nfn main() {}\n").is_empty());
+}
+
+#[test]
+fn mut_ref_cast_to_shared_is_a_reborrow() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (`r as &i32` reborrows `*r`: assigning through r while the result is live is E0506, as rustc)
+    for (src, msg) in [
+        ("fn main() { let mut x = 1; let r = &mut x; let s = r as &i32; *r = 2; println!(\"{s}\"); }", "because it is borrowed"),
+        ("fn main() { let mut x = 1; let r = &mut x; let s = r as &_; *r = 2; println!(\"{s}\"); }", "because it is borrowed"),
+        ("fn main() { let x = 1; let r = &x; let m = r as &mut i32; *m = 2; }", "cast `&i32` as `&mut i32`"),
+        ("fn main() { let mut x = 1u8; let r = &mut x; let s = r as &u16; println!(\"{s}\"); }", "cast `&mut u8` as `&u16`"),
+        ("#![deny(trivial_casts)]\nfn main() { let mut x = 1; let r = &mut x; let s = r as &i32; println!(\"{s}\"); }", "trivial cast: `&mut i32` as `&i32`"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+    let ds = check("fn main() { let mut x = 1; let r = &mut x; let s = r as &i32; println!(\"{s}\"); *r = 2; }");
+    assert!(ds.is_empty(), "{ds:?}");
 }
 
 #[test]
