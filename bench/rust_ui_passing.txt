@@ -2073,9 +2073,13 @@ compile-fail	const-generics/early/closing-args-token.rs
 compile-fail	const-generics/early/const-expression-parameter.rs
 compile-fail	const-generics/early/const-param-from-outer-fn.rs
 run-pass	const-generics/early/const-param-hygiene.rs
+compile-fail	const-generics/early/const-param-shadowing.rs
 compile-fail	const-generics/early/const_arg_trivial_macro_expansion-2.rs
 compile-fail	const-generics/early/invalid-const-arguments.rs
 compile-fail	const-generics/early/macro_rules-braces.rs
+compile-fail	const-generics/early/trivial-const-arg-macro-braced-expansion.rs
+compile-fail	const-generics/early/trivial-const-arg-macro-nested-braces-2.rs
+compile-fail	const-generics/early/trivial-const-arg-macro-nested-braces.rs
 check-pass	const-generics/early/trivial-const-arg-macro-nested.rs
 check-pass	const-generics/early/trivial-const-arg-macro-param.rs
 compile-fail	const-generics/early/trivial-const-arg-macro-res-error.rs
@@ -2086,6 +2090,7 @@ compile-fail	const-generics/exhaustive-value.rs
 compile-fail	const-generics/failing_goal_with_repeat_expr_anon_const.rs
 compile-fail	const-generics/foreign-item-const-parameter.rs
 compile-fail	const-generics/gca/suggest-const-item-for-generic-expr.rs
+compile-fail	const-generics/generic-param-mismatch.rs
 compile-fail	const-generics/generic-parameter-in-const-expression-39211.rs
 check-pass	const-generics/generic_arg_infer/array-repeat-expr-lib.rs
 run-pass	const-generics/generic_arg_infer/array-repeat-expr.rs
@@ -2117,6 +2122,7 @@ compile-fail	const-generics/invalid-const-arg-for-type-param.rs
 compile-fail	const-generics/invalid-constant-in-args.rs
 compile-fail	const-generics/invalid-path-in-const.rs
 compile-fail	const-generics/invalid-rustc_legacy_const_generics-issue-123077.rs
+compile-fail	const-generics/issue-93647.rs
 compile-fail	const-generics/issues/index_array_bad_type.rs
 compile-fail	const-generics/issues/issue-56445-2.rs
 compile-fail	const-generics/issues/issue-56445-3.rs
