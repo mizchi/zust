@@ -3980,12 +3980,13 @@ impl Cx<'_> {
                 return Ans::No;
             }
             // Types with borrowed inputs may need a higher-ranked signature comparison. Not where each input is a
-            // parameter of the impl not yet known, `impl<I, O, F: FnMut(I) -> O> Parser<I, O> for F` of a closure
-            // `|i: &[u8]| ..`: any signature instantiates it (cexpr's `numeric(|i| self.literal(i))` through nom)
+            // parameter of the impl alone, `impl<I, O, F: FnMut(I) -> O> Parser<I, O> for F` of a closure
+            // `|i: &[u8]| ..`: the signature instantiates it at the input's lifetime, as the trait's argument gives
+            // it or not (cexpr's `numeric(|i| self.literal(i))` and `delimited(p("("), .., p(")"))` through nom)
             let open_inputs = {
                 let mut seen = Vec::new();
                 formal.params.iter().all(|&ty| matches!(ty, Ty::Param(g)
-                    if sol.get(g as usize).is_some_and(Option::is_none) && !seen.contains(&g) && { seen.push(g); true }))
+                    if (g as usize) < sol.len() && !seen.contains(&g) && { seen.push(g); true }))
             };
             if !open_inputs && params.iter().any(|&ty| !self.p.types_without_lifetimes(ty, 0) && !self.layout_boxed_error(ty)) {
                 return Ans::Overflow;
@@ -4060,6 +4061,13 @@ impl Cx<'_> {
         }
         let Some(closure) = self.p.closure_of_struct.get(&self.p.base_of(sid)) else { return false };
         let Some(def) = self.p.closures.get(closure) else { return false };
+        // (the closure an `impl FnMut(I) -> ..` result is, its fn's trailing closure (the summary's result type): the
+        // bound says, whatever it holds by value (nom's `delimited(..)` in an `alt((..))`))
+        if matches!(self.p.sigs.get(def.parent as usize).map(|sig| sig.ret), Some(Ty::Struct(ret)) if self.p.base_of(ret) == def.sid)
+            && self.p.opaque_binds.get(&def.parent).is_some_and(|bounds| bounds.iter().any(|(bound, _)| bound == tr || bound == "Fn"))
+        {
+            return true;
+        }
         let fields = &self.p.structs[sid as usize].fields;
         let copies = def.moved.len() == def.captures.len() && def.moved.iter().enumerate().all(|(i, &moved)| {
             !moved || fields.get(i).is_some_and(|field| self.p.evaluate(field.1, "Copy") == crate::program::Certainty::Yes)
@@ -4237,12 +4245,22 @@ impl Cx<'_> {
                 if actual.iter().all(|&t| ground(self.p, t, 0)) {
                     let mut bound = pred.clone();
                     bound.ty = subject;
-                    bound.args = Some(actual);
+                    bound.args = Some(actual.clone());
                     bound.eqs.clear();
                     let result = self.solve_pred(FUEL, &bound);
                     if result == Ans::No {
                         excluded = true;
                         break;
+                    }
+                    // (one the solver cannot decide, a closure's through a callable blanket impl: the impl's own
+                    // inference, which compares the closure's signature, at the arguments the others gave. nom's
+                    // `alt((|i| self.numeric_expr(i), delimited(..), |i| self.concat_str(i), ..))` (cexpr), whose
+                    // first elements give I, O and E)
+                    if result == Ans::Overflow && pred.eqs_read && pred.eqs.is_empty() && pred.hr.is_none()
+                        && self.infer_bound_args(subject, &pred.tr, &actual, depth - 1, assumed_trait, false)
+                            .ok().flatten().is_some_and(|inferred| inferred == actual)
+                    {
+                        discharged.push(index);
                     }
                 } else if let Some(inferred) = self.infer_bound_args(subject, &pred.tr, &actual, depth - 1, assumed_trait, false)? {
                     if !formals.iter().zip(inferred).all(|(&formal, actual)| mtch(self.p, formal, actual, &mut sol, false, 0)) {
@@ -5704,8 +5722,10 @@ impl Cx<'_> {
     /// A trait that is not the program's: `implements`, believed when it says no only for the types and the
     /// prelude's traits it judges exactly
     fn std_goal(&self, t: Ty, tr: &str, raw: &str) -> Ans {
+        // (a shared reference: std's `impl<T: ?Sized> Clone for &T` and its Copy, whatever the referent and its
+        // lifetime: nom's `alt((delimited(..), ..))` of `I: Clone` at `I = &[u8]`)
         if matches!(tr, "Copy" | "Clone") && raw.trim() == tr
-            && (matches!(t, Ty::Fn(_)) || matches!(t, Ty::Struct(sid)
+            && (matches!(t, Ty::Ref(false, _) | Ty::Fn(_)) || matches!(t, Ty::Struct(sid)
                 if self.p.closure_of_struct.get(&self.p.base_of(sid))
                     .is_some_and(|id| self.p.closures[id].captures.is_empty())))
         {

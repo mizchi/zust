@@ -11850,6 +11850,29 @@ impl Program {
         })
     }
 
+    /// Whether a blanket impl's method is of an impl for callables alone: its Self a parameter bound by `Fn`,
+    /// `FnMut` or `FnOnce`. A trait's default method is one when every blanket impl of the trait is for callables
+    fn blanket_for_callables(&self, id: u32) -> bool {
+        let callable = |bounds: &[String]| bounds.iter().any(|bound| {
+            matches!(bound.split(['(', '<']).next().unwrap_or(bound).trim(), "Fn" | "FnMut" | "FnOnce")
+        });
+        let sig = &self.sigs[id as usize];
+        if sig.impl_trait.is_none() && let Some(tr) = sig.trait_of.as_deref() {
+            let tr = tr.split('<').next().unwrap_or(tr).trim();
+            return self.blanket_bounds.get(tr).is_some_and(|all| !all.is_empty() && all.iter().all(|bounds| callable(bounds)));
+        }
+        let Some(Ty::Param(index)) = sig.self_ty else { return false };
+        sig.generics.get(index as usize).is_some_and(|(_, bounds)| callable(bounds))
+    }
+
+    /// A primitive, `str`, a slice or an array, or a reference to one: never callable
+    fn never_callable_prim(mut t: Ty) -> bool {
+        while let Ty::Ref(_, inner) = t {
+            t = *inner;
+        }
+        t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit | Ty::Str | Ty::Slice(_) | Ty::Array(..))
+    }
+
     /// Whether `[T]` has a `&mut self` method of the name (std_inherent's)
     pub fn slice_mut_self(name: &str) -> bool {
         matches!(
@@ -11875,7 +11898,7 @@ impl Program {
     pub fn prim_self_method(&self, t: Ty, name: &str) -> Option<u32> {
         // (`impl<T> Fake for T {}`: the trait's methods are methods of every type, numbers too)
         let Some(id) = self.prim_method(t, name) else {
-            return self.blanket_method(name).filter(|&i| self.sigs[i as usize].has_self);
+            return self.prim_blanket_method(t, name).filter(|&i| self.sigs[i as usize].has_self);
         };
         if self.sigs[id as usize].has_self {
             return Some(id);
@@ -12062,7 +12085,14 @@ impl Program {
                 }
             }
         }
-        found.or_else(|| self.blanket_method(name))
+        found.or_else(|| self.prim_blanket_method(t, name))
+    }
+
+    /// A blanket impl's method of the name for the primitive t. Not one of an impl for callables alone, nom's
+    /// `impl<F: FnMut(I) -> IResult<I, O, E>> Parser<I, O, E> for F`, whose `into` is no method of a `&[u8]`
+    /// (cexpr's `map(is_not(..), |c: &[u8]| c.into())`)
+    fn prim_blanket_method(&self, t: Ty, name: &str) -> Option<u32> {
+        self.blanket_method(name).filter(|&i| !(Self::never_callable_prim(t) && self.blanket_for_callables(i)))
     }
 
     /// When struct sid has no method named name, the default method of a trait it implements

@@ -3707,7 +3707,7 @@ impl<'p> Solver<'p> {
     fn hint_known_subject_args(&mut self, subject: u32, tr: &str, args: &[u32], caller: Option<u32>) -> bool {
         if self.shape[subject as usize].is_none()
             || args.iter().all(|&arg| self.known_in_full(arg, 0))
-            || !self.known_in_full(subject, 0)
+            || !self.known_in_full_m::<true>(subject, 0, &mut Default::default())
         {
             return false;
         }
@@ -3757,7 +3757,34 @@ impl<'p> Solver<'p> {
         }
         let root = self.find(v);
         let literal = self.int_lit[root as usize] && self.shape[root as usize].is_none();
-        if !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Ptr(..))) || self.known_in_full(root, 0)) {
+        // (a callable whose types are not all known yet, of the trait's one callable blanket impl, nom's `impl<I, O, E,
+        // F: FnMut(I) -> IResult<I, O, E>> Parser<I, O, E> for F`: the impl's signature at the bound's arguments, the
+        // only impl a closure can be of. What a call of an adapter gives the parsers it wraps, `preceded(char('\\'),
+        // alt((map(one_of(..), ..), ..)))(i)` of cexpr: their I, as rustc infers it)
+        if !literal && matches!(self.shape[root as usize], Some(Shape::Clo(..) | Shape::Fnp(..) | Shape::Adt(..)))
+            && let Some((signature, template)) = self.prog.tdb.callable_signature_template(tr, args.len())
+            && !self.known_in_full_m::<true>(root, 0, &mut Default::default())
+            && let Some((params, result)) = self.callable(root, signature.params.len())
+        {
+            let mut variables = vec![];
+            for (&ty, &var) in template.iter().zip(args) {
+                let Ty::Param(index) = ty else { continue };
+                if variables.len() <= index as usize {
+                    variables.resize(index as usize + 1, None);
+                }
+                variables[index as usize] = Some(var);
+            }
+            for (var, ty) in params.into_iter().zip(signature.params.iter().copied()).chain([(result, signature.ret)]) {
+                let ty = self.known_g(ty, &mut variables);
+                self.unify(var, ty);
+            }
+            return true;
+        }
+        // (a closure's type, its body inferred by now, is known with its captures: nom's `many0(|i| self.string(i))`
+        // of `F: Parser<I, O, E>`)
+        if !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Ptr(..)))
+            || self.known_in_full_m::<true>(root, 0, &mut Default::default()))
+        {
             return self.hint_known_subject_args(root, tr, args, caller);
         }
         if literal && !args.iter().all(|&arg| self.known_in_full(arg, 0)) {
@@ -3833,7 +3860,10 @@ impl<'p> Solver<'p> {
             self.unify_pat(arg, param, &mut vars, 0);
         }
         let open_callable = prog.tdb.has_nominal_callable_bounds() && self.has_open_callable(root, 0);
-        if (self.deferred_opaque.is_some() || open_callable)
+        // (an impl whose where clause puts a part of its type under a trait with a callable blanket impl: nom's `impl<I,
+        // O, E, A: Parser<I, O, E>, B: Parser<I, O, E>> Alt<I, O, E> for (A, B)`, whose parts are parsers still open)
+        let callable_parts = prog.tdb.has_callable_signatures() && matches!(*st, Ty::Struct(sid) if prog.is_tuple(sid));
+        if (self.deferred_opaque.is_some() || open_callable || callable_parts)
             && let Some((predicates, callables)) = prog.tdb.impl_head_bounds(tr, *st, params, *n)
         {
             if open_callable {
@@ -3859,6 +3889,13 @@ impl<'p> Solver<'p> {
                     }
                 } else if open_callable && !args.is_empty() && prog.impl_targs.contains_key(&predicate.tr)
                     && self.has_open_callable(subject, 0)
+                {
+                    let arguments: Vec<_> = args.iter().map(|&arg| self.known_g(arg, &mut vars)).collect();
+                    self.hint_impl_args(subject, &predicate.tr, &arguments, caller, depth + 1);
+                } else if callable_parts && !args.is_empty()
+                    && prog.tdb.callable_signature_template(&predicate.tr, args.len()).is_some()
+                    && let root = self.find(subject)
+                    && matches!(self.shape[root as usize], Some(Shape::Clo(..) | Shape::Fnp(..) | Shape::Adt(..)))
                 {
                     let arguments: Vec<_> = args.iter().map(|&arg| self.known_g(arg, &mut vars)).collect();
                     self.hint_impl_args(subject, &predicate.tr, &arguments, caller, depth + 1);

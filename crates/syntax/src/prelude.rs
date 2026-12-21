@@ -91,6 +91,13 @@ fn iter_chain(src: &str) -> bool {
         let mut i = 0;
         while let Some(k) = src[i..].find(s) {
             let Some(end) = b.get(i + k + s.len()).filter(|c| !(c.is_ascii_alphanumeric() || **c == b'_')).and_then(|_| empty_call(i + k + s.len())) else {
+                // (a path's call of a collection, `Vec::into_iter(v).fold(..)` (cexpr): its IntoIter by value, which
+                // the code generator makes only with the iterators)
+                if s == "into_iter" && src[..i + k].trim_end().ends_with("::")
+                    && src[i + k + s.len()..].trim_start().starts_with('(')
+                {
+                    return true;
+                }
                 i += k + s.len();
                 continue;
             };
