@@ -8493,6 +8493,13 @@ fn expand_include_code(
             _ => code,
         };
         let end = src.len() - tail.len();
+        // A single identifier is a valid expression, but at the start
+        // of a crate the included file must contain complete items.
+        if let [(0, _, _)] = crate::lexer::tokenize(code.as_bytes()).as_slice()
+            && crate::lexer::tokenize(&src.as_bytes()[..i]).is_empty()
+        {
+            return Err(include_failure(src, i, format!("expected one of `!` or `::`, found `<eof>` in `{}`", path.display())));
+        }
         let stmt = (braced || tail.trim_start().starts_with(';')) && match crate::parse::parse_expr(&code) {
             Ok(_) => false,
             Err(e) if e.contains("unexpected token after expression") && crate::parse::parse_file(&code).is_err() => {

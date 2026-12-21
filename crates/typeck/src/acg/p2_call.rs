@@ -15644,6 +15644,15 @@ impl Cx<'_> {
                 }
             }
             if t == Ty::Never {
+                // A diverging argument prevents execution, but the call
+                // still has its declared result type in a never context.
+                if self.user_code && expected == Some(Ty::Never) {
+                    let result = self.prog.partial_subst(sig0.ret, &sol);
+                    if result != Ty::Never && !self.prog.has_param(result) {
+                        let at = if span.line == 0 { rg_sp } else { span };
+                        return Err(self.at(at, format!("mismatched types: expected `!`, found `{}` (E0308)", self.prog.tn(result))));
+                    }
+                }
                 return Ok((None, Ty::Never));
             }
             // ジェネリックな `&[T]` に `&[U; N]` / `&Vec<U>` を渡したら、型を解く前にスライスにする

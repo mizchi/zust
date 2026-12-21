@@ -1526,7 +1526,7 @@ pub struct Program {
     pub self_consts: FxSet<String>,
     /// Every associated const a trait of the program or the prelude declares, as `Trait::NAME` (with or without a
     /// default): `A::NAME` in a pattern of a fn with `A: Trait` is a const of a type parameter (rustc's E0158)
-    pub trait_const_names: FxSet<String>,
+    pub trait_const_types: FxMap<String, TySyn>,
     /// The traits with an impl for references to a type parameter: whether each is for `&mut T`, and T's bounds
     /// (whether `&X` implements the trait, which the blanket answer of evaluate holds for any type)
     pub ref_impls_of: FxMap<String, Vec<(bool, Vec<String>)>>,
@@ -4518,7 +4518,7 @@ impl Program {
             bound_inherent_methods: FxSet::default(),
             clone_gen: FxSet::default(),
             self_consts: FxSet::default(),
-            trait_const_names: FxSet::default(),
+            trait_const_types: FxMap::default(),
             ref_impls_of: FxMap::default(),
             user_methods: Default::default(),
             user_default_names: Default::default(),
@@ -5245,10 +5245,10 @@ impl Program {
         }
         let sums: &[Summary] = &*sums_mut;
         p.self_consts = sums.iter().flat_map(|sm| sm.self_consts.iter().cloned()).collect();
-        p.trait_const_names = items.iter().zip(sums).filter_map(|(it, sm)| {
+        p.trait_const_types = items.iter().zip(sums).filter_map(|(it, sm)| {
             let crate::lexer::ItemKind::TraitMember(owner) = it.kind else { return None };
-            let (name, _) = sm.assoc_const_decl.as_deref()?;
-            Some(format!("{}::{}", sums.get(owner as usize)?.trait_decl.as_deref()?, name))
+            let (name, ty) = sm.assoc_const_decl.as_deref()?;
+            Some((format!("{}::{}", sums.get(owner as usize)?.trait_decl.as_deref()?, name), ty.clone()))
         }).collect();
         let mut sdefs: Vec<(usize, String, AdtShape, Vec<String>)> = vec![];
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
@@ -6061,7 +6061,7 @@ impl Program {
             }
         }
         // (the program's fns' parameters that must be sized, classified once the traits' supertraits are known)
-        let mut pending_sized: Vec<(u32, usize, Vec<(String, Vec<String>)>, Vec<String>)> = vec![];
+        let mut pending_sized: Vec<(u32, usize, Vec<(String, Vec<String>)>)> = vec![];
         let wrapped_path_returns = p.aliases.contains_key("Path");
         let erased_text_impls = wrapped_path_returns || p.aliases.contains_key("OsStr");
         let mut user_impl_methods = Vec::new();
@@ -6479,7 +6479,7 @@ impl Program {
                 }
                 // (closure `call`s take their parent's parameters: not their own)
                 if ii < user && !ss.generics.is_empty() && !cnames.contains(name) {
-                    pending_sized.push((p.sigs.len() as u32, ii, ss.generics.clone(), ss.own_unsized.clone()));
+                    pending_sized.push((p.sigs.len() as u32, ii, ss.generics.clone()));
                 }
                 // (those declared `?Sized` of any fn's, the impl's included: `impl<T: ?Sized> From<&T> for NonNull<T>`)
                 if !ss.generics.is_empty() && !cnames.contains(name) {
@@ -6780,13 +6780,15 @@ impl Program {
         }
         // (own parameters follow the impl's (impl_generics) or the trait's (`Self` and the trait's); one declared
         // `?Sized` whose other bounds imply Sized is sized: `T: Clone + ?Sized`, `T: Dup + ?Sized` with `trait Dup: Clone`)
-        for (fid, ii, generics, own_unsized) in std::mem::take(&mut pending_sized) {
+        for (fid, ii, generics) in std::mem::take(&mut pending_sized) {
             let owner = match items[ii].kind {
                 crate::lexer::ItemKind::ImplMember(h) => sums.get(h as usize).map_or(0, |h| h.impl_generics.len()),
                 crate::lexer::ItemKind::TraitMember(h) => sums.get(h as usize).map_or(0, |h| 1 + h.trait_generics.iter().filter(|g| !g.0.starts_with('#')).count()),
                 _ => 0,
             };
-            let un: Vec<usize> = own_unsized.iter().filter_map(|n| generics.iter().rposition(|g| &g.0 == n))
+            // Include the impl's ?Sized parameters too. A method can
+            // strengthen the bound to Sized in its own where clause.
+            let un: Vec<usize> = p.fn_maybe_unsized.get(&fid).into_iter().flatten().copied()
                 .filter(|&k| !generics[k].1.iter().any(|b| p.bound_implies_sized(b)))
                 .collect();
             // (a const parameter is no type: `__const` among its bounds)

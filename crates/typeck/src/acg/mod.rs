@@ -6095,6 +6095,17 @@ impl Cx<'_> {
                 }
                 Stmt::Let(pat, ann_ty, init, _, let_at) => {
                     let name = pat_name(pat)?;
+                    // The call fixes the arity even when its closure has
+                    // untyped parameters that cannot yet be inferred.
+                    if self.user_code && ann_ty.is_none()
+                        && let Some(Expr::Closure(_, params, _, _, _)) = init
+                        && let Some(Stmt::Expr(Expr::Call(callee, args), _)) = blk.stmts.get(i + 1)
+                        && let Expr::Path(None, path) = &**callee
+                        && ident_of(path) == Some(&name)
+                        && params.len() != args.len()
+                    {
+                        return Err(self.at(path.pos, format!("this function takes {} arguments but {} supplied (E0057)", params.len(), args.len())));
+                    }
                     // Field selection needs a known receiver at the
                     // point of the access. A later assignment may have
                     // supplied a whole-body inference hint too late.
@@ -6476,6 +6487,25 @@ impl Cx<'_> {
                     // (`let p = foo;` / `let v = vec![foo];` with no type written: p's type is foo's own, `fn() {foo}`,
                     // which has no Debug, PartialEq and so on, not the fn pointer zustc gives it)
                     let fn_item_init = if ann_ty.is_none() && self.user_code && self.ty_holds_fn(ty) {
+                        // Pushing into an empty unannotated vector
+                        // fixes its element to the first fn item's type.
+                        // Later pushes are not a common coercion site.
+                        if matches!(ty, Ty::Struct(s) if self.std_struct_name(s) == "Vec")
+                            && matches!(strip_paren(init), Expr::Macro(p, g, _) if is_ident(p,"vec")
+                                && matches!(g.text.trim(), "" | "[]" | "{}" | "()"))
+                        {
+                            let mut first = None;
+                            for next in &blk.stmts[i+1..] {
+                                let Stmt::Expr(Expr::MethodCall(receiver, method, _, args, span), _) = next else { break };
+                                if method != "push" || !matches!(&**receiver, Expr::Path(None, p) if ident_of(p) == Some(&name)) { break; }
+                                let [argument] = args.as_slice() else { break };
+                                let Some(item) = self.fn_item(strip_paren(argument)) else { break };
+                                if first.is_some_and(|f| f != item) {
+                                    return Err(self.at(span.at, "mismatched types: different fn items have unique types (E0308)".to_string()));
+                                }
+                                first = Some(item);
+                            }
+                        }
                         match self.fn_item_value(init) {
                             Some(f) => Some((f, true)),
                             None => self.fn_item_within(init, 0).map(|f| (f, false)),
@@ -6636,6 +6666,11 @@ impl Cx<'_> {
                     // (`{ *v += 1; f(&format!("{v}")); (x, y) }`), but what a `break` in it gives the loop)
                     let stmt_mark = if *semi && self.bk_on() && !breaks_value(e, 0) { self.bk.frames.last().map(|f| (self.bk.frames.len(), f.len())) } else { None };
                     let r = self.expr(e, exp);
+                    if self.user_code && *semi && let Expr::Index(_, _, at) = strip_paren(e)
+                        && let Ok((_, ty)) = &r && ty.is_unsized()
+                    {
+                        return Err(self.at(at.at, format!("cannot move out of index of unsized type `{}` (E0161)", self.prog.tn(*ty))));
+                    }
                     if let Some((n, k)) = stmt_mark {
                         if self.bk.frames.len() == n {
                             if let Some(f) = self.bk.frames.last_mut() {
