@@ -7,14 +7,14 @@
 env	rustc 1.100.1 (20ddd0171 2026-11-25) | valgrind-3.22.0 | ubuntu24 | ldd (Ubuntu GLIBC 2.39-0ubuntu8.13) 2.39
 no-op build	0.367	2	3dd2cb28
 edit one fn	221.679	0.5	616cccd6
-check	483.235	0.5	616cccd6
+check	477.834	0.5	4d9666cb
 cache	2015.0	0.5	405e422d
 LSP session	4.1736	1	616cccd6
-traits check	287.329	0.5	616cccd6
+traits check	281.119	0.5	4d9666cb
 traits edit	282.033	0.5	c969e061
 crates no-op	2.992	2	cbb49bf7
 crates edit	11.975	0.5	616cccd6
-patterns check	217.289	0.5	616cccd6
+patterns check	214.451	0.5	4d9666cb
 patterns edit	220.163	0.5	76cc39dd
 rw errors no-op	6.185	2	f70ba546
 rw errors edit-app	252.836	0.5	724f2131
