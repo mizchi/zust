@@ -1130,3 +1130,61 @@ pub(super) fn expanded_module_error(src: &str, expanded: &str, edition: u16) -> 
         Some(format!("{line}:1: `{name}` is ambiguous (E0659)"))
     })
 }
+
+/// An item with its own deprecation attribute has a distinct origin from
+/// the enclosing module. Other members of the module share its deprecation
+/// and may use one another without a warning.
+pub(super) fn deprecated_members(src: &str) -> Option<String> {
+    let toks = crate::lexer::tokenize_shared(src.as_bytes());
+    let end = super::delimiter_ends(src.as_bytes(), &toks);
+    let w = |k: usize| toks.get(k).map_or("", |&(_, a, b)| &src[a..b]);
+    let mut modules = Vec::new();
+    let mut aliases = Vec::new();
+    let mut scopes = Vec::new();
+    for k in 0..toks.len() {
+        match w(k) {
+            "{" => scopes.push(k),
+            "}" => { scopes.pop(); }
+            "#" if w(k + 1) == "[" && w(k + 2) == "deprecated" && end[k + 1] < toks.len() => {
+                let mut i = end[k + 1] + 1;
+                while w(i) == "#" && w(i + 1) == "[" && end[i + 1] < toks.len() {
+                    i = end[i + 1] + 1;
+                }
+                if w(i) == "pub" { i += 1; }
+                match w(i) {
+                    "mod" if w(i + 2) == "{" => modules.push((w(i + 1), i + 2, end[i + 2])),
+                    "type" if w(i + 2) == "=" => aliases.push((w(i + 1), scopes.last().copied(), i + 1)),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let report = |k: usize, msg: String| {
+        let pos = toks[k].1;
+        let line = src[..pos].matches('\n').count() + 1;
+        let col = pos - src[..pos].rfind('\n').map_or(0, |p| p + 1) + 1;
+        level(src, pos, "deprecated", "", 1).then(|| format!("{line}:{col}: use of deprecated {msg}"))
+    };
+    for k in 1..toks.len() {
+        if w(k - 1) == "use" && w(k + 1) == ":" && w(k + 2) == ":" {
+            for &(module, start, stop) in &modules {
+                if w(k) != module || (start..stop).contains(&k) { continue; }
+                let member = w(k + 3);
+                let Some(i) = (start..stop.min(toks.len())).find(|&i| w(i) == "struct" && w(i + 1) == member) else { continue };
+                let kind = match w(i + 2) { ";" => "unit struct", "(" => "tuple struct", _ => "struct" };
+                if let Some(msg) = report(k, format!("{kind} `{module}::{member}`")) { return Some(msg); }
+            }
+        }
+        // A field of another type can name a deprecated alias in the same module.
+        if !matches!(w(k - 1), "(" | ":" | ",") { continue; }
+        for &(name, scope, decl) in &aliases {
+            if w(k) != name || k == decl || scope.is_some_and(|s| k <= s || k >= end[s]) { continue; }
+            let Some(head) = (0..k).rev().find(|&i| matches!(w(i), "struct" | "fn" | "enum" | "impl" | ";" | "}")) else { continue };
+            if w(head) == "struct" && !matches!(w(head.saturating_sub(1)), "]") {
+                if let Some(msg) = report(k, format!("type alias `{name}`")) { return Some(msg); }
+            }
+        }
+    }
+    None
+}

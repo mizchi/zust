@@ -16052,6 +16052,18 @@ impl Cx<'_> {
         if self.prog.names[id as usize] == "__core_transmute" && sig.params.len() == 1 {
             let from = sig.params[0];
             self.check_transmute(from, sig.ret, span)?;
+            if self.user_code && !self.prog.unnecessary_transmute_lints.is_empty() {
+                let at = if span.line == 0 { rg_sp } else { span };
+                let (line, col) = self.origin.diagnostic_pos(at);
+                let bytes = |ty: Ty| matches!(ty, Ty::Array(Ty::U8, _));
+                let number = |ty: Ty| (ty.is_int() && !matches!(ty, Ty::Char | Ty::Bool)) || ty.is_float();
+                if ((number(from) && bytes(sig.ret)) || (bytes(from) && number(sig.ret))
+                    || (from == Ty::Bool && sig.ret == Ty::U8))
+                    && crate::program::Program::denied_at(&self.prog.unnecessary_transmute_lints, (line, col.saturating_sub(1)))
+                {
+                    return err(at, "unnecessary transmute");
+                }
+            }
             if self.prog.target.is_wasm()
                 && from.is_pointer_sized() && from != Ty::Isize && !from.is_fat()
                 && sig.ret.is_pointer_sized() && !sig.ret.is_int() && !sig.ret.is_fat()

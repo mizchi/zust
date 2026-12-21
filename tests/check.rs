@@ -14296,3 +14296,28 @@ fn formatting_imports_and_numeric_count_arguments() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn public_interfaces_and_lint_scopes() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("#![deny(deprecated)]\n#[deprecated] pub mod old { pub struct Foo; } use old::Foo; fn main(){}", "deprecated unit struct"),
+        ("#![deny(deprecated)]\nmod m { #[deprecated] type Old=u8; struct New(Old); } fn main(){}", "deprecated type alias"),
+        ("#![deny(unsafe_op_in_unsafe_fn)]\nunsafe fn a(){} unsafe fn b(){a();} fn main(){}", "requires unsafe"),
+        ("#![deny(unnecessary_transmutes)]\nfn f(x:u32)->[u8;4]{ unsafe { std::mem::transmute(x) } } fn main(){}", "unnecessary transmute"),
+        ("#![deny(unnameable_types)]\nmod m { pub struct S; } pub trait T<X>{} impl T<m::S> for i32{} fn main(){}", "cannot be named"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "#![deny(deprecated)]\n#[deprecated] mod m { type A=u8; struct B(A); } fn main(){}",
+        "#![deny(non_snake_case)]\nfn main() {\n    #[allow(non_snake_case)]\n    let FOOBAR: () = {\n        fn SYLADEX() {}\n    };\n}\n",
+        "#![deny(rust_2024_compatibility)]\nunsafe fn a(){} unsafe fn b(){unsafe {a();}} fn main(){}",
+        "#![deny(unnecessary_transmutes)]\n#[allow(unnecessary_transmutes)] fn f(x:u32)->[u8;4]{ unsafe {std::mem::transmute(x)} } fn main(){}",
+        "#![deny(unnameable_types)]\npub mod m { pub struct S; } pub trait T<X>{} impl T<m::S> for i32{} fn main(){}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}

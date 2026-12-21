@@ -3967,7 +3967,13 @@ impl Session {
             }
         }
         // (deprecated: a path through `std::intrinsics` to what is stable elsewhere (`std::mem::transmute`))
+        if attrs_deny && own_src0.contains("unnameable_types") && let Some(e) = dead::unnameable_impl_type(own_src0) {
+            return Err(e);
+        }
         if deny_deprecated {
+            if own_src0.contains("deprecated") && let Some(e) = written_syntax::deprecated_members(own_src0) {
+                return Err(e);
+            }
             if let Some(e) = first_accidentally_stable(&src, &items[..user_src]) {
                 return Err(e);
             }
@@ -4711,6 +4717,16 @@ impl Session {
             prog.cast_lint_dependency_items.clone_from(&ext_items);
             // These probes contain this crate's initializers on synthetic lines.
             prog.cast_lint_dependency_items[user_src..user].fill(false);
+        }
+        if attrs_deny && prog.index.contains_key("__core_transmute")
+            && attr_denies_matching(own_src0, |attr| attr.contains("unnecessary_transmutes") || attr.contains("warnings"))
+        {
+            prog.unnecessary_transmute_lints = self.lint_scopes_by_part(src0, dep_part_of(), "unnecessary_transmutes", "");
+        }
+        if attrs_deny && attr_denies_matching(own_src0, |attr| attr.contains("unsafe_op_in_unsafe_fn")
+            || attr.contains("rust_2024_compatibility") || self.edition() >= 2024 && attr.contains("warnings"))
+        {
+            prog.unsafe_op_lints = self.lint_scopes_by_part(src0, dep_part_of(), "unsafe_op_in_unsafe_fn", "rust_2024_compatibility");
         }
         const CONST_TRANSMUTE_LINT: &str = "ptr_to_integer_transmute_in_consts";
         prog.const_transmute_lints = if attrs_deny && prog.index.contains_key("__core_transmute")
@@ -20826,6 +20842,16 @@ fn first_bad_name<'a, 't>(
             _ => continue,
         };
         let line = it.line + text[..t[nk].1].matches('\n').count();
+        // A local function is hoisted out of its enclosing block. Recover
+        // that block's lint attributes in the source the user wrote.
+        if kw == "fn" && let Some(written_line) = crate::prep::hoisted_at(marks, it.line)
+            && let Some(source_line) = orig_lines.get(written_line.saturating_sub(1))
+            && let Some(at) = source_line.find(name.split("__h").next().unwrap_or(name))
+        {
+            let offset = source_line.as_ptr() as usize - orig.as_ptr() as usize + at;
+            if !written_syntax::level(orig, offset, "non_snake_case", "nonstandard_style", 1) { continue; }
+            return Some((written_line, msg));
+        }
         return Some((line, msg));
     }
     None
@@ -22100,6 +22126,12 @@ impl Session {
             }
             if ii < pf && !a.prog.deny_unused_alloc.is_empty() {
                 h.add(&a.prog.deny_unused_alloc);
+            }
+            if ii < pf && !a.prog.unsafe_op_lints.is_empty() {
+                h.add(&a.prog.unsafe_op_lints);
+            }
+            if ii < pf && !a.prog.unnecessary_transmute_lints.is_empty() && (inlines || item_names("transmute") || consts_transmute()) {
+                h.add(&a.prog.unnecessary_transmute_lints);
             }
             if ii < pf && !a.prog.const_transmute_lints.is_empty() && (inlines || item_names("transmute") || consts_transmute()) {
                 h.add(&a.prog.const_transmute_lints);
@@ -27765,7 +27797,8 @@ impl Session {
         // 前回の check の記録: 宣言の指紋が同じなら、本体のアイテムが変わっていない関数は検査済み (キーも読み戻しも要らない)。
         // 要求していたインスタンスは名前で辿り、本体が変わったものだけを要求し直す
         let memo_fp = if a.prog.deny_unused_alloc.is_empty() && a.prog.capture_migration_lints.is_empty() && a.prog.range_gap_lints.is_empty() && a.prog.range_overlap_lints.is_empty()
-            && a.prog.unused_drop_lints.is_empty() && a.prog.positional_format_lints.is_empty() && a.prog.const_transmute_lints.is_empty() && a.trait_import_scope_key.is_none()
+            && a.prog.unused_drop_lints.is_empty() && a.prog.positional_format_lints.is_empty() && a.prog.const_transmute_lints.is_empty()
+            && a.prog.unsafe_op_lints.is_empty() && a.prog.unnecessary_transmute_lints.is_empty() && a.trait_import_scope_key.is_none()
             && a.os_string_ext_scope_key.is_none() && a.must_use_key.is_none()
         {
             a.iface_fp
@@ -27774,6 +27807,8 @@ impl Session {
             h.add(&a.iface_fp);
             h.add(&a.prog.deny_unused_alloc);
             h.add(&a.prog.const_transmute_lints);
+            h.add(&a.prog.unsafe_op_lints);
+            h.add(&a.prog.unnecessary_transmute_lints);
             h.add(&a.prog.range_gap_lints);
             h.add(&a.prog.range_overlap_lints);
             h.add(&a.prog.unused_drop_lints);

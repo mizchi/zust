@@ -1406,7 +1406,11 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.check_unsized_assoc_locals = placeholder && user_code;
     cx.const_fn = prog.sigs[body_id as usize].is_const;
     // (a closure's body is checked too: one written inside `unsafe { }` comes wrapped in one, see synth_closure)
-    cx.unsafe_ok = (!user_code || sig.is_unsafe) as u32;
+    let needs_block = sig.is_unsafe && user_code && !prog.unsafe_op_lints.is_empty() && {
+        let (line, column) = origin.diagnostic_pos(f.block.spos.get(0).unwrap_or_else(|| block_end_pos(&f.block)));
+        Program::denied_at(&prog.unsafe_op_lints, (line, column.saturating_sub(1)))
+    };
+    cx.unsafe_ok = (!user_code || sig.is_unsafe && !needs_block) as u32;
     cx.overflow_checks = prog.overflow_checks && (user_code || f.attrs.iter().any(|a| a.contains("rustc_inherit_overflow_checks")));
     cx.origin = origin;
     cx.caller_loc = caller_loc_fn(prog, body_id) || prog.track_caller.contains(&body_id);
