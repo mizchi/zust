@@ -9292,7 +9292,10 @@ impl Inf<'_> {
         }
         // (`x.clone()`: struct で clone を持たない (derive の Copy など) か、整数・浮動小数点・bool・char・生ポインタ)
         let prim = matches!(self.shape[rroot as usize], Some(Shape::Known(t)) if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Ptr(..)));
-        if callee.is_none() && n == "clone" && args.is_empty() && (sid.is_some() || prim) {
+        // (and a closure's, a fn item's or a fn pointer's, whose Clone gives the same type: not a scalar's method of the
+        // name, `let c = h.clone(); c.call(req)` of a closure or an async fn implementing a program's trait)
+        let closure = matches!(self.shape[rroot as usize], Some(Shape::Clo(..) | Shape::Fnp(..) | Shape::Known(Ty::Fn(_))));
+        if callee.is_none() && n == "clone" && args.is_empty() && (sid.is_some() || prim || closure) {
             // (`r.clone()` with `r: &S` and S a type of the program that is not Clone: the reference's clone, `&S`)
             let fr = self.find(r);
             let refd = matches!(self.shape[fr as usize], Some(Shape::Ref(..)));

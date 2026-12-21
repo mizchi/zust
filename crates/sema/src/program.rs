@@ -117,6 +117,16 @@ impl FnSig {
     /// comparable_method_regions, with bounds among the method's own lifetimes and 'static allowed (`fn foo<'a:
     /// 'static>`), which make those lifetimes early-bound; the result's regions too unless `ret` is false
     pub fn comparable_method_regions_bounded(&self, ret: bool) -> bool {
+        self.comparable_regions(ret, false)
+    }
+
+    /// comparable_method_regions, with `T: 'static` bounds allowed (`impl<F, Fut> Handler<((),)> for F where F:
+    /// FnOnce() -> Fut + Clone + 'static`): they say nothing of what the types are
+    pub fn comparable_method_regions_static_types(&self) -> bool {
+        self.regions.as_deref().is_none_or(|r| r.outlives.is_empty()) && self.comparable_regions(true, true)
+    }
+
+    fn comparable_regions(&self, ret: bool, static_types: bool) -> bool {
         self.regions.as_deref().is_none_or(|r| {
             let region = |c: u8| {
                 matches!(c, R_STATIC | R_ELIDED | R_ELIDED_ADT | R_DYN_DEFAULT)
@@ -125,7 +135,7 @@ impl FnSig {
             let own = |c: u8| c >= r.outer && (c as usize) < r.lts.len();
             let slots = if ret { usize::MAX } else { self.params.len() };
             r.outlives.iter().all(|&(a, b)| own(a) && (own(b) || b == R_STATIC))
-                && r.ty_outlives.is_empty()
+                && r.ty_outlives.iter().all(|&(_, code)| static_types && code == R_STATIC)
                 && r.slots.iter().take(slots).all(|codes| {
                 let mut codes = codes.as_slice();
                 while let Some((&code, rest)) = codes.split_first() {
@@ -21113,6 +21123,13 @@ impl Program {
                 self.solve_self_fn_bound(a, t, &mut sol);
                 self.solve_param_fn_bounds(a, &mut sol);
                 sol.iter().copied().collect()
+            });
+            // (a value that names none of the parameters the head leaves to the where clauses: that value, whatever
+            // they are, `type Future = Pin<Box<dyn Future<Output = String>>>` of `impl<F, Fut, Res, S> Handler<((),), S>
+            // for F where F: FnOnce() -> Fut, Fut: Future<Output = Res>` given a closure)
+            let full = full.or_else(|| {
+                sol.iter().enumerate().all(|(i, s)| s.is_some() || !self.names_param(a.value, i as u8))
+                    .then(|| sol.iter().map(|s| s.unwrap_or(Ty::Unit)).collect())
             });
             let Some(full) = full else {
                 // Matching the trait reference can leave impl parameters to its where-clause equalities.
