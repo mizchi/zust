@@ -10580,6 +10580,12 @@ impl Inf<'_> {
             "len" => self.known(Ty::Usize),
             // (a number's `into()`: the type its uses ask for, `let s = x.into(); .. (s, n)` as an i32 (miniz_oxide))
             "into" if args.is_empty() => self.var(),
+            // (a number's, bool's or char's `to_owned()`: std's `impl<T: Clone> ToOwned for T` at the receiver less one
+            // reference, the value itself (`|y: &u8| y.to_owned()` returns a u8), or the `&u8` of an `&&u8`)
+            "to_owned" if avs.is_empty() => match self.resolve(r) {
+                Some(Ty::Ref(_, inner @ Ty::Ref(..))) => self.known(*inner),
+                _ => rv,
+            },
             _ => self.known(Ty::Bool),
         }
     }

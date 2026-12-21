@@ -25325,3 +25325,26 @@ fn part247_std_conversions_joins_paths_cursors_and_ranges() {
         ("use std::borrow::Borrow;\nuse std::collections::BTreeMap;\n#[derive(PartialEq, Eq, PartialOrd, Ord)]\nstruct Key(&'static str);\nimpl<'a, T: ?Sized> Borrow<&'a T> for Key {\n    fn borrow(&self) -> &&'a T { unimplemented!() }\n}\nfn f(m: &BTreeMap<Key, u8>) -> usize { m.range::<&str, _>(\"a\"..\"c\").count() }\n", None, None),
     ]);
 }
+
+#[test]
+fn part248_std_projections_and_slice_bounds() {
+    // (std's impls that a generic fn's bounds reach: bool's FromStr in a `T: FromStr` parse, `T::Owned` of std's ToOwned
+    // impls, a scalar's `to_owned()` in a closure, and the element type of an array or a `vec!` of literals that
+    // `AsRef<[u8]>`, `AsMut<[u16]>`, `Borrow<[u32]>` or `Into<Vec<u8>>` gives; and part 247's join of slices in a program
+    // that names no Vec, each as rustc 1.97 in both editions)
+    part118_cases(&[
+        // (k1: a `Vec<bool>` of a generic parse)
+        ("use std::str::FromStr;\nfn parse_all<T: FromStr>(s: &str) -> Result<Vec<T>, T::Err> { s.split(',').map(|x| x.parse()).collect() }\nfn f() -> usize { let c: Result<Vec<bool>, _> = parse_all(\"true,false\"); c.map_or(0, |v| v.len()) }\n", None, None),
+        // (k2: `T::Owned` at `[u8]`, a `Vec<u8>`, and at u8, the u8 itself)
+        ("fn owned_all<T: ToOwned + ?Sized>(v: &[&T]) -> Vec<T::Owned> { v.iter().map(|x| (*x).to_owned()).collect() }\nfn f() -> usize { let a: Vec<Vec<u8>> = owned_all::<[u8]>(&[&[1, 2][..]]); let b: Vec<u8> = owned_all(&[&4u8]); a.len() + b.len() }\n", None, None),
+        // (k3: a closure's `y.to_owned()` of a `&u8` or a `&char`, the value)
+        ("fn f(v: &[u8], c: &[char]) -> (Vec<u8>, Vec<char>) { let g = |y: &u8| y.to_owned(); let h = |y: &char| y.to_owned(); (v.iter().map(g).collect(), c.iter().map(h).collect()) }\n", None, None),
+        // (k4, k5: literals in an array or a `vec!` of the bound's element type, which 200, 250 and 300 fit)
+        ("fn largest(b: impl AsRef<[u8]>) -> u8 { b.as_ref().iter().copied().max().unwrap_or(0) }\nfn set_first<B: AsMut<[u16]>>(mut b: B) -> u16 { b.as_mut()[0] = 300; b.as_mut()[0] }\nfn f() -> u8 { largest(vec![1, 200]).max(largest([2, 250])).max(set_first([1, 2]) as u8) }\n", None, None),
+        ("use std::borrow::Borrow;\nfn to_vec(b: impl Into<Vec<u8>>) -> Vec<u8> { b.into() }\nfn sum(b: impl Borrow<[u32]>) -> u32 { b.borrow().iter().sum() }\nfn f() -> usize { to_vec([200, 1]).len() + to_vec(vec![255]).len() + sum([1, 300]) as usize }\n", None, None),
+        // (k6: the join of slices in a program that writes no name of a growable array)
+        ("fn f(s: &[&[u8]]) -> usize { s.join(&0u8).len() + s.join(&b\"--\"[..]).len() }\n", None, None),
+        // (k7: a literal that the bound's element type does not hold, rustc's lint at the literal)
+        ("fn largest(b: impl AsRef<[u8]>) -> u8 { b.as_ref().iter().copied().max().unwrap_or(0) }\nfn f() -> u8 {\n    largest(vec![1, 300])\n}\n", Some((3, "literal out of range for `u8`")), Some((3, "literal out of range for `u8`"))),
+    ]);
+}

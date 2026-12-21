@@ -15054,7 +15054,10 @@ impl<T> Rc<T> {
         unsafe { Pin::new_unchecked(Rc::new(v)) }
     }
     pub fn new(v: T) -> Rc<T> {
-        let b = unsafe { __exr_malloc(core::mem::size_of::<__RcBox<T>>()) } as *mut __RcBox<T>;
+        // (malloc's blocks are aligned to 16: aligned_alloc past that, so the value lands at its alignment, as
+        // __rc_new_box's, `Rc::new(x)` of a `#[repr(align(4096))]` x)
+        let (size, align) = (core::mem::size_of::<__RcBox<T>>(), core::mem::align_of::<__RcBox<T>>());
+        let b = unsafe { if align <= 16 { __exr_malloc(size) } else { __exr_aligned_alloc(align, (size + align - 1) & !(align - 1)) } } as *mut __RcBox<T>;
         unsafe {
             b.write(__RcBox { strong: 1, weak: 1, val: v });
         }
@@ -15284,7 +15287,10 @@ impl<T> Arc<T> {
         unsafe { Pin::new_unchecked(Arc::new(v)) }
     }
     pub fn new(v: T) -> Arc<T> {
-        let b = unsafe { __exr_malloc(core::mem::size_of::<__RcBox<T>>()) } as *mut __RcBox<T>;
+        // (malloc's blocks are aligned to 16: aligned_alloc past that, so the value lands at its alignment, as
+        // __rc_new_box's, `Rc::new(x)` of a `#[repr(align(4096))]` x)
+        let (size, align) = (core::mem::size_of::<__RcBox<T>>(), core::mem::align_of::<__RcBox<T>>());
+        let b = unsafe { if align <= 16 { __exr_malloc(size) } else { __exr_aligned_alloc(align, (size + align - 1) & !(align - 1)) } } as *mut __RcBox<T>;
         unsafe {
             b.write(__RcBox { strong: 1, weak: 1, val: v });
         }

@@ -9603,6 +9603,8 @@ impl Program {
                     Ty::Ref(false, Ty::Str) => Some("Vec<u8>".to_string()),
                     // (`From<&[T]>` / `From<&[T; N]>` ask `T: Clone`)
                     Ty::Ref(_, Ty::Slice(e) | Ty::Array(e, _)) if self.implements(**e, "Clone") => Some(format!("Vec<{}>", self.tn(**e))),
+                    // (and `From<[T; N]>`, by value, which moves the elements)
+                    Ty::Array(e, _) => Some(format!("Vec<{}>", self.tn(*e))),
                     Ty::Struct(sid) if self.structs[self.base_of(sid) as usize].name == "String" => Some("Vec<u8>".to_string()),
                     _ => None,
                 };
@@ -21933,6 +21935,14 @@ impl Program {
             ("Item" | "IntoIter", t) => self.std_into_iter_assoc(t, name),
             // The built-in str::to_owned produces the prelude's String.
             ("Owned", Ty::Str) => self.struct_index.get("String").copied().map(Ty::Struct),
+            // (and a slice's, a Vec; std's `impl<T: Clone> ToOwned for T` gives a sized Clone type itself: `Vec<T::Owned>`
+            // of a `T: ToOwned + ?Sized` at `[u8]`, u8 or String)
+            ("Owned", Ty::Slice(element)) if !self.user_traits.contains("ToOwned") => {
+                let &base = self.struct_index.get("Vec")?;
+                self.instantiate(base, vec![*element]).ok().map(Ty::Struct)
+            }
+            ("Owned", t) if !self.user_traits.contains("ToOwned") && !matches!(t, Ty::Dyn(_) | Ty::Param(_) | Ty::Assoc(_))
+                && !self.has_param(t) && self.evaluate(t, "Clone") == Certainty::Yes => Some(t),
             // (`<String as Deref>::Target` is str, `<Vec<T> as Deref>::Target` is [T]: their Deref is the compiler's)
             ("Target", Ty::Struct(sid)) if self.structs[sid as usize].name == "String" && self.structs[sid as usize].base.is_none() => Some(Ty::Str),
             ("Target", Ty::Struct(sid)) if self.structs[self.base_of(sid) as usize].name == "Vec" => self.structs[sid as usize].args.first().map(|&e| Ty::Slice(intern(e))),
