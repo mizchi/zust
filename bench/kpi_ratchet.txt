@@ -22,9 +22,9 @@ rw errors edit-type	257.589	0.5	01f4c140
 rw derive no-op	7.274	2	01f4c140
 rw derive edit-app	6966.349	0.5	01f4c140
 rw derive edit-type	1884.095	0.5	01f4c140
-rw async no-op	17.983	2	f70ba546
-rw async edit-app	3972.191	0.5	a6928188
+rw async no-op	14.467	2	01f4c140
+rw async edit-app	3524.291	0.5	01f4c140
 rw async edit-type	1869.313	0.5	a6928188
-rw service no-op	32.025	2	f70ba546
-rw service edit-app	6717.758	0.5	724f2131
+rw service no-op	24.664	2	01f4c140
+rw service edit-app	6117.322	0.5	01f4c140
 rw service edit-type	2669.663	0.5	f70ba546
