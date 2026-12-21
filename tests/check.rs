@@ -14309,3 +14309,54 @@ fn pattern_type_context_and_range_endpoint_lints() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn lexical_scopes_and_macro_generated_module_roots() {
+    let check = |src: &str| Session::new(Options { edition: 2018, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("fn f<T>() {\nuse T as _; } fn main() {}", "imports cannot refer"),
+        ("struct S; impl S { fn f(self) {\nlet self = S; } } fn main() {}", "found local variable"),
+        ("fn f() { 'outside: loop { fn g() { loop {\nbreak 'outside; } } } } fn main() {}", "unreachable label"),
+        ("fn f() { fn outer() {} mod m { fn inner() {\nouter(); } } } fn main() {}", "cannot find function"),
+        ("fn main() { const {\n#![path = absent!()] } }", "cannot find macro"),
+        ("\nuse std::absent::{a,b}; fn main() {}", "unresolved import"),
+        ("macro_rules! m { () => { mod std { pub struct io; } } }\nuse std::io;\nm!(); fn main() {}", "ambiguous"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "use std::io; mod std { pub struct io; } fn main() {}",
+        "fn f() { fn g() {} mod m { fn h() {} } g() } fn main() {}",
+        "fn main() { 'outer: loop { loop { break 'outer; } } }",
+        "use std::collections::{BTreeMap,HashSet}; fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
+
+#[test]
+fn lint_levels_use_effective_visibility_and_the_written_argument() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("#![deny(let_underscore_drop)] async fn f() {}\nfn main() { let _ = f(); }", "non-binding let"),
+        ("#![deny(named_arguments_used_positionally)]\nfn main() { println!(\"{:?}\", thing=3); }", "not used by name"),
+        ("use std::mem::offset_of; struct S { v: [i32] }\nfn main() { offset_of!(S,v); }", "size for values"),
+        ("#![deny(dead_code)] fn main() { let _ = m::S { x: 0 }; }\nmod m { pub struct S { pub x: u8 } }", "never read"),
+        ("#![deny(dead_code)] fn main() {}\nmod m { pub fn main() {} }", "never used"),
+        ("#![crate_type=\"lib\"]\nthread_local! { #[rustc_align_static(16)] static X: u8 = 0; }", "experimental"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "#![deny(let_underscore_drop)] fn main() { let _ = 123; }",
+        "#![deny(named_arguments_used_positionally)] fn main() { println!(\"{thing:?}\", thing=3); }",
+        "#![deny(dead_code)] fn main() { let s = m::S { x: 0 }; let _ = s.x; } mod m { pub struct S { pub x: u8 } }",
+        "#![deny(dead_code)] fn main() { f(); } fn f() { g(); } fn g() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
