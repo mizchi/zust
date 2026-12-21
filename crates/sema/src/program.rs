@@ -27591,6 +27591,22 @@ impl Program {
                     Some(None) => self.imported_variant_among(n),
                     v => v.copied().flatten(),
                 };
+                // (a variant of an enum of the crate's own, in a program with modules: a name in scope only where a `use`
+                // brings it in, `use Lanes::*;` / `use Lanes::D;` (a block's own import is qualified before hoisting).
+                // Without one, `let D = ..` binds, as rustc resolves it (curve25519-dalek's ristretto/elligator.rs beside
+                // the avx2 backend's `enum Lanes { C, D, .. }`))
+                if self.has_mods
+                    && let Some((sid, _)) = v
+                    && let Some(&item) = self.struct_item.get(sid as usize)
+                    && item < self.prelude_from
+                    && self.item_crate.get(item as usize).is_none_or(|&c| c == u32::MAX - 1)
+                {
+                    let en = &self.structs[sid as usize].name;
+                    let named = |o: &str| en == o || en.strip_suffix(o).is_some_and(|p| p.ends_with("__"));
+                    if !self.use_leaves.iter().any(|(o, m)| (m == "*" || m == n) && named(o)) {
+                        return None;
+                    }
+                }
                 let unit = v.is_some_and(|(sid, vi)| self.structs[sid as usize].variants[vi].fields.is_empty());
                 let named = |id: u32| {
                     let sd = &self.structs[id as usize];

@@ -29331,13 +29331,29 @@ impl<H> BuildHasherDefault<H> {
     pub fn new() -> BuildHasherDefault<H> {
         BuildHasherDefault { _h: PhantomData }
     }
-    pub fn default() -> BuildHasherDefault<H> {
-        BuildHasherDefault { _h: PhantomData }
-    }
-    pub fn clone(&self) -> BuildHasherDefault<H> {
+}
+
+// (std's, with no bound on H: a `S: Default` / `S: Clone` bound holds of it (gimli's
+// `IndexSet::<T, BuildHasherDefault<FnvHasher>>::default()`))
+impl<H> Default for BuildHasherDefault<H> {
+    fn default() -> BuildHasherDefault<H> {
         BuildHasherDefault { _h: PhantomData }
     }
 }
+
+impl<H> Clone for BuildHasherDefault<H> {
+    fn clone(&self) -> BuildHasherDefault<H> {
+        BuildHasherDefault { _h: PhantomData }
+    }
+}
+
+impl<H> PartialEq for BuildHasherDefault<H> {
+    fn eq(&self, _other: &BuildHasherDefault<H>) -> bool {
+        true
+    }
+}
+
+impl<H> Eq for BuildHasherDefault<H> {}
 
 
 impl<H> Debug for BuildHasherDefault<H> {

@@ -5979,6 +5979,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     // (NonNull's own PartialOrd / Ord, for its `cmp` / `partial_cmp` called by name)
                     && !(matches!(name.as_deref(), Some("cmp" | "partial_cmp")) && need.contains("NonNull"))
                     && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop"))
+                    // (BuildHasherDefault's Default / Clone / PartialEq impls, std's: a bound of them holds of it)
+                    && !(matches!(name.as_deref(), Some("clone" | "default" | "eq")) && need.contains("BuildHasherDefault"))
                     && !(name.as_deref() == Some("default") && (default_exc || need.contains("__range_default")))
                 {
                     continue;

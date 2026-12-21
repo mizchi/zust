@@ -4459,6 +4459,14 @@ impl Cx<'_> {
                             return self.call_fn(id, None, &args, None, Some(t), SP);
                         }
                     }
+                    // (into a SIMD vector by the program's impl, `impl From<u32x8> for __m256i` of curve25519-dalek's
+                    // packed_simd, where an intrinsic's parameter takes `x.into()`: that `from`, of the impls for the
+                    // vector the one the receiver fits)
+                    Some(t @ Ty::Vec(_)) if rt.is_some_and(|r| r != t) && let Some(id) = self.prog.prim_method(t, "from") => {
+                        let args: [&Expr; 1] = [recv];
+                        let id = self.pick_overload(id, None, &args, Some(t));
+                        return self.call_fn(id, None, &args, None, Some(t), SP);
+                    }
                     Some(t) if t.is_int() || t.is_float() || t == Ty::Char && rt == Some(Ty::U8)
                         || t == Ty::Bool && !self.prog.prim_from_is_std("bool") => {
                         // (a value of a type of the program's, `impl From<J> for f64`: that `from`; a number's is the
@@ -12173,6 +12181,15 @@ impl Cx<'_> {
                 && cs.params.len() == tys.len()
                 && cs.params.iter().zip(tys).all(|(&p, &t)| self.prog.match_ty(p, t, &mut vec![None; cs.generics.len()]))
         };
+        // (an inherent fn that fits before a trait impl's, as rustc resolves the path: `map(Vec::as_slice)` with gimli's
+        // `impl<T> ArrayLike for Vec<T> { fn as_slice(storage: &Self::Storage) }` indexed first)
+        let inherent = |c: u32| {
+            let cs = &self.prog.sigs[c as usize];
+            cs.impl_trait.is_none() && cs.trait_of.is_none()
+        };
+        if !inherent(id) && let Some(c) = cands.iter().copied().find(|&c| c != id && inherent(c) && fits(c)) {
+            return c;
+        }
         if fits(id) {
             return id;
         }

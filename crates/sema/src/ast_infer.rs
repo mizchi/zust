@@ -4438,8 +4438,10 @@ impl Inf<'_> {
                     _ => None,
                 };
                 if let Some((id, recv)) = found {
+                    // (also of a reference's impls, `impl Add<&B> for &A` beside `impl Add<&A> for &A`: curve25519-dalek's
+                    // `&EdwardsPoint + &AffineNielsPoint`, whose Output is another type)
                     let id = match lt {
-                        Some(Ty::Struct(_)) => self.pick_binop_overload(id, lt, r),
+                        Some(Ty::Struct(_) | Ty::Ref(_, Ty::Struct(_))) => self.pick_binop_overload(id, lt, r),
                         _ => id,
                     };
                     return self.apply_recv(Some(id), vec![r], recv);
@@ -5020,6 +5022,21 @@ impl Inf<'_> {
                 } else {
                     if !self.sums.is_empty() && matches!(op.as_str(), "-" | "!") && self.unary_sum.is_none() && self.open_sum(v) {
                         self.unary_sum(v, x);
+                    }
+                    // (`-&p` of `impl Neg for &FieldElement51`, `-s` of `impl Neg for S`: the impl's Output, as for a binary
+                    // operator's, not the operand's type (curve25519-dalek's `&(-&constants::EDWARDS_D) * &u1.square()`))
+                    let m = if op == "-" { "neg" } else { "not" };
+                    let found = match self.resolve(v) {
+                        Some(Ty::Struct(sid)) => self.prog.method(sid, m),
+                        Some(Ty::Ref(_, Ty::Struct(sid))) => self.prog.method(*sid, &format!("__ref_{m}")),
+                        _ => None,
+                    };
+                    let of_trait = |id: u32| {
+                        let tr = if m == "neg" { "Neg" } else { "Not" };
+                        self.prog.sigs[id as usize].impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some(tr))
+                    };
+                    if let Some(id) = found.filter(|&id| of_trait(id)) {
+                        return self.apply_recv(Some(id), vec![], v);
                     }
                     // `-&x` / `!&b`: 数値・bool への参照は中身の型 (impl Neg for &i32)
                     let r = self.find(v);
@@ -6791,6 +6808,18 @@ impl Inf<'_> {
                     && args.len() == 1
                     && !self.prog.struct_index.contains_key("Box") => None,
             Expr::Path(None, p) => self.fn_by(p),
+            // (`<E>::identity()`, a qualified self type without a trait: `E::identity()`'s fn (curve25519-dalek's
+            // `&<EdwardsPoint>::identity() + &table.select(x)`, whose operator impl is picked by the operands' types))
+            Expr::Path(Some(q), p)
+                if let [member] = p.segs.as_slice()
+                    && let crate::parse::Ty::Path(None, owner) = &**q
+                    && !owner.segs.is_empty()
+                    && owner.segs.iter().all(|s| s.args.is_empty()) =>
+            {
+                let mut full = owner.clone();
+                full.segs.push(member.clone());
+                self.fn_by(&full)
+            }
             _ => None,
         };
         if callee.is_none()

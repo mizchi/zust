@@ -619,6 +619,31 @@ impl Cx<'_> {
                 return self.call_fn(id, Some((fat, st)), &args, tf, result, SP).map(Some);
             }
         }
+        // (`b.hash(state)` of a `Box<str>` / `Box<[T]>`, also a derived Hash's of its field (gimli's `Operation::
+        // ImplicitValue(Box<[u8]>)`) and a generic body's: std's `impl Hash for Box<T>` hashes the referent, as
+        // `(&**b).hash(state)`)
+        if name == "hash" && mc_tf.is_empty() && mc_args.len() == 1
+            && let Ty::Box(target @ (Ty::Str | Ty::Slice(_))) = rt
+            && let Some(id) = self.prog.trait_fn_for("Hash", "hash", *target)
+        {
+            let mut refs = 0;
+            let mut t = self.peek(mc_recv);
+            while let Some(Ty::Ref(_, i)) = t {
+                refs += 1;
+                t = Some(*i);
+            }
+            let mut inner = Expr::Paren(Box::new(Expr::clone(mc_recv)));
+            for _ in 0..=refs {
+                inner = Expr::Unary("*".into(), Box::new(inner), crate::parse::Span::default());
+            }
+            let receiver = self.keep_expr(Expr::Ref(false, Box::new(inner)));
+            let (v, t) = self.expr(receiver, None)?;
+            let Some(v) = v else { return Ok(Some((None, Ty::Never))) };
+            // (a value of an unsized type is its reference)
+            let t = if matches!(t, Ty::Str | Ty::Slice(_)) { Ty::Ref(false, intern(t)) } else { t };
+            let args: Vec<&Expr> = mc_args.iter().collect();
+            return self.call_fn(id, Some((v, t)), &args, None, None, SP).map(Some);
+        }
         // (`p.hash(state)` of a raw pointer or a fn pointer, also a derived Hash's of its field: std's impls, which write
         // its address (and a fat one's metadata) by the hasher's `write_usize`. It was "no method `hash` on type `fn()`")
         if name == "hash" && matches!(rt, Ty::Ptr(..) | Ty::Fn(_)) && mc_tf.is_empty() && mc_args.len() == 1

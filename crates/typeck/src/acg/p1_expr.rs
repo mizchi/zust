@@ -3036,6 +3036,22 @@ impl Cx<'_> {
                     self.same(SP, t, to)?;
                     return Ok((v, t));
                 }
+                // (`m as &T` of an `m: &mut T`: a coercion cast, a shared reborrow `&*m` as the coercion makes, which
+                // leaves m usable after it (curve25519-dalek's `(self as &EdwardsPoint) + rhs` in `add_assign`,
+                // subtle's `self as &T`))
+                if let Ty::Ref(false, b) = to
+                    && let Some(Ty::Ref(true, a)) = self.peek(x)
+                    && a == b
+                {
+                    if tc {
+                        return err(SP, format!("trivial cast: `{}` as `{}`", self.prog.tn(Ty::Ref(true, a)), self.prog.tn(to)));
+                    }
+                    let sp = crate::parse::Span::default();
+                    let reborrow = self.keep_expr(Expr::Ref(false, Box::new(Expr::Unary("*".into(), Box::new(Expr::Paren(Box::new(Expr::clone(x)))), sp))));
+                    let (v, t) = self.expr(reborrow, Some(to))?;
+                    self.same(SP, t, to)?;
+                    return Ok((v, to));
+                }
                 // (`&s as *const dyn Tr`: the unsizing coercion to `&dyn Tr`, whose fat value the raw pointer shares)
                 if let Ty::Ptr(pm, d @ Ty::Dyn(_)) = to {
                     if let Some(Ty::Ref(m, inner)) = self.peek(x) {

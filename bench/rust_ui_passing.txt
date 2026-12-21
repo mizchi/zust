@@ -8133,6 +8133,7 @@ compile-fail	resolve/issue-111312.rs
 compile-fail	resolve/issue-111727.rs
 compile-fail	resolve/issue-112472-multi-generics-suggestion.rs
 check-pass	resolve/issue-114433-invalid-unused-qualifications-suggestion.rs
+compile-fail	resolve/issue-116164.rs
 compile-fail	resolve/issue-117920.rs
 compile-fail	resolve/issue-118295.rs
 compile-fail	resolve/issue-120559.rs

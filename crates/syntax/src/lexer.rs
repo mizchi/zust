@@ -9527,6 +9527,9 @@ fn rename_module_collisions_pass(
     // A variant's owner can itself be a type import, including a subsequent use or a re-export.
     let mut pending_variants = vec![];
     let mut unchanged_block_imports = Vec::new();
+    // (a module's `use super::Item;` of a type it names as it is, (scope, name) -> the type's module: no import is
+    //  added for it, and a block's `use Item::{Literal, Space};` there goes through it to the enum)
+    let mut plain_type_imports: LMap<(usize, Vec<u8>), usize> = LMap::default();
     let mut direct_std_module_imports = Vec::new();
     let mut block_globs: LMap<(usize, usize, usize), Vec<usize>> = LMap::default();
     let final_globs = globs.clone();
@@ -10022,6 +10025,8 @@ fn rename_module_collisions_pass(
                 {
                     // A same-named re-export still defines a binding that another import can name.
                     add(local, name[0].clone(), ns);
+                } else if in_block.is_none() && local == name[0] && ns & NS_TYPE != 0 && !variant_names.is_empty() {
+                    plain_type_imports.insert((sc, local.clone()), m);
                 }
             }
         }
@@ -10114,7 +10119,9 @@ fn rename_module_collisions_pass(
                     let mut block = block_of[k];
                     loop {
                         if block == module_brace(sc) || block == usize::MAX {
-                            break module_owner(sc).or_else(|| module_owner(crate_root(sc)));
+                            break module_owner(sc)
+                                .or_else(|| plain_type_imports.get(&(sc, en.clone())).and_then(|&m| imported(renamed_in(m, en).unwrap_or_else(|| en.clone()))))
+                                .or_else(|| module_owner(crate_root(sc)));
                         }
                         if let Some(variants) = enum_variants.get(&(block, en.clone())) {
                             break Some((en.clone(), false, variants));
