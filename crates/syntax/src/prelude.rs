@@ -5873,7 +5873,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let mut thread_text: Option<bool> = None;
     // (the text the gates of the prelude's methods of common names look for, below: `Option<`, `IntoIter`, a `&mut
     // str`, `CString`, `Weak`, std::path::absolute's path. Each looked for once)
-    let mut member_text: [Option<bool>; 6] = [None; 6];
+    let mut member_text: [Option<bool>; 7] = [None; 7];
     let mut env_text: Option<bool> = None;
     let mut layout_text: Option<bool> = None;
     // Whether the program names the Rc accessors or the Rc and Arc copy-on-write method.
@@ -6295,7 +6295,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             // (and CString's and the Weaks' `into_raw` / `from_raw`: only for a program that names the type. A prelude
             // type's method `into_raw` changes what `f.into_raw()` of a generic `F: UnsafeFutureObj` resolves to
             // (futures-task's LocalFutureObj::new), and every program with a `fmt` takes CString)
-            if let (ItemKind::ImplMember(h), Some(n @ ("as_slice" | "as_mut_slice" | "get_mut" | "get_ref" | "into_inner" | "split_at_mut" | "split_at_mut_checked" | "into_raw" | "from_raw"))) = (it.kind, name.as_deref()) {
+            // (and NonNull's `addr`: only for a program that calls a method of that name. Its NonZero takes NonZero's
+            // formatting impls, and with them every integer's Binary / Octal / hex / exp impls, and `addr` is a common
+            // name for a variable (anyhow's `let addr = ..`))
+            if let (ItemKind::ImplMember(h), Some(n @ ("as_slice" | "as_mut_slice" | "get_mut" | "get_ref" | "into_inner" | "split_at_mut" | "split_at_mut_checked" | "into_raw" | "from_raw" | "addr"))) = (it.kind, name.as_deref()) {
                 let h = h as usize;
                 let skip = match n {
                     "as_slice" | "as_mut_slice"
@@ -6317,6 +6320,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                         Some("__RcWeak" | "__ArcWeak") => !*member_text[4].get_or_insert_with(|| sc.has("Weak")),
                         _ => false,
                     },
+                    "addr" if owner(h) == Some("NonNull") => !*member_text[6].get_or_insert_with(|| sc.has(".addr(") || sc.has("::addr(")),
                     _ => false,
                 };
                 if skip {
