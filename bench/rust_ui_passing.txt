@@ -2747,6 +2747,7 @@ compile-fail	contracts/internal_machinery/internal-feature-gating.rs
 compile-fail	coroutine/coroutine-in-orphaned-anon-const.rs
 check-pass	coroutine/issue-53548-1.rs
 check-pass	coroutine/issue-62506-two_awaits.rs
+compile-fail	coroutine/static-closure-unexpanded.rs
 compile-fail	coroutine/unresolved-ct-var.rs
 check-pass	coroutine/witness-ignore-fake-reads.rs
 build-pass	coroutine/yielding-in-match-guards.rs
@@ -2759,6 +2760,7 @@ compile-fail	delegation/ice-line-bounds-issue-148732.rs
 check-pass	deprecation/atomic_initializers.rs
 run-pass	deprecation/deprecated-macro_escape-inner.rs
 run-pass	deprecation/deprecated-macro_escape.rs
+compile-fail	deprecation/deprecation-lint-nested.rs
 compile-fail	deprecation/deprecation-sanity.rs
 check-pass	deprecation/derive_on_deprecated.rs
 check-pass	deprecation/derive_on_deprecated_forbidden.rs
@@ -2766,6 +2768,7 @@ compile-fail	deprecation/invalid-literal.rs
 compile-fail	deprecation/issue-66340-deprecated-attr-non-meta-grammar.rs
 compile-fail	deprecation/issue-84637-deprecated-associated-function.rs
 compile-fail	deprecation/try-macro-suggestion.rs
+compile-fail	deprecation/unit_and_tuple_struct.rs
 check-pass	deref/deref-impl-for-dyn-trait.rs
 run-pass	deref/deref-in-for-loop.rs
 check-pass	deref/deref-mut-method-through-box.rs
@@ -7769,6 +7772,7 @@ compile-fail	parser/unicode-control-doc-comment-issue-153096.rs
 run-pass	parser/unicode-escape-sequences.rs
 run-pass	parser/unicode-multibyte-chars-no-ice.rs
 compile-fail	parser/unicode-quote-chars.rs
+compile-fail	parser/unicode-string-literal-syntax-error-64792.rs
 compile-fail	parser/unmatched-delimiter-at-end-of-file.rs
 compile-fail	parser/unmatched-langle-1.rs
 compile-fail	parser/unmatched-langle-2.rs
@@ -8092,6 +8096,7 @@ compile-fail	privacy/trait-object-method-error.rs
 check-pass	privacy/trait_more_private_than_item.rs
 compile-fail	privacy/union-field-privacy-1.rs
 compile-fail	privacy/union-field-privacy-2.rs
+compile-fail	privacy/unnameable_types.rs
 compile-fail	privacy/unreachable-issue-121455.rs
 compile-fail	privacy/unresolved-trait-impl-item.rs
 check-pass	privacy/use-in-impl-scope-12729.rs
@@ -8154,6 +8159,7 @@ compile-fail	pub/pub-restricted.rs
 compile-fail	query-system/fn-sig-cycle-arity.rs
 compile-fail	query-system/no-query-in-printing-during-query-descr.rs
 compile-fail	query-system/query-cycle-printing-issue-151226.rs
+compile-fail	range/exclusive-range-patterns-2021.rs
 compile-fail	range/impossible_range.rs
 run-pass	range/inclusive-range-in-closure.rs
 compile-fail	range/issue-54505-no-literals.rs
@@ -8846,6 +8852,7 @@ check-pass	rfcs/rfc-2497-if-let-chains/chains-without-let.rs
 compile-fail	rfcs/rfc-2497-if-let-chains/edition-gate.rs
 compile-fail	rfcs/rfc-2497-if-let-chains/ensure-that-let-else-does-not-interact-with-let-chains.rs
 run-pass	rfcs/rfc-2497-if-let-chains/if_let_guard_indirect_let_chains.rs
+compile-fail	rfcs/rfc-2497-if-let-chains/invalid-let-in-a-valid-let-context.rs
 check-pass	rfcs/rfc-2497-if-let-chains/irrefutable-lets.rs
 check-pass	rfcs/rfc-2497-if-let-chains/issue-88498.rs
 check-pass	rfcs/rfc-2497-if-let-chains/issue-90722.rs
@@ -8855,6 +8862,7 @@ run-pass	rfcs/rfc-2497-if-let-chains/protect-precedences.rs
 run-pass	rfcs/rfc-2497-if-let-chains/then-else-blocks.rs
 compile-fail	rfcs/rfc-2528-type-changing-struct-update/issue-92010-trait-bound-not-satisfied.rs
 compile-fail	rfcs/rfc-2565-param-attrs/attr-without-param.rs
+compile-fail	rfcs/rfc-2565-param-attrs/param-attrs-2018.rs
 compile-fail	rfcs/rfc-2565-param-attrs/param-attrs-builtin-attrs.rs
 run-pass	rfcs/rfc-3348-c-string-literals/basic.rs
 compile-fail	rfcs/rfc-3348-c-string-literals/no-nuls.rs
@@ -9475,6 +9483,7 @@ compile-fail	suggestions/fn-needing-specified-return-type-param.rs
 compile-fail	suggestions/fn-or-tuple-struct-with-underscore-args.rs
 compile-fail	suggestions/fn-or-tuple-struct-without-args.rs
 compile-fail	suggestions/fn-to-method-deeply-nested.rs
+compile-fail	suggestions/fn-trait-notation.rs
 compile-fail	suggestions/for-i-in-vec.rs
 compile-fail	suggestions/for-loop-missing-in.rs
 compile-fail	suggestions/for-loop-no-spurious-in-suggestion.rs
@@ -9803,6 +9812,7 @@ run-pass	test-attrs/tests-listing-format-default.rs
 run-pass	test-attrs/tests-listing-format-terse.rs
 check-pass	thread-local/long-docs.rs
 check-pass	thread-local/name-collision.rs
+compile-fail	thread-local/no-unstable.rs
 run-pass	thread-local/thread-local-with-attributes-30756.rs
 run-pass	threads-sendsync/child-outlives-parent.rs
 run-pass	threads-sendsync/clone-with-exterior.rs
@@ -10368,6 +10378,7 @@ compile-fail	transmute/transmute-from-fn-item-types-error.rs
 compile-fail	transmute/transmute-imut-to-mut.rs
 check-pass	transmute/transmute-same-associated-type.rs
 compile-fail	transmute/transmute-type-parameters.rs
+compile-fail	transmute/unnecessary-transmutation.rs
 compile-fail	trimmed-paths/core-unicode.rs
 run-pass	trivial-bounds/trivial-bounds-object.rs
 compile-fail	try-block/try-block-in-edition2015.rs
@@ -10737,6 +10748,7 @@ compile-fail	unboxed-closures/unboxed-closure-feature-gate.rs
 compile-fail	unboxed-closures/unboxed-closure-immutable-capture.rs
 compile-fail	unboxed-closures/unboxed-closure-no-cyclic-sig.rs
 compile-fail	unboxed-closures/unboxed-closure-region.rs
+compile-fail	unboxed-closures/unboxed-closure-sugar-not-used-on-fn.rs
 compile-fail	unboxed-closures/unboxed-closure-sugar-used-on-struct-1.rs
 compile-fail	unboxed-closures/unboxed-closure-sugar-used-on-struct-3.rs
 compile-fail	unboxed-closures/unboxed-closure-sugar-used-on-struct.rs
@@ -10852,6 +10864,7 @@ run-pass	union/union-overwrite.rs
 run-pass	union/union-packed.rs
 compile-fail	union/union-pat-in-param.rs
 run-pass	union/union-pat-refutability.rs
+compile-fail	union/union-repr-c.rs
 compile-fail	union/union-sized-field.rs
 compile-fail	union/union-suggest-field.rs
 run-pass	union/union-trait-impl.rs
@@ -10901,6 +10914,7 @@ run-pass	unsafe/unsafe-pointer-assignability.rs
 compile-fail	unsafe/unsafe-subtyping.rs
 compile-fail	unsafe/unsafe-trait-impl.rs
 check-pass	unsafe/unsafe_op_in_unsafe_fn/edition_2024_default.rs
+compile-fail	unsafe/unsafe_op_in_unsafe_fn/in_2024_compatibility.rs
 compile-fail	unsafe/unsafe_op_in_unsafe_fn/rfc-2585-unsafe_op_in_unsafe_fn.rs
 compile-fail	unsafe/unused-unsafe-in-nested-fn-lint.rs
 compile-fail	unsized-locals/align.rs
