@@ -2057,6 +2057,7 @@ run-pass	const-generics/concrete-const-impl-method.rs
 run-pass	const-generics/const-arg-in-fn.rs
 compile-fail	const-generics/const-arg-type-arg-misordered.rs
 run-pass	const-generics/const-fn-with-const-param.rs
+compile-fail	const-generics/const-generic-default-wont-borrowck.rs
 compile-fail	const-generics/const-generic-function.rs
 check-pass	const-generics/const-param-after-const-literal-arg.rs
 compile-fail	const-generics/const-param-before-other-params.rs
@@ -2121,6 +2122,7 @@ check-pass	const-generics/generic_const_exprs/associated-const.rs
 compile-fail	const-generics/generic_const_exprs/bad-multiply.rs
 compile-fail	const-generics/generic_const_exprs/const-generics-closure.rs
 compile-fail	const-generics/generic_const_exprs/feature-gate-generic_const_exprs.rs
+compile-fail	const-generics/generic_const_exprs/issue-74713.rs
 compile-fail	const-generics/generic_const_parameter_types/bad-param-in-pat.rs
 compile-fail	const-generics/ice-118285-fn-ptr-value.rs
 compile-fail	const-generics/ice-const-generic-function-return-ty.rs
@@ -2194,6 +2196,7 @@ compile-fail	const-generics/min_const_generics/self-ty-in-const-2.rs
 run-pass	const-generics/min_const_generics/type_and_const_defaults.rs
 compile-fail	const-generics/mistyped_const_in_pat.rs
 compile-fail	const-generics/not_wf_param_in_rpitit.rs
+compile-fail	const-generics/outer-lifetime-in-const-generic-default.rs
 compile-fail	const-generics/paren.rs
 compile-fail	const-generics/parent_generics_of_nested_in_default.rs
 compile-fail	const-generics/parser-error-recovery/issue-89013-no-assoc.rs
@@ -2230,6 +2233,7 @@ check-pass	const-generics/unused-const-param.rs
 compile-fail	const-generics/unused-type-param-suggestion.rs
 check-pass	const-generics/unused_braces.rs
 check-pass	const-generics/using-static-as-const-arg.rs
+compile-fail	const-generics/vec-macro-in-static-array.rs
 check-pass	const-generics/where-clauses.rs
 compile-fail	const-generics/wrong-normalization.rs
 compile-fail	const-ptr/out_of_bounds_read.rs
@@ -2333,6 +2337,7 @@ check-pass	consts/const-eval/double_check.rs
 check-pass	consts/const-eval/double_check2.rs
 run-pass	consts/const-eval/enum_discr.rs
 compile-fail	consts/const-eval/field-access-after-const-eval-fail-in-ty.rs
+compile-fail	consts/const-eval/format.rs
 compile-fail	consts/const-eval/generic-slice.rs
 check-pass	consts/const-eval/ice-packed.rs
 compile-fail	consts/const-eval/ice-unhandled-type-122191.rs
@@ -2352,6 +2357,7 @@ run-pass	consts/const-eval/issue-64970.rs
 compile-fail	consts/const-eval/issue-70723.rs
 check-pass	consts/const-eval/issue-70804-fn-subtyping.rs
 build-pass	consts/const-eval/issue-84957-const-str-as-bytes.rs
+compile-fail	consts/const-eval/issue-85907.rs
 compile-fail	consts/const-eval/livedrop.rs
 compile-fail	consts/const-eval/match-test-ptr-null.rs
 compile-fail	consts/const-eval/mod-static-with-const-fn.rs
@@ -2378,6 +2384,8 @@ run-pass	consts/const-eval/strlen.rs
 compile-fail	consts/const-eval/transmute-const-promotion.rs
 compile-fail	consts/const-eval/transmute-const.rs
 compile-fail	consts/const-eval/ub-enum.rs
+compile-fail	consts/const-eval/ub-int-array.rs
+compile-fail	consts/const-eval/ub-upvars.rs
 compile-fail	consts/const-eval/ub-write-through-immutable.rs
 compile-fail	consts/const-eval/union-const-eval-field.rs
 compile-fail	consts/const-eval/union-ice.rs
@@ -2517,6 +2525,8 @@ compile-fail	consts/control-flow/issue-46843.rs
 run-pass	consts/control-flow/short-circuit-let.rs
 run-pass	consts/control-flow/short-circuit.rs
 check-pass	consts/control-flow/single_variant_match_ice.rs
+compile-fail	consts/dangling-alloc-id-ice.rs
+compile-fail	consts/dangling-zst-ice-issue-126393.rs
 compile-fail	consts/dangling_raw_ptr.rs
 run-pass	consts/deref_in_pattern.rs
 compile-fail	consts/do-not-ice-on-field-access-of-err-type.rs

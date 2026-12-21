@@ -2341,6 +2341,14 @@ impl Cx<'_> {
                 if self.prog.panic_handler.is_none() {
                     // Message: a plain string as it is; with a format, formatted first; then panics through a prelude function
                     let args = self.macro_args(p, g)?;
+                    if self.user_code && (self.const_fn || self.const_initializer) {
+                        if args.len() > 1 && !matches!(args.as_slice(), [fmt, _] if str_lit(fmt).as_deref() == Some("{}")) {
+                            return err(p.pos, "cannot call non-const formatting macro in const contexts (E0015)");
+                        }
+                        if let [arg @ Expr::Lit(_, at)] = args.as_slice() && str_lit(arg).is_none() {
+                            return err(*at, "argument to panic!() in a const context must have type &str");
+                        }
+                    }
                     if self.user_code && self.edition() >= 2021 && let Some(arg @ Expr::Lit(_, at)) = args.get(0)
                         && str_lit(arg).is_none()
                     {
