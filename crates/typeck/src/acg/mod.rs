@@ -6095,6 +6095,17 @@ impl Cx<'_> {
                 }
                 Stmt::Let(pat, ann_ty, init, _, let_at) => {
                     let name = pat_name(pat)?;
+                    // The call fixes the arity even when its closure has
+                    // untyped parameters that cannot yet be inferred.
+                    if self.user_code && ann_ty.is_none()
+                        && let Some(Expr::Closure(_, params, _, _, _)) = init
+                        && let Some(Stmt::Expr(Expr::Call(callee, args), _)) = blk.stmts.get(i + 1)
+                        && let Expr::Path(None, path) = &**callee
+                        && ident_of(path) == Some(&name)
+                        && params.len() != args.len()
+                    {
+                        return Err(self.at(path.pos, format!("this function takes {} arguments but {} supplied (E0057)", params.len(), args.len())));
+                    }
                     // Field selection needs a known receiver at the
                     // point of the access. A later assignment may have
                     // supplied a whole-body inference hint too late.

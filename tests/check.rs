@@ -14563,3 +14563,27 @@ fn unsized_results_array_comparisons_and_callable_kinds() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn report_missing_impl_types_and_invalid_calls_at_their_source() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("fn main(){struct X; impl Iterator for X{fn next(&mut self)->Option<u8>{None}}}", "missing: `Item`"),
+        ("fn main(){use std::ops::Deref;struct X;impl Deref for X{fn deref(&self)->i8{0}}}", "missing: `Target`"),
+        ("trait T{type A;} impl T for (){} struct S{a:<() as T>::A} fn main(){}", "missing: `A`"),
+        ("mod m{pub struct S<T>(pub T);} fn main(){m::<u8>::S(0);}", "not allowed on module"),
+        ("fn main(){let f=|_,_|(); f(f);}", "takes 2 arguments"),
+        ("fn main(){main(foo）;}", "unknown start of token"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "mod m{pub struct S<T>(pub T);} fn main(){m::S::<u8>(0);}",
+        "trait Iterator{fn step(&self);} struct S; impl Iterator for S{fn step(&self){}} fn main(){}",
+        "fn main(){let f=|x:u8| x; f(1);}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}

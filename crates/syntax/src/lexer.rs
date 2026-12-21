@@ -391,6 +391,21 @@ pub fn delimiter_error(b: &[u8], toks: &[(u8, usize, usize)]) -> Option<String> 
             }
         }
     }
+    // A Unicode lookalike such as a fullwidth parenthesis can itself be
+    // the cause of the mismatch. Report the earlier invalid token first.
+    if let Some(pos) = mismatch && !b[..pos].is_ascii() {
+        for &(kind, start, end) in toks.iter().take_while(|t| t.1 < pos) {
+            if kind == 0 && !b[start..end].is_ascii()
+                && let Ok(word) = std::str::from_utf8(&b[start..end])
+                && let Some(ch) = crate::parse::invalid_identifier_char(word.trim_start_matches('\u{feff}'))
+            {
+                let offset = start + word.find(ch)?;
+                let line = b[..offset].iter().filter(|&&c| c == b'\n').count() + 1;
+                let col = std::str::from_utf8(&b[..offset]).ok()?.rsplit('\n').next()?.chars().count() + 1;
+                return Some(format!("{line}:{col}: unknown start of token: {ch:?}"));
+            }
+        }
+    }
     mismatch.map(|a| unterminated_literal(b).unwrap_or_else(|| at(a, "mismatched")))
 }
 
