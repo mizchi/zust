@@ -13,6 +13,36 @@ fn denied(src: &str, pos: usize, lint: &str, group: &str) -> bool {
     parens::denied(levels)
 }
 
+/// Do not tokenize a whole crate for an uncommon spelling. These are only
+/// candidate tests. Check word boundaries and token context in the full pass.
+pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> bool {
+    let b = src.as_bytes();
+    let has = |word: &[u8]| memchr::memmem::find(b, word).is_some();
+    let after = |word: &[u8], previous: &str| memchr::memmem::find_iter(b, word).any(|at| {
+        let before = src[..at].trim_end();
+        before.ends_with(previous) || before.ends_with("*/")
+    });
+    if has_await || !src.is_ascii() || attrs && (has(b"keyword_idents") || has(b"_compatibility") || has(b"absolute_paths_not_starting_with_crate")) {
+        return true;
+    }
+    if memchr::memchr(b'y', b).is_some() && (has(b"async") || has(b"try") && memchr::memmem::find_iter(b, b"try")
+        .any(|i| i == 0 || !b[i - 1].is_ascii_alphanumeric()) || memchr::memmem::find_iter(b, b"dyn").any(|i| {
+            src[i + 3..].trim_start().starts_with(['=', ':', ';', '(', '{', '<', ',', ')', '}'])
+        })) {
+        return true;
+    }
+    if edition >= 2024 && memchr::memmem::find_iter(b, b"gen").any(|at| {
+        let id = |ch: u8| ch == b'_' || ch.is_ascii_alphanumeric();
+        (at == 0 || !id(b[at - 1])) && !b.get(at + 3).is_some_and(|&c| id(c))
+    }) {
+        return true;
+    }
+    memchr::memchr_iter(b'_', b).any(|i| src[..i].trim_end().ends_with("mut") && !b.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_'))
+        || memchr::memchr_iter(b'/', b).any(|i| matches!(b.get(i + 1..i + 3), Some(b"//" | b"**" | b"/!" | b"*!")))
+        || after(b"Self", "let") || after(b"super", "let") || after(b"crate", "let")
+        || memchr::memmem::find_iter(b, b"static").any(|i| src[i + 6..].trim_start().starts_with("fn"))
+}
+
 pub(super) fn check(src: &str, edition: u16) -> Option<String> {
     let migration = edition < 2024 && (src.contains("keyword_idents") || src.contains("_compatibility"));
     let paths = edition < 2018 && (src.contains("absolute_paths_not_starting_with_crate") || src.contains("rust_2018_compatibility"));

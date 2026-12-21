@@ -2118,7 +2118,10 @@ impl Session {
         } else {
             src0
         };
+        let has_attrs = memchr::memchr(b'#', src0.as_bytes()).is_some();
+        let has_await = src0.contains("await");
         if (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path) && self.ctx.own_lines == 0
+            && written_syntax::needed(src0, self.edition(), has_attrs, has_await)
             && let Some(e) = written_syntax::check(src0, self.edition())
         {
             return Err(e);
@@ -2141,7 +2144,7 @@ impl Session {
         // (ws_source's word for this source only)
         self.sel.prep.expanded = false;
         let (mut src, mut items, mut user, prelude_line0) = prepared?;
-        if self.checking && src0.contains("macro_rules") {
+        if self.checking && memchr::memchr(b'!', src0.as_bytes()).is_some() && src0.contains("macro_rules") {
             let mut h = KeyHasher::new();
             h.add(src.as_str());
             self.front_key = Some(h.finish());
@@ -2204,9 +2207,12 @@ impl Session {
         // (the configured text's tokens, for the scans of its modules (E0428, E0603, E0432, E0659): read once, where it
         // has a module, a `use` of 2015, whose paths start at the crate root (`use main::bar;`), or a glob import)
         // (or a `use` through the crate root with no module, `use crate::foo::self;`: E0432)
-        let modules = src0.contains("mod ") || self.edition() < 2018 && src0.contains("use ") || src0.contains("::*") || src0.contains("use crate::");
+        let has_use = src0.contains("use");
+        let has_mod = memchr::memmem::find(src0.as_bytes(), b"mod").is_some();
+        let modules = has_mod && src0.contains("mod ") || src0.contains("::*")
+            || has_use && (self.edition() < 2018 && src0.contains("use ") || src0.contains("use crate::"));
         let standalone = self.ctx.deps.is_empty() && self.ctx.externs.is_empty();
-        let aliased_modules = standalone && !modules && src0.contains("use") && src0.match_indices("self").any(|(at, name)| {
+        let aliased_modules = standalone && !modules && has_use && src0.match_indices("self").any(|(at, name)| {
             crate::cfg::trim_trivia(&src0[at + name.len()..]).strip_prefix("as").is_some_and(|tail| {
                 !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_')
             })
@@ -2255,7 +2261,7 @@ impl Session {
         if let Some(e) = item_decl_err(&src, &items[..user_src], self.ctx.deps.is_empty()) {
             return Err(e);
         }
-        if src0.contains("await") {
+        if has_await {
             let user_items = &items[..user_src];
             // (the dependencies' items, as ext_items below has them)
             let ol = self.ctx.own_lines as usize;
@@ -2267,7 +2273,6 @@ impl Session {
         // Preprocessing can reuse a chunk or flatten a module. Resolve crate imports against the
         // whole expanded module tree when this crate can export macros.
         let has_exports = crate::macros::EXPORTED.with(|c| !c.borrow().is_empty());
-        let has_attrs = src0.contains('#');
         let check_exports = has_exports || has_attrs && self.sel.prep.was_incremental() && src0.contains("macro_export");
         let has_binding_lint = has_attrs && src0.contains("bindings_with_variant_name");
         let expanded = if check_exports {
@@ -4160,7 +4165,7 @@ impl Session {
         // For traits of one name in two modules, lookup uses the crate's own source before module flattening.
         // (whether the source has modules: one search, for trait scopes and for has_mods below)
         // (the keyword, not `mode`: a `mod` not after an identifier's letter and followed by a space)
-        let has_mod_word = memchr::memmem::find_iter(src0.as_bytes(), b"mod").any(|i| {
+        let has_mod_word = has_mod && memchr::memmem::find_iter(src0.as_bytes(), b"mod").any(|i| {
             let b = src0.as_bytes();
             (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
                 && b.get(i + 3).is_some_and(u8::is_ascii_whitespace)
@@ -16051,7 +16056,7 @@ const AMBIGUOUS_MAIN: &str = "1:1: `main` is ambiguous (E0659)";
 
 fn has_restricted_visibility(src: &str) -> bool {
     let b = src.as_bytes();
-    src.match_indices("pub").any(|(start, _)| {
+    memchr::memmem::find_iter(b, b"pub").any(|start| {
         let open = skip_space(b, start + 3);
         if b.get(open) != Some(&b'(') {
             return false;
@@ -26528,7 +26533,8 @@ impl Session {
         let mut a = match r {
             Ok(a) => a,
             Err(e) => {
-                let e = diff_marker_first(src, e);
+                let e = crate::lexer::delimiter_error(src.as_bytes(), &crate::lexer::tokenize_shared(src.as_bytes()))
+                    .unwrap_or_else(|| diff_marker_first(src, e));
                 let mut placed = Diagnostic::parse(&e);
                 let d = if self.place_in_expansions(src, std::slice::from_mut(&mut placed), &hoisted_err_holds)[0] {
                     placed
@@ -26590,6 +26596,11 @@ impl Session {
         self.const_lines.clear();
         if errs.is_empty() {
             errs.extend(a.late_err.clone());
+        }
+        // A macro left for body checking may consume an unexpected closer.
+        // Prefer the original lexer's diagnostic without rescanning successful builds.
+        if !errs.is_empty() && let Some(error) = crate::lexer::delimiter_error(src.as_bytes(), &crate::lexer::tokenize_shared(src.as_bytes())) {
+            return vec![Diagnostic::parse(&error)];
         }
         let mut d: Vec<Diagnostic> = errs.iter().map(|e| Diagnostic::parse(e)).collect();
         let placed = self.place_in_expansions(src, &mut d, &|m| acg::borrow_check_error(m) || hoisted_check_err_holds(m));

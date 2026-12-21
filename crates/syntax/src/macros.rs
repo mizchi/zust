@@ -3757,7 +3757,13 @@ fn collect_defs(
                 && (sym(i + 2, b'(') || sym(i + 2, b'[') || sym(i + 2, b'{'))
                 && !macro_arguments_are_code(std_aliases.standard_call(i, tk_str).map_or(tk_str(i), |(_, _, name)| name))
             {
-                i = close[i + 2] + 1;
+                // Do not consume a mismatched closing delimiter as part of an invocation.
+                let open = i + 2;
+                let expected = match b[toks[open].1] { b'(' => b')', b'[' => b']', _ => b'}' };
+                if !sym(close[open], expected) && let Some(e) = crate::lexer::delimiter_error(b, &toks) {
+                    return Err(e);
+                }
+                i = close[open] + 1;
                 continue;
             }
             if !is_def {
