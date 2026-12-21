@@ -2340,7 +2340,27 @@ impl Cx<'_> {
             "panic" | "unreachable" | "todo" | "unimplemented" => {
                 if self.prog.panic_handler.is_none() {
                     // Message: a plain string as it is; with a format, formatted first; then panics through a prelude function
-                    let args = self.macro_args(p, g).unwrap_or_default();
+                    let args = self.macro_args(p, g)?;
+                    if self.user_code && (self.const_fn || self.const_initializer) {
+                        if args.len() > 1 && !matches!(args.as_slice(), [fmt, _] if str_lit(fmt).as_deref() == Some("{}")) {
+                            return err(p.pos, "cannot call non-const formatting macro in const contexts (E0015)");
+                        }
+                        if let [arg @ Expr::Lit(_, at)] = args.as_slice() && str_lit(arg).is_none() {
+                            return err(*at, "argument to panic!() in a const context must have type &str");
+                        }
+                    }
+                    if self.user_code && self.edition() >= 2021 && let Some(arg @ Expr::Lit(_, at)) = args.get(0)
+                        && str_lit(arg).is_none()
+                    {
+                        return err(*at, "format argument must be a string literal");
+                    }
+                    if name == "panic" && let [Expr::Call(f, inputs)] = args.as_slice()
+                        && inputs.is_empty() && let Expr::Path(None, path) = strip_paren(f)
+                        && matches!(path.segs.as_slice(), [.., tr, method] if tr.name == "Default" && tr.args.is_empty() && method.name == "default")
+                        && self.lookup("Default").is_none()
+                    {
+                        return err(path.pos, "type annotations needed for the panic payload (E0283)");
+                    }
                     let head = match name.as_str() {
                         "unreachable" => "internal error: entered unreachable code",
                         "todo" => "not yet implemented",
@@ -2400,6 +2420,11 @@ impl Cx<'_> {
             }
             "assert" | "debug_assert" => {
                 let args = self.macro_args(p, g)?;
+                if self.user_code && self.edition() >= 2021 && let Some(arg @ Expr::Lit(_, at)) = args.get(1)
+                    && str_lit(arg).is_none()
+                {
+                    return err(*at, "format argument must be a string literal");
+                }
                 let Some(c) = args.first() else {
                     return err(SP, "assert! needs a condition");
                 };
@@ -2436,6 +2461,11 @@ impl Cx<'_> {
             }
             "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => {
                 let args = self.macro_args(p, g)?;
+                if self.user_code && self.edition() >= 2021 && let Some(arg @ Expr::Lit(_, at)) = args.get(2)
+                    && str_lit(arg).is_none()
+                {
+                    return err(*at, "format argument must be a string literal");
+                }
                 if args.len() < 2 {
                     return err(SP, format!("{name}! needs two arguments"));
                 }
@@ -4804,7 +4834,7 @@ impl Cx<'_> {
         // A trait's default function item takes Self from the qualified type.
         if alias_owner.is_none() && sig0.trait_of.is_some() && sol.first() == Some(&None) {
             let written_owner = || q.as_deref().and_then(|ty| self.parse_ty(ty).ok());
-            if let Some(t) = owner.or_else(written_owner).or_else(|| self.path_self_ty(p)).filter(|&t| !self.prog.has_param(t)) {
+            if let Some(t) = owner.or_else(written_owner).or_else(|| self.path_owner_ty(p)).filter(|&t| !self.prog.has_param(t)) {
                 sol[0] = Some(t);
             }
         }
@@ -4813,7 +4843,7 @@ impl Cx<'_> {
         if let (Some(st), true) = (sig0.self_ty, sol.iter().any(Option::is_none))
             && alias_owner.is_none()
         {
-            let qt = q.as_deref().and_then(|q| self.parse_ty(q).ok()).or_else(|| self.path_self_ty(p));
+            let qt = q.as_deref().and_then(|q| self.parse_ty(q).ok()).or_else(|| self.path_owner_ty(p));
             if let Some(qt) = qt.filter(|&t| !self.prog.has_param(t)) {
                 self.prog.match_ty(st, qt, &mut sol);
             }

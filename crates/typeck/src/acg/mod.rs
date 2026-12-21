@@ -930,6 +930,7 @@ impl<'p> Cx<'p> {
             once_env: false,
             fake_reads: vec![],
             root: u32::MAX,
+            instance: u32::MAX,
             edition: prog.edition,
             generic_args: vec![],
             gen_params: vec![],
@@ -1436,6 +1437,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.caps = caps;
     cx.fake_reads = prog.closures.get(&body_id).map(|cd| cd.fake_reads.clone()).unwrap_or_default();
     cx.root = root;
+    cx.instance = id;
     cx.concrete_generic_inst = !placeholder && prog.sigs[root as usize].is_generic();
     cx.closure_body = root != body_id;
     // A returned future retains the async closure's capture loans.
@@ -1794,7 +1796,11 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         || e.ends_with(RIGID_NO_BOUND)
         || e.contains(RIGID_UFCS_BOUND);
     // (nor a sum's S nothing gives: the parameters give it nothing either)
-    let sum_ambiguity = |e: &str| e.contains("parameter `S` declared on the method `sum` (E028") || e.contains("parameter `P` declared on the method `product` (E028");
+    // Fresh call parameters with no inputs remain ambiguous under every
+    // substitution for the enclosing impl.
+    let call_ambiguity = |e: &str| e.contains("parameter `S` declared on the method `sum` (E028")
+        || e.contains("parameter `P` declared on the method `product` (E028")
+        || e.contains("type annotations needed for unconstrained associated function parameter `");
     // (a placeholder instance made with `!` for an `impl Trait` result whose hidden type its body does not give
     // (Insts::opaque_unknown): only a method or a name the body does not find, which no result type changes. Not one
     // of `!`, which the result's `!` may be)
@@ -1829,7 +1835,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     {
         return Err(e);
     }
-    if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !non_const_ref_eq(e) && !borrow_error(e) && !closure_kind(e) && !member_capture(e) && !placeholder_mismatch(e, &bound_eqs, &free, &letters) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !sum_ambiguity(e)) {
+    if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !non_const_ref_eq(e) && !borrow_error(e) && !closure_kind(e) && !member_capture(e) && !placeholder_mismatch(e, &bound_eqs, &free, &letters) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !call_ambiguity(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
@@ -2279,6 +2285,49 @@ pub fn pat_mut(p: &Pat) -> Option<bool> {
     }
 }
 
+/// For an unresolved deferred binding, follow assignments between untyped
+/// locals. A cycle containing a Box constructor would require T = Box<T>.
+/// Keep the first equality's span, where the types were constrained.
+#[cold]
+fn recursive_box_assignment<'a>(name: &'a str, statements: &'a [Stmt]) -> Option<Sp> {
+    fn local(e: &Expr) -> Option<&str> {
+        let Expr::Path(None, p) = strip_paren(e) else { return None };
+        ident_of(p)
+    }
+    let mut locals = vec![name];
+    let mut aliases = vec![name];
+    let mut first = None;
+    for stmt in statements {
+        match stmt {
+            Stmt::Let(Pat::Ident(false, _, n, None), None, None, None, _) if !locals.contains(&n.as_str()) => locals.push(n),
+            Stmt::Let(..) => break,
+            Stmt::Expr(Expr::Assign(lhs, rhs, _), _) => {
+                let left = local(lhs)?;
+                let boxed = p2_call::is_box_new(rhs);
+                let right = if boxed {
+                    let Expr::Call(_, args) = strip_paren(rhs) else { return None };
+                    let [inner] = args.as_slice() else { return None };
+                    local(inner)?
+                } else { local(rhs)? };
+                if !locals.contains(&left) || !locals.contains(&right) { return None; }
+                if boxed {
+                    return (aliases.contains(&left) && aliases.contains(&right)).then(|| first.unwrap_or_else(|| expr_start(lhs)));
+                }
+                if aliases.contains(&left) != aliases.contains(&right) {
+                    aliases.push(if aliases.contains(&left) { right } else { left });
+                    first.get_or_insert_with(|| expr_start(lhs));
+                }
+            }
+            Stmt::Expr(Expr::Loop(_, block) | Expr::Block(_, _, block), _) => {
+                if let Some(at) = recursive_box_assignment(name, &block.stmts) { return Some(at); }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+
 pub fn ident_of(p: &Path) -> Option<&str> {
     if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() && p.segs[0].fn_args.is_none() {
         Some(&p.segs[0].name)
@@ -2584,6 +2633,7 @@ pub struct Cx<'p> {
     pub closure_body: bool,
     pub borrowing_closure: Option<u32>,
     pub root: u32,
+    instance: u32,
     edition: u16,
     /// The fn's parameters declared as one of its type parameters (`x: T` / `x: &T`): (name, type parameter)
     pub generic_args: Vec<(String, String)>,
@@ -2941,7 +2991,11 @@ impl Cx<'_> {
     /// `let None = ..` / `let MAX = ..`: an identifier pattern naming a unit variant or a constant
     pub(crate) fn names_variant_or_const(&self, p: &Pat) -> bool {
         let Pat::Ident(false, false, n, None) = p else { return false };
-        if !n.starts_with(|c: char| c.is_uppercase()) || self.lookup(n).is_some() {
+        if !n.starts_with(|c: char| c.is_uppercase()) {
+            return self.user_code && self.prog.lower_consts && !self.prog.has_mods
+                && const_ident_pat(self.prog, p).is_some() && self.lookup(n).is_none();
+        }
+        if self.lookup(n).is_some() {
             return false;
         }
         // (a constant, not a static: module scopes are flattened away, so a static of another module (`mod config {
@@ -5642,6 +5696,18 @@ impl Cx<'_> {
             {
                 return Err(self.at(*at, format!("let bindings cannot shadow {kind} (E0530)")));
             }
+            if let Stmt::Let(_, Some(crate::parse::Ty::Ref(Some(lt), _, _)), Some(init), _, pos) = st
+                && lt == "'static" && self.user_code
+                && let Expr::Ref(_, inner) = strip_paren(init)
+            {
+                let unpromotable = self.const_of(strip_paren(inner)).is_some_and(|index| {
+                    let c = &self.prog.consts[index as usize];
+                    crate::program::const_promotion_contains_cell(self.prog, c)
+                });
+                if unpromotable || crate::program::borrows_new_string(self.prog, strip_paren(init)) {
+                    return Err(self.at(*pos, "temporary value dropped while borrowed (E0716)".to_string()));
+                }
+            }
             if dropck {
                 self.let_dropck(st)?;
             }
@@ -5651,6 +5717,14 @@ impl Cx<'_> {
             match st {
                 // (`let None = x;`: a unit variant or a constant, a pattern to test (E0005), not a new name)
                 Stmt::Let(pat, ann_ty, init, els, let_at) if !is_simple_let(pat) || els.is_some() || self.names_variant_or_const(pat) => {
+                    // Resolve the private Box constructor before checking
+                    // the initializer, which may diverge and have no place.
+                    if let Pat::TupleStruct(path, _) = pat
+                        && path.segs.len() == 1 && path.segs[0].name == "Box"
+                        && !self.prog.struct_index.contains_key("Box") && self.prog.variant_by_name("Box").is_none()
+                    {
+                        return Err(self.at(path.pos, "cannot match against a tuple struct which contains private fields (E0532)".to_string()));
+                    }
                     // 分解する let (`let S { x, y } = s;`): 反駁不能パターンとして束縛だけ行う
                     let Some(init) = init else {
                         // (a pattern that binds no name declares nothing: `let S { field: _, .. };`, libc 0.2's
@@ -5683,6 +5757,7 @@ impl Cx<'_> {
                         }
                         return err(SP, "`let` without initializer is not supported");
                     };
+                    if els.is_some() && ann_ty.is_none() { self.check_slice_conversion(pat, init)?; }
                     // (a Sized error of the annotation stands: `let (a, b): (Vec<str>, u8) = loop {};`)
                     let ann = match ann_ty.as_ref().map(|t| self.parse_let_ty(t, st)) {
                         // (the holes are what inference found, as for a plain `let`: `let (Ok(y) | Err(y)): Result<_, _>
@@ -5745,10 +5820,18 @@ impl Cx<'_> {
                         }
                     }
                     // (E0005: without `else`, the pattern must cover the value's type)
-                    if els.is_none() && self.user_code && !plainly_irrefutable(pat) {
+                    if els.is_none() && self.user_code && (!plainly_irrefutable(pat) || self.names_variant_or_const(pat)) {
                         // (`let false = 22;`: the literal's type first)
                         self.lit_pat_type_check(pat, place.ty())?;
-                        match self.coverage(&[pat], place.ty()) {
+                        // A plain name can denote a lowercase scalar constant
+                        // in this crate. Leave generated prelude bindings alone.
+                        let literal = if plainly_irrefutable(pat) && self.prog.lower_consts
+                            && let Some(name) = const_ident_pat(self.prog, pat)
+                            && let Ok(e @ Expr::Lit(..)) = crate::parse::parse_expr(&self.prog.consts[self.prog.const_index[name] as usize].expr)
+                        {
+                            Some(Pat::Lit(Box::new(e)))
+                        } else { None };
+                        match self.coverage(&[literal.as_ref().unwrap_or(pat)], place.ty()) {
                             Some(Some(w)) => return err(SP, format!("refutable pattern in local binding: `{w}` not covered (E0005)")),
                             Some(None) => {}
                             // (a pattern coverage does not model (`let [Some(x)] = xs;`): tested at run time, a trap where it
@@ -6078,6 +6161,11 @@ impl Cx<'_> {
                     let Some(init) = init else {
                         let ann = ann.filter(|&a| !has_hole(self.prog, a));
                         let Some(ty) = ann.filter(|&t| !self.prog.has_param(t)) else {
+                            if !self.prog.struct_index.contains_key("Box") && !self.prog.aliases.contains_key("Box")
+                                && let Some(at) = recursive_box_assignment(&name, &blk.stmts[i + 1..])
+                            {
+                                return Err(self.at(at, "overflow assigning `Box<_>` to `_` (E0275)".to_string()));
+                            }
                             return err(SP, "cannot infer the type of this `let`; annotate it");
                         };
                         if self.check_unsized_assoc_locals {
@@ -6915,7 +7003,9 @@ impl Cx<'_> {
             }
             // `m::S` (a static in a module): the type of `S`, as `expr` / `place` read it
             Expr::Path(None, p) if p.segs.len() >= 2 && self.static_of(e).is_some() => Some(self.prog.consts[self.static_of(e)? as usize].ty),
-            Expr::Path(None, p) if p.segs.len() == 2 => self.prog.variant_by_p(&PPath::of(p), self.self_sid).map(|v| Ty::Struct(v.0)),
+            // (and a module's, `io::ErrorKind::Interrupted`, which a macro's argument re-read from its text has no
+            // inference record of: an overload of `io::Error::from` is picked by it)
+            Expr::Path(None, p) if p.segs.len() >= 2 => self.prog.variant_by_p(&PPath::of(p), self.self_sid).map(|v| Ty::Struct(v.0)),
             // タプル構造体の構築 `V(1, 2)` (ジェネリックでないもの)
             Expr::Call(f, _)
                 if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 1
@@ -7675,6 +7765,17 @@ impl Cx<'_> {
             return None;
         }
         let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
+        self.parse_ty(&ty).ok().filter(|t| !matches!(t, Ty::Param(_)))
+    }
+
+    /// The type of a path's segments before its last, `m::D::<u8>` of `m::D::<u8>::pos` (path_self_ty, and a module's
+    /// type too, png's `decoder::Decoder::<R>::new`), or None
+    pub fn path_owner_ty(&self, p: &Path) -> Option<Ty> {
+        if p.segs.len() <= 2 {
+            return self.path_self_ty(p);
+        }
+        let segs = p.segs[..p.segs.len() - 1].to_vec();
+        let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: p.global, segs, pos: Default::default() });
         self.parse_ty(&ty).ok().filter(|t| !matches!(t, Ty::Param(_)))
     }
 

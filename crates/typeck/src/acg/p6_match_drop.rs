@@ -437,6 +437,11 @@ impl Cx<'_> {
                     self.non_exhaustive_match = Some(self.at(expr_start(scrut), format!("non-exhaustive patterns: `{w}` not covered (E0004)")));
                 }
             }
+            if (!self.prog.range_gap_lints.is_empty() || !self.prog.range_overlap_lints.is_empty())
+                && let Some((i, msg)) = self.range_endpoint_lint(arms, &pats, place.ty())
+            {
+                return Err(self.at(arms[i].pos, msg.into()));
+            }
             if self.prog.deny_unreachable {
                 if let Some(i) = self.unreachable_arm(arms, &pats, place.ty()) {
                     return Err(self.at(arms[i].pos, "unreachable pattern".into()));
@@ -791,6 +796,25 @@ impl Cx<'_> {
             .map(|(_, loc, ty)| (*loc, *ty)));
     }
 
+    /// A refutable slice pattern can match either a slice or an array.
+    /// Its length does not select a conversion target for `Into::into`.
+    pub(super) fn check_slice_conversion(&self, pat: &Pat, value: &Expr) -> R<()> {
+        if !self.user_code { return Ok(()); }
+        let Pat::Slice(parts) = (match pat { Pat::Ref(_, inner) => &**inner, other => other }) else { return Ok(()) };
+        if !parts.iter().all(|p| matches!(p, Pat::Wild | Pat::Ident(false, _, _, None))) { return Ok(()); }
+        let Expr::MethodCall(receiver, name, types, args, span) = strip_paren(value) else { return Ok(()) };
+        if name == "into" && types.is_empty() && args.is_empty()
+            && !self.prog.user_traits.contains("Into") && self.prog.user_trait_methods(name).is_empty()
+            && let Some(source @ Ty::Struct(sid)) = self.peek(receiver)
+            && self.prog.self_method(sid, name).is_none_or(|id| self.prog.sigs[id as usize].impl_trait.as_deref() == Some("Into")) && !self.prog.has_deref(sid)
+            && self.prog.impl_targs.get("Into").into_iter().flatten().any(|(input, targets, _)|
+                *input == source && matches!(targets.as_slice(), [Ty::Array(..) | Ty::Ref(_, Ty::Array(..) | Ty::Slice(_))]))
+        {
+            return Err(self.at(span.at, "type annotations needed for the target of `into` (E0283)".into()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn if_let(&mut self, i: &Expr, l: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::If(_, then_branch, else_branch) = i else {
             return err(SP, "internal: if_let on a non-if expression");
@@ -798,6 +822,7 @@ impl Cx<'_> {
         let Expr::Let(lpat, lexpr) = l else {
             return err(SP, "internal: if_let without `let`");
         };
+        self.check_slice_conversion(lpat, lexpr)?;
         // (an or-pattern whose alternatives move out of a local's place, `if let (E::A(x, _), _, 0) | (_, x, 1) = p`:
         // the `match` of it, whose arms take each alternative apart (match_), so that only the alternative that matched
         // moves out and names its variant)
@@ -1147,6 +1172,18 @@ impl Cx<'_> {
         };
         let crate::parse::Ty::Path(None, qp) = &**q else { return None };
         let ([ty], Some((item, tr))) = (qp.segs.as_slice(), path.segs.split_last()) else { return None };
+        if !ty.args.is_empty() && self.prog.const_by_last.contains_key(&item.name)
+            && ty.args.iter().any(|a| {
+                let name = match a {
+                    crate::parse::GArg::Ty(crate::parse::Ty::Path(None, p)) => ident_of(p),
+                    crate::parse::GArg::Const(Expr::Path(None, p)) => ident_of(p),
+                    _ => None,
+                };
+                name.is_some_and(|n| self.param_bound_traits(n).is_some())
+            })
+        {
+            return before(qp.pos);
+        }
         if qp.global || !ty.args.is_empty() || !item.args.is_empty() || item.fn_args.is_some() {
             return None;
         }
@@ -1178,6 +1215,9 @@ impl Cx<'_> {
             return Ok(());
         }
         if let Ty::Struct(sid) = self.strip_refs(ty) {
+            if self.strip_refs(ty).is_dst_struct() {
+                return err(SP, format!("cannot use unsized non-slice type `{}` in constant patterns", self.prog.tn(self.strip_refs(ty))));
+            }
             if self.prog.unions.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name) {
                 return err(SP, "cannot use unions in constant patterns".to_string());
             }
@@ -1463,6 +1503,19 @@ impl Cx<'_> {
     }
 
     /// パターンの判定値 (リテラル / 範囲の端) を place の型で作る
+    /// A trait constant of type Self used as a pattern gets its owner
+    /// from the scrutinee. Use the same qualified lookup as an explicit
+    /// `<Type as Trait>::ITEM` and check that the owner round-trips.
+    fn trait_pattern_constant(&self, path: &Path, ty: Ty) -> Option<Expr> {
+        let [tr, item] = path.segs.as_slice() else { return None };
+        if !tr.args.is_empty() || !item.args.is_empty() || !self.prog.user_traits.contains(&tr.name)
+            || !self.prog.trait_const_names.contains(&format!("{}::{}", tr.name, item.name))
+        { return None; }
+        let Expr::Path(Some(owner), _) = crate::parse::parse_expr(&format!("<{} as {}>::{}", self.prog.tn(ty), tr.name, item.name)).ok()? else { return None };
+        if self.parse_ty(&owner).ok()? != ty { return None; }
+        Some(Expr::Path(Some(owner), path.clone()))
+    }
+
     fn pat_const(&mut self, e: &Expr, t: Ty) -> R<Value> {
         // (`i32::MIN..=-1` や const の名前は式として評価する)
         let Expr::Lit(l, _) = e else {
@@ -1479,6 +1532,9 @@ impl Cx<'_> {
                     return Err(self.at(path.pos, "statics cannot be referenced in patterns (E0158)".into()));
                 }
             }
+            let e = if let Expr::Path(None, path) = e && let Some(qualified) = self.trait_pattern_constant(path, t) {
+                self.keep_expr(qualified)
+            } else { e };
             let (v, vt) = self.expr(e, Some(t))?;
             self.same(SP, vt, t)?;
             return v.ok_or_else(|| "range pattern bound has no value".to_string());
@@ -1740,10 +1796,14 @@ impl Cx<'_> {
                 {
                     return Some(t);
                 }
-                // (an enum's variants are not looked into: only the variant the constant holds counts, which is not
-                // evaluated here; a struct's fields all are)
-                let fields: Vec<Ty> = if sd.is_enum { vec![] } else { sd.fields.iter().map(|f| f.1).collect() };
-                fields.into_iter().find_map(|f| self.non_structural(f, depth + 1))
+                // Only the active variant matters. With exactly one
+                // variant its fields are present in every value.
+                let fields = match sd.variants.as_slice() {
+                    [v] => &v.fields,
+                    _ if sd.is_enum => return None,
+                    _ => &sd.fields,
+                };
+                fields.iter().find_map(|f| self.non_structural(f.1, depth + 1))
             }
             _ => None,
         }
@@ -1859,9 +1919,11 @@ impl Cx<'_> {
             Pat::Lit(e) if self.user_code && self.generic_qpath_pat(e).is_some() => {
                 Err(self.at(self.generic_qpath_pat(e).unwrap(), "constant pattern cannot depend on generic parameters (E0158)".to_string()))
             }
-            Pat::Path(path) if self.variant_on(path, p.ty()).is_none() && self.path_const_pat(path) => {
+            Pat::Path(path) if self.variant_on(path, p.ty()).is_none()
+                && (self.path_const_pat(path) || self.trait_pattern_constant(path, p.ty()).is_some()) => {
                 let t = p.ty();
-                let ce = self.keep_expr(Expr::Path(None, path.clone()));
+                let value = self.trait_pattern_constant(path, t).unwrap_or_else(|| Expr::Path(None, path.clone()));
+                let ce = self.keep_expr(value);
                 let (c, ct) = self.expr(ce, Some(t))?;
                 self.same(SP, ct, t)?;
                 self.nan_pattern(t, c)?;
@@ -2986,6 +3048,7 @@ impl Cx<'_> {
                 Ok(())
             }
             Pat::Struct(spath, fps, _) => {
+                self.check_record_name(spath)?;
                 let (p, mode) = self.pat_deref(p, mode);
                 self.rg_pat_align(p.ty());
                 self.rg_pat_lifetimes(spath);

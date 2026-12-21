@@ -339,7 +339,7 @@ impl StructDef {
 
 /// The untyped locals of the blocks being evaluated (Program::eval_block_env): their expressions, and their values
 /// at each type a use wanted (memoized, so a chain `let x1 = x0 & x0; let x2 = x1 & x1; ..` is linear)
-type LazyLocals = (u64, FxMap<u64, (crate::parse::Expr, Vec<(Option<It>, Result<(i128, Option<It>), String>)>, Option<String>, bool)>);
+type LazyLocals = (u64, FxMap<u64, (crate::parse::Expr, Vec<(Option<It>, Result<(i128, Option<It>), String>)>, Option<String>, bool)>, usize);
 // (the third: the error of its untyped value, reported if no use evaluates it: `let _x = 1 / 0;`; the fourth: whether
 // the block refers to it, where it may not be evaluated (an `if` arm not taken))
 
@@ -359,7 +359,7 @@ thread_local! {
 thread_local! {
     // Active only while recovering the source declaration of a failed scalar initializer.
     static CONST_ERROR_ROOT: std::cell::Cell<Option<Option<u32>>> = const { std::cell::Cell::new(None) };
-    static LAZY: std::cell::RefCell<LazyLocals> = std::cell::RefCell::new((0, FxMap::default()));
+    static LAZY: std::cell::RefCell<LazyLocals> = std::cell::RefCell::new((0, FxMap::default(), 0));
     static CONST_LOOP_STEPS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// The instances under construction (base type, type arguments) and the ids reserved for them midway
     static INSTANTIATING: std::cell::RefCell<Vec<((u32, Vec<Ty>), Option<u32>)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1422,6 +1422,8 @@ pub struct Program {
     pub deny_must_use: bool,
     /// The edition (2021 unless given): from 2024, a block's tail's temporaries go away before its locals
     pub edition: u16,
+    /// Crate recursion limit for method receiver adjustments.
+    pub recursion_limit: usize,
     /// The compilation target used for calling conventions and target-specific assembly.
     pub target: crate::target::Target,
     item_editions: Vec<u16>,
@@ -1430,6 +1432,7 @@ pub struct Program {
     pub path_lts: bool,
     /// `#![deny(unused_allocation)]`: `Box::new(x).m()` with m of `&self` on what the box holds is an error
     pub deny_unused_alloc: Vec<LintScope>,
+    pub capture_migration_lints: Vec<LintScope>,
     /// `#![deny(unused_mut)]` (or `unused` / `warnings`), with no `allow` of it anywhere in the source: a `let mut`
     /// that nothing needs mutable is an error (the borrow check finds it)
     pub deny_unused_mut: bool,
@@ -1470,6 +1473,8 @@ pub struct Program {
     pub future_collision_lints: Vec<crate::lexer::UseScope>,
     /// Source scopes for the ptr_to_integer_transmute_in_consts lint.
     pub const_transmute_lints: Vec<LintScope>,
+    pub range_gap_lints: Vec<LintScope>,
+    pub range_overlap_lints: Vec<LintScope>,
     pub future_imports: Vec<crate::lexer::UseScope>,
     /// the program's `#[must_use]` fns (by name), for unused_must_use
     pub must_use_fns: Vec<String>,
@@ -2524,6 +2529,8 @@ pub struct Inst {
     pub once: bool,
     /// Whether bounds were checked with the written types of the arguments.
     checked_explicit: bool,
+    /// First call that queued this body. Older ids only, so following the chain terminates.
+    caller: u32,
 }
 
 /// The instance table. Fn IDs continue after the Program's fns.
@@ -2869,10 +2876,30 @@ impl Insts {
 
     /// Requests an instance (makes it and pushes it on pending if absent). Trait bounds are checked here too
     pub fn request(&mut self, prog: &Program, base: u32, args: Vec<Ty>) -> R<u32> {
+        self.request_call(prog, u32::MAX, base, args)
+    }
+
+    /// The driver processes calls in waves, so recursive specialization does not
+    /// grow the Rust stack. Count occurrences of the same definition along the
+    /// request chain, excluding cached calls (ordinary recursion) and siblings.
+    pub fn request_call(&mut self, prog: &Program, caller: u32, base: u32, args: Vec<Ty>) -> R<u32> {
         let explicit = crate::traits::EXPLICIT_ARGS.with(|flag| flag.get());
         let cached = self.map.get(&(base, args.clone())).copied();
         if let Some(id) = cached && (!explicit || self.list[(id - self.n_fns) as usize].checked_explicit) {
             return Ok(id);
+        }
+        if cached.is_none() && self.list.len() >= 128 && caller != u32::MAX {
+            let mut ancestor = caller;
+            let mut depth = 0;
+            while let Some(inst) = self.get(ancestor) {
+                if inst.base == base {
+                    depth += 1;
+                    if depth == 128 {
+                        return Err(format!("reached the recursion limit while instantiating `{}`", prog.names[base as usize]));
+                    }
+                }
+                ancestor = inst.caller;
+            }
         }
         let b = &prog.sigs[base as usize];
         if b.generics.len() != args.len() {
@@ -3342,6 +3369,7 @@ impl Insts {
             fnptr: false,
             once: false,
             checked_explicit: explicit,
+            caller,
         });
         if fallback {
             if prog.names[base as usize].contains("::{closure#") {
@@ -3363,7 +3391,7 @@ impl Insts {
         let mut sig = self.sig(prog, target).clone();
         sig.symbol.push_str("#once");
         let id = self.n_fns + self.list.len() as u32;
-        self.list.push(Inst { base, args, sig, fnptr: false, once: true, checked_explicit: false });
+        self.list.push(Inst { base, args, sig, fnptr: false, once: true, checked_explicit: false, caller: u32::MAX });
         self.map.insert((base, key), id);
         self.pending.push(id);
         id
@@ -3384,7 +3412,7 @@ impl Insts {
         sig.has_self = false;
         sig.symbol = format!("{}#fnptr", sig.symbol);
         let id = self.n_fns + self.list.len() as u32;
-        self.list.push(Inst { base, args, sig, fnptr: true, once: false, checked_explicit: false });
+        self.list.push(Inst { base, args, sig, fnptr: true, once: false, checked_explicit: false, caller: u32::MAX });
         self.map.insert((base, key), id);
         self.pending.push(id);
         Ok(id)
@@ -4196,6 +4224,10 @@ impl Program {
                 TySyn::Tuple(v) => return Some(format!("#tuple{}", v.len())),
                 TySyn::Prim(pt) => return Some(format!("{pt:?}").to_lowercase()),
                 TySyn::Str => return Some("str".into()),
+                // (`type Slice<T> = [T]; impl<T, U> As<Slice<T>> for Slice<U>`, serde_with's: the impl of a slice, as
+                // the summary names one written `[U]`)
+                TySyn::Slice(_) => return Some("__slice".into()),
+                TySyn::Array(..) => return Some("__array".into()),
                 _ => return None,
             }
         }
@@ -4426,6 +4458,7 @@ impl Program {
             variant_binding_levels: vec![],
             variant_binding_key: 0,
             deny_must_use: false,
+            recursion_limit: 128,
             edition,
             target,
             item_editions,
@@ -4433,6 +4466,7 @@ impl Program {
             deny_bare_trait: deny_bare,
             path_lts: false,
             deny_unused_alloc: vec![],
+            capture_migration_lints: vec![],
             deny_unused_mut: false,
             allow_overflowing_literals,
             allow_arithmetic_overflow: false,
@@ -4451,6 +4485,8 @@ impl Program {
             deny_future_prelude_collision: false,
             future_collision_lints: vec![],
             const_transmute_lints: vec![],
+            range_gap_lints: vec![],
+            range_overlap_lints: vec![],
             future_imports: vec![],
             must_use_fns: vec![],
             must_use_type_items: Default::default(),
@@ -5914,6 +5950,7 @@ impl Program {
         let sums: &[Summary] = &*sums_mut;
         // (the impls of each trait for each type so far: their self types and trait arguments, and parameters)
         let mut self_tys: FxMap<(&str, &str), Vec<usize>> = FxMap::default();
+        let mut auto_object_impls: FxMap<(&str, &str), usize> = FxMap::default();
         let mut deferred_projection_conflicts = vec![];
         let trait_self = TySyn::Named("Self".into());
         // An implementation can also depend on the trait's arguments for an otherwise unique associated name.
@@ -6868,6 +6905,15 @@ impl Program {
                     }
                 }
                 if let Some(TySyn::Dyn(d)) = &sm.impl_self_ty {
+                    // dyn Send + Sync and dyn Sync + Send have the same
+                    // canonical set of bounds, even with different first names.
+                    if ii < user && sm.impl_generics.is_empty() && sm.impl_trait_args.is_empty()
+                        && d.split(" + ").all(|name| crate::ast_types::is_auto_trait(name) && !p.user_traits.contains(name))
+                        && let Some(j) = auto_object_impls.insert((tr, d), ii)
+                        && !(dependency_items.get(ii) == Some(&true) && dependency_items.get(j) == Some(&true))
+                    {
+                        return Err(format!("{}:1: conflicting implementations of trait `{tr}` for type `dyn {d}` (E0119)", it.line));
+                    }
                     // (whether its object writes a lifetime other than 'static: the header's regions say, as the
                     // text the summary keeps of the object does not)
                     let any_lt = !sm.hdr_regions.as_deref().is_some_and(|r| r.self_slots.first() == Some(&crate::types::R_STATIC));
@@ -7007,6 +7053,14 @@ impl Program {
                         p.impl_targ_bounds.entry(tr.clone()).or_default().push(sm.impl_generics.iter().map(|g| g.1.clone()).collect());
                     }
                 }
+            }
+            // Into<U> is already provided whenever U: From<Self>. An
+            // unrestricted target can be a downstream type implementing From.
+            if ii < user && tr == "Into" && !p.user_traits.contains("Into")
+                && let [TySyn::Named(target)] = sm.impl_trait_args.as_slice()
+                && sm.impl_generics.iter().any(|(n, bounds)| n == target && bounds.is_empty())
+            {
+                return Err(format!("{}:1: conflicting implementations of trait `Into<{target}>` for type `{sn}` (E0119)", it.line));
             }
             // (`impl From<S> for S` / `impl TryFrom<S> for S`: std's `impl<T> From<T> for T`, and the TryFrom it gives,
             //  already cover it (E0119))
@@ -7207,6 +7261,19 @@ impl Program {
                 p.static_copy.insert(sid);
             }
 
+            // A blanket From<T> may overlap From<()> even if T requires
+            // a foreign trait: its owner may add an impl for a primitive
+            // or tuple. Local trait bounds can prove disjointness.
+            if ii < user && tr == "From" && !p.user_traits.contains(tr)
+                && match sm.impl_trait_args.as_slice() {
+                    [TySyn::Prim(_) | TySyn::Tuple(_)] => true,
+                    [TySyn::Named(n)] => sm.impl_generics.iter().any(|(t, _)| t == n),
+                    _ => false,
+                }
+                && impl_overlaps(&p, &mut self_tys, &mut deferred_projection_conflicts, sums, user, ii, sn, tr, dup, dependency_items)
+            {
+                return Err(format!("{}:1: conflicting implementations of trait `From` for type `{sn}` (E0119)", it.line));
+            }
             if !matches!(
                     tr.as_str(),
                     "From" | "TryFrom" | "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr"
@@ -9333,8 +9400,9 @@ impl Program {
             "OnceCell" | "OnceLock" if matches!(tr, "PartialEq" | "Eq") => first(tr),
             "__RcWeak" | "__ArcWeak" if tr == "Default" => true,
             n if tr == "Default" && n.starts_with("Atomic") => true,
-            // (`impl<T: Default> Default for Rc<T>`, which the prelude keeps only for a program that asks a default)
-            "Rc" | "Arc" if tr == "Default" => first(tr),
+            // (`impl<T: Default> Default for Rc<T>`, which the prelude keeps only for a program that asks a default, and
+            // std's for `Rc<str>` and `Rc<[T]>`)
+            "Rc" | "Arc" if tr == "Default" => first(tr) || matches!(args.first(), Some(Ty::Str | Ty::Slice(_))),
             "__CowStr" | "CString" if tr == "Default" => true,
             _ => return None,
         };
@@ -12196,11 +12264,18 @@ impl Program {
             _ => false,
         };
         let first = self.sigs[inherent as usize].params.first();
-        let step = Self::receiver_step(first, wrap);
-        if step == 0 || self.tdb.user.is_empty() || !plain(first) {
+        if self.tdb.user.is_empty() || !plain(first) {
             return None;
         }
         if !names.contains(name) && (self.has_mods || !self.blanket.contains_key(name)) {
+            return None;
+        }
+        // (std's method of the type's deref target, the prelude's Vec's `contains`: at the steps after the Vec's own, so
+        // that a default method of a trait this instance implements comes first, not one of an impl for another instance,
+        // `impl First for Vec<i32> {}` beside `w.first()` of a `Vec<u8>`)
+        let deref_target = self.deref_target_inherent(inherent);
+        let step = Self::receiver_step(first, wrap) + if deref_target { 3 } else { 0 };
+        if step == 0 {
             return None;
         }
         let by_type = self.impls_by_type.as_ref()?;
@@ -12208,7 +12283,9 @@ impl Program {
             let sig = &self.sigs[d as usize];
             sig.has_body && sig.has_self && plain(sig.params.first()) && Self::receiver_step(sig.params.first(), wrap) < step
         };
-        let own = by_type.get(&base).into_iter().flatten().filter(|tr| self.tdb.user.contains(tr.split('<').next().unwrap_or(tr).trim())).filter_map(|tr| {
+        let own = by_type.get(&base).into_iter().flatten()
+            .filter(|tr| self.tdb.user.contains(tr.split('<').next().unwrap_or(tr).trim()) && (!deref_target || self.implements(Ty::Struct(sid), tr)))
+            .filter_map(|tr| {
             self.traits.get(tr)?.iter().copied().find(|&d| self.names[d as usize].path_tail() == Some(name) && earlier(d))
         });
         // (a blanket impl's method, its own or its trait's default, `impl<X: Copy> T for X {}`: where the impl is surely
@@ -12218,6 +12295,29 @@ impl Program {
             .filter(|&d| earlier(d) && self.user_trait_of(d).is_some_and(|tr| self.blanket_surely_for(tr, Ty::Struct(sid))));
         // (of several, the one at the earliest step, the first declared of a step: not by the order of the set)
         own.chain(blanket).min_by_key(|&d| (Self::receiver_step(self.sigs[d as usize].params.first(), wrap), d))
+    }
+
+    /// Whether id, an inherent method of the prelude's Vec or String, is std's method of what the type derefs to, `[T]`'s
+    /// `contains` / `first` / `iter` or str's `trim` / `chars`, which the prelude writes on the type itself: rustc's probe
+    /// reaches it only after the steps of the Vec or String (by value, `&`, `&mut`), where a method of a program's trait
+    /// implemented for it comes first (`v.contains(&1)` beside `impl Has for Vec<i32> { fn contains(&self, ..) }`)
+    pub fn deref_target_inherent(&self, id: u32) -> bool {
+        let sig = &self.sigs[id as usize];
+        let Some(Ty::Struct(owner)) = sig.self_ty else { return false };
+        if sig.impl_trait.is_some() || !sig.has_self || self.item_of.get(id as usize).copied().flatten().is_none_or(|item| item < self.prelude_from) {
+            return false;
+        }
+        let base = self.base_of(owner);
+        if self.struct_item.get(base as usize).is_none_or(|&item| item < self.prelude_from) {
+            return false;
+        }
+        let name = self.names[id as usize].path_tail().unwrap_or("");
+        let name = name.split('#').next().unwrap_or(name);
+        match self.structs[base as usize].name.as_str() {
+            "Vec" => Self::std_inherent(Ty::Slice(intern(Ty::U8)), name) && !matches!(name, "len" | "is_empty" | "as_ptr" | "as_mut_ptr"),
+            "String" => Self::std_inherent(Ty::Str, name) && !matches!(name, "len" | "is_empty" | "as_bytes" | "as_ptr"),
+            _ => false,
+        }
     }
 
     /// The program's trait whose method (or default method) id is, without its arguments
@@ -13457,7 +13557,7 @@ impl Program {
             let previous = root.replace(Some(None));
             let error = evaluate();
             let index = root.replace(previous).flatten();
-            let error = error.filter(|e| e.ends_with("(E0080)"))?;
+            let error = error.filter(|e| e.ends_with("(E0080)") || e.ends_with("(long_running_const_eval)"))?;
             Some((error, index.map(|i| &self.consts[i as usize])))
         })
     }
@@ -14354,6 +14454,9 @@ impl Program {
         // (`{ let _x = 1 / 0; 1 }`), or if it fails at the block's type too (`let x = 1 / 0; if false { x } else { 1 }`);
         // `let x = 1 / ((!0 >> 7) + 1); if false { x } else { 0u8 }` is a u8's 0)
         let pending: Vec<(crate::parse::Expr, String, bool)> = LAZY.with(|l| {
+            if r.is_err() {
+                return Vec::new();
+            }
             l.borrow().1.iter().filter(|(k, e)| **k >= start && e.1.is_empty()).filter_map(|(_, e)| e.2.clone().map(|er| (e.0.clone(), er, e.3))).collect()
         });
         let mut unused = None;
@@ -14367,7 +14470,15 @@ impl Program {
                 unused = Some(er);
             }
         }
-        LAZY.with(|l| l.borrow_mut().1.retain(|&k, _| k < start));
+        LAZY.with(|l| {
+            let (_, locals, unreferenced) = &mut *l.borrow_mut();
+            locals.retain(|&k, e| {
+                if k >= start && e.2.is_some() && !e.3 {
+                    *unreferenced -= 1;
+                }
+                k < start
+            });
+        });
         if root {
             CONST_LOOP_STEPS.with(|steps| steps.set(None));
         }
@@ -14383,6 +14494,7 @@ impl Program {
             let mut l = l.borrow_mut();
             let id = l.0;
             l.0 += 1;
+            l.2 += usize::from(failed.is_some());
             l.1.insert(id, (x, vec![], failed, false));
             id
         });
@@ -14394,16 +14506,40 @@ impl Program {
     fn note_refs(&self, x: &crate::parse::Expr) {
         LAZY.with(|l| {
             let mut l = l.borrow_mut();
-            if l.1.values().all(|e| e.2.is_none() || e.3) {
+            // A loop can create a new untyped local on every iteration.
+            // Look up the markers in this expression rather than scanning
+            // every previous iteration to see if its local was referenced.
+            if l.2 == 0 {
                 return;
             }
-            let t = format!("{x:?}");
-            for (id, e) in l.1.iter_mut() {
-                if e.2.is_some() && t.contains(&format!("\"__zust_lazy_{id}\"")) {
+            let text = format!("{x:?}");
+            for part in text.split("\"__zust_lazy_").skip(1) {
+                if let Some((id, _)) = part.split_once('"')
+                    && let Ok(id) = id.parse::<u64>()
+                    && let Some(e) = l.1.get_mut(&id)
+                    && e.2.is_some() && !e.3
+                {
                     e.3 = true;
+                    l.2 -= 1;
                 }
             }
         });
+    }
+
+    // A tuple variant can survive a local binding before its payload is
+    // extracted by an or-pattern or an if-let in an anonymous constant.
+    fn const_payload<'a>(&self, pat: &'a crate::parse::Pat, init: &'a crate::parse::Expr) -> Option<(&'a str, &'a crate::parse::Expr)> {
+        use crate::parse::{Expr, Pat};
+        let Expr::Call(f, args) = strip_parens(init) else { return None };
+        let Expr::Path(None, ctor) = strip_parens(f) else { return None };
+        let [value] = args.as_slice() else { return None };
+        let variant = self.variant_by_p(&PPath::of(ctor), None)?;
+        let alts = if let Pat::Or(alts, _) = pat { alts.as_slice() } else { std::slice::from_ref(pat) };
+        alts.iter().find_map(|p| {
+            let Pat::TupleStruct(path, fields) = p else { return None };
+            let [Pat::Ident(false, _, name, None)] = fields.as_slice() else { return None };
+            (self.variant_by_p(&PPath::of(path), None) == Some(variant)).then_some((name.as_str(), value))
+        })
     }
 
     fn eval_block_in<T>(
@@ -14440,6 +14576,12 @@ impl Program {
                 return finish(&value);
             }
             match s {
+                Stmt::Let(Pat::Wild, None, Some(Expr::Closure(..)), None, _) => {}
+                Stmt::Let(pat @ Pat::Or(..), None, Some(init), None, _) => {
+                    let value = subst_consts(init, env);
+                    let (name, payload) = self.const_payload(pat, &value).ok_or("unsupported or-pattern in a constant")?;
+                    env.push((name.to_owned(), 0, None, Some(payload.clone())));
+                }
                 Stmt::Let(Pat::Tuple(patterns), annotation, Some(init), None, _) => {
                     let init = subst_consts(init, env);
                     self.note_refs(&init);
@@ -14458,6 +14600,23 @@ impl Program {
                 Stmt::Let(Pat::Ident(false, _, name, None), ty, Some(init), None, ..) => {
                     // (`let x: u8 = ..`: the annotation is the value's type)
                     let x = subst_consts(init, env);
+                    // Keep local addresses and sum values as expressions. They
+                    // are not scalar integers. A constructor still evaluates its
+                    // argument even when the local is never read.
+                    if ty.is_none() && matches!(strip_parens(init), Expr::RawRef(_, value) if matches!(&**value, Expr::Path(None, p)
+                        if p.segs.len() == 1 && env.iter().any(|(n, ..)| *n == p.segs[0].name)))
+                    {
+                        env.push((name.clone(), 0, None, Some(x)));
+                        continue;
+                    }
+                    if ty.is_none() && let Expr::Call(f, args) = strip_parens(&x)
+                        && let [payload] = args.as_slice() && let Expr::Path(None, p) = strip_parens(f)
+                        && self.variant_by_p(&PPath::of(p), None).is_some()
+                        && self.eval_t_in(payload, depth + 1, None, types).is_ok()
+                    {
+                        env.push((name.clone(), 0, None, Some(x)));
+                        continue;
+                    }
                     self.note_refs(&x);
                     if let Some(types) = types
                         && let Expr::Ref(false, referent) = strip_parens(init)
@@ -14627,7 +14786,7 @@ impl Program {
                         CONST_LOOP_STEPS.with(|steps| {
                             let count = steps.get().unwrap_or(0);
                             if count >= 65_536 {
-                                return Err("constant evaluation exceeded loop limit".to_string());
+                                return Err(crate::parse::err_at_expr(condition, "constant evaluation is taking a long time (long_running_const_eval)"));
                             }
                             steps.set(Some(count + 1));
                             Ok(())
@@ -16276,6 +16435,7 @@ impl Program {
         let un = |v: i128| Ok((v, None));
         let boolean = |value: bool| Ok((i128::from(value), Some(It::BOOL)));
         match e {
+            Expr::Loop(_, body) if body.stmts.is_empty() => Err("constant evaluation is taking a long time (long_running_const_eval)".into()),
             Expr::Lit(t, _) if t == "true" || t == "false" => boolean(t == "true"),
             Expr::Lit(t, _) if t.starts_with('\'') => {
                 Ok((lit_int(t).ok_or("invalid character constant")?, Some(It::CHAR)))
@@ -16348,6 +16508,11 @@ impl Program {
             // Generic scalar calls must keep references distinct from their referents.
             Expr::Ref(..) if env.is_some() => Err("reference is not a scalar constant".into()),
             Expr::Ref(false, x) => eval(x, depth, want),
+            Expr::If(c, t, Some(_)) if let Expr::Let(pattern, input) = strip_parens(c)
+                && let Some((name, payload)) = self.const_payload(pattern, input) => {
+                let mut locals = vec![(name.to_owned(), 0, None, Some(payload.clone()))];
+                self.eval_block_in(t, &mut locals, depth + 1, false, false, env, |e| self.eval_t_in(e, depth + 1, want, env))
+            }
             Expr::If(c, t, Some(els)) => {
                 let tail = |b: &crate::parse::Block| match b.stmts.as_slice() {
                     [crate::parse::Stmt::Expr(x, false)] => Some(x.clone()),
@@ -16645,6 +16810,9 @@ impl Program {
                 }
                 let b = crate::parse::parse_expr(&body)?;
                 let Expr::Block(_, _, b) = b else { return Err("unsupported const fn".into()) };
+                if crate::parse::forwards_to_self(&b, name, &ps) && !ps.iter().any(|p| p == name) {
+                    return Err(placed_at("reached the configured maximum number of stack frames (E0080)".into(), p.pos));
+                }
                 let rt = int_of(&rt);
                 let result = self.eval_block_env(&b, &mut env, depth + 1, rt.or(want), true, None);
                 // The scalar evaluator does not carry mutable byte arrays. Reuse the array evaluator when
@@ -25012,10 +25180,13 @@ impl Program {
             0
         };
         let out_of_scope = |c: u32| group.iter().position(|&g| g == c).is_some_and(|i| i < 64 && hidden & 1 << i != 0);
+        // (an inherent method of the prelude's Vec / String that is std's of its deref target, beside a program's trait's
+        // impl of the name for it: at the steps after the type's own, deref_target_inherent)
+        let user_rival = inherent_self && group.iter().any(|&c| self.user_trait_of(c).is_some());
         let rank = |c: u32| -> (u8, bool) {
             let sig = &self.sigs[c as usize];
             if inherent_self && (std_op(c) || out_of_scope(c)) {
-                return (4, true);
+                return (9, true);
             }
             let step = match (sig.params.first(), wrap) {
                 (Some(Ty::Ref(false, _)), Some(false)) | (Some(Ty::Ref(true, _)), Some(true)) => 0,
@@ -25024,7 +25195,8 @@ impl Program {
                 (Some(Ty::Ref(..)), _) => 2,
                 _ => 3,
             };
-            (step, sig.impl_trait.is_some())
+            let later = if user_rival && self.deref_target_inherent(c) { 4 } else { 0 };
+            (step + later, sig.impl_trait.is_some())
         };
         let t = Ty::Struct(sid);
         let fits = |c: u32| {
@@ -25752,7 +25924,7 @@ impl Program {
         // (`fs::read_to_string` / `env::args` and the like are looked up by path, so names do not reach them)
         for n in [
             "__exr_fs_read", "__exr_fs_read_to_string", "__exr_fs_write", "__exr_env_args", "__exr_env_var", "__exr_env_set_var", "__exr_env_remove_var",
-            "__exr_env_var_os", "__exr_env_split_paths", "__exr_fs_remove_file", "__exr_fs_rename", "__exr_path_new", "__exr_path_is_separator", "__exr_ptr_eq",
+            "__exr_env_var_os", "__exr_env_split_paths", "__exr_fs_remove_file", "__exr_fs_rename", "__exr_path_new", "__exr_path_is_separator", "__exr_ptr_eq", "__exr_ptr_addr_eq",
             "__core_ptr_swap",
         ] {
             stack.extend(self.index.get(n).copied());
@@ -28596,6 +28768,7 @@ impl Program {
                 ("Self", "from_encoded_bytes_unchecked") if self_sid.is_none() => Some("__exr_os_from_bytes"),
                 ("env", "args_os") => Some("__exr_env_args"),
                 // (not a program's own `ptr` type's or module's)
+                ("ptr", "addr_eq") if !self.index.contains_key("ptr::addr_eq") => Some("__exr_ptr_addr_eq"),
                 ("ptr", "eq") if !self.index.contains_key("ptr::eq") => Some("__exr_ptr_eq"),
                 ("ptr", "swap") if !self.index.contains_key("ptr::swap") => Some("__core_ptr_swap"),
                 ("ptr", "replace") if n == 2 && !self.index.contains_key("ptr::replace") && !(self.has_mods && self.index.contains_key("replace")) => Some("__core_ptr_replace"),
@@ -28912,6 +29085,10 @@ fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option
         ),
         Expr::Index(a, b, s) => Expr::Index(r(a), r(b), *s),
         Expr::Field(x, f, s) => Expr::Field(r(x), f.clone(), *s),
+        Expr::If(c, t, els) if let Expr::Let(pattern, init) = &**c => {
+            let condition = Expr::Let(pattern.clone(), r(init));
+            Expr::If(Box::new(condition), t.clone(), els.as_ref().map(|x| r(x)))
+        }
         Expr::If(c, t, els) => {
             let mut t = t.clone();
             for st in &mut t.stmts {
@@ -29483,4 +29660,138 @@ pub fn written_type_unsized(ty: &crate::parse::Ty, subst: &[(String, crate::pars
         }
         _ => false,
     }
+}
+
+/// Check interior mutable storage without following indirections. A borrow
+/// of a concrete initializer checks its variant separately. For promotion
+/// of a union, any field can share the borrowed storage.
+pub fn const_contains_cell(prog: &Program, ty: Ty, depth: u8, promotion: bool) -> bool {
+    if depth >= 16 {
+        return false;
+    }
+    match ty {
+        Ty::Array(element, n) if n != 0 => const_contains_cell(prog, *element, depth + 1, promotion),
+        Ty::Struct(id) => {
+            let base = prog.base_of(id) as usize;
+            let name = &prog.structs[base].name;
+            if prog.struct_item.get(base).is_some_and(|&item| item >= prog.prelude_from)
+                && matches!(crate::prelude::unrenamed(name), "UnsafeCell" | "Cell" | "RefCell" | "AtomicBool" | "AtomicPtr" | "AtomicUsize" | "AtomicIsize"
+                    | "AtomicU8" | "AtomicI8" | "AtomicU16" | "AtomicI16" | "AtomicU32" | "AtomicI32" | "AtomicU64" | "AtomicI64" | "AtomicU128" | "AtomicI128")
+            {
+                return true;
+            }
+            let def = &prog.structs[id as usize];
+            let contains = |&(_, field, _): &(String, Ty, _)| const_contains_cell(prog, field, depth + 1, promotion);
+            !def.is_enum && (promotion || !prog.unions.contains(name)) && def.fields.iter().any(contains)
+        }
+        _ => false,
+    }
+}
+
+/// Borrowing the result of String::new() creates an owned temporary.
+pub fn borrows_new_string(prog: &Program, expr: &crate::parse::Expr) -> bool {
+    use crate::parse::Expr;
+    let Expr::Ref(_, inner) = expr else { return false };
+    let Expr::Call(callee, args) = &**inner else { return false };
+    let Expr::Path(None, path) = &**callee else { return false };
+    let [owner, method] = path.segs.as_slice() else { return false };
+    args.is_empty() && owner.name == "String" && method.name == "new"
+        && prog.struct_index.get("String").is_none_or(|&id| prog.struct_item[id as usize] >= prog.prelude_from)
+}
+
+/// Borrow qualification is conservative over the assignments to a local. A
+/// later assignment of a fieldless variant does not unqualify the earlier
+/// payload. Inspect only the borrowed projection, not unrelated tuple fields.
+pub fn const_variant_cell(prog: &Program, value: &crate::parse::Expr, ty: Ty, prefix: &[crate::parse::Stmt]) -> bool {
+    use self::strip_parens as strip_paren;
+    use crate::parse::{Expr, Pat, Stmt};
+
+    let Ty::Struct(id) = ty else { return false };
+    let def = &prog.structs[id as usize];
+    if !def.is_enum { return false; }
+    let payload = |e: &Expr| {
+        let p = match strip_paren(e) {
+            Expr::Call(f, _) => match strip_paren(f) {
+                Expr::Path(None, p) => p,
+                _ => return false,
+            },
+            Expr::Struct(p, ..) => p,
+            _ => return false,
+        };
+        prog.variant_by_p(&PPath::of(p), None).is_some_and(|(base, v)| {
+            prog.base_of(base) == prog.base_of(id)
+                && def.variants[v].fields.iter().any(|&(_, field, _)| crate::program::const_contains_cell(prog, field, 0, false))
+        })
+    };
+    let value = match strip_paren(value) {
+        Expr::Block(None, _, b) if let [Stmt::Expr(x, false)] = b.stmts.as_slice() => strip_paren(x),
+        x => x,
+    };
+    if payload(value) { return true; }
+    let projection = |e: &Expr| match strip_paren(e) {
+        Expr::Field(_, field, _) => field.parse::<usize>().ok(),
+        _ => None,
+    };
+    fn local(e: &Expr) -> Option<&str> {
+        let base = match strip_paren(e) {
+            Expr::Field(base, field, _) if field.parse::<usize>().is_ok() => strip_paren(base),
+            x => x,
+        };
+        match base {
+            Expr::Path(None, p) if !p.global && p.segs.len() == 1 => Some(&p.segs[0].name),
+            _ => None,
+        }
+    }
+    let Some(name) = local(value) else { return false };
+    let field = projection(value);
+    let assigned = |init: &Expr| match (field, strip_paren(init)) {
+        (Some(i), Expr::Tuple(xs)) => xs.get(i).is_some_and(payload),
+        (None, x) => payload(x),
+        _ => false,
+    };
+    // Assignments in conditional and loop bodies contribute even when
+    // a subsequent assignment changes the discriminant. Stop at a
+    // declaration shadowing the local in the block being inspected.
+    let mut pending = Vec::new();
+    let mut next = Some(prefix);
+    while let Some(stmts) = next.take().or_else(|| pending.pop()) {
+        let end = if std::ptr::eq(stmts, prefix) { stmts.len() } else {
+            stmts.iter().position(|st| matches!(st, Stmt::Let(Pat::Ident(_, _, n, _), ..) if n == name)).unwrap_or(stmts.len())
+        };
+        for stmt in stmts[..end].iter().rev() {
+            match stmt {
+                Stmt::Let(Pat::Ident(false, _, n, None), _, init, ..) if n == name => {
+                    if init.as_ref().is_some_and(assigned) { return true; }
+                    break;
+                }
+                Stmt::Expr(Expr::If(_, then, otherwise), _) => {
+                    pending.push(&then.stmts);
+                    if let Some(Expr::Block(_, _, block)) = otherwise.as_deref() { pending.push(&block.stmts); }
+                }
+                Stmt::Expr(Expr::While(_, _, block) | Expr::Loop(_, block) | Expr::Block(_, _, block), _) => pending.push(&block.stmts),
+                Stmt::Expr(Expr::Assign(lhs, rhs, _), _) if local(lhs) == Some(name) => {
+                    if (projection(lhs) == field && payload(rhs)) || (projection(lhs).is_none() && assigned(rhs)) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+pub fn const_promotion_contains_cell(prog: &Program, c: &ConstDef) -> bool {
+    use crate::parse::{Expr, Stmt};
+    if c.stat.is_some() { return false; }
+    if const_contains_cell(prog, c.ty, 0, true) { return true; }
+    let Ty::Struct(id) = c.ty else { return false };
+    if !prog.structs[id as usize].is_enum { return false; }
+    let Ok(expr) = crate::parse::parse_expr(&c.expr) else { return false };
+    if let Expr::Block(_, _, block) = strip_parens(&expr)
+        && let [prefix @ .., Stmt::Expr(value, false)] = block.stmts.as_slice()
+    {
+        return const_variant_cell(prog, value, c.ty, prefix);
+    }
+    const_variant_cell(prog, &expr, c.ty, &[])
 }

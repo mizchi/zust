@@ -184,6 +184,11 @@ pub fn const_int(e: &Expr) -> R<i64> {
             crate::parse::Stmt::Expr(x, false) => const_int(x),
             _ => err("only integer literals are supported as discriminants"),
         },
+        // Constructing a capture-free closure does not execute its body.
+        Expr::Match(value, arms) if let Expr::Closure(_, _, _, body, _) = &**value
+            && matches!(**body, Expr::Lit(..))
+            && let [arm] = arms.as_slice() && arm.guard.is_none()
+            && matches!(arm.pat, crate::parse::Pat::Wild | crate::parse::Pat::Ident(_, _, _, None)) => const_int(&arm.body),
         Expr::Binary(op, a, b, _) => {
             let (a, b) = (const_int(a)?, const_int(b)?);
             Ok(match op.as_str() {
@@ -1438,7 +1443,9 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         foreign_abi: sig.quals.iter().any(|qualifier| qualifier.starts_with("extern ") && qualifier != "extern \"Rust\""),
         target_features: None,
         async_no_suspend: false,
-        variadic: is_extern && sig.quals.iter().any(|q| q == crate::parse::VARIADIC),
+        // Foreign declarations use the variadic calling convention. Trait
+        // declarations also need this flag for dyn compatibility checks.
+        variadic: (is_extern || owner.is_some_and(|o| o.is_trait)) && sig.quals.iter().any(|q| q == crate::parse::VARIADIC),
         is_main: is_main,
         impl_of: owner.filter(|o| !o.is_trait).map(|o| o.base.clone()),
         has_self: has_self,
@@ -2134,6 +2141,9 @@ pub fn foreign_impl_self_err(src: &str, imp: &SrcItem, std_trait: &dyn Fn(&str) 
     // (`fmt::Display`, `std::ops::Drop`: a trait the program has none of by the name is std's)
     if !std_trait(&tseg.name) || tp.segs.first().is_some_and(|s| matches!(s.name.as_str(), "crate" | "self" | "super")) || tseg.fn_args.is_some() {
         return None;
+    }
+    if tseg.name == "Copy" && matches!(st, PTy::Ref(_, true, _)) {
+        return Some((tp.pos.line as usize, tp.pos.col as usize + 1, "the trait `Copy` cannot be implemented for this type (E0206)".into()));
     }
     let drop = tseg.name == "Drop" && tseg.args.is_empty();
     let params: Vec<&str> = ig.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
@@ -3805,7 +3815,47 @@ fn type_param_in_array_len(t: &PTy, ps: &[&str]) -> Option<crate::parse::Pos> {
     }
 }
 
+/// A const default or an array length has its own parameter environment.
+/// A local annotation in its block cannot name an enclosing lifetime.
+fn check_const_block(e: &Expr, g: &Generics) -> R<()> {
+    let b = match e {
+        Expr::Block(_, _, b) | Expr::Const(b) => b,
+        Expr::Paren(e) => return check_const_block(e, g),
+        _ => return Ok(()),
+    };
+    for (i, stmt) in b.stmts.iter().enumerate() {
+        let Stmt::Let(pat, ty, init, _, at) = stmt else { continue };
+        if let Some(ty) = ty {
+            let mut used = vec![];
+            named_lifetimes(ty, &mut used);
+            if g.params.iter().any(|p| matches!(p, GParam::Lifetime(l) if used.iter().any(|n| *n == l.as_str()))) {
+                return Err(format!("\u{3}{}\u{3}generic parameters may not be used in const operations", at.line));
+            }
+        }
+        // A direct read in the following expression leaves no intervening assignment.
+        if init.is_none() && let Pat::Ident(_, _, name, _) = pat
+            && let Some(Stmt::Expr(x, _)) = b.stmts.get(i + 1)
+        {
+            let mut place = x;
+            while let Expr::MethodCall(r, ..) | Expr::Field(r, ..) | Expr::Paren(r) = place {
+                place = r;
+            }
+            if let Expr::Path(None, p) = place
+                && matches!(p.segs.as_slice(), [s] if s.name == *name)
+            {
+                return Err(format!("\u{3}{}\u{3}used binding `{name}` isn't initialized (E0381)", p.pos.line));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn adt_checks(attrs: &[String], g: &Generics, tys: &[&PTy], union: bool, nfields: usize) -> R<()> {
+    for p in &g.params {
+        if let GParam::Const(_, _, Some(e)) = p {
+            check_const_block(e, g)?;
+        }
+    }
     // (a type parameter in an array length of a field or of a parameter's default: `struct Foo<T, U = [u8;
     //  size_of::<T>()]>` (tests/ui generics/param-in-ct-in-ty-param-default.rs))
     {
@@ -5465,7 +5515,12 @@ fn anon_bound_err(item: &Item) -> Option<String> {
             }
         }
     }
-    g.preds.iter().find_map(|(_, bs)| bs_err(bs))
+    g.preds.iter().find_map(|(subject, bs)| {
+        if let PTy::Ref(None, _, inner) = subject && let Some(pos) = crate::wf::pos_of(inner) {
+            return Some(format!("\u{3}{}\u{3}`&` without an explicit lifetime name cannot be used here (E0637)", pos.line));
+        }
+        bs_err(bs)
+    })
 }
 
 /// E0597: the initializer of a const or a static, a block that ends in a borrow of one of its own `let` locals
@@ -5477,6 +5532,11 @@ fn const_local_borrow_err(item: &Item) -> Option<String> {
         ItemKind::Static(_, _, t, e) => (e, "static", Some(t)),
         _ => return None,
     };
+    if matches!(ty, Some(PTy::Array(..))) && let Expr::Macro(p, _, _) = e
+        && p.segs.last().is_some_and(|s| s.name == "vec")
+    {
+        return Some(format!("\u{3}{}\u{3}mismatched types: expected an array, found a vector (E0308)", p.pos.line));
+    }
     // (the initializer's own block, or one in it whose value it uses: `mem::transmute({ .. { let s = [0; 10]; &s } })`)
     let (line, name, inited) = block_borrowing_own_local(e, 0)?;
     // (a local with no value (`let x; &x`): the borrow of what is not initialized, E0381 there)
@@ -5746,6 +5806,10 @@ pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
         ItemKind::Trait(n, g, supers, _) => summarize_trait(&mut sm, n, g, supers)?,
         ItemKind::Impl(g, tr, self_ty, _) => summarize_impl(&mut sm, g, tr, self_ty)?,
         ItemKind::Fn(fs, Some(body)) => summarize_fn(item, &mut sm, fs, body)?,
+        ItemKind::Fn(_, None) if has_attr(&item.attrs, "rustc_intrinsic") => {
+            return err("the `rustc_intrinsic` attribute is used to declare intrinsics as function items (E0658)");
+        }
+        ItemKind::Fn(_, None) if owner.is_none() => return err("free function without a body"),
         ItemKind::Use(_) => {}
         ItemKind::Const(n, Some(t), Some(_)) => summarize_const(item, owner, &mut sm, n, t)?,
         ItemKind::Static(m, n, t, _) => summarize_static(item, &mut sm, m, n, t)?,
@@ -5994,6 +6058,13 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
 
 /// [`summarize`] of a type alias (`type Key = u128;`)
 fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> R<()> {
+    // Only associated types carry an enclosing Self. Look through
+    // generics and associated type bindings in a free alias's definition.
+    let mut roots = Vec::new();
+    ty_path_names(t, &mut roots, false);
+    if roots.iter().any(|name| name == "Self") {
+        return err("cannot find `Self` in this scope (E0433)");
+    }
     let mut gs = Vec::new();
     // Ordinary type alias bounds are recorded, but Rust does not enforce them here.
     collect_generics(g, &mut gs, None)?;
@@ -6466,6 +6537,9 @@ fn projected_impl_self(generics: &Generics, ty: &PTy) -> Option<(Generics, PTy)>
 
 /// [`summarize`] of an impl: inherent or of a trait, with the checks its header needs (E0207, coherence's inputs)
 fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, self_ty: &PTy) -> R<()> {
+    if has_infer(self_ty) {
+        return err("the placeholder `_` is not allowed within types on item signatures for implementations (E0121)");
+    }
     if tr.is_some() && (matches!(self_ty, PTy::Path(Some(_), _)) || matches!(self_ty, PTy::Path(None, path) if path.segs.len() == 2))
         && let Some((generics, self_ty)) = projected_impl_self(g, self_ty)
     {
@@ -6634,6 +6708,14 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
         sm.impl_self_ty = Some(tysyn(self_ty, None)?);
         return Ok(());
     }
+    if matches!(self_path, PTy::Never) {
+        if tr.is_none() && matches!(self_ty, PTy::Never) {
+            sm.adt_err = Some("cannot define inherent `impl` for primitive types (E0390)".to_string());
+        }
+        sm.impl_self = Some("!".to_string());
+        sm.impl_self_ty = Some(tysyn(self_ty, None)?);
+        return Ok(());
+    }
     let PTy::Path(None, tp) = self_path else {
         return err("unsupported impl self type");
     };
@@ -6702,6 +6784,7 @@ fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver:
     }
     let ps: Option<Vec<String>> = fs.params.iter().map(|(p, _)| match p {
         Pat::Ident(false, _, n, None) => Some(n.clone()),
+        Pat::Wild => Some("_".to_string()),
         _ => None,
     }).collect();
     let Some(mut ps) = ps else { return };
@@ -6756,6 +6839,13 @@ fn note_unit_const_fn(item: &Item, sm: &mut Summary, sig: &SigSyn, fs: &PSig, bo
 
 /// [`summarize`] of a free fn with a body: its signature, and the closures in it
 fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()> {
+    for (ty, _) in &fs.generics.preds {
+        if let PTy::Array(_, len) = ty {
+            if let Err(e) = check_const_block(len, &fs.generics) {
+                sm.adt_err.get_or_insert(e);
+            }
+        }
+    }
     let name = fs.name.clone();
     let no_mangle = has_attr(&item.attrs, "no_mangle");
     // The executable uses the root main directly as its native entry point.
@@ -7044,11 +7134,29 @@ fn summarize_extern(sm: &mut Summary, items: &[Item], rust_abi: bool) -> R<()> {
         }
         // (an error at the fn's line in the block)
         let mut sig = parse_sig(fs, true, false, None).map_err(|e| if e.starts_with(|c: char| c.is_ascii_digit()) { e } else { format!("{}:1: {e}", fi.line) })?;
+        if rust_abi && sig.variadic {
+            return Err(format!("{}:1: C-variadic functions with the Rust calling convention are not supported (E0045)", fi.line));
+        }
         sig.extern_rust = rust_abi;
         if let Some(l) = link_name(&fi.attrs) {
             sig.symbol = l;
         }
         sm.fns.push((fs.name.clone(), sig));
+    }
+    Ok(())
+}
+
+fn summarize_derives(item: &Item, sm: &mut Summary, sn: &String, g: &Generics) -> R<()> {
+    let d = derive_names(&item.attrs);
+    if !d.is_empty() {
+        // The generated impl names the item with its generic arguments.
+        // A type parameter in that impl can shadow the generated path.
+        if g.params.iter().any(|param| matches!(param, GParam::Ty(name, ..) if name == sn))
+            && d.iter().any(|name| matches!(name.as_str(), "Debug" | "Clone" | "Copy" | "PartialEq" | "Eq" | "Default" | "Hash" | "PartialOrd" | "Ord"))
+        {
+            return Err(format!("{}:{}: type arguments are not allowed on type parameter `{sn}` (E0109)", item.line, item.col + 1));
+        }
+        sm.derives.push((sn.clone(), d));
     }
     Ok(())
 }
@@ -7152,10 +7260,7 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
         vs.push(VariantSyn { name: vn.clone(), kind: kind, fields: fs, discr: discr, discr_src, is_default });
     }
     sm.adt_field_bounds = adt_field_bounds(g, vs.iter().flat_map(|variant| variant.fields.iter().map(|(_, ty)| ty)));
-    let d = derive_names(&item.attrs);
-    if !d.is_empty() {
-        sm.derives.push((sn.clone(), d));
-    }
+    summarize_derives(item, sm, sn, g)?;
     sm.enums.push((sn.clone(), vs));
     Ok(())
 }
@@ -7265,10 +7370,7 @@ fn summarize_struct(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, fi
         }
         Fields::Unit => {}
     }
-    let d = derive_names(&item.attrs);
-    if !d.is_empty() {
-        sm.derives.push((sn.clone(), d));
-    }
+    summarize_derives(item, sm, sn, g)?;
     sm.adt_field_bounds = adt_field_bounds(g, fs.iter().map(|(_, ty)| ty));
     sm.structs.push((sn.clone(), fs));
     Ok(())
@@ -7401,16 +7503,16 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
         };
         return Err(crate::wf::at((Some(path.pos), message)));
     }
-    // (E0496 / E0403: a generic associated type's own parameters named as its trait's or impl's: `type Bar<'a>` in
-    // `trait Shadow<'a>`)
-    if let (ItemKind::Type(_, g, ..), Some(ow)) = (&item.kind, owner) {
+    // Associated types and methods share the enclosing trait or impl's
+    // parameter namespace, even when the method has no default body.
+    if let (ItemKind::Type(_, g, ..) | ItemKind::Fn(PSig { generics: g, .. }, _), Some(ow)) = (&item.kind, owner) {
         let lts: &[String] = ow.regions.as_ref().map(|r| r.lts.as_slice()).unwrap_or(&[]);
         for p in &g.params {
             match p {
                 GParam::Lifetime(l) if lts.iter().any(|x| x == l) => {
                     return Err(format!("lifetime name `{l}` shadows a lifetime name that is already in scope (E0496)"));
                 }
-                GParam::Ty(n, ..) if n != "Self" && ow.generics.iter().any(|x| x.0 == *n) => {
+                GParam::Ty(n, ..) | GParam::Const(n, ..) if n != "Self" && ow.generics.iter().any(|x| x.0 == *n) => {
                     return Err(format!("the name `{n}` is already used for a generic parameter in this item's generic parameters (E0403)"));
                 }
                 _ => {}

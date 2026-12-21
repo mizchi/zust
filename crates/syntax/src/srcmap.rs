@@ -692,7 +692,16 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
             changed = Some(if crate::macros::may_use_env(&s) { env_values(s, cfg) } else { s });
         }
         Ok(None) => {}
-        Err(e) => return Err(format!("{display}: {e}")),
+        Err(e) => {
+            if let Some((line, detail)) = e.split_once(':') && let Ok(line) = line.parse() {
+                let (file, line) = include_lines.locate(line);
+                let owner = if file == 0 { display.to_string() } else {
+                    included_display(display, &include_lines.files[file as usize - 1])
+                };
+                return Err(format!("{owner}:{line}:{detail}"));
+            }
+            return Err(format!("{display}: {e}"));
+        }
     }
     if directives && let Some(expanded) = crate::macros::expand_file_module_calls(changed.as_deref().unwrap_or(&raw), cfg) {
         changed = Some(expanded);
@@ -729,10 +738,20 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
     let mut blanked_seen = (0, 0);
     let mut last = 0;
     let mut top = vec![];
-    for ModuleFile { name, path_attr, nested, private, import_macros } in kids {
+    // Attach only the immediate child's read error to its declaration. An
+    // error inside that file already names its own source and position.
+    let at_mod = |error: String, child: &Path, declaration: usize| {
+        let file = child.display().to_string();
+        let Some(detail) = error.strip_prefix(&file).and_then(|rest| rest.strip_prefix(": ")) else { return error };
+        let before = &src[..declaration];
+        let line = 1 + line_count(before);
+        let col = 1 + before.rsplit('\n').next().unwrap_or_default().chars().count();
+        format!("{display}:{line}:{col}: couldn't find file `{file}`: {detail}")
+    };
+    for ModuleFile { declaration, name, path_attr, nested, private, import_macros } in kids {
         let vis = if private { "pub(self)" } else { "pub" };
         let Some((pos, parts)) = nested else {
-            top.push((name, path_attr, private));
+            top.push((name, path_attr, private, declaration));
             continue;
         };
         text.push_str(&blanked[last..pos]);
@@ -799,7 +818,8 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         let attribute = if import_macros { "#[macro_use] " } else { "" };
         text.push_str(&format!("\n{attribute}{vis} mod {name} {{\n"));
         let at = start + lines_so_far(&text, &mut seen);
-        let body = load_file(p.as_path(), &disp, sub.as_path(), &sub_disp, at, map, cfg, open)?;
+        let body = load_file(p.as_path(), &disp, sub.as_path(), &sub_disp, at, map, cfg, open)
+            .map_err(|e| at_mod(e, &p, declaration))?;
         text.push_str(&body);
         text.push_str("\n}");
         map.segs.push((start + lines_so_far(&text, &mut seen), fi, file_line));
@@ -809,7 +829,7 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         return hoist_macro_mods(text, path, mod_dir, disp_dir, start, map, cfg, open, fi, end_line);
     }
     text.push('\n');
-    for (name, path_attr, private) in top {
+    for (name, path_attr, private, declaration) in top {
         let vis = if private { "pub(self)" } else { "pub" };
         // (`#[path = "x.rs"] mod m;`: that file, beside this one; its own modules are beside it too)
         if let Some(pa) = path_attr {
@@ -820,7 +840,8 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
             let sub = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
             text.push_str(&format!("{vis} mod {name} {{\n"));
             let at = start + lines_so_far(&text, &mut seen);
-            let body = load_file(p.as_path(), &disp, sub.as_path(), disp_dir, at, map, cfg, open)?;
+            let body = load_file(p.as_path(), &disp, sub.as_path(), disp_dir, at, map, cfg, open)
+                .map_err(|e| at_mod(e, &p, declaration))?;
             text.push_str(&body);
             text.push_str("\n}\n");
             map.segs.push((start + lines_so_far(&text, &mut seen) - 1, fi, end_line));
@@ -839,7 +860,8 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         };
         text.push_str(&format!("{vis} mod {name} {{\n"));
         let at = start + lines_so_far(&text, &mut seen);
-        let body = load_file(p.as_path(), &disp, sub.as_path(), &sub_disp, at, map, cfg, open)?;
+        let body = load_file(p.as_path(), &disp, sub.as_path(), &sub_disp, at, map, cfg, open)
+            .map_err(|e| at_mod(e, &p, declaration))?;
         text.push_str(&body);
         text.push_str("\n}\n");
         // (the `}` line counts as following the last line of the original file)
@@ -1205,6 +1227,7 @@ pub(crate) fn module_attr_start(src: &[u8], tokens: &[(u8, usize, usize)], modul
 
 #[derive(Debug)]
 struct ModuleFile {
+    declaration: usize,
     name: String,
     path_attr: Option<String>,
     nested: Nested,
@@ -1371,7 +1394,7 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<M
                     }
                 }
                 let name = String::from_utf8_lossy(tok(k + 1)).into_owned();
-                kids.push(ModuleFile { name, path_attr, nested, private, import_macros });
+                kids.push(ModuleFile { declaration: at, name, path_attr, nested, private, import_macros });
             }
             k += 3;
             continue;
@@ -1383,6 +1406,25 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<M
 
 #[cfg(test)]
 mod circular_tests {
+    #[test]
+    fn missing_files_point_to_the_declaration_or_include() {
+        let dir = std::env::temp_dir().join(format!("srcmap_missing_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::cfg::CfgSet::default();
+        for (text, place) in [
+            ("#[path = \"missing.rs\"]\npub mod m;", "2:5:"),
+            ("mod m {\n    #[path = \"missing.rs\"]\n    mod n;\n}", "3:5:"),
+            ("fn f() {\n    include!(\"missing.rs\"); }", "2:5:"),
+            ("fn f() {\n    let _ = include_str!(\"missing.rs\"); }", "2:13:"),
+            ("fn f() {\n    let _ = include_bytes!(\"missing.rs\"); }", "2:13:"),
+        ] {
+            std::fs::write(dir.join("a.rs"), text).unwrap();
+            let e = super::load_crate(&dir.join("a.rs"), "src/main.rs", &cfg).unwrap_err();
+            assert!(e.starts_with(&format!("src/main.rs:{place}")) && e.contains("missing.rs"), "{e}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A module that includes itself, or two that include each other, is an error, not an endless recursion
     /// (tests/ui parser/circular_modules_main.rs, circular-module-with-doc-comment-issue-97589)
     #[test]
@@ -1868,7 +1910,7 @@ mod missing_mod_tests {
     /// E0583: a `mod x;` with no file is reported at the declaration's line (tests/ui error-codes/E0583.rs)
     #[test]
     fn file_not_found_at_the_declaration() {
-        let dir = std::env::temp_dir().join(format!("srcmap_missing_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("srcmap_missing_mod_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("main.rs"), "// a comment\nfn main() {}\n\nmod nowhere;\n").unwrap();

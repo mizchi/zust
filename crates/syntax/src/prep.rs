@@ -278,6 +278,8 @@ pub(crate) fn prep_to_flatten(
     if let Some(spans) = spans.as_deref_mut() {
         spans.scope_offsets = scope_source.as_ref().map(|_| Default::default());
     }
+    let derive_aliases = crate::macros::lower_derive_aliases(s2, spans.as_deref_mut());
+    let s2 = derive_aliases.as_deref().unwrap_or(s2);
     let aliases = if may_have_std_aliases { crate::macros::lower_std_macro_aliases_with_spans(s2, None, spans.as_deref_mut()) } else { None };
     let s2 = aliases.as_deref().unwrap_or(s2);
     lap.lap("scope, aliases");
@@ -294,7 +296,7 @@ pub(crate) fn prep_to_flatten(
     lap.lap("glob variants");
     let paths = lexer::flatten_modules_paths_with_spans(s2, crates, fix, spans.as_deref_mut());
     lap.lap("module paths");
-    let rewritten = paths.or(qualified).or(unraw).or(aliases);
+    let rewritten = paths.or(qualified).or(unraw).or(aliases).or(derive_aliases);
     Ok(Flattened { rewritten, thread_local: tl, expanded, scope_source, local_spans })
 }
 
