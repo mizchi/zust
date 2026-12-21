@@ -27050,7 +27050,7 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
             continue;
         }
         let union_projection = !a.prog.unions.is_empty() && c.expr.contains('.');
-        let has_op = union_projection || c.expr.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!' | b'=' | b':'));
+        let has_op = union_projection || c.expr.contains("loop") || c.expr.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!' | b'=' | b':'));
         if !has_op && !c.expr.match_indices('[').any(|(i, _)| {
             c.expr[..i].trim_end().chars().next_back().is_some_and(|c| {
                 c.is_alphanumeric() || matches!(c, '_' | ']' | ')' | '}' | '"')
@@ -27515,6 +27515,7 @@ fn const_value_check(prog: &Program, e: &crate::parse::Expr, ty: Ty, mode: Const
         (prog.base_of(base) == prog.base_of(sid)).then(|| sd.variants[v].fields.as_slice())
     };
     match (e, ty) {
+        (Expr::Loop(_, body), _) if eval && body.stmts.is_empty() => prog.eval_const_placed(e, ty).err(),
         (Expr::Macro(..), _) if eval => prog.const_macro_failure(e, 0),
         (Expr::Paren(x), _) => child(x, ty),
         (Expr::Cast(value, written), Ty::Ptr(..))

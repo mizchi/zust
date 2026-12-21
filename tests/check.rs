@@ -12904,3 +12904,24 @@ fn written_import_prefixes_resolve_before_namespace_conflicts() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn const_loops_report_the_original_length_and_leave_the_next_evaluation_clean() {
+    let mut session = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() });
+    for (src, line) in [
+        ("static X: () = loop {};\nfn main() {}", 1),
+        ("fn main() {\n let _ = [(); loop {}];\n}", 2),
+        ("fn main() {\n let _ = [(); {\n let mut n = 0;\n while n < 2 { n = (n + 1) % 2; }\n 0 }];\n}", 4),
+    ] {
+        let ds = session.check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains("constant evaluation is taking a long time")), "{ds:?}");
+    }
+    for src in [
+        "fn f() -> ! { loop {} } fn main() {}",
+        "const X: () = if false { loop {} } else { () }; fn main() {}",
+        "const X: usize = { let mut n = 0; while n < 4 { n += 1; } n }; fn main() { let _ = [(); X]; }",
+    ] {
+        let ds = session.check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
