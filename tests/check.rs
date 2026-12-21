@@ -13188,3 +13188,77 @@ fn public_copy_suggestions_and_cfg_expectations() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn import_visibility_preludes_and_method_only_trait_uses() {
+    let check = |src: &str, edition| Session::new(Options { jobs: 1, edition, ..Options::default() }).check(src);
+    for (src, edition, expected) in [
+        ("mod m { pub struct S {} } mod n { use crate::m::*; }\nuse crate::n::S; fn main() {}", 2021, "private"),
+        ("use std::time::{Instant, InvalidTime}; fn main() {}", 2021, "unresolved import"),
+        ("static x: u8 = 1; fn f(x: u8) {} fn main() {}", 2021, "shadow statics"),
+        ("pub use core as _; fn main() {}", 2015, "unresolved import"),
+        ("#![deny(unused_imports)] use std::io::BufRead; fn main() {}", 2021, "unused import"),
+        ("#![deny(redundant_imports)] use std::primitive::u8; fn main() {}", 2021, "redundantly"),
+        ("#![deny(redundant_imports)] struct S; fn main() { use S; let _ = S; }", 2015, "redundantly"),
+    ] {
+        let ds = check(src, edition);
+        assert!(ds.iter().any(|d| d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    for src in [
+        "mod m { pub struct S {} } mod n { pub use crate::m::*; } use n::S; fn main() {}",
+        "use std::time::{Instant, Duration as D, UNIX_EPOCH}; fn main() {}",
+        "fn f(x: u8) {} fn main() { static x: u8 = 0; f(x); }",
+        "pub use core as _; fn main() {}",
+        "#![deny(unused_imports)] use std::io::BufRead; fn main() { let mut b = std::io::stdin().lock(); let _ = b.read_line(&mut String::new()); }",
+        "#![deny(redundant_imports)] use std::primitive::u8 as Byte; fn main() { let _: Byte = 0; }",
+    ] {
+        let ds = check(src, 2021);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn macro_expanded_externs_use_ordinary_aliases_and_check_root_conflicts() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, expected) in [
+        ("macro_rules! m { () => {\nextern crate std as core; } }\nm!(); fn main() {}", "cannot shadow"),
+        ("extern crate core; macro_rules! m { () => {\nextern crate std as core; } }\nm!(); fn main() {}", "defined multiple times"),
+        ("macro_rules! m { ($name:ident) => {\nextern crate core as $name; } }\nm!(std); fn main() {}", "cannot shadow"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    for src in [
+        "thread_local! { static S: u8 = 0; } fn main() { let a = S; let b = S; }",
+        "macro_rules! alias { ($n:ident) => { extern crate self as $n; } } alias!(local); fn f() {} fn main() { local::f(); }",
+        "macro_rules! m { () => { extern crate core; } } m!(); fn main() {}",
+        "macro_rules! m { () => {}; (bad) => { extern crate std as core; } } m!(); fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn representation_checks_follow_by_value_fields() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, line, msg) in [
+        ("#[repr(C)]\n#[repr(u8)] enum E { A, B } fn main() {}", 1, "conflicting representation"),
+        ("#[repr(transparent, C)] struct T(u8); fn main() {}", 1, "other repr"),
+        ("#[repr(transparent)]\nenum E { A(u8), B(u8) } fn main() {}", 2, "exactly one variant"),
+        ("#[repr(C)] struct Z(());\n#[repr(transparent)] struct T(u8, Z); fn main() {}", 2, "non-trivial field"),
+        ("#[repr(align(8))] struct A(u8); struct B(A);\n#[repr(packed)] struct C(B); fn main() {}", 2, "transitively contain"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+    for src in [
+        "#[repr(C, u8)] enum E { A(u8), B } fn main() {}",
+        "#[repr(transparent)] struct T((), u32); fn main() {}",
+        "#[repr(align(8))] struct A(u8); #[repr(packed)] struct B(*const A); fn main() {}",
+        "#[allow(conflicting_repr_hints)] #[repr(C, u8)] enum E { A, B } fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

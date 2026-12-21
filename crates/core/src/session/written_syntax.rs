@@ -243,6 +243,7 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
     }
     let snake_modules = src.contains("non_snake_case") || src.contains("nonstandard_style");
     let upper_consts = src.contains("non_upper_case_globals") || src.contains("nonstandard_style");
+    let redundant = src.contains("redundant_imports");
     let shorthand = src.contains("non_shorthand_field_patterns");
     let mut close = None;
     if src.contains('!') && src.contains("use ")
@@ -366,6 +367,30 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
         let ident = if pos == 0 { name.trim_start_matches('\u{feff}') } else { name };
         if tokens[k].0 == 0 && !ident.is_ascii() && let Some(ch) = crate::parse::invalid_identifier_char(ident) {
             return error(&format!("unknown start of token: {ch:?}"));
+        }
+        if redundant && name == "use" && prev != "pub" {
+            // The primitive namespace is already in scope. A block-local import
+            // of a top-level declaration is also redundant in the same module.
+            let primitive = matches!(next, "std" | "core") && word(k + 2) == ":" && word(k + 3) == ":"
+                && word(k + 4) == "primitive" && word(k + 5) == ":" && word(k + 6) == ":" && word(k + 8) == ";"
+                && matches!(word(k + 7), "bool" | "char" | "str" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+                    | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64");
+            let local = word(k + 2) == ";" && !src.contains("mod ") && {
+                let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
+                let mut j = 0;
+                let mut declared = false;
+                while j < k {
+                    if matches!(word(j), "struct" | "enum" | "fn" | "const" | "static" | "type" | "trait") && word(j + 1) == next {
+                        declared = true;
+                    }
+                    if matches!(word(j), "(" | "[" | "{") { j = ends[j].saturating_add(1); } else { j += 1; }
+                }
+                declared && j > k
+            };
+            if (primitive || local) && level(src, pos, "redundant_imports", "", 1) {
+                let imported = if primitive { word(k + 7) } else { next };
+                return error(&format!("the item `{imported}` is imported redundantly"));
+            }
         }
         if snake_modules && name == "mod" && next.chars().any(char::is_uppercase)
             && level(src, pos, "non_snake_case", "nonstandard_style", 1)

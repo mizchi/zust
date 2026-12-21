@@ -5720,6 +5720,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
     // (and its namespace: HOIST_NS_VALUE (fn / static / const), HOIST_NS_TYPE (a braced struct, enum, trait, ..), or HOIST_NS_BOTH (a
     // tuple or unit struct, and the rest))
     let mut pattern_items = Vec::new();
+    let mut local_statics = Vec::new();
     let mut format_values = vec![];
     let mut nested_names: Vec<(Vec<u8>, usize, u8)> = vec![];
     let mut bodies: Vec<(usize, usize)> = vec![];
@@ -6032,6 +6033,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                         if t == b"const" || (t == b"struct" && ns == HOIST_NS_BOTH) {
                             pattern_items.push((tok(nk), block));
                         }
+                        if t == b"static" && redo == 0 { local_statics.push(nested_names.len()); }
                         if matches!(t, b"const" | b"static") {
                             format_values.push((tok(nk), block));
                         }
@@ -6167,6 +6169,19 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
     for (j, (m, c, _)) in nested_names.iter().enumerate() {
         same_name.entry(m.as_slice()).or_default().push((j, *c));
     }
+    // Leave non-conflicting names alone so the original columns in
+    // initializers are retained. Collect simple parameter names once.
+    if !local_statics.is_empty() {
+        let mut params = LSet::default();
+        for k in 1..toks.len().saturating_sub(1) {
+            if toks[k].0 == 0 && tok(k + 1) == b":" && matches!(tok(k - 1), b"(" | b"," | b"mut" | b"ref")
+                && (k + 2 == toks.len() || tok(k + 2) != b":")
+            {
+                params.insert(tok(k));
+            }
+        }
+        local_statics.retain(|&i| params.contains(nested_names[i].0.as_slice()));
+    }
     let mut body_close: Option<LMap<usize, usize>> = None;
     for (i, (n, b, ns)) in nested_names.iter().enumerate() {
         if owner_names.is_some_and(|names| *ns == HOIST_NS_VALUE || !names.contains(n.as_slice())) { continue; }
@@ -6174,7 +6189,12 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         // (an item of a crate's item: named from its place, whether or not another has its name here)
         let dup = same.iter().any(|&(_, c)| c != *b) || top_names.contains(n.as_slice()) || prefix.is_some_and(|p| p.top.contains(n.as_slice()));
         let stable = stable_names.suffix(same, i, dup, n, *b);
-        if owner_names.is_none() && stable.is_none() && !dup && !(redo == 0 && lifted_anons.contains(b)) {
+        // Lifting a local static under its original name would make a parameter
+        // of another function appear to shadow it (E0530). Use the same scoped
+        // renaming as for statics with duplicate names in different blocks.
+        if owner_names.is_none() && stable.is_none() && !dup && local_statics.binary_search(&i).is_err()
+            && !(redo == 0 && lifted_anons.contains(b))
+        {
             continue;
         }
         // (the block's `}`: a fn body's is known, another block's is found forward from its `{`)
@@ -6667,8 +6687,8 @@ fn note_blanking(old: &[u8], new: &[u8], mut ranges: Vec<(usize, usize)>) {
     note_rewrite(old, new, &edits);
 }
 
-/// `thread_local! { static N: T = init; }` を、スレッドごとの値 (`__exr_tls_slot`、遅延初期化) を指す鍵と `N.with(|v| ..)` を持つ unit struct にする
-/// (zustc の生成するプログラムはスレッドを作らないので、スレッドごとの値は 1 つでよい)。
+/// `thread_local! { static N: T = init; }` を、スレッドごとの値を遅延初期化する関数と
+/// 公開用の `const N: LocalKey<T>` に展開する。スロットを識別する内部キーだけを static にする。
 /// 展開は 1 行に収め、後ろの行番号は変えない
 pub fn expand_thread_local(src: &str) -> Option<String> {
     expand_thread_local_with_spans(src, None)
@@ -6782,7 +6802,7 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
             // Replay the initializer without comments so the expansion stays on one line.
             expanded.push_str(&format!(
                 "static {name}__tk: __TlsKey = __TlsKey::new(); \
-                 {vis} static {name}: ::std::thread::LocalKey<{ty}> = unsafe {{ ::std::thread::LocalKey::__new({name}__get) }}; \
+                 {vis} const {name}: ::std::thread::LocalKey<{ty}> = unsafe {{ ::std::thread::LocalKey::__new({name}__get) }}; \
                  #[allow(non_snake_case)] fn {name}__get({local}input: Option<&mut Option<{ty}>>) -> *const {ty} \
                  {{ let {local}slot = __exr_tls_slot::<{ty}>(&{name}__tk); if {local}slot.is_null() {{ return ::std::ptr::null(); }} \
                  unsafe {{ if (*{local}slot).is_none() {{ \
