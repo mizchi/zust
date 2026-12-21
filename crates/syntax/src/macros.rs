@@ -603,6 +603,15 @@ fn parse_pt(ts: TokenStream, is_pat: bool) -> Vec<Pt> {
                     i = j;
                 }
                 _ => {
+                    // This is already a recursive walk of the transcriber.
+                    // Flag a misplaced `$[...]` or gated `${...}` / `$$` here,
+                    // without reparsing the stream or scanning literal contents.
+                    if !is_pat && (matches!(&toks[i + 1], TokenTree::Group(g)
+                        if matches!(g.delimiter(), Delimiter::Bracket | Delimiter::Brace))
+                        || matches!(&toks[i + 1], TokenTree::Punct(p) if p.as_char() == '$'))
+                    {
+                        BAD_DEF.with(|c| c.set(true));
+                    }
                     out.push(Pt::Tok(toks[i].clone()));
                     i += 1;
                 }
@@ -3417,20 +3426,9 @@ fn bad_matcher<'a>(pat: &'a [Pt], seen: &mut Vec<&'a str>) -> bool {
 }
 
 /// 規則の並び `(matcher) => {transcriber}; ..` (macro_rules! の `{ .. }` の中身のテキスト)
-/// Whether a rule's body has a `$` right before a `[..]` group, in its groups too
-fn dollar_bracket(ts: TokenStream) -> bool {
-    let toks: Vec<TokenTree> = ts.into_iter().collect();
-    toks.iter().enumerate().any(|(k, t)| match t {
-        TokenTree::Punct(p) => p.as_char() == '$' && matches!(toks.get(k + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket),
-        TokenTree::Group(g) => dollar_bracket(g.stream()),
-        _ => false,
-    })
-}
-
 fn parse_rules(inner: &str, edition: u16, external: bool, mut lint_sites: Option<&mut Vec<Option<usize>>>) -> Result<Vec<Rule>, String> {
     let ts = TokenStream::from_str(inner).map_err(|e| format!("1:1: {e}"))?;
     let body: Vec<TokenTree> = ts.into_iter().collect();
-    let meta_expr = inner.contains("${") || inner.contains("$$");
     // (no rule, or one rustc rejects: noted, for the driver to read where it is)
     if body.is_empty() {
         BAD_DEF.with(|c| c.set(true));
@@ -3460,10 +3458,6 @@ fn parse_rules(inner: &str, edition: u16, external: bool, mut lint_sites: Option
         // (`($e:expr +)`: a token after a fragment that rustc does not allow there)
         if let Err(e) = check_follow(&pat, &[], edition >= 2021) {
             bad_follow(e);
-        }
-        // (`$[..]` in the body: macro_def_err places rustc's error)
-        if meta_expr || dollar_bracket(t.stream()) {
-            BAD_DEF.with(|c| c.set(true));
         }
         if let Some(sites) = &mut lint_sites {
             sites.push((!unused::has_compile_error(t.stream())).then(|| m.span().byte_range().start));

@@ -2362,7 +2362,7 @@ impl Session {
             // (a `macro_rules!` definition rustc rejects as it reads it: no rule, a matcher outside delimiters, a rule cut
             // short; noted by the expansion, its place read from the text then)
             let bad_def = crate::macros::BAD_DEF.with(|c| c.replace(false));
-            if bad_def || has_attrs && memchr::memchr(b'$', src0.as_bytes()).is_some() && src0.contains("meta_variable_misuse")
+            if bad_def || has_attrs && memchr::memmem::find(src0.as_bytes(), b"meta_variable_misuse").is_some()
             {
                 if let Some(e) = crate::macros::macro_def_err_with_lints(src0, |at| {
                     has_attrs && written_syntax::level(src0, at, "meta_variable_misuse", "", 1)
