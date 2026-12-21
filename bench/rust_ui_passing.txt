@@ -4657,6 +4657,7 @@ check-pass	imports/overwritten-extern-flag-ambig.rs
 check-pass	imports/overwritten-glob-ambig.rs
 compile-fail	imports/private-import-nested-suggestion-156060.rs
 compile-fail	imports/private-import-suggestion-relative.rs
+compile-fail	imports/private-std-reexport-suggest-public.rs
 compile-fail	imports/pub-reexport-empty.rs
 compile-fail	imports/redundant-import-lang-prelude.rs
 run-pass	imports/reexport-star.rs
@@ -8271,6 +8272,7 @@ compile-fail	resolve/closure-suggestion-in-impl.rs
 run-pass	resolve/const-iter-no-conflict-for-loop.rs
 compile-fail	resolve/const-with-typo-in-pattern-binding.rs
 compile-fail	resolve/crate-called-as-function.rs
+compile-fail	resolve/crate-in-paths.rs
 compile-fail	resolve/disambiguate-identical-names.rs
 compile-fail	resolve/dot-notation-type-namespace-suggest-path-sep.rs
 compile-fail	resolve/duplicate-name-in-module-6936.rs
@@ -8319,6 +8321,7 @@ compile-fail	resolve/issue-111312.rs
 compile-fail	resolve/issue-111727.rs
 compile-fail	resolve/issue-112472-multi-generics-suggestion.rs
 check-pass	resolve/issue-114433-invalid-unused-qualifications-suggestion.rs
+compile-fail	resolve/issue-116164.rs
 compile-fail	resolve/issue-117920.rs
 compile-fail	resolve/issue-118295.rs
 compile-fail	resolve/issue-120559.rs
@@ -8334,6 +8337,7 @@ compile-fail	resolve/issue-23305.rs
 compile-fail	resolve/issue-2356.rs
 compile-fail	resolve/issue-23716.rs
 compile-fail	resolve/issue-24968.rs
+compile-fail	resolve/issue-26545.rs
 compile-fail	resolve/issue-3099-a.rs
 compile-fail	resolve/issue-3099-b.rs
 compile-fail	resolve/issue-3214.rs
@@ -8362,6 +8366,8 @@ compile-fail	resolve/issue-81508.rs
 compile-fail	resolve/issue-82156.rs
 compile-fail	resolve/issue-85348.rs
 check-pass	resolve/issue-85671.rs
+compile-fail	resolve/issue-88472.rs
+compile-fail	resolve/issue-90113.rs
 compile-fail	resolve/levenshtein.rs
 check-pass	resolve/local-shadows-inner-generic.rs
 check-pass	resolve/macro-determinacy-non-module.rs
