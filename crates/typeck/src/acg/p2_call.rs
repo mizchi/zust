@@ -1202,7 +1202,7 @@ impl Cx<'_> {
     /// The type a struct's Deref impl reaches, of this instance (`W<Vec<u8>>` with `impl<T> Deref for W<T> { type
     /// Target = T; }`: `Vec<u8>`), when it is known
     pub(crate) fn deref_target(&self, sid: u32) -> Option<Ty> {
-        let did = self.prog.method(sid, "deref")?;
+        let did = self.deref_impl_method(sid, "deref")?;
         let sig = &self.prog.sigs[did as usize];
         let Ty::Ref(_, t) = sig.ret else { return None };
         if !self.prog.has_param(*t) {
@@ -7038,6 +7038,14 @@ impl Cx<'_> {
                 if let Some(id) = self.prog.method(ts, "__drain") {
                     return matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _)));
                 }
+            }
+        }
+        // (a trait object's, `g.notify(1)` of a `RefMut<dyn Obs>`: through `&mut *g` for a `&mut self` method)
+        if let Ty::Dyn(tr) = t {
+            let obj = crate::types::dyn_autos(tr).0;
+            let trn = obj.split_once('<').map_or(obj, |(n, _)| n).trim();
+            if let Some(d) = self.prog.dyn_methods(trn).into_iter().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(m)) {
+                return matches!(self.prog.sigs[d as usize].params.first(), Some(Ty::Ref(true, _)));
             }
         }
         // (a trait's method of a primitive type's (`impl Inc for i32 { fn inc(&mut self) }`): through `&mut *g`,
@@ -13313,7 +13321,7 @@ impl Cx<'_> {
         // (or whose result's type has a struct or an enum that bounds a type parameter by 'static: what it requires of
         // the result's regions is the caller's to prove, rg_call)
         let ret_static = || self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from) && super::regionck::has_static_bound_adt(self.prog, sig0.ret, 0);
-        if !self.rg.on && self.rg.eligible && self.inline_depth == 0 && (sig0.regions.as_deref().is_some_and(|r| Self::callee_needs_static(r) || Self::callee_ties_place(r)) || sig0.params.iter().any(|&p| Self::static_object(p)) || lt_bound() || ret_static()) {
+        if !self.rg.on && self.rg.eligible && self.inline_depth == 0 && (sig0.regions.as_deref().is_some_and(|r| Self::callee_needs_static(r) || Self::callee_ties_place(r)) || sig0.params.iter().any(|&p| Self::static_object(self.prog, p)) || lt_bound() || ret_static()) {
             self.rg_late_on();
         }
         let skip = recv.is_some() as usize;
@@ -13460,7 +13468,9 @@ impl Cx<'_> {
                     self.prog.match_ty(sig0.ret, hint, &mut by_ret);
                 }
                 for (i, x) in by_ret.into_iter().enumerate() {
-                    let unsized_ok = |t: Ty| !matches!(t, Ty::Dyn(_) | Ty::Str | Ty::Slice(_)) || self.prog.fn_maybe_unsized.get(&id).is_some_and(|v| v.contains(&i));
+                    // (nor a struct with an unsized tail: `Rc::new(W { .. })` where an `Rc<W<dyn Tr>>` is wanted is an
+                    // `Rc<W<A>>`, coerced after)
+                    let unsized_ok = |t: Ty| !(matches!(t, Ty::Dyn(_) | Ty::Str | Ty::Slice(_)) || t.is_dst_struct()) || self.prog.fn_maybe_unsized.get(&id).is_some_and(|v| v.contains(&i));
                     if let (None, Some(t)) = (sol[i], x) {
                         if unsized_ok(t) {
                             sol[i] = Some(t);

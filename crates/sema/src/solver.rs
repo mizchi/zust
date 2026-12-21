@@ -850,6 +850,10 @@ impl<'p> Solver<'p> {
                         if !coerce && ((base(self, x).is_some() && seq(self, y)) || (base(self, y).is_some() && seq(self, x))) {
                             return;
                         }
+                        // (`&RefCell<Max>` and `&RefCell<Sum>`, each coerced to a `&RefCell<dyn Obs>`: not one type)
+                        if !coerce && self.tail_clash(x, y, 0) {
+                            return;
+                        }
                         // (`&mut T` を `&T` に渡すのも強制変換: つなぐと、`let x = &mut v; f(x);` (f が `&T` を取る) の
                         //  x が `&T` になり、後の `*x = ..` を `&` 越しの書き込みとしてしまう)
                         if !coerce && ma == mb {
@@ -920,6 +924,9 @@ impl<'p> Solver<'p> {
             // pointees are one)
             (Some(Shape::Ptr(m1, x)), Some(Shape::Ptr(m2, y))) if m1 != m2 => self.unify(x, y),
             (Some(Shape::Bx(x)), Some(Shape::Bx(y))) if self.box_object_target(x, y).is_some() => {}
+            // (`Box<RefCell<Max>>` and `Box<RefCell<Sum>>`, the branches of an `if` whose value is a `Box<RefCell<dyn
+            // Obs>>`, each coerced: not one type)
+            (Some(Shape::Bx(x)), Some(Shape::Bx(y))) if self.tail_clash(x, y, 0) => {}
             (Some(Shape::Slc(x)), Some(Shape::Slc(y)))
             | (Some(Shape::Bx(x)), Some(Shape::Bx(y)))
             | (Some(Shape::Ptr(_, x)), Some(Shape::Ptr(_, y))) => {
@@ -969,6 +976,25 @@ impl<'p> Solver<'p> {
                         let r = self.find(self.adt_args[st as usize + j]);
                         if self.arg_clash((self.shape[r as usize], self.int_lit[r as usize]), (Some(Shape::Known(t)), false)) {
                             return;
+                        }
+                    }
+                }
+                // (`Rc::new(W { n: 1, t: A(5) })` where an `Rc<W<dyn Tr>>` is expected: a pointer to the sized W, which
+                // coerces to one to the W with the unsized tail (CoerceUnsized), not one type. The value keeps the type
+                // it was made with, and the coercion is the use's)
+                if !Ty::Struct(i).is_dst_struct() && let Some(may) = self.prog.unsized_params.get(&x) {
+                    let prog = self.prog;
+                    for (j, &t) in prog.structs[i as usize].args.iter().enumerate().take(l as usize) {
+                        if t.is_dst_struct() && may.contains(&j) {
+                            let k = self.known(t);
+                            let arg = self.adt_args[st as usize + j];
+                            if self.unsize_pair(arg, k) {
+                                // (the pointee's own arguments as for a coercion: a slice tail's element is the
+                                // array's (`Rc::new(RefCell::new([1, 2]))` as an `Rc<RefCell<[u32]>>`), an object
+                                // tail any type)
+                                self.unify(arg, k);
+                                return;
+                            }
                         }
                     }
                 }
@@ -3376,12 +3402,52 @@ impl<'p> Solver<'p> {
     /// different structs): what a coercion may join (`&Foo<u8>` and `&Foo<(u16, u32)>`, both to `&Foo<dyn Tr>`)
     fn clash(&mut self, x: u32, y: u32) -> bool {
         let (x, y) = (self.find(x), self.find(y));
+        if self.tail_clash(x, y, 0) {
+            return true;
+        }
         match (self.shape[x as usize], self.shape[y as usize]) {
             (Some(Shape::Known(a)), Some(Shape::Known(b))) => a != b && (scalar_ty(a) || scalar_ty(b)),
             (Some(Shape::Known(a)), Some(_)) | (Some(_), Some(Shape::Known(a))) => scalar_ty(a),
             (Some(Shape::Adt(a, ..)), Some(Shape::Adt(b, ..))) => a != b,
             _ => false,
         }
+    }
+
+    /// x and y are two instances of one struct that may have an unsized tail (`RefCell<T: ?Sized>`) with an argument
+    /// known to be another type in each (`RefCell<Max>` and `RefCell<Sum>`, or a struct holding those): pointers to
+    /// them are not one type, but each coerces to one to the struct with the tail unsized (`Rc<RefCell<dyn Obs>>`).
+    /// Not an object and a type that may coerce to it, which inference links as before
+    fn tail_clash(&mut self, x: u32, y: u32, depth: u32) -> bool {
+        let (x, y) = (self.find(x), self.find(y));
+        if x == y || depth > 4 {
+            return false;
+        }
+        let base = |s: &Self, v: u32| match s.shape[v as usize] {
+            Some(Shape::Adt(b, ..)) => Some(b),
+            Some(Shape::Known(Ty::Struct(i))) => Some(s.prog.base_of(i)),
+            _ => None,
+        };
+        let (Some(b), Some(c)) = (base(self, x), base(self, y)) else { return false };
+        if b != c || !self.prog.unsized_params.contains_key(&b) {
+            return false;
+        }
+        // (both known: another instance, none of whose arguments is an object or a slice the other's may coerce to)
+        if let (Some(Shape::Known(t @ Ty::Struct(i))), Some(Shape::Known(u @ Ty::Struct(j)))) = (self.shape[x as usize], self.shape[y as usize]) {
+            let unsized_arg = |a: &Ty| matches!(a, Ty::Dyn(_) | Ty::Str | Ty::Slice(_));
+            let (ta, ua) = (&self.prog.structs[i as usize].args, &self.prog.structs[j as usize].args);
+            return t != u && !self.prog.has_param(t) && !self.prog.has_param(u) && !ta.iter().chain(ua).any(unsized_arg);
+        }
+        let (ax, ay) = (self.adt_view(x, b), self.adt_view(y, b));
+        ax.into_iter().zip(ay).any(|(p, q)| {
+            let (p, q) = (self.find(p), self.find(q));
+            match (self.shape[p as usize], self.shape[q as usize]) {
+                (Some(Shape::Known(t)), Some(Shape::Known(u))) if t != u => {
+                    !matches!(t, Ty::Dyn(_) | Ty::Str | Ty::Slice(_)) && !matches!(u, Ty::Dyn(_) | Ty::Str | Ty::Slice(_))
+                        && !self.prog.has_param(t) && !self.prog.has_param(u)
+                }
+                _ => self.tail_clash(p, q, depth + 1),
+            }
+        })
     }
 
     /// The arguments s1.. and s2.. (n of them) of two instances of struct x are not one type's: see unify

@@ -25207,3 +25207,30 @@ fn main() {}
         (13, "cannot borrow `f` as mutable because it is also borrowed as immutable"),
         (14, "cannot borrow `f` as mutable because it is also borrowed as immutable")], "copy receiver through a deref");
 }
+
+#[test]
+fn part245_object_of_a_struct_argument_is_static() {
+    // (a trait object that is a struct's type argument in a signature (`&RefCell<dyn Read>`, `&W<dyn Read>`,
+    // `Rc<RefCell<dyn Read>>`) is `+ 'static`, the struct's parameter having no lifetime bound: a cell of a borrow of a
+    // local coerced to it is E0597 (9, 10), of a borrowed parameter E0521 (11). A `let`'s annotation leaves the
+    // object's lifetime to inference (12), and a reference's own object has the reference's (13); a 'static borrow
+    // is fine (14))
+    errors_at(r#"use std::cell::RefCell;
+use std::io::Read;
+use std::rc::Rc;
+pub struct W<T: ?Sized> { n: u8, t: T }
+pub fn take(_: &RefCell<dyn Read>) {}
+pub fn take_w(_: &W<dyn Read>) {}
+pub fn take_rc(_: Rc<RefCell<dyn Read>>) {}
+pub fn take_ref(_: &dyn Read) {}
+pub fn a(mut foo: &[u8]) { let c = RefCell::new(&mut foo); take(&c); }
+pub fn b(mut foo: &[u8]) { let c = W { n: 1, t: &mut foo }; take_w(&c); }
+pub fn c(foo: &[u8]) { take_rc(Rc::new(RefCell::new(foo))); }
+pub fn d(foo: &[u8]) { let c: Rc<RefCell<dyn Read>> = Rc::new(RefCell::new(foo)); drop(c); }
+pub fn e(mut foo: &[u8]) { take_ref(&mut foo); }
+pub fn f(foo: &'static [u8]) { take_rc(Rc::new(RefCell::new(foo))); let c = RefCell::new(foo); take(&c); }
+fn main() {}
+"#, &[(9, "`foo` does not live long enough"),
+        (10, "`foo` does not live long enough"),
+        (11, "lifetime may not live long enough")], "object of a struct argument");
+}

@@ -3264,11 +3264,11 @@ impl Cx<'_> {
         // does: a Deref with effects counts them (`let _ = p.x;` calls `deref` once))
         let shared = shared_pin || !self.bk.place_mut && self.prog.method(sid, "deref").is_some();
         let m = if !shared && self.prog.method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
-        let did = self.prog.method(sid, m)?;
+        let did = self.deref_impl_method(sid, m)?;
         if !matches!(self.prog.sigs[did as usize].ret, Ty::Ref(_, i) if !i.is_unsized()) {
             return None;
         }
-        let d = Expr::Unary("*".into(), Box::new(mcall(paren(e), m, vec![])), crate::parse::Span::default());
+        let d = Expr::Unary("*".into(), Box::new(self.deref_call(e, sid, m)), crate::parse::Span::default());
         // (the prelude's `Pin<P>` derefs to P, std's to P's target: `*self` of `self: Pin<&mut &[u8]>` is the `&[u8]`
         //  (tokio's `impl AsyncRead for &[u8]`), one more step through the reference or Box)
         let pin = self.prog.structs[base as usize].name == "Pin" && self.prog.struct_item.get(base as usize).is_none_or(|&i| i >= self.prog.prelude_from);
@@ -3292,7 +3292,32 @@ impl Cx<'_> {
         }
         let target = self.deref_target(sid).filter(|t| !t.is_unsized())?;
         let m = if mutable && self.prog.method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
-        Some((Expr::Unary("*".into(), Box::new(mcall(paren(e), m, vec![])), crate::parse::Span::default()), target))
+        Some((Expr::Unary("*".into(), Box::new(self.deref_call(e, sid, m)), crate::parse::Span::default()), target))
+    }
+
+    /// The method m (`deref` / `deref_mut`) of sid's Deref / DerefMut impl, not an inherent method of that name, which
+    /// a call `w.deref()` would take but rustc's overloaded deref (`w.f`, `*w`, `w[i]`) does not. The inherent one
+    /// when there is no impl (the prelude's guards, whose `deref` is their own)
+    pub(crate) fn deref_impl_method(&self, sid: u32, m: &str) -> Option<u32> {
+        let tr = if m == "deref" { "Deref" } else { "DerefMut" };
+        let base = &self.prog.structs[self.prog.base_of(sid) as usize].name;
+        self.trait_candidate_where(&format!("{base}::{m}"), tr, |id| self.self_fits(id, Ty::Struct(sid))).or_else(|| self.prog.method(sid, m))
+    }
+
+    /// `e.deref()` / `e.deref_mut()` of an overloaded deref of e (of struct sid), or `Deref::deref(&e)` /
+    /// `DerefMut::deref_mut(&mut e)` when an inherent method of the name, which the call would take, is there too
+    pub(crate) fn deref_call(&self, e: &Expr, sid: u32, m: &str) -> Expr {
+        let name = format!("{}::{m}", self.prog.structs[self.prog.base_of(sid) as usize].name);
+        let inherent = |id: u32| self.prog.sigs[id as usize].impl_trait.is_none() && self.self_fits(id, Ty::Struct(sid));
+        let shadowed = self.prog.overloads.get(&name).is_some_and(|cs| cs.iter().any(|&c| inherent(c)))
+            && self.deref_impl_method(sid, m).is_some_and(|id| self.prog.sigs[id as usize].impl_trait.is_some());
+        if !shadowed {
+            return mcall(paren(e), m, vec![]);
+        }
+        let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
+        let tr = if m == "deref" { "Deref" } else { "DerefMut" };
+        let p = Path { call_origin: None, global: false, segs: vec![seg(tr), seg(m)], pos: Default::default() };
+        Expr::Call(Box::new(Expr::Path(None, p)), vec![Expr::Ref(m == "deref_mut", Box::new(paren(e)))])
     }
 
     /// Whether t has an Index of its own, or reaches one through the Derefs deref_for_index takes (`V<V<G>>` of

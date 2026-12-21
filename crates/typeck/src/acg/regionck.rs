@@ -3801,11 +3801,26 @@ impl Cx<'_> {
         self.prog.sigs.get(self.rg.base as usize).map(|s| s.params.len())
     }
 
-    /// A parameter's trait object not behind a reference (`Box<dyn Tr>`): 'static by default, written or not
-    pub(crate) fn static_object(t: Ty) -> bool {
+    /// A parameter's trait object not behind a reference (`Box<dyn Tr>`): 'static by default, written or not. And
+    /// one that is a struct's type argument with no lifetime bound, behind a reference too (`&RefCell<dyn Read>`,
+    /// `Rc<RefCell<dyn Obs>>`): the default is the parameter's bound, 'static without one
+    pub(crate) fn static_object(prog: &Program, t: Ty) -> bool {
         match t {
             Ty::Dyn(_) => true,
-            Ty::Box(i) => Self::static_object(*i),
+            Ty::Box(i) => Self::static_object(prog, *i),
+            Ty::Ref(_, i @ Ty::Struct(_)) => Self::static_object(prog, *i),
+            Ty::Struct(sid) => {
+                let base = prog.base_of(sid);
+                let bounded = |j: usize| {
+                    let ar = prog.adt_regions.get(&base);
+                    prog.structs[base as usize].generics.get(j).is_some_and(|g| ar.is_some_and(|ar| ar.ty_outlives.iter().any(|x| x.0 == *g)))
+                };
+                prog.structs[sid as usize].args.iter().enumerate().any(|(j, &a)| match a {
+                    Ty::Dyn(_) => !bounded(j),
+                    Ty::Struct(_) => Self::static_object(prog, a),
+                    _ => false,
+                })
+            }
             _ => false,
         }
     }

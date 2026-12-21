@@ -19829,7 +19829,8 @@ impl<T> UnsafeCell<T> {
 // 内部可変性。借用は実行時に数える (std と同じ): flag は 0 で空き、正なら共有の借用の数、-1 なら可変の借用。
 // borrow / borrow_mut は Ref / RefMut (ガード) を返し、ガードが drop されると借用を返す。重なる借用は panic
 // (tests/security/rt_refcell.rs: 二つの borrow_mut が同じ値を指せば safe なコードで &mut が二つになる)
-pub struct RefCell<T> {
+// (`T: ?Sized` as std's: `Rc<RefCell<dyn Obs>>` from an `Rc<RefCell<Sum>>`, the value the unsized tail)
+pub struct RefCell<T: ?Sized> {
     flag: isize,
     val: T,
 }
@@ -19889,6 +19890,31 @@ impl<T> RefCell<T> {
         let value = self.borrow();
         RefCell::new((*value).clone())
     }
+    pub fn into_inner(self) -> T {
+        self.val
+    }
+    pub fn replace(&self, v: T) -> T {
+        let mut g = self.borrow_mut();
+        __core_replace(g.deref_mut(), v)
+    }
+    pub fn replace_with<F: FnOnce(&mut T) -> T>(&self, f: F) -> T {
+        let mut g = self.borrow_mut();
+        let v = f(g.deref_mut());
+        __core_replace(g.deref_mut(), v)
+    }
+    pub fn take(&self) -> T {
+        let mut g = self.borrow_mut();
+        __core_replace(g.deref_mut(), __exr_default::<T>())
+    }
+    pub fn swap(&self, other: &RefCell<T>) {
+        let mut a = self.borrow_mut();
+        let mut b = other.borrow_mut();
+        __core_swap(a.deref_mut(), b.deref_mut());
+    }
+}
+
+// (what an unsized value has too: `cell.borrow_mut().notify(1)` on a `RefCell<dyn Obs>`)
+impl<T: ?Sized> RefCell<T> {
     fn __flag(&self) -> *mut isize {
         &self.flag as *const isize as *mut isize
     }
@@ -19918,27 +19944,6 @@ impl<T> RefCell<T> {
     pub fn try_borrow_mut(&self) -> Result<RefMut<T>, BorrowMutError> {
         if unsafe { *self.__flag() } != 0 { Err(BorrowMutError { _p: () }) } else { Ok(self.borrow_mut()) }
     }
-    pub fn into_inner(self) -> T {
-        self.val
-    }
-    pub fn replace(&self, v: T) -> T {
-        let mut g = self.borrow_mut();
-        __core_replace(g.deref_mut(), v)
-    }
-    pub fn replace_with<F: FnOnce(&mut T) -> T>(&self, f: F) -> T {
-        let mut g = self.borrow_mut();
-        let v = f(g.deref_mut());
-        __core_replace(g.deref_mut(), v)
-    }
-    pub fn take(&self) -> T {
-        let mut g = self.borrow_mut();
-        __core_replace(g.deref_mut(), __exr_default::<T>())
-    }
-    pub fn swap(&self, other: &RefCell<T>) {
-        let mut a = self.borrow_mut();
-        let mut b = other.borrow_mut();
-        __core_swap(a.deref_mut(), b.deref_mut());
-    }
     pub fn get_mut(&mut self) -> &mut T {
         &mut self.val
     }
@@ -19949,18 +19954,18 @@ impl<T> RefCell<T> {
 
 // `RefCell::borrow` のガード: 生きている間は共有の借用を一つ数える
 // (フィールドの名前は値のフィールドと重ならないもの: `guard.f` は値の f)
-pub struct Ref<T> {
+pub struct Ref<T: ?Sized> {
     __v: *const T,
     __b: *mut isize,
 }
 
-impl<T> Ref<T> {
+impl<T: ?Sized> Ref<T> {
     pub fn deref(&self) -> &T {
         unsafe { &*self.__v }
     }
 }
 
-impl<T> Drop for Ref<T> {
+impl<T: ?Sized> Drop for Ref<T> {
     fn drop(&mut self) {
         unsafe {
             *self.__b -= 1;
@@ -19969,12 +19974,12 @@ impl<T> Drop for Ref<T> {
 }
 
 // `RefCell::borrow_mut` のガード: 生きている間は可変の借用 (ほかの借用はすべて panic)
-pub struct RefMut<T> {
+pub struct RefMut<T: ?Sized> {
     __v: *mut T,
     __b: *mut isize,
 }
 
-impl<T> RefMut<T> {
+impl<T: ?Sized> RefMut<T> {
     pub fn deref(&self) -> &T {
         unsafe { &*self.__v }
     }
@@ -19983,7 +19988,7 @@ impl<T> RefMut<T> {
     }
 }
 
-impl<T> Drop for RefMut<T> {
+impl<T: ?Sized> Drop for RefMut<T> {
     fn drop(&mut self) {
         // (one mutable borrow is -1, each guard of `RefMut::map_split` one more below 0: back to 0 with the last)
         unsafe {
@@ -20106,13 +20111,14 @@ pub fn __exr_ptr_map_addr<F: FnOnce(usize) -> usize>(addr: usize, map: F) -> usi
 
 // `std::sync::Mutex`: std's futex mutex. The state is 0 unlocked, 1 locked, 2 locked with waiters: `lock` takes it
 // 0 -> 1, or else spins a little and then marks it 2 and waits on the futex; the guard's drop sets 0 and wakes one
-// waiter when it was 2. A lock by the thread that holds it waits forever, as std's
-pub struct Mutex<T> {
-    val: T,
+// waiter when it was 2. A lock by the thread that holds it waits forever, as std's. (`T: ?Sized` as std's, the
+// value last: `Arc<Mutex<dyn Obs>>` from an `Arc<Mutex<Sum>>`)
+pub struct Mutex<T: ?Sized> {
     locked: u32,
+    val: T,
 }
 
-pub struct MutexGuard<T> {
+pub struct MutexGuard<T: ?Sized> {
     p: *mut T,
     m: *mut u32,
 }
@@ -20173,6 +20179,12 @@ impl<T> Mutex<T> {
     pub const fn new(v: T) -> Mutex<T> {
         Mutex { val: v, locked: 0 }
     }
+    pub fn into_inner(self) -> Result<T, PoisonError<T>> {
+        Ok(self.val)
+    }
+}
+
+impl<T: ?Sized> Mutex<T> {
     fn __m(&self) -> *mut u32 {
         &self.locked as *const u32 as *mut u32
     }
@@ -20180,9 +20192,6 @@ impl<T> Mutex<T> {
         let m = self.__m();
         __exr_lock(m);
         Ok(MutexGuard { p: &self.val as *const T as *mut T, m: m })
-    }
-    pub fn into_inner(self) -> Result<T, PoisonError<T>> {
-        Ok(self.val)
     }
     pub fn get_mut(&mut self) -> Result<&mut T, PoisonError<&mut T>> {
         Ok(&mut self.val)
@@ -20224,14 +20233,14 @@ impl<T> Display for PoisonError<T> {
     }
 }
 
-impl<T> Deref for MutexGuard<T> {
+impl<T: ?Sized> Deref for MutexGuard<T> {
     type Target = T;
     fn deref(&self) -> &T {
         unsafe { &*self.p }
     }
 }
 
-impl<T> MutexGuard<T> {
+impl<T: ?Sized> MutexGuard<T> {
     pub fn deref_mut(&mut self) -> &mut T {
         unsafe { &mut *self.p }
     }
@@ -20251,7 +20260,7 @@ impl<T: Display> Display for MutexGuard<T> {
     }
 }
 
-impl<T> Drop for MutexGuard<T> {
+impl<T: ?Sized> Drop for MutexGuard<T> {
     fn drop(&mut self) {
         __exr_unlock(self.m);
     }
@@ -20392,17 +20401,18 @@ struct __RwState {
     waiting: u32,
 }
 
-pub struct RwLock<T> {
-    val: T,
+// (`T: ?Sized` as std's, the value last: `Arc<RwLock<dyn Obs + Send + Sync>>` from an `Arc<RwLock<Sum>>`)
+pub struct RwLock<T: ?Sized> {
     __rw: __RwState,
+    val: T,
 }
 
-pub struct RwLockReadGuard<T> {
+pub struct RwLockReadGuard<T: ?Sized> {
     p: *const T,
     l: *mut __RwState,
 }
 
-pub struct RwLockWriteGuard<T> {
+pub struct RwLockWriteGuard<T: ?Sized> {
     p: *mut T,
     l: *mut __RwState,
 }
@@ -20442,6 +20452,12 @@ impl<T> RwLock<T> {
     pub const fn new(v: T) -> RwLock<T> {
         RwLock { val: v, __rw: __RwState { st: 0, seq: 0, waiting: 0 } }
     }
+    pub fn into_inner(self) -> Result<T, PoisonError<T>> {
+        Ok(self.val)
+    }
+}
+
+impl<T: ?Sized> RwLock<T> {
     fn __l(&self) -> *mut __RwState {
         &self.__rw as *const __RwState as *mut __RwState
     }
@@ -20468,22 +20484,19 @@ impl<T> RwLock<T> {
         }
         Ok(RwLockWriteGuard { p: &self.val as *const T as *mut T, l: l })
     }
-    pub fn into_inner(self) -> Result<T, PoisonError<T>> {
-        Ok(self.val)
-    }
     pub fn get_mut(&mut self) -> Result<&mut T, PoisonError<&mut T>> {
         Ok(&mut self.val)
     }
 }
 
-impl<T> Deref for RwLockReadGuard<T> {
+impl<T: ?Sized> Deref for RwLockReadGuard<T> {
     type Target = T;
     fn deref(&self) -> &T {
         unsafe { &*self.p }
     }
 }
 
-impl<T> Drop for RwLockReadGuard<T> {
+impl<T: ?Sized> Drop for RwLockReadGuard<T> {
     fn drop(&mut self) {
         unsafe {
             __exr_atomic_xadd(&mut (*self.l).st as *mut u32, 4294967295);
@@ -20492,25 +20505,54 @@ impl<T> Drop for RwLockReadGuard<T> {
     }
 }
 
-impl<T> Deref for RwLockWriteGuard<T> {
+impl<T: ?Sized> Deref for RwLockWriteGuard<T> {
     type Target = T;
     fn deref(&self) -> &T {
         unsafe { &*self.p }
     }
 }
 
-impl<T> RwLockWriteGuard<T> {
+impl<T: ?Sized> RwLockWriteGuard<T> {
     pub fn deref_mut(&mut self) -> &mut T {
         unsafe { &mut *self.p }
     }
 }
 
-impl<T> Drop for RwLockWriteGuard<T> {
+impl<T: ?Sized> Drop for RwLockWriteGuard<T> {
     fn drop(&mut self) {
         unsafe {
             __exr_atomic_store(&mut (*self.l).st as *mut u32, 0);
         }
         __exr_rw_wake(self.l);
+    }
+}
+
+// (std's guards print the value, as MutexGuard's)
+impl<T: Debug> Debug for RwLockReadGuard<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_debug(self.deref(), f);
+        Ok(())
+    }
+}
+
+impl<T: Display> Display for RwLockReadGuard<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_display(self.deref(), f);
+        Ok(())
+    }
+}
+
+impl<T: Debug> Debug for RwLockWriteGuard<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_debug(self.deref(), f);
+        Ok(())
+    }
+}
+
+impl<T: Display> Display for RwLockWriteGuard<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_display(self.deref(), f);
+        Ok(())
     }
 }
 
@@ -32921,7 +32963,7 @@ impl<T> From<PoisonError<T>> for TryLockError<T> {
     }
 }
 
-impl<T> Mutex<T> {
+impl<T: ?Sized> Mutex<T> {
     pub fn try_lock(&self) -> Result<MutexGuard<T>, TryLockError<MutexGuard<T>>> {
         let m = self.__m();
         if __exr_atomic_cas(m, 0, 1) != 0 {
@@ -32935,7 +32977,7 @@ impl<T> Mutex<T> {
     pub fn clear_poison(&self) {}
 }
 
-impl<T> RwLock<T> {
+impl<T: ?Sized> RwLock<T> {
     // (a writer holds it: WouldBlock, never a wait)
     pub fn try_read(&self) -> Result<RwLockReadGuard<T>, TryLockError<RwLockReadGuard<T>>> {
         let l = self.__l();
