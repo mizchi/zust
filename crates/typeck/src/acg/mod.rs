@@ -6918,7 +6918,9 @@ impl Cx<'_> {
             }
             // `m::S` (a static in a module): the type of `S`, as `expr` / `place` read it
             Expr::Path(None, p) if p.segs.len() >= 2 && self.static_of(e).is_some() => Some(self.prog.consts[self.static_of(e)? as usize].ty),
-            Expr::Path(None, p) if p.segs.len() == 2 => self.prog.variant_by_p(&PPath::of(p), self.self_sid).map(|v| Ty::Struct(v.0)),
+            // (and a module's, `io::ErrorKind::Interrupted`, which a macro's argument re-read from its text has no
+            // inference record of: an overload of `io::Error::from` is picked by it)
+            Expr::Path(None, p) if p.segs.len() >= 2 => self.prog.variant_by_p(&PPath::of(p), self.self_sid).map(|v| Ty::Struct(v.0)),
             // タプル構造体の構築 `V(1, 2)` (ジェネリックでないもの)
             Expr::Call(f, _)
                 if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 1
