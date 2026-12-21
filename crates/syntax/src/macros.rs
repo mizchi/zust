@@ -4082,15 +4082,17 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
     while i < toks.len() && toks[i].1 < dependency_start {
         if toks[i].0 == 0 && tk(i) == b"use" && !opaque[i] {
             let mut j = i + 1;
-            let standard_import = (track_file || track_module_path) && {
-                let root = if sym(j, b':') && sym(j + 1, b':') { j + 2 } else { j };
-                root < toks.len() && matches!(tk(root), b"std" | b"core")
-            };
+            let root = if sym(j, b':') && sym(j + 1, b':') { j + 2 } else { j };
+            let from_std = root < toks.len() && matches!(tk(root), b"std" | b"core" | b"alloc");
+            let standard_import = (track_file || track_module_path) && from_std && !matches!(tk(root), b"alloc");
             while j < toks.len() && !sym(j, b';') {
                 // Only a binding can name a local macro. A path segment in
-                // `use std::error::Error` does not import the macro `error!`.
+                // `use std::error::Error` does not import the macro `error!`,
+                // nor does a binding of a standard crate's item: `use
+                // core::fmt;` beside bitvec's two `macro_rules! fmt`.
                 if toks[j].0 == 0 && !sym(j + 1, b':')
                     && !(standard_import && matches!(builtin(tk(j)), Some("file" | "module_path")))
+                    && !(from_std && builtin(tk(j)).is_none())
                 {
                     used.push(tk(j));
                 }

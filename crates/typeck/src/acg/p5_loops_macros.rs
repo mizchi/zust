@@ -2476,7 +2476,9 @@ impl Cx<'_> {
                     let cmp = Expr::Binary(op.to_string(), Box::new(deref("__exr_l")), Box::new(deref("__exr_r")), crate::parse::Span::default());
                     let fail_src = if args.len() > 2 {
                         let fmt = format!("assertion `left {op} right` failed: {{}}\n  left: {{:?}}\n right: {{:?}}");
-                        let rest = macro_arg_texts(g)[2..].join(",");
+                        let rest = crate::ast_closure::macro_tail_after(g, 2)
+                            .and_then(|tail| tail.get(1..tail.len().saturating_sub(1)).map(str::to_string))
+                            .unwrap_or_else(|| macro_arg_texts(g)[2..].join(","));
                         format!("{{ let __exr_m = format!({rest}); __exr_panic_fmt::<()>(\"\", &format!({fmt:?}, __exr_m, __exr_l, __exr_r), {l}u32, {c}u32); }}")
                     } else {
                         let fmt = format!("assertion `left {op} right` failed\n  left: {{:?}}\n right: {{:?}}");

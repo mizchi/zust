@@ -5433,7 +5433,7 @@ impl Program {
                     continue;
                 }
                 let gn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
-                if let (Ok(self_ty), Ok(value)) = (p.resolve_g(&a.self_ty, &gn), p.resolve_assoc_value(&a.value, &gn, items, ii)) {
+                if let (Ok(self_ty), Ok(value)) = (p.resolve_g(&a.self_ty, &gn), p.resolve_assoc_value(&a.value, &a.self_ty, &gn, items, ii)) {
                     let (ngen, ngat) = gat_split(&gn);
                     let (trait_name, trait_args) = impl_trait_of(&p, items, sums, ii, &gn);
                     if syn_has_assoc(&a.value) {
@@ -5506,7 +5506,7 @@ impl Program {
                 }
                 let a = &sums[ii].assocs[k];
                 let gn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
-                let (Ok(self_ty), Ok(value)) = (p.resolve_g(&a.self_ty, &gn), p.resolve_assoc_value(&a.value, &gn, items, ii)) else {
+                let (Ok(self_ty), Ok(value)) = (p.resolve_g(&a.self_ty, &gn), p.resolve_assoc_value(&a.value, &a.self_ty, &gn, items, ii)) else {
                     return true;
                 };
                 let (ngen, ngat) = gat_split(&gn);
@@ -5790,7 +5790,7 @@ impl Program {
                     .resolve_g(&a.self_ty, &gn)
                     .map_err(|e| format!("{}:1: {e}", it.line))?;
                 let value = p
-                    .resolve_assoc_value(&a.value, &gn, items, ii)
+                    .resolve_assoc_value(&a.value, &a.self_ty, &gn, items, ii)
                     .map_err(|e| format!("{}:1: {e}", it.line))?;
                 let (ngen, ngat) = gat_split(&gn);
                 let (trait_name, trait_args) = impl_trait_of(&p, items, sums, ii, &gn);
@@ -6225,7 +6225,7 @@ impl Program {
                 let mut params = vec![];
                 for t in &ss.params {
                     params.push(
-                        p.resolve_impl_object_type(t, &gnames, items, ii)
+                        p.resolve_impl_type_of_self(t, ss.self_ty.as_ref(), &gnames, items, ii)
                             .map_err(|e| format!("{}:1: {e}", it.line))?,
                     );
                 }
@@ -6244,7 +6244,7 @@ impl Program {
                     p.opaque.push(p.names.len() as u32);
                     Ty::Unit
                 } else {
-                    p.resolve_impl_object_type(&ss.ret, &gnames, items, ii)
+                    p.resolve_impl_type_of_self(&ss.ret, ss.self_ty.as_ref(), &gnames, items, ii)
                         .map_err(|e| format!("{}:1: {e}", it.line))?
                 };
                 // A written alias is resolved only here. Give it the same entry
@@ -17227,6 +17227,22 @@ impl Program {
                     ("wrapping_add", [b]) if t.is_some() => (t.unwrap().wrap(v.wrapping_add(*b)), t),
                     ("wrapping_sub", [b]) if t.is_some() => (t.unwrap().wrap(v.wrapping_sub(*b)), t),
                     ("wrapping_mul", [b]) if t.is_some() => (t.unwrap().wrap(v.wrapping_mul(*b)), t),
+                    // (clamped to the receiver's range: bitvec's `const fn bits_of<T>()`, `size_of::<T>().saturating_mul(8)`)
+                    ("saturating_add" | "saturating_sub" | "saturating_mul", [b]) if t.is_some() => {
+                        let it = t.unwrap();
+                        let r = if it.bits == 128 && it.signed {
+                            match m.as_str() { "saturating_add" => v.saturating_add(*b), "saturating_sub" => v.saturating_sub(*b), _ => v.saturating_mul(*b) }
+                        } else if it.bits == 128 {
+                            let (x, y) = (v as u128, *b as u128);
+                            (match m.as_str() { "saturating_add" => x.saturating_add(y), "saturating_sub" => x.saturating_sub(y), _ => x.saturating_mul(y) }) as i128
+                        } else {
+                            // (at most 64 bits each: the exact result fits an i128)
+                            let exact = match m.as_str() { "saturating_add" => v + *b, "saturating_sub" => v - *b, _ => v * *b };
+                            let (lo, hi) = if it.signed { (-(1i128 << (it.bits - 1)), (1i128 << (it.bits - 1)) - 1) } else { (0, (1i128 << it.bits) - 1) };
+                            exact.clamp(lo, hi)
+                        };
+                        (r, t)
+                    }
                     _ => return Err(format!("unsupported method `{m}` in constant")),
                 })
             }
@@ -19661,7 +19677,7 @@ impl Program {
                 }
                 let a = &sums[ii].assocs[k];
                 let gn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
-                if let Ok(v) = self.resolve_assoc_value(&a.value, &gn, items, ii) {
+                if let Ok(v) = self.resolve_assoc_value(&a.value, &a.self_ty, &gn, items, ii) {
                     self.assocs[at].value = v;
                 }
             }
@@ -19669,14 +19685,40 @@ impl Program {
     }
 
     /// An associated array type may use a constant from the same impl as its length.
-    fn resolve_assoc_value(&self, value: &TySyn, generics: &[&str], items: &[SrcItem], item: usize) -> R<Ty> {
+    fn resolve_assoc_value(&self, value: &TySyn, self_syn: &TySyn, generics: &[&str], items: &[SrcItem], item: usize) -> R<Ty> {
         if let TySyn::Array(element, length) = value
             && let crate::lexer::ItemKind::ImplMember(header) = items[item].kind
             && let Some(length) = self.impl_array_length(length, items, header)
         {
             return self.resolve_impl_object_type(&TySyn::Array(element.clone(), ArrLen::Lit(length?)), generics, items, item);
         }
-        self.resolve_impl_object_type(value, generics, items, item)
+        self.resolve_impl_type_of_self(value, Some(self_syn), generics, items, item)
+    }
+
+    /// resolve_impl_object_type's, and where an array's length names the impl's self type, of that type when it is
+    /// known in full: funty's `impl Numeric for u8 { type Bytes = [u8; core::mem::size_of::<Self>()]; }`, and
+    /// `fn to_be_bytes(self) -> Self::Bytes` of it, whose own type that is
+    fn resolve_impl_type_of_self(&self, value: &TySyn, self_syn: Option<&TySyn>, generics: &[&str], items: &[SrcItem], item: usize) -> R<Ty> {
+        fn length_names_self(t: &TySyn) -> bool {
+            match t {
+                TySyn::Array(inner, len) => matches!(len, ArrLen::Const(text) if names_word(text, "Self")) || length_names_self(inner),
+                TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Assoc(inner, _) => length_names_self(inner),
+                TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => args.iter().any(length_names_self),
+                _ => false,
+            }
+        }
+        let resolved = self.resolve_impl_object_type(value, generics, items, item);
+        if resolved.is_err()
+            && let Some(self_syn) = self_syn
+            && length_names_self(value)
+            && let Ok(owner) = self.resolve_g(self_syn, generics)
+            && !self.has_param(owner)
+        {
+            return self.resolve_with(value, &|name| {
+                if name == "Self" { Some(owner) } else { generics.iter().position(|g| *g == name).map(|i| Ty::Param(i as u8)) }
+            });
+        }
+        resolved
     }
 
     fn resolve_impl_object_type(&self, value: &TySyn, generics: &[&str], items: &[SrcItem], item: usize) -> R<Ty> {
@@ -28106,6 +28148,15 @@ impl Program {
             && owner.name == "OsString" && method.name == "from_vec" && !owner.args && !method.args
             && (prefix.is_empty() && !self.struct_index.contains_key("OsString")
                 || matches!(prefix, [s, m] if s.name == "std" && m.name == "ffi"))
+        {
+            return self.index.get("__exr_os_string_from_vec").copied();
+        }
+        // (by the trait's path, `OsStringExt::from_vec(bytes)` (dirs-sys's): OsString's, the trait's one implementor)
+        if resolved.is_none()
+            && let [prefix @ .., owner, method] = p.segs.as_slice()
+            && owner.name == "OsStringExt" && method.name == "from_vec" && !owner.args && !method.args
+            && !self.traits.contains_key("OsStringExt")
+            && (prefix.is_empty() || matches!(prefix, [s, o, u, f] if s.name == "std" && o.name == "os" && u.name == "unix" && f.name == "ffi"))
         {
             return self.index.get("__exr_os_string_from_vec").copied();
         }

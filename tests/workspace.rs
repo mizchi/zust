@@ -813,6 +813,47 @@ fn main() {
 }
 
 #[test]
+fn root_extern_crate_by_super_and_crate_paths_in_a_library() {
+    // (dirs-sys's `mod target_unix { use super::libc; .. libc::sysconf(..) }` beside the root's `extern crate libc;`,
+    //  edition 2015: `super` / `crate` reach the crate the root's item names)
+    let (actual, expected) = zustc_and_rustc(
+        "root_extern_crate_by_super",
+        &[
+            ("ws.txt", "lib sys sys.rs edition=2015\nlib dirsys dirsys.rs sys edition=2015\nbin app app.rs dirsys edition=2021\n"),
+            ("sys.rs", r#"
+pub const SC: i32 = 70;
+pub unsafe fn sysconf(n: i32) -> i64 {
+    n as i64 * 2
+}
+"#),
+            ("dirsys.rs", r#"
+extern crate sys;
+mod unix {
+    use super::sys;
+    pub fn home() -> i64 {
+        return fallback();
+        fn fallback() -> i64 {
+            unsafe { sys::sysconf(sys::SC) }
+        }
+    }
+    pub fn twice() -> i64 {
+        ::sys::SC as i64 + crate::sys::SC as i64 + self::super::sys::SC as i64
+    }
+}
+pub use self::unix::{home, twice};
+"#),
+            ("app.rs", r#"
+fn main() {
+    println!("{} {}", dirsys::home(), dirsys::twice());
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "140 210\n");
+}
+
+#[test]
 fn same_length_edits_to_disabled_items_invalidate_workspace_validation() {
     let dir = std::env::temp_dir().join(format!("zustc_ws_disabled_items_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

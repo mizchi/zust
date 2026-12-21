@@ -34,9 +34,9 @@ pub struct SrcMap {
     /// The root file's `extern crate x;` items, which the configuring blanks: (byte offset, text)
     /// (cfg::strip_noting). Only read when `keep_externs` is set before loading (load_crate_keeping_externs)
     pub externs: Vec<(usize, String)>,
-    /// The root file's `extern crate name as alias;` items outside any block: (alias, name). As in rustc's extern
-    /// prelude, every module of the crate sees the alias (`extern crate serde_core as serde;`, then `use serde::de;`
-    /// in a module's file)
+    /// The root file's `extern crate name as alias;` items outside any block: (alias, name), and `extern crate name;` as
+    /// (name, name). As in rustc's extern prelude, every module of the crate sees the alias (`extern crate serde_core
+    /// as serde;`, then `use serde::de;` in a module's file)
     pub crate_aliases: Vec<(String, String)>,
     /// Whether the loading keeps `externs`
     pub keep_externs: bool,
@@ -472,15 +472,16 @@ pub fn load_crate(root: &Path, display: &str, cfg: &crate::cfg::CfgSet) -> Resul
 }
 
 /// The `extern crate name as alias;` items among `externs` (byte ranges of `src`) that stand outside any block:
-/// (alias, name). `self`, the standard crates and `as _` name no dependency under another name.
+/// (alias, name), and `extern crate name;` as (name, name): the root's item that `crate::name` / `super::name` names
+/// in edition 2015 too. `self`, the standard crates and `as _` name no dependency under another name.
 fn crate_aliases(src: &str, externs: &[(usize, usize)]) -> Vec<(String, String)> {
     let mut out = vec![];
     for &(a, b) in externs {
         let code = &src[a..b];
         let toks = crate::lexer::tokenize(code.as_bytes());
-        let Some((name, Some(alias), _)) = crate::cfg::extern_crate_names(code.as_bytes(), &toks, 0) else { continue };
+        let Some((name, alias, _)) = crate::cfg::extern_crate_names(code.as_bytes(), &toks, 0) else { continue };
         let spelled = |i: usize| &code[toks[i].1..toks[i].2];
-        let (name, alias) = (spelled(name), spelled(alias));
+        let (name, alias) = (spelled(name), spelled(alias.unwrap_or(name)));
         if alias == "_" || matches!(name, "self" | "std" | "core" | "alloc") {
             continue;
         }

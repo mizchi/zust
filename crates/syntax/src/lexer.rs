@@ -8886,11 +8886,17 @@ fn rename_module_collisions_pass(
     }).collect();
     let crate_root = |m: usize| -> usize { if m == usize::MAX { usize::MAX } else { croot_v[m].0 } };
     let mut ext_alias: LMap<(usize, &[u8]), usize> = LMap::default();
+    // (a library's root's names of its crates, unrenamed ones too, by the root's node: `use super::libc;` in a module
+    // of dirs-sys, whose root has `extern crate libc;`, names the crate, which `super` reaches as an item of the root)
+    let mut root_ext: LMap<(u32, &[u8]), usize> = LMap::default();
     for e in crates {
         let Some((owner, rest)) = e.split_once(':') else { continue };
         let Some((alias, target)) = rest.split_once('=') else { continue };
         let root = if owner.is_empty() { Some(usize::MAX) } else { mod_of_path.get(&vec![owner.as_bytes().to_vec()]).copied() };
         if let (Some(root), Some(&t)) = (root, mod_of_path.get(&vec![target.as_bytes().to_vec()])) {
+            if root != usize::MAX {
+                root_ext.insert((trie.node(root), alias.as_bytes()), t);
+            }
             // An unrenamed dependency already resolves at the source root.
             // Keep it here when a same-named module at the crate root would
             // otherwise capture the path from a nested module.
@@ -8998,7 +9004,11 @@ fn rename_module_collisions_pass(
         if base == ModTrie::ROOT && rest.is_empty() {
             return Some(usize::MAX);
         }
-        trie.get(base, rest)
+        trie.get(base, rest).or_else(|| {
+            let (first, tail) = rest.split_first()?;
+            let &t = root_ext.get(&(base, first.as_slice()))?;
+            trie.get(trie.node(t), tail)
+        })
     };
     // (a path from `::` (`::common::block`, edition 2018 on): the name of the crate's extern prelude, else a crate's
     // module; never a module or alias of the scope's. Then the crate root's module, as edition 2015 reads it)
