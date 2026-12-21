@@ -1422,6 +1422,8 @@ pub struct Program {
     pub deny_must_use: bool,
     /// The edition (2021 unless given): from 2024, a block's tail's temporaries go away before its locals
     pub edition: u16,
+    /// Crate recursion limit for method receiver adjustments.
+    pub recursion_limit: usize,
     /// The compilation target used for calling conventions and target-specific assembly.
     pub target: crate::target::Target,
     item_editions: Vec<u16>,
@@ -4450,6 +4452,7 @@ impl Program {
             variant_binding_levels: vec![],
             variant_binding_key: 0,
             deny_must_use: false,
+            recursion_limit: 128,
             edition,
             target,
             item_editions,

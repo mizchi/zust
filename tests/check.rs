@@ -13999,3 +13999,29 @@ fn rust_2015_statement_and_predicate_boundaries() {
         .check("trait T { fn f([x,y]: [i32; 2]) {} } fn main() {}");
     assert!(ds.is_empty(), "{ds:?}");
 }
+
+#[test]
+fn check_uninstantiated_generic_declarations_and_receiver_limits() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("trait T<X> { fn f<X>(&self); } fn main() {}", "E0403"),
+        ("struct S; impl Copy for &'static mut S {} fn main() {}", "E0206"),
+        ("fn main() { let _: &dyn Iterator<Item=u8, Item=u8>; }", "E0719"),
+        ("fn f<const N: usize>(x: [u8; N]) { match x { [0, ..] => {}, _ => {} } } fn main() {}", "E0730"),
+        ("use std::sync::atomic::AtomicUsize; const A: AtomicUsize = AtomicUsize::new(1); const B: &AtomicUsize = &A; fn main() {}", "E0492"),
+        (r#"#![recursion_limit="3"] struct S; impl S { fn m(&self) {} } fn main() { let r = &&&&S; r.m(); }"#, "E0055"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "trait T<X> { fn f<Y>(&self); } fn main() {}",
+        "trait Copy {} struct S; impl Copy for &'static mut S {} fn main() {}",
+        "fn f<const N: usize>(x: [u8; N]) { match x { [..] => {} } } fn main() {}",
+        "fn f<const N: usize>(x: [u8; N]) { let x = [1,2]; match x { [0, ..] => {}, _ => {} } } fn main() {}",
+        r#"#![recursion_limit="4"] struct S; impl S { fn m(&self) {} } fn main() { let r = &&&S; r.m(); }"#,
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}

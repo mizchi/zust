@@ -2994,6 +2994,7 @@ impl Session {
                 .filter(|&i| {
                     let sm = &sums[i];
                     ext_items.get(i) != Some(&true) && sm.impl_trait.as_deref().is_some_and(|t| {
+                        (t == "Copy" && src[items[i].start..items[i].end].contains('&')) ||
                         sm.impl_self.as_deref().is_some_and(|n| t == "Drop" || !sm.impl_generics.is_empty() && sm.impl_generics.iter().any(|g| g.0 == n))
                     })
                 })
@@ -3001,7 +3002,7 @@ impl Session {
             if !cands.is_empty() {
                 let mine: crate::fxhash::FxSet<String> = sums[..user_src].iter().filter_map(|sm| sm.trait_decl.as_deref().map(short)).collect();
                 let std_traits: crate::fxhash::FxSet<String> = sums[user_src..].iter().filter_map(|sm| sm.trait_decl.as_deref().map(short)).collect();
-                let std_trait = |n: &str| !mine.contains(n) && std_traits.contains(n);
+                let std_trait = |n: &str| !mine.contains(n) && (n == "Copy" || std_traits.contains(n));
                 let adts: crate::fxhash::FxSet<String> = sums[..user_src]
                     .iter()
                     .flat_map(|sm| sm.structs.iter().map(|s| short(&s.0)).chain(sm.enums.iter().map(|e| short(&e.0))).chain(sm.unions.iter().map(|n| short(n))))
@@ -4527,6 +4528,7 @@ impl Session {
         prog.lower_consts = prog.consts.iter().any(|c| !c.name.contains("::") && c.name.trim_start_matches('_').starts_with(|ch: char| ch.is_lowercase()));
         prog.deny_must_use = deny_must_use;
         prog.edition = self.edition();
+        prog.recursion_limit = crate::macros::recursion_limit(src0);
         if prog.target.is_wasm() {
             // Foreign signatures have no body item, so use the configured prelude's declarations.
             for (name, _) in sums[user..].iter().flat_map(|summary| &summary.fns).filter(|(_, sig)| sig.is_extern) {
@@ -27915,7 +27917,8 @@ fn const_contains_cell(prog: &Program, ty: Ty, depth: u8) -> bool {
             let base = prog.base_of(id) as usize;
             let name = &prog.structs[base].name;
             if prog.struct_item.get(base).is_some_and(|&item| item >= prog.prelude_from)
-                && matches!(crate::prelude::unrenamed(name), "UnsafeCell" | "Cell" | "RefCell")
+                && matches!(crate::prelude::unrenamed(name), "UnsafeCell" | "Cell" | "RefCell" | "AtomicBool" | "AtomicPtr" | "AtomicUsize" | "AtomicIsize"
+                    | "AtomicU8" | "AtomicI8" | "AtomicU16" | "AtomicI16" | "AtomicU32" | "AtomicI32" | "AtomicU64" | "AtomicI64" | "AtomicU128" | "AtomicI128")
             {
                 return true;
             }
@@ -36813,6 +36816,32 @@ fn const_signature_error(item: &crate::parse::Item, values: &[&str]) -> Option<(
     let generics = match &item.kind {
         Parsed::Struct(_, g, _) | Parsed::Union(_, g, _) | Parsed::Enum(_, g, _) | Parsed::Type(_, g, ..) => g,
         Parsed::Fn(sig, body) => {
+            // Check the declared length before monomorphization gives it a
+            // concrete value. A bare rest pattern does not constrain the length.
+            if let Some(body) = body {
+                for (pat, ty) in &sig.params {
+                    let Pat::Ident(_, _, id, None) = pat else { continue };
+                    let ty = if let Written::Ref(_, _, t) = ty { &**t } else { ty };
+                    let Written::Array(_, count) = ty else { continue };
+                    if !name(count).is_some_and(|n| values.contains(&n)) { continue; }
+                    let constrained = |p: &Pat| {
+                        let p = if let Pat::Ref(_, p) = p { &**p } else { p };
+                        matches!(p, Pat::Slice(parts) if !matches!(parts.as_slice(), [Pat::Rest]) && !matches!(parts.as_slice(), [Pat::Ident(_, _, _, Some(p))] if matches!(&**p, Pat::Rest)))
+                    };
+                    for st in &body.stmts {
+                        let at = match st {
+                            Stmt::Let(p, _, Some(value), _, at) if name(value) == Some(id) && constrained(p) => Some(*at),
+                            Stmt::Let(p, ..) if crate::ast_closure::pat_binds_name_pub(p, id) => break,
+                            Stmt::Expr(Expr::Match(value, arms), _) if name(value) == Some(id) =>
+                                arms.iter().find(|arm| constrained(&arm.pat)).map(|arm| arm.pos),
+                            _ => None,
+                        };
+                        if let Some(at) = at {
+                            return Some((at, "cannot pattern-match on an array without a fixed length (E0730)"));
+                        }
+                    }
+                }
+            }
             if let Some(body) = body && let Some(Stmt::Expr(tail, false)) = body.stmts.last() {
                 let conflict = |expected: &Expr, actual: &Expr| {
                     let Some(expected) = name(expected).filter(|n| values.contains(n)) else { return false };

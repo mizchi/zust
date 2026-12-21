@@ -2004,6 +2004,10 @@ impl Parser<'_> {
                 && !self.punct_at(1, "==")
             {
                 let n = self.ident()?;
+                if !self.fragment && v.iter().any(|arg| matches!(arg, GArg::Bind(previous, _) if *previous == n)) {
+                    self.i = start;
+                    return Err(self.err_plain(&format!("the value of the associated type `{n}` is already specified (E0719)")));
+                }
                 self.expect_punct("=")?;
                 v.push(GArg::Bind(n, self.ty()?));
             } else if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) && self.punct_at(1, ":") && !self.punct_at(1, "::") {
