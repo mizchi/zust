@@ -3183,11 +3183,25 @@ impl Inf<'_> {
                     {
                         self.as_ref_text_results.insert(call as *const Expr as usize, target);
                     }
+                    // (an annotation with holes over a path call, `let r: Result<Label, _> = TryFrom::try_from(x);` of
+                    // prost's enumeration getters: its written parts tell the call's Self apart, which the blanket
+                    // `impl TryFrom<U> for T` would otherwise take as x's type)
+                    let holes = ann_len.is_none() && !matches!(ann_ty, Some(PTy::Fn(..)))
+                        && ann.is_none_or(|t| self.prog.has_param(t))
+                        && ann_ty.as_ref().is_some_and(crate::ast_summary::has_infer)
+                        && init.as_ref().is_some_and(|init| matches!(crate::program::strip_parens(init),
+                            Expr::Call(f, _) if matches!(&**f, Expr::Path(None, p) if p.segs.len() >= 2)));
                     let v = match init {
                         Some(init) if let Some(array) = ann_len => {
                             let init = self.expr_expected_var(init, Some(array));
                             self.unify(array, init);
                             array
+                        }
+                        Some(init) if holes => {
+                            let written = self.ty_var(ann_ty.as_ref().unwrap());
+                            let init = self.expr_expected_var(init, Some(written));
+                            self.unify(written, init);
+                            written
                         }
                         // (`let d: DurationSigned = S::deserialize_as(de)?;`: the annotation is what the `?` gives,
                         // which tells a path call's impls apart (try_call_expected), whatever the mode)
@@ -3212,6 +3226,8 @@ impl Inf<'_> {
                     let ann = if fn_holes {
                         let av = self.ty_var(ann_ty.as_ref().unwrap());
                         self.unify(v, av);
+                        None
+                    } else if holes {
                         None
                     } else {
                         ann

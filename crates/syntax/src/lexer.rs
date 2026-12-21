@@ -9331,6 +9331,17 @@ fn rename_module_collisions_pass(
         if let Some(m) = alias {
             return if segs.len() == 1 { Some(m) } else { trie.get(trie.node(m), &segs[1..]) };
         }
+        // (a module a glob of the scope brings in comes before the crate root's and the source root's (the crates'):
+        //  prost's `mod string { use super::*; .. bytes::merge_one_copy(..) }` is its sibling `encoding::bytes`, with
+        //  the crate `bytes` a dependency)
+        if let Some(f) = segs.first().filter(|f| !matches!(f.as_slice(), b"crate" | b"self" | b"super"))
+            && from != usize::MAX
+            && trie.get(trie.node(from), &segs[..1]).is_none()
+            && !ty_defs.contains(&(from, f.as_slice()))
+            && let ModHit::One(m) = names.module_via_globs(from, from, f)
+        {
+            return if segs.len() == 1 { Some(m) } else { names.walk(from, m, &segs[1..]) };
+        }
         resolve_mod(from, segs)
     };
     // (the namespaces of each definition: a fn / const / static is a value, an enum / trait / type alias a type, a

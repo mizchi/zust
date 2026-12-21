@@ -748,6 +748,71 @@ pub fn run() -> (Option<u8>, Option<u8>, u32) {
 }
 
 #[test]
+fn glob_imported_module_shadows_an_extern_crate_of_its_name() {
+    // (prost's `mod string { use super::*; .. bytes::merge_one_copy(..) }`: `bytes` is the sibling module the glob
+    //  brings in, not the crate `bytes` the library depends on)
+    let (actual, expected) = zustc_and_rustc(
+        "glob_module_over_extern_crate",
+        &[
+            ("ws.txt", "lib bytes bytes.rs edition=2021\nlib codec codec.rs bytes edition=2021\nbin app app.rs codec edition=2021\n"),
+            ("bytes.rs", r#"
+pub trait Buf {
+    fn remaining(&self) -> usize;
+}
+pub fn merge_one_copy() -> &'static str {
+    "the crate's"
+}
+"#),
+            ("codec.rs", r#"
+pub mod encoding {
+    pub trait Buf {
+        fn take_byte(&mut self) -> u8;
+    }
+    impl Buf for &[u8] {
+        fn take_byte(&mut self) -> u8 {
+            let b = self[0];
+            *self = &self[1..];
+            b
+        }
+    }
+    pub mod bytes {
+        use super::Buf;
+        pub(super) fn merge_one_copy<B: Buf>(value: &mut Vec<u8>, buf: &mut B) -> Result<(), String> {
+            let n = buf.take_byte();
+            for _ in 0..n {
+                value.push(buf.take_byte());
+            }
+            Ok(())
+        }
+    }
+    pub mod string {
+        use super::*;
+        #[allow(unused_imports)]
+        use ::bytes::Buf as _;
+        pub fn merge<B: Buf>(value: &mut String, buf: &mut B) -> Result<(), String> {
+            let mut v = std::mem::take(value).into_bytes();
+            bytes::merge_one_copy(&mut v, buf)?;
+            *value = String::from_utf8(v).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+    }
+}
+"#),
+            ("app.rs", r#"
+fn main() {
+    let mut s = String::from("ab");
+    let mut buf: &[u8] = &[3, b'x', b'y', b'z'];
+    codec::encoding::string::merge(&mut s, &mut buf).unwrap();
+    println!("{s}");
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "abxyz\n");
+}
+
+#[test]
 fn same_length_edits_to_disabled_items_invalidate_workspace_validation() {
     let dir = std::env::temp_dir().join(format!("zustc_ws_disabled_items_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

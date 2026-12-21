@@ -5781,6 +5781,22 @@ impl Cx<'_> {
             if let Some(result) = self.qualified_ord_value(q, p, _expected) {
                 return result;
             }
+            // (`<String as Default>::default` as a value, of a type whose Default is std's or a derive's, which has
+            // no fn of the name (prost's `get_or_insert_with(::core::default::Default::default)`): the prelude's
+            // `__exr_default::<String>`, as for `String::default`)
+            let owner: &crate::parse::Ty = q;
+            if let [.., tr, member] = p.segs.as_slice()
+                && tr.name == "Default" && member.name == "default" && member.args.is_empty()
+                && !self.prog.user_traits.contains("Default")
+                && let Ok(t) = self.parse_ty(owner)
+                && !self.prog.has_param(t) && self.prog.implements(t, "Default")
+                && let Some(&id) = self.prog.index.get("__exr_default")
+            {
+                let mut np = crate::acg::path_of("__exr_default");
+                np.segs[0].args = vec![crate::parse::GArg::Ty(owner.clone())];
+                let ne: &Expr = self.keep_expr(Expr::Path(None, np));
+                return self.fn_value(ne, id, _expected);
+            }
         }
         // (`Tr::m` as a value of an expected `fn(&S, ..) -> R`: the impl's method of the first parameter's type, as
         // `<S as Tr>::m`)

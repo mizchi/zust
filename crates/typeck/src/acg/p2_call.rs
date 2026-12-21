@@ -3556,6 +3556,32 @@ impl Cx<'_> {
             let ne = self.keep_expr(mcall(call, "ok", vec![]));
             return self.method_call(ne, expected);
         }
+        // (`TryFrom::try_from(x).unwrap_or(E::default())` into the type the unwrap gives (prost's enumeration getters):
+        // `E::try_from(x)`, not the reflexive blanket impl for x's own type)
+        if matches!(method, "unwrap_or" | "unwrap_or_else" | "unwrap_or_default" | "unwrap" | "expect")
+            && gargs.is_empty()
+            && let Some(target @ Ty::Struct(sid)) = expected
+            && self.prog.structs[sid as usize].args.is_empty()
+            && !self.prog.has_param(target)
+            && let Expr::Call(f, args) = strip_paren(recv)
+            && let (Expr::Path(None, p), [arg]) = (&**f, args.as_slice())
+            && let [prefix @ .., tr, conversion] = p.segs.as_slice()
+            && tr.name == "TryFrom" && conversion.name == "try_from"
+            && p.segs.iter().all(|s| s.args.is_empty())
+            && (prefix.is_empty() || matches!(prefix[0].name.as_str(), "core" | "std"))
+            && !self.prog.tdb.user.contains("TryFrom")
+            && self.peek(arg).is_some_and(|source| source != target)
+        {
+            let mut path = p.clone();
+            let mut owner = tr.clone();
+            owner.name = self.prog.tn(target);
+            owner.text = owner.name.clone();
+            path.global = false;
+            path.segs = vec![owner, conversion.clone()];
+            let call = Expr::Call(Box::new(Expr::Path(None, path)), args.clone());
+            let ne = self.keep_expr(mcall(call, method, margs.clone()));
+            return self.method_call(ne, expected);
+        }
         if matches!(method, "unwrap" | "expect") {
             if let Some(result) = expected.and_then(|output| self.blanket_result_hint(recv, output)) {
                 self.lets.insert(strip_paren(recv) as *const Expr as usize, result);
@@ -5402,7 +5428,22 @@ impl Cx<'_> {
         // is the receiver's)
         // (and, through a reference to one, a `&self` / `&mut self` method of an impl for a reference to a slice or an
         // array: `self.read(buf)` with `self: &mut &[u8]` in Read's default read_exact, of `impl Read for &[u8]`)
-        let ref_impl = |t: Ty| -> Option<String> {
+        // (through more references to that reference, `rr.chunk()` of `rr: &mut &mut &[u8]` with bytes' forwarding
+        // `impl<T: Buf + ?Sized> Buf for &mut T`: the probe's autoderef reaches `&[u8]`, whose `&self` method it takes
+        // by the autoref. (the fn, the references read through first, the type of the reference passed))
+        let ref_impl = |t: Ty| -> Option<(String, usize, Ty)> {
+            let (mut t, mut peel) = (t, 0usize);
+            let mut levels = vec![];
+            let mut base = t;
+            while let Ty::Ref(m, inner) = base {
+                levels.push(m);
+                base = *inner;
+            }
+            if matches!(base, Ty::Slice(_) | Ty::Array(..)) && levels.len() > 2 {
+                peel = levels.len() - 2;
+                let mutable = levels[..=peel].iter().all(|&m| m);
+                t = Ty::Ref(mutable, intern(Ty::Ref(levels[peel + 1], intern(base))));
+            }
             let Ty::Ref(_, it) = t else { return None };
             let (base, st_of, by_ref_self) = match *it {
                 Ty::Box(_) => ("Box".to_string(), t, false),
@@ -5419,7 +5460,7 @@ impl Cx<'_> {
                     && sg.self_ty.is_none_or(|st| self.prog.match_ty_exact(st, st_of, &mut vec![None; sg.generics.len()]))
             };
             let c = std::iter::once(first).chain(self.prog.overloads.get(&f).into_iter().flatten().copied()).find(|&c| fits(c))?;
-            Some(self.prog.names[c as usize].clone())
+            (peel == 0 || by_ref_self).then(|| (self.prog.names[c as usize].clone(), peel, t))
         };
         let ref_call = ref_impl(p0_ty).filter(|_| recv_is_place);
         let prog = self.prog;
@@ -5575,22 +5616,33 @@ impl Cx<'_> {
                             Place::Mem(a, o, t @ Ty::Ref(..)) if !t.is_fat() => Some(this.load_pointer_word(a, o)),
                             _ => None,
                         };
-                        if let Some(f) = &ref_call {
+                        if let Some((f, peel, passed)) = &ref_call {
                             let id = self.prog.index.get(f.split('#').next().unwrap_or(f)).copied();
                             let chosen = self.prog.names.iter().position(|n| n == f).map(|i| i as u32);
                             // (an `unsafe fn` of the impl: E0133 at the method call outside `unsafe`, as for the others)
                             if let Some(c) = chosen.or(id) {
                                 self.check_unsafe_call(c, msp.start)?;
-                                if let Some(v) = recv_ref(self) {
+                                if let Some(mut v) = recv_ref(self) {
+                                    for _ in 0..*peel {
+                                        v = self.load_pointer_word(v, 0);
+                                    }
                                     let args: Vec<&Expr> = margs.iter().collect();
-                                    return self.call_fn(c, Some((v, p0_ty)), &args, tf, expected, SP);
+                                    return self.call_fn(c, Some((v, if *peel == 0 { p0_ty } else { *passed })), &args, tf, expected, SP);
                                 }
                             }
                         }
                         // (a receiver whose reference is not read here: the call written again, for one evaluated again
                         // without effects, `refs[i]`, not `refs[next()]`)
-                        if let Some(f) = ref_call.as_ref().filter(|_| self.pure_place(recv)) {
-                            let mut args = vec![recv.clone()];
+                        if let Some((f, peel, passed)) = ref_call.as_ref().filter(|_| self.pure_place(recv)) {
+                            let mut first = recv.clone();
+                            if *peel > 0 {
+                                let mut place = paren(recv.clone());
+                                for _ in 0..=*peel {
+                                    place = Expr::Unary("*".into(), Box::new(place), Default::default());
+                                }
+                                first = Expr::Ref(matches!(passed, Ty::Ref(true, _)), Box::new(place));
+                            }
+                            let mut args = vec![first];
                             args.extend(margs.iter().cloned());
                             let id = self.prog.index.get(f.split('#').next().unwrap_or(f)).copied();
                             let c = self.keep_expr(Expr::Call(Box::new(with_targs(f.split('#').next().unwrap_or(f), gargs, msp.at)), args));
@@ -17343,10 +17395,24 @@ impl Cx<'_> {
             None => None,
         };
         let own_at = |t: Ty| self.own_method_at(x, t, method) || own_self.is_some_and(|o| same(o, t));
+        // (an impl for references to a type parameter whose method is m at a step, `impl<T: Buf + ?Sized> Buf for
+        //  &mut T`'s default `take(self)` at `&mut &[u8]`, which comes before `impl Buf for &[u8]`'s a deref further:
+        //  ref_impl_pick's (prost's `buf.take(len)` of `buf: &mut impl Buf`))
+        let generic: Vec<&crate::program::RefImplFn> = self.prog.ref_dispatch.get(method).into_iter().flatten()
+            .filter(|c| !c.blanket && visible(&c.tr)).collect();
+        let generic_at = |step: Ty| {
+            let Some(first) = generic.first() else { return false };
+            let st = match (first.recv, step) {
+                (0, st) => st,
+                (1, Ty::Ref(false, st)) | (2, Ty::Ref(true, st)) => *st,
+                _ => return false,
+            };
+            matches!(st, Ty::Ref(..)) && self.prog.ref_impl_fn(&generic, method, st).is_some()
+        };
         let (mut t, mut k) = (rt, 0usize);
         loop {
             for (step, autoref) in [(t, None), (Ty::Ref(false, intern(t)), Some(false)), (Ty::Ref(true, intern(t)), Some(true))] {
-                if own_at(step) {
+                if own_at(step) || generic_at(step) {
                     return None;
                 }
                 if !same(step, sp) {

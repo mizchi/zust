@@ -11677,6 +11677,8 @@ impl Program {
             ("std", "env", [parent, item]) if parent.name == "consts" && matches!(item.name.as_str(),
                 "ARCH" | "OS" | "FAMILY" | "DLL_PREFIX" | "DLL_SUFFIX" | "EXE_SUFFIX" | "DLL_EXTENSION" | "EXE_EXTENSION") => item.name.as_str(),
             (_, "path", [item]) if matches!(item.name.as_str(), "MAIN_SEPARATOR" | "MAIN_SEPARATOR_STR") => item.name.as_str(),
+            // (prost-types' `std::time::UNIX_EPOCH.checked_add(..)`: a SystemTime's method, not Duration's)
+            ("std", "time", [item]) if item.name == "UNIX_EPOCH" => item.name.as_str(),
             _ => return None,
         };
         if !p.segs.iter().all(|seg| seg.args.is_empty() && seg.fn_args.is_none()) {
