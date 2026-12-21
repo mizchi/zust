@@ -435,7 +435,7 @@ fn format_like(name: &[u8]) -> bool {
 /// out-of-line modules a branch declares (srcmap). Not inside `macro_rules!` bodies
 pub(crate) fn cfg_if_not_taken(src: &str, c: &CfgSet) -> Vec<(usize, usize)> {
     let mut out = vec![];
-    if !src.contains("cfg_if") {
+    if memchr::memmem::find(src.as_bytes(), b"cfg_if").is_none() {
         return out;
     }
     let s = src.as_bytes();
@@ -528,7 +528,7 @@ pub fn expand_select(src: &str, c: &CfgSet) -> Option<String> {
 }
 
 pub(crate) fn expand_select_noting(src: &str, c: &CfgSet, inserted: &mut dyn FnMut(usize, usize)) -> Option<String> {
-    if !src.contains("cfg_select") {
+    if memchr::memmem::find(src.as_bytes(), b"cfg_select").is_none() {
         return None;
     }
     let mut out = src.as_bytes().to_vec();
@@ -684,10 +684,10 @@ pub(crate) fn strip_recording_disabled(src: &str, c: &CfgSet, env: &mut Option<b
 }
 
 fn strip_noting_inner(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut Vec<(usize, usize)>, inserted: &mut dyn FnMut(usize, usize), disabled: Option<&mut dyn FnMut(usize, usize)>) -> Option<String> {
-    let has_cfg = src.contains("cfg");
+    let has_cfg = memchr::memmem::find(src.as_bytes(), b"cfg").is_some();
     if !may_strip_items(src, c, has_cfg) {
         if !has_cfg { return None; }
-        if !src.contains("env") {
+        if memchr::memmem::find(src.as_bytes(), b"env").is_none() {
             *env = Some(false);
             return None;
         }
@@ -730,7 +730,7 @@ pub fn strip_configured_validating(src: &str, c: &CfgSet, externs: &mut Vec<(usi
 }
 
 fn strip_configured_items(src: &str, c: &CfgSet, externs: &mut Vec<(usize, usize)>, disabled: Option<&mut dyn FnMut(usize, usize)>) -> Option<String> {
-    if !may_strip_items(src, c, src.contains("cfg")) { return None; }
+    if !may_strip_items(src, c, memchr::memmem::find(src.as_bytes(), b"cfg").is_some()) { return None; }
     strip_relevant(src, c, &mut None, externs, &mut |_, _| {}, disabled)
 }
 
@@ -788,7 +788,7 @@ pub(crate) fn strip_extern_crates(src: &str, c: &CfgSet, externs: &mut Vec<(usiz
 
 fn has_extern_crate(src: &str) -> bool {
     let bytes = src.as_bytes();
-    src.contains("crate") && src.contains("extern") && crate::lexer::match_indices_mm(src, "extern").any(|(at, _)| {
+    memchr::memmem::find(src.as_bytes(), b"crate").is_some() && memchr::memmem::find(src.as_bytes(), b"extern").is_some() && crate::lexer::match_indices_mm(src, "extern").any(|(at, _)| {
         let end = at + "extern".len();
         let next = skip_trivia(bytes, end);
         next > end && bytes[next..].starts_with(b"crate")
@@ -2104,7 +2104,7 @@ fn gated_cfg(p: &str, src: &str) -> Option<(usize, String)> {
 /// statement or block it removes is not reported, nor an attribute after a false `cfg` of the same item, nor what a
 /// false `#![cfg(..)]` of the crate takes away; nor a `cfg!` that `stringify!` only quotes
 pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String> {
-    if !src.contains("cfg") {
+    if memchr::memmem::find(src.as_bytes(), b"cfg").is_none() {
         return None;
     }
     // Parse the boundary of an attributed expression before removing disabled
