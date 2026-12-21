@@ -3145,7 +3145,7 @@ impl Session {
             // that name. Only where the program names it: otherwise the items need not be read again)
             let any_req = ["static".to_string()];
             let user_end = items[..user_src].last().map_or(0, |it| it.end);
-            if !so.contains_key("Any") && src.get(..user_end).is_some_and(|t| t.contains("Any")) && !sums.iter().any(|sm| sm.trait_decl.as_deref() == Some("Any")) {
+            if !so.contains_key("Any") && src.as_bytes().get(..user_end).is_some_and(|t| memchr::memmem::find(t, b"Any").is_some()) && !sums.iter().any(|sm| sm.trait_decl.as_deref() == Some("Any")) {
                 so.insert("Any", &any_req);
             }
             if !so.is_empty() {
@@ -4306,7 +4306,7 @@ impl Session {
             return Err(error);
         }
         // (one look at the program's own text for `dyn`, for this and E0038's check)
-        let has_dyn = items[..user].last().is_some_and(|l| src[..l.end.min(src.len())].contains("dyn"));
+        let has_dyn = items[..user].last().is_some_and(|l| memchr::memmem::find(&src.as_bytes()[..l.end.min(src.len())], b"dyn").is_some());
         prog.has_dyn = has_dyn;
         if let Some(e) = has_dyn.then(|| first_dyn_unspecified_assoc(&src, src0, &items[..user]).or_else(|| dyncompat::async_fn_object(&src, src0, &items[..user]))).flatten() {
             return Err(e);

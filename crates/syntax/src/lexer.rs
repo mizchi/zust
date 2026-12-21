@@ -2773,8 +2773,14 @@ pub(crate) fn unknown_prefix_noting_attrs(src: &str, attrs: &mut bool) -> Option
         if b.get(i + 1 + l) == Some(&b'\'') { i + 2 + l } else { i + 1 }
     };
     let mut i = 0;
+    // Bound the three-byte search by the next hash. Keep its position
+    // across literals and comments so neither search rescans a long tail.
+    let mut hash = memchr::memchr(b'#', b).unwrap_or(n);
     while i < n {
-        i = next_special(b, i);
+        if i > hash {
+            hash = memchr::memchr(b'#', &b[i..]).map_or(n, |k| i + k);
+        }
+        i = memchr::memchr3(b'/', b'"', b'\'', &b[i..hash]).map_or(hash, |k| i + k);
         if i >= n {
             break;
         }
@@ -2850,29 +2856,6 @@ pub(crate) fn unknown_prefix_noting_attrs(src: &str, attrs: &mut bool) -> Option
         }
     }
     None
-}
-
-/// The first of `/` `"` `'` `#` at or after i (b.len() if none): 8 bytes at a time (a byte equal to c makes a zero
-/// byte of `x ^ c..c`, found by the carry trick)
-fn next_special(b: &[u8], mut i: usize) -> usize {
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-    let has = |x: u64, c: u8| {
-        let y = x ^ (LO * c as u64);
-        y.wrapping_sub(LO) & !y & HI
-    };
-    while i + 8 <= b.len() {
-        let x = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
-        let m = has(x, b'/') | has(x, b'"') | has(x, b'\'') | has(x, b'#');
-        if m != 0 {
-            break;
-        }
-        i += 8;
-    }
-    while i < b.len() && !matches!(b[i], b'/' | b'"' | b'\'' | b'#') {
-        i += 1;
-    }
-    i
 }
 
 fn prefix_error(b: &[u8], a: usize, w: &str) -> String {

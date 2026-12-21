@@ -737,7 +737,7 @@ fn strip_configured_items(src: &str, c: &CfgSet, externs: &mut Vec<(usize, usize
 pub(crate) fn may_have_test_attr(src: &str) -> bool {
     let bytes = src.as_bytes();
     let mut nested = None;
-    src.match_indices('#').any(|(at, _)| {
+    memchr::memchr_iter(b'#', bytes).any(|at| {
         let bracket = skip_trivia(bytes, at + 1);
         if bytes.get(bracket) != Some(&b'[') {
             return false;
