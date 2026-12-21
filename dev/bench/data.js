@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797848965785,
+  "lastUpdate": 1797852563910,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -243587,6 +243587,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 76.934,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f62289fbc7ea485dcd990b236385fdbaab23b9a4",
+          "message": "Infer handler shapes beyond axum's: user-trait call on callables, cloned callables, bound projections (#2342)\n\nFollow-up to #2312 on top of #2319.\n\n- A program's trait with a by-value `call` implemented for closures, fn items or\n  fn pointers no longer reports E0658 (`h.call(req)`, `Handler::call(h, ..)`):\n  rustc's probe takes that method by value before `Fn::call(&self)`.\n- `h.clone()` of a closure, fn item or fn pointer is the callable's own type in\n  the inference pre-pass. It was typed `bool` through the scalar fallback, which\n  miscompiled a following trait method call (picked a `bool` impl).\n- The closure-receiver inference allows `T: 'static` bounds, so `Fut` of\n  `impl<F, Fut> Handler for F where F: FnOnce() -> Fut + 'static` is inferred.\n- Impl selection keeps a candidate whose only undecided predicates are standard\n  non-auto traits the solver doesn't model (`&str: ToString`), as rustc's\n  winnowing selects the only candidate left.\n- `let f: H::Future` in an instance with a closure H falls back to the\n  projection of H's bound with its arguments, as the signature does, and an\n  impl's associated value that names no open parameter is used as is.\n\nAdds five run tests compared with rustc.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-21T20:10:21+09:00",
+          "tree_id": "2f646ff0f0bdf69b7a151194cc25a2d1597671dc",
+          "url": "https://github.com/mizchi/zust/commit/f62289fbc7ea485dcd990b236385fdbaab23b9a4"
+        },
+        "date": 1797852560613,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 110.5,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.872,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 17.277,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 16.084,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 38.637,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.359,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.5,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.546,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 973.829,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 795.505,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 456.489,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 1.057,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 56.102,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 66.146,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 78.371,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.703,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2014.969,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.547,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 618.404,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3910.106,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 63.904,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 103.493,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 38.01,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 66.425,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 73.72,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 175.925,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 54.68,
             "unit": "ms"
           }
         ]
