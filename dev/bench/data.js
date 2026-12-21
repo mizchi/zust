@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797857839271,
+  "lastUpdate": 1797857849002,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -569245,6 +569245,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/4d9666cbed70f732c46a325f4200493415a46cf8"
         },
         "date": 1797855295211,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 93.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2238,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 94.04,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1705,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.21,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6589,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ba2b2a2d90cf3744c5c1cf4806d527c80c400218",
+          "message": "Infer capturing async-closure handlers and select Fn impls by argument count (#2344)\n\n* Infer handler shapes beyond axum's: user-trait call on callables, cloned callables, bound projections\n\nFollow-up to #2312 on top of #2319.\n\n- A program's trait with a by-value `call` implemented for closures, fn items or\n  fn pointers no longer reports E0658 (`h.call(req)`, `Handler::call(h, ..)`):\n  rustc's probe takes that method by value before `Fn::call(&self)`.\n- `h.clone()` of a closure, fn item or fn pointer is the callable's own type in\n  the inference pre-pass. It was typed `bool` through the scalar fallback, which\n  miscompiled a following trait method call (picked a `bool` impl).\n- The closure-receiver inference allows `T: 'static` bounds, so `Fut` of\n  `impl<F, Fut> Handler for F where F: FnOnce() -> Fut + 'static` is inferred.\n- Impl selection keeps a candidate whose only undecided predicates are standard\n  non-auto traits the solver doesn't model (`&str: ToString`), as rustc's\n  winnowing selects the only candidate left.\n- `let f: H::Future` in an instance with a closure H falls back to the\n  projection of H's bound with its arguments, as the signature does, and an\n  impl's associated value that names no open parameter is used as is.\n\nAdds five run tests compared with rustc.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n* Infer let-bound and capturing async-closure handlers (#2328)\n\n`let hi = || async { \"hi\" }; get(hi)` (axum's form) stopped at `cannot\ninfer type parameter T`: the nonsuspending-async path that discharges\n`Fut: Send` for a builtin async future recognized only a closure written\nat the argument, and only one without captures.\n\n- A closure whose body is an async block with no suspension point now\n  carries `async_no_suspend` on its lifted fn's signature, so the same\n  inference applies when the argument only names it.\n- The auto-trait discharge for that future checks the closure's captures\n  as well as its inputs, so `move || async move { n }` is accepted and a\n  captured `Rc` still is not.\n- A closure implements an Fn bound only with its own argument count.\n  With `impl<F: FnOnce() -> Fut> Handler<((),), S> for F` beside\n  `impl<F: FnOnce(A) -> Fut, A> Handler<((), A), S> for F`, a\n  `|x: u32| ..` method call selected the first impl and then failed to\n  infer `Fut`.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-21T12:38:55Z",
+          "tree_id": "bed6ff63b4519e2153a26b31a50013f0d1588895",
+          "url": "https://github.com/mizchi/zust/commit/ba2b2a2d90cf3744c5c1cf4806d527c80c400218"
+        },
+        "date": 1797857847547,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
