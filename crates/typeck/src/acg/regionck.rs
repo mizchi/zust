@@ -3676,10 +3676,11 @@ impl Cx<'_> {
         }
         let x = strip(e);
         let k = x as *const Expr as usize;
-        // (a constant whose type needs dropping (`&Test` with `impl Drop for Test`) is not promoted either)
-        let dropped = || matches!(x, Expr::Path(None, p) if p.segs.len() != 1 || self.lookup(&p.segs[0].name).is_none()) && self.needs_drop(t);
-        let mutable_storage = mutable && !matches!(t, Ty::Array(_, 0));
-        if self.rg.calls.contains_key(&k) || !mutable_storage && (!(self.not_const(x) || dropped()) || self.bk_ty(t).1) {
+        // Promotion has already returned from lowering. Any remaining
+        // storage here belongs to this frame, even for a constant expression.
+        if self.rg.calls.contains_key(&k) || matches!(t, Ty::Array(_, 0))
+            || !mutable && !self.not_const(x) && self.prog.size_align(t).0 == 0 && !self.needs_drop(t)
+        {
             return;
         }
         self.rg.temps.insert(k, t);

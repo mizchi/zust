@@ -21287,20 +21287,23 @@ impl Session {
             }
             true
         };
-        // (the check's key: a copy of the hasher from here, kept only while a group's part differs from the key's)
-        let mut hc = check.then(|| h.clone());
-        let mut differs = false;
+        // Only an inlined user's line base can distinguish the keys.
+        // Share the prefix until the first group that actually differs.
+        let mut hc = None;
+        let check_groups = check && !a.inl.user_origins.is_empty();
         for &g in &a.refs[id] {
             let k = self.group_key(a, g, closed as u64, &|r, h| each(r, h, false));
-            if let Some(k) = k {
-                h.add(&k);
-            }
-            if let Some(hc) = &mut hc {
+            if check_groups {
                 let kc = self.group_key(a, g, closed as u64 + 2, &|r, h| each(r, h, true));
-                differs |= kc != k;
-                if let Some(kc) = kc {
+                if kc != k && hc.is_none() {
+                    hc = Some(h.clone());
+                }
+                if let (Some(hc), Some(kc)) = (&mut hc, kc) {
                     hc.add(&kc);
                 }
+            }
+            if let Some(k) = k {
+                h.add(&k);
             }
         }
         let tail = |h: &mut KeyHasher| {
@@ -21325,7 +21328,7 @@ impl Session {
         tail(&mut h);
         let k = h.finish();
         match hc {
-            Some(mut hc) if differs => {
+            Some(mut hc) => {
                 tail(&mut hc);
                 (k, hc.finish())
             }
@@ -21368,15 +21371,28 @@ impl Session {
 
     /// 関数かインスタンスのキー (インスタンスは元の関数のキー + 型引数)
     fn key_of(&self, a: &Analysis, insts: &Mutex<Insts>, id: u32) -> Key {
-        self.key_of_for(a, insts, id, false).0
+        self.key_of_for(a, insts, id, None).0
     }
 
-    /// key_of and, with `check`, the key of the fn's check (fn_key_r; key_of's without)
-    fn key_of_for(&self, a: &Analysis, insts: &Mutex<Insts>, id: u32, check: bool) -> (Key, Key) {
+    /// Return both build and check keys when a check supplies its body memo.
+    fn key_of_for(&self, a: &Analysis, insts: &Mutex<Insts>, id: u32, checked: Option<&mut FxMap<(usize, bool), (Key, Key)>>) -> (Key, Key) {
         let g = insts.lock().unwrap();
         let body = g.body_of(id) as usize;
         let closed = a.closed_univ(&*g, id);
-        let (k, kc) = self.fn_key_r(a, body, closed.as_ref().map(|v| v.as_slice()), check);
+        // In a single crate, the universe is either absent or empty.
+        // Instances of one body share the two prefix keys in each case.
+        // Keep this memo local to one check and hash every instance's
+        // own type arguments below.
+        let (k, kc) = if let Some(memo) = checked {
+            let keys = || self.fn_key_r(a, body, closed.as_deref(), true);
+            if a.dep_ranges.is_empty() && g.get(id).is_some() {
+                *memo.entry((body, closed.is_some())).or_insert_with(keys)
+            } else {
+                keys()
+            }
+        } else {
+            self.fn_key_r(a, body, closed.as_deref(), false)
+        };
         match g.get(id) {
             None => (k, kc),
             Some(inst) => {
@@ -26591,6 +26607,7 @@ impl Session {
         // (ビルドの Blob があればそれも検査済みとして使う)
         let check_only = a.inl.check_only;
         let mut tm = Timer { on: std::env::var_os("ZUSTC_PROF").is_some(), last: now_ns(), start: now_ns() };
+        let mut checked_keys = FxMap::default();
         let (mut n_keys, mut n_hit, mut n_checked, mut n_memo) = (0, 0, 0, 0);
         let insts = Mutex::new(Insts::new(&a.prog));
         let mut errs: Vec<String> = vec![];
@@ -26700,7 +26717,7 @@ impl Session {
                             }
                         }
                     }
-                    let (k, kc) = self.key_of_for(&a, &insts, id, true);
+                    let (k, kc) = self.key_of_for(&a, &insts, id, Some(&mut checked_keys));
                     let kc = kc ^ CHECK_SALT;
                     n_keys += 1;
                     // (キャッシュにあれば検査済み: 読み戻すと要求していたインスタンスも要求し直す)

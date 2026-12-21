@@ -61,11 +61,14 @@ pub(crate) fn closure_synth(c: &Expr) -> ItemFn {
 }
 
 impl Cx<'_> {
-    /// The instance of a generic struct that an alias without parameters names, `Vector3f` of `type Vector3f =
-    /// Vector3<f32>` (moxcms), for a struct literal or pattern through it
+    /// Resolve an alias to a concrete record for a struct literal or pattern.
+    /// This includes an explicit argument to `type Type<T> = T`.
     pub(crate) fn alias_struct_instance(&self, path: &Path) -> Option<u32> {
         let [seg] = path.segs.as_slice() else { return None };
-        if !seg.args.is_empty() || !self.prog.aliases.get(&seg.name).is_some_and(|(params, rhs)| params.is_empty() && matches!(rhs, crate::types::TySyn::App(..))) {
+        let (params, rhs) = self.prog.aliases.get(&seg.name)?;
+        let explicit_parameter = !seg.args.is_empty()
+            && matches!(rhs, crate::types::TySyn::Named(name) if params.contains(name));
+        if !explicit_parameter && !(seg.args.is_empty() && params.is_empty() && matches!(rhs, crate::types::TySyn::App(..))) {
             return None;
         }
         match self.parse_ty(&crate::parse::Ty::Path(None, path.clone())) {
@@ -480,7 +483,8 @@ impl Cx<'_> {
             Some(q) if pre.len() == 1 && matches!((pre[0].name.as_str(), m.name.as_str()), ("From", "from") | ("TryFrom", "try_from")) => q.clone(),
             _ => return None,
         };
-        let t = self.parse_ty(&ty).ok().filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t))?;
+        let t = self.bound_projection(q.is_some(), pre)
+            .or_else(|| self.parse_ty(&ty).ok().filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)))?;
         // (`<u16>::from` parses as `u16::from`)
         let Ok(Expr::Path(qt, mut qp)) = crate::parse::parse_expr(&format!("<{}>::{}", self.prog.tn(t), m.name)) else { return None };
         // (the method's own arguments: `<T as Foo>::U::gm::<f64>()`)
@@ -3982,6 +3986,34 @@ impl Cx<'_> {
         out
     }
 
+    /// Evaluate the initializer in the impl's environment. Evaluating
+    /// the path alone loses Self and the type arguments of function items.
+    fn promote_named_aggregate(&mut self, expr: &Expr, ty: Ty) -> Option<(crate::ast_consteval::DataVal, Ty)> {
+        if !ty.is_agg() || !matches!(strip_paren(expr), Expr::Path(..)) { return None; }
+        let ci = self.pick_const_expr(expr, self.const_of(expr)?, Some(ty));
+        let def = &self.prog.consts[ci as usize];
+        if def.stat.is_some() || self.promote_blocked(ty) { return None; }
+        let init = crate::parse::parse_expr(&def.expr).ok()?;
+        if !matches!(init, Expr::Array(_) | Expr::Struct(..) | Expr::Tuple(_)) { return None; }
+        let saved = (self.self_sid, self.env.self_ty);
+        let mut params = None;
+        if self.prog.const_generics.contains_key(&ci) {
+            let (owner, _, mut args) = self.generic_const_inst(expr, ci, Some(ty))?;
+            args.extend(self.env.params.iter().cloned());
+            params = Some(std::mem::replace(&mut self.env.params, args));
+            self.env.self_ty = Some(owner);
+            if let Ty::Struct(id) = owner { self.self_sid = Some(id); }
+        }
+        self.promote_fns = self.promoted_fn_instances(&init);
+        self.promote_consts = self.promoted_const_values(&init);
+        let value = self.promote_val(&init, Some(ty));
+        self.promote_fns.clear();
+        self.promote_consts.clear();
+        (self.self_sid, self.env.self_ty) = saved;
+        if let Some(params) = params { self.env.params = params; }
+        value
+    }
+
     fn promote_val(&self, rexpr: &Expr, inner_exp: Option<Ty>) -> Option<(crate::ast_consteval::DataVal, Ty)> {
         // (`&1u16`: a suffixed literal is of its suffix's type, whatever is expected or inferred around it)
         let own = match strip_paren(rexpr) {
@@ -4000,8 +4032,34 @@ impl Cx<'_> {
             (Some(Ty::Slice(et)), Expr::Repeat(_, n)) => Some(Ty::Array(et, u32::try_from(self.prog.eval_const(n, 0).ok()?).ok()?)),
             _ => None,
         });
+        // The evaluator constructs a trait object's data and vtable
+        // from the borrow and the already checked target type.
+        let rexpr = match (strip_paren(rexpr), t) {
+            (Expr::Cast(source, _), Some(Ty::Ref(false, Ty::Dyn(_))))
+                if matches!(strip_paren(source), Expr::Ref(false, _)) => strip_paren(source),
+            _ => rexpr,
+        };
+        // Substitute const parameters only for scalar expressions. The
+        // instance tables for aggregates use the original nodes' addresses.
+        let instantiated = if t.is_some_and(Ty::is_int) && !self.env.params.is_empty()
+            && matches!(strip_paren(rexpr), Expr::Binary(..) | Expr::Unary(..) | Expr::Path(..) | Expr::Cast(..))
+        {
+            self.prog.instantiate_const_operands(self.root, rexpr, &self.env)
+        } else { None };
+        let rexpr = instantiated.as_ref().unwrap_or(rexpr);
         let t = t.filter(|&t| !self.promote_blocked_val(rexpr, t, 0))?;
-        let dv = if self.promote_fns.is_empty() && self.promote_consts.is_empty() {
+        // Query the layout with the current instance's type arguments.
+        // The standalone evaluator has no substitution for a generic T.
+        let dv = if t == Ty::Usize && let Expr::Call(f, args) = strip_paren(rexpr)
+            && args.is_empty() && let Expr::Path(None, p) = &**f
+            && borrowck::promotable_layout_query(self.prog, p)
+        {
+            let method = p.segs.last()?;
+            let GArg::Ty(ty) = method.args.first()? else { return None };
+            let (size, align) = self.queried_layout(ty).ok()?;
+            let value = if method.name == "size_of" { size } else { u64::from(align) };
+            crate::ast_consteval::eval_src(self.prog, &value.to_string(), t).ok()?
+        } else if self.promote_fns.is_empty() && self.promote_consts.is_empty() {
             crate::ast_consteval::eval(self.prog, rexpr, t).ok()?
         } else {
             crate::ast_consteval::eval_with_instances(self.prog, rexpr, t, self.promote_fns.clone(), self.promote_consts.clone()).ok()?
@@ -4506,7 +4564,7 @@ impl Cx<'_> {
             let promoted = self.promote_val(rexpr, Some(t));
             self.promote_fns.clear();
             self.promote_consts.clear();
-            if let Some((dv, pt)) = promoted {
+            if let Some((dv, pt)) = promoted.or_else(|| self.promote_named_aggregate(rexpr, t)) {
                 self.lower_rollback(mark);
                 let a = self.data_addr_val(dv)?;
                 let ty = Ty::Ref(false, intern(pt));
@@ -4912,7 +4970,7 @@ impl Cx<'_> {
     }
 
     /// Resolve a struct literal such as `Self::Output { .. }` in its enclosing trait impl.
-    fn impl_record_projection(&self, member: &crate::parse::Seg) -> Option<Ty> {
+    pub(super) fn impl_record_projection(&self, member: &crate::parse::Seg) -> Option<Ty> {
         if !member.args.is_empty() {
             return None;
         }
@@ -5340,8 +5398,8 @@ impl Cx<'_> {
         // (a body that ends by diverging (`panic!()`, `loop { .. }`, `return`), with no value to say otherwise: `()`,
         // rustc's fallback for `!`)
         // Into::into as a callback is lowered to |v| Into::into(v).
-        // A unique equality on the caller's projection can supply its result.
-        if sol[ri].is_none() && self.prog.fn_preds.contains_key(&self.root)
+        // The caller can constrain the input directly or through an associated type.
+        if sol[ri].is_none() && !self.env.params.is_empty()
             && let [(0, slot)] = pslots.as_slice() && let Some(input) = sol[*slot]
             && let Expr::Call(func, args) = strip_paren(body)
             && let Expr::Path(None, path) = func.as_ref()
@@ -5352,10 +5410,12 @@ impl Cx<'_> {
         {
             let names: Vec<_> = self.prog.sigs[self.root as usize].generics.iter().map(|g| g.0.as_str()).collect();
             if let Some(types) = names.iter().map(|name| self.env.params.iter().find(|g| g.0 == *name).map(|g| g.1)).collect::<Option<Vec<_>>>() {
-                let mut targets = vec![];
-                self.caller_pred_targs("Into", input, 1, &names, &types, &mut targets);
-                if let [only] = targets.as_slice() {
-                    sol[ri] = only.first().copied();
+                let mut projected = vec![];
+                self.caller_pred_targs("Into", input, 1, &names, &types, &mut projected);
+                let mut targets = self.conversion_bound_targets(&args[0], input, "Into").unwrap_or_default();
+                targets.extend(projected.into_iter().flatten());
+                if let Some(&first) = targets.first() && targets.iter().all(|&t| t == first) {
+                    sol[ri] = Some(first);
                 }
             }
         }
@@ -8525,6 +8585,12 @@ impl Cx<'_> {
         let base = self.prog.base_of(sid);
         let Some(cid) = self.prog.closure_of_struct.get(&base) else { return false };
         if self.bk.fnonce.contains(&ty) || self.insts.lock().unwrap().fnonce_clo.contains(cid) { return true; }
+        // The async shim takes F out of an Option and invokes it once,
+        // either inline or from the coroutine entry. Both calls own F
+        // even when the local no longer carries its FnOnce bound.
+        if matches!(self.prog.names[self.root as usize].as_str(), "__exr_async" | "__exr_async_args") {
+            return true;
+        }
         // A generic body chooses the call trait from its bounds, even if the concrete closure implements Fn.
         if let Some(Ty::Param(i)) = self.gen_ty(func, 0) {
             if let Some((_, bounds)) = self.prog.sigs[self.root as usize].generics.get(i as usize) {
@@ -9704,7 +9770,7 @@ impl Cx<'_> {
         self.dyn_method_call_on(value, name, call, Some(want), None, expected, Some(recv_mark)).map(Some)
     }
 
-    fn pinned_dyn_bound_call(&mut self, func: &Expr, args: &[Expr], expected: Option<Ty>) -> R<Option<V>> {
+    fn owned_or_pinned_dyn_bound_call(&mut self, func: &Expr, args: &[Expr], expected: Option<Ty>) -> R<Option<V>> {
         let (Expr::Path(None, path), [receiver, arguments @ ..]) = (func, args) else { return Ok(None) };
         let [owner, method] = path.segs.as_slice() else { return Ok(None) };
         if path.global || !owner.args.is_empty() || !method.args.is_empty() {
@@ -9718,8 +9784,10 @@ impl Cx<'_> {
         let (principal, _) = self.dyn_trait_args(name);
         let Some(id) = self.prog.dyn_methods(&principal).into_iter().find(|&id| {
             self.prog.names[id as usize].path_tail() == Some(method.name.as_str())
-                && self.prog.sigs[id as usize].params.first().and_then(|&ty| self.prog.pinned_reference(ty))
-                    .is_some_and(|(_, target)| target == Ty::Param(0))
+                && self.prog.sigs[id as usize].params.first().is_some_and(|&ty| {
+                    matches!(ty, Ty::Box(Ty::Param(0))) && self.peek(receiver) == Some(Ty::Box(intern(object)))
+                        || self.prog.pinned_reference(ty).is_some_and(|(_, target)| target == Ty::Param(0))
+                })
         }) else { return Ok(None) };
         self.check_unsafe_call(id, path.pos)?;
         let want = self.prog.subst(self.prog.sigs[id as usize].params[0], &[object]);
@@ -9728,7 +9796,10 @@ impl Cx<'_> {
         let Some(value) = value else { return Ok(Some((None, Ty::Never))) };
         let span = crate::parse::Span { start: path.pos, at: path.pos };
         let method = self.keep_expr(Expr::MethodCall(Box::new(receiver.clone()), method.name.clone(), vec![], arguments.to_vec(), span));
-        self.dyn_method_call_on(value, name, method, Some(ty), None, expected, Some(recv_mark)).map(Some)
+        // expr already moved a boxed argument. Transfer its temporary's
+        // ownership to the vtable call, just as a method receiver does.
+        let temp = if matches!(ty, Ty::Box(_)) { self.own_temp(value, ty) } else { None };
+        self.dyn_method_call_on(value, name, method, Some(ty), temp, expected, Some(recv_mark)).map(Some)
     }
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
@@ -9747,7 +9818,7 @@ impl Cx<'_> {
         {
             return err(path.pos, "multiple applicable items in scope (E0034)");
         }
-        if !self.env.params.is_empty() && let Some(result) = self.pinned_dyn_bound_call(func, cargs, expected)? {
+        if !self.env.params.is_empty() && let Some(result) = self.owned_or_pinned_dyn_bound_call(func, cargs, expected)? {
             return Ok(result);
         }
         // (`Tr::m(&x)` of a trait of the program's: Self is x's type, with no autoderef. Not of a type parameter named
@@ -9797,6 +9868,19 @@ impl Cx<'_> {
                 }
                 return self.call(ne, expected);
             }
+        }
+        // A type alias whose target is one of its parameters has no
+        // nominal owner until the parameter is supplied.
+        if let Expr::Path(None, path) = &**func
+            && let [owner, member] = path.segs.as_slice()
+            && !owner.args.is_empty()
+            && let Some((params, crate::types::TySyn::Named(name))) = self.prog.aliases.get(&owner.name)
+            && let Some(index) = params.iter().position(|p| p == name)
+            && let Some(GArg::Ty(ty)) = owner.args.get(index)
+        {
+            let callee = Expr::Path(Some(Box::new(ty.clone())), Path { segs: vec![member.clone()], ..path.clone() });
+            let call = self.keep_expr(Expr::Call(Box::new(callee), cargs.clone()));
+            return self.expr(call, expected);
         }
         // (`Word::from_ne_bytes(b)`, Word an alias of a primitive: `u64::from_ne_bytes(b)`, as inference reads it, #265)
         if let Expr::Path(None, p) = &**func {

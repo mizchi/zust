@@ -7692,9 +7692,11 @@ pub fn expand_includes_with(
     Ok(if changed { Some(out) } else { code })
 }
 
-/// The path of `include!("a")` / `include!(concat!("a", "b"))`: (path, the rest after the closing paren)
-fn include_path(after: &str) -> Option<(String, &str)> {
-    let mut t = after.trim_start();
+/// The path of `include!("a")` / `include!(concat!("a", "b"))`: (path, the rest after the closing delimiter)
+fn include_path(after: &str) -> Option<(String, &str, bool)> {
+    let after = after.trim_start();
+    let braced = after.starts_with('{');
+    let mut t = after.strip_prefix(if braced { '{' } else { '(' })?.trim_start();
     let concat = t.starts_with("concat!(");
     if concat {
         t = t["concat!(".len()..].trim_start();
@@ -7716,7 +7718,7 @@ fn include_path(after: &str) -> Option<(String, &str)> {
     if concat {
         t = t.strip_prefix(')')?.trim_start();
     }
-    Some((path, t.strip_prefix(')')?))
+    Some((path, t.strip_prefix(if braced { '}' } else { ')' })?, braced))
 }
 
 /// Expand `include!("file.rs")` in place. Items consume the invocation's semicolon, while expressions keep it.
@@ -7725,7 +7727,7 @@ fn include_path(after: &str) -> Option<(String, &str)> {
 fn expand_include_code(
     src: &str, dir: &std::path::Path, depth: u32, read: &dyn Fn(&std::path::Path) -> std::io::Result<Vec<u8>>, lines: &mut IncludeLines,
 ) -> Result<Option<String>, String> {
-    if !src.contains("include!(") {
+    if !src.contains("include!") {
         return Ok(None);
     }
     if depth > 32 {
@@ -7737,17 +7739,17 @@ fn expand_include_code(
     let mut changed = false;
     // (the line `out` ends on, and the line `src[at..]` starts on)
     let (mut out_line, mut src_line) = (1, 1);
-    while let Some(k) = src[at..].find("include!(") {
+    while let Some(k) = src[at..].find("include!") {
         let i = at + k;
         let line_start = src[..i].rfind('\n').map(|k| k + 1).unwrap_or(0);
         let skip = src[line_start..i].contains("//") || src[..i].ends_with(|c: char| c == '"' || c == '_' || c == ':' || c.is_alphanumeric());
-        let parsed = (!skip).then(|| include_path(&src[i + "include!(".len()..])).flatten();
-        let Some((p, tail)) = parsed else {
-            let n = newlines(&src[at..i + "include!(".len()]);
-            out.push_str(&src[at..i + "include!(".len()]);
+        let parsed = (!skip).then(|| include_path(&src[i + "include!".len()..])).flatten();
+        let Some((p, tail, braced)) = parsed else {
+            let n = newlines(&src[at..i + "include!".len()]);
+            out.push_str(&src[at..i + "include!".len()]);
             out_line += n;
             src_line += n;
-            at = i + "include!(".len();
+            at = i + "include!".len();
             continue;
         };
         let path = dir.join(&p);
@@ -7788,7 +7790,7 @@ fn expand_include_code(
             _ => code,
         };
         let end = src.len() - tail.len();
-        let stmt = tail.trim_start().starts_with(';') && crate::parse::parse_expr(&code).is_err();
+        let stmt = (braced || tail.trim_start().starts_with(';')) && crate::parse::parse_expr(&code).is_err();
         let n = newlines(&src[at..i]);
         out.push_str(&src[at..i]);
         out_line += n;
@@ -7815,7 +7817,7 @@ fn expand_include_code(
             out_line += 1;
         }
         // (what follows the call: an item's after its `;`, an expression's from its `)`, which closes the code)
-        let resume = if stmt { end + tail.find(';').unwrap() + 1 } else { end };
+        let resume = if stmt && !braced { end + tail.find(';').unwrap() + 1 } else { end };
         let column_at = if stmt { resume } else { end - 1 };
         src_line += newlines(&src[i..resume]);
         lines.segs.push((out_line, 0, src_line));

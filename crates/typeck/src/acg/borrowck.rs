@@ -683,6 +683,14 @@ pub(crate) fn rustc_promotable_call(p: &crate::parse::Path) -> bool {
     n >= 2 && p.segs[n - 2].name == "RawWakerVTable" && p.segs[n - 1].name == "new"
 }
 
+/// A standard layout query with a written type is evaluated at compile time.
+pub(crate) fn promotable_layout_query(prog: &Program, p: &crate::parse::Path) -> bool {
+    matches!(p.segs.as_slice(), [root, module, method]
+        if matches!(root.name.as_str(), "std" | "core") && module.name == "mem"
+            && matches!(method.name.as_str(), "size_of" | "align_of") && method.args.len() == 1)
+        && prog.fn_by_p(&crate::program::PPath::of(p), None).is_none()
+}
+
 fn made_temp(prog: &Program, x: &Expr) -> bool {
     let mut x = x;
     while let Expr::Paren(p) = x {
@@ -693,6 +701,7 @@ fn made_temp(prog: &Program, x: &Expr) -> bool {
         // (a fn's call; a constructor's (`Some(v)`, `W(v)`) is promoted to a static only when its arguments are
         // constants, as a tuple literal is)
         Expr::Call(f, args) => match &**f {
+            Expr::Path(None, p) if args.is_empty() && promotable_layout_query(prog, p) => false,
             Expr::Path(_, p) if rustc_promotable_call(p) => args.iter().any(|a| runtime_value(prog, a)),
             Expr::Path(_, p) if p.segs.last().is_some_and(|s| s.name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')) => true,
             // (`AddFlags(1)` of a fn named so, beside a braced `struct AddFlags`: a call, as the lowering takes it)
@@ -5836,7 +5845,17 @@ impl Cx<'_> {
             return false;
         }
         let Some(ty @ Ty::Struct(id)) = self.peek(receiver).map(|ty| self.strip_refs(ty)) else { return false };
-        let Some(closure) = self.prog.closure_of_struct.get(&self.prog.base_of(id)).and_then(|id| self.prog.closures.get(id)) else { return false };
+        // A stateless function may be wrapped by an adapter such as a
+        // newtype applying the function only to successful results.
+        let mut inner = id;
+        for _ in 0..8 {
+            if self.prog.is_closure(self.prog.base_of(inner)) { break; }
+            let data = &self.prog.structs[inner as usize];
+            let [(_, Ty::Struct(field), _)] = data.fields.as_slice() else { return false };
+            if data.is_enum || data.args.as_slice() != [Ty::Struct(*field)] { return false; }
+            inner = *field;
+        }
+        let Some(closure) = self.prog.closure_of_struct.get(&self.prog.base_of(inner)).and_then(|id| self.prog.closures.get(id)) else { return false };
         if !closure.captures.is_empty() || self.prog.ref_dispatch.contains_key(method)
             || self.prog.multi_blanket_methods.contains(method)
         {
@@ -7592,7 +7611,7 @@ impl Cx<'_> {
         if let Expr::Ref(m, t) = x {
             let made = match &**t {
                 Expr::MethodCall(..) => true,
-                Expr::Call(f, _) => matches!(&**f, Expr::Path(_, p) if !rustc_promotable_call(p) && p.segs.last().is_some_and(|s| s.name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_'))),
+                Expr::Call(f, _) => matches!(&**f, Expr::Path(_, p) if !rustc_promotable_call(p) && !promotable_layout_query(self.prog, p) && p.segs.last().is_some_and(|s| s.name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_'))),
                 Expr::Macro(p, ..) => p.segs.last().is_some_and(|s| s.name == "vec" || s.name == "format"),
                 _ => false,
             };
@@ -7986,6 +8005,19 @@ impl Cx<'_> {
         let Expr::Closure(_, params, _, body, _) = strip_paren(callback) else { return None };
         if may_exit(body, 0, true) {
             return None;
+        }
+        // A stateless conversion of an owned copy of a str cannot
+        // carry the iterator's loan, even if the output type can borrow.
+        if let [(Pat::Ident(false, false, param, None), _)] = params.as_slice()
+            && let Expr::Call(callee, args) = strip_paren(body)
+            && matches!(strip_paren(callee), Expr::Path(None, path) if path.segs.len() >= 2)
+            && let [arg] = args.as_slice()
+            && let Expr::MethodCall(receiver, method, generics, args, _) = strip_paren(arg)
+            && matches!(method.as_str(), "to_owned" | "to_string") && generics.is_empty() && args.is_empty()
+            && matches!(strip_paren(receiver), Expr::Path(None, p) if ident_of(p) == Some(param.as_str()))
+            && self.closure_sig(*callback_ty).is_some_and(|(inputs, _)| matches!(inputs.as_slice(), [Ty::Ref(false, Ty::Str)]))
+        {
+            return Some(false);
         }
         let copied = match params.as_slice() {
             [(Pat::Ident(false, false, param, None), _)] if !crate::ast_closure::binds_name(body, param, 0) => {

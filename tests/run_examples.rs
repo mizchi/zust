@@ -165,7 +165,14 @@ fn outputs_match_expected(part: usize, parts: usize) {
         // (a directory of its own for each source directory: two of them have a file of the same name)
         let exe = dir.join(&d).join(&name);
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        if let Err(e) = zustc::session::build(&src, &exe, false, None) {
+        // File includes resolve relative to the fixture's own directory.
+        let result = if src.contains("include!") {
+            let opts = zustc::session::Options { no_cache: true, jobs: 1, ..Default::default() };
+            zustc::session::Session::new(opts).build_path(p, &p.display().to_string(), &exe).map(|_| ())
+        } else {
+            zustc::session::build(&src, &exe, false, None)
+        };
+        if let Err(e) = result {
             return Err(format!("{name}: {}", e.lines().next().unwrap_or("")));
         }
         let a = std::process::Command::new(&exe).current_dir("tests/expected").stdin(std::process::Stdio::null()).output().unwrap();

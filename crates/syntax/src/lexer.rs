@@ -98,9 +98,11 @@ fn decimal_float_literal(source: &[u8], start: usize, end: usize) -> bool {
 
 // Classify each byte once. A digit continues an identifier but starts a
 // one-byte symbol. Non-ASCII bytes are identifier bytes in either position.
+const SYMBOL: u8 = 0;
 const IDENT: u8 = 1;
 const DIGIT: u8 = 2;
 const SPACE: u8 = 4;
+const SPECIAL: u8 = 5;
 const LITERAL: u8 = 3;
 const BYTE_CLASS: [u8; 256] = {
     let mut classes = [0; 256];
@@ -112,7 +114,8 @@ const BYTE_CLASS: [u8; 256] = {
             b'a'..=b'z' | b'A'..=b'Z' | b'_' | 128..=255 => IDENT,
             b'0'..=b'9' => DIGIT,
             _ if c.is_ascii_whitespace() => SPACE,
-            _ => 0,
+            b'/' | b'\'' | b'"' => SPECIAL,
+            _ => SYMBOL,
         };
         i += 1;
     }
@@ -1699,6 +1702,22 @@ mod caller {
         let out = flatten_modules_in(src, &["dep".into()]).unwrap();
         assert_eq!(out.matches("core::ptr::read(p)").count(), 2, "{out}");
         assert!(out.contains("read() + dep__custom__ptr__read()"), "{out}");
+    }
+
+    #[test]
+    fn a_globbed_module_precedes_an_external_crate() {
+        let src = "
+            pub mod codec { pub struct External; }
+            pub mod app {
+                pub mod formats { pub mod codec { pub struct Decoder; } }
+                pub mod reader {
+                    use crate::formats::*;
+                    pub fn new() -> codec::Decoder { codec::Decoder }
+                }
+            }
+        ";
+        let out = flatten_modules_in(src, &["app".into(), "codec".into()]).unwrap();
+        assert!(out.contains("new() -> app__formats__codec__Decoder { app__formats__codec__Decoder }"), "{out}");
     }
 
     #[test]
@@ -3663,6 +3682,10 @@ fn lex_step(s: &[u8], mut i: usize) -> (usize, Option<(u8, usize, usize)>) {
     let n = s.len();
     let c = s[i];
     let class = BYTE_CLASS[c as usize];
+    // Only quotes and slash need lookahead among punctuation.
+    if class == SYMBOL {
+        return (i + 1, Some((1, i, i + 1)));
+    }
     if class == SPACE {
         i += 1;
         while i < n && BYTE_CLASS[s[i] as usize] == SPACE { i += 1; }
@@ -8617,8 +8640,9 @@ fn rename_module_collisions_pass(
         return None;
     }
     let s = src.as_bytes();
-    let raw_alias_tokens = if variant_aliases {
-        src.contains("r#")
+    let raw_alias_tokens = if has_mod || variant_aliases {
+        // Raw strings also contain r#, but never have an identifier after it.
+        src.match_indices('#').any(|(i, _)| i > 0 && s[i - 1] == b'r' && s.get(i + 1).is_some_and(|&b| is_ident_start(b)))
     } else {
         src.match_indices('#').any(|(at, _)| {
             at > 0 && s[at - 1] == b'r'
@@ -8829,7 +8853,8 @@ fn rename_module_collisions_pass(
             v.extend_from_slice(p);
             v.extend_from_slice(b"__");
         }
-        v.extend_from_slice(n);
+        // A keyword needs its raw prefix only as a standalone name.
+        v.extend_from_slice(n.strip_prefix(b"r#").unwrap_or(n));
         v
     };
     // 名前を変える定義: (スコープ, 元の名前) → 新しい名前
@@ -9331,7 +9356,16 @@ fn rename_module_collisions_pass(
         if let Some(m) = alias {
             return if segs.len() == 1 { Some(m) } else { trie.get(trie.node(m), &segs[1..]) };
         }
-        resolve_mod(from, segs)
+        let direct = resolve_mod(from, segs);
+        // A glob can import a module named like an external crate. Look
+        // for the lexical binding before falling back to the extern prelude.
+        if !names.globs.is_empty() && !segs.is_empty()
+            && direct.is_some_and(|m| in_crate(m) && crate_root(m) != crate_root(from))
+            && let ModHit::One(m) = names.module_via_globs(from, from, &segs[0])
+        {
+            return names.walk(from, m, &segs[1..]);
+        }
+        direct
     };
     // (the namespaces of each definition: a fn / const / static is a value, an enum / trait / type alias a type, a
     //  struct / union both (a tuple struct's constructor); one defined twice under a name, both)
@@ -10189,7 +10223,7 @@ fn rename_module_collisions_pass(
             k += 1;
         }
     }
-    if raw_alias_tokens {
+    if !unraw.is_empty() {
         for (i, token) in toks.iter().enumerate() {
             let start = token.1;
             if start >= 3 && s[start - 3] == b'\'' && unraw.contains(&start) { skip[i] = true; }
@@ -10363,7 +10397,7 @@ fn rename_module_collisions_pass(
     let mut k = 0;
     let source_start = |k: usize| {
         let start = toks[k].1;
-        if raw_alias_tokens && toks[k].0 == 0 && unraw.contains(&start) {
+        if !unraw.is_empty() && toks[k].0 == 0 && unraw.contains(&start) {
             start - 2
         } else {
             start
@@ -10373,7 +10407,7 @@ fn rename_module_collisions_pass(
         // (a format string's inline capture of a renamed const or static, `format!("{TZ}/{n}")` in a crate's module:
         // the capture names the item as a path would. Only a name in upper case: a lower-case capture is far more often
         // a local, which this pass does not see inside the string)
-        if toks[k].0 == 2 && !skip[k] && s[toks[k].1] == b'"' && format_string_arg(&toks, s, k) {
+        if toks[k].0 == 2 && !skip[k] && matches!(s[toks[k].1], b'"' | b'r') && format_string_arg(&toks, s, k) {
             let lit = tok(k);
             let mut out: Vec<u8> = Vec::with_capacity(lit.len());
             let (mut i, mut changed) = (0, false);

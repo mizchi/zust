@@ -3634,7 +3634,7 @@ impl Cx<'_> {
 
     /// A layout query does not materialize its argument type. Compute array
     /// layouts in the target's word size even when Ty::Array cannot store the length.
-    fn queried_layout(&self, syntax: &crate::parse::Ty) -> R<(u64, u32)> {
+    pub(super) fn queried_layout(&self, syntax: &crate::parse::Ty) -> R<(u64, u32)> {
         if let Some(layout) = self.wide_array_layout(syntax)? {
             return Ok(layout);
         }
@@ -5745,6 +5745,28 @@ impl Cx<'_> {
                 return self.fn_value_with_owner(e, id, _expected, Some(owner));
             }
             if let Some((id, sg)) = self.callee(e) {
+                // A concrete overload found by Self may implement the same trait
+                // for another input. A function item also retains the written args.
+                if let [tr, member] = p.segs.as_slice() && !tr.args.is_empty()
+                    && let Some(concrete) = self.prog.impl_fn_targs.get(&id)
+                    && let Some(args) = tr.args.iter().map(|arg| match arg {
+                        GArg::Ty(t) => self.parse_ty(t).ok(),
+                        _ => None,
+                    }).collect::<Option<Vec<_>>>()
+                    && *concrete != args
+                    && let Ok(owner) = self.parse_ty(q)
+                {
+                    let mut matching = self.prog.generic_impl_fn_targs.iter().filter_map(|(&candidate, patterns)| {
+                        let sig = &self.prog.sigs[candidate as usize];
+                        let name = self.prog.names[candidate as usize].split('#').next()?.rsplit("::").next()?;
+                        (name == member.name && sig.impl_trait.as_deref()?.split('<').next()?.trim() == tr.name
+                            && self.generic_impl_targs_match(candidate, owner, patterns, &args)
+                            && self.prog.impl_bounds_hold(candidate, owner)).then_some(candidate)
+                    });
+                    if let (Some(selected), None) = (matching.next(), matching.next()) {
+                        return self.fn_value(e, selected, _expected);
+                    }
+                }
                 if sg.has_body || sg.is_extern {
                     return self.fn_value(e, id, _expected);
                 }
@@ -5831,6 +5853,27 @@ impl Cx<'_> {
         // E0277 at the type)
         if let (Some(q), [.., tr, m]) = (q.as_deref(), &p.segs[..]) && let Some(msg) = self.unmet_qself_trait(q, &tr.name, &m.name) {
             return err(SP, msg);
+        }
+        // A conversion trait's associated function can be used as a
+        // callback. Its expected return type identifies Self, and the
+        // callback inputs distinguish impls for different source types.
+        if q.is_none() && let [tr, member] = p.segs.as_slice()
+            && tr.args.is_empty() && member.args.is_empty()
+            && let Some(Ty::Fn(signature)) = _expected
+            && let Ty::Struct(owner) = signature.ret
+            && self.prog.traits.get(&tr.name).is_some_and(|items| items.iter().any(|&id| {
+                let sig = &self.prog.sigs[id as usize];
+                !sig.has_self && sig.ret == Ty::Param(0)
+                    && self.prog.names[id as usize].rsplit("::").next() == Some(member.name.as_str())
+            }))
+        {
+            let key = format!("{}::{}", self.prog.structs[self.prog.base_of(owner) as usize].name, member.name);
+            if let Some(id) = self.trait_candidate_where(&key, &tr.name, |id| {
+                let sig = &self.prog.sigs[id as usize];
+                sig.generics.is_empty() && sig.ret == signature.ret && sig.params == signature.params
+            }) {
+                return self.fn_value(e, id, _expected);
+            }
         }
         unsupported_path(q.as_deref(), p)
     }

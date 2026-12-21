@@ -2788,6 +2788,79 @@ fn builtin_of(name: &str) -> Option<crate::macros::ReexportedBuiltinMacro> {
     })
 }
 
+/// Read whichever worker has output first. Workers can fill the pipe
+/// before exiting, so waiting for a PID alone can deadlock.
+#[cfg(target_os = "linux")]
+fn ready_check_worker(kids: &[(usize, i32, i32)]) -> usize {
+    #[repr(C)]
+    struct PollFd { fd: i32, events: i16, revents: i16 }
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, count: usize, timeout: i32) -> i32;
+    }
+    let mut fds: Vec<_> = kids.iter().map(|&(_, _, fd)| PollFd { fd, events: 1, revents: 0 }).collect();
+    // SAFETY: the array contains one Linux pollfd per open read end.
+    // On failure fall back to a blocking read of the first worker.
+    if unsafe { poll(fds.as_mut_ptr(), fds.len(), -1) } > 0 {
+        return fds.iter().position(|fd| fd.revents != 0).unwrap_or(0);
+    }
+    0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ready_check_worker(_: &[(usize, i32, i32)]) -> usize { 0 }
+
+/// Packed diagnostics are also the payload of a check worker's pipe.
+/// A short or malformed result is a miss, never a successful check.
+fn pack_diagnostics(out: &mut Vec<u8>, errors: &[String]) {
+    crate::build_cache::put_uv(out, errors.len() as u64);
+    for error in errors {
+        crate::build_cache::put_uv(out, error.len() as u64);
+        out.extend_from_slice(error.as_bytes());
+    }
+}
+
+fn unpack_diagnostics(data: &[u8]) -> Option<Vec<String>> {
+    let mut r = crate::build_cache::Rd { d: data, pos: 0 };
+    let n = usize::try_from(r.uv()?).ok()?;
+    if n > data.len() { return None; }
+    let mut errors = Vec::new();
+    for _ in 0..n {
+        let len = usize::try_from(r.uv()?).ok()?;
+        if len > data.len() - r.pos { return None; }
+        errors.push(std::str::from_utf8(r.take(len)?).ok()?.to_owned());
+    }
+    (r.pos == data.len()).then_some(errors)
+}
+
+/// A passing .chk is just the fingerprint. A failed check also depends on
+/// the source positions referenced by its already relocated diagnostics.
+fn failed_check_key(fp: &str, root: &str, deps: &[usize], texts: &[Key]) -> Key {
+    let mut h = KeyHasher::new();
+    h.add(&fp);
+    h.add(&root);
+    for &j in deps { h.add(&texts[j]); }
+    h.finish()
+}
+
+fn failed_check(data: &[u8], key: Key) -> Option<Vec<String>> {
+    let rest = data.strip_prefix(b"err1:")?.strip_prefix(&key.to_le_bytes())?;
+    let (sum, payload) = rest.split_at_checked(16)?;
+    if sum != object_hash(payload).to_le_bytes() { return None; }
+    unpack_diagnostics(payload).filter(|errors| !errors.is_empty())
+}
+
+fn write_failed_check(path: &std::path::Path, key: Key, errors: &[String]) {
+    let mut data = b"err1:".to_vec();
+    data.extend_from_slice(&key.to_le_bytes());
+    let at = data.len();
+    data.extend_from_slice(&[0; 16]);
+    pack_diagnostics(&mut data, errors);
+    let sum = object_hash(&data[at + 16..]);
+    data[at..at + 16].copy_from_slice(&sum.to_le_bytes());
+    let tmp = path.with_extension(format!("chk-{}.tmp", std::process::id()));
+    let _ = crate::fsw::replace(tmp, path, data);
+}
+
 fn key_hex(k: Key) -> String {
     format!("{:016x}{:016x}", (k >> 64) as u64, k as u64)
 }
@@ -4540,6 +4613,16 @@ impl Session {
     /// Builds a workspace: makes a .o per crate in out_dir (not written if unchanged),
     /// and for each bin links its own .o and its dependency crates' .o. They share this Session's cache
     pub fn build_workspace(&mut self, crates: &[CrateSpec], out_dir: &std::path::Path) -> R<WsReport> {
+        self.build_workspace_tracking_errors(crates, out_dir, None)
+    }
+
+    /// A host worker may fall back to another compiler after a crate
+    /// fails. In that case the caller can reuse the fallback decision
+    /// while the inputs to the failed compilation are unchanged.
+    pub fn build_workspace_tracking_errors(
+        &mut self, crates: &[CrateSpec], out_dir: &std::path::Path, mut failed: Option<&mut Option<WorkspaceInputs>>,
+    ) -> R<WsReport> {
+        if let Some(out) = failed.as_deref_mut() { *out = None; }
         // (wasm32: a crate's object is the parts of the module (write_parts); a bin's "link" writes the module from its
         // parts and its dependencies' with the module writer itself)
         let module_writer = self.opts.module_writer;
@@ -4547,7 +4630,7 @@ impl Session {
             self.opts.module_writer = Some(write_parts);
         }
         let previous_ctx = std::mem::take(&mut self.ctx);
-        let r = self.build_workspace_in(crates, out_dir, module_writer);
+        let r = self.build_workspace_in(crates, out_dir, module_writer, failed);
         self.opts.module_writer = module_writer;
         // (the crate's context a failed build left: freed aside, or by the exit (drop_later), not before its error is
         // shown)
@@ -4589,7 +4672,7 @@ impl Session {
         std::mem::take(&mut self.ws_table)
     }
 
-    fn build_workspace_in(&mut self, crates: &[CrateSpec], out_dir: &std::path::Path, module_writer: Option<ModuleWriter>) -> R<WsReport> {
+    fn build_workspace_in(&mut self, crates: &[CrateSpec], out_dir: &std::path::Path, module_writer: Option<ModuleWriter>, failure_inputs: Option<&mut Option<WorkspaceInputs>>) -> R<WsReport> {
         let t0 = now_ns();
         // (a test crate is configured with `test`: in its fingerprint too)
         let with_test: Vec<CrateSpec>;
@@ -4826,6 +4909,7 @@ impl Session {
             .collect();
         // Stale crates: (index, fingerprint)
         let mut stale: Vec<(usize, String)> = vec![];
+        let mut replayed = FxMap::default();
         let checked_before = checking && !self.opts.no_cache && !self.record_types && self.ws_only.is_none() && self.ws_overlay.is_empty();
         for &i in &order {
             let c = &crates[i];
@@ -4878,13 +4962,17 @@ impl Session {
             }
             let fp_path = out_dir.join(format!("{}.fp", c.name).as_str());
             let op = out_dir.join(format!("{}.o", c.name).as_str());
-            // (a check: a crate an earlier check found no error in, with this same fingerprint, has none now. Its
-            //  fingerprint is in <name>.chk. Not for an editor: it wants the types of every crate it checks)
-            if checked_before && std::fs::read_to_string(out_dir.join(format!("{}.chk", c.name).as_str()).as_path()).is_ok_and(|old| old == fp) {
-                if self.opts.time {
-                    eprintln!("  {:<12} fresh (checked)", c.name);
+            // Editors need type records and must still run the check.
+            if checked_before && let Ok(data) = std::fs::read(out_dir.join(format!("{}.chk", c.name).as_str())) {
+                if data == fp.as_bytes() {
+                    if self.opts.time { eprintln!("  {:<12} fresh (checked)", c.name); }
+                    continue;
                 }
-                continue;
+                if let Some(errors) = failed_check(&data, failed_check_key(&fp, out_s, &deps, &text_keys)) {
+                    if self.opts.time { eprintln!("  {:<12} fresh (checked, errors)", c.name); }
+                    replayed.insert(i, errors);
+                    continue;
+                }
             }
             let prior = (!self.opts.no_cache && self.ws_diags.is_none() && op.exists())
                 .then(|| std::fs::read_to_string(fp_path.as_path()).ok()).flatten();
@@ -5806,9 +5894,13 @@ impl Session {
             // the children (single_threaded))
             if par > 1 && !self.record_types && self.ws_only.is_none() && self.ws_overlay.is_empty() && single_threaded() {
                 let inner = (self.opts.jobs / par).max(1);
-                for batch in todo.chunks(par) {
-                    let mut kids: Vec<(usize, i32, i32)> = vec![];
-                    for &i in batch {
+                // Refill slots as workers finish. A large dependency can
+                // still be running when its dependent starts checking.
+                let mut todo = todo.into_iter();
+                let mut kids: Vec<(usize, i32, i32)> = vec![];
+                loop {
+                    while kids.len() < par {
+                        let Some(i) = todo.next() else { break };
                         let mut fds = [0i32; 2];
                         // SAFETY: fds is 2 ints
                         if unsafe { c_pipe(fds.as_mut_ptr()) } != 0 {
@@ -5820,11 +5912,7 @@ impl Session {
                             self.opts.jobs = inner;
                             let d = self.check_one(crates, &own_v, &dep_v, (&dep_items_all, reach_of[i].as_ref().map(|(full, part)| (full.as_slice(), part.as_deref()))), i, &all_deps(i), out_dir);
                             let mut buf = vec![0u8];
-                            crate::build_cache::put_uv(&mut buf, d.len() as u64);
-                            for e in &d {
-                                crate::build_cache::put_uv(&mut buf, e.len() as u64);
-                                buf.extend_from_slice(e.as_bytes());
-                            }
+                            pack_diagnostics(&mut buf, &d);
                             write_all(fds[1], &buf);
                             unsafe { c_close(fds[1]) };
                             unsafe { c_exit(0) };
@@ -5836,27 +5924,14 @@ impl Session {
                         }
                         kids.push((i, pid, fds[0]));
                     }
-                    for (i, pid, fd) in kids {
-                        let d = read_all(fd);
-                        unsafe { c_close(fd) };
-                        let mut st = 0i32;
-                        unsafe { c_waitpid(pid, &mut st, 0) };
-                        // (a child that did not finish: that crate is checked here, below)
-                        let mut r = crate::build_cache::Rd { d: &d, pos: 0 };
-                        if r.u8() != Some(0) {
-                            continue;
-                        }
-                        let read = (|| {
-                            let n = r.uv()? as usize;
-                            let mut v = Vec::with_capacity(n);
-                            for _ in 0..n {
-                                let len = r.uv()? as usize;
-                                v.push(String::from_utf8(r.take(len)?.to_vec()).ok()?);
-                            }
-                            (r.pos == d.len()).then_some(v)
-                        })();
-                        checked[i] = read;
-                    }
+                    if kids.is_empty() { break; }
+                    let next = if kids.len() > 1 && !todo.as_slice().is_empty() { ready_check_worker(&kids) } else { 0 };
+                    let (i, pid, fd) = kids.swap_remove(next);
+                    let data = read_all(fd);
+                    unsafe { c_close(fd) };
+                    wait_child(pid);
+                    // A failed worker leaves the crate for the parent.
+                    checked[i] = data.strip_prefix(&[0]).and_then(unpack_diagnostics);
                 }
             }
             for &i in &order {
@@ -5868,12 +5943,20 @@ impl Session {
                     CrateCheck { name, errors: vec![e], blocked_by: None }
                 } else if let Some(j) = all_deps(i).into_iter().find(|&j| failed[j]) {
                     CrateCheck { name, errors: vec![], blocked_by: Some(crates[j].name.clone()) }
+                } else if let Some(mut errors) = replayed.remove(&i) {
+                    errors.retain(|e| seen.insert(e.clone()));
+                    CrateCheck { name, errors, blocked_by: None }
                 } else if is_stale[i] {
                     let mut d = match checked[i].take() {
                         Some(d) => d,
                         None => self.check_one(crates, &own_v, &dep_v, (&dep_items_all, reach_of[i].as_ref().map(|(full, part)| (full.as_slice(), part.as_deref()))), i, &all_deps(i), out_dir),
                     };
-                    // (an error leaves the .chk as it was: it names a source with none, and an edit undone finds it)
+                    // Save the crate's complete diagnostics before deduplicating
+                    // them against the other crates selected in this invocation.
+                    if let Some(fp) = fp_of[i].filter(|_| !d.is_empty() && checked_before) {
+                        let key = failed_check_key(fp, out_s, &all_deps(i), &text_keys);
+                        write_failed_check(&out_dir.join(format!("{}.chk", name).as_str()), key, &d);
+                    }
                     if let Some(fp) = fp_of[i].filter(|_| d.is_empty() && checked_before) {
                         let _ = crate::fsw::write(out_dir.join(format!("{}.chk", crates[i].name).as_str()).as_path(), fp);
                         if let Some((_, fp2)) = fp2s.iter().find(|(j, _)| *j == i) {
@@ -6001,6 +6084,14 @@ impl Session {
             let (r, ch, ns) = match r {
                 Ok(r) => r,
                 Err(e) => {
+                    if let Some(result) = failure_inputs && stamped && e.starts_with("crate `") {
+                        let mut inputs = WorkspaceInputs { files: vec![], env: env_reads };
+                        for (_, map) in loaded.iter().flatten() {
+                            inputs.add_source_map(map);
+                        }
+                        inputs.files.extend(crates.iter().flat_map(|c| c.native_archives.iter()).cloned());
+                        *result = Some(inputs);
+                    }
                     // (the crates' texts and items, as a check's above: not freed here before the error is shown)
                     let held = (loaded, own_v, dep_v, dep_items_all, reach_of);
                     if self.opts.exits_after {
