@@ -20851,7 +20851,10 @@ impl Program {
             }
             let mut found = None;
             for tr in &traits {
-                if let Some(v) = self.normalize(base, tr, &a.name) {
+                if let Some(v) = self.normalize(base, tr, &a.name).or_else(|| {
+                    (tr == "IntoIterator" && a.name == "Item" && !self.tdb.user.contains(tr))
+                        .then(|| self.std_into_iter_assoc(base, &a.name)).flatten()
+                }) {
                     if found.is_some_and(|f| f != v) {
                         return None;
                     }

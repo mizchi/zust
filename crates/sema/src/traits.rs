@@ -5732,6 +5732,36 @@ impl Cx<'_> {
             && (!send || self.auto_goal(source, "Send", &[]) == Ans::Yes && self.auto_goal(source, "Sync", &[]) == Ans::Yes)
     }
 
+    /// Prove Clone for standard iterator compositions without assuming that
+    /// the presence of a generic clone method proves its bounds.
+    fn structural_clone(&self, ty: Ty, depth: u32) -> bool {
+        if depth > 24 { return false; }
+        match ty {
+            Ty::Ref(false, _) | Ty::Fn(_) => true,
+            Ty::Struct(id) if prelude_struct_name(self.p, id) == "Iter" => true,
+            Ty::Struct(id) if self.p.is_closure(self.p.base_of(id)) => {
+                let Some(key) = self.p.closure_of_struct.get(&self.p.base_of(id)) else { return false };
+                let closure = &self.p.closures[key];
+                let fields = &self.p.structs[id as usize].fields;
+                // Shared and mutable captures both lower to raw pointers.
+                // Only shared captures can be cloned by copying that pointer.
+                fields.len() == closure.captures.len() && fields.iter().enumerate().all(|(i, field)| {
+                    if closure.moved.get(i) == Some(&false) {
+                        closure.mutated.get(i) == Some(&false) && matches!(field.1, Ty::Ptr(..))
+                    } else {
+                        self.structural_clone(field.1, depth + 1)
+                    }
+                })
+            }
+            Ty::Struct(id) if matches!(prelude_struct_name(self.p, id), "Filter" | "Zip") || self.p.is_tuple(id) =>
+            {
+                let fields = &self.p.structs[id as usize].fields;
+                fields.iter().all(|field| self.structural_clone(field.1, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
     /// A trait that is not the program's: `implements`, believed when it says no only for the types and the
     /// prelude's traits it judges exactly
     fn std_goal(&self, t: Ty, tr: &str, raw: &str) -> Ans {
@@ -5745,10 +5775,7 @@ impl Cx<'_> {
                 return Ans::Yes;
             }
         }
-        // A shared slice iterator clones its cursor independently of T.
-        if tr == "Clone" && raw.trim() == tr && !self.db.user.contains(tr)
-            && (matches!(t, Ty::Ref(false, _)) || matches!(t, Ty::Struct(id) if prelude_struct_name(self.p, self.p.base_of(id)) == "Iter"))
-        {
+        if tr == "Clone" && raw.trim() == tr && !self.db.user.contains(tr) && self.structural_clone(t, 0) {
             return Ans::Yes;
         }
         if matches!(tr, "Copy" | "Clone") && raw.trim() == tr

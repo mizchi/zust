@@ -3983,6 +3983,34 @@ impl Cx<'_> {
         out
     }
 
+    /// Evaluate the initializer in the impl's environment. Evaluating
+    /// the path alone loses Self and the type arguments of function items.
+    fn promote_named_aggregate(&mut self, expr: &Expr, ty: Ty) -> Option<(crate::ast_consteval::DataVal, Ty)> {
+        if !ty.is_agg() || !matches!(strip_paren(expr), Expr::Path(..)) { return None; }
+        let ci = self.pick_const_expr(expr, self.const_of(expr)?, Some(ty));
+        let def = &self.prog.consts[ci as usize];
+        if def.stat.is_some() || self.promote_blocked(ty) { return None; }
+        let init = crate::parse::parse_expr(&def.expr).ok()?;
+        if !matches!(init, Expr::Array(_) | Expr::Struct(..) | Expr::Tuple(_)) { return None; }
+        let saved = (self.self_sid, self.env.self_ty);
+        let mut params = None;
+        if self.prog.const_generics.contains_key(&ci) {
+            let (owner, _, mut args) = self.generic_const_inst(expr, ci, Some(ty))?;
+            args.extend(self.env.params.iter().cloned());
+            params = Some(std::mem::replace(&mut self.env.params, args));
+            self.env.self_ty = Some(owner);
+            if let Ty::Struct(id) = owner { self.self_sid = Some(id); }
+        }
+        self.promote_fns = self.promoted_fn_instances(&init);
+        self.promote_consts = self.promoted_const_values(&init);
+        let value = self.promote_val(&init, Some(ty));
+        self.promote_fns.clear();
+        self.promote_consts.clear();
+        (self.self_sid, self.env.self_ty) = saved;
+        if let Some(params) = params { self.env.params = params; }
+        value
+    }
+
     fn promote_val(&self, rexpr: &Expr, inner_exp: Option<Ty>) -> Option<(crate::ast_consteval::DataVal, Ty)> {
         // (`&1u16`: a suffixed literal is of its suffix's type, whatever is expected or inferred around it)
         let own = match strip_paren(rexpr) {
@@ -4533,7 +4561,7 @@ impl Cx<'_> {
             let promoted = self.promote_val(rexpr, Some(t));
             self.promote_fns.clear();
             self.promote_consts.clear();
-            if let Some((dv, pt)) = promoted {
+            if let Some((dv, pt)) = promoted.or_else(|| self.promote_named_aggregate(rexpr, t)) {
                 self.lower_rollback(mark);
                 let a = self.data_addr_val(dv)?;
                 let ty = Ty::Ref(false, intern(pt));
@@ -9731,7 +9759,7 @@ impl Cx<'_> {
         self.dyn_method_call_on(value, name, call, Some(want), None, expected, Some(recv_mark)).map(Some)
     }
 
-    fn pinned_dyn_bound_call(&mut self, func: &Expr, args: &[Expr], expected: Option<Ty>) -> R<Option<V>> {
+    fn owned_or_pinned_dyn_bound_call(&mut self, func: &Expr, args: &[Expr], expected: Option<Ty>) -> R<Option<V>> {
         let (Expr::Path(None, path), [receiver, arguments @ ..]) = (func, args) else { return Ok(None) };
         let [owner, method] = path.segs.as_slice() else { return Ok(None) };
         if path.global || !owner.args.is_empty() || !method.args.is_empty() {
@@ -9745,8 +9773,10 @@ impl Cx<'_> {
         let (principal, _) = self.dyn_trait_args(name);
         let Some(id) = self.prog.dyn_methods(&principal).into_iter().find(|&id| {
             self.prog.names[id as usize].path_tail() == Some(method.name.as_str())
-                && self.prog.sigs[id as usize].params.first().and_then(|&ty| self.prog.pinned_reference(ty))
-                    .is_some_and(|(_, target)| target == Ty::Param(0))
+                && self.prog.sigs[id as usize].params.first().is_some_and(|&ty| {
+                    matches!(ty, Ty::Box(Ty::Param(0))) && self.peek(receiver) == Some(Ty::Box(intern(object)))
+                        || self.prog.pinned_reference(ty).is_some_and(|(_, target)| target == Ty::Param(0))
+                })
         }) else { return Ok(None) };
         self.check_unsafe_call(id, path.pos)?;
         let want = self.prog.subst(self.prog.sigs[id as usize].params[0], &[object]);
@@ -9755,7 +9785,10 @@ impl Cx<'_> {
         let Some(value) = value else { return Ok(Some((None, Ty::Never))) };
         let span = crate::parse::Span { start: path.pos, at: path.pos };
         let method = self.keep_expr(Expr::MethodCall(Box::new(receiver.clone()), method.name.clone(), vec![], arguments.to_vec(), span));
-        self.dyn_method_call_on(value, name, method, Some(ty), None, expected, Some(recv_mark)).map(Some)
+        // expr already moved a boxed argument. Transfer its temporary's
+        // ownership to the vtable call, just as a method receiver does.
+        let temp = if matches!(ty, Ty::Box(_)) { self.own_temp(value, ty) } else { None };
+        self.dyn_method_call_on(value, name, method, Some(ty), temp, expected, Some(recv_mark)).map(Some)
     }
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
@@ -9774,7 +9807,7 @@ impl Cx<'_> {
         {
             return err(path.pos, "multiple applicable items in scope (E0034)");
         }
-        if !self.env.params.is_empty() && let Some(result) = self.pinned_dyn_bound_call(func, cargs, expected)? {
+        if !self.env.params.is_empty() && let Some(result) = self.owned_or_pinned_dyn_bound_call(func, cargs, expected)? {
             return Ok(result);
         }
         // (`Tr::m(&x)` of a trait of the program's: Self is x's type, with no autoderef. Not of a type parameter named

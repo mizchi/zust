@@ -5745,6 +5745,28 @@ impl Cx<'_> {
                 return self.fn_value_with_owner(e, id, _expected, Some(owner));
             }
             if let Some((id, sg)) = self.callee(e) {
+                // A concrete overload found by Self may implement the same trait
+                // for another input. A function item also retains the written args.
+                if let [tr, member] = p.segs.as_slice() && !tr.args.is_empty()
+                    && let Some(concrete) = self.prog.impl_fn_targs.get(&id)
+                    && let Some(args) = tr.args.iter().map(|arg| match arg {
+                        GArg::Ty(t) => self.parse_ty(t).ok(),
+                        _ => None,
+                    }).collect::<Option<Vec<_>>>()
+                    && *concrete != args
+                    && let Ok(owner) = self.parse_ty(q)
+                {
+                    let mut matching = self.prog.generic_impl_fn_targs.iter().filter_map(|(&candidate, patterns)| {
+                        let sig = &self.prog.sigs[candidate as usize];
+                        let name = self.prog.names[candidate as usize].split('#').next()?.rsplit("::").next()?;
+                        (name == member.name && sig.impl_trait.as_deref()?.split('<').next()?.trim() == tr.name
+                            && self.generic_impl_targs_match(candidate, owner, patterns, &args)
+                            && self.prog.impl_bounds_hold(candidate, owner)).then_some(candidate)
+                    });
+                    if let (Some(selected), None) = (matching.next(), matching.next()) {
+                        return self.fn_value(e, selected, _expected);
+                    }
+                }
                 if sg.has_body || sg.is_extern {
                     return self.fn_value(e, id, _expected);
                 }

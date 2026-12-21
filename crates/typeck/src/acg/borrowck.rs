@@ -7996,6 +7996,19 @@ impl Cx<'_> {
         if may_exit(body, 0, true) {
             return None;
         }
+        // A stateless conversion of an owned copy of a str cannot
+        // carry the iterator's loan, even if the output type can borrow.
+        if let [(Pat::Ident(false, false, param, None), _)] = params.as_slice()
+            && let Expr::Call(callee, args) = strip_paren(body)
+            && matches!(strip_paren(callee), Expr::Path(None, path) if path.segs.len() >= 2)
+            && let [arg] = args.as_slice()
+            && let Expr::MethodCall(receiver, method, generics, args, _) = strip_paren(arg)
+            && matches!(method.as_str(), "to_owned" | "to_string") && generics.is_empty() && args.is_empty()
+            && matches!(strip_paren(receiver), Expr::Path(None, p) if ident_of(p) == Some(param.as_str()))
+            && self.closure_sig(*callback_ty).is_some_and(|(inputs, _)| matches!(inputs.as_slice(), [Ty::Ref(false, Ty::Str)]))
+        {
+            return Some(false);
+        }
         let copied = match params.as_slice() {
             [(Pat::Ident(false, false, param, None), _)] if !crate::ast_closure::binds_name(body, param, 0) => {
                 self.closure_sig(*callback_ty).and_then(|(params, _)| match params.as_slice() {

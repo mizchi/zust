@@ -14777,7 +14777,14 @@ impl Cx<'_> {
                     && !store_args.contains(&(i + skip))
                     && !self.bk_ret_from(id, i + skip)
                     && matches!(pt, Ty::Ref(_, pointee) if !borrowck::has_refs(self.prog, *pointee, 0)
-                        || matches!(pointee, Ty::Dyn(_)) && Self::dyn_referent_default(&sig0, i + skip));
+                        || matches!(pointee, Ty::Dyn(_)) && Self::dyn_referent_default(&sig0, i + skip)
+                        // A concrete result may own a callback with a default
+                        // object lifetime. Its input types are not captures.
+                        || sig0.regions.as_ref().and_then(|rs| rs.slots.last()).is_some_and(|slots| {
+                            slots.contains(&crate::types::R_DYN_DEFAULT)
+                                && slots.iter().all(|&c| matches!(c, crate::types::R_DYN_DEFAULT | crate::types::R_ELIDED_ADT))
+                                && !borrowck::has_refs_with(self.prog, sig0.ret, true)
+                        }));
                 // A reference result used only as an argument keeps its loans live through the call.
                 // If the callee cannot return that borrow or one held in its referent, end them there.
                 // (a referent `dyn Trait` the signature writes with no lifetime has the reference's own, which the
