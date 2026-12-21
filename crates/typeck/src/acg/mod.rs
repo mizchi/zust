@@ -936,6 +936,8 @@ impl<'p> Cx<'p> {
             closure_body: false,
             gen_lets: vec![],
             gen_pending: None,
+            gen_iter_lets: vec![],
+            gen_iter_pending: None,
             closure_ix: Default::default(),
             explicit_traits: HashMap::default(),
             explicit_trait: None,
@@ -2584,6 +2586,11 @@ pub struct Cx<'p> {
     pub gen_lets: Vec<(Loc, Ty)>,
     /// The `let` being lowered and the scope it binds in, with that type: bind takes it
     pub gen_pending: Option<(String, usize, Ty)>,
+    /// The `let` bindings of iterators whose items the generic body writes (`let mut it = i.peekable();` of `i: I` with
+    /// `I: Iterator`: `I::Item`), by place: gen_iter_item
+    pub gen_iter_lets: Vec<(Loc, (Ty, bool))>,
+    /// The `let` being lowered and the scope it binds in, with that item: bind takes it
+    pub gen_iter_pending: Option<(String, usize, (Ty, bool))>,
     /// クロージャ式 (Debug の文字列) → 番号
     pub closure_ix: HashMap<String, u32>,
     /// `a::M::m(&x)` rewritten as `x.m()`: the kept method call (by address) -> the trait it named, so the call takes
@@ -4293,6 +4300,11 @@ impl Cx<'_> {
                 self.gen_lets.push((loc, g));
             }
         }
+        if self.gen_iter_pending.as_ref().is_some_and(|p| p.0 == name && p.1 == self.scopes.len()) {
+            if let Some((_, _, item)) = self.gen_iter_pending.take() {
+                self.gen_iter_lets.push((loc, item));
+            }
+        }
         self.scopes.last_mut().unwrap().push((name, loc, ty));
         if self.needs_drop(ty) {
             self.owned_binds += 1;
@@ -5595,6 +5607,9 @@ impl Cx<'_> {
             if self.gen_pending.as_ref().is_some_and(|p| p.1 >= self.scopes.len()) {
                 self.gen_pending = None;
             }
+            if self.gen_iter_pending.as_ref().is_some_and(|p| p.1 >= self.scopes.len()) {
+                self.gen_iter_pending = None;
+            }
             if self.user_code && !self.prog.has_mods && !blk.spos.is_assignment(i)
                 && let Stmt::Let(pat, _, _, _, at) = st
                 && let Some(kind) = self.shadowed_pattern_item(pat)
@@ -5768,6 +5783,10 @@ impl Cx<'_> {
                     r?;
                     if let Some(start) = concrete_start {
                         self.record_concrete_pattern(start);
+                    }
+                    // (`let Some(a) = i.next() else { .. }` of `i: I` with `I: Iterator`: a is an `I::Item`)
+                    if ann_ty.is_none() && (self.prog.gen_tracked() || !self.gen_params.is_empty()) {
+                        self.bind_next_item(pat, init);
                     }
                     let binding_owners = self.owned.len() - owned_before_pattern;
                     if self.owned_binds > ob || self.bk.pat_moves > pm {
@@ -5967,6 +5986,11 @@ impl Cx<'_> {
                         let g = match ann_ty {
                             Some(t) => self.gen_ann(t),
                             None => init.as_ref().and_then(|i| self.gen_ty(i, 0)),
+                        };
+                        // (or an iterator of such items, `let mut it = i.peekable();`)
+                        self.gen_iter_pending = match (g, ann_ty, init) {
+                            (None, None, Some(init)) => self.gen_iter_item(init, 0).map(|item| (name.clone(), self.scopes.len(), item)),
+                            _ => None,
                         };
                         self.gen_pending = g.map(|g| (name.clone(), self.scopes.len(), g));
                     }

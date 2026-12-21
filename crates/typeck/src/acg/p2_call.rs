@@ -16306,6 +16306,80 @@ impl Cx<'_> {
         si == 0 && self.scopes[0].iter().find(|b| b.0 == n).map(|b| b.1) == Some(loc)
     }
 
+    /// The iterator of a call of Iterator's that gives an `Option` of its item (`i.next()`, `i.next_back()`, `i.last()`,
+    /// `i.nth(k)`, `i.find(f)`, `i.max()`), with no generic arguments, and of no trait of the program's
+    pub(crate) fn item_call<'e>(&self, e: &'e Expr) -> Option<&'e Expr> {
+        let Expr::MethodCall(iterator, m, generic_args, args, _) = strip_paren(e) else { return None };
+        (generic_args.is_empty() && matches!((m.as_str(), args.len()), ("next" | "next_back" | "last" | "max" | "min", 0) | ("nth" | "nth_back" | "find", 1))
+            && self.prog.user_trait_methods(m).is_empty())
+            .then_some(&**iterator)
+    }
+
+    /// The item, as the generic body writes it, of an iterator whose written type is a type parameter bounded by std's
+    /// Iterator (`i` of `i: I` with `I: Iterator`: `I::Item`, the type whose bounds choose `a.clone()` in `for a in
+    /// i`; a T of `I: Iterator<Item = T>`), through `&mut`, the bindings of such iterators (gen_iter_lets) and the
+    /// adapters that keep the item; with whether an `enumerate` pairs it with its index. None for a bound that names a
+    /// concrete item (`Iterator<Item = u8>`), a program's trait of the name, and IntoIterator, whose Item the
+    /// prelude's trait does not declare
+    pub(crate) fn gen_iter_item(&self, e: &Expr, depth: u32) -> Option<(Ty, bool)> {
+        if depth > 8 || self.prog.user_traits.contains("Iterator") || self.prog.user_traits.contains("IntoIterator") {
+            return None;
+        }
+        // (a binding of such an iterator, `it` of `let mut it = i.peekable();`: gen_iter_lets)
+        if !self.gen_iter_lets.is_empty()
+            && let Expr::Path(None, path) = strip_paren(e)
+            && let Some(name) = ident_of(path)
+            && let Some(loc) = self.scopes.iter().rev().find_map(|scope| scope.iter().rev().find(|b| b.0 == name).map(|b| b.1))
+            && let Some(&(_, item)) = self.gen_iter_lets.iter().rev().find(|g| g.0 == loc)
+        {
+            return Some(item);
+        }
+        if let Expr::MethodCall(r, m, generic_args, args, _) = strip_paren(e)
+            && generic_args.is_empty()
+        {
+            if !self.prog.user_trait_methods(m).is_empty() {
+                return None;
+            }
+            match (m.as_str(), args.len()) {
+                ("by_ref" | "rev" | "fuse" | "peekable" | "into_iter", 0)
+                | ("skip" | "take" | "step_by" | "filter" | "skip_while" | "take_while" | "inspect", 1) => return self.gen_iter_item(r, depth + 1),
+                ("enumerate", 0) => return match self.gen_iter_item(r, depth + 1)? {
+                    (item, false) => Some((item, true)),
+                    _ => None,
+                },
+                // (another call, of a written type: `i.clone()` of an `I: Iterator + Clone`)
+                _ => {}
+            }
+        }
+        let mut written = self.gen_ty(e, depth + 1)?;
+        // (std's `impl<I: Iterator + ?Sized> Iterator for &mut I`)
+        if let Ty::Ref(true, inner) = written {
+            written = *inner;
+        }
+        let Ty::Param(k) = written else { return None };
+        let generics = &self.prog.sigs.get(self.root as usize)?.generics;
+        let (_, bounds) = generics.get(k as usize)?;
+        let iterators: Vec<&String> = bounds.iter().filter(|b| self.prog.bound_implies(b, &["Iterator"], false, 0)).collect();
+        if iterators.is_empty() {
+            return None;
+        }
+        // (`I: Iterator<Item = T>` of a type parameter T: a T)
+        let items: Vec<_> = iterators.iter().flat_map(|b| crate::ast_summary::assoc_bindings(b))
+            .filter_map(|(name, ty)| (name == "Item").then_some(ty)).collect();
+        match items.as_slice() {
+            [] if !bounds.iter().any(|b| b.contains("Item")) => {}
+            [item] => {
+                let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
+                return match self.prog.resolve_g(item, &names).ok()? {
+                    item @ Ty::Param(_) => Some((item, false)),
+                    _ => None,
+                };
+            }
+            _ => return None,
+        }
+        Some((Ty::Assoc(crate::types::intern_assoc(crate::types::AssocTy { base: Ty::Param(k), name: "Item".into() })), false))
+    }
+
     pub(crate) fn gen_ty(&self, e: &Expr, depth: u32) -> Option<Ty> {
         if depth > 8 || (self.gen_params.is_empty() && self.gen_lets.is_empty() && !self.prog.gen_tracked()) {
             return None;
@@ -16442,7 +16516,11 @@ impl Cx<'_> {
             }
             // (`x?` / `match x { Ok(v) => v, Err(e) => return .. }` (a `tri!`) of such a call whose declared result is a
             // `Result<Self::A, _>`: `T::A`)
-            Expr::Try(x) => self.gen_bound_assoc_ret(x, true, depth + 1),
+            Expr::Try(x) => self.gen_bound_assoc_ret(x, true, depth + 1).or_else(|| match self.gen_iter_item(self.item_call(x)?, depth + 1)? {
+                // (`i.next()?` of an iterator of a type parameter: `I::Item`)
+                (item, false) => Some(item),
+                _ => None,
+            }),
             // (a block of its tail alone, as a macro's expansion is (`tri!(..)`))
             Expr::Block(None, false, b) if b.stmts.len() == 1 => match &b.stmts[0] {
                 Stmt::Expr(t, false) => self.gen_ty(t, depth + 1),
@@ -16455,6 +16533,13 @@ impl Cx<'_> {
             }
             Expr::Match(scrutinee, arms) => self.gen_match_type(scrutinee, arms, depth + 1),
             Expr::MethodCall(r, m, generic_args, arguments, _) => {
+                // (`i.next().unwrap()` / `.expect(..)` of an iterator of a type parameter: its item as written, `I::Item`)
+                if matches!((m.as_str(), arguments.len()), ("unwrap" | "unwrap_or_default" | "unwrap_unchecked", 0) | ("expect" | "unwrap_or" | "unwrap_or_else", 1)) && generic_args.is_empty()
+                    && let Some(iterator) = self.item_call(r)
+                    && let Some((item, false)) = self.gen_iter_item(iterator, depth + 1)
+                {
+                    return Some(item);
+                }
                 if matches!(m.as_str(), "get_mut" | "as_mut") && generic_args.is_empty() && arguments.is_empty()
                     && let Some(known) = self.gen_ty(r, depth + 1)
                     && let Ty::Struct(receiver) = self.strip_refs(known)

@@ -330,6 +330,15 @@ fn ident(p: &Path) -> Option<&str> {
     }
 }
 
+/// The iterator of a call of Iterator's that gives an `Option` of its item (`i.next()`, `i.next_back()`, `i.last()`,
+/// `i.nth(k)`, `i.find(f)`, `i.max()`), with no generic arguments, and of no trait of the program's
+fn item_call<'e>(prog: &Program, e: &'e Expr) -> Option<&'e Expr> {
+    let Expr::MethodCall(iterator, m, generic_args, args, _) = crate::program::strip_parens(e) else { return None };
+    (generic_args.is_empty() && matches!((m.as_str(), args.len()), ("next" | "next_back" | "last" | "max" | "min", 0) | ("nth" | "nth_back" | "find", 1))
+        && prog.user_trait_methods(m).is_empty())
+        .then_some(&**iterator)
+}
+
 fn into_bound_target(prog: &Program, bounds: &[String], env: &TyEnv, edition: u16) -> Option<Ty> {
     let mut candidates = bounds.iter().filter(|bound| crate::traits::trait_name(bound) == "Into");
     let (_, args) = crate::ast_summary::bound_args(candidates.next()?)?;
@@ -538,6 +547,9 @@ struct Inf<'p> {
     /// writes them (a parameter `b: B`, `let r: &mut B`, a closure's capture of the fn's parameter): the code
     /// generator's gen_ty
     gen_vars: Vec<(u32, Ty)>,
+    /// the bindings of iterators whose items the generic body writes (`let mut it = i.peekable();` of `i: I` with `I:
+    /// Iterator`: `I::Item`), with whether an `enumerate` pairs them with their index: gen_iter_item
+    gen_iter_vars: Vec<(u32, (Ty, bool))>,
     closure_param_bounds: crate::fxhash::FxMap<usize, Vec<(u8, u8)>>,
     /// closures whose bodies are being inferred within the fn's: their calls are taken as on types of their own (the
     /// closure's body, inferred on its own with its gen_params_of, is what the code generator runs)
@@ -835,6 +847,7 @@ fn infer_block(
         ptr_casts: vec![],
         gen_root,
         gen_vars: vec![],
+        gen_iter_vars: vec![],
         closure_param_bounds: Default::default(),
         clo_depth: 0,
         pre_recv: None,
@@ -3283,6 +3296,10 @@ impl Inf<'_> {
                     }
                     if let Some(written) = written {
                         self.written_pattern_bindings(pat, written, bindings_start);
+                    } else if self.gen_root.is_some() && self.clo_depth == 0 && ann_ty.is_none()
+                        && let Some(init) = init
+                    {
+                        self.written_let_items(pat, init, bindings_start);
                     }
                 }
                 Stmt::Expr(e, semi) => {
@@ -4948,7 +4965,13 @@ impl Inf<'_> {
             }
             Expr::Let(p, x) => {
                 let sv = self.expr(x);
+                let start = self.scopes.last().map_or(0, Vec::len);
                 self.pat(p, sv, None);
+                // (`while let Some(a) = i.next()` of `i: I` with `I: Iterator`: a is an `I::Item`, whose bounds choose
+                // `a.clone()`)
+                if self.gen_root.is_some() && self.clo_depth == 0 {
+                    self.written_let_items(p, x, start);
+                }
                 self.known(Ty::Bool)
             }
             Expr::Path(None, p) if ident(p).is_some_and(|id| self.lookup(id).is_none() && self.prog.const_index.contains_key(id)) => {
@@ -6016,10 +6039,18 @@ impl Inf<'_> {
         } else {
             None
         };
+        // (`for a in i` of `i: I` with `I: Iterator`, through adapters that keep the item: a is an `I::Item`)
+        let iterator_item = (written_item.is_none() && self.gen_root.is_some() && self.clo_depth == 0)
+            .then(|| self.gen_iter_item(it, 0)).flatten();
         self.scopes.push(vec![]);
         self.pat(p, item, None);
         if let Some(written) = written_item {
             self.written_pattern_bindings(p, written, 0);
+        }
+        match (iterator_item, p) {
+            (Some((written, false)), p) => self.written_pattern_bindings(p, written, 0),
+            (Some((written, true)), Pat::Tuple(parts)) if parts.len() == 2 => self.written_pattern_bindings(&parts[1], written, 0),
+            _ => {}
         }
         // Only a by-value binding of the whole item carries the item's Into bound.
         if let Some(target) = into_target
@@ -8109,6 +8140,20 @@ impl Inf<'_> {
                 _ => None,
             },
             Expr::Ref(m, i) => self.gen_ty(i, depth + 1).map(|t| Ty::Ref(*m, intern(t))),
+            // (`i.next().unwrap()` / `.expect(..)` / `i.next()?` of an iterator of a type parameter: its item as written,
+            // `I::Item`, as the code generator's)
+            Expr::MethodCall(r, m, generic_args, arguments, _)
+                if matches!((m.as_str(), arguments.len()), ("unwrap" | "unwrap_or_default" | "unwrap_unchecked", 0) | ("expect" | "unwrap_or" | "unwrap_or_else", 1)) && generic_args.is_empty() =>
+            {
+                match self.gen_iter_item(item_call(self.prog, r)?, depth + 1)? {
+                    (item, false) => Some(item),
+                    _ => None,
+                }
+            }
+            Expr::Try(r) => match self.gen_iter_item(item_call(self.prog, r)?, depth + 1)? {
+                (item, false) => Some(item),
+                _ => None,
+            },
             Expr::Field(b, f, _) => {
                 let mut t = self.gen_ty(b, depth + 1)?;
                 while let Ty::Ref(_, i) = t {
@@ -8137,6 +8182,92 @@ impl Inf<'_> {
                 Some(out)
             }
             _ => None,
+        }
+    }
+
+    /// The item, as the generic body writes it, of an iterator whose written type is a type parameter bounded by std's
+    /// Iterator (`I::Item` of `i: I`, a T of `I: Iterator<Item = T>`), through `&mut`, the bindings of such iterators
+    /// (gen_iter_vars) and the adapters that keep the item; with whether an `enumerate` pairs it with its index (the
+    /// code generator's gen_iter_item)
+    fn gen_iter_item(&self, e: &Expr, depth: u32) -> Option<(Ty, bool)> {
+        let prog = self.prog;
+        if depth > 8 || prog.user_traits.contains("Iterator") || prog.user_traits.contains("IntoIterator") {
+            return None;
+        }
+        if let Expr::Path(None, path) = crate::program::strip_parens(e)
+            && path.segs.len() == 1 && path.segs[0].args.is_empty()
+            && let Some(variable) = self.lookup(&path.segs[0].name)
+            && let Some(&(_, item)) = self.gen_iter_vars.iter().rev().find(|g| g.0 == variable)
+        {
+            return Some(item);
+        }
+        if let Expr::MethodCall(r, m, generic_args, args, _) = crate::program::strip_parens(e)
+            && generic_args.is_empty()
+        {
+            if !prog.user_trait_methods(m).is_empty() {
+                return None;
+            }
+            match (m.as_str(), args.len()) {
+                ("by_ref" | "rev" | "fuse" | "peekable" | "into_iter", 0)
+                | ("skip" | "take" | "step_by" | "filter" | "skip_while" | "take_while" | "inspect", 1) => return self.gen_iter_item(r, depth + 1),
+                ("enumerate", 0) => return match self.gen_iter_item(r, depth + 1)? {
+                    (item, false) => Some((item, true)),
+                    _ => None,
+                },
+                // (another call, of a written type: `i.clone()` of an `I: Iterator + Clone`)
+                _ => {}
+            }
+        }
+        let mut written = self.gen_ty(e, depth + 1)?;
+        if let Ty::Ref(true, inner) = written {
+            written = *inner;
+        }
+        let Ty::Param(k) = written else { return None };
+        let generics = &prog.sigs.get(self.gen_root? as usize)?.generics;
+        let (_, bounds) = generics.get(k as usize)?;
+        let iterators: Vec<&String> = bounds.iter().filter(|b| prog.bound_implies(b, &["Iterator"], false, 0)).collect();
+        if iterators.is_empty() {
+            return None;
+        }
+        // (`I: Iterator<Item = T>` of a type parameter T: a T)
+        let items: Vec<_> = iterators.iter().flat_map(|b| crate::ast_summary::assoc_bindings(b))
+            .filter_map(|(name, ty)| (name == "Item").then_some(ty)).collect();
+        match items.as_slice() {
+            [] if !bounds.iter().any(|b| b.contains("Item")) => {}
+            [item] => {
+                let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
+                return match prog.resolve_g(item, &names).ok()? {
+                    item @ Ty::Param(_) => Some((item, false)),
+                    _ => None,
+                };
+            }
+            _ => return None,
+        }
+        Some((Ty::Assoc(crate::types::intern_assoc(crate::types::AssocTy { base: Ty::Param(k), name: "Item".into() })), false))
+    }
+
+    /// The written types of the bindings of a `let` (or an `if let` / `while let`) whose value the generic body takes
+    /// from an iterator (gen_iter_item): `a` of `let Some(a) = i.next() else { .. }` is an `I::Item`, and `it` of `let
+    /// mut it = i.peekable();` an iterator of them
+    fn written_let_items(&mut self, pat: &Pat, init: &Expr, start: usize) {
+        match (pat, crate::program::strip_parens(init)) {
+            (Pat::TupleStruct(path, items), init)
+                if path.segs.last().is_some_and(|segment| segment.name == "Some") && items.len() == 1 =>
+            {
+                if let Some(iterator) = item_call(self.prog, init)
+                    && let Some((item, false)) = self.gen_iter_item(iterator, 0)
+                {
+                    self.written_pattern_bindings(&items[0], item, start);
+                }
+            }
+            (Pat::Ident(false, _, name, None), init) => {
+                if let Some(item) = self.gen_iter_item(init, 0)
+                    && let Some(&(_, variable)) = self.scopes.last().and_then(|scope| scope.get(start..)?.iter().rev().find(|(n, _)| n == name))
+                {
+                    self.gen_iter_vars.push((variable, item));
+                }
+            }
+            _ => {}
         }
     }
 
