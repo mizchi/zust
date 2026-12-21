@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797852563910,
+  "lastUpdate": 1797852573974,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -349456,6 +349456,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 363.418,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f62289fbc7ea485dcd990b236385fdbaab23b9a4",
+          "message": "Infer handler shapes beyond axum's: user-trait call on callables, cloned callables, bound projections (#2342)\n\nFollow-up to #2312 on top of #2319.\n\n- A program's trait with a by-value `call` implemented for closures, fn items or\n  fn pointers no longer reports E0658 (`h.call(req)`, `Handler::call(h, ..)`):\n  rustc's probe takes that method by value before `Fn::call(&self)`.\n- `h.clone()` of a closure, fn item or fn pointer is the callable's own type in\n  the inference pre-pass. It was typed `bool` through the scalar fallback, which\n  miscompiled a following trait method call (picked a `bool` impl).\n- The closure-receiver inference allows `T: 'static` bounds, so `Fut` of\n  `impl<F, Fut> Handler for F where F: FnOnce() -> Fut + 'static` is inferred.\n- Impl selection keeps a candidate whose only undecided predicates are standard\n  non-auto traits the solver doesn't model (`&str: ToString`), as rustc's\n  winnowing selects the only candidate left.\n- `let f: H::Future` in an instance with a closure H falls back to the\n  projection of H's bound with its arguments, as the signature does, and an\n  impl's associated value that names no open parameter is used as is.\n\nAdds five run tests compared with rustc.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-21T20:10:21+09:00",
+          "tree_id": "2f646ff0f0bdf69b7a151194cc25a2d1597671dc",
+          "url": "https://github.com/mizchi/zust/commit/f62289fbc7ea485dcd990b236385fdbaab23b9a4"
+        },
+        "date": 1797852572494,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.135,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.304,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.758,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 10.437,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.018,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.304,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 3.929,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 529.622,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 408.402,
             "unit": "MiB"
           }
         ]
