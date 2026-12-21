@@ -763,6 +763,7 @@ compile-fail	attributes/check-cfg_attr-ice.rs
 compile-fail	attributes/cold-attribute-application-54044.rs
 compile-fail	attributes/crate-name-empty.rs
 compile-fail	attributes/crate-only-as-outer.rs
+compile-fail	attributes/crate-root-path-in-different-file.rs
 compile-fail	attributes/crate-type-delimited.rs
 compile-fail	attributes/crate-type-empty.rs
 compile-fail	attributes/crate-type-macro-empty.rs
@@ -1570,6 +1571,7 @@ compile-fail	cast/unsupported-cast.rs
 compile-fail	cfg/both-true-false.rs
 run-pass	cfg/cfg-attr-cfg.rs
 run-pass	cfg/cfg-attr-crate.rs
+compile-fail	cfg/cfg-eval-derive-invalid-reparse-no-ice.rs
 run-pass	cfg/cfg-false-use-item.rs
 build-pass	cfg/cfg-family.rs
 run-pass	cfg/cfg-macros-notfoo.rs
@@ -2014,6 +2016,7 @@ compile-fail	compare-method/region-unrelated.rs
 compile-fail	compare-method/reordered-type-param.rs
 compile-fail	compare-method/trait-bound-on-type-parameter.rs
 compile-fail	compare-method/traits-misc-mismatch-1.rs
+compile-fail	compile-flags/invalid/need-crate-arg-ignore-tidy$x.rs
 check-pass	compiletest-self-test/dir.with.dots/test.rs
 compile-fail	comptime/feature-gate-test.rs
 compile-fail	conditional-compilation/cfg-arg-invalid-1.rs
@@ -4805,6 +4808,7 @@ check-pass	imports/unused-import-in-macro-expansion-rustfix.rs
 check-pass	imports/unused-import-issue-157420.rs
 compile-fail	imports/unused-import-issue-163294.rs
 compile-fail	imports/unused-import-issue-87973.rs
+compile-fail	imports/unused-imports-in-test-mode.rs
 compile-fail	imports/unused-imports-in-test-module.rs
 compile-fail	imports/unused-macro-use.rs
 compile-fail	imports/unused.rs
@@ -5837,6 +5841,7 @@ compile-fail	macros/format-parse-errors.rs
 compile-fail	macros/format-unused-lables.rs
 compile-fail	macros/global-asm.rs
 run-pass	macros/html-literals.rs
+compile-fail	macros/include-single-expr.rs
 compile-fail	macros/invalid-assignment-in-macro-26093.rs
 compile-fail	macros/invalid-fragment-specifier.rs
 compile-fail	macros/invalid-macro-matcher.rs
@@ -5852,6 +5857,7 @@ check-pass	macros/issue-112342-2.rs
 compile-fail	macros/issue-11692-1.rs
 compile-fail	macros/issue-11692-2.rs
 compile-fail	macros/issue-118048.rs
+compile-fail	macros/issue-16098.rs
 compile-fail	macros/issue-21356.rs
 check-pass	macros/issue-22463.rs
 run-pass	macros/issue-25274.rs
@@ -7494,6 +7500,7 @@ compile-fail	parser/macro/issue-33569.rs
 compile-fail	parser/macro/issue-37113.rs
 compile-fail	parser/macro/issue-37234.rs
 compile-fail	parser/macro/kw-in-item-pos-recovery-149692.rs
+compile-fail	parser/macro/kw-in-item-pos-recovery-151238.rs
 compile-fail	parser/macro/lit-err-in-macro.rs
 compile-fail	parser/macro/literals-are-validated-before-expansion.rs
 compile-fail	parser/macro/macro-bad-delimiter-ident.rs
@@ -9839,6 +9846,7 @@ run-pass	test-attrs/issue-16597.rs
 run-pass	test-attrs/issue-20823.rs
 run-pass	test-attrs/issue-36768.rs
 run-pass	test-attrs/issue-52557.rs
+check-pass	test-attrs/issue-53675-a-test-called-panic.rs
 compile-fail	test-attrs/test-attr-non-associated-functions.rs
 run-pass	test-attrs/test-filter-multiple.rs
 compile-fail	test-attrs/test-function-elided-no-main.rs
