@@ -25476,3 +25476,27 @@ fn part252_written_collection_elements_and_index_copies() {
         ("use std::collections::BTreeMap;\nfn get<V: Clone>(m: &BTreeMap<u8, V>) -> i32 {\n    m[&0].clone()\n}\nfn f() -> i32 { let x = 1; let mut m = BTreeMap::new(); m.insert(0u8, &x); get(&m) }\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
     ]);
 }
+
+#[test]
+fn part253_trait_methods_beside_std_types_own() {
+    // (a program's trait's method on std's Vec / String / slices beside a method of the type's own of the name: the
+    // trait's default through a qualified path, a bare trait path and a bound, and a method of an impl for Vec named as
+    // one of the slice's; and std's `From` / `Default` impls the prelude lacked; rustc 1.97 in both editions)
+    part118_cases(&[
+        // (c1: `<Vec<i32> as Size>::len(&v)`, `Size::len(&v)` and `c.len()` of a `C: Size` are Size's default, a u8)
+        ("trait Size { fn n(&self) -> u8; fn len(&self) -> u8 { self.n() + 1 } }\nimpl<T> Size for Vec<T> { fn n(&self) -> u8 { 7 } }\nfn size_of<C: Size>(c: &C) -> u8 { c.len() }\nfn f() -> u8 { let v = vec![3, 4]; let a: u8 = <Vec<i32> as Size>::len(&v); let b: u8 = Size::len(&v); let c: usize = v.len(); a + b + size_of(&v) + c as u8 }\n", None, None),
+        // (c2: a slice behind a `?Sized` parameter's reference, `x.get(0)` of `impl Get for [u32] {}`: Get's default)
+        ("trait Get { fn get(&self, _i: usize) -> Option<u32> { Some(7) } }\nimpl Get for [u32] {}\nfn get_of<G: Get + ?Sized>(x: &G) -> Option<u32> { x.get(0) }\nfn f() -> Option<u32> { let a = [1u32, 2]; let _o: Option<&u32> = a.get(0); get_of(&a[..]) }\n", None, None),
+        // (c3: the methods of a program's trait implemented for Vec named as the slice's, `first` / `iter` / `contains`,
+        // before the slice's, of a Vec and of a reference to one)
+        ("trait First { fn first(&self) -> i32 { -1 } fn iter(&self) -> u8 { 3 } }\nimpl First for Vec<i32> {}\ntrait Has { fn contains(&self, _x: &i32) -> u8; }\nimpl Has for Vec<i32> { fn contains(&self, _x: &i32) -> u8 { 0 } }\nfn f() -> i32 { let v = vec![1]; let r = &v; let a: i32 = v.first(); let b: u8 = v.iter(); let c: u8 = r.contains(&1); let d: Option<&i32> = v.as_slice().first(); a + b as i32 + c as i32 + *d.unwrap() }\n", None, None),
+        // (c4: `String::from` of a char and of a `&mut str`, `Rc::from` of a byte slice for an `Rc<[u8]>`, and the
+        // defaults of `Rc<str>` / `Arc<[T]>`, derived too)
+        ("use std::rc::Rc;\nuse std::sync::Arc;\n#[derive(Default)]\nstruct Names { shared: Arc<str>, list: Rc<[u8]> }\nfn f() -> usize { let mut t = String::from(\"xy\"); let c = String::from('c'); let m = String::from(&mut t[..]); let b: Rc<[u8]> = Rc::from(&b\"hi\"[..]); let e: Rc<str> = Default::default(); let n: Arc<[i32]> = Default::default(); let d = Names::default(); c.len() + m.len() + b.len() + e.len() + n.len() + d.shared.len() + d.list.len() }\n", None, None),
+        // (n1 to n4: and their types where another is wanted: rustc's E0308 at the line)
+        ("trait Count { fn iter(&self) -> u8 { 3 } }\nimpl<T> Count for Vec<T> {}\nfn f() -> usize {\n    let v = vec![1]; let n: usize = v.iter(); n\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("trait Size { fn len(&self) -> u8 { 1 } }\nimpl<T> Size for Vec<T> {}\nfn f() -> usize {\n    let v = vec![1]; let n: usize = Size::len(&v); n\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("trait Size { fn len(&self) -> u8 { 1 } }\nimpl<T> Size for Vec<T> {}\nfn g<C: Size>(c: &C) -> usize {\n    c.len()\n}\nfn f() -> usize { g(&vec![1]) }\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+        ("trait Has { fn contains(&self, x: &i32) -> u8; }\nimpl Has for Vec<i32> { fn contains(&self, _x: &i32) -> u8 { 0 } }\nfn f() -> bool {\n    let v = vec![1]; v.contains(&1)\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
+    ]);
+}

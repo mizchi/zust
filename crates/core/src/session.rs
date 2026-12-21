@@ -39,6 +39,12 @@ mod docattrs;
 mod dyncompat;
 mod unicode;
 mod written_syntax;
+mod global_paths;
+mod module_reexport;
+mod linked_crates;
+mod macro_use;
+mod unused_extern_crates;
+mod unused_traits;
 mod expr_lints;
 mod ffi;
 mod lifetimes;
@@ -2156,21 +2162,35 @@ impl Session {
                 {
                     return Err(format!("{line}:1: can't find crate for `{name}` (E0463)"));
                 }
-                if self.edition() >= 2018 && matches!(name, "std" | "core") && words.next().is_none()
-                    && !before.trim_end().ends_with("pub") && !src0.contains("macro_use") && !src0.contains("no_std")
-                    && src0.contains("unused_extern_crates") && written_syntax::level(src0, *at, "unused_extern_crates", "unused", 0)
-                {
-                    return Err(format!("{line}:1: unused extern crate"));
-                }
             }
         }
         let normalized = unicode::prepare(src0, &mut externs)?;
         let src0 = normalized.as_deref().unwrap_or(src0);
-        let has_attrs = memchr::memchr(b'#', src0.as_bytes()).is_some();
+        // Without either marker, neither attribute nor macro scans can match.
+        let marked = memchr::memchr2(b'#', b'!', src0.as_bytes()).is_some();
+        let has_attrs = marked && memchr::memchr(b'#', src0.as_bytes()).is_some();
+        let has_bang = marked && memchr::memchr(b'!', src0.as_bytes()).is_some();
         let has_await = memchr::memmem::find(src0.as_bytes(), b"await").is_some();
+        // (and `use` and `mod`, for the scans of paths: a global path from a keyword (global_paths) is in a module or a
+        // `use`; and the module scans below)
+        let has_use = memchr::memmem::find(src0.as_bytes(), b"use").is_some();
+        let has_mod = memchr::memmem::find(src0.as_bytes(), b"mod").is_some();
         if (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path) && self.ctx.own_lines == 0
             && written_syntax::needed(src0, self.edition(), has_attrs, has_await)
             && let Some(e) = written_syntax::check(src0, self.edition(), &externs)
+        {
+            return Err(e);
+        }
+        if (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path) && self.ctx.own_lines == 0
+            && (has_use || has_mod) && global_paths::needed(src0)
+            && let Some(e) = global_paths::check(src0)
+        {
+            return Err(e);
+        }
+        // (unused_extern_crates: of the `extern crate` items cfg blanked)
+        if (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path) && self.ctx.own_lines == 0
+            && unused_extern_crates::needed(src0, &externs)
+            && let Some(e) = unused_extern_crates::check(src0, &externs, self.edition())
         {
             return Err(e);
         }
@@ -2221,7 +2241,7 @@ impl Session {
             }
             error
         })?;
-        if self.checking && memchr::memchr(b'!', src0.as_bytes()).is_some() && memchr::memmem::find(src0.as_bytes(), b"macro_rules").is_some() {
+        if self.checking && has_bang && memchr::memmem::find(src0.as_bytes(), b"macro_rules").is_some() {
             let mut h = KeyHasher::new();
             h.add(src.as_str());
             self.front_key = Some(h.finish());
@@ -2284,8 +2304,6 @@ impl Session {
         // (the configured text's tokens, for the scans of its modules (E0428, E0603, E0432, E0659): read once, where it
         // has a module, a `use` of 2015, whose paths start at the crate root (`use main::bar;`), or a glob import)
         // (or a `use` through the crate root with no module, `use crate::foo::self;`: E0432)
-        let has_use = memchr::memmem::find(src0.as_bytes(), b"use").is_some();
-        let has_mod = memchr::memmem::find(src0.as_bytes(), b"mod").is_some();
         let modules = has_mod && src0.contains("mod ") || memchr::memmem::find(src0.as_bytes(), b"::*").is_some()
             || has_use && (self.edition() < 2018 && src0.contains("use ") || memchr::memmem::find(src0.as_bytes(), b"use crate::").is_some());
         let standalone = self.ctx.deps.is_empty() && self.ctx.externs.is_empty();
@@ -2408,7 +2426,7 @@ impl Session {
             // (E0038: a `dyn` of a trait of the program's that is not dyn compatible. rustc's well-formedness check
             // reports it after the errors of resolution and the type check: as late_err below)
             dyn_err = dyncompat::check(&src, &items[..user_src], &mut self.dyn_memo);
-            if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, self.sel.prep.expanded_lint_source.as_deref(), &src, &items[..user_src], &self.ctx.map, &cfg, self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.edition(), &mut global_allocator)) {
+            if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, self.sel.prep.expanded_lint_source.as_deref(), &src, &items[..user_src], &self.ctx.map, &cfg, self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.edition(), &mut global_allocator, &externs)) {
                 return Err(e);
             }
             // (a `macro_rules!` matcher's fragment specifier rustc does not know, used or not: the expansion notes one when
@@ -2460,7 +2478,7 @@ impl Session {
         if !self.ctx.map.inputs.is_empty() && self.ctx.standalone_path && has_attrs && attr_denies(src0)
             && crate::cfg::has_outer_crate_attr(src0)
             && let Some(e) = malformed_attr(src0, self.sel.prep.expanded_lint_source.as_deref(), &src, &items[..user_src],
-                &self.ctx.map, &cfg, true, self.edition(), &mut global_allocator)
+                &self.ctx.map, &cfg, true, self.edition(), &mut global_allocator, &externs)
         {
             return Err(e);
         }
@@ -2728,7 +2746,14 @@ impl Session {
         let mut unused_import = None;
         if let Some(toks) = &src0_toks {
             let import_lint = self.ctx.lib.is_none().then_some(&mut unused_import);
-            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint, PrivacyScan::Full, None, source_delimiters.as_deref()) {
+            // (not `--test`'s harness, which calls each test by its path: crate::test_harness::start)
+            let toks = match (self.opts.test || self.ctx.test_harness).then(|| crate::test_harness::start(src0)).flatten() {
+                Some(at) => &toks[..toks.partition_point(|t| t.1 < at)],
+                None => toks,
+            };
+            // (the delimiters' ends of those tokens: the harness's own are past them)
+            let delimiters = source_delimiters.as_deref().map(|d| &d[..toks.len().min(d.len())]);
+            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint, PrivacyScan::Full, None, delimiters) {
                 return Err(e);
             }
         }
@@ -3291,7 +3316,7 @@ impl Session {
             };
             // An unqualified Self::T in an impl signature is ambiguous
             // when both the trait and the implemented enum supply T.
-            if memchr::memmem::find(src0.as_bytes(), b"Self").is_some()
+            if memchr::memchr(b'S', src0.as_bytes()).is_some() && memchr::memmem::find(src0.as_bytes(), b"Self").is_some()
                 && sums[..user_src].iter().any(|sm| !sm.enums.is_empty())
             {
                 let enums: crate::fxhash::FxMap<_, _> = sums[..user_src].iter().flat_map(|sm| &sm.enums)
@@ -4755,23 +4780,26 @@ impl Session {
                 }
             }
         }
+        // All lint groups read the same source before preprocessing.
+        // Reuse its item boundaries for this analysis only.
+        let lint_items = LintIndexes::default();
         if attrs_deny && own_src0.contains("let_underscore") {
-            prog.unused_drop_lints = self.lint_scopes_by_part(src0, dep_part_of(), "let_underscore_drop", "let_underscore");
+            prog.unused_drop_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "let_underscore_drop", "let_underscore");
         }
         if attrs_deny && (own_src0.contains("named_arguments_used_positionally") || own_src0.contains("warnings")) {
-            prog.positional_format_lints = self.lint_scopes_by_part(src0, dep_part_of(), "named_arguments_used_positionally", "");
+            prog.positional_format_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "named_arguments_used_positionally", "");
         }
         if attrs_deny && own_src0.contains("range_endpoints") {
-            prog.range_gap_lints = self.lint_scopes_by_part(src0, dep_part_of(), "non_contiguous_range_endpoints", "");
-            prog.range_overlap_lints = self.lint_scopes_by_part(src0, dep_part_of(), "overlapping_range_endpoints", "");
+            prog.range_gap_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "non_contiguous_range_endpoints", "");
+            prog.range_overlap_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "overlapping_range_endpoints", "");
         }
         prog.capture_migration_lints = if attrs_deny && self.edition() < 2021
             && (memchr::memmem::find(own_src0.as_bytes(), b"rust_2021_incompatible_closure_captures").is_some() || memchr::memmem::find(own_src0.as_bytes(), b"rust_2021_compatibility").is_some())
         {
-            self.lint_scopes_by_part(src0, dep_part_of(), "rust_2021_incompatible_closure_captures", "rust_2021_compatibility")
+            self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "rust_2021_incompatible_closure_captures", "rust_2021_compatibility")
         } else { vec![] };
         prog.deny_unused_alloc = if attrs_deny && attr_denies_matching(own_src0, |attr| attr.contains("warnings") || attr.contains("unused")) {
-            self.lint_scopes_by_part(src0, dep_part_of(), "unused_allocation", "unused")
+            self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "unused_allocation", "unused")
         } else {
             vec![]
         };
@@ -4800,18 +4828,18 @@ impl Session {
         if attrs_deny && prog.index.contains_key("__core_transmute")
             && attr_denies_matching(own_src0, |attr| attr.contains("unnecessary_transmutes") || attr.contains("warnings"))
         {
-            prog.unnecessary_transmute_lints = self.lint_scopes_by_part(src0, dep_part_of(), "unnecessary_transmutes", "");
+            prog.unnecessary_transmute_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "unnecessary_transmutes", "");
         }
         if attrs_deny && attr_denies_matching(own_src0, |attr| attr.contains("unsafe_op_in_unsafe_fn")
             || attr.contains("rust_2024_compatibility") || self.edition() >= 2024 && attr.contains("warnings"))
         {
-            prog.unsafe_op_lints = self.lint_scopes_by_part(src0, dep_part_of(), "unsafe_op_in_unsafe_fn", "rust_2024_compatibility");
+            prog.unsafe_op_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "unsafe_op_in_unsafe_fn", "rust_2024_compatibility");
         }
         const CONST_TRANSMUTE_LINT: &str = "ptr_to_integer_transmute_in_consts";
         prog.const_transmute_lints = if attrs_deny && prog.index.contains_key("__core_transmute")
             && attr_denies_matching(own_src0, |attr| attr.contains("warnings") || attr.contains(CONST_TRANSMUTE_LINT))
         {
-            let mut scopes = self.lint_scopes_by_part(src0, dep_part_of(), CONST_TRANSMUTE_LINT, "");
+            let mut scopes = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, CONST_TRANSMUTE_LINT, "");
             let probes: Vec<_> = self.const_places.iter().flatten()
                 .flat_map(|place| scopes.iter().filter_map(|&scope| place.project_lint_scope(scope)))
                 .collect();
@@ -4841,7 +4869,7 @@ impl Session {
         if named {
             let compatibility = denies("rust_2024_compatibility");
             prog.deny_deprecated_safe = compatibility || denies("deprecated_safe_2024");
-            let scopes = self.lint_scopes_by_part(src0, dep_part_of(), "rust_2024_prelude_collisions", "rust_2024_compatibility");
+            let scopes = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "rust_2024_prelude_collisions", "rust_2024_compatibility");
             prog.future_collision_lints = future_collision_lints(scopes, warn_denied);
             prog.deny_future_prelude_collision = prog.future_collision_lints.iter().any(|scope| scope.2 != 0);
             if prog.deny_future_prelude_collision && src0.contains("use") && (src0.contains("future") || src0.contains("rust_2024")) {
@@ -5072,7 +5100,7 @@ impl Session {
         let decls = std::cell::OnceCell::new();
         let decls = || -> &[(usize, usize)] { decls.get_or_init(|| use_decls(&src, &items[..user])) };
         prog.fmt_write_scopes.clear();
-        if memchr::memmem::find_iter(src0.as_bytes(), b"write").any(|at| {
+        if has_bang && memchr::memmem::find_iter(src0.as_bytes(), b"write").any(|at| {
             let tail = &src0[at+5..];
             tail.strip_prefix("ln").unwrap_or(tail).trim_start().starts_with('!')
         }) {
@@ -14366,6 +14394,9 @@ fn first_unused_import(src: &str, written: &str, items: &[SrcItem], own_lines: u
         }
         &owned
     };
+    // (not `--test`'s harness, whose own calls name no import of the crate)
+    let region = crate::test_harness::start(region).map_or(region, |at| &region[..at]);
+    let written = crate::test_harness::start(written).map_or(written, |at| &written[..at]);
     // (names mentioned outside `use` items, and the program's own traits)
     fn mentions<'a>(region: &'a str, used: &mut crate::fxhash::FxSet<&'a str>, traits: &mut crate::fxhash::FxSet<&'a str>) {
         let b = region.as_bytes();
@@ -14508,7 +14539,15 @@ fn first_unused_import(src: &str, written: &str, items: &[SrcItem], own_lines: u
                     .iter().any(|n| used.contains(n) || written_used().contains(n))
                 && (!used.contains("lines") && !written_used().contains("lines")
                     || only_string_lines(written) && only_string_lines(region));
-            if name == "_" || name == "self" || name.is_empty() || TRAITS.contains(&name) && !buf_read || traits.contains(name) {
+            if name == "_" || name == "self" || name.is_empty() || traits.contains(name) {
+                continue;
+            }
+            // (a trait, by its name or renamed: std's io traits are unused when none of their methods is named either)
+            if TRAITS.contains(&path.rsplit("::").next().unwrap_or(path)) && !buf_read {
+                let mentioned = |w: &str| used.contains(w) || written_used().contains(w);
+                if unused_traits::io_trait_unused(&format!("{prefix}{path}"), name, mentioned) {
+                    return Some((line, 1, format!("unused import: `{entry}`")));
+                }
                 continue;
             }
             // (a renamed import, `use bar::c::cc as cal;`: the program's fn it names is called by its own name once the
@@ -14735,7 +14774,7 @@ fn lint_override_forbidden(name: &str, forbidden: &[String]) -> bool {
         && forbidden.iter().any(|lint| lint == name || lint_forbid_group(lint) == Some(name))
 }
 
-fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: &[SrcItem], map: &crate::srcmap::SrcMap, cfg: &crate::cfg::CfgSet, standalone: bool, edition: u16, global_allocator: &mut Option<u32>) -> Option<String> {
+fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: &[SrcItem], map: &crate::srcmap::SrcMap, cfg: &crate::cfg::CfgSet, standalone: bool, edition: u16, global_allocator: &mut Option<u32>, externs: &[(usize, String)]) -> Option<String> {
     let lint_source = expanded_lints.unwrap_or(src0);
     // (a crate with no dependency (so no proc macro) knows only the built-in attributes and its tools' paths)
     // (both looked up only when such an attribute is there: not a search of every file)
@@ -15718,7 +15757,14 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             // (only a warning (`unused_attributes`) elsewhere: an error where the crate denies it)
             let warned = match name {
                 "cold" => kw != "fn",
-                "macro_use" => kw != "mod",
+                // (not an `extern crate`'s, which cfg blanked in place: its attributes are left above the next item)
+                "macro_use" => kw != "mod" && {
+                    let item_line = it.line + text[..text.len() - after.len()].matches('\n').count();
+                    !externs.iter().any(|&(pos, _)| {
+                        let at = memchr::memchr_iter(b'\n', &src0.as_bytes()[..pos.min(src0.len())]).count() + 1;
+                        (line()..=item_line).contains(&at)
+                    })
+                },
                 "no_mangle" => !matches!(kw, "fn" | "static" | "const"),
                 _ => false,
             };
@@ -17334,7 +17380,7 @@ fn private_path(
     };
     let restricted_globs = !unknown_mods && imps.iter().skip(1).flatten()
         .any(|x| x.glob == 2 && !matches!(x.vis, PVis::Pub | PVis::Crate));
-    let reexp_on = !unknown_mods && mods.len() > 1 && imps.iter().flatten().any(|x| x.glob == 0 && !matches!(x.vis, PVis::Priv));
+    let reexp_on = !unknown_mods && mods.len() > 1 && imps.iter().flatten().any(|x| x.glob <= 1 && !matches!(x.vis, PVis::Priv));
     // (E0603 / E0423 / E0532: the tuple structs of modules other than the crate root with a field that is not `pub`,
     // whose constructor is as visible as that field)
     let ctor_names: FxSet<&[u8]> = if unknown_mods {
@@ -17785,15 +17831,20 @@ fn private_path(
                     for (li, leaf) in leaves.iter().enumerate() {
                         let (l, g) = (&leaf.segs, leaf.glob);
                         let Some(imp) = imps[m].get(j0 + li) else { continue };
+                        // (the `self` of `pub use self as this;`, `pub use super::{self as p};`: E0365 of the module)
+                        let self_kw = || if t(leaf.end - 2) == b"as" { leaf.end - 3 } else { leaf.end - 1 };
                         if l.is_empty() {
+                            if reexp_on && g == 1 && !matches!(imp.vis, PVis::Priv) {
+                                keep(a.module_reexport(m, l, imp.root, &imp.vis, self_kw()));
+                            }
                             continue;
                         }
                         a.busy_imp.push((m, j0 + li));
                         if restricted_globs || l.iter().any(|&x| imp_priv_names.contains(t(x))) {
                             keep(a.import_privacy(m, l, imp.root, false));
                         }
-                        if reexp_on && g == 0 && !matches!(imp.vis, PVis::Priv) {
-                            keep(a.reexport(m, l, imp.root, &imp.vis));
+                        if reexp_on && g <= 1 && !matches!(imp.vis, PVis::Priv) {
+                            keep(if g == 0 { a.reexport(m, l, imp.root, &imp.vis) } else { a.module_reexport(m, l, imp.root, &imp.vis, self_kw()) });
                         }
                         if cycle_on && g == 0 && l.len() >= 2 && (!matches!(imp.vis, PVis::Priv) || local_cycle(imp)) {
                             keep(a.import_cycle(m, j0 + li, false));
@@ -19098,7 +19149,7 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
         let last = *segs.last()?;
         let name = self.t(last);
         if matches!(name, b"self" | b"super" | b"crate") {
-            return None;
+            return self.module_reexport(m, segs, root, vis, last);
         }
         // (the module of the item, or the enum of the variant)
         let prefix = &segs[..segs.len() - 1];
@@ -20497,14 +20548,20 @@ fn undeclared_std_collection(src: &str) -> Option<String> {
 }
 
 fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String], edition: u16, externs: &[(usize, String)]) -> Option<String> {
+    // (edition 2015's paths of a `use` start at the crate root, where the compiler puts `std` alone: not `core`, but
+    // in a `#![no_std]` crate, which has `core` there instead)
+    let core_unlinked = edition < 2018 && !src.contains("no_std");
+    let linked = linked_crates::names(src, externs, edition);
     // (and the names std's prelude brings: `use Default::default` / `use Option::*`)
     let known = |n: &str| {
-        matches!(
+        n == "core" && !core_unlinked || matches!(
             n,
-            "std" | "core" | "crate" | "self" | "super" | "" | "proc_macro" | "derive" | "Default" | "Option" | "Result" | "Some" | "None" | "Ok" | "Err"
+            "std" | "crate" | "self" | "super" | "" | "proc_macro" | "derive" | "Default" | "Option" | "Result" | "Some" | "None" | "Ok" | "Err"
                 | "Vec" | "String" | "Box" | "Iterator" | "IntoIterator" | "ToString" | "From" | "Into" | "Clone" | "Copy" | "Drop" | "Fn" | "FnMut"
                 | "FnOnce" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "AsRef" | "AsMut" | "Send" | "Sync" | "Sized" | "ToOwned" | "Extend"
         ) || deps.iter().any(|d| d == n)
+            // (the program's `extern crate alloc;`, which the configuring blanked)
+            || linked.contains(&n)
     };
     let mut firsts: Vec<(usize, String)> = vec![];
     let mut seconds: Vec<(usize, String, String)> = vec![];
@@ -22875,6 +22932,7 @@ fn lint_attrs(text: &str, n: &str) -> Vec<(usize, usize, u8, u8)> {
 }
 
 fn lint_attrs_in_group(text: &str, n: &str, group: &str) -> Vec<(usize, usize, u8, u8)> {
+    if !text.contains('#') { return Vec::new(); }
     let b = text.as_bytes();
     let mut out = vec![];
     let (mut i, mut outer) = (0, true);
@@ -23022,14 +23080,30 @@ fn lint_source_scopes(src: &str, name: &str, group: &str) -> Vec<crate::program:
 
 /// lint_source_scopes, None for a source that does not split
 fn lint_source_scopes_in(src: &str, name: &str, group: &str) -> Option<Vec<crate::program::LintScope>> {
+    lint_scopes_with_items(src, name, group, &LintItems::new())
+}
+
+type LintItems = std::cell::OnceCell<Option<(Vec<SrcItem>, Vec<usize>)>>;
+
+// Each input has different offsets. Keep its index local to the
+// analysis, also for groups that need the whole source as a fallback.
+#[derive(Default)]
+struct LintIndexes {
+    own: LintItems,
+    dependencies: LintItems,
+    whole: LintItems,
+}
+
+fn lint_scopes_with_items(src: &str, name: &str, group: &str, index: &LintItems) -> Option<Vec<crate::program::LintScope>> {
     // (the split only for a source where one of the names can be in a lint attribute: it reads the whole crate with
     // its dependencies, and they are mostly in doc comments (`custom warnings`) or a doc attribute's list
     // (`#![doc(test(attr(deny(warnings))))]`))
     if lint_names_inert(src, &[name, "warnings", group]) {
         return Some(vec![]);
     }
-    let Ok(items) = crate::lexer::split(src) else { return None };
-    let lines: Vec<usize> = crate::session::line_starts(src);
+    let (items, lines) = index.get_or_init(|| {
+        Some((crate::lexer::split(src).ok()?, crate::session::line_starts(src)))
+    }).as_ref()?;
     let position = |offset| {
         let line = lines.partition_point(|&start| start <= offset);
         (line as u32, src[lines[line - 1]..offset].chars().count() as u32)
@@ -23178,14 +23252,14 @@ impl Session {
     }
 
     /// lint_source_scopes of src0, the own part's and the dependencies' (DepPart) put together
-    fn lint_scopes_by_part(&mut self, src0: &str, dep: Option<DepPart>, name: &str, group: &str) -> Vec<crate::program::LintScope> {
-        let Some(dep) = dep else { return lint_source_scopes(src0, name, group) };
+    fn lint_scopes_by_part(&mut self, src0: &str, dep: Option<DepPart>, index: &LintIndexes, name: &str, group: &str) -> Vec<crate::program::LintScope> {
+        let Some(dep) = dep else { return lint_scopes_with_items(src0, name, group, &index.whole).unwrap_or_default() };
         let mut joined = || -> Option<Vec<crate::program::LintScope>> {
-            let own = lint_source_scopes_in(&src0[..dep.at], name, group)?;
-            let deps = self.dep_rows(src0, &dep, "lint scopes", &[name, group], |t| lint_source_scopes_in(t, name, group))?;
+            let own = lint_scopes_with_items(&src0[..dep.at], name, group, &index.own)?;
+            let deps = self.dep_rows(src0, &dep, "lint scopes", &[name, group], |t| lint_scopes_with_items(t, name, group, &index.dependencies))?;
             // (an inner attribute's scope, the whole source, is the crate's root's: not one inside a `pub mod`)
             if deps.iter().any(|r| r.1 == (u32::MAX, u32::MAX)) {
-                return Some(lint_source_scopes(src0, name, group));
+                return Some(lint_scopes_with_items(src0, name, group, &index.whole).unwrap_or_default());
             }
             let mut out = own;
             out.extend(deps.into_iter().map(|r| r.shifted(dep.lines)));
