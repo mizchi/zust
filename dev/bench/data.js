@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797848946455,
+  "lastUpdate": 1797848955998,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -470248,6 +470248,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 92.281,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "83bc50aee03ebd1849540221918822fa11655d34",
+          "message": "Resolve async handler and callable inference, and advance T0 crate compatibility (#2341)\n\n## Summary\n\n- Retain the no-suspension fact for a noncapturing async handler assigned to a local, and check competing callable implementations against their output bounds.\n- Carry iterator item constraints through tuple patterns and default factories. Resolve trait methods on generic receivers consistently during inference and lowering.\n- Support array borrowing and slice conversions used by image, plus bounded reads through a borrowed reader.\n- Add rustc-derived execution fixtures and negative checks for ambiguous methods, escaping borrows and non-Send futures.\n- Transfer ownership of `Pin<Box<Self>>` receivers to the callee and test drop order on locals, fields, temporaries and trait calls.\n- Lock in existing support for `Into<crate::Alias>`, `self::Alias` and `super::Alias` with a regression fixture.\n\n## Verification\n\nThe axum 0.8.9 application with the handler bound by let printed `bound true` under both cargo and zago. The reduced examples for the four callable issues now run. More integration work remains on ratatui, image and reqwest, so those issues stay open.\n\nThe pinned receiver regression matches rustc with both minclif and Cranelift under optimization on editions 2015, 2021 and 2024. The qualified alias repro already passed on the base and prints `W(2) W(3) W(4)` in the expanded fixture.\n\nFixes #2168\nFixes #2263\nFixes #2328\nFixes #2329\nFixes #2330\nFixes #2331\n\nRefs #2281, #2282, #2302",
+          "timestamp": "2026-12-21T19:08:52+09:00",
+          "tree_id": "ef10e956587b1d24c5770ed1f338318c74272d7e",
+          "url": "https://github.com/mizchi/zust/commit/83bc50aee03ebd1849540221918822fa11655d34"
+        },
+        "date": 1797848954423,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.916,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 86.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 95.455,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 84.615,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.265,
             "unit": "%"
           }
         ]
