@@ -12798,6 +12798,8 @@ impl Program {
             TySyn::Dyn(s) => {
                 let explicit = if edition < 2021 { self.explicit_legacy_dyn_bounds(s, names)? } else { None };
                 let s = explicit.as_deref().unwrap_or(s);
+                let display = self.std_to_string_object(s);
+                let s = display.as_deref().unwrap_or(s);
                 Ty::Dyn(intern_str(self.dyn_canon(s, names).as_deref().unwrap_or(s)))
             }
             TySyn::Infer => Ty::Param(HOLE),
@@ -23641,6 +23643,19 @@ impl Program {
     /// a type replaced: a type parameter by its mark `__zp{i}_{name}`, another type by its text (dyn_src). So the
     /// type is the same where it is written in a generic fn's or type's declaration and where it is used, its
     /// parameters given (Program::subst) or named in the env of an instance. None where nothing is replaced
+    /// std's `dyn ToString` (`Box<dyn ToString + 'static>`) as `dyn Display`, in a program with no ToString of its own:
+    /// the prelude has no ToString trait, and std's only impl of it is the blanket one over Display, whose `to_string`
+    /// the object calls
+    fn std_to_string_object(&self, s: &str) -> Option<String> {
+        // (asked at each `dyn` type resolved: a look at its first byte and then its text before the split)
+        if !matches!(s.as_bytes().first(), Some(b'T' | b's' | b':' | b'a' | b' ')) || !s.contains("ToString") {
+            return None;
+        }
+        let head = s.split('+').next()?.trim();
+        let std = matches!(head, "ToString" | "std::string::ToString" | "::std::string::ToString" | "alloc::string::ToString");
+        (std && !self.trait_decls.contains("ToString") && !self.traits.contains_key("ToString")).then(|| s.replacen(head, "Display", 1))
+    }
+
     fn dyn_canon(&self, s: &str, names: &dyn Fn(&str) -> Option<Ty>) -> Option<String> {
         if !s.contains(['<', '(']) {
             return None;

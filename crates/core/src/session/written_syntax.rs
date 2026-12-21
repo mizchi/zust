@@ -377,13 +377,23 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
                     return issue(k + 3, "expected expression, found `$`");
                 }
                 // cfg has already blanked extern crate declarations in place.
-                if attr == "macro_use" && externs.iter().any(|(at, _)| tokens[ends[k]].2 <= *at && *at < tokens.get(i).map_or(src.len(), |tok| tok.1))
+                if attr == "macro_use"
+                    && let Some((_, item)) = externs.iter().find(|(at, _)| tokens[ends[k]].2 <= *at && *at < tokens.get(i).map_or(src.len(), |tok| tok.1))
                     && parens::levels_around_in_group(src, 0, "unused_imports", "unused", true).is_some_and(|scopes| {
                         let mut level = parens::crate_levels_in_group(src, "unused_imports", "unused", (1, false));
                         parens::apply_surrounding(&mut level, &scopes, tokens[k].1);
                         parens::denied(level)
                     })
-                    && !(1..tokens.len()).any(|j| word(j) == "!" && tokens[j - 1].0 == 0 && matches!(word(j + 1), "(" | "{" | "["))
+                    // (by the macros it brings that the program invokes: super::macro_use)
+                    && !{
+                        let krate = item.split_whitespace().nth(2).map_or("", |w| w.trim_end_matches(';'));
+                        let list: Vec<&str> = if word(k + 2) == "(" {
+                            (k + 3..ends[k + 2].min(tokens.len())).map(word).filter(|w| *w != ",").collect()
+                        } else {
+                            vec![]
+                        };
+                        super::macro_use::used(src, &tokens, krate, &list)
+                    }
                 {
                     return issue(k, "unused `#[macro_use]` import");
                 }
