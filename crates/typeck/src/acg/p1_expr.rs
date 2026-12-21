@@ -1681,6 +1681,17 @@ impl Cx<'_> {
                 let p = self.load_pointer_word(val, 0);
                 return Ok((Some(p), want));
             }
+            // (`&Box<String>` → `&str`, `&Box<Vec<T>>` → `&[T]`: the Box's contents, then their deref, two steps of the
+            // coercion (target-lexicon's `CustomVendor::Owned(s) => s` with `s: &Box<String>` for a `&str` result))
+            if let (Ty::Str | Ty::Slice(_), Ty::Struct(sid)) = (*we, **bi)
+                && (m1 || !m2)
+                && (self.vec_fields(sid).is_some() || self.builtin_string(Ty::Struct(sid)))
+            {
+                let p = self.load_pointer_word(val, 0);
+                if let Some((fat, ft)) = self.deref_to_slice(p, sid, m2) && ft == want {
+                    return Ok((Some(fat), want));
+                }
+            }
         }
         // Pin's shared dereference borrows the pointee of its standard pointer.
         if let (Some(want @ Ty::Ref(false, target)), Some(value), Ty::Ref(_, Ty::Struct(pin))) = (expected, v, t)
@@ -3080,6 +3091,24 @@ impl Cx<'_> {
                     }
                     _ => to,
                 };
+                // (`self as &P` with self: &mut P, or `z as &_`: the coercion of a mutable reference to a shared one, a
+                // reborrow (curve25519-dalek's `add_assign`, subtle's `self as &T`, match/match-ref-mut-stability.rs))
+                if let Ty::Ref(false, inner) = to
+                    && let Some(Ty::Ref(true, a)) = self.peek(x)
+                    && (inner == a || matches!(*inner, Ty::Param(crate::program::HOLE)))
+                {
+                    let to = Ty::Ref(false, a);
+                    if tc {
+                        return err(SP, format!("trivial cast: `{}` as `{}`", self.prog.tn(Ty::Ref(true, a)), self.prog.tn(to)));
+                    }
+                    // (as `&*x`, which the borrow check takes as a reborrow of x's place: `*r = 2` while the cast's
+                    // result is live is E0506)
+                    let reborrow = Expr::Ref(false, Box::new(Expr::Unary("*".into(), Box::new(Expr::Paren(x.clone())), Default::default())));
+                    let reborrow: &Expr = self.keep_expr(reborrow);
+                    let (v, t) = self.expr(reborrow, Some(to))?;
+                    self.same(SP, t, to)?;
+                    return Ok((v, to));
+                }
                 if matches!(to, Ty::Ref(_, Ty::Dyn(_) | Ty::Slice(_))) || matches!(to, Ty::Ref(_, inner) if inner.is_dst_struct()) {
                     // (`#![deny(trivial_casts)]`: `&a as &[u8]` with a: [u8; N], or a cast to the type it has, is a
                     // coercion)

@@ -1165,7 +1165,14 @@ impl Cx<'_> {
         }
         if let Ty::Struct(sid) = base {
             let bname = self.prog.structs[self.prog.base_of(sid) as usize].name.clone();
-            if let Some(&id) = self.prog.index.get(&format!("{bname}::{}default", "__ref_".repeat(refs))) {
+            let key = format!("{bname}::{}default", "__ref_".repeat(refs));
+            // (of std's several, `impl<T: Default> Default for Rc<T>` beside `impl Default for Rc<str>`: the one whose
+            // bounds hold for t)
+            let id = match self.prog.overloads.get(&key) {
+                Some(group) if group.len() > 1 && refs == 0 => group.iter().copied().find(|&c| self.prog.impl_bounds_hold(c, t)),
+                _ => None,
+            };
+            if let Some(id) = id.or_else(|| self.prog.index.get(&key).copied()) {
                 let sig0 = self.prog.sigs[id as usize].clone();
                 let (fid, sig) = if sig0.is_generic() {
                     let mut sol = vec![None; sig0.generics.len()];

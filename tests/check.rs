@@ -9226,6 +9226,24 @@ fn a_trait_object_of_auto_traits_alone() {
 }
 
 #[test]
+fn mut_ref_cast_to_shared_is_a_reborrow() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (`r as &i32` reborrows `*r`: assigning through r while the result is live is E0506, as rustc)
+    for (src, msg) in [
+        ("fn main() { let mut x = 1; let r = &mut x; let s = r as &i32; *r = 2; println!(\"{s}\"); }", "because it is borrowed"),
+        ("fn main() { let mut x = 1; let r = &mut x; let s = r as &_; *r = 2; println!(\"{s}\"); }", "because it is borrowed"),
+        ("fn main() { let x = 1; let r = &x; let m = r as &mut i32; *m = 2; }", "cast `&i32` as `&mut i32`"),
+        ("fn main() { let mut x = 1u8; let r = &mut x; let s = r as &u16; println!(\"{s}\"); }", "cast `&mut u8` as `&u16`"),
+        ("#![deny(trivial_casts)]\nfn main() { let mut x = 1; let r = &mut x; let s = r as &i32; println!(\"{s}\"); }", "trivial cast: `&mut i32` as `&i32`"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+    let ds = check("fn main() { let mut x = 1; let r = &mut x; let s = r as &i32; println!(\"{s}\"); *r = 2; }");
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
 fn a_reference_cast_to_a_raw_pointer_tells_what_it_refers_to() {
     let errs = |src: &str| {
         let mut s = Session::new(Options { jobs: 1, ..Options::default() });

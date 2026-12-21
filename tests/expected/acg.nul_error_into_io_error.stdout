@@ -1,0 +1,3 @@
+2
+Error { kind: InvalidInput, message: "data provided contains a nul byte" } | data provided contains a nul byte | InvalidInput
+data provided contains a nul byte

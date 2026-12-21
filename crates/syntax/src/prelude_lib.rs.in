@@ -4950,6 +4950,14 @@ impl __FromIter for Box<str> {
     }
 }
 
+// (std's `FromIterator<char>` / `<&str>` / `<String>` for `Cow<'_, str>`: an owned one)
+impl __FromIter for __CowStr {
+    fn __from_iter<I: Iterator>(it: I) -> __CowStr {
+        let text = <String as __FromIter>::__from_iter(it);
+        __CowStr::Owned(text)
+    }
+}
+
 
 pub struct Map<I, F, B> {
     iter: I,
@@ -9458,7 +9466,7 @@ fn __exr_cstr<G>(p: *const u8) -> &str {
 // (std's ErrorKind name of an error: of Linux's errnos as std maps them, and of the prelude's own codes below 0)
 fn __exr_io_kind<G>(code: i32, os: bool) -> &str {
     if !os {
-        return if code <= -5 && code >= -9 || code <= -10 && code >= -13 || code <= -15 && code >= -20 {
+        return if code <= -5 && code >= -9 || code <= -10 && code >= -13 || code <= -15 && code >= -21 {
             "InvalidInput"
         } else if code == -14 {
             "TimedOut"
@@ -9765,6 +9773,8 @@ impl IoError {
             "file descriptor did not correspond to a Unix socket"
         } else if self.code == -20 {
             "nul byte found in provided data"
+        } else if self.code == -21 {
+            "data provided contains a nul byte"
         } else {
             __exr_cstr::<()>(unsafe { __exr_strerror(self.code) })
         }
@@ -9824,6 +9834,13 @@ impl Debug for IoError {
             __exr_fmt_str::<()>(f, " }");
         }
         Ok(())
+    }
+}
+
+// (std's, for `?` on `CString::new(..)` in a fn returning `io::Result`: InvalidInput, the bytes dropped)
+impl From<NulError> for IoError {
+    fn from(_: NulError) -> IoError {
+        IoError { code: -21, os: false, cx: 0 }
     }
 }
 
@@ -10534,6 +10551,13 @@ impl From<&str> for String {
 impl From<&String> for String {
     fn from(s: &String) -> String {
         s.clone()
+    }
+}
+impl From<&mut str> for String {
+    fn from(s: &mut str) -> String {
+        let mut r = String::with_capacity(s.len());
+        r.push_str(s);
+        r
     }
 }
 impl From<char> for String {
@@ -15136,6 +15160,17 @@ impl<T: Default> Default for Rc<T> {
         Rc::new(T::default())
     }
 }
+// (and std's `impl Default for Rc<str>` and `impl<T> Default for Rc<[T]>`: an empty string's or slice's allocation)
+impl Default for Rc<str> {
+    fn default() -> Rc<str> {
+        Rc { p: __rc_str("") }
+    }
+}
+impl<T> Default for Rc<[T]> {
+    fn default() -> Rc<[T]> {
+        Rc { p: __rc_vec(Vec::new()) }
+    }
+}
 
 impl<T: ?Sized> Rc<T> {
     fn __bx(&self) -> *mut __RcHead {
@@ -15329,6 +15364,17 @@ pub struct Arc<T: ?Sized> {
 impl<T: Default> Default for Arc<T> {
     fn default() -> Arc<T> {
         Arc::new(T::default())
+    }
+}
+// (and std's `impl Default for Arc<str>` and `impl<T> Default for Arc<[T]>`, as Rc's)
+impl Default for Arc<str> {
+    fn default() -> Arc<str> {
+        Arc { p: __rc_str("") }
+    }
+}
+impl<T> Default for Arc<[T]> {
+    fn default() -> Arc<[T]> {
+        Arc { p: __rc_vec(Vec::new()) }
     }
 }
 
