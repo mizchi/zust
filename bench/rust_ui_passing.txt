@@ -5105,10 +5105,14 @@ check-pass	lint/const-item-interior-mutations-const-atomics.rs
 check-pass	lint/const-item-interior-mutations-const-deref.rs
 compile-fail	lint/crate_level_only_lint.rs
 check-pass	lint/dangling-pointers-from-locals.rs
+compile-fail	lint/dangling-pointers-from-temporaries/allow.rs
+compile-fail	lint/dangling-pointers-from-temporaries/calls.rs
 check-pass	lint/dangling-pointers-from-temporaries/cstring-as-param.rs
+compile-fail	lint/dangling-pointers-from-temporaries/cstring-as-ptr.rs
 check-pass	lint/dangling-pointers-from-temporaries/emacs.rs
 compile-fail	lint/dangling-pointers-from-temporaries/example-from-issue123613.rs
 compile-fail	lint/dangling-pointers-from-temporaries/ext.rs
+compile-fail	lint/dangling-pointers-from-temporaries/temporaries.rs
 compile-fail	lint/dead-code-pub-in-binary/allow-dead-code-transitive.rs
 compile-fail	lint/dead-code-pub-in-binary/allow-lint.rs
 compile-fail	lint/dead-code-pub-in-binary/basic.rs
@@ -5200,7 +5204,11 @@ check-pass	lint/fn-ptr-comparisons-some.rs
 check-pass	lint/fn-ptr-comparisons-weird.rs
 check-pass	lint/fn-ptr-comparisons.rs
 check-pass	lint/fn_must_use.rs
+compile-fail	lint/for-loops-over-fallibles/macro-issue-140747.rs
+compile-fail	lint/for-loops-over-fallibles/macro-iterator-next.rs
 check-pass	lint/for_loop_over_fallibles.rs
+compile-fail	lint/forbid-group-group-1.rs
+compile-fail	lint/forbid-group-group-2.rs
 check-pass	lint/forbid-group-member.rs
 compile-fail	lint/forbid-member-group.rs
 check-pass	lint/forgetting_copy_types.rs
@@ -5239,6 +5247,7 @@ compile-fail	lint/issue-104392.rs
 compile-fail	lint/issue-104897.rs
 compile-fail	lint/issue-106991.rs
 check-pass	lint/issue-108155.rs
+compile-fail	lint/issue-109152.rs
 check-pass	lint/issue-110573.rs
 check-pass	lint/issue-121070-let-range.rs
 check-pass	lint/issue-14837.rs
@@ -5276,6 +5285,7 @@ compile-fail	lint/lint-invalid-atomic-ordering-bool.rs
 compile-fail	lint/lint-invalid-atomic-ordering-exchange-weak.rs
 compile-fail	lint/lint-invalid-atomic-ordering-exchange.rs
 check-pass	lint/lint-invalid-atomic-ordering-false-positive.rs
+compile-fail	lint/lint-invalid-atomic-ordering-fence.rs
 compile-fail	lint/lint-invalid-atomic-ordering-int.rs
 compile-fail	lint/lint-invalid-atomic-ordering-ptr.rs
 compile-fail	lint/lint-invalid-atomic-ordering-uint.rs
@@ -5311,6 +5321,7 @@ compile-fail	lint/lint-renamed.rs
 compile-fail	lint/lint-struct-necessary.rs
 compile-fail	lint/lint-type-overflow.rs
 compile-fail	lint/lint-unnecessary-import-braces.rs
+compile-fail	lint/lint_map_unit_fn.rs
 check-pass	lint/lints-on-stmt-not-overridden-130142.rs
 check-pass	lint/mention-lint-group-in-default-level-lint-note-issue-65464.rs
 check-pass	lint/missing-copy-implementations-non-exhaustive.rs

@@ -12925,3 +12925,28 @@ fn const_loops_report_the_original_length_and_leave_the_next_evaluation_clean() 
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn denied_expression_lints_keep_call_and_statement_boundaries() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, line, msg) in [
+        ("#![deny(dangling_pointers_from_temporaries)]\nfn main() { let p = String::new().as_ptr(); }", 2, "dangling pointer"),
+        ("#![deny(map_unit_fn)]\nfn main() { vec![1].iter().map(drop); }", 2, "Iterator::map"),
+        ("#![deny(for_loops_over_fallibles)]\nfn main() { for _ in Some(1) {} }", 2, "for loop over"),
+        ("use std::sync::atomic::{fence, Ordering};\nfn main() { fence(Ordering::Relaxed); }", 2, "memory fences"),
+        ("#![forbid(nonstandard_style)]\n#[allow(warnings)] fn main() { let X: (); }", 2, "snake case"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+    for src in [
+        "#![deny(dangling_pointers_from_temporaries)]\nfn use_ptr(_: *const u8) {} fn main() { use_ptr(String::new().as_ptr()); }",
+        "#![deny(dangling_pointers_from_temporaries)]\nfn main() { let s = String::new(); let _p = s.as_ptr(); }",
+        "#![deny(map_unit_fn)]\nfn main() { let _it = vec![1].into_iter().map(drop); }",
+        "use std::sync::atomic::{compiler_fence, Ordering};\nfn main() { compiler_fence(Ordering::Acquire); }",
+        "enum Ordering { Relaxed } fn fence(_: Ordering) {} fn main() { fence(Ordering::Relaxed); }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
