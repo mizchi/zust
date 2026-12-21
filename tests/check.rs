@@ -14374,3 +14374,33 @@ fn syntax_checks_before_cfg_and_after_parameter_attributes() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn standalone_extern_errors_precede_dependent_imports() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check("\nextern crate absent;\nuse absent::Thing;\nfn main(){}");
+    assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("E0463")), "{ds:?}");
+    let ds = check("#![deny(unused_extern_crates)]\nextern crate core;\nfn main(){}");
+    assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("unused extern crate")), "{ds:?}");
+    let ds = check("#[cfg(false)] extern crate absent;\nextern crate alloc; fn main(){}");
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn template_identifier_errors_and_method_lookup_order() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check("macro_rules! m { () => {\nstruct $crate {}\n} }\nm!(); fn main(){}");
+    assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("reserved identifier")), "{ds:?}");
+    let ds = check("use std::borrow::Borrow; struct A; impl A {fn borrow(&mut self, _:u8){}} fn main(){let mut a=A; a.borrow(1);}");
+    assert!(ds.iter().any(|d| d.msg.contains("E0061")), "{ds:?}");
+    let ds = check("fn main(){let v=vec![1u8]; Vec::contains(&v, &1);}");
+    assert!(ds.iter().any(|d| d.msg.contains("E0599")), "{ds:?}");
+    for src in [
+        "fn f(){} macro_rules! m { () => { $crate::f() } } fn main(){ m!(); }",
+        "struct A; impl A {fn borrow(&mut self, _:u8){}} fn main(){let mut a=A; a.borrow(1);}",
+        "fn main(){let v=vec![1u8]; v.contains(&1);}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}

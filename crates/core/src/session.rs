@@ -2139,6 +2139,31 @@ impl Session {
                 }
             }
         }
+        // In a standalone crate there are no workspace dependencies to
+        // resolve these declarations later. Report E0463 before dependent
+        // imports or calls obscure the missing crate.
+        if !externs.is_empty() && (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path)
+            && self.ctx.lib.is_none() && self.ctx.own_lines == 0 && self.ctx.deps.is_empty() && self.ctx.externs.is_empty()
+        {
+            for (at, external) in &externs {
+                let mut words = external.trim_end_matches(';').split_whitespace();
+                if words.next() != Some("extern") || words.next() != Some("crate") { continue; }
+                let Some(name) = words.next() else { continue };
+                let Some(before) = src0.get(..*at) else { continue };
+                let line = before.matches('\n').count() + 1;
+                if !matches!(name, "std" | "core" | "alloc" | "proc_macro" | "self" | "test" | "compiler_builtins")
+                    && !name.contains(['/', '#']) && !src0.contains("rustc_private")
+                {
+                    return Err(format!("{line}:1: can't find crate for `{name}` (E0463)"));
+                }
+                if self.edition() >= 2018 && matches!(name, "std" | "core") && words.next().is_none()
+                    && !before.trim_end().ends_with("pub") && !src0.contains("macro_use") && !src0.contains("no_std")
+                    && src0.contains("unused_extern_crates") && written_syntax::level(src0, *at, "unused_extern_crates", "unused", 0)
+                {
+                    return Err(format!("{line}:1: unused extern crate"));
+                }
+            }
+        }
         let normalized = unicode::prepare(src0, &mut externs)?;
         let src0 = normalized.as_deref().unwrap_or(src0);
         let has_attrs = memchr::memchr(b'#', src0.as_bytes()).is_some();

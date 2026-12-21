@@ -1289,6 +1289,9 @@ pub(crate) fn without_opaque_markers(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 enum PathCheck {
+    Reserved(proc_macro2::Span, &'static str),
+    Statement(String, proc_macro2::Span),
+    LabeledBlock(String, proc_macro2::Span),
     Pattern(String),
     Generic(String),
     Type(String, proc_macro2::Span),
@@ -1347,7 +1350,7 @@ fn nested_macro_gate(body: &[Pt], src: &str) -> Option<(proc_macro2::Span, &'sta
 /// A path fragment keeps its parsed generic arguments. In a use tree, a visibility
 /// restriction or an attribute name, those arguments are invalid even if expanding
 /// the macro to text would leave a usable prefix of the path.
-fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_macro2::Span, bool, &'static str)> {
+fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str) -> Option<(proc_macro2::Span, bool, &'static str)> {
     // An unselected optional arm has no occurrence in the expansion.
     // Nested repetitions can contain several empty captures.
     fn present(bind: &Bind) -> bool {
@@ -1405,6 +1408,21 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
                     walk(ps, attr, cfg_attrs, variant, pat, checks);
                 }
                 Pt::Var(n, _, span) => {
+                    if n == "crate" && fragment(pat, n).is_none() {
+                        if i >= 2 && punct(i - 2, ':') && punct(i - 1, ':') {
+                            checks.push(PathCheck::Reserved(*span, "`$crate` in paths can only be used in start position"));
+                        } else if i > 0 && ["fn", "struct", "enum", "type", "mod", "trait", "union"].iter().any(|s| word(i - 1, s)) || (i > 0 && word(i - 1, "as") && !punct(i + 1, ':')) {
+                            checks.push(PathCheck::Reserved(*span, "expected identifier, found reserved identifier `$crate`"));
+                        }
+                    }
+                    if punct(i + 1, '#') && fragment(pat, n) == Some("stmt") {
+                        checks.push(PathCheck::Statement(n.clone(), *span));
+                    }
+                    if i >= 3 && word(i - 3, "break") && punct(i - 2, '\'') && fragment(pat, n) == Some("block")
+                        && let Pt::Tok(jump) = &body[i - 3]
+                    {
+                        checks.push(PathCheck::LabeledBlock(n.clone(), jump.span()));
+                    }
                     // These positions require a token, not an opaque parsed
                     // fragment whose printed text happens to look like one.
                     let field = i > 0 && punct(i - 1, '.') && (i == 1 || !punct(i - 2, '.'));
@@ -1463,6 +1481,19 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
         out
     });
     checks.iter().find_map(|check| match check {
+        PathCheck::Reserved(span, msg) => Some((*span, false, *msg)),
+        PathCheck::Statement(name, span) => {
+            let Bind::One(ts, ..) = binds.get(name)? else { return None };
+            let needs_semi = !matches!(ts.last(), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace)
+                && !matches!(ts.last(), Some(TokenTree::Punct(p)) if p.as_char() == ';');
+            needs_semi.then_some((*span, false, "expected `;`, found `#`"))
+        }
+        PathCheck::LabeledBlock(name, span) => {
+            let deny = crate::cfg::leading_inner_attrs(src).iter().any(|(_, a)| {
+                (a.starts_with("deny") || a.starts_with("forbid")) && a.contains("break_with_label_and_loop")
+            });
+            (deny && present(binds.get(name)?)).then_some((*span, false, "this labeled break expression is easy to confuse with an unlabeled break with a labeled value expression"))
+        }
         PathCheck::Pattern(n) => invalid_pattern(binds.get(n)?).map(|span| (span, true, "arbitrary expressions aren't allowed in patterns")),
         PathCheck::Generic(n) => generic(binds.get(n)?).map(|span| (span, true, "unexpected generic arguments in path")),
         PathCheck::Type(name, span) => non_path_type(binds.get(name)?).then_some((*span, false, "expected identifier, found metavariable")),
@@ -5814,6 +5845,9 @@ fn expand_joined(
     // (where the tokens of local macros' expansions are in the source: asked for again for a check's errors)
     let track_locations = origins.spans.as_ref().is_some_and(MacroSpans::tracks_locations);
     let lines = track_locations.then(|| LineIndex::new(src));
+    // Template errors need only the definition site. Build the line
+    // index lazily when full expansion provenance is disabled.
+    let error_lines = std::cell::OnceCell::new();
     let gated_macros = memchr::memmem::find(src.as_bytes(), b"allow_internal_").is_some();
     let mut text = rename_shadowed_macros(src, &mut origins, None, crate_module).unwrap_or_else(|| src.to_string());
     let mut macros = MacroRules::default();
@@ -5844,7 +5878,7 @@ fn expand_joined(
     };
     let lint_location = |at| lint_at(&origins, at);
     collect_defs(&mut text, &mut macros, Some(&mut first), crate_module, may_have_std_aliases, &|at| definition_at(&origins, at), None,
-        track_locations.then_some(&|start, end| site_at(&origins, start, end)),
+        Some(&|start, end| site_at(&origins, start, end)),
         usage.as_mut().map(|usage| (usage, &lint_location as &dyn Fn(usize) -> _)), &mut local_macros, origins.edits.len())?;
     let mut exported: Vec<String> = first.iter().filter(|&(_, &at)| at == usize::MAX).map(|(name, _)| name.clone()).collect();
     // (a dependency's macros, after the marker, are in scope from the top: `#[macro_use] extern crate x;` or a
@@ -5930,7 +5964,7 @@ fn expand_joined(
                 let lint_location = |at| lint_at(&origins, at);
                 exported.extend(collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases,
                     &|at| definition_at(&origins, at), generated_exports.as_deref_mut(),
-                    track_locations.then_some(&|start, end| site_at(&origins, start, end)),
+                    Some(&|start, end| site_at(&origins, start, end)),
                     usage.as_mut().map(|usage| (usage, &lint_location as &dyn Fn(usize) -> _)), &mut local_macros, origins.edits.len())?);
             }
             recheck_local_imports = true;
@@ -5947,7 +5981,7 @@ fn expand_joined(
             let lint_location = |at| lint_at(&origins, at);
             exported.extend(collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases,
                 &|at| definition_at(&origins, at), generated_exports.as_deref_mut(),
-                track_locations.then_some(&|start, end| site_at(&origins, start, end)),
+                Some(&|start, end| site_at(&origins, start, end)),
                 usage.as_mut().map(|usage| (usage, &lint_location as &dyn Fn(usize) -> _)), &mut local_macros, origins.edits.len())?);
         }
         let b = text.as_bytes();
@@ -6348,11 +6382,13 @@ fn expand_joined(
                                 occurrence: None,
                                 struct_fields: false,
                             });
-                            if !binds.is_empty() && let Some((span, input, msg)) = restricted_path(r, &binds) {
+                            if (!binds.is_empty() || r.pat.is_empty()) && let Some((span, input, msg)) = restricted_path(r, &binds, src) {
                                 let location = span_start(span).and_then(|at| {
                                     if input {
                                         input_location(at).or_else(|| LineIndex::new(&text).at(args_start + at))
-                                    } else { template_location(at) }
+                                    } else {
+                                        r.site.as_ref()?.locate(at, lines.as_ref().unwrap_or_else(|| error_lines.get_or_init(|| LineIndex::new(src))))
+                                    }
                                 });
                                 let (line, col) = location.unwrap_or_else(|| {
                                     let (l, c) = pos();
@@ -7541,7 +7577,7 @@ fn find_calls(
                             };
                             if matched {
                                 let mut body = String::new();
-                                if !binds.is_empty() && let Some((_, _, msg)) = restricted_path(r, &binds) {
+                                if !binds.is_empty() && let Some((_, _, msg)) = restricted_path(r, &binds, "") {
                                     let lc = name.span().start();
                                     return Err(format!("{}:{}: {msg}", lc.line, lc.column + 1));
                                 }
