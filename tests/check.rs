@@ -13262,3 +13262,45 @@ fn representation_checks_follow_by_value_fields() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn unsafe_function_values_and_raw_address_cancellation() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, expected) in [
+        ("unsafe fn f() {} fn main() { let p = f; p(); }", "call to unsafe function"),
+        ("fn main() { let p = std::ptr::null::<u8>(); let _ = &raw mut *p; }", "cannot borrow"),
+        ("fn main() { let p = std::ptr::null::<*const u8>(); let _ = &raw const **p; }", "dereference of raw pointer"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    for src in [
+        "unsafe fn f() {} fn main() { let p = f; unsafe { p(); } }",
+        "fn main() { let p = std::ptr::null::<u8>(); let _ = &raw const *p; }",
+        "fn main() { let p = std::ptr::null_mut::<u8>(); let _ = &raw mut *p; }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn unused_unsafe_distinguishes_empty_blocks_from_raw_reads() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for src in [
+        "#![deny(unused_unsafe)]\nfn main() { unsafe {} }",
+        "#![deny(unused_unsafe)]\nfn main() { unsafe { println!(\"hello\"); } }",
+        "#![deny(unused_unsafe)]\nasync fn f() { unsafe { async {}.await; } } fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("unnecessary `unsafe`")), "{src}: {ds:?}");
+    }
+    for src in [
+        "#![deny(unused_unsafe)] fn main() { let x = 0; let p = &x as *const i32; let _ = unsafe { *p }; }",
+        "#![deny(unused_unsafe)] unsafe fn f() {} fn main() { unsafe { f(); } }",
+        "#![deny(unused_unsafe)] #[allow(unused_unsafe)] fn main() { unsafe {} }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
