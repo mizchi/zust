@@ -2524,6 +2524,8 @@ pub struct Inst {
     pub once: bool,
     /// Whether bounds were checked with the written types of the arguments.
     checked_explicit: bool,
+    /// First call that queued this body. Older ids only, so following the chain terminates.
+    caller: u32,
 }
 
 /// The instance table. Fn IDs continue after the Program's fns.
@@ -2869,10 +2871,30 @@ impl Insts {
 
     /// Requests an instance (makes it and pushes it on pending if absent). Trait bounds are checked here too
     pub fn request(&mut self, prog: &Program, base: u32, args: Vec<Ty>) -> R<u32> {
+        self.request_call(prog, u32::MAX, base, args)
+    }
+
+    /// The driver processes calls in waves, so recursive specialization does not
+    /// grow the Rust stack. Count occurrences of the same definition along the
+    /// request chain, excluding cached calls (ordinary recursion) and siblings.
+    pub fn request_call(&mut self, prog: &Program, caller: u32, base: u32, args: Vec<Ty>) -> R<u32> {
         let explicit = crate::traits::EXPLICIT_ARGS.with(|flag| flag.get());
         let cached = self.map.get(&(base, args.clone())).copied();
         if let Some(id) = cached && (!explicit || self.list[(id - self.n_fns) as usize].checked_explicit) {
             return Ok(id);
+        }
+        if cached.is_none() && self.list.len() >= 128 && caller != u32::MAX {
+            let mut ancestor = caller;
+            let mut depth = 0;
+            while let Some(inst) = self.get(ancestor) {
+                if inst.base == base {
+                    depth += 1;
+                    if depth == 128 {
+                        return Err(format!("reached the recursion limit while instantiating `{}`", prog.names[base as usize]));
+                    }
+                }
+                ancestor = inst.caller;
+            }
         }
         let b = &prog.sigs[base as usize];
         if b.generics.len() != args.len() {
@@ -3342,6 +3364,7 @@ impl Insts {
             fnptr: false,
             once: false,
             checked_explicit: explicit,
+            caller,
         });
         if fallback {
             if prog.names[base as usize].contains("::{closure#") {
@@ -3363,7 +3386,7 @@ impl Insts {
         let mut sig = self.sig(prog, target).clone();
         sig.symbol.push_str("#once");
         let id = self.n_fns + self.list.len() as u32;
-        self.list.push(Inst { base, args, sig, fnptr: false, once: true, checked_explicit: false });
+        self.list.push(Inst { base, args, sig, fnptr: false, once: true, checked_explicit: false, caller: u32::MAX });
         self.map.insert((base, key), id);
         self.pending.push(id);
         id
@@ -3384,7 +3407,7 @@ impl Insts {
         sig.has_self = false;
         sig.symbol = format!("{}#fnptr", sig.symbol);
         let id = self.n_fns + self.list.len() as u32;
-        self.list.push(Inst { base, args, sig, fnptr: true, once: false, checked_explicit: false });
+        self.list.push(Inst { base, args, sig, fnptr: true, once: false, checked_explicit: false, caller: u32::MAX });
         self.map.insert((base, key), id);
         self.pending.push(id);
         Ok(id)
@@ -16671,6 +16694,9 @@ impl Program {
                 }
                 let b = crate::parse::parse_expr(&body)?;
                 let Expr::Block(_, _, b) = b else { return Err("unsupported const fn".into()) };
+                if crate::parse::forwards_to_self(&b, name, &ps) && !ps.iter().any(|p| p == name) {
+                    return Err(placed_at("reached the configured maximum number of stack frames (E0080)".into(), p.pos));
+                }
                 let rt = int_of(&rt);
                 let result = self.eval_block_env(&b, &mut env, depth + 1, rt.or(want), true, None);
                 // The scalar evaluator does not carry mutable byte arrays. Reuse the array evaluator when

@@ -2148,9 +2148,12 @@ impl Session {
         let (mut src, mut items, mut user, prelude_line0) = prepared.map_err(|error| {
             // Expansion can fail before front_key is set. Retry only a local expansion
             // diagnostic with locations, as place_in_expansions does for later errors.
-            if self.checking && self.ctx.deps.is_empty() && src0.contains("macro_rules")
+            if self.checking && self.ctx.deps.is_empty() && memchr::memmem::find(src0.as_bytes(), b"macro_rules").is_some()
                 && (error.contains("recursion limit reached while expanding") || error.contains("found metavariable")
-                    || error.contains("unexpected generic arguments in path"))
+                    || error.contains("unexpected generic arguments in path") || error.contains("trailing semicolon in macro") || error.contains("meta-variable `")
+                    || error.contains("expected expression, found") || error.contains("metavariable after")
+                    || error.contains("macro fragment here") || error.contains("still repeating at this depth")
+                    || error.contains("metavariable in item context") || error.contains("attribute side-steps"))
             {
                 let mut spans = crate::macro_spans::MacroSpans::new(self.edition()).with_locations();
                 if let Err(located) = with_prelude_with_spans(src0, &crates, &mut vec![], Some(&cfg), &mut FrontMemo::default(), Some(&mut spans))
@@ -2161,7 +2164,7 @@ impl Session {
             }
             error
         })?;
-        if self.checking && memchr::memchr(b'!', src0.as_bytes()).is_some() && src0.contains("macro_rules") {
+        if self.checking && memchr::memchr(b'!', src0.as_bytes()).is_some() && memchr::memmem::find(src0.as_bytes(), b"macro_rules").is_some() {
             let mut h = KeyHasher::new();
             h.add(src.as_str());
             self.front_key = Some(h.finish());
@@ -2227,7 +2230,7 @@ impl Session {
         let has_use = memchr::memmem::find(src0.as_bytes(), b"use").is_some();
         let has_mod = memchr::memmem::find(src0.as_bytes(), b"mod").is_some();
         let modules = has_mod && src0.contains("mod ") || memchr::memmem::find(src0.as_bytes(), b"::*").is_some()
-            || has_use && (self.edition() < 2018 && src0.contains("use ") || src0.contains("use crate::"));
+            || has_use && (self.edition() < 2018 && src0.contains("use ") || memchr::memmem::find(src0.as_bytes(), b"use crate::").is_some());
         let standalone = self.ctx.deps.is_empty() && self.ctx.externs.is_empty();
         let aliased_modules = standalone && !modules && has_use && src0.match_indices("self").any(|(at, name)| {
             crate::cfg::trim_trivia(&src0[at + name.len()..]).strip_prefix("as").is_some_and(|tail| {
@@ -2290,12 +2293,12 @@ impl Session {
         // Preprocessing can reuse a chunk or flatten a module. Resolve crate imports against the
         // whole expanded module tree when this crate can export macros.
         let has_exports = crate::macros::EXPORTED.with(|c| !c.borrow().is_empty());
-        let check_exports = has_exports || has_attrs && self.sel.prep.was_incremental() && src0.contains("macro_export");
-        let has_binding_lint = has_attrs && src0.contains("bindings_with_variant_name");
+        let check_exports = has_exports || has_attrs && self.sel.prep.was_incremental() && memchr::memmem::find(src0.as_bytes(), b"macro_export").is_some();
+        let has_binding_lint = has_attrs && memchr::memmem::find(src0.as_bytes(), b"bindings_with_variant_name").is_some();
         let expanded = if check_exports {
             crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
             crate::macros::expand_cfg(src0, Some(&cfg))?
-        } else if has_binding_lint && src0.contains("macro_rules") {
+        } else if has_binding_lint && memchr::memmem::find(src0.as_bytes(), b"macro_rules").is_some() {
             // The enclosing module is still present here. Its extent includes the full
             // expansion, even if a one-line invocation is shorter than the emitted item.
             crate::macros::expand_cfg(src0, Some(&cfg)).ok().flatten()
@@ -2360,8 +2363,12 @@ impl Session {
             }
             // (a `macro_rules!` definition rustc rejects as it reads it: no rule, a matcher outside delimiters, a rule cut
             // short; noted by the expansion, its place read from the text then)
-            if crate::macros::BAD_DEF.with(|c| c.replace(false)) {
-                if let Some(e) = crate::macros::macro_def_err(src0) {
+            let bad_def = crate::macros::BAD_DEF.with(|c| c.replace(false));
+            let check_misuse = has_attrs && memchr::memmem::find(src0.as_bytes(), b"meta_variable_misuse").is_some();
+            if bad_def || check_misuse {
+                if let Some(e) = crate::macros::macro_def_err_with_lints(src0, |at| {
+                    check_misuse && written_syntax::level(src0, at, "meta_variable_misuse", "", 1)
+                }) {
                     return Err(e);
                 }
             }
@@ -3317,8 +3324,9 @@ impl Session {
         // (E0658: an attribute behind a feature gate the file does not enable)
         // (attributes start items: only the text at the start of the program's items, not the whole source)
         let mut feats: Option<Vec<String>> = None;
-        let loop_hints = src.contains("rustc_unroll");
-        let splat = items[..user_src].last().is_some_and(|item| src[..item.end].contains("rustc_splat"));
+        let user_bytes = &src.as_bytes()[..items[..user_src].last().map_or(0, |item| item.end)];
+        let loop_hints = memchr::memmem::find(user_bytes, b"rustc_unroll").is_some();
+        let splat = memchr::memmem::find(user_bytes, b"rustc_splat").is_some();
         if has_attrs && let Some(e) = stripped_item_attr_gate(src0, self.ctx.own_lines as usize, !cfg.target.is_wasm()) {
             return Err(e);
         }
@@ -3839,7 +3847,7 @@ impl Session {
         // say)
         // (mismatched_lifetime_syntaxes: a lifetime of a signature's inputs its output writes another way. Denied for
         // the crate, or for the items that deny it (`#[deny(mismatched_lifetime_syntaxes)] fn f`))
-        let marked_mls = !deny_mismatched_lts && src.contains("mismatched_lifetime_syntaxes");
+        let marked_mls = !deny_mismatched_lts && memchr::memmem::find(user_bytes, b"mismatched_lifetime_syntaxes").is_some();
         if deny_mismatched_lts || marked_mls {
             let mut adts: crate::fxhash::FxMap<&str, usize> = Default::default();
             for sm in &sums[..user_src] {
@@ -3942,7 +3950,7 @@ impl Session {
         // (`#![no_main]`: a binary crate without a `main` of Rust's, `fn main` not required)
         // (the crate's own leading inner attributes, of any length: not text in a literal, nor an item's, nor a workspace
         // dependency's on lines past the crate's own)
-        let no_main_attr = src.contains("no_main") && crate::cfg::leading_inner_attrs(&src).iter().any(|&(at, a)| {
+        let no_main_attr = memchr::memmem::find(src[..own_end].as_bytes(), b"no_main").is_some() && crate::cfg::leading_inner_attrs(&src).iter().any(|&(at, a)| {
             (own_lines == 0 || src[..at].matches('\n').count() < own_lines)
                 && crate::cfg::trim_trivia(a).strip_prefix("no_main").is_some_and(|a| crate::cfg::trim_trivia(a).is_empty())
         });
@@ -15183,6 +15191,18 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             if name == "derive" && !matches!(kw, "struct" | "enum" | "union") {
                 let line = it.line + text[..at].matches('\n').count();
                 return Some(format!("{line}:1: `derive` may only be applied to `struct`s, `enum`s and `union`s (E0774)"));
+            }
+            if name == "proc_macro_derive" && let Some((_, helpers)) = input.split_once("attributes")
+                && let Some((_, helpers)) = helpers.split_once('(')
+                && let Some((helpers, _)) = helpers.split_once(')')
+                && let Some(helper) = helpers.split(',').map(str::trim)
+                    .find(|h| !h.is_empty() && !unknown(h) && !matches!(*h, "default" | "rustfmt" | "clippy"))
+            {
+                let line = it.line + text[..at].matches('\n').count();
+                let offset = lint_source.split_inclusive('\n').take(line.saturating_sub(1)).map(str::len).sum();
+                if written_syntax::level(lint_source, offset, "ambiguous_derive_helpers", "", 1) {
+                    return Some(format!("{line}:1: there exists a built-in attribute with the same name `{helper}`"));
+                }
             }
             // (a proc macro: a fn of a `proc-macro` crate)
             if matches!(name, "proc_macro" | "proc_macro_derive" | "proc_macro_attribute") && !proc_macro_crate {
@@ -27195,8 +27215,73 @@ fn const_contains_cell(prog: &Program, ty: Ty, depth: u8) -> bool {
     }
 }
 
+/// Borrow qualification is conservative over the assignments to a local. A
+/// later assignment of a fieldless variant does not unqualify the earlier
+/// payload. Inspect only the borrowed projection, not unrelated tuple fields.
+fn const_variant_cell(prog: &Program, value: &crate::parse::Expr, ty: Ty, prefix: &[crate::parse::Stmt]) -> bool {
+    use crate::acg::strip_paren;
+    use crate::parse::{Expr, Pat, Stmt};
+    use crate::program::PPath;
+    let Ty::Struct(id) = ty else { return false };
+    let def = &prog.structs[id as usize];
+    if !def.is_enum { return false; }
+    let payload = |e: &Expr| {
+        let p = match strip_paren(e) {
+            Expr::Call(f, _) => match strip_paren(f) {
+                Expr::Path(None, p) => p,
+                _ => return false,
+            },
+            Expr::Struct(p, ..) => p,
+            _ => return false,
+        };
+        prog.variant_by_p(&PPath::of(p), None).is_some_and(|(base, v)| {
+            prog.base_of(base) == prog.base_of(id)
+                && def.variants[v].fields.iter().any(|&(_, field, _)| const_contains_cell(prog, field, 0))
+        })
+    };
+    let value = match strip_paren(value) {
+        Expr::Block(None, _, b) if let [Stmt::Expr(x, false)] = b.stmts.as_slice() => strip_paren(x),
+        x => x,
+    };
+    if payload(value) { return true; }
+    let projection = |e: &Expr| match strip_paren(e) {
+        Expr::Field(_, field, _) => field.parse::<usize>().ok(),
+        _ => None,
+    };
+    fn local(e: &Expr) -> Option<&str> {
+        let base = match strip_paren(e) {
+            Expr::Field(base, field, _) if field.parse::<usize>().is_ok() => strip_paren(base),
+            x => x,
+        };
+        match base {
+            Expr::Path(None, p) if !p.global && p.segs.len() == 1 => Some(&p.segs[0].name),
+            _ => None,
+        }
+    }
+    let Some(name) = local(value) else { return false };
+    let field = projection(value);
+    let assigned = |init: &Expr| match (field, strip_paren(init)) {
+        (Some(i), Expr::Tuple(xs)) => xs.get(i).is_some_and(payload),
+        (None, x) => payload(x),
+        _ => false,
+    };
+    for stmt in prefix.iter().rev() {
+        match stmt {
+            Stmt::Let(Pat::Ident(false, _, n, None), _, init, ..) if n == name => return init.as_ref().is_some_and(assigned),
+            Stmt::Expr(Expr::Assign(lhs, rhs, _), _) if local(lhs) == Some(name) => {
+                if (projection(lhs) == field && payload(rhs)) || (projection(lhs).is_none() && assigned(rhs)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn escaped_const_reference(
     prog: &Program, value: &crate::parse::Expr, pointee: Ty, mutable: bool, mutable_static: bool,
+    prefix: &[crate::parse::Stmt],
 ) -> Option<String> {
     let message = match const_referent(prog, value) {
         ConstReferent::Static(def) if mutable && def.stat == Some(false) => {
@@ -27205,7 +27290,7 @@ fn escaped_const_reference(
         ConstReferent::Temporary if mutable && !mutable_static => {
             "mutable borrows of temporaries that have their lifetime extended until the end of the program are not allowed (E0764)".to_owned()
         }
-        ConstReferent::Temporary if !mutable && const_contains_cell(prog, pointee, 0) => {
+        ConstReferent::Temporary if !mutable && (const_contains_cell(prog, pointee, 0) || const_variant_cell(prog, value, pointee, prefix)) => {
             "interior mutable shared borrows of temporaries that have their lifetime extended until the end of the program are not allowed (E0492)".to_owned()
         }
         _ => return None,
@@ -27514,7 +27599,7 @@ fn const_value_check(prog: &Program, e: &crate::parse::Expr, ty: Ty, mode: Const
         }
     } else if let ConstValueCheck::Borrow { mutable_static } = mode {
         if let (Expr::Ref(mutable, value), Ty::Ref(_, pointee) | Ty::Ptr(_, pointee)) = (e, ty) {
-            return escaped_const_reference(prog, value, *pointee, *mutable, mutable_static);
+            return escaped_const_reference(prog, value, *pointee, *mutable, mutable_static, &[]);
         }
         if matches!(ty, Ty::Ptr(..)) {
             let macro_place;
@@ -27534,6 +27619,12 @@ fn const_value_check(prog: &Program, e: &crate::parse::Expr, ty: Ty, mode: Const
         }
     }
     let tail = |b: &crate::parse::Block| match b.stmts.as_slice() {
+        [prefix @ .., crate::parse::Stmt::Expr(x, false)] if !eval => {
+            if let (Expr::Ref(mutable, value), Ty::Ref(_, pointee) | Ty::Ptr(_, pointee), ConstValueCheck::Borrow { mutable_static }) = (crate::acg::strip_paren(x), ty, mode) {
+                return escaped_const_reference(prog, value, *pointee, *mutable, mutable_static, prefix);
+            }
+            child(x, ty)
+        }
         [crate::parse::Stmt::Expr(x, false)] => child(x, ty),
         [crate::parse::Stmt::Expr(x @ Expr::Macro(..), true)] if eval => prog.const_macro_failure(x, 0),
         _ => None,

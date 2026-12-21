@@ -6,7 +6,7 @@
 # KPI	ceiling (M instructions; cache: KiB; LSP session: G)	tolerance (%)	commit measured
 env	rustc 1.100.1 (20ddd0171 2026-11-25) | valgrind-3.22.0 | ubuntu24 | ldd (Ubuntu GLIBC 2.39-0ubuntu8.13) 2.39
 no-op build	0.367	2	3dd2cb28
-edit one fn	221.679	0.5	616cccd6
+edit one fn	220.214	0.5	5b831585
 check	473.017	0.5	2acea4d6
 cache	2015.0	0.5	405e422d
 LSP session	4.1736	1	616cccd6
@@ -18,10 +18,10 @@ patterns check	214.451	0.5	4d9666cb
 patterns edit	220.163	0.5	76cc39dd
 rw errors no-op	5.057	2	01f4c140
 rw errors edit-app	211.663	0.5	01f4c140
-rw errors edit-type	257.589	0.5	01f4c140
+rw errors edit-type	254.782	0.5	5b831585
 rw derive no-op	7.274	2	01f4c140
 rw derive edit-app	6966.349	0.5	01f4c140
-rw derive edit-type	1884.095	0.5	01f4c140
+rw derive edit-type	1869.827	0.5	5b831585
 rw async no-op	14.467	2	01f4c140
 rw async edit-app	3524.291	0.5	01f4c140
 rw async edit-type	1869.313	0.5	a6928188

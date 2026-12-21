@@ -26,6 +26,9 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
         let before = src[..at].trim_end();
         before.ends_with(previous) || before.ends_with("*/")
     });
+    if memchr::memchr(b'!', b).is_some() && has(b"use ") && (has(b"macro_export") || has(b"::*") && (has(b"macro_rules") || has(b"prelude"))) {
+        return true;
+    }
     if has_await || !src.is_ascii() || memchr::memchr(b'!', b).is_some() && after(b"macro_rules", "pub") {
         return true;
     }
@@ -50,6 +53,13 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
             || input.starts_with("expect") || input.starts_with("ignore") || input.starts_with("should_panic")
             || input.starts_with("rustc_") || input.starts_with("core::prelude") || input.starts_with("std::prelude")
             || input.starts_with('/') || input.starts_with("cfg_attr")
+            || input.starts_with("doc") && input[3..].trim_start().strip_prefix('=').is_some_and(|s| s.trim_start().starts_with('$'))
+            || input.starts_with("macro_use")
+            || input.starts_with("deprecated") || input.starts_with("link(") || input.starts_with("crate_type")
+            || input.starts_with("inline") && input.split_once(']').is_some_and(|(_, tail)| {
+                let tail = tail.trim_start();
+                tail.starts_with("struct") || tail.starts_with("enum") || tail.starts_with("union")
+            })
     }) {
         return true;
     }
@@ -59,16 +69,156 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
         })) {
         return true;
     }
+    if memchr::memchr(b'y', b).is_some() && has(b"extern") && has(b"type ")
+        || memchr::memmem::find_iter(b, b"trait ").any(|i| {
+            let body = &src[i + 6..];
+            let Some((_, rest)) = body.split_once('{') else { return false };
+            let start = rest.trim_start();
+            let field = start.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
+            field.len() != start.len() && field.trim_start().starts_with(':')
+        })
+    {
+        return true;
+    }
     if edition >= 2024 && memchr::memmem::find_iter(b, b"gen").any(|at| {
         let id = |ch: u8| ch == b'_' || ch.is_ascii_alphanumeric();
         (at == 0 || !id(b[at - 1])) && !b.get(at + 3).is_some_and(|&c| id(c))
     }) {
         return true;
     }
-    memchr::memchr_iter(b'_', b).any(|i| src[..i].trim_end().ends_with("mut") && !b.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_'))
+    memchr::memchr_iter(b'_', b).any(|i| {
+        if b.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') { return false; }
+        let before = src[..i].trim_end();
+        if before.ends_with("mut") || before.ends_with("const") && (has(b"trait ") || has(b"impl ")) {
+            return true;
+        }
+        let rest = src[i + 1..].trim_start();
+        before.ends_with([',', '{']) && (rest.starts_with([',', '}', '(', '{']) || rest.starts_with('=') && !rest.starts_with("=>"))
+            && has(b"enum ")
+    })
         || memchr::memchr_iter(b'/', b).any(|i| matches!(b.get(i + 1..i + 3), Some(b"//" | b"**" | b"/!" | b"*!")))
         || after(b"Self", "let") || after(b"super", "let") || after(b"crate", "let")
         || memchr::memmem::find_iter(b, b"static").any(|i| src[i + 6..].trim_start().starts_with("fn"))
+}
+
+/// Resolve macro names that a glob makes visible at a call site. A macro
+/// definition's body is opaque here, as are the inputs to other macros.
+/// Keep block imports separate from those of an adjacent function.
+fn macro_glob_error(src: &str, tokens: &[(u8, usize, usize)], ends: &[usize]) -> Option<String> {
+    let word = |i: usize| tokens.get(i).map_or("", |&(_, a, b)| &src[a..b]);
+    let mut scope = vec![0usize];
+    let mut modules = Vec::new();
+    let mut exports = Vec::new();
+    let mut members = Vec::new();
+    let mut explicit = Vec::new();
+    let mut imports = Vec::new();
+    let mut defs = Vec::new();
+    let mut calls = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let k = i;
+        i += 1;
+        let current = *scope.last()?;
+        match word(k) {
+            "macro_rules" if word(k + 1) == "!" => {
+                defs.push((current, word(k + 2), k));
+                if k >= 4 && word(k - 4) == "#" && word(k - 2) == "macro_export" && word(k - 1) == "]" {
+                    exports.push((current, word(k + 2)));
+                }
+                i = ends.get(k + 3)?.checked_add(1)?;
+            }
+            "mod" if word(k + 2) == "{" => {
+                modules.push((word(k + 1), k + 2));
+                members.push((current, word(k + 1)));
+            }
+            "struct" | "enum" | "fn" | "const" | "type" | "union" | "trait" | "static" => members.push((current, word(i))),
+            "{" => scope.push(k + 1),
+            "}" => { scope.pop()?; }
+            "#" if word(i) == "[" => i = ends[i].checked_add(1)?,
+            "use" => {
+                let mut leaves = vec![];
+                let start = if word(i) == ":" && word(i + 1) == ":" { i + 2 } else { i };
+                i = super::use_leaves(src.as_bytes(), tokens, ends, start, &mut vec![], &mut leaves, None);
+                for leaf in leaves {
+                    let path: Vec<_> = leaf.segs.iter().map(|&j| word(j)).collect();
+                    let binding = if leaf.glob == 2 { "*" } else { word(leaf.end - 1) };
+                    if binding != "*" && path.len() >= 2 {
+                        explicit.push((current, path.clone(), leaf.start));
+                    }
+                    imports.push((current, path, binding));
+                }
+            }
+            "!" if k > 0 && tokens[k - 1].0 == 0 && matches!(word(i), "(" | "[" | "{") => {
+                if k < 2 || word(k - 2) != ":" {
+                    calls.push((k - 1, scope.clone()));
+                }
+                i = ends[i].checked_add(1)?;
+            }
+            _ => {}
+        }
+    }
+    // A macro_export definition lives at the crate root. A parent's
+    // textual macro scope does not create a named module member.
+    for (from, path, at) in explicit {
+        let (name, prefix) = path.split_last()?;
+        if !exports.iter().any(|(_, n)| n == name) { continue; }
+        let target = match prefix {
+            ["super"] => modules.iter().filter(|&&(_, open)| open + 1 < from && from < ends[open])
+                .map(|&(_, open)| open + 1).max().unwrap_or(0),
+            ["self", module] => modules.iter().find(|&&(n, open)| n == *module && open + 1 > from && from > 0 && open < ends[from - 1])
+                .map(|&(_, open)| open + 1).unwrap_or(0),
+            _ => continue,
+        };
+        if target == 0 || !exports.contains(&(target, *name)) || members.contains(&(target, *name))
+            || imports.iter().any(|&(s, _, n)| s == target && (n == *name || n == "*")) { continue; }
+        let line = src[..tokens[at].1].matches('\n').count() + 1;
+        return Some(format!("{line}:1: unresolved import `{}` (E0432)", path.join("::")));
+    }
+    let prelude = |p: &[&str]| matches!(p, ["std" | "core"] | ["std" | "core", "prelude", "v1" | "rust_2015" | "rust_2018" | "rust_2021" | "rust_2024"]);
+    for (call, scopes) in calls {
+        let name = word(call);
+        let start = scopes.iter().rposition(|&s| modules.iter().any(|&(_, open)| open + 1 == s)).unwrap_or(0);
+        let local = &scopes[start..];
+        if defs.iter().any(|&(s, n, k)| scopes.contains(&s) && n == name && k < call)
+            || imports.iter().any(|(s, _, n)| local.contains(s) && *n == name) { continue; }
+        let mut origins = Vec::new();
+        for (s, path, binding) in &imports {
+            if !local.contains(s) || *binding != "*" { continue; }
+            if prelude(path) && name == "panic" {
+                origins.push((path[0], name));
+                continue;
+            }
+            let [module] = path.as_slice() else { continue };
+            let mut matching = modules.iter().filter(|(n, _)| n == module);
+            let Some(&(_, open)) = matching.next() else { continue };
+            if matching.next().is_some() { continue; }
+            for (from, export, alias) in &imports {
+                if *from != open + 1 { continue; }
+                if *alias == "*" && name == "panic" && prelude(export) {
+                    origins.push((export[0], name));
+                } else if *alias == name && let Some((&item, prefix)) = export.split_last() {
+                    if prelude(prefix) && matches!(item, "panic" | "env" | "assert" | "todo" | "unreachable" | "unimplemented" | "stringify" | "concat" | "format_args") {
+                        origins.push((prefix[0], item));
+                    } else if prefix.is_empty() && defs.iter().any(|&(s, n, _)| s == *from && n == item) {
+                        origins.push((*module, item));
+                    }
+                }
+            }
+        }
+        origins.sort_unstable();
+        origins.dedup();
+        let pos = tokens[call].1;
+        if origins.len() > 1 || name == "panic" && origins.first().is_some_and(|&(root, item)| {
+            item != "panic" || !matches!(root, "std" | "core")
+                || root != (if src.contains("no_std") { "core" } else { "std" })
+                    && level(src, pos, "ambiguous_panic_imports", "", 1)
+        }) {
+            let line = src[..pos].matches('\n').count() + 1;
+            let col = src[..pos].rsplit('\n').next()?.chars().count() + 1;
+            return Some(format!("{line}:{col}: `{name}` is ambiguous (E0659)"));
+        }
+    }
+    None
 }
 
 pub(super) fn check(src: &str, edition: u16) -> Option<String> {
@@ -89,6 +239,15 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
         return Some(format!("{line}:1: missing documentation for the crate"));
     }
     let mut close = None;
+    if src.contains('!') && src.contains("use ")
+        && (src.contains("macro_export") || src.contains("::*") && (src.contains("prelude") || src.contains("macro_rules")))
+        && let Some(msg) = macro_glob_error(src, &tokens, close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens)))
+    {
+        return Some(msg);
+    }
+    let mut bodies = Vec::new();
+    let inspect_groups = src.contains("extern") || src.contains("enum ") || src.contains("trait ") || src.contains("impl ");
+    let features = std::cell::OnceCell::new();
     let mut i = 0;
     while i < tokens.len() {
         let k = i;
@@ -109,6 +268,36 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
             i = ends[k].saturating_add(1);
             if name == "[" && (prev == "#" || prev == "!" && before == "#") && i <= tokens.len() {
                 let input = &src[tokens[k].2..tokens[ends[k]].1];
+                let attr = word(k + 1);
+                let issue = |at: usize, msg: &str| {
+                    let line = src[..tokens[at].1].matches('\n').count() + 1;
+                    Some(format!("{line}:1: {msg}"))
+                };
+                if attr == "doc" && word(k + 2) == "=" && word(k + 3) == "$" {
+                    return issue(k + 3, "expected expression, found `$`");
+                }
+                if attr == "macro_use" && word(k + 2) == "(" && word(i) == "mod" {
+                    return issue(k, "arguments to `macro_use` are not allowed here");
+                }
+                if attr == "inline" && matches!(word(i), "struct" | "enum" | "union") {
+                    return issue(k, &format!("the `inline` attribute cannot be used on {}s", word(i)));
+                }
+                if matches!(attr, "deprecated" | "link") && word(k + 2) == "(" {
+                    let mut j = k + 3;
+                    while j + 3 < ends[k] {
+                        if matches!(word(j), "(" | "{" | "[") { j = ends[j] + 1; continue; }
+                        if word(j) == "=" && tokens[j + 1].0 == 2 && tokens[j + 2].0 == 0 && word(j + 3) == "=" {
+                            return issue(j + 1, "attribute items not separated with `,`");
+                        }
+                        j += 1;
+                    }
+                }
+                if matches!(attr, "crate_type" | "crate_name") && word(k + 2) == "="
+                    && word(k + 4) == "!" && word(i) == "macro_rules" && word(i + 2) == word(k + 3)
+                    && !src[..tokens[k].1].contains("macro_rules")
+                {
+                    return issue(k, &format!("cannot find macro `{}` in this scope", word(k + 3)));
+                }
                 // A macro definition is gone by the time gated_attr checks other items.
                 if word(i) == "macro_rules" && word(k + 1).starts_with("rustc_") && !src.contains("rustc_attrs") {
                     let line = src[..tokens[k].1].matches('\n').count() + 1;
@@ -134,6 +323,39 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
             let col = pos - src[..pos].rfind('\n').map_or(0, |p| p + 1) + 1;
             Some(format!("{line}:{col}: {msg}"))
         };
+        if inspect_groups && name == "{" {
+            let owner = if prev == "extern" || before == "extern" && tokens[k - 1].0 == 2 {
+                "extern"
+            } else {
+                (0..k).rev().take_while(|&j| !matches!(word(j), "{" | "}" | ";" | "="))
+                    .map(word).find(|w| matches!(*w, "impl" | "trait" | "enum" | "fn")).unwrap_or("")
+            };
+            bodies.push(owner);
+        } else if inspect_groups && name == "}" {
+            bodies.pop();
+        }
+        if tokens[k].0 == 0 && next == ":" && word(k + 2) != ":" && prev == "{"
+            && bodies.last() == Some(&"trait")
+        {
+            return error("fields are not allowed in trait definitions");
+        }
+        if name == "type" && bodies.last() == Some(&"extern") {
+            if word(k + 2) == "=" {
+                return error("incorrect `type` inside `extern` block");
+            }
+            if !features.get_or_init(|| super::enabled_features(src)).iter().any(|x| x == "extern_types") {
+                return error("extern types are experimental (E0658)");
+            }
+        }
+        if name == "_" && prev == "const" && next == ":" && matches!(bodies.last(), Some(&"impl" | &"trait")) {
+            return error("`const` items in this context need a name");
+        }
+        if name == "_" && matches!(prev, "{" | ",") && matches!(next, "=" | "," | "}" | "{" | "(")
+            && bodies.last() == Some(&"enum")
+            && !features.get_or_init(|| super::enabled_features(src)).iter().any(|x| x == "unnamed_enum_variants")
+        {
+            return error("unnamed enum variants are experimental (E0658)");
+        }
         // The byte lexer can include the UTF-8 signature in the first token.
         let ident = if pos == 0 { name.trim_start_matches('\u{feff}') } else { name };
         if tokens[k].0 == 0 && !ident.is_ascii() && let Some(ch) = crate::parse::invalid_identifier_char(ident) {

@@ -969,11 +969,34 @@ fn let_bound_async_closure_handler_requires_send_futures() {
         ("let plus = |x: u32| async move { x + 1 };", "let plus = |x: std::rc::Rc<u32>| async move { *x + 1 };"),
         // (an Rc capture moved into the future)
         ("let count = move || async move { n };", "let rc = std::rc::Rc::new(n); let count = move || async move { *rc };"),
+        // (a borrow of a local captured: the impl's `F: 'static` does not hold of it (E0597))
+        ("let count = move || async move { n };", "let borrowed = &n; let count = move || async move { *borrowed };"),
     ] {
         let mut invalid = source.replace(valid, invalid);
         if valid.contains("plus") {
             invalid = invalid.replace("A: Default + Send,", "A: Default,");
         }
+        assert_ne!(invalid, source);
+        let diagnostics = check(&invalid);
+        assert!(!diagnostics.is_empty(), "{invalid}");
+    }
+}
+
+#[test]
+fn clone_state_handler_requires_send_futures() {
+    let source = include_str!("acg/clone_state_handler.rs");
+    let check = |text: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for (valid, invalid) in [
+        // (an Rc state: its clone is no Send)
+        ("let state = Arc::new(State", "let state = std::rc::Rc::new(State"),
+        // (a state borrowed by the closure: the clone of a `&String` is a String the closure's type does not show)
+        ("let name = String::from(\"n\");", "let owned = String::from(\"n\"); let name = &owned;"),
+        // (an Rc held across an await in the async block, through a std macro's argument)
+        ("async move { state.name.len() }", "async move { let r = std::rc::Rc::new(1u8); format!(\"{}\", async {}.await == ()); state.name.len() + *r as usize }"),
+    ] {
+        let invalid = source.replace(valid, invalid);
         assert_ne!(invalid, source);
         let diagnostics = check(&invalid);
         assert!(!diagnostics.is_empty(), "{invalid}");
@@ -2982,6 +3005,51 @@ fn main() {
         let diagnostics = session.check(&bad);
         assert!(diagnostics.iter().any(|d| d.msg.contains("expected `bool`, found integer (const argument)")), "{diagnostics:?}");
     }
+}
+
+#[test]
+fn const_borrow_tracks_the_variant_of_a_local_across_assignments() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "use std::cell::Cell;\nconst X: &Option<Cell<u32>> = {\n    let mut pair: (Option<Cell<u32>>, Option<Cell<u32>>) = (Some(Cell::new(1)), None);\n    pair.0 = None;\n    &{pair.0}\n};\nfn main() {}";
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 5 && d.msg.contains("E0492")), "{errors:?}");
+    let other = source.replace("&{pair.0}", "&{pair.1}");
+    let errors = check(&other);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check("use std::cell::Cell; const X: &Option<Cell<u8>> = &None; fn main() {}");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn unconditional_recursion_at_entry_is_an_error_when_evaluated_or_denied() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let recursive = "const fn f<T>(x: T) { f(x); }\nconst X: () = f(1);\nfn main() {}";
+    let errors = check(recursive);
+    assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("E0080")), "{errors:?}");
+    let denied = "#![deny(unconditional_recursion)]\nfn f() { f(); }\nfn main() {}";
+    let errors = check(denied);
+    assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("without recursing")), "{errors:?}");
+    let errors = check(&denied.replace("f();", "if false { f(); }"));
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn recursive_specialization_stops_at_the_growing_call() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "const fn grow<T>() {\n    const { grow::<&T>() }\n}\nconst X: () = grow::<u8>();\nfn main() {}";
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("recursion limit")), "{errors:?}");
+
+    let same = "fn recur<T>(n: u8) { if n > 0 { recur::<T>(n - 1); } } fn main() { recur::<u8>(3); }";
+    let errors = check(same);
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut siblings = String::from("fn take<T>() {} fn main() {");
+    for len in 1..=140 {
+        siblings.push_str(&format!("take::<[u8; {len}]>();"));
+    }
+    siblings.push('}');
+    let errors = check(&siblings);
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]
@@ -12822,6 +12890,59 @@ fn main() {
 }
 
 #[test]
+fn macro_globs_keep_function_scopes_and_declared_imports_separate() {
+    let modules = "mod a { pub use core::prelude::v1::*; }\nmod b { pub use std::prelude::v1::*; }\n";
+    let check = |body: &str| Session::new(Options { jobs: 1, edition: 2024, ..Options::default() }).check(&format!("{modules}{body}"));
+    let ds = check("use a::*; fn f() { use b::*;\n    panic!(); } fn main() {}");
+    assert!(ds.iter().any(|d| d.line == 4 && d.msg.contains("`panic` is ambiguous")), "{ds:?}");
+    for source in [
+        "fn f() { use a::*; } fn main() { use b::*; panic!(); }",
+        "fn main() { use a::*; use b::*; std::panic!(); }",
+        "fn main() { use a::*; use b::*; use std::panic; panic!(); }",
+    ] {
+        let ds = check(source);
+        assert!(!ds.iter().any(|d| d.msg.contains("ambiguous")), "{source}\n{ds:?}");
+    }
+}
+
+#[test]
+fn macro_export_alone_does_not_bind_a_module_member() {
+    let source = "mod m { #[macro_export] macro_rules! exported { () => {} }\nmod user {\n    use super::{exported};\n} } fn main() {}";
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let ds = check(source);
+    assert!(ds.iter().any(|d| d.line == 3 && d.msg.contains("unresolved import `super::exported`")), "{ds:?}");
+    let ds = check(&source.replace("super::", "crate::"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn written_declarations_report_the_invalid_member() {
+    for (src, line, expected) in [
+        ("extern \"C\" {\n    type Opaque;\n} fn main() {}", 2, "extern types are experimental"),
+        ("extern \"C\" {\n    type Alias = u8;\n} fn main() {}", 2, "incorrect `type`"),
+        ("trait T {\n    field: String,\n} fn main() {}", 2, "fields are not allowed"),
+        ("trait T {\n    const _: () = ();\n} fn main() {}", 2, "need a name"),
+        ("enum E { A,\n    _ = 1,\n} fn main() {}", 2, "unnamed enum"),
+        ("fn main() {\n    #[inline] struct S;\n}", 2, "cannot be used"),
+        ("fn main() {\n    foo::/* type args */(123, 456);\n}", 2, "expected"),
+        ("fn main() {\n    let _ = { name: () };\n}", 2, "struct literal body"),
+        ("#[deprecated(\n since = \"1\" note = \"n\")] fn f() {} fn main() {}", 2, "not separated"),
+        ("fn main() {\n    #[cfg(any())] f()\n    #[allow(unused)] let x = 1;\n}", 2, "expected `;`"),
+    ] {
+        let errors = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+        assert!(errors.iter().any(|d| d.line == line && d.msg.contains(expected)), "{src}\n{errors:?}");
+    }
+    for src in [
+        "const _: () = (); trait T { fn f(); } fn main() {}",
+        "macro_rules! sink { ($($x:tt)*) => {} } sink! { extern { type T; } #[cfg(any())] f() #[attr] } fn main() {}",
+        "#[deprecated(since = \"1\", note = \"n\")] fn f() {} fn main() {}",
+    ] {
+        let errors = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+        assert!(errors.is_empty(), "{src}\n{errors:?}");
+    }
+}
+
+#[test]
 fn written_syntax_reports_errors_before_expansion() {
     for (edition, src, expected) in [
         (2015, "#![deny(rust_2018_compatibility)]\nfn async() {}\nfn main() {}", "keyword in the 2018 edition"),
@@ -12948,6 +13069,78 @@ fn denied_expression_lints_keep_call_and_statement_boundaries() {
     ] {
         let ds = check(src);
         assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn macro_definition_lints_check_unused_arms_and_preserve_nested_bindings() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (arm, msg) in [
+        ("($( $x:expr ),*) => { $( $x; )+ }", "different Kleene"),
+        ("($( $x:expr ),*) => { $x }", "still repeating"),
+        ("($x:expr) => { $y }", "unknown macro variable"),
+        ("() => { macro_rules! nested { ($x:tt $x:tt) => {} } }", "duplicate matcher"),
+        ("($( $x:expr ),*) => { ${count($x)} }", "unstable"),
+    ] {
+        let src = format!("#![deny(meta_variable_misuse)]\nmacro_rules! m {{ () => {{}};\n{arm}\n}}\nfn main() {{ m!(); }}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|d| d.line == 3 && d.msg.contains(msg)), "{arm}: {ds:?}");
+    }
+    for src in [
+        "#![warn(meta_variable_misuse)]\nmacro_rules! m { ($($x:tt)*) => { $($x)+ } } fn main() {}",
+        "#![deny(meta_variable_misuse)]\nmacro_rules! m { ($a:tt, $($x:tt)*) => { $(($a,$x)),* } } fn main() {}",
+        "#![deny(meta_variable_misuse)]\nmacro_rules! m { ($a:tt) => { macro_rules! n { ($b:expr) => { ($a, $b) } } } } fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn macro_expression_context_and_repetition_arity() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, expected) in [
+        ("macro_rules! m { () => { 1; } }\nfn main() { let _ = m!(); }", "trailing semicolon"),
+        ("macro_rules! m { () => {} }\nfn main() { m!() }", "incomplete expression"),
+        ("macro_rules! m { () => {} (x) => {} }\nfn main() {}", "between macro rules"),
+        ("macro_rules! m { ($($a:ident),* ; $($b:ident),*) => { $(let $a = $b;)* } }\nfn main() { m!(x,y;z); }", "repeats 2 times"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    for src in [
+        "macro_rules! m { () => { let _ = 1; } } fn main() { m!(); }",
+        "macro_rules! m { () => { struct S; } } fn main() { m!{} }",
+        "macro_rules! m { () => {} } fn main() { m!(); }",
+        "macro_rules! m { ($($a:ident),* ; $($b:literal),*) => { $(let $a = $b;)* } } fn main() { m!(x,y;1,2); }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn macro_template_diagnostics_use_the_selected_arm_and_opaque_fragment_kind() {
+    let check = |source: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(source);
+    for (source, message) in [
+        ("macro_rules! m { ($t:ty) => {\nenum E { $t } } }\nm!(String); fn main() {}", "expected identifier"),
+        ("macro_rules! m { ($b:block) => {\nunsafe $b } }\nfn main() { m!({}); }", "block` macro fragment"),
+        ("macro_rules! m { ($v:literal) => {\n(1, 2).$v } }\nfn main() { m!(0); }", "metavariable after"),
+        ("macro_rules! m { ($($v:tt)*) => {\n$v } }\nfn main() { m!(0); }", "still repeating"),
+        ("macro_rules! m { ($v:expr) => {\n$v } }\ntrait T { m!(2); } fn main() {}", "item context"),
+        ("macro_rules! m { () => {\n#[allow_internal_unsafe] macro_rules! n { () => {} } } }\nm!(); fn main() {}", "side-steps"),
+    ] {
+        let errors = check(source);
+        assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains(message)), "{source}\n{errors:?}");
+    }
+    for source in [
+        "macro_rules! m { ($v:tt) => { (1, 2).$v } } fn main() { let _ = m!(0); }",
+        "macro_rules! m { ($v:ident) => { enum E { $v } } } m!(Some); fn main() {}",
+        "macro_rules! m { () => {}; (bad) => { #[allow_internal_unsafe] macro_rules! n { () => {} } } } m!(); fn main() {}",
+        "macro_rules! m { ($b:block) => { unsafe { $b } } } fn main() { m!({}); }",
+    ] {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
     }
 }
 

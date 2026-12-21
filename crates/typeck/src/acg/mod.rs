@@ -930,6 +930,7 @@ impl<'p> Cx<'p> {
             once_env: false,
             fake_reads: vec![],
             root: u32::MAX,
+            instance: u32::MAX,
             edition: prog.edition,
             generic_args: vec![],
             gen_params: vec![],
@@ -1436,6 +1437,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.caps = caps;
     cx.fake_reads = prog.closures.get(&body_id).map(|cd| cd.fake_reads.clone()).unwrap_or_default();
     cx.root = root;
+    cx.instance = id;
     cx.concrete_generic_inst = !placeholder && prog.sigs[root as usize].is_generic();
     cx.closure_body = root != body_id;
     // A returned future retains the async closure's capture loans.
@@ -2584,6 +2586,7 @@ pub struct Cx<'p> {
     pub closure_body: bool,
     pub borrowing_closure: Option<u32>,
     pub root: u32,
+    instance: u32,
     edition: u16,
     /// The fn's parameters declared as one of its type parameters (`x: T` / `x: &T`): (name, type parameter)
     pub generic_args: Vec<(String, String)>,
