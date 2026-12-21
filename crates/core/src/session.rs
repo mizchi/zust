@@ -3334,9 +3334,9 @@ impl Session {
         // (E0658: an attribute behind a feature gate the file does not enable)
         // (attributes start items: only the text at the start of the program's items, not the whole source)
         let mut feats: Option<Vec<String>> = None;
-        let user_bytes = &src.as_bytes()[..items[..user_src].last().map_or(0, |item| item.end)];
-        let loop_hints = memchr::memmem::find(user_bytes, b"rustc_unroll").is_some();
-        let splat = memchr::memmem::find(user_bytes, b"rustc_splat").is_some();
+        let user_bytes = &src.as_bytes()[..own_end];
+        let loop_hints = item_attrs && memchr::memmem::find(user_bytes, b"rustc_unroll").is_some();
+        let splat = item_attrs && memchr::memmem::find(user_bytes, b"rustc_splat").is_some();
         if has_attrs && let Some(e) = stripped_item_attr_gate(src0, self.ctx.own_lines as usize, !cfg.target.is_wasm()) {
             return Err(e);
         }
@@ -3756,9 +3756,8 @@ impl Session {
         let attrs_deny = has_attrs && attr_denies(own_src0);
         let mut scoped_dead_code = false;
         if standalone && own_lines == 0
-            && memchr::memmem::find_iter(own_src0.as_bytes(), b"static")
-                .any(|i| !own_src0[..i].ends_with('\'') && own_src0[i + 6..].starts_with(char::is_whitespace))
-            && let Some(e) = expr_lints::static_references(&src, src0, &items[..user_src], &marks, self.edition())
+            && sums[..user_src].iter().any(|sm| !sm.statics.is_empty())
+            && let Some(e) = expr_lints::static_references(&src, src0, &items[..user_src], &sums[..user_src], &marks, self.edition())
         {
             return Err(e);
         }
@@ -3864,7 +3863,7 @@ impl Session {
         // say)
         // (mismatched_lifetime_syntaxes: a lifetime of a signature's inputs its output writes another way. Denied for
         // the crate, or for the items that deny it (`#[deny(mismatched_lifetime_syntaxes)] fn f`))
-        let marked_mls = !deny_mismatched_lts && memchr::memmem::find(user_bytes, b"mismatched_lifetime_syntaxes").is_some();
+        let marked_mls = item_attrs && !deny_mismatched_lts && memchr::memmem::find(user_bytes, b"mismatched_lifetime_syntaxes").is_some();
         if deny_mismatched_lts || marked_mls {
             let mut adts: crate::fxhash::FxMap<&str, usize> = Default::default();
             for sm in &sums[..user_src] {
@@ -3967,7 +3966,7 @@ impl Session {
         // (`#![no_main]`: a binary crate without a `main` of Rust's, `fn main` not required)
         // (the crate's own leading inner attributes, of any length: not text in a literal, nor an item's, nor a workspace
         // dependency's on lines past the crate's own)
-        let no_main_attr = memchr::memmem::find(src[..own_end].as_bytes(), b"no_main").is_some() && crate::cfg::leading_inner_attrs(&src).iter().any(|&(at, a)| {
+        let no_main_attr = item_attrs && memchr::memmem::find(src[..own_end].as_bytes(), b"no_main").is_some() && crate::cfg::leading_inner_attrs(&src).iter().any(|&(at, a)| {
             (own_lines == 0 || src[..at].matches('\n').count() < own_lines)
                 && crate::cfg::trim_trivia(a).strip_prefix("no_main").is_some_and(|a| crate::cfg::trim_trivia(a).is_empty())
         });
