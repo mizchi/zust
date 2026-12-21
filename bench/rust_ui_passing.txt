@@ -2609,6 +2609,7 @@ compile-fail	consts/offset_ub.rs
 run-pass	consts/oncecell-const-init-57781.rs
 run-pass	consts/packed_pattern.rs
 run-pass	consts/packed_pattern2.rs
+compile-fail	consts/partial_qualif.rs
 compile-fail	consts/promote-not.rs
 run-pass	consts/promote_borrowed_field.rs
 compile-fail	consts/promote_const_let.rs
@@ -2616,12 +2617,16 @@ check-pass	consts/promoted-storage.rs
 compile-fail	consts/promoted-type-error-issue-133968.rs
 run-pass	consts/promoted_const_call4.rs
 check-pass	consts/promotion-drop-type-static-lifetime-86672.rs
+compile-fail	consts/qualif_overwrite.rs
+compile-fail	consts/qualif_overwrite_2.rs
 check-pass	consts/raw-ptr-const.rs
 compile-fail	consts/raw-ptr-temp-const.rs
 check-pass	consts/raw_pointer_promoted.rs
+compile-fail	consts/recursive-block.rs
 compile-fail	consts/recursive-const-stack-overflow.rs
 compile-fail	consts/recursive-static-write.rs
 check-pass	consts/recursive-type.rs
+compile-fail	consts/recursive.rs
 run-pass	consts/references.rs
 compile-fail	consts/refs-to-cell-in-final.rs
 run-pass	consts/repeat_match.rs
@@ -5320,6 +5325,7 @@ compile-fail	lint/lint-renamed-allow.rs
 compile-fail	lint/lint-renamed.rs
 compile-fail	lint/lint-struct-necessary.rs
 compile-fail	lint/lint-type-overflow.rs
+compile-fail	lint/lint-unconditional-recursion.rs
 compile-fail	lint/lint-unnecessary-import-braces.rs
 compile-fail	lint/lint_map_unit_fn.rs
 check-pass	lint/lints-on-stmt-not-overridden-130142.rs
