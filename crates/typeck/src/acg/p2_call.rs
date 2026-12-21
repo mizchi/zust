@@ -8733,7 +8733,18 @@ impl Cx<'_> {
         let mut args = vec![a0];
         args.extend(margs.iter().cloned());
         let c = Expr::Call(Box::new(with_targs(&f, gargs, at)), args);
-        self.keep_overload.set(Some(id));
+        // (the probe picks the step's method, not its trait's arguments: where impls of the trait for the same self
+        // type differ in them, num-complex's `Pow<u32>` and `Pow<f32>` for `&Complex<T>`, the call's arguments choose)
+        let sig = &self.prog.sigs[id as usize];
+        let siblings = self.prog.overloads.get(&f).map_or(0, |group| {
+            group.iter().filter(|&&c| {
+                let other = &self.prog.sigs[c as usize];
+                other.impl_trait == sig.impl_trait && other.params.first() == sig.params.first() && other.params.len() == sig.params.len()
+            }).count()
+        });
+        if siblings < 2 {
+            self.keep_overload.set(Some(id));
+        }
         let r = self.expr(&c, expected).map(Some);
         self.keep_overload.set(None);
         r
@@ -12633,8 +12644,9 @@ impl Cx<'_> {
             if !sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol)) {
                 return false;
             }
-            // A collection's type fixes parameters used in the iterator's Item bound.
-            if self.explicit_trait.as_ref().is_some_and(|(_, tr)| tr == "FromIterator")
+            // A collection's type fixes parameters used in the iterator's Item bound (a sum's likewise, `impl<T> Sum<&C<T>>
+            // for C<T>`'s `I: Iterator<Item = &C<T>>`).
+            if self.explicit_trait.as_ref().is_some_and(|(_, tr)| matches!(tr.as_str(), "FromIterator" | "Sum" | "Product"))
                 && let Some(target) = expected.filter(|&t| !self.prog.has_param(t))
                 && !self.prog.match_ty_exact(sig.ret, target, &mut sol)
             {
@@ -12645,9 +12657,18 @@ impl Cx<'_> {
                     self.prog.match_ty(pt, t, &mut sol);
                 }
             }
-            let names: Vec<&str> = sig.generics.iter().map(|(n, _)| n.as_str()).collect();
+            let mut names: Vec<&str> = sig.generics.iter().map(|(n, _)| n.as_str()).collect();
             // (a parameter not solved stands for itself: a binding that names it is not known, not a mismatch)
-            let args: Vec<Ty> = sol.iter().enumerate().map(|(k, s)| s.unwrap_or(Ty::Param(k as u8))).collect();
+            let mut args: Vec<Ty> = sol.iter().enumerate().map(|(k, s)| s.unwrap_or(Ty::Param(k as u8))).collect();
+            // (a binding that names the impl's self type, `impl Sum for C`'s `I: Iterator<Item = Self>` beside `impl<'a>
+            // Sum<&'a C> for C`'s `Item = &'a C`: that type)
+            if let Some(owner) = sig.self_ty && !names.contains(&"Self")
+                && sig.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.contains('=') && crate::program::names_word(b, "Self")))
+            {
+                let owner = self.prog.subst(owner, &args);
+                names.push("Self");
+                args.push(owner);
+            }
             sig.generics.iter().zip(&sol).all(|((_, bs), a)| match a {
                 Some(a) if !self.prog.has_param(*a) => bs.iter().all(|b| {
                     // In a generic body, the caller's bounds supply the placeholder's projections.

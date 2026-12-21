@@ -19505,9 +19505,23 @@ impl Program {
                 if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&ii| ii < self.prelude_from));
             let user = kind & PROBE_USER != 0;
             (user || own_display || kind & PROBE_DERIVABLE != 0)
-                && !(user && self.mentions_number(a))
+                && !(user && self.mentions_number(a) && !self.no_number_of_kind_implements(a, b))
                 && !self.implements(a, if own_display { "Display" } else { b })
         })
+    }
+
+    /// Whether a is an integer (a float) and the trait tr is implemented for no integer (no float) type: then an
+    /// unsuffixed literal's type, which inference may settle later, cannot meet it either (num-complex's
+    /// `impl<T: Float> ComplexFloat for Complex<T>` at a `Complex<i32>`, whose inherent `conj(&self)` comes next)
+    fn no_number_of_kind_implements(&self, a: Ty, tr: &str) -> bool {
+        let kinds: &[Ty] = if a.is_int() {
+            &[Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::Isize, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Usize]
+        } else if a.is_float() {
+            &[Ty::F32, Ty::F64]
+        } else {
+            return false;
+        };
+        !self.blanket_bounds.contains_key(tr) && kinds.iter().all(|&k| !self.implements(k, tr))
     }
 
     /// Whether another method of i's overload group has bounds the probe asks (impl_bounds_surely_fail)

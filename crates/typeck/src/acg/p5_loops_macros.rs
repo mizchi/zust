@@ -6426,9 +6426,33 @@ impl Cx<'_> {
         if self.prog.has_param(base) {
             return None;
         }
-        let a = self.prog.assoc_of(base, &p.segs[1].name).filter(|&a| !self.prog.has_param(a))?;
+        // (Self's in an impl of a trait that declares it: the impl's own, `<Self as Mul<Complex<usize>>>::Output`, not
+        // another impl's of the self type (num-complex's `Self::Output::new(..)` in `impl Mul<Complex<usize>> for
+        // usize`, beside std's `impl Mul for usize`))
+        let own = (head == "Self").then(|| {
+            let sig = self.prog.sigs.get(self.root as usize)?;
+            let tr = sig.impl_trait.as_deref()?;
+            let args = match self.prog.impl_fn_targs.get(&self.root) {
+                Some(args) => args.clone(),
+                None => {
+                    let pattern = self.prog.generic_impl_fn_targs.get(&self.root)?;
+                    let actual = sig.generics.iter().map(|(name, _)| self.env.params.iter().find(|(n, _)| n == name).map(|p| p.1)).collect::<Option<Vec<Ty>>>()?;
+                    pattern.iter().map(|&t| self.prog.subst(t, &actual)).collect()
+                }
+            };
+            self.prog.assoc_of_targs(base, tr, &args, &p.segs[1].name).filter(|&a| !self.prog.has_param(a))
+        }).flatten();
+        let a = match own {
+            Some(a) => a,
+            None => self.prog.assoc_of(base, &p.segs[1].name).filter(|&a| !self.prog.has_param(a))?,
+        };
         let rest: Vec<String> = p.segs[2..].iter().map(|s| s.text.clone()).collect();
-        let Ok(Expr::Path(None, np)) = crate::parse::parse_expr(&format!("{}::{}", self.prog.tn(a), rest.join("::"))) else { return None };
+        // (a generic struct's instance by its turbofish in an expression's path, `Complex::<usize>::new`)
+        let mut owner = self.prog.tn(a);
+        if matches!(a, Ty::Struct(_)) && let Some(i) = owner.find('<').filter(|&i| i > 0) {
+            owner.insert_str(i, "::");
+        }
+        let Ok(Expr::Path(None, np)) = crate::parse::parse_expr(&format!("{owner}::{}", rest.join("::"))) else { return None };
         Some(Path { call_origin: None, pos: p.pos, ..np })
     }
 
