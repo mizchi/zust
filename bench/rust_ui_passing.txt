@@ -4865,6 +4865,12 @@ compile-fail	iterators/float_iterator_hint.rs
 compile-fail	iterators/fold-iterator-error-23966.rs
 run-pass	iterators/for-loop-over-mut-iterator-21655.rs
 compile-fail	iterators/integral.rs
+check-pass	iterators/into-iter-on-arrays-2018.rs
+check-pass	iterators/into-iter-on-arrays-2021.rs
+run-pass	iterators/into-iter-on-arrays-lint.rs
+check-pass	iterators/into-iter-on-boxed-slices-2021.rs
+check-pass	iterators/into-iter-on-boxed-slices-2024.rs
+run-pass	iterators/into-iter-on-boxed-slices-lint.rs
 run-pass	iterators/into-iterator-type-inference-shift.rs
 compile-fail	iterators/into_iter-when-iter-was-intended.rs
 compile-fail	iterators/invalid-iterator-chain-fixable.rs
