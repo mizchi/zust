@@ -6154,6 +6154,7 @@ compile-fail	match/match-range-fail-2.rs
 compile-fail	match/match-range-fail.rs
 compile-fail	match/match-ref-mut-invariance.rs
 compile-fail	match/match-ref-mut-let-invariance.rs
+run-pass	match/match-ref-mut-stability.rs
 run-pass	match/match-ref-option-pattern.rs
 build-pass	match/match-stack-overflow-72933-.rs
 compile-fail	match/match-static-pattern.rs
