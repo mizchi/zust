@@ -1730,7 +1730,7 @@ impl Session {
         if self.ctx.standalone_path && !self.ctx.map.included_code.is_empty() && crate::macros::may_use_line_macro(src0) {
             cfg.source_lines = self.ctx.map.source_lines();
         }
-        if src0.contains("module_path") && self.ctx.own_lines == 0 {
+        if self.ctx.own_lines == 0 && memchr::memmem::find(src0.as_bytes(), b"module_path").is_some() {
             let stem = self.ctx.map.inputs.first().and_then(|path| path.file_stem()).and_then(|name| name.to_str());
             cfg.crate_name = Some(crate::macros::crate_name_attribute(src0).map(str::to_owned)
                 .unwrap_or_else(|| stem.unwrap_or("rust_out").replace('-', "_")));
@@ -2120,7 +2120,7 @@ impl Session {
             src0
         };
         let has_attrs = memchr::memchr(b'#', src0.as_bytes()).is_some();
-        let has_await = src0.contains("await");
+        let has_await = memchr::memmem::find(src0.as_bytes(), b"await").is_some();
         if (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path) && self.ctx.own_lines == 0
             && written_syntax::needed(src0, self.edition(), has_attrs, has_await)
             && let Some(e) = written_syntax::check(src0, self.edition())
@@ -2223,9 +2223,9 @@ impl Session {
         // (the configured text's tokens, for the scans of its modules (E0428, E0603, E0432, E0659): read once, where it
         // has a module, a `use` of 2015, whose paths start at the crate root (`use main::bar;`), or a glob import)
         // (or a `use` through the crate root with no module, `use crate::foo::self;`: E0432)
-        let has_use = src0.contains("use");
+        let has_use = memchr::memmem::find(src0.as_bytes(), b"use").is_some();
         let has_mod = memchr::memmem::find(src0.as_bytes(), b"mod").is_some();
-        let modules = has_mod && src0.contains("mod ") || src0.contains("::*")
+        let modules = has_mod && src0.contains("mod ") || memchr::memmem::find(src0.as_bytes(), b"::*").is_some()
             || has_use && (self.edition() < 2018 && src0.contains("use ") || src0.contains("use crate::"));
         let standalone = self.ctx.deps.is_empty() && self.ctx.externs.is_empty();
         let aliased_modules = standalone && !modules && has_use && src0.match_indices("self").any(|(at, name)| {
