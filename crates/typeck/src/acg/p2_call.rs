@@ -2462,6 +2462,16 @@ impl Cx<'_> {
 
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
+        if self.user_code && self.prog.recursion_limit < 128 && let Some(mut ty) = self.peek(recv) {
+            let mut depth = 0;
+            while let Ty::Ref(_, inner) = ty {
+                if depth == self.prog.recursion_limit {
+                    return err(msp.at, format!("reached the recursion limit while auto-dereferencing `{}` (E0055)", self.prog.tn(ty)));
+                }
+                depth += 1;
+                ty = *inner;
+            }
+        }
         // Read::by_ref hands take a mutable reference. The adapter must
         // own that reference and leave the reader available after the call.
         // Keep the helper out of unrelated method sets (Buf::take, Iterator::take).

@@ -682,6 +682,32 @@ fn invalid_const_ref(prog: &Program, e: &Expr) -> Option<&'static str> {
 
 /// Invalid storage reached from an initializer, even if it is never read by a function.
 pub fn invalid_const_storage(prog: &Program, e: &Expr, target: Ty) -> Option<String> {
+    // A trait object's metadata needs a real vtable pointer. A
+    // reference to an integer array cannot provide that provenance.
+    if matches!(target, Ty::Ref(_, Ty::Dyn(_)))
+        && let Some((_, source)) = transmute_input(prog, const_tail(e))
+        && let Expr::Tuple(fields) = strip_parens(source)
+        && let [_, Expr::Ref(_, metadata)] = fields.as_slice()
+        && matches!(strip_parens(metadata), Expr::Array(_) | Expr::Repeat(..))
+    {
+        return Some("expected a vtable pointer for a trait object (E0080)".into());
+    }
+    // A two-word union representation of a slice still has to satisfy
+    // the target's object size bound, even if nobody indexes the slice.
+    if let Ty::Ref(_, Ty::Slice(element)) = target
+        && let Expr::Field(union, _, _) = const_tail(e)
+        && let Expr::Struct(path, fields, None) = strip_parens(union)
+        && path.segs.last().is_some_and(|s| prog.unions.contains(&s.name))
+        && let [(_, Expr::Struct(record, parts, None))] = fields.as_slice()
+        && let Some(&id) = record.segs.last().and_then(|s| prog.struct_index.get(&s.name))
+        && let [(_, Ty::Ptr(..), _), (len, Ty::Usize, _)] = prog.structs[id as usize].fields.as_slice()
+        && let Some((_, length)) = parts.iter().find(|(name, _)| name == len)
+        && let Ok(n) = prog.eval_const_as(length, Ty::Usize)
+        && let Some((size, _)) = prog.known_size_align(**element, 0)
+        && size != 0 && n > ((1i128 << (prog.size_align(Ty::Usize).0 * 8 - 1)) - 1) / i128::from(size)
+    {
+        return Some("slice is bigger than largest supported object (E0080)".into());
+    }
     if matches!(target, Ty::Ref(..)) {
         let reason = invalid_const_ref(prog, e)?;
         return Some(format!("constructing invalid value of type `{}`: {reason} (E0080)", prog.tn(target)));

@@ -92,6 +92,7 @@ run-pass	array-slice-vec/issue-15730.rs
 run-pass	array-slice-vec/issue-18425.rs
 compile-fail	array-slice-vec/issue-69103-extra-binding-subslice.rs
 run-pass	array-slice-vec/ivec-pass-by-value.rs
+compile-fail	array-slice-vec/match_arr_unknown_len.rs
 run-pass	array-slice-vec/mut-vstore-expr.rs
 run-pass	array-slice-vec/mutability-inherits-through-fixed-length-vec.rs
 run-pass	array-slice-vec/mutable-alias-vec.rs
@@ -278,6 +279,7 @@ compile-fail	associated-types/associated-type-as-value-in-impl-issue-142797.rs
 compile-fail	associated-types/associated-type-as-value.rs
 compile-fail	associated-types/associated-type-call.rs
 check-pass	associated-types/associated-type-const-nomalization.rs
+compile-fail	associated-types/associated-type-macro.rs
 check-pass	associated-types/associated-type-projection-alias-in-field.rs
 compile-fail	associated-types/associated-type-projection-ambig-between-bound-and-where-clause.rs
 compile-fail	associated-types/associated-type-projection-from-multiple-supertraits.rs
@@ -784,6 +786,7 @@ run-pass	attributes/inline-main.rs
 compile-fail	attributes/inline/attr-usage-inline.rs
 compile-fail	attributes/inline/invalid-inline.rs
 check-pass	attributes/inner-attr-metavar.rs
+run-pass	attributes/inner-attrs-impl-cfg.rs
 compile-fail	attributes/invalid-crate-type.rs
 compile-fail	attributes/invalid-debugger-visualizer-option.rs
 compile-fail	attributes/invalid-debugger-visualizer-target.rs
@@ -1583,7 +1586,9 @@ compile-fail	cfg/diagnostics-same-crate.rs
 check-pass	cfg/expanded-cfg.rs
 compile-fail	cfg/invalid-cli-cfg-pred.rs
 compile-fail	cfg/nested-cfg-attr-conditional-compilation.rs
+compile-fail	cfg/path-kw-as-cfg-pred.rs
 run-pass	cfg/struct-field-empty.rs
+compile-fail	cfg/suggest-alternative-name-on-target.rs
 compile-fail	cfg/suggest-any-or-all.rs
 compile-fail	check-cfg/cfg-crate-features.rs
 check-pass	check-cfg/cfg-select.rs
@@ -2012,12 +2017,14 @@ compile-fail	conditional-compilation/cfg-arg-invalid-5.rs
 compile-fail	conditional-compilation/cfg-arg-invalid-6.rs
 compile-fail	conditional-compilation/cfg-arg-invalid-8.rs
 compile-fail	conditional-compilation/cfg-arg-invalid-9.rs
+compile-fail	conditional-compilation/cfg-attr-empty-is-unused.rs
 compile-fail	conditional-compilation/cfg-attr-invalid-predicate.rs
 check-pass	conditional-compilation/cfg-attr-multi-false.rs
 check-pass	conditional-compilation/cfg-attr-multi-true.rs
 compile-fail	conditional-compilation/cfg-attr-parse.rs
 compile-fail	conditional-compilation/cfg-attr-parsed-span-issue-154801.rs
 compile-fail	conditional-compilation/cfg-attr-syntax-validation.rs
+compile-fail	conditional-compilation/cfg-attr-unknown-attribute-macro-expansion.rs
 compile-fail	conditional-compilation/cfg-empty-any-all.rs
 compile-fail	conditional-compilation/cfg-empty-codemap.rs
 compile-fail	conditional-compilation/cfg-in-crate-1.rs
@@ -2212,6 +2219,7 @@ compile-fail	const-generics/projection-as-arg-const.rs
 run-pass	const-generics/promotion.rs
 compile-fail	const-generics/repeat_expr_hack_gives_right_generics.rs
 compile-fail	const-generics/sneaky-array-repeat-expr.rs
+compile-fail	const-generics/struct-with-invalid-const-param.rs
 check-pass	const-generics/trait-const-args.rs
 compile-fail	const-generics/try-from-with-const-genericsrs-98299.rs
 run-pass	const-generics/type-after-const-ok.rs
@@ -2352,6 +2360,7 @@ build-pass	consts/const-eval/issue-100878.rs
 compile-fail	consts/const-eval/issue-104390.rs
 compile-fail	consts/const-eval/issue-43197.rs
 check-pass	consts/const-eval/issue-47971.rs
+compile-fail	consts/const-eval/issue-49296.rs
 check-pass	consts/const-eval/issue-50706.rs
 check-pass	consts/const-eval/issue-51300.rs
 compile-fail	consts/const-eval/issue-52475.rs
@@ -2368,6 +2377,7 @@ compile-fail	consts/const-eval/match-test-ptr-null.rs
 compile-fail	consts/const-eval/mod-static-with-const-fn.rs
 check-pass	consts/const-eval/no_lint_for_statically_known_error.rs
 check-pass	consts/const-eval/nonnull_as_ref.rs
+compile-fail	consts/const-eval/nonnull_as_ref_ub.rs
 run-pass	consts/const-eval/nrvo.rs
 compile-fail	consts/const-eval/panic-never-type.rs
 compile-fail	consts/const-eval/parse_ints.rs
@@ -2389,7 +2399,9 @@ run-pass	consts/const-eval/strlen.rs
 compile-fail	consts/const-eval/transmute-const-promotion.rs
 compile-fail	consts/const-eval/transmute-const.rs
 compile-fail	consts/const-eval/ub-enum.rs
+compile-fail	consts/const-eval/ub-incorrect-vtable.rs
 compile-fail	consts/const-eval/ub-int-array.rs
+compile-fail	consts/const-eval/ub-invalid-values.rs
 compile-fail	consts/const-eval/ub-upvars.rs
 compile-fail	consts/const-eval/ub-write-through-immutable.rs
 compile-fail	consts/const-eval/union-const-eval-field.rs
@@ -2459,6 +2471,7 @@ run-pass	consts/const-nullary-univariant-enum.rs
 compile-fail	consts/const-pattern-irrefutable.rs
 compile-fail	consts/const-pattern-rewrite-error-32086.rs
 run-pass	consts/const-pattern-variant.rs
+compile-fail	consts/const-ptr-is-null.rs
 compile-fail	consts/const-ptr-nonnull.rs
 compile-fail	consts/const-range-matching-76191.rs
 run-pass	consts/const-rec-and-tup.rs
@@ -2504,6 +2517,7 @@ compile-fail	consts/const_in_pattern/issue-44333.rs
 check-pass	consts/const_in_pattern/issue-53708.rs
 run-pass	consts/const_in_pattern/issue-62614.rs
 compile-fail	consts/const_in_pattern/issue-65466.rs
+run-pass	consts/const_in_pattern/issue-73431.rs
 compile-fail	consts/const_in_pattern/no-eq-branch-fail.rs
 run-pass	consts/const_in_pattern/null-raw-ptr-issue-119270.rs
 compile-fail	consts/const_in_pattern/reject_non_partial_eq.rs
@@ -2526,6 +2540,7 @@ compile-fail	consts/control-flow/assert.rs
 run-pass	consts/control-flow/basics.rs
 check-pass	consts/control-flow/exhaustive-c-like-enum-match.rs
 check-pass	consts/control-flow/feature-gate-const-if-match.rs
+compile-fail	consts/control-flow/interior-mutability.rs
 compile-fail	consts/control-flow/issue-46843.rs
 run-pass	consts/control-flow/short-circuit-let.rs
 run-pass	consts/control-flow/short-circuit.rs
@@ -2602,6 +2617,7 @@ compile-fail	consts/issue-54954.rs
 compile-fail	consts/issue-56164.rs
 run-pass	consts/issue-58435-ice-with-assoc-const.rs
 check-pass	consts/issue-62045.rs
+compile-fail	consts/issue-63952.rs
 compile-fail	consts/issue-64662.rs
 check-pass	consts/issue-65348.rs
 compile-fail	consts/issue-66693-panic-in-array-len.rs
@@ -2671,8 +2687,10 @@ run-pass	consts/promote_borrowed_field.rs
 compile-fail	consts/promote_const_let.rs
 check-pass	consts/promoted-storage.rs
 compile-fail	consts/promoted-type-error-issue-133968.rs
+compile-fail	consts/promoted_const_call3.rs
 run-pass	consts/promoted_const_call4.rs
 check-pass	consts/promotion-drop-type-static-lifetime-86672.rs
+compile-fail	consts/qualif-union.rs
 compile-fail	consts/qualif_overwrite.rs
 compile-fail	consts/qualif_overwrite_2.rs
 check-pass	consts/raw-ptr-const.rs
@@ -2693,6 +2711,7 @@ check-pass	consts/self_normalization2.rs
 run-pass	consts/short-circuit-or-with-const-bool.rs
 run-pass	consts/signed_enum_discr.rs
 compile-fail	consts/size_of-requires-type-annotation-in-const.rs
+compile-fail	consts/slice-index-overflow-issue-130284.rs
 compile-fail	consts/slice_elem_ty_mismatch_in_unsizing_cast.rs
 check-pass	consts/static-cycle-error.rs
 check-pass	consts/static-default-lifetime/elided-lifetime.rs
@@ -2705,6 +2724,7 @@ run-pass	consts/static-raw-pointer-interning.rs
 run-pass	consts/static-ref-to-const-array-element.rs
 compile-fail	consts/static_mut_containing_mut_ref2.rs
 compile-fail	consts/static_mut_containing_mut_ref3.rs
+compile-fail	consts/std/cell.rs
 compile-fail	consts/std/conjure_zst.rs
 run-pass	consts/std/iter.rs
 run-pass	consts/transmute-const.rs
@@ -2776,6 +2796,7 @@ run-pass	derives/default/deriving-default-box.rs
 run-pass	derives/default/deriving-default-enum.rs
 compile-fail	derives/derive-assoc-type-not-impl.rs
 check-pass	derives/derive-compound-arities.rs
+compile-fail	derives/derive-deadlock.rs
 compile-fail	derives/derive-enum-repr-packed.rs
 compile-fail	derives/derive-error-identifies-unsafe-trait-name.rs
 run-pass	derives/derive-hash-on-unit-struct.rs
@@ -2785,6 +2806,7 @@ check-pass	derives/derive-macro-const-default.rs
 check-pass	derives/derive-multiple-with-packed.rs
 check-pass	derives/derive-on-drop-type.rs
 compile-fail	derives/derive-on-trait-item-or-impl-item.rs
+check-pass	derives/derive-renamed.rs
 check-pass	derives/derive-static-str-field.rs
 run-pass	derives/derive-type-with-reference.rs
 check-pass	derives/derive-with-where-bounds.rs
@@ -2832,6 +2854,7 @@ compile-fail	derives/issue-91492.rs
 compile-fail	derives/issue-91550.rs
 compile-fail	derives/issue-97343.rs
 check-pass	derives/no-ice-on-derived-copy-with-associated-type-field.rs
+compile-fail	derives/no-ice-on-path-style-derive-macro.rs
 compile-fail	derives/no-send-sync-derives.rs
 run-pass	derives/no-spurious-unused-variable-warning-on-derive-hash.rs
 compile-fail	derives/redundant-derive-note-on-unimplemented.rs
@@ -3134,6 +3157,8 @@ build-pass	entry-point/hello-world.rs
 compile-fail	entry-point/imported_main_conflict.rs
 check-pass	entry-point/imported_main_conflict_lib.rs
 compile-fail	entry-point/imported_main_const_forbidden.rs
+run-pass	entry-point/imported_main_from_inner_mod.rs
+compile-fail	entry-point/main-in-submodule.rs
 compile-fail	entry-point/main-where-fn-bound.rs
 compile-fail	entry-point/main-with-invalid-signature.rs
 compile-fail	entry-point/main-with-lifetime-param.rs
@@ -3239,6 +3264,7 @@ compile-fail	error-codes/E0045.rs
 compile-fail	error-codes/E0049.rs
 compile-fail	error-codes/E0050.rs
 compile-fail	error-codes/E0054.rs
+compile-fail	error-codes/E0055.rs
 compile-fail	error-codes/E0057.rs
 compile-fail	error-codes/E0060.rs
 compile-fail	error-codes/E0061.rs
@@ -3273,10 +3299,12 @@ compile-fail	error-codes/E0184.rs
 compile-fail	error-codes/E0185.rs
 compile-fail	error-codes/E0186.rs
 compile-fail	error-codes/E0191.rs
+compile-fail	error-codes/E0194.rs
 compile-fail	error-codes/E0195.rs
 compile-fail	error-codes/E0197.rs
 compile-fail	error-codes/E0200.rs
 compile-fail	error-codes/E0201.rs
+compile-fail	error-codes/E0206.rs
 compile-fail	error-codes/E0207.rs
 compile-fail	error-codes/E0214.rs
 compile-fail	error-codes/E0220.rs
@@ -3344,6 +3372,7 @@ compile-fail	error-codes/E0454.rs
 compile-fail	error-codes/E0458.rs
 compile-fail	error-codes/E0459.rs
 compile-fail	error-codes/E0478.rs
+compile-fail	error-codes/E0492.rs
 compile-fail	error-codes/E0496.rs
 compile-fail	error-codes/E0499.rs
 compile-fail	error-codes/E0501.rs
@@ -3403,6 +3432,8 @@ compile-fail	error-codes/E0648.rs
 compile-fail	error-codes/E0657.rs
 compile-fail	error-codes/E0658.rs
 compile-fail	error-codes/E0659.rs
+compile-fail	error-codes/E0719.rs
+compile-fail	error-codes/E0730.rs
 compile-fail	error-codes/E0746.rs
 compile-fail	error-codes/E0767.rs
 compile-fail	error-codes/E0777.rs
@@ -3684,6 +3715,7 @@ compile-fail	feature-gates/feature-gate-x86_amx_intrinsics.rs
 compile-fail	feature-gates/feature-gate-xop_target_feature.rs
 compile-fail	feature-gates/feature-gate-yeet_expr-in-cfg.rs
 compile-fail	feature-gates/feature-gate-yeet_expr.rs
+compile-fail	feature-gates/feature-gated-feature-in-macro-arg.rs
 check-pass	feature-gates/issue-43106-gating-of-deprecated.rs
 compile-fail	feature-gates/issue-43106-gating-of-derive-2.rs
 compile-fail	feature-gates/issue-43106-gating-of-derive.rs
@@ -3695,6 +3727,7 @@ compile-fail	feature-gates/issue-43106-gating-of-test.rs
 compile-fail	feature-gates/issue-43106-gating-of-unstable.rs
 compile-fail	feature-gates/issue-49983-see-issue-0.rs
 compile-fail	feature-gates/link-llvm-intrinsics-no-gate.rs
+compile-fail	feature-gates/rustc-private.rs
 check-pass	feature-gates/soft-feature-gate-auto_traits.rs
 check-pass	feature-gates/soft-feature-gate-decl_macro.rs
 check-pass	feature-gates/soft-feature-gate-negative_impls.rs
@@ -5015,6 +5048,7 @@ run-pass	lexer/crlf-in-byte-string-literal.rs
 compile-fail	lexer/dont-ice-on-invalid-lifetime-in-macro-definition.rs
 compile-fail	lexer/emoji-literal-prefix.rs
 run-pass	lexer/floating-point-0e10-issue-40408.rs
+check-pass	lexer/ident_normalization.rs
 compile-fail	lexer/lex-bad-binary-literal.rs
 compile-fail	lexer/lex-bad-char-literals-1.rs
 compile-fail	lexer/lex-bad-char-literals-2.rs
@@ -5215,10 +5249,13 @@ compile-fail	link-native-libs/issue-43925.rs
 compile-fail	link-native-libs/issue-43926.rs
 compile-fail	link-native-libs/link-attr-validation-early.rs
 compile-fail	linkage-attr/linkage4.rs
+compile-fail	linkage-attr/raw-dylib/windows/link-ordinal-and-name.rs
 compile-fail	linkage-attr/raw-dylib/windows/link-ordinal-invalid-format.rs
 compile-fail	linkage-attr/raw-dylib/windows/link-ordinal-missing-argument.rs
 compile-fail	linkage-attr/raw-dylib/windows/link-ordinal-not-foreign-fn.rs
+compile-fail	linkage-attr/raw-dylib/windows/link-ordinal-too-large.rs
 compile-fail	linkage-attr/raw-dylib/windows/link-ordinal-too-many-arguments.rs
+compile-fail	linkage-attr/raw-dylib/windows/link-ordinal-unsupported-link-kind.rs
 build-pass	linkage-attr/unreferenced-used-static-issue-127052.rs
 check-pass	lint/ambiguous_wide_pointer_comparisons_suggestions.rs
 compile-fail	lint/anonymous-reexport.rs
@@ -5363,6 +5400,7 @@ check-pass	lint/improper-ctypes/mustpass-73249.rs
 check-pass	lint/improper-ctypes/mustpass-73747.rs
 compile-fail	lint/improper-ctypes/nonzero-char.rs
 compile-fail	lint/improper-ctypes/repr-rust-is-undefined.rs
+check-pass	lint/inclusive-range-pattern-syntax.rs
 check-pass	lint/inert-attr-macro.rs
 check-pass	lint/int_to_ptr-no_std.rs
 check-pass	lint/int_to_ptr-unsized.rs
@@ -5520,8 +5558,11 @@ check-pass	lint/rfc-2383-lint-reason/fulfilled_expectation_early_lints.rs
 check-pass	lint/rfc-2383-lint-reason/fulfilled_expectation_late_lints.rs
 compile-fail	lint/rfc-2383-lint-reason/lint-attribute-only-with-reason.rs
 check-pass	lint/rfc-2383-lint-reason/multiple_expect_attrs.rs
+compile-fail	lint/rfc-2457-non-ascii-idents/lint-confusable-idents.rs
 check-pass	lint/rfc-2457-non-ascii-idents/lint-mixed-script-confusables-2.rs
+compile-fail	lint/rfc-2457-non-ascii-idents/lint-mixed-script-confusables.rs
 compile-fail	lint/rfc-2457-non-ascii-idents/lint-non-ascii-idents.rs
+compile-fail	lint/rfc-2457-non-ascii-idents/lint-uncommon-codepoints.rs
 check-pass	lint/runtime-symbols-no-std.rs
 compile-fail	lint/rustdoc-renamed.rs
 compile-fail	lint/semicolon-in-expressions-from-macros/warn-semicolon-in-expressions-from-macros.rs
@@ -5692,6 +5733,7 @@ run-pass	loops/unreachable-while-loop-5741.rs
 compile-fail	lowering/expr-in-pat-issue-99380.rs
 compile-fail	lowering/expr-metavar-in-let-pattern.rs
 compile-fail	lowering/issue-121108.rs
+compile-fail	lowering/span-bug-issue-121431.rs
 check-pass	lub-glb/empty-binder-future-compat.rs
 compile-fail	lub-glb/empty-binders-err.rs
 check-pass	lub-glb/empty-binders.rs
@@ -5716,6 +5758,7 @@ compile-fail	macros/builtin-std-paths-fail.rs
 check-pass	macros/builtin-std-paths.rs
 compile-fail	macros/cfg.rs
 compile-fail	macros/cfg_attr-expr.rs
+compile-fail	macros/cfg_select_parse_error.rs
 run-pass	macros/colorful-write-macros.rs
 check-pass	macros/column-macro-collision.rs
 compile-fail	macros/compile_error_macro-suppress-errors.rs
@@ -5923,6 +5966,7 @@ run-pass	macros/macro-variable-declaration-with-bounds-5554.rs
 run-pass	macros/macro-variable-unused-reporting-5718.rs
 run-pass	macros/macro-with-attrs2.rs
 run-pass	macros/macro-with-braces-in-expr-position.rs
+compile-fail	macros/macro_path_as_generic_bound.rs
 compile-fail	macros/macro_rules-unmatchable-literals.rs
 compile-fail	macros/macro_undefined.rs
 compile-fail	macros/macros-in-trait-positions-issue-40845.rs
@@ -6945,12 +6989,14 @@ compile-fail	parser/bounds-lifetime-where-1.rs
 compile-fail	parser/bounds-lifetime-where.rs
 compile-fail	parser/bounds-lifetime.rs
 check-pass	parser/bounds-obj-parens.rs
+compile-fail	parser/bounds-type-where.rs
 compile-fail	parser/box-can-begin-expr.rs
 compile-fail	parser/brace-in-let-chain.rs
 compile-fail	parser/break-in-unlabeled-block-parenthesized.rs
 compile-fail	parser/break-in-unlabeled-block.rs
 compile-fail	parser/byte-literals.rs
 compile-fail	parser/byte-string-literals.rs
+compile-fail	parser/can-begin-expr-check.rs
 compile-fail	parser/cast-angle-bracket-precedence.rs
 compile-fail	parser/cfg-keyword-lifetime.rs
 compile-fail	parser/chained-comparison-suggestion.rs
@@ -7039,6 +7085,7 @@ compile-fail	parser/float-field.rs
 build-pass	parser/float-literals.rs
 compile-fail	parser/fn-arg-doc-comment.rs
 compile-fail	parser/fn-body-eq-expr-semi.rs
+compile-fail	parser/fn-body-optional-semantic-fail.rs
 check-pass	parser/fn-body-optional-syntactic-pass.rs
 compile-fail	parser/fn-colon-return-type.rs
 compile-fail	parser/fn-defined-using-def.rs
@@ -7097,6 +7144,7 @@ compile-fail	parser/issue-12187-2.rs
 compile-fail	parser/issues/closure-recovery-across-statements-issue-127223.rs
 compile-fail	parser/issues/diagnostics-parenthesized-type-arguments-issue-120892-2.rs
 compile-fail	parser/issues/diagnostics-parenthesized-type-arguments-issue-120892-3.rs
+compile-fail	parser/issues/error-pattern-issue-50571.rs
 compile-fail	parser/issues/fn-no-semicolon-issue-124935-semi-after-item.rs
 compile-fail	parser/issues/invalid-parse-format-issue-139104.rs
 compile-fail	parser/issues/invalid-path-sep-in-fn-definition-issue-130791.rs
@@ -7170,6 +7218,7 @@ compile-fail	parser/issues/issue-24197.rs
 compile-fail	parser/issues/issue-24375.rs
 compile-fail	parser/issues/issue-24780.rs
 compile-fail	parser/issues/issue-27255.rs
+compile-fail	parser/issues/issue-30318.rs
 compile-fail	parser/issues/issue-3036.rs
 compile-fail	parser/issues/issue-31804.rs
 compile-fail	parser/issues/issue-32214.rs
@@ -7586,6 +7635,7 @@ compile-fail	parser/recover/recover-struct.rs
 compile-fail	parser/recover/recover-tuple-pat.rs
 compile-fail	parser/recover/recover-tuple.rs
 compile-fail	parser/recover/recover-unticked-labels.rs
+compile-fail	parser/recover/recover-where-clause-before-tuple-struct-body-0.rs
 compile-fail	parser/recover/recover-where-clause-before-tuple-struct-body-1.rs
 compile-fail	parser/recover/turbofish-arg-with-stray-colon.rs
 compile-fail	parser/recover/unicode-double-equals-recovery.rs
@@ -7748,6 +7798,7 @@ compile-fail	pattern/by-move-pattern-binding.rs
 check-pass	pattern/byte-string-inference.rs
 compile-fail	pattern/byte-string-mutability-mismatch.rs
 check-pass	pattern/check-struct-pat-fields-stability-issue-138319.rs
+compile-fail	pattern/const-error-ice-issue-148542.rs
 run-pass	pattern/const-pattern-str-match-lifetime.rs
 compile-fail	pattern/constructor-type-mismatch.rs
 compile-fail	pattern/deref-patterns/deref-non-pointer.rs
@@ -7757,6 +7808,7 @@ compile-fail	pattern/enum-struct-pattern-mismatch-15896.rs
 compile-fail	pattern/enum-variant-not-found.rs
 compile-fail	pattern/fn-in-pat.rs
 compile-fail	pattern/for-loop-bad-item.rs
+compile-fail	pattern/generic-in-path.rs
 run-pass	pattern/ignore-all-the-things.rs
 run-pass	pattern/inc-range-pat.rs
 compile-fail	pattern/incorrect-placement-of-pattern-modifiers.rs
@@ -7789,6 +7841,7 @@ compile-fail	pattern/issue-80186-mut-binding-help-suggestion.rs
 run-pass	pattern/issue-8351-1.rs
 run-pass	pattern/issue-8351-2.rs
 compile-fail	pattern/issue-88074-pat-range-type-inference-err.rs
+check-pass	pattern/issue-88074-pat-range-type-inference.rs
 compile-fail	pattern/issue-94866.rs
 compile-fail	pattern/issue-95878.rs
 run-pass	pattern/match-array-against-slice.rs
@@ -7875,7 +7928,9 @@ compile-fail	pattern/usefulness/consts-opaque.rs
 compile-fail	pattern/usefulness/deny-irrefutable-let-patterns.rs
 compile-fail	pattern/usefulness/guards.rs
 compile-fail	pattern/usefulness/integer-ranges/exhaustiveness.rs
+compile-fail	pattern/usefulness/integer-ranges/gap_between_ranges.rs
 check-pass	pattern/usefulness/integer-ranges/issue-117648-overlapping_range_endpoints-false-positive.rs
+compile-fail	pattern/usefulness/integer-ranges/overlapping_range_endpoints.rs
 compile-fail	pattern/usefulness/integer-ranges/precise_pointer_matching-message.rs
 compile-fail	pattern/usefulness/integer-ranges/reachability.rs
 run-pass	pattern/usefulness/integer-ranges/regression-switchint-sorting-with-ranges.rs
@@ -7938,6 +7993,7 @@ compile-fail	pattern/usefulness/struct-pattern-match-useless.rs
 compile-fail	pattern/usefulness/top-level-alternation.rs
 compile-fail	pattern/usefulness/tuple-struct-nonexhaustive.rs
 compile-fail	pattern/usefulness/type_polymorphic_byte_str_literals.rs
+compile-fail	pattern/usefulness/unions.rs
 compile-fail	pin-ergonomics/raw-ident.rs
 compile-fail	pin-macro/lifetime_errors_on_promotion_misusage.rs
 compile-fail	pin/pin-deref-target-partial-eq-67039.rs
@@ -8081,6 +8137,7 @@ compile-fail	range/issue-73553-misinterp-range-literal.rs
 compile-fail	range/misleading-field-access-hint.rs
 compile-fail	range/range-1.rs
 run-pass	range/range-implement-clone.rs
+compile-fail	range/range-inclusive-pattern-precedence.rs
 compile-fail	range/range-negative-literal-unsigned-type.rs
 compile-fail	range/range-pattern-out-of-bounds-issue-68972.rs
 compile-fail	range/range-to-iterator-suggestion-issue-147749.rs
@@ -8390,6 +8447,7 @@ compile-fail	repr/repr.rs
 compile-fail	repr/transparent-enum-too-many-variants.rs
 compile-fail	resolve/112590-2.rs
 compile-fail	resolve/associated-fn-called-as-fn.rs
+compile-fail	resolve/attr-macros-positional-rejection.rs
 compile-fail	resolve/bad-env-capture.rs
 compile-fail	resolve/bad-env-capture2.rs
 compile-fail	resolve/bad-env-capture3.rs
@@ -8744,6 +8802,8 @@ check-pass	rfcs/rfc-2396-target_feature-11/issue-99876.rs
 run-pass	rfcs/rfc-2396-target_feature-11/return-fn-ptr.rs
 compile-fail	rfcs/rfc-2396-target_feature-11/trait-impl.rs
 run-pass	rfcs/rfc-2421-unreserve-pure-offsetof-sizeof-alignof/offsetof-alignof-sizeof-pure-can-be-used-as-idents.rs
+compile-fail	rfcs/rfc-2457-non-ascii-idents/crate_name_nonascii_forbidden.rs
+check-pass	rfcs/rfc-2457-non-ascii-idents/idents-normalized.rs
 compile-fail	rfcs/rfc-2457-non-ascii-idents/mod_file_nonascii_forbidden.rs
 check-pass	rfcs/rfc-2457-non-ascii-idents/mod_file_nonascii_with_path_allowed.rs
 check-pass	rfcs/rfc-2457-non-ascii-idents/mod_inline_nonascii_allowed.rs
@@ -8933,6 +8993,7 @@ check-pass	shadowed/primitive-type-shadowing.rs
 compile-fail	shadowed/shadow-unit-struct-in-closure.rs
 compile-fail	shadowed/shadowed-lifetime.rs
 compile-fail	shadowed/shadowed-trait-methods.rs
+compile-fail	shadowed/shadowed-type-parameter.rs
 compile-fail	shadowed/shadowed-use-visibility.rs
 compile-fail	shadowed/shadowing-generic-item.rs
 compile-fail	shadowed/shadowing-in-the-same-pattern.rs
@@ -9428,6 +9489,7 @@ compile-fail	suggestions/issue-109396.rs
 compile-fail	suggestions/issue-109436.rs
 compile-fail	suggestions/issue-109854.rs
 compile-fail	suggestions/issue-109991.rs
+compile-fail	suggestions/issue-112590-suggest-import.rs
 compile-fail	suggestions/issue-114701.rs
 compile-fail	suggestions/issue-114797-bad-parentheses-dyn-trait.rs
 compile-fail	suggestions/issue-116434-2015.rs
@@ -10473,6 +10535,7 @@ compile-fail	typeck/isize-usize-mismatch-error.rs
 compile-fail	typeck/issue-100246.rs
 compile-fail	typeck/issue-100285.rs
 compile-fail	typeck/issue-10401.rs
+compile-fail	typeck/issue-104513-ice.rs
 compile-fail	typeck/issue-104582.rs
 compile-fail	typeck/issue-105946.rs
 compile-fail	typeck/issue-106929.rs
@@ -10486,6 +10549,7 @@ compile-fail	typeck/issue-114918/const-in-fn-return-type.rs
 compile-fail	typeck/issue-114918/const-in-struct-type-arg.rs
 compile-fail	typeck/issue-114918/const-in-trait-fn-return-type.rs
 compile-fail	typeck/issue-116473-ice-wrong-span-variant-args.rs
+compile-fail	typeck/issue-120856.rs
 compile-fail	typeck/issue-13853-2.rs
 compile-fail	typeck/issue-13853-5.rs
 compile-fail	typeck/issue-13853.rs

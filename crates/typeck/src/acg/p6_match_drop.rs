@@ -437,6 +437,11 @@ impl Cx<'_> {
                     self.non_exhaustive_match = Some(self.at(expr_start(scrut), format!("non-exhaustive patterns: `{w}` not covered (E0004)")));
                 }
             }
+            if (!self.prog.range_gap_lints.is_empty() || !self.prog.range_overlap_lints.is_empty())
+                && let Some((i, msg)) = self.range_endpoint_lint(arms, &pats, place.ty())
+            {
+                return Err(self.at(arms[i].pos, msg.into()));
+            }
             if self.prog.deny_unreachable {
                 if let Some(i) = self.unreachable_arm(arms, &pats, place.ty()) {
                     return Err(self.at(arms[i].pos, "unreachable pattern".into()));
@@ -1167,6 +1172,18 @@ impl Cx<'_> {
         };
         let crate::parse::Ty::Path(None, qp) = &**q else { return None };
         let ([ty], Some((item, tr))) = (qp.segs.as_slice(), path.segs.split_last()) else { return None };
+        if !ty.args.is_empty() && self.prog.const_by_last.contains_key(&item.name)
+            && ty.args.iter().any(|a| {
+                let name = match a {
+                    crate::parse::GArg::Ty(crate::parse::Ty::Path(None, p)) => ident_of(p),
+                    crate::parse::GArg::Const(Expr::Path(None, p)) => ident_of(p),
+                    _ => None,
+                };
+                name.is_some_and(|n| self.param_bound_traits(n).is_some())
+            })
+        {
+            return before(qp.pos);
+        }
         if qp.global || !ty.args.is_empty() || !item.args.is_empty() || item.fn_args.is_some() {
             return None;
         }
@@ -1486,6 +1503,19 @@ impl Cx<'_> {
     }
 
     /// パターンの判定値 (リテラル / 範囲の端) を place の型で作る
+    /// A trait constant of type Self used as a pattern gets its owner
+    /// from the scrutinee. Use the same qualified lookup as an explicit
+    /// `<Type as Trait>::ITEM` and check that the owner round-trips.
+    fn trait_pattern_constant(&self, path: &Path, ty: Ty) -> Option<Expr> {
+        let [tr, item] = path.segs.as_slice() else { return None };
+        if !tr.args.is_empty() || !item.args.is_empty() || !self.prog.user_traits.contains(&tr.name)
+            || !self.prog.trait_const_names.contains(&format!("{}::{}", tr.name, item.name))
+        { return None; }
+        let Expr::Path(Some(owner), _) = crate::parse::parse_expr(&format!("<{} as {}>::{}", self.prog.tn(ty), tr.name, item.name)).ok()? else { return None };
+        if self.parse_ty(&owner).ok()? != ty { return None; }
+        Some(Expr::Path(Some(owner), path.clone()))
+    }
+
     fn pat_const(&mut self, e: &Expr, t: Ty) -> R<Value> {
         // (`i32::MIN..=-1` や const の名前は式として評価する)
         let Expr::Lit(l, _) = e else {
@@ -1502,6 +1532,9 @@ impl Cx<'_> {
                     return Err(self.at(path.pos, "statics cannot be referenced in patterns (E0158)".into()));
                 }
             }
+            let e = if let Expr::Path(None, path) = e && let Some(qualified) = self.trait_pattern_constant(path, t) {
+                self.keep_expr(qualified)
+            } else { e };
             let (v, vt) = self.expr(e, Some(t))?;
             self.same(SP, vt, t)?;
             return v.ok_or_else(|| "range pattern bound has no value".to_string());
@@ -1886,9 +1919,11 @@ impl Cx<'_> {
             Pat::Lit(e) if self.user_code && self.generic_qpath_pat(e).is_some() => {
                 Err(self.at(self.generic_qpath_pat(e).unwrap(), "constant pattern cannot depend on generic parameters (E0158)".to_string()))
             }
-            Pat::Path(path) if self.variant_on(path, p.ty()).is_none() && self.path_const_pat(path) => {
+            Pat::Path(path) if self.variant_on(path, p.ty()).is_none()
+                && (self.path_const_pat(path) || self.trait_pattern_constant(path, p.ty()).is_some()) => {
                 let t = p.ty();
-                let ce = self.keep_expr(Expr::Path(None, path.clone()));
+                let value = self.trait_pattern_constant(path, t).unwrap_or_else(|| Expr::Path(None, path.clone()));
+                let ce = self.keep_expr(value);
                 let (c, ct) = self.expr(ce, Some(t))?;
                 self.same(SP, ct, t)?;
                 self.nan_pattern(t, c)?;

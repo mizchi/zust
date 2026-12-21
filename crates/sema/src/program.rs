@@ -1422,6 +1422,8 @@ pub struct Program {
     pub deny_must_use: bool,
     /// The edition (2021 unless given): from 2024, a block's tail's temporaries go away before its locals
     pub edition: u16,
+    /// Crate recursion limit for method receiver adjustments.
+    pub recursion_limit: usize,
     /// The compilation target used for calling conventions and target-specific assembly.
     pub target: crate::target::Target,
     item_editions: Vec<u16>,
@@ -1471,6 +1473,8 @@ pub struct Program {
     pub future_collision_lints: Vec<crate::lexer::UseScope>,
     /// Source scopes for the ptr_to_integer_transmute_in_consts lint.
     pub const_transmute_lints: Vec<LintScope>,
+    pub range_gap_lints: Vec<LintScope>,
+    pub range_overlap_lints: Vec<LintScope>,
     pub future_imports: Vec<crate::lexer::UseScope>,
     /// the program's `#[must_use]` fns (by name), for unused_must_use
     pub must_use_fns: Vec<String>,
@@ -4454,6 +4458,7 @@ impl Program {
             variant_binding_levels: vec![],
             variant_binding_key: 0,
             deny_must_use: false,
+            recursion_limit: 128,
             edition,
             target,
             item_editions,
@@ -4480,6 +4485,8 @@ impl Program {
             deny_future_prelude_collision: false,
             future_collision_lints: vec![],
             const_transmute_lints: vec![],
+            range_gap_lints: vec![],
+            range_overlap_lints: vec![],
             future_imports: vec![],
             must_use_fns: vec![],
             must_use_type_items: Default::default(),
@@ -29664,4 +29671,138 @@ pub fn written_type_unsized(ty: &crate::parse::Ty, subst: &[(String, crate::pars
         }
         _ => false,
     }
+}
+
+/// Check interior mutable storage without following indirections. A borrow
+/// of a concrete initializer checks its variant separately. For promotion
+/// of a union, any field can share the borrowed storage.
+pub fn const_contains_cell(prog: &Program, ty: Ty, depth: u8, promotion: bool) -> bool {
+    if depth >= 16 {
+        return false;
+    }
+    match ty {
+        Ty::Array(element, n) if n != 0 => const_contains_cell(prog, *element, depth + 1, promotion),
+        Ty::Struct(id) => {
+            let base = prog.base_of(id) as usize;
+            let name = &prog.structs[base].name;
+            if prog.struct_item.get(base).is_some_and(|&item| item >= prog.prelude_from)
+                && matches!(crate::prelude::unrenamed(name), "UnsafeCell" | "Cell" | "RefCell" | "AtomicBool" | "AtomicPtr" | "AtomicUsize" | "AtomicIsize"
+                    | "AtomicU8" | "AtomicI8" | "AtomicU16" | "AtomicI16" | "AtomicU32" | "AtomicI32" | "AtomicU64" | "AtomicI64" | "AtomicU128" | "AtomicI128")
+            {
+                return true;
+            }
+            let def = &prog.structs[id as usize];
+            let contains = |&(_, field, _): &(String, Ty, _)| const_contains_cell(prog, field, depth + 1, promotion);
+            !def.is_enum && (promotion || !prog.unions.contains(name)) && def.fields.iter().any(contains)
+        }
+        _ => false,
+    }
+}
+
+/// Borrowing the result of String::new() creates an owned temporary.
+pub fn borrows_new_string(prog: &Program, expr: &crate::parse::Expr) -> bool {
+    use crate::parse::Expr;
+    let Expr::Ref(_, inner) = expr else { return false };
+    let Expr::Call(callee, args) = &**inner else { return false };
+    let Expr::Path(None, path) = &**callee else { return false };
+    let [owner, method] = path.segs.as_slice() else { return false };
+    args.is_empty() && owner.name == "String" && method.name == "new"
+        && prog.struct_index.get("String").is_none_or(|&id| prog.struct_item[id as usize] >= prog.prelude_from)
+}
+
+/// Borrow qualification is conservative over the assignments to a local. A
+/// later assignment of a fieldless variant does not unqualify the earlier
+/// payload. Inspect only the borrowed projection, not unrelated tuple fields.
+pub fn const_variant_cell(prog: &Program, value: &crate::parse::Expr, ty: Ty, prefix: &[crate::parse::Stmt]) -> bool {
+    use self::strip_parens as strip_paren;
+    use crate::parse::{Expr, Pat, Stmt};
+
+    let Ty::Struct(id) = ty else { return false };
+    let def = &prog.structs[id as usize];
+    if !def.is_enum { return false; }
+    let payload = |e: &Expr| {
+        let p = match strip_paren(e) {
+            Expr::Call(f, _) => match strip_paren(f) {
+                Expr::Path(None, p) => p,
+                _ => return false,
+            },
+            Expr::Struct(p, ..) => p,
+            _ => return false,
+        };
+        prog.variant_by_p(&PPath::of(p), None).is_some_and(|(base, v)| {
+            prog.base_of(base) == prog.base_of(id)
+                && def.variants[v].fields.iter().any(|&(_, field, _)| crate::program::const_contains_cell(prog, field, 0, false))
+        })
+    };
+    let value = match strip_paren(value) {
+        Expr::Block(None, _, b) if let [Stmt::Expr(x, false)] = b.stmts.as_slice() => strip_paren(x),
+        x => x,
+    };
+    if payload(value) { return true; }
+    let projection = |e: &Expr| match strip_paren(e) {
+        Expr::Field(_, field, _) => field.parse::<usize>().ok(),
+        _ => None,
+    };
+    fn local(e: &Expr) -> Option<&str> {
+        let base = match strip_paren(e) {
+            Expr::Field(base, field, _) if field.parse::<usize>().is_ok() => strip_paren(base),
+            x => x,
+        };
+        match base {
+            Expr::Path(None, p) if !p.global && p.segs.len() == 1 => Some(&p.segs[0].name),
+            _ => None,
+        }
+    }
+    let Some(name) = local(value) else { return false };
+    let field = projection(value);
+    let assigned = |init: &Expr| match (field, strip_paren(init)) {
+        (Some(i), Expr::Tuple(xs)) => xs.get(i).is_some_and(payload),
+        (None, x) => payload(x),
+        _ => false,
+    };
+    // Assignments in conditional and loop bodies contribute even when
+    // a subsequent assignment changes the discriminant. Stop at a
+    // declaration shadowing the local in the block being inspected.
+    let mut pending = Vec::new();
+    let mut next = Some(prefix);
+    while let Some(stmts) = next.take().or_else(|| pending.pop()) {
+        let end = if std::ptr::eq(stmts, prefix) { stmts.len() } else {
+            stmts.iter().position(|st| matches!(st, Stmt::Let(Pat::Ident(_, _, n, _), ..) if n == name)).unwrap_or(stmts.len())
+        };
+        for stmt in stmts[..end].iter().rev() {
+            match stmt {
+                Stmt::Let(Pat::Ident(false, _, n, None), _, init, ..) if n == name => {
+                    if init.as_ref().is_some_and(assigned) { return true; }
+                    break;
+                }
+                Stmt::Expr(Expr::If(_, then, otherwise), _) => {
+                    pending.push(&then.stmts);
+                    if let Some(Expr::Block(_, _, block)) = otherwise.as_deref() { pending.push(&block.stmts); }
+                }
+                Stmt::Expr(Expr::While(_, _, block) | Expr::Loop(_, block) | Expr::Block(_, _, block), _) => pending.push(&block.stmts),
+                Stmt::Expr(Expr::Assign(lhs, rhs, _), _) if local(lhs) == Some(name) => {
+                    if (projection(lhs) == field && payload(rhs)) || (projection(lhs).is_none() && assigned(rhs)) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+pub fn const_promotion_contains_cell(prog: &Program, c: &ConstDef) -> bool {
+    use crate::parse::{Expr, Stmt};
+    if c.stat.is_some() { return false; }
+    if const_contains_cell(prog, c.ty, 0, true) { return true; }
+    let Ty::Struct(id) = c.ty else { return false };
+    if !prog.structs[id as usize].is_enum { return false; }
+    let Ok(expr) = crate::parse::parse_expr(&c.expr) else { return false };
+    if let Expr::Block(_, _, block) = strip_parens(&expr)
+        && let [prefix @ .., Stmt::Expr(value, false)] = block.stmts.as_slice()
+    {
+        return const_variant_cell(prog, value, c.ty, prefix);
+    }
+    const_variant_cell(prog, &expr, c.ty, &[])
 }

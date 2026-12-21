@@ -2004,6 +2004,10 @@ impl Parser<'_> {
                 && !self.punct_at(1, "==")
             {
                 let n = self.ident()?;
+                if !self.fragment && v.iter().any(|arg| matches!(arg, GArg::Bind(previous, _) if *previous == n)) {
+                    self.i = start;
+                    return Err(self.err_plain(&format!("the value of the associated type `{n}` is already specified (E0719)")));
+                }
                 self.expect_punct("=")?;
                 v.push(GArg::Bind(n, self.ty()?));
             } else if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) && self.punct_at(1, ":") && !self.punct_at(1, "::") {
@@ -2942,6 +2946,7 @@ impl Parser<'_> {
                 Pat::Lit(e) => e,
                 Pat::Path(pa) => Box::new(Expr::Path(None, pa)),
                 Pat::Ident(false, false, n, None) => Box::new(Expr::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: n, args: Vec::new(), fn_args: None, text: String::new() }], pos: Default::default() })),
+                Pat::Ref(..) => return Err(self.err_plain("the range pattern here has ambiguous interpretation; add parentheses to clarify the precedence")),
                 _ => return Err(self.err("bad range pattern")),
             };
             self.i += 3;
@@ -3157,7 +3162,7 @@ impl Parser<'_> {
         if let Some(token) = self.tok(0).filter(|token| token.kind == TokKind::Lifetime) {
             return Err(self.err_plain(&format!("unexpected lifetime `{}` in pattern", token.text)));
         }
-        let inner = if self.fragment && self.punct_at(1, "...") { self.pat_one()? } else { self.pat_atom()? };
+        let inner = if self.punct_at(1, "...") { self.pat_one()? } else { self.pat_atom()? };
         Ok(Pat::Ref(m, Box::new(inner)))
     }
 
@@ -4046,6 +4051,12 @@ impl Parser<'_> {
                 }
                 let kw = self.pos();
                 self.i += 1;
+                if let Some(tok) = self.tok(0)
+                    && tok.kind == TokKind::Ident
+                    && matches!(tok.text.as_str(), "enum" | "fn" | "impl" | "mod" | "pub" | "static" | "struct" | "trait" | "type" | "use" | "where")
+                {
+                    return Err(self.err_plain(&format!("expected one of `;`, `}}`, or an operator, found keyword `{}`", tok.text)));
+                }
                 let v = if self.expr_follows() { Some(Box::new(self.expr(ss)?)) } else { None };
                 return Ok(Expr::Return(v, kw));
             }
@@ -4092,6 +4103,8 @@ impl Parser<'_> {
             None => false,
             Some(t) => match t.kind {
                 TokKind::Close => false,
+                // A bare return or break may itself be the operand of a cast.
+                TokKind::Ident if t.text == "as" => false,
                 TokKind::Punct => !matches!(t.text.as_str(), ";" | "," | "=" ) || t.text == "-" || t.text == "!" || t.text == "*" || t.text == "&" || t.text == "|",
                 _ => true,
             },
@@ -4380,7 +4393,14 @@ impl Parser<'_> {
             let pattern_start = self.i;
             let p = self.pat()?;
             self.check_top_alt(&p, pattern_start, "`let` bindings require top-level or-patterns in parentheses")?;
-            let t = if self.eat_punct(":") { Some(self.ty()?) } else { None };
+            let t = if self.eat_punct(":") {
+                let start = self.i;
+                let ty = self.ty()?;
+                if !self.fragment && self.deferred.is_none() {
+                    self.defer_opaque_type(start, opaque_bound_pos(&ty), "`impl Trait` is not allowed in the type of variable bindings");
+                }
+                Some(ty)
+            } else { None };
             let init = if !(macro_capture && self.punct_at(0, "=>")) && self.eat_punct("=") {
                 Some(self.expr(true)?)
             } else {
@@ -4684,7 +4704,7 @@ impl Parser<'_> {
                 }
                 // (`dyn A + 'static: B`: a trait object type takes its bounds)
                 let st = self.i;
-                let t = if self.is_ident("dyn") { self.ty()? } else { self.ty_no_bounds()? };
+                let t = if self.is_ident("dyn") || self.is_ident("for") { self.ty()? } else { self.ty_no_bounds()? };
                 if !self.fragment && let Ty::Path(None, p) = &t {
                     constraint_check(&self.toks, p, st)?;
                 }
@@ -5226,7 +5246,15 @@ impl Parser<'_> {
                     self.misplaced_default(&g, true);
                 }
                 let w0 = self.i;
-                self.where_clause(&mut g)?;
+                if let Err(e) = self.where_clause(&mut g) {
+                    // A tuple followed by a semicolon is the struct body,
+                    // not a predicate whose colon was omitted.
+                    if self.is_punct(";") && self.i > w0 && self.toks[self.i - 1].text == ")" {
+                        self.i = w0;
+                        return Err(self.err_plain("where clauses are not allowed before tuple struct bodies"));
+                    }
+                    return Err(e);
+                }
                 self.self_wf_overflow(w0, &n);
                 let f = self.fields()?;
                 let w1 = self.i;
