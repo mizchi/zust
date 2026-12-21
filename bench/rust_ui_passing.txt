@@ -514,6 +514,7 @@ compile-fail	async-await/async-closures/ice-async-closure-variance-issue-148488.
 build-pass	async-await/async-closures/implements-fnmut.rs
 compile-fail	async-await/async-closures/kind-due-to-arg-with-box-wrap.rs
 compile-fail	async-await/async-closures/kind-due-to-rpit.rs
+compile-fail	async-await/async-closures/lint-closure-returning-async-block.rs
 check-pass	async-await/async-closures/mac-body.rs
 check-pass	async-await/async-closures/moro-example.rs
 compile-fail	async-await/async-closures/move-from-async-fn-bound.rs
@@ -531,6 +532,7 @@ check-pass	async-await/async-closures/unifying-function-types-involving-hrtb.rs
 check-pass	async-await/async-closures/validate-synthetic-body.rs
 compile-fail	async-await/async-closures/without-precise-captures-we-are-powerless.rs
 compile-fail	async-await/async-closures/wrong-fn-kind.rs
+compile-fail	async-await/async-closures/wrong-suggestion-result.rs
 compile-fail	async-await/async-drop/ex-ice1.rs
 compile-fail	async-await/async-error-span.rs
 check-pass	async-await/async-fn-elided-impl-lifetime-parameter.rs
@@ -544,6 +546,8 @@ compile-fail	async-await/async-fn/impl-header.rs
 compile-fail	async-await/async-fn/macro-async-trait-bound-theoretical-regression.rs
 compile-fail	async-await/async-fn/method-call-pos.rs
 compile-fail	async-await/async-fn/recurse-ice-129215.rs
+compile-fail	async-await/async-fn/suggest-constrain.rs
+compile-fail	async-await/async-fn/trait-bounds-in-macro.rs
 compile-fail	async-await/async-outside-of-await-issue-121096.rs
 check-pass	async-await/async-trait-fn.rs
 compile-fail	async-await/async-unsafe-fn-call-in-safe.rs
@@ -617,6 +621,7 @@ compile-fail	async-await/in-trait/return-type-suggestion.rs
 check-pass	async-await/in-trait/returning-possibly-unsized-self.rs
 compile-fail	async-await/in-trait/send-on-async-fn-in-trait.rs
 compile-fail	async-await/in-trait/unconstrained-impl-region.rs
+compile-fail	async-await/in-trait/warn.rs
 compile-fail	async-await/incorrect-move-async-order-issue-79694.rs
 compile-fail	async-await/inference_var_self_argument.rs
 compile-fail	async-await/issue-101715.rs
@@ -716,6 +721,7 @@ check-pass	async-await/no-params-non-move-async-closure.rs
 check-pass	async-await/no-std.rs
 compile-fail	async-await/no-unsafe-async.rs
 compile-fail	async-await/partial-initialization-across-await.rs
+compile-fail	async-await/pin-needed-to-poll-2.rs
 compile-fail	async-await/pin-needed-to-poll.rs
 compile-fail	async-await/proper-span-for-type-error.rs
 check-pass	async-await/recursive-async-auto-trait-overflow-only-parent-args.rs
@@ -1322,6 +1328,7 @@ compile-fail	borrowck/issue-81365-6.rs
 compile-fail	borrowck/issue-81365-7.rs
 compile-fail	borrowck/issue-81365-8.rs
 compile-fail	borrowck/issue-81365-9.rs
+compile-fail	borrowck/issue-81899.rs
 compile-fail	borrowck/issue-82032.rs
 compile-fail	borrowck/issue-82126-mismatched-subst-and-hir.rs
 compile-fail	borrowck/issue-82462.rs
@@ -1332,6 +1339,8 @@ compile-fail	borrowck/issue-85581.rs
 compile-fail	borrowck/issue-85765-closure.rs
 compile-fail	borrowck/issue-85765.rs
 compile-fail	borrowck/issue-87456-point-to-closure.rs
+compile-fail	borrowck/issue-88434-minimal-example.rs
+compile-fail	borrowck/issue-88434-removal-index-should-be-less.rs
 compile-fail	borrowck/issue-91206.rs
 compile-fail	borrowck/issue-92015.rs
 compile-fail	borrowck/issue-93093.rs
@@ -1790,6 +1799,7 @@ check-pass	closures/static-closures-with-nonstatic-return.rs
 compile-fail	closures/suggest-impl-fn-return-for-capturing-closure.rs
 check-pass	closures/supertrait-hint-cycle-2.rs
 check-pass	closures/supertrait-hint-cycle-3.rs
+check-pass	closures/thir-unsafeck-issue-85871.rs
 compile-fail	closures/unique-closure-type-mismatch.rs
 compile-fail	closures/unsized-return-suggest-ref-issue-152064.rs
 compile-fail	closures/unsized_value_move.rs
@@ -2478,6 +2488,7 @@ compile-fail	consts/const_in_pattern/reject_non_partial_eq.rs
 compile-fail	consts/const_in_pattern/suggest_equality_comparison_instead_of_pattern_matching.rs
 check-pass	consts/const_let_assign.rs
 check-pass	consts/const_let_assign2.rs
+check-pass	consts/const_let_assign3.rs
 run-pass	consts/const_let_eq.rs
 run-pass	consts/const_let_eq_float.rs
 run-pass	consts/const_let_promote.rs
@@ -2492,6 +2503,7 @@ run-pass	consts/consts-in-patterns.rs
 compile-fail	consts/control-flow/assert.rs
 run-pass	consts/control-flow/basics.rs
 check-pass	consts/control-flow/exhaustive-c-like-enum-match.rs
+check-pass	consts/control-flow/feature-gate-const-if-match.rs
 compile-fail	consts/control-flow/issue-46843.rs
 run-pass	consts/control-flow/short-circuit-let.rs
 run-pass	consts/control-flow/short-circuit.rs
@@ -4893,6 +4905,7 @@ run-pass	layout/aggregate-lang/struct-size.rs
 run-pass	layout/aggregate-lang/union-align.rs
 run-pass	layout/aggregate-lang/union-offsets.rs
 run-pass	layout/aggregate-lang/union-size.rs
+compile-fail	layout/base-layout-is-sized-ice-123078.rs
 compile-fail	layout/cannot-transmute-unnormalizable-type.rs
 compile-fail	layout/failed-to-get-layout-for-type-error-ice-92979.rs
 compile-fail	layout/ice-non-last-unsized-field-issue-121473.rs
@@ -6710,6 +6723,7 @@ compile-fail	or-patterns/binding-typo.rs
 run-pass	or-patterns/bindings-runpass-1.rs
 run-pass	or-patterns/bindings-runpass-2.rs
 check-pass	or-patterns/consistent-bindings.rs
+check-pass	or-patterns/const-fn.rs
 compile-fail	or-patterns/exhaustiveness-non-exhaustive.rs
 check-pass	or-patterns/exhaustiveness-pass.rs
 compile-fail	or-patterns/exhaustiveness-unreachable-pattern.rs
@@ -7983,6 +7997,7 @@ check-pass	range/range_traits-7.rs
 check-pass	raw-ref-op/amp-raw-without-mut-const-is-a-normal-borrow.rs
 compile-fail	raw-ref-op/never-place-isnt-diverging.rs
 run-pass	raw-ref-op/raw-ref-op.rs
+check-pass	raw-ref-op/unusual_locations.rs
 run-pass	reachable/artificial-block.rs
 run-pass	reachable/boolean-negation-in-unreachable-code-7344.rs
 run-pass	reachable/diverging-expressions-unreachable-code.rs

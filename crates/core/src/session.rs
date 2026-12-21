@@ -4865,11 +4865,12 @@ impl Session {
             }
         }
         // (after the auto traits of the program's traits' supertraits: `T: Tr` of a `trait Tr: Send` is Send)
-        if src[..user_end].contains("async") && src[..user_end].contains("Send")
+        if src[..user_end].contains("Send") && (src[..user_end].contains("async") || src[..user_end].contains("AsyncFn"))
             && items[..user].iter().zip(&sums).any(|(item, summary)| {
                 !summary.fns.is_empty()
                     && item.idents.iter().any(|&(start, end)| {
-                        end - start == 5 && sb.get(start as usize..end as usize) == Some(b"async")
+                        matches!(end - start, 5 | 7 | 10 | 11)
+                            && matches!(sb.get(start as usize..end as usize), Some(b"async" | b"AsyncFn" | b"AsyncFnMut" | b"AsyncFnOnce"))
                     })
             })
             && let Some(e) = future_send_error(&prog, &src, &items, &ext_items)
@@ -9828,6 +9829,17 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
                     let Expr::Path(None, p) = &**callee else { return None };
                     if p.segs.len() == 1 {
                         let name = p.segs[0].name.as_str();
+                        // Send on the callable says nothing about the
+                        // future returned by its AsyncFn implementation.
+                        if let Some((_, WrittenTy::Path(None, ty))) = b.f.sig.params.iter()
+                            .find(|(pat, _)| matches!(pat, Pat::Ident(_, _, n, None) if n == name))
+                            && let [param] = ty.segs.as_slice()
+                            && b.f.sig.generics.params.iter().any(|g| matches!(g, crate::parse::GParam::Ty(n, bounds, _)
+                                if *n == param.name && bounds.iter().any(|bound| matches!(bound, Bound::Trait(false, path)
+                                    if path.segs.last().is_some_and(|seg| matches!(seg.name.as_str(), "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce"))))))
+                        {
+                            return Some(vec![W::Opaque(format!("future returned by `{name}`"))]);
+                        }
                         let &g = self.free.get(name).filter(|_| !pattern_shadows(&b.f, name))?;
                         let gs = &prog.sigs[g as usize];
                         if !matches!(gs.ret, Ty::Struct(s) if prog.is_async_fut(s)) {
@@ -27361,7 +27373,8 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
                     Err(_) => crate::parse::parse_expr(&c.expr).ok().and_then(|e| const_value_error(&a.prog, &e, c.ty)),
                 }
             } else if scalar || union_projection && c.ty.is_float() || matches!(c.ty, Ty::Char | Ty::Unit | Ty::Array(..) | Ty::Struct(_))
-                || matches!(c.ty, Ty::Ref(_, pointee) if a.prog.uninhabited_const_storage(*pointee, 0)) || c.expr.contains('!')
+                || matches!(c.ty, Ty::Ref(_, pointee) if a.prog.uninhabited_const_storage(*pointee, 0)
+                    || !a.prog.const_fns.is_empty() && c.expr.contains('(')) || c.expr.contains('!')
             {
                 crate::parse::parse_expr(&c.expr).ok().and_then(|e| const_value_error(&a.prog, &e, c.ty))
             } else { None }
@@ -27887,6 +27900,28 @@ fn const_value_check(prog: &Program, e: &crate::parse::Expr, ty: Ty, mode: Const
             if !eval && matches!(written.as_ref(), crate::parse::Ty::Ptr(..)) => {
             let cast = prog.resolve(&crate::ast_types::tysyn(written, None).ok()?).ok()?;
             child(value, cast)
+        }
+        (Expr::Ref(_, value), Ty::Ref(..)) if eval => {
+            // Borrowing a call still evaluates it. If the only statement is
+            // an unconditional panic, no argument values are needed, even
+            // for closures that the scalar evaluator cannot represent.
+            let Expr::Call(f, args) = crate::acg::strip_paren(value) else { return None };
+            let Expr::Path(None, path) = crate::acg::strip_paren(f) else { return None };
+            let (params, body) = prog.const_fns.get(prog.const_fn_name(path)?)?;
+            if params.len() != args.len() || !body.contains('!') { return None; }
+            let body = crate::parse::parse_expr(body).ok()?;
+            let expr = match &body {
+                Expr::Block(None, _, b) => {
+                    let [crate::parse::Stmt::Expr(x, _)] = b.stmts.as_slice() else { return None };
+                    x
+                }
+                x => x,
+            };
+            let Expr::Macro(path, ..) = expr else { return None };
+            if path.segs.last()?.name == "assert" { return None; }
+            let failure = prog.const_macro_failure(expr, 0)?;
+            let (_, message) = failure.split_once(": ")?;
+            Some(crate::parse::err_at_expr(f, message))
         }
         (Expr::Call(..), Ty::Unit) if eval => prog.eval_const_placed(e, ty).err().filter(|m| m.ends_with("(E0080)")),
         (Expr::Block(None, _, b), _) => tail(b).or_else(|| {

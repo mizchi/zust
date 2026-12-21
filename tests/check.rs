@@ -13483,3 +13483,71 @@ fn ambiguous_conversions_and_pointer_method_receivers() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn anonymous_array_lengths_preserve_blocks_and_local_patterns() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for src in [
+        "struct A([(); match || 0 { _f => 5 }]); type B = [(); { let _ = || 3; 7 }]; fn main() {}",
+        "fn main() { let _: [i32; 3] = [0; { let a = 2; let addr = &raw const a; 3 }]; }",
+        "fn main() { let _: [(); { let r = Ok(3); let (Ok(y) | Err(y)) = r; y }]; }",
+        "fn main() { let _: [u8; 3] = [0; { let a = 2; if let Some(n) = Some(a) { n + 1 } else { 1 } }]; }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+    for src in [
+        "fn main() { let _: [u8; 4] = [0; { let a = 2; if let Some(n) = Some(a) { n + 1 } else { 1 } }]; }",
+        "fn main() { let _: [u8; 3] = [0; { let a = 1; let addr = &raw const a; 4 }]; }",
+        "fn main() { let _ = [0u8; { let x = 1 / 0; 5 }]; }",
+        "fn f() -> [u8; { () }] { loop {} } fn main() {}",
+        "struct S<T = [(); { let a = [1u8; !0usize]; 3 }]>(T); fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(!ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn async_lints_and_bounds_distinguish_callables_from_their_futures() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2024, ..Options::default() }).check(src);
+    for (src, error) in [
+        ("#![deny(async_fn_in_trait)] pub trait T { async fn foo(); } fn main() {}", "public traits"),
+        ("#![deny(closure_returning_async_block)] fn main() { let c = move || async move {}; }", "async closure"),
+        ("macro_rules! take { ($x:item) => {} } take! { fn f() -> impl async Fn() {} } fn main() {}", "trait bounds"),
+        ("async fn f<O>() -> O { Ok::<(), ()>(())?; loop {} } fn main() {}", "operator"),
+        ("fn send<T: Send>(_: T) {} fn f<F: AsyncFn() + Send>(g: F) { send(g()); } fn main() {}", "cannot be sent"),
+        ("use std::pin::Pin; struct S(std::marker::PhantomPinned); fn main() { let s = S(std::marker::PhantomPinned); let _ = Pin::new(&s); }", "unpinned"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(error)), "{src}: {ds:?}");
+    }
+    for src in [
+        "#![deny(async_fn_in_trait)] trait Private { async fn f(); } fn main() {}",
+        "#![deny(async_fn_in_trait)] mod m { pub trait T { async fn f(); } } fn main() {}",
+        "#![deny(closure_returning_async_block)] fn main() { let _c = async || {}; }",
+        "macro_rules! take { ($x:tt) => {} } take! { (impl async Fn()) } fn main() {}",
+        "async fn f<T>(t: T) -> Result<T, ()> { Ok::<(), ()>(())?; Ok(t) } fn main() {}",
+        "use std::pin::Pin; fn main() { let mut v = 0; let _ = Pin::new(&mut v); }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn borrowed_const_calls_evaluate_unconditional_panics_with_opaque_arguments() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let errors = check(r#"
+const X: &() = &f(&|_| {});
+const fn f<F>(_: &F) where F: FnMut(&u8) { panic!() }
+fn main() {}
+"#);
+    assert!(errors.iter().any(|e| e.line == 2 && e.msg.contains("explicit panic") && e.msg.contains("E0080")), "{errors:?}");
+    let errors = check(r#"
+const OK: &() = &f(false);
+const fn f(p: bool) { if p { panic!() } }
+fn main() {}
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+}

@@ -271,6 +271,8 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
         return Some(msg);
     }
     let mut bodies = Vec::new();
+    let async_trait_lint = src.contains("async_fn_in_trait") || src.contains("warnings");
+    let async_closure_lint = src.contains("closure_returning_async_block");
     let inspect_groups = src.contains("extern") || src.contains("enum ") || src.contains("trait ") || src.contains("impl ");
     let features = std::cell::OnceCell::new();
     let mut i = 0;
@@ -396,6 +398,48 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
                 if level(src, tokens[site].1, "tyvar_behind_raw_pointer", "rust_2018_compatibility", 1) {
                     let line = src[..tokens[site].1].matches('\n').count() + 1;
                     return Some(format!("{line}:1: type annotations needed (tyvar_behind_raw_pointer)"));
+                }
+            }
+        }
+        if name == "async" && edition >= 2018 {
+            if next == "fn" && async_trait_lint && bodies.as_slice() == ["trait"] {
+                let header = (0..k).rev().find(|&j| word(j) == "trait");
+                if let Some(j) = header && j > 0 && (word(j - 1) == "pub"
+                    || word(j - 1) == "unsafe" && j > 1 && word(j - 2) == "pub")
+                    && level(src, pos, "async_fn_in_trait", "", 1)
+                {
+                    return error("use of `async fn` in public traits is discouraged as auto trait bounds cannot be specified");
+                }
+            }
+            if async_closure_lint && (next == "{" || next == "move" && word(k + 2) == "{") {
+                let mut j = k;
+                while j > 0 && word(j - 1) == "{" { j -= 1; }
+                if j >= 2 && word(j - 1) == "|" && word(j - 2) == "|"
+                    && !matches!(word(j.wrapping_sub(3)), "async")
+                    && !(word(j.wrapping_sub(3)) == "move" && word(j.wrapping_sub(4)) == "async")
+                    && level(src, pos, "closure_returning_async_block", "", 0)
+                {
+                    return error("closure returning async block can be made into an async closure");
+                }
+            }
+            // The ? operator inside an async function targets its output,
+            // not the future itself. An unconstrained output parameter has
+            // no FromResidual bound. Inspect only the outer statements.
+            if next == "fn" && word(k + 3) == "<" && matches!(word(k + 5), "," | ">")
+                && let Some(open) = (k + 5..tokens.len()).find(|&j| matches!(word(j), "{" | ";" | "where"))
+                && word(open) == "{" && word(open - 1) == word(k + 4) && word(open - 2) == ">" && word(open - 3) == "-"
+            {
+                let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
+                let mut j = open + 1;
+                while j < ends[open].min(tokens.len()) {
+                    if matches!(word(j), "{" | "(" | "[") {
+                        j = ends[j].saturating_add(1);
+                    } else if word(j) == "|" {
+                        break;
+                    } else if word(j) == "?" && word(j + 1) == ";" {
+                        let line = src[..tokens[j].1].matches('\n').count() + 1;
+                        return Some(format!("{line}:1: the `?` operator can only be used in an async function that returns a compatible type (E0277)"));
+                    } else { j += 1; }
                 }
             }
         }
