@@ -13602,3 +13602,30 @@ fn auto_object_sets_and_blanket_conversions_check_for_overlap() {
         assert!(errors.is_empty(), "{src}: {errors:?}");
     }
 }
+
+#[test]
+fn written_lints_respect_expression_context_and_aliases() {
+    let check = |src: &str| Session::new(Options::default()).check(src);
+    for (src, msg) in [
+        ("#![deny(redundant_semicolons)] fn main() { fn inside() {}; }", "unnecessary trailing semicolon"),
+        ("#![deny(unused_parens)] macro_rules! m { () => { 1 } } fn main() { let _ = (m!{}); }", "parentheses"),
+        ("fn main() { unsafe { let _ = *(0 as *const u8); } }", "dereferencing a null pointer"),
+        ("fn main() { unsafe { let _ = *std::ptr::null_mut::<i32>(); } }", "dereferencing a null pointer"),
+        ("fn main() { for _ in 0..256 as u8 {} }", "out of range"),
+        ("#![deny(non_upper_case_globals)]\n#[allow(non_upper_case_globals)] const low: u8 = 1;\nfn main() { match 1u8 { low => (), _ => () } }", "constant in pattern"),
+        ("#![deny(unused_imports)] use std::io::BufRead; fn f(s: &str) { let _ = s.lines(); } fn main() {}", "unused import"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+    for src in [
+        "#![deny(redundant_semicolons)] fn main() { struct S(i32); let _ = S(1); }",
+        "#![deny(unused_parens)] macro_rules! m { () => { Some(1) } } fn main() { let Some(x) = (m!{}) else { return }; }",
+        "#![allow(deref_nullptr)] fn main() { unsafe { let _ = *(0 as *const u8); } }",
+        "fn main() { let _ = 256i32 as u8; }",
+        "#![deny(non_upper_case_globals)] mod m { #[allow(non_upper_case_globals)] pub const low: u8 = 1; }\nuse m::low as HIGH;\nfn main() { match 1u8 { HIGH => (), _ => () } }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

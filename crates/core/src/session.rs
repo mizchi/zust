@@ -14104,6 +14104,23 @@ fn first_unused_import(src: &str, written: &str, items: &[SrcItem], own_lines: u
             }
         }
     }
+    // str::lines is inherent. Do not count a call on an &str
+    // parameter as a use of std::io::BufRead.
+    fn only_string_lines(text: &str) -> bool {
+        let tokens = crate::lexer::tokenize(text.as_bytes());
+        let word = |i| tokens.get(i).map_or("", |&(_, a, b)| &text[a..b]);
+        let ends = delimiter_ends(text.as_bytes(), &tokens);
+        tokens.iter().enumerate().all(|(i, _)| {
+            if word(i) != "lines" { return true; }
+            if i < 2 || word(i - 1) != "." || word(i + 1) != "(" { return false; }
+            let recv = word(i - 2);
+            let Some(f) = (0..i).rev().find(|&j| word(j) == "fn") else { return false };
+            if word(f + 2) != "(" || ends[f + 2] >= i { return false; }
+            let params = f + 3..ends[f + 2];
+            params.into_iter().any(|j| word(j) == recv && word(j + 1) == ":" && word(j + 2) == "&" && word(j + 3) == "str")
+                && !(ends[f + 2] + 1..i - 2).any(|j| word(j) == recv)
+        })
+    }
     let mut used: crate::fxhash::FxSet<&str> = Default::default();
     let mut traits: crate::fxhash::FxSet<&str> = Default::default();
     mentions(region, &mut used, &mut traits);
@@ -14195,8 +14212,10 @@ fn first_unused_import(src: &str, written: &str, items: &[SrcItem], own_lines: u
             // Trait methods can consume an import without mentioning its name.
             // For BufRead, rule out all such uses before reporting an unused import.
             let buf_read = name == "BufRead" && (path == "std::io::BufRead" || prefix == "std::io::")
-                && !["fill_buf", "consume", "read_until", "skip_until", "read_line", "split", "lines", "has_data_left"]
-                    .iter().any(|n| used.contains(n) || written_used().contains(n));
+                && !["fill_buf", "consume", "read_until", "skip_until", "read_line", "split", "has_data_left"]
+                    .iter().any(|n| used.contains(n) || written_used().contains(n))
+                && (!used.contains("lines") && !written_used().contains("lines")
+                    || only_string_lines(written) && only_string_lines(region));
             if name == "_" || name == "self" || name.is_empty() || TRAITS.contains(&name) && !buf_read || traits.contains(name) {
                 continue;
             }
@@ -20122,6 +20141,46 @@ fn first_bad_name<'a, 't>(
                     }
                 }
                 i = e.max(a);
+            }
+        }
+        // A local allow on a constant declaration does not apply to a
+        // use of that name as a bare pattern in another item.
+        if kw == "fn" && deny[2] && text.contains("match")
+            && let Ok(Some(f)) = parse_fn(src, it)
+        {
+            fn visit(e: &crate::parse::Expr, constants: &[&str], issue: &mut Option<(usize, String)>) {
+                if issue.is_some() { return; }
+                if let crate::parse::Expr::Match(_, arms) = e {
+                    for arm in arms {
+                        let mut names = Vec::new();
+                        crate::ast_closure::pat_idents(&arm.pat, &mut names);
+                        if let Some(n) = names.into_iter().find(|n| constants.contains(&n.as_str())) {
+                            *issue = Some((arm.pos.line as usize, n));
+                            return;
+                        }
+                    }
+                }
+                crate::ast_closure::each_child_pub(e, &mut |child| visit(child, constants, issue));
+            }
+            let constants = sums.iter().flat_map(|s| &s.consts).map(|c| c.0.as_str())
+                .filter(|n| !upper(n) && !n.contains("::")).collect::<Vec<_>>();
+            if !constants.is_empty() {
+                let mut issue = None;
+                for stmt in &f.block.stmts {
+                    if let crate::parse::Stmt::Let(_, _, Some(e), ..) | crate::parse::Stmt::Expr(e, _) = stmt {
+                        visit(e, &constants, &mut issue);
+                    }
+                }
+                if let Some((relative, n)) = issue {
+                    let line = it.line + relative.saturating_sub(1);
+                    // Expansion follows aliases. Only lint the spelling
+                    // actually used in the pattern (`use m::small as BIG`).
+                    if let Some(written) = orig_lines.get(line.saturating_sub(1))
+                        && written.split(|c: char| c != '_' && !c.is_alphanumeric()).any(|word| word == n)
+                    {
+                        return Some((line, format!("constant in pattern `{n}` should have an upper case name")));
+                    }
+                }
             }
         }
         // (a fn's parameters and `let`s: "variable `X`")

@@ -3196,6 +3196,10 @@ impl Cx<'_> {
                 } else if int_lit && matches!(to, Ty::Ptr(..)) {
                     // (`0 as *mut u8`: an address)
                     Some(Ty::Usize)
+                } else if int_lit && to.is_int() {
+                    // A literal without a suffix takes the integer cast's
+                    // target type. A suffixed value can still truncate.
+                    Some(to)
                 } else if int_lit && to == Ty::Char {
                     // (`0x51 as char`: the literal is a `u8`; a larger one is the deny-by-default `overflowing_literals`)
                     if let Expr::Lit(l, _) = strip_paren(x) {
