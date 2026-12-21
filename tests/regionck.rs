@@ -25412,3 +25412,23 @@ fn part250_clones_of_referents_returned() {
         ("fn f() -> usize {\n    let v: Vec<&str> = vec![\"a\"];\n    let w: Vec<String> = v.iter().map(|s| s.to_owned()).collect();\n    w.len()\n}\n", Some((3, "cannot be built from an iterator over elements of type `&str`")), Some((3, "cannot be built from an iterator over elements of type `&str`"))),
     ]);
 }
+
+#[test]
+fn part251_closure_params_of_iterator_items() {
+    // (a callback's parameter of an iterator's item in generic code, `a` of `i.map(|a| a.clone())` with `i: I` and `I:
+    // Iterator`: an `I::Item`, whose clone is the bound's, an `I::Item`, whatever the instance's item is; and a
+    // reference to one, `a` of `i.filter(|a| ..)`, whose `(*a).clone()` is one too; rustc 1.97 in both editions)
+    const E0277: &str = "a value of type `Vec<i32>` cannot be built from an iterator over elements of type `&i32` (E0277)";
+    part118_cases(&[
+        // (c1: map, for_each and max of the clones, with `I::Item: Clone` and the like, instantiated with a `slice::Iter`)
+        ("use std::collections::HashMap;\nfn every<I: Iterator>(i: I) -> Vec<I::Item> where I::Item: Clone { i.map(|a| a.clone()).collect() }\nfn dup<I: Iterator>(i: I) -> Vec<(I::Item, I::Item)> where I::Item: Clone { i.map(|a| (a.clone(), a)).collect() }\nfn top<I: Iterator>(i: I) -> Option<I::Item> where I::Item: Clone + Ord { i.map(|a| a.clone()).max() }\nfn count<I: Iterator>(i: I) -> HashMap<I::Item, usize> where I::Item: std::hash::Hash + Eq + Clone { let mut m = HashMap::new(); i.for_each(|a| *m.entry(a.clone()).or_insert(0) += 1); m }\nfn f() -> usize { let v = vec![1, 2]; let w: Vec<&i32> = every(v.iter()); w.len() + dup(v.iter()).len() + top(v.iter()).map_or(0, |t| *t as usize) + count(v.iter()).len() }\n", None, None),
+        // (c2: `(*a).clone()` in find's, filter's and inspect's callbacks; fold's second parameter)
+        ("fn seen<I: Iterator>(mut i: I) -> Option<I::Item> where I::Item: Clone + PartialEq { let mut s: Vec<I::Item> = Vec::new(); i.find(|a| { let b: I::Item = (*a).clone(); let new = !s.contains(&b); s.push(b); !new }) }\nfn keep<I: Iterator>(i: I) -> Vec<I::Item> where I::Item: Clone { i.filter(|a| { let _b: I::Item = (*a).clone(); true }).inspect(|a| { let _c: I::Item = (*a).clone(); }).collect() }\nfn all<I: Iterator>(i: I) -> Vec<I::Item> where I::Item: Clone { i.fold(Vec::new(), |mut acc, a| { acc.push(a.clone()); acc }) }\nfn f() -> usize { let v = vec![String::from(\"a\")]; let w: Vec<&String> = keep(v.iter()); w.len() + all(v.iter()).len() + seen(v.iter()).map_or(0, |s| s.len()) }\n", None, None),
+        // (c3: the T of an `I: Iterator<Item = T>`; an `I::Item` through filter)
+        ("fn every<I: Iterator<Item = T>, T: Clone>(i: I) -> Vec<T> { i.map(|a| a.clone()).collect() }\nfn some<I: Iterator>(i: I) -> Vec<I::Item> where I::Item: Clone { i.filter(|_| true).map(|a| a.clone()).collect() }\nfn f() -> usize { let v = vec![\"a\"]; let w: Vec<&&str> = every(v.iter()); w.len() + some(v.iter()).len() }\n", None, None),
+        // (n1, n2: and an `I::Item` is not what the instance's item is: rustc's errors at its lines, with the instance's
+        // types)
+        ("fn every<I: Iterator>(i: I) -> Vec<i32> where I::Item: Clone {\n    i.filter(|_| true).map(|a| a.clone()).collect()\n}\nfn f() -> usize { let v = vec![1, 2]; every(v.iter()).len() }\n", Some((2, E0277)), Some((2, E0277))),
+        ("fn first<I: Iterator>(mut i: I) -> Option<usize> where I::Item: Clone {\n    i.find(|a| { let _c: i32 = (*a).clone(); true }).map(|_| 1)\n}\nfn f() -> usize { let v = vec![1, 2]; first(v.iter()).unwrap_or(0) }\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
+    ]);
+}
