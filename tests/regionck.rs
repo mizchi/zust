@@ -25417,6 +25417,22 @@ fn part250_clones_of_referents_returned() {
 }
 
 #[test]
+fn collected_line_borrow_cannot_outlive_local_string() {
+    let errors = check(r#"
+use std::borrow::Cow;
+struct Line<'a>(Cow<'a, str>);
+impl<'a> From<&'a str> for Line<'a> {
+    fn from(s: &'a str) -> Self { Line(Cow::Borrowed(s)) }
+}
+fn invalid<'a>(s: String) -> Vec<Line<'a>> {
+    s.lines().map(|l| Line::from(l)).collect()
+}
+fn main() {}
+"#);
+    assert!(errors.iter().any(|(_, msg)| msg.contains("E0515")), "{errors:?}");
+}
+
+#[test]
 fn part251_closure_params_of_iterator_items() {
     // (a callback's parameter of an iterator's item in generic code, `a` of `i.map(|a| a.clone())` with `i: I` and `I:
     // Iterator`: an `I::Item`, whose clone is the bound's, an `I::Item`, whatever the instance's item is; and a

@@ -3862,10 +3862,44 @@ impl Cx<'_> {
             if !arguments.iter().zip(args).all(|(&formal, &actual)| mtch(p, formal, actual, &mut substitutions, false, 0)) {
                 continue;
             }
-            if !clause.exact || !clause.where_ok {
+            if !clause.where_ok {
                 return None;
             }
-            self.infer_projection_parameters(clause, &mut substitutions);
+            let mut checked;
+            let clause = if clause.exact {
+                self.infer_projection_parameters(clause, &mut substitutions);
+                clause
+            } else if clause.loose && p.is_tuple(base) && !self.db.user.contains("Iterator") {
+                // A tuple implementation may be determined by a standard
+                // Iterator::Item equality. Check every omitted binding
+                // against the actual iterator before testing the rest.
+                checked = clause.clone();
+                let binding = |pred: &Pred| pred.raw.contains('=') && !self.db.user.contains(&pred.tr);
+                for pred in clause.body.iter().filter(|pred| binding(pred)) {
+                    let [(member, pattern)] = pred.eqs.as_slice() else { return None };
+                    if pred.tr != "Iterator" || member != "Item" || !pred.eqs_read || pred.hr.is_some() { return None; }
+                    let input = self.isubst(pred.ty, &substitutions, 0)?;
+                    let item = self.std_iterator_item(input, "Iterator").or_else(|| {
+                        // Filter and other standard adapters forward an Item projection.
+                        let Ty::Struct(id) = input else { return None };
+                        p.is_prelude_struct(id).then(|| p.assoc_of(input, "Item")).flatten()
+                    })?;
+                    if !p.match_ty_exact(*pattern, item, &mut substitutions)
+                        || self.isubst(*pattern, &substitutions, 0)? != item
+                    {
+                        return None;
+                    }
+                    for other in &mut checked.body {
+                        if matches!(other.ty, Ty::Assoc(a) if a.base == pred.ty && matches!(a.name.as_str(), "Item" | "#tr:Iterator:Item")) {
+                            other.ty = item;
+                        }
+                    }
+                }
+                checked.body.retain(|pred| !binding(pred));
+                &checked
+            } else {
+                return None;
+            };
             let this = clause.self_ty?;
             if let Ty::Param(param) = this
                 && substitutions.get(param as usize).is_some_and(Option::is_none)
@@ -4256,7 +4290,12 @@ impl Cx<'_> {
                     let Some((_, actual)) = callable_output.filter(|(formal, _)| *formal == pred.ty) else {
                         return Err(());
                     };
-                    let (inputs, _) = self.p.callable_sig(actual).ok_or(())?;
+                    let (mut inputs, _) = self.p.callable_sig(actual).ok_or(())?;
+                    // (and a closure's captures, which are all else its async block can move in: `move || async move
+                    // { n }`. A reference capture is its `&T`, Send where T is Sync)
+                    if let Ty::Struct(closure) = actual && self.p.closure_of_struct.contains_key(&self.p.base_of(closure)) {
+                        inputs.extend(self.p.structs[closure as usize].fields.iter().map(|field| field.1));
+                    }
                     for parameter in inputs {
                         match self.auto_goal(parameter, &pred.tr, &[]) {
                             Ans::Yes => {}
@@ -5698,6 +5737,36 @@ impl Cx<'_> {
             && (!send || self.auto_goal(source, "Send", &[]) == Ans::Yes && self.auto_goal(source, "Sync", &[]) == Ans::Yes)
     }
 
+    /// Prove Clone for standard iterator compositions without assuming that
+    /// the presence of a generic clone method proves its bounds.
+    fn structural_clone(&self, ty: Ty, depth: u32) -> bool {
+        if depth > 24 { return false; }
+        match ty {
+            Ty::Ref(false, _) | Ty::Fn(_) => true,
+            Ty::Struct(id) if prelude_struct_name(self.p, id) == "Iter" => true,
+            Ty::Struct(id) if self.p.is_closure(self.p.base_of(id)) => {
+                let Some(key) = self.p.closure_of_struct.get(&self.p.base_of(id)) else { return false };
+                let closure = &self.p.closures[key];
+                let fields = &self.p.structs[id as usize].fields;
+                // Shared and mutable captures both lower to raw pointers.
+                // Only shared captures can be cloned by copying that pointer.
+                fields.len() == closure.captures.len() && fields.iter().enumerate().all(|(i, field)| {
+                    if closure.moved.get(i) == Some(&false) {
+                        closure.mutated.get(i) == Some(&false) && matches!(field.1, Ty::Ptr(..))
+                    } else {
+                        self.structural_clone(field.1, depth + 1)
+                    }
+                })
+            }
+            Ty::Struct(id) if matches!(prelude_struct_name(self.p, id), "Filter" | "Zip") || self.p.is_tuple(id) =>
+            {
+                let fields = &self.p.structs[id as usize].fields;
+                fields.iter().all(|field| self.structural_clone(field.1, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
     /// A trait that is not the program's: `implements`, believed when it says no only for the types and the
     /// prelude's traits it judges exactly
     fn std_goal(&self, t: Ty, tr: &str, raw: &str) -> Ans {
@@ -5710,6 +5779,9 @@ impl Cx<'_> {
             if value.is_int() || value.is_float() || matches!(value, Ty::Bool | Ty::Char | Ty::Str) {
                 return Ans::Yes;
             }
+        }
+        if tr == "Clone" && raw.trim() == tr && !self.db.user.contains(tr) && self.structural_clone(t, 0) {
+            return Ans::Yes;
         }
         if matches!(tr, "Copy" | "Clone") && raw.trim() == tr
             && (matches!(t, Ty::Fn(_)) || matches!(t, Ty::Struct(sid)

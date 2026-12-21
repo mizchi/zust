@@ -9166,7 +9166,8 @@ impl Inf<'_> {
                 return result;
             }
         }
-        if callee.is_none() && matches!(n, "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk") && args.is_empty()
+        if callee.is_none() && (matches!(n, "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut") && args.is_empty()
+            || matches!(n, "get_unchecked" | "get_unchecked_mut") && args.len() == 1)
             && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)))
             && let Some(elem) = self.elem_of(rv)
         {
@@ -10106,11 +10107,13 @@ impl Inf<'_> {
             }
             // (an array's `map`, the prelude's `__exr_array_map(a, f)`: `[U; N]` of the closure's U)
             "map" if avs.len() == 1 && self.prog.index.contains_key("__exr_array_map") && {
-                let root = self.find(r);
+                let array = self.deref_expr(r);
+                let root = self.find(array);
                 matches!(self.shape[root as usize], Some(Shape::Arr(..)) | Some(Shape::Known(Ty::Array(..))))
             } => {
                 let id = self.prog.index["__exr_array_map"];
-                self.apply_recv(Some(id), avs, r)
+                let array = self.deref_expr(r);
+                self.apply_recv(Some(id), avs, array)
             }
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
             "as_ptr_range" | "as_mut_ptr_range" | "split_first" | "split_first_mut" | "split_last" | "split_last_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "rsplit" | "split_inclusive" | "split_mut" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut" | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut" | "utf8_chunks"

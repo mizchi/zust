@@ -364,10 +364,7 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
                     // (`Self` in it is the impl's self type, named where the type is written: hashbrown's `hasher: &dyn
                     // Fn(&mut Self, usize) -> u64` of a `RawTableInner` method is that type also where `RawTable<T>`'s
                     // method passes a closure to it, whose own Self is another)
-                    let mut s = match self_ty {
-                        Some(TySyn::Named(n)) if n != "Self" && s.contains("Self") => replace_self_word(&s, n),
-                        _ => s,
-                    };
+                    let mut s = bind_object_self(s, self_ty);
                     for a in ["Send", "Sync"] {
                         if has(a) {
                             s.push_str(" + ");
@@ -561,12 +558,7 @@ pub fn impl_assoc_value(t: &PTy, owner: &crate::types::Owner, trait_name: &str) 
                 if let Some(marked) = rewrite_object_self_projections(bounds, |name| Some(format!("{IMPL_OBJECT_ASSOC}{name}"))) {
                     *bounds = marked;
                 }
-                if let TySyn::Named(name) = &owner.self_ty
-                    && name != "Self"
-                    && bounds.contains("Self")
-                {
-                    *bounds = replace_self_word(bounds, name);
-                }
+                *bounds = bind_object_self(std::mem::take(bounds), Some(&owner.self_ty));
             }
             TySyn::Assoc(inner, _) | TySyn::Ref(_, inner) | TySyn::Ptr(_, inner)
             | TySyn::Slice(inner) | TySyn::Array(inner, _) => bind(inner, owner, trait_name),
@@ -868,7 +860,13 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
     })
 }
 
-/// s with each word `Self` (not part of a longer name) as n
+fn bind_object_self(bounds: String, owner: Option<&TySyn>) -> String {
+    if !bounds.contains("Self") { return bounds; }
+    let name = self_name("Self", owner);
+    if name == "Self" { bounds } else { replace_self_word(&bounds, &name) }
+}
+
+/// Replace each whole word `Self` with n.
 fn replace_self_word(s: &str, n: &str) -> String {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let mut out = String::with_capacity(s.len());

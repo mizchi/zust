@@ -2231,7 +2231,7 @@ impl Cx<'_> {
         };
         // (`S::<u16>(_)` matching an `S<u8>`: the turbofish's arguments are the value's)
         if let (Some(args), Ty::Struct(_)) = (self.turbofish_split(path).1, t) {
-            if !args.is_empty() && args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(_))) && self.prog.struct_by_p(&PPath::of(path), self.self_sid).is_none() {
+            if self.alias_struct_instance(path).is_none() && !args.is_empty() && args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(_))) && self.prog.struct_by_p(&PPath::of(path), self.self_sid).is_none() {
                 let ts = self.turbofish_targs(sid, args)?;
                 let n = self.prog.structs[self.prog.base_of(sid) as usize].generics.len();
                 if ts.len() != n {

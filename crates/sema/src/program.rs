@@ -5761,7 +5761,12 @@ impl Program {
                     header.impl_generics.iter().map(|(name, _)| name.as_str())
                 }).collect();
                 let hole_ok = n.contains("::") && header.is_some() && !format!("{t:?}").contains("Assoc(");
-                let names_param = hole_ok && !gn.is_empty() && {
+                // Self and Self::Assoc expand to the impl type, which can itself
+                // contain projections. An unrelated C::Assoc is still abstract.
+                let on_self = header.and_then(|h| h.impl_self_ty.as_ref()).is_some_and(|owner| {
+                    t == owner || matches!(t, TySyn::Assoc(base, _) if base.as_ref() == owner)
+                });
+                let names_param = (hole_ok || on_self) && !gn.is_empty() && {
                     let syntax = format!("{t:?}");
                     gn.iter().any(|name| names_word(&syntax, name))
                 };
@@ -9779,8 +9784,10 @@ impl Program {
         }
         match t {
             Ty::Struct(sid) if self.closure_of_struct.contains_key(&self.base_of(sid)) => {
-                // Closures: the Fn traits, and Copy / Clone when every capture is Copy
-                parse_fn_bound(tr).is_some()
+                // Closures: the Fn traits of their own argument count (`|x: u32| ..` is no `FnOnce() -> Fut`, so of
+                // `impl<F: FnOnce() -> Fut> H<((),)> for F` beside `impl<F: FnOnce(A) -> Fut, A> H<((), A)> for F`
+                // only the second is its (axum's handlers)), and Copy / Clone when every capture is Copy
+                parse_fn_bound(tr).is_some_and(|(_, ps, _)| self.callable_sig(t).is_none_or(|(own, _)| own.len() == ps.len()))
                     || matches!(tr, "Fn" | "FnMut" | "FnOnce" | "Sized")
                     || (matches!(tr, "Copy" | "Clone")
                         && self.structs[sid as usize]
@@ -9835,6 +9842,9 @@ impl Program {
             {
                 self.structs[sid as usize].args.iter().all(|&a| self.implements(a, tr))
             }
+            // A slice iterator copies its cursor, even for non-Clone elements.
+            Ty::Struct(sid) if tr == "Clone" && self.is_prelude_struct(sid)
+                && self.structs[self.base_of(sid) as usize].name == "Iter" => true,
             // (std's shared pointers are Clone whatever they hold, and RefCell / OnceCell when what they hold is: the
             // prelude's `clone` is an inherent method, which a program that calls none of them does not keep)
             Ty::Struct(sid)
@@ -12244,6 +12254,21 @@ impl Program {
                 return (allowed(preferred) && (!(placeholder || require_blanket()) || applies(preferred)))
                     .then_some(preferred);
             };
+            // A Pin forwarding impl can constrain P::Target through a
+            // projection. At a trait object, prefer the unique applicable
+            // extension of its principal trait over an unrelated blanket
+            // whose projection is still unresolved.
+            if let Some((_, Ty::Dyn(object))) = self.pinned_reference(receiver) {
+                let principal = crate::types::dyn_autos(object).0.split('<').next()?.trim();
+                let mut matching = group.iter().copied().filter(|&id| {
+                    self.blanket_trait_head(id).and_then(|tr| self.trait_supers.get(tr))
+                        .is_some_and(|supers| supers.iter().any(|bound| bound == principal))
+                        && allowed(id) && applies(id)
+                });
+                if let (Some(id), None) = (matching.next(), matching.next()) {
+                    return Some(id);
+                }
+            }
             let preferred_allowed = allowed(preferred);
             if preferred_allowed && applies(preferred) {
                 return Some(preferred);
@@ -14904,6 +14929,16 @@ impl Program {
         self.eval_const_as(expr, ty)
     }
 
+    /// Bind scalar const parameters before evaluating a promoted expression.
+    pub fn instantiate_const_operands(&self, root: u32, e: &crate::parse::Expr, env: &TyEnv) -> Option<crate::parse::Expr> {
+        let values: Vec<_> = env.params.iter().filter_map(|(name, ty)| {
+            let value = ty.const_argument_bits()?;
+            let ty = self.const_generic_type(root, name).unwrap_or(Ty::Usize);
+            Some((name.clone(), value as i128, It::of_ty(ty), None))
+        }).collect();
+        (!values.is_empty()).then(|| subst_consts(e, &values))
+    }
+
     /// e's value as type t (an integer type: unsuffixed literals in e are t's, the value is wrapped to t)
     pub fn eval_const_as(&self, e: &crate::parse::Expr, t: Ty) -> R<i128> {
         self.eval_const_placed(e, t).map_err(unplaced)
@@ -16288,7 +16323,7 @@ impl Program {
                 })
             }
             // (`{ 3 }` / `{ let x = ..; }` is not: a block of one expression; `if c { a } else { b }`)
-            Expr::Block(None, _, b) => match b.stmts.as_slice() {
+            Expr::Block(None, _, b) | Expr::Const(b) => match b.stmts.as_slice() {
                 [crate::parse::Stmt::Expr(x, false)] => eval(x, depth, want),
                 _ => self.eval_block_env(b, &mut vec![], depth + 1, want, false, env),
             },
@@ -16459,9 +16494,10 @@ impl Program {
                         || (matches!(i, crate::parse::Ty::Path(None, _))
                             && crate::ast_types::tysyn(i, None).ok().and_then(|syn| self.resolve_const_ty(&syn)).is_some_and(|t| t.is_unsized()))
                 };
+                let word = self.target.pointer_size() as i128;
                 let size = match t {
-                    crate::parse::Ty::Ptr(_, i) | crate::parse::Ty::Ref(_, _, i) if fat(i) => Some(if seg.name == "align_of" { 8 } else { 16 }),
-                    crate::parse::Ty::Ptr(..) | crate::parse::Ty::Ref(..) => Some(8),
+                    crate::parse::Ty::Ptr(_, i) | crate::parse::Ty::Ref(_, _, i) if fat(i) => Some(if seg.name == "align_of" { word } else { 2 * word }),
+                    crate::parse::Ty::Ptr(..) | crate::parse::Ty::Ref(..) => Some(word),
                     crate::parse::Ty::Tuple(v) if v.is_empty() => Some(0),
                     crate::parse::Ty::Path(None, tp) if tp.segs.len() == 1 && tp.segs[0].args.is_empty() => {
                         // (C's types of core::ffi, `c_int`: their primitive, as in a signature (libc 0.2's
@@ -16475,14 +16511,15 @@ impl Program {
                             "u8" | "i8" | "bool" => Some(1),
                             "u16" | "i16" => Some(2),
                             "u32" | "i32" | "f32" | "char" => Some(4),
-                            "u64" | "i64" | "f64" | "usize" | "isize" => Some(8),
+                            "u64" | "i64" | "f64" => Some(8),
+                            "usize" | "isize" => Some(word),
                             "u128" | "i128" => Some(16),
                             _ => None,
                         }
                     }
                     _ => None,
                 };
-                // (on x86-64 these types' alignment is their size, except the empty tuple's, which is 1)
+                // (these types' alignment is their size, except the empty tuple's, which is 1)
                 let v = match size {
                     Some(0) if seg.name == "align_of" => 1,
                     Some(n) => n,
@@ -20308,8 +20345,12 @@ impl Program {
                 .is_some_and(|&item| item >= self.std_items_from)
         {
             let ty = *ty;
+            // A reference has a non-null data pointer, even in a fat pair.
+            // On wasm32 its null niche occupies the first 32-bit word.
             let niche = if matches!(ty, Ty::Fn(_)) {
                 None
+            } else if self.target.is_wasm() && matches!(ty, Ty::Ref(..)) {
+                Some((0, NonZeroU32::new(32).unwrap(), 0))
             } else {
                 match self.niche_range(ty, None).and_then(|(offset, scalar, start, end)| {
                     let bits = NonZeroU32::new(scalar.bits())?;
@@ -20864,7 +20905,10 @@ impl Program {
             }
             let mut found = None;
             for tr in &traits {
-                if let Some(v) = self.normalize(base, tr, &a.name) {
+                if let Some(v) = self.normalize(base, tr, &a.name).or_else(|| {
+                    (tr == "IntoIterator" && a.name == "Item" && !self.tdb.user.contains(tr))
+                        .then(|| self.std_into_iter_assoc(base, &a.name)).flatten()
+                }) {
                     if found.is_some_and(|f| f != v) {
                         return None;
                     }
@@ -21589,9 +21633,10 @@ impl Program {
         let id = self.blanket_method(adapter)?;
         let sig = &self.sigs[id as usize];
         let Ty::Struct(ret) = sig.ret else { return None };
-        if sig.generics.len() != 2 || !sig.generics[0].1.iter().any(|b| b.contains("Item") && b.contains("::")) {
-            return None;
-        }
+        if sig.generics.len() != 2 { return None; }
+        let by_projection = sig.generics[0].1.iter().any(|b| b.contains("Item") && b.contains("::"));
+        let by_trait = sig.generics[1].1.iter().any(|b| b.contains('<') && b.contains("Self"));
+        if !by_projection && !by_trait { return None; }
         let yields_param = self.assocs.iter().any(|def| {
             def.trait_name == "Iterator" && def.name == "Item"
                 && matches!(def.self_ty, Ty::Struct(s) if self.base_of(s) == self.base_of(ret))
@@ -21611,6 +21656,18 @@ impl Program {
         if !prog.is_tuple(tuple) { return None; }
         let names: Vec<_> = sig.generics.iter().map(|g| g.0.as_str()).collect();
         let mut answer = None;
+        // An adapter can express the same dependency through a trait
+        // argument: T: Pairs<Self>, with an impl for (A, A) where
+        // Self: Iterator<Item = A>. The pattern supplies the tuple arity.
+        if let Some(Some(receiver)) = sol.first() && index == 1 && sig.has_self {
+            for bound in &sig.generics[index].1 {
+                let Some((tr, args)) = crate::ast_summary::bound_args(bound) else { continue };
+                if !matches!(args.as_slice(), [TySyn::Named(n)] if n == "Self" || n == names[0]) { continue; }
+                let Some(value) = prog.tdb.infer_nominal_bound_subject(prog, prog.base_of(tuple), &tr, &[*receiver]) else { continue };
+                if !prog.fits_holes(hint, value, 0) || answer.is_some_and(|ty| ty != value) { return None; }
+                answer = Some(value);
+            }
+        }
         for ((_, bounds), &subject) in sig.generics.iter().zip(sol) {
             let Some(subject) = subject.filter(|&t| !prog.has_param(t)) else { continue };
             for bound in bounds {
@@ -21717,12 +21774,47 @@ impl Program {
             {
                 return Some(value);
             }
-            return self.tdb.normalize_open_projection(self, t, name, tr, args);
+            return self.tdb.normalize_open_projection(self, t, name, tr, args).or_else(|| {
+                if args.is_some_and(|args| !args.is_empty()) { return None; }
+                self.wrapper_item_projection(t, tr, name)
+            });
         }
         if tr == "Future" && name == "Output" && !self.has_param(t) && self.tdb.has_future_output_binding(self, t) {
             return self.tdb.normalize_layout_projection(self, t, name, tr, args);
         }
         None
+    }
+
+    /// In `impl<S, D, E> Body for Wrapper<S> where S: Stream<Item = Result<Frame<D>, E>>`,
+    /// the concrete Item of the inner stream determines D and E. The layout
+    /// lookup can know Item even when the full trait search was inconclusive.
+    fn wrapper_item_projection(&self, t: Ty, tr: &str, name: &str) -> Option<Ty> {
+        let Ty::Struct(owner) = t else { return None };
+        let clauses = self.tdb.clauses.get(tr)?;
+        let mut candidates = clauses.iter().filter(|clause| {
+            matches!(clause.self_ty, Some(Ty::Struct(s)) if self.base_of(s) == self.base_of(owner))
+        });
+        let (Some(clause), None) = (candidates.next(), candidates.next()) else { return None };
+        if !clause.where_ok || clause.args.as_deref() != Some(&[]) { return None; }
+        let Ty::Param(output) = clause.assocs.iter().find(|(member, _)| member == name)?.1 else { return None };
+        let mut solution = vec![None; clause.n];
+        if !self.match_ty_exact(clause.self_ty?, t, &mut solution) || solution.get(output as usize)?.is_some() {
+            return None;
+        }
+        let mut equalities = clause.body.iter().filter_map(|pred| {
+            let Ty::Param(input) = pred.ty else { return None };
+            let [(member, pattern @ Ty::Struct(_))] = pred.eqs.as_slice() else { return None };
+            (member == "Item" && pred.hr.is_none() && pred.eqs_read && pred.args.as_deref() == Some(&[])
+                && self.names_param(*pattern, output) && self.tdb.user.contains(&pred.tr))
+                .then_some((input, *pattern, &pred.tr))
+        });
+        let (Some((input, pattern, source)), None) = (equalities.next(), equalities.next()) else { return None };
+        let input = (*solution.get(input as usize)?)?;
+        // Only descend into a direct type argument of the wrapper.
+        if !self.structs[owner as usize].args.contains(&input) { return None; }
+        let found = self.assoc_of_qualified(input, "Item", Some(source), true)?;
+        if !self.match_ty_exact(pattern, found, &mut solution) { return None; }
+        solution[output as usize]
     }
 
     /// How many traits' impls give an associated type of the name
@@ -22030,6 +22122,17 @@ impl Program {
                     let owner = tr.and_then(|path| path.path_tail()).or_else(|| {
                         if a.trait_name == "Future" && name == "Output" {
                             return Some("Future");
+                        }
+                        // An impl for a wrapper can bind a remaining parameter
+                        // through its input's associated type. Use the declaring
+                        // trait only when the nominal owner is unambiguous.
+                        if ex && matches!(a.value, Ty::Param(i) if sol.get(i as usize) == Some(&None))
+                            && let Ty::Struct(owner) = a.self_ty
+                            && a.trait_args.as_deref() == Some(&[])
+                            && self.assoc_defs_named(name).all(|other| other.trait_name == a.trait_name
+                                || !matches!(other.self_ty, Ty::Struct(s) if self.base_of(s) == self.base_of(owner)))
+                        {
+                            return Some(&a.trait_name);
                         }
                         (matches!(name, "Ok" | "Error")
                             && self.tdb.result_projection_pattern(&a.trait_name, name).is_some())

@@ -2632,8 +2632,8 @@ pub struct Cx<'p> {
     /// Closures made where nothing was expected (their kind, signature: from the body), by their definition: the
     /// parameters with no type written that are references (one region each, not higher-ranked)
     pub hr_lost: Vec<(u32, Vec<usize>)>,
-    /// Noncapturing closures seen in this body that return an async block
-    /// with no suspension points. The erased future alone loses that fact.
+    /// Closures seen in this body that return an async block with no
+    /// suspension points. The erased future alone loses that fact.
     pub nonsuspending_closures: Vec<u32>,
     /// The closures made with a parameter annotated with a lifetime (`|_: &'static u32| {}`), by struct: their
     /// expressions, for a cast of a local holding one to a fn pointer type (rg_closure_fnptr)
@@ -2768,9 +2768,14 @@ pub fn is_promotable(cx: &Cx, e: &Expr) -> bool {
         // (a string literal too: its data and the pointer to it are both static data, `&["a", "b"]`)
         Expr::Lit(..) => true,
         Expr::Paren(p) => is_promotable(cx, p),
+        Expr::Const(_) => true,
         Expr::Unary(op, x, _) => matches!(op.as_str(), "-" | "!") && is_promotable(cx, x),
         Expr::Binary(op, a, b, _) if promotable_int_op(op) => is_promotable(cx, a) && is_promotable(cx, b),
         Expr::Cast(x, t) if promotable_int_cast(t) => is_promotable(cx, x),
+        Expr::Cast(x, t) if matches!(&**t, crate::parse::Ty::Ref(_, false, inner) if matches!(**inner, crate::parse::Ty::Dyn(_))) => {
+            matches!(strip_paren(x), Expr::Ref(false, _)) && is_promotable(cx, x)
+        }
+        Expr::Call(f, args) if args.is_empty() && matches!(&**f, Expr::Path(None, p) if borrowck::promotable_layout_query(cx.prog, p)) => true,
         Expr::Struct(_, fs, rest) => rest.is_none() && fs.iter().all(|f| is_promotable(cx, &f.1)),
         Expr::Tuple(t) => t.iter().all(|x| is_promotable(cx, x)),
         Expr::Array(a) => a.iter().all(|x| is_promotable(cx, x)),
@@ -2789,7 +2794,7 @@ pub fn is_promotable(cx: &Cx, e: &Expr) -> bool {
         }
         // (a fn by its name too, where no local has it: `Vtable { clone: static_clone }`, a table of fn pointers)
         Expr::Path(q, p) => {
-            cx.const_of(e).is_some()
+            cx.const_of(e).is_some() || cx.const_generic(e).is_some()
                 || (q.is_none() && promotable_int_const(p).is_some())
                 || ((cx.prog.variant_by_p(&PPath::of(p), cx.self_sid).is_some() || (q.is_none() && cx.prog.fn_by_p(&PPath::of(p), cx.self_sid).is_some()))
                     && ident_of(p).is_none_or(|i| cx.lookup(i).is_none()))
@@ -7436,7 +7441,7 @@ impl Cx<'_> {
         }
         // (`T::A::m(..)`: a fn of the associated type A of the type parameter T; or of Self's, in an impl,
         // `Self::Value::from(value)` (clap_builder's value_parser.rs))
-        if p.segs.len() == 3 && (self.env.params.iter().any(|(n, _)| *n == p.segs[0].name) || p.segs[0].name == "Self" && self.self_sid.is_some()) {
+        if p.segs.len() == 3 && (self.env.params.iter().any(|(n, _)| *n == p.segs[0].name) || p.segs[0].name == "Self" && self.env.self_ty.is_some()) {
             if let Some(i) = self.assoc_ty_callee(None, p, &by_ty) {
                 return Some((i, &self.prog.sigs[i as usize]));
             }
@@ -7554,8 +7559,29 @@ impl Cx<'_> {
     fn assoc_ty_callee(&self, q: Option<&Box<crate::parse::Ty>>, p: &Path, by_ty: &dyn Fn(Ty, &str) -> Option<u32>) -> Option<u32> {
         let (m, pre) = p.segs.split_last()?;
         let ty = crate::parse::Ty::Path(q.cloned(), Path { call_origin: None, global: p.global, segs: pre.to_vec(), pos: p.pos });
-        let t = self.parse_ty(&ty).ok().filter(|t| !matches!(t, Ty::Param(_)))?;
+        let t = self.bound_projection(q.is_some(), pre)
+            .or_else(|| self.parse_ty(&ty).ok().filter(|t| !matches!(t, Ty::Param(_))))?;
         Some(self.overload_for_exact_self(by_ty(t, &m.name)?, t))
+    }
+
+    /// In T::Assoc::method the type T alone need not determine Assoc.
+    /// Retain the enclosing function's trait arguments, e.g. T: Trait<I>.
+    fn bound_projection(&self, qualified: bool, pre: &[crate::parse::Seg]) -> Option<Ty> {
+        let [owner, member] = pre else { return None };
+        if qualified || !owner.args.is_empty() || !member.args.is_empty() { return None; }
+        if owner.name == "Self" { return self.impl_record_projection(member); }
+        let base = self.env.params.iter().find(|(name, _)| *name == owner.name)?.1;
+        let sig = self.prog.sigs.get(self.root as usize)?;
+        let (_, bounds) = sig.generics.iter().find(|(name, _)| *name == owner.name)?;
+        let mut found = None;
+        for bound in bounds {
+            let Some((tr, args)) = crate::ast_summary::bound_args(bound) else { continue };
+            let Some(args) = args.iter().map(|arg| self.resolve_body_ty(arg).ok()).collect::<Option<Vec<_>>>() else { continue };
+            let Some(ty) = self.prog.unique_assoc_of_targs(base, &tr, &args, &member.name) else { continue };
+            if found.is_some_and(|previous| previous != ty) { return None; }
+            found = Some(ty);
+        }
+        found
     }
 
     /// blk's statements (index, statement), with each destructuring `let pat = S::<&'a u32> {..};` (type arguments

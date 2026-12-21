@@ -2060,6 +2060,9 @@ impl<T> Vec<T> {
         __core_forget(self);
         unsafe { __core_transmute::<(*mut T, usize), Box<[T]>>((p, n)) }
     }
+    pub fn fill_with<F: FnMut() -> T>(&mut self, make: F) {
+        __exr_slice_fill_with(self.as_mut_slice(), make);
+    }
     pub fn resize_with<F: FnMut() -> T>(&mut self, n: usize, make: F) {
         if n <= self.len {
             self.truncate(n);
@@ -3651,6 +3654,11 @@ fn __exr_slice_reverse<T>(s: &mut [T]) {
         i += 1;
     }
 }
+fn __exr_slice_fill_with<T, F: FnMut() -> T>(s: &mut [T], mut make: F) {
+    for value in s {
+        *value = make();
+    }
+}
 fn __exr_slice_fill<T: Clone>(s: &mut [T], x: T) {
     let n = s.len();
     let p = s.as_mut_ptr();
@@ -5057,7 +5065,7 @@ pub struct __IterRepeat<T> {
 impl<T> Iterator for __IterRepeat<T> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
-        Some(self.v.clone())
+        Some(__exr_clone(&self.v))
     }
 }
 pub fn __core_repeat<T: Clone>(v: T) -> __IterRepeat<T> {
@@ -8865,6 +8873,7 @@ pub trait Read {
 
 // std::io::Write (bytes; Stdout and the others have methods of their own)
 pub trait Write {
+    fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError>;
     fn write_fmt<'a>(&mut self, args: Arguments<'a>) -> Result<(), IoError> {
         self.write_all(args.__args_str().as_bytes())
@@ -19713,6 +19722,17 @@ impl<'a, T> Pin<&'a mut T> {
 }
 // (std's `Option::as_pin_mut` / `as_pin_ref`, whose receiver is `self: Pin<&mut Self>`: here a pinned Option's
 //  own, which is how they are called, `self.project().timer.as_pin_mut()`)
+impl<'a, T: ?Sized> Pin<&'a mut Pin<Box<T>>> {
+    pub fn as_deref_mut(self) -> Pin<&'a mut T> {
+        self.pointer.as_mut()
+    }
+}
+impl<'a, 'b, T: ?Sized> Pin<&'a mut Pin<&'b mut T>> {
+    pub fn as_deref_mut(self) -> Pin<&'a mut T> {
+        self.pointer.as_mut()
+    }
+}
+
 impl<'a, T> Pin<&'a mut Option<T>> {
     pub fn as_pin_mut(self) -> Option<Pin<&'a mut T>> {
         match self.pointer {

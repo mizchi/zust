@@ -86,6 +86,34 @@ fn cargo(args: &[&str], manifest: &Path, target_dir: &Path) -> (bool, String, St
 }
 
 #[test]
+fn dependency_raw_format_captures() {
+    let project = Scratch::new("raw-captures");
+    project.write(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"lib\"]\nresolver = \"2\"\n"),
+        ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncfglib = { path = \"../lib\" }\n"),
+        ("lib/Cargo.toml", "[package]\nname = \"cfglib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("lib/src/lib.rs", r####"
+pub const ASSET_ROOT_ENV: &str = "DIOXUS_ASSET_ROOT";
+pub const FIRST: &str = "first";
+pub const LAST: &str = "last";
+pub fn meta(path: &str) -> String {
+    let start = format!(r"{FIRST}");
+    let end = format!(r###"{LAST}"###);
+    format!(r#"{start} <meta name="{ASSET_ROOT_ENV}" content="{path}"> {end}"#,)
+}
+"####),
+        ("app/src/main.rs", r#"fn main() { println!("{}", cfglib::meta("/app")); }"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    let args = ["run", "-p", "app"];
+    let (ok, expected, err) = cargo(&args, &manifest, &project.0.join("cargo"));
+    assert!(ok, "{err}");
+    let (ok, actual, err) = zago(&args, &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn tokio_pinned_read_infers_callback_output_with_futures_io_present() {
     let project = Scratch::new("tokio-pinned-read");
     project.write(&[
@@ -1626,7 +1654,7 @@ futures = "=0.3.34"
 [workspace]
 "#),
         ("src/main.rs", r#"
-use futures::stream::{self, StreamExt};
+use futures::stream::{self, StreamExt, TryStreamExt};
 
 fn main() {
     let total = futures::executor::block_on(async {
@@ -1637,6 +1665,12 @@ fn main() {
             .await
     });
     println!("{total}");
+
+    // The eager map in poll_next borrows the projection only for the call.
+    let mut mapped = stream::iter([Err::<u8, _>(std::io::Error::other("mapped"))])
+        .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) });
+    let result = futures::executor::block_on(mapped.next()).unwrap();
+    println!("{}", result.unwrap_err());
 }
 "#),
     ]);
@@ -1646,7 +1680,7 @@ fn main() {
     assert!(ok, "cargo fetch: {err}");
     let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
     assert!(ok, "{err}");
-    assert_eq!(actual, "204\n");
+    assert_eq!(actual, "204\nmapped\n");
 }
 
 #[test]
@@ -2111,6 +2145,40 @@ pub fn forward_derive(item: TokenStream) -> TokenStream {
             assert!(!ok && err.contains(&format!("{file}:{position}: {message}")), "{err}");
         }
     }
+}
+
+#[test]
+fn auto_proc_macro_reuses_a_failed_build_until_the_input_changes() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || zust_core::pm::server_path().is_none() {
+        return;
+    }
+    let sc = Scratch::new("worker-failure-cache");
+    let source = r#"extern crate proc_macro;
+#[proc_macro]
+pub fn answer(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let _: u32 = "bad";
+    "42".parse().unwrap()
+}
+"#;
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\npm = { path = \"pm\" }\n[workspace]\n"),
+        ("pm/Cargo.toml", "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+        ("pm/src/lib.rs", source),
+        ("src/main.rs", "fn main() { println!(\"{}\", pm::answer!()); }\n"),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let target = sc.0.join("zust");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &target);
+    assert!(ok, "{err}");
+    let check = || run(Command::new(ZAGO).args(["check", "--time", "--manifest-path"]).arg(&manifest)
+        .env("CARGO_TARGET_DIR", &target).env_remove("ZUST_STORE"));
+    let (ok, _, err) = check();
+    assert!(!ok && err.contains("falling back to rustc") && !err.contains("cached worker failure"), "{err}");
+    let (ok, _, err) = check();
+    assert!(!ok && err.contains("cached worker failure") && err.contains("mismatched types"), "{err}");
+    sc.write(&[("pm/src/lib.rs", &source.replace("\"bad\"", "42"))]);
+    let (ok, _, err) = check();
+    assert!(ok && err.contains("worker pm built by zustc") && !err.contains("falling back"), "{err}");
 }
 
 #[test]
@@ -3271,9 +3339,24 @@ fn check_takes_crates_an_earlier_check_found_clean_as_fresh() {
     let (ok, _, err) = zago(&["check", "--time"], &m, &t);
     assert!(!ok && err.contains(&format!("error: crate `util`: {lib}:5:5: mismatched types")) && err.contains("1 error in 1 crate"), "{err}");
     assert!(err.matches(" fresh (checked)").count() == 1 && err.contains("app          fresh (checked)"), "{err}");
-    // (and found again by the next check: a crate with an error is not kept as checked)
-    let (ok, _, err) = zago(&["check"], &m, &t);
-    assert!(!ok && err.contains("1 error in 1 crate"), "{err}");
+    // A second check replays the original error. Editing the app still checks
+    // it against the failing dependency's interface.
+    let (ok, _, err) = zago(&["check", "--time"], &m, &t);
+    assert!(!ok && err.contains("util         fresh (checked, errors)") && err.contains("1 error in 1 crate"), "{err}");
+    assert!(err.contains(&format!("error: crate `util`: {lib}:5:5: mismatched types")), "{err}");
+    // A truncated error record must trigger a recheck.
+    let stamp = files_with(&t, ".chk").into_iter().find(|p| p.ends_with("util.chk")).unwrap();
+    let mut data = std::fs::read(&stamp).unwrap();
+    data.pop();
+    std::fs::write(&stamp, data).unwrap();
+    let (ok, _, err) = zago(&["check", "--time"], &m, &t);
+    assert!(!ok && !err.contains("util         fresh") && err.contains("1 error in 1 crate"), "{err}");
+    assert!(err.contains(&format!("error: crate `util`: {lib}:5:5: mismatched types")), "{err}");
+    sc.write(&[("app/src/main.rs", "fn main() { let _: bool = util::one(); }\n")]);
+    let (ok, _, err) = zago(&["check", "--time"], &m, &t);
+    assert!(!ok && err.contains("util         fresh (checked, errors)") && err.contains("2 errors in 2 crates"), "{err}");
+    assert!(err.contains("error: crate `app`") && err.contains("expected `bool`, found `u32`"), "{err}");
+    sc.write(&[("app/src/main.rs", "fn main() {\n    let x: u32 = util::one();\n    println!(\"{x}\");\n}\n")]);
     // (fixed, and the library's interface changed: the app is checked again, and its error found)
     sc.write(&[("util/src/lib.rs", "pub fn one() -> u64 {\n    1\n}\nfn private() -> u8 {\n    2\n}\n")]);
     let (ok, _, err) = zago(&["check", "--time"], &m, &t);
