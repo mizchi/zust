@@ -4375,7 +4375,7 @@ impl Parser<'_> {
         // At a missing semicolon, a leading `{ name: value, ... }` is a
         // literal missing its path. Keep malformed statements like `x: T = v;`
         // or `std:io::stdin();` at the colon instead.
-        if self.is_punct(":") && self.i >= 2 && self.toks[self.i - 2].text == "{"
+        if self.is_punct(":") && !self.is_punct("::") && self.i >= 2 && self.toks[self.i - 2].text == "{"
             && self.toks[self.i - 1].kind == TokKind::Ident && !self.fragment
             && self.toks[self.i + 1..].iter().find(|t| matches!(t.text.as_str(), "=" | ";" | "," | "}"))
                 .is_some_and(|t| matches!(t.text.as_str(), "," | "}"))
