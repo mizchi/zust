@@ -112,10 +112,12 @@ fn imports_of_keywords_and_std_crates_resolve_as_rustc_does() {
     for (edition, source, line, name) in [
         (2015, "mod a {\n    extern crate alloc;\n    use alloc::vec::Vec;\n    pub fn f() -> Vec<u8> { Vec::new() }\n}\nfn main() { let _ = a::f(); }\n", 3, "alloc"),
         (2015, "fn main() {\n    extern crate core;\n    use core::mem;\n    let _ = mem::size_of::<u8>();\n}\n", 3, "core"),
-        (2021, "extern crate fake_crate as extra;\nfn main() {}\n", 1, "fake_crate"),
     ] {
         assert!(first(edition, source).is_some_and(|d| d.0 == line && d.2.contains(&format!("unresolved import `{name}`"))), "{source}: {:?}", check(edition, source));
     }
+    // An extern crate alias resolves the original crate before importing it.
+    let alias = "extern crate fake_crate as extra;\nfn main() {}\n";
+    assert_eq!(first(2021, alias), Some((1, 1, "can't find crate for `fake_crate` (E0463)".into())));
     for (edition, source) in [
         (2018, core.to_string()),
         (2015, format!("extern crate core;\n{core}")),
