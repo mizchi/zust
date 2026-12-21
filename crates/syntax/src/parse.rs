@@ -4154,16 +4154,6 @@ impl Parser<'_> {
     fn block_inner(&mut self) -> R<Block> {
         let open = self.i;
         self.expect_open("{")?;
-        if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) && self.peek_is(1, ":")
-            && !self.peek_is(2, ":") && !self.fragment
-            // `x: Ty = ...;` and `std:io::stdin();` are malformed statements,
-            // not the comma- or brace-terminated fields of a literal.
-            && self.toks[self.i + 2..].iter().find(|t| matches!(t.text.as_str(), "=" | ";" | "," | "}"))
-                .is_some_and(|t| matches!(t.text.as_str(), "," | "}"))
-        {
-            let start = &self.toks[open];
-            return Err(format!("{}:{}: struct literal body without path", start.line, start.col + 1));
-        }
         self.fragment_inner_attrs()?;
         let mut stmts = Vec::new();
         // (the statements' starts, kept only for a block with a statement whose expression has no position of its own:
@@ -4381,6 +4371,17 @@ impl Parser<'_> {
         let mac_brace = matches!(&e, Expr::Macro(_, g, _) if g.starts_with('{'));
         if blocky || mac_brace || self.is_close() {
             return Ok(Stmt::Expr(e, false));
+        }
+        // At a missing semicolon, a leading `{ name: value, ... }` is a
+        // literal missing its path. Keep malformed statements like `x: T = v;`
+        // or `std:io::stdin();` at the colon instead.
+        if self.is_punct(":") && self.i >= 2 && self.toks[self.i - 2].text == "{"
+            && self.toks[self.i - 1].kind == TokKind::Ident && !self.fragment
+            && self.toks[self.i + 1..].iter().find(|t| matches!(t.text.as_str(), "=" | ";" | "," | "}"))
+                .is_some_and(|t| matches!(t.text.as_str(), "," | "}"))
+        {
+            let start = &self.toks[self.i - 2];
+            return Err(format!("{}:{}: struct literal body without path", start.line, start.col + 1));
         }
         // (where expect_punct puts a missing `;`: right after the expression when the next token is on a later line)
         self.expect_punct(";")?;

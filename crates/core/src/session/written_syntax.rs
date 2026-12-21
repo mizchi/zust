@@ -64,7 +64,7 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
         })) {
         return true;
     }
-    if has(b"extern") && has(b"type ") || has(b"const _") && (has(b"trait ") || has(b"impl "))
+    if memchr::memchr(b'y', b).is_some() && has(b"extern") && has(b"type ")
         || memchr::memmem::find_iter(b, b"trait ").any(|i| {
             let body = &src[i + 6..];
             let Some((_, rest)) = body.split_once('{') else { return false };
@@ -75,20 +75,22 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
     {
         return true;
     }
-    if has(b"enum ") && memchr::memchr_iter(b'_', b).any(|i| {
-        let rest = src[i + 1..].trim_start();
-        (rest.starts_with([',', '}', '(', '{']) || rest.starts_with('=') && !rest.starts_with("=>"))
-            && src[..i].trim_end().ends_with([',', '{'])
-    }) {
-        return true;
-    }
     if edition >= 2024 && memchr::memmem::find_iter(b, b"gen").any(|at| {
         let id = |ch: u8| ch == b'_' || ch.is_ascii_alphanumeric();
         (at == 0 || !id(b[at - 1])) && !b.get(at + 3).is_some_and(|&c| id(c))
     }) {
         return true;
     }
-    memchr::memchr_iter(b'_', b).any(|i| src[..i].trim_end().ends_with("mut") && !b.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_'))
+    memchr::memchr_iter(b'_', b).any(|i| {
+        if b.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') { return false; }
+        let before = src[..i].trim_end();
+        if before.ends_with("mut") || before.ends_with("const") && (has(b"trait ") || has(b"impl ")) {
+            return true;
+        }
+        let rest = src[i + 1..].trim_start();
+        before.ends_with([',', '{']) && (rest.starts_with([',', '}', '(', '{']) || rest.starts_with('=') && !rest.starts_with("=>"))
+            && has(b"enum ")
+    })
         || memchr::memchr_iter(b'/', b).any(|i| matches!(b.get(i + 1..i + 3), Some(b"//" | b"**" | b"/!" | b"*!")))
         || after(b"Self", "let") || after(b"super", "let") || after(b"crate", "let")
         || memchr::memmem::find_iter(b, b"static").any(|i| src[i + 6..].trim_start().starts_with("fn"))
