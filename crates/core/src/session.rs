@@ -2166,7 +2166,10 @@ impl Session {
         }
         let normalized = unicode::prepare(src0, &mut externs)?;
         let src0 = normalized.as_deref().unwrap_or(src0);
-        let has_attrs = memchr::memchr(b'#', src0.as_bytes()).is_some();
+        // Without either marker, neither attribute nor macro scans can match.
+        let marked = memchr::memchr2(b'#', b'!', src0.as_bytes()).is_some();
+        let has_attrs = marked && memchr::memchr(b'#', src0.as_bytes()).is_some();
+        let has_bang = marked && memchr::memchr(b'!', src0.as_bytes()).is_some();
         let has_await = memchr::memmem::find(src0.as_bytes(), b"await").is_some();
         if (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path) && self.ctx.own_lines == 0
             && written_syntax::needed(src0, self.edition(), has_attrs, has_await)
@@ -2221,7 +2224,7 @@ impl Session {
             }
             error
         })?;
-        if self.checking && memchr::memchr(b'!', src0.as_bytes()).is_some() && memchr::memmem::find(src0.as_bytes(), b"macro_rules").is_some() {
+        if self.checking && has_bang && memchr::memmem::find(src0.as_bytes(), b"macro_rules").is_some() {
             let mut h = KeyHasher::new();
             h.add(src.as_str());
             self.front_key = Some(h.finish());
@@ -3323,7 +3326,7 @@ impl Session {
             };
             // An unqualified Self::T in an impl signature is ambiguous
             // when both the trait and the implemented enum supply T.
-            if memchr::memmem::find(src0.as_bytes(), b"Self").is_some()
+            if memchr::memchr(b'S', src0.as_bytes()).is_some() && memchr::memmem::find(src0.as_bytes(), b"Self").is_some()
                 && sums[..user_src].iter().any(|sm| !sm.enums.is_empty())
             {
                 let enums: crate::fxhash::FxMap<_, _> = sums[..user_src].iter().flat_map(|sm| &sm.enums)
@@ -4794,23 +4797,26 @@ impl Session {
                 }
             }
         }
+        // All lint groups read the same source before preprocessing.
+        // Reuse its item boundaries for this analysis only.
+        let lint_items = LintItems::new();
         if attrs_deny && own_src0.contains("let_underscore") {
-            prog.unused_drop_lints = self.lint_scopes_by_part(src0, dep_part_of(), "let_underscore_drop", "let_underscore");
+            prog.unused_drop_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "let_underscore_drop", "let_underscore");
         }
         if attrs_deny && (own_src0.contains("named_arguments_used_positionally") || own_src0.contains("warnings")) {
-            prog.positional_format_lints = self.lint_scopes_by_part(src0, dep_part_of(), "named_arguments_used_positionally", "");
+            prog.positional_format_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "named_arguments_used_positionally", "");
         }
         if attrs_deny && own_src0.contains("range_endpoints") {
-            prog.range_gap_lints = self.lint_scopes_by_part(src0, dep_part_of(), "non_contiguous_range_endpoints", "");
-            prog.range_overlap_lints = self.lint_scopes_by_part(src0, dep_part_of(), "overlapping_range_endpoints", "");
+            prog.range_gap_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "non_contiguous_range_endpoints", "");
+            prog.range_overlap_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "overlapping_range_endpoints", "");
         }
         prog.capture_migration_lints = if attrs_deny && self.edition() < 2021
             && (memchr::memmem::find(own_src0.as_bytes(), b"rust_2021_incompatible_closure_captures").is_some() || memchr::memmem::find(own_src0.as_bytes(), b"rust_2021_compatibility").is_some())
         {
-            self.lint_scopes_by_part(src0, dep_part_of(), "rust_2021_incompatible_closure_captures", "rust_2021_compatibility")
+            self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "rust_2021_incompatible_closure_captures", "rust_2021_compatibility")
         } else { vec![] };
         prog.deny_unused_alloc = if attrs_deny && attr_denies_matching(own_src0, |attr| attr.contains("warnings") || attr.contains("unused")) {
-            self.lint_scopes_by_part(src0, dep_part_of(), "unused_allocation", "unused")
+            self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "unused_allocation", "unused")
         } else {
             vec![]
         };
@@ -4839,18 +4845,18 @@ impl Session {
         if attrs_deny && prog.index.contains_key("__core_transmute")
             && attr_denies_matching(own_src0, |attr| attr.contains("unnecessary_transmutes") || attr.contains("warnings"))
         {
-            prog.unnecessary_transmute_lints = self.lint_scopes_by_part(src0, dep_part_of(), "unnecessary_transmutes", "");
+            prog.unnecessary_transmute_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "unnecessary_transmutes", "");
         }
         if attrs_deny && attr_denies_matching(own_src0, |attr| attr.contains("unsafe_op_in_unsafe_fn")
             || attr.contains("rust_2024_compatibility") || self.edition() >= 2024 && attr.contains("warnings"))
         {
-            prog.unsafe_op_lints = self.lint_scopes_by_part(src0, dep_part_of(), "unsafe_op_in_unsafe_fn", "rust_2024_compatibility");
+            prog.unsafe_op_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "unsafe_op_in_unsafe_fn", "rust_2024_compatibility");
         }
         const CONST_TRANSMUTE_LINT: &str = "ptr_to_integer_transmute_in_consts";
         prog.const_transmute_lints = if attrs_deny && prog.index.contains_key("__core_transmute")
             && attr_denies_matching(own_src0, |attr| attr.contains("warnings") || attr.contains(CONST_TRANSMUTE_LINT))
         {
-            let mut scopes = self.lint_scopes_by_part(src0, dep_part_of(), CONST_TRANSMUTE_LINT, "");
+            let mut scopes = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, CONST_TRANSMUTE_LINT, "");
             let probes: Vec<_> = self.const_places.iter().flatten()
                 .flat_map(|place| scopes.iter().filter_map(|&scope| place.project_lint_scope(scope)))
                 .collect();
@@ -4880,7 +4886,7 @@ impl Session {
         if named {
             let compatibility = denies("rust_2024_compatibility");
             prog.deny_deprecated_safe = compatibility || denies("deprecated_safe_2024");
-            let scopes = self.lint_scopes_by_part(src0, dep_part_of(), "rust_2024_prelude_collisions", "rust_2024_compatibility");
+            let scopes = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "rust_2024_prelude_collisions", "rust_2024_compatibility");
             prog.future_collision_lints = future_collision_lints(scopes, warn_denied);
             prog.deny_future_prelude_collision = prog.future_collision_lints.iter().any(|scope| scope.2 != 0);
             if prog.deny_future_prelude_collision && src0.contains("use") && (src0.contains("future") || src0.contains("rust_2024")) {
@@ -5111,7 +5117,7 @@ impl Session {
         let decls = std::cell::OnceCell::new();
         let decls = || -> &[(usize, usize)] { decls.get_or_init(|| use_decls(&src, &items[..user])) };
         prog.fmt_write_scopes.clear();
-        if memchr::memmem::find_iter(src0.as_bytes(), b"write").any(|at| {
+        if has_bang && memchr::memmem::find_iter(src0.as_bytes(), b"write").any(|at| {
             let tail = &src0[at+5..];
             tail.strip_prefix("ln").unwrap_or(tail).trim_start().starts_with('!')
         }) {
@@ -22914,6 +22920,7 @@ fn lint_attrs(text: &str, n: &str) -> Vec<(usize, usize, u8, u8)> {
 }
 
 fn lint_attrs_in_group(text: &str, n: &str, group: &str) -> Vec<(usize, usize, u8, u8)> {
+    if !text.contains('#') { return Vec::new(); }
     let b = text.as_bytes();
     let mut out = vec![];
     let (mut i, mut outer) = (0, true);
@@ -23061,14 +23068,21 @@ fn lint_source_scopes(src: &str, name: &str, group: &str) -> Vec<crate::program:
 
 /// lint_source_scopes, None for a source that does not split
 fn lint_source_scopes_in(src: &str, name: &str, group: &str) -> Option<Vec<crate::program::LintScope>> {
+    lint_scopes_with_items(src, name, group, &LintItems::new())
+}
+
+type LintItems = std::cell::OnceCell<Option<(Vec<SrcItem>, Vec<usize>)>>;
+
+fn lint_scopes_with_items(src: &str, name: &str, group: &str, index: &LintItems) -> Option<Vec<crate::program::LintScope>> {
     // (the split only for a source where one of the names can be in a lint attribute: it reads the whole crate with
     // its dependencies, and they are mostly in doc comments (`custom warnings`) or a doc attribute's list
     // (`#![doc(test(attr(deny(warnings))))]`))
     if lint_names_inert(src, &[name, "warnings", group]) {
         return Some(vec![]);
     }
-    let Ok(items) = crate::lexer::split(src) else { return None };
-    let lines: Vec<usize> = crate::session::line_starts(src);
+    let (items, lines) = index.get_or_init(|| {
+        Some((crate::lexer::split(src).ok()?, crate::session::line_starts(src)))
+    }).as_ref()?;
     let position = |offset| {
         let line = lines.partition_point(|&start| start <= offset);
         (line as u32, src[lines[line - 1]..offset].chars().count() as u32)
@@ -23217,10 +23231,10 @@ impl Session {
     }
 
     /// lint_source_scopes of src0, the own part's and the dependencies' (DepPart) put together
-    fn lint_scopes_by_part(&mut self, src0: &str, dep: Option<DepPart>, name: &str, group: &str) -> Vec<crate::program::LintScope> {
-        let Some(dep) = dep else { return lint_source_scopes(src0, name, group) };
+    fn lint_scopes_by_part(&mut self, src0: &str, dep: Option<DepPart>, own_items: &LintItems, name: &str, group: &str) -> Vec<crate::program::LintScope> {
+        let Some(dep) = dep else { return lint_scopes_with_items(src0, name, group, own_items).unwrap_or_default() };
         let mut joined = || -> Option<Vec<crate::program::LintScope>> {
-            let own = lint_source_scopes_in(&src0[..dep.at], name, group)?;
+            let own = lint_scopes_with_items(&src0[..dep.at], name, group, own_items)?;
             let deps = self.dep_rows(src0, &dep, "lint scopes", &[name, group], |t| lint_source_scopes_in(t, name, group))?;
             // (an inner attribute's scope, the whole source, is the crate's root's: not one inside a `pub mod`)
             if deps.iter().any(|r| r.1 == (u32::MAX, u32::MAX)) {
