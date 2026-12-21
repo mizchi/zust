@@ -37,6 +37,7 @@ mod messages;
 mod dead;
 mod docattrs;
 mod dyncompat;
+mod written_syntax;
 mod ffi;
 mod lifetimes;
 mod parens;
@@ -2117,6 +2118,11 @@ impl Session {
         } else {
             src0
         };
+        if (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path) && self.ctx.own_lines == 0
+            && let Some(e) = written_syntax::check(src0, self.edition())
+        {
+            return Err(e);
+        }
         let archive = !self.checking && !self.opts.test && self.opts.module_writer.is_none()
             && self.ctx.lib.is_none() && self.ctx.own_lines == 0 && native_archive(src0);
         let (crates, cfg) = self.front_config(src0);

@@ -12820,3 +12820,36 @@ fn main() {
         assert!(ok.is_empty(), "{ok:?}");
     }
 }
+
+#[test]
+fn written_syntax_reports_errors_before_expansion() {
+    for (edition, src, expected) in [
+        (2015, "#![deny(rust_2018_compatibility)]\nfn async() {}\nfn main() {}", "keyword in the 2018 edition"),
+        (2015, "mod a { pub fn f() {} }\n#[deny(absolute_paths_not_starting_with_crate)] use a::f;\nfn main() { f(); }", "absolute paths"),
+        (2015, "fn main() {}\nasync fn f() {}", "E0670"),
+        (2018, "fn main() {\nlet try = 1;\n}", "reserved keyword"),
+        (2024, "fn main() {\nlet gen = 1;\n}", "reserved keyword"),
+        (2021, "fn main() {\nlet mut _ = 1;\n}", "named binding"),
+        (2021, "mod nested {\n/// misplaced\n}\nfn main() {}", "documentation comment"),
+        (2021, "fn main() {\nlet x = 1｝;\n}", "unknown start of token"),
+        (2021, "macro_rules! sink { ($($x:tt)*) => {} }\nfn main() { sink! { 1 ) }", "mismatched closing delimiter"),
+    ] {
+        let ds = Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(expected)), "{src}\n{ds:?}");
+    }
+}
+
+#[test]
+fn written_syntax_distinguishes_raw_identifiers_and_token_trees() {
+    for (edition, src) in [
+        (2015, "#![deny(keyword_idents)]\n#[allow(keyword_idents)] fn async() {} fn main() {}"),
+        (2015, "#![deny(keyword_idents)]\nfn r#async() {} fn main() {}"),
+        (2018, "fn main() { let r#try = 1; let _ = r#try; }"),
+        (2021, "fn take(_: *mut dyn Send, _: &'static fn()) {} fn main() {}"),
+        (2024, "macro_rules! ignore { ($($x:tt)*) => {} } fn main() { ignore!(let gen = 0;); }"),
+        (2024, "fn main() { let _ = \"/// }\"; /* /** nested */ */ let 日本語 = 1; }"),
+    ] {
+        let ds = Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
+        assert!(ds.is_empty(), "{src}\n{ds:?}");
+    }
+}

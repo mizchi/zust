@@ -52,6 +52,15 @@ fn is_ident_cont(c: char) -> bool {
     unicode_ident::is_xid_continue(c)
 }
 
+/// The lightweight lexer groups all non-ASCII bytes into identifiers. Check those
+/// candidates with the same Unicode tables as the parser, before expansion.
+pub fn invalid_identifier_char(word: &str) -> Option<char> {
+    word.chars().enumerate().find_map(|(i, c)| {
+        let valid = if i == 0 { is_ident_start(c) } else { is_ident_cont(c) };
+        (!valid && !c.is_ascii() && !c.is_whitespace()).then_some(c)
+    })
+}
+
 /// The diagnostic for a malformed Unicode escape, given the bytes following `\u`.
 fn unicode_escape_error(tail: &[u8], quote: u8) -> Option<&'static str> {
     let Some(body) = tail.strip_prefix(b"{") else { return Some("incorrect unicode escape sequence") };
