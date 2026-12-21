@@ -94,3 +94,17 @@ fn main() { let _ = source::missing!(); }
         }
     }
 }
+
+#[test]
+fn path_fragments_keep_generic_arguments_until_their_context_is_known() {
+    for template in ["use $p;", "pub(in $p) struct A;", "#[$p] struct A;"] {
+        let source = format!("macro_rules! make {{ ($p:path) => {{ {template} }} }} make!(item); make!(item<u8>);");
+        let error = zustc::macros::expand(&source).unwrap_err();
+        assert!(error.contains("unexpected generic arguments in path"), "{template}: {error}");
+    }
+    for template in ["type A = $p;", "fn make(_: $p) {}", "stringify!(use $p);"] {
+        let source = format!("macro_rules! make {{ ($p:path) => {{ {template} }} }} make!(item<u8>);");
+        let result = zustc::macros::expand(&source);
+        assert!(result.is_ok(), "{template}: {result:?}");
+    }
+}

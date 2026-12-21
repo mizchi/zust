@@ -2144,7 +2144,22 @@ impl Session {
         let prepared = with_prelude_with_spans(src0, &crates, &mut fix, Some(&cfg), &mut self.sel, macro_spans.as_mut());
         // (ws_source's word for this source only)
         self.sel.prep.expanded = false;
-        let (mut src, mut items, mut user, prelude_line0) = prepared?;
+        let (mut src, mut items, mut user, prelude_line0) = prepared.map_err(|error| {
+            // Expansion can fail before front_key is set. Retry only a local expansion
+            // diagnostic with locations, as place_in_expansions does for later errors.
+            if self.checking && self.ctx.deps.is_empty() && src0.contains("macro_rules")
+                && (error.contains("recursion limit reached while expanding") || error.contains("found metavariable")
+                    || error.contains("unexpected generic arguments in path"))
+            {
+                let mut spans = crate::macro_spans::MacroSpans::new(self.edition()).with_locations();
+                if let Err(located) = with_prelude_with_spans(src0, &crates, &mut vec![], Some(&cfg), &mut FrontMemo::default(), Some(&mut spans))
+                    && located.splitn(3, ':').nth(2) == error.splitn(3, ':').nth(2)
+                {
+                    return located;
+                }
+            }
+            error
+        })?;
         if self.checking && memchr::memchr(b'!', src0.as_bytes()).is_some() && src0.contains("macro_rules") {
             let mut h = KeyHasher::new();
             h.add(src.as_str());

@@ -127,6 +127,9 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
         if tokens[k].0 == 0 && !name.is_ascii() && src.contains("non_ascii_idents") && denied(src, pos, "non_ascii_idents", "") {
             return error("identifier contains non-ASCII characters");
         }
+        if name == "macro_rules" && next == "!" && prev == "pub" {
+            return error("can't qualify macro_rules invocation with `pub`");
+        }
         if prev == "let" && matches!(next, "=" | ":" | ";") && !(next == ":" && word(k + 2) == ":") {
             match name {
                 "crate" => return error("cannot find unit struct, unit variant or constant `crate` in this scope (E0531)"),
