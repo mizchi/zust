@@ -35649,7 +35649,7 @@ pub trait FileExt {
             // (Interrupted: read again, as std's)
             let n = match self.read_at(&mut buf[at..], offset + at as u64) {
                 Ok(n) => n,
-                Err(e) if matches!(e.kind(), ErrorKind::Interrupted) => continue,
+                Err(e) if e.code == 4 && (e.os || e.cx != 0) => continue,
                 Err(e) => return Err(e),
             };
             if n == 0 {
@@ -35664,7 +35664,7 @@ pub trait FileExt {
         while at < buf.len() {
             let n = match self.write_at(&buf[at..], offset + at as u64) {
                 Ok(n) => n,
-                Err(e) if matches!(e.kind(), ErrorKind::Interrupted) => continue,
+                Err(e) if e.code == 4 && (e.os || e.cx != 0) => continue,
                 Err(e) => return Err(e),
             };
             if n == 0 {
