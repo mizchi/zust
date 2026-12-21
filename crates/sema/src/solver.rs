@@ -1854,13 +1854,48 @@ impl<'p> Solver<'p> {
                 // `Literal::exact(vec![])`): std's `From<T> for T`, so that Vec)
                 if let Some(x) = b.trim_start().strip_prefix("Into").and_then(|r| r.trim().strip_prefix('<')).and_then(|r| r.strip_suffix('>')) {
                     let r = self.find(v);
+                    let want = crate::ast_summary::ty_of_text(x.trim(), None).map(|ts| self.prog.resolve_g(&ts, &names));
                     if let Some(Shape::Adt(bs, _, _)) = self.shape[r as usize]
                         && self.is_vec(bs)
-                        && let Some(Ok(want @ Ty::Struct(ws))) = crate::ast_summary::ty_of_text(x.trim(), None).map(|ts| self.prog.resolve_g(&ts, &names))
+                        && let Some(Ok(want @ Ty::Struct(ws))) = want
                         && bs == self.prog.base_of(ws)
                     {
                         let w = self.known_g(want, pv);
                         self.unify(v, w);
+                    } else if let Some(Shape::Arr(element, _)) = self.shape[r as usize]
+                        && !self.prog.user_traits.contains("Into") && !self.prog.user_traits.contains("From")
+                        && let Some(Ok(Ty::Struct(ws))) = want
+                        && self.is_vec(self.prog.base_of(ws))
+                        && let Some(&item) = self.prog.structs[ws as usize].args.first()
+                    {
+                        // (and an array of literals, `f([200, 1])`: std's `From<[T; N]> for Vec<T>`, so the literals
+                        // are the Vec's elements)
+                        self.literals_as(element, item, 0);
+                    }
+                    continue;
+                }
+                // (`B: AsRef<[u8]>` given a Vec, an array or a slice of literals, through references too,
+                // `hex::encode([0xde, 0xad])`: std's one AsRef / AsMut / Borrow / BorrowMut of those to a slice is
+                // `[T]`'s, so the literals are X)
+                if let Some((tr, x)) = ["AsRef", "AsMut", "Borrow", "BorrowMut"].iter().find_map(|&tr| {
+                    let rest = b.trim_start().strip_prefix(tr)?.trim_start().strip_prefix('<')?.strip_suffix('>')?.trim();
+                    Some((tr, rest.strip_prefix('[')?.strip_suffix(']')?.trim()))
+                }) && !self.prog.user_traits.contains(tr)
+                    && let Some(Ok(item)) = crate::ast_summary::ty_of_text(x, None).map(|ts| self.prog.resolve_g(&ts, &names))
+                    && (item.is_int() || item.is_float())
+                {
+                    let mut r = self.find(v);
+                    for _ in 0..4 {
+                        let Some(Shape::Ref(_, i)) = self.shape[r as usize] else { break };
+                        r = self.find(i);
+                    }
+                    let element = match self.shape[r as usize] {
+                        Some(Shape::Arr(element, _) | Shape::Slc(element)) => Some(element),
+                        Some(Shape::Adt(bs, st, 1)) if self.is_vec(bs) => Some(self.adt_args[st as usize]),
+                        _ => None,
+                    };
+                    if let Some(element) = element {
+                        self.literals_as(element, item, 0);
                     }
                     continue;
                 }

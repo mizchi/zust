@@ -3520,18 +3520,23 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // (char's FromStr, CHAR_PARSE, by an item's own text above; and for the program's own generic parse,
     // `fn read<T: FromStr>(s: &str) -> T { s.parse().unwrap() }` called for a `char` in another item: where the
     // program's own text names FromStr, it parses, and its text has the word `char` (not anyhow's `write_char`))
-    // (and so for String, STRING_PARSE, which every such program names)
-    if !(need.contains(&CHAR_PARSE) && need.contains(&STRING_PARSE))
+    // (and so for String, STRING_PARSE, which every such program names; and for bool, BOOL_PARSE, where its text has
+    // the word `bool`: `let c: Result<Vec<bool>, _> = parse_all(s)` of a `fn parse_all<T: FromStr>`)
+    if !(need.contains(&CHAR_PARSE) && need.contains(&STRING_PARSE) && need.contains(&BOOL_PARSE))
         && (need.contains("parse") || need.contains("from_str"))
         && sc.has_own("FromStr")
     {
         need.insert(STRING_PARSE);
-        if sc.any_at_by_part("the word char", "char", &|t, at| {
+        let whole_word = |w: &'static str| move |t: &str, at: usize| {
             let b = t.as_bytes();
             let word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
-            !(at > 0 && word(&b[at - 1])) && !b.get(at + 4).is_some_and(word)
-        }) {
+            !(at > 0 && word(&b[at - 1])) && !b.get(at + w.len()).is_some_and(word)
+        };
+        if !need.contains(&CHAR_PARSE) && sc.any_at_by_part("the word char", "char", &whole_word("char")) {
             need.insert(CHAR_PARSE);
+        }
+        if !need.contains(&BOOL_PARSE) && sc.any_at_by_part("the word bool", "bool", &whole_word("bool")) {
+            need.insert(BOOL_PARSE);
         }
     }
     // (a parse into an alias of char or String, `type Letter = char;`: the alias's item names the type, and the item
@@ -4613,7 +4618,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             }
         }
         // (a join of Vecs or slices: `[vec![1], vec![2, 3]].join(&0)`)
-        if need.contains("join") && (need.contains("Vec") || need.contains("vec")) {
+        // (or of slices in a program that names no Vec: `let a: &[&[u8]] = ..; a.join(&0u8)`)
+        if need.contains("join") && (need.contains("Vec") || need.contains("vec") || sc.has("&[") || sc.has("[..]") || sc.has("as_slice")) {
             need.extend(["__exr_join_vec", "__exr_join_slices", "__exr_clone", "extend_from_slice"]);
         }
     }
