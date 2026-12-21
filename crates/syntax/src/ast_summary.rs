@@ -5924,6 +5924,10 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
         };
         let const_generic_tuple_constructor = simple_owner && !sig.has_self && sig.ret == ow.self_ty
             && sig.params.iter().any(|ty| matches!(ty, TySyn::Ref(false, ty) if matches!(&**ty, TySyn::Array(..))));
+        // (and a const fn of no parameters whose const parameters, of any integer type, a turbofish gives:
+        // curve25519-dalek's `u32x8::splat_const::<0>()` of its avx2 constant tables)
+        let turbofish_constructor = sig.is_const && simple_owner && !sig.has_self && sig.ret == ow.self_ty && sig.params.is_empty()
+            && !sig.generics.is_empty() && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| bound.starts_with(CONST_GENERIC)));
         let returns_array = matches!(&sig.ret, TySyn::Array(..))
             || matches!(&sig.ret, TySyn::Ref(false, result) if matches!(&**result, TySyn::Array(..)));
         let array_view = returns_array && matches!(sig.params.as_slice(), [TySyn::Ref(false, owner)] if **owner == ow.self_ty);
@@ -5945,6 +5949,7 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
         }
         if (!sig.has_self && const_generic_result || const_generic_method || const_generic_tuple_constructor) && !sig.generics.is_empty()
             && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC])
+            || turbofish_constructor
         {
             note_const_fn(item, sm, fs, &format!("{name}#const-generic"), sig.has_self);
         } else if (simple_owner && (!sig.has_self || bool_method || value_method || array_view)) || generic_constructor || specialized || string_view {
