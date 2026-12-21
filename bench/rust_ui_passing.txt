@@ -2751,6 +2751,7 @@ compile-fail	coroutine/static-closure-unexpanded.rs
 compile-fail	coroutine/unresolved-ct-var.rs
 check-pass	coroutine/witness-ignore-fake-reads.rs
 build-pass	coroutine/yielding-in-match-guards.rs
+compile-fail	crate-loading/missing-extern-crate-cascade-issue-154096.rs
 compile-fail	cycle-trait/cycle-error-comparing-function-inside-itself-66667.rs
 compile-fail	cycle-trait/cycle-trait-default-type-trait.rs
 compile-fail	cycle-trait/cycle-trait-supertrait-direct.rs
@@ -2964,6 +2965,8 @@ compile-fail	did_you_mean/use_instead_of_import.rs
 compile-fail	directory_ownership/file-mod-restriction.rs
 compile-fail	disallowed-deconstructing/disallowed-deconstructing-destructing-struct-let.rs
 compile-fail	disallowed-deconstructing/disallowed-deconstructing-destructing-struct-match.rs
+compile-fail	dollar-crate/dollar-crate-is-keyword-2.rs
+compile-fail	dollar-crate/dollar-crate-is-keyword.rs
 run-pass	drop-bounds/drop-bounds-impl-drop.rs
 compile-fail	drop-bounds/drop-bounds.rs
 run-pass	drop/box-drop-unused-value-statement-regression.rs
@@ -3522,6 +3525,7 @@ check-pass	extern/extern-C-non-FFI-safe-arg-ice-52334.rs
 check-pass	extern/extern-C-str-arg-ice-80125.rs
 build-pass	extern/extern-c-method-with-str-param.rs
 run-pass	extern/extern-compare-with-return-type.rs
+compile-fail	extern/extern-crate-multiple-missing.rs
 compile-fail	extern/extern-empty-string-issue-140884.rs
 compile-fail	extern/extern-ffi-fn-with-body.rs
 check-pass	extern/extern-fn-pointer-clone-copy.rs
@@ -4641,6 +4645,7 @@ run-pass	imports/extern-crate-self/extern-crate-self-macro-alias.rs
 check-pass	imports/extern-crate-self/extern-crate-self-macro-item.rs
 run-pass	imports/extern-crate-self/extern-crate-self-macro-self.rs
 check-pass	imports/extern-crate-self/extern-crate-self-pass.rs
+compile-fail	imports/extern-crate-used.rs
 check-pass	imports/extern-prelude-extern-crate-absolute-expanded.rs
 check-pass	imports/glob-cycles.rs
 compile-fail	imports/glob-resolve1.rs
@@ -6216,6 +6221,8 @@ compile-fail	methods/probe-for-diagnostic-doesnt-do-extra-work.rs
 check-pass	methods/probe-overflow-due-to-sized-predicate-ordering.rs
 compile-fail	methods/receiver-equality.rs
 check-pass	methods/self-type-is-sup-no-eq.rs
+compile-fail	methods/shadowed-intrinsic-method-deref.rs
+compile-fail	methods/shadowed-intrinsic-method.rs
 compile-fail	methods/suggest-convert-ptr-to-ref.rs
 compile-fail	methods/suggest-method-on-call-for-ambig-receiver.rs
 compile-fail	methods/suggest-method-on-call-with-macro-rcvr.rs
@@ -6388,6 +6395,7 @@ run-pass	modules/mod_dir_recursive.rs
 run-pass	modules/mod_dir_simple.rs
 run-pass	modules/mod_file.rs
 compile-fail	modules/mod_file_correct_spans.rs
+compile-fail	modules/mod_file_disambig.rs
 run-pass	modules/mod_file_with_path_attr.rs
 run-pass	modules/module-qualified-paths-basic.rs
 run-pass	modules/module-super-access.rs
@@ -6989,6 +6997,7 @@ compile-fail	parser/attribute/attr-with-a-semicolon.rs
 compile-fail	parser/attribute/attribute-with-no-generics-in-parameter-list.rs
 compile-fail	parser/attribute/attrs-after-extern-mod.rs
 compile-fail	parser/attribute/properly-recover-from-trailing-outer-attribute-in-body-1.rs
+compile-fail	parser/attribute/properly-recover-from-trailing-outer-attribute-in-body-2.rs
 compile-fail	parser/bad-char-literals.rs
 compile-fail	parser/bad-crate-name.rs
 compile-fail	parser/bad-escape-suggest-raw-string.rs
@@ -7367,6 +7376,7 @@ compile-fail	parser/issues/issue-87635.rs
 compile-fail	parser/issues/issue-87694-duplicated-pub.rs
 compile-fail	parser/issues/issue-87694-misplaced-pub.rs
 compile-fail	parser/issues/issue-87812-path.rs
+compile-fail	parser/issues/issue-87812.rs
 compile-fail	parser/issues/issue-88276-unary-plus.rs
 check-pass	parser/issues/issue-88583-union-as-ident.rs
 compile-fail	parser/issues/issue-88770.rs
@@ -9449,6 +9459,7 @@ compile-fail	suggestions/copied-and-cloned.rs
 compile-fail	suggestions/correct-binder-for-arbitrary-bound-sugg.rs
 compile-fail	suggestions/count2len.rs
 compile-fail	suggestions/crate-or-module-typo.rs
+compile-fail	suggestions/deref-path-method.rs
 compile-fail	suggestions/derive-clone-already-present-issue-146515.rs
 compile-fail	suggestions/derive-clone-for-eq.rs
 compile-fail	suggestions/derive-macro-missing-bounds.rs
