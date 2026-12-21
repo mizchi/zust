@@ -2291,8 +2291,8 @@ impl Session {
         // Preprocessing can reuse a chunk or flatten a module. Resolve crate imports against the
         // whole expanded module tree when this crate can export macros.
         let has_exports = crate::macros::EXPORTED.with(|c| !c.borrow().is_empty());
-        let check_exports = has_exports || has_attrs && self.sel.prep.was_incremental() && src0.contains("macro_export");
-        let has_binding_lint = has_attrs && src0.contains("bindings_with_variant_name");
+        let check_exports = has_exports || has_attrs && self.sel.prep.was_incremental() && memchr::memmem::find(src0.as_bytes(), b"macro_export").is_some();
+        let has_binding_lint = has_attrs && memchr::memmem::find(src0.as_bytes(), b"bindings_with_variant_name").is_some();
         let expanded = if check_exports {
             crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
             crate::macros::expand_cfg(src0, Some(&cfg))?
@@ -2362,7 +2362,7 @@ impl Session {
             // (a `macro_rules!` definition rustc rejects as it reads it: no rule, a matcher outside delimiters, a rule cut
             // short; noted by the expansion, its place read from the text then)
             let bad_def = crate::macros::BAD_DEF.with(|c| c.replace(false));
-            if bad_def || has_attrs && memchr::memchr(b'$', src0.as_bytes()).is_some() && src0.contains("meta_variable_misuse")
+            if bad_def || has_attrs && memchr::memchr(b'$', src0.as_bytes()).is_some() && memchr::memmem::find(src0.as_bytes(), b"meta_variable_misuse").is_some()
             {
                 if let Some(e) = crate::macros::macro_def_err_with_lints(src0, |at| {
                     has_attrs && written_syntax::level(src0, at, "meta_variable_misuse", "", 1)
@@ -3947,7 +3947,7 @@ impl Session {
         // (`#![no_main]`: a binary crate without a `main` of Rust's, `fn main` not required)
         // (the crate's own leading inner attributes, of any length: not text in a literal, nor an item's, nor a workspace
         // dependency's on lines past the crate's own)
-        let no_main_attr = src.contains("no_main") && crate::cfg::leading_inner_attrs(&src).iter().any(|&(at, a)| {
+        let no_main_attr = memchr::memmem::find(src[..own_end].as_bytes(), b"no_main").is_some() && crate::cfg::leading_inner_attrs(&src).iter().any(|&(at, a)| {
             (own_lines == 0 || src[..at].matches('\n').count() < own_lines)
                 && crate::cfg::trim_trivia(a).strip_prefix("no_main").is_some_and(|a| crate::cfg::trim_trivia(a).is_empty())
         });
