@@ -14769,3 +14769,23 @@ fn local_types_resolve_before_patterns_and_conversions() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn method_self_bounds_refine_only_the_blanket_impl_receiver() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+        struct Pair<T,U>(T,U);
+        impl<T,U> Pair<T,U> { fn new(t:T, u:U) -> Self { Pair(t,u) } }
+        trait Join { fn join<U>(self, other:U) -> Pair<Self,U> where Self:Sized; }
+        impl<T> Join for T where T:?Sized {
+            fn join<U>(self, other:U) -> Pair<Self,U> where Self:Sized {
+                Pair::new(self,other)
+            }
+        }
+        fn main() {}
+    "#;
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check("struct S<T:?Sized>(Box<T>); impl<T:?Sized>S<T>{fn f(x:&T)->&i32 where Self:Sized{unsafe{std::mem::transmute(x)}}} fn main(){}");
+    assert!(ds.iter().any(|d| d.msg.contains("E0512")), "{ds:?}");
+}

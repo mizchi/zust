@@ -277,6 +277,10 @@ fn const_param_type(t: &PTy) -> Option<&str> {
 
 fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>, enforced: Option<&[String]>) -> R<()> {
     // (`T: Iterator<Item = impl Foo>`)
+    collect_generics_for_owner(g, out, enforced, None)
+}
+
+fn collect_generics_for_owner(g: &Generics, out: &mut Vec<(String, Vec<String>)>, enforced: Option<&[String]>, owner: Option<&Owner>) -> R<()> {
     for p in &g.params {
         if let GParam::Ty(_, bs, _) = p {
             for b in bs {
@@ -353,7 +357,16 @@ fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>, enforced
         if p.segs[0].name.starts_with('\'') {
             continue;
         }
-        let id = p.segs[0].name.clone();
+        // In a blanket impl for T, a method's `where Self: Sized`
+        // strengthens T for this method only. Self is not T in an
+        // impl for a wrapper such as Box<T> or for a reference.
+        let id = match (p.segs[0].name.as_str(), owner) {
+            ("Self", Some(o)) if !o.is_trait => match &o.self_ty {
+                TySyn::Named(n) if o.generics.iter().any(|(name, _)| name == n) => n.as_str(),
+                _ => "Self",
+            },
+            (id, _) => id,
+        };
         let bs = bound_names(bs)?;
         match out.iter_mut().find(|g| g.0 == id) {
             Some(g) => g.1.extend(bs),
@@ -1125,7 +1138,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
     let mut generics = owner.map(|o| o.generics.clone()).unwrap_or_default();
     // (the lifetime bounds of the parameters' `impl Trait`s, by the type parameters they are lifted to: regions)
     let mut impl_lts: Vec<(String, String)> = vec![];
-    collect_generics(&sig.generics, &mut generics, Some(owner.and_then(|o| o.regions.as_deref()).map_or(&[], |r| &r.lts)))?;
+    collect_generics_for_owner(&sig.generics, &mut generics, Some(owner.and_then(|o| o.regions.as_deref()).map_or(&[], |r| &r.lts)), owner)?;
     if is_extern && !generics.is_empty() {
         return err("extern fns cannot be generic");
     }
