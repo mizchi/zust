@@ -149,7 +149,9 @@ pub(super) fn static_references(
     let mut names = Vec::new();
     for item in items {
         let text = &src[item.start..item.end];
-        if !text.contains("static") { continue; }
+        // A block-local static hoisted out of a function is not a binding
+        // in its parent module and cannot shadow another function's arguments.
+        if !text.contains("static") || crate::prep::hoisted_at(marks, item.line).is_some() { continue; }
         let Ok(file) = crate::parse::parse_file(text) else { continue };
         if let Some(ItemKind::Static(mutable, name, ty, _)) = file.items.into_iter().next().map(|item| item.kind) {
             names.push(name.clone());

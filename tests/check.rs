@@ -13184,6 +13184,7 @@ fn import_visibility_preludes_and_method_only_trait_uses() {
     for src in [
         "mod m { pub struct S {} } mod n { pub use crate::m::*; } use n::S; fn main() {}",
         "use std::time::{Instant, Duration as D, UNIX_EPOCH}; fn main() {}",
+        "fn f(x: u8) {} fn main() { static x: u8 = 0; f(x); }",
         "pub use core as _; fn main() {}",
         "#![deny(unused_imports)] use std::io::BufRead; fn main() { let mut b = std::io::stdin().lock(); let _ = b.read_line(&mut String::new()); }",
         "#![deny(redundant_imports)] use std::primitive::u8 as Byte; fn main() { let _: Byte = 0; }",
