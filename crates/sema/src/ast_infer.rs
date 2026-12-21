@@ -509,8 +509,14 @@ struct Inf<'p> {
     /// The prelude's `sum` / `product` of an iterator over numbers or references to them: (S's variable, the
     /// number's, the method call's position in the program's code) (sum_of_numbers, finish_sums, finish_open_sums)
     sums: Vec<(u32, u32, Option<(crate::parse::Pos, &'static str)>)>,
-    /// the first of those whose S nothing gives (E0283), reported after the body's type check (TextTypes::ambiguity)
-    ambiguous_sum: Option<(crate::parse::Pos, String)>,
+    /// Unannotated bindings with no argument types to constrain their generic constructor.
+    open_constructors: Vec<(u32, crate::parse::Pos)>,
+    /// Default bindings and the iterator items projected from them before
+    /// their type is known. A later assignment cannot resolve an earlier
+    /// field or dereference operation on such a value.
+    open_defaults: Vec<(u32, crate::parse::Pos)>,
+    /// The first unresolved operation, reported after checking the body.
+    ambiguity: Option<(crate::parse::Pos, String)>,
     /// the program's `let x = ..` / `let _ = ..` without a type, met once a sum was (the binding's variable, where
     /// `let` is): rustc's E0283 is at the binding whose type is the S nothing gives ("consider giving `x` a type")
     sum_lets: Vec<(u32, crate::parse::Pos)>,
@@ -834,7 +840,9 @@ fn infer_block(
         vec_box_conversions: vec![],
         int_into_conversions: vec![],
         sums: vec![],
-        ambiguous_sum: None,
+        ambiguity: None,
+        open_constructors: Vec::new(),
+        open_defaults: Vec::new(),
         sum_ops: vec![],
         unary_sum: None,
         sum_lets: vec![],
@@ -1060,7 +1068,12 @@ fn infer_block(
     s.finish_gen_fns();
     s.finish_open_sums();
     if let Some(unary) = s.unary_sum.take() {
-        s.ambiguous_sum = Some(unary);
+        s.ambiguity = Some(unary);
+    }
+    for (v, pos) in std::mem::take(&mut s.open_constructors) {
+        if s.resolve(v).is_none() {
+            s.ambiguity.get_or_insert_with(|| (pos, "type annotations needed (E0282)".into()));
+        }
     }
     let lets = std::mem::take(&mut s.lets);
     let r = s.resolve(ret);
@@ -1131,7 +1144,7 @@ fn infer_block(
         os_string_calls: s.os_texts.map_or_else(Box::default, |hints| hints.calls.into_boxed_slice()),
         opaque_call_types: s.opaque_call_types,
         closure_param_bounds: s.closure_param_bounds,
-        ambiguity: s.ambiguous_sum,
+        ambiguity: s.ambiguity,
     };
     ((out, r, ps), margs, texts, s.ambiguous_numeric)
 }
@@ -2057,7 +2070,7 @@ impl Inf<'_> {
                 }
                 None => {
                     if let Some((at, method)) = at
-                        && self.ambiguous_sum.as_ref().is_none_or(|(first, _)| (at.line, at.col) < (first.line, first.col))
+                        && self.ambiguity.as_ref().is_none_or(|(first, _)| (at.line, at.col) < (first.line, first.col))
                     {
                         let (method, code) = match method.split_once(' ') {
                             Some((m, "as")) => (m, "E0282"),
@@ -2067,7 +2080,7 @@ impl Inf<'_> {
                         // (std's `fn sum<S>` and `fn product<P>`)
                         let param = if method == "product" { "P" } else { "S" };
                         let message = format!("type annotations needed: cannot infer type of the type parameter `{param}` declared on the method `{method}` ({code})");
-                        self.ambiguous_sum = Some((at, message));
+                        self.ambiguity = Some((at, message));
                     }
                     self.unify(s, number);
                 }
@@ -3256,6 +3269,23 @@ impl Inf<'_> {
                     }
                     if self.no_record == 0 {
                         self.lets.push((stmt_key(st), v));
+                        if self.user && ann_ty.is_none() && matches!(pat, Pat::Ident(..))
+                            && let Some(Expr::Call(f, args)) = init
+                            && let Expr::Path(None, path) = &**f
+                            && let Stmt::Let(.., at) = st
+                        {
+                            if args.is_empty() && matches!(path.segs.as_slice(), [.., tr, fun]
+                                if tr.name == "Default" && tr.args.is_empty() && fun.name == "default")
+                            {
+                                self.open_defaults.push((v, *at));
+                            } else if let [Expr::Path(None, field)] = args.as_slice()
+                                && field.segs.last().is_some_and(|s| s.name == "PhantomData" && s.args.is_empty())
+                                && let Some(sid) = self.struct_by(path)
+                                && !self.prog.structs[sid as usize].generics.is_empty()
+                            {
+                                self.open_constructors.push((v, *at));
+                            }
+                        }
                         if !self.sums.is_empty() && ann.is_none() && self.user
                             && matches!(pat, Pat::Ident(false, _, _, None) | Pat::Wild)
                             && let Stmt::Let(.., at) = st
@@ -5057,9 +5087,12 @@ impl Inf<'_> {
                 }
                 None => self.fn_path_value(p),
             },
-            Expr::Unary(op, x, _) => {
+            Expr::Unary(op, x, span) => {
                 let v = self.expr(x);
                 if op == "*" {
+                    if self.open_default(v).is_some() {
+                        self.ambiguity.get_or_insert_with(|| (span.start, "type annotations needed (E0282)".into()));
+                    }
                     let target = self.deref_var(v);
                     if self.prog.track_path_values {
                         if let Some(path) = self.path_values.get(&v).copied() {
@@ -5120,6 +5153,9 @@ impl Inf<'_> {
             }
             Expr::Field(b, name, _) => {
                 let b = self.expr(b);
+                if let Some(at) = self.open_default(b) {
+                    self.ambiguity.get_or_insert_with(|| (at, "type annotations needed (E0282)".into()));
+                }
                 let (value, path) = self.field(b, name);
                 if let Some(path) = path {
                     self.path_values.insert(value, path);
@@ -5977,6 +6013,17 @@ impl Inf<'_> {
         Some((m, arg))
     }
 
+    fn open_default(&mut self, v: u32) -> Option<crate::parse::Pos> {
+        if self.open_defaults.is_empty() { return None; }
+        let root = self.find(v);
+        if self.shape[root as usize].is_some() { return None; }
+        for i in 0..self.open_defaults.len() {
+            let (other, at) = self.open_defaults[i];
+            if self.find(other) == root { return Some(at); }
+        }
+        None
+    }
+
     fn for_loop(&mut self, p: &Pat, it: &Expr, body: &Block) -> u32 {
         let mut e: &Expr = it;
         let mut adapters: Vec<String> = vec![];
@@ -5994,6 +6041,7 @@ impl Inf<'_> {
         adapters.reverse();
         let mut iter_item = None;
         let mut into_target = None;
+        let mut open_source = None;
         let item = if let Expr::Range(lo, hi, _) = e {
             let v = self.var();
             for x in lo.iter().chain(hi.iter()) {
@@ -6007,6 +6055,7 @@ impl Inf<'_> {
                 _ => (None, e),
             };
             let bv = self.expr(base_e);
+            open_source = self.open_default(bv);
             if !self.into_of.is_empty() && by_ref.is_none() && adapters.is_empty() {
                 into_target = self.into_target_for(bv, true);
             }
@@ -6128,6 +6177,9 @@ impl Inf<'_> {
             .then(|| self.gen_iter_item(it, 0)).flatten();
         self.scopes.push(vec![]);
         self.pat(p, item, None);
+        if let Some(pos) = open_source {
+            self.open_defaults.push((item, pos));
+        }
         if let Some(written) = written_item {
             self.written_pattern_bindings(p, written, 0);
         }
