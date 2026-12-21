@@ -53,6 +53,8 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
             || input.starts_with("expect") || input.starts_with("ignore") || input.starts_with("should_panic")
             || input.starts_with("rustc_") || input.starts_with("core::prelude") || input.starts_with("std::prelude")
             || input.starts_with('/') || input.starts_with("cfg_attr")
+            || input.starts_with("doc") && input[3..].trim_start().strip_prefix('=').is_some_and(|s| s.trim_start().starts_with('$'))
+            || input.starts_with("macro_use")
             || input.starts_with("deprecated") || input.starts_with("link(") || input.starts_with("crate_type")
             || input.starts_with("inline") && input.split_once(']').is_some_and(|(_, tail)| {
                 let tail = tail.trim_start();
@@ -271,6 +273,12 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
                     let line = src[..tokens[at].1].matches('\n').count() + 1;
                     Some(format!("{line}:1: {msg}"))
                 };
+                if attr == "doc" && word(k + 2) == "=" && word(k + 3) == "$" {
+                    return issue(k + 3, "expected expression, found `$`");
+                }
+                if attr == "macro_use" && word(k + 2) == "(" && word(i) == "mod" {
+                    return issue(k, "arguments to `macro_use` are not allowed here");
+                }
                 if attr == "inline" && matches!(word(i), "struct" | "enum" | "union") {
                     return issue(k, &format!("the `inline` attribute cannot be used on {}s", word(i)));
                 }

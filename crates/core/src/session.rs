@@ -2151,7 +2151,9 @@ impl Session {
             if self.checking && self.ctx.deps.is_empty() && memchr::memmem::find(src0.as_bytes(), b"macro_rules").is_some()
                 && (error.contains("recursion limit reached while expanding") || error.contains("found metavariable")
                     || error.contains("unexpected generic arguments in path") || error.contains("trailing semicolon in macro") || error.contains("meta-variable `")
-                    || error.contains("expected expression, found"))
+                    || error.contains("expected expression, found") || error.contains("metavariable after")
+                    || error.contains("macro fragment here") || error.contains("still repeating at this depth")
+                    || error.contains("metavariable in item context") || error.contains("attribute side-steps"))
             {
                 let mut spans = crate::macro_spans::MacroSpans::new(self.edition()).with_locations();
                 if let Err(located) = with_prelude_with_spans(src0, &crates, &mut vec![], Some(&cfg), &mut FrontMemo::default(), Some(&mut spans))

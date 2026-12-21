@@ -13118,3 +13118,28 @@ fn macro_expression_context_and_repetition_arity() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn macro_template_diagnostics_use_the_selected_arm_and_opaque_fragment_kind() {
+    let check = |source: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(source);
+    for (source, message) in [
+        ("macro_rules! m { ($t:ty) => {\nenum E { $t } } }\nm!(String); fn main() {}", "expected identifier"),
+        ("macro_rules! m { ($b:block) => {\nunsafe $b } }\nfn main() { m!({}); }", "block` macro fragment"),
+        ("macro_rules! m { ($v:literal) => {\n(1, 2).$v } }\nfn main() { m!(0); }", "metavariable after"),
+        ("macro_rules! m { ($($v:tt)*) => {\n$v } }\nfn main() { m!(0); }", "still repeating"),
+        ("macro_rules! m { ($v:expr) => {\n$v } }\ntrait T { m!(2); } fn main() {}", "item context"),
+        ("macro_rules! m { () => {\n#[allow_internal_unsafe] macro_rules! n { () => {} } } }\nm!(); fn main() {}", "side-steps"),
+    ] {
+        let errors = check(source);
+        assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains(message)), "{source}\n{errors:?}");
+    }
+    for source in [
+        "macro_rules! m { ($v:tt) => { (1, 2).$v } } fn main() { let _ = m!(0); }",
+        "macro_rules! m { ($v:ident) => { enum E { $v } } } m!(Some); fn main() {}",
+        "macro_rules! m { () => {}; (bad) => { #[allow_internal_unsafe] macro_rules! n { () => {} } } } m!(); fn main() {}",
+        "macro_rules! m { ($b:block) => { unsafe { $b } } } fn main() { m!({}); }",
+    ] {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+    }
+}
