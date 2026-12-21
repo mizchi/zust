@@ -19712,6 +19712,8 @@ fn unstable_std_use(src: &str, text: &str, rest: &str, line: usize) -> Option<St
             return;
         }
         if let Some(name) = std.strip_prefix("std::time::") {
+            // Standard items are renamed during prelude selection if the user shadows their names.
+            let name = name.strip_prefix("__p_").unwrap_or(name);
             let core = p.starts_with("core::");
             if !name.is_empty() && !name.contains("::") && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
                 && !matches!(name, "self" | "Duration" | "TryFromFloatSecsError")
