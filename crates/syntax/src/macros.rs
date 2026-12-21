@@ -40,6 +40,7 @@ enum Bind {
 enum FragmentOrigin {
     Raw,
     PathOrIdent,
+    Item,
     Parsed,
 }
 
@@ -1415,6 +1416,13 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str) -> Opt
                             checks.push(PathCheck::Reserved(*span, "expected identifier, found reserved identifier `$crate`"));
                         }
                     }
+                    // Tokens in a transcriber cannot be concatenated to
+                    // make a field or method name.
+                    if i >= 2 && punct(i-2, '.') && (i == 2 || !punct(i-3, '.'))
+                        && matches!(body[i-1], Pt::Tok(TokenTree::Ident(_))) && fragment(pat, n) == Some("ident")
+                    {
+                        checks.push(PathCheck::Reserved(*span, "expected operator after field, found identifier"));
+                    }
                     if punct(i + 1, '#') && fragment(pat, n) == Some("stmt") {
                         checks.push(PathCheck::Statement(n.clone(), *span));
                     }
@@ -2086,6 +2094,7 @@ fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind
                 };
                 let origin = match kind.as_str() {
                     "tt" => FragmentOrigin::Raw,
+                    "item" => FragmentOrigin::Item,
                     "ident" | "path" => FragmentOrigin::PathOrIdent,
                     _ => FragmentOrigin::Parsed,
                 };
@@ -3254,7 +3263,7 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                     // `macro_rules!` call: one token tree there, as rustc passes it (OPAQUE_FRAGMENT). Also a type of one
                     // token, which an `$i:ident` there does not take: `u8`)
                     let opaque = hygiene.in_rules_call
-                        && (*ty && !ts.is_empty() || ts.len() > 1 && *origin == FragmentOrigin::PathOrIdent || matches!(ts.as_slice(), [t] if is_opaque(t)));
+                        && (*ty && !ts.is_empty() || ts.len() > 1 && matches!(origin, FragmentOrigin::PathOrIdent | FragmentOrigin::Item) || matches!(ts.as_slice(), [t] if is_opaque(t)));
                     // (a type's marker twice (is_opaque_ty): one `$x:ty` took, or one `$x:tt` passes on)
                     let opaque_ty = opaque && (*ty || matches!(ts.as_slice(), [t] if is_opaque_ty(t)));
                     // (`stringify!($e)`: the text of the expression, without the parentheses that keep its precedence)
@@ -5014,11 +5023,15 @@ impl<'a> MacroAliases<'a> {
         // Each pass resolves imports against the previous pass's module exports.
         // Named imports shadow a glob, and different glob targets are ambiguous.
         let mut prior: HashMap<usize, HashMap<String, &'a str>> = HashMap::default();
+        // Private local macro aliases can feed another import in this
+        // scope. They must not become exports of the module.
+        let mut local_prior = HashMap::default();
         let mut module_imports: HashMap<String, Vec<ModuleImport<'_>>> = HashMap::default();
         for pass in 0..=imports.len() {
             let mut next: HashMap<usize, HashMap<String, (Option<&'a str>, bool)>> = HashMap::default();
             let mut next_module_imports: HashMap<String, Vec<ModuleImport<'_>>> = HashMap::default();
             let mut bindings = Vec::new();
+            let mut local_next = HashMap::default();
             for import in imports {
                 let glob = import.alias == "*";
                 let (name, path) = if glob {
@@ -5108,7 +5121,14 @@ impl<'a> MacroAliases<'a> {
                         }
                     }
                 };
-                if let Some(target) = import.local_target {
+                let local = import.local_target.or_else(|| {
+                    if !import.absolute && !import.module_only && !glob && import.path.len() == 1 && !local_prior.is_empty() {
+                        local_prior.get(&(import.start, name)).copied().flatten()
+                    } else { None }
+                });
+                if let Some(target) = local {
+                    let slot = local_next.entry((import.start, import.alias.as_str())).or_insert(Some(target));
+                    if *slot != Some(target) { *slot = None; }
                     add(&import.alias, target);
                 } else if let Some(from) = from {
                     if glob {
@@ -5140,7 +5160,7 @@ impl<'a> MacroAliases<'a> {
             if pass == 0 || !self_aliases.is_empty() {
                 module_imports = next_module_imports;
             }
-            if next == prior && modules_stable {
+            if next == prior && modules_stable && local_prior == local_next {
                 if !prior.is_empty() || dependencies.is_some() || !self_aliases.is_empty() {
                     self.module_macros = Some(Box::new(ModuleMacros {
                         paths: modules, exports: prior, imports: module_imports, self_aliases,
@@ -5161,6 +5181,7 @@ impl<'a> MacroAliases<'a> {
                 }
                 break;
             }
+            local_prior = local_next;
             prior = next;
         }
     }

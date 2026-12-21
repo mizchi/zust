@@ -13974,6 +13974,29 @@ impl Cx<'_> {
             self.rg_late_on();
         }
         let skip = recv.is_some() as usize;
+        // Two parameters with the same bare type variable must have
+        // compatible outer constructors even in a generic caller. Array
+        // literals cannot coerce to a tuple or a nominal enum.
+        if self.user_code && args.len() >= 2 && sig0.params.len() >= skip && !sig0.generics.is_empty()
+            && args.iter().any(|x| matches!(strip_paren(x), Expr::Array(_) | Expr::Repeat(..)))
+        {
+            for (i, (&arg, &ty)) in args.iter().zip(&sig0.params[skip..]).enumerate() {
+                if !matches!(ty, Ty::Param(_)) || !matches!(strip_paren(arg), Expr::Array(_) | Expr::Repeat(..)) { continue; }
+                for (j, (&other, &t)) in args.iter().zip(&sig0.params[skip..]).enumerate() {
+                    if i == j || t != ty { continue; }
+                    let nominal = match strip_paren(other) {
+                        Expr::Tuple(_) | Expr::Struct(..) => true,
+                        Expr::Call(f, _) => matches!(&**f, Expr::Path(None, path)
+                            if path.segs.last().is_some_and(|s| matches!(s.name.as_str(), "Some" | "Ok" | "Err"))
+                                && self.lookup(&path.segs[0].name).is_none() && !self.prog.index.contains_key(&path.segs[0].name)),
+                        _ => false,
+                    };
+                    if nominal {
+                        return err(span, format!("mismatched types: array and aggregate arguments must have the same type {}", super::RIGID_ASSOC_MISMATCH));
+                    }
+                }
+            }
+        }
         // (a C variadic fn's arguments past the named ones, `syscall(SYS_futex, &FD, op, ..)`: passed as they are, after
         // the named ones)
         let named = sig0.params.len().saturating_sub(skip);

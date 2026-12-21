@@ -1541,6 +1541,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 || e.ends_with(RIGID_REPEAT_BOUND)
                 || e.contains(RIGID_METHOD_BOUND)
                 || e.contains(RIGID_METHOD_AMBIGUITY)
+                || e.ends_with(crate::traits::SOLVED_NO) && e.contains(": Eq` is not satisfied")
                 || e.contains(RIGID_OPERATOR)
                 || e.contains(RIGID_CALLABLE)
                 || e.ends_with(UNSIZED_ASSOC_LOCAL)
@@ -1548,7 +1549,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 // (a formatting trait a type parameter surely lacks: whatever the parameter is)
                 || e.ends_with(RIGID_FMT_BOUND)
                 || e.ends_with(RIGID_NO_BOUND)
-                || e.ends_with("(E0512)")
+                || e.contains("(E0512)")
                 // (drop-check rules that never end, whatever the parameters are)
                 || e.ends_with("(E0320)")
                 // (a sum's S nothing gives: the parameters give it nothing either)
@@ -1758,6 +1759,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             lacks(t, &["Deref"]).then(|| format!("type `{t}` cannot be dereferenced (E0614)"))
         } else if let Some(r) = rest.strip_prefix("no field `") {
             let (field, t) = r.split_once("` on type ")?;
+            if t.starts_with("`(") && t.ends_with(")`") && !field.starts_with(|c: char| c.is_ascii_digit()) {
+                return Some(format!("{at}no field `{field}` on type {t} (E0609){RIGID_NO_BOUND}"));
+            }
             let t = named(t)?;
             lacks(t, &["Deref"]).then(|| format!("no field `{field}` on type `{t}` (E0609)"))
         } else if let Some(r) = rest.strip_prefix("the trait `") {
@@ -1839,7 +1843,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     {
         return Err(e);
     }
-    if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !non_const_ref_eq(e) && !borrow_error(e) && !closure_kind(e) && !member_capture(e) && !placeholder_mismatch(e, &bound_eqs, &free, &letters) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !call_ambiguity(e)) {
+    if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.contains("(E0512)") && !e.ends_with("(E0320)") && !non_const_ref_eq(e) && !borrow_error(e) && !closure_kind(e) && !member_capture(e) && !placeholder_mismatch(e, &bound_eqs, &free, &letters) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !call_ambiguity(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }

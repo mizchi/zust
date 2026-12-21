@@ -14431,3 +14431,25 @@ fn annotated_and_inferred_aggregate_coercions() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn forwarded_items_private_aliases_and_parametric_fields() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for src in [
+        "macro_rules! swallow { ($i:tt) => {} } macro_rules! pass { ($i:item) => { swallow!{$i} } } pass!(fn foo(){}) fn main(){}",
+        "macro_rules! m { () => { macro_rules! f { () => {} } use f as alias; } } m!{} use alias as call; call!{} fn main(){}",
+        "struct S{a:i32} fn get(s:&S)->i32{s.a} fn main(){ get(&S{a:1}); }",
+        "fn foo<T>(_:T,_:T){} fn main(){foo([1],[2]);}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+    for (src, msg) in [
+        ("struct S{a:i32} fn get<T>(s:&T)->i32{s.a} fn main(){get(&S{a:1});}", "no field"),
+        ("fn foo<T>(_:T,_:T){} fn test<X,Y>(x:X,y:Y){foo([x],Some(y));} fn main(){}", "mismatched types"),
+        ("mod m {thread_local!(static X:u32=1);} fn main(){m::X.with(|_|());}", "private"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src} {ds:?}");
+    }
+}

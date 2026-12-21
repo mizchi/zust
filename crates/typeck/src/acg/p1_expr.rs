@@ -857,6 +857,11 @@ impl Cx<'_> {
                         self.deref_depth -= 1;
                         r
                     }
+                    None if self.user_code && self.env_rigid && self.prog.is_placeholder(sid)
+                        && self.prog.tdb.placeholder_lacks_op(self.prog, Ty::Struct(sid), "Deref") =>
+                    {
+                        return Err(self.at(fsp.at, format!("no field `{fname}` on type `{}` (E0609){}", self.prog.structs[sid as usize].name, super::RIGID_NO_BOUND)));
+                    }
                     None => err(SP, format!("no field `{fname}` on type `{}`", self.prog.structs[sid as usize].name)),
                 }
             }
@@ -9110,7 +9115,8 @@ impl Cx<'_> {
                         return Ok(r);
                     }
                     if self.user_code && self.env_rigid && self.inline_depth == 0 && !self.closure_body
-                        && self.prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bounds| self.prog.tdb.non_callable_bounds(bounds))
+                        && (self.prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bounds| self.prog.tdb.non_callable_bounds(bounds))
+                            || matches!(self.std_struct_name(sid), "Option" | "Result"))
                     {
                         return err(err_pos(func), format!("expected function, found `{}` {}", self.prog.tn(t), super::RIGID_CALLABLE));
                     }

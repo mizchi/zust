@@ -16947,6 +16947,20 @@ fn private_path(
                 // (`macro_rules! m { .. }` / `m! { .. }` / `m!(..);`: not read)
                 _ if is_id(k) && t(k + 1) == b"!" => {
                     let o = if is_id(k + 2) { k + 3 } else { k + 2 };
+                    // thread_local! declares a LocalKey constant with
+                    // the visibility of each static, private by default.
+                    if t(k) == b"thread_local" && close.get(o).is_some_and(|&end| end < hi) {
+                        let mut j = o + 1;
+                        while j < close[o] {
+                            if t(j) == b"static" && is_id(j+1) && t(j+2) == b":" {
+                                let at = raw(j+1);
+                                let vis = if matches!(t(j-1), b"pub" | b")") { PVis::Pub } else { PVis::Priv };
+                                its.push(PItem { name: t(at), kind: "constant", vis, child: usize::MAX, at });
+                            }
+                            if matches!(t(j), b"(" | b"[" | b"{") && close[j] < close[o] { j = close[j]; }
+                            j += 1;
+                        }
+                    }
                     opq |= t(k) != b"macro_rules";
                     if close.get(o).is_some_and(|&e| e != usize::MAX) {
                         sk.push((k, close[o]));
@@ -29294,6 +29308,18 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                         static_adts.iter().any(|n| names_word(body, n)) || static_fns.iter().any(|n| (body.contains(&format!("{n}(")) || body.contains(&format!("{n}::<"))) && names_word(body, n))
                     }))
         };
+        // Concrete instantiations can all have a field that the generic
+        // parameter itself does not. Recheck named field accesses on
+        // functions that take an unbounded parameter or a reference to it.
+        let checks_field = sig.params.iter().any(|&t| {
+            let mut u = t;
+            while let Ty::Ref(_, inner) = u { u = *inner; }
+            matches!(u, Ty::Param(i) if sig.generics.get(i as usize).is_some_and(|(_, bs)| bs.is_empty()))
+        }) && p.item_of[id].filter(|&ii| ii < p.prelude_from && !a.ext_items.get(ii as usize).copied().unwrap_or(false))
+            .and_then(|ii| a.items.get(ii as usize)).is_some_and(|it| it.idents.iter().any(|&(start, end)| {
+                let before = a.src[it.start..start as usize].trim_end();
+                before.ends_with('.') && !before.ends_with("..") && !a.src[end as usize..it.end].trim_start().starts_with(['(', ':'])
+            }));
         let checks_unsized_result = !unsized_results.is_empty() && p.item_of[id]
             .and_then(|ii| a.items.get(ii as usize))
             .is_some_and(|item| {
@@ -29332,7 +29358,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                     b.contains('<') && !b.trim_start().starts_with("for") && crate::ast_summary::parse_fn_bound(b).is_none() && bound_names_lt(b)
                 });
                 let literal = literal_ret();
-                if !moves && !statics && !env && !checks_unsized_result && !literal {
+                if !moves && !statics && !env && !checks_unsized_result && !checks_field && !literal {
                     if !wanted() {
                         continue;
                     }
@@ -29577,7 +29603,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 })
             })
         });
-        if calls_bound && (skipped || !statics() && !calls_local_trait() && !checks_unsized_result
+        if calls_bound && (skipped || !statics() && !calls_local_trait() && !checks_unsized_result && !checks_field
             && !checks_projection_return() && !checks_bound_ambiguity())
         {
             if !skipped && !wanted() {
@@ -29588,7 +29614,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
         // (one checked for that alone, of which no instance is made: only what a type parameter must outlive is reported
         // too. A placeholder's bound methods' results are not its instances' types (`(*b).into()` of `T: Into<u32>`,
         // "expected PotentialCodePoint, found T" in icu_collections))
-        if (calls_bound || checks_unsized_result) && !skipped {
+        if (calls_bound || checks_unsized_result || checks_field && made.contains_key(&(id as u32))) && !skipped {
             recheck_static = true;
         }
         // (a where clause of the fn's on a reference to a parameter, `for<'a> &'a V: Trait`: the trait's methods are
