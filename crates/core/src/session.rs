@@ -26660,7 +26660,8 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
             && n.starts_with(|c: char| c.is_ascii_uppercase()) && !n.contains("__")
             && !ident[n.len()..].trim_start().starts_with(':')
             && !ident[n.len()..].trim_start().starts_with('!')
-            && !STD_TRAITS.contains(&n) && let Some(problem) = classify(n, false)
+            && !STD_TRAITS.contains(&n) && !matches!(n, "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce")
+            && let Some(problem) = classify(n, false)
             && let Some(error) = diagnostic(item, end - ident.len(), n, problem)
             && first_error.as_ref().is_none_or(|first| error.0 < first.0)
         {
