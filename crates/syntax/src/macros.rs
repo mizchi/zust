@@ -603,6 +603,15 @@ fn parse_pt(ts: TokenStream, is_pat: bool) -> Vec<Pt> {
                     i = j;
                 }
                 _ => {
+                    // This is already a recursive walk of the transcriber.
+                    // Flag a misplaced `$[...]` or gated `${...}` / `$$` here,
+                    // without reparsing the stream or scanning literal contents.
+                    if !is_pat && (matches!(&toks[i + 1], TokenTree::Group(g)
+                        if matches!(g.delimiter(), Delimiter::Bracket | Delimiter::Brace))
+                        || matches!(&toks[i + 1], TokenTree::Punct(p) if p.as_char() == '$'))
+                    {
+                        BAD_DEF.with(|c| c.set(true));
+                    }
                     out.push(Pt::Tok(toks[i].clone()));
                     i += 1;
                 }
@@ -3459,20 +3468,9 @@ fn bad_matcher<'a>(pat: &'a [Pt], seen: &mut Vec<&'a str>) -> bool {
 }
 
 /// 規則の並び `(matcher) => {transcriber}; ..` (macro_rules! の `{ .. }` の中身のテキスト)
-/// Whether a rule's body has a `$` right before a `[..]` group, in its groups too
-fn dollar_bracket(ts: TokenStream) -> bool {
-    let toks: Vec<TokenTree> = ts.into_iter().collect();
-    toks.iter().enumerate().any(|(k, t)| match t {
-        TokenTree::Punct(p) => p.as_char() == '$' && matches!(toks.get(k + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket),
-        TokenTree::Group(g) => dollar_bracket(g.stream()),
-        _ => false,
-    })
-}
-
 fn parse_rules(inner: &str, edition: u16, external: bool, mut lint_sites: Option<&mut Vec<Option<usize>>>) -> Result<Vec<Rule>, String> {
     let ts = TokenStream::from_str(inner).map_err(|e| format!("1:1: {e}"))?;
     let body: Vec<TokenTree> = ts.into_iter().collect();
-    let meta_expr = inner.contains("${") || inner.contains("$$");
     // (no rule, or one rustc rejects: noted, for the driver to read where it is)
     if body.is_empty() {
         BAD_DEF.with(|c| c.set(true));
@@ -3502,10 +3500,6 @@ fn parse_rules(inner: &str, edition: u16, external: bool, mut lint_sites: Option
         // (`($e:expr +)`: a token after a fragment that rustc does not allow there)
         if let Err(e) = check_follow(&pat, &[], edition >= 2021) {
             bad_follow(e);
-        }
-        // (`$[..]` in the body: macro_def_err places rustc's error)
-        if meta_expr || dollar_bracket(t.stream()) {
-            BAD_DEF.with(|c| c.set(true));
         }
         if let Some(sites) = &mut lint_sites {
             sites.push((!unused::has_compile_error(t.stream())).then(|| m.span().byte_range().start));
@@ -5600,9 +5594,9 @@ fn expand_joined(
     let source_lines = cfg.map_or(&[][..], |cfg| &cfg.source_lines);
     let src_lines = SourceLines { source: src, newlines: std::cell::OnceCell::new() };
     let crate_name = cfg.and_then(|cfg| cfg.crate_name.as_deref());
-    let track_module_path = crate_name.is_some() && (src.contains("module_path") || !pms.is_empty()
+    let track_module_path = crate_name.is_some() && (memchr::memmem::find(src.as_bytes(), b"module_path").is_some() || !pms.is_empty()
         || builtin_reexports.iter().any(|(_, builtin)| *builtin == ReexportedBuiltinMacro::ModulePath));
-    if !src.contains("macro_rules!") && pms.is_empty() && !has_pin_module && source_files.is_empty() && source_lines.is_empty()
+    if memchr::memmem::find(src.as_bytes(), b"macro_rules!").is_none() && pms.is_empty() && !has_pin_module && source_files.is_empty() && source_lines.is_empty()
         && !track_module_path
     {
         return Ok((None, true));
@@ -5655,7 +5649,7 @@ fn expand_joined(
     }
     origins.track_file = !source_files.is_empty();
     origins.track_module_path = track_module_path;
-    let resolve_columns = resolve_columns && (src.contains("column") || !pms.is_empty());
+    let resolve_columns = resolve_columns && (memchr::memmem::find(src.as_bytes(), b"column").is_some() || !pms.is_empty());
     if resolve_columns && origins.spans.is_none() {
         origins.spans = Some(MacroSpans::new(edition));
     }
@@ -5707,7 +5701,7 @@ fn expand_joined(
     // (and so are the macros of a `#[macro_use] mod m { .. }`: srcmap appends a file's modules at its end, keeping
     //  that attribute, so `#[macro_use] mod macros;` at the top of lib.rs puts libc's `cfg_if!` below its uses)
     let mut has_macro_use_extern = false;
-    if text.contains("macro_use") {
+    if memchr::memmem::find(text.as_bytes(), b"macro_use").is_some() {
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
         let (close, _) = brackets(b, &toks);
@@ -5762,7 +5756,7 @@ fn expand_joined(
     // (one more round than the limit: the last one only finds that nothing is left to expand)
     for round in 0..=depth_limit {
         // (definitions an expansion produced: `macro_rules! foo { () => { macro_rules! bar { .. } } }`)
-        if round > 0 && text.contains("macro_rules") {
+        if round > 0 && memchr::memmem::find(text.as_bytes(), b"macro_rules").is_some() {
             if module_discovery_marker
                 .and_then(|marker| text.rsplit_once(marker))
                 .is_some_and(|(_, emitted)| emitted.contains("macro_rules"))
@@ -5790,7 +5784,7 @@ fn expand_joined(
         if pm_done && !may_have_std_aliases {
             may_have_std_aliases = may_use_std_macro_alias(&text);
         }
-        if pm_done && text.contains("macro_rules") {
+        if pm_done && memchr::memmem::find(text.as_bytes(), b"macro_rules").is_some() {
             origins.rename_forwarded(&mut text, src, crate_module);
             let lint_location = |at| lint_at(&origins, at);
             exported.extend(collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases,
@@ -6107,6 +6101,10 @@ fn expand_joined(
                 }
             }
             let ge = close[i + 2];
+            // The expression guard and replacement both need the containing
+            // scope. Scanning back to the opening brace can cross a large body.
+            let item_position = std::cell::OnceCell::new();
+            let in_items = || *item_position.get_or_init(|| depth[i] == 0 || item_scope(b, &toks, &close, &depth, i));
             // (`line:col` of the call, for an error: counted only then, as it reads the text up to the call)
             let at = toks[i].1;
             let pos = || {
@@ -6224,7 +6222,7 @@ fn expand_joined(
                             if !r.external && sym(ge, b')') && i > 0
                                 && (sym(i - 1, b'=') || i > 1 && sym(i - 2, b'=') && sym(i - 1, b'>')
                                     || sym(ge + 1, b'}') && matches!(tk(i - 1), b"{" | b";" | b"}")
-                                    && depth[i] != 0 && !item_scope(b, &toks, &close, &depth, i))
+                                    && !in_items())
                             {
                                 let error = match r.body.as_slice() {
                                     [] => Some((None, "macro expansion ends with an incomplete expression")),
@@ -6233,7 +6231,7 @@ fn expand_joined(
                                     [Pt::Tok(TokenTree::Ident(name)), ..] if name == "struct" || name == "enum" || name == "let" =>
                                         Some((Some(name.span()), "expected expression, found keyword")),
                                     [.., Pt::Tok(TokenTree::Punct(p))] if p.as_char() == ';'
-                                        && !text.contains("semicolon_in_expressions_from_macros") && !text.contains("allow(future_incompatible") =>
+                                        && memchr::memmem::find(text.as_bytes(), b"semicolon_in_expressions_from_macros").is_none() && memchr::memmem::find(text.as_bytes(), b"allow(future_incompatible").is_none() =>
                                         Some((Some(p.span()), "trailing semicolon in macro used in expression position")),
                                     _ => None,
                                 };
@@ -6304,7 +6302,7 @@ fn expand_joined(
                 ps -= 3;
             }
             // (`const N: i32 = pm::sum!() * 3;`: after `=` from the path's start)
-            let top = (depth[i] == 0 || item_scope(b, &toks, &close, &depth, i)) && !(ps > 0 && sym(ps - 1, b'='));
+            let top = in_items() && !(ps > 0 && sym(ps - 1, b'='));
             // (a call in statement position: the items it expands to are items of the enclosing block, not
             // of the `({ .. })` around the rest: `fn main() { m!(); S }` with `struct S;` from m)
             let stmt_pos = ps == 0 || sym(ps - 1, b';') || sym(ps - 1, b'{') || sym(ps - 1, b'}');
@@ -6730,7 +6728,7 @@ struct ProcEdit<'a> {
 impl ExpansionOrigins {
     fn names_builtin(&self, text: &str) -> bool {
         text.contains("stringify") || text.contains("assert") || self.track_file && text.contains("file")
-            || self.track_module_path && text.contains("module_path")
+            || self.track_module_path && memchr::memmem::find(text.as_bytes(), b"module_path").is_some()
     }
 
     fn scoped_name<'a>(&'a self, original: &'a str, at: usize) -> &'a str {
@@ -6757,7 +6755,7 @@ impl ExpansionOrigins {
 
     fn rename_forwarded(&mut self, text: &mut String, src: &str, crate_module: Option<&str>) {
         // The transcriber can supply the definition's name through a metavariable.
-        if text.contains("macro_rules") && self.names_builtin(text) {
+        if memchr::memmem::find(text.as_bytes(), b"macro_rules").is_some() && self.names_builtin(text) {
             if let Some(joined) = join_macro_rules_bang(text) { *text = joined; }
             if let Some(renamed) = rename_shadowed_macros(text, self, Some(src), crate_module) { *text = renamed; }
         }
@@ -7024,7 +7022,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
     let joined = join_macro_rules_bang(src);
     let src = joined.as_deref().unwrap_or(src);
     let _opaque = OpaqueScope::new(src);
-    if !src.contains("macro_rules!") {
+    if memchr::memmem::find(src.as_bytes(), b"macro_rules!").is_none() {
         return Ok(None);
     }
     // (macro names two textual scopes define, as expand_cfg renames them)
@@ -7126,7 +7124,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
     let mut deep: Option<(String, usize)> = None;
     let mut exported = Vec::new();
     for round in 0..=depth_limit {
-        if round > 0 && text.contains("macro_rules") {
+        if round > 0 && memchr::memmem::find(text.as_bytes(), b"macro_rules").is_some() {
             origins.rename_forwarded(&mut text, src, None);
             let may_have_std_aliases = may_use_std_macro_alias(&text);
             exported.extend(collect_defs(&mut text, &mut macros, None, None, may_have_std_aliases, &|_| (2021, false, None), None, None, None,

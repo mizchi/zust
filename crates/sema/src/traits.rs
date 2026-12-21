@@ -2448,6 +2448,33 @@ impl TraitDb {
         self.select_in(p, t, tr, args, false)
     }
 
+    /// The impl a ground goal `t: tr<args..>` selects by its head alone: exactly one impl's self type and trait
+    /// arguments match, whose where clauses the caller has proved another way (a closure returning a nonsuspending
+    /// async block, whose `Fut: Send` the solver alone leaves undecided: infer_bound_args_for_nonsuspending_callable)
+    pub fn select_by_head(&self, p: &Program, t: Ty, tr: &str, args: &[Ty]) -> Option<(&Clause, Vec<Option<Ty>>)> {
+        if !ground(p, t, 0) || args.iter().any(|&x| !ground(p, x, 0)) {
+            return None;
+        }
+        let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
+        let mut found = None;
+        for c in self.clauses.get(tr)? {
+            let mut sol: Vec<Option<Ty>> = vec![None; c.n];
+            let (Some(st), Some(ha)) = (c.self_ty, c.args.as_ref()) else { return None };
+            if !mtch(p, st, t, &mut sol, false, 0) || ha.len() != args.len()
+                || !ha.iter().zip(args).all(|(&h, &g)| mtch(p, h, g, &mut sol, false, 0))
+            {
+                continue;
+            }
+            // (or one not exact only by a std bound's bindings, `Fut: Future<Output = Res>`, which the proof read)
+            if found.is_some() || !(c.exact || c.loose) || !c.where_ok {
+                return None;
+            }
+            cx.infer_projection_parameters(c, &mut sol);
+            found = Some((c, sol));
+        }
+        found
+    }
+
     /// Select an impl under a type parameter's written bounds.
     pub fn select_rigid(&self, p: &Program, t: Ty, tr: &str, args: &[Ty]) -> Option<(&Clause, Vec<Option<Ty>>)> {
         self.select_in(p, t, tr, Some(args), true)
