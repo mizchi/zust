@@ -1284,17 +1284,41 @@ enum PathCheck {
     Template(String, proc_macro2::Span, &'static str),
 }
 
+fn fragment<'a>(pat: &'a [Pt], name: &str) -> Option<&'a str> {
+    pat.iter().find_map(|part| match part {
+        Pt::Var(n, kind, _) if n == name => Some(kind.as_str()),
+        Pt::Group(_, ps, _) | Pt::Rep(ps, _, _, _) => fragment(ps, name),
+        _ => None,
+    })
+}
+
+/// Inspect the selected rule only. Attributes on macro definitions produced
+/// by it disappear before the ordinary item gate can see them.
+fn nested_macro_gate(body: &[Pt], src: &str) -> Option<(proc_macro2::Span, &'static str)> {
+    for parts in body.windows(4) {
+        let [Pt::Tok(TokenTree::Punct(hash)), Pt::Group(Delimiter::Bracket, attr, span),
+             Pt::Tok(TokenTree::Ident(kind)), Pt::Tok(TokenTree::Punct(bang))] = parts else { continue };
+        if hash.as_char() != '#' || kind != "macro_rules" || bang.as_char() != '!' { continue; }
+        let Some(Pt::Tok(TokenTree::Ident(name))) = attr.first() else { continue };
+        let (feature, message) = if name == "allow_internal_unsafe" {
+            ("allow_internal_unsafe", "the `allow_internal_unsafe` attribute side-steps the `unsafe_code` lint")
+        } else if name == "allow_internal_unstable" {
+            ("allow_internal_unstable", "the `allow_internal_unstable` attribute side-steps feature gating and stability checks")
+        } else { continue };
+        if !crate::cfg::leading_inner_attrs(src).iter().any(|(_, attr)| {
+            attr.trim().strip_prefix("feature").and_then(|s| s.trim().strip_prefix('('))
+                .and_then(|s| s.strip_suffix(')')).is_some_and(|s| s.split(',').any(|s| s.trim() == feature))
+        }) {
+            return Some((*span, message));
+        }
+    }
+    None
+}
+
 /// A path fragment keeps its parsed generic arguments. In a use tree, a visibility
 /// restriction or an attribute name, those arguments are invalid even if expanding
 /// the macro to text would leave a usable prefix of the path.
 fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_macro2::Span, bool, &'static str)> {
-    fn fragment<'a>(pat: &'a [Pt], name: &str) -> Option<&'a str> {
-        pat.iter().find_map(|part| match part {
-            Pt::Var(n, kind, _) if n == name => Some(kind.as_str()),
-            Pt::Group(_, ps, _) | Pt::Rep(ps, _, _, _) => fragment(ps, name),
-            _ => None,
-        })
-    }
     // An unselected optional arm has no occurrence in the expansion.
     // Nested repetitions can contain several empty captures.
     fn present(bind: &Bind) -> bool {
@@ -1320,7 +1344,7 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
             Bind::Many(children) => children.iter().find_map(generic),
         }
     }
-    fn walk(body: &[Pt], attr: bool, cfg_attrs: bool, pat: &[Pt], checks: &mut Vec<PathCheck>) {
+    fn walk(body: &[Pt], attr: bool, cfg_attrs: bool, variants: bool, pat: &[Pt], checks: &mut Vec<PathCheck>) {
         let word = |i, w: &str| matches!(body.get(i), Some(Pt::Tok(TokenTree::Ident(id))) if id == w);
         let punct = |i, c| matches!(body.get(i), Some(Pt::Tok(TokenTree::Punct(p))) if p.as_char() == c);
         for (i, part) in body.iter().enumerate() {
@@ -1330,12 +1354,30 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
                     if i > 0 && punct(i - 1, '!') { continue; }
                     let is_attr = *d == Delimiter::Bracket && i > 0 && punct(i - 1, '#');
                     let cfg_attr = attr && i == 1 && word(0, "cfg_attr");
-                    walk(ps, is_attr, cfg_attr, pat, checks);
+                    let enum_body = *d == Delimiter::Brace && i >= 2 && word(i - 2, "enum");
+                    walk(ps, is_attr, cfg_attr, enum_body, pat, checks);
                 }
                 Pt::Rep(ps, ..) => {
-                    walk(ps, attr, cfg_attrs, pat, checks);
+                    let variant = variants && (i == 0 || punct(i - 1, ',') || matches!(body.get(i - 1), Some(Pt::Var(..))));
+                    walk(ps, attr, cfg_attrs, variant, pat, checks);
                 }
                 Pt::Var(n, _, span) => {
+                    // These positions require a token, not an opaque parsed
+                    // fragment whose printed text happens to look like one.
+                    let field = i > 0 && punct(i - 1, '.') && (i == 1 || !punct(i - 2, '.'));
+                    let block = i > 0 && word(i - 1, "unsafe");
+                    let variant = variants && (i == 0 || punct(i - 1, ','));
+                    if field || block || variant {
+                        let issue = match fragment(pat, n) {
+                            Some("expr" | "expr_2021" | "literal") if field => Some("unexpected token: metavariable after `.`"),
+                            Some("block") if block => Some("cannot use a `block` macro fragment here"),
+                            Some("ty" | "expr" | "path") if variant => Some("expected identifier, found metavariable"),
+                            _ => None,
+                        };
+                        if let Some(msg) = issue {
+                            checks.push(PathCheck::Template(n.clone(), *span, msg));
+                        }
+                    }
                     let use_path = i > 0 && word(i - 1, "use");
                     let visibility = i == 1 && word(0, "in");
                     let attribute = attr && i == 0 || cfg_attrs && i > 0 && punct(i - 1, ',');
@@ -1368,7 +1410,7 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
     // Classify each occurrence once per rule. Only the path arguments vary between calls.
     let checks = rule.path_checks.get_or_init(|| {
         let mut out = Vec::new();
-        walk(&rule.body, false, false, &rule.pat, &mut out);
+        walk(&rule.body, false, false, false, &rule.pat, &mut out);
         out
     });
     checks.iter().find_map(|check| match check {
@@ -5620,6 +5662,7 @@ fn expand_joined(
     // (where the tokens of local macros' expansions are in the source: asked for again for a check's errors)
     let track_locations = origins.spans.as_ref().is_some_and(MacroSpans::tracks_locations);
     let lines = track_locations.then(|| LineIndex::new(src));
+    let gated_macros = src.contains("allow_internal_");
     let mut text = rename_shadowed_macros(src, &mut origins, None, crate_module).unwrap_or_else(|| src.to_string());
     let mut macros = MacroRules::default();
     let mut local_macros = LocalMacros::default();
@@ -6150,6 +6193,30 @@ fn expand_joined(
                                     (l as u32, c as u32)
                                 });
                                 return Err(format!("{line}:{}: {msg}", col + 1));
+                            }
+                            if gated_macros && !r.external && let Some((span, msg)) = nested_macro_gate(&r.body, src) {
+                                let (line, col) = span_start(span).and_then(template_location).unwrap_or_else(|| {
+                                    let (line, col) = pos();
+                                    (line as u32, col as u32)
+                                });
+                                return Err(format!("{line}:{}: {msg} (E0658)", col + 1));
+                            }
+                            if !r.external && let [Pt::Var(name, _, span)] = r.body.as_slice() {
+                                let diagnostic = if matches!(binds.get(name), Some(Bind::Many(_))) {
+                                    Some(format!("variable `{name}` is still repeating at this depth"))
+                                } else if matches!(fragment(&r.pat, name), Some("expr" | "expr_2021"))
+                                    && i > 0 && matches!(tk(i - 1), b"{" | b";" | b"}")
+                                    && item_scope(b, &toks, &close, &depth, i)
+                                {
+                                    Some("macro expansion ignores `expr` metavariable in item context".to_owned())
+                                } else { None };
+                                if let Some(msg) = diagnostic {
+                                    let (line, col) = span_start(*span).and_then(template_location).unwrap_or_else(|| {
+                                        let (line, col) = pos();
+                                        (line as u32, col as u32)
+                                    });
+                                    return Err(format!("{line}:{}: {msg}", col + 1));
+                                }
                             }
                             // A parenthesized invocation at the end of a block
                             // or directly after `=` must supply an expression.
