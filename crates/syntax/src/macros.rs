@@ -6353,11 +6353,12 @@ fn expand_joined(
                                 }
                                 // A captured expression keeps its own context. A literal
                                 // name in a module-level macro cannot see the caller's let.
-                                if r.pat.is_empty() && i != 0 && tk(i - 1) != b"let"
+                                if r.pat.is_empty() && i != 0 && !matches!(tk(i - 1), b"let" | b"<" | b":" | b"as" | b"->")
                                     && let Some(n) = template_value(&r.body)
                                 {
                                     let name = n.to_string();
-                                    let local = (1..i).rev().find(|&k| tk(k) == name.as_bytes() && matches!(tk(k - 1), b"let" | b"for"));
+                                    let local = (1..i).rev().find(|&k| tk(k) == name.as_bytes()
+                                        && (tk(k - 1) == b"let" || tk(k - 1) == b"for" && tk(k + 1) == b"in"));
                                     if let Some(k) = local && (k..i).all(|j| depth[j] >= depth[k])
                                         && !(1..toks.len()).any(|j| tk(j) == name.as_bytes()
                                             && matches!(tk(j - 1), b"fn" | b"static" | b"const" | b"struct" | b"use" | b"as"))

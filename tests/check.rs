@@ -13875,6 +13875,7 @@ fn macro_template_names_use_definition_scope() {
         assert!(ds.iter().any(|d| d.line == line && d.msg.contains(message)), "{src} {ds:?}");
     }
     for src in [
+        "trait Marker {} impl Marker for u32 {} macro_rules! ty { () => (u32) } fn main() { let _: ty!() = 1; }",
         "macro_rules! get { ($x:ident) => ($x) } fn main() { let v = 3; let _ = get!(v); }",
         "fn main() { let v = 3; macro_rules! get { () => (v) } let _ = get!(); }",
         "macro_rules! inner { () => (\"text\") } macro_rules! outer { () => (inner!()) } fn main() { format_args!(outer!()); }",
