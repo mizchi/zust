@@ -6731,6 +6731,7 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
         }
         let mut expanded = String::new();
         let mut origins = Vec::new();
+        let mut declaration_lines = Vec::new();
         let mut j = k + 3;
         while j < e {
             // [属性] [pub(..)] static NAME: TYPE = [const] INIT;
@@ -6761,6 +6762,9 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
             if j + 2 >= e || !is_sym(j + 2, b':') {
                 return None;
             }
+            // Keep each generated static on the declaration's line,
+            // including when several are inside one invocation.
+            declaration_lines.push((expanded.len(), toks[j].1));
             let name = text(j + 1, j + 2);
             let t0 = j + 3;
             let mut t1 = t0;
@@ -6827,9 +6831,20 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
         let a = toks[ak].1.max(last);
         out.push_str(&src[last..a]);
         let at = out.len();
-        out.push_str(expanded.replace('\n', " ").as_str());
-        for _ in 0..s[a..end].iter().filter(|&&c| c == b'\n').count() {
-            out.push('\n');
+        let flat = expanded.replace('\n', " ");
+        let (mut generated, mut written) = (0, a);
+        let mut remaining = origins.as_mut_slice();
+        for (offset, start) in declaration_lines.into_iter().chain([(flat.len(), end)]) {
+            out.push_str(&flat[generated..offset]);
+            let split = remaining.partition_point(|(pos, _)| *pos < offset);
+            let (before, after) = remaining.split_at_mut(split);
+            for (pos, _) in before {
+                *pos += out.len() - at - offset;
+            }
+            remaining = after;
+            out.extend(s[written..start].iter().filter(|&&c| c == b'\n').map(|_| '\n'));
+            written = start;
+            generated = offset;
         }
         tok_edits.push((a, end, out.len() - at));
         if let Some(spans) = spans.as_deref() {

@@ -2697,6 +2697,16 @@ impl Session {
                                     return o;
                                 }
                             }
+                            // The summary was parsed from an item moved after the
+                            // crate. Restore the original line, including offsets
+                            // within a multiline declaration.
+                            if let Some((n, detail)) = e.split_once(':')
+                                && let Ok(line) = n.parse::<usize>()
+                                && line >= it.line
+                                && let Some(original) = crate::prep::hoisted_at(&marks, line)
+                            {
+                                return format!("{original}:{detail}");
+                            }
                             e
                         })?
                     }

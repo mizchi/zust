@@ -14487,3 +14487,22 @@ fn uninstantiated_loops_reference_impls_and_constructor_values() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn constant_initializers_and_expansions_point_to_the_original_expression() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, line, msg) in [
+        ("const N:usize=1 && 2;\nconst A:[u8;N]=[];fn main(){}", 1, "mismatched types"),
+        ("const N:(usize,)=5usize << 64;\nconst A:[u8;N.0]=[];fn main(){}", 1, "mismatched types"),
+        ("struct S{\nx:[u8;std::mem::size_of::<S>()]} fn main(){}", 2, "cycle detected"),
+        ("const A:[u8;2]={\n1,2};fn main(){}", 1, "block expression"),
+        ("fn main() {\n    enum E {\n        A = assert_eq!(0, 0),\n    }\n}", 3, "mismatched types"),
+        ("const A:()={\nlet a=[1u8;1<<47];\n};fn main(){}", 2, "allocation limit"),
+        ("extern \"C\"{\nthread_local!{\nstatic X:u32=0;\n}\n}fn main(){}", 3, "incorrect `static`"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    let ds = check("thread_local!{\nstatic A:u32=0;\nstatic B:u32=1;\n}\nfn main(){ A.with(|_|());B.with(|_|()); }");
+    assert!(ds.is_empty(), "{ds:?}");
+}

@@ -195,8 +195,8 @@ pub fn const_int(e: &Expr) -> R<i64> {
                 "+" => a.wrapping_add(b),
                 "-" => a.wrapping_sub(b),
                 "*" => a.wrapping_mul(b),
-                "/" if b != 0 => a / b,
-                "%" if b != 0 => a % b,
+                "/" if b != 0 => a.wrapping_div(b),
+                "%" if b != 0 => a.wrapping_rem(b),
                 "<<" => a.wrapping_shl(b as u32),
                 ">>" => a.wrapping_shr(b as u32),
                 "|" => a | b,
@@ -5532,6 +5532,19 @@ fn const_local_borrow_err(item: &Item) -> Option<String> {
         ItemKind::Static(_, _, t, e) => (e, "static", Some(t)),
         _ => return None,
     };
+    // A repeated numeric value consumes storage. Report lengths
+    // outside the concrete array representation at the initializer,
+    // before trying to materialize the constant.
+    if let Expr::Block(_, _, block) = e {
+        for stmt in &block.stmts {
+            if let Stmt::Let(_, _, Some(Expr::Repeat(value, count)), _, pos) = stmt
+                && matches!(&**value, Expr::Lit(text, _) if text.starts_with(|c: char| c.is_ascii_digit()))
+                && let Ok(n) = const_int(count) && n >= i64::from(crate::types::CONST_LEN_BASE)
+            {
+                return Some(format!("\u{3}{}\u{3}array length exceeds the compiler's allocation limit (E0080)", pos.line));
+            }
+        }
+    }
     if matches!(ty, Some(PTy::Array(..))) && let Expr::Macro(p, _, _) = e
         && p.segs.last().is_some_and(|s| s.name == "vec")
     {
@@ -7024,6 +7037,20 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
         Some(_) => item.init_text.clone(),
     };
     let declared = tysyn(t, owner.map(|o| &o.self_ty))?;
+    // Reject an invalid initializer before another declaration
+    // tries to evaluate the constant as an array length.
+    if let ItemKind::Const(_, _, Some(Expr::Binary(op, left, right, span))) = &item.kind {
+        let message = match op.as_str() {
+            "&&" | "||" if lit_discr(left) || lit_discr(right) => Some("expected `bool`, found number"),
+            "<<" | ">>" | "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^"
+                if matches!(declared, TySyn::Tuple(_)) && lit_discr(left) && lit_discr(right) =>
+                    Some("expected tuple, found number"),
+            _ => None,
+        };
+        if let Some(message) = message {
+            return Err(format!("{}:{}: mismatched types: {message} (E0308)", span.at.line, span.at.col + 1));
+        }
+    }
     // A Self constructor denotes the impl's instantiation even when a
     // different instantiation of the same ADT is expected.
     if let Some(ow) = owner && let TySyn::App(base, args) = &ow.self_ty
@@ -7276,6 +7303,11 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
                 (VariantKind::Struct, fs)
             }
         };
+        if let Some(Expr::Macro(path, _, _)) = d
+            && path.segs.last().is_some_and(|s| matches!(s.name.as_str(), "assert" | "assert_eq" | "assert_ne" | "println" | "print" | "eprintln" | "eprint"))
+        {
+            return Err(format!("{}:{}: mismatched types: expected integer discriminant, found `()` (E0308)", path.pos.line, path.pos.col + 1));
+        }
         // Projecting a literal from a tuple of literals and capture-free
         // closures need not call the closures. Do not skip other computations.
         let d = d.as_ref().map(|e| {
@@ -7367,6 +7399,20 @@ fn summarize_struct(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, fi
             Fields::Tuple(v) => v.iter().collect(),
             Fields::Unit => vec![],
         };
+        // A direct size_of query creates a layout cycle through
+        // the array length. Point at the query, before layout walks the
+        // dependency as though the struct were held by value.
+        for ty in &tys {
+            if let PTy::Array(_, len) = ty && let Expr::Call(callee, args) = &**len && args.is_empty()
+                && let Expr::Path(None, p) = &**callee
+                && let [root, mem, query] = p.segs.as_slice()
+                && matches!(root.name.as_str(), "core" | "std") && mem.name == "mem" && query.name == "size_of"
+                && let [crate::parse::GArg::Ty(PTy::Path(None, target))] = query.args.as_slice()
+                && matches!(target.segs.as_slice(), [name] if name.name == *sn || name.name == "Self")
+            {
+                return Err(format!("{}:{}: cycle detected when evaluating type-level constant (E0391)", p.pos.line, p.pos.col + 1));
+            }
+        }
         if union && matches!(fields, Fields::Tuple(_)) {
             return err("tuple unions are not allowed");
         }

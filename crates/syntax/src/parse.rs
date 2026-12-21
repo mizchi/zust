@@ -4288,7 +4288,16 @@ impl Parser<'_> {
                 spos.push((stmts.len() as u32, self.pos()));
             }
             if !(self.is_ident("let") && self.peek_is(1, "(")) {
-                stmts.push(self.stmt()?);
+                let statement = self.stmt().map_err(|error| {
+                    if stmts.is_empty() && self.is_punct(",") && error.starts_with(&format!("{}:", self.pos().line))
+                        && error.contains("expected `;`") && !self.fragment
+                    {
+                        let start = &self.toks[open];
+                        return format!("{}:{}: this is a block expression, not an array", start.line, start.col + 1);
+                    }
+                    error
+                })?;
+                stmts.push(statement);
                 continue;
             }
             let st = self.stmt()?;
