@@ -50,6 +50,11 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
             || input.starts_with("expect") || input.starts_with("ignore") || input.starts_with("should_panic")
             || input.starts_with("rustc_") || input.starts_with("core::prelude") || input.starts_with("std::prelude")
             || input.starts_with('/') || input.starts_with("cfg_attr")
+            || input.starts_with("deprecated") || input.starts_with("link(") || input.starts_with("crate_type")
+            || input.starts_with("inline") && input.split_once(']').is_some_and(|(_, tail)| {
+                let tail = tail.trim_start();
+                tail.starts_with("struct") || tail.starts_with("enum") || tail.starts_with("union")
+            })
     }) {
         return true;
     }
@@ -57,6 +62,20 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
         .any(|i| i == 0 || !b[i - 1].is_ascii_alphanumeric()) || memchr::memmem::find_iter(b, b"dyn").any(|i| {
             src[i + 3..].trim_start().starts_with(['=', ':', ';', '(', '{', '<', ',', ')', '}'])
         })) {
+        return true;
+    }
+    if has(b"extern") && has(b"type ") || has(b"const _") && (has(b"trait ") || has(b"impl "))
+        || memchr::memmem::find_iter(b, b"trait ").any(|i| {
+            let body = &src[i + 6..];
+            let Some((_, rest)) = body.split_once('{') else { return false };
+            let start = rest.trim_start();
+            let field = start.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
+            field.len() != start.len() && field.trim_start().starts_with(':')
+        })
+    {
+        return true;
+    }
+    if has(b"enum ") && (after(b"_", ",") || after(b"_", "{")) {
         return true;
     }
     if edition >= 2024 && memchr::memmem::find_iter(b, b"gen").any(|at| {
@@ -89,6 +108,9 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
         return Some(format!("{line}:1: missing documentation for the crate"));
     }
     let mut close = None;
+    let mut bodies = Vec::new();
+    let inspect_groups = src.contains("extern") || src.contains("enum ") || src.contains("trait ") || src.contains("impl ");
+    let features = std::cell::OnceCell::new();
     let mut i = 0;
     while i < tokens.len() {
         let k = i;
@@ -109,6 +131,30 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
             i = ends[k].saturating_add(1);
             if name == "[" && (prev == "#" || prev == "!" && before == "#") && i <= tokens.len() {
                 let input = &src[tokens[k].2..tokens[ends[k]].1];
+                let attr = word(k + 1);
+                let issue = |at: usize, msg: &str| {
+                    let line = src[..tokens[at].1].matches('\n').count() + 1;
+                    Some(format!("{line}:1: {msg}"))
+                };
+                if attr == "inline" && matches!(word(i), "struct" | "enum" | "union") {
+                    return issue(k, &format!("the `inline` attribute cannot be used on {}s", word(i)));
+                }
+                if matches!(attr, "deprecated" | "link") && word(k + 2) == "(" {
+                    let mut j = k + 3;
+                    while j + 3 < ends[k] {
+                        if matches!(word(j), "(" | "{" | "[") { j = ends[j] + 1; continue; }
+                        if word(j) == "=" && tokens[j + 1].0 == 2 && tokens[j + 2].0 == 0 && word(j + 3) == "=" {
+                            return issue(j + 1, "attribute items not separated with `,`");
+                        }
+                        j += 1;
+                    }
+                }
+                if matches!(attr, "crate_type" | "crate_name") && word(k + 2) == "="
+                    && word(k + 4) == "!" && word(i) == "macro_rules" && word(i + 2) == word(k + 3)
+                    && !src[..tokens[k].1].contains("macro_rules")
+                {
+                    return issue(k, &format!("cannot find macro `{}` in this scope", word(k + 3)));
+                }
                 // A macro definition is gone by the time gated_attr checks other items.
                 if word(i) == "macro_rules" && word(k + 1).starts_with("rustc_") && !src.contains("rustc_attrs") {
                     let line = src[..tokens[k].1].matches('\n').count() + 1;
@@ -134,6 +180,39 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
             let col = pos - src[..pos].rfind('\n').map_or(0, |p| p + 1) + 1;
             Some(format!("{line}:{col}: {msg}"))
         };
+        if inspect_groups && name == "{" {
+            let owner = if prev == "extern" || before == "extern" && tokens[k - 1].0 == 2 {
+                "extern"
+            } else {
+                (0..k).rev().take_while(|&j| !matches!(word(j), "{" | "}" | ";" | "="))
+                    .map(word).find(|w| matches!(*w, "impl" | "trait" | "enum" | "fn")).unwrap_or("")
+            };
+            bodies.push(owner);
+        } else if inspect_groups && name == "}" {
+            bodies.pop();
+        }
+        if tokens[k].0 == 0 && next == ":" && word(k + 2) != ":" && prev == "{"
+            && bodies.last() == Some(&"trait")
+        {
+            return error("fields are not allowed in trait definitions");
+        }
+        if name == "type" && bodies.last() == Some(&"extern") {
+            if word(k + 2) == "=" {
+                return error("incorrect `type` inside `extern` block");
+            }
+            if !features.get_or_init(|| super::enabled_features(src)).iter().any(|x| x == "extern_types") {
+                return error("extern types are experimental (E0658)");
+            }
+        }
+        if name == "_" && prev == "const" && next == ":" && matches!(bodies.last(), Some(&"impl" | &"trait")) {
+            return error("`const` items in this context need a name");
+        }
+        if name == "_" && matches!(prev, "{" | ",") && matches!(next, "=" | "," | "}" | "{" | "(")
+            && bodies.last() == Some(&"enum")
+            && !features.get_or_init(|| super::enabled_features(src)).iter().any(|x| x == "unnamed_enum_variants")
+        {
+            return error("unnamed enum variants are experimental (E0658)");
+        }
         // The byte lexer can include the UTF-8 signature in the first token.
         let ident = if pos == 0 { name.trim_start_matches('\u{feff}') } else { name };
         if tokens[k].0 == 0 && !ident.is_ascii() && let Some(ch) = crate::parse::invalid_identifier_char(ident) {

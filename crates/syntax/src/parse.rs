@@ -4154,6 +4154,12 @@ impl Parser<'_> {
     fn block_inner(&mut self) -> R<Block> {
         let open = self.i;
         self.expect_open("{")?;
+        if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) && self.peek_is(1, ":")
+            && !self.peek_is(2, ":") && !self.fragment
+        {
+            let start = &self.toks[open];
+            return Err(format!("{}:{}: struct literal body without path", start.line, start.col + 1));
+        }
         self.fragment_inner_attrs()?;
         let mut stmts = Vec::new();
         // (the statements' starts, kept only for a block with a statement whose expression has no position of its own:
@@ -4200,7 +4206,11 @@ impl Parser<'_> {
                 spos.push((stmts.len() as u32, self.pos()));
             }
             if !(self.is_ident("let") && self.peek_is(1, "(")) {
-                stmts.push(self.stmt()?);
+                let statement = self.stmt()?;
+                if let Stmt::Item(Item { kind: ItemKind::Fn(_, None), line, col, .. }) = &statement && !self.fragment {
+                    return Err(format!("{line}:{}: free function without a body", col + 1));
+                }
+                stmts.push(statement);
                 continue;
             }
             let st = self.stmt()?;

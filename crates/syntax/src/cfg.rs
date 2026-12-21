@@ -2105,6 +2105,28 @@ pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String
     if !src.contains("cfg") {
         return None;
     }
+    // Parse the boundary of an attributed expression before removing disabled
+    // statements. A call without a semicolon cannot precede an outer attribute.
+    if src.contains("#[cfg") && src.match_indices("#[").any(|(i, _)| {
+        let prev = src[..i].trim_end();
+        prev.ends_with(')') || prev.lines().next_back().is_some_and(|line| line.contains("//"))
+    }) {
+        let tokens = crate::lexer::tokenize(src.as_bytes());
+        let word = |k: usize| tokens.get(k).map_or("", |&(_, a, b)| &src[a..b]);
+        let mut quoted = 0;
+        for (k, &(_, start, _)) in tokens.iter().enumerate() {
+            match word(k) {
+                "(" | "{" | "[" if quoted > 0 || k > 0 && word(k - 1) == "!"
+                    || k >= 3 && word(k - 3) == "macro_rules" && word(k - 2) == "!" => quoted += 1,
+                ")" | "}" | "]" if quoted > 0 => quoted -= 1,
+                ")" if quoted == 0 && word(k + 1) == "#" && word(k + 2) == "[" => {
+                    let line = src[..start].matches('\n').count() + 1;
+                    return Some(format!("{line}:1: expected `;`, found `#`"));
+                }
+                _ => {}
+            }
+        }
+    }
     let b = src.as_bytes();
     let mut at = 0;
     let crate_off = if src.contains("#!") { crate_cfg_off(src, c) } else { None };
