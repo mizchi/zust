@@ -22366,29 +22366,21 @@ impl Session {
         any.then_some(k)
     }
 
-    /// 関数かインスタンスのキー (インスタンスは元の関数のキー + 型引数)
-    fn key_of(&self, a: &Analysis, insts: &Mutex<Insts>, id: u32) -> Key {
-        self.key_of_for(a, insts, id, None).0
-    }
-
-    /// Return both build and check keys when a check supplies its body memo.
-    fn key_of_for(&self, a: &Analysis, insts: &Mutex<Insts>, id: u32, checked: Option<&mut FxMap<(usize, bool), (Key, Key)>>) -> (Key, Key) {
+    /// Share the prefix for instances of the same body with the same
+    /// visible dependency set. The memo belongs to one build or check.
+    /// A closure or an open dependency set (None) differs from an empty
+    /// closed set. Instance arguments and calling mode are hashed below.
+    fn key_of_for(
+        &self, a: &Analysis, insts: &Mutex<Insts>, id: u32, check: bool,
+        memo: &mut FxMap<(usize, Option<Vec<bool>>), (Key, Key)>,
+    ) -> (Key, Key) {
         let g = insts.lock().unwrap();
         let body = g.body_of(id) as usize;
         let closed = a.closed_univ(&*g, id);
-        // In a single crate, the universe is either absent or empty.
-        // Instances of one body share the two prefix keys in each case.
-        // Keep this memo local to one check and hash every instance's
-        // own type arguments below.
-        let (k, kc) = if let Some(memo) = checked {
-            let keys = || self.fn_key_r(a, body, closed.as_deref(), true);
-            if a.dep_ranges.is_empty() && g.get(id).is_some() {
-                *memo.entry((body, closed.is_some())).or_insert_with(keys)
-            } else {
-                keys()
-            }
+        let (k, kc) = if g.get(id).is_some() {
+            *memo.entry((body, closed)).or_insert_with_key(|(_, deps)| self.fn_key_r(a, body, deps.as_deref(), check))
         } else {
-            self.fn_key_r(a, body, closed.as_deref(), false)
+            self.fn_key_r(a, body, closed.as_deref(), check)
         };
         match g.get(id) {
             None => (k, kc),
@@ -27789,7 +27781,7 @@ impl Session {
                             }
                         }
                     }
-                    let (k, kc) = self.key_of_for(&a, &insts, id, Some(&mut checked_keys));
+                    let (k, kc) = self.key_of_for(&a, &insts, id, true, &mut checked_keys);
                     let kc = kc ^ CHECK_SALT;
                     n_keys += 1;
                     // (キャッシュにあれば検査済み: 読み戻すと要求していたインスタンスも要求し直す)

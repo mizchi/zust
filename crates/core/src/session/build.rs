@@ -233,6 +233,7 @@ impl Session {
             graph.unnamed_roots = static_roots.iter().copied().collect();
         }
         let mut wave = user_live.clone();
+        let mut body_keys = FxMap::default();
         // (the groups of fns referred to whose fns are all live: a body that refers to one again adds none of them. The
         // traits bench's waves of instances of a few generic bodies collected each group's fns once per instance, and
         // took them off the stack as live. Which fns are added, and in which order, is as before: a fn that is live is
@@ -265,7 +266,7 @@ impl Session {
                 if blobs.contains_key(&id) || keys.contains_key(&id) {
                     continue;
                 }
-                let k = self.key_of(a, &insts, id);
+                let k = self.key_of_for(a, &insts, id, false, &mut body_keys).0;
                 keys.insert(id, k);
                 // (a fn with locations written into it is not used if its item's start line has changed)
                 let lb = {
