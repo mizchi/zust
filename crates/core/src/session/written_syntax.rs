@@ -27,7 +27,7 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
         before.ends_with(previous) || before.ends_with("*/")
     });
     if edition >= 2021 && has(b"...") || has(b"Fn") && (has(b"Fn<") || has(b"FnMut<") || has(b"FnOnce<"))
-        || attrs && edition >= 2018 && has(b"trait ") && has(b"#[allow")
+        || attrs && edition >= 2018 && has(b"trait ") && after(b"#[", "(")
     {
         return true;
     }
