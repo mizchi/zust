@@ -3275,6 +3275,14 @@ impl Inf<'_> {
                             self.path_values.insert(v, path);
                         }
                     }
+                    // (the item of an iterator the generic body writes, found before the pattern binds its names, which
+                    // may shadow the iterator's: `let mut i = i.peekable();`)
+                    let let_item = match init {
+                        Some(init) if written.is_none() && self.gen_root.is_some() && self.clo_depth == 0 && ann_ty.is_none() => {
+                            self.let_iterator_item(pat, init)
+                        }
+                        _ => None,
+                    };
                     let bindings_start = self.scopes.last().unwrap().len();
                     match pat {
                         // (`let ref x = e;` binds a reference to e's value: as a pattern)
@@ -3296,10 +3304,8 @@ impl Inf<'_> {
                     }
                     if let Some(written) = written {
                         self.written_pattern_bindings(pat, written, bindings_start);
-                    } else if self.gen_root.is_some() && self.clo_depth == 0 && ann_ty.is_none()
-                        && let Some(init) = init
-                    {
-                        self.written_let_items(pat, init, bindings_start);
+                    } else if let Some(item) = let_item {
+                        self.written_let_items(pat, item, bindings_start);
                     }
                 }
                 Stmt::Expr(e, semi) => {
@@ -4966,11 +4972,12 @@ impl Inf<'_> {
             Expr::Let(p, x) => {
                 let sv = self.expr(x);
                 let start = self.scopes.last().map_or(0, Vec::len);
-                self.pat(p, sv, None);
                 // (`while let Some(a) = i.next()` of `i: I` with `I: Iterator`: a is an `I::Item`, whose bounds choose
-                // `a.clone()`)
-                if self.gen_root.is_some() && self.clo_depth == 0 {
-                    self.written_let_items(p, x, start);
+                // `a.clone()`; found before the pattern binds, which may shadow i)
+                let item = if self.gen_root.is_some() && self.clo_depth == 0 { self.let_iterator_item(p, x) } else { None };
+                self.pat(p, sv, None);
+                if let Some(item) = item {
+                    self.written_let_items(p, item, start);
                 }
                 self.known(Ty::Bool)
             }
@@ -8249,21 +8256,27 @@ impl Inf<'_> {
     /// The written types of the bindings of a `let` (or an `if let` / `while let`) whose value the generic body takes
     /// from an iterator (gen_iter_item): `a` of `let Some(a) = i.next() else { .. }` is an `I::Item`, and `it` of `let
     /// mut it = i.peekable();` an iterator of them
-    fn written_let_items(&mut self, pat: &Pat, init: &Expr, start: usize) {
+    /// The item that a `let` of pattern pat binds from init (written_let_items): the payload of `Some(a)` matched
+    /// against `i.next()`, or an iterator built from i (`let mut it = i.peekable();`). Found before the pattern binds
+    /// its names, which may shadow the iterator's
+    fn let_iterator_item(&self, pat: &Pat, init: &Expr) -> Option<(Ty, bool)> {
         match (pat, crate::program::strip_parens(init)) {
             (Pat::TupleStruct(path, items), init)
                 if path.segs.last().is_some_and(|segment| segment.name == "Some") && items.len() == 1 =>
             {
-                if let Some(iterator) = item_call(self.prog, init)
-                    && let Some((item, false)) = self.gen_iter_item(iterator, 0)
-                {
-                    self.written_pattern_bindings(&items[0], item, start);
-                }
+                self.gen_iter_item(item_call(self.prog, init)?, 0).filter(|&(_, enumerated)| !enumerated)
             }
-            (Pat::Ident(false, _, name, None), init) => {
-                if let Some(item) = self.gen_iter_item(init, 0)
-                    && let Some(&(_, variable)) = self.scopes.last().and_then(|scope| scope.get(start..)?.iter().rev().find(|(n, _)| n == name))
-                {
+            (Pat::Ident(false, _, _, None), init) => self.gen_iter_item(init, 0),
+            _ => None,
+        }
+    }
+
+    /// Record the item let_iterator_item found for the bindings of pat, which start at start in the innermost scope
+    fn written_let_items(&mut self, pat: &Pat, item: (Ty, bool), start: usize) {
+        match pat {
+            Pat::TupleStruct(_, items) if items.len() == 1 => self.written_pattern_bindings(&items[0], item.0, start),
+            Pat::Ident(false, _, name, None) => {
+                if let Some(&(_, variable)) = self.scopes.last().and_then(|scope| scope.get(start..)?.iter().rev().find(|(n, _)| n == name)) {
                     self.gen_iter_vars.push((variable, item));
                 }
             }

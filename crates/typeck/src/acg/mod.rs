@@ -5775,6 +5775,9 @@ impl Cx<'_> {
                         .map(|(_, loan, fields)| (loan, fields));
                     let concrete_start = (!self.prog.ref_dispatch.is_empty() && self.is_concrete_pattern_input(init))
                         .then(|| self.scopes.last().map_or(0, Vec::len));
+                    // (`let Some(a) = i.next() else { .. }` of `i: I` with `I: Iterator`: a is an `I::Item`, found before
+                    // the pattern binds, which may shadow i)
+                    let next_item = if ann_ty.is_none() && (self.prog.gen_tracked() || !self.gen_params.is_empty()) { self.next_item(pat, init) } else { None };
                     let r = self.pat_bind(pat, place, BindMode::Move);
                     self.bk.tuple_first_receiver = None;
                     self.in_destructuring_assignment = assignment;
@@ -5784,10 +5787,7 @@ impl Cx<'_> {
                     if let Some(start) = concrete_start {
                         self.record_concrete_pattern(start);
                     }
-                    // (`let Some(a) = i.next() else { .. }` of `i: I` with `I: Iterator`: a is an `I::Item`)
-                    if ann_ty.is_none() && (self.prog.gen_tracked() || !self.gen_params.is_empty()) {
-                        self.bind_next_item(pat, init);
-                    }
+                    self.bind_next_item(pat, next_item);
                     let binding_owners = self.owned.len() - owned_before_pattern;
                     if self.owned_binds > ob || self.bk.pat_moves > pm {
                         self.deref_move_check(init)?;

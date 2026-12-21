@@ -833,6 +833,7 @@ impl Cx<'_> {
         let pm = self.bk.pat_moves;
         self.bk_bind_begin();
         let pv0 = (self.pat_moved.len(), self.pat_vars.len());
+        let next_item = self.next_item(lpat, lexpr);
         let r = self.pat_bind(lpat, place, BindMode::Move);
         self.bk_bind_end();
         r?;
@@ -850,7 +851,7 @@ impl Cx<'_> {
         {
             self.gen_lets.push((*location, *payload));
         } else {
-            self.bind_next_item(lpat, lexpr);
+            self.bind_next_item(lpat, next_item);
         }
         if self.owned_binds > ob {
             self.rel_parts = self.pat_parts(place, pv0);
@@ -933,15 +934,26 @@ impl Cx<'_> {
         }
     }
 
-    /// The same for the payload of `Some(a)` matched against `i.next()` (`if let`, `while let`, `let .. else`)
-    pub(crate) fn bind_next_item(&mut self, p: &Pat, e: &Expr) {
+    /// The item that the payload of `Some(a)` matched against `i.next()` takes (`if let`, `while let`, `let .. else`),
+    /// found before the pattern binds its names, which may shadow the iterator's (`while let Some(i) = i.next()`)
+    pub(crate) fn next_item(&self, p: &Pat, e: &Expr) -> Option<(Ty, bool)> {
         if let Pat::TupleStruct(path, items) = p
             && path.segs.last().is_some_and(|segment| segment.name == "Some")
-            && let [inner] = items.as_slice()
+            && items.len() == 1
             && let Some(iterator) = self.item_call(e)
             && let Some(item @ (_, false)) = self.gen_iter_item(iterator, 0)
         {
-            self.bind_written_item(inner, Some(item));
+            return Some(item);
+        }
+        None
+    }
+
+    /// Record next_item's item for the payload's binding, after the pattern bound it
+    pub(crate) fn bind_next_item(&mut self, p: &Pat, item: Option<(Ty, bool)>) {
+        if let Pat::TupleStruct(_, items) = p
+            && let [inner] = items.as_slice()
+        {
+            self.bind_written_item(inner, item);
         }
     }
 
@@ -980,19 +992,18 @@ impl Cx<'_> {
             self.bk.bind_fields = fields;
         }
         let pv0 = (self.pat_moved.len(), self.pat_vars.len());
+        // (the item as the generic body writes it, `I::Item` of `for a in i` (the loop's written_item) or of `while let
+        // Some(a) = i.next()` with `i: I` and `I: Iterator`: its bounds choose `a.clone()`, gen_ty)
+        let written_item = written_item.or_else(|| self.next_item(pat, e));
         let r = self.pat_bind(pat, place, BindMode::Move);
         self.bk_bind_end();
         r?;
-        // (the item as the generic body writes it, `I::Item` of `for a in i` (the loop's written_item) or of `while let
-        // Some(a) = i.next()` with `i: I` and `I: Iterator`: its bounds choose `a.clone()`, gen_ty)
-        match written_item {
-            Some(_) => if let Pat::TupleStruct(path, items) = pat
-                && path.segs.last().is_some_and(|segment| segment.name == "Some")
-                && let [inner] = items.as_slice()
-            {
-                self.bind_written_item(inner, written_item);
-            },
-            None => self.bind_next_item(pat, e),
+        if written_item.is_some()
+            && let Pat::TupleStruct(path, items) = pat
+            && path.segs.last().is_some_and(|segment| segment.name == "Some")
+            && let [inner] = items.as_slice()
+        {
+            self.bind_written_item(inner, written_item);
         }
         if self.owned_binds > ob {
             self.rel_parts = self.pat_parts(place, pv0);
