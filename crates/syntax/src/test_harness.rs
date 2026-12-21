@@ -260,6 +260,15 @@ fn lit(s: &str) -> String {
     format!("{s:?}")
 }
 
+const RUNNER: &str = "#[allow(dead_code)] fn __zust_test_run(i: usize) ";
+
+/// The generated dispatch calls private tests on behalf of their
+/// module. Privacy checks only apply to the source before that line.
+pub fn written_source(src: &str) -> &str {
+    let Some((written, last)) = src.trim_end().rsplit_once('\n') else { return src };
+    if last.starts_with(RUNNER) && last.contains("#[zust_test_entry]") { written } else { src }
+}
+
 /// The source with the harness: `--test`'s crate. Nothing in the source moves: the harness follows the last line
 pub fn apply(src: &str) -> String {
     apply_with(src, None, false).0
@@ -299,7 +308,7 @@ pub fn apply_with(src: &str, expanded: Option<&str>, wasm: bool) -> (String, usi
         })
         .collect();
     out.push_str(&format!(
-        "#[allow(dead_code)] fn __zust_test_run(i: usize) {{ match i {{ {} _ => {{}} }} }} #[allow(dead_code)] #[zust_test_entry] fn __zust_test_entry() {{ let t: &[(&str, u8, &str)] = &[{}]; let a: Vec<String> = std::env::args().collect(); std::process::exit(__zust_test_main(t, &a)); }} {}\n",
+        "{RUNNER}{{ match i {{ {} _ => {{}} }} }} #[allow(dead_code)] #[zust_test_entry] fn __zust_test_entry() {{ let t: &[(&str, u8, &str)] = &[{}]; let a: Vec<String> = std::env::args().collect(); std::process::exit(__zust_test_main(t, &a)); }} {}\n",
         arms.join(" "),
         table.join(", "),
         // (the child process or not: in the harness's text alone, not in the source's)

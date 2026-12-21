@@ -14506,3 +14506,35 @@ fn constant_initializers_and_expansions_point_to_the_original_expression() {
     let ds = check("thread_local!{\nstatic A:u32=0;\nstatic B:u32=1;\n}\nfn main(){ A.with(|_|());B.with(|_|()); }");
     assert!(ds.is_empty(), "{ds:?}");
 }
+
+#[test]
+fn item_fragments_and_array_length_metavariables() {
+    for (source, msg) in [
+        ("macro_rules! m{($i:item)=>{}} m!{trait T{fn f(c self);}} fn main(){}", "found keyword `self`"),
+        ("macro_rules! m{($t:ty)=>{struct S([u8;$t]);}} m!(String);fn main(){}", "expected expression"),
+    ] {
+        let ds = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{source} {ds:?}");
+    }
+}
+
+#[test]
+fn cli_inferred_crate_names_and_private_test_dispatch() {
+    let dir = std::env::temp_dir().join(format!("zust-name-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cli = || std::process::Command::new(env!("CARGO_BIN_EXE_zustc"));
+    let f = dir.join("bad-name$.rs");
+    std::fs::write(&f, "fn main(){}").unwrap();
+    let out = cli().arg("check").arg(&f).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid character '$' in crate name: `bad_name$`"));
+    std::fs::write(&f, "#![crate_name=\"good\"]\nfn main(){}").unwrap();
+    assert!(cli().arg("check").arg(&f).status().unwrap().success());
+    let f = dir.join("tests.rs");
+    std::fs::write(&f, "mod m { #[test] fn test_me(){} }").unwrap();
+    assert!(cli().args(["check","--test"]).arg(&f).status().unwrap().success());
+    std::fs::write(&f, "#![deny(unused_attributes)]\nmod child;fn main(){}").unwrap();
+    std::fs::write(dir.join("child.rs"), "#![crate_name=\"inner\"]").unwrap();
+    let out = cli().arg("check").arg(&f).output().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("can only be used at the crate root"));
+}

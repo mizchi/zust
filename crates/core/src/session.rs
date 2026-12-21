@@ -2455,6 +2455,22 @@ impl Session {
                 }
             }
         }
+        let segments = if self.checking { &self.file_segs } else { &self.ctx.map.segs };
+        if has_attrs && !segments.is_empty() && src0.contains("crate_name") {
+            let starts = line_starts(src0);
+            for &(start, file, original) in segments {
+                if file == 0 || original != 1 { continue; }
+                let Some(&offset) = starts.get(start.saturating_sub(1) as usize) else { continue };
+                for (pos, attr) in crate::cfg::leading_inner_attrs(&src0[offset..]) {
+                    if attr.split_once('=').is_some_and(|(name, _)| name.trim() == "crate_name")
+                        && written_syntax::level(src0, offset + pos, "unused_attributes", "unused", 1)
+                    {
+                        let line = start as usize + src0[offset..offset+pos].matches('\n').count();
+                        return Err(format!("{line}:1: the `#![crate_name]` attribute can only be used at the crate root"));
+                    }
+                }
+            }
+        }
         // A file build normally skips the whole-source attribute pass.
         // Keep crate-only attribute diagnostics consistent with check.
         if !self.ctx.map.inputs.is_empty() && self.ctx.standalone_path && has_attrs && attr_denies(src0)
@@ -2738,7 +2754,13 @@ impl Session {
         let mut unused_import = None;
         if let Some(toks) = &src0_toks {
             let import_lint = self.ctx.lib.is_none().then_some(&mut unused_import);
-            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint, PrivacyScan::Full, None, source_delimiters.as_deref()) {
+            let (src0, toks, ends) = if cfg.test_harness {
+                let written = crate::test_harness::written_source(src0);
+                (written, &toks[..toks.partition_point(|&(_, _, end)| end <= written.len())], None)
+            } else {
+                (src0, *toks, source_delimiters.as_deref())
+            };
+            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint, PrivacyScan::Full, None, ends) {
                 return Err(e);
             }
         }
@@ -3963,8 +3985,15 @@ impl Session {
             // (the own text as written: a workspace crate's before its dependencies' macros were expanded in it)
             let written = self.ctx.written.clone().filter(|w| attr_denies(w));
             let own_written = written.as_deref().unwrap_or(own_src0);
+            let own_written = if cfg.test_harness { crate::test_harness::written_source(own_written) } else { own_written };
             let own_written = if own_lines == 0 { own_written } else { own_written.match_indices('\n').nth(own_lines - 1).map_or(own_written, |(k, _)| &own_written[..k]) };
-            if let Some((line, col, msg)) = first_unused_import(&src, own_written, &items[..user_src], own_lines, imports_denied, warn_denied) {
+            let import_items = &items[..user_src];
+            let import_items = if cfg.test_harness {
+                let written = crate::test_harness::written_source(src0);
+                let lines = written.split('\n').count();
+                &import_items[..import_items.partition_point(|it| it.line <= lines)]
+            } else { import_items };
+            if let Some((line, col, msg)) = first_unused_import(&src, own_written, import_items, own_lines, imports_denied, warn_denied) {
                 return Err(format!("{line}:{col}: {msg}"));
             }
         }

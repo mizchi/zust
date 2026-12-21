@@ -1290,6 +1290,7 @@ pub(crate) fn without_opaque_markers(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 enum PathCheck {
+    Item(String),
     Reserved(proc_macro2::Span, &'static str),
     Statement(String, proc_macro2::Span),
     LabeledBlock(String, proc_macro2::Span),
@@ -1400,6 +1401,14 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str) -> Opt
                     // Input to another macro has no prescribed grammar.
                     if i > 0 && punct(i - 1, '!') { continue; }
                     let is_attr = *d == Delimiter::Bracket && i > 0 && punct(i - 1, '#');
+                    // A type fragment remains opaque when substituted
+                    // for a whole array length or repeat count.
+                    if *d == Delimiter::Bracket && !is_attr
+                        && let [.., Pt::Tok(TokenTree::Punct(semi)), Pt::Var(name, _, span)] = ps.as_slice()
+                        && semi.as_char() == ';' && fragment(pat, name) == Some("ty")
+                    {
+                        checks.push(PathCheck::Template(name.clone(), *span, "expected expression, found `ty` metavariable"));
+                    }
                     let cfg_attr = attr && i == 1 && word(0, "cfg_attr");
                     let enum_body = *d == Delimiter::Brace && i >= 2 && word(i - 2, "enum");
                     walk(ps, is_attr, cfg_attr, enum_body, pat, checks);
@@ -1485,11 +1494,37 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str) -> Opt
     // Classify each occurrence once per rule. Only the path arguments vary between calls.
     let checks = rule.path_checks.get_or_init(|| {
         let mut out = Vec::new();
+        for part in &rule.pat {
+            if let Pt::Var(name, kind, _) = part && kind == "item" {
+                out.push(PathCheck::Item(name.clone()));
+            }
+        }
         walk(&rule.body, false, false, false, &rule.pat, &mut out);
         out
     });
     checks.iter().find_map(|check| match check {
         PathCheck::Reserved(span, msg) => Some((*span, false, *msg)),
+        PathCheck::Item(name) => {
+            // Capturing an item parses its signature even if the
+            // template discards it. Only inspect method parameter lists.
+            let Bind::One(tokens, _, _, FragmentOrigin::Item) = binds.get(name)? else { return None };
+            if !tokens.iter().any(|t| matches!(t, TokenTree::Ident(i) if i=="trait" || i=="impl")) { return None; }
+            let TokenTree::Group(body) = tokens.last()? else { return None };
+            let members: Vec<_> = body.stream().into_iter().collect();
+            for method in members.windows(3) {
+                if let [TokenTree::Ident(kw), TokenTree::Ident(_), TokenTree::Group(params)] = method
+                    && kw == "fn" && params.delimiter() == Delimiter::Parenthesis
+                {
+                    let mut args = params.stream().into_iter();
+                    if let (Some(TokenTree::Ident(first)), Some(TokenTree::Ident(second))) = (args.next(), args.next())
+                        && first != "mut" && second == "self"
+                    {
+                        return Some((second.span(), true, "expected identifier, found keyword `self`"));
+                    }
+                }
+            }
+            None
+        }
         PathCheck::Statement(name, span) => {
             let Bind::One(ts, ..) = binds.get(name)? else { return None };
             let needs_semi = !matches!(ts.last(), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace)
@@ -5967,6 +6002,7 @@ fn expand_joined(
     // (each round as before both: the definitions read again and the text tokenized again, to compare with)
     let full_rounds = std::env::var_os("ZUSTC_MACRO_FULL_ROUNDS").is_some();
     // (one more round than the limit: the last one only finds that nothing is left to expand)
+    let mut growing_at = None;
     for round in 0..=depth_limit {
         // (definitions an expansion produced: `macro_rules! foo { () => { macro_rules! bar { .. } } }`)
         if round > 0 && memchr::memmem::find(text.as_bytes(), b"macro_rules").is_some() {
@@ -6417,6 +6453,26 @@ fn expand_joined(
                                 });
                                 return Err(format!("{line}:{}: {msg}", col + 1));
                             }
+                            // In a growing recursion, keep the site of the
+                            // recursive invocation from the selected arm.
+                            if round > 1 && growing_at.is_none() && text.len() > limit / 8 {
+                                fn recursive_call(body: &[Pt], name: &str) -> Option<proc_macro2::Span> {
+                                    for (i, part) in body.iter().enumerate() {
+                                        match part {
+                                            Pt::Tok(TokenTree::Ident(id)) if id == name &&
+                                                matches!(body.get(i+1), Some(Pt::Tok(TokenTree::Punct(p))) if p.as_char() == '!') => return Some(id.span()),
+                                            Pt::Group(_, children, _) | Pt::Rep(children, ..) => {
+                                                if let Some(at) = recursive_call(children, name) { return Some(at); }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    None
+                                }
+                                growing_at = recursive_call(&r.body, tk_str(i)).and_then(span_start).and_then(|at| {
+                                    r.site.as_ref()?.locate(at, lines.as_ref().unwrap_or_else(|| error_lines.get_or_init(|| LineIndex::new(src))))
+                                });
+                            }
                             let template_error = |span, message: &str| {
                                 let (line, col) = span_start(span).and_then(template_location).unwrap_or_else(|| {
                                     let (l, c) = pos();
@@ -6789,7 +6845,8 @@ fn expand_joined(
         // (a macro whose expansion grows each round (`m!($({ x } $t)*)` calling itself) would fill the memory long
         // before the round limit: stop at 64 times the source, as an error)
         if text.len() > limit {
-            return Err("1:1: macro expansion is too large (a recursive macro that grows)".into());
+            let (line, col) = growing_at.unwrap_or((1, 0));
+            return Err(format!("{line}:{}: macro expansion is too large (a recursive macro that grows)", col + 1));
         }
         if has_cfg {
             if let Some(t) = origins.strip_cfg(&text, cfg.unwrap()) {
@@ -8436,7 +8493,13 @@ fn expand_include_code(
             _ => code,
         };
         let end = src.len() - tail.len();
-        let stmt = (braced || tail.trim_start().starts_with(';')) && crate::parse::parse_expr(&code).is_err();
+        let stmt = (braced || tail.trim_start().starts_with(';')) && match crate::parse::parse_expr(&code) {
+            Ok(_) => false,
+            Err(e) if e.contains("unexpected token after expression") && crate::parse::parse_file(&code).is_err() => {
+                return Err(include_failure(src, i, format!("include macro expected single expression in `{}`", path.display())));
+            }
+            Err(_) => true,
+        };
         let n = newlines(&src[at..i]);
         out.push_str(&src[at..i]);
         out_line += n;
