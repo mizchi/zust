@@ -707,6 +707,15 @@ impl Cx<'_> {
                         v
                     }
                 } else if t == sty {
+                    if self.user_code && !self.prog.fmt_write_scopes.is_empty() {
+                        let (line, column) = self.origin.diagnostic_pos(self.mstart);
+                        let pos = (line, column.saturating_sub(1));
+                        if self.prog.fmt_write_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= pos && pos <= hi)
+                            .is_some_and(|scope| scope.2 == 0)
+                        {
+                            return err(self.mstart, "cannot write into `String`: trait `std::fmt::Write` is not in scope (E0599)");
+                        }
+                    }
                     self.call_named("__exr_formatter", vec![Ty::Unit], &[(v, sref)], span)?.0.unwrap()
                 } else if let Ty::Ref(_, Ty::Dyn(object)) | Ty::Box(Ty::Dyn(object)) = t
                     && let Some(trait_name) = ["__FWr", "Write"].into_iter().find(|name| self.prog.implements(Ty::Dyn(object), name))

@@ -2385,8 +2385,17 @@ impl Cx<'_> {
                     };
                     if !args.is_empty() && lit.is_none() {
                         if self.prog.index.contains_key("__exr_panic_fmt") {
-                            let e: &Expr = self.keep_expr(Expr::Macro(path_of("format"), g.clone(), crate::parse::Span { start: self.mstart, at: self.mbase }));
-                            let (s, st) = self.expr(e, None)?;
+                            let (s, st) = if self.edition() < 2021 && args.len() == 1
+                                && matches!(name.as_str(), "panic" | "unreachable") && str_lit(&args[0]).is_none()
+                            {
+                                // Before 2021 a single expression is the payload,
+                                // not a format string. unreachable! displays it.
+                                let fmt = self.keep_expr(Expr::Lit("\"{}\"".into(), p.pos));
+                                self.fmt_macro_args(vec![fmt, &args[0]], "format")?
+                            } else {
+                                let e: &Expr = self.keep_expr(Expr::Macro(path_of("format"), g.clone(), crate::parse::Span { start: self.mstart, at: self.mbase }));
+                                self.expr(e, None)?
+                            };
                             if let Some(s) = s {
                                 let pre = if head.is_empty() { String::new() } else { format!("{head}: ") };
                                 let pv = self.str_const(&pre);

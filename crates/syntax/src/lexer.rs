@@ -7752,6 +7752,15 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool>(
 /// Source range and visible formatting traits in a lexical scope.
 pub type UseScope = ((u32, u32), (u32, u32), u8);
 
+pub fn fmt_write_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
+    trait_import_scopes(src, tokens, |path, binding| {
+        // A glob can re-export the trait. A direct io::Write cannot
+        // provide write_fmt on a String.
+        let io = path.iter().any(|part| part == b"io");
+        (!io && (binding == b"*" || path.last().is_some_and(|name| name == b"Write" || name == b"__FWr"))) as u8
+    })
+}
+
 pub fn fmt_trait_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
     trait_import_scopes(src, tokens, |path, binding| {
         if binding == b"*" && path.last().is_some_and(|last| last == b"fmt") {

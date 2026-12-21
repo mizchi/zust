@@ -2240,11 +2240,13 @@ impl Inf<'_> {
     }
 
     /// (returns the first argument's variable: `write!`'s destination, write_dest_result's)
-    fn fmt_width_vars(&mut self, g: &crate::parse::MacroArguments) -> Option<u32> {
+    fn fmt_width_vars(&mut self, p: &crate::parse::Path, g: &crate::parse::MacroArguments) -> Option<u32> {
         let ki = self.macro_args_kept(g)?;
         let mut widths = Vec::new();
+        let mut positions = Vec::new();
+        let format_index = usize::from(matches!(macro_name(p), "write" | "writeln"));
         if g.contains(['$', '\\']) {
-            let fmt = self.keep[ki].iter().find_map(|e| match e {
+            let fmt = self.keep[ki].get(format_index).and_then(|e| match e {
                 Expr::Lit(t, _) => crate::ast_consteval::str_lit(t).map(|(_, b)| b),
                 _ => None,
             });
@@ -2262,6 +2264,14 @@ impl Inf<'_> {
                     for (i, _) in spec.match_indices('$') {
                         let before = &spec[..i];
                         let word = before.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+                        // Numeric counts refer to arguments after the format
+                        // string, including arguments supplied by name.
+                        if let Ok(index) = word.parse::<usize>() {
+                            if let Some(at) = index.checked_add(format_index + 1) {
+                                positions.push(at);
+                            }
+                            continue;
+                        }
                         let name = word.trim_start_matches('0');
                         if !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) {
                             widths.push(name.to_string());
@@ -2271,7 +2281,7 @@ impl Inf<'_> {
             }
         }
         let mut args = vec![];
-        for arg in &self.keep[ki] {
+        for (i, arg) in self.keep[ki].iter().enumerate() {
             match arg {
                 Expr::Lit(t, _) if t.starts_with('"') || t.starts_with("r\"") || t.starts_with("r#") => {}
                 Expr::Assign(left, right, _) => {
@@ -2281,9 +2291,9 @@ impl Inf<'_> {
                     if is_width {
                         widths.retain(|w| Some(w.as_str()) != name);
                     }
-                    args.push((&**right as *const Expr, is_width));
+                    args.push((&**right as *const Expr, is_width || positions.contains(&i)));
                 }
-                e => args.push((e as *const Expr, false)),
+                e => args.push((e as *const Expr, positions.contains(&i))),
             }
         }
         self.pos_record += 1;
@@ -3362,7 +3372,7 @@ impl Inf<'_> {
                         }
                         if *semi || i + 1 < n {
                             if is_fmt_macro(p) {
-                                self.fmt_width_vars(g);
+                                self.fmt_width_vars(p, g);
                             } else if matches!(macro_name(p), "assert" | "debug_assert" | "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" | "ready") {
                                 self.macro_expr(p, g);
                             }
@@ -5514,14 +5524,14 @@ impl Inf<'_> {
             return self.known(Ty::Ref(false, intern(Ty::Str)));
         }
         if name == "format" && self.prog.struct_index.contains_key("String") {
-            self.fmt_width_vars(g);
+            self.fmt_width_vars(p, g);
             let ss = self.prog.struct_index["String"];
             return self.known(Ty::Struct(ss));
         }
         // (`format_args!(..)`: the prelude's Arguments, which the code generator makes of the formatted String)
         if name == "format_args" && self.prog.index.contains_key("__exr_fmt_arguments") {
             if let Some(&a) = self.prog.struct_index.get("Arguments") {
-                self.fmt_width_vars(g);
+                self.fmt_width_vars(p, g);
                 return self.known(Ty::Struct(a));
             }
         }
@@ -5603,7 +5613,7 @@ impl Inf<'_> {
             return self.known(Ty::Bool);
         }
         if is_fmt_macro(p) {
-            let first = self.fmt_width_vars(g);
+            let first = self.fmt_width_vars(p, g);
             let unit = matches!(macro_name(p), "print" | "println" | "eprint" | "eprintln");
             if !unit && matches!(macro_name(p), "write" | "writeln") && let Some(t) = first.and_then(|v| self.write_dest_result(v)) {
                 return self.known(t);
