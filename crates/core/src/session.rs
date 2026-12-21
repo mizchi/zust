@@ -15275,8 +15275,11 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             // arguments can be distinguished from the attributes they expand into.
             if standalone && unknown(name) && !text.contains("<<<<<<<") {
                 let line = it.line + text[..at].matches('\n').count();
-                let expanded = src0.lines().nth(line.saturating_sub(1)).is_some_and(|l| l.contains('!'));
-                if text[at..].starts_with("#[") || expanded {
+                // cfg_attr leaves trivia around the selected attribute. Preserve
+                // the macro boundary for attributes passed as input token trees.
+                let configured = src0.contains("cfg_attr") && src0.lines().nth(line.saturating_sub(1))
+                    .is_some_and(|l| l.contains('!') && !l.contains('#'));
+                if text[at..].starts_with("#[") || configured {
                     let name_off = name.as_ptr() as usize - split.as_ptr() as usize;
                     let col = split[..name_off].rsplit('\n').next().unwrap_or("").chars().count() + 1;
                     return Some(format!("{line}:{col}: cannot find attribute `{name}` in this scope"));
