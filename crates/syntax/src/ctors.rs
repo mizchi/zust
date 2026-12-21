@@ -301,8 +301,10 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         // not a definition's (`struct Bar { bar: Foo }`, an enum's variant, a where clause's `T: X { .. }`))
         let field = is_sym(p, b':')
             && !(p >= 1 && is_sym(p - 1, b':'))
-            && (is_sym(k + 1, b',') || is_sym(k + 1, b'}'))
-            && ar.iter().any(|a| a.0.is_empty() && a.2 != 0 && a.1.as_bytes() == tok(k))
+            && (((is_sym(k + 1, b',') || is_sym(k + 1, b'}'))
+                    && ar.iter().any(|a| a.0.is_empty() && a.1.as_bytes() == tok(k)))
+                || (is_sym(k + 1, b':') && is_sym(k + 2, b':') && (is_sym(k + 4, b',') || is_sym(k + 4, b'}'))
+                    && ar.iter().any(|a| a.0.as_bytes() == tok(k) && a.1.as_bytes() == tok(k + 3))))
             && literal_brace(p, &defs);
         let prev_ok = (is_sym(p, b'(') || is_sym(p, b',') || eq || field || arrow) && !alias;
         if !prev_ok {
@@ -565,7 +567,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                     })
             }),
         };
-        let Some(n) = n.filter(|&n| n > 0) else {
+        let Some(n) = n else {
             k += 1;
             continue;
         };

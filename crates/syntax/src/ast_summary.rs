@@ -5938,7 +5938,18 @@ fn check_exported_generics(item: &Item, sig: &SigSyn) -> R<()> {
 
 // An explicit Sized predicate on the returned object postpones
 // the implicit return-size obligation. Check concrete tail values first.
-fn object_tail(fs: &PSig, body: &Block, owner: Option<&Owner>) -> R<()> {
+fn concrete_tail(fs: &PSig, body: &Block, owner: Option<&Owner>) -> R<()> {
+    // Const-generic bodies can have no concrete instances. A bare
+    // break still yields unit, never an array, for every array length.
+    if matches!(fs.ret, Some(PTy::Array(..)))
+        && let Some(Stmt::Expr(Expr::Loop(_, block), false)) = body.stmts.last()
+    {
+        for stmt in &block.stmts {
+            if let Stmt::Expr(Expr::Break(None, None, at), _) = stmt {
+                return Err(format!("{}:{}: mismatched types: expected array, found `()` (E0308)", at.line, at.col + 1));
+            }
+        }
+    }
     let Some(PTy::Dyn(_)) = &fs.ret else { return Ok(()) };
     let sized = fs.generics.preds.iter().any(|(ty, bounds)| matches!(ty, PTy::Dyn(_))
         && bounds.iter().any(|b| matches!(b, Bound::Trait(false, p) if p.segs.last().is_some_and(|s| s.name == "Sized"))));
@@ -5988,7 +5999,7 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
             }
         }
     }
-    object_tail(fs, body, Some(ow))?;
+    concrete_tail(fs, body, Some(ow))?;
     let mut sig = parse_sig(fs, false, false, Some(ow))?;
     sig.target_features = target_features(&item.attrs);
     sig.async_no_suspend = fs.quals.iter().any(|qualifier| qualifier == "async") && !crate::ast_closure::may_suspend(body);
@@ -6884,7 +6895,7 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     //  the entry. The summary does not depend on the rest of the crate, as it is cached by the item's text)
     let named_main = name == "main" && !export && !entry;
     let generic = named_main && !fs.generics.params.is_empty();
-    object_tail(fs, body, None)?;
+    concrete_tail(fs, body, None)?;
     let mut sig = parse_sig(fs, false, (named_main && !generic) || entry, None)?;
     sig.target_features = target_features(&item.attrs);
     sig.async_no_suspend = fs.quals.iter().any(|qualifier| qualifier == "async") && !crate::ast_closure::may_suspend(body);

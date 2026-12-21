@@ -23864,7 +23864,8 @@ impl Program {
             }
         };
         let mut todo: Vec<(TySyn, Vec<String>, u32)> = fields_of(shape)
-            .into_iter()
+            // The stack should visit the first declared field first.
+            .into_iter().rev()
             .map(|t| (t, generics.clone(), 0))
             .collect();
         let mut visited_bases = HashSet::default();

@@ -14453,3 +14453,29 @@ fn forwarded_items_private_aliases_and_parametric_fields() {
         assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn uninstantiated_loops_reference_impls_and_constructor_values() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("fn hello<Q>() -> Vec<Q> { Vec::<Q>::mew() } fn main(){}", "no associated function"),
+        ("trait T {fn f(&self,_:()){None::<()>.map(Self::f);}} fn main(){}", "function is expected"),
+        ("fn f<const N:usize>()->[u8;N]{loop{break;}} fn main(){}", "mismatched types"),
+        ("fn main(){[();{while true{break 1;} 2}];}", "break` with value"),
+        ("fn main(){let mut x=Default::default();x.0;x=1;}", "type annotations needed"),
+        ("struct X; impl Clone for &mut X { fn clone(&self)->Self{loop{}} } fn main(){}", "both positive and negative"),
+        ("struct S();struct W<T>{x:T} impl S{fn f(&self){}} fn main(){W{x:S}.x.f();}", "no method"),
+        ("enum S{V()} struct W<T>{x:T} impl S{fn f(&self){}} fn main(){W{x:S::V}.x.f();}", "no method"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "struct S();struct W<T>{x:T} fn main(){let w=W{x:S};let _:S=(w.x)();}",
+        "enum S{V()} struct W<T>{x:T} fn main(){let w=W{x:S::V};let _:S=(w.x)();}",
+        "fn main(){while false{let _:u8=loop{break 1;};}}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}

@@ -15421,6 +15421,9 @@ impl Cx<'_> {
             // (mismatched_types/fn-variance-1.rs). Only the references' shape: an integer literal's type may be
             // settled later)
             if let (Some((bps, _)), true) = (&fb, self.user_code) {
+                if let Ty::Fn(actual) = t && actual.params.len() != bps.len() && !actual.foreign_abi {
+                    return Err(self.at(super::borrowck::pos(a), format!("function is expected to take {} argument{}, but takes {} {}", bps.len(), if bps.len() == 1 { "" } else { "s" }, actual.params.len(), super::RIGID_FN_ARITY)));
+                }
                 // (the bound's types only once the argument names a fn item: substituting them for every argument
                 // costs the traits KPI)
                 let item = self.fn_item(strip_paren(a)).map(|f| (f, bps.iter().map(|&b| self.prog.partial_subst(b, &sol)).collect::<Vec<Ty>>()));

@@ -142,6 +142,7 @@ const RIGID_OPERATOR: &str = "(E0369, solved)";
 const RIGID_METHOD_BOUND: &str = "(E0599, solved)";
 const RIGID_METHOD_AMBIGUITY: &str = "(E0034, solved)";
 const RIGID_CALLABLE: &str = "(E0618, solved)";
+const RIGID_FN_ARITY: &str = "(E0593, solved)";
 const RIGID_UFCS_BOUND: &str = "(E0277, receiver bound)";
 const RIGID_REPEAT_BOUND: &str = "(E0277, repeat operand bound)";
 /// A formatting trait (`Debug` for `{:?}`, `LowerHex` for `{:x}`) that a type parameter's placeholder surely lacks by
@@ -1543,7 +1544,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 || e.contains(RIGID_METHOD_AMBIGUITY)
                 || e.ends_with(crate::traits::SOLVED_NO) && e.contains(": Eq` is not satisfied")
                 || e.contains(RIGID_OPERATOR)
-                || e.contains(RIGID_CALLABLE)
+                || e.contains(RIGID_CALLABLE) || e.contains(RIGID_FN_ARITY)
                 || e.ends_with(UNSIZED_ASSOC_LOCAL)
                 || non_const_ref_eq(e)
                 // (a formatting trait a type parameter surely lacks: whatever the parameter is)
@@ -1580,7 +1581,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 return Err(e.replace('#', ""));
             }
             return Err(e.replace("#`", "`").replace(RIGID_NO_BOUND, "").replace(RIGID_FMT_BOUND, "(E0277)").replace(RIGID_UFCS_BOUND, "(E0277)").replace(RIGID_REPEAT_BOUND, "(E0277)").replace(RIGID_METHOD_BOUND, "(E0599)")
-                .replace(RIGID_METHOD_AMBIGUITY, "(E0034)").replace(RIGID_OPERATOR, "(E0369)").replace(RIGID_CALLABLE, "(E0618)"));
+                .replace(RIGID_METHOD_AMBIGUITY, "(E0034)").replace(RIGID_OPERATOR, "(E0369)").replace(RIGID_CALLABLE, "(E0618)").replace(RIGID_FN_ARITY, "(E0593)"));
         }
         let b = cx.b;
         return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base }, vec![]));
@@ -1796,7 +1797,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         || e.contains(&crate::traits::SOLVED_NO.replace("E0277", "E0271"))
         || e.contains(RIGID_ASSOC_MISMATCH)
         || e.contains(RIGID_OPERATOR)
-        || e.contains(RIGID_CALLABLE)
+        || e.contains(RIGID_CALLABLE) || e.contains(RIGID_FN_ARITY)
         || e.contains(RIGID_METHOD_BOUND)
         || e.contains(RIGID_METHOD_AMBIGUITY)
         || e.ends_with(RIGID_REPEAT_BOUND)
@@ -1859,7 +1860,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             .replace(&crate::traits::SOLVED_NO.replace("E0277", "E0271"), "(E0271)")
             .replace(RIGID_ASSOC_MISMATCH, "(E0308)")
             .replace(RIGID_OPERATOR, "(E0369)")
-            .replace(RIGID_CALLABLE, "(E0618)")
+            .replace(RIGID_CALLABLE, "(E0618)").replace(RIGID_FN_ARITY, "(E0593)")
             .replace(RIGID_METHOD_BOUND, "(E0599)")
             .replace(RIGID_METHOD_AMBIGUITY, "(E0034)")
             .replace(RIGID_REPEAT_BOUND, "(E0277)")
@@ -6094,6 +6095,18 @@ impl Cx<'_> {
                 }
                 Stmt::Let(pat, ann_ty, init, _, let_at) => {
                     let name = pat_name(pat)?;
+                    // Field selection needs a known receiver at the
+                    // point of the access. A later assignment may have
+                    // supplied a whole-body inference hint too late.
+                    if self.user_code && ann_ty.is_none()
+                        && let Some(Expr::Call(f, args)) = init && args.is_empty()
+                        && matches!(&**f, Expr::Path(None, p) if matches!(p.segs.as_slice(), [tr, method]
+                            if tr.name == "Default" && tr.args.is_empty() && method.name == "default"))
+                        && let Some(Stmt::Expr(Expr::Field(receiver, _, _), _)) = blk.stmts.get(i+1)
+                        && matches!(&**receiver, Expr::Path(None, path) if ident_of(path) == Some(&name))
+                    {
+                        return Err(self.at(*let_at, format!("type annotations needed for `{name}` (E0282)")));
+                    }
                     // Range expressions use ops::Range and its siblings.
                     // The new range module has distinct nominal types.
                     if let (Some(crate::parse::Ty::Path(None, path)), Some(Expr::Range(..))) = (ann_ty, init)

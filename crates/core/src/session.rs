@@ -4278,6 +4278,20 @@ impl Session {
         self.speculation_missed()?;
         tm.lap("program", String::new());
         prog.prelude_from = user as u32;
+        // The standard library has negative implementations of Clone
+        // for &mut T and DerefMut for &T, including for local referents.
+        if !prog.ref_impls.is_empty() && prog.ref_impls.iter().any(|(ty, name)|
+            matches!((ty, name.as_str()), (Ty::Ref(true, _), "Clone") | (Ty::Ref(false, _), "DerefMut")))
+        {
+            for (i, sm) in sums[..user_src].iter().enumerate() {
+                let (Some(tr), Some(crate::types::TySyn::Ref(m, _))) = (sm.impl_trait.as_deref(), sm.impl_self_ty.as_ref()) else { continue };
+                let tr = tr.rsplit("::").next().unwrap_or(tr);
+                if matches!((tr, *m), ("Clone", true) | ("DerefMut", false)) && !prog.user_traits.contains(tr) {
+                    let ty = if *m { "&mut T" } else { "&T" };
+                    return Err(format!("{}:1: found both positive and negative implementation of trait `{tr}` for type `{ty}` (E0751)", items[i].line));
+                }
+            }
+        }
         if prog.panic_handler.is_some() && !self.ctx.map.files.is_empty() {
             let mut map = crate::srcmap::SrcMap {
                 files: self.ctx.map.files.clone(),

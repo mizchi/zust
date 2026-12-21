@@ -3823,6 +3823,7 @@ impl Parser<'_> {
                 if self.eat_ident("while") {
                     let c = self.cond()?;
                     let b = self.block()?;
+                    self.check_while_breaks(&b)?;
                     self.loop_else("while")?;
                     return Ok(Expr::While(l, Box::new(c), b));
                 }
@@ -4021,6 +4022,7 @@ impl Parser<'_> {
                 self.i += 1;
                 let c = self.cond()?;
                 let b = self.block()?;
+                self.check_while_breaks(&b)?;
                 self.loop_else("while")?;
                 return Ok(Expr::While(None, Box::new(c), b));
             }
@@ -4130,6 +4132,19 @@ impl Parser<'_> {
         let b = self.block()?;
         self.loop_else("for")?;
         Ok(Expr::For(l, Box::new(p), Box::new(e), b))
+    }
+
+    // Constant blocks (for example array lengths) may be evaluated
+    // without lowering the body. A nested loop has its own break target.
+    fn check_while_breaks(&self, body: &Block) -> R<()> {
+        if !self.fragment {
+            for stmt in &body.stmts {
+                if let Stmt::Expr(Expr::Break(None, Some(_), pos), _) = stmt {
+                    return Err(format!("{}:{}: `break` with value from a `while` loop (E0571)", pos.line, pos.col + 1));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `for x in y {} else {}`: rustc's parser error at the `else`

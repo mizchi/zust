@@ -5917,6 +5917,22 @@ impl Cx<'_> {
                 return self.fn_value(e, id, _expected);
             }
         }
+        // A misspelt associated item on a known generic container does
+        // not depend on how its type arguments are instantiated. Only
+        // diagnose close matches here, since the prelude is incomplete.
+        if self.user_code && q.is_none() && let [owner, item] = p.segs.as_slice()
+            && !owner.args.is_empty()
+            && let Some(&sid) = self.prog.struct_index.get(&owner.name)
+            && self.std_struct_name(sid) == owner.name
+            && !self.prog.traits.values().flatten().any(|&id| self.prog.names[id as usize].rsplit("::").next() == Some(item.name.as_str()))
+            && let Some(candidate) = ["new", "with_capacity", "from_iter", "default"].into_iter().find(|name| {
+                name.len() == item.name.len() && name.bytes().zip(item.name.bytes()).filter(|(a, b)| a != b).count() == 1
+                    && (self.prog.index.contains_key(&format!("{}::{name}", owner.name))
+                        || (*name == "new" && matches!(owner.name.as_str(), "Vec" | "VecDeque" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "String")))
+            })
+        {
+            return err(p.pos, format!("no associated function or constant named `{}` found for struct `{}`, did you mean `{candidate}`? {}", item.name, owner.name, super::RIGID_METHOD_BOUND));
+        }
         unsupported_path(q.as_deref(), p)
     }
 
