@@ -3144,7 +3144,7 @@ fn imports_unix_prelude(src: &str) -> bool {
 fn has_io_error_other(src: &str) -> bool {
     // Most occurrences of "other" are bindings. Only tokenize if one could
     // follow a path separator, allowing whitespace, comments and raw names.
-    if !src.match_indices("other").any(|(at, name)| {
+    if !crate::lexer::match_indices_mm(src, "other").any(|(at, name)| {
         if src[at + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_') {
             return false;
         }
