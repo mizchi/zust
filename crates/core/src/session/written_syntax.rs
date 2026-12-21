@@ -36,6 +36,9 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
     {
         return true;
     }
+    if memchr::memchr(b'/', b).is_some() && (has(b"//!") || has(b"/*!")) {
+        return true;
+    }
     if has_await || has(b"Self::<") || !src.is_ascii() || memchr::memchr(b'!', b).is_some() && after(b"macro_rules", "pub") {
         return true;
     }
@@ -86,6 +89,7 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
         || memchr::memmem::find_iter(b, b"trait ").any(|i| {
             let body = &src[i + 6..];
             let Some((_, rest)) = body.split_once('{') else { return false };
+            if edition == 2015 && rest.contains('[') { return true; }
             let start = rest.trim_start();
             let field = start.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
             field.len() != start.len() && field.trim_start().starts_with(':')
@@ -506,6 +510,25 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
             && bodies.last() == Some(&"trait")
         {
             return error("fields are not allowed in trait definitions");
+        }
+        // In edition 2015 a trait parameter starting with a bracket
+        // is parsed as an anonymous slice or array type.
+        if edition == 2015 && name == "[" && matches!(prev, "(" | ",") && bodies.last() == Some(&"trait") {
+            let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
+            let end = ends[k];
+            if end < tokens.len() && word(end + 1) == ":" && word(end + 2) != ":" {
+                let mut j = k + 1;
+                while j < end {
+                    match word(j) {
+                        "(" | "[" | "{" => j = ends[j].saturating_add(1),
+                        "," => {
+                            let line = src[..tokens[j].1].matches('\n').count() + 1;
+                            return Some(format!("{line}:1: expected `;` or `]`, found `,`"));
+                        }
+                        _ => j += 1,
+                    }
+                }
+            }
         }
         if name == "fn" && next == "main"
             && (prev == "extern" || before == "extern" || matches!(bodies.as_slice(), ["extern" | "foreign"]))

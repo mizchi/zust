@@ -1108,7 +1108,12 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                 continue;
             }
             if inner {
-                // (If `#![cfg(..)]` is false, the whole file. For now only the attribute is removed)
+                // A misplaced inner attribute after an item must not erase
+                // that item or suppress earlier syntax diagnostics.
+                if i > 0 && matches!(t(i - 1), b"}" | b";") {
+                    i = rb + 1;
+                    continue;
+                }
                 blank(&mut out, toks[i].1, toks[rb].2);
                 if !v {
                     blank(&mut out, 0, s.len());
