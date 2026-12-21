@@ -2464,6 +2464,7 @@ compile-fail	consts/const_in_pattern/issue-34784-match-on-non-int-raw-ptr.rs
 compile-fail	consts/const_in_pattern/issue-44333.rs
 check-pass	consts/const_in_pattern/issue-53708.rs
 run-pass	consts/const_in_pattern/issue-62614.rs
+compile-fail	consts/const_in_pattern/issue-65466.rs
 compile-fail	consts/const_in_pattern/no-eq-branch-fail.rs
 run-pass	consts/const_in_pattern/null-raw-ptr-issue-119270.rs
 compile-fail	consts/const_in_pattern/reject_non_partial_eq.rs
@@ -2574,6 +2575,7 @@ compile-fail	consts/issue-70942-trait-vs-impl-mismatch.rs
 compile-fail	consts/issue-76064.rs
 compile-fail	consts/issue-78655.rs
 check-pass	consts/issue-79152-const-array-index.rs
+compile-fail	consts/issue-87046.rs
 check-pass	consts/issue-88071.rs
 check-pass	consts/issue-88649.rs
 compile-fail	consts/issue-90878-2.rs
@@ -7726,6 +7728,8 @@ compile-fail	pattern/rfc-3637-guard-patterns/only-resolve-top-level-guard-expr-o
 compile-fail	pattern/self-ctor-133272.rs
 run-pass	pattern/size-and-align.rs
 run-pass	pattern/slice-pattern-recursion-15104.rs
+compile-fail	pattern/slice-pattern-refutable.rs
+compile-fail	pattern/slice-patterns-ambiguity.rs
 check-pass	pattern/slice-patterns-nested.rs
 compile-fail	pattern/static-binding-shadow-16149.rs
 compile-fail	pattern/string-match-as-str-suggestion.rs
@@ -7753,6 +7757,7 @@ compile-fail	pattern/usefulness/const-partial_eq-fallback-ice.rs
 check-pass	pattern/usefulness/const-pat-ice.rs
 check-pass	pattern/usefulness/const-private-fields.rs
 compile-fail	pattern/usefulness/consts-opaque.rs
+compile-fail	pattern/usefulness/deny-irrefutable-let-patterns.rs
 compile-fail	pattern/usefulness/guards.rs
 compile-fail	pattern/usefulness/integer-ranges/exhaustiveness.rs
 check-pass	pattern/usefulness/integer-ranges/issue-117648-overlapping_range_endpoints-false-positive.rs
@@ -7807,7 +7812,9 @@ compile-fail	pattern/usefulness/non-exhaustive-match.rs
 compile-fail	pattern/usefulness/non-exhaustive-pattern-witness.rs
 compile-fail	pattern/usefulness/refutable-pattern-errors.rs
 compile-fail	pattern/usefulness/refutable-pattern-in-fn-arg.rs
+compile-fail	pattern/usefulness/slice-pattern-const-2.rs
 compile-fail	pattern/usefulness/slice-pattern-const-3.rs
+compile-fail	pattern/usefulness/slice-pattern-const.rs
 compile-fail	pattern/usefulness/slice-patterns-exhaustiveness.rs
 check-pass	pattern/usefulness/slice-patterns-irrefutable.rs
 compile-fail	pattern/usefulness/slice-patterns-reachability.rs
@@ -8473,6 +8480,7 @@ compile-fail	rfcs/rfc-0107-bind-by-move-pattern-guards/rfc-reject-double-move-in
 run-pass	rfcs/rfc-1238-nonparametric-dropck/must-work-ex1.rs
 run-pass	rfcs/rfc-1238-nonparametric-dropck/must-work-ex2.rs
 compile-fail	rfcs/rfc-1238-nonparametric-dropck/reject-ex1.rs
+run-pass	rfcs/rfc-1445-restrict-constants-in-patterns/allow-use-behind-cousin-variant.rs
 compile-fail	rfcs/rfc-1445-restrict-constants-in-patterns/cant-hide-behind-direct-struct-embedded.rs
 compile-fail	rfcs/rfc-1445-restrict-constants-in-patterns/cant-hide-behind-direct-struct-param.rs
 compile-fail	rfcs/rfc-1445-restrict-constants-in-patterns/cant-hide-behind-doubly-indirect-embedded.rs
@@ -8480,6 +8488,7 @@ compile-fail	rfcs/rfc-1445-restrict-constants-in-patterns/cant-hide-behind-doubl
 compile-fail	rfcs/rfc-1445-restrict-constants-in-patterns/cant-hide-behind-indirect-struct-embedded.rs
 compile-fail	rfcs/rfc-1445-restrict-constants-in-patterns/cant-hide-behind-indirect-struct-param.rs
 compile-fail	rfcs/rfc-1445-restrict-constants-in-patterns/fn-ptr-is-not-structurally-matchable.rs
+compile-fail	rfcs/rfc-1445-restrict-constants-in-patterns/issue-61188-match-slice-forbidden-without-eq.rs
 compile-fail	rfcs/rfc-1445-restrict-constants-in-patterns/issue-62307-match-ref-ref-forbidden-without-eq.rs
 compile-fail	rfcs/rfc-1445-restrict-constants-in-patterns/issue-63479-match-fnptr.rs
 compile-fail	rfcs/rfc-1445-restrict-constants-in-patterns/issue-6804-nan-match.rs
@@ -8572,6 +8581,7 @@ run-pass	rfcs/rfc-2294-if-let-guard/run-pass.rs
 check-pass	rfcs/rfc-2294-if-let-guard/shadowing.rs
 check-pass	rfcs/rfc-2294-if-let-guard/type-inference.rs
 compile-fail	rfcs/rfc-2294-if-let-guard/typeck.rs
+compile-fail	rfcs/rfc-2294-if-let-guard/warns.rs
 run-pass	rfcs/rfc-2302-self-struct-ctor/rfc-2302-self-struct-ctor.rs
 run-pass	rfcs/rfc-2361-dbg-macro/dbg-macro-expected-behavior.rs
 compile-fail	rfcs/rfc-2361-dbg-macro/dbg-macro-move-semantics.rs
