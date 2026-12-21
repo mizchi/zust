@@ -37,6 +37,7 @@ mod messages;
 mod dead;
 mod docattrs;
 mod dyncompat;
+mod unicode;
 mod written_syntax;
 mod expr_lints;
 mod ffi;
@@ -2121,6 +2122,8 @@ impl Session {
         } else {
             src0
         };
+        let normalized = unicode::prepare(src0, &mut externs)?;
+        let src0 = normalized.as_deref().unwrap_or(src0);
         let has_attrs = memchr::memchr(b'#', src0.as_bytes()).is_some();
         let has_await = memchr::memmem::find(src0.as_bytes(), b"await").is_some();
         if (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path) && self.ctx.own_lines == 0

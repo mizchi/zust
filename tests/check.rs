@@ -13948,3 +13948,27 @@ fn private_extern_reexports_and_conflicting_inline_attributes() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn identifiers_use_nfc_and_unicode_lints_ignore_literal_contents() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for src in [
+        "struct Résumé; fn main() { let _ = Re\u{301}sume\u{301}; }",
+        "fn f<'K, K>(a: &'K K) {} fn main() {}",
+        "#![deny(confusable_idents)] fn main() { let s = \"ｓ\"; /* ｓ */ }",
+        "#![deny(mixed_script_confusables)] fn main() { let Α = 1; let γλώσσα = Α; }",
+        "const K: i32 = 2; extern crate core; fn main() { let _ = K; }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+    for (src, msg) in [
+        ("#![deny(confusable_idents)] const ｓ: i32 = 0;\nfn main() { let s = 1; }", "look alike"),
+        ("#![deny(mixed_script_confusables)]\nstruct Αpple; fn main() {}", "Greek"),
+        ("#![deny(uncommon_codepoints)]\nconst µ: i32 = 1; fn main() {}", "NFKC"),
+        ("\nextern crate ьаг; fn main() {}", "non-ascii"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+}
