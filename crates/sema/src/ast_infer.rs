@@ -5774,6 +5774,14 @@ impl Inf<'_> {
         };
         let matches_key = |key, index| matches!(index, Some(index @ Ty::Ref(_, pointee))
             if key == index || key == *pointee);
+        // (and std's BTreeMap's, its `impl Index<&Q> for BTreeMap<K, V> where K: Borrow<Q>`, for any reference index:
+        // its value. Coherence leaves a program no impl of its own at a reference (rustc's E0119))
+        let is_btree_map = |prog: &Program, sid| {
+            let base = prog.base_of(sid);
+            prog.structs[base as usize].name == "BTreeMap"
+                && prog.struct_item.get(base as usize).is_some_and(|&item| item >= prog.prelude_from)
+        };
+        let reference_index = matches!(self.resolve(i), Some(Ty::Ref(..)));
         match self.shape[r as usize] {
             Some(Shape::Adt(sid, start, count)) if count >= 2 && is_hash_map(self.prog, sid) => {
                 let key = self.adt_args[start as usize];
@@ -5785,6 +5793,14 @@ impl Inf<'_> {
                 if let [key, value, ..] = self.prog.structs[sid as usize].args.as_slice()
                     && matches_key(*key, self.resolve(i))
                 {
+                    return self.known(*value);
+                }
+            }
+            Some(Shape::Adt(sid, start, count)) if count >= 2 && reference_index && is_btree_map(self.prog, sid) => {
+                return self.adt_args[start as usize + 1];
+            }
+            Some(Shape::Known(Ty::Struct(sid))) if reference_index && is_btree_map(self.prog, sid) => {
+                if let [_, value, ..] = self.prog.structs[sid as usize].args.as_slice() {
                     return self.known(*value);
                 }
             }
@@ -8232,6 +8248,11 @@ impl Inf<'_> {
                 // definition under references, as the code generator's)
                 let base = &self.prog.structs[sd.base? as usize];
                 let ft = base.fields.iter().find(|x| x.0 == *f)?.1;
+                // (one of std's collections of them, `items: Vec<T>`: with the instance's arguments, as the code
+                // generator's)
+                if sd.args.len() == base.generics.len() && matches!(ft, Ty::Struct(field) if self.prog.std_collection_output(field).is_some()) {
+                    return Some(self.prog.subst(ft, &sd.args));
+                }
                 let mut refs = vec![];
                 let mut b = ft;
                 while let Ty::Ref(m, i) = b {
@@ -8244,6 +8265,20 @@ impl Inf<'_> {
                     out = Ty::Ref(m, intern(out));
                 }
                 Some(out)
+            }
+            // (an element of a slice, an array, or std's Vec or VecDeque of them, `v[0]` of `v: Vec<T>`, and a value of
+            // std's HashMap or BTreeMap, `m[k]` of `m: &HashMap<K, V>`: their Index impls' Output, as the code generator's;
+            // not a range's part)
+            Expr::Index(b, k, _) if !matches!(&**k, Expr::Range(..)) => {
+                let mut g = self.gen_ty(b, depth + 1)?;
+                while let Ty::Ref(_, i) = g {
+                    g = *i;
+                }
+                match g {
+                    Ty::Slice(t) | Ty::Array(t, _) => Some(*t),
+                    Ty::Struct(sid) => self.prog.std_collection_output(sid),
+                    _ => None,
+                }
             }
             _ => None,
         }
@@ -8348,6 +8383,8 @@ impl Inf<'_> {
         match t {
             PTy::Ref(_, m, i) => Some(Ty::Ref(*m, intern(self.gen_ann(i)?))),
             PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => gens.iter().position(|g| g.0 == p.segs[0].name).map(|i| Ty::Param(i as u8)),
+            // (a std collection of them, `Vec<T>`: Program::written_collection_ann)
+            PTy::Path(None, p) if p.segs.last().is_some_and(|segment| !segment.args.is_empty()) => self.prog.written_collection_ann(t, gens),
             _ => None,
         }
     }

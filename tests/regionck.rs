@@ -25435,3 +25435,28 @@ fn part251_closure_params_of_iterator_items() {
         ("fn first<I: Iterator>(mut i: I) -> Option<usize> where I::Item: Clone {\n    i.find(|a| { let _c: i32 = (*a).clone(); true }).map(|_| 1)\n}\nfn f() -> usize { let v = vec![1, 2]; first(v.iter()).unwrap_or(0) }\n", Some((2, "mismatched types")), Some((2, "mismatched types"))),
     ]);
 }
+
+#[test]
+fn part252_written_collection_elements_and_index_copies() {
+    // (in generic code, an element of std's Vec, VecDeque, HashMap or BTreeMap of a type parameter, and a field of one,
+    // as the body writes it: `v[0].clone()` of a `v: Vec<T>` is the bound's clone, a T; and a callback that reads a
+    // capture only by value at an index, `|i| v[i]`, whose results are copies of the elements; rustc 1.97 in both
+    // editions)
+    part118_cases(&[
+        // (c1: an element of a Vec, a VecDeque, a Vec of Vecs, and a value of a HashMap and a BTreeMap, of a type parameter,
+        // cloned: the bound's clone, a `&i32` at the instance)
+        ("use std::collections::{BTreeMap, HashMap, VecDeque};\nfn first<T: Clone>(v: Vec<T>) -> T { v[0].clone() }\nfn front<T: Clone>(d: &VecDeque<T>) -> T { d[0].clone() }\nfn get<K: std::hash::Hash + Eq, V: Clone>(m: &HashMap<K, V>, k: &K) -> V { m[k].clone() }\nfn at<K: Ord, V: Clone>(m: &BTreeMap<K, V>, k: &K) -> V { m[k].clone() }\nfn corner<T: Clone>(g: &Vec<Vec<T>>) -> T { g[0][0].clone() }\nfn f() -> i32 { let x = 3; let a: &i32 = first(vec![&x]); let d: VecDeque<&i32> = VecDeque::from(vec![&x]); let b: &i32 = front(&d); let mut h = HashMap::new(); h.insert(1, &x); let c: &i32 = get(&h, &1); let mut t = BTreeMap::new(); t.insert(1, &x); let e: &i32 = at(&t, &1); let g: &i32 = corner(&vec![vec![&x]]); *a + *b + *c + *e + *g }\n", None, None),
+        // (c2: the same of a generic struct's field, `self.items[0].clone()` of an `items: Vec<T>`)
+        ("use std::collections::BTreeMap;\nstruct Bag<T> { items: Vec<T> }\nimpl<T: Clone> Bag<T> { fn first(&self) -> T { self.items[0].clone() } }\nstruct Reg<V> { by_name: BTreeMap<String, V> }\nimpl<V: Clone> Reg<V> { fn lookup(&self, k: &str) -> V { self.by_name[k].clone() } }\nfn f() -> usize { let s = \"q\"; let b = Bag { items: vec![&s] }; let r: &&str = b.first(); let x = 1.5f64; let mut m = BTreeMap::new(); m.insert(\"a\".to_string(), &x); let g = Reg { by_name: m }; let v: &f64 = g.lookup(\"a\"); r.len() + *v as usize }\n", None, None),
+        // (c3: callbacks that read a captured Vec, array or HashMap of references only by value at an index, or clone
+        // an element there, collected and returned: copies of the elements, not borrows of the capture)
+        ("use std::collections::HashMap;\n#[derive(Clone)]\nstruct Tok<'a> { s: &'a str }\nfn firsts<'a>(v: Vec<&'a i32>) -> Vec<&'a i32> { (0..v.len()).map(|i| v[i]).collect() }\nfn pick<T: Clone>(v: Vec<T>, idx: &[usize]) -> Vec<T> { idx.iter().map(|&i| v[i].clone()).collect() }\nfn toks<'a>(v: Vec<Tok<'a>>) -> Vec<Tok<'a>> { (0..v.len()).map(|i| v[i].clone()).collect() }\nfn mixed<'a>(v: Vec<&'a str>) -> Vec<(&'a str, usize)> { (0..v.len()).map(|i| (v[i], v.len())).collect() }\nfn arr<'a>(v: [&'a str; 3], idx: &[usize]) -> Vec<&'a str> { idx.iter().map(|&i| v[i]).collect() }\nfn names<'a>(m: HashMap<u32, &'a str>, ids: &[u32]) -> Vec<&'a str> { ids.iter().map(|k| m[k]).collect() }\nfn f() -> usize { let x = 1; firsts(vec![&x]).len() + pick(vec![&x], &[0]).len() + toks(vec![Tok { s: \"a\" }]).iter().map(|t| t.s.len()).sum::<usize>() + mixed(vec![\"a\"]).len() + arr([\"a\", \"b\", \"c\"], &[1]).len() + names(HashMap::new(), &[]).len() }\n", None, None),
+        // (n1 to n3: and what holds the capture's loan, or a local's it holds: rustc's errors at its lines)
+        ("fn locals() -> Vec<&'static i32> {\n    let x = 5; let v = vec![&x]; (0..v.len()).map(|i| v[i]).collect()\n}\n", Some((2, "E0515")), Some((2, "E0515"))),
+        ("fn refs<'a>(v: Vec<&'a str>) -> Vec<&'a &'a str> {\n    (0..v.len()).map(|i| &v[i]).collect()\n}\n", Some((2, "E0373")), Some((2, "E0373"))),
+        ("fn strs<'a>(v: Vec<String>) -> Vec<&'a str> {\n    (0..v.len()).map(|i| v[i].as_str()).collect()\n}\n", Some((2, "E0373")), Some((2, "E0373"))),
+        // (n4, n5: an element's clone is a T, not what the instance's element is)
+        ("fn pick<T: Clone>(v: Vec<T>) -> Vec<i32> {\n    (0..v.len()).map(|i| v[i].clone()).collect()\n}\nfn f() -> usize { let x = 1; pick(vec![&x]).len() }\n", Some((2, "E0277")), Some((2, "E0277"))),
+        ("use std::collections::BTreeMap;\nfn get<V: Clone>(m: &BTreeMap<u8, V>) -> i32 {\n    m[&0].clone()\n}\nfn f() -> i32 { let x = 1; let mut m = BTreeMap::new(); m.insert(0u8, &x); get(&m) }\n", Some((3, "mismatched types")), Some((3, "mismatched types"))),
+    ]);
+}
