@@ -12,16 +12,16 @@ cache	2015.0	0.5	405e422d
 LSP session	4.1736	1	616cccd6
 traits check	281.119	0.5	4d9666cb
 traits edit	282.033	0.5	c969e061
-crates no-op	2.992	2	cbb49bf7
-crates edit	11.975	0.5	616cccd6
+crates no-op	2.852	2	01f4c140
+crates edit	11.264	0.5	01f4c140
 patterns check	214.451	0.5	4d9666cb
 patterns edit	220.163	0.5	76cc39dd
-rw errors no-op	6.185	2	f70ba546
-rw errors edit-app	252.836	0.5	724f2131
-rw errors edit-type	319.952	0.5	724f2131
-rw derive no-op	9.318	2	f70ba546
-rw derive edit-app	8155.096	0.5	724f2131
-rw derive edit-type	2085.489	0.5	724f2131
+rw errors no-op	5.057	2	01f4c140
+rw errors edit-app	211.663	0.5	01f4c140
+rw errors edit-type	257.589	0.5	01f4c140
+rw derive no-op	7.274	2	01f4c140
+rw derive edit-app	6966.349	0.5	01f4c140
+rw derive edit-type	1884.095	0.5	01f4c140
 rw async no-op	17.983	2	f70ba546
 rw async edit-app	3972.191	0.5	a6928188
 rw async edit-type	1869.313	0.5	a6928188
