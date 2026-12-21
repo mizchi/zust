@@ -25374,6 +25374,12 @@ fn part249_iterator_items_in_generic_code() {
         // borrows the Vec, rustc's E0499 at its push)
         ("fn f() -> usize { let v = vec![1, 2, 3]; let mut it = v.iter(); let mut out = Vec::new(); for x in it.by_ref().take(2) { out.push(x); } let rest: Vec<&i32> = it.collect(); out.len() + rest.len() }\n", None, None),
         ("fn f() -> usize {\n    let mut v = vec![1, 2, 3];\n    let mut it = v.iter_mut();\n    let mut out = Vec::new();\n    for x in it.by_ref().take(1) { out.push(x); }\n    v.push(4);\n    out.len()\n}\n", Some((6, "mutably borrowed")), Some((6, "mutably borrowed"))),
+        // (m11: the iterator rebound by its own adapter, `let mut i = i.peekable();`, and a payload that shadows it:
+        // the item is found before the new binding)
+        ("fn h<I: Iterator>(i: I) -> usize where I::Item: Clone { let mut i = i.peekable(); let a = i.next().unwrap(); let v = vec![a.clone(), a]; v.len() }\nfn g<I: Iterator>(i: I) -> Vec<I::Item> where I::Item: Clone { let mut i = i.skip(0); let mut o = Vec::new(); while let Some(a) = i.next() { o.push(a.clone()); } o }\nfn k<I: Iterator<Item = J>, J: Iterator>(mut i: I) -> Vec<J::Item> where J::Item: Clone { let mut o = Vec::new(); while let Some(mut i) = i.next() { if let Some(a) = i.next() { o.push(a.clone()); } } o }\nfn f() -> usize { let v = [1, 2]; let w = [[3, 4]]; let r: Vec<&i32> = g(v.iter()); let s: Vec<&i32> = k(w.iter().map(|x| x.iter())); h(v.iter()) + r.len() + s.len() }\n", None, None),
+        // (m12: but the item of `once(&mut it)` is the `&mut it` itself, which out keeps: rustc's E0505 at the drop, at
+        // its line and column)
+        ("fn f() -> usize {\n    let v = vec![1, 2];\n    let mut it = v.iter();\n    let mut out = Vec::new();\n    for r in std::iter::once(&mut it) { out.push(r); }\n    drop(it);\n    out[0].next().map_or(0, |x| *x)\n}\n", Some((6, "mutably borrowed")), Some((6, "mutably borrowed"))),
         // (m10: part 248's review: `<T as ToOwned>::Owned` of std's sized Clone type, named with the trait, is T)
         ("fn a(x: &u8) -> <u8 as ToOwned>::Owned { x.to_owned() }\nfn b(x: &String) -> <String as ToOwned>::Owned { x.to_owned() }\nfn c(x: &(u8, char)) -> <(u8, char) as ToOwned>::Owned { x.to_owned() }\nfn f() -> usize { a(&1) as usize + b(&String::new()).len() + c(&(2, 'c')).0 as usize }\n", None, None),
     ]);

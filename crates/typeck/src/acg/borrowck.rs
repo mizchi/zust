@@ -3808,8 +3808,7 @@ impl Cx<'_> {
         // but its lifetime cannot come from the call to next(&mut self).
         let borrowed = match self.bk.locals[it as usize].ty {
             Ty::Ref(true, inner @ Ty::Struct(_)) if self.prog.implements(*inner, "Iterator") => Some(*inner),
-            // (and so for std's adapters of one, `i.by_ref().take(2)`'s `Take<&mut I>`: their items are I's, or what
-            // their closures make of them)
+            // (and so for std's adapters of one whose items are I's, `i.by_ref().take(2)`'s `Take<&mut I>`)
             ty @ Ty::Struct(_) => self.bk_adapted_mut_iterator(ty, 0),
             _ => None,
         };
@@ -3837,8 +3836,11 @@ impl Cx<'_> {
     /// through other std adapters
     fn bk_adapted_mut_iterator(&self, ty: Ty, depth: u32) -> Option<Ty> {
         let Ty::Struct(sid) = ty else { return None };
+        // (only adapters whose items are the wrapped iterator's, or pairs of them with an index: not `Once<&mut I>`,
+        // whose item is the `&mut I` itself, nor a Map's closure result, a Chain or a Zip)
         if depth > 4
-            || self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_none_or(|&item| item < self.prog.prelude_from)
+            || !matches!(self.std_struct_name(sid), "Take" | "Skip" | "Rev" | "StepBy" | "Fuse" | "Peekable" | "Filter"
+                | "TakeWhile" | "SkipWhile" | "Inspect" | "Enumerate")
             || !self.prog.implements(ty, "Iterator")
         {
             return None;
