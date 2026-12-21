@@ -2266,7 +2266,15 @@ impl Session {
             && ((modules || aliased_modules) && src0.contains("::") || has_restricted_visibility(src0)
                 || standalone && modules && has_mod && (src0.contains("struct ") || src0.contains("enum "))
                 || standalone && memchr::memmem::find(src0.as_bytes(), b"pub trait ").is_some()
-                    && src0.contains("type ") && src0.contains("impl ")))
+                    && memchr::memmem::find(src0.as_bytes(), b"type ").is_some()
+                    && memchr::memmem::find(src0.as_bytes(), b"impl ").is_some()
+                    // In a flat file E0446 needs a non-public definition.
+                    // Avoid building the module tables for all-public APIs.
+                    && ["struct", "enum", "union", "trait"].iter().any(|kw|
+                        memchr::memmem::find_iter(src0.as_bytes(), kw.as_bytes()).any(|at| {
+                            let prefix = src0[..at].trim_end();
+                            !prefix.ends_with("pub") || prefix[..prefix.len() - 3].ends_with(|c: char| c == '_' || c.is_alphanumeric())
+                        }))))
             .then(|| front_toks.take().or_else(recv_toks).unwrap_or_else(|| crate::lexer::tokenize_shared(src0.as_bytes())));
         let src0_toks: Option<&[(u8, usize, usize)]> = src0_shared.as_deref().map(Vec::as_slice);
         // (src0's tokens for a scan that reads them all: made at most once)
@@ -4235,7 +4243,7 @@ impl Session {
                 && b.get(i + 3).is_some_and(u8::is_ascii_whitespace)
         });
         if !has_mod_word && self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty() && externs.is_empty()
-            && src0.contains("ops") && !src0.contains("no_std")
+            && memchr::memmem::find(src0.as_bytes(), b"ops").is_some() && memchr::memmem::find(src0.as_bytes(), b"no_std").is_none()
             && let Some(error) = invalid_builtin_operator_impl(&prog, &src, &items[..user], &sums, self.edition())
         {
             return Err(error);
@@ -4535,7 +4543,7 @@ impl Session {
         }
         prog.path_lts = crate::regions::src_path_lts(src0);
         prog.capture_migration_lints = if attrs_deny && self.edition() < 2021
-            && (own_src0.contains("rust_2021_incompatible_closure_captures") || own_src0.contains("rust_2021_compatibility"))
+            && (memchr::memmem::find(own_src0.as_bytes(), b"rust_2021_incompatible_closure_captures").is_some() || memchr::memmem::find(own_src0.as_bytes(), b"rust_2021_compatibility").is_some())
         {
             self.lint_scopes_by_part(src0, dep_part_of(), "rust_2021_incompatible_closure_captures", "rust_2021_compatibility")
         } else { vec![] };
@@ -14665,7 +14673,7 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             _ => false,
         })
     };
-    let group_conflicts = src0.contains("forbidden_lint_groups")
+    let group_conflicts = memchr::memmem::find(src0.as_bytes(), b"forbidden_lint_groups").is_some()
         && parens::denied(parens::crate_levels_in_group(src0, "forbidden_lint_groups", "", (1, false)));
     let mut forbid = Vec::new();
     let allow_lints = |mode: &str, input: &str, forbidden: &[String]| {
