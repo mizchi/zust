@@ -6133,6 +6133,19 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
     for (j, (m, c, _)) in nested_names.iter().enumerate() {
         same_name.entry(m.as_slice()).or_default().push((j, *c));
     }
+    // Leave non-conflicting names alone so the original columns in
+    // initializers are retained. Collect simple parameter names once.
+    if !local_statics.is_empty() {
+        let mut params = LSet::default();
+        for k in 1..toks.len().saturating_sub(1) {
+            if toks[k].0 == 0 && tok(k + 1) == b":" && matches!(tok(k - 1), b"(" | b"," | b"mut" | b"ref")
+                && (k + 2 == toks.len() || tok(k + 2) != b":")
+            {
+                params.insert(tok(k));
+            }
+        }
+        local_statics.retain(|&i| params.contains(nested_names[i].0.as_slice()));
+    }
     let mut body_close: Option<LMap<usize, usize>> = None;
     for (i, (n, b, ns)) in nested_names.iter().enumerate() {
         if owner_names.is_some_and(|names| *ns == HOIST_NS_VALUE || !names.contains(n.as_slice())) { continue; }
@@ -6143,7 +6156,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         // Lifting a local static under its original name would make a parameter
         // of another function appear to shadow it (E0530). Use the same scoped
         // renaming as for statics with duplicate names in different blocks.
-        if owner_names.is_none() && stable.is_none() && !dup && !local_statics.contains(&i)
+        if owner_names.is_none() && stable.is_none() && !dup && local_statics.binary_search(&i).is_err()
             && !(redo == 0 && lifted_anons.contains(b))
         {
             continue;
