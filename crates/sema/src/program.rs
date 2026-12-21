@@ -1473,6 +1473,8 @@ pub struct Program {
     pub future_collision_lints: Vec<crate::lexer::UseScope>,
     /// Source scopes for the ptr_to_integer_transmute_in_consts lint.
     pub const_transmute_lints: Vec<LintScope>,
+    pub unused_drop_lints: Vec<LintScope>,
+    pub positional_format_lints: Vec<LintScope>,
     pub range_gap_lints: Vec<LintScope>,
     pub range_overlap_lints: Vec<LintScope>,
     pub future_imports: Vec<crate::lexer::UseScope>,
@@ -4485,6 +4487,8 @@ impl Program {
             deny_future_prelude_collision: false,
             future_collision_lints: vec![],
             const_transmute_lints: vec![],
+            unused_drop_lints: vec![],
+            positional_format_lints: vec![],
             range_gap_lints: vec![],
             range_overlap_lints: vec![],
             future_imports: vec![],
@@ -12793,6 +12797,8 @@ impl Program {
             TySyn::Dyn(s) => {
                 let explicit = if edition < 2021 { self.explicit_legacy_dyn_bounds(s, names)? } else { None };
                 let s = explicit.as_deref().unwrap_or(s);
+                let display = self.std_to_string_object(s);
+                let s = display.as_deref().unwrap_or(s);
                 Ty::Dyn(intern_str(self.dyn_canon(s, names).as_deref().unwrap_or(s)))
             }
             TySyn::Infer => Ty::Param(HOLE),
@@ -23636,6 +23642,19 @@ impl Program {
     /// a type replaced: a type parameter by its mark `__zp{i}_{name}`, another type by its text (dyn_src). So the
     /// type is the same where it is written in a generic fn's or type's declaration and where it is used, its
     /// parameters given (Program::subst) or named in the env of an instance. None where nothing is replaced
+    /// std's `dyn ToString` (`Box<dyn ToString + 'static>`) as `dyn Display`, in a program with no ToString of its own:
+    /// the prelude has no ToString trait, and std's only impl of it is the blanket one over Display, whose `to_string`
+    /// the object calls
+    fn std_to_string_object(&self, s: &str) -> Option<String> {
+        // (asked at each `dyn` type resolved: a look at its first byte and then its text before the split)
+        if !matches!(s.as_bytes().first(), Some(b'T' | b's' | b':' | b'a' | b' ')) || !s.contains("ToString") {
+            return None;
+        }
+        let head = s.split('+').next()?.trim();
+        let std = matches!(head, "ToString" | "std::string::ToString" | "::std::string::ToString" | "alloc::string::ToString");
+        (std && !self.trait_decls.contains("ToString") && !self.traits.contains_key("ToString")).then(|| s.replacen(head, "Display", 1))
+    }
+
     fn dyn_canon(&self, s: &str, names: &dyn Fn(&str) -> Option<Ty>) -> Option<String> {
         if !s.contains(['<', '(']) {
             return None;
@@ -25828,6 +25847,37 @@ impl Program {
         h.add(&sum(4, self.aliases.iter()));
         h.add(&sum(5, self.ref_method_groups.iter()));
         h.finish()
+    }
+
+    /// Index all namespaces together for a batch of item lookups. A
+    /// spelling can denote a function group, a type and a const at once.
+    pub fn ref_index(&self) -> RefIndex<'_> {
+        let mut names = FxMap::default();
+        names.reserve(self.by_last.len() + self.struct_index.len() + self.const_index.len());
+        for (name, &id) in &self.by_last {
+            names.insert(name.as_str(), RefTargets { group: id, ..RefTargets::EMPTY });
+        }
+        for (name, &id) in &self.ref_method_groups {
+            names.entry(name.as_str()).or_insert(RefTargets::EMPTY).method = id;
+        }
+        for (name, &id) in &self.struct_index {
+            names.entry(name.as_str()).or_insert(RefTargets::EMPTY).adt = id;
+        }
+        for (name, &id) in &self.const_index {
+            names.entry(name.as_str()).or_insert(RefTargets::EMPTY).constant = id;
+        }
+        if !self.const_index.is_empty() {
+            for (name, ids) in &self.const_by_last {
+                names.entry(name.as_str()).or_insert(RefTargets::EMPTY).associated = Some(ids.as_slice());
+            }
+        }
+        for (name, (_, syn)) in &self.aliases {
+            let targets = names.entry(name.as_str()).or_insert(RefTargets::EMPTY);
+            if targets.group == u32::MAX && targets.adt == u32::MAX && targets.constant == u32::MAX && targets.associated.is_none() {
+                targets.alias = Some(syn);
+            }
+        }
+        RefIndex { names, program: self }
     }
 
     pub fn ref_names(&self) -> FxSet<&str> {
@@ -29151,6 +29201,49 @@ pub fn prim_from(a: Ty, b: Ty) -> bool {
         I64 => matches!(b, I128),
         F32 => matches!(b, F64),
         _ => false,
+    }
+}
+
+pub struct RefIndex<'a> {
+    names: FxMap<&'a str, RefTargets<'a>>,
+    program: &'a Program,
+}
+
+struct RefTargets<'a> {
+    group: u32,
+    method: u32,
+    adt: u32,
+    constant: u32,
+    associated: Option<&'a [u32]>,
+    alias: Option<&'a TySyn>,
+}
+
+impl RefTargets<'_> {
+    const EMPTY: Self = Self {
+        group: u32::MAX, method: u32::MAX, adt: u32::MAX, constant: u32::MAX, associated: None, alias: None,
+    };
+}
+
+impl RefIndex<'_> {
+    /// Same sorted, deduplicated identifiers as Program::refs_in, with
+    /// a single lookup per token, including the implicit iterator call.
+    pub fn lookup(&self, src: &str, it: &SrcItem) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+        let (mut fns, mut sts, mut cs) = (vec![], vec![], vec![]);
+        for &(a, b) in &it.idents {
+            let word = &src[a as usize..b as usize];
+            let Some(r) = self.names.get(if word == "for" { "next" } else { word }) else { continue };
+            if r.group != u32::MAX { fns.push(r.group); }
+            if r.method != u32::MAX { fns.push(r.method); }
+            if r.adt != u32::MAX { sts.push(r.adt); }
+            if r.constant != u32::MAX { cs.push(r.constant); }
+            if let Some(ids) = r.associated { cs.extend_from_slice(ids); }
+            if let Some(t) = r.alias { alias_structs(t, &self.program.struct_index, &mut sts); }
+        }
+        for v in [&mut fns, &mut sts, &mut cs] {
+            v.sort_unstable();
+            v.dedup();
+        }
+        (fns, sts, cs)
     }
 }
 

@@ -3810,6 +3810,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if ["format", "print", "println", "eprint", "eprintln", "write", "writeln", "fmt", "Formatter"]
         .iter()
         .any(|n| need.contains(n))
+        // (a `dyn ToString`, which the type check reads as a `dyn Display`)
+        || sc.has("dyn ToString") || sc.has("dyn std::string::ToString")
         || sc.any_pre("nonliteral_to_string", &[".to_string()"], &nonliteral_to_string)
         // (and by a path, `ToString::to_string(&x)` / `.map(u8::to_string)`: a method call `x.to_string()` there too)
         || sc.has("::to_string")
@@ -5192,7 +5194,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     // Socket address resolution also constructs a custom error.
     let socket_error_payload = need.contains("ToSocketAddrs");
-    if sc.has("dyn") && (sc.has("Display") || sc.has("Debug") || sc.has("Error"))
+    if sc.has("dyn") && (sc.has("Display") || sc.has("Debug") || sc.has("Error") || sc.has("ToString"))
         || user_io_new && need.contains("IoError") || socket_error_payload
     {
         need.extend(["__exr_dyn_display", "__exr_dyn_debug"]);

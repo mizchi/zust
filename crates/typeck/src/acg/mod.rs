@@ -6062,6 +6062,12 @@ impl Cx<'_> {
                                 self.same(SP, t, a).map_err(|m| self.at(value_pos(init), m))?;
                             }
                         }
+                        if self.user_code && !self.prog.unused_drop_lints.is_empty() && self.needs_drop(t) {
+                            let (line, col) = self.origin.diagnostic_pos(*let_at);
+                            if crate::program::Program::denied_at(&self.prog.unused_drop_lints, (line, col.saturating_sub(1))) {
+                                return Err(self.at(*let_at, "non-binding let on a type that has a destructor".into()));
+                            }
+                        }
                         if let Some(v) = v {
                             self.own_temp(v, t);
                         }
