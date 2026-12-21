@@ -1210,6 +1210,7 @@ pub(crate) fn without_opaque_markers(text: &str) -> std::borrow::Cow<'_, str> {
 
 enum PathCheck {
     Generic(String),
+    Type(String, proc_macro2::Span),
     Template(String, proc_macro2::Span, &'static str),
 }
 
@@ -1230,6 +1231,14 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
         match bind {
             Bind::One(..) => true,
             Bind::Many(children) => children.iter().any(present),
+        }
+    }
+    // A type fragment can stand for a path (`#[default]` from
+    // `$attr:ty`), but never and reference types cannot name one.
+    fn non_path_type(bind: &Bind) -> bool {
+        match bind {
+            Bind::One(ts, ..) => matches!(ts.first(), Some(TokenTree::Punct(p)) if matches!(p.as_char(), '!' | '&' | '*')),
+            Bind::Many(children) => children.iter().any(non_path_type),
         }
     }
     fn generic(bind: &Bind) -> Option<proc_macro2::Span> {
@@ -1273,7 +1282,11 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
                                 checks.push(PathCheck::Template(n.clone(), *span, "expected one of `::`, `;`, or `as`, found `{`"));
                             }
                         }
-                        Some("expr" | "expr_2021" | "ty") if attribute || use_path || trait_path =>
+                        Some("ty") => {
+                            checks.push(PathCheck::Type(n.clone(), *span));
+                            if !trait_path { checks.push(PathCheck::Generic(n.clone())); }
+                        }
+                        Some("expr" | "expr_2021") if attribute || use_path || trait_path =>
                             checks.push(PathCheck::Template(n.clone(), *span, "expected identifier, found metavariable")),
                         _ => {}
                     }
@@ -1290,6 +1303,7 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
     });
     checks.iter().find_map(|check| match check {
         PathCheck::Generic(n) => generic(binds.get(n)?).map(|span| (span, true, "unexpected generic arguments in path")),
+        PathCheck::Type(name, span) => non_path_type(binds.get(name)?).then_some((*span, false, "expected identifier, found metavariable")),
         PathCheck::Template(name, span, msg) => present(binds.get(name)?).then_some((*span, false, *msg)),
     })
 }

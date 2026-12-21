@@ -117,6 +117,9 @@ fn absent_optional_path_fragments_do_not_validate_an_unwritten_attribute() {
         let result = zustc::macros::expand(&source);
         assert!(result.is_ok(), "{source}: {result:?}");
     }
+    let source = format!("{definition} generate!(First, [default] Second);");
+    assert!(zustc::macros::expand(&source).is_ok());
+    let definition = definition.replace(":ty", ":expr");
     let source = format!("{definition} generate!(First, [inline] Second);");
     let error = zustc::macros::expand(&source).unwrap_err();
     assert!(error.contains("expected identifier, found metavariable"), "{error}");
