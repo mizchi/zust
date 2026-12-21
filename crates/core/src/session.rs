@@ -2318,7 +2318,7 @@ impl Session {
         let mut global_allocator = None;
         let mut import_conflict = None;
         if self.ctx.map.inputs.is_empty() {
-            if let Some(e) = unresolved_import(src0, &src, &items[..user_src], &self.ctx.deps) {
+            if let Some(e) = unresolved_import(src0, &src, &items[..user_src], &self.ctx.deps, self.edition()) {
                 return Err(e);
             }
             if let Some(e) = duplicate_import(src0, &src, &items[..user_src]) {
@@ -3744,8 +3744,9 @@ impl Session {
         // source as written)
         let attrs_deny = has_attrs && attr_denies(own_src0);
         let mut scoped_dead_code = false;
-        if standalone && own_lines == 0 && (self.edition() >= 2024 || attrs_deny)
-            && memchr::memmem::find(own_src0.as_bytes(), b"static").is_some()
+        if standalone && own_lines == 0
+            && memchr::memmem::find_iter(own_src0.as_bytes(), b"static")
+                .any(|i| !own_src0[..i].ends_with('\'') && own_src0[i + 6..].starts_with(char::is_whitespace))
             && let Some(e) = expr_lints::static_references(&src, src0, &items[..user_src], &marks, self.edition())
         {
             return Err(e);
@@ -14168,7 +14169,12 @@ fn first_unused_import(src: &str, written: &str, items: &[SrcItem], own_lines: u
                 None => (entry.trim(), None),
             };
             let name = alias.unwrap_or_else(|| path.rsplit("::").next().unwrap_or(path));
-            if name == "_" || name == "self" || name.is_empty() || TRAITS.contains(&name) || traits.contains(name) {
+            // Trait methods can consume an import without mentioning its name.
+            // For BufRead, rule out all such uses before reporting an unused import.
+            let buf_read = name == "BufRead" && (path == "std::io::BufRead" || prefix == "std::io::")
+                && !["fill_buf", "consume", "read_until", "skip_until", "read_line", "split", "lines", "has_data_left"]
+                    .iter().any(|n| used.contains(n) || written_used().contains(n));
+            if name == "_" || name == "self" || name.is_empty() || TRAITS.contains(&name) && !buf_read || traits.contains(name) {
                 continue;
             }
             // (a renamed import, `use bar::c::cc as cal;`: the program's fn it names is called by its own name once the
@@ -16665,6 +16671,8 @@ fn private_path(
     } else {
         imps.iter().skip(1).flatten().filter(|x| x.glob != 2 && !x.name.is_empty() && !matches!(x.vis, PVis::Pub | PVis::Crate)).map(|x| x.name).collect()
     };
+    let restricted_globs = !unknown_mods && imps.iter().skip(1).flatten()
+        .any(|x| x.glob == 2 && !matches!(x.vis, PVis::Pub | PVis::Crate));
     let reexp_on = !unknown_mods && mods.len() > 1 && imps.iter().flatten().any(|x| x.glob == 0 && !matches!(x.vis, PVis::Priv));
     // (E0603 / E0423 / E0532: the tuple structs of modules other than the crate root with a field that is not `pub`,
     // whose constructor is as visible as that field)
@@ -16727,7 +16735,7 @@ fn private_path(
         cycles: vec![],
         unknown: false,
     };
-    let mut amb = (amb_on || entry_needs_lookup || priv_on || assoc_on || !imp_priv_names.is_empty() || reexp_on || cycle_on || !ctor_names.is_empty()).then(make_resolver);
+    let mut amb = (amb_on || entry_needs_lookup || priv_on || assoc_on || !imp_priv_names.is_empty() || restricted_globs || reexp_on || cycle_on || !ctor_names.is_empty()).then(make_resolver);
     // (the names a glob may bring: the program's items, enum variants and import names; for E0451 alone, the names a
     // literal's path starts with: those structs' and the modules')
     let mut amb_names: FxSet<&[u8]> = FxSet::default();
@@ -17013,7 +17021,7 @@ fn private_path(
                             continue;
                         }
                         a.busy_imp.push((m, j0 + li));
-                        if l.iter().any(|&x| imp_priv_names.contains(t(x))) {
+                        if restricted_globs || l.iter().any(|&x| imp_priv_names.contains(t(x))) {
                             keep(a.import_privacy(m, l, imp.root, false));
                         }
                         if reexp_on && g == 0 && !matches!(imp.vis, PVis::Priv) {
@@ -18101,6 +18109,17 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
                 }
                 let defs = self.resolve_import(cur, j)?;
                 let d = defs.iter().find(|x| x.0 & 1 != 0).or(defs.first())?.1;
+                let word = import_word(self.items[d.m as usize][d.i as usize].kind, d.v != u32::MAX, value && i + 1 == segs.len());
+                return Some((segs[i], format!("{word} import `{}` is private (E0603)", String::from_utf8_lossy(name))));
+            }
+            // Glob imports can make an item visible inside a module without
+            // exporting it to the caller. A public route takes precedence.
+            if !own && js.is_empty() && cur != m && self.imps[cur].iter().any(|imp| imp.glob == 2)
+                && let Some(inside) = self.lookup(cur, name, cur, 3)
+                && !inside.is_empty() && !self.unknown
+                && self.lookup(cur, name, m, 3).is_some_and(|defs| defs.is_empty()) && !self.unknown
+            {
+                let d = inside[0].1;
                 let word = import_word(self.items[d.m as usize][d.i as usize].kind, d.v != u32::MAX, value && i + 1 == segs.len());
                 return Some((segs[i], format!("{word} import `{}` is private (E0603)", String::from_utf8_lossy(name))));
             }
@@ -19494,7 +19513,7 @@ fn undeclared_std_collection(src: &str) -> Option<String> {
     None
 }
 
-fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String]) -> Option<String> {
+fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String], edition: u16) -> Option<String> {
     // (and the names std's prelude brings: `use Default::default` / `use Option::*`)
     let known = |n: &str| {
         matches!(
@@ -19526,6 +19545,12 @@ fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String])
         let t = t.strip_prefix("pub ").unwrap_or(t);
         let Some(rest) = t.strip_prefix("use ") else { continue };
         let rest = rest.trim_start().trim_start_matches("::");
+        if edition == 2015 && (rest.trim_end_matches(';') == "core" || rest.starts_with("core as "))
+            && !src.contains("extern crate core") && !src.contains("mod core") && !src.contains("as core")
+            && !src.contains("no_std") && !deps.iter().any(|d| d == "core")
+        {
+            return Some(format!("{}:1: unresolved import `core` (E0432)", it.line));
+        }
         let first: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
         // (a fn's own `use`, hoisted out with a `__h<N>` suffix, is resolved in its block)
         if !known(&first) && !first.starts_with("r#") && !first.contains("__") {
@@ -19679,11 +19704,22 @@ fn unstable_std_use(src: &str, text: &str, rest: &str, line: usize) -> Option<St
         (line + before.matches('\n').count(), before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1)
     };
     let mut found: Option<((usize, usize), &str, &str)> = None;
+    let mut missing = None;
     let mut look = |path: &str, at: usize| {
         let p = path.split(" as ").next().unwrap_or("").trim();
         let std = p.strip_prefix("core::").map(|r| format!("std::{r}")).unwrap_or_else(|| p.to_string());
         if found.is_some() {
             return;
+        }
+        if let Some(name) = std.strip_prefix("std::time::") {
+            let core = p.starts_with("core::");
+            if !name.is_empty() && !name.contains("::") && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+                && !matches!(name, "self" | "Duration" | "TryFromFloatSecsError")
+                && (core || !matches!(name, "Instant" | "SystemTime" | "SystemTimeError" | "UNIX_EPOCH"))
+                && !src.contains("mod std") && !src.contains("mod core")
+            {
+                missing.get_or_insert_with(|| (col(at), p.to_owned()));
+            }
         }
         if let Some(&(_, feat, why)) = UNSTABLE_STD.iter().find(|u| u.0 == std) {
             found = Some((col(at), feat, why));
@@ -19706,6 +19742,9 @@ fn unstable_std_use(src: &str, text: &str, rest: &str, line: usize) -> Option<St
             }
         }
         None => look(rest, 0),
+    }
+    if let Some(((l, c), name)) = missing {
+        return Some(format!("{l}:{c}: unresolved import `{name}` (E0432)"));
     }
     let ((l, c), feat, why) = found?;
     if enabled_features(src).iter().any(|f| f == feat) {
