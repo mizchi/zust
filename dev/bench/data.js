@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797869844934,
+  "lastUpdate": 1797869858370,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -351280,6 +351280,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 418.145,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7e1583f0fd9ce99534fec2f12e570ea0fa38bc82",
+          "message": "Prove std-macro and Arc::clone handlers nonsuspending, and check their captures against F: 'static (#2347)\n\naxum shares state with `move || { let state = state.clone(); async\nmove { .. } }`. Such a handler stopped with `cannot infer type parameter\nT`: only a closure whose body is the async block itself was known to\nreturn a nonsuspending future.\n\n- A closure whose body only binds clones of captures (`x.clone()`,\n  `Arc::clone(&x)`, or a clone of such a local) before a nonsuspending\n  async block is tracked as well. Its future holds those clones, which\n  have the captures' types when no capture is a reference, so the\n  inputs-and-captures Send/Sync check covers it.\n- A std macro left in the tree (`format!`, `println!`, `vec!`, ..)\n  whose arguments contain no `await` and invoke no macro is no\n  suspension point. Before, any macro counted as one, so\n  `|| async { format!(\"..\") }` stopped too.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-21T15:54:25Z",
+          "tree_id": "b67ec385273217f2d8a57c98ba99f87536bfd26e",
+          "url": "https://github.com/mizchi/zust/commit/7e1583f0fd9ce99534fec2f12e570ea0fa38bc82"
+        },
+        "date": 1797869856747,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.318,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.193,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 4.568,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 29.382,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.177,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.447,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.354,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 682.372,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 421.34,
             "unit": "MiB"
           }
         ]
