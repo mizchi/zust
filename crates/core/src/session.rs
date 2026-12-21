@@ -4050,7 +4050,7 @@ impl Session {
                 .map_err(|e| {
                     // Layout can encounter a generic Self before the const-argument checks.
                     if e.contains("cannot find constant `Self::")
-                        && let Some(error) = gated_declarations(src0, &src, &items[..user_src], &sums, &ext_items, ol, &marks)
+                        && let Some(error) = gated_declarations(src0, &src, &items[..user_src], &sums, &ext_items, ol, &marks, self.edition())
                     {
                         return error;
                     }
@@ -4720,7 +4720,7 @@ impl Session {
                 }
             }
         }
-        if let Some(err) = gated_declarations(src0, &src, &items[..user_src], &sums, &ext_items, ol, &marks) {
+        if let Some(err) = gated_declarations(src0, &src, &items[..user_src], &sums, &ext_items, ol, &marks, self.edition()) {
             return Err(err);
         }
         // (the crate of each item, where traits of two crates give a blanket method of one name: Program::blanket_method
@@ -36072,7 +36072,7 @@ const GATED: &[(&str, &str)] = &[
 /// Check feature gates on declarations while collecting the items that declare const parameters.
 fn gated_declarations(
     original: &str, src: &str, items: &[SrcItem], sums: &[Summary], imported: &[bool], own_lines: usize,
-    marks: &[(usize, usize)],
+    marks: &[(usize, usize)], edition: u16,
 ) -> Option<String> {
     let features = std::cell::OnceCell::new();
     let enabled = || features.get_or_init(|| {
@@ -36123,7 +36123,7 @@ fn gated_declarations(
         return None;
     }
     let gate_arguments = !enabled().iter().any(|f| matches!(f.as_str(), "generic_const_exprs" | "generic_const_args" | "min_generic_const_args"));
-    check_const_arguments_and_patterns(original, src, items, sums, &const_items, marks, gate_arguments)
+    check_const_arguments_and_patterns(original, src, items, sums, &const_items, marks, gate_arguments, edition)
 }
 
 /// A type-dependent const path in an array length or a braced const argument is
@@ -36280,9 +36280,53 @@ const GENERIC_REPEAT_LENGTH: &str = "constant expression depends on a generic pa
 const GENERIC_SELF_CONST: &str = "generic `Self` types are currently not permitted in anonymous constants";
 
 /// Check restricted const arguments and references to const parameters in patterns.
+/// Compare the symbolic arguments before substitution. Two different
+/// const parameters can happen to be instantiated with the same value.
+fn const_signature_error(item: &crate::parse::Item, values: &[&str]) -> Option<(crate::parse::Pos, &'static str)> {
+    use crate::parse::{GArg, GParam, ItemKind as Parsed, Ty as Written, expr_pos};
+    fn bare(e: &Expr) -> &Expr {
+        if let Expr::Block(None, false, b) = e && let [Stmt::Expr(x, false)] = b.stmts.as_slice() { x } else { e }
+    }
+    fn name(e: &Expr) -> Option<&str> {
+        if let Expr::Path(None, p) = bare(e) && !p.global && let [seg] = p.segs.as_slice() && seg.args.is_empty() {
+            Some(&seg.name)
+        } else { None }
+    }
+    let generics = match &item.kind {
+        Parsed::Struct(_, g, _) | Parsed::Union(_, g, _) | Parsed::Enum(_, g, _) | Parsed::Type(_, g, ..) => g,
+        Parsed::Fn(sig, body) => {
+            if let Some(body) = body && let Some(Stmt::Expr(tail, false)) = body.stmts.last() {
+                let conflict = |expected: &Expr, actual: &Expr| {
+                    let Some(expected) = name(expected).filter(|n| values.contains(n)) else { return false };
+                    matches!(bare(actual), Expr::Lit(..)) || name(actual).is_some_and(|n| n != expected && values.contains(&n))
+                };
+                match (sig.ret.as_ref()?, tail) {
+                    (Written::Array(_, expected), Expr::Repeat(_, actual)) if conflict(expected, actual) => {
+                        return Some((expr_pos(actual), "mismatched types: expected a different array length (E0308)"));
+                    }
+                    (Written::Path(None, ty), Expr::Path(None, ctor)) if let ([a], [b]) = (ty.segs.as_slice(), ctor.segs.as_slice())
+                        && a.name == b.name && a.args.iter().zip(&b.args).any(|(want, got)|
+                            matches!((want, got), (GArg::Const(x), GArg::Const(y)) if conflict(x, y))) => {
+                        return Some((ctor.pos, "mismatched types: expected a different const argument (E0308)"));
+                    }
+                    _ => {}
+                }
+            }
+            &sig.generics
+        }
+        _ => return None,
+    };
+    generics.params.iter().find_map(|param| {
+        let GParam::Const(_, _, Some(default)) = param else { return None };
+        let Expr::Call(f, _) = bare(default) else { return None };
+        matches!(crate::acg::strip_paren(f), Expr::Closure(..))
+            .then(|| (expr_pos(f), "cannot call non-const closure in constants (E0015)"))
+    })
+}
+
 fn check_const_arguments_and_patterns(
     original: &str, src: &str, items: &[SrcItem], sums: &[Summary], const_items: &[(usize, bool)],
-    marks: &[(usize, usize)], gate_arguments: bool,
+    marks: &[(usize, usize)], gate_arguments: bool, edition: u16,
 ) -> Option<String> {
     use crate::parse::ItemKind as Parsed;
     let imports = std::cell::OnceCell::new();
@@ -36337,6 +36381,26 @@ fn check_const_arguments_and_patterns(
         let parsed = if in_trait { crate::parse::parse_trait_member(text) } else { crate::parse::parse_file(text) };
         let Ok(file) = parsed else { continue };
         let Some(parsed) = file.items.first() else { continue };
+        if !values.is_empty() && let Some((at, message)) = const_signature_error(parsed, &values) {
+            return Some(relocate(format!("{}:{}: {message}", at.line.max(1), at.col + 1), item, src));
+        }
+        // An unbraced ambiguous name in a generic argument resolves in
+        // the type namespace first. Braces explicitly select the value.
+        if !values.is_empty() && let Parsed::Fn(sig, _) = &parsed.kind
+            && let Some(crate::parse::Ty::Path(None, p)) = sig.ret.as_ref()
+            && let [ty] = p.segs.as_slice() && !ty.args.is_empty()
+            && let Some(def) = sums.iter().find(|s| s.structs.iter().any(|st| st.0 == ty.name))
+        {
+            for (arg, (_, bounds)) in ty.args.iter().zip(&def.adt_bounds) {
+                if const_parameter_bound(bounds) && let crate::parse::GArg::Ty(crate::parse::Ty::Path(None, arg)) = arg
+                    && let [id] = arg.segs.as_slice() && values.contains(&id.name.as_str())
+                    && sums.iter().any(|s| s.aliases.iter().any(|(n, _, _)| *n == id.name))
+                    && !original.contains("mod ")
+                {
+                    return Some(relocate(format!("{}:{}: type provided when a constant was expected (E0747)", arg.pos.line, arg.pos.col + 1), item, src));
+                }
+            }
+        }
         let check = |names: ConstArgumentParameters<'_>| {
             let at = names.gate_arguments.then(|| match &parsed.kind {
                 Parsed::Fn(sig, _) => sig.recv_ty.as_ref().and_then(|t| const_argument_in_type(t, names))
@@ -36382,6 +36446,18 @@ fn check_const_arguments_and_patterns(
                 tokens[0].0 == 0 && bytes[tokens[1].1] == b'!' && matches!(bytes[tokens[2].1], b'(' | b'[' | b'{')
             })
         }) {
+            // If the offending parameter itself came from the macro's
+            // template, use the original definition span. A synthetic pair
+            // of parentheses around an otherwise bare argument is harmless.
+            if message == GENERIC_CONST_OPERATION
+                && let Some(line) = text.lines().nth(at.line.saturating_sub(1) as usize)
+                && let Some((byte, _)) = line.char_indices().nth(at.col as usize)
+                && let Some(param) = values.iter().find(|name| line[byte..].starts_with(**name))
+                && line[..byte].trim_end().ends_with('{')
+                && let Some((line, col)) = macro_body_at(original, written, at.col as usize + 1, param, edition)
+            {
+                return Some(format!("{line}:{col}: {message}"));
+            }
             continue;
         }
         return Some(relocate(format!("{}:{}: {message}", at.line.max(1), at.col + 1), item, src));
