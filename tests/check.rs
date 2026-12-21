@@ -13402,3 +13402,28 @@ fn sibling_modules_do_not_share_unqualified_constructors() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn symbolic_const_arguments_are_checked_before_instantiation() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, expected) in [
+        ("fn f<const A: usize, const B: usize>() -> [u8; A] { [0; B] } fn main() {}", "different array length"),
+        ("struct X<const N: usize>; fn f<const N: usize>() -> X<{ N }> { X::<2> } fn main() {}", "different const argument"),
+        ("struct X<const N: usize = { (||1usize)() }>; fn main() {}", "non-const closure"),
+        ("type N = i32; struct X<const V: usize>; fn f<const N: usize>() -> X<N> { X } fn main() {}", "type provided"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    let src = "macro_rules! arg { () => { { N } }; }\nstruct X<const N: usize>;\nfn f<const N: usize>() -> X<{ arg!() }> { loop {} } fn main() {}";
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 1 && d.msg.contains("generic parameters")), "{ds:?}");
+    for src in [
+        "fn f<const N: usize>() -> [u8; N] { [0; N] } fn main() {}",
+        "type N = i32; struct X<const V: usize>; fn f<const N: usize>() -> X<{ N }> { X } fn main() {}",
+        "macro_rules! arg { () => { N }; } struct X<const N: usize>; fn f<const N: usize>() -> X<{ arg!() }> { loop {} } fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
