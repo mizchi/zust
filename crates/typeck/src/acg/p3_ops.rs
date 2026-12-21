@@ -698,6 +698,8 @@ impl Cx<'_> {
             && method == "into" && args.is_empty() && inputs.is_empty()
             && self.peek(left).is_some_and(|t| t.is_int() || t.is_float())
             && self.peek(x).is_some_and(|t| t.is_int() || t.is_float())
+            && matches!(strip_paren(x), Expr::Path(..) | Expr::Lit(..))
+            && !matches!(self.gen_ty(x, 0), Some(Ty::Param(_)))
         {
             return Err(self.at(span.at, "type annotations needed for the conversion target (E0283)".to_owned()));
         }
