@@ -3454,6 +3454,8 @@ compile-fail	feature-gates/doc-rust-logo.rs
 compile-fail	feature-gates/feature-gate-abi_llvm-intrinsic.rs
 compile-fail	feature-gates/feature-gate-adt_const_params.rs
 compile-fail	feature-gates/feature-gate-allocator_internals.rs
+compile-fail	feature-gates/feature-gate-allow-internal-unsafe-nested-macro.rs
+compile-fail	feature-gates/feature-gate-allow-internal-unstable-nested-macro.rs
 compile-fail	feature-gates/feature-gate-allow-internal-unstable-struct.rs
 compile-fail	feature-gates/feature-gate-allow-internal-unstable.rs
 compile-fail	feature-gates/feature-gate-apx-target-feature.rs
@@ -5696,6 +5698,7 @@ compile-fail	macros/macro-at-most-once-rep-2015.rs
 run-pass	macros/macro-at-most-once-rep-2018-rpass.rs
 compile-fail	macros/macro-at-most-once-rep-2018.rs
 check-pass	macros/macro-attribute-expansion.rs
+compile-fail	macros/macro-attribute.rs
 check-pass	macros/macro-attributes.rs
 compile-fail	macros/macro-backtrace-invalid-internals.rs
 compile-fail	macros/macro-backtrace-nested.rs
@@ -5793,6 +5796,7 @@ compile-fail	macros/missing-bang-in-decl.rs
 compile-fail	macros/missing-comma.rs
 compile-fail	macros/missing-semi.rs
 compile-fail	macros/missing-writer.rs
+compile-fail	macros/module-macro_use-arguments.rs
 run-pass	macros/module-path-in-nested-modules.rs
 run-pass	macros/nested-macro-expansion.rs
 compile-fail	macros/no-close-delim-issue-139248.rs
@@ -5820,6 +5824,7 @@ compile-fail	macros/span-covering-argument-1.rs
 check-pass	macros/std-2024-macros.rs
 run-pass	macros/stmt_expr_attr_macro_parse.rs
 compile-fail	macros/suggest-enclosing-format-string.rs
+compile-fail	macros/syntax-error-recovery.rs
 compile-fail	macros/test-on-crate-root.rs
 compile-fail	macros/tokenstream-ice-issue-149954.rs
 check-pass	macros/trait-bound-not-parsed-as-matcher.rs
@@ -6774,6 +6779,7 @@ compile-fail	parser/bad-crate-name.rs
 compile-fail	parser/bad-escape-suggest-raw-string.rs
 compile-fail	parser/bad-fn-ptr-qualifier.rs
 compile-fail	parser/bad-if-statements.rs
+compile-fail	parser/bad-interpolated-block.rs
 compile-fail	parser/bad-let-as-field.rs
 compile-fail	parser/bad-match.rs
 compile-fail	parser/bad-name.rs
@@ -6883,6 +6889,7 @@ compile-fail	parser/extern-no-fn.rs
 compile-fail	parser/ferris-static-mut.rs
 compile-fail	parser/ferris-struct.rs
 compile-fail	parser/field-name-in-tuple-struct.rs
+compile-fail	parser/float-field-interpolated.rs
 compile-fail	parser/float-field.rs
 build-pass	parser/float-literals.rs
 compile-fail	parser/fn-arg-doc-comment.rs
@@ -7225,6 +7232,7 @@ compile-fail	parser/macro/do-not-suggest-semicolon-between-macro-without-exclama
 compile-fail	parser/macro/expr-in-attribute.rs
 check-pass	parser/macro/extern-abi-from-mac-literal-frag.rs
 compile-fail	parser/macro/issue-33569.rs
+compile-fail	parser/macro/issue-37113.rs
 compile-fail	parser/macro/issue-37234.rs
 compile-fail	parser/macro/kw-in-item-pos-recovery-149692.rs
 compile-fail	parser/macro/lit-err-in-macro.rs
@@ -7241,6 +7249,7 @@ compile-fail	parser/macro/macro-keyword.rs
 compile-fail	parser/macro/macro-mismatched-delim-brace-paren.rs
 compile-fail	parser/macro/macro-mismatched-delim-paren-brace.rs
 compile-fail	parser/macro/macro-missing-right-paren.rs
+compile-fail	parser/macro/macro-repeat.rs
 compile-fail	parser/macro/macros-no-semicolon-items.rs
 compile-fail	parser/macro/macros-no-semicolon.rs
 compile-fail	parser/macro/misspelled-macro-rules.rs
@@ -7248,6 +7257,7 @@ compile-fail	parser/macro/pub-item-macro.rs
 compile-fail	parser/macro/pub-method-macro.rs
 check-pass	parser/macro/semi-after-closure-in-macro.rs
 compile-fail	parser/macro/trailing-question-in-macro-type.rs
+compile-fail	parser/macro/trait-non-item-macros.rs
 compile-fail	parser/match-arm-comma-typo-issue-140991.rs
 compile-fail	parser/match-arm-without-body.rs
 compile-fail	parser/match-arm-without-braces.rs
