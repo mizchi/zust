@@ -13762,6 +13762,7 @@ fn module_and_type_paths_resolve_before_flattening() {
     for src in [
         "trait T { type Output; fn f() -> Self::Output; }",
         "struct S; type A = crate::S;",
+        "mod r#ref { pub struct X; } fn f() { let x = crate::r#ref::X; }",
         "mod a { pub trait T {} } mod b { use crate::a::T; }",
         "#![deny(unused_qualifications)] mod a { pub fn f() {} } fn g() { use crate::a::f as h; a::f(); h(); }",
     ] {

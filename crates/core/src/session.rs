@@ -16494,7 +16494,7 @@ fn private_path(
     let mut imp_at: FxMap<usize, usize> = FxMap::default();
     let mut restrictions = Vec::new();
     // (a module of another file, `mod m;`, or a macro exported to the crate root: E0432 is not reported)
-    let unknown_mods = !tuples_only && ((0..n.saturating_sub(2)).any(|k| t(k) == b"mod" && is_id(k + 1) && t(k + 2) == b";"
+    let unknown_mods = !tuples_only && ((0..n.saturating_sub(2)).any(|k| t(k) == b"mod" && is_id(k + 1) && t(raw(k + 1) + 1) == b";"
         && !matches!(t(k.wrapping_sub(1)), b"." | b"$")) || src.contains("macro_export"));
     let mut mod_names: FxMap<&[u8], u32> = FxMap::default();
     if !tuples_only {
@@ -16558,9 +16558,10 @@ fn private_path(
             }
             let mut item: Option<(usize, &'static str)> = None;
             match t(k) {
-                b"mod" if is_id(k + 1) && t(k + 2) == b"{" && close[k + 2] < hi => {
-                    its.push(PItem { name: t(raw(k + 1)), kind: "module", vis: vis.clone(), child: mods.len(), at: raw(k + 1) });
-                    mods.push((k + 3, close[k + 2], m));
+                b"mod" if is_id(k + 1) && t(raw(k + 1) + 1) == b"{" && close[raw(k + 1) + 1] < hi => {
+                    let at = raw(k + 1);
+                    its.push(PItem { name: t(at), kind: "module", vis: vis.clone(), child: mods.len(), at });
+                    mods.push((at + 2, close[at + 1], m));
                 }
                 b"struct" if is_id(k + 1) => {
                     let mut j = k + 2;
@@ -17357,8 +17358,8 @@ fn private_path(
                 k = close[o].saturating_add(1);
                 continue;
             }
-            if t(k) == b"mod" && is_id(k + 1) && t(k + 2) == b"{" && close[k + 2] != usize::MAX {
-                k = close[k + 2] + 1;
+            if t(k) == b"mod" && is_id(k + 1) && t(raw(k + 1) + 1) == b"{" && close[raw(k + 1) + 1] != usize::MAX {
+                k = close[raw(k + 1) + 1] + 1;
                 continue;
             }
             if t(k) == b"use" && !(t(k.wrapping_sub(1)) == b":" || t(k.wrapping_sub(1)) == b".") {
