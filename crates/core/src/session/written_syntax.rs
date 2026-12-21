@@ -5,7 +5,7 @@ fn denied(src: &str, pos: usize, lint: &str, group: &str) -> bool {
     level(src, pos, lint, group, 0)
 }
 
-fn level(src: &str, pos: usize, lint: &str, group: &str, initial: u8) -> bool {
+pub(super) fn level(src: &str, pos: usize, lint: &str, group: &str, initial: u8) -> bool {
     let line = src[..pos].matches('\n').count() as u32 + 1;
     let column = src[..pos].rsplit('\n').next().unwrap_or("").chars().count() as u32;
     let mut levels = (initial, false);
@@ -57,6 +57,13 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
         return Some(e);
     }
     let word = |i: usize| tokens.get(i).and_then(|&(_, a, b)| src.get(a..b)).unwrap_or("");
+    if src.contains("missing_docs") && !src.contains("//!") && !src.contains("/*!") && !src.contains("doc =") && !src.contains("doc=")
+        && parens::denied(parens::crate_levels_in_group(src, "missing_docs", "", (0, false)))
+    {
+        let start = tokens.first()?.1;
+        let line = src[..start].matches('\n').count() + 1;
+        return Some(format!("{line}:1: missing documentation for the crate"));
+    }
     let mut close = None;
     let mut i = 0;
     while i < tokens.len() {
@@ -78,11 +85,16 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
             i = ends[k].saturating_add(1);
             if name == "[" && (prev == "#" || prev == "!" && before == "#") && i <= tokens.len() {
                 let input = &src[tokens[k].2..tokens[ends[k]].1];
+                // A macro definition is gone by the time gated_attr checks other items.
+                if word(i) == "macro_rules" && word(k + 1).starts_with("rustc_") && !src.contains("rustc_attrs") {
+                    let line = src[..tokens[k].1].matches('\n').count() + 1;
+                    return Some(format!("{line}:1: attributes starting with `rustc` are reserved for use by the `rustc` compiler"));
+                }
                 if let Some((at, message)) = super::lint_names::diagnostic(src, input) {
                     let line = src[..tokens[k].2 + at].matches('\n').count() + 1;
                     return Some(format!("{line}:1: {message}"));
                 }
-                if let Some(message) = super::lint_names::attribute(src, prev == "!", input) {
+                if let Some(message) = super::lint_names::attribute(src, tokens[k - 1].1, prev == "!", input) {
                     let line = src[..tokens[k].1].matches('\n').count() + 1;
                     return Some(format!("{line}:1: {message}"));
                 }

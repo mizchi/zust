@@ -12854,3 +12854,29 @@ fn written_syntax_distinguishes_raw_identifiers_and_token_trees() {
         assert!(ds.is_empty(), "{src}\n{ds:?}");
     }
 }
+
+#[test]
+fn lint_inputs_preserve_tools_groups_and_scope() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("#![deny(unknown_lints)]\n#[allow(does_not_exist)] fn main() {}", "unknown lint"),
+        ("#![deny(warnings)]\n#[diagnostic::invalid] trait T {} fn main() {}", "unknown diagnostic"),
+        ("#[warn(other_tool::check)] fn main() {}", "unknown tool"),
+        ("#[ignore(abc)] fn main() {}", "valid forms"),
+        ("#[should_panic(expected)] fn main() {}", "malformed"),
+        ("#![deny(while_true)]\nfn main() { while true {} }", "infinite loops"),
+        ("#![deny(non_ascii_idents)]\nfn main() { let 数 = 3; }", "non-ASCII"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src}\n{ds:?}");
+    }
+    for src in [
+        "#![deny(unknown_lints)]\n#[allow(clippy::pedantic, unused, reason = \"why\")] fn main() {}",
+        "#![deny(while_true)]\n#[allow(while_true)] fn main() { while true {} }",
+        "fn main() { let _ = \"#[deny(foo::bar)]\"; }",
+        "#[allow(unknown_lints, future_lint)] fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}\n{ds:?}");
+    }
+}

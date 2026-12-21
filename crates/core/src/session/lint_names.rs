@@ -1,4 +1,5 @@
 //! Built-in lint and group names from Rust 1.100's `rustc -W help` (underscores in attributes).
+//! Exclude the compiler-internal unstable test lint.
 //! Tool lints have a separate namespace and are checked by their tool.
 pub(super) const BUILTIN: &[&str] = &[
     "aarch64_softfloat_neon", "absolute_paths_not_starting_with_crate", "aligned_fields_in_packed",
@@ -53,7 +54,7 @@ pub(super) const BUILTIN: &[&str] = &[
     "self_constructor_from_outer_item", "semicolon_in_expressions_from_macros",
     "semicolon_in_expressions_from_non_local_macros", "shadowing_supertrait_items", "single_use_lifetimes",
     "special_module_name", "stable_features", "static_mut_refs", "suspicious_double_ref_op",
-    "suspicious_runtime_symbol_definitions", "tail_call_track_caller", "tail_expr_drop_order", "test_unstable_lint",
+    "suspicious_runtime_symbol_definitions", "tail_call_track_caller", "tail_expr_drop_order",
     "text_direction_codepoint_in_comment", "text_direction_codepoint_in_literal", "trivial_bounds", "trivial_casts",
     "trivial_numeric_casts", "type_alias_bounds", "tyvar_behind_raw_pointer", "uncommon_codepoints",
     "unconditional_panic", "unconditional_recursion", "uncovered_param_in_projection", "undropped_manually_drops",
@@ -81,15 +82,12 @@ fn denied(src: &str, name: &str, group: &str) -> bool {
 
 /// Validate attributes before the test harness or module expansion discards them.
 /// A tool's own lint names are intentionally opaque.
-pub(super) fn attribute(src: &str, inner: bool, raw: &str) -> Option<String> {
+pub(super) fn attribute(src: &str, pos: usize, inner: bool, raw: &str) -> Option<String> {
     let text = crate::cfg::blank_comments(raw);
     let text = text.trim();
     let len = text.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(text.len());
     let (name, rest) = text.split_at(len);
     let input = rest.trim();
-    if name.starts_with("rustc_") {
-        return Some("attributes starting with `rustc` are reserved for use by the `rustc` compiler".into());
-    }
     if inner && matches!(text, "core::prelude::v1::test" | "std::prelude::v1::test") {
         return Some("inner macro attributes are unstable (E0658)".into());
     }
@@ -116,6 +114,14 @@ pub(super) fn attribute(src: &str, inner: bool, raw: &str) -> Option<String> {
     }
     if input.starts_with(['{', '[']) {
         return Some("wrong meta list delimiters".into());
+    }
+    // cfg_attr can place several configured attributes inside the same brackets.
+    // Only split at top-level commas, outside lint arguments and reason strings.
+    if input.contains(',') {
+        let attrs = crate::cfg::attr_entries(text);
+        if attrs.len() > 1 {
+            return attrs.into_iter().find_map(|attr| attribute(src, pos, inner, attr));
+        }
     }
     let entries = crate::cfg::attr_entries(input.strip_prefix('(')?.strip_suffix(')')?);
     for &entry in &entries {
@@ -145,7 +151,7 @@ pub(super) fn attribute(src: &str, inner: bool, raw: &str) -> Option<String> {
             if lint == "intra_doc_link_resolution_failure" && denied(src, "renamed_and_removed_lints", "") {
                 return Some(format!("lint `{lint}` has been removed: use `rustdoc::broken_intra_doc_links` instead"));
             }
-            if denied(src, "unknown_lints", "") {
+            if denied(src, "unknown_lints", "") && super::written_syntax::level(src, pos, "unknown_lints", "", 1) {
                 return Some(format!("unknown lint: `{lint}`"));
             }
         }
