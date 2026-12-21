@@ -161,3 +161,34 @@ fn shared_closure_types_do_not_expand_exponentially_in_the_check_cache() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn parallel_codegen_keeps_editable_message_slots() {
+    let dir = scratch("parallel-messages");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub const N: u32 = 1;").unwrap();
+    let mut src = String::from("fn status() {\n    println!(\"TEXT\");\n}\n");
+    for i in 0..40 {
+        src.push_str(&format!("fn f{i}() -> u32 {{ dep::N + {i} }}\n"));
+    }
+    src.push_str("fn main() {\n");
+    for i in 0..40 {
+        src.push_str(&format!("assert_eq!(f{i}(), {});\n", i + 1));
+    }
+    for (message, hit) in [("before", false), ("after", true)] {
+        fs::write(dir.join("app.rs"), format!("{src}    status();\n}}\n").replace("TEXT", message)).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["build", "ws.txt", "-o", "out", "--time", "-j", "4"])
+            .env("ZUSTC_BUILD_PAR_MIN", "1")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{trace}");
+        assert_eq!(trace.contains("updated message data"), hit, "{trace}");
+        let output = Command::new(dir.join("out/app")).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{message}\n"));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
