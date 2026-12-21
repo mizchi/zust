@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797860727370,
+  "lastUpdate": 1797861784574,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -244382,6 +244382,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 64.706,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "01f4c1400f3e9278b1dd7515a169c14c7ebddb02",
+          "message": "Resolve generic method receivers, primitive operator operands and callable unit variants (#2349)\n\n- Check by-value trait impl prerequisites in the caller's generic environment before selecting a method ahead of autoref.\n- Choose between implementations for a reference using the argument types. Propagate a unique primitive operator signature to unsuffixed literals in either operand.\n- Preserve qualified type paths when lifting a nested function. Invoke a unit variant through its Deref function pointer, including the case where a braced struct has the same name.\n\nAdded seven rustc-backed run tests and a two-crate test comparing Cargo and zago. On 578a19c31f all 1,445 tests across budget, check, regionck and run_examples passed, as did the two-crate test. The Rust UI baseline showed no regressions and two new passes. num-complex 0.4.6 passes zago check and the conjugation example prints `1-2i`.\n\nIn a combined check with #2346 the Dioxus wasm32 errors at copy_value.rs lines 158 and 180 disappeared. The full check has 56 errors in 16 crates, down from 58 in 17. It now reaches the separate TypeId::of issue in warnings.rs. Repeating the check took 0.131s with all 105 crates fresh and identical error lines.\n\nFixes #2186\nFixes #2189\nFixes #2196\nFixes #2317\nRefs #2305",
+          "timestamp": "2026-12-21T22:33:35+09:00",
+          "tree_id": "ab3a51083c2604a984320799879438598cfcdde1",
+          "url": "https://github.com/mizchi/zust/commit/01f4c1400f3e9278b1dd7515a169c14c7ebddb02"
+        },
+        "date": 1797861783146,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 94.657,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.749,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 14.414,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 13.327,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 39.266,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.359,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.5,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.544,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 973.535,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 787.245,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 372.506,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.707,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 49.654,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 59.078,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 78.262,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.703,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2014.969,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.544,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 618.861,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3898.073,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 52.324,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 92.103,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 39.929,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 50.772,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 95.235,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 145.606,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 35.692,
             "unit": "ms"
           }
         ]
