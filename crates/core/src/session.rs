@@ -14749,6 +14749,79 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             let column = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
             format!("{line}:{column}: {message}")
         };
+        // Validate the exported macro namespace before normal name lookup.
+        // The derive name belongs to the attribute, independently of its fn.
+        let tokens = crate::lexer::tokenize_shared(src.as_bytes());
+        let word = |i: usize| tokens.get(i).map_or("", |&(_, a, b)| &src[a..b]);
+        let ends = delimiter_ends(src.as_bytes(), &tokens);
+        let mut exports = FxSet::default();
+        let mut calls = Vec::new();
+        let mut depth = 0usize;
+        let mut i = 0;
+        while i < tokens.len() {
+            let k = i;
+            i += 1;
+            match word(k) {
+                "{" => depth += 1,
+                "}" => depth = depth.saturating_sub(1),
+                "macro_rules" if word(k + 1) == "!" && matches!(word(k + 3), "{" | "(" | "[") => {
+                    i = ends[k + 3].saturating_add(1);
+                }
+                "#" if word(k + 1) == "[" => {
+                    i = ends[k + 1].saturating_add(1);
+                    let attr = word(k + 2);
+                    if !matches!(attr, "proc_macro" | "proc_macro_attribute" | "proc_macro_derive") { continue; }
+                    if depth > 0 {
+                        return Some(at(tokens.get(i)?.1, &format!("functions tagged with `#[{attr}]` must currently reside in the root of the crate")));
+                    }
+                    let derive = attr == "proc_macro_derive";
+                    let identifier = |j| tokens.get(j).is_some_and(|t: &(u8, usize, usize)| t.0 == 0)
+                        && !crate::parse::reserved_kw(word(j), true);
+                    let valid = if derive {
+                        let list = k + 3;
+                        let helpers = k + 7;
+                        let valid_helpers = || {
+                            if word(k + 6) != "attributes" || word(helpers) != "(" { return false; }
+                            let end = ends[helpers];
+                            if end >= ends[list] { return false; }
+                            let mut j = helpers + 1;
+                            while j < end {
+                                if !identifier(j) { return false; }
+                                j += 1;
+                                if j == end { break; }
+                                if word(j) != "," { return false; }
+                                j += 1;
+                            }
+                            end + 1 == ends[list] || end + 2 == ends[list] && word(end + 1) == ","
+                        };
+                        word(list) == "(" && ends[list].checked_add(2) == Some(i)
+                            && identifier(k + 4) && (word(k + 5) == ")"
+                                || word(k + 5) == "," && (word(k + 6) == ")" || valid_helpers()))
+                    } else { word(k + 3) == "]" };
+                    if !valid {
+                        return Some(at(tokens[k].1, &format!("malformed `{attr}` attribute")));
+                    }
+                    let mut f = i;
+                    while word(f) == "#" && word(f + 1) == "[" { f = ends[f + 1].saturating_add(1); }
+                    if word(f) == "pub" { f += 1; }
+                    if word(f) != "fn" { continue; }
+                    let name = if derive { word(k + 4) } else { word(f + 1) };
+                    if attr == "proc_macro_attribute" && matches!(name, "cfg" | "cfg_attr") {
+                        return Some(at(tokens[f + 1].1, &format!("name `{name}` is reserved in attribute namespace")));
+                    }
+                    if !exports.insert(name) {
+                        return Some(at(tokens[k].1, &format!("the name `{name}` is defined multiple times (E0428)")));
+                    }
+                }
+                "crate" if word(k + 1) == ":" && word(k + 2) == ":" && word(k + 4) == "!" => calls.push(k),
+                _ => {}
+            }
+        }
+        for k in calls {
+            if exports.contains(word(k + 3)) {
+                return Some(at(tokens[k].1, "can't use a procedural macro from the same crate that defines it"));
+            }
+        }
         let mut modules = vec![(0, src)];
         while let Some((base, module)) = modules.pop() {
             let Ok(items) = lexer::split(module) else { continue };

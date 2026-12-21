@@ -4439,6 +4439,16 @@ impl Cx<'_> {
             if let Some(r) = self.derived_cmp_method(recv, method, &margs[0], expected, msp.start)? {
                 return Ok(r);
             }
+            // Raw-pointer ordering compares both data and metadata, just
+            // like the built-in ordering operators on these same pointers.
+            if matches!(&*method, "lt" | "le" | "gt" | "ge")
+                && gargs.is_empty() && self.explicit_trait.is_none()
+                && let Some(pointer @ Ty::Ptr(..)) = self.peek(recv).map(|ty| self.strip_refs(ty))
+                && self.peek(&margs[0]).is_some_and(|ty| matches!(ty, Ty::Ref(..)) && self.strip_refs(ty) == pointer)
+                && !user_trait_method(self, method)
+            {
+                return self.cmp_method_as_op(recv, method, &margs[0]);
+            }
             // (`a.eq(&b)` / `a.lt(&b)` .. of std's Rc / Arc / Box, whose PartialEq and PartialOrd are by the targets':
             // the comparison of the two, where the argument is a reference to the same type. Not where a trait of
             // the program's has a method of the name)

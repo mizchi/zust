@@ -278,3 +278,34 @@ fn main() {
         assert_eq!(run.status.signal(), Some(6), "{run:?}");
     }
 }
+
+#[test]
+fn pointer_ordering_and_address_equality_distinguish_metadata() {
+    let dir = private_dir("zust_ptr_metadata");
+    let source = dir.join("main.rs");
+    std::fs::write(&source, r#"
+fn main() {
+    let bytes = [0u8, 1];
+    let a: *const [u8] = &bytes[..1];
+    let b: *const [u8] = &bytes[..];
+    assert!(std::ptr::addr_eq(a, b));
+    assert!(!std::ptr::eq(a, b));
+    assert!(a.lt(&b));
+    assert!(b.ge(&a));
+    assert!(a.le(&b));
+    assert!(b.gt(&a));
+    let mut n = 2;
+    let p = &mut n as *mut i32;
+    let c = p.cast() as *const i32;
+    assert!(std::ptr::eq(c, &n));
+}
+"#).unwrap();
+    for backend in ["--backend=cranelift", "--backend=minclif"] {
+        let exe = dir.join("ptr");
+        let built = std::process::Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["--no-cache", backend]).arg(&source).arg("-o").arg(&exe).output().unwrap();
+        assert!(built.status.success(), "{backend}: {}", String::from_utf8_lossy(&built.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{backend}: {}", String::from_utf8_lossy(&run.stderr));
+    }
+}
