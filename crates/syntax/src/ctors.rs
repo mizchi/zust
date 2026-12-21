@@ -299,12 +299,12 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         let alias = eq && p >= 2 && toks[p - 1].0 == 0 && toks[p - 2].0 == 0 && tok(p - 2) == b"type";
         // (or a struct literal's field value, `Bar { bar: Foo }`: after a `:` (not a path's `::`) in braces a path opens,
         // not a definition's (`struct Bar { bar: Foo }`, an enum's variant, a where clause's `T: X { .. }`))
-        let field = is_sym(p, b':')
+        let field = !ar.is_empty() && is_sym(p, b':')
             && !(p >= 1 && is_sym(p - 1, b':'))
             && (((is_sym(k + 1, b',') || is_sym(k + 1, b'}'))
-                    && ar.iter().any(|a| a.0.is_empty() && a.1.as_bytes() == tok(k)))
+                    && first_of("", &String::from_utf8_lossy(tok(k))).is_some())
                 || (is_sym(k + 1, b':') && is_sym(k + 2, b':') && (is_sym(k + 4, b',') || is_sym(k + 4, b'}'))
-                    && ar.iter().any(|a| a.0.as_bytes() == tok(k) && a.1.as_bytes() == tok(k + 3))))
+                    && first_of(&String::from_utf8_lossy(tok(k)), &String::from_utf8_lossy(tok(k + 3))).is_some()))
             && literal_brace(p, &defs);
         let prev_ok = (is_sym(p, b'(') || is_sym(p, b',') || eq || field || arrow) && !alias;
         if !prev_ok {
