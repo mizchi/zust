@@ -2632,8 +2632,8 @@ pub struct Cx<'p> {
     /// Closures made where nothing was expected (their kind, signature: from the body), by their definition: the
     /// parameters with no type written that are references (one region each, not higher-ranked)
     pub hr_lost: Vec<(u32, Vec<usize>)>,
-    /// Noncapturing closures seen in this body that return an async block
-    /// with no suspension points. The erased future alone loses that fact.
+    /// Closures seen in this body that return an async block with no
+    /// suspension points. The erased future alone loses that fact.
     pub nonsuspending_closures: Vec<u32>,
     /// The closures made with a parameter annotated with a lifetime (`|_: &'static u32| {}`), by struct: their
     /// expressions, for a cast of a local holding one to a fn pointer type (rg_closure_fnptr)

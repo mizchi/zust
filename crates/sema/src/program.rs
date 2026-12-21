@@ -9758,8 +9758,10 @@ impl Program {
         }
         match t {
             Ty::Struct(sid) if self.closure_of_struct.contains_key(&self.base_of(sid)) => {
-                // Closures: the Fn traits, and Copy / Clone when every capture is Copy
-                parse_fn_bound(tr).is_some()
+                // Closures: the Fn traits of their own argument count (`|x: u32| ..` is no `FnOnce() -> Fut`, so of
+                // `impl<F: FnOnce() -> Fut> H<((),)> for F` beside `impl<F: FnOnce(A) -> Fut, A> H<((), A)> for F`
+                // only the second is its (axum's handlers)), and Copy / Clone when every capture is Copy
+                parse_fn_bound(tr).is_some_and(|(_, ps, _)| self.callable_sig(t).is_none_or(|(own, _)| own.len() == ps.len()))
                     || matches!(tr, "Fn" | "FnMut" | "FnOnce" | "Sized")
                     || (matches!(tr, "Copy" | "Clone")
                         && self.structs[sid as usize]

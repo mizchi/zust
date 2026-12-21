@@ -5435,7 +5435,8 @@ impl Cx<'_> {
         let Some(args) = sol.into_iter().collect::<Option<Vec<Ty>>>() else {
             return err(SP, "cannot infer the return type of this closure; annotate it (`|..| -> T { .. }`)");
         };
-        if cd.captures.is_empty() && super::p2_call::nonsuspending_async_closure(c) {
+        // (with captures too: the future's auto traits are then its inputs' and captures', TraitDb's discharge)
+        if super::p2_call::nonsuspending_async_closure(c) {
             self.nonsuspending_closures.push(cd.sid);
         }
         // (one with a parameter annotated with a lifetime, which a cast of a local holding it may coerce)

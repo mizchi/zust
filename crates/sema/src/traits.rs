@@ -4290,7 +4290,12 @@ impl Cx<'_> {
                     let Some((_, actual)) = callable_output.filter(|(formal, _)| *formal == pred.ty) else {
                         return Err(());
                     };
-                    let (inputs, _) = self.p.callable_sig(actual).ok_or(())?;
+                    let (mut inputs, _) = self.p.callable_sig(actual).ok_or(())?;
+                    // (and a closure's captures, which are all else its async block can move in: `move || async move
+                    // { n }`. A reference capture is its `&T`, Send where T is Sync)
+                    if let Ty::Struct(closure) = actual && self.p.closure_of_struct.contains_key(&self.p.base_of(closure)) {
+                        inputs.extend(self.p.structs[closure as usize].fields.iter().map(|field| field.1));
+                    }
                     for parameter in inputs {
                         match self.auto_goal(parameter, &pred.tr, &[]) {
                             Ans::Yes => {}
