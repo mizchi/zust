@@ -4655,6 +4655,8 @@ impl Cx<'_> {
     pub(crate) fn check_record_name(&self, path: &Path) -> R<()> {
         if self.user_code && !path.global && let [seg] = path.segs.as_slice()
             && seg.name != "Self" && self.names_type_param(&seg.name)
+            && ![self.root, self.rg.base].iter().any(|&id| self.prog.sigs.get(id as usize).is_some_and(|sig|
+                sig.generics.iter().any(|(n, bounds)| *n == seg.name && bounds.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC)))))
         {
             return Err(self.at(path.pos, format!("expected struct, variant or union type, found type parameter `{}` (E0574)", seg.name)));
         }

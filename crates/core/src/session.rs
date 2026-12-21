@@ -2704,7 +2704,8 @@ impl Session {
                 let own = &sums[..user_src];
                 let records: FxSet<_> = own.iter().flat_map(|sm| sm.structs.iter().map(|s| s.0.as_str())).collect();
                 !records.is_empty() && own.iter().any(|sm| sm.impl_generics.iter()
-                    .chain(sm.fns.iter().flat_map(|(_, sig)| &sig.generics)).any(|(n, _)| records.contains(n.as_str())))
+                    .chain(sm.fns.iter().flat_map(|(_, sig)| &sig.generics)).any(|(n, bounds)| records.contains(n.as_str())
+                        && !bounds.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC))))
             };
         if self.ctx.map.inputs.is_empty() && (crate::prep::has_hoist_mark(&src) || shadow_record) {
             let own;
@@ -19181,6 +19182,7 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
     };
     struct Ctx<'s> {
         visible: Vec<&'s [u8]>,
+        consts: Vec<&'s [u8]>,
         beyond: Vec<&'s [u8]>,
         self_ok: bool,
         self_beyond: bool,
@@ -19226,6 +19228,8 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
             if let Some(kind) = item {
                 let lt = if kind == "impl" { k + 1 } else { k + 2 };
                 let (own, mut j) = if t(lt) == b"<" { generics(lt) } else { (vec![], lt) };
+                let mut consts = if body == 1 { vec![] } else { cx.consts.clone() };
+                consts.extend((lt + 1..j).filter(|&i| t(i - 1) == b"const" && own.contains(&t(i))).map(t));
                 // (the item's extent: its body's brace, or its `;`)
                 let mut open = usize::MAX;
                 while j < hi {
@@ -19247,12 +19251,12 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
                     let mut beyond = cx.beyond.clone();
                     beyond.extend(cx.visible.iter().copied());
                     let self_ok = kind == "impl" || tk == b"trait";
-                    Ctx { visible: own.clone(), beyond, self_ok, self_beyond: cx.self_beyond || cx.self_ok, self_generic: if self_ok { generic_self } else { cx.self_generic } }
+                    Ctx { visible: own.clone(), consts, beyond, self_ok, self_beyond: cx.self_beyond || cx.self_ok, self_generic: if self_ok { generic_self } else { cx.self_generic } }
                 } else {
                     let mut visible = cx.visible.clone();
                     visible.extend(own.iter().copied());
                     let opens = kind == "impl" || tk == b"trait";
-                    Ctx { visible, beyond: cx.beyond.clone(), self_ok: cx.self_ok || opens, self_beyond: cx.self_beyond, self_generic: if opens { generic_self } else { cx.self_generic } }
+                    Ctx { visible, consts, beyond: cx.beyond.clone(), self_ok: cx.self_ok || opens, self_beyond: cx.self_beyond, self_generic: if opens { generic_self } else { cx.self_generic } }
                 };
                 // (the header, then the body)
                 let head_end = if open != usize::MAX { open } else { end };
@@ -19269,7 +19273,7 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
                     };
                     let mcx;
                     let bcx = if inner == 3 {
-                        mcx = Ctx { visible: vec![], beyond: vec![], self_ok: false, self_beyond: false, self_generic: false };
+                        mcx = Ctx { visible: vec![], consts: vec![], beyond: vec![], self_ok: false, self_beyond: false, self_generic: false };
                         &mcx
                     } else {
                         &ncx
@@ -19282,7 +19286,7 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
                 continue;
             }
             if is_id(k) && !matches!(prev, b"." | b"'") && !(prev == b":" && t(k.wrapping_sub(2)) == b":") {
-                if body == 1 && t(k + 1) == b"{" && cx.visible.contains(&tk)
+                if body == 1 && t(k + 1) == b"{" && cx.visible.contains(&tk) && !cx.consts.contains(&tk)
                     && matches!(prev, b"=" | b"return" | b"(" | b"{" | b",")
                     && (t(k + 3) == b":" || close.get(k + 1).is_some_and(|&end| t(end.wrapping_add(1)) == b"=" && t(end.wrapping_add(2)) == b">"))
                 {
@@ -19306,7 +19310,7 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
         }
         None
     }
-    let cx = Ctx { visible: vec![], beyond: vec![], self_ok: false, self_beyond: false, self_generic: false };
+    let cx = Ctx { visible: vec![], consts: vec![], beyond: vec![], self_ok: false, self_beyond: false, self_generic: false };
     let (at, msg) = walk(0, n, &cx, 0, &t, &is_id, &close, &generics)?;
     let off = toks[at].1;
     let line = b[..off].iter().filter(|&&c| c == b'\n').count() + 1;
