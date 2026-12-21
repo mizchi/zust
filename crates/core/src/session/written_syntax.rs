@@ -252,6 +252,7 @@ fn entry_point(src: &str) -> bool {
 pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Option<String> {
     let migration = edition < 2024 && (src.contains("keyword_idents") || src.contains("_compatibility"));
     let paths = edition < 2018 && (src.contains("absolute_paths_not_starting_with_crate") || src.contains("rust_2018_compatibility"));
+    let intrinsic = src.contains("rustc_intrinsic") && !src.contains("feature(intrinsics)");
     let docs = src.contains("///") || src.contains("/**") || src.contains("//!") || src.contains("/*!");
 
     let tokens = crate::lexer::tokenize_shared(src.as_bytes());
@@ -306,6 +307,25 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
         if matches!(name, "(" | "[" | "{") && (prev == "!" && (before == "#" || k >= 2 && tokens[k - 2].0 == 0) || prev == "#" || before == "!" && word(k.wrapping_sub(3)) == "macro_rules") {
             let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
             i = ends[k].saturating_add(1);
+            // Formatting inputs are expressions. A gated declaration in an
+            // argument block must be reported before the format parser
+            // turns that block's failure into an argument-list diagnostic.
+            if intrinsic && prev == "!" && matches!(before, "format" | "format_args" | "print" | "println" | "eprint" | "eprintln" | "write" | "writeln")
+                && !src.contains("macro_rules")
+            {
+                let mut j = k + 1;
+                while j < ends[k].min(tokens.len()) {
+                    if word(j) == "#" && word(j + 1) == "[" && word(j + 2) == "rustc_intrinsic" && word(j + 3) == "]" {
+                        let line = src[..tokens[j].1].matches('\n').count() + 1;
+                        return Some(format!("{line}:1: the `rustc_intrinsic` attribute is used to declare intrinsics as function items (E0658)"));
+                    }
+                    if word(j) == "!" && matches!(word(j + 1), "(" | "[" | "{") {
+                        j = ends[j + 1].saturating_add(1);
+                    } else {
+                        j += 1;
+                    }
+                }
+            }
             if name == "[" && (prev == "#" || prev == "!" && before == "#") && i <= tokens.len() {
                 let input = &src[tokens[k].2..tokens[ends[k]].1];
                 let attr = word(k + 1);
