@@ -2462,6 +2462,18 @@ impl Cx<'_> {
 
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
+        // Rust probes &T before &mut T and before dereferencing T.
+        // Borrow's shared receiver therefore wins over a mutable method
+        // and over a RefCell method reached through an Rc.
+        if self.user_code && self.prog.borrow_imported && method == "borrow" && !self.prog.user_traits.contains("Borrow")
+            && let Some(Ty::Struct(sid)) = self.peek(recv)
+        {
+            if !margs.is_empty() && let Some(id) = self.prog.method(sid, method)
+                && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _)))
+            {
+                return err(msp.at, format!("this method takes 0 arguments but {} supplied (E0061)", margs.len()));
+            }
+        }
         if self.user_code && self.prog.recursion_limit < 128 && let Some(mut ty) = self.peek(recv) {
             let mut depth = 0;
             while let Ty::Ref(_, inner) = ty {
@@ -14027,6 +14039,28 @@ impl Cx<'_> {
             self.rg_late_on();
         }
         let skip = recv.is_some() as usize;
+        // Two parameters with the same bare type variable must have
+        // compatible outer constructors even in a generic caller. Array
+        // literals cannot coerce to a tuple or a nominal enum.
+        if self.user_code && args.len() >= 2 && sig0.params.len() >= skip && !sig0.generics.is_empty()
+            && args.iter().any(|x| matches!(strip_paren(x), Expr::Array(_) | Expr::Repeat(..)))
+        {
+            for (i, (&arg, &ty)) in args.iter().zip(&sig0.params[skip..]).enumerate() {
+                if !matches!(ty, Ty::Param(_)) || !matches!(strip_paren(arg), Expr::Array(_) | Expr::Repeat(..)) { continue; }
+                for (j, (&other, &t)) in args.iter().zip(&sig0.params[skip..]).enumerate() {
+                    if i == j || t != ty { continue; }
+                    let nominal = match strip_paren(other) {
+                        Expr::Tuple(_) | Expr::Struct(..) => true,
+                        Expr::Call(f, _) => matches!(&**f, Expr::Path(None, path)
+                            if self.is_variant_path(path) && !self.prog.index.contains_key(&path.segs[0].name)),
+                        _ => false,
+                    };
+                    if nominal {
+                        return err(span, format!("mismatched types: array and aggregate arguments must have the same type {}", super::RIGID_ASSOC_MISMATCH));
+                    }
+                }
+            }
+        }
         // (a C variadic fn's arguments past the named ones, `syscall(SYS_futex, &FD, op, ..)`: passed as they are, after
         // the named ones)
         let named = sig0.params.len().saturating_sub(skip);
@@ -15451,6 +15485,9 @@ impl Cx<'_> {
             // (mismatched_types/fn-variance-1.rs). Only the references' shape: an integer literal's type may be
             // settled later)
             if let (Some((bps, _)), true) = (&fb, self.user_code) {
+                if let Ty::Fn(actual) = t && actual.params.len() != bps.len() && !actual.foreign_abi {
+                    return Err(self.at(super::borrowck::pos(a), format!("function is expected to take {} argument{}, but takes {} {}", bps.len(), if bps.len() == 1 { "" } else { "s" }, actual.params.len(), super::RIGID_FN_ARITY)));
+                }
                 // (the bound's types only once the argument names a fn item: substituting them for every argument
                 // costs the traits KPI)
                 let item = self.fn_item(strip_paren(a)).map(|f| (f, bps.iter().map(|&b| self.prog.partial_subst(b, &sol)).collect::<Vec<Ty>>()));
@@ -15607,6 +15644,15 @@ impl Cx<'_> {
                 }
             }
             if t == Ty::Never {
+                // A diverging argument prevents execution, but the call
+                // still has its declared result type in a never context.
+                if self.user_code && expected == Some(Ty::Never) {
+                    let result = self.prog.partial_subst(sig0.ret, &sol);
+                    if result != Ty::Never && !self.prog.has_param(result) {
+                        let at = if span.line == 0 { rg_sp } else { span };
+                        return Err(self.at(at, format!("mismatched types: expected `!`, found `{}` (E0308)", self.prog.tn(result))));
+                    }
+                }
                 return Ok((None, Ty::Never));
             }
             // ジェネリックな `&[T]` に `&[U; N]` / `&Vec<U>` を渡したら、型を解く前にスライスにする
@@ -16117,6 +16163,18 @@ impl Cx<'_> {
         if self.prog.names[id as usize] == "__core_transmute" && sig.params.len() == 1 {
             let from = sig.params[0];
             self.check_transmute(from, sig.ret, span)?;
+            if self.user_code && !self.prog.unnecessary_transmute_lints.is_empty() {
+                let at = if span.line == 0 { rg_sp } else { span };
+                let (line, col) = self.origin.diagnostic_pos(at);
+                let bytes = |ty: Ty| matches!(ty, Ty::Array(Ty::U8, _));
+                let number = |ty: Ty| (ty.is_int() && !matches!(ty, Ty::Char | Ty::Bool)) || ty.is_float();
+                if ((number(from) && bytes(sig.ret)) || (bytes(from) && number(sig.ret))
+                    || (from == Ty::Bool && sig.ret == Ty::U8))
+                    && crate::program::Program::denied_at(&self.prog.unnecessary_transmute_lints, (line, col.saturating_sub(1)))
+                {
+                    return err(at, "unnecessary transmute");
+                }
+            }
             if self.prog.target.is_wasm()
                 && from.is_pointer_sized() && from != Ty::Isize && !from.is_fat()
                 && sig.ret.is_pointer_sized() && !sig.ret.is_int() && !sig.ret.is_fat()
@@ -19334,7 +19392,9 @@ impl Cx<'_> {
         let rest: Vec<Expr> = args.cloned().collect();
         // (リテラルは型を付ける: `i32::pow(2, 10)` の 2 は i32)
         let recv = if matches!(a0, Expr::Lit(_, _)) { paren(Expr::Cast(Box::new(a0.clone()), ty_named(&self.prog.tn(t)))) } else { paren(a0.clone()) };
-        Some(Expr::MethodCall(Box::new(recv), ms.to_string(), vec![], rest, crate::parse::Span::default()))
+        let generics = p.segs[1].args.clone();
+        let span = crate::parse::Span { start: p.pos, at: p.pos };
+        Some(Expr::MethodCall(Box::new(recv), ms.to_string(), generics, rest, span))
     }
 }
 

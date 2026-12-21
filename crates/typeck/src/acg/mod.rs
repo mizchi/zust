@@ -142,6 +142,7 @@ const RIGID_OPERATOR: &str = "(E0369, solved)";
 const RIGID_METHOD_BOUND: &str = "(E0599, solved)";
 const RIGID_METHOD_AMBIGUITY: &str = "(E0034, solved)";
 const RIGID_CALLABLE: &str = "(E0618, solved)";
+const RIGID_FN_ARITY: &str = "(E0593, solved)";
 const RIGID_UFCS_BOUND: &str = "(E0277, receiver bound)";
 const RIGID_REPEAT_BOUND: &str = "(E0277, repeat operand bound)";
 /// A formatting trait (`Debug` for `{:?}`, `LowerHex` for `{:x}`) that a type parameter's placeholder surely lacks by
@@ -1406,7 +1407,11 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.check_unsized_assoc_locals = placeholder && user_code;
     cx.const_fn = prog.sigs[body_id as usize].is_const;
     // (a closure's body is checked too: one written inside `unsafe { }` comes wrapped in one, see synth_closure)
-    cx.unsafe_ok = (!user_code || sig.is_unsafe) as u32;
+    let needs_block = sig.is_unsafe && user_code && !prog.unsafe_op_lints.is_empty() && {
+        let (line, column) = origin.diagnostic_pos(f.block.spos.get(0).unwrap_or_else(|| block_end_pos(&f.block)));
+        Program::denied_at(&prog.unsafe_op_lints, (line, column.saturating_sub(1)))
+    };
+    cx.unsafe_ok = (!user_code || sig.is_unsafe && !needs_block) as u32;
     cx.overflow_checks = prog.overflow_checks && (user_code || f.attrs.iter().any(|a| a.contains("rustc_inherit_overflow_checks")));
     cx.origin = origin;
     cx.caller_loc = caller_loc_fn(prog, body_id) || prog.track_caller.contains(&body_id);
@@ -1537,14 +1542,15 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 || e.ends_with(RIGID_REPEAT_BOUND)
                 || e.contains(RIGID_METHOD_BOUND)
                 || e.contains(RIGID_METHOD_AMBIGUITY)
+                || e.ends_with(crate::traits::SOLVED_NO) && e.contains(": Eq` is not satisfied")
                 || e.contains(RIGID_OPERATOR)
-                || e.contains(RIGID_CALLABLE)
+                || e.contains(RIGID_CALLABLE) || e.contains(RIGID_FN_ARITY)
                 || e.ends_with(UNSIZED_ASSOC_LOCAL)
                 || non_const_ref_eq(e)
                 // (a formatting trait a type parameter surely lacks: whatever the parameter is)
                 || e.ends_with(RIGID_FMT_BOUND)
                 || e.ends_with(RIGID_NO_BOUND)
-                || e.ends_with("(E0512)")
+                || e.contains("(E0512)")
                 // (drop-check rules that never end, whatever the parameters are)
                 || e.ends_with("(E0320)")
                 // (a sum's S nothing gives: the parameters give it nothing either)
@@ -1575,7 +1581,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 return Err(e.replace('#', ""));
             }
             return Err(e.replace("#`", "`").replace(RIGID_NO_BOUND, "").replace(RIGID_FMT_BOUND, "(E0277)").replace(RIGID_UFCS_BOUND, "(E0277)").replace(RIGID_REPEAT_BOUND, "(E0277)").replace(RIGID_METHOD_BOUND, "(E0599)")
-                .replace(RIGID_METHOD_AMBIGUITY, "(E0034)").replace(RIGID_OPERATOR, "(E0369)").replace(RIGID_CALLABLE, "(E0618)"));
+                .replace(RIGID_METHOD_AMBIGUITY, "(E0034)").replace(RIGID_OPERATOR, "(E0369)").replace(RIGID_CALLABLE, "(E0618)").replace(RIGID_FN_ARITY, "(E0593)"));
         }
         let b = cx.b;
         return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base }, vec![]));
@@ -1754,6 +1760,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             lacks(t, &["Deref"]).then(|| format!("type `{t}` cannot be dereferenced (E0614)"))
         } else if let Some(r) = rest.strip_prefix("no field `") {
             let (field, t) = r.split_once("` on type ")?;
+            if t.starts_with("`(") && t.ends_with(")`") && !field.starts_with(|c: char| c.is_ascii_digit()) {
+                return Some(format!("{at}no field `{field}` on type {t} (E0609){RIGID_NO_BOUND}"));
+            }
             let t = named(t)?;
             lacks(t, &["Deref"]).then(|| format!("no field `{field}` on type `{t}` (E0609)"))
         } else if let Some(r) = rest.strip_prefix("the trait `") {
@@ -1788,7 +1797,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         || e.contains(&crate::traits::SOLVED_NO.replace("E0277", "E0271"))
         || e.contains(RIGID_ASSOC_MISMATCH)
         || e.contains(RIGID_OPERATOR)
-        || e.contains(RIGID_CALLABLE)
+        || e.contains(RIGID_CALLABLE) || e.contains(RIGID_FN_ARITY)
         || e.contains(RIGID_METHOD_BOUND)
         || e.contains(RIGID_METHOD_AMBIGUITY)
         || e.ends_with(RIGID_REPEAT_BOUND)
@@ -1835,7 +1844,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     {
         return Err(e);
     }
-    if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !non_const_ref_eq(e) && !borrow_error(e) && !closure_kind(e) && !member_capture(e) && !placeholder_mismatch(e, &bound_eqs, &free, &letters) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !call_ambiguity(e)) {
+    if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.contains("(E0512)") && !e.ends_with("(E0320)") && !non_const_ref_eq(e) && !borrow_error(e) && !closure_kind(e) && !member_capture(e) && !placeholder_mismatch(e, &bound_eqs, &free, &letters) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !call_ambiguity(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
@@ -1851,7 +1860,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             .replace(&crate::traits::SOLVED_NO.replace("E0277", "E0271"), "(E0271)")
             .replace(RIGID_ASSOC_MISMATCH, "(E0308)")
             .replace(RIGID_OPERATOR, "(E0369)")
-            .replace(RIGID_CALLABLE, "(E0618)")
+            .replace(RIGID_CALLABLE, "(E0618)").replace(RIGID_FN_ARITY, "(E0593)")
             .replace(RIGID_METHOD_BOUND, "(E0599)")
             .replace(RIGID_METHOD_AMBIGUITY, "(E0034)")
             .replace(RIGID_REPEAT_BOUND, "(E0277)")
@@ -2992,6 +3001,14 @@ impl Cx<'_> {
     pub(crate) fn names_variant_or_const(&self, p: &Pat) -> bool {
         let Pat::Ident(false, false, n, None) = p else { return false };
         if !n.starts_with(|c: char| c.is_uppercase()) {
+            // A block import is in scope throughout the block, including
+            // a pattern textually before the use declaration.
+            if self.user_code && !self.prog.use_names.is_empty()
+                && self.prog.struct_index.get(n).is_some_and(|&s| self.unit_struct_pat(n, Ty::Struct(s)))
+                && self.prog.use_names.contains(n) && self.lookup(n).is_none()
+            {
+                return true;
+            }
             return self.user_code && self.prog.lower_consts && !self.prog.has_mods
                 && const_ident_pat(self.prog, p).is_some() && self.lookup(n).is_none();
         }
@@ -5711,6 +5728,33 @@ impl Cx<'_> {
             if dropck {
                 self.let_dropck(st)?;
             }
+            // Associated type bindings are constraints on trait paths.
+            // They cannot provide generic arguments to a concrete ADT.
+            if self.user_code
+                && let Stmt::Let(_, Some(crate::parse::Ty::Path(None, path)), _, _, at) = st
+                && let Some(seg) = path.segs.last()
+                && seg.args.iter().any(|a| matches!(a, crate::parse::GArg::Bind(..)))
+                && (self.prog.struct_index.contains_key(&seg.name) || matches!(seg.name.as_str(), "Vec" | "Option" | "Result" | "Box"))
+            {
+                // A single colon in place of a path separator parses
+                // the variant name as a trait bound. Resolve it first.
+                for arg in &seg.args {
+                    if let crate::parse::GArg::Bind(_, crate::parse::Ty::Impl(bounds)) = arg {
+                        for bound in bounds {
+                            if let crate::parse::Bound::Trait(_, p) = bound
+                                && let [part] = p.segs.as_slice()
+                                && self.prog.variant_by_name(&part.name).is_some()
+                                && !self.prog.user_traits.contains(&part.name)
+                                && !self.prog.traits.contains_key(&part.name)
+                                && !self.prog.use_names.contains(&part.name)
+                            {
+                                return Err(self.at(p.pos, format!("cannot find trait `{}` in this scope (E0405)", part.name)));
+                            }
+                        }
+                    }
+                }
+                return Err(self.at(*at, "associated item constraints are not allowed here (E0229)".to_string()));
+            }
             if self.user_code && !self.prog.tdb.user.is_empty() {
                 self.let_fn_item_object(st)?;
             }
@@ -6009,7 +6053,7 @@ impl Cx<'_> {
                     // annotation's type, so the local's own is read: `let _: &dyn Baz = x;` of an `x: &dyn Bar` is E0308)
                     let local_object = || match strip_paren(init) {
                         Expr::Path(None, p) => ident_of(p).and_then(|n| self.lookup(n)).map(|(_, t)| t)
-                            .filter(|&t| matches!((t, full), (Ty::Ref(false, Ty::Dyn(_)), Some(Ty::Ref(_, Ty::Dyn(_)))))),
+                            .filter(|&t| matches!((t, full), (Ty::Ref(false, Ty::Dyn(_)), Some(Ty::Ref(_, Ty::Dyn(_)))) | (Ty::Struct(_), Some(Ty::Struct(_))))),
                         _ => None,
                     };
                     let coerced = || full.is_some_and(|a| local_object().or_else(|| self.peek(init)).is_some_and(|pt| pt != a));
@@ -6086,6 +6130,38 @@ impl Cx<'_> {
                 }
                 Stmt::Let(pat, ann_ty, init, _, let_at) => {
                     let name = pat_name(pat)?;
+                    // The call fixes the arity even when its closure has
+                    // untyped parameters that cannot yet be inferred.
+                    if self.user_code && ann_ty.is_none()
+                        && let Some(Expr::Closure(_, params, _, _, _)) = init
+                        && let Some(Stmt::Expr(Expr::Call(callee, args), _)) = blk.stmts.get(i + 1)
+                        && let Expr::Path(None, path) = &**callee
+                        && ident_of(path) == Some(&name)
+                        && params.len() != args.len()
+                    {
+                        return Err(self.at(path.pos, format!("this function takes {} arguments but {} supplied (E0057)", params.len(), args.len())));
+                    }
+                    // Field selection needs a known receiver at the
+                    // point of the access. A later assignment may have
+                    // supplied a whole-body inference hint too late.
+                    if self.user_code && ann_ty.is_none()
+                        && let Some(Expr::Call(f, args)) = init && args.is_empty()
+                        && matches!(&**f, Expr::Path(None, p) if matches!(p.segs.as_slice(), [tr, method]
+                            if tr.name == "Default" && tr.args.is_empty() && method.name == "default"))
+                        && let Some(Stmt::Expr(Expr::Field(receiver, _, _), _)) = blk.stmts.get(i+1)
+                        && matches!(&**receiver, Expr::Path(None, path) if ident_of(path) == Some(&name))
+                    {
+                        return Err(self.at(*let_at, format!("type annotations needed for `{name}` (E0282)")));
+                    }
+                    // Range expressions use ops::Range and its siblings.
+                    // The new range module has distinct nominal types.
+                    if let (Some(crate::parse::Ty::Path(None, path)), Some(Expr::Range(..))) = (ann_ty, init)
+                        && let [root, module, ty] = path.segs.as_slice()
+                        && matches!(root.name.as_str(), "core" | "std") && module.name == "range"
+                        && matches!(ty.name.as_str(), "Range" | "RangeFrom" | "RangeInclusive")
+                    {
+                        return Err(self.at(*let_at, format!("mismatched types: expected `{}::range::{}`, found an `ops` range (E0308)", root.name, ty.name)));
+                    }
                     if let Some(t) = ann_ty {
                         self.body_lifetimes(t, *let_at)?;
                     }
@@ -6228,6 +6304,32 @@ impl Cx<'_> {
                             self.fn_aliases.retain(|x| x.0 != name);
                             self.fn_aliases.push((name.clone(), a));
                             continue;
+                        }
+                    }
+                    // Later uses can infer an array element type, but cannot
+                    // retroactively unsize a field of an unannotated aggregate.
+                    let mut ann = ann;
+                    if ann_ty.is_none() && self.user_code && let Some(Ty::Struct(sid)) = ann {
+                        let fields = match strip_paren(init) {
+                            Expr::Tuple(xs) => Some(xs),
+                            Expr::Call(f, xs) if xs.len() == 1 && self.std_struct_name(sid) == "Option"
+                                && matches!(&**f, Expr::Path(None, path) if path.segs.last().is_some_and(|seg| seg.name == "Some")
+                                    && path.segs.iter().all(|seg| seg.args.is_empty())) => Some(xs),
+                            _ => None,
+                        };
+                        if let Some(fields) = fields {
+                            let args = &self.prog.structs[sid as usize].args;
+                            let mut fixed = None;
+                            for (i, (field, ty)) in fields.iter().zip(args).enumerate() {
+                                if let (Expr::Ref(m, x), Ty::Ref(_, Ty::Slice(elem))) = (strip_paren(field), ty)
+                                    && let Expr::Array(elems) = strip_paren(x)
+                                {
+                                    fixed.get_or_insert_with(|| args.clone())[i] = Ty::Ref(*m, intern(Ty::Array(*elem, elems.len() as u32)));
+                                }
+                            }
+                            if let Some(args) = fixed {
+                                ann = Some(Ty::Struct(self.prog.instantiate(self.prog.base_of(sid), args)?));
+                            }
                         }
                     }
                     // (`let x: &[_] = &[1, 2];`: the slice of the array's element type)
@@ -6420,6 +6522,25 @@ impl Cx<'_> {
                     // (`let p = foo;` / `let v = vec![foo];` with no type written: p's type is foo's own, `fn() {foo}`,
                     // which has no Debug, PartialEq and so on, not the fn pointer zustc gives it)
                     let fn_item_init = if ann_ty.is_none() && self.user_code && self.ty_holds_fn(ty) {
+                        // Pushing into an empty unannotated vector
+                        // fixes its element to the first fn item's type.
+                        // Later pushes are not a common coercion site.
+                        if matches!(ty, Ty::Struct(s) if self.std_struct_name(s) == "Vec")
+                            && matches!(strip_paren(init), Expr::Macro(p, g, _) if is_ident(p,"vec")
+                                && matches!(g.text.trim(), "" | "[]" | "{}" | "()"))
+                        {
+                            let mut first = None;
+                            for next in &blk.stmts[i+1..] {
+                                let Stmt::Expr(Expr::MethodCall(receiver, method, _, args, span), _) = next else { break };
+                                if method != "push" || !matches!(&**receiver, Expr::Path(None, p) if ident_of(p) == Some(&name)) { break; }
+                                let [argument] = args.as_slice() else { break };
+                                let Some(item) = self.fn_item(strip_paren(argument)) else { break };
+                                if first.is_some_and(|f| f != item) {
+                                    return Err(self.at(span.at, "mismatched types: different fn items have unique types (E0308)".to_string()));
+                                }
+                                first = Some(item);
+                            }
+                        }
                         match self.fn_item_value(init) {
                             Some(f) => Some((f, true)),
                             None => self.fn_item_within(init, 0).map(|f| (f, false)),
@@ -6580,6 +6701,11 @@ impl Cx<'_> {
                     // (`{ *v += 1; f(&format!("{v}")); (x, y) }`), but what a `break` in it gives the loop)
                     let stmt_mark = if *semi && self.bk_on() && !breaks_value(e, 0) { self.bk.frames.last().map(|f| (self.bk.frames.len(), f.len())) } else { None };
                     let r = self.expr(e, exp);
+                    if self.user_code && *semi && let Expr::Index(_, _, at) = strip_paren(e)
+                        && let Ok((_, ty)) = &r && ty.is_unsized()
+                    {
+                        return Err(self.at(at.at, format!("cannot move out of index of unsized type `{}` (E0161)", self.prog.tn(*ty))));
+                    }
                     if let Some((n, k)) = stmt_mark {
                         if self.bk.frames.len() == n {
                             if let Some(f) = self.bk.frames.last_mut() {

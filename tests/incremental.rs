@@ -643,6 +643,24 @@ fn generic_body_cache_keeps_distinct_instantiations() {
 }
 
 #[test]
+fn write_cache_observes_lexical_trait_imports() {
+    let src = |import: &str| format!(r#"
+        {import}
+        fn render() {{ let mut s = String::new(); let _ = write!(s, "hi"); }}
+        fn main() {{ render(); }}
+    "#);
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Default::default() });
+    let valid = src("use std::fmt::Write;");
+    assert!(s.check(&valid).is_empty());
+    assert!(s.check(&valid).is_empty());
+    for wrong in ["use std::io::Write;", "mod other { use std::fmt::Write; }", ""] {
+        let ds = s.check(&src(wrong));
+        assert!(ds.iter().any(|d| d.msg.contains("write_fmt") || d.msg.contains("cannot write")), "{wrong}: {ds:?}");
+        assert!(s.check(&valid).is_empty());
+    }
+}
+
+#[test]
 fn indexed_references_agree_with_direct_lookup() {
     let src = r#"
         struct Counter { n: usize }

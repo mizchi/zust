@@ -707,7 +707,28 @@ impl Cx<'_> {
                         v
                     }
                 } else if t == sty {
+                    if self.user_code && !self.prog.fmt_write_scopes.is_empty()
+                        && !self.prog.sigs[self.root as usize].generics.iter().any(|(name, bounds)| {
+                            self.env.params.iter().any(|(n, ty)| n == name && (*ty == sty || matches!(*ty, Ty::Ref(_, inner) if *inner == sty)))
+                                && bounds.iter().any(|b| b == "__FWr" || b.ends_with("fmt::Write") || b.ends_with("::__FWr"))
+                        })
+                    {
+                        let (line, column) = self.origin.diagnostic_pos(self.mstart);
+                        let pos = (line, column.saturating_sub(1));
+                        if self.prog.fmt_write_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= pos && pos <= hi)
+                            .is_some_and(|scope| scope.2 == 0)
+                        {
+                            return err(self.mstart, "cannot write into `String`: trait `std::fmt::Write` is not in scope (E0599)");
+                        }
+                    }
                     self.call_named("__exr_formatter", vec![Ty::Unit], &[(v, sref)], span)?.0.unwrap()
+                } else if self.prog.is_placeholder_ty(t) && self.prog.implements(t, "__FWr") {
+                    // The format arguments and result are known even though a
+                    // generic writer's concrete method is not selected yet.
+                    let (s, _) = self.call_named("String::new", vec![], &[], span)?;
+                    let s = s.unwrap();
+                    self.own_temp_at(s, sty);
+                    self.call_named("__exr_formatter", vec![Ty::Unit], &[(s, sref)], span)?.0.unwrap()
                 } else if let Ty::Ref(_, Ty::Dyn(object)) | Ty::Box(Ty::Dyn(object)) = t
                     && let Some(trait_name) = ["__FWr", "Write"].into_iter().find(|name| self.prog.implements(Ty::Dyn(object), name))
                 {

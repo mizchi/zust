@@ -67,7 +67,7 @@ fn int_repr(attrs: &[String]) -> Option<String> {
         let c = compact(a);
         let Some(inner) = c.strip_prefix("#[repr(").and_then(|x| x.strip_suffix(")]")) else { continue };
         for part in inner.split(',') {
-            if matches!(part, "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "usize" | "isize") {
+            if matches!(part, "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16" | "i32" | "i64" | "i128" | "usize" | "isize") {
                 return Some(part.to_string());
             }
         }
@@ -195,8 +195,8 @@ pub fn const_int(e: &Expr) -> R<i64> {
                 "+" => a.wrapping_add(b),
                 "-" => a.wrapping_sub(b),
                 "*" => a.wrapping_mul(b),
-                "/" if b != 0 => a / b,
-                "%" if b != 0 => a % b,
+                "/" if b != 0 => a.wrapping_div(b),
+                "%" if b != 0 => a.wrapping_rem(b),
                 "<<" => a.wrapping_shl(b as u32),
                 ">>" => a.wrapping_shr(b as u32),
                 "|" => a | b,
@@ -277,6 +277,10 @@ fn const_param_type(t: &PTy) -> Option<&str> {
 
 fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>, enforced: Option<&[String]>) -> R<()> {
     // (`T: Iterator<Item = impl Foo>`)
+    collect_generics_for_owner(g, out, enforced, None)
+}
+
+fn collect_generics_for_owner(g: &Generics, out: &mut Vec<(String, Vec<String>)>, enforced: Option<&[String]>, owner: Option<&Owner>) -> R<()> {
     for p in &g.params {
         if let GParam::Ty(_, bs, _) = p {
             for b in bs {
@@ -353,7 +357,16 @@ fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>, enforced
         if p.segs[0].name.starts_with('\'') {
             continue;
         }
-        let id = p.segs[0].name.clone();
+        // In a blanket impl for T, a method's `where Self: Sized`
+        // strengthens T for this method only. Self is not T in an
+        // impl for a wrapper such as Box<T> or for a reference.
+        let id = match (p.segs[0].name.as_str(), owner) {
+            ("Self", Some(o)) if !o.is_trait => match &o.self_ty {
+                TySyn::Named(n) if o.generics.iter().any(|(name, _)| name == n) => n.as_str(),
+                _ => "Self",
+            },
+            (id, _) => id,
+        };
         let bs = bound_names(bs)?;
         match out.iter_mut().find(|g| g.0 == id) {
             Some(g) => g.1.extend(bs),
@@ -1125,7 +1138,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
     let mut generics = owner.map(|o| o.generics.clone()).unwrap_or_default();
     // (the lifetime bounds of the parameters' `impl Trait`s, by the type parameters they are lifted to: regions)
     let mut impl_lts: Vec<(String, String)> = vec![];
-    collect_generics(&sig.generics, &mut generics, Some(owner.and_then(|o| o.regions.as_deref()).map_or(&[], |r| &r.lts)))?;
+    collect_generics_for_owner(&sig.generics, &mut generics, Some(owner.and_then(|o| o.regions.as_deref()).map_or(&[], |r| &r.lts)), owner)?;
     if is_extern && !generics.is_empty() {
         return err("extern fns cannot be generic");
     }
@@ -5532,6 +5545,19 @@ fn const_local_borrow_err(item: &Item) -> Option<String> {
         ItemKind::Static(_, _, t, e) => (e, "static", Some(t)),
         _ => return None,
     };
+    // A repeated numeric value consumes storage. Report lengths
+    // outside the concrete array representation at the initializer,
+    // before trying to materialize the constant.
+    if let Expr::Block(_, _, block) = e {
+        for stmt in &block.stmts {
+            if let Stmt::Let(_, _, Some(Expr::Repeat(value, count)), _, pos) = stmt
+                && matches!(&**value, Expr::Lit(text, _) if text.starts_with(|c: char| c.is_ascii_digit()))
+                && let Ok(n) = const_int(count) && n >= i64::from(crate::types::CONST_LEN_BASE)
+            {
+                return Some(format!("\u{3}{}\u{3}array length exceeds the compiler's allocation limit (E0080)", pos.line));
+            }
+        }
+    }
     if matches!(ty, Some(PTy::Array(..))) && let Expr::Macro(p, _, _) = e
         && p.segs.last().is_some_and(|s| s.name == "vec")
     {
@@ -5802,6 +5828,7 @@ pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
         ItemKind::Type(n, g, _, Some(t)) if owner.is_some() => summarize_assoc_type(owner, &mut sm, n, g, t)?,
         ItemKind::Fn(fs, Some(body)) if owner.is_some() => summarize_assoc_fn(item, owner, &mut sm, fs, body)?,
         // Type alias (`type Key = u128;`)
+        ItemKind::Type(_, _, _, Some(PTy::Impl(_))) => return err("`impl Trait` in type aliases is unstable (E0658)"),
         ItemKind::Type(n, g, _, Some(t)) => summarize_type_alias(&mut sm, n, g, t)?,
         ItemKind::Trait(n, g, supers, _) => summarize_trait(&mut sm, n, g, supers)?,
         ItemKind::Impl(g, tr, self_ty, _) => summarize_impl(&mut sm, g, tr, self_ty)?,
@@ -5936,6 +5963,40 @@ fn check_exported_generics(item: &Item, sig: &SigSyn) -> R<()> {
     Ok(())
 }
 
+// An explicit Sized predicate on the returned object postpones
+// the implicit return-size obligation. Check concrete tail values first.
+fn concrete_tail(fs: &PSig, body: &Block, owner: Option<&Owner>) -> R<()> {
+    // Const-generic bodies can have no concrete instances. A bare
+    // break still yields unit, never an array, for every array length.
+    if matches!(fs.ret, Some(PTy::Array(..)))
+        && let Some(Stmt::Expr(Expr::Loop(_, block), false)) = body.stmts.last()
+    {
+        for stmt in &block.stmts {
+            if let Stmt::Expr(Expr::Break(None, None, at), _) = stmt {
+                return Err(format!("{}:{}: mismatched types: expected array, found `()` (E0308)", at.line, at.col + 1));
+            }
+        }
+    }
+    let Some(PTy::Dyn(_)) = &fs.ret else { return Ok(()) };
+    let sized = fs.generics.preds.iter().any(|(ty, bounds)| matches!(ty, PTy::Dyn(_))
+        && bounds.iter().any(|b| matches!(b, Bound::Trait(false, p) if p.segs.last().is_some_and(|s| s.name == "Sized"))));
+    if !sized && !owner.is_some_and(|o| matches!(o.self_ty, TySyn::Dyn(_))) { return Ok(()); }
+    let Some(Stmt::Expr(tail, false)) = body.stmts.last() else { return Ok(()) };
+    let concrete = |x: &Expr| matches!(x, Expr::Lit(..) | Expr::Tuple(..) | Expr::Array(..) | Expr::Struct(..))
+        || matches!(x, Expr::Path(None, p) if p.segs.last().is_some_and(|s| s.name == "None"));
+    let value = match tail {
+        Expr::Match(_, arms) => arms.iter().map(|a| &a.body).find(|e| concrete(e)),
+        _ => concrete(tail).then_some(tail),
+    };
+    if let Some(x) = value {
+        let pos = crate::parse::expr_pos(x);
+        if pos.line != 0 {
+            return Err(format!("{}:{}: mismatched types: expected a trait object, found a concrete value (E0308)", pos.line, pos.col + 1));
+        }
+    }
+    Ok(())
+}
+
 /// [`summarize`] of a fn with a body in a trait or an impl: its signature with the owner's generics, and the closures in it
 fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()> {
     let ow = owner.unwrap();
@@ -5965,6 +6026,7 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
             }
         }
     }
+    concrete_tail(fs, body, Some(ow))?;
     let mut sig = parse_sig(fs, false, false, Some(ow))?;
     sig.target_features = target_features(&item.attrs);
     sig.async_no_suspend = fs.quals.iter().any(|qualifier| qualifier == "async") && !crate::ast_closure::may_suspend(body);
@@ -6860,6 +6922,7 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     //  the entry. The summary does not depend on the rest of the crate, as it is cached by the item's text)
     let named_main = name == "main" && !export && !entry;
     let generic = named_main && !fs.generics.params.is_empty();
+    concrete_tail(fs, body, None)?;
     let mut sig = parse_sig(fs, false, (named_main && !generic) || entry, None)?;
     sig.target_features = target_features(&item.attrs);
     sig.async_no_suspend = fs.quals.iter().any(|qualifier| qualifier == "async") && !crate::ast_closure::may_suspend(body);
@@ -6987,7 +7050,33 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
         }
         Some(_) => item.init_text.clone(),
     };
-    sm.consts.push((name, tysyn(t, owner.map(|o| &o.self_ty))?, initializer));
+    let declared = tysyn(t, owner.map(|o| &o.self_ty))?;
+    // Reject an invalid initializer before another declaration
+    // tries to evaluate the constant as an array length.
+    if let ItemKind::Const(_, _, Some(Expr::Binary(op, left, right, span))) = &item.kind {
+        let message = match op.as_str() {
+            "&&" | "||" if lit_discr(left) || lit_discr(right) => Some("expected `bool`, found number"),
+            "<<" | ">>" | "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^"
+                if matches!(declared, TySyn::Tuple(_)) && lit_discr(left) && lit_discr(right) =>
+                    Some("expected tuple, found number"),
+            _ => None,
+        };
+        if let Some(message) = message {
+            return Err(format!("{}:{}: mismatched types: {message} (E0308)", span.at.line, span.at.col + 1));
+        }
+    }
+    // A Self constructor denotes the impl's instantiation even when a
+    // different instantiation of the same ADT is expected.
+    if let Some(ow) = owner && let TySyn::App(base, args) = &ow.self_ty
+        && let TySyn::App(other, expected) = &declared && base == other
+        && args.iter().zip(expected).any(|(a, b)| matches!((a, b), (TySyn::Prim(x), TySyn::Prim(y)) if x != y))
+        && let ItemKind::Const(_, _, Some(init)) = &item.kind
+        && matches!(init, Expr::Call(f, _) if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "Self"))
+    {
+        let pos = crate::parse::expr_pos(init);
+        return Err(format!("{}:{}: mismatched types: `Self` has different type arguments (E0308)", pos.line, pos.col + 1));
+    }
+    sm.consts.push((name, declared, initializer));
     Ok(())
 }
 
@@ -7163,6 +7252,7 @@ fn summarize_derives(item: &Item, sm: &mut Summary, sn: &String, g: &Generics) -
 
 /// [`summarize`] of an enum: its variants, layout attributes, generics and derives
 fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars: &Vec<(String, Fields, Option<Expr>)>) -> R<()> {
+    let repr = int_repr(&item.attrs);
     {
         let mut tys: Vec<&PTy> = vec![];
         for (_, f, _) in vars {
@@ -7187,7 +7277,7 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
                 sm.adt_err = Some(format!("\u{1}{l}\u{1}{e}"));
             }
         }
-        if let Some(r) = int_repr(&item.attrs) {
+        if let Some(r) = repr.clone() {
             sm.reprs.push((sn.clone(), r));
         }
         for r in layout_reprs(&item.attrs)? {
@@ -7227,6 +7317,28 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
                 (VariantKind::Struct, fs)
             }
         };
+        if let Some(Expr::Macro(path, _, _)) = d
+            && path.segs.last().is_some_and(|s| matches!(s.name.as_str(), "assert" | "assert_eq" | "assert_ne" | "println" | "print" | "eprintln" | "eprint"))
+        {
+            return Err(format!("{}:{}: mismatched types: expected integer discriminant, found `()` (E0308)", path.pos.line, path.pos.col + 1));
+        }
+        // Projecting a literal from a tuple of literals and capture-free
+        // closures need not call the closures. Do not skip other computations.
+        let d = d.as_ref().map(|e| {
+            if let Expr::Field(base, index, _) = e && let Expr::Tuple(fields) = &**base
+                && let Ok(k) = index.parse::<usize>() && let Some(value) = fields.get(k)
+                && fields.iter().all(|f| lit_discr(f) || matches!(f, Expr::Closure(_, _, None, body, _)
+                    if matches!(&**body, Expr::Block(None, _, b) if b.stmts.is_empty())))
+            {
+                return value;
+            }
+            e
+        });
+        if let Some(Expr::Unary(op, operand, pos)) = d && op == "-" && lit_discr(operand)
+            && let Some(ty) = repr.as_deref().filter(|r| r.starts_with('u'))
+        {
+            return Err(format!("{}:{}: cannot apply unary operator `-` to type `{ty}` (E0600)", pos.start.line, pos.start.col + 1));
+        }
         let mut discr_src = String::new();
         let discr = match d {
             None => None,
@@ -7301,6 +7413,20 @@ fn summarize_struct(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, fi
             Fields::Tuple(v) => v.iter().collect(),
             Fields::Unit => vec![],
         };
+        // A direct size_of query creates a layout cycle through
+        // the array length. Point at the query, before layout walks the
+        // dependency as though the struct were held by value.
+        for ty in &tys {
+            if let PTy::Array(_, len) = ty && let Expr::Call(callee, args) = &**len && args.is_empty()
+                && let Expr::Path(None, p) = &**callee
+                && let [root, mem, query] = p.segs.as_slice()
+                && matches!(root.name.as_str(), "core" | "std") && mem.name == "mem" && query.name == "size_of"
+                && let [crate::parse::GArg::Ty(PTy::Path(None, target))] = query.args.as_slice()
+                && matches!(target.segs.as_slice(), [name] if name.name == *sn || name.name == "Self")
+            {
+                return Err(format!("{}:{}: cycle detected when evaluating type-level constant (E0391)", p.pos.line, p.pos.col + 1));
+            }
+        }
         if union && matches!(fields, Fields::Tuple(_)) {
             return err("tuple unions are not allowed");
         }

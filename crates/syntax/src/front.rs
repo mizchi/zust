@@ -556,9 +556,8 @@ pub fn with_prelude_with_spans(
             && cache.prep.calls() == 0
             && spans.is_none()
             && crates.is_empty()
-            && !src.contains('!')
-            && !src.contains('#')
-            && !src.contains("mod ")
+            && memchr::memchr2(b'!', b'#', src.as_bytes()).is_none()
+            && memchr::memmem::find(src.as_bytes(), b"mod ").is_none()
     });
     let Some((path, compiler)) = flat else {
         return prepare(src, crates, fix, cfg, cache, spans);

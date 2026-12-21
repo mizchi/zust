@@ -2385,8 +2385,17 @@ impl Cx<'_> {
                     };
                     if !args.is_empty() && lit.is_none() {
                         if self.prog.index.contains_key("__exr_panic_fmt") {
-                            let e: &Expr = self.keep_expr(Expr::Macro(path_of("format"), g.clone(), crate::parse::Span { start: self.mstart, at: self.mbase }));
-                            let (s, st) = self.expr(e, None)?;
+                            let (s, st) = if self.edition() < 2021 && args.len() == 1
+                                && matches!(name.as_str(), "panic" | "unreachable") && str_lit(&args[0]).is_none()
+                            {
+                                // Before 2021 a single expression is the payload,
+                                // not a format string. unreachable! displays it.
+                                let fmt = self.keep_expr(Expr::Lit("\"{}\"".into(), p.pos));
+                                self.fmt_macro_args(vec![fmt, &args[0]], "format")?
+                            } else {
+                                let e: &Expr = self.keep_expr(Expr::Macro(path_of("format"), g.clone(), crate::parse::Span { start: self.mstart, at: self.mbase }));
+                                self.expr(e, None)?
+                            };
                             if let Some(s) = s {
                                 let pre = if head.is_empty() { String::new() } else { format!("{head}: ") };
                                 let pv = self.str_const(&pre);
@@ -2471,6 +2480,11 @@ impl Cx<'_> {
                 }
                 // Compare as `a == b` / `a != b` (structural comparison, a hand-written eq, String and &str too)
                 let (a, b) = (&args[0], &args[1]);
+                if self.user_code && let (Some(lhs), Some(rhs)) = (self.peek(a), self.peek(b))
+                    && matches!((lhs, rhs), (Ty::Ref(_, Ty::Array(..)), Ty::Array(..)) | (Ty::Array(..), Ty::Ref(_, Ty::Array(..))))
+                {
+                    return Err(self.at(self.mstart, format!("can't compare `{}` with `{}` (E0277)", self.prog.tn(lhs), self.prog.tn(rhs))));
+                }
                 // (`assert_eq!(foo, foo)` of a fn item, whose own type, `fn() {foo}`, has no PartialEq: E0369 at the
                 // macro, as std's `*left_val == *right_val`)
                 if self.user_code && let Some(item) = self.fn_item_value(a).filter(|&f| !self.prog.sigs[f as usize].is_generic()) {
@@ -5907,6 +5921,22 @@ impl Cx<'_> {
             }) {
                 return self.fn_value(e, id, _expected);
             }
+        }
+        // A misspelt associated item on a known generic container does
+        // not depend on how its type arguments are instantiated. Only
+        // diagnose close matches here, since the prelude is incomplete.
+        if self.user_code && q.is_none() && let [owner, item] = p.segs.as_slice()
+            && !owner.args.is_empty()
+            && let Some(&sid) = self.prog.struct_index.get(&owner.name)
+            && self.std_struct_name(sid) == owner.name
+            && !self.prog.traits.values().flatten().any(|&id| self.prog.names[id as usize].rsplit("::").next() == Some(item.name.as_str()))
+            && let Some(candidate) = ["new", "with_capacity", "from_iter", "default"].into_iter().find(|name| {
+                name.len() == item.name.len() && name.bytes().zip(item.name.bytes()).filter(|(a, b)| a != b).count() == 1
+                    && (self.prog.index.contains_key(&format!("{}::{name}", owner.name))
+                        || (*name == "new" && matches!(owner.name.as_str(), "Vec" | "VecDeque" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "String")))
+            })
+        {
+            return err(p.pos, format!("no associated function or constant named `{}` found for struct `{}`, did you mean `{candidate}`? {}", item.name, owner.name, super::RIGID_METHOD_BOUND));
         }
         unsupported_path(q.as_deref(), p)
     }

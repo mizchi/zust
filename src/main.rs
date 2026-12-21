@@ -165,6 +165,15 @@ fn main() {
             Err(e) => die(e),
         }
     }
+    // rustc infers a standalone crate name from the file stem unless
+    // the source supplies its own. Only read the file here on error.
+    if let Some(stem) = input.file_stem().and_then(|s| s.to_str())
+        && let Some(c) = stem.chars().find(|c| c.is_ascii() && !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+        && let Ok(source) = std::fs::read_to_string(&input)
+        && !zustc::cfg::leading_inner_attrs(&source).iter().any(|(_, a)| a.split_once('=').is_some_and(|(k, _)| k.trim() == "crate_name"))
+    {
+        die(format!("invalid character '{c}' in crate name: `{}`", stem.replace('-', "_")));
+    }
     if mode == "check" {
         // (Files of `mod x;` are read too. Diagnostic lines are those of the combined source: as is for a single file)
         let (src, mut map) = zustc::srcmap::load_crate_keeping_externs(&input, "src/main.rs", &o.cfg_with(&o.features)).unwrap_or_else(|e| die(e));
