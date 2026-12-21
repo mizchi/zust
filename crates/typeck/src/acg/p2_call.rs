@@ -8,10 +8,42 @@ use crate::types::{Ty, intern};
 /// Recognize the lowered async block while its original syntax is available.
 pub(super) fn nonsuspending_async_closure(expr: &Expr) -> bool {
     let Expr::Closure(_, _, _, body, _) = expr else { return false };
-    let Expr::Call(f, inner) = strip_paren(body) else { return false };
+    nonsuspending_async_call(strip_paren(body))
+}
+
+/// `__exr_async(|| { .. })`, the lowered async block, with no suspension point in its body
+fn nonsuspending_async_call(expr: &Expr) -> bool {
+    let Expr::Call(f, inner) = expr else { return false };
     matches!(f.as_ref(), Expr::Path(None, path) if ident_of(path) == Some("__exr_async") && path.segs[0].text.is_empty())
         && matches!(inner.as_slice(), [Expr::Closure(_, _, _, body, _)]
             if matches!(body.as_ref(), Expr::Block(_, _, block) if !crate::ast_closure::may_suspend(block)))
+}
+
+/// A closure whose body clones captures into locals before its nonsuspending async block, axum's way of sharing
+/// state: `move || { let state = state.clone(); async move { .. } }`. Its future holds those clones besides the
+/// closure's inputs and captures, and a clone of a capture held by value has the capture's type (not of one held by
+/// reference, `&T`, whose clone is a T: the caller asks that no capture is a reference). Not a clone of a parameter,
+/// whose type the inputs give only as the reference it may be
+pub(super) fn cloning_nonsuspending_async_closure(expr: &Expr) -> bool {
+    let Expr::Closure(_, params, _, body, _) = expr else { return false };
+    let Expr::Block(None, false, block) = strip_paren(body) else { return false };
+    let Some((Stmt::Expr(tail, false), lets)) = block.stmts.split_last() else { return false };
+    let param = |name: &str| params.iter().any(|(pat, _)| crate::ast_closure::pat_binds_name_pub(pat, name));
+    let cloned = |init: &Expr| {
+        let source = match strip_paren(init) {
+            Expr::MethodCall(receiver, method, gargs, args, _) if method == "clone" && gargs.is_empty() && args.is_empty() => &**receiver,
+            Expr::Call(f, args) if matches!(f.as_ref(), Expr::Path(None, path) if path.segs.last().is_some_and(|seg| seg.name == "clone"))
+                && matches!(args.as_slice(), [Expr::Ref(false, _)]) => match &args[0] {
+                Expr::Ref(_, inner) => &**inner,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        matches!(strip_paren(source), Expr::Path(None, path) if ident_of(path).is_some_and(|name| !param(name)))
+    };
+    !lets.is_empty()
+        && lets.iter().all(|stmt| matches!(stmt, Stmt::Let(Pat::Ident(false, _, _, None), None, Some(init), None, _) if cloned(init)))
+        && nonsuspending_async_call(strip_paren(tail))
 }
 
 /// These iterator items cannot give a crate its own impl of a standard aggregation
@@ -10913,7 +10945,11 @@ impl Cx<'_> {
                         && !sig.params[index + 1..].contains(&Ty::Param(subject as u8))
                         && let Some(arg) = index.checked_sub(skip).and_then(|index| args.get(index))
                         && (nonsuspending_async_closure(strip_paren(arg))
-                            || matches!(ty, Ty::Struct(s) if self.nonsuspending_closures.contains(&self.prog.base_of(s))))
+                            || matches!(ty, Ty::Struct(s) if self.nonsuspending_closures.contains(&self.prog.base_of(s))
+                                && !self.cloning_closures.contains(&self.prog.base_of(s)))
+                            || (cloning_nonsuspending_async_closure(strip_paren(arg))
+                                || matches!(ty, Ty::Struct(s) if self.cloning_closures.contains(&self.prog.base_of(s))))
+                                && matches!(ty, Ty::Struct(s) if self.prog.structs[s as usize].fields.iter().all(|field| !matches!(field.1, Ty::Ref(..)))))
                     {
                         return self.prog.tdb.infer_bound_args_for_nonsuspending_callable(self.prog, ty, &tr, &actual);
                     }

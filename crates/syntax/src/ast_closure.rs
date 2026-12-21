@@ -2208,7 +2208,9 @@ fn binds_name_or_item(e: &Expr, n: &str, d: u32, items: bool) -> bool {
 /// An unexpanded macro can introduce an await, so it also prevents this proof.
 pub fn may_suspend(block: &Block) -> bool {
     fn expr_may_suspend(expr: &Expr, depth: usize) -> bool {
-        if depth == 0 || matches!(expr, Expr::Macro(..)) || matches!(expr, Expr::Unary(op, ..) if op == "await") {
+        if depth == 0 || matches!(expr, Expr::Macro(path, args, _) if !std_macro_cannot_suspend(path, &args.text))
+            || matches!(expr, Expr::Unary(op, ..) if op == "await")
+        {
             return true;
         }
         let mut may_suspend = false;
@@ -2218,6 +2220,16 @@ pub fn may_suspend(block: &Block) -> bool {
     let mut may_suspend = false;
     block_exprs(block, &mut |expr| may_suspend = may_suspend || expr_may_suspend(expr, 64));
     may_suspend
+}
+
+/// A std macro left in the tree (a program's macro_rules are expanded before), `format!("{name}")`, whose arguments
+/// name no `await` and invoke no macro (whose expansion could): it expands to no suspension point
+fn std_macro_cannot_suspend(path: &crate::parse::Path, args: &str) -> bool {
+    !path.global && path.segs.len() == 1
+        && matches!(path.segs[0].name.as_str(), "format" | "format_args" | "print" | "println" | "eprint" | "eprintln" | "write"
+            | "writeln" | "panic" | "assert" | "assert_eq" | "assert_ne" | "debug_assert" | "debug_assert_eq"
+            | "debug_assert_ne" | "unreachable" | "todo" | "unimplemented" | "vec" | "matches")
+        && !args.contains("await") && !args.contains('!')
 }
 
 pub fn each_child_pub(e: &Expr, f: &mut dyn FnMut(&Expr)) {

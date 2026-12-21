@@ -5438,6 +5438,9 @@ impl Cx<'_> {
         // (with captures too: the future's auto traits are then its inputs' and captures', TraitDb's discharge)
         if super::p2_call::nonsuspending_async_closure(c) {
             self.nonsuspending_closures.push(cd.sid);
+        } else if super::p2_call::cloning_nonsuspending_async_closure(c) {
+            self.nonsuspending_closures.push(cd.sid);
+            self.cloning_closures.push(cd.sid);
         }
         // (one with a parameter annotated with a lifetime, which a cast of a local holding it may coerce)
         if self.user_code && self.bk.level >= 2 && cd.captures.is_empty() && inputs.iter().any(|x| x.1.as_ref().is_some_and(crate::regions::names_lt)) && !self.clo_ann.iter().any(|x| x.0 == cd.sid) {

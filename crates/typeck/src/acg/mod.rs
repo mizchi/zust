@@ -954,6 +954,7 @@ impl<'p> Cx<'p> {
             hr_lost: vec![],
             clo_ann: vec![],
             nonsuspending_closures: vec![],
+            cloning_closures: vec![],
             clo_ret_param: vec![],
             clo_ret_from: vec![],
             clo_ret_no_caps: vec![],
@@ -2635,6 +2636,8 @@ pub struct Cx<'p> {
     /// Closures seen in this body that return an async block with no
     /// suspension points. The erased future alone loses that fact.
     pub nonsuspending_closures: Vec<u32>,
+    /// Those of them that clone captures into locals for the async block (cloning_nonsuspending_async_closure)
+    pub cloning_closures: Vec<u32>,
     /// The closures made with a parameter annotated with a lifetime (`|_: &'static u32| {}`), by struct: their
     /// expressions, for a cast of a local holding one to a fn pointer type (rg_closure_fnptr)
     pub clo_ann: Vec<(u32, Expr)>,

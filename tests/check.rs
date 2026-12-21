@@ -981,6 +981,27 @@ fn let_bound_async_closure_handler_requires_send_futures() {
 }
 
 #[test]
+fn clone_state_handler_requires_send_futures() {
+    let source = include_str!("acg/clone_state_handler.rs");
+    let check = |text: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for (valid, invalid) in [
+        // (an Rc state: its clone is no Send)
+        ("let state = Arc::new(State", "let state = std::rc::Rc::new(State"),
+        // (a state borrowed by the closure: the clone of a `&String` is a String the closure's type does not show)
+        ("let name = String::from(\"n\");", "let owned = String::from(\"n\"); let name = &owned;"),
+        // (an Rc held across an await in the async block, through a std macro's argument)
+        ("async move { state.name.len() }", "async move { let r = std::rc::Rc::new(1u8); format!(\"{}\", async {}.await == ()); state.name.len() + *r as usize }"),
+    ] {
+        let invalid = source.replace(valid, invalid);
+        assert_ne!(invalid, source);
+        let diagnostics = check(&invalid);
+        assert!(!diagnostics.is_empty(), "{invalid}");
+    }
+}
+
+#[test]
 fn callable_blankets_require_unique_applicable_impl() {
     let source = include_str!("acg/callable_blanket_methods.rs")
         .replace("Fut: Future", "Fut: ToString");
