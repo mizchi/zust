@@ -3001,6 +3001,14 @@ impl Cx<'_> {
     pub(crate) fn names_variant_or_const(&self, p: &Pat) -> bool {
         let Pat::Ident(false, false, n, None) = p else { return false };
         if !n.starts_with(|c: char| c.is_uppercase()) {
+            // A block import is in scope throughout the block, including
+            // a pattern textually before the use declaration.
+            if self.user_code && !self.prog.use_names.is_empty()
+                && self.prog.struct_index.get(n).is_some_and(|&s| self.unit_struct_pat(n, Ty::Struct(s)))
+                && self.prog.use_names.contains(n) && self.lookup(n).is_none()
+            {
+                return true;
+            }
             return self.user_code && self.prog.lower_consts && !self.prog.has_mods
                 && const_ident_pat(self.prog, p).is_some() && self.lookup(n).is_none();
         }
@@ -5719,6 +5727,33 @@ impl Cx<'_> {
             }
             if dropck {
                 self.let_dropck(st)?;
+            }
+            // Associated type bindings are constraints on trait paths.
+            // They cannot provide generic arguments to a concrete ADT.
+            if self.user_code
+                && let Stmt::Let(_, Some(crate::parse::Ty::Path(None, path)), _, _, at) = st
+                && let Some(seg) = path.segs.last()
+                && seg.args.iter().any(|a| matches!(a, crate::parse::GArg::Bind(..)))
+                && (self.prog.struct_index.contains_key(&seg.name) || matches!(seg.name.as_str(), "Vec" | "Option" | "Result" | "Box"))
+            {
+                // A single colon in place of a path separator parses
+                // the variant name as a trait bound. Resolve it first.
+                for arg in &seg.args {
+                    if let crate::parse::GArg::Bind(_, crate::parse::Ty::Impl(bounds)) = arg {
+                        for bound in bounds {
+                            if let crate::parse::Bound::Trait(_, p) = bound
+                                && let [part] = p.segs.as_slice()
+                                && self.prog.variant_by_name(&part.name).is_some()
+                                && !self.prog.user_traits.contains(&part.name)
+                                && !self.prog.traits.contains_key(&part.name)
+                                && !self.prog.use_names.contains(&part.name)
+                            {
+                                return Err(self.at(p.pos, format!("cannot find trait `{}` in this scope (E0405)", part.name)));
+                            }
+                        }
+                    }
+                }
+                return Err(self.at(*at, "associated item constraints are not allowed here (E0229)".to_string()));
             }
             if self.user_code && !self.prog.tdb.user.is_empty() {
                 self.let_fn_item_object(st)?;

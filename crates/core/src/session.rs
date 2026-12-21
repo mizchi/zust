@@ -4406,7 +4406,7 @@ impl Session {
             if let Some(e) = unknown_trait_bound(&prog, &src, src0, &items, &sums, user, self.edition(), &externs) {
                 return Err(e);
             }
-            if let Some(e) = unknown_impl_type(&prog, &src, src0, &items, &sums, user) {
+            if let Some(e) = unknown_item_type(&prog, &src, src0, &items, &sums, user) {
                 return Err(e);
             }
         }
@@ -6016,6 +6016,25 @@ impl Session {
                 let Some(own) = sums.get(h as usize).and_then(|s| s.trait_decl.clone()) else { continue };
                 let text = blank_comments(src.get(it.start..it.end).unwrap_or(""));
                 let head = text.split('{').next().unwrap_or("").split(';').next().unwrap_or("");
+                // A default method must type-check with abstract Self,
+                // even when the crate has no implementation of the trait.
+                if text.contains("dyn") && text.contains('*') && head.contains('&') && text.contains("as") {
+                    let tokens = crate::lexer::tokenize(text.as_bytes());
+                    let word = |k: usize| tokens.get(k).map_or("", |t| &text[t.1..t.2]);
+                    let body = (0..tokens.len()).find(|&k| word(k) == "{").unwrap_or(tokens.len());
+                    if (0..body).any(|k| word(k) == "self" && (k.saturating_sub(4)..k).rev()
+                        .take_while(|&n| !matches!(word(n), "(" | "," | ":")).any(|n| word(n) == "&"))
+                    {
+                        for k in body..tokens.len() {
+                            if word(k) == "*" && word(k+1) == "self" && word(k+2) == "as" && word(k+3) == "&"
+                                && (word(k+4) == "dyn" || word(k+4) == "mut" && word(k+5) == "dyn")
+                            {
+                                let line = 1 + text[..tokens[k].1].matches('\n').count();
+                                return Err(relocate(format!("{line}:1: non-primitive cast: `Self` as a trait object reference (E0605)"), it, &src));
+                            }
+                        }
+                    }
+                }
                 let mut supers: Vec<String> = vec![own.clone()];
                 // (the trait's own `where Self: Parent`, a supertrait as `trait Child: Parent` is)
                 if let Some(hi) = items.get(h as usize) {
@@ -26789,7 +26808,7 @@ fn written_use_names(src0: &str) -> (bool, crate::fxhash::FxSet<&str>) {
 /// glob `use` (a glob may bring any name); a name the program, its prelude or a `use` gives is no error
 #[cold]
 #[inline(never)]
-fn unknown_impl_type(prog: &Program, src: &str, src0: &str, items: &[SrcItem], sums: &[Summary], user: usize) -> Option<String> {
+fn unknown_item_type(prog: &Program, src: &str, src0: &str, items: &[SrcItem], sums: &[Summary], user: usize) -> Option<String> {
     let mut globs: Option<bool> = None;
     let known = |n: &str| {
         prog.struct_index.contains_key(n) || prog.aliases.contains_key(n) || prog.traits.contains_key(n) || prog.user_traits.contains(n) || prog.use_names.contains(n)
@@ -26808,6 +26827,25 @@ fn unknown_impl_type(prog: &Program, src: &str, src0: &str, items: &[SrcItem], s
     };
     let used: std::cell::OnceCell<(bool, crate::fxhash::FxSet<&str>)> = std::cell::OnceCell::new();
     let imported = |n: &str| used.get_or_init(|| written_use_names(src0)).1.contains(n);
+    // Anonymous const items inside blocks do not enter the named
+    // constant table. A library type selected for lowering a range or
+    // another expression still needs an import when written as a type.
+    if memchr::memmem::find(src0.as_bytes(), b"const _").is_some() {
+        let tokens = crate::lexer::tokenize_shared(src0.as_bytes());
+        let word = |i: usize| tokens.get(i).map_or("", |t| &src0[t.1..t.2]);
+        for i in 0..tokens.len() {
+            if word(i) != "const" || word(i+1) != "_" || word(i+2) != ":" || !matches!(word(i+4), "=" | "<") { continue; }
+            let name = word(i+3);
+            if !prelude_only(name) { continue; }
+            let (glob, names) = used.get_or_init(|| written_use_names(src0));
+            if !*glob && !names.contains(name) {
+                let at = tokens[i+3].1;
+                let line = src0[..at].matches('\n').count() + 1;
+                let col = src0[..at].rsplit('\n').next()?.chars().count() + 1;
+                return Some(format!("{line}:{col}: cannot find type `{name}` in this scope (E0425)"));
+            }
+        }
+    }
     for it in items[..user.min(items.len())].iter().filter(|it| matches!(it.kind, crate::lexer::ItemKind::ImplHeader)) {
         // (the header's identifiers first: one whose capitalized names are all known is not tokenized)
         if !it.idents.iter().any(|&(a, b)| src.get(a as usize..b as usize).is_some_and(|n| n.starts_with(|c: char| c.is_ascii_uppercase()) && (!known(n) || prelude_only(n)))) {
