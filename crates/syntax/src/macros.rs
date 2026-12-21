@@ -1449,7 +1449,13 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
 
 /// A committed fragment parse error, at the call (col counted from 0)
 #[cold]
-fn bad_type_fragment(line: usize, col: usize, name: &[u8], kind: &str) -> String {
+fn bad_fragment_error(line: usize, col: usize, name: &[u8], kind: &str) -> String {
+    if kind == "test attribute" {
+        return format!("{line}:{}: macro attributes on expressions are unstable (E0658)", col + 1);
+    }
+    if kind == "box" {
+        return format!("{line}:{}: expected expression, found reserved keyword `box`", col + 1);
+    }
     format!("{line}:{}: the tokens of `{}!`'s `{kind}` fragment do not parse as a {kind_name}", col + 1, String::from_utf8_lossy(name), kind_name = if kind == "ty" { "type" } else { "path" })
 }
 
@@ -1771,7 +1777,7 @@ fn literal_reach(pat: &[Pt], toks: &[TokenTree], edition: u16) -> usize {
 /// tokens reach, when one reaches past the first: None when none does, or the arguments do not tokenize
 #[cold]
 #[inline(never)]
-fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&[Rule]>) -> Option<String> {
+fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&[Rule]>, spans: Option<&MacroSpans>) -> Option<String> {
     let arguments = text.get(a..b)?;
     let mut args: Vec<TokenTree> = macro_arguments(arguments).ok()?.into_iter().collect();
     if arguments.contains(OPAQUE_FRAGMENT) && !opaque_off() {
@@ -1788,6 +1794,9 @@ fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&[Rule]>) -> 
         },
         x => x.to_string(),
     };
+    if let Some((line, col)) = spans.and_then(|spans| spans.proc_location(a + span_start(t.span())?)) {
+        return Some(format!("{line}:{}: no rules expected `{what}`", col + 1));
+    }
     let lc = t.span().start();
     let base_line = text[..a].matches('\n').count() + 1;
     let base_col = a - text[..a].rfind('\n').map_or(0, |k| k + 1);
@@ -1824,9 +1833,9 @@ fn macro_arguments(source: &str) -> Result<TokenStream, proc_macro2::LexError> {
     Ok(raw_doc_arguments(tokens, source, source))
 }
 
-/// Report a tokenization error at its position in the macro invocation.
+/// Report a tokenization error at its position in a macro definition or invocation.
 #[cold]
-fn macro_argument_lex_error(text: &str, start: usize, args: &str, error: proc_macro2::LexError) -> String {
+fn macro_lex_error(text: &str, start: usize, args: &str, error: proc_macro2::LexError) -> String {
     let base = crate::parse::pos_at(text, start, crate::parse::Pos { line: 1, col: 0 });
     let shift = |line: u32, col: u32| {
         (base.line + line.saturating_sub(1), col + if line == 1 { base.col } else { 0 })
@@ -1975,6 +1984,21 @@ fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind
                     return None;
                 }
                 let stop = next_lit(pat, k + 1, follow);
+                // Once the parser has started an expression on a reserved keyword,
+                // another matcher cannot reinterpret that keyword as a literal token.
+                if matches!(kind.as_str(), "expr" | "expr_2021") && word_at(toks, i, "box") {
+                    FRAG_FATAL.with(|c| c.set(Some("box")));
+                    return None;
+                }
+                if matches!(kind.as_str(), "expr" | "expr_2021")
+                    && matches!(toks.get(i), Some(TokenTree::Punct(p)) if p.as_char() == '#')
+                    && let Some(TokenTree::Group(g)) = toks.get(i + 1)
+                    && g.delimiter() == Delimiter::Bracket
+                    && matches!(g.stream().into_iter().next(), Some(TokenTree::Ident(name)) if name == "test" || name == "bench")
+                {
+                    FRAG_FATAL.with(|c| c.set(Some("test attribute")));
+                    return None;
+                }
                 let fragment = if kind == "stmt" {
                     statements.take(&toks[i..]).map(|n| (n, false))
                 } else {
@@ -3253,6 +3277,9 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                     if name == "crate" {
                         out.push_str(if preserve_crate { "$crate" } else { "crate" });
                     } else {
+                        if let Some(e) = editions.as_deref_mut() {
+                            e.template_token(out.len(), || span_start(*var_span));
+                        }
                         unbound(name, false);
                         out.push('$');
                         out.push_str(name);
@@ -4021,7 +4048,12 @@ fn collect_defs(
             let rules = if appended && !deny_macro && !deny_rules {
                 Rules::later(&text[body_start..toks[ge].1], edition, external, site)
             } else {
-                let mut rules = parse_rules(&text[body_start..toks[ge].1], edition, external, deny_rules.then_some(&mut lint_sites))?;
+                let inner = &text[body_start..toks[ge].1];
+                let mut rules = parse_rules(inner, edition, external, deny_rules.then_some(&mut lint_sites))
+                    .map_err(|msg| match TokenStream::from_str(inner) {
+                        Err(e) => macro_lex_error(text, body_start, inner, e),
+                        Ok(_) => msg,
+                    })?;
                 if let Some(site) = site {
                     for rule in &mut rules {
                         rule.site = Some(site.clone());
@@ -6136,7 +6168,7 @@ fn expand_joined(
                 Some(rules) => {
                     let args_start = toks[i + 2].2;
                     let arguments = &text[args_start..toks[ge].1];
-                    let ts = macro_arguments(arguments).map_err(|e| macro_argument_lex_error(&text, args_start, arguments, e))?;
+                    let ts = macro_arguments(arguments).map_err(|e| macro_lex_error(&text, args_start, arguments, e))?;
                     let mut args: Vec<TokenTree> = ts.into_iter().collect();
                     let mut found = None;
                     FRAG_FATAL.with(|c| c.set(None));
@@ -6234,6 +6266,15 @@ fn expand_joined(
                                     return Err(format!("{line}:{}: {msg}", col + 1));
                                 }
                             }
+                            if !r.external && let [Pt::Tok(TokenTree::Ident(kw))] = r.body.as_slice()
+                                && kw == "let" && in_items()
+                            {
+                                let (line, col) = span_start(kw.span()).and_then(template_location).unwrap_or_else(|| {
+                                    let (line, col) = pos();
+                                    (line as u32, col as u32)
+                                });
+                                return Err(format!("{line}:{}: macro expansion ignores keyword `let` in item context", col + 1));
+                            }
                             // A parenthesized invocation at the end of a block
                             // or directly after `=` must supply an expression.
                             // Check before wrapping the expansion in a block.
@@ -6246,7 +6287,7 @@ fn expand_joined(
                                     [] => Some((None, "macro expansion ends with an incomplete expression")),
                                     [Pt::Tok(TokenTree::Punct(p)), ..] if p.as_char() == ';' =>
                                         Some((Some(p.span()), "expected expression, found `;`")),
-                                    [Pt::Tok(TokenTree::Ident(name)), ..] if name == "struct" || name == "enum" || name == "let" =>
+                                    [Pt::Tok(TokenTree::Ident(name)), ..] if name == "struct" || name == "enum" || name == "let" || name == "extern" =>
                                         Some((Some(name.span()), "expected expression, found keyword")),
                                     [.., Pt::Tok(TokenTree::Punct(p))] if p.as_char() == ';'
                                         && memchr::memmem::find(text.as_bytes(), b"semicolon_in_expressions_from_macros").is_none() && memchr::memmem::find(text.as_bytes(), b"allow(future_incompatible").is_none() =>
@@ -6287,7 +6328,7 @@ fn expand_joined(
                         }
                         if let Some(kind) = FRAG_FATAL.with(|c| c.get()) {
                             let (line, col) = pos();
-                            return Err(bad_type_fragment(line, col, tk(i), kind));
+                            return Err(bad_fragment_error(line, col, tk(i), kind));
                         }
                     }
                     found
@@ -6313,7 +6354,7 @@ fn expand_joined(
             let Some(body) = body else {
                 // (rustc's "no rules expected `!`", at the furthest token a rule's leading literal tokens reach: the
                 // `//!` a `(#[$m:meta])` rule cannot take)
-                if let Some(e) = no_rules_expected(&text, toks[i + 2].2, toks[ge].1, rules.map(|rules| rules.as_ref())) {
+                if let Some(e) = no_rules_expected(&text, toks[i + 2].2, toks[ge].1, rules.map(|rules| rules.as_ref()), origins.spans.as_ref()) {
                     return Err(e);
                 }
                 let (line, col) = pos();
@@ -7454,7 +7495,7 @@ fn find_calls(
                             }
                             if let Some(kind) = FRAG_FATAL.with(|c| c.get()) {
                                 let lc = name.span().start();
-                                return Err(bad_type_fragment(lc.line, lc.column, name.to_string().as_bytes(), kind));
+                                return Err(bad_fragment_error(lc.line, lc.column, name.to_string().as_bytes(), kind));
                             }
                         }
                         if !done {

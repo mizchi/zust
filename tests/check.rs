@@ -13427,3 +13427,28 @@ fn symbolic_const_arguments_are_checked_before_instantiation() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn macro_syntax_diagnostics_keep_pattern_and_rule_locations() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, line, expected) in [
+        ("macro_rules! m {\n (0o98) => {} } fn main() {}", 2, "invalid digit"),
+        ("macro_rules! m { ($p:pat) => { if let $p = 1 {} } }\nfn main() { m!(0X1); }", 2, "invalid base prefix"),
+        ("macro_rules! m { ($e:expr) => {}; (box $e:expr) => {} }\nm!(box 1); fn main() {}", 2, "reserved keyword"),
+        ("macro_rules! m { ($e:expr) => { $e } }\nfn main() { m!(#[test] 3); }", 2, "macro attributes"),
+        ("macro_rules! m { () => {\n let } }\nextern \"C\" { m!(); } fn main() {}", 2, "macro expansion ignores"),
+        ("macro_rules! m { ($i:ident) => {\n $i as u32 < 3 } }\nfn main() { let n = 0; m!(n); }", 2, "generic arguments"),
+        ("fn main() {\n panic!(@); }", 2, "arguments"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    for src in [
+        "macro_rules! m { (box $e:expr) => {}; ($e:expr) => {} } m!(box 1); fn main() {}",
+        "fn main() { match 1i32 { -0x1i32 | 0b11 => {}, _ => {} } let _ = (2i32 as u32) < 3; }",
+        "fn main() { if false { panic!(); } }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

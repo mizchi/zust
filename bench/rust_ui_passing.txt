@@ -5620,6 +5620,7 @@ compile-fail	macros/attr-path-metavar-generic-args.rs
 compile-fail	macros/bad-concat.rs
 compile-fail	macros/bad_hello.rs
 compile-fail	macros/bang-after-name.rs
+compile-fail	macros/best-failure.rs
 check-pass	macros/block-to-expr-metavar.rs
 check-pass	macros/break-last-token-twice.rs
 compile-fail	macros/builtin-env-issue-114010.rs
@@ -5650,6 +5651,7 @@ compile-fail	macros/empty-trailing-stmt.rs
 compile-fail	macros/expand-full-no-resolution.rs
 check-pass	macros/expr_2021.rs
 check-pass	macros/expr_2021_cargo_fix_edition.rs
+compile-fail	macros/failed-to-reparse-issue-137874.rs
 compile-fail	macros/failed-to-reparse-issue-139445.rs
 run-pass	macros/for-loop-macro-rules-hygiene.rs
 check-pass	macros/format-args-temporaries.rs
@@ -5669,6 +5671,7 @@ compile-fail	macros/issue-105011.rs
 compile-fail	macros/issue-10536.rs
 compile-fail	macros/issue-106837.rs
 compile-fail	macros/issue-109237.rs
+compile-fail	macros/issue-111749.rs
 compile-fail	macros/issue-112342-1.rs
 check-pass	macros/issue-112342-2.rs
 compile-fail	macros/issue-11692-1.rs
@@ -5696,10 +5699,12 @@ check-pass	macros/issue-40469.rs
 check-pass	macros/issue-40770.rs
 compile-fail	macros/issue-41776.rs
 run-pass	macros/issue-41803.rs
+compile-fail	macros/issue-42954.rs
 compile-fail	macros/issue-46438.rs
 run-pass	macros/issue-5060.rs
 compile-fail	macros/issue-51848.rs
 run-pass	macros/issue-52169.rs
+compile-fail	macros/issue-54441.rs
 compile-fail	macros/issue-57597.rs
 compile-fail	macros/issue-61033-1.rs
 compile-fail	macros/issue-61033-2.rs
@@ -5828,6 +5833,7 @@ run-pass	macros/macro-variable-declaration-with-bounds-5554.rs
 run-pass	macros/macro-variable-unused-reporting-5718.rs
 run-pass	macros/macro-with-attrs2.rs
 run-pass	macros/macro-with-braces-in-expr-position.rs
+compile-fail	macros/macro_rules-unmatchable-literals.rs
 compile-fail	macros/macro_undefined.rs
 compile-fail	macros/macros-in-trait-positions-issue-40845.rs
 compile-fail	macros/malformed_macro_lhs.rs
@@ -5842,6 +5848,7 @@ compile-fail	macros/module-macro_use-arguments.rs
 run-pass	macros/module-path-in-nested-modules.rs
 run-pass	macros/nested-macro-expansion.rs
 compile-fail	macros/no-close-delim-issue-139248.rs
+compile-fail	macros/no-matching-rule.rs
 compile-fail	macros/no-patterns-in-args-macro.rs
 check-pass	macros/non-fmt-panic-no_std-extern-std.rs
 check-pass	macros/non-fmt-panic-no_std.rs
@@ -5859,6 +5866,7 @@ check-pass	macros/pub-method-inside-macro.rs
 compile-fail	macros/recovery-allowed.rs
 check-pass	macros/recovery-forbidden.rs
 compile-fail	macros/remove-repetition-issue-139480.rs
+compile-fail	macros/reparse-expr-issue-139495.rs
 compile-fail	macros/repeated-macro-expansion-error.rs
 compile-fail	macros/repetition-matches-empty-token-tree.rs
 check-pass	macros/semi-after-macro-ty.rs
@@ -6844,6 +6852,7 @@ compile-fail	parser/bounds-lifetime-where-1.rs
 compile-fail	parser/bounds-lifetime-where.rs
 compile-fail	parser/bounds-lifetime.rs
 check-pass	parser/bounds-obj-parens.rs
+compile-fail	parser/box-can-begin-expr.rs
 compile-fail	parser/brace-in-let-chain.rs
 compile-fail	parser/break-in-unlabeled-block-parenthesized.rs
 compile-fail	parser/break-in-unlabeled-block.rs

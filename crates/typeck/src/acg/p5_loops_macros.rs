@@ -2340,7 +2340,7 @@ impl Cx<'_> {
             "panic" | "unreachable" | "todo" | "unimplemented" => {
                 if self.prog.panic_handler.is_none() {
                     // Message: a plain string as it is; with a format, formatted first; then panics through a prelude function
-                    let args = self.macro_args(p, g).unwrap_or_default();
+                    let args = self.macro_args(p, g)?;
                     let head = match name.as_str() {
                         "unreachable" => "internal error: entered unreachable code",
                         "todo" => "not yet implemented",

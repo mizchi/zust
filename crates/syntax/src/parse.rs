@@ -2863,6 +2863,36 @@ impl Parser<'_> {
         Ok(Some(Box::new(self.pat_lit_expr()?)))
     }
 
+    fn check_literal_suffix(&self, text: &str) -> R<()> {
+        // (most number literals are one digit or digits only: no suffix to look at)
+        let tb = text.as_bytes();
+        let suffixed = tb.len() > 1 && tb[0].is_ascii_digit() && tb.iter().any(|c| c.is_ascii_alphabetic());
+        if let Some(sfx) = if suffixed { bad_num_suffix(text) } else { None } {
+            let base = match text.get(..2) {
+                Some("0b") => 2,
+                Some("0o") => 8,
+                _ => 0,
+            };
+            // (`0b121`: a digit the base does not have; `0XFF`: an uppercase base prefix before digits of it)
+            let upper = text.get(..2).and_then(|p| match p {
+                "0X" => Some(16),
+                "0O" => Some(8),
+                "0B" => Some(2),
+                _ => None,
+            });
+            if base > 0 && sfx.starts_with(|c: char| c.is_ascii_digit()) {
+                return Err(self.err(&format!("invalid digit for a base {base} literal")));
+            }
+            if !self.fragment {
+                if upper.is_some_and(|r| !text[2..].is_empty() && text[2..].chars().all(|c| c == '_' || c.to_digit(r).is_some())) {
+                    return Err(self.err("invalid base prefix for number literal"));
+                }
+                return Err(self.err(&format!("invalid suffix `{sfx}` for number literal")));
+            }
+        }
+        Ok(())
+    }
+
     fn pat_lit_expr(&mut self) -> R<Expr> {
         let p0 = self.pos();
         if self.is_punct("<") && (self.fragment || !self.punct_at(0, "<<")) {
@@ -2871,11 +2901,13 @@ impl Parser<'_> {
         if self.eat_punct("-") {
             let lp = self.pos();
             let t = self.tok(0).ok_or_else(|| self.err("expected a literal"))?.text.clone();
+            self.check_literal_suffix(&t)?;
             self.i += 1;
             return Ok(Expr::Unary("-".to_string(), Box::new(Expr::Lit(t, lp)), Span { start: p0, at: p0 }));
         }
         if self.tok(0).is_some_and(|t| t.kind == TokKind::Lit) {
             let t = self.toks[self.i].text.clone();
+            self.check_literal_suffix(&t)?;
             self.i += 1;
             return Ok(Expr::Lit(t, p0));
         }
@@ -3280,7 +3312,7 @@ impl Parser<'_> {
     fn bin_continue(&mut self, mut l: Expr, start: Pos) -> R<Expr> {
         while self.is_ident("as") {
             self.i += 1;
-            let t = self.ty_no_bounds()?;
+            let t = self.cast_type()?;
             l = Expr::Cast(Box::new(l), Box::new(t));
         }
         loop {
@@ -3297,10 +3329,23 @@ impl Parser<'_> {
         let mut e = self.unary_expr(ss)?;
         while self.is_ident("as") {
             self.i += 1;
-            let t = self.ty_no_bounds()?;
+            let t = self.cast_type()?;
             e = Expr::Cast(Box::new(e), Box::new(t));
         }
         Ok(e)
+    }
+
+    fn cast_type(&mut self) -> R<Ty> {
+        let start = self.i;
+        self.ty_no_bounds().map_err(|err| {
+            if err.contains("expected `,` or `>`") && self.i > start + 1
+                && self.toks[start].kind == TokKind::Ident && self.toks[start + 1].text == "<"
+            {
+                self.i = start + 1;
+                return self.err_plain("`<` is interpreted as a start of generic arguments, not a comparison");
+            }
+            err
+        })
     }
 
     fn unary_expr(&mut self, ss: bool) -> R<Expr> {
@@ -3725,32 +3770,7 @@ impl Parser<'_> {
         match t.kind {
             TokKind::Lit => {
                 let lp = self.pos();
-                // (most number literals are one digit or digits only: no suffix to look at)
-                let tb = t.text.as_bytes();
-                let suffixed = tb.len() > 1 && tb[0].is_ascii_digit() && tb.iter().any(|c| c.is_ascii_alphabetic());
-                if let Some(sfx) = if suffixed { bad_num_suffix(&t.text) } else { None } {
-                    let base = match t.text.get(..2) {
-                        Some("0b") => 2,
-                        Some("0o") => 8,
-                        _ => 0,
-                    };
-                    // (`0b121`: a digit the base does not have; `0XFF`: an uppercase base prefix before digits of it)
-                    let upper = t.text.get(..2).and_then(|p| match p {
-                        "0X" => Some(16),
-                        "0O" => Some(8),
-                        "0B" => Some(2),
-                        _ => None,
-                    });
-                    if base > 0 && sfx.starts_with(|c: char| c.is_ascii_digit()) {
-                        return Err(self.err(&format!("invalid digit for a base {base} literal")));
-                    }
-                    if !self.fragment {
-                        if upper.is_some_and(|r| !t.text[2..].is_empty() && t.text[2..].chars().all(|c| c == '_' || c.to_digit(r).is_some())) {
-                            return Err(self.err("invalid base prefix for number literal"));
-                        }
-                        return Err(self.err(&format!("invalid suffix `{sfx}` for number literal")));
-                    }
-                }
+                self.check_literal_suffix(&t.text)?;
                 self.i += 1;
                 return Ok(Expr::Lit(t.text, lp));
             }
