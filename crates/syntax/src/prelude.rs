@@ -4212,8 +4212,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("from_vec") && sc.has("OsString") {
         need.extend(["__exr_os_string_from_vec", "__exr_os_string_into_vec", "into_bytes"]);
     }
-    // (a vec::IntoIter's Debug: for a program that writes the type, `vec::IntoIter<T>`; not every IntoIterator bound)
-    if sc.has("IntoIter<") {
+    // (a vec::IntoIter's Debug: for a program that writes the type, `vec::IntoIter<T>`, or that formats with `{:?}` /
+    // dbg! and makes one; not for every IntoIterator bound)
+    if sc.has("IntoIter<") || ((sc.has("?}") || sc.has("dbg!")) && sc.has("into_iter")) {
         need.insert("__intoiter_debug");
     }
     if ["OsStringExt>", ": OsStringExt", "+ OsStringExt"].iter().any(|p| sc.has(p)) {
