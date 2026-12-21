@@ -26,6 +26,9 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
         let before = src[..at].trim_end();
         before.ends_with(previous) || before.ends_with("*/")
     });
+    if memchr::memchr(b'!', b).is_some() && has(b"use ") && (has(b"macro_export") || has(b"::*") && (has(b"macro_rules") || has(b"prelude"))) {
+        return true;
+    }
     if has_await || !src.is_ascii() || memchr::memchr(b'!', b).is_some() && after(b"macro_rules", "pub") {
         return true;
     }
@@ -96,6 +99,126 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
         || memchr::memmem::find_iter(b, b"static").any(|i| src[i + 6..].trim_start().starts_with("fn"))
 }
 
+/// Resolve macro names that a glob makes visible at a call site. A macro
+/// definition's body is opaque here, as are the inputs to other macros.
+/// Keep block imports separate from those of an adjacent function.
+fn macro_glob_error(src: &str, tokens: &[(u8, usize, usize)], ends: &[usize]) -> Option<String> {
+    let word = |i: usize| tokens.get(i).map_or("", |&(_, a, b)| &src[a..b]);
+    let mut scope = vec![0usize];
+    let mut modules = Vec::new();
+    let mut exports = Vec::new();
+    let mut members = Vec::new();
+    let mut explicit = Vec::new();
+    let mut imports = Vec::new();
+    let mut defs = Vec::new();
+    let mut calls = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let k = i;
+        i += 1;
+        let current = *scope.last()?;
+        match word(k) {
+            "macro_rules" if word(k + 1) == "!" => {
+                defs.push((current, word(k + 2), k));
+                if k >= 4 && word(k - 4) == "#" && word(k - 2) == "macro_export" && word(k - 1) == "]" {
+                    exports.push((current, word(k + 2)));
+                }
+                i = ends.get(k + 3)?.checked_add(1)?;
+            }
+            "mod" if word(k + 2) == "{" => {
+                modules.push((word(k + 1), k + 2));
+                members.push((current, word(k + 1)));
+            }
+            "struct" | "enum" | "fn" | "const" | "type" | "union" | "trait" | "static" => members.push((current, word(i))),
+            "{" => scope.push(k + 1),
+            "}" => { scope.pop()?; }
+            "#" if word(i) == "[" => i = ends[i].checked_add(1)?,
+            "use" => {
+                let mut leaves = vec![];
+                let start = if word(i) == ":" && word(i + 1) == ":" { i + 2 } else { i };
+                i = super::use_leaves(src.as_bytes(), tokens, ends, start, &mut vec![], &mut leaves, None);
+                for leaf in leaves {
+                    let path: Vec<_> = leaf.segs.iter().map(|&j| word(j)).collect();
+                    let binding = if leaf.glob == 2 { "*" } else { word(leaf.end - 1) };
+                    if binding != "*" && path.len() >= 2 {
+                        explicit.push((current, path.clone(), leaf.start));
+                    }
+                    imports.push((current, path, binding));
+                }
+            }
+            "!" if k > 0 && tokens[k - 1].0 == 0 && matches!(word(i), "(" | "[" | "{") => {
+                if k < 2 || word(k - 2) != ":" {
+                    calls.push((k - 1, scope.clone()));
+                }
+                i = ends[i].checked_add(1)?;
+            }
+            _ => {}
+        }
+    }
+    // A macro_export definition lives at the crate root. A parent's
+    // textual macro scope does not create a named module member.
+    for (from, path, at) in explicit {
+        let (name, prefix) = path.split_last()?;
+        if !exports.iter().any(|(_, n)| n == name) { continue; }
+        let target = match prefix {
+            ["super"] => modules.iter().filter(|&&(_, open)| open + 1 < from && from < ends[open])
+                .map(|&(_, open)| open + 1).max().unwrap_or(0),
+            ["self", module] => modules.iter().find(|&&(n, open)| n == *module && open + 1 > from && from > 0 && open < ends[from - 1])
+                .map(|&(_, open)| open + 1).unwrap_or(0),
+            _ => continue,
+        };
+        if target == 0 || !exports.contains(&(target, *name)) || members.contains(&(target, *name))
+            || imports.iter().any(|&(s, _, n)| s == target && (n == *name || n == "*")) { continue; }
+        let line = src[..tokens[at].1].matches('\n').count() + 1;
+        return Some(format!("{line}:1: unresolved import `{}` (E0432)", path.join("::")));
+    }
+    let prelude = |p: &[&str]| matches!(p, ["std" | "core"] | ["std" | "core", "prelude", "v1" | "rust_2015" | "rust_2018" | "rust_2021" | "rust_2024"]);
+    for (call, scopes) in calls {
+        let name = word(call);
+        let start = scopes.iter().rposition(|&s| modules.iter().any(|&(_, open)| open + 1 == s)).unwrap_or(0);
+        let local = &scopes[start..];
+        if defs.iter().any(|&(s, n, k)| scopes.contains(&s) && n == name && k < call)
+            || imports.iter().any(|(s, _, n)| local.contains(s) && *n == name) { continue; }
+        let mut origins = Vec::new();
+        for (s, path, binding) in &imports {
+            if !local.contains(s) || *binding != "*" { continue; }
+            if prelude(path) && name == "panic" {
+                origins.push((path[0], name));
+                continue;
+            }
+            let [module] = path.as_slice() else { continue };
+            let mut matching = modules.iter().filter(|(n, _)| n == module);
+            let Some(&(_, open)) = matching.next() else { continue };
+            if matching.next().is_some() { continue; }
+            for (from, export, alias) in &imports {
+                if *from != open + 1 { continue; }
+                if *alias == "*" && name == "panic" && prelude(export) {
+                    origins.push((export[0], name));
+                } else if *alias == name && let Some((&item, prefix)) = export.split_last() {
+                    if prelude(prefix) && matches!(item, "panic" | "env" | "assert" | "todo" | "unreachable" | "unimplemented" | "stringify" | "concat" | "format_args") {
+                        origins.push((prefix[0], item));
+                    } else if prefix.is_empty() && defs.iter().any(|&(s, n, _)| s == *from && n == item) {
+                        origins.push((*module, item));
+                    }
+                }
+            }
+        }
+        origins.sort_unstable();
+        origins.dedup();
+        let pos = tokens[call].1;
+        if origins.len() > 1 || name == "panic" && origins.first().is_some_and(|&(root, item)| {
+            item != "panic" || !matches!(root, "std" | "core")
+                || root != (if src.contains("no_std") { "core" } else { "std" })
+                    && level(src, pos, "ambiguous_panic_imports", "", 1)
+        }) {
+            let line = src[..pos].matches('\n').count() + 1;
+            let col = src[..pos].rsplit('\n').next()?.chars().count() + 1;
+            return Some(format!("{line}:{col}: `{name}` is ambiguous (E0659)"));
+        }
+    }
+    None
+}
+
 pub(super) fn check(src: &str, edition: u16) -> Option<String> {
     let migration = edition < 2024 && (src.contains("keyword_idents") || src.contains("_compatibility"));
     let paths = edition < 2018 && (src.contains("absolute_paths_not_starting_with_crate") || src.contains("rust_2018_compatibility"));
@@ -114,6 +237,12 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
         return Some(format!("{line}:1: missing documentation for the crate"));
     }
     let mut close = None;
+    if src.contains('!') && src.contains("use ")
+        && (src.contains("macro_export") || src.contains("::*") && (src.contains("prelude") || src.contains("macro_rules")))
+        && let Some(msg) = macro_glob_error(src, &tokens, close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens)))
+    {
+        return Some(msg);
+    }
     let mut bodies = Vec::new();
     let inspect_groups = src.contains("extern") || src.contains("enum ") || src.contains("trait ") || src.contains("impl ");
     let features = std::cell::OnceCell::new();

@@ -12867,6 +12867,32 @@ fn main() {
 }
 
 #[test]
+fn macro_globs_keep_function_scopes_and_declared_imports_separate() {
+    let modules = "mod a { pub use core::prelude::v1::*; }\nmod b { pub use std::prelude::v1::*; }\n";
+    let check = |body: &str| Session::new(Options { jobs: 1, edition: 2024, ..Options::default() }).check(&format!("{modules}{body}"));
+    let ds = check("use a::*; fn f() { use b::*;\n    panic!(); } fn main() {}");
+    assert!(ds.iter().any(|d| d.line == 4 && d.msg.contains("`panic` is ambiguous")), "{ds:?}");
+    for source in [
+        "fn f() { use a::*; } fn main() { use b::*; panic!(); }",
+        "fn main() { use a::*; use b::*; std::panic!(); }",
+        "fn main() { use a::*; use b::*; use std::panic; panic!(); }",
+    ] {
+        let ds = check(source);
+        assert!(!ds.iter().any(|d| d.msg.contains("ambiguous")), "{source}\n{ds:?}");
+    }
+}
+
+#[test]
+fn macro_export_alone_does_not_bind_a_module_member() {
+    let source = "mod m { #[macro_export] macro_rules! exported { () => {} }\nmod user {\n    use super::{exported};\n} } fn main() {}";
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let ds = check(source);
+    assert!(ds.iter().any(|d| d.line == 3 && d.msg.contains("unresolved import `super::exported`")), "{ds:?}");
+    let ds = check(&source.replace("super::", "crate::"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
 fn written_declarations_report_the_invalid_member() {
     for (src, line, expected) in [
         ("extern \"C\" {\n    type Opaque;\n} fn main() {}", 2, "extern types are experimental"),
