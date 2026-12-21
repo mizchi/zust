@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797869858370,
+  "lastUpdate": 1797869869177,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -473011,6 +473011,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 88.117,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7e1583f0fd9ce99534fec2f12e570ea0fa38bc82",
+          "message": "Prove std-macro and Arc::clone handlers nonsuspending, and check their captures against F: 'static (#2347)\n\naxum shares state with `move || { let state = state.clone(); async\nmove { .. } }`. Such a handler stopped with `cannot infer type parameter\nT`: only a closure whose body is the async block itself was known to\nreturn a nonsuspending future.\n\n- A closure whose body only binds clones of captures (`x.clone()`,\n  `Arc::clone(&x)`, or a clone of such a local) before a nonsuspending\n  async block is tracked as well. Its future holds those clones, which\n  have the captures' types when no capture is a reference, so the\n  inputs-and-captures Send/Sync check covers it.\n- A std macro left in the tree (`format!`, `println!`, `vec!`, ..)\n  whose arguments contain no `await` and invoke no macro is no\n  suspension point. Before, any macro counted as one, so\n  `|| async { format!(\"..\") }` stopped too.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-21T15:54:25Z",
+          "tree_id": "b67ec385273217f2d8a57c98ba99f87536bfd26e",
+          "url": "https://github.com/mizchi/zust/commit/7e1583f0fd9ce99534fec2f12e570ea0fa38bc82"
+        },
+        "date": 1797869867635,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.916,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 79.31,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 78.947,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 88.067,
             "unit": "%"
           }
         ]
