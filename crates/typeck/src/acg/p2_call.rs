@@ -13987,8 +13987,7 @@ impl Cx<'_> {
                     let nominal = match strip_paren(other) {
                         Expr::Tuple(_) | Expr::Struct(..) => true,
                         Expr::Call(f, _) => matches!(&**f, Expr::Path(None, path)
-                            if path.segs.last().is_some_and(|s| matches!(s.name.as_str(), "Some" | "Ok" | "Err"))
-                                && self.lookup(&path.segs[0].name).is_none() && !self.prog.index.contains_key(&path.segs[0].name)),
+                            if self.is_variant_path(path) && !self.prog.index.contains_key(&path.segs[0].name)),
                         _ => false,
                     };
                     if nominal {
