@@ -261,6 +261,16 @@ fn lit(s: &str) -> String {
 }
 
 /// The source with the harness: `--test`'s crate. Nothing in the source moves: the harness follows the last line
+/// The offset of the harness apply_with puts after the source, when `src` has one: the check of what the crate's
+/// paths may name (the privacy of its modules, E0603) leaves it out, as rustc's harness calls each test by its path
+/// past its module's privacy
+pub fn start(src: &str) -> Option<usize> {
+    memchr::memmem::rfind(src.as_bytes(), HEAD.as_bytes())
+}
+
+/// How the harness's text starts
+const HEAD: &str = "#[allow(dead_code)] fn __zust_test_run(";
+
 pub fn apply(src: &str) -> String {
     apply_with(src, None, false).0
 }
@@ -298,8 +308,9 @@ pub fn apply_with(src: &str, expanded: Option<&str>, wasm: bool) -> (String, usi
             }
         })
         .collect();
+    out.push_str(HEAD);
     out.push_str(&format!(
-        "#[allow(dead_code)] fn __zust_test_run(i: usize) {{ match i {{ {} _ => {{}} }} }} #[allow(dead_code)] #[zust_test_entry] fn __zust_test_entry() {{ let t: &[(&str, u8, &str)] = &[{}]; let a: Vec<String> = std::env::args().collect(); std::process::exit(__zust_test_main(t, &a)); }} {}\n",
+        "i: usize) {{ match i {{ {} _ => {{}} }} }} #[allow(dead_code)] #[zust_test_entry] fn __zust_test_entry() {{ let t: &[(&str, u8, &str)] = &[{}]; let a: Vec<String> = std::env::args().collect(); std::process::exit(__zust_test_main(t, &a)); }} {}\n",
         arms.join(" "),
         table.join(", "),
         // (the child process or not: in the harness's text alone, not in the source's)
@@ -392,6 +403,9 @@ mod tests {
         let out = apply(src);
         assert!(out.starts_with(src));
         assert_eq!(out.lines().count(), src.lines().count() + 1);
+        // (where the harness starts: past the source, on its own line)
+        assert_eq!(start(&out), Some(src.len()));
+        assert_eq!(start(src), None);
     }
 
     #[test]

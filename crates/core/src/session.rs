@@ -38,6 +38,10 @@ mod dead;
 mod docattrs;
 mod dyncompat;
 mod written_syntax;
+mod global_paths;
+mod module_reexport;
+mod linked_crates;
+mod unused_traits;
 mod expr_lints;
 mod ffi;
 mod lifetimes;
@@ -2128,6 +2132,12 @@ impl Session {
         {
             return Err(e);
         }
+        if (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path) && self.ctx.own_lines == 0
+            && global_paths::needed(src0)
+            && let Some(e) = global_paths::check(src0)
+        {
+            return Err(e);
+        }
         let archive = !self.checking && !self.opts.test && self.opts.module_writer.is_none()
             && self.ctx.lib.is_none() && self.ctx.own_lines == 0 && native_archive(src0);
         let (crates, cfg) = self.front_config(src0);
@@ -2318,7 +2328,7 @@ impl Session {
         let mut global_allocator = None;
         let mut import_conflict = None;
         if self.ctx.map.inputs.is_empty() {
-            if let Some(e) = unresolved_import(src0, &src, &items[..user_src], &self.ctx.deps) {
+            if let Some(e) = unresolved_import(src0, &src, &items[..user_src], &self.ctx.deps, self.edition(), &externs) {
                 return Err(e);
             }
             if let Some(e) = duplicate_import(src0, &src, &items[..user_src]) {
@@ -2337,7 +2347,7 @@ impl Session {
             // (E0038: a `dyn` of a trait of the program's that is not dyn compatible. rustc's well-formedness check
             // reports it after the errors of resolution and the type check: as late_err below)
             dyn_err = dyncompat::check(&src, &items[..user_src], &mut self.dyn_memo);
-            if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, self.sel.prep.expanded_lint_source.as_deref(), &src, &items[..user_src], &self.ctx.map, &cfg, self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.edition(), &mut global_allocator)) {
+            if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, self.sel.prep.expanded_lint_source.as_deref(), &src, &items[..user_src], &self.ctx.map, &cfg, self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.edition(), &mut global_allocator, &externs)) {
                 return Err(e);
             }
             // (a `macro_rules!` matcher's fragment specifier rustc does not know, used or not: the expansion notes one when
@@ -2389,7 +2399,7 @@ impl Session {
         if !self.ctx.map.inputs.is_empty() && self.ctx.standalone_path && has_attrs && attr_denies(src0)
             && crate::cfg::has_outer_crate_attr(src0)
             && let Some(e) = malformed_attr(src0, self.sel.prep.expanded_lint_source.as_deref(), &src, &items[..user_src],
-                &self.ctx.map, &cfg, true, self.edition(), &mut global_allocator)
+                &self.ctx.map, &cfg, true, self.edition(), &mut global_allocator, &externs)
         {
             return Err(e);
         }
@@ -2646,6 +2656,11 @@ impl Session {
         let mut unused_import = None;
         if let Some(toks) = &src0_toks {
             let import_lint = self.ctx.lib.is_none().then_some(&mut unused_import);
+            // (not `--test`'s harness, which calls each test by its path: crate::test_harness::start)
+            let toks = match (self.opts.test || self.ctx.test_harness).then(|| crate::test_harness::start(src0)).flatten() {
+                Some(at) => &toks[..toks.partition_point(|t| t.1 < at)],
+                None => toks,
+            };
             if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint, PrivacyScan::Full, None) {
                 return Err(e);
             }
@@ -14045,6 +14060,9 @@ fn first_unused_import(src: &str, written: &str, items: &[SrcItem], own_lines: u
         }
         &owned
     };
+    // (not `--test`'s harness, whose own calls name no import of the crate)
+    let region = crate::test_harness::start(region).map_or(region, |at| &region[..at]);
+    let written = crate::test_harness::start(written).map_or(written, |at| &written[..at]);
     // (names mentioned outside `use` items, and the program's own traits)
     fn mentions<'a>(region: &'a str, used: &mut crate::fxhash::FxSet<&'a str>, traits: &mut crate::fxhash::FxSet<&'a str>) {
         let b = region.as_bytes();
@@ -14163,7 +14181,15 @@ fn first_unused_import(src: &str, written: &str, items: &[SrcItem], own_lines: u
                 None => (entry.trim(), None),
             };
             let name = alias.unwrap_or_else(|| path.rsplit("::").next().unwrap_or(path));
-            if name == "_" || name == "self" || name.is_empty() || TRAITS.contains(&name) || traits.contains(name) {
+            if name == "_" || name == "self" || name.is_empty() || traits.contains(name) {
+                continue;
+            }
+            // (a trait, by its name or renamed: std's io traits are unused when none of their methods is named either)
+            if TRAITS.contains(&path.rsplit("::").next().unwrap_or(path)) {
+                let mentioned = |w: &str| used.contains(w) || written_used().contains(w);
+                if unused_traits::io_trait_unused(&format!("{prefix}{path}"), name, mentioned) {
+                    return Some((line, 1, format!("unused import: `{entry}`")));
+                }
                 continue;
             }
             // (a renamed import, `use bar::c::cc as cal;`: the program's fn it names is called by its own name once the
@@ -14390,7 +14416,7 @@ fn lint_override_forbidden(name: &str, forbidden: &[String]) -> bool {
         && forbidden.iter().any(|lint| lint == name || lint_forbid_group(lint) == Some(name))
 }
 
-fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: &[SrcItem], map: &crate::srcmap::SrcMap, cfg: &crate::cfg::CfgSet, standalone: bool, edition: u16, global_allocator: &mut Option<u32>) -> Option<String> {
+fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: &[SrcItem], map: &crate::srcmap::SrcMap, cfg: &crate::cfg::CfgSet, standalone: bool, edition: u16, global_allocator: &mut Option<u32>, externs: &[(usize, String)]) -> Option<String> {
     let lint_source = expanded_lints.unwrap_or(src0);
     // (a crate with no dependency (so no proc macro) knows only the built-in attributes and its tools' paths)
     // (both looked up only when such an attribute is there: not a search of every file)
@@ -15246,7 +15272,14 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             // (only a warning (`unused_attributes`) elsewhere: an error where the crate denies it)
             let warned = match name {
                 "cold" => kw != "fn",
-                "macro_use" => kw != "mod",
+                // (not an `extern crate`'s, which cfg blanked in place: its attributes are left above the next item)
+                "macro_use" => kw != "mod" && {
+                    let item_line = it.line + text[..text.len() - after.len()].matches('\n').count();
+                    !externs.iter().any(|&(pos, _)| {
+                        let at = memchr::memchr_iter(b'\n', &src0.as_bytes()[..pos.min(src0.len())]).count() + 1;
+                        (line()..=item_line).contains(&at)
+                    })
+                },
                 "no_mangle" => !matches!(kw, "fn" | "static" | "const"),
                 _ => false,
             };
@@ -16660,7 +16693,7 @@ fn private_path(
     } else {
         imps.iter().skip(1).flatten().filter(|x| x.glob != 2 && !x.name.is_empty() && !matches!(x.vis, PVis::Pub | PVis::Crate)).map(|x| x.name).collect()
     };
-    let reexp_on = !unknown_mods && mods.len() > 1 && imps.iter().flatten().any(|x| x.glob == 0 && !matches!(x.vis, PVis::Priv));
+    let reexp_on = !unknown_mods && mods.len() > 1 && imps.iter().flatten().any(|x| x.glob <= 1 && !matches!(x.vis, PVis::Priv));
     // (E0603 / E0423 / E0532: the tuple structs of modules other than the crate root with a field that is not `pub`,
     // whose constructor is as visible as that field)
     let ctor_names: FxSet<&[u8]> = if unknown_mods {
@@ -17004,15 +17037,20 @@ fn private_path(
                     for (li, leaf) in leaves.iter().enumerate() {
                         let (l, g) = (&leaf.segs, leaf.glob);
                         let Some(imp) = imps[m].get(j0 + li) else { continue };
+                        // (the `self` of `pub use self as this;`, `pub use super::{self as p};`: E0365 of the module)
+                        let self_kw = || if t(leaf.end - 2) == b"as" { leaf.end - 3 } else { leaf.end - 1 };
                         if l.is_empty() {
+                            if reexp_on && g == 1 && !matches!(imp.vis, PVis::Priv) {
+                                keep(a.module_reexport(m, l, imp.root, &imp.vis, self_kw()));
+                            }
                             continue;
                         }
                         a.busy_imp.push((m, j0 + li));
                         if l.iter().any(|&x| imp_priv_names.contains(t(x))) {
                             keep(a.import_privacy(m, l, imp.root, false));
                         }
-                        if reexp_on && g == 0 && !matches!(imp.vis, PVis::Priv) {
-                            keep(a.reexport(m, l, imp.root, &imp.vis));
+                        if reexp_on && g <= 1 && !matches!(imp.vis, PVis::Priv) {
+                            keep(if g == 0 { a.reexport(m, l, imp.root, &imp.vis) } else { a.module_reexport(m, l, imp.root, &imp.vis, self_kw()) });
                         }
                         if cycle_on && g == 0 && l.len() >= 2 && (!matches!(imp.vis, PVis::Priv) || local_cycle(imp)) {
                             keep(a.import_cycle(m, j0 + li, false));
@@ -18166,7 +18204,7 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
         let last = *segs.last()?;
         let name = self.t(last);
         if matches!(name, b"self" | b"super" | b"crate") {
-            return None;
+            return self.module_reexport(m, segs, root, vis, last);
         }
         // (the module of the item, or the enum of the variant)
         let prefix = &segs[..segs.len() - 1];
@@ -19489,15 +19527,21 @@ fn undeclared_std_collection(src: &str) -> Option<String> {
     None
 }
 
-fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String]) -> Option<String> {
+fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String], edition: u16, externs: &[(usize, String)]) -> Option<String> {
+    // (edition 2015's paths of a `use` start at the crate root, where the compiler puts `std` alone: not `core`, but
+    // in a `#![no_std]` crate, which has `core` there instead)
+    let core_unlinked = edition < 2018 && !src.contains("no_std");
+    let linked = linked_crates::names(src, externs, edition);
     // (and the names std's prelude brings: `use Default::default` / `use Option::*`)
     let known = |n: &str| {
-        matches!(
+        n == "core" && !core_unlinked || matches!(
             n,
-            "std" | "core" | "crate" | "self" | "super" | "" | "proc_macro" | "Default" | "Option" | "Result" | "Some" | "None" | "Ok" | "Err"
+            "std" | "crate" | "self" | "super" | "" | "proc_macro" | "Default" | "Option" | "Result" | "Some" | "None" | "Ok" | "Err"
                 | "Vec" | "String" | "Box" | "Iterator" | "IntoIterator" | "ToString" | "From" | "Into" | "Clone" | "Copy" | "Drop" | "Fn" | "FnMut"
                 | "FnOnce" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "AsRef" | "AsMut" | "Send" | "Sync" | "Sized" | "ToOwned" | "Extend"
         ) || deps.iter().any(|d| d == n)
+            // (the program's `extern crate alloc;`, which the configuring blanked)
+            || linked.contains(&n)
     };
     let mut firsts: Vec<(usize, String)> = vec![];
     let mut seconds: Vec<(usize, String, String)> = vec![];
