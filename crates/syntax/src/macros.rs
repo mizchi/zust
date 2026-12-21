@@ -48,6 +48,7 @@ struct Rule {
     body: Vec<Pt>,
     lets: std::cell::OnceCell<TemplateLocals>,
     path_checks: std::cell::OnceCell<Vec<PathCheck>>,
+    module_scope: bool,
     edition: u16,
     external: bool,
     /// Where the definition's tokens are in the source, when the expansion records it (MacroSpans::with_locations)
@@ -3589,7 +3590,7 @@ fn parse_rules(inner: &str, edition: u16, external: bool, mut lint_sites: Option
         if let Some(sites) = &mut lint_sites {
             sites.push((!unused::has_compile_error(t.stream())).then(|| m.span().byte_range().start));
         }
-        rules.push(Rule { pat, body: parse_pt(t.stream(), false), lets: Default::default(), path_checks: Default::default(), edition, external, site: None });
+        rules.push(Rule { pat, body: parse_pt(t.stream(), false), lets: Default::default(), path_checks: Default::default(), module_scope: false, edition, external, site: None });
         j += 4;
         if matches!(body.get(j), Some(TokenTree::Punct(p)) if p.as_char() == ';') {
             j += 1;
@@ -4094,10 +4095,10 @@ fn collect_defs(
                         Err(e) => macro_lex_error(text, body_start, inner, e),
                         Ok(_) => msg,
                     })?;
-                if let Some(site) = site {
-                    for rule in &mut rules {
-                        rule.site = Some(site.clone());
-                    }
+                let module_scope = !external && (depth[i] == 0 || item_scope(b, &toks, &close, &depth, i));
+                for rule in &mut rules {
+                    rule.site = site.clone();
+                    rule.module_scope = module_scope;
                 }
                 Rules::now(rules.into())
             };
@@ -5663,7 +5664,54 @@ pub fn join_macro_rules_bang(src: &str) -> Option<String> {
     out.map(|o| String::from_utf8(o).unwrap_or_else(|_| src.to_string()))
 }
 
-fn concat_argument_expansion(body: &str) -> bool {
+/// Identify simple references whose binding would otherwise come from the
+/// caller. Skip paths, explicit named arguments and captured fragments.
+fn template_value(body: &[Pt]) -> Option<&proc_macro2::Ident> {
+    match body {
+        [Pt::Tok(TokenTree::Ident(n))] => Some(n),
+        [Pt::Tok(TokenTree::Ident(m)), Pt::Tok(TokenTree::Punct(bang)), Pt::Group(_, args, _), ..]
+            if bang.as_char() == '!' && matches!(m.to_string().as_str(),
+                "println" | "print" | "eprintln" | "eprint" | "format" | "format_args") =>
+        {
+            args.split(|part| matches!(part, Pt::Tok(TokenTree::Punct(p)) if p.as_char() == ','))
+                .skip(1).find_map(|part| match part {
+                    [Pt::Tok(TokenTree::Ident(n))] => Some(n),
+                    _ => None,
+                })
+        }
+        _ => None,
+    }
+}
+
+/// A literal control label or receiver belongs to the macro's definition
+/// environment. Only the caller's metavariables can bring them into a
+/// template defined at module scope.
+fn free_template_control(body: &[Pt]) -> Option<(proc_macro2::Span, String)> {
+    for pair in body.windows(2) {
+        if let [Pt::Tok(TokenTree::Ident(receiver)), Pt::Tok(TokenTree::Punct(dot))] = pair
+            && receiver == "self" && dot.as_char() == '.'
+        {
+            return Some((receiver.span(), "cannot find value `self` in this scope (E0424)".into()));
+        }
+    }
+    for window in body.windows(3) {
+        if let [Pt::Tok(TokenTree::Ident(jump)), Pt::Tok(TokenTree::Punct(quote)), Pt::Tok(TokenTree::Ident(label))] = window
+            && (jump == "break" || jump == "continue") && quote.as_char() == '\''
+        {
+            return Some((quote.span(), format!("use of undeclared label `'{label}` (E0426)")));
+        }
+    }
+    None
+}
+
+// Builtins that expand an argument to a literal before parsing it. A
+// surrounding block would turn the literal into a different expression.
+fn eager_literal_builtin(name: &str) -> bool {
+    matches!(name, "concat" | "format_args" | "format_args_nl" | "const_format_args"
+        | "include" | "include_str" | "include_bytes" | "env" | "option_env")
+}
+
+fn literal_argument_expansion(body: &str) -> bool {
     use crate::parse::Expr;
     match crate::parse::parse_expr(body) {
         Ok(Expr::Lit(..) | Expr::Macro(..)) => true,
@@ -5931,7 +5979,7 @@ fn expand_joined(
         let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
         let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && b[toks[k].1] == c;
         let mut reps: Vec<(usize, usize, String, OriginMarks, Option<Context>)> = vec![];
-        let mut eager_concat: Vec<(usize, u32)> = vec![];
+        let mut eager_args: Vec<(usize, u32)> = vec![];
         let mut i = 0;
         let n = toks.len();
         while i + 2 < n {
@@ -5940,8 +5988,8 @@ fn expand_joined(
                 Some(j) => i = j,
                 None => break,
             }
-            while eager_concat.last().is_some_and(|&(end, _)| i >= end) {
-                eager_concat.pop();
+            while eager_args.last().is_some_and(|&(end, _)| i >= end) {
+                eager_args.pop();
             }
             // (the builtin's: `stringify!`, `std::stringify!` / `core::stringify!` and their absolute `::std::` form; not
             // a library's macro of that name, `re::stringify!` / `re::std::stringify!`, which can be another macro
@@ -6154,14 +6202,14 @@ fn expand_joined(
                         continue;
                     }
                 }
-                if name == "concat" && (!colons(i) || std_path(b, &toks, i)) {
-                    eager_concat.push((close[i + 2], depth[i] + 1));
+                if eager_literal_builtin(name) && (!colons(i) || std_path(b, &toks, i)) {
+                    eager_args.push((close[i + 2], depth[i] + 1));
                 }
                 i += 1;
                 continue;
             }
             // Each enclosing eager builtin uses a recursion level of its own.
-            if !eager_concat.is_empty() && round.saturating_add(eager_concat.len()) >= depth_limit {
+            if !eager_args.is_empty() && round.saturating_add(eager_args.len()) >= depth_limit {
                 return Err(depth_error(&origins, ident_start, name).unwrap_or_else(||
                     too_deep(src, Some((name.to_owned(), origins.source_offset(ident_start))), depth_limit)));
             }
@@ -6292,6 +6340,37 @@ fn expand_joined(
                                 });
                                 return Err(format!("{line}:{}: {msg}", col + 1));
                             }
+                            let template_error = |span, message: &str| {
+                                let (line, col) = span_start(span).and_then(template_location).unwrap_or_else(|| {
+                                    let (l, c) = pos();
+                                    (l as u32, c as u32)
+                                });
+                                format!("{line}:{}: {message}", col + 1)
+                            };
+                            if r.module_scope && !in_items() {
+                                if let Some((span, msg)) = free_template_control(&r.body) {
+                                    return Err(template_error(span, &msg));
+                                }
+                                // A captured expression keeps its own context. A literal
+                                // name in a module-level macro cannot see the caller's let.
+                                if r.pat.is_empty() && i != 0 && tk(i - 1) != b"let"
+                                    && let Some(n) = template_value(&r.body)
+                                {
+                                    let name = n.to_string();
+                                    let local = (1..i).rev().find(|&k| tk(k) == name.as_bytes() && matches!(tk(k - 1), b"let" | b"for"));
+                                    if let Some(k) = local && (k..i).all(|j| depth[j] >= depth[k])
+                                        && !(1..toks.len()).any(|j| tk(j) == name.as_bytes()
+                                            && matches!(tk(j - 1), b"fn" | b"static" | b"const" | b"struct" | b"use" | b"as"))
+                                    {
+                                        return Err(template_error(n.span(), &format!("cannot find value `{n}` in this scope (E0425)")));
+                                    }
+                                }
+                            }
+                            if i >= 3 && tk(i - 3) == b"format_args" && sym(i - 2, b'!') && sym(i - 1, b'(')
+                                && let [Pt::Group(Delimiter::Brace, _, span)] = r.body.as_slice()
+                            {
+                                return Err(template_error(*span, "format argument must be a string literal"));
+                            }
                             if gated_macros && !r.external && let Some((span, msg)) = nested_macro_gate(&r.body, src) {
                                 let (line, col) = span_start(span).and_then(template_location).unwrap_or_else(|| {
                                     let (line, col) = pos();
@@ -6353,6 +6432,13 @@ fn expand_joined(
                                 }
                             }
                             transcribe_h(r, &binds, &mut body, editions.as_mut(), arguments.contains("__mh"), &rules_macro)?;
+                            if i > 0 && tk(i - 1) == b"let" && sym(ge + 1, b'=')
+                                && let [Pt::Tok(TokenTree::Ident(n))] = r.body.as_slice()
+                                && n.to_string().starts_with(char::is_lowercase)
+                                && n != "true" && n != "false" && n != "self"
+                            {
+                                body = format!("{n}__mh");
+                            }
                             // Root extern bindings introduced during expansion cannot shadow
                             // an explicit crate or an entry in the extern prelude. Check the
                             // actual substitution before cfg lowers the item to a use alias.
@@ -6480,9 +6566,9 @@ fn expand_joined(
             let spliced = !top && stmt_pos && alone && only_cfg_attrs(&body);
             // (the call's own `;` goes when the expansion ends a statement itself: no stray `;` after attributes)
             let drop_semi = spliced && sym(ge + 1, b';') && body.trim_end().ends_with(';');
-            // A direct `concat!` argument can expand to a literal or to another macro call that produces one.
-            let eager_literal = eager_concat.last().is_some_and(|&(_, arg_depth)| depth[i] == arg_depth)
-                && concat_argument_expansion(&body);
+            // A direct eager argument can expand to a literal or to another macro call that produces one.
+            let eager_literal = eager_args.last().is_some_and(|&(_, arg_depth)| depth[i] == arg_depth)
+                && literal_argument_expansion(&body);
             let rep = if operand {
                 definition_editions.iter_mut().for_each(|(at, _)| *at += 1);
                 format!("({body})")
@@ -7199,7 +7285,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                     // (matcher) => {transcriber} ;
                     let TokenTree::Group(m) = &body[j] else { j += 1; continue };
                     let Some(TokenTree::Group(t)) = body.get(j + 3) else { break };
-                    rules.push(Rule { pat: parse_pt(m.stream(), true), body: parse_pt(t.stream(), false), lets: Default::default(), path_checks: Default::default(), edition: 2021, external: false, site: None });
+                    rules.push(Rule { pat: parse_pt(m.stream(), true), body: parse_pt(t.stream(), false), lets: Default::default(), path_checks: Default::default(), module_scope: false, edition: 2021, external: false, site: None });
                     j += 4;
                     if let Some(TokenTree::Punct(p)) = body.get(j) {
                         if p.as_char() == ';' {
@@ -7272,7 +7358,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
             })
         });
         let scope = ReferenceScope {
-            depth: 0, brace: false, item: true, concat_args: false, eager_depth: 0, remaining: depth_limit - round,
+            depth: 0, brace: false, item: true, literal_args: false, eager_depth: 0, remaining: depth_limit - round,
             aliases: aliases.as_ref().map(|aliases| (aliases, tokens.as_slice())),
         };
         find_calls(ts, &macros, &local_macros, &origins, &text, &std_calls, scope, &mut reps)?;
@@ -7335,7 +7421,7 @@ struct ReferenceScope<'a> {
     depth: usize,
     brace: bool,
     item: bool,
-    concat_args: bool,
+    literal_args: bool,
     eager_depth: usize,
     remaining: usize,
     aliases: Option<(&'a MacroAliases<'a>, &'a [(u8, usize, usize)])>,
@@ -7352,7 +7438,7 @@ fn find_calls(
     scope: ReferenceScope<'_>,
     out: &mut Vec<(usize, usize, String)>,
 ) -> Result<(), String> {
-    let ReferenceScope { depth, brace, item, concat_args, eager_depth, remaining, aliases } = scope;
+    let ReferenceScope { depth, brace, item, literal_args, eager_depth, remaining, aliases } = scope;
     let toks: Vec<TokenTree> = ts.into_iter().collect();
     let mut i = 0;
     while i < toks.len() {
@@ -7506,7 +7592,7 @@ fn find_calls(
                                     format!("({body})")
                                 } else if spliced && more {
                                     attributed_block_statement(body)
-                                } else if top || spliced || after_expr || concat_args && concat_argument_expansion(&body) {
+                                } else if top || spliced || after_expr || literal_args && literal_argument_expansion(&body) {
                                     body
                                 } else if stmt_pos {
                                     stmt_expansion(body, alone, more, &mut Vec::new())
@@ -7616,9 +7702,11 @@ fn find_calls(
                     }
                     found
                 };
-                let concat_args = i >= 2 && punct(i - 1, '!') && matches!(&toks[i - 2], TokenTree::Ident(name) if name == "concat")
-                    && ((!colons(i - 2) && !macros.contains_key("concat")) || std_path_tt(&toks, i - 2));
-                let inner_scope = ReferenceScope { depth: depth + 1, brace, item: module, concat_args, eager_depth: eager_depth + usize::from(concat_args), ..scope };
+                let literal_args = i >= 2 && punct(i - 1, '!') && matches!(&toks[i - 2], TokenTree::Ident(name) if {
+                    let name = name.to_string();
+                    eager_literal_builtin(&name) && ((!colons(i - 2) && !macros.contains_key(&name)) || std_path_tt(&toks, i - 2))
+                });
+                let inner_scope = ReferenceScope { depth: depth + 1, brace, item: module, literal_args, eager_depth: eager_depth + usize::from(literal_args), ..scope };
                 find_calls(g.stream(), macros, local_macros, origins, text, std_calls, inner_scope, out)?;
             }
         }

@@ -2163,6 +2163,8 @@ impl Session {
                     || error.contains("macro fragment here") || error.contains("still repeating at this depth")
                     || error.contains("macro expansion ignores") || error.contains("no rules expected")
                     || error.contains("metavariable in item context") || error.contains("attribute side-steps")
+                    || error.contains("use of undeclared label") || error.contains("cannot find value `")
+                    || error.contains("format argument must be a string literal")
                     || error.contains("macro-expanded `extern crate`") || error.contains("defined multiple times"))
             {
                 let mut spans = crate::macro_spans::MacroSpans::new(self.edition()).with_locations();
