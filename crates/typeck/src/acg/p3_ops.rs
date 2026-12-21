@@ -2021,9 +2021,6 @@ impl Cx<'_> {
     }
 
     pub(crate) fn eq_at(&mut self, a: Value, b: Value, t: Ty, span: Sp) -> R<Value> {
-        // (a type that holds itself through a slice or a reference (`enum Node { Branch(&'static [Node]) }`), with no `eq`
-        //  called on the way: its comparison, written out field by field, holds the same comparison again, without end.
-        //  An error at the `==`, not a stack overflow)
         struct Pop;
         impl Drop for Pop {
             fn drop(&mut self) {
@@ -2034,6 +2031,14 @@ impl Cx<'_> {
             let path = path.borrow();
             (path.contains(&t), path.len(), path.first().copied().unwrap_or(t))
         });
+        // Re-entering an aggregate through a slice would expand the same
+        // fields indefinitely. Both operands are addresses, so the existing
+        // monomorphized equality helper can call itself for the nested pair.
+        if again && t.is_agg() && self.prog.index.contains_key("__exr_eq") {
+            let r = Ty::Ref(false, intern(t));
+            let (v, _) = self.call_named("__exr_eq", vec![t], &[(a, r), (b, r)], span)?;
+            return Ok(v.unwrap());
+        }
         if again || depth >= EQ_DEPTH_LIMIT {
             let top = self.prog.tn(top);
             return err(span, if again {
