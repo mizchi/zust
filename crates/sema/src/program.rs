@@ -2586,22 +2586,23 @@ pub struct Insts {
     pub opaque_unknown: FxSet<u32>,
 }
 
-/// A closure parameter's origin (Insts::closure_param_bounds, ast_infer's) is a type parameter of the enclosing fn's,
-/// the bits of ORIGIN_PARAM; with ITEM_OF_PARAM, its Item, which its bounds make std's Iterator's (`a` of `i.map(|a|
-/// ..)` with `i: I`, an `I::Item`); with REF_TO_ORIGIN, a shared reference to that (`a` of `i.filter(|a| ..)`)
-pub const ORIGIN_PARAM: u8 = 0x3f;
+/// A closure parameter's origin (Insts::closure_param_bounds, ast_infer's) is a pair: the closure's input, the bits of
+/// CLOSURE_INPUT, with flags, and a type parameter of the enclosing fn's, whichever its index. The type parameter
+/// itself; with ITEM_OF_PARAM, its Item, which its bounds make std's Iterator's (`a` of `i.map(|a| ..)` with `i: I`, an
+/// `I::Item`); with REF_TO_ORIGIN, a shared reference to that (`a` of `i.filter(|a| ..)`)
+pub const CLOSURE_INPUT: u8 = 0x3f;
 pub const REF_TO_ORIGIN: u8 = 0x40;
 pub const ITEM_OF_PARAM: u8 = 0x80;
 
-/// The type a closure parameter's origin writes (ORIGIN_PARAM)
-pub fn closure_origin_ty(origin: u8) -> Ty {
-    let parameter = Ty::Param(origin & ORIGIN_PARAM);
-    let ty = if origin & ITEM_OF_PARAM == 0 {
+/// The type a closure parameter's origin writes (CLOSURE_INPUT)
+pub fn closure_origin_ty((flags, parameter): (u8, u8)) -> Ty {
+    let parameter = Ty::Param(parameter);
+    let ty = if flags & ITEM_OF_PARAM == 0 {
         parameter
     } else {
         Ty::Assoc(intern_assoc(AssocTy { base: parameter, name: "Item".into() }))
     };
-    if origin & REF_TO_ORIGIN == 0 { ty } else { Ty::Ref(false, intern(ty)) }
+    if flags & REF_TO_ORIGIN == 0 { ty } else { Ty::Ref(false, intern(ty)) }
 }
 
 /// What a function's lowering told a closure's body it makes (Insts::kind_free, Insts::closure_rg, Insts::kind_want)

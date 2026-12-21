@@ -614,7 +614,7 @@ pub struct TextTypes {
     pub opaque_call_types: Option<Box<Vec<OpaqueCallTypes>>>,
     pub future_operand_hints: Option<Box<crate::fxhash::FxMap<usize, Ty>>>,
     /// At a closure literal, pairs of callback input and the origin of its type in the enclosing fn's type parameters
-    /// (an index, one's Item, or a reference to either: Program's closure_origin_ty)
+    /// (an index, one's Item, or a reference to either: Program's closure_origin_ty, with the input's flags)
     pub closure_param_bounds: crate::fxhash::FxMap<usize, Vec<(u8, u8)>>,
     /// an error rustc gives at the end of the fn's type check, where no other error is (E0283 of a sum's S nothing
     /// gives: Inf::finish_open_sums): reported once the body's check passes
@@ -2429,7 +2429,7 @@ impl Inf<'_> {
             let start = self.scopes.last().unwrap().len();
             self.pat(p, v, None);
             let inferred = || self.closure_param_bounds.get(&(c as *const Expr as usize))?
-                .iter().find(|&&(argument, _)| argument as usize == i).map(|&(_, origin)| origin);
+                .iter().find(|&&(input, _)| (input & crate::program::CLOSURE_INPUT) as usize == i).copied();
             let written = match annotation {
                 Some(ty) => self.gen_ann(ty),
                 None => inferred().map(crate::program::closure_origin_ty),
@@ -8373,12 +8373,12 @@ impl Inf<'_> {
     /// note_iterator_callback_bounds' origin of the item of an iterator whose written type is a type parameter bounded
     /// by std's Iterator (gen_iter_item): the T of `I: Iterator<Item = T>`, or else I's Item (ITEM_OF_PARAM); not of an
     /// enumerate's pairs, whose pattern `(k, a)` the code generator binds in the closure's body
-    fn written_item_origin(&self, receiver: &Expr) -> Option<u8> {
-        use crate::program::{ITEM_OF_PARAM, ORIGIN_PARAM};
+    /// (as the flags of the closure's input and the type parameter, closure_origin_ty's)
+    fn written_item_origin(&self, receiver: &Expr) -> Option<(u8, u8)> {
         match self.gen_iter_item(receiver, 0)? {
-            (Ty::Param(parameter), false) if parameter <= ORIGIN_PARAM => Some(parameter),
+            (Ty::Param(parameter), false) => Some((0, parameter)),
             (Ty::Assoc(item), false) if item.name == "Item" => match item.base {
-                Ty::Param(parameter) if parameter <= ORIGIN_PARAM => Some(parameter | ITEM_OF_PARAM),
+                Ty::Param(parameter) => Some((crate::program::ITEM_OF_PARAM, parameter)),
                 _ => None,
             },
             _ => None,
@@ -8465,11 +8465,12 @@ impl Inf<'_> {
                     TySyn::Ref(false, formal) if self_item(formal) => crate::program::REF_TO_ORIGIN,
                     _ => return None,
                 };
-                let item = (*item.get_or_insert_with(|| {
+                let (flags, parameter) = (*item.get_or_insert_with(|| {
                     let written = if self.prog.num_trait_methods.is_empty() { None } else { self.written_iterator_item(receiver) };
-                    written.filter(|&parameter| parameter <= crate::program::ORIGIN_PARAM).or_else(|| self.written_item_origin(receiver))
+                    written.map(|parameter| (0, parameter)).or_else(|| self.written_item_origin(receiver))
                 }))?;
-                Some((u8::try_from(i).ok()?, item | reference))
+                let input = u8::try_from(i).ok().filter(|&input| input <= crate::program::CLOSURE_INPUT)?;
+                Some((input | flags | reference, parameter))
             }).collect::<Vec<_>>();
             if !origins.is_empty() {
                 self.closure_param_bounds.insert(callback as *const Expr as usize, origins);

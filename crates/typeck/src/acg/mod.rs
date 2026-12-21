@@ -7857,10 +7857,10 @@ fn add_inferred_closure_params(
     prog: &Program, params: &mut Vec<(String, Ty)>, f: &ItemFn, sig: &FnSig, env: &TyEnv, parent_count: usize, fnptr: bool,
     bounds: &[(u8, u8)],
 ) {
-    for &(input, origin) in bounds {
-        let input = input as usize + usize::from(!fnptr);
-        let parent = (origin & crate::program::ORIGIN_PARAM) as usize;
-        let written = crate::program::closure_origin_ty(origin);
+    for &(input, parameter) in bounds {
+        let written = crate::program::closure_origin_ty((input, parameter));
+        let input = (input & crate::program::CLOSURE_INPUT) as usize + usize::from(!fnptr);
+        let parent = parameter as usize;
         let instance = |ty: Ty| match written {
             Ty::Param(_) => env.params.get(parent).is_some_and(|bound| bound.1 == ty),
             _ => {
