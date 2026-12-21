@@ -73,7 +73,6 @@ fn for_over_place(src: &str) -> bool {
 /// other than `rev` / `enumerate` / `copied` / `cloned` (which `for` handles directly), as in `v.iter().map(..)`
 fn iter_chain(src: &str) -> bool {
     let b = src.as_bytes();
-    let starts = ["iter", "iter_mut", "into_iter"];
     let mut found = vec![];
     // (the end of `name ( )` at i: blanks allowed between the tokens, as a macro's expansion writes them,
     // `v  .  iter  ()  .  sum  ()`)
@@ -87,34 +86,30 @@ fn iter_chain(src: &str) -> bool {
         let j = skip(i);
         (j < b.len() && b[j] == b'(').then(|| skip(j + 1)).filter(|&j| j < b.len() && b[j] == b')').map(|j| j + 1)
     };
-    for s in starts {
-        let mut i = 0;
-        while let Some(k) = src[i..].find(s) {
-            let Some(end) = b.get(i + k + s.len()).filter(|c| !(c.is_ascii_alphanumeric() || **c == b'_')).and_then(|_| empty_call(i + k + s.len())) else {
-                i += k + s.len();
-                continue;
-            };
-            let mut j = end;
-            // (one kept in a binding, `let it = v.into_iter();`: what it is used for comes later, as an iterator. Not
-            // a statement of its own, `TAB[0].iter_mut();`, which the code generator checks as it is)
-            while j < b.len() && b[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            // (a block's value, `-> impl DoubleEndedIterator<Item = T> { v.into_iter() }`: the iterator is what the fn
-            // returns, and its type is only the library's)
-            if j < b.len() && b[j] == b'}' {
+    // All three names contain "iter". Search once per item, including
+    // macro expansions with spaces between the method and its arguments.
+    for at in memchr::memmem::find_iter(b, b"iter") {
+        let end = at + if b[at + 4..].starts_with(b"_mut") { 8 } else { 4 };
+        let Some(end) = empty_call(end) else { continue };
+        let mut j = end;
+        // (one kept in a binding, `let it = v.into_iter();`: what it is used for comes later, as an iterator. Not
+        // a statement of its own, `TAB[0].iter_mut();`, which the code generator checks as it is)
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        // (a block's value, `-> impl DoubleEndedIterator<Item = T> { v.into_iter() }`: the iterator is what the fn
+        // returns, and its type is only the library's)
+        if j < b.len() && b[j] == b'}' {
+            return true;
+        }
+        if j < b.len() && b[j] == b';' {
+            let st = src[..at].rfind([';', '{', '}']).map_or(0, |p| p + 1);
+            // (but `v.into_iter();` is one: the code generator makes its IntoIter only with the iterators)
+            if src[st..at].trim_start().starts_with("let ") || src[..at].ends_with("into_") && !b[at + 4..].starts_with(b"_mut") {
                 return true;
             }
-            if j < b.len() && b[j] == b';' {
-                let st = src[..i + k].rfind([';', '{', '}']).map_or(0, |p| p + 1);
-                // (but `v.into_iter();` is one: the code generator makes its IntoIter only with the iterators)
-                if src[st..i + k].trim_start().starts_with("let ") || s == "into_iter" {
-                    return true;
-                }
-            }
-            found.push(end);
-            i = end;
         }
+        found.push(end);
     }
     // (`for x in &mut v.iter()`: the loop's iterator is the reference, std's `impl Iterator for &mut I`, which the
     // code generator has only with the iterators)
@@ -138,7 +133,7 @@ fn iter_chain(src: &str) -> bool {
     // more than the item's few `.`s)
     let dots = |from: usize| {
         let mut p = from;
-        while let Some(k) = src[p..].find('.') {
+        while let Some(k) = memchr::memchr(b'.', &b[p..]) {
             if b.get(p + k + 1) == Some(&b'.') {
                 return Some(p + k - from);
             }
@@ -819,10 +814,8 @@ fn gated_impl(h: usize) -> Option<&'static str> {
 fn user_impl_traits(src: &str) -> Vec<&str> {
     let mut out = vec![];
     let b = src.as_bytes();
-    let mut i = 0;
-    while let Some(k) = src[i..].find("impl") {
-        let mut j = i + k + 4;
-        i = j;
+    for k in memchr::memmem::find_iter(b, b"impl") {
+        let mut j = k + 4;
         let skip_ws = |j: &mut usize| {
             while *j < b.len() && b[*j].is_ascii_whitespace() {
                 *j += 1;
@@ -3244,15 +3237,18 @@ fn has_ptr_spec(sc: &mut PreludeScan) -> bool {
 
 fn has_cstr_literal(src: &str) -> bool {
     let b = src.as_bytes();
-    let mut i = 0;
-    while let Some(k) = src[i..].find('c') {
-        let at = i + k;
+    for quote in memchr::memchr2_iter(b'"', b'#', b) {
+        let at = if quote >= 2 && &b[quote-2..quote] == b"cr" {
+            quote - 2
+        } else if b[quote] == b'"' && quote > 0 && b[quote-1] == b'c' {
+            quote - 1
+        } else {
+            continue;
+        };
         let starts = at == 0 || !(b[at - 1].is_ascii_alphanumeric() || matches!(b[at - 1], b'_' | b'"' | b'\''));
-        let rest = &b[at + 1..];
-        if starts && (rest.first() == Some(&b'"') || (rest.first() == Some(&b'r') && matches!(rest.get(1), Some(b'"' | b'#')))) {
+        if starts {
             return true;
         }
-        i = at + 1;
     }
     false
 }
