@@ -3315,6 +3315,9 @@ impl Parser<'_> {
                 break;
             }
             let at = self.pos();
+            if op == "<" && self.toks[self.i].joint && self.punct_at(1, "-") {
+                return Err(self.err_plain("unexpected token: `<-`"));
+            }
             self.i += op.len();
             let r = self.bin_expr(p, ss)?;
             l = Expr::Binary(op.to_string(), Box::new(l), Box::new(r), Span { start, at });
@@ -3334,6 +3337,9 @@ impl Parser<'_> {
         loop {
             let Some((op, p)) = self.bin_op() else { break };
             let at = self.pos();
+            if op == "<" && self.toks[self.i].joint && self.punct_at(1, "-") {
+                return Err(self.err_plain("unexpected token: `<-`"));
+            }
             self.i += op.len();
             let r = self.bin_expr(p, true)?;
             l = Expr::Binary(op.to_string(), Box::new(l), Box::new(r), Span { start, at });
@@ -4406,6 +4412,11 @@ impl Parser<'_> {
             } else {
                 None
             };
+            if self.is_ident("else") && let Some(Expr::Binary(op, _, _, span)) = &init
+                && matches!(op.as_str(), "&&" | "||")
+            {
+                return Err(format!("{}:{}: a `{op}` expression cannot be directly assigned in `let...else`", span.at.line, span.at.col + 1));
+            }
             if self.is_ident("else") && init.is_some() && !matches!(init, Some(Expr::Macro(..)))
                 && let Some(last) = self.toks.get(self.i.wrapping_sub(1)).filter(|t| t.text == "}")
             {
@@ -4821,6 +4832,7 @@ impl Parser<'_> {
     }
 
     fn fn_sig(&mut self, quals: Vec<String>, trait_member: bool) -> R<(FnSig, Option<(Pos, bool)>)> {
+        let name_at = self.i;
         let name = self.decl_ident()?;
         let mut g = self.generics()?;
         if !self.gdefaults.is_empty() {
@@ -4972,6 +4984,11 @@ impl Parser<'_> {
             if !self.eat_punct(",") {
                 break;
             }
+        }
+        if params.len() + usize::from(recv.is_some()) > u16::MAX as usize {
+            let token = &self.toks[name_at];
+            let at = self.shift(token.line, token.col);
+            return Err(format!("{}:{}: function can not have more than 65535 arguments", at.line, at.col + 1));
         }
         self.in_params = in_params;
         self.expect_close(")")?;

@@ -1555,6 +1555,9 @@ pub struct Program {
     pub unit_structs: HashSet<String>,
     /// The tag type of enums with `#[repr(u8)]` and the like
     pub reprs: HashMap<String, Ty>,
+    /// An explicit tag on a tuple or struct variant prevents an integer cast,
+    /// even when its field list happens to be empty.
+    pub explicit_payload_discr: FxSet<u32>,
     /// `#[repr(packed(N))]` structs / unions: their fields aligned to at most N
     pub packed: HashMap<String, u32>,
     /// `#[repr(align(N))]` types: aligned to at least N
@@ -4519,6 +4522,7 @@ impl Program {
             unions: Default::default(),
             unit_structs: Default::default(),
             reprs: Default::default(),
+            explicit_payload_discr: Default::default(),
             packed: Default::default(),
             min_align: Default::default(),
             repr_c: Default::default(),
@@ -5780,6 +5784,28 @@ impl Program {
             }
             p.member_parts.0.push(sid as u32);
         }
+        // Layout stores array lengths in a u32. Check the original lengths
+        // at storage sites before relying on the narrowed layout. An unused
+        // type declaration need not itself allocate an object.
+        fn exceeds_object_bound(p: &Program, ty: &TySyn, defs: &[(usize, String, AdtShape, Vec<String>)], seen: &mut FxSet<u32>) -> bool {
+            match ty {
+                TySyn::Array(element, length) => {
+                    let n = match length {
+                        ArrLen::Lit(n) => *n,
+                        ArrLen::Const(c) => match p.const_array_size(c) { Ok(n) => n, Err(_) => return false },
+                    };
+                    if n == 0 { return false; }
+                    let bound = if p.target.is_wasm() { 1u128 << 31 } else { 1u128 << 61 };
+                    let size = p.resolve(element).map_or(0, |t| p.size_align(t).0);
+                    u128::from(n) * u128::from(size) >= bound || exceeds_object_bound(p, element, defs, seen)
+                }
+                TySyn::Named(name) => p.struct_index.get(name).filter(|&&id| seen.len() < 128 && seen.insert(id)).and_then(|&id| defs.get(id as usize)).is_some_and(|(_, _, shape, params)| {
+                    params.is_empty() && matches!(shape, AdtShape::Struct(fields)
+                        if fields.iter().any(|(_, f)| exceeds_object_bound(p, f, defs, seen)))
+                }),
+                _ => false,
+            }
+        }
         // The types of consts / statics
         let mut k = 0;
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
@@ -5787,6 +5813,11 @@ impl Program {
                 p.edition = p.edition_of_item(ii, edition);
             }
             for (n, t, e) in &sm.consts {
+                if ii < user && let TySyn::Ref(_, inner) = t && let TySyn::Slice(element) = &**inner
+                    && e.trim_start().starts_with('&') && exceeds_object_bound(&p, element, &sdefs, &mut FxSet::default())
+                {
+                    return Err(format!("{}:1: values of this type are too big for the target architecture", it.line));
+                }
                 if anon_const(n) {
                     if ii < user && (!matches!(t, TySyn::Prim(Ty::Unit)) || e.contains(['!', '('])) {
                         if let Ok(ty) = p.resolve(t) {
@@ -5858,6 +5889,13 @@ impl Program {
             for (n, t, _, _) in &sm.statics {
                 if anon_const(n) {
                     continue;
+                }
+                if ii < user && exceeds_object_bound(&p, t, &sdefs, &mut FxSet::default()) {
+                    if let Some((at, ..)) = crate::parse::extern_static(&p.consts[k].expr) {
+                        let line = it.line + at.saturating_sub(1);
+                        return Err(format!("{line}:1: extern static is too large for the target architecture"));
+                    }
+                    return Err(format!("{}:1: values of this type are too big for the target architecture", it.line));
                 }
                 p.consts[k].ty = p.resolve_static_type(t).map_err(|e| p.array_decl_type_error(t, it.line, "array length", e))?;
                 k += 1;
@@ -23948,6 +23986,9 @@ impl Program {
                 }
             }
             AdtShape::Enum(vs) => {
+                if vs.iter().any(|v| v.kind != VariantKind::Unit && v.discr.is_some()) {
+                    self.explicit_payload_discr.insert(id as u32);
+                }
                 if vs.iter().any(|v| v.discr.is_some()) && vs.iter().any(|v| v.kind != VariantKind::Unit)
                     && !self.reprs.contains_key(&self.structs[id].name)
                 {

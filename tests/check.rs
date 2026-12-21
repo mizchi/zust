@@ -14296,3 +14296,31 @@ fn formatting_imports_and_numeric_count_arguments() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn invalid_expression_forms_and_storage_limits() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("fn main() { let a=1; if a<-2 {} }", "unexpected token"),
+        ("fn main() { let true = true || false else {return}; }", "directly assigned"),
+        ("fn f(){} fn main() { let _: &fn() = &f; }", "fn item"),
+        ("fn main() { &panic!() }", "mismatched types"),
+        ("fn main() { let _ = i8::checked_sub::<true>(1,2); }", "generic arguments"),
+        ("#[repr(u8)] enum E { A()=1, B } fn main(){let _=E::A() as u8;}", "non-primitive cast"),
+        ("extern \"cmse-nonsecure-entry\" fn f() {} fn main() {}", "supported ABI"),
+        ("const N:usize=1<<61; struct S([u8; N]); const _: &[S] = &[]; fn main() {}", "too big"),
+        ("const N:usize=1<<60; extern \"C\" { static X: [u16; N]; } fn main() {}", "extern static is too large"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "fn main() { let a=1; if a < -2 {} let true = (true || false) else {return}; }",
+        "fn f(){} fn main() { let _x = &f; let _: &fn() = &(f as fn()); }",
+        "#[repr(u8)] enum E { A(), B=1 } fn main(){let _=E::A() as u8;}",
+        "const N:usize=(1<<61)-1; extern \"C\" { static X: [u8; N]; } fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
