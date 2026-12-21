@@ -2104,7 +2104,7 @@ impl Session {
             let mut cfg_syntax_error = None;
             let configured = crate::cfg::strip_configured_validating(src0, &cfg, &mut ext, &mut cfg_syntax_error);
             if cfg_err.is_none() && !cfg_checked {
-                cfg_err = crate::cfg::fn_qualifier_order(src0)
+                cfg_err = crate::cfg::pre_cfg_syntax(src0)
                     .or_else(|| malformed_cfg(src0, configured.as_deref(), &cfg))
                     .or(cfg_syntax_error);
             }
@@ -4331,6 +4331,21 @@ impl Session {
             check_required_trait_members(&prog, &src, &items[..user_src], &sums[..user_src], &ext_items)?;
         }
         // (E0605: a constant whose value casts a reference to a fn item to one to a fn pointer, used or not)
+        // A braced struct does not introduce a constructor in the value
+        // namespace. Check unused const initializers too.
+        for c in prog.consts.iter().filter(|c| c.item < prog.prelude_from && c.stat.is_none()) {
+            let Ty::Struct(sid) = c.ty else { continue };
+            let name = &prog.structs[sid as usize].name;
+            if !c.expr.trim_start().strip_prefix(name).is_some_and(|rest| rest.trim_start().starts_with('('))
+                || prog.index.contains_key(name) { continue; }
+            if let Some(decl) = sums[..user_src].iter().position(|s| s.structs.iter().any(|(n, _)| n == name))
+                && let Some((_, tail)) = src[items[decl].start..items[decl].end].split_once(name)
+                && tail.trim_start().starts_with('{')
+            {
+                let line = items[c.item as usize].line;
+                return Err(format!("{line}:1: cannot find function, tuple struct or tuple variant `{name}` in this scope (E0425)"));
+            }
+        }
         if let Some(e) = fn_ref_cast_const(&prog, src0) {
             return Err(e);
         }
@@ -19663,10 +19678,21 @@ fn allows_lint(text: &str, lint: &str) -> bool {
 
 /// Report an unsupported FFI type in an extern signature when the corresponding lint is denied.
 fn first_unsupported_ffi_type(src: &str, items: &[SrcItem], (blocks, defs): (bool, bool)) -> Option<String> {
+    let mut rust_unions = Vec::new();
+    if blocks && src.contains("union") {
+        for it in items {
+            let text = &src[it.start..it.end];
+            let Some((head, decl)) = text.split_once("union ") else { continue };
+            if head.contains('{') || head.contains("repr(C") || head.contains("repr(transparent") { continue; }
+            if let Some(name) = decl.split(|c: char| !c.is_alphanumeric() && c != '_').next().filter(|n| !n.is_empty()) {
+                rust_unions.push(name);
+            }
+        }
+    }
     let mut bare_nonzero = None;
     for it in items {
         let text = src.get(it.start..it.end).unwrap_or("");
-        if !text.contains("extern") || !(text.contains("CStr") || text.contains("NonZero")) {
+        if !text.contains("extern") || rust_unions.is_empty() && !(text.contains("CStr") || text.contains("NonZero")) {
             continue;
         }
         let b = text.as_bytes();
@@ -19720,6 +19746,11 @@ fn first_unsupported_ffi_type(src: &str, items: &[SrcItem], (blocks, defs): (boo
                             d += 1;
                         } else if sym(j, "}") {
                             d -= 1;
+                        } else if d == 1 && tk(j) == "static" && !rust_unions.is_empty() && !attrs_allow(j, "improper_ctypes") {
+                            let colon = j + 2 + usize::from(j + 1 < toks.len() && tk(j + 1) == "mut");
+                            if sym(colon, ":") && colon + 1 < toks.len() && rust_unions.contains(&tk(colon + 1)) {
+                                return Some(format!("{}:1: `extern` block uses type `{}`, which is not FFI-safe", line_of(j), tk(colon + 1)));
+                            }
                         } else if d == 1 && toks[j].0 == 0 && tk(j) == "fn" && !attrs_allow(j, "improper_ctypes") {
                             if let Some(t) = signature_type(j) {
                                 return Some(format!("{}:1: `extern` block uses type `{t}`, which is not FFI-safe", line_of(j)));

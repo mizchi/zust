@@ -633,7 +633,7 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         crate::cfg::strip_validating(&src, cfg, &mut env, &mut externs, &mut cfg_error)
     };
     if map.inputs.is_empty() && map.keep_externs {
-        map.cfg_err = crate::cfg::fn_qualifier_order(&src).or_else(|| {
+        map.cfg_err = crate::cfg::pre_cfg_syntax(&src).or_else(|| {
             if directives { crate::cfg::malformed_cfg(&src, stripped.as_deref(), cfg) } else { None }
         }).or(cfg_error);
     } else if let Some(e) = cfg_error {
