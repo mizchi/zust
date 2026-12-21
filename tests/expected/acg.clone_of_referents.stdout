@@ -1,0 +1,8 @@
+["ab", "c", "def"]
+[Tok { text: "def", n: 3 }, Tok { text: "ab", n: 2 }]
+["def", "ab"]
+Some("ab") Some("def")
+["a", "b"]
+[1, 2, 3] true
+[("k", "v")]
+["ab", "c", "def"] ["ab", "c", "def"] ab true
