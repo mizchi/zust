@@ -5381,6 +5381,7 @@ check-pass	lint/rfc-2457-non-ascii-idents/lint-mixed-script-confusables-2.rs
 compile-fail	lint/rfc-2457-non-ascii-idents/lint-non-ascii-idents.rs
 check-pass	lint/runtime-symbols-no-std.rs
 compile-fail	lint/rustdoc-renamed.rs
+compile-fail	lint/semicolon-in-expressions-from-macros/warn-semicolon-in-expressions-from-macros.rs
 check-pass	lint/special-upper-lower-cases.rs
 compile-fail	lint/suggestions.rs
 run-pass	lint/test-allow-dead-extern-static-no-warning.rs
@@ -5603,6 +5604,7 @@ compile-fail	macros/issue-103529.rs
 compile-fail	macros/issue-105011.rs
 compile-fail	macros/issue-10536.rs
 compile-fail	macros/issue-106837.rs
+compile-fail	macros/issue-109237.rs
 compile-fail	macros/issue-112342-1.rs
 check-pass	macros/issue-112342-2.rs
 compile-fail	macros/issue-11692-1.rs
@@ -5619,6 +5621,7 @@ compile-fail	macros/issue-29084.rs
 compile-fail	macros/issue-30007.rs
 compile-fail	macros/issue-30143.rs
 check-pass	macros/issue-33185.rs
+compile-fail	macros/issue-34421-mac-expr-bad-stmt-good-add-semi.rs
 compile-fail	macros/issue-35450.rs
 run-pass	macros/issue-37175.rs
 compile-fail	macros/issue-38715.rs
@@ -5635,6 +5638,11 @@ compile-fail	macros/issue-51848.rs
 run-pass	macros/issue-52169.rs
 compile-fail	macros/issue-57597.rs
 compile-fail	macros/issue-61033-1.rs
+compile-fail	macros/issue-61033-2.rs
+compile-fail	macros/issue-61053-different-kleene.rs
+compile-fail	macros/issue-61053-duplicate-binder.rs
+compile-fail	macros/issue-61053-missing-repetition.rs
+compile-fail	macros/issue-61053-unbound.rs
 compile-fail	macros/issue-6596-1.rs
 compile-fail	macros/issue-6596-2.rs
 check-pass	macros/issue-68058.rs
@@ -5657,6 +5665,7 @@ check-pass	macros/issue-98466-allow.rs
 check-pass	macros/issue-98466.rs
 check-pass	macros/issue-99261.rs
 check-pass	macros/issue-99907.rs
+compile-fail	macros/lint-trailing-macro-call.rs
 compile-fail	macros/local-ambiguity-multiple-parsing-options.rs
 compile-fail	macros/local-ambiguity-option-ordering.rs
 run-pass	macros/macro-2.rs
@@ -5691,6 +5700,8 @@ check-pass	macros/macro-followed-by-seq.rs
 compile-fail	macros/macro-fragment-ident-underscore-error.rs
 compile-fail	macros/macro-hygiene-help-issue-149604.rs
 run-pass	macros/macro-in-array-len-expr.rs
+compile-fail	macros/macro-in-expression-context-2.rs
+compile-fail	macros/macro-in-expression-context.rs
 run-pass	macros/macro-in-or-pattern.rs
 run-pass	macros/macro-include-items.rs
 compile-fail	macros/macro-input-future-proofing.rs
@@ -5756,8 +5767,10 @@ compile-fail	macros/macros-in-trait-positions-issue-40845.rs
 compile-fail	macros/malformed_macro_lhs.rs
 compile-fail	macros/meta-item-absolute-path.rs
 run-pass	macros/meta-variable-misuse.rs
+compile-fail	macros/metavar-expressions/required-feature.rs
 compile-fail	macros/missing-bang-in-decl.rs
 compile-fail	macros/missing-comma.rs
+compile-fail	macros/missing-semi.rs
 compile-fail	macros/missing-writer.rs
 run-pass	macros/module-path-in-nested-modules.rs
 run-pass	macros/nested-macro-expansion.rs

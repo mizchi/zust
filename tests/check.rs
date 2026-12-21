@@ -12973,3 +12973,50 @@ fn denied_expression_lints_keep_call_and_statement_boundaries() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn macro_definition_lints_check_unused_arms_and_preserve_nested_bindings() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (arm, msg) in [
+        ("($( $x:expr ),*) => { $( $x; )+ }", "different Kleene"),
+        ("($( $x:expr ),*) => { $x }", "still repeating"),
+        ("($x:expr) => { $y }", "unknown macro variable"),
+        ("() => { macro_rules! nested { ($x:tt $x:tt) => {} } }", "duplicate matcher"),
+        ("($( $x:expr ),*) => { ${count($x)} }", "unstable"),
+    ] {
+        let src = format!("#![deny(meta_variable_misuse)]\nmacro_rules! m {{ () => {{}};\n{arm}\n}}\nfn main() {{ m!(); }}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|d| d.line == 3 && d.msg.contains(msg)), "{arm}: {ds:?}");
+    }
+    for src in [
+        "#![warn(meta_variable_misuse)]\nmacro_rules! m { ($($x:tt)*) => { $($x)+ } } fn main() {}",
+        "#![deny(meta_variable_misuse)]\nmacro_rules! m { ($a:tt, $($x:tt)*) => { $(($a,$x)),* } } fn main() {}",
+        "#![deny(meta_variable_misuse)]\nmacro_rules! m { ($a:tt) => { macro_rules! n { ($b:expr) => { ($a, $b) } } } } fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn macro_expression_context_and_repetition_arity() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, expected) in [
+        ("macro_rules! m { () => { 1; } }\nfn main() { let _ = m!(); }", "trailing semicolon"),
+        ("macro_rules! m { () => {} }\nfn main() { m!() }", "incomplete expression"),
+        ("macro_rules! m { () => {} (x) => {} }\nfn main() {}", "between macro rules"),
+        ("macro_rules! m { ($($a:ident),* ; $($b:ident),*) => { $(let $a = $b;)* } }\nfn main() { m!(x,y;z); }", "repeats 2 times"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    for src in [
+        "macro_rules! m { () => { let _ = 1; } } fn main() { m!(); }",
+        "macro_rules! m { () => { struct S; } } fn main() { m!{} }",
+        "macro_rules! m { () => {} } fn main() { m!(); }",
+        "macro_rules! m { ($($a:ident),* ; $($b:literal),*) => { $(let $a = $b;)* } } fn main() { m!(x,y;1,2); }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
