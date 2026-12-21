@@ -1126,7 +1126,7 @@ impl Cx<'_> {
         }
         let traits = self.param_bound_traits(&ty.name)?;
         let e0158 = || Some((p.pos, "constant pattern cannot depend on generic parameters (E0158)".to_string()));
-        if self.prog.const_by_last.contains_key(&item.name) || traits.iter().any(|t| self.prog.trait_const_names.contains(&format!("{t}::{}", item.name))) {
+        if self.prog.const_by_last.contains_key(&item.name) || traits.iter().any(|t| self.prog.trait_const_types.contains_key(&format!("{t}::{}", item.name))) {
             return e0158();
         }
         if !traits.iter().all(|t| self.prog.user_traits.contains(t)) {
@@ -1142,7 +1142,7 @@ impl Cx<'_> {
 
     /// The traits a type parameter the fn declares (or its base fn, for an instance; `Self` of a trait's default
     /// method) is bound by, with their supertraits: not `?Sized` nor a lifetime, each named by its path's head
-    fn param_bound_traits(&self, name: &str) -> Option<Vec<String>> {
+    pub(crate) fn param_bound_traits(&self, name: &str) -> Option<Vec<String>> {
         let declared = |id: u32| self.prog.sigs.get(id as usize).and_then(|sig| sig.generics.iter().find(|(n, _)| n == name).map(|(_, bounds)| bounds));
         let bounds = declared(self.root).or_else(|| declared(self.rg.base))?;
         let head = |b: &str| b.split('<').next().unwrap_or(b).trim().to_string();
@@ -1189,8 +1189,8 @@ impl Cx<'_> {
         }
         let traits = self.param_bound_traits(&ty.name)?;
         let found = match tr {
-            [] => self.prog.const_by_last.contains_key(&item.name) || traits.iter().any(|t| self.prog.trait_const_names.contains(&format!("{t}::{}", item.name))),
-            [.., t] => traits.contains(&t.name) && self.prog.trait_const_names.contains(&format!("{}::{}", t.name, item.name)),
+            [] => self.prog.const_by_last.contains_key(&item.name) || traits.iter().any(|t| self.prog.trait_const_types.contains_key(&format!("{t}::{}", item.name))),
+            [.., t] => traits.contains(&t.name) && self.prog.trait_const_types.contains_key(&format!("{}::{}", t.name, item.name)),
         };
         if found { before(qp.pos) } else { None }
     }
@@ -1204,6 +1204,19 @@ impl Cx<'_> {
     }
 
     fn validate_const_pattern(&self, ty: Ty, name: &str, initializer: Option<&str>) -> R<()> {
+        // ManuallyDrop suppresses drop glue, but comparing a constant
+        // pattern still reads the reference it wraps.
+        if let Ty::Struct(sid) = ty
+            && self.prog.structs[self.prog.base_of(sid) as usize].name == "ManuallyDrop"
+            && matches!(self.prog.structs[sid as usize].args.as_slice(), [Ty::Ref(..)])
+            && let Some(init) = initializer.filter(|text| text.contains("transmute"))
+            && let Ok(Expr::Block(_, _, block)) = crate::parse::parse_expr(init)
+            && let [Stmt::Expr(Expr::Call(f, args), false)] = block.stmts.as_slice()
+            && matches!(&**f, Expr::Path(None, p) if p.segs.last().is_some_and(|s| s.name == "transmute"))
+            && matches!(args.as_slice(), [Expr::Lit(n, _)] if n.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            return err(SP, format!("constant {name} cannot be used as pattern: dangling reference"));
+        }
         // An empty slice contains no values to match. Its element still needs PartialEq.
         if let Ty::Ref(_, Ty::Slice(element)) = ty
             && let Some(initializer) = initializer
@@ -1509,7 +1522,7 @@ impl Cx<'_> {
     fn trait_pattern_constant(&self, path: &Path, ty: Ty) -> Option<Expr> {
         let [tr, item] = path.segs.as_slice() else { return None };
         if !tr.args.is_empty() || !item.args.is_empty() || !self.prog.user_traits.contains(&tr.name)
-            || !self.prog.trait_const_names.contains(&format!("{}::{}", tr.name, item.name))
+            || !self.prog.trait_const_types.contains_key(&format!("{}::{}", tr.name, item.name))
         { return None; }
         let Expr::Path(Some(owner), _) = crate::parse::parse_expr(&format!("<{} as {}>::{}", self.prog.tn(ty), tr.name, item.name)).ok()? else { return None };
         if self.parse_ty(&owner).ok()? != ty { return None; }
@@ -1973,11 +1986,8 @@ impl Cx<'_> {
                 self.validate_const_pattern(ct, n, Some(&c.expr))?;
                 // (a structural constant of the scrutinee's type (`const C: [u8; 2]`, a struct deriving PartialEq):
                 // equal to its value, as `==` compares)
-                // (`match &[2u8] { C => .. }` with `const C: [u8; 1]`: the scrutinee through its references)
-                let mut p = p;
-                while p.ty() != ct && matches!(p.ty(), Ty::Ref(..)) {
-                    p = self.pat_deref_once(p).0;
-                }
+                // A constant is a value pattern. Unlike destructuring
+                // patterns, it does not auto-dereference a reference.
                 let t = p.ty();
                 // (`match 0 { OR => .. }` with `const OR: usize`: rustc types the literal from the constant; here the
                 // scrutinee kept its own integer type, and the constant's value is compared in it)

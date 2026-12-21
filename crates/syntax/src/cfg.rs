@@ -1742,6 +1742,38 @@ pub fn not_a_literal(found: &str) -> String {
     format!("expected a literal (`1u8`, `1.0f32`, `\"string\"`, etc.) here, found {found}")
 }
 
+/// Syntax checked before cfg removes an expression or an item. Skip the
+/// contents of token trees, which have no expression grammar until expanded.
+pub fn pre_cfg_syntax(src: &str) -> Option<String> {
+    let followed_by = |word: &[u8], suffix: &str| memchr::memmem::find_iter(src.as_bytes(), word)
+        .any(|i| src[i + word.len()..].trim_start().starts_with(suffix));
+    if followed_by(b"static", "|") || followed_by(b"&&", "let") {
+        let tokens = crate::lexer::tokenize(src.as_bytes());
+        let word = |k: usize| tokens.get(k).map_or("", |&(_, a, b)| &src[a..b]);
+        let mut macro_depth = 0usize;
+        for k in 0..tokens.len() {
+            let prev = word(k.wrapping_sub(1));
+            if matches!(word(k), "(" | "[" | "{") && (macro_depth > 0 || prev == "!" || prev == "#"
+                || word(k.wrapping_sub(3)) == "macro_rules") {
+                macro_depth += 1;
+            }
+            if macro_depth > 0 {
+                if matches!(word(k), ")" | "]" | "}") { macro_depth -= 1; }
+                continue;
+            }
+            let msg = match word(k) {
+                "static" if word(k + 1) == "|" && !leading_inner_attrs(src).iter().any(|(_, a)| a.contains("feature") && a.contains("coroutines")) => "coroutine syntax is experimental (E0658)",
+                "let" if prev == "&" && word(k.wrapping_sub(2)) == "&" && word(k.wrapping_sub(3)) == "=" =>
+                    "expected expression, found `let` statement",
+                _ => continue,
+            };
+            let pos = crate::parse::pos_at(src, tokens[k].1, crate::parse::Pos { line: 1, col: 0 });
+            return Some(format!("{}:{}: {msg}", pos.line, pos.col + 1));
+        }
+    }
+    fn_qualifier_order(src)
+}
+
 /// The first fn qualifier out of rustc's order `const` `async` `unsafe`/`safe` `extern "abi"` before a `fn` (of an
 /// item, an associated fn or a fn pointer type), as rustc's parser reports it at that keyword: `unsafe async fn`
 /// "expected one of `extern` or `fn`, found keyword `async`". The parser reads every item, a configured-away one

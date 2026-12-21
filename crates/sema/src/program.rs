@@ -1397,6 +1397,7 @@ pub struct Program {
     /// scope's): 1 Display, 2 Debug (`use std::fmt::Debug;`, `use core::fmt::{self, Display as _}`; a glob `fmt::*`
     /// both). Which one `x.fmt(f)` calls where x's type has both (#256)
     pub fmt_imports: u8,
+    pub fmt_write_scopes: Vec<crate::lexer::UseScope>,
     pub fmt_scopes: Vec<crate::lexer::UseScope>,
     /// Standard compound assignment traits imported by the program.
     pub op_assign_imports: u16,
@@ -1473,6 +1474,8 @@ pub struct Program {
     pub future_collision_lints: Vec<crate::lexer::UseScope>,
     /// Source scopes for the ptr_to_integer_transmute_in_consts lint.
     pub const_transmute_lints: Vec<LintScope>,
+    pub unnecessary_transmute_lints: Vec<LintScope>,
+    pub unsafe_op_lints: Vec<LintScope>,
     pub unused_drop_lints: Vec<LintScope>,
     pub positional_format_lints: Vec<LintScope>,
     pub range_gap_lints: Vec<LintScope>,
@@ -1523,7 +1526,7 @@ pub struct Program {
     pub self_consts: FxSet<String>,
     /// Every associated const a trait of the program or the prelude declares, as `Trait::NAME` (with or without a
     /// default): `A::NAME` in a pattern of a fn with `A: Trait` is a const of a type parameter (rustc's E0158)
-    pub trait_const_names: FxSet<String>,
+    pub trait_const_types: FxMap<String, TySyn>,
     /// The traits with an impl for references to a type parameter: whether each is for `&mut T`, and T's bounds
     /// (whether `&X` implements the trait, which the blanket answer of evaluate holds for any type)
     pub ref_impls_of: FxMap<String, Vec<(bool, Vec<String>)>>,
@@ -1554,6 +1557,9 @@ pub struct Program {
     pub unit_structs: HashSet<String>,
     /// The tag type of enums with `#[repr(u8)]` and the like
     pub reprs: HashMap<String, Ty>,
+    /// An explicit tag on a tuple or struct variant prevents an integer cast,
+    /// even when its field list happens to be empty.
+    pub explicit_payload_discr: FxSet<u32>,
     /// `#[repr(packed(N))]` structs / unions: their fields aligned to at most N
     pub packed: HashMap<String, u32>,
     /// `#[repr(align(N))]` types: aligned to at least N
@@ -4487,6 +4493,8 @@ impl Program {
             deny_future_prelude_collision: false,
             future_collision_lints: vec![],
             const_transmute_lints: vec![],
+            unnecessary_transmute_lints: vec![],
+            unsafe_op_lints: vec![],
             unused_drop_lints: vec![],
             positional_format_lints: vec![],
             range_gap_lints: vec![],
@@ -4510,7 +4518,7 @@ impl Program {
             bound_inherent_methods: FxSet::default(),
             clone_gen: FxSet::default(),
             self_consts: FxSet::default(),
-            trait_const_names: FxSet::default(),
+            trait_const_types: FxMap::default(),
             ref_impls_of: FxMap::default(),
             user_methods: Default::default(),
             user_default_names: Default::default(),
@@ -4522,6 +4530,7 @@ impl Program {
             unions: Default::default(),
             unit_structs: Default::default(),
             reprs: Default::default(),
+            explicit_payload_discr: Default::default(),
             packed: Default::default(),
             min_align: Default::default(),
             repr_c: Default::default(),
@@ -4621,6 +4630,7 @@ impl Program {
             float_mod_uses: 0,
             std_fn_imports: vec![],
             fmt_imports: 0,
+            fmt_write_scopes: vec![],
             fmt_scopes: vec![],
             op_assign_imports: 0,
             op_imports: 0,
@@ -5235,10 +5245,10 @@ impl Program {
         }
         let sums: &[Summary] = &*sums_mut;
         p.self_consts = sums.iter().flat_map(|sm| sm.self_consts.iter().cloned()).collect();
-        p.trait_const_names = items.iter().zip(sums).filter_map(|(it, sm)| {
+        p.trait_const_types = items.iter().zip(sums).filter_map(|(it, sm)| {
             let crate::lexer::ItemKind::TraitMember(owner) = it.kind else { return None };
-            let (name, _) = sm.assoc_const_decl.as_deref()?;
-            Some(format!("{}::{}", sums.get(owner as usize)?.trait_decl.as_deref()?, name))
+            let (name, ty) = sm.assoc_const_decl.as_deref()?;
+            Some((format!("{}::{}", sums.get(owner as usize)?.trait_decl.as_deref()?, name), ty.clone()))
         }).collect();
         let mut sdefs: Vec<(usize, String, AdtShape, Vec<String>)> = vec![];
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
@@ -5782,6 +5792,28 @@ impl Program {
             }
             p.member_parts.0.push(sid as u32);
         }
+        // Layout stores array lengths in a u32. Check the original lengths
+        // at storage sites before relying on the narrowed layout. An unused
+        // type declaration need not itself allocate an object.
+        fn exceeds_object_bound(p: &Program, ty: &TySyn, defs: &[(usize, String, AdtShape, Vec<String>)], seen: &mut FxSet<u32>) -> bool {
+            match ty {
+                TySyn::Array(element, length) => {
+                    let n = match length {
+                        ArrLen::Lit(n) => *n,
+                        ArrLen::Const(c) => match p.const_array_size(c) { Ok(n) => n, Err(_) => return false },
+                    };
+                    if n == 0 { return false; }
+                    let bound = if p.target.is_wasm() { 1u128 << 31 } else { 1u128 << 61 };
+                    let size = p.resolve(element).map_or(0, |t| p.size_align(t).0);
+                    u128::from(n) * u128::from(size) >= bound || exceeds_object_bound(p, element, defs, seen)
+                }
+                TySyn::Named(name) => p.struct_index.get(name).filter(|&&id| seen.len() < 128 && seen.insert(id)).and_then(|&id| defs.get(id as usize)).is_some_and(|(_, _, shape, params)| {
+                    params.is_empty() && matches!(shape, AdtShape::Struct(fields)
+                        if fields.iter().any(|(_, f)| exceeds_object_bound(p, f, defs, seen)))
+                }),
+                _ => false,
+            }
+        }
         // The types of consts / statics
         let mut k = 0;
         for (ii, (it, sm)) in items.iter().zip(sums).enumerate() {
@@ -5789,6 +5821,11 @@ impl Program {
                 p.edition = p.edition_of_item(ii, edition);
             }
             for (n, t, e) in &sm.consts {
+                if ii < user && let TySyn::Ref(_, inner) = t && let TySyn::Slice(element) = &**inner
+                    && e.trim_start().starts_with('&') && exceeds_object_bound(&p, element, &sdefs, &mut FxSet::default())
+                {
+                    return Err(format!("{}:1: values of this type are too big for the target architecture", it.line));
+                }
                 if anon_const(n) {
                     if ii < user && (!matches!(t, TySyn::Prim(Ty::Unit)) || e.contains(['!', '('])) {
                         if let Ok(ty) = p.resolve(t) {
@@ -5860,6 +5897,13 @@ impl Program {
             for (n, t, _, _) in &sm.statics {
                 if anon_const(n) {
                     continue;
+                }
+                if ii < user && exceeds_object_bound(&p, t, &sdefs, &mut FxSet::default()) {
+                    if let Some((at, ..)) = crate::parse::extern_static(&p.consts[k].expr) {
+                        let line = it.line + at.saturating_sub(1);
+                        return Err(format!("{line}:1: extern static is too large for the target architecture"));
+                    }
+                    return Err(format!("{}:1: values of this type are too big for the target architecture", it.line));
                 }
                 p.consts[k].ty = p.resolve_static_type(t).map_err(|e| p.array_decl_type_error(t, it.line, "array length", e))?;
                 k += 1;
@@ -6017,7 +6061,7 @@ impl Program {
             }
         }
         // (the program's fns' parameters that must be sized, classified once the traits' supertraits are known)
-        let mut pending_sized: Vec<(u32, usize, Vec<(String, Vec<String>)>, Vec<String>)> = vec![];
+        let mut pending_sized: Vec<(u32, usize, Vec<(String, Vec<String>)>)> = vec![];
         let wrapped_path_returns = p.aliases.contains_key("Path");
         let erased_text_impls = wrapped_path_returns || p.aliases.contains_key("OsStr");
         let mut user_impl_methods = Vec::new();
@@ -6435,7 +6479,7 @@ impl Program {
                 }
                 // (closure `call`s take their parent's parameters: not their own)
                 if ii < user && !ss.generics.is_empty() && !cnames.contains(name) {
-                    pending_sized.push((p.sigs.len() as u32, ii, ss.generics.clone(), ss.own_unsized.clone()));
+                    pending_sized.push((p.sigs.len() as u32, ii, ss.generics.clone()));
                 }
                 // (those declared `?Sized` of any fn's, the impl's included: `impl<T: ?Sized> From<&T> for NonNull<T>`)
                 if !ss.generics.is_empty() && !cnames.contains(name) {
@@ -6736,13 +6780,15 @@ impl Program {
         }
         // (own parameters follow the impl's (impl_generics) or the trait's (`Self` and the trait's); one declared
         // `?Sized` whose other bounds imply Sized is sized: `T: Clone + ?Sized`, `T: Dup + ?Sized` with `trait Dup: Clone`)
-        for (fid, ii, generics, own_unsized) in std::mem::take(&mut pending_sized) {
+        for (fid, ii, generics) in std::mem::take(&mut pending_sized) {
             let owner = match items[ii].kind {
                 crate::lexer::ItemKind::ImplMember(h) => sums.get(h as usize).map_or(0, |h| h.impl_generics.len()),
                 crate::lexer::ItemKind::TraitMember(h) => sums.get(h as usize).map_or(0, |h| 1 + h.trait_generics.iter().filter(|g| !g.0.starts_with('#')).count()),
                 _ => 0,
             };
-            let un: Vec<usize> = own_unsized.iter().filter_map(|n| generics.iter().rposition(|g| &g.0 == n))
+            // Include the impl's ?Sized parameters too. A method can
+            // strengthen the bound to Sized in its own where clause.
+            let un: Vec<usize> = p.fn_maybe_unsized.get(&fid).into_iter().flatten().copied()
                 .filter(|&k| !generics[k].1.iter().any(|b| p.bound_implies_sized(b)))
                 .collect();
             // (a const parameter is no type: `__const` among its bounds)
@@ -23871,10 +23917,12 @@ impl Program {
             }
         };
         let mut todo: Vec<(TySyn, Vec<String>, u32)> = fields_of(shape)
-            .into_iter()
+            // The stack should visit the first declared field first.
+            .into_iter().rev()
             .map(|t| (t, generics.clone(), 0))
             .collect();
         let mut visited_bases = HashSet::default();
+        let mut visited_aliases = HashSet::default();
         while let Some((t, gs, alias_depth)) = todo.pop() {
             match t {
                 TySyn::Named(n) if !gs.contains(&n) => {
@@ -23882,6 +23930,12 @@ impl Program {
                         if sdefs[sid as usize].3.is_empty() {
                             self.layout(sid as usize, sdefs, items, state, held)?;
                         }
+                    } else if alias_depth < 64 && let Some((params, body)) = self.aliases.get(&n)
+                        && params.is_empty() && !syn_has_assoc(body) && visited_aliases.insert(n)
+                    {
+                        // A non-generic alias can itself be a by-value argument
+                        // of a generic field. Follow it like an applied alias.
+                        todo.push((body.clone(), gs, alias_depth + 1));
                     }
                 }
                 // `Box<T>` is a pointer, so T's layout is not needed
@@ -23990,6 +24044,14 @@ impl Program {
                 }
             }
             AdtShape::Enum(vs) => {
+                if vs.iter().any(|v| v.kind != VariantKind::Unit && v.discr.is_some()) {
+                    self.explicit_payload_discr.insert(id as u32);
+                }
+                if vs.iter().any(|v| v.discr.is_some()) && vs.iter().any(|v| v.kind != VariantKind::Unit)
+                    && !self.reprs.contains_key(&self.structs[id].name)
+                {
+                    return Err(format!("{line}:1: \u{5}\u{5}`#[repr(inttype)]` must be specified for enums with explicit discriminants and non-unit variants (E0732)"));
+                }
                 let mut discrs = vec![0; vs.len()];
                 let name = &sdefs[id].1;
                 let order = enum_discriminant_order(vs, name, line)?;

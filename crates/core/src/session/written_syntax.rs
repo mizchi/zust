@@ -19,20 +19,26 @@ pub(super) fn level(src: &str, pos: usize, lint: &str, group: &str, initial: u8)
 
 /// Do not tokenize a whole crate for an uncommon spelling. These are only
 /// candidate tests. Check word boundaries and token context in the full pass.
-pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> bool {
+pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool, has_bang: bool, has_use: bool) -> bool {
     let b = src.as_bytes();
     let has = |word: &[u8]| memchr::memmem::find(b, word).is_some();
     let after = |word: &[u8], previous: &str| memchr::memmem::find_iter(b, word).any(|at| {
         let before = src[..at].trim_end();
         before.ends_with(previous) || before.ends_with("*/")
     });
-    if has(b"let self") || has(b"#![path") || (has(b"break '") || has(b"continue '")) && has(b"fn ")
-        || has(b"use ") && has(b"fn ") && memchr::memchr(b'<', b).is_some()
+    if edition >= 2021 && has(b"...") || has(b"Fn") && (has(b"Fn<") || has(b"FnMut<") || has(b"FnOnce<"))
+        || attrs && edition >= 2018 && has(b"trait ") && after(b"#[", "(")
+    {
+        return true;
+    }
+    if has(b"let self") || attrs && has(b"#![path")
+        || memchr::memchr(b'\'', b).is_some() && (has(b"break '") || has(b"continue '")) && has(b"fn ")
+        || has_use && has(b"use ") && has(b"fn ") && memchr::memchr(b'<', b).is_some()
             && memchr::memmem::find_iter(b, b"use ").any(|i| b.get(i + 4).is_some_and(u8::is_ascii_uppercase))
     {
         return true;
     }
-    if memchr::memchr(b'!', b).is_some() && has(b"use ") && (has(b"macro_export") || has(b"::*") && (has(b"macro_rules") || has(b"prelude"))) {
+    if has_bang && has_use && has(b"use ") && (has(b"macro_export") || has(b"::*") && (has(b"macro_rules") || has(b"prelude"))) {
         return true;
     }
     if memchr::memchr(b'*', b).is_some()
@@ -45,7 +51,8 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
     if memchr::memchr(b'/', b).is_some() && (has(b"//!") || has(b"/*!")) {
         return true;
     }
-    if has_await || has(b"Self::<") || !src.is_ascii() || memchr::memchr(b'!', b).is_some() && after(b"macro_rules", "pub") {
+    let has_upper_s = memchr::memchr(b'S', b).is_some();
+    if has_await || has_upper_s && has(b"Self::<") || !src.is_ascii() || has_bang && after(b"macro_rules", "pub") {
         return true;
     }
     // Search for attribute introducers once. Only inspect the name here,
@@ -121,7 +128,7 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
             && has(b"enum ")
     })
         || memchr::memchr_iter(b'/', b).any(|i| matches!(b.get(i + 1..i + 3), Some(b"//" | b"**" | b"/!" | b"*!")))
-        || after(b"Self", "let") || after(b"super", "let") || after(b"crate", "let")
+        || has_upper_s && after(b"Self", "let") || after(b"super", "let") || after(b"crate", "let")
         || memchr::memmem::find_iter(b, b"static").any(|i| src[i + 6..].trim_start().starts_with("fn"))
 }
 
@@ -137,6 +144,7 @@ fn macro_glob_error(src: &str, tokens: &[(u8, usize, usize)], ends: &[usize]) ->
     let mut explicit = Vec::new();
     let mut imports = Vec::new();
     let mut defs = Vec::new();
+    let mut generated_exports = Vec::new();
     let mut calls = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
@@ -148,6 +156,21 @@ fn macro_glob_error(src: &str, tokens: &[(u8, usize, usize)], ends: &[usize]) ->
                 defs.push((current, word(k + 2), k));
                 if k >= 4 && word(k - 4) == "#" && word(k - 2) == "macro_export" && word(k - 1) == "]" {
                     exports.push((current, word(k + 2)));
+                }
+                // A single-arm definition that always exports a nested
+                // macro creates a macro-expanded root binding on invocation.
+                let end = *ends.get(k + 3)?;
+                let arm = ends.get(k + 4).copied().unwrap_or(usize::MAX);
+                if arm < end && word(arm+1) == "=" && word(arm+2) == ">"
+                    && ends.get(arm+3).is_some_and(|&close| close < end && (close+1..end).all(|j| matches!(word(j), ";" | ",")))
+                {
+                    for j in arm+4..end {
+                        if word(j) == "macro_export" && word(j+1) == "]" && word(j+2) == "macro_rules"
+                            && word(j+3) == "!" && tokens.get(j+4).is_some_and(|t| t.0 == 0)
+                        {
+                            generated_exports.push((word(k+2), word(j+4)));
+                        }
+                    }
                 }
                 i = ends.get(k + 3)?.checked_add(1)?;
             }
@@ -185,6 +208,12 @@ fn macro_glob_error(src: &str, tokens: &[(u8, usize, usize)], ends: &[usize]) ->
     // textual macro scope does not create a named module member.
     for (from, path, at) in explicit {
         let (name, prefix) = path.split_last()?;
+        if prefix == ["crate"] && generated_exports.iter().any(|&(outer, inner)| {
+            inner == *name && calls.iter().any(|(idx, _)| word(*idx) == outer)
+        }) && level(src, tokens[at].1, "macro_expanded_macro_exports_accessed_by_absolute_paths", "future_incompatible", 2) {
+            let line = src[..tokens[at].1].matches('\n').count() + 1;
+            return Some(format!("{line}:1: macro-expanded `macro_export` macros from the current crate cannot be referred to by absolute paths"));
+        }
         if !exports.iter().any(|(_, n)| n == name) { continue; }
         let target = match prefix {
             ["super"] => modules.iter().filter(|&&(_, open)| open + 1 < from && from < ends[open])
@@ -319,6 +348,13 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
             // Formatting inputs are expressions. A gated declaration in an
             // argument block must be reported before the format parser
             // turns that block's failure into an argument-list diagnostic.
+            if before == "thread_local" && prev == "!" && !src.contains("used_with_arg")
+                && (k + 1..ends[k].min(tokens.len())).any(|j| word(j) == "#" && word(j + 1) == "[" && word(j + 2) == "used"
+                    && word(j + 3) == "(" && matches!(word(j + 4), "linker" | "compiler"))
+            {
+                let line = src[..tokens[k - 2].1].matches('\n').count() + 1;
+                return Some(format!("{line}:1: the `#[used(linker)]` attribute is currently unstable (E0658)"));
+            }
             if before == "thread_local" && prev == "!" && src.contains("rustc_align_static")
                 && !super::enabled_features(src).iter().any(|f| f == "static_align")
                 && (k + 1..ends[k].min(tokens.len())).any(|j| word(j) == "#" && word(j + 1) == "[" && word(j + 2) == "rustc_align_static")
@@ -475,6 +511,29 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
             let col = pos - src[..pos].rfind('\n').map_or(0, |p| p + 1) + 1;
             Some(format!("{line}:{col}: {msg}"))
         };
+        if edition >= 2021 && name == "." && next == "." && word(k + 2) == "."
+            && tokens[k].2 == tokens[k + 1].1 && tokens[k + 1].2 == tokens[k + 2].1
+            && !matches!(prev, "(" | "," | "[" | "{" | "=" | ":" | ";" | ">" | "return")
+            && (k + 3..tokens.len()).take_while(|&j| !matches!(word(j), ";" | "," | "{" | "}"))
+                .any(|j| word(j) == "=" && word(j + 1) == ">")
+        {
+            return error("`...` range patterns are deprecated (E0783)");
+        }
+        if matches!(name, "Fn" | "FnMut" | "FnOnce") && next == "<"
+            && matches!(prev, "dyn" | "impl" | ":" | "+")
+            && !features.get_or_init(|| super::enabled_features(src)).iter().any(|f| f == "unboxed_closures")
+            && !(0..tokens.len()).any(|j| word(j) == "trait" && word(j + 1) == name)
+        {
+            return error("the precise format of `Fn`-family traits' type parameters is subject to change (E0658)");
+        }
+        if edition >= 2018 && name == "fn" && word(k + 2) == "(" && matches!(bodies.last(), Some(&"trait")) {
+            let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
+            let mut j = k + 3;
+            while word(j) == "#" && word(j + 1) == "[" && ends[j + 1] < tokens.len() { j = ends[j + 1] + 1; }
+            if j > k + 3 && tokens.get(j).is_some_and(|t| t.0 == 0) && word(j) != "self" && matches!(word(j + 1), "," | ")") {
+                return error("expected one of `:`, `@`, or `|` after parameter name");
+            }
+        }
         if name == "self" && prev == "let" && matches!(next, "=" | ";" | ":") && word(k + 2) != ":" {
             return error("expected unit struct, unit variant or constant, found local variable `self` (E0530)");
         }
@@ -1060,7 +1119,37 @@ fn unsafe_block_lint(src: &str, toks: &[(u8, usize, usize)], ends: &[usize], k: 
 /// module shadows the extern prelude directly. A macro-generated module
 /// competing with an existing import makes the root ambiguous.
 pub(super) fn expanded_module_error(src: &str, expanded: &str, edition: u16) -> Option<String> {
-    if edition < 2018 || memchr::memmem::find(src.as_bytes(), b"macro_rules").is_none() || memchr::memmem::find(src.as_bytes(), b"use ").is_none() { return None; }
+    if memchr::memmem::find(src.as_bytes(), b"macro_rules").is_none() { return None; }
+    if expanded.contains("super") && expanded.contains("pub") {
+        let tokens = crate::lexer::tokenize_shared(expanded.as_bytes());
+        let word = |k: usize| tokens.get(k).map_or("", |&(_, a, b)| &expanded[a..b]);
+        let ends = super::delimiter_ends(expanded.as_bytes(), &tokens);
+        let mut k = 0;
+        while k < tokens.len() {
+            if word(k) == "mod" && word(k+2) == "{" {
+                k = ends[k+2].checked_add(1)?;
+                continue;
+            }
+            if word(k) == "pub" && word(k+1) == "(" && word(k+2) == "super" && word(k+3) == ")" {
+                // A forwarded visibility retains its input location.
+                let mut line = expanded[..tokens[k].1].matches('\n').count()+1;
+                let input = crate::lexer::tokenize_shared(src.as_bytes());
+                let ends = super::delimiter_ends(src.as_bytes(), &input);
+                let spelling = |i: usize| input.get(i).map_or("", |&(_, a, b)| &src[a..b]);
+                if let Some(open) = (1..input.len()).find(|&i| {
+                    spelling(i-1) == "!" && matches!(spelling(i), "(" | "[" | "{")
+                        && src[..input[i].1].matches('\n').count()+1 == line
+                }) && let Some(at) = (open+1..ends[open].min(input.len())).find(|&i| {
+                    (0..4).all(|j| spelling(i+j) == word(k+j))
+                }) {
+                    line = src[..input[at].1].matches('\n').count()+1;
+                }
+                return Some(format!("{line}:1: too many leading `super` keywords within `crate` (E0433)"));
+            }
+            k += 1;
+        }
+    }
+    if edition < 2018 || memchr::memmem::find(src.as_bytes(), b"use ").is_none() { return None; }
     if !["std", "core", "alloc"].iter().any(|n| expanded.contains(&format!("mod {n}"))) { return None; }
     let tokens = crate::lexer::tokenize_shared(expanded.as_bytes());
     let word = |k: usize| tokens.get(k).map_or("", |&(_, a, b)| &expanded[a..b]);
@@ -1087,4 +1176,62 @@ pub(super) fn expanded_module_error(src: &str, expanded: &str, edition: u16) -> 
         let line = expanded[..offset].matches('\n').count() + 1;
         Some(format!("{line}:1: `{name}` is ambiguous (E0659)"))
     })
+}
+
+/// An item with its own deprecation attribute has a distinct origin from
+/// the enclosing module. Other members of the module share its deprecation
+/// and may use one another without a warning.
+pub(super) fn deprecated_members(src: &str) -> Option<String> {
+    let toks = crate::lexer::tokenize_shared(src.as_bytes());
+    let end = super::delimiter_ends(src.as_bytes(), &toks);
+    let w = |k: usize| toks.get(k).map_or("", |&(_, a, b)| &src[a..b]);
+    let mut modules = Vec::new();
+    let mut aliases = Vec::new();
+    let mut scopes = Vec::new();
+    for k in 0..toks.len() {
+        match w(k) {
+            "{" => scopes.push(k),
+            "}" => { scopes.pop(); }
+            "#" if w(k + 1) == "[" && w(k + 2) == "deprecated" && end[k + 1] < toks.len() => {
+                let mut i = end[k + 1] + 1;
+                while w(i) == "#" && w(i + 1) == "[" && end[i + 1] < toks.len() {
+                    i = end[i + 1] + 1;
+                }
+                if w(i) == "pub" { i += 1; }
+                match w(i) {
+                    "mod" if w(i + 2) == "{" => modules.push((w(i + 1), i + 2, end[i + 2])),
+                    "type" if w(i + 2) == "=" => aliases.push((w(i + 1), scopes.last().copied(), i + 1)),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let report = |k: usize, msg: String| {
+        let pos = toks[k].1;
+        let line = src[..pos].matches('\n').count() + 1;
+        let col = pos - src[..pos].rfind('\n').map_or(0, |p| p + 1) + 1;
+        level(src, pos, "deprecated", "", 1).then(|| format!("{line}:{col}: use of deprecated {msg}"))
+    };
+    for k in 1..toks.len() {
+        if w(k - 1) == "use" && w(k + 1) == ":" && w(k + 2) == ":" {
+            for &(module, start, stop) in &modules {
+                if w(k) != module || (start..stop).contains(&k) { continue; }
+                let member = w(k + 3);
+                let Some(i) = (start..stop.min(toks.len())).find(|&i| w(i) == "struct" && w(i + 1) == member) else { continue };
+                let kind = match w(i + 2) { ";" => "unit struct", "(" => "tuple struct", _ => "struct" };
+                if let Some(msg) = report(k, format!("{kind} `{module}::{member}`")) { return Some(msg); }
+            }
+        }
+        // A field of another type can name a deprecated alias in the same module.
+        if !matches!(w(k - 1), "(" | ":" | ",") { continue; }
+        for &(name, scope, decl) in &aliases {
+            if w(k) != name || k == decl || scope.is_some_and(|s| k <= s || k >= end[s]) { continue; }
+            let Some(head) = (0..k).rev().find(|&i| matches!(w(i), "struct" | "fn" | "enum" | "impl" | ";" | "}")) else { continue };
+            if w(head) == "struct" && !matches!(w(head.saturating_sub(1)), "]") {
+                if let Some(msg) = report(k, format!("type alias `{name}`")) { return Some(msg); }
+            }
+        }
+    }
+    None
 }

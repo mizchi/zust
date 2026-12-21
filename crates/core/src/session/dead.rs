@@ -877,3 +877,34 @@ pub(super) fn private_module_exports(src: &str) -> FxSet<String> {
     }
     hidden
 }
+
+/// A public trait implementation can expose a type declared inside
+/// a private module even when its name has no public path.
+pub(super) fn unnameable_impl_type(src: &str) -> Option<String> {
+    let hidden = private_module_exports(src);
+    if hidden.is_empty() { return None; }
+    let toks = crate::lexer::tokenize_shared(src.as_bytes());
+    let t = |k: usize| toks.get(k).map_or("", |&(_, a, b)| &src[a..b]);
+    let public_traits: FxSet<_> = (0..toks.len())
+        .filter(|&k| t(k) == "pub" && t(k + 1) == "trait").map(|k| t(k + 2)).collect();
+    let ends = super::delimiter_ends(src.as_bytes(), &toks);
+    for i in 0..toks.len() {
+        if t(i) != "mod" || t(i + 2) != "{" || t(i.wrapping_sub(1)) == "pub" { continue; }
+        let module = t(i + 1);
+        for k in i + 3..ends[i + 2].min(toks.len()) {
+            let name = t(k + 2);
+            if t(k) != "pub" || t(k + 1) != "struct" || !hidden.contains(name) { continue; }
+            let exposed = (0..toks.len()).any(|j| {
+                t(j) == "impl" && public_traits.contains(t(j + 1)) && t(j + 2) == "<"
+                    && t(j + 3) == module && t(j + 4) == ":" && t(j + 5) == ":" && t(j + 6) == name
+                    && t(j + 7) == ">" && t(j + 8) == "for" && crate::types::Ty::prim(t(j + 9)).is_some()
+            });
+            let off = toks[k].1;
+            if exposed && super::written_syntax::level(src, off, "unnameable_types", "", 0) {
+                let line = src[..off].matches('\n').count() + 1;
+                return Some(format!("{line}:1: struct `{name}` is reachable but cannot be named"));
+            }
+        }
+    }
+    None
+}
