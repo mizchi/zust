@@ -351,7 +351,17 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], crate_denied: bool, 
     // (the field names and numbers something reads: after a `.`; `self.f` in an impl reads its self type's)
     let mut read: FxSet<String> = Default::default();
     let mut read_by: FxSet<(String, String)> = Default::default();
+    let mut offset_types = FxSet::default();
     for k in 0..n {
+        // offset_of! reads the first field of its named type, without
+        // creating an instance. Nested fields still follow a dot.
+        if word(k) == "offset_of" && sym(k + 1, b'!') && sym(k + 2, b'(')
+            && close[k + 2] != none && struct_names.contains(word(k + 3)) && sym(k + 4, b',')
+            && !word(k + 5).is_empty()
+        {
+            offset_types.insert(word(k + 3));
+            read_by.insert((word(k + 3).to_string(), word(k + 5).to_string()));
+        }
         if !sym(k, b'.') {
             continue;
         }
@@ -510,7 +520,8 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], crate_denied: bool, 
         }
         let name = word(k + 1);
         let a = attrs_of(ii);
-        if name.is_empty() || name.contains("__") || name.starts_with('_') || skip_attr(a) || (0..k).any(|j| item_of[j] == ii && word(j) == "pub") {
+        let public = (0..k).any(|j| item_of[j] == ii && word(j) == "pub");
+        if name.is_empty() || name.contains("__") || name.starts_with('_') || skip_attr(a) || public && kw != "struct" {
             continue;
         }
         let ds = derives(a);
@@ -571,7 +582,12 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], crate_denied: bool, 
         }
         // (the occurrences of the name: whether anything constructs it, whether a pattern (or anything unclear) names
         // it, whether an update fills it)
-        let mut built = false;
+        // A public record can be used by downstream crates. Its private
+        // fields remain subject to dead_code even without a local literal.
+        if public && tuple { continue; }
+        let offset_only = offset_types.contains(name) && (0..n).all(|q|
+            word(q) != name || q == k + 1 || q >= 3 && word(q - 3) == "offset_of" && sym(q - 2, b'!') && sym(q - 1, b'('));
+        let mut built = public || offset_types.contains(name);
         let mut unclear = false;
         let mut written: FxSet<&str> = Default::default();
         for q in 0..n {
@@ -699,7 +715,10 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], crate_denied: bool, 
                 if fname.is_empty() || fname.starts_with('_') || !sym(f + 1, b':') {
                     continue;
                 }
-                if !is_read(name, fname) && !written.contains(fname) {
+                // A type mentioned only in offset_of! cannot be the owner
+                // of a nested field with the same name on another type.
+                let used = if offset_only { read_by.contains(&(name.to_string(), fname.to_string())) } else { is_read(name, fname) };
+                if !used && !written.contains(fname) {
                     dead.push((fname.to_string(), f, level));
                 }
             }

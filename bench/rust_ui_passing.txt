@@ -775,6 +775,7 @@ compile-fail	attributes/dont-allow-inline-and-repr-at-invalid-positions.rs
 compile-fail	attributes/expected-word.rs
 compile-fail	attributes/export/crate-type.rs
 compile-fail	attributes/extented-attribute-macro-error.rs
+compile-fail	attributes/field-attributes-vis-unresolved.rs
 check-pass	attributes/fn-align-nameres-ambiguity-143834.rs
 compile-fail	attributes/illegal-macro-use.rs
 compile-fail	attributes/inline-attribute-enum-variant-error.rs
@@ -2741,6 +2742,7 @@ compile-fail	derives/clone-copy/derives-span-Clone.rs
 compile-fail	derives/clone-copy/deriving-copyclone.rs
 compile-fail	derives/clone-copy/duplicate-derive-copy-clone-diagnostics.rs
 run-pass	derives/clone-copy/misbehaving-clone-impl.rs
+compile-fail	derives/clone-debug-dead-code-in-the-same-struct.rs
 compile-fail	derives/clone-debug-dead-code.rs
 check-pass	derives/clone-include-gat-hrtb.rs
 run-pass	derives/debug/derive-Debug-enum-variants.rs
@@ -4659,6 +4661,7 @@ compile-fail	imports/issue-55457.rs
 compile-fail	imports/issue-55884-1.rs
 check-pass	imports/issue-56263.rs
 compile-fail	imports/issue-57015.rs
+compile-fail	imports/issue-57539.rs
 check-pass	imports/issue-62767.rs
 check-pass	imports/issue-68103.rs
 compile-fail	imports/issue-81413.rs
@@ -4707,6 +4710,8 @@ check-pass	imports/unused-import-issue-157420.rs
 compile-fail	imports/unused-import-issue-163294.rs
 compile-fail	imports/unused-import-issue-87973.rs
 compile-fail	imports/unused-imports-in-test-module.rs
+compile-fail	imports/unused-macro-use.rs
+compile-fail	imports/unused.rs
 run-pass	imports/use-declaration-no-path-segment-prefix.rs
 run-pass	imports/use-mod.rs
 compile-fail	include-macros/mismatched-types.rs
@@ -5251,6 +5256,7 @@ compile-fail	lint/dead-code/newline-span.rs
 check-pass	lint/dead-code/no-dead-code-for-static-trait-impl.rs
 check-pass	lint/dead-code/not-lint-adt-appeared-in-pattern-issue-120770.rs
 check-pass	lint/dead-code/offset-of-correct-param-env.rs
+compile-fail	lint/dead-code/offset-of.rs
 check-pass	lint/dead-code/self-assign.rs
 check-pass	lint/dead-code/struct-used-as-pattern-issue-56750.rs
 check-pass	lint/dead-code/trait-impl.rs
@@ -5361,6 +5367,7 @@ compile-fail	lint/lint-attr-non-item-node.rs
 compile-fail	lint/lint-change-warnings.rs
 check-pass	lint/lint-const-item-mutation.rs
 compile-fail	lint/lint-deref-nullptr.rs
+compile-fail	lint/lint-directives-on-use-items-issue-10534.rs
 check-pass	lint/lint-double-negations-macro.rs
 check-pass	lint/lint-double-negations.rs
 run-pass	lint/lint-expr-stmt-attrs-for-early-lints.rs
@@ -5402,6 +5409,7 @@ compile-fail	lint/lint-nonstandard-style-unicode-2.rs
 compile-fail	lint/lint-nonstandard-style-unicode-3.rs
 compile-fail	lint/lint-overflowing-int-136675.rs
 check-pass	lint/lint-pub-unreachable-for-nested-glob.rs
+compile-fail	lint/lint-qualification.rs
 compile-fail	lint/lint-range-endpoint-overflow.rs
 check-pass	lint/lint-raw-borrows-via-references.rs
 compile-fail	lint/lint-removed-allow.rs
@@ -8395,6 +8403,7 @@ compile-fail	resolve/issue-103474.rs
 compile-fail	resolve/issue-104700-inner_scope.rs
 compile-fail	resolve/issue-105069.rs
 compile-fail	resolve/issue-107563-ambiguous-glob-reexports.rs
+compile-fail	resolve/issue-108529.rs
 compile-fail	resolve/issue-109250.rs
 compile-fail	resolve/issue-111312.rs
 compile-fail	resolve/issue-111727.rs
@@ -8467,9 +8476,11 @@ check-pass	resolve/non-macro-attrs-accepted.rs
 compile-fail	resolve/nonexistent-macro.rs
 compile-fail	resolve/outer-generic-in-trait-method.rs
 compile-fail	resolve/parse_error.rs
+compile-fail	resolve/path-suggestion-duplicated-crate-keyword.rs
 compile-fail	resolve/privacy-enum-ctor.rs
 compile-fail	resolve/private-constructor-self-issue-147343.rs
 compile-fail	resolve/pub-in-path-153848.rs
+compile-fail	resolve/raw-ident-in-path.rs
 run-pass	resolve/reference-clone-nonclone-11820.rs
 compile-fail	resolve/regression-struct-called-as-function-148919.rs
 compile-fail	resolve/resolve-assoc-suggestions.rs
@@ -8528,6 +8539,7 @@ compile-fail	resolve/unresolved-module-error-33293.rs
 compile-fail	resolve/unresolved-segments-visibility.rs
 compile-fail	resolve/unresolved_static_type_field.rs
 check-pass	resolve/unused-macro-import.rs
+compile-fail	resolve/unused-qualifications-suggestion.rs
 compile-fail	resolve/use-self-in-inner-fn.rs
 check-pass	resolve/use-shadowing-14082.rs
 compile-fail	resolve/use_suggestion.rs
@@ -8716,6 +8728,7 @@ compile-fail	rust-2018/edition-lint-nested-empty-paths.rs
 compile-fail	rust-2018/edition-lint-nested-paths.rs
 check-pass	rust-2018/issue-51008-1.rs
 check-pass	rust-2018/issue-51008.rs
+compile-fail	rust-2018/issue-52202-use-suggestions.rs
 compile-fail	rust-2018/issue-54006.rs
 check-pass	rust-2018/try-ident.rs
 check-pass	rust-2018/try-macro.rs
@@ -10266,6 +10279,8 @@ compile-fail	type-alias/dummy-binder-102964.rs
 compile-fail	type-alias/dyn-trait-type-alias-return-type.rs
 check-pass	type-alias/issue-14933.rs
 check-pass	type-alias/issue-37515.rs
+compile-fail	type-alias/issue-62263-self-in-atb.rs
+compile-fail	type-alias/issue-62305-self-assoc-ty.rs
 compile-fail	type-alias/issue-62364-self-ty-arg.rs
 compile-fail	type-alias/missing-associated-type-in-trait-object-22434.rs
 run-pass	type-alias/static-method-type-alias-11047.rs
@@ -10505,6 +10520,7 @@ compile-fail	typeck/remove-semi-but-confused-char.rs
 compile-fail	typeck/return-expression-invalid-callee.rs
 compile-fail	typeck/return-unsized-coercion.rs
 compile-fail	typeck/return_type_containing_closure.rs
+compile-fail	typeck/self-constructor-type-args-not-allowed-57924.rs
 compile-fail	typeck/self-constructor-type-error-56199.rs
 compile-fail	typeck/self-param-in-fn-item-cast-to-fn-trait.rs
 compile-fail	typeck/slow-lhs-suggestion.rs
@@ -10689,6 +10705,7 @@ compile-fail	union/unresolved-field-isnt-copy.rs
 compile-fail	unop/unop-move-semantics.rs
 compile-fail	unop/unop-neg-bool.rs
 compile-fail	unresolved/unresolved-asterisk-imports.rs
+compile-fail	unresolved/unresolved-candidates.rs
 compile-fail	unresolved/unresolved-extern-mod-suggestion.rs
 compile-fail	unresolved/unresolved-import-recovery.rs
 compile-fail	unresolved/unresolved-import.rs
