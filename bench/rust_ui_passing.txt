@@ -1700,6 +1700,7 @@ compile-fail	closures/closure-wrong-kind.rs
 compile-fail	closures/closure_cap_coerce_many_fail.rs
 check-pass	closures/closure_no_cap_coerce_many_check_pass.rs
 run-pass	closures/closure_no_cap_coerce_many_run_pass.rs
+compile-fail	closures/closure_no_cap_coerce_many_unsafe_0.rs
 run-pass	closures/closure_no_cap_coerce_many_unsafe_1.rs
 check-pass	closures/closure_promotion.rs
 check-pass	closures/closure_requires_expectation.rs
@@ -8839,6 +8840,7 @@ compile-fail	span/issue28498-reject-lifetime-param.rs
 compile-fail	span/issue28498-reject-passed-to-fn.rs
 compile-fail	span/issue28498-reject-trait-bound.rs
 check-pass	span/let-offset-of.rs
+compile-fail	span/lint-unused-unsafe.rs
 check-pass	span/macro-span-replacement.rs
 compile-fail	span/macro-ty-params.rs
 compile-fail	span/missing-unit-argument.rs
@@ -10583,12 +10585,15 @@ compile-fail	unsafe/foreign-unsafe-fn-called.rs
 compile-fail	unsafe/issue-115348-false-positive-warning-of-unnecessary-unsafe.rs
 compile-fail	unsafe/issue-3080.rs
 compile-fail	unsafe/issue-45087-unreachable-unsafe.rs
+compile-fail	unsafe/issue-45107-unnecessary-unsafe-in-closure.rs
 compile-fail	unsafe/issue-47412.rs
 check-pass	unsafe/issue-85435-unsafe-op-in-let-under-unsafe-under-closure.rs
 check-pass	unsafe/issue-87414-query-cycle.rs
 build-pass	unsafe/maybe-uninit-zero-sized-types.rs
 run-pass	unsafe/new-unsafe-pointers.rs
+check-pass	unsafe/place-expr-safe.rs
 compile-fail	unsafe/raw-pointer-field-access-error.rs
+compile-fail	unsafe/unsafe-around-compiler-generated-unsafe.rs
 compile-fail	unsafe/unsafe-block-without-braces.rs
 compile-fail	unsafe/unsafe-const-fn.rs
 compile-fail	unsafe/unsafe-fn-assign-deref-ptr.rs
@@ -10598,12 +10603,14 @@ run-pass	unsafe/unsafe-fn-called-from-unsafe-blk.rs
 run-pass	unsafe/unsafe-fn-called-from-unsafe-fn.rs
 compile-fail	unsafe/unsafe-fn-called-through-ref.rs
 compile-fail	unsafe/unsafe-fn-deref-ptr.rs
+compile-fail	unsafe/unsafe-fn-used-as-value.rs
 compile-fail	unsafe/unsafe-not-inherited.rs
 run-pass	unsafe/unsafe-pointer-assignability.rs
 compile-fail	unsafe/unsafe-subtyping.rs
 compile-fail	unsafe/unsafe-trait-impl.rs
 check-pass	unsafe/unsafe_op_in_unsafe_fn/edition_2024_default.rs
 compile-fail	unsafe/unsafe_op_in_unsafe_fn/rfc-2585-unsafe_op_in_unsafe_fn.rs
+compile-fail	unsafe/unused-unsafe-in-nested-fn-lint.rs
 compile-fail	unsized-locals/align.rs
 compile-fail	unsized-locals/by-value-trait-dyn-compatibility-rpass.rs
 compile-fail	unsized-locals/by-value-trait-dyn-compatibility.rs
