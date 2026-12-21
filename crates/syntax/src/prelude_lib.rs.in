@@ -6831,13 +6831,13 @@ impl Formatter {
         __exr_dbg_begin::<()>(self, name, 1);
         DebugTuple { f: self as *mut Formatter, n: 0, kind: 1 }
     }
-    pub fn debug_list(&mut self) -> DebugTuple {
+    pub fn debug_list(&mut self) -> DebugList {
         __exr_dbg_begin::<()>(self, "", 2);
-        DebugTuple { f: self as *mut Formatter, n: 0, kind: 2 }
+        DebugList { __dl: DebugTuple { f: self as *mut Formatter, n: 0, kind: 2 } }
     }
-    pub fn debug_set(&mut self) -> DebugTuple {
+    pub fn debug_set(&mut self) -> DebugSet {
         __exr_dbg_begin::<()>(self, "", 3);
-        DebugTuple { f: self as *mut Formatter, n: 0, kind: 3 }
+        DebugSet { __ds: DebugTuple { f: self as *mut Formatter, n: 0, kind: 3 } }
     }
     pub fn debug_map(&mut self) -> DebugMap {
         __exr_dbg_begin::<()>(self, "", 3);
@@ -9096,6 +9096,10 @@ pub trait Seek {
     }
     fn stream_position(&mut self) -> Result<u64, IoError> {
         self.seek(SeekFrom::Current(0))
+    }
+    fn seek_relative(&mut self, offset: i64) -> Result<(), IoError> {
+        self.seek(SeekFrom::Current(offset))?;
+        Ok(())
     }
 }
 
@@ -31917,6 +31921,29 @@ pub trait MetadataExt {
     fn size(&self) -> u64;
     fn blksize(&self) -> u64;
     fn blocks(&self) -> u64;
+    fn atime(&self) -> i64;
+    fn atime_nsec(&self) -> i64;
+    fn mtime(&self) -> i64;
+    fn mtime_nsec(&self) -> i64;
+    fn ctime(&self) -> i64;
+    fn ctime_nsec(&self) -> i64;
+    // (std::os::linux::fs::MetadataExt's, the same trait here: its st_ fields)
+    fn st_dev(&self) -> u64;
+    fn st_ino(&self) -> u64;
+    fn st_mode(&self) -> u32;
+    fn st_nlink(&self) -> u64;
+    fn st_uid(&self) -> u32;
+    fn st_gid(&self) -> u32;
+    fn st_rdev(&self) -> u64;
+    fn st_size(&self) -> u64;
+    fn st_atime(&self) -> i64;
+    fn st_atime_nsec(&self) -> i64;
+    fn st_mtime(&self) -> i64;
+    fn st_mtime_nsec(&self) -> i64;
+    fn st_ctime(&self) -> i64;
+    fn st_ctime_nsec(&self) -> i64;
+    fn st_blksize(&self) -> u64;
+    fn st_blocks(&self) -> u64;
 }
 impl MetadataExt for Metadata {
     fn dev(&self) -> u64 {
@@ -31947,6 +31974,72 @@ impl MetadataExt for Metadata {
         self.__md[7]
     }
     fn blocks(&self) -> u64 {
+        self.__md[8]
+    }
+    fn atime(&self) -> i64 {
+        self.__md[9] as i64
+    }
+    fn atime_nsec(&self) -> i64 {
+        self.__md[10] as i64
+    }
+    fn mtime(&self) -> i64 {
+        self.__md[11] as i64
+    }
+    fn mtime_nsec(&self) -> i64 {
+        self.__md[12] as i64
+    }
+    fn ctime(&self) -> i64 {
+        self.__md[13] as i64
+    }
+    fn ctime_nsec(&self) -> i64 {
+        self.__md[14] as i64
+    }
+    fn st_dev(&self) -> u64 {
+        self.__md[0]
+    }
+    fn st_ino(&self) -> u64 {
+        self.__md[1]
+    }
+    fn st_mode(&self) -> u32 {
+        self.__md[3] as u32
+    }
+    fn st_nlink(&self) -> u64 {
+        self.__md[2]
+    }
+    fn st_uid(&self) -> u32 {
+        (self.__md[3] >> 32) as u32
+    }
+    fn st_gid(&self) -> u32 {
+        self.__md[4] as u32
+    }
+    fn st_rdev(&self) -> u64 {
+        self.__md[5]
+    }
+    fn st_size(&self) -> u64 {
+        self.__md[6]
+    }
+    fn st_atime(&self) -> i64 {
+        self.__md[9] as i64
+    }
+    fn st_atime_nsec(&self) -> i64 {
+        self.__md[10] as i64
+    }
+    fn st_mtime(&self) -> i64 {
+        self.__md[11] as i64
+    }
+    fn st_mtime_nsec(&self) -> i64 {
+        self.__md[12] as i64
+    }
+    fn st_ctime(&self) -> i64 {
+        self.__md[13] as i64
+    }
+    fn st_ctime_nsec(&self) -> i64 {
+        self.__md[14] as i64
+    }
+    fn st_blksize(&self) -> u64 {
+        self.__md[7]
+    }
+    fn st_blocks(&self) -> u64 {
         self.__md[8]
     }
 }
@@ -34522,5 +34615,2222 @@ impl SocketAddr {
                 *self = SocketAddr::new(ip, port);
             }
         }
+    }
+}
+
+// (std::fmt::NumBuffer: the bytes an integer's `format_into` writes its decimal digits into)
+pub struct NumBuffer<T> {
+    __nb_buf: [u8; 40],
+    __nb_t: PhantomData<T>,
+}
+
+impl<T> NumBuffer<T> {
+    pub const fn new() -> NumBuffer<T> {
+        NumBuffer { __nb_buf: [0; 40], __nb_t: PhantomData }
+    }
+}
+
+// (the digits of `s` at the buffer's end, as std's format_into leaves them)
+fn __exr_num_buffer_put<'a, T>(buf: &'a mut NumBuffer<T>, s: &str) -> &'a str {
+    let b = s.as_bytes();
+    let at = 40 - b.len();
+    let mut i = 0;
+    while i < b.len() {
+        buf.__nb_buf[at + i] = b[i];
+        i += 1;
+    }
+    unsafe { core::str::from_utf8_unchecked(&buf.__nb_buf[at..]) }
+}
+
+// (std::ops::ControlFlow's Result views)
+impl<B, C> ControlFlow<B, C> {
+    pub fn break_ok(self) -> Result<B, C> {
+        match self {
+            ControlFlow::Break(b) => Ok(b),
+            ControlFlow::Continue(c) => Err(c),
+        }
+    }
+    pub fn continue_ok(self) -> Result<C, B> {
+        match self {
+            ControlFlow::Continue(c) => Ok(c),
+            ControlFlow::Break(b) => Err(b),
+        }
+    }
+}
+
+impl<Idx> RangeInclusive<Idx> {
+    pub fn into_inner(self) -> (Idx, Idx) {
+        (self.start, self.end)
+    }
+}
+
+impl Layout {
+    pub const fn dangling_ptr(&self) -> NonNull<u8> {
+        unsafe { NonNull::new_unchecked(self.__l_align as *mut u8) }
+    }
+    pub fn repeat(&self, n: usize) -> Result<(Layout, usize), LayoutError> {
+        let padded = self.pad_to_align();
+        let stride = padded.size();
+        match stride.checked_mul(n) {
+            Some(size) => match Layout::from_size_align(size, self.align()) {
+                Ok(l) => Ok((l, stride)),
+                Err(e) => Err(e),
+            },
+            None => Err(LayoutError),
+        }
+    }
+    pub fn repeat_packed(&self, n: usize) -> Result<Layout, LayoutError> {
+        match self.size().checked_mul(n) {
+            Some(size) => Layout::from_size_align(size, self.align()),
+            None => Err(LayoutError),
+        }
+    }
+    pub fn extend_packed(&self, next: Layout) -> Result<Layout, LayoutError> {
+        match self.size().checked_add(next.size()) {
+            Some(size) => Layout::from_size_align(size, self.align()),
+            None => Err(LayoutError),
+        }
+    }
+}
+
+impl FromUtf8Error {
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+    pub fn into_utf8_lossy(self) -> String {
+        String::__from_utf8_lossy_owned(&self.bytes)
+    }
+}
+
+impl String {
+    pub fn from_utf8_lossy_owned(v: Vec<u8>) -> String {
+        String::__from_utf8_lossy_owned(&v)
+    }
+    pub fn extend_from_within<R: RangeBounds<usize>>(&mut self, src: R) {
+        let start = match src.start_bound() {
+            Bound::Included(&s) => s,
+            Bound::Excluded(&s) => s + 1,
+            Bound::Unbounded => 0,
+        };
+        let end = match src.end_bound() {
+            Bound::Included(&e) => e + 1,
+            Bound::Excluded(&e) => e,
+            Bound::Unbounded => self.len(),
+        };
+        assert!(__exr_str_boundary(self.as_str(), start));
+        assert!(__exr_str_boundary(self.as_str(), end));
+        let part = String::from(&self[start..end]);
+        self.push_str(&part);
+    }
+    pub fn from_utf16le(v: &[u8]) -> Result<String, FromUtf16Error> {
+        if v.len() % 2 != 0 {
+            return String::from_utf16(&[0xd800]);
+        }
+        let mut units: Vec<u16> = Vec::with_capacity(v.len() / 2);
+        let mut i = 0;
+        while i < v.len() {
+            units.push(u16::from_le_bytes([v[i], v[i + 1]]));
+            i += 2;
+        }
+        String::from_utf16(&units)
+    }
+    pub fn from_utf16be(v: &[u8]) -> Result<String, FromUtf16Error> {
+        if v.len() % 2 != 0 {
+            return String::from_utf16(&[0xd800]);
+        }
+        let mut units: Vec<u16> = Vec::with_capacity(v.len() / 2);
+        let mut i = 0;
+        while i < v.len() {
+            units.push(u16::from_be_bytes([v[i], v[i + 1]]));
+            i += 2;
+        }
+        String::from_utf16(&units)
+    }
+    pub fn from_utf16le_lossy(v: &[u8]) -> String {
+        let mut units: Vec<u16> = Vec::with_capacity(v.len() / 2);
+        let mut i = 0;
+        while i + 1 < v.len() {
+            units.push(u16::from_le_bytes([v[i], v[i + 1]]));
+            i += 2;
+        }
+        let mut s = String::from_utf16_lossy(&units);
+        if v.len() % 2 != 0 {
+            s.push('\u{FFFD}');
+        }
+        s
+    }
+    pub fn from_utf16be_lossy(v: &[u8]) -> String {
+        let mut units: Vec<u16> = Vec::with_capacity(v.len() / 2);
+        let mut i = 0;
+        while i + 1 < v.len() {
+            units.push(u16::from_be_bytes([v[i], v[i + 1]]));
+            i += 2;
+        }
+        let mut s = String::from_utf16_lossy(&units);
+        if v.len() % 2 != 0 {
+            s.push('\u{FFFD}');
+        }
+        s
+    }
+}
+
+// (str's methods std has that zustc does not build in)
+impl str {
+    pub fn trim_prefix<P: __StrTrimPattern>(&self, prefix: P) -> &str {
+        match prefix.__strip_prefix_of(self) {
+            Some(rest) => rest,
+            None => self,
+        }
+    }
+    pub fn trim_suffix<P: __StrTrimPattern>(&self, suffix: P) -> &str {
+        match suffix.__strip_suffix_of(self) {
+            Some(rest) => rest,
+            None => self,
+        }
+    }
+    pub fn strip_circumfix<P: __StrTrimPattern, S: __StrTrimPattern>(&self, prefix: P, suffix: S) -> Option<&str> {
+        match prefix.__strip_prefix_of(self) {
+            Some(rest) => suffix.__strip_suffix_of(rest),
+            None => None,
+        }
+    }
+    pub fn substr_range(&self, substr: &str) -> Option<Range<usize>> {
+        let start = self.as_ptr() as usize;
+        let at = substr.as_ptr() as usize;
+        if at < start || at + substr.len() > start + self.len() {
+            return None;
+        }
+        Some((at - start)..(at - start + substr.len()))
+    }
+    pub fn get_mut<R: __StrRange>(&mut self, r: R) -> Option<&mut str> {
+        let (start, end) = r.__str_bounds(self.len());
+        if start > end || end > self.len() || !__exr_str_boundary(self, start) || !__exr_str_boundary(self, end) {
+            return None;
+        }
+        unsafe { Some(&mut *(core::slice::from_raw_parts_mut(self.as_mut_ptr().add(start), end - start) as *mut [u8] as *mut str)) }
+    }
+    pub fn split_at_mut(&mut self, mid: usize) -> (&mut str, &mut str) {
+        match self.split_at_mut_checked(mid) {
+            Some(parts) => parts,
+            None => panic!("failed to slice string"),
+        }
+    }
+    pub fn split_at_mut_checked(&mut self, mid: usize) -> Option<(&mut str, &mut str)> {
+        if !__exr_str_boundary(self, mid) {
+            return None;
+        }
+        let len = self.len();
+        let p = self.as_mut_ptr();
+        unsafe {
+            Some((
+                &mut *(core::slice::from_raw_parts_mut(p, mid) as *mut [u8] as *mut str),
+                &mut *(core::slice::from_raw_parts_mut(p.add(mid), len - mid) as *mut [u8] as *mut str),
+            ))
+        }
+    }
+    pub fn escape_unicode(&self) -> IntoIter<char> {
+        let mut out: Vec<char> = Vec::new();
+        for c in self.chars() {
+            for e in c.escape_unicode() {
+                out.push(e);
+            }
+        }
+        IntoIter { v: out, i: 0 }
+    }
+    pub fn rmatches<P: __StrTrimPattern>(&self, pat: P) -> IntoIter<&str> {
+        let mut v: Vec<&str> = Vec::new();
+        let mut rest = self;
+        while let Some((at, len)) = pat.__find_last_in(rest) {
+            v.push(&rest[at..at + len]);
+            rest = &rest[..at];
+        }
+        IntoIter { v, i: 0 }
+    }
+    pub fn rmatch_indices<P: __StrTrimPattern>(&self, pat: P) -> IntoIter<(usize, &str)> {
+        let mut v: Vec<(usize, &str)> = Vec::new();
+        let mut rest = self;
+        while let Some((at, len)) = pat.__find_last_in(rest) {
+            v.push((at, &self[at..at + len]));
+            rest = &rest[..at];
+        }
+        IntoIter { v, i: 0 }
+    }
+    pub fn rsplit_terminator<P: __StrTrimPattern>(&self, pat: P) -> IntoIter<&str> {
+        let mut v: Vec<&str> = Vec::new();
+        let mut rest = self;
+        let mut first = true;
+        loop {
+            match pat.__find_last_in(rest) {
+                Some((at, len)) => {
+                    let piece = &rest[at + len..];
+                    if !(first && piece.is_empty()) {
+                        v.push(piece);
+                    }
+                    rest = &rest[..at];
+                }
+                None => {
+                    if !(first && rest.is_empty()) {
+                        v.push(rest);
+                    }
+                    break;
+                }
+            }
+            first = false;
+        }
+        IntoIter { v, i: 0 }
+    }
+}
+
+// (whether i is at a char's start in s, or at its end: the &mut str methods' check, without str's own helper)
+fn __exr_str_boundary(s: &str, i: usize) -> bool {
+    i == 0 || i == s.len() || (i < s.len() && (s.as_bytes()[i] as i8) >= -64)
+}
+
+// (the patterns of trim_prefix and the like: a char, a &str, a char slice / array or a char predicate)
+pub trait __StrTrimPattern {
+    fn __strip_prefix_of<'a>(&self, s: &'a str) -> Option<&'a str>;
+    fn __strip_suffix_of<'a>(&self, s: &'a str) -> Option<&'a str>;
+    fn __find_last_in(&self, s: &str) -> Option<(usize, usize)>;
+}
+impl __StrTrimPattern for char {
+    fn __strip_prefix_of<'a>(&self, s: &'a str) -> Option<&'a str> {
+        s.strip_prefix(*self)
+    }
+    fn __strip_suffix_of<'a>(&self, s: &'a str) -> Option<&'a str> {
+        s.strip_suffix(*self)
+    }
+    fn __find_last_in(&self, s: &str) -> Option<(usize, usize)> {
+        match s.rfind(*self) {
+            Some(at) => Some((at, self.len_utf8())),
+            None => None,
+        }
+    }
+}
+impl<'b> __StrTrimPattern for &'b str {
+    fn __strip_prefix_of<'a>(&self, s: &'a str) -> Option<&'a str> {
+        s.strip_prefix(*self)
+    }
+    fn __strip_suffix_of<'a>(&self, s: &'a str) -> Option<&'a str> {
+        s.strip_suffix(*self)
+    }
+    fn __find_last_in(&self, s: &str) -> Option<(usize, usize)> {
+        match s.rfind(*self) {
+            Some(at) => Some((at, self.len())),
+            None => None,
+        }
+    }
+}
+impl<'b> __StrTrimPattern for &'b String {
+    fn __strip_prefix_of<'a>(&self, s: &'a str) -> Option<&'a str> {
+        s.strip_prefix(self.as_str())
+    }
+    fn __strip_suffix_of<'a>(&self, s: &'a str) -> Option<&'a str> {
+        s.strip_suffix(self.as_str())
+    }
+    fn __find_last_in(&self, s: &str) -> Option<(usize, usize)> {
+        match s.rfind(self.as_str()) {
+            Some(at) => Some((at, self.len())),
+            None => None,
+        }
+    }
+}
+
+// (the ranges `str::get_mut` takes)
+pub trait __StrRange {
+    fn __str_bounds(&self, len: usize) -> (usize, usize);
+}
+impl __StrRange for Range<usize> {
+    fn __str_bounds(&self, _len: usize) -> (usize, usize) {
+        (self.start, self.end)
+    }
+}
+impl __StrRange for RangeInclusive<usize> {
+    fn __str_bounds(&self, _len: usize) -> (usize, usize) {
+        (self.start, self.end + 1)
+    }
+}
+impl __StrRange for RangeFrom<usize> {
+    fn __str_bounds(&self, len: usize) -> (usize, usize) {
+        (self.start, len)
+    }
+}
+impl __StrRange for RangeTo<usize> {
+    fn __str_bounds(&self, _len: usize) -> (usize, usize) {
+        (0, self.end)
+    }
+}
+impl __StrRange for RangeToInclusive<usize> {
+    fn __str_bounds(&self, _len: usize) -> (usize, usize) {
+        (0, self.end + 1)
+    }
+}
+impl __StrRange for RangeFull {
+    fn __str_bounds(&self, len: usize) -> (usize, usize) {
+        (0, len)
+    }
+}
+
+// `str::from_utf8_mut(v)`: the bytes, checked, as a mutable str
+pub fn __core_from_utf8_mut(v: &mut [u8]) -> Result<&mut str, Utf8Error> {
+    match core::str::from_utf8(v) {
+        Ok(_) => Ok(unsafe { &mut *(v as *mut [u8] as *mut str) }),
+        Err(e) => Err(e),
+    }
+}
+
+// `str::from_boxed_utf8_unchecked(b)`
+pub unsafe fn __core_from_boxed_utf8_unchecked(v: Box<[u8]>) -> Box<str> {
+    let s = unsafe { String::from_utf8_unchecked(v.into_vec()) };
+    s.into_boxed_str()
+}
+
+impl CharIndices {
+    pub fn offset(&self) -> usize {
+        self.i
+    }
+}
+
+// (std::any::type_name_of_val)
+pub fn __core_type_name_of_val<T: ?Sized>(_val: &T) -> &'static str {
+    core::any::type_name::<T>()
+}
+
+// (std::hint's)
+pub fn __core_cold_path() {}
+pub fn __core_select_unpredictable<T>(condition: bool, true_val: T, false_val: T) -> T {
+    if condition { true_val } else { false_val }
+}
+
+// (std::ptr::addr_eq / ptr::hash: the addresses alone)
+pub fn __core_addr_eq<T: ?Sized, U: ?Sized>(p: *const T, q: *const U) -> bool {
+    (p as *const u8) as usize == (q as *const u8) as usize
+}
+pub fn __core_hash<T: ?Sized, S: Hasher>(hashee: *const T, into: &mut S) {
+    into.write_usize((hashee as *const u8) as usize);
+}
+
+// (std::mem::DropGuard: a value with a closure that runs on it when the guard is dropped)
+pub struct DropGuard<T, F: FnOnce(T)> {
+    __dg_inner: ManuallyDrop<T>,
+    __dg_f: ManuallyDrop<F>,
+}
+
+impl<T, F: FnOnce(T)> DropGuard<T, F> {
+    pub const fn new(inner: T, f: F) -> DropGuard<T, F> {
+        DropGuard { __dg_inner: ManuallyDrop::new(inner), __dg_f: ManuallyDrop::new(f) }
+    }
+    pub fn dismiss(guard: DropGuard<T, F>) -> T {
+        let mut guard = ManuallyDrop::new(guard);
+        unsafe {
+            let f = ManuallyDrop::take(&mut guard.__dg_f);
+            drop(f);
+            ManuallyDrop::take(&mut guard.__dg_inner)
+        }
+    }
+}
+
+impl<T, F: FnOnce(T)> Deref for DropGuard<T, F> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &*self.__dg_inner
+    }
+}
+
+impl<T, F: FnOnce(T)> DerefMut for DropGuard<T, F> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut *self.__dg_inner
+    }
+}
+
+impl<T, F: FnOnce(T)> Drop for DropGuard<T, F> {
+    fn drop(&mut self) {
+        unsafe {
+            let inner = ManuallyDrop::take(&mut self.__dg_inner);
+            let f = ManuallyDrop::take(&mut self.__dg_f);
+            f(inner);
+        }
+    }
+}
+
+impl<T: ?Sized> RefCell<T> {
+    pub unsafe fn try_borrow_unguarded(&self) -> Result<&T, BorrowError> {
+        match self.try_borrow_mut() {
+            Ok(g) => {
+                drop(g);
+                Ok(unsafe { &*self.as_ptr() })
+            }
+            Err(_) => match self.try_borrow() {
+                Ok(g) => {
+                    drop(g);
+                    Ok(unsafe { &*self.as_ptr() })
+                }
+                Err(e) => Err(e),
+            },
+        }
+    }
+}
+
+impl<'a> Location<'a> {
+    pub fn file_as_c_str(&self) -> &'a CStr {
+        // (the file's name with a NUL after it, kept for the program's run)
+        let mut v: Vec<u8> = Vec::with_capacity(self.file.len() + 1);
+        v.__extend_copy(self.file.as_bytes());
+        v.push(0);
+        let leaked: &'static [u8] = v.leak();
+        unsafe { CStr::from_bytes_with_nul_unchecked(leaked) }
+    }
+}
+
+impl<'a> PanicHookInfo<'a> {
+    pub fn payload_as_str(&self) -> Option<&str> {
+        if let Some(s) = self.payload.downcast_ref::<&'static str>() {
+            Some(*s)
+        } else if let Some(s) = self.payload.downcast_ref::<String>() {
+            Some(s.as_str())
+        } else {
+            None
+        }
+    }
+}
+
+// (std::env's)
+pub struct Vars {
+    __vs_inner: IntoIter<(String, String)>,
+}
+
+impl Iterator for Vars {
+    type Item = (String, String);
+    fn next(&mut self) -> Option<(String, String)> {
+        self.__vs_inner.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.__vs_inner.size_hint()
+    }
+}
+
+impl Debug for Vars {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x56ars").finish_non_exhaustive()
+    }
+}
+
+// `env::vars()`: the environment's pairs (std panics on one that is not Unicode; the prelude's are as read)
+pub fn __core_vars() -> Vars {
+    Vars { __vs_inner: __vrsos() }
+}
+
+// `env::home_dir()`: $HOME
+pub fn __core_home_dir() -> Option<PathBuf> {
+    match __exr_env_var_os("HOME") {
+        Some(h) if !h.is_empty() => Some(PathBuf { s: h }),
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+pub struct JoinPathsError {
+    __jp: (),
+}
+
+impl Display for JoinPathsError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_fmt_str::<()>(f, "path segment contains separator `:`")
+    }
+}
+
+impl Error for JoinPathsError {}
+
+// `env::join_paths(paths)`: the paths with `:` between them
+pub fn __core_join_paths<I: IntoIterator>(paths: I) -> Result<OsString, JoinPathsError>
+where
+    I::Item: __AsPathStr,
+{
+    let mut out = String::new();
+    let mut first = true;
+    for p in paths {
+        let s = p.__as_path_str();
+        if s.contains(':') {
+            return Err(JoinPathsError { __jp: () });
+        }
+        if !first {
+            out.push(':');
+        }
+        out.push_str(s);
+        first = false;
+    }
+    Ok(out)
+}
+
+// `fs::exists(p)`: whether the path names something, an error for one that cannot be looked at
+pub fn __core_exists<P: __AsPathStr>(path: P) -> Result<bool, IoError> {
+    path.__as_path_str().try_exists()
+}
+
+// `path::absolute(p)`: the path made absolute against the current directory, without resolving `..` or symlinks
+pub fn __core_absolute<P: __AsPathStr>(path: P) -> Result<PathBuf, IoError> {
+    let p = path.__as_path_str();
+    if p.is_empty() {
+        return Err(IoError::new(ErrorKind::InvalidInput, "cannot make an empty path absolute"));
+    }
+    let mut out = if p.starts_with('/') { PathBuf::from("/") } else { __core_current_dir()? };
+    if p.starts_with("//") && !p.starts_with("///") {
+        out = PathBuf::from("//");
+    }
+    for part in p.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        out.push(part);
+    }
+    if p.ends_with('/') && !out.s.ends_with('/') {
+        out.s.push('/');
+    }
+    Ok(out)
+}
+
+impl PathBuf {
+    pub fn add_extension<S: __AsPathStr>(&mut self, extension: S) -> bool {
+        let e = extension.__as_path_str();
+        match self.s.as_str().file_name() {
+            Some(name) if !name.is_empty() => {}
+            _ => return false,
+        }
+        if e.is_empty() {
+            return true;
+        }
+        while self.s.len() > 1 && self.s.ends_with('/') {
+            self.s.pop();
+        }
+        self.s.push('.');
+        self.s.push_str(e);
+        true
+    }
+    pub fn into_string(self) -> Result<String, OsString> {
+        Ok(self.s)
+    }
+    pub fn as_mut_os_string(&mut self) -> &mut OsString {
+        &mut self.s
+    }
+}
+
+// (Path's methods past __PathExt's: Path is a str)
+pub trait __PathExt2 {
+    fn has_root(&self) -> bool;
+    fn is_symlink(&self) -> bool;
+    fn read_link(&self) -> Result<PathBuf, IoError>;
+    fn symlink_metadata(&self) -> Result<Metadata, IoError>;
+    fn file_prefix(&self) -> Option<&str>;
+    fn with_added_extension<S: __AsPathStr>(&self, extension: S) -> PathBuf;
+    fn as_mut_os_str(&mut self) -> &mut str;
+}
+
+impl __PathExt2 for str {
+    fn has_root(&self) -> bool {
+        self.starts_with('/')
+    }
+    fn is_symlink(&self) -> bool {
+        match __core_symlink_metadata(self) {
+            Ok(m) => m.file_type().is_symlink(),
+            Err(_) => false,
+        }
+    }
+    fn read_link(&self) -> Result<PathBuf, IoError> {
+        __exr_fs_read_link(self)
+    }
+    fn symlink_metadata(&self) -> Result<Metadata, IoError> {
+        __core_symlink_metadata(self)
+    }
+    fn file_prefix(&self) -> Option<&str> {
+        let name = self.file_name()?;
+        if name.starts_with('.') {
+            let rest = &name[1..];
+            return match rest.find('.') {
+                Some(at) => Some(&name[..at + 1]),
+                None => Some(name),
+            };
+        }
+        match name.find('.') {
+            Some(at) => Some(&name[..at]),
+            None => Some(name),
+        }
+    }
+    fn with_added_extension<S: __AsPathStr>(&self, extension: S) -> PathBuf {
+        let mut b = PathBuf { s: String::from(self) };
+        b.add_extension(extension);
+        b
+    }
+    fn as_mut_os_str(&mut self) -> &mut str {
+        self
+    }
+}
+
+impl<'a> Prefix<'a> {
+    pub fn is_verbatim(&self) -> bool {
+        matches!(self, Prefix::Verbatim(_) | Prefix::VerbatimUNC(_, _) | Prefix::VerbatimDisk(_))
+    }
+}
+
+impl Command {
+    pub fn get_envs(&self) -> CommandEnvs<'_> {
+        CommandEnvs { __ce_env: &self.env, __ce_rm: &self.__env_rm, __ce_i: 0 }
+    }
+}
+
+// (what `Command::get_envs` gives: the variables the Command sets, then the ones it removes)
+pub struct CommandEnvs<'a> {
+    __ce_env: &'a [(String, String)],
+    __ce_rm: &'a [String],
+    __ce_i: usize,
+}
+
+impl<'a> Iterator for CommandEnvs<'a> {
+    type Item = (&'a str, Option<&'a str>);
+    fn next(&mut self) -> Option<(&'a str, Option<&'a str>)> {
+        let i = self.__ce_i;
+        if i < self.__ce_env.len() {
+            self.__ce_i += 1;
+            let (k, v) = &self.__ce_env[i];
+            return Some((k.as_str(), Some(v.as_str())));
+        }
+        if i < self.__ce_env.len() + self.__ce_rm.len() {
+            self.__ce_i += 1;
+            return Some((self.__ce_rm[i - self.__ce_env.len()].as_str(), None));
+        }
+        None
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.__ce_env.len() + self.__ce_rm.len() - self.__ce_i;
+        (n, Some(n))
+    }
+}
+
+impl<'a> ExactSizeIterator for CommandEnvs<'a> {}
+
+impl<'a> Debug for CommandEnvs<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_list().entries(self.clone_envs()).finish()
+    }
+}
+
+impl<'a> CommandEnvs<'a> {
+    fn clone_envs(&self) -> CommandEnvs<'a> {
+        CommandEnvs { __ce_env: self.__ce_env, __ce_rm: self.__ce_rm, __ce_i: self.__ce_i }
+    }
+}
+
+// (std::os::unix::fs's and process's free functions)
+unsafe extern "C" {
+    #[link_name = "chown"]
+    fn __exr_chown_c(path: *const u8, uid: u32, gid: u32) -> i32;
+}
+unsafe extern "C" {
+    #[link_name = "lchown"]
+    fn __exr_lchown_c(path: *const u8, uid: u32, gid: u32) -> i32;
+}
+unsafe extern "C" {
+    #[link_name = "fchown"]
+    fn __exr_fchown_c(fd: i32, uid: u32, gid: u32) -> i32;
+}
+unsafe extern "C" {
+    #[link_name = "chroot"]
+    fn __exr_chroot_c(path: *const u8) -> i32;
+}
+unsafe extern "C" {
+    #[link_name = "getppid"]
+    fn __exr_getppid_c() -> i32;
+}
+unsafe extern "C" {
+    #[link_name = "flock"]
+    fn __exr_flock_c(fd: i32, op: i32) -> i32;
+}
+
+fn __exr_own_ids<G>(uid: Option<u32>, gid: Option<u32>) -> (u32, u32) {
+    (match uid { Some(u) => u, None => u32::MAX }, match gid { Some(g) => g, None => u32::MAX })
+}
+
+pub fn __core_chown<P: __AsPathStr>(dir: P, uid: Option<u32>, gid: Option<u32>) -> Result<(), IoError> {
+    let p = dir.__as_path_str().as_bytes();
+    if __exr_has_nul::<()>(p) {
+        return Err(IoError { code: -8, os: false, cx: 0 });
+    }
+    let c = __exr_c_path::<()>(p);
+    let (u, g) = __exr_own_ids::<()>(uid, gid);
+    if unsafe { __exr_chown_c(c.as_ptr(), u, g) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn __core_lchown<P: __AsPathStr>(dir: P, uid: Option<u32>, gid: Option<u32>) -> Result<(), IoError> {
+    let p = dir.__as_path_str().as_bytes();
+    if __exr_has_nul::<()>(p) {
+        return Err(IoError { code: -8, os: false, cx: 0 });
+    }
+    let c = __exr_c_path::<()>(p);
+    let (u, g) = __exr_own_ids::<()>(uid, gid);
+    if unsafe { __exr_lchown_c(c.as_ptr(), u, g) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn __core_fchown<F: AsFd>(fd: F, uid: Option<u32>, gid: Option<u32>) -> Result<(), IoError> {
+    let (u, g) = __exr_own_ids::<()>(uid, gid);
+    if unsafe { __exr_fchown_c(fd.as_fd().__b_fd, u, g) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn __core_chroot<P: __AsPathStr>(dir: P) -> Result<(), IoError> {
+    let p = dir.__as_path_str().as_bytes();
+    if __exr_has_nul::<()>(p) {
+        return Err(IoError { code: -8, os: false, cx: 0 });
+    }
+    let c = __exr_c_path::<()>(p);
+    if unsafe { __exr_chroot_c(c.as_ptr()) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn __core_parent_id() -> u32 {
+    unsafe { __exr_getppid_c() as u32 }
+}
+
+// (std::fs::TryLockError, not sync's: what File::try_lock gives)
+pub enum __FsTryLockError {
+    Error(IoError),
+    WouldBlock,
+}
+
+impl Debug for __FsTryLockError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        match self {
+            __FsTryLockError::Error(e) => f.debug_tuple("\x45rror").field(e).finish(),
+            __FsTryLockError::WouldBlock => __exr_fmt_str::<()>(f, "WouldBlock"),
+        }
+    }
+}
+
+impl Display for __FsTryLockError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        match self {
+            __FsTryLockError::Error(e) => Display::fmt(e, f),
+            __FsTryLockError::WouldBlock => __exr_fmt_str::<()>(f, "try_lock failed because the operation would block"),
+        }
+    }
+}
+
+impl Error for __FsTryLockError {}
+
+impl File {
+    // (flock(2): LOCK_SH 1, LOCK_EX 2, LOCK_NB 4, LOCK_UN 8)
+    pub fn lock(&self) -> Result<(), IoError> {
+        if unsafe { __exr_flock_c(self.__f_fd, 2) } != 0 {
+            return Err(IoError::last_os_error());
+        }
+        Ok(())
+    }
+    pub fn lock_shared(&self) -> Result<(), IoError> {
+        if unsafe { __exr_flock_c(self.__f_fd, 1) } != 0 {
+            return Err(IoError::last_os_error());
+        }
+        Ok(())
+    }
+    pub fn try_lock(&self) -> Result<(), __FsTryLockError> {
+        if unsafe { __exr_flock_c(self.__f_fd, 2 | 4) } != 0 {
+            let e = IoError::last_os_error();
+            if e.raw_os_error() == Some(11) {
+                return Err(__FsTryLockError::WouldBlock);
+            }
+            return Err(__FsTryLockError::Error(e));
+        }
+        Ok(())
+    }
+    pub fn try_lock_shared(&self) -> Result<(), __FsTryLockError> {
+        if unsafe { __exr_flock_c(self.__f_fd, 1 | 4) } != 0 {
+            let e = IoError::last_os_error();
+            if e.raw_os_error() == Some(11) {
+                return Err(__FsTryLockError::WouldBlock);
+            }
+            return Err(__FsTryLockError::Error(e));
+        }
+        Ok(())
+    }
+    pub fn unlock(&self) -> Result<(), IoError> {
+        if unsafe { __exr_flock_c(self.__f_fd, 8) } != 0 {
+            return Err(IoError::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Metadata {
+    // (Linux's stat has no birth time: std's answer without statx)
+    pub fn created(&self) -> Result<SystemTime, IoError> {
+        Err(IoError::new(ErrorKind::Unsupported, "creation time is not available on this platform currently"))
+    }
+}
+
+// std::os::unix::fs::FileTypeExt
+pub trait FileTypeExt {
+    fn is_block_device(&self) -> bool;
+    fn is_char_device(&self) -> bool;
+    fn is_fifo(&self) -> bool;
+    fn is_socket(&self) -> bool;
+}
+impl FileTypeExt for FileType {
+    fn is_block_device(&self) -> bool {
+        self.__ft_mode & 0o170000 == 0o060000
+    }
+    fn is_char_device(&self) -> bool {
+        self.__ft_mode & 0o170000 == 0o020000
+    }
+    fn is_fifo(&self) -> bool {
+        self.__ft_mode & 0o170000 == 0o010000
+    }
+    fn is_socket(&self) -> bool {
+        self.__ft_mode & 0o170000 == 0o140000
+    }
+}
+
+// std::os::unix::fs::FileExt (pread / pwrite)
+unsafe extern "C" {
+    #[link_name = "pread"]
+    fn __exr_pread_c(fd: i32, buf: *mut u8, count: usize, offset: i64) -> isize;
+}
+unsafe extern "C" {
+    #[link_name = "pwrite"]
+    fn __exr_pwrite_c(fd: i32, buf: *const u8, count: usize, offset: i64) -> isize;
+}
+
+pub trait FileExt {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize, IoError>;
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<usize, IoError>;
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<(), IoError> {
+        let mut at = 0;
+        while at < buf.len() {
+            let n = self.read_at(&mut buf[at..], offset + at as u64)?;
+            if n == 0 {
+                return Err(IoError { code: -3, os: false, cx: 0 });
+            }
+            at += n;
+        }
+        Ok(())
+    }
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> Result<(), IoError> {
+        let mut at = 0;
+        while at < buf.len() {
+            let n = self.write_at(&buf[at..], offset + at as u64)?;
+            if n == 0 {
+                return Err(IoError { code: -4, os: false, cx: 0 });
+            }
+            at += n;
+        }
+        Ok(())
+    }
+}
+impl FileExt for File {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize, IoError> {
+        let n = unsafe { __exr_pread_c(self.__f_fd, buf.as_mut_ptr(), buf.len(), offset as i64) };
+        if n < 0 {
+            return Err(IoError::last_os_error());
+        }
+        Ok(n as usize)
+    }
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<usize, IoError> {
+        let n = unsafe { __exr_pwrite_c(self.__f_fd, buf.as_ptr(), buf.len(), offset as i64) };
+        if n < 0 {
+            return Err(IoError::last_os_error());
+        }
+        Ok(n as usize)
+    }
+}
+
+// std::os::unix::ffi::OsStrExt / OsStringExt (an OsStr is a str, an OsString a String: bytes as they are)
+pub trait OsStrExt {
+    fn from_bytes(slice: &[u8]) -> &Self;
+    fn as_bytes(&self) -> &[u8];
+}
+impl OsStrExt for str {
+    fn from_bytes(slice: &[u8]) -> &str {
+        unsafe { core::str::from_utf8_unchecked(slice) }
+    }
+    fn as_bytes(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.as_ptr(), self.len()) }
+    }
+}
+
+pub trait OsStringExt {
+    fn from_vec(vec: Vec<u8>) -> Self;
+    fn into_vec(self) -> Vec<u8>;
+}
+impl OsStringExt for String {
+    fn from_vec(vec: Vec<u8>) -> String {
+        String { vec: vec }
+    }
+    fn into_vec(self) -> Vec<u8> {
+        self.vec
+    }
+}
+
+// std::os::unix::fs::DirEntryExt and std::os::unix::process::ExitStatusExt, over the inherent methods
+pub trait DirEntryExt {
+    fn ino(&self) -> u64;
+}
+impl DirEntryExt for DirEntry {
+    fn ino(&self) -> u64 {
+        self.__de_ino
+    }
+}
+
+pub trait ExitStatusExt {
+    fn from_raw(raw: i32) -> Self;
+    fn signal(&self) -> Option<i32>;
+    fn core_dumped(&self) -> bool;
+    fn stopped_signal(&self) -> Option<i32>;
+    fn continued(&self) -> bool;
+    fn into_raw(self) -> i32;
+}
+impl ExitStatusExt for __ExitStatus {
+    fn from_raw(raw: i32) -> __ExitStatus {
+        __ExitStatus { raw }
+    }
+    fn signal(&self) -> Option<i32> {
+        let s = self.raw & 0x7f;
+        if s != 0 && s != 0x7f { Some(s) } else { None }
+    }
+    fn core_dumped(&self) -> bool {
+        let s = self.raw & 0x7f;
+        s != 0 && s != 0x7f && self.raw & 0x80 != 0
+    }
+    fn stopped_signal(&self) -> Option<i32> {
+        if self.raw & 0xff == 0x7f { Some((self.raw >> 8) & 0xff) } else { None }
+    }
+    fn continued(&self) -> bool {
+        self.raw == 0xffff
+    }
+    fn into_raw(self) -> i32 {
+        self.raw
+    }
+}
+
+// (slices' methods std has that zustc does not build in: a trait of the prelude's own, for [T])
+pub trait __SliceExt<T> {
+    fn swap_with_slice(&mut self, other: &mut [T]);
+    fn select_nth_unstable(&mut self, index: usize) -> (&mut [T], &mut T, &mut [T]) where T: Ord;
+    fn select_nth_unstable_by<F: FnMut(&T, &T) -> Ordering>(&mut self, index: usize, compare: F) -> (&mut [T], &mut T, &mut [T]);
+    fn select_nth_unstable_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, index: usize, f: F) -> (&mut [T], &mut T, &mut [T]);
+    fn element_offset(&self, element: &T) -> Option<usize>;
+    fn subslice_range(&self, subslice: &[T]) -> Option<Range<usize>>;
+    fn get_disjoint_mut<const N: usize>(&mut self, indices: [usize; N]) -> Result<[&mut T; N], GetDisjointMutError>;
+    unsafe fn get_disjoint_unchecked_mut<const N: usize>(&mut self, indices: [usize; N]) -> [&mut T; N];
+    fn as_array<const N: usize>(&self) -> Option<&[T; N]>;
+    fn as_mut_array<const N: usize>(&mut self) -> Option<&mut [T; N]>;
+    unsafe fn as_chunks_unchecked<const N: usize>(&self) -> &[[T; N]];
+    unsafe fn as_chunks_unchecked_mut<const N: usize>(&mut self) -> &mut [[T; N]];
+    fn split_first_chunk_mut<const N: usize>(&mut self) -> Option<(&mut [T; N], &mut [T])>;
+    fn split_last_chunk_mut<const N: usize>(&mut self) -> Option<(&mut [T], &mut [T; N])>;
+}
+
+impl<T> __SliceExt<T> for [T] {
+    fn swap_with_slice(&mut self, other: &mut [T]) {
+        assert!(self.len() == other.len(), "destination and source slices have different lengths");
+        let mut i = 0;
+        while i < self.len() {
+            core::mem::swap(&mut self[i], &mut other[i]);
+            i += 1;
+        }
+    }
+    fn select_nth_unstable(&mut self, index: usize) -> (&mut [T], &mut T, &mut [T]) where T: Ord {
+        self.select_nth_unstable_by(index, |a: &T, b: &T| a.cmp(b))
+    }
+    fn select_nth_unstable_by<F: FnMut(&T, &T) -> Ordering>(&mut self, index: usize, compare: F) -> (&mut [T], &mut T, &mut [T]) {
+        let len = self.len();
+        if index >= len {
+            panic!("partition_at_index index {} greater than length of slice {}", index, len);
+        }
+        let mut compare = compare;
+        self.sort_by(|a: &T, b: &T| compare(a, b));
+        let (left, rest) = self.split_at_mut(index);
+        let (nth, right) = rest.split_first_mut().unwrap();
+        (left, nth, right)
+    }
+    fn select_nth_unstable_by_key<K: Ord, F: FnMut(&T) -> K>(&mut self, index: usize, f: F) -> (&mut [T], &mut T, &mut [T]) {
+        let mut f = f;
+        self.select_nth_unstable_by(index, |a: &T, b: &T| f(a).cmp(&f(b)))
+    }
+    fn element_offset(&self, element: &T) -> Option<usize> {
+        let size = core::mem::size_of::<T>();
+        if size == 0 {
+            panic!("elements are zero-sized");
+        }
+        let start = self.as_ptr() as usize;
+        let at = element as *const T as usize;
+        if at < start || at >= start + self.len() * size || (at - start) % size != 0 {
+            return None;
+        }
+        Some((at - start) / size)
+    }
+    fn subslice_range(&self, subslice: &[T]) -> Option<Range<usize>> {
+        let size = core::mem::size_of::<T>();
+        if size == 0 {
+            panic!("elements are zero-sized");
+        }
+        let start = self.as_ptr() as usize;
+        let at = subslice.as_ptr() as usize;
+        if at < start || (at - start) % size != 0 {
+            return None;
+        }
+        let first = (at - start) / size;
+        if first + subslice.len() > self.len() {
+            return None;
+        }
+        Some(first..first + subslice.len())
+    }
+    fn get_disjoint_mut<const N: usize>(&mut self, indices: [usize; N]) -> Result<[&mut T; N], GetDisjointMutError> {
+        let mut i = 0;
+        while i < N {
+            if indices[i] >= self.len() {
+                return Err(GetDisjointMutError::IndexOutOfBounds);
+            }
+            let mut j = 0;
+            while j < i {
+                if indices[j] == indices[i] {
+                    return Err(GetDisjointMutError::OverlappingIndices);
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        Ok(unsafe { self.get_disjoint_unchecked_mut(indices) })
+    }
+    unsafe fn get_disjoint_unchecked_mut<const N: usize>(&mut self, indices: [usize; N]) -> [&mut T; N] {
+        let p = self.as_mut_ptr();
+        __exr_array_from_fn(|k: usize| unsafe { &mut *p.add(indices[k]) })
+    }
+    fn as_array<const N: usize>(&self) -> Option<&[T; N]> {
+        if self.len() == N { Some(unsafe { &*(self.as_ptr() as *const [T; N]) }) } else { None }
+    }
+    fn as_mut_array<const N: usize>(&mut self) -> Option<&mut [T; N]> {
+        if self.len() == N { Some(unsafe { &mut *(self.as_mut_ptr() as *mut [T; N]) }) } else { None }
+    }
+    unsafe fn as_chunks_unchecked<const N: usize>(&self) -> &[[T; N]] {
+        unsafe { core::slice::from_raw_parts(self.as_ptr() as *const [T; N], self.len() / N) }
+    }
+    unsafe fn as_chunks_unchecked_mut<const N: usize>(&mut self) -> &mut [[T; N]] {
+        unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr() as *mut [T; N], self.len() / N) }
+    }
+    fn split_first_chunk_mut<const N: usize>(&mut self) -> Option<(&mut [T; N], &mut [T])> {
+        if self.len() < N {
+            return None;
+        }
+        let (a, b) = self.split_at_mut(N);
+        Some((unsafe { &mut *(a.as_mut_ptr() as *mut [T; N]) }, b))
+    }
+    fn split_last_chunk_mut<const N: usize>(&mut self) -> Option<(&mut [T], &mut [T; N])> {
+        if self.len() < N {
+            return None;
+        }
+        let len = self.len();
+        let (a, b) = self.split_at_mut(len - N);
+        Some((a, unsafe { &mut *(b.as_mut_ptr() as *mut [T; N]) }))
+    }
+}
+
+// (the slice of a slice std's split_off_* take from the front or the back)
+pub trait __SliceRefExt<'a, T> {
+    fn split_off_first(&mut self) -> Option<&'a T>;
+    fn split_off_last(&mut self) -> Option<&'a T>;
+}
+impl<'a, T> __SliceRefExt<'a, T> for &'a [T] {
+    fn split_off_first(&mut self) -> Option<&'a T> {
+        let s: &'a [T] = *self;
+        if s.is_empty() {
+            return None;
+        }
+        *self = &s[1..];
+        Some(&s[0])
+    }
+    fn split_off_last(&mut self) -> Option<&'a T> {
+        let s: &'a [T] = *self;
+        if s.is_empty() {
+            return None;
+        }
+        *self = &s[..s.len() - 1];
+        Some(&s[s.len() - 1])
+    }
+}
+
+pub trait __SliceMutRefExt<'a, T> {
+    fn split_off_first_mut(&mut self) -> Option<&'a mut T>;
+    fn split_off_last_mut(&mut self) -> Option<&'a mut T>;
+}
+impl<'a, T> __SliceMutRefExt<'a, T> for &'a mut [T] {
+    fn split_off_first_mut(&mut self) -> Option<&'a mut T> {
+        let len = self.len();
+        if len == 0 {
+            return None;
+        }
+        let p = self.as_mut_ptr();
+        unsafe {
+            *self = core::slice::from_raw_parts_mut(p.add(1), len - 1);
+            Some(&mut *p)
+        }
+    }
+    fn split_off_last_mut(&mut self) -> Option<&'a mut T> {
+        let len = self.len();
+        if len == 0 {
+            return None;
+        }
+        let p = self.as_mut_ptr();
+        unsafe {
+            *self = core::slice::from_raw_parts_mut(p, len - 1);
+            Some(&mut *p.add(len - 1))
+        }
+    }
+}
+
+// (`[[T; N]]::as_flattened`)
+pub trait __SliceFlatten<T> {
+    fn as_flattened(&self) -> &[T];
+    fn as_flattened_mut(&mut self) -> &mut [T];
+}
+impl<T, const N: usize> __SliceFlatten<T> for [[T; N]] {
+    fn as_flattened(&self) -> &[T] {
+        unsafe { core::slice::from_raw_parts(self.as_ptr() as *const T, self.len() * N) }
+    }
+    fn as_flattened_mut(&mut self) -> &mut [T] {
+        unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr() as *mut T, self.len() * N) }
+    }
+}
+
+// (`[MaybeUninit<T>]`'s)
+pub trait __SliceUninit<T> {
+    unsafe fn assume_init_ref(&self) -> &[T];
+    unsafe fn assume_init_mut(&mut self) -> &mut [T];
+    unsafe fn assume_init_drop(&mut self);
+    fn write_copy_of_slice(&mut self, src: &[T]) -> &mut [T] where T: Copy;
+    fn write_clone_of_slice(&mut self, src: &[T]) -> &mut [T] where T: Clone;
+}
+impl<T> __SliceUninit<T> for [MaybeUninit<T>] {
+    unsafe fn assume_init_ref(&self) -> &[T] {
+        unsafe { core::slice::from_raw_parts(self.as_ptr() as *const T, self.len()) }
+    }
+    unsafe fn assume_init_mut(&mut self) -> &mut [T] {
+        unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr() as *mut T, self.len()) }
+    }
+    unsafe fn assume_init_drop(&mut self) {
+        let p = self.as_mut_ptr() as *mut T;
+        let mut i = 0;
+        while i < self.len() {
+            unsafe { core::ptr::drop_in_place(p.add(i)) };
+            i += 1;
+        }
+    }
+    fn write_copy_of_slice(&mut self, src: &[T]) -> &mut [T] where T: Copy {
+        assert!(self.len() == src.len(), "destination and source slices have different lengths");
+        let p = self.as_mut_ptr() as *mut T;
+        let mut i = 0;
+        while i < src.len() {
+            unsafe { core::ptr::write(p.add(i), src[i]) };
+            i += 1;
+        }
+        unsafe { core::slice::from_raw_parts_mut(p, src.len()) }
+    }
+    fn write_clone_of_slice(&mut self, src: &[T]) -> &mut [T] where T: Clone {
+        assert!(self.len() == src.len(), "destination and source slices have different lengths");
+        let p = self.as_mut_ptr() as *mut T;
+        let mut i = 0;
+        while i < src.len() {
+            unsafe { core::ptr::write(p.add(i), src[i].clone()) };
+            i += 1;
+        }
+        unsafe { core::slice::from_raw_parts_mut(p, src.len()) }
+    }
+}
+
+// (`[u8]`'s ASCII case in place)
+pub trait __SliceAsciiExt {
+    fn make_ascii_uppercase(&mut self);
+    fn make_ascii_lowercase(&mut self);
+    fn escape_ascii(&self) -> EscapeAscii<'_>;
+}
+impl __SliceAsciiExt for [u8] {
+    fn make_ascii_uppercase(&mut self) {
+        let mut i = 0;
+        while i < self.len() {
+            self[i] = self[i].to_ascii_uppercase();
+            i += 1;
+        }
+    }
+    fn make_ascii_lowercase(&mut self) {
+        let mut i = 0;
+        while i < self.len() {
+            self[i] = self[i].to_ascii_lowercase();
+            i += 1;
+        }
+    }
+    fn escape_ascii(&self) -> EscapeAscii<'_> {
+        EscapeAscii { __ea_bytes: self, __ea_i: 0, __ea_buf: [0; 4], __ea_n: 0, __ea_at: 0 }
+    }
+}
+
+// (std::slice::EscapeAscii: each byte as `u8::escape_ascii` writes it)
+#[derive(Clone)]
+pub struct EscapeAscii<'a> {
+    __ea_bytes: &'a [u8],
+    __ea_i: usize,
+    __ea_buf: [u8; 4],
+    __ea_n: usize,
+    __ea_at: usize,
+}
+
+impl<'a> Iterator for EscapeAscii<'a> {
+    type Item = u8;
+    fn next(&mut self) -> Option<u8> {
+        if self.__ea_at < self.__ea_n {
+            self.__ea_at += 1;
+            return Some(self.__ea_buf[self.__ea_at - 1]);
+        }
+        if self.__ea_i >= self.__ea_bytes.len() {
+            return None;
+        }
+        let b = self.__ea_bytes[self.__ea_i];
+        self.__ea_i += 1;
+        let hex = b"0123456789abcdef";
+        let (n, buf) = match b {
+            b'\t' => (2, [b'\\', b't', 0, 0]),
+            b'\r' => (2, [b'\\', b'r', 0, 0]),
+            b'\n' => (2, [b'\\', b'n', 0, 0]),
+            b'\\' => (2, [b'\\', b'\\', 0, 0]),
+            b'\'' => (2, [b'\\', b'\'', 0, 0]),
+            b'"' => (2, [b'\\', b'"', 0, 0]),
+            0x20..=0x7e => (1, [b, 0, 0, 0]),
+            _ => (4, [b'\\', b'x', hex[(b >> 4) as usize], hex[(b & 15) as usize]]),
+        };
+        self.__ea_buf = buf;
+        self.__ea_n = n;
+        self.__ea_at = 1;
+        Some(buf[0])
+    }
+}
+
+impl<'a> Display for EscapeAscii<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut it = self.clone();
+        while let Some(b) = it.next() {
+            f.write_char(b as char)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Debug for EscapeAscii<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x45scapeAscii").finish_non_exhaustive()
+    }
+}
+
+// (std::slice::GetDisjointMutError)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GetDisjointMutError {
+    IndexOutOfBounds,
+    OverlappingIndices,
+}
+
+impl Display for GetDisjointMutError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        match self {
+            GetDisjointMutError::IndexOutOfBounds => __exr_fmt_str::<()>(f, "an index is out of bounds"),
+            GetDisjointMutError::OverlappingIndices => __exr_fmt_str::<()>(f, "there were overlapping indices"),
+        }
+    }
+}
+
+impl Error for GetDisjointMutError {}
+
+// (std::fmt's DebugList / DebugSet: DebugTuple's kinds 2 and 3, under their own names)
+pub struct DebugList {
+    __dl: DebugTuple,
+}
+
+impl DebugList {
+    pub fn entry<T>(&mut self, v: &T) -> &mut DebugList {
+        self.__dl.entry(v);
+        self
+    }
+    pub fn entries<I: Iterator>(&mut self, it: I) -> &mut DebugList {
+        self.__dl.entries(it);
+        self
+    }
+    pub fn finish(&mut self) -> Result<(), __FmtError> {
+        self.__dl.finish()
+    }
+    pub fn finish_non_exhaustive(&mut self) -> Result<(), __FmtError> {
+        self.__dl.finish_non_exhaustive()
+    }
+}
+
+pub struct DebugSet {
+    __ds: DebugTuple,
+}
+
+impl DebugSet {
+    pub fn entry<T>(&mut self, v: &T) -> &mut DebugSet {
+        self.__ds.entry(v);
+        self
+    }
+    pub fn entries<I: Iterator>(&mut self, it: I) -> &mut DebugSet {
+        self.__ds.entries(it);
+        self
+    }
+    pub fn finish(&mut self) -> Result<(), __FmtError> {
+        self.__ds.finish()
+    }
+    pub fn finish_non_exhaustive(&mut self) -> Result<(), __FmtError> {
+        self.__ds.finish_non_exhaustive()
+    }
+}
+
+impl DebugMap {
+    pub fn key<K>(&mut self, k: &K) -> &mut DebugMap {
+        let f = unsafe { &mut *self.f };
+        __exr_dbg_item::<()>(f, self.n, "");
+        __exr_debug(k, f);
+        f.buf.push_str(": ");
+        self
+    }
+    pub fn value<V>(&mut self, v: &V) -> &mut DebugMap {
+        let f = unsafe { &mut *self.f };
+        __exr_debug(v, f);
+        __exr_dbg_item_end::<()>(f);
+        self.n += 1;
+        self
+    }
+    pub fn finish_non_exhaustive(&mut self) -> Result<(), __FmtError> {
+        let f = unsafe { &mut *self.f };
+        if self.n == 0 {
+            if f.alt {
+                f.indent -= 1;
+                f.buf.pop_byte();
+            }
+            f.buf.push_str("..}");
+            return Ok(());
+        }
+        __exr_dbg_item::<()>(f, self.n, "");
+        f.buf.push_str("..");
+        if f.alt {
+            f.buf.push('\n');
+        }
+        __exr_dbg_end::<()>(f, self.n + 1, 3, false);
+        Ok(())
+    }
+}
+
+// (std::fmt::from_fn: a value whose Debug and Display are the closure)
+pub struct FromFn<F> {
+    __ff: F,
+}
+
+pub fn __core_fmt_from_fn<F: Fn(&mut Formatter) -> Result<(), __FmtError>>(f: F) -> FromFn<F> {
+    FromFn { __ff: f }
+}
+
+impl<F: Fn(&mut Formatter) -> Result<(), __FmtError>> Debug for FromFn<F> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        (self.__ff)(f)
+    }
+}
+
+impl<F: Fn(&mut Formatter) -> Result<(), __FmtError>> Display for FromFn<F> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        (self.__ff)(f)
+    }
+}
+
+// (iter::Chain / io's chain and take: what they hold)
+impl<A, B> Chain<A, B> {
+    pub fn get_ref(&self) -> (&A, &B) {
+        (&self.a, &self.b)
+    }
+    pub fn get_mut(&mut self) -> (&mut A, &mut B) {
+        (&mut self.a, &mut self.b)
+    }
+    pub fn into_inner(self) -> (A, B) {
+        (self.a, self.b)
+    }
+}
+
+impl<R> __IoTake<R> {
+    pub fn limit(&self) -> u64 {
+        self.remaining
+    }
+    pub fn set_limit(&mut self, limit: u64) {
+        self.remaining = limit;
+    }
+    pub fn get_ref(&self) -> &R {
+        &self.inner
+    }
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
+}
+
+impl<'a> IoSlice<'a> {
+    pub fn advance(&mut self, n: usize) {
+        if n > self.buf.len() {
+            panic!("advancing IoSlice beyond its length");
+        }
+        self.buf = &self.buf[n..];
+    }
+}
+
+impl<'a> IoSliceMut<'a> {
+    pub fn advance(&mut self, n: usize) {
+        if n > self.buf.len() {
+            panic!("advancing IoSlice beyond its length");
+        }
+        let len = self.buf.len();
+        let p = self.buf.as_mut_ptr();
+        self.buf = unsafe { core::slice::from_raw_parts_mut(p.add(n), len - n) };
+    }
+}
+
+// std's `impl<T: Debug> Debug for vec::IntoIter<T>`: the elements not taken yet
+impl<T: Debug> Debug for IntoIter<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("IntoIter").field(&self.as_slice()).finish()
+    }
+}
+
+impl<T> IntoIter<T> {
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        if self.i == self.v.len {
+            // (a dangling aligned pointer, as NonNull::dangling's: not NonNull itself, which a program's
+            // `v.as_mut_slice()` would take with it)
+            return unsafe { core::slice::from_raw_parts_mut(core::mem::align_of::<T>() as *mut T, 0) };
+        }
+        unsafe { core::slice::from_raw_parts_mut(self.v.as_mut_ptr().add(self.i), self.v.len - self.i) }
+    }
+}
+
+impl<I: Iterator, T> Peekable<I, T> {
+    pub fn peek_mut(&mut self) -> Option<&mut T> {
+        if !self.has {
+            self.peeked = self.iter.next();
+            self.has = true;
+        }
+        self.peeked.as_mut()
+    }
+    // (the next value, mapped by f; given back by f's Err, it stays the next)
+    pub fn next_if_map<R, F: FnOnce(T) -> Result<R, T>>(&mut self, f: F) -> Option<R> {
+        let x = match self.next() {
+            Some(x) => x,
+            None => {
+                self.has = true;
+                self.peeked = None;
+                return None;
+            }
+        };
+        match f(x) {
+            Ok(r) => Some(r),
+            Err(x) => {
+                self.peeked = Some(x);
+                self.has = true;
+                None
+            }
+        }
+    }
+    pub fn next_if_map_mut<R, F: FnOnce(&mut T) -> Option<R>>(&mut self, f: F) -> Option<R> {
+        let r = match self.peek_mut() {
+            Some(x) => f(x),
+            None => None,
+        };
+        if r.is_some() {
+            self.has = false;
+            self.peeked = None;
+        }
+        r
+    }
+}
+
+// (std's: `Peekable { iter: .., peeked: .. }`, peeked an Option of the Option the iterator gave)
+impl<I: Debug, T: Debug> Debug for Peekable<I, T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let peeked: Option<Option<&T>> = if self.has { Some(self.peeked.as_ref()) } else { None };
+        f.debug_struct("\x50eekable").field("iter", &self.iter).field("peeked", &peeked).finish()
+    }
+}
+
+impl<T> BinaryHeap<T> {
+    // (all the values, in no order: the heap is left empty)
+    pub fn drain(&mut self) -> IntoIter<T> {
+        let v = core::mem::replace(&mut self.data, Vec::new());
+        IntoIter { v, i: 0 }
+    }
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) {
+        self.data.retain(f);
+        self.rebuild();
+    }
+}
+
+impl<T> LinkedList<T> {
+    pub fn iter_mut(&mut self) -> DqIterMut<T> {
+        self.d.iter_mut()
+    }
+    pub fn push_back_mut(&mut self, x: T) -> &mut T {
+        self.d.push_back(x);
+        self.d.back_mut().unwrap()
+    }
+    pub fn push_front_mut(&mut self, x: T) -> &mut T {
+        self.d.push_front(x);
+        self.d.front_mut().unwrap()
+    }
+}
+
+impl<T> VecDeque<T> {
+    pub fn as_mut_slices(&mut self) -> (&mut [T], &mut [T]) {
+        let first = self.len.min(self.cap - self.head);
+        let (head, base) = if self.len == 0 || core::mem::size_of::<T>() == 0 {
+            let ptr = core::mem::align_of::<T>() as *mut T;
+            (ptr, ptr)
+        } else {
+            (self.dq_at(0), self.ptr)
+        };
+        unsafe {
+            (core::slice::from_raw_parts_mut(head, first), core::slice::from_raw_parts_mut(base, self.len - first))
+        }
+    }
+}
+
+impl<T: Clone> Rc<T> {
+    pub fn unwrap_or_clone(this: Rc<T>) -> T {
+        match Rc::try_unwrap(this) {
+            Ok(v) => v,
+            Err(rc) => <T as Clone>::clone(&*rc),
+        }
+    }
+}
+
+impl<T: Clone> Arc<T> {
+    pub fn unwrap_or_clone(this: Arc<T>) -> T {
+        match Arc::try_unwrap(this) {
+            Ok(v) => v,
+            Err(arc) => <T as Clone>::clone(&*arc),
+        }
+    }
+}
+
+impl<T> __RcWeak<T> {
+    pub fn into_raw(self) -> *const T {
+        let p = self.p as *const T;
+        __core_forget(self);
+        p
+    }
+    pub unsafe fn from_raw(ptr: *const T) -> __RcWeak<T> {
+        __RcWeak { p: ptr as *mut T }
+    }
+}
+
+impl<T> __ArcWeak<T> {
+    pub fn into_raw(self) -> *const T {
+        let p = self.p as *const T;
+        __core_forget(self);
+        p
+    }
+    pub unsafe fn from_raw(ptr: *const T) -> __ArcWeak<T> {
+        __ArcWeak { p: ptr as *mut T }
+    }
+}
+
+impl Once {
+    // (until the closure of a call_once has run: a poisoned one panics, as std's, unless forced)
+    pub fn wait(&self) {
+        self.__once_wait(false)
+    }
+    pub fn wait_force(&self) {
+        self.__once_wait(true)
+    }
+    fn __once_wait(&self, force: bool) {
+        let p = self.__p();
+        loop {
+            let s = __exr_atomic_load(p);
+            if s == 2 {
+                return;
+            }
+            if s == 4 {
+                if force {
+                    return;
+                }
+                panic!("Once instance has previously been poisoned");
+            }
+            // (none running yet: nothing would wake a sleeper, so this one yields and looks again)
+            if s == 0 {
+                __core_yield_now();
+                continue;
+            }
+            if s == 1 && __exr_atomic_cas(p, 1, 3) != 1 {
+                continue;
+            }
+            __exr_futex_wait(p, 3);
+        }
+    }
+}
+
+impl<T: 'static> LocalKey<Cell<T>> {
+    pub fn update<F: FnOnce(T) -> T>(&'static self, f: F)
+    where
+        T: Copy,
+    {
+        self.with(|cell| cell.set(f(cell.get())))
+    }
+}
+
+// std::ffi::CString's raw pointer, string and nul-terminated Vec conversions
+impl CString {
+    pub fn into_raw(self) -> *mut i8 {
+        Box::into_raw(self.into_bytes_with_nul().into_boxed_slice()) as *mut u8 as *mut i8
+    }
+    pub unsafe fn from_raw(ptr: *mut i8) -> CString {
+        let p = ptr as *mut u8;
+        let mut n = 0usize;
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+        let s = core::slice::from_raw_parts_mut(p, n + 1);
+        let b = s.to_vec();
+        drop(Box::from_raw(s as *mut [u8]));
+        CString { b }
+    }
+    pub fn into_string(self) -> Result<String, IntoStringError> {
+        match String::from_utf8(self.into_bytes()) {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                let error = e.utf8_error();
+                let mut b = e.into_bytes();
+                b.push(0);
+                Err(IntoStringError { inner: CString { b }, error })
+            }
+        }
+    }
+    pub fn from_vec_with_nul(v: Vec<u8>) -> Result<CString, FromVecWithNulError> {
+        let mut i = 0;
+        while i < v.len() {
+            if v[i] == 0 {
+                if i + 1 == v.len() {
+                    return Ok(CString { b: v });
+                }
+                return Err(FromVecWithNulError { error_kind: __FromBytesWithNulErrorKind::InteriorNul(i), bytes: v });
+            }
+            i += 1;
+        }
+        Err(FromVecWithNulError { error_kind: __FromBytesWithNulErrorKind::NotNulTerminated, bytes: v })
+    }
+    pub unsafe fn from_vec_with_nul_unchecked(v: Vec<u8>) -> CString {
+        CString { b: v }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum __FromBytesWithNulErrorKind {
+    InteriorNul(usize),
+    NotNulTerminated,
+}
+
+/// `CString::from_vec_with_nul`'s error: a 0 before the last byte, or none at the end, and the bytes
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FromVecWithNulError {
+    error_kind: __FromBytesWithNulErrorKind,
+    bytes: Vec<u8>,
+}
+
+impl FromVecWithNulError {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+impl Display for FromVecWithNulError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        match self.error_kind {
+            __FromBytesWithNulErrorKind::InteriorNul(pos) => write!(f, "data provided contains an interior nul byte at pos {}", pos),
+            __FromBytesWithNulErrorKind::NotNulTerminated => f.write_str("data provided is not nul terminated"),
+        }
+    }
+}
+
+impl Error for FromVecWithNulError {}
+
+/// `CString::into_string`'s error: the CString, which is not UTF-8, and where
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct IntoStringError {
+    inner: CString,
+    error: Utf8Error,
+}
+
+impl IntoStringError {
+    pub fn into_cstring(self) -> CString {
+        self.inner
+    }
+    pub fn utf8_error(&self) -> Utf8Error {
+        self.error
+    }
+}
+
+impl Display for IntoStringError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("C string contained non-utf8 bytes")
+    }
+}
+
+impl Error for IntoStringError {}
+
+// (an OsString is a String here: its encoded bytes are the text's)
+impl String {
+    pub fn into_encoded_bytes(self) -> Vec<u8> {
+        self.vec
+    }
+    pub unsafe fn from_encoded_bytes_unchecked(bytes: Vec<u8>) -> String {
+        String { vec: bytes }
+    }
+}
+
+// (`Box<OsStr>::into_os_string`: the String of the str the Box derefs to)
+pub trait __BoxOsStrExt {
+    fn into_os_string(&self) -> String;
+}
+
+impl __BoxOsStrExt for str {
+    fn into_os_string(&self) -> String {
+        String::from(self)
+    }
+}
+
+impl IoError {
+    pub fn get_mut<'a>(&'a mut self) -> Option<&'a mut (dyn Error + Send + Sync + 'static)> {
+        if self.__has_payload() {
+            let owned = unsafe { &mut *(self.cx as *mut __IoOwned) };
+            return Some(&mut *owned.payload);
+        }
+        None
+    }
+}
+
+impl<R: Seek> BufReader<R> {
+    // (within the buffer only the place moves; else the reader seeks, past the bytes it has buffered)
+    pub fn seek_relative(&mut self, offset: i64) -> Result<(), IoError> {
+        let pos = self.pos as i64;
+        if (offset < 0 && pos + offset >= 0) || (offset >= 0 && pos + offset <= self.filled as i64) {
+            self.pos = (pos + offset) as usize;
+            return Ok(());
+        }
+        let unread = (self.filled - self.pos) as i64;
+        self.inner.seek(SeekFrom::Current(offset - unread))?;
+        self.pos = 0;
+        self.filled = 0;
+        Ok(())
+    }
+}
+
+// (a BufWriter writes through at once here: no buffered bytes are left to give back)
+impl<W: Write> BufWriter<W> {
+    pub fn into_parts(self) -> (W, Result<Vec<u8>, WriterPanicked>) {
+        (self.w, Ok(Vec::new()))
+    }
+}
+
+/// `BufWriter::into_parts`'s error, after a panic of the inner writer: the bytes not written
+pub struct WriterPanicked {
+    buf: Vec<u8>,
+}
+
+impl WriterPanicked {
+    pub fn into_inner(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+impl Display for WriterPanicked {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("BufWriter inner writer panicked, what data remains unwritten is not known")
+    }
+}
+
+impl Debug for WriterPanicked {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        write!(f, "WriterPanicked {{ buffer: {}/{} }}", self.buf.len(), self.buf.capacity())
+    }
+}
+
+impl Error for WriterPanicked {}
+
+// [T]'s other splits (rsplitn, the &mut ones) and chunk_by: the pieces, collected
+pub trait __SliceSplitExt<T> {
+    fn rsplitn<F: FnMut(&T) -> bool>(&self, n: usize, pred: F) -> IntoIter<&[T]>;
+    fn rsplit_mut<F: FnMut(&T) -> bool>(&mut self, pred: F) -> IntoIter<&mut [T]>;
+    fn rsplitn_mut<F: FnMut(&T) -> bool>(&mut self, n: usize, pred: F) -> IntoIter<&mut [T]>;
+    fn splitn_mut<F: FnMut(&T) -> bool>(&mut self, n: usize, pred: F) -> IntoIter<&mut [T]>;
+    fn split_inclusive_mut<F: FnMut(&T) -> bool>(&mut self, pred: F) -> IntoIter<&mut [T]>;
+    fn chunk_by<F: FnMut(&T, &T) -> bool>(&self, pred: F) -> IntoIter<&[T]>;
+    fn chunk_by_mut<F: FnMut(&T, &T) -> bool>(&mut self, pred: F) -> IntoIter<&mut [T]>;
+}
+
+// (the (start, end) of each piece of s split at the elements pred holds for: at most limit pieces (0: none), the last
+// the rest; from the back with rev; the separator kept at its piece's end with inclusive)
+fn __exr_slice_split_ranges<T, F: FnMut(&T) -> bool>(s: &[T], pred: &mut F, limit: usize, rev: bool, inclusive: bool) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let len = s.len();
+    if limit == 0 {
+        return out;
+    }
+    if rev {
+        let mut end = len;
+        let mut i = len;
+        while i > 0 {
+            i -= 1;
+            if out.len() + 1 == limit {
+                break;
+            }
+            if pred(&s[i]) {
+                out.push((i + 1, end));
+                end = i;
+            }
+        }
+        out.push((0, end));
+        return out;
+    }
+    let mut start = 0;
+    let mut i = 0;
+    while i < len {
+        if out.len() + 1 == limit {
+            break;
+        }
+        if pred(&s[i]) {
+            out.push((start, if inclusive { i + 1 } else { i }));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if !(inclusive && start == len) {
+        out.push((start, len));
+    }
+    out
+}
+
+fn __exr_slice_chunk_ranges<T, F: FnMut(&T, &T) -> bool>(s: &[T], pred: &mut F) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0;
+    let mut i = 1;
+    while i < s.len() {
+        if !pred(&s[i - 1], &s[i]) {
+            out.push((start, i));
+            start = i;
+        }
+        i += 1;
+    }
+    if !s.is_empty() {
+        out.push((start, s.len()));
+    }
+    out
+}
+
+fn __exr_slice_pieces<'a, T>(s: &'a [T], ranges: Vec<(usize, usize)>) -> IntoIter<&'a [T]> {
+    let mut v: Vec<&'a [T]> = Vec::new();
+    let p = s.as_ptr();
+    let mut k = 0;
+    while k < ranges.len() {
+        let (a, b) = ranges[k];
+        v.push(unsafe { core::slice::from_raw_parts(p.add(a), b - a) });
+        k += 1;
+    }
+    IntoIter { v, i: 0 }
+}
+
+fn __exr_slice_pieces_mut<'a, T>(s: &'a mut [T], ranges: Vec<(usize, usize)>) -> IntoIter<&'a mut [T]> {
+    let mut v: Vec<&'a mut [T]> = Vec::new();
+    let p = s.as_mut_ptr();
+    let mut k = 0;
+    while k < ranges.len() {
+        let (a, b) = ranges[k];
+        v.push(unsafe { core::slice::from_raw_parts_mut(p.add(a), b - a) });
+        k += 1;
+    }
+    IntoIter { v, i: 0 }
+}
+
+impl<T> __SliceSplitExt<T> for [T] {
+    fn rsplitn<F: FnMut(&T) -> bool>(&self, n: usize, pred: F) -> IntoIter<&[T]> {
+        let mut pred = pred;
+        let r = __exr_slice_split_ranges(self, &mut pred, n, true, false);
+        __exr_slice_pieces(self, r)
+    }
+    fn rsplit_mut<F: FnMut(&T) -> bool>(&mut self, pred: F) -> IntoIter<&mut [T]> {
+        let mut pred = pred;
+        let r = __exr_slice_split_ranges(self, &mut pred, usize::MAX, true, false);
+        __exr_slice_pieces_mut(self, r)
+    }
+    fn rsplitn_mut<F: FnMut(&T) -> bool>(&mut self, n: usize, pred: F) -> IntoIter<&mut [T]> {
+        let mut pred = pred;
+        let r = __exr_slice_split_ranges(self, &mut pred, n, true, false);
+        __exr_slice_pieces_mut(self, r)
+    }
+    fn splitn_mut<F: FnMut(&T) -> bool>(&mut self, n: usize, pred: F) -> IntoIter<&mut [T]> {
+        let mut pred = pred;
+        let r = __exr_slice_split_ranges(self, &mut pred, n, false, false);
+        __exr_slice_pieces_mut(self, r)
+    }
+    fn split_inclusive_mut<F: FnMut(&T) -> bool>(&mut self, pred: F) -> IntoIter<&mut [T]> {
+        let mut pred = pred;
+        let r = __exr_slice_split_ranges(self, &mut pred, usize::MAX, false, true);
+        __exr_slice_pieces_mut(self, r)
+    }
+    fn chunk_by<F: FnMut(&T, &T) -> bool>(&self, pred: F) -> IntoIter<&[T]> {
+        let mut pred = pred;
+        let r = __exr_slice_chunk_ranges(self, &mut pred);
+        __exr_slice_pieces(self, r)
+    }
+    fn chunk_by_mut<F: FnMut(&T, &T) -> bool>(&mut self, pred: F) -> IntoIter<&mut [T]> {
+        let mut pred = pred;
+        let r = __exr_slice_chunk_ranges(self, &mut pred);
+        __exr_slice_pieces_mut(self, r)
+    }
+}
+
+// std::sync::mpsc's try_send of a sync_channel: Full instead of waiting for room
+pub enum TrySendError<T> {
+    Full(T),
+    Disconnected(T),
+}
+
+impl<T> Debug for TrySendError<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        match self {
+            TrySendError::Full(_) => f.write_str("Full(..)"),
+            TrySendError::Disconnected(_) => f.write_str("Disconnected(..)"),
+        }
+    }
+}
+
+impl<T> Display for TrySendError<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        match self {
+            TrySendError::Full(_) => f.pad("sending on a full channel"),
+            TrySendError::Disconnected(_) => f.pad("sending on a closed channel"),
+        }
+    }
+}
+
+impl<T> From<SendError<T>> for TrySendError<T> {
+    fn from(e: SendError<T>) -> TrySendError<T> {
+        TrySendError::Disconnected(e.0)
+    }
+}
+
+impl<T> __SyncSndr<T> {
+    // (a rendezvous channel's takes the value only while a thread waits on the channel with the queue empty)
+    pub fn try_send(&self, v: T) -> Result<(), TrySendError<T>> {
+        let c = __exr_chan_p(&self.c);
+        unsafe {
+            let m = &mut (*c).m as *mut u32;
+            __exr_lock(m);
+            if !(*c).rx {
+                __exr_unlock(m);
+                return Err(TrySendError::Disconnected(v));
+            }
+            let full = if (*c).cap == 0 { (*c).nw == 0 || !(*c).q.is_empty() } else { (*c).q.len() >= (*c).cap };
+            if full {
+                __exr_unlock(m);
+                return Err(TrySendError::Full(v));
+            }
+            (*c).q.push_back(v);
+            (*c).sent += 1;
+            __exr_chan_notify(c);
+            __exr_unlock(m);
+            Ok(())
+        }
+    }
+}
+
+// std::io::LineWriter: a writer that flushes at each line; the writes here go through at once, so it is its writer's
+pub struct LineWriter<W: Write> {
+    w: W,
+}
+
+impl<W: Write> LineWriter<W> {
+    pub fn new(inner: W) -> LineWriter<W> {
+        LineWriter { w: inner }
+    }
+    pub fn with_capacity(_capacity: usize, inner: W) -> LineWriter<W> {
+        LineWriter { w: inner }
+    }
+    pub fn get_ref(&self) -> &W {
+        &self.w
+    }
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.w
+    }
+    pub fn into_inner(self) -> Result<W, IntoInnerError<LineWriter<W>>> {
+        Ok(self.w)
+    }
+}
+
+impl<W: Write> Write for LineWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        self.w.write(buf)
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        self.w.flush()
+    }
+}
+
+impl<W: Write + Debug> Debug for LineWriter<W> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("LineWriter").field("writer", &self.w).finish()
+    }
+}
+
+/// The error of a buffered writer's `into_inner`, whose flush failed: the writer, and the flush's error
+#[derive(Debug)]
+pub struct IntoInnerError<W>(W, IoError);
+
+impl<W> IntoInnerError<W> {
+    pub fn error(&self) -> &IoError {
+        &self.1
+    }
+    pub fn into_error(self) -> IoError {
+        self.1
+    }
+    pub fn into_inner(self) -> W {
+        self.0
+    }
+    pub fn into_parts(self) -> (IoError, W) {
+        (self.1, self.0)
+    }
+}
+
+impl<W> Display for IntoInnerError<W> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Display::fmt(&self.1, f)
+    }
+}
+
+// `io::read_to_string(reader)`: all of it, as a String
+pub fn __exr_io_read_to_string<R: Read>(reader: R) -> Result<String, IoError> {
+    let mut reader = reader;
+    let mut s = String::new();
+    reader.read_to_string(&mut s)?;
+    Ok(s)
+}
+
+// std::io::Empty: a reader of nothing, a writer of anything, a seek that stays at 0
+#[derive(Clone, Copy, Default)]
+pub struct __IoEmpty;
+
+pub const fn __exr_io_empty() -> __IoEmpty {
+    __IoEmpty
+}
+
+impl Read for __IoEmpty {
+    fn read(&mut self, _buf: &mut [u8]) -> Result<usize, IoError> {
+        Ok(0)
+    }
+}
+
+impl BufRead for __IoEmpty {
+    fn fill_buf(&mut self) -> Result<&[u8], IoError> {
+        Ok(&[])
+    }
+    fn consume(&mut self, _amt: usize) {}
+}
+
+impl Write for __IoEmpty {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        Ok(buf.len())
+    }
+}
+
+impl Seek for __IoEmpty {
+    fn seek(&mut self, _pos: SeekFrom) -> Result<u64, IoError> {
+        Ok(0)
+    }
+}
+
+impl Debug for __IoEmpty {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("Empty")
+    }
+}
+
+impl Condvar {
+    // (wait_timeout's waits while the condition holds, until dur has gone by on the monotonic clock)
+    pub fn wait_timeout_while<T, F: FnMut(&mut T) -> bool>(
+        &self, guard: MutexGuard<T>, dur: Duration, condition: F,
+    ) -> Result<(MutexGuard<T>, WaitTimeoutResult), PoisonError<(MutexGuard<T>, WaitTimeoutResult)>> {
+        let end = __exr_mono_ns() + dur.secs as u128 * 1000000000 + dur.nanos as u128;
+        let mut g = guard;
+        let mut condition = condition;
+        loop {
+            if !condition(unsafe { &mut *g.p }) {
+                return Ok((g, WaitTimeoutResult(false)));
+            }
+            let now = __exr_mono_ns();
+            if now >= end {
+                return Ok((g, WaitTimeoutResult(true)));
+            }
+            let left = end - now;
+            let d = Duration { secs: (left / 1000000000) as u64, nanos: (left % 1000000000) as u32 };
+            match self.wait_timeout(g, d) {
+                Ok((next, _)) => g = next,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Builder {
+    // (spawn's, without its bounds on the closure's lifetime)
+    pub unsafe fn spawn_unchecked<T, F: FnOnce() -> T>(self, f: F) -> Result<JoinHandle<T>, IoError> {
+        self.spawn(f)
+    }
+}
+
+// `iter::once_with(f)`: f's one value, made when it is asked for
+pub struct __IterOnceWith<T, F> {
+    f: Option<F>,
+    _p: PhantomData<T>,
+}
+
+impl<T, F: FnOnce() -> T> Iterator for __IterOnceWith<T, F> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        match self.f.take() {
+            Some(f) => Some(f()),
+            None => None,
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = if self.f.is_some() { 1 } else { 0 };
+        (n, Some(n))
+    }
+}
+
+pub fn __core_once_with<T, F: FnOnce() -> T>(f: F) -> __IterOnceWith<T, F> {
+    __IterOnceWith { f: Some(f), _p: PhantomData }
+}
+
+impl<T> IterMut<T> {
+    pub fn as_slice(&self) -> &[T] {
+        unsafe { core::slice::from_raw_parts(self.ptr.add(self.i) as *const T, self.len - self.i) }
+    }
+    pub fn into_slice<'a>(self) -> &'a mut [T] {
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.add(self.i), self.len - self.i) }
     }
 }

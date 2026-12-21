@@ -234,6 +234,8 @@ fn write_lookup_names(out: &mut String, mut names: Vec<&str>) {
             "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
             // (std::os::unix::process's trait, whose impl for Command comes only with its name in the program)
             "CommandExt",
+            // (and std::os::unix's other extension traits, likewise)
+            "FileTypeExt", "FileExt", "OsStrExt", "OsStringExt", "DirEntryExt", "ExitStatusExt",
             // (core's `<[u8]>::utf8_chunks` and `u8::escape_ascii`, which only prelude helpers implement)
             "utf8_chunks", "escape_ascii", "r#utf8_chunks", "r#escape_ascii",
         ]);
@@ -300,6 +302,12 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "UnixStream" | "UnixListener" | "UnixDatagram" | "__UnixAddr" | "__UnixIncoming"
             | "Instant" | "TryLockError" | "TryFromFloatSecsError" | "__IterFromFn" | "__VecSplice" | "StrDrain" | "__VecDrain" | "__ArrayIntoIter" => Some(w),
             "__LinkedListIter" | "__ResultIter" | "__ExrResultValues" | "RepeatN" => Some(w),
+            // (std's types the prelude has for one method or module each: their impls (a Debug's `fmt`, a `new`)
+            // only with them, not with every program that writes `fmt` or `new`)
+            "CommandEnvs" | "DebugList" | "DebugMap" | "DebugSet" | "DropGuard" | "EscapeAscii" | "FromFn" | "FromVecWithNulError"
+            | "GetDisjointMutError" | "IntoInnerError" | "IntoStringError" | "JoinPathsError" | "LineWriter" | "NumBuffer"
+            | "TrySendError" | "Vars" | "WriterPanicked" | "__FromBytesWithNulErrorKind" | "__FsTryLockError" | "__IoEmpty"
+            | "__IterOnceWith" => Some(w),
             // (an async body's stack and its thread's coroutine state: only with async)
             "__CoroOwner" | "__CoroTls" => Some(w),
             // (std::num's NonZero types: their impls only with them)
@@ -318,6 +326,7 @@ fn prelude_trait_gate<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
         matches!(*w, "Hasher" | "Hash" | "__BoolThen" | "__AsBytes" | "__PathExt" | "__PathComponents" | "__PathStripPrefix" | "__AsPathStr" | "BufRead" | "Read" | "Seek" | "Write" | "__FWr" | "ExactSizeIterator" | "BuildHasher" | "GlobalAlloc" | "__ZeroablePrimitive"
             // (std::os::unix's: `size()` / `mode()` / `as_raw_fd()` of a program's own are no reason for them)
             | "DirBuilderExt" | "MetadataExt" | "OpenOptionsExt" | "PermissionsExt" | "AsRawFd" | "FromRawFd" | "IntoRawFd" | "JoinHandleExt"
+            | "FileTypeExt" | "FileExt" | "OsStrExt" | "OsStringExt" | "DirEntryExt" | "ExitStatusExt"
             // (std::os::fd's and std::net's: `as_fd()` / `to_socket_addrs()` of a program's own are none either)
             | "AsFd" | "ToSocketAddrs" | "SocketAddrExt"
             // (std::os::unix::process's: `exec()` / `uid()` of a Command without the trait's name is no method)
@@ -367,6 +376,17 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // (std::os::unix::process's methods of a Command: with the trait's name only, so that `cmd.exec()` without
         // it is no method, as rustc says)
         ["impl", "CommandExt", "for", "Command"] => Some("CommandExt"),
+        // (and the other std::os::unix extension traits' impls)
+        ["impl", t, "for", ..] if matches!(*t, "FileTypeExt" | "FileExt" | "DirEntryExt" | "ExitStatusExt") => Some(*t),
+        // (an OsString's into_vec / from_vec are the String's methods zustc reads them as by the receiver's declared
+        // type: the impl only for a program that names the trait in a bound or a qualified path, so that a String's
+        // `into_vec` stays no method where `OsStringExt as _` is imported)
+        ["impl", "OsStringExt", "for", "String"] => Some("__os_string_ext_impl"),
+        // (and OsStr's: a str's `as_bytes` is its own, the trait's only for a program that names it)
+        ["impl", "OsStrExt", "for", "str"] => Some("OsStrExt"),
+        // (a vec::IntoIter's Debug: only for a program that names the type, not for every one with a `fmt` and an
+        // `into_iter()`)
+        ["impl", "T", "Debug", "Debug", "for", "IntoIter", "T"] => Some("__intoiter_debug"),
         // (a descriptor's conversions to and from its holders: only for a program that names OwnedFd, not for
         // every one that opens a file or a socket and converts something else)
         ["impl", "From", a, "for", b] if *a == "OwnedFd" || *b == "OwnedFd" => Some("OwnedFd"),

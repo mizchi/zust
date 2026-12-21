@@ -1,0 +1,32 @@
+xab a Some("a")
+Some(6..11) None
+abCD true
+Ok("hi") Ok("hi")
+h� h�
+h�i
+[195, 40] �(
+1
+Ok(3) Ok("go")
+(2, 5)
+Ok((12, 4))
+u8
+yes
+Ok(5)
+1234
+[1, 2]{1, ..}{"k": 2}
+<7>
+[1, 2] 3 [4, 5]
+Some(2) Some(1..3)
+[4, 2, 3, 1] true
+Some([4, 2, 3, 1]) None
+Some(4) [2, 3, 1]
+[1, 2, 3, 4]
+AB\n
+true a/b.tar.gz
+Some("b") "x.c.o"
+true false
+"/bin:/usr/bin"
+["/bin", "/usr/bin"]
+true
+[("K", Some("V")), ("R", None)]
+[98, 99]

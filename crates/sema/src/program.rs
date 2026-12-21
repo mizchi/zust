@@ -11848,7 +11848,7 @@ impl Program {
                     | "starts_with" | "ends_with" | "strip_prefix" | "strip_suffix" | "binary_search" | "binary_search_by"
                     | "binary_search_by_key" | "sort" | "sort_by" | "sort_by_key" | "sort_by_cached_key" | "sort_unstable"
                     | "sort_unstable_by" | "sort_unstable_by_key" | "rotate_left" | "rotate_right" | "fill" | "fill_with"
-                    | "clone_from_slice" | "copy_from_slice" | "copy_within" | "swap_with_slice" | "to_vec" | "into_vec" | "repeat"
+                    | "clone_from_slice" | "copy_from_slice" | "copy_within" | "to_vec" | "into_vec" | "repeat"
                     | "concat" | "join" | "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" | "align_to" | "align_to_mut" | "is_sorted" | "is_sorted_by" | "is_sorted_by_key"
                     | "partition_point" | "is_ascii" | "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case"
                     | "utf8_chunks"
@@ -11916,7 +11916,6 @@ impl Program {
                 | "reverse" | "iter_mut" | "first_chunk_mut" | "last_chunk_mut" | "align_to_mut" | "as_chunks_mut" | "as_rchunks_mut" | "chunks_mut" | "chunks_exact_mut" | "rchunks_mut" | "rchunks_exact_mut" | "split_at_mut" | "split_at_mut_checked" | "split_at_mut_unchecked" | "split_mut" | "sort" | "sort_by"
                 | "sort_by_key" | "sort_by_cached_key" | "sort_unstable" | "sort_unstable_by" | "sort_unstable_by_key"
                 | "rotate_left" | "rotate_right" | "fill" | "fill_with" | "clone_from_slice" | "copy_from_slice" | "copy_within"
-                | "swap_with_slice"
         )
     }
 
@@ -28544,6 +28543,10 @@ impl Program {
                 ("fs", "write") => Some("__exr_fs_write"),
                 ("fs", "copy") if (n == 3 && name(0) == "std") || !self.index.contains_key("fs::copy") => Some("__exr_fs_copy"),
                 ("io", "copy") if (n == 3 && name(0) == "std") || (n == 2 && !self.index.contains_key("io::copy")) => Some("__exr_io_copy"),
+                ("io", "empty") if (n == 3 && name(0) == "std") || (n == 2 && !self.index.contains_key("io::empty")) => Some("__exr_io_empty"),
+                ("io", "read_to_string") if (n == 3 && name(0) == "std") || (n == 2 && !self.index.contains_key("io::read_to_string")) => {
+                    Some("__exr_io_read_to_string")
+                }
                 ("env", "args") => Some("__exr_env_args"),
                 ("env", "var") => Some("__exr_env_var"),
                 ("env", "set_var") => Some("__exr_env_set_var"),
@@ -28585,9 +28588,9 @@ impl Program {
                 // OsStrExt::from_bytes(b))` (socket2): the trait has that one fn without a receiver, for OsStr. Not a
                 // program's own trait of the name)
                 ("OsStr", "from_bytes") if std_path_alias() => Some("__exr_os_str_of_bytes"),
-                ("OsStrExt", "from_bytes") if !self.traits.contains_key("OsStrExt") && !self.index.contains_key("OsStrExt::from_bytes") => Some("__exr_os_str_of_bytes"),
+                ("OsStrExt", "from_bytes") if !self.user_traits.contains("OsStrExt") && !self.index.contains_key("OsStrExt::from_bytes") => Some("__exr_os_str_of_bytes"),
                 // (and its `as_bytes` by the trait's path, `OsStrExt::as_bytes(obj.as_os_str())` (cc): the text's bytes)
-                ("OsStrExt", "as_bytes") if !self.traits.contains_key("OsStrExt") && !self.index.contains_key("OsStrExt::as_bytes") => Some("__exr_os_str_as_bytes"),
+                ("OsStrExt", "as_bytes") if !self.user_traits.contains("OsStrExt") && !self.index.contains_key("OsStrExt::as_bytes") => Some("__exr_os_str_as_bytes"),
                 ("str", "from_encoded_bytes_unchecked") if !self.index.contains_key("str::from_encoded_bytes_unchecked") => Some("__exr_os_from_bytes"),
                 // (`Self::from_encoded_bytes_unchecked(b)` in an impl for OsStr (clap_lex's OsStrExt): no struct's Self)
                 ("Self", "from_encoded_bytes_unchecked") if self_sid.is_none() => Some("__exr_os_from_bytes"),
@@ -28607,6 +28610,7 @@ impl Program {
                     Some("__core_spin_loop")
                 }
                 ("iter", "from_fn") => Some("__exr_iter_from_fn"),
+                ("fmt", "from_fn") if !self.index.contains_key("fmt::from_fn") => Some("__core_fmt_from_fn"),
                 ("Box", "pin") if !self.struct_index.contains_key("Box") => Some("__exr_box_pin"),
                 ("future", "ready") if !self.index.contains_key("future::ready") => Some("__exr_future_ready"),
                 ("future", "pending") if !self.index.contains_key("future::pending") => Some("__exr_future_pending"),

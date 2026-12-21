@@ -763,6 +763,36 @@ fn is_cmp_trait(h: usize) -> bool {
     })[h]
 }
 
+/// std's iterator types (by a path's last two segments) that ast_types reads as one of the prelude's, and the
+/// prelude's names that brings
+const STD_ITER_TYPE_PATHS: &[(&str, &[&str])] = &[
+    ("str::SplitWhitespace", &["Split"]),
+    ("str::SplitAsciiWhitespace", &["Split"]),
+    ("str::Lines", &["Split"]),
+    ("str::Matches", &["Matches", "MatchIndices"]),
+    ("str::MatchIndices", &["MatchIndices"]),
+    ("str::SplitTerminator", &["SplitTerminator"]),
+    ("str::SplitInclusive", &["__SplitInclusiveStr"]),
+    ("str::SplitN", &["SplitNStr"]),
+    ("str::RSplitN", &["__RSplitNStr"]),
+    ("str::RSplit", &["RSplitStr"]),
+    ("str::EscapeUnicode", &["IntoIter"]),
+    ("str::RMatches", &["IntoIter"]),
+    ("str::RMatchIndices", &["IntoIter"]),
+    ("str::RSplitTerminator", &["IntoIter"]),
+    ("slice::RSplit", &["__SliceRSplit", "IntoIter"]),
+    ("slice::SplitMut", &["__SliceSplitMut"]),
+    ("slice::SplitN", &["SliceSplitN", "IntoIter"]),
+    ("slice::SplitInclusive", &["__SliceSplitInclusive", "IntoIter"]),
+    ("slice::ChunkBy", &["IntoIter"]),
+    ("binary_heap::Drain", &["IntoIter"]),
+    ("_set::Union", &["IntoIter"]),
+    ("_set::SymmetricDifference", &["IntoIter"]),
+    ("_set::Intersection", &["IntoIter"]),
+    ("_set::Difference", &["IntoIter"]),
+    ("env::SplitPaths", &["IntoIter", "PathBuf"]),
+];
+
 /// The operator traits (their declarations are added only when the user impls one by hand)
 const OP_TRAITS: &[&str] = &[
     "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Not", "BitAnd", "BitOr", "BitXor", "AddAssign", "SubAssign",
@@ -1128,6 +1158,12 @@ fn is_seq_eq_impl(h: usize) -> bool {
 /// The prelude type whose impl has header h.
 fn owner(h: usize) -> Option<&'static str> {
     items()[h].0.owner
+}
+
+/// Whether the words of header h are these (`impl<T> Option<T> {`: impl, T, Option, T)
+fn header_words_are(h: usize, words: &[&str]) -> bool {
+    let idents = items()[h].0.idents;
+    idents.len() == words.len() && idents.iter().zip(words).all(|(&(a, b), w)| &PRELUDE[a as usize..b as usize] == *w)
 }
 
 /// The name of `fn x` / `struct X` / `enum X` (`__core_x` is looked up as x)
@@ -3368,6 +3404,15 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 if *n == "format" && after_path && !names.contains(&FMT_FORMAT) {
                     names.extend([FMT_FORMAT, *n]);
                 }
+                // (and `p.write(v)` is the method of the prelude types that have one, NonNull's and MaybeUninit's:
+                // only for a program that names one. A raw pointer's is built in, and io::Write's comes with its
+                // trait's name; the name alone would take every `write` (io::Write's impls, String, fmt) into a
+                // no_std program's `q.add(2).write(30)`)
+                if *n == "write" && method_call_at(bytes, a as usize, b as usize) && !names.contains(n)
+                    && (user_src.contains("NonNull") || user_src.contains("MaybeUninit"))
+                {
+                    names.push(*n);
+                }
                 continue;
             }
             if *n == "cmp" && bytes.get(b as usize) == Some(&b':') {
@@ -3904,6 +3949,53 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("catch_unwind") {
         need.insert("__exr_panic_catch_unwind");
     }
+    // (a Peekable named in a type, `&mut Peekable<vec::IntoIter<i32>>`: its iterator's Item, through the Iterator
+    // impls, which a program that calls nothing on it does not bring)
+    if sc.has("Peekable") {
+        need.insert("Iterator");
+    }
+    // (std paths the prelude has under another name: io's Take, fs's TryLockError, fmt's from_fn)
+    if sc.has("io::Take") {
+        need.insert("__IoTake");
+    }
+    if sc.has("TryLockError") && sc.has("fs") {
+        need.insert("__FsTryLockError");
+    }
+    // (`__core_fmt_from_fn` is looked up as `fmt_from_fn`)
+    if sc.has("from_fn") && sc.has("fmt") {
+        need.extend(["fmt_from_fn", "FromFn"]);
+    }
+    if sc.has("io::empty") || sc.has("io::Empty") {
+        need.extend(["__IoEmpty", "__exr_io_empty"]);
+    }
+    if sc.has("io::read_to_string") {
+        need.extend(["__exr_io_read_to_string", "Read", "read_to_string"]);
+    }
+    if sc.has("Successors") {
+        need.insert("__IterSuccessors");
+    }
+    // (`env::join_paths(v)` iterates what it is given: a Vec's IntoIterator)
+    if need.contains("join_paths") {
+        need.extend(["IntoIterator", "Iterator", "IntoIter", "into_iter", "next", "__ArrayIntoIter", "__exr_array_into_iter"]);
+    }
+    // (an iterator's own methods that are no iterator method, `it.as_slice()` of a vec::IntoIter: the impl is an
+    // iterator's)
+    if need.contains("IntoIter") && (need.contains("as_slice") || need.contains("as_mut_slice")) {
+        need.insert("Iterator");
+    }
+    // (BufReader's seek_relative seeks its reader past the buffer)
+    if need.contains("seek_relative") {
+        need.insert("Seek");
+    }
+    // (std::str's / std::slice's / the collections' iterator types named by their paths, which ast_types reads as the
+    // prelude's own: `std::str::Lines<'a>` is the Split that `lines()` gives, `binary_heap::Drain<'a, T>` an IntoIter)
+    if sc.has("str::") || sc.has("slice::") || sc.has("_heap::") || sc.has("_set::") || sc.has("env::") {
+        for &(path, names) in STD_ITER_TYPE_PATHS {
+            if sc.has(path) {
+                need.extend(names.iter().copied());
+            }
+        }
+    }
     if sc.has("format_args") {
         need.extend(["__exr_fmt_arguments", "__exr_fmt_literal_arguments"]);
     }
@@ -4105,6 +4197,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("from_vec") && sc.has("OsString") {
         need.extend(["__exr_os_string_from_vec", "__exr_os_string_into_vec", "into_bytes"]);
     }
+    // (a vec::IntoIter's Debug: for a program that writes the type, `vec::IntoIter<T>`; not every IntoIterator bound)
+    if sc.has("IntoIter<") {
+        need.insert("__intoiter_debug");
+    }
+    if ["OsStringExt>", ": OsStringExt", "+ OsStringExt"].iter().any(|p| sc.has(p)) {
+        need.insert("__os_string_ext_impl");
+    }
     if need.contains("into_vec") && need.contains("OsString") {
         need.extend(["__exr_os_string_into_vec", "into_bytes"]);
     }
@@ -4184,6 +4283,24 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if sc.has("try_into") {
             need.insert("try_from");
         }
+    }
+    // (the prelude's own str methods over a pattern (__StrTrimPattern), whose impls call these: rmatches' rfind,
+    // trim_prefix's strip_prefix)
+    if ["rmatches", "rmatch_indices", "rsplit_terminator", "trim_prefix", "trim_suffix", "strip_circumfix"].iter().any(|n| need.contains(n)) {
+        need.extend(["rfind", "strip_prefix", "strip_suffix"]);
+    }
+    // (and the path and env fns that read their text, `env::join_paths`'s `contains(':')` and the like)
+    if ["join_paths", "absolute", "add_extension", "has_root", "file_prefix", "with_added_extension"].iter().any(|n| need.contains(n)) {
+        need.extend(["contains", "find", "starts_with", "ends_with", "split", "Iterator", "next"]);
+    }
+    // (the slice methods of the prelude's extension traits, through [T]'s own: select_nth_unstable sorts and splits)
+    if ["select_nth_unstable", "select_nth_unstable_by", "select_nth_unstable_by_key", "split_first_chunk_mut", "split_last_chunk_mut"]
+        .iter().any(|n| need.contains(n))
+    {
+        need.extend(["sort_by", "split_at_mut", "split_first_mut", "cmp"]);
+    }
+    if need.contains("from_raw") && need.contains("CString") {
+        need.insert("to_vec");
     }
     // The &str split / lines and so on are prelude functions (ones returning an iterator need its parts too)
     for (m, f) in [
@@ -4801,7 +4918,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     // Scoped joins use an Arc and mutex guards even when only scope and spawn
     // appear in user code.
-    if need.contains("scope") || need.contains("spawn_scoped") {
+    if need.contains("scope") || need.contains("spawn_scoped") || need.contains("Scope") || need.contains("ScopedJoinHandle") {
         need.extend(["Scope", "ScopedJoinHandle", "Arc", "Mutex", "lock", "clone", "take", "join", "pop", "push"]);
     }
     // Rc and Arc call the methods (and reach the fields: `arc.field`) of their deref target
@@ -5129,7 +5246,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.extend(["Stdout", "StdoutLock", "__core_stdout", "IoError", "Result", "write_str", "flush", "as_str"]);
     }
     // (a BufWriter writes into its writer by io::Write: its own write_str and impl, whatever writer it wraps)
-    if need.contains("BufWriter") {
+    if need.contains("BufWriter") || need.contains("LineWriter") {
         need.extend(["Write", "write", "write_all", "as_bytes"]);
     }
     // (`io::stderr()` / the type: not "stderr" alone, which an `eprintln!`'s text often has)
@@ -5374,7 +5491,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         || need.contains("BTreeMap")
         || need.contains("BTreeSet")
         || need.contains("VecDeque")
-        || ["split", "split_whitespace", "lines"].iter().any(|n| need.contains(n))
+        || ["split", "split_whitespace", "lines", "rmatches", "rmatch_indices", "rsplit_terminator"].iter().any(|n| need.contains(n))
         || need.contains("chars")
         || chain
         || (producer && need.contains("next"))
@@ -5726,6 +5843,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let mut as_mut_gate = false;
     // (whether the program writes `thread` / `Layout`: asked once one of the functions below is wanted)
     let mut thread_text: Option<bool> = None;
+    // (the text the gates of the prelude's methods of common names look for, below: `Option<`, `IntoIter`, a `&mut
+    // str`, `CString`, `Weak`, std::path::absolute's path. Each looked for once)
+    let mut member_text: [Option<bool>; 7] = [None; 7];
     let mut env_text: Option<bool> = None;
     let mut layout_text: Option<bool> = None;
     // Whether the program names the Rc accessors or the Rc and Arc copy-on-write method.
@@ -5938,7 +6058,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             op_impls.extend(["BitAnd", "BitOr", "Not"]);
             need.extend(["bitand", "bitor", "not"]);
         }
-        if !wrap_xor && wrapper && (sc.has("^") || need.contains("BitXor") || need.contains("BitXorAssign")) {
+        if !wrap_xor && wrapper && (sc.has("^") || need.contains("BitXor") || need.contains("BitXorAssign") || sc.has("BitXorAssign")) {
             wrap_xor = true;
             changed = true;
             op_impls.extend(["BitXor", "BitXorAssign"]);
@@ -5946,7 +6066,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         }
         // (`w &= m` / `w |= m` of a wrapper, or the traits named)
         if !wrap_bit_assign && wrapper
-            && (sc.has("&=") || sc.has("|=") || need.contains("BitAndAssign") || need.contains("BitOrAssign"))
+            && (sc.has("&=") || sc.has("|=") || need.contains("BitAndAssign") || need.contains("BitOrAssign") || sc.has("BitAndAssign") || sc.has("BitOrAssign"))
         {
             wrap_bit_assign = true;
             changed = true;
@@ -6017,6 +6137,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 let ok = match name.as_deref() {
                     Some("ChunksExactMut" | "__exr_slice_chunks_exact_mut") => exact_mut_chunks,
                     Some("current" | "park" | "park_timeout") => *thread_text.get_or_insert_with(|| sc.has("thread")),
+                    // (std::path::absolute: only with its path written, not for every program that names something
+                    // `absolute` (a macro's, a field's), which would take the Path methods with it)
+                    Some("absolute") => *member_text[5].get_or_insert_with(|| sc.has("path::absolute") || sc.has("std::path::{")),
                     // (std::env's, only where `env` can be in scope: its whole path, or a `use` list that brings the
                     // module. `env::current_dir` with neither stays a path to nothing, as rustc's "cannot find module
                     // or crate `env`" (tests/ui macros/builtin-prelude-no-accidents.rs); a Command's `current_dir`
@@ -6118,7 +6241,42 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 let hdr = &items()[h as usize].0;
                 let word = |&(a, b): &(u32, u32)| &PRELUDE[a as usize..b as usize];
                 // (`Clone` as a bound, `I: Iterator + Clone` / `T: Clone`: not a derive's)
-                if hdr.idents.iter().any(|w| matches!(word(w), "IntoIter" | "Iter" | "__IterEmpty")) && !hdr.idents.iter().any(|w| word(w) == "for") && !["+ Clone", ": Clone", "Clone +"].iter().any(|p| sc.has(p)) {
+                if hdr.idents.iter().any(|w| matches!(word(w), "IntoIter" | "Iter" | "__IterEmpty")) && !hdr.idents.iter().any(|w| word(w) == "for") && !["+ Clone", ": Clone", "Clone +", "clone::Clone"].iter().any(|p| sc.has(p)) {
+                    continue;
+                }
+            }
+            // (Option's as_slice / as_mut_slice, a vec::IntoIter's as_mut_slice and a slice IterMut's as_slice, of the
+            // names a Vec's have, which no prelude code calls on these: only for a program that writes the name, not
+            // for the `as_slice` a Vec's own code takes. Likewise a `&mut str`'s get_mut / split_at_mut, iter::Chain's /
+            // io's chain's get_ref / get_mut / into_inner and a bool's ok_or / ok_or_else: methods of common names (a
+            // HashMap's `get_mut`, a slice's `split_at_mut`, an Option's `ok_or`) that are no reason for these)
+            // (and CString's and the Weaks' `into_raw` / `from_raw`: only for a program that names the type. A prelude
+            // type's method `into_raw` changes what `f.into_raw()` of a generic `F: UnsafeFutureObj` resolves to
+            // (futures-task's LocalFutureObj::new), and every program with a `fmt` takes CString)
+            if let (ItemKind::ImplMember(h), Some(n @ ("as_slice" | "as_mut_slice" | "get_mut" | "get_ref" | "into_inner" | "split_at_mut" | "split_at_mut_checked" | "into_raw" | "from_raw" | "ok_or" | "ok_or_else"))) = (it.kind, name.as_deref()) {
+                let h = h as usize;
+                let skip = match n {
+                    "as_slice" | "as_mut_slice"
+                        if header_words_are(h, &["impl", "T", "Option", "T"])
+                            || (n == "as_mut_slice" && header_words_are(h, &["impl", "T", "IntoIter", "T"]))
+                            || (n == "as_slice" && header_words_are(h, &["impl", "T", "IterMut", "T"])) =>
+                    {
+                        let i = if n == "as_slice" { 0 } else { 1 };
+                        !*member_text[i].get_or_insert_with(|| sc.has(n))
+                    }
+                    "ok_or" | "ok_or_else" if header_words_are(h, &["impl", "bool"]) => !*member_text[6].get_or_insert_with(|| sc.has("bool")),
+                    "get_mut" | "split_at_mut" | "split_at_mut_checked" if header_words_are(h, &["impl", "str"]) => {
+                        !*member_text[2].get_or_insert_with(|| sc.has("mut str") || sc.has("as_mut_str"))
+                    }
+                    "get_mut" | "get_ref" | "into_inner" if header_words_are(h, &["impl", "A", "B", "Chain", "A", "B"]) => !need.contains("Chain"),
+                    "into_raw" | "from_raw" => match owner(h) {
+                        Some("CString") => !*member_text[3].get_or_insert_with(|| sc.has("CString")),
+                        Some("__RcWeak" | "__ArcWeak") => !*member_text[4].get_or_insert_with(|| sc.has("Weak")),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if skip {
                     continue;
                 }
             }

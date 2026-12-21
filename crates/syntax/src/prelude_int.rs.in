@@ -7,6 +7,10 @@
 
 //@ all
 impl $T {
+    pub fn format_into(self, buf: &mut NumBuffer<$T>) -> &str {
+        let s = format!("{}", self);
+        __exr_num_buffer_put(buf, &s)
+    }
     pub const fn highest_one(self) -> Option<u32> {
         if self == 0 { None } else { Some($T::BITS - 1 - self.leading_zeros()) }
     }

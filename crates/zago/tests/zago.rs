@@ -724,7 +724,7 @@ fn build_scripts_match_cargo() {
     let m = sc.0.join("Cargo.toml");
     let (ok, want, err) = cargo(&["run", "-q", "--offline"], &m, &sc.0.join("cargo-target"));
     assert!(ok, "cargo run: {err}");
-    // (rustc for every script; auto: zustc for gen's (it can), rustc for the app's (`env::vars()`))
+    // (rustc for every script; auto: zustc for gen's (it can), rustc for the app's (a slice's `Read::chain`))
     for c in ["rustc", "auto"] {
         let t = sc.0.join(format!("t-{c}"));
         let (ok, got, err) = zago(&["run", "--build-script-compiler", c], &m, &t);
