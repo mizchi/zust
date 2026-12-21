@@ -2130,7 +2130,7 @@ impl Session {
         let has_await = memchr::memmem::find(src0.as_bytes(), b"await").is_some();
         if (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path) && self.ctx.own_lines == 0
             && written_syntax::needed(src0, self.edition(), has_attrs, has_await)
-            && let Some(e) = written_syntax::check(src0, self.edition())
+            && let Some(e) = written_syntax::check(src0, self.edition(), &externs)
         {
             return Err(e);
         }
@@ -2282,7 +2282,19 @@ impl Session {
         // (shared, not copied: a workspace's joined source has megabytes of tokens)
         let src0_shared = ((self.ctx.map.inputs.is_empty() || standalone_privacy)
             && ((modules || aliased_modules) && src0.contains("::") || has_restricted_visibility(src0)
-                || standalone && modules && has_mod && (src0.contains("struct ") || src0.contains("enum "))))
+                || standalone && modules && has_mod && (src0.contains("struct ") || src0.contains("enum ") || src0.contains("trait "))
+                || standalone && memchr::memmem::find(src0.as_bytes(), b"crate::").is_some()
+                    && memchr::memmem::find(src0.as_bytes(), b"type ").is_some()
+                || standalone && memchr::memmem::find(src0.as_bytes(), b"pub trait ").is_some()
+                    && memchr::memmem::find(src0.as_bytes(), b"type ").is_some()
+                    && memchr::memmem::find(src0.as_bytes(), b"impl ").is_some()
+                    // In a flat file E0446 needs a non-public definition.
+                    // Avoid building the module tables for all-public APIs.
+                    && ["struct", "enum", "union", "trait"].iter().any(|kw|
+                        memchr::memmem::find_iter(src0.as_bytes(), kw.as_bytes()).any(|at| {
+                            let prefix = src0[..at].trim_end();
+                            !prefix.ends_with("pub") || prefix[..prefix.len() - 3].ends_with(|c: char| c == '_' || c.is_alphanumeric())
+                        }))))
             .then(|| front_toks.take().or_else(recv_toks).unwrap_or_else(|| crate::lexer::tokenize_shared(src0.as_bytes())));
         let src0_toks: Option<&[(u8, usize, usize)]> = src0_shared.as_deref().map(Vec::as_slice);
         // (src0's tokens for a scan that reads them all: made at most once)
@@ -2622,6 +2634,14 @@ impl Session {
                     None => {
                         let ow = if pass == 1 { crate::ast_summary::owner_of(it, &sums) } else { None };
                         summarize(i, ow.as_ref()).map_err(|e| {
+                            // Unsupported projections need not hide a name resolution
+                            // error in the same crate.
+                            if e == "unsupported impl self type"
+                                && let Some(toks) = src0_toks
+                                && let Some(d) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut None, &mut None, None, None, PrivacyScan::Full, None)
+                            {
+                                return d;
+                            }
                             // (a validation error rustc reports after parsing: a later item's syntax error first)
                             if let Some(d) = e.strip_prefix('\u{7}') {
                                 return deferred_after_parse(relocate(d.to_string(), it, &src), &src, &items[i + 1..user_src]);
@@ -4248,7 +4268,7 @@ impl Session {
                 && b.get(i + 3).is_some_and(u8::is_ascii_whitespace)
         });
         if !has_mod_word && self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty() && externs.is_empty()
-            && src0.contains("ops") && !src0.contains("no_std")
+            && memchr::memmem::find(src0.as_bytes(), b"ops").is_some() && memchr::memmem::find(src0.as_bytes(), b"no_std").is_none()
             && let Some(error) = invalid_builtin_operator_impl(&prog, &src, &items[..user], &sums, self.edition())
         {
             return Err(error);
@@ -4548,7 +4568,7 @@ impl Session {
         }
         prog.path_lts = crate::regions::src_path_lts(src0);
         prog.capture_migration_lints = if attrs_deny && self.edition() < 2021
-            && (own_src0.contains("rust_2021_incompatible_closure_captures") || own_src0.contains("rust_2021_compatibility"))
+            && (memchr::memmem::find(own_src0.as_bytes(), b"rust_2021_incompatible_closure_captures").is_some() || memchr::memmem::find(own_src0.as_bytes(), b"rust_2021_compatibility").is_some())
         {
             self.lint_scopes_by_part(src0, dep_part_of(), "rust_2021_incompatible_closure_captures", "rust_2021_compatibility")
         } else { vec![] };
@@ -14689,7 +14709,7 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             _ => false,
         })
     };
-    let group_conflicts = src0.contains("forbidden_lint_groups")
+    let group_conflicts = memchr::memmem::find(src0.as_bytes(), b"forbidden_lint_groups").is_some()
         && parens::denied(parens::crate_levels_in_group(src0, "forbidden_lint_groups", "", (1, false)));
     let mut forbid = Vec::new();
     let allow_lints = |mode: &str, input: &str, forbidden: &[String]| {
@@ -16496,6 +16516,7 @@ fn private_path(
     // (modules: the tokens of the body, the parent; the crate root first)
     let mut mods: Vec<(usize, usize, usize)> = vec![(0, n, usize::MAX)];
     let mut items: Vec<Vec<PItem>> = vec![];
+    let mut trait_impls = Vec::new();
     // (in each module, the item-level ranges a path is not read in: a `macro_rules!` and a macro call)
     let mut skips: Vec<Vec<(usize, usize)>> = vec![];
     // (the names `use` binds anywhere, and the names of more than one `mod`: a path that starts there is left alone)
@@ -16514,7 +16535,7 @@ fn private_path(
     let mut imp_at: FxMap<usize, usize> = FxMap::default();
     let mut restrictions = Vec::new();
     // (a module of another file, `mod m;`, or a macro exported to the crate root: E0432 is not reported)
-    let unknown_mods = !tuples_only && ((0..n.saturating_sub(2)).any(|k| t(k) == b"mod" && is_id(k + 1) && t(k + 2) == b";"
+    let unknown_mods = !tuples_only && ((0..n.saturating_sub(2)).any(|k| t(k) == b"mod" && is_id(k + 1) && t(raw(k + 1) + 1) == b";"
         && !matches!(t(k.wrapping_sub(1)), b"." | b"$")) || src.contains("macro_export"));
     let mut mod_names: FxMap<&[u8], u32> = FxMap::default();
     if !tuples_only {
@@ -16578,9 +16599,10 @@ fn private_path(
             }
             let mut item: Option<(usize, &'static str)> = None;
             match t(k) {
-                b"mod" if is_id(k + 1) && t(k + 2) == b"{" && close[k + 2] < hi => {
-                    its.push(PItem { name: t(raw(k + 1)), kind: "module", vis: vis.clone(), child: mods.len(), at: raw(k + 1) });
-                    mods.push((k + 3, close[k + 2], m));
+                b"mod" if is_id(k + 1) && t(raw(k + 1) + 1) == b"{" && close[raw(k + 1) + 1] < hi => {
+                    let at = raw(k + 1);
+                    its.push(PItem { name: t(at), kind: "module", vis: vis.clone(), child: mods.len(), at });
+                    mods.push((at + 2, close[at + 1], m));
                 }
                 b"struct" if is_id(k + 1) => {
                     let mut j = k + 2;
@@ -16701,6 +16723,20 @@ fn private_path(
                 }
                 j += 1;
             }
+            // Field visibility paths have the same base module as the
+            // surrounding record, including after attributes.
+            if !tuples_only && entry.is_none() && matches!(t(k), b"struct" | b"union")
+                && memchr::memmem::find(&b[toks[k].1..toks[j.min(hi - 1)].2], b"pub").is_some()
+            {
+                for p in k + 2..j.min(hi) {
+                    if t(p) == b"pub" && t(p + 1) == b"(" && t(p + 2) == b"in" && close[p + 1] < j {
+                        restrictions.push((m, p + 3, close[p + 1]));
+                    }
+                }
+            }
+            if standalone && scan == PrivacyScan::Full && t(k) == b"impl" && t(k + 1) != b"<" && j < hi && t(j) == b"}" {
+                trait_impls.push((m, k, j));
+            }
             k = j.saturating_add(1);
         }
         items.push(its);
@@ -16804,6 +16840,22 @@ fn private_path(
         {
             return Some(unresolved(segs, 0));
         }
+        // An import may stop at a trait or its associated item, but the
+        // item cannot act as another module in the import path.
+        if standalone && in_use && s == 0 && !unknown_mods && !open_ended[cur] {
+            if segs.len() > 2 && items[cur].iter().any(|it| it.name == first && it.kind == "trait")
+                && !items[cur].iter().any(|it| it.name == first && it.child != usize::MAX)
+            {
+                return Some(unresolved(segs, 1));
+            }
+            if from_root && segs.len() == 1 && glob == 0 && m != 0 && closed(cur, first)
+                && !items[cur].iter().any(|it| it.name == first)
+                && items.iter().skip(1).flatten().any(|it| it.name == first && it.kind == "trait")
+                && !matches!(first, b"Copy" | b"Clone" | b"From" | b"Into" | b"Default" | b"Iterator" | b"Drop" | b"Send" | b"Sync")
+            {
+                return Some(unresolved(segs, 0));
+            }
+        }
         if s >= segs.len() || s == 0 && (bound.contains(first) || mod_names.get(first).is_some_and(|&c| c > 1)) {
             return None;
         }
@@ -16823,6 +16875,16 @@ fn private_path(
             let anchored = in_use && (i > 0 || from_root);
             // (`use crate::foo::self;`: the `foo` only this import binds is not there to reach)
             let own_self = glob == 1 && i + 1 == segs.len() && cur == m && !unknown_mods && !open_ended[cur] && self_only[cur].contains(name);
+            // Unlike a relative path, crate:: must start at the root.
+            if defs.is_empty() && !in_use && standalone && i == 1 && first == b"crate" && closed(cur, name)
+                && !opaque[cur] && !extern_names(externs).any(|n| n.as_bytes() == name)
+                && (!last && mod_names.contains_key(name)
+                    || last && segs[0] >= 3 && t(segs[0] - 1) == b"=" && t(segs[0] - 3) == b"type")
+            {
+                let raw = if t(segs[i].wrapping_sub(1)) == b"#" { "r#" } else { "" };
+                let what = if last { "type " } else { "" };
+                return Some((segs[i], format!("cannot find {what}`{raw}{}` in the crate root (E0433)", String::from_utf8_lossy(name))));
+            }
             if defs.is_empty() && anchored && (closed(cur, name) || own_self) {
                 return Some(unresolved(segs, i));
             }
@@ -16854,6 +16916,17 @@ fn private_path(
                 }
                 cur = d.child;
                 continue;
+            }
+            // The alias is importable even if using its underlying type
+            // outside the defining module would expose a private item.
+            if !in_use && cur != m && let [alias] = &defs[..]
+                && alias.kind == "type alias" && visible(cur, &alias.vis, m)
+                && t(alias.at + 1) == b"=" && is_id(alias.at + 2) && t(alias.at + 3) == b";"
+                && let Some(target) = items[cur].iter().find(|it| it.name == t(alias.at + 2)
+                    && matches!(it.kind, "struct" | "unit struct" | "tuple struct" | "enum" | "union"))
+                && !visible(cur, &target.vis, m)
+            {
+                return Some((segs[i], format!("type `{}` is private", String::from_utf8_lossy(target.name))));
             }
             if defs.iter().any(|d| visible(cur, &d.vis, m)) {
                 return None;
@@ -17223,6 +17296,55 @@ fn private_path(
             }
         }
     };
+    let check_qualifications = standalone && memchr::memmem::find(b, b"unused_qualifications").is_some();
+    // E0446. The public interface of a trait impl is limited by both
+    // the trait and the implementing type. Check direct local definitions
+    // here, before modules are flattened and their visibility is lost.
+    for (m, start, end) in trait_impls {
+        let Some(open) = (start + 1..end).find(|&j| t(j) == b"{") else { continue };
+        let Some(split) = (start + 1..open).find(|&j| t(j) == b"for") else { continue };
+        let public = |lo: usize, hi: usize, trait_path: bool| {
+            if lo >= hi { return false; }
+            let first = t(lo);
+            if trait_path && matches!(first, b"std" | b"core" | b"alloc") && t(lo + 1) == b":" { return true; }
+            if !trait_path && (first == b"(" && hi == lo + 2 && t(lo + 1) == b")"
+                || hi == lo + 1 && (first == b"str" || std::str::from_utf8(first).ok().and_then(crate::types::Ty::prim).is_some()))
+            {
+                return true;
+            }
+            let module = if hi == lo + 1 { m }
+                else if hi == lo + 4 && first == b"crate" && t(lo + 1) == b":" && t(lo + 2) == b":" { 0 }
+                else { return false };
+            items[module].iter().any(|it| it.name == t(hi - 1) && (it.kind == "trait") == trait_path
+                && (module != m || matches!(it.vis, PVis::Pub) || m != 0 && matches!(it.vis, PVis::Crate | PVis::Super)))
+        };
+        if !public(start + 1, split, true) || !public(split + 1, open, false) { continue; }
+        let mut j = open + 1;
+        while j < end {
+            if matches!(t(j), b"{" | b"(" | b"[") {
+                j = close[j].saturating_add(1);
+                continue;
+            }
+            if t(j) == b"type" && is_id(j + 1)
+                && let Some(eq) = (j + 2..end).take_while(|&i| !matches!(t(i), b";" | b"{")).find(|&i| t(i) == b"=")
+            {
+                let target = eq + 1;
+                if t(target + 1) == b";" && items[m].iter().any(|it| it.name == t(target) && matches!(it.vis, PVis::Priv)
+                    && matches!(it.kind, "struct" | "tuple struct" | "unit struct" | "enum" | "union"))
+                {
+                    keep(Some((j, format!("private type `{}` in public interface (E0446)", String::from_utf8_lossy(t(target))))));
+                }
+                if t(target) == b"<" && is_id(target + 1) && t(target + 2) == b"as" && t(target + 4) == b">"
+                    && t(target + 5) == b":" && t(target + 6) == b":" && is_id(target + 7)
+                    && items[m].iter().any(|it| it.kind == "trait" && it.name == t(target + 3) && matches!(it.vis, PVis::Priv))
+                {
+                    keep(Some((j, format!("private associated type `{}::{}` in public interface (E0446)",
+                        String::from_utf8_lossy(t(target + 3)), String::from_utf8_lossy(t(target + 7))))));
+                }
+            }
+            j += 1;
+        }
+    }
     for m in 0..mods.len() {
         let (lo, hi, _) = mods[m];
         let mut jumps: Vec<(usize, usize)> = skips[m].clone();
@@ -17277,8 +17399,8 @@ fn private_path(
                 k = close[o].saturating_add(1);
                 continue;
             }
-            if t(k) == b"mod" && is_id(k + 1) && t(k + 2) == b"{" && close[k + 2] != usize::MAX {
-                k = close[k + 2] + 1;
+            if t(k) == b"mod" && is_id(k + 1) && t(raw(k + 1) + 1) == b"{" && close[raw(k + 1) + 1] != usize::MAX {
+                k = close[raw(k + 1) + 1] + 1;
                 continue;
             }
             if t(k) == b"use" && !(t(k.wrapping_sub(1)) == b":" || t(k.wrapping_sub(1)) == b".") {
@@ -17311,6 +17433,12 @@ fn private_path(
                 }
                 if !lead || injected {
                     for UseLeaf { segs: l, glob: g, .. } in leaves.iter().chain(&empty).filter(|leaf| !leaf.segs.is_empty()) {
+                        if !injected && !lead && l.len() == 1 && matches!(t(l[0]), b"core" | b"std")
+                            && imps[m].iter().any(|imp| imp.glob == 2 && imp.segs.len() == 1 && t(imp.segs[0]) == b"crate")
+                            && items[0].iter().any(|it| it.name == t(l[0]) && it.child != usize::MAX)
+                        {
+                            keep(amb_msg(l[0]));
+                        }
                         keep(check(m, l, injected, true, *g));
                         keep(super_depth(m, l));
                     }
@@ -17400,6 +17528,14 @@ fn private_path(
                 }
                 if reads {
                     keep(check(m, &segs, false, false, 0));
+                    if check_qualifications && t(j + 1) == b"(" && !after_colons(k) {
+                        let scope = sc.get_or_init(|| make_resolver().scope(lo, hi, &jumps, &amb_names));
+                        if scope.local_imports.iter().any(|(name, start, end, path)| {
+                            *name == t(j) && *start < k && k < *end && path.iter().map(|&x| t(x)).eq(segs.iter().map(|&x| t(x)))
+                        }) && written_syntax::level(src, toks[k].1, "unused_qualifications", "", 0) {
+                            keep(Some((k, "unnecessary qualification".to_string())));
+                        }
+                    }
                     keep(super_depth(m, &segs));
                     // A module's own name belongs to its parent. Inside the
                     // module, calling its functions via that name needs a
@@ -17508,13 +17644,15 @@ fn private_path(
                 k = j + 1;
                 continue;
             }
-            if named_types && is_id(k) && matches!(t(k + 1), b"(" | b";") && t(k).first().is_some_and(u8::is_ascii_uppercase)
+            if named_types && is_id(k) && matches!(t(k + 1), b"(" | b";" | b"{") && t(k).first().is_some_and(u8::is_ascii_uppercase)
                 && !after_colons(k) && !matches!(t(k.wrapping_sub(1)), b"." | b"$" | b"#" | b"fn" | b"struct" | b"enum" | b"impl" | b"type")
             {
                 let alias = t(k + 1) == b";" && k >= 3 && t(k - 1) == b"=" && t(k - 3) == b"type" && inner_types.contains(t(k));
                 let call = t(k + 1) == b"(";
                 let value = t(k + 1) == b";" && matches!(t(k.wrapping_sub(1)), b"{" | b";" | b"=");
-                if (alias || (call || value) && constructors.contains(t(k)))
+                let literal = t(k + 1) == b"{" && inner_types.contains(t(k)) && literal_at(k)
+                    && matches!(t(k.wrapping_sub(1)), b"=" | b"return" | b"(");
+                if (alias || literal || (call || value) && constructors.contains(t(k)))
                     && !matches!(t(k), b"Some" | b"None" | b"Ok" | b"Err" | b"Self" | b"String" | b"Vec" | b"Box" | b"Option" | b"Result")
                     && !binds[m].contains(t(k))
                     && !variant_defs.contains(&k)
@@ -17522,11 +17660,20 @@ fn private_path(
                 {
                     // Collect lexical bindings only for a missing module name.
                     a.unknown = false;
-                    if a.lookup(m, t(k), m, if alias { 1 } else { 2 }).is_some_and(|defs| defs.is_empty()) && !a.unknown && free!(a, k) {
-                        let what = if alias { "type" } else if call { "function, tuple struct or tuple variant" } else { "value" };
+                    if a.lookup(m, t(k), m, if alias || literal { 1 } else { 2 }).is_some_and(|defs| defs.is_empty()) && !a.unknown && free!(a, k) {
+                        let what = if alias { "type" } else if literal { "struct, variant or union type" } else if call { "function, tuple struct or tuple variant" } else { "value" };
                         keep(Some((k, format!("cannot find {what} `{}` in this scope (E0425)", String::from_utf8_lossy(t(k))))));
                     }
                 }
+            }
+            // In a tuple pattern Self denotes the enclosing impl's
+            // constructor. Visibility still comes from the type's module.
+            if !ctor_names.is_empty() && t(k) == b"Self" && t(k + 1) == b"("
+                && !after_colons(k) && amb.as_ref().is_some_and(|a| free!(a, k))
+                && let Some(path) = enclosing_impl_path(b, toks, &close, lo, k)
+                && let Some(name) = amb.as_mut().and_then(|a| a.ctor_hidden(m, &path))
+            {
+                keep(Some((k, format!("tuple struct constructor `{}` is private (E0603)", String::from_utf8_lossy(name)))));
             }
             // (E0423 / E0532: `S(1)` / `S(x) =>` of a tuple struct with a field the module may not see)
             if !ctor_names.is_empty()
@@ -17556,8 +17703,13 @@ fn private_path(
                 && !matches!(t(k.wrapping_sub(1)), b"." | b"$" | b"'" | b"#")
                 && literal_at(k)
             {
-                let r = amb.as_mut().and_then(|a| a.literal_privacy(m, &[k], k + 1));
-                if r.is_some() && amb.as_ref().is_some_and(|a| free!(a, k)) {
+                let scope = sc.get_or_init(|| amb.as_ref().unwrap().scope(lo, hi, &jumps, &amb_names));
+                let local = scope.local_imports.iter().rev()
+                    .find(|(name, start, end, path)| *name == t(k) && *start < k && k < *end && t(path[0]) == b"crate");
+                let r = amb.as_mut().and_then(|a| a.literal_privacy(m, local.map_or(&[k][..], |x| x.3.as_slice()), k + 1));
+                if r.is_some() && (amb.as_ref().is_some_and(|a| free!(a, k))
+                    || local.is_some() && !scope.skip.iter().any(|&(a, e)| a < k && k < e))
+                {
                     match r {
                         Some((at, msg, true)) => keep_late(at, msg),
                         Some((at, msg, false)) => keep(Some((at, msg))),
@@ -17640,6 +17792,38 @@ fn private_path(
     found.map(place)
 }
 
+
+/// Resolve a non-generic path on an impl surrounding a use of Self.
+fn enclosing_impl_path(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], lo: usize, k: usize) -> Option<Vec<usize>> {
+    let t = |j: usize| toks.get(j).map_or(&b""[..], |&(_, a, z)| &b[a..z]);
+    for open in (lo..k).rev().filter(|&j| t(j) == b"{" && close[j] > k) {
+        let Some(start) = (lo..open).rev().take_while(|&j| !matches!(t(j), b";" | b"{" | b"}"))
+            .find(|&j| t(j) == b"impl") else { continue };
+        let end = (start + 1..open).find(|&j| t(j) == b"where").unwrap_or(open);
+        let first = (start + 1..end).rev().find(|&j| t(j) == b"for").unwrap_or(start) + 1;
+        if first >= end { continue; }
+        // A method constraint T: Trait<Assoc = path> fixes the
+        // projection <T as Trait>::Assoc inside its body.
+        let (first, end) = if first + 8 == end && t(first) == b"<" && t(first + 2) == b"as"
+            && t(first + 4) == b">" && t(first + 5) == b":" && t(first + 6) == b":"
+        {
+            let body = (open + 1..k).find(|&j| t(j) == b"{" && close[j] > k)?;
+            let where_at = (open + 1..body).rev().take_while(|&j| !matches!(t(j), b"}" | b";")).find(|&j| t(j) == b"where")?;
+            let bound = (where_at + 1..body).find(|&j| t(j) == t(first + 1) && t(j + 1) == b":" && t(j + 2) == t(first + 3)
+                && t(j + 3) == b"<" && t(j + 4) == t(first + 7) && t(j + 5) == b"=")?;
+            (bound + 6, (bound + 6..body).find(|&j| t(j) == b">")?)
+        } else { (first, end) };
+        if first >= end || toks[first].0 != 0 { continue; }
+        let mut path = vec![first];
+        let mut j = first;
+        while j + 3 < end && t(j + 1) == b":" && t(j + 2) == b":" && toks[j + 3].0 == 0 {
+            j += 3;
+            path.push(j);
+        }
+        if j + 1 == end { return Some(path); }
+    }
+    None
+}
 
 /// An inherent impl, as impl_members reads it: its module, its self type's path, and its fns and consts (the name's
 /// token, rustc's word for it, its visibility)
@@ -18253,6 +18437,44 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
                 !defs.is_empty()
                     && defs.iter().all(|(_, def)| self.items[def.m as usize][def.i as usize].kind != "trait")
             }),
+            // Module flattening loses the distinction between imports
+            // spelling the same name in sibling modules. Count mentions
+            // in the importing module and in modules importing its glob.
+            0 if cur != 0 && no_externs && !self.opaque[cur] && matches!(self.imps[cur][j].vis, PVis::Priv | PVis::Super) => {
+                let imp = &self.imps[cur][j];
+                let name = imp.name;
+                let Some(&last) = imp.segs.last() else { return false };
+                let at = if self.t(last + 1) == b"as" { last + 2 } else { last };
+                if self.t(at) != name || !self.resolve_import(cur, j).is_some_and(|defs| !defs.is_empty()
+                    && defs.iter().all(|(_, d)| matches!(self.items[d.m as usize][d.i as usize].kind,
+                        "static" | "constant" | "function" | "struct" | "unit struct" | "tuple struct" | "enum")))
+                {
+                    return false;
+                }
+                let mentioned = |this: &Self, m: usize| {
+                    let (lo, hi, _) = this.mods[m];
+                    (lo..hi).any(|i| i != at && this.t(i) == name)
+                };
+                if mentioned(self, cur) { return false; }
+                if matches!(imp.vis, PVis::Super) {
+                    let parent = self.parent(cur);
+                    let module_name = self.items[parent].iter().find(|it| it.child == cur).map(|it| it.name);
+                    let (lo, hi, _) = self.mods[parent];
+                    if (lo..hi).any(|i| i != at && self.t(i) == name && i >= 3 && self.t(i - 1) == b":"
+                        && self.t(i - 2) == b":" && Some(self.t(i - 3)) == module_name) { return false; }
+                    for m in 0..self.mods.len() {
+                        for idx in 0..self.imps[m].len() {
+                            let other = &self.imps[m][idx];
+                            if other.glob != 2 { continue; }
+                            let private = matches!(other.vis, PVis::Priv);
+                            if self.glob_target(m, idx) == Some((cur, None)) && (!private || mentioned(self, m) || self.opaque[m]) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            }
             2 if no_externs => {
                 self.busy_imp.push((cur, j));
                 let target = self.glob_target(cur, j);
@@ -18381,6 +18603,7 @@ fn ambiguous_in(defs: &[(u8, ADef)], ns: u8) -> bool {
 /// / `ref` / `@` binding), the tokens that are no path (the variants an enum defines), and the ranges not read (the
 /// arguments of a macro other than std's)
 struct AScope<'a> {
+    local_imports: Vec<(&'a [u8], usize, usize, Vec<usize>)>,
     covers: Vec<(&'a [u8], usize, usize)>,
     defs: FxSet<usize>,
     skip: Vec<(usize, usize)>,
@@ -18492,7 +18715,13 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
             return None;
         }
         let fields = tuple_fields(self.b, self.toks, self.close, it.at)?;
-        fields.iter().any(|v| !self.visible(x.m as usize, v, m)).then_some(it.name)
+        // A re-export carries the type but cannot make an inaccessible
+        // constructor visible again inside a child of its defining module.
+        let root_import = |s: &[usize]| s.len() == 2 && self.t(s[0]) == b"crate" && self.t(s[1]) == it.name;
+        let via_root = root_import(segs) || segs.len() == 1 && self.imps[m].iter().any(|i|
+            i.name == self.t(segs[0]) && root_import(&i.segs));
+        let from = if via_root && self.imps[0].iter().any(|i| i.name == it.name && i.glob == 0) { 0 } else { m };
+        fields.iter().any(|v| !self.visible(x.m as usize, v, from)).then_some(it.name)
     }
     /// E0432 of an import of module m (import j) that names itself through other imports and nothing else
     /// (`pub use crate::y::x;` in y, `mod a { pub use crate::b::foo; } mod b { pub use crate::a::foo; }`): its path, as
@@ -18760,7 +18989,7 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
     }
     /// the scope facts of module m's own tokens lo..hi, past `jumps` (its child modules and item-level macros)
     fn scope(&self, lo: usize, hi: usize, jumps: &[(usize, usize)], names: &FxSet<&[u8]>) -> AScope<'a> {
-        let mut sc = AScope { covers: vec![], defs: FxSet::default(), skip: vec![] };
+        let mut sc = AScope { local_imports: vec![], covers: vec![], defs: FxSet::default(), skip: vec![] };
         let mut braces: Vec<usize> = vec![];
         let mut ji = 0;
         let mut k = lo;
@@ -18806,6 +19035,9 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
                             (_, Some(&x)) => self.t(x),
                             _ => continue,
                         };
+                        if g == 0 && !l.is_empty() {
+                            sc.local_imports.push((name, o, block_end(&braces), l));
+                        }
                         sc.covers.push((name, o, block_end(&braces)));
                     }
                 }

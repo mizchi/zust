@@ -5760,6 +5760,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let mut fmt_text: [Option<bool>; 7] = [None; 7];
     let mut dyn_write: Option<bool> = None;
     let mut string_from_text: Option<bool> = None;
+    let mut cow_text: Option<bool> = None;
     loop {
         let mut changed = false;
         // (a VecDeque orders and hashes by its elements, a BTreeMap orders by its entries: the helpers cmp_at and
@@ -5825,6 +5826,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 op_impls.push("Deref");
             }
             need.extend(["__string_from", "from"]);
+            // (and std's From<&mut str> among them, for a program that may have a `&mut str`)
+            if sc.has("mut str") || sc.has("as_mut_str") || *string_from_text.get_or_insert_with(|| string_from_other_argument(&mut sc)) {
+                need.insert("__string_from_mut_str");
+            }
             changed = true;
         }
         if str_methods && need.contains("String") {
@@ -5939,6 +5944,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             changed = true;
             op_impls.extend(["Add", "AddAssign"]);
             need.extend(["__cow_str_add", "add", "add_assign"]);
+        }
+        // (std's `collect()` of chars into a `Cow<str>` (gated_impl's `__cow_str_from_iter`), for a program that names
+        // Cow, not for every one whose String conversions bring the prelude's __CowStr)
+        if need.contains("__CowStr") && !need.contains("__cow_str_from_iter") && *cow_text.get_or_insert_with(|| sc.has("Cow")) {
+            need.insert("__cow_str_from_iter");
+            changed = true;
         }
         // (std's set operators of two borrowed sets, `&a & &b`, `&a | &b`, `&a - &b`, `&a ^ &b`, and of two references,
         // `a | b` with `a: &HashSet<T>`: for a program whose own text names a set (an alias's name too, `FxHashSet`) and
@@ -6467,6 +6478,25 @@ fn rc_default_of_unsized_comes_with_its_types() {
     ] {
         assert!(picked(src).contains(header), "{src}");
     }
+}
+
+/// Of String's From impls, std's From<&mut str> comes only for a program that may have a `&mut str`; std's
+/// FromIterator<char> for a Cow<str> only for one that names Cow, not for every one whose String conversions bring the
+/// prelude's Cow
+#[cfg(test)]
+#[test]
+fn string_from_mut_str_and_cow_collect_come_with_their_text() {
+    let picked = |src: &str| select(src, &crate::lexer::split(src).unwrap());
+    let ordinary = "fn name(n: u8) -> Result<String, String> { if n > 0 { Ok(String::from(\"a\")) } else { Err(\"none\".into()) } }\n\
+                    fn main() { let s: String = 'x'.into(); let _ = (name(1), s); }";
+    let prelude = picked(ordinary);
+    assert!(prelude.contains("impl From<char> for String"));
+    assert!(!prelude.contains("impl From<&mut str> for String"));
+    assert!(!prelude.contains("impl __FromIter for __CowStr"));
+    let mut_str = "fn main() { let mut s = String::from(\"ab\"); let t = String::from(&mut s[..]); let _ = t; }";
+    assert!(picked(mut_str).contains("impl From<&mut str> for String"));
+    let cow = "use std::borrow::Cow;\nfn main() { let w: Cow<str> = \"abc\".chars().rev().collect(); let _ = w.len(); }";
+    assert!(picked(cow).contains("impl __FromIter for __CowStr"));
 }
 
 /// std::os::fd's descriptors and std::net's sockets come with their names, not with a program's own `impl Drop` /

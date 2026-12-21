@@ -377,6 +377,8 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "T", "RangeBounds", "T", "for", "Bound", "T", "Bound", "T"] => Some("__bound_pair_range"),
         ["impl", "T", trait_name @ ("Deref" | "DerefMut"), "for", "Vec", "T"] => Some(*trait_name),
         ["impl", "From", "CStr", "for", "CString"] => Some("__cstring_from"),
+        // (of those, std's From<&mut str>: only for a program that may have a `&mut str`, `String::from(&mut s[..])`)
+        ["impl", "From", "mut", "str", "for", "String"] => Some("__string_from_mut_str"),
         // (String's From impls beside its inherent `from(&str)`: only for a program that converts into a
         // String by From / into, not for every `String::from("..")`)
         ["impl", "From", .., "for", "String"] => Some("__string_from"),
@@ -407,6 +409,9 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "__CowOsStr"] | ["impl", "Deref" | "__AsPathStr" | "Debug" | "AsRef" | "From", .., "for", "__CowOsStr"] => Some("__CowOsStr"),
         // (std's `+` and `+=` of a `Cow<str>` with a `&str` or another Cow: only for a program that adds to a Cow)
         ["impl", "Add" | "AddAssign", .., "for", "__CowStr"] => Some("__cow_str_add"),
+        // (std's `collect()` of chars into a `Cow<str>`: only for a program that names Cow, not for every one whose
+        // String conversions bring the prelude's __CowStr)
+        ["impl", "__FromIter", "for", "__CowStr"] => Some("__cow_str_from_iter"),
         // (std's `&a & &b`, `|`, `-` and `^` of two HashSets or BTreeSets: only for a program that writes one. With
         // std's bounds on the keys, `T: Eq + Hash + Clone` / `T: Ord + Clone`)
         ["impl", "T", "Eq", "Hash", "Clone", ..] | ["impl", "T", "Ord", "Clone", ..]

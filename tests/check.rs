@@ -13798,3 +13798,81 @@ fn proc_macro_exports_check_attribute_grammar_scope_and_duplicates() {
         assert!(errors.iter().any(|d| d.line == line && d.msg.contains(msg)), "{body}: {errors:?}");
     }
 }
+
+#[test]
+fn constructor_and_alias_visibility_survives_module_flattening() {
+    let check = |body: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(body);
+    for (src, message) in [
+        ("mod m { pub struct A(i32); } impl m::A { fn f(&self) { let Self(x) = self; } }", "constructor `A` is private"),
+        ("pub use m::A; mod m { pub struct A(i32); mod sub { fn f() { crate::A(1); } } }", "constructor `A` is private"),
+        ("mod m { struct A; pub type T = A; } struct S { field: m::T }", "type `A` is private"),
+        ("mod m { pub struct S { x: u8 } } fn f() { use crate::m::S; let s = S { x: 0 }; }", "field `x`"),
+        ("struct A; pub trait T { type Item; } impl T for u8 { type Item = A; }", "private type `A` in public interface"),
+        ("trait Priv { type Item; } pub trait T { type A; } impl T for u8 { type A = <u8 as Priv>::Item; }", "private associated type"),
+    ] {
+        let errors = check(&format!("{src} fn main() {{}}"));
+        assert!(errors.iter().any(|d| d.msg.contains(message)), "{src} {errors:?}");
+    }
+    for src in [
+        "mod m { pub struct A(i32); impl A { fn f(&self) { let Self(x) = self; } } }",
+        "mod m { pub struct S { pub(crate) x: u8 } } fn f() { use crate::m::S; let s = S { x: 0 }; }",
+        "struct A; trait T { type Item; } impl T for u8 { type Item = A; }",
+        "struct A; pub trait T { type Item; } impl T for A { type Item = A; }",
+    ] {
+        let errors = check(&format!("{src} fn main() {{}}"));
+        assert!(errors.is_empty(), "{src} {errors:?}");
+    }
+}
+
+#[test]
+fn module_import_lints_and_public_record_fields() {
+    let check = |body: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(body);
+    for (src, msg) in [
+        ("#![deny(unused_imports)] mod a { pub static X: i32 = 0; } mod b { use crate::a::X; }", "unused import"),
+        ("#![deny(unused)] #[macro_use] extern crate core;", "unused `#[macro_use]` import"),
+        ("#![deny(dead_code)] #[derive(Debug)] pub struct Data { pub x: i32, hidden: i32 }", "field `hidden` is never read"),
+        ("#![deny(dead_code)] struct S { a: i32, b: i32 } pub fn f() { std::mem::offset_of!(S, a); }", "field `b` is never read"),
+        ("struct S<T>(T); impl<T> S<T> { fn make(x: T) -> Self { Self::<T>(x) } }", "self constructor"),
+    ] {
+        let errors = check(&format!("{src} fn main() {{}}"));
+        assert!(errors.iter().any(|d| d.msg.contains(msg)), "{src} {errors:?}");
+    }
+    for src in [
+        "#![deny(unused_imports)] mod a { pub fn f() {} } mod b { pub(super) use crate::a::f; } mod c { use super::b::*; fn g() { f(); } }",
+        "#![deny(unused_imports)] mod a { pub fn f() {} } mod b { #[allow(unused_imports)] use crate::a::f; }",
+        "#![deny(dead_code)] pub struct Data { pub x: i32, hidden: i32 } pub fn get(x: Data) -> i32 { x.hidden }",
+        "#![deny(dead_code)] struct S { a: i32 } pub fn f() { std::mem::offset_of!(S, a); }",
+    ] {
+        let errors = check(&format!("{src} fn main() {{}}"));
+        assert!(errors.is_empty(), "{src} {errors:?}");
+    }
+}
+
+#[test]
+fn module_and_type_paths_resolve_before_flattening() {
+    let check = |edition, body: &str| {
+        Session::new(Options { edition, jobs: 1, ..Options::default() }).check(&format!("{body} fn main() {{}}"))
+    };
+    for (edition, src, msg) in [
+        (2021, "type A = Self::Item;", "cannot find `Self`"),
+        (2015, "type A = crate::r#break;", "cannot find type `r#break` in the crate root"),
+        (2015, "struct S { #[rustfmt::skip] pub(in nowhere) f: u8 }", "cannot find module or crate `nowhere`"),
+        (2015, "mod a { pub trait T {} } mod b { use T; }", "unresolved import `T`"),
+        (2018, "mod core { use crate::*; use core; }", "`core` is ambiguous"),
+        (2018, "mod a { pub struct S; } fn f() { let s = S {}; }", "cannot find struct"),
+        (2015, "#![deny(unused_qualifications)] mod a { pub fn f() {} } fn g() { use a::f; a::f(); f(); }", "unnecessary qualification"),
+    ] {
+        let errors = check(edition, src);
+        assert!(errors.iter().any(|d| d.msg.contains(msg)), "{src} {errors:?}");
+    }
+    for src in [
+        "trait T { type Output; fn f() -> Self::Output; }",
+        "struct S; type A = crate::S;",
+        "mod r#ref { pub struct X; } fn f() { let x = crate::r#ref::X; }",
+        "mod a { pub trait T {} } mod b { use crate::a::T; }",
+        "#![deny(unused_qualifications)] mod a { pub fn f() {} } fn g() { use crate::a::f as h; a::f(); h(); }",
+    ] {
+        let errors = check(2021, src);
+        assert!(errors.is_empty(), "{src} {errors:?}");
+    }
+}
