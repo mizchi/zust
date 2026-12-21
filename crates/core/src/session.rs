@@ -3851,15 +3851,20 @@ impl Session {
         }
         // (dead_code, in a binary: the first fn / struct / enum / const / static / trait of the program's whose name
         // appears nowhere but in its own definition and in `impl` headers)
+        // Flattened items retain their written visibility even when
+        // an enclosing private module limits their effective visibility.
+        let private_exports = if deny_dead_code && self.ctx.lib.is_none() && src0.contains("mod ") {
+            dead::private_module_exports(src0)
+        } else { Default::default() };
         let check_public = deny_dead_pub && !lib_attr;
         if self.ctx.lib.is_none() && (deny_dead_code || check_public) {
-            if let Some((line, msg)) = first_dead_item(&src, &items[..user_src], &sums[..user_src], deny_dead_code, check_public, warn_denied) {
+            if let Some((line, msg)) = first_dead_item(&src, &items[..user_src], &sums[..user_src], deny_dead_code, check_public, warn_denied, &private_exports) {
                 return Err(format!("{line}:1: {msg}"));
             }
         }
         // Fields, variants and inherent members can set their own lint level.
         if self.ctx.lib.is_none() && (deny_dead_code || scoped_dead_code) {
-            if let Some((line, msg)) = dead::first_dead_part(&src, &items[..user_src], deny_dead_code, warn_denied) {
+            if let Some((line, msg)) = dead::first_dead_part(&src, &items[..user_src], deny_dead_code, warn_denied, &private_exports) {
                 return Err(format!("{line}:1: {msg}"));
             }
         }
@@ -4588,6 +4593,12 @@ impl Session {
             }
         }
         prog.path_lts = crate::regions::src_path_lts(src0);
+        if attrs_deny && own_src0.contains("let_underscore") {
+            prog.unused_drop_lints = self.lint_scopes_by_part(src0, dep_part_of(), "let_underscore_drop", "let_underscore");
+        }
+        if attrs_deny && (own_src0.contains("named_arguments_used_positionally") || own_src0.contains("warnings")) {
+            prog.positional_format_lints = self.lint_scopes_by_part(src0, dep_part_of(), "named_arguments_used_positionally", "");
+        }
         if attrs_deny && own_src0.contains("range_endpoints") {
             prog.range_gap_lints = self.lint_scopes_by_part(src0, dep_part_of(), "non_contiguous_range_endpoints", "");
             prog.range_overlap_lints = self.lint_scopes_by_part(src0, dep_part_of(), "overlapping_range_endpoints", "");
@@ -20695,7 +20706,7 @@ fn first_bad_name<'a, 't>(
 }
 
 /// `#![deny(dead_code)]`: the first top-level item of the program that nothing uses (see the caller)
-fn first_dead_item(src: &str, items: &[SrcItem], sums: &[Summary], check_private: bool, check_pub: bool, warn_denied: bool) -> Option<(usize, String)> {
+fn first_dead_item(src: &str, items: &[SrcItem], sums: &[Summary], check_private: bool, check_pub: bool, warn_denied: bool, private_exports: &FxSet<String>) -> Option<(usize, String)> {
     let (Some(first), Some(last)) = (items.first(), items.last()) else { return None };
     let region = &src[first.start..last.end];
     let b = region.as_bytes();
@@ -20728,11 +20739,11 @@ fn first_dead_item(src: &str, items: &[SrcItem], sums: &[Summary], check_private
     // blanket and foreign impls as roots because their receivers can escape
     // the set of local declarations examined here.
     let impl_roots: Vec<_> = items.iter().zip(sums).map(|(it, sum)| {
-        let trait_name = sum.impl_trait.as_deref()?;
+        let trait_name = sum.impl_trait.as_deref();
         let crate::types::TySyn::Named(receiver) = sum.impl_self_ty.as_ref()? else { return None };
         if sum.impl_self_path || !sum.impl_trait_args.is_empty() || !sum.impl_generics.is_empty()
             || !local_adts.contains(receiver.as_str()) || public_adts.contains(receiver.as_str())
-            || unchecked_traits.contains(trait_name) || allowed(&src[it.start..it.end])
+            || trait_name.is_some_and(|t| unchecked_traits.contains(t)) || allowed(&src[it.start..it.end])
         {
             return None;
         }
@@ -20747,6 +20758,12 @@ fn first_dead_item(src: &str, items: &[SrcItem], sums: &[Summary], check_private
         while next_item < items.len() && items[next_item].start <= at {
             let item = &items[next_item];
             member_root = match item.kind {
+                // A chain of private functions (including a cycle through
+                // an inherent method) is reachable only from a live root.
+                ItemKind::Normal if check_private && !check_pub && src[item.start..item.end].starts_with("fn ") => {
+                    sums[next_item].fns.first().map(|f| f.0.as_str())
+                        .filter(|name| *name != "main" && !name.starts_with('_'))
+                }
                 ItemKind::ImplMember(header) if !allowed(&src[item.start..item.end]) => impl_roots[header as usize],
                 _ => None,
             };
@@ -20886,7 +20903,8 @@ fn first_dead_item(src: &str, items: &[SrcItem], sums: &[Summary], check_private
         if kw == "trait" && used_traits.contains(name) {
             continue;
         }
-        let is_public = (0..k).any(|j| tw(j) == "pub");
+        let is_public = (0..k).any(|j| tw(j) == "pub")
+            && !private_exports.contains(name.rsplit("__").next().unwrap_or(name));
         if is_public {
             if !check_pub || match item_lint_level(text, "dead_code_pub_in_binary") {
                 Some("allow" | "expect") => true,
@@ -21939,7 +21957,10 @@ impl Session {
                 }
                 false
             };
-            if ii < pf && (!a.prog.range_gap_lints.is_empty() || !a.prog.range_overlap_lints.is_empty()) {
+            if ii < pf && (!a.prog.range_gap_lints.is_empty() || !a.prog.range_overlap_lints.is_empty()
+                || !a.prog.unused_drop_lints.is_empty() || !a.prog.positional_format_lints.is_empty()) {
+                h.add(&a.prog.unused_drop_lints);
+                h.add(&a.prog.positional_format_lints);
                 h.add(&a.prog.range_gap_lints);
                 h.add(&a.prog.range_overlap_lints);
             }
@@ -27612,7 +27633,8 @@ impl Session {
         let mut done: FxSet<u32> = FxSet::default();
         // 前回の check の記録: 宣言の指紋が同じなら、本体のアイテムが変わっていない関数は検査済み (キーも読み戻しも要らない)。
         // 要求していたインスタンスは名前で辿り、本体が変わったものだけを要求し直す
-        let memo_fp = if a.prog.deny_unused_alloc.is_empty() && a.prog.capture_migration_lints.is_empty() && a.prog.range_gap_lints.is_empty() && a.prog.range_overlap_lints.is_empty() && a.prog.const_transmute_lints.is_empty() && a.trait_import_scope_key.is_none()
+        let memo_fp = if a.prog.deny_unused_alloc.is_empty() && a.prog.capture_migration_lints.is_empty() && a.prog.range_gap_lints.is_empty() && a.prog.range_overlap_lints.is_empty()
+            && a.prog.unused_drop_lints.is_empty() && a.prog.positional_format_lints.is_empty() && a.prog.const_transmute_lints.is_empty() && a.trait_import_scope_key.is_none()
             && a.os_string_ext_scope_key.is_none() && a.must_use_key.is_none()
         {
             a.iface_fp
@@ -27623,6 +27645,8 @@ impl Session {
             h.add(&a.prog.const_transmute_lints);
             h.add(&a.prog.range_gap_lints);
             h.add(&a.prog.range_overlap_lints);
+            h.add(&a.prog.unused_drop_lints);
+            h.add(&a.prog.positional_format_lints);
             h.add(&a.prog.capture_migration_lints);
             h.add(&a.trait_import_scope_key);
             h.add(&a.os_string_ext_scope_key);

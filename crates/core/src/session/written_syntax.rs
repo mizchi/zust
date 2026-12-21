@@ -320,6 +320,13 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
             // Formatting inputs are expressions. A gated declaration in an
             // argument block must be reported before the format parser
             // turns that block's failure into an argument-list diagnostic.
+            if before == "thread_local" && prev == "!" && src.contains("rustc_align_static")
+                && !super::enabled_features(src).iter().any(|f| f == "static_align")
+                && (k + 1..ends[k].min(tokens.len())).any(|j| word(j) == "#" && word(j + 1) == "[" && word(j + 2) == "rustc_align_static")
+            {
+                let line = src[..tokens[k - 2].1].matches('\n').count() + 1;
+                return Some(format!("{line}:1: the `rustc_align_static` attribute is an experimental feature (E0658)"));
+            }
             if intrinsic && prev == "!" && matches!(before, "format" | "format_args" | "print" | "println" | "eprint" | "eprintln" | "write" | "writeln")
                 && !src.contains("macro_rules")
             {

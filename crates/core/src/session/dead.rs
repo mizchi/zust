@@ -10,7 +10,7 @@ use crate::fxhash::{FxMap, FxSet};
 use crate::lexer::{ItemKind, SrcItem};
 
 /// The first dead part of the program's items, as `(line, message)`
-pub(super) fn first_dead_part(src: &str, items: &[SrcItem], crate_denied: bool, warn_denied: bool) -> Option<(usize, String)> {
+pub(super) fn first_dead_part(src: &str, items: &[SrcItem], crate_denied: bool, warn_denied: bool, private_exports: &FxSet<String>) -> Option<(usize, String)> {
     let (Some(first), Some(last)) = (items.first(), items.last()) else { return None };
     let base = first.start;
     let region = src.get(base..last.end)?;
@@ -695,6 +695,9 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], crate_denied: bool, 
                 skip |= skip_attr(at) || at.contains("cfg");
                 f = close[f + 1] + 1;
             }
+            if word(f) == "pub" && private_exports.contains(name) {
+                f += 1;
+            }
             if skip || word(f) == "pub" || f >= e {
                 continue;
             }
@@ -843,4 +846,34 @@ fn pattern_paths(region: &str) -> Option<(FxSet<(u32, u32)>, FxMap<String, usize
     let mut out = Out::default();
     file.items.iter().for_each(|it| item(it, &mut out));
     Some((out.starts, out.binders))
+}
+
+/// Identify public items with a private ancestor before flattening.
+/// Re-exports and duplicate names need full path resolution.
+pub(super) fn private_module_exports(src: &str) -> FxSet<String> {
+    let toks = crate::lexer::tokenize_shared(src.as_bytes());
+    let t = |k: usize| toks.get(k).map_or("", |&(_, a, b)| &src[a..b]);
+    let mut hidden = FxSet::default();
+    let mut seen = FxSet::default();
+    let mut stack = vec![false];
+    for k in 0..toks.len() {
+        match t(k) {
+            "{" => {
+                let private_module = k >= 2 && t(k - 2) == "mod" && t(k.wrapping_sub(3)) != "pub";
+                stack.push(private_module || stack.last() == Some(&true));
+            }
+            "}" => { stack.pop(); }
+            "pub" if t(k + 1) == "use" => return FxSet::default(),
+            "pub" if matches!(t(k + 1), "fn" | "struct") => {
+                let name = t(k + 2);
+                if !seen.insert(name) {
+                    hidden.remove(name);
+                } else if stack.last() == Some(&true) {
+                    hidden.insert(name.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    hidden
 }

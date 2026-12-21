@@ -14202,3 +14202,28 @@ fn lexical_scopes_and_macro_generated_module_roots() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn lint_levels_use_effective_visibility_and_the_written_argument() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("#![deny(let_underscore_drop)] async fn f() {}\nfn main() { let _ = f(); }", "non-binding let"),
+        ("#![deny(named_arguments_used_positionally)]\nfn main() { println!(\"{:?}\", thing=3); }", "not used by name"),
+        ("use std::mem::offset_of; struct S { v: [i32] }\nfn main() { offset_of!(S,v); }", "size for values"),
+        ("#![deny(dead_code)] fn main() { let _ = m::S { x: 0 }; }\nmod m { pub struct S { pub x: u8 } }", "never read"),
+        ("#![deny(dead_code)] fn main() {}\nmod m { pub fn main() {} }", "never used"),
+        ("#![crate_type=\"lib\"]\nthread_local! { #[rustc_align_static(16)] static X: u8 = 0; }", "experimental"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "#![deny(let_underscore_drop)] fn main() { let _ = 123; }",
+        "#![deny(named_arguments_used_positionally)] fn main() { println!(\"{thing:?}\", thing=3); }",
+        "#![deny(dead_code)] fn main() { let s = m::S { x: 0 }; let _ = s.x; } mod m { pub struct S { pub x: u8 } }",
+        "#![deny(dead_code)] fn main() { f(); } fn f() { g(); } fn g() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
