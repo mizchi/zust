@@ -4766,6 +4766,7 @@ enum MacroSources<'a> {
         local: Option<LocalMacroSources<'a>>,
     },
     Standard(&'a [&'a str]),
+    Derive,
 }
 
 type MacroModuleExports<'a> = HashMap<&'a str, String>;
@@ -4850,6 +4851,13 @@ impl<'a> MacroAliases<'a> {
                     tk(before) == "pub" || (tk(before) == ")" && (0..before).rev().find(|&open| close[open] == before)
                         .and_then(|open| open.checked_sub(1)).is_some_and(|i| tk(i) == "pub"))
                 });
+                if matches!(sources, MacroSources::Derive) && tk(k + 1) == "derive"
+                    && tk(k + 2) == "as" && ident(k + 3) && tk(k + 4) == ";"
+                {
+                    aliases.names.entry(tk(k + 3).into()).or_default().push(MacroImport {
+                        start, end, target: "derive", standard_root: None, absolute: false, public, module
+                    });
+                }
                 if let MacroSources::Exported { public_only, local, .. } = sources {
                     let mut semi = k + 1;
                     while semi < end && tk(semi) != ";" {
@@ -7833,6 +7841,32 @@ fn standard_aliases_for_definitions<'a>(
         }
     }
     aliases
+}
+
+/// Resolve imports of the builtin attribute macro before deriving impls.
+/// A module starts a new import scope, while blocks inherit outer aliases.
+pub(crate) fn lower_derive_aliases(src: &str, spans: Option<&mut MacroSpans>) -> Option<String> {
+    if memchr::memmem::find(src.as_bytes(), b"derive as").is_none() { return None; }
+    let tokens = crate::lexer::tokenize_shared(src.as_bytes());
+    let (close, _) = bracket_tables::<false>(src.as_bytes(), &tokens);
+    let aliases = MacroAliases::new(src, &tokens, &close, None, MacroSources::Derive);
+    let t = |k: usize| tokens.get(k).map_or("", |&(_, a, b)| &src[a..b]);
+    let mut edits = Vec::new();
+    let mut out = String::new();
+    let mut from = 0;
+    for (k, &(_, a, b)) in tokens.iter().enumerate().skip(2) {
+        if t(k - 2) == "#" && t(k - 1) == "[" && t(k + 1) == "(" && aliases.binding(t(k), k, None).is_some() {
+            out.push_str(&src[from..a]);
+            out.push_str("derive");
+            edits.push((a, b, "derive".len()));
+            from = b;
+        }
+    }
+    if edits.is_empty() { return None; }
+    out.push_str(&src[from..]);
+    crate::lexer::note_rewrite(src.as_bytes(), out.as_bytes(), &edits);
+    if let Some(spans) = spans { spans.rewrite(edits); }
+    Some(out)
 }
 
 /// Lower standard macro aliases after declarative and procedural macros have consumed their input.

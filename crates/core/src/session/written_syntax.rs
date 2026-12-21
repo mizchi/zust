@@ -44,6 +44,7 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
     }
     // Search for attribute introducers once. Only inspect the name here,
     // leaving nested inputs and comments to the token pass.
+    if attrs && has(b"as derive") { return true; }
     if attrs && memchr::memchr_iter(b'#', b).any(|i| {
         let rest = src[i + 1..].trim_start();
         let rest = rest.strip_prefix('!').map(str::trim_start).unwrap_or(rest);
@@ -334,6 +335,12 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
                     Some(format!("{line}:1: {msg}"))
                 };
                 if attr == "derive" && word(k + 2) == "(" {
+                    if src.contains("as derive") && (0..tokens.len()).any(|j| {
+                        word(j) == "use" && matches!(word(j + 1), "std" | "core" | "alloc")
+                            && word(j + 2) == "as" && word(j + 3) == "derive"
+                    }) {
+                        return issue(k + 1, "cannot determine resolution for the attribute macro `derive`");
+                    }
                     for root in k + 3..ends[k] {
                         if matches!(word(root - 1), "(" | ",") && word(root + 1) == ":" && word(root + 2) == ":"
                             && (0..tokens.len()).any(|j| word(j) == "trait" && word(j + 1) == word(root))

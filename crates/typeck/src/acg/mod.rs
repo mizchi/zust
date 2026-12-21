@@ -5696,6 +5696,18 @@ impl Cx<'_> {
             {
                 return Err(self.at(*at, format!("let bindings cannot shadow {kind} (E0530)")));
             }
+            if let Stmt::Let(_, Some(crate::parse::Ty::Ref(Some(lt), _, _)), Some(init), _, pos) = st
+                && lt == "'static" && self.user_code
+                && let Expr::Ref(_, inner) = strip_paren(init)
+            {
+                let unpromotable = self.const_of(strip_paren(inner)).is_some_and(|index| {
+                    let c = &self.prog.consts[index as usize];
+                    crate::program::const_promotion_contains_cell(self.prog, c)
+                });
+                if unpromotable || crate::program::borrows_new_string(self.prog, strip_paren(init)) {
+                    return Err(self.at(*pos, "temporary value dropped while borrowed (E0716)".to_string()));
+                }
+            }
             if dropck {
                 self.let_dropck(st)?;
             }

@@ -5515,7 +5515,12 @@ fn anon_bound_err(item: &Item) -> Option<String> {
             }
         }
     }
-    g.preds.iter().find_map(|(_, bs)| bs_err(bs))
+    g.preds.iter().find_map(|(subject, bs)| {
+        if let PTy::Ref(None, _, inner) = subject && let Some(pos) = crate::wf::pos_of(inner) {
+            return Some(format!("\u{3}{}\u{3}`&` without an explicit lifetime name cannot be used here (E0637)", pos.line));
+        }
+        bs_err(bs)
+    })
 }
 
 /// E0597: the initializer of a const or a static, a block that ends in a borrow of one of its own `let` locals

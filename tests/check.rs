@@ -14099,3 +14099,98 @@ fn entry_imports_and_signature_names_follow_their_namespaces() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn static_let_promotion_tracks_the_borrowed_place_across_branches() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("use std::cell::Cell; const A: Option<Cell<u8>> = { let mut x = None; if false { x = Some(Cell::new(1)); } x };\nfn main() { let _: &'static _ = &A; }", "temporary value"),
+        ("use std::cell::Cell; use std::mem::ManuallyDrop; union U { x: u8, y: ManuallyDrop<Cell<u8>> } const A: U = U { x: 0 };\nfn main() { let _: &'static _ = &A; }", "temporary value"),
+        ("const C: () = {\nlet _: &'static _ = &String::new(); }; fn main() {}", "destructor"),
+        ("fn main() {\nlet _: &'static _ = &String::new(); }", "temporary value"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "use std::cell::Cell; const A: Option<Cell<u8>> = { let x = None; x }; fn main() { let _: &'static _ = &A; }",
+        "use std::cell::Cell; const A: Option<Cell<u8>> = { let x = None; let y = Some(Cell::new(0)); x }; fn main() { let _: &'static _ = &A; }",
+        "fn main() { let s = &String::new(); let _ = s.len(); }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
+
+#[test]
+fn foreign_ordinals_and_unbound_trait_qualifiers_are_checked_at_use() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("#[link(name=\"foo\")] extern \"C\" { #[link_name=\"bar\"]\n#[link_ordinal(1)] fn x(); } fn main() {}", "cannot use"),
+        ("#[link(name=\"foo\")] extern \"C\" {\n#[link_ordinal(0x1_0000)] fn x(); } fn main() {}", "too large"),
+        ("#[link(name=\"foo\")] extern \"C\" {\n#[link_ordinal(7)] fn x(); } fn main() {}", "raw-dylib"),
+        ("struct S;\nimpl fmt::Debug for S { fn fmt(&self, _: &mut fmt::Formatter) -> fmt::Result { Ok(()) } } fn main() {}", "module or crate `fmt`"),
+        ("\ntype T = <u8 as absent::Trait>::Item; fn main() {}", "module or crate `absent`"),
+        ("\nfn f() -> impl Missing<Item = [(); { 4 }]> {} fn main() {}", "cannot find trait"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "mod a { pub trait Test {} } struct S; impl a::Test for S {} fn main() {}",
+        "use std::fmt; fn f() -> impl fmt::Debug { 1 } fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
+
+#[test]
+fn configured_impl_blocks_and_renamed_derive_attributes() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("#![deny(unused)]\n#[cfg_attr(false,)] fn f() {} fn main() {}", "does not expand"),
+        ("#![deny(unexpected_cfgs)]\n#[cfg(target_arch=\"gnu\")] fn f() {} fn main() {}", "target_env"),
+        ("\n#[cfg(crate)] fn f() {} fn main() {}", "malformed"),
+        ("use std as derive;\n#[derive(Clone)] struct S; fn main() {}", "cannot determine resolution"),
+        ("enum E {\n#[test] V } fn main() {}", "non-macro attribute"),
+        ("macro_rules! wrap { () => {\n#[cfg_attr(true, missing)] fn f() {} } }\nwrap!(); fn main() {}", "cannot find attribute"),
+        ("fn main() { let _ = cfg_select! {\nfalse => { 1 ++ 2 } _ => { 0 } }; }", "postfix increment"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "struct S; impl S { #![cfg(false)] fn method() -> bool { false } } impl S { fn method() -> bool { true } } fn main() { assert!(S::method()); }",
+        "use derive as copy_impls; #[copy_impls(Clone, Copy)] struct S; fn main() { let _ = S.clone(); }",
+        "#![allow(unused_attributes)] #[cfg_attr(false,)] fn f() {} fn main() {}",
+        "fn main() { let _ = cfg_select! { false => { stringify!(x++) } _ => { 0 } }; }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
+
+#[test]
+fn pattern_type_context_and_range_endpoint_lints() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("#![deny(non_contiguous_range_endpoints)]\nfn main() { match 0u8 { 1..4 => (), 5..=10 => (), _ => () } }", "one apart"),
+        ("#![deny(overlapping_range_endpoints)]\nfn main() { match 0i8 { -4..=0 => (), 0..=3 => (), _ => () } }", "overlap"),
+        ("union U { x: u8, b: bool }\nfn main() { unsafe { match (U { x: 1 }) { U { b: true } => (), U { x: 1.. } => () } } }", "not covered"),
+        ("#[derive(PartialEq)] struct S<const N: usize>; impl<const N: usize> S<N> { const A: Self = S; }\nfn f<const N: usize>(x: S<N>) { match x { <S<N>>::A => (), _ => () } } fn main() {}", "generic parameters"),
+        ("\nfn f() where &str: {} fn main() {}", "explicit lifetime"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "#![deny(non_contiguous_range_endpoints)] fn main() { match 0u8 { 1..4 => (), 4 => (), 5..=10 => (), _ => () } }",
+        "#![deny(overlapping_range_endpoints)] fn main() { match 0u8 { 1..4 => (), 4..=10 => (), _ => () } }",
+        "trait Zero { const Z: Self; } impl Zero for i32 { const Z: Self = 0; } fn main() { match 1 { Zero::Z..=1 => (), _ => () } }",
+        "union U { x: u8, b: bool } fn main() { unsafe { match (U { x: 1 }) { U { b: true } => (), U { b: false } => (), U { x: 1.. } => () } } }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
