@@ -125,6 +125,8 @@ fn imports_of_keywords_and_std_crates_resolve_as_rustc_does() {
         // (an `extern crate`'s `#[macro_use]`, its macros invoked: no attribute of the next item, under `deny(unused)`)
         (2021, "#![deny(warnings)]\n#[macro_use]\nextern crate core;\nfn main() { assert!(true); }\n".to_string()),
         (2015, "#![deny(unused)]\n#[macro_use] extern crate alloc;\nstruct S;\nfn main() { let v = vec![S]; let _ = v; }\n".to_string()),
+        (2021, "#![deny(unused)]\n#[macro_use]\nextern crate core;\n#[derive(Debug, Clone)]\nstruct S;\nfn main() { let _ = S.clone(); }\n".to_string()),
+        (2021, "#![deny(unused)]\n#[macro_use]\nextern crate core;\n#[cfg_attr(all(), derive(Clone))]\nstruct S;\nfn main() { let _ = S; }\n".to_string()),
     ] {
         assert!(check(edition, &source).is_empty(), "{edition} {source}: {:?}", check(edition, &source));
     }
@@ -142,6 +144,13 @@ fn imports_of_keywords_and_std_crates_resolve_as_rustc_does() {
         (2018, "#![deny(warnings)]\nextern crate core;\nfn main() {}\n"),
     ] {
         assert!(check(edition, source).is_empty(), "{edition} {source}: {:?}", check(edition, source));
+    }
+    // (an `extern crate`'s `#[macro_use]` that brings none of the macros the program invokes)
+    for source in [
+        "#![deny(unused)]\n#[macro_use]\nextern crate core;\nfn main() { println!(\"x\"); }\n",
+        "#![deny(unused)]\n#[macro_use(panic, assert)]\nextern crate core;\nfn main() { if false { panic!() } }\n",
+    ] {
+        assert_eq!(first(2021, source).map(|d| (d.0, d.2)), Some((2, "unused `#[macro_use]` import".to_string())), "{source}");
     }
     // (on an item that is not one, still `unused_attributes`)
     let misplaced = "#![deny(unused)]\n#[macro_use]\nfn f() {}\nfn main() { f(); }\n";

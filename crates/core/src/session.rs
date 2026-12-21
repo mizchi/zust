@@ -41,6 +41,7 @@ mod written_syntax;
 mod global_paths;
 mod module_reexport;
 mod linked_crates;
+mod macro_use;
 mod unused_extern_crates;
 mod unused_traits;
 mod expr_lints;
