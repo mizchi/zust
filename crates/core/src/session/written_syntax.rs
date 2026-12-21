@@ -36,6 +36,9 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
     {
         return true;
     }
+    if memchr::memchr(b'/', b).is_some() && (has(b"//!") || has(b"/*!")) {
+        return true;
+    }
     if has_await || has(b"Self::<") || !src.is_ascii() || memchr::memchr(b'!', b).is_some() && after(b"macro_rules", "pub") {
         return true;
     }
@@ -86,6 +89,7 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
         || memchr::memmem::find_iter(b, b"trait ").any(|i| {
             let body = &src[i + 6..];
             let Some((_, rest)) = body.split_once('{') else { return false };
+            if edition == 2015 && rest.contains('[') { return true; }
             let start = rest.trim_start();
             let field = start.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
             field.len() != start.len() && field.trim_start().starts_with(':')
@@ -248,6 +252,7 @@ fn entry_point(src: &str) -> bool {
 pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Option<String> {
     let migration = edition < 2024 && (src.contains("keyword_idents") || src.contains("_compatibility"));
     let paths = edition < 2018 && (src.contains("absolute_paths_not_starting_with_crate") || src.contains("rust_2018_compatibility"));
+    let intrinsic = src.contains("rustc_intrinsic") && !src.contains("feature(intrinsics)");
     let docs = src.contains("///") || src.contains("/**") || src.contains("//!") || src.contains("/*!");
 
     let tokens = crate::lexer::tokenize_shared(src.as_bytes());
@@ -302,6 +307,25 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
         if matches!(name, "(" | "[" | "{") && (prev == "!" && (before == "#" || k >= 2 && tokens[k - 2].0 == 0) || prev == "#" || before == "!" && word(k.wrapping_sub(3)) == "macro_rules") {
             let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
             i = ends[k].saturating_add(1);
+            // Formatting inputs are expressions. A gated declaration in an
+            // argument block must be reported before the format parser
+            // turns that block's failure into an argument-list diagnostic.
+            if intrinsic && prev == "!" && matches!(before, "format" | "format_args" | "print" | "println" | "eprint" | "eprintln" | "write" | "writeln")
+                && !src.contains("macro_rules")
+            {
+                let mut j = k + 1;
+                while j < ends[k].min(tokens.len()) {
+                    if word(j) == "#" && word(j + 1) == "[" && word(j + 2) == "rustc_intrinsic" && word(j + 3) == "]" {
+                        let line = src[..tokens[j].1].matches('\n').count() + 1;
+                        return Some(format!("{line}:1: the `rustc_intrinsic` attribute is used to declare intrinsics as function items (E0658)"));
+                    }
+                    if word(j) == "!" && matches!(word(j + 1), "(" | "[" | "{") {
+                        j = ends[j + 1].saturating_add(1);
+                    } else {
+                        j += 1;
+                    }
+                }
+            }
             if name == "[" && (prev == "#" || prev == "!" && before == "#") && i <= tokens.len() {
                 let input = &src[tokens[k].2..tokens[ends[k]].1];
                 let attr = word(k + 1);
@@ -506,6 +530,25 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
             && bodies.last() == Some(&"trait")
         {
             return error("fields are not allowed in trait definitions");
+        }
+        // In edition 2015 a trait parameter starting with a bracket
+        // is parsed as an anonymous slice or array type.
+        if edition == 2015 && name == "[" && matches!(prev, "(" | ",") && bodies.last() == Some(&"trait") {
+            let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
+            let end = ends[k];
+            if end < tokens.len() && word(end + 1) == ":" && word(end + 2) != ":" {
+                let mut j = k + 1;
+                while j < end {
+                    match word(j) {
+                        "(" | "[" | "{" => j = ends[j].saturating_add(1),
+                        "," => {
+                            let line = src[..tokens[j].1].matches('\n').count() + 1;
+                            return Some(format!("{line}:1: expected `;` or `]`, found `,`"));
+                        }
+                        _ => j += 1,
+                    }
+                }
+            }
         }
         if name == "fn" && next == "main"
             && (prev == "extern" || before == "extern" || matches!(bodies.as_slice(), ["extern" | "foreign"]))

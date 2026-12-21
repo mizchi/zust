@@ -13990,3 +13990,32 @@ fn identifiers_use_nfc_and_unicode_lints_ignore_literal_contents() {
         assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn rust_2015_statement_and_predicate_boundaries() {
+    let check = |src: &str| Session::new(Options { edition: 2015, jobs: 1, ..Options::default() }).check(src);
+    for (src, line, msg) in [
+        ("fn main() { return as (); loop { return break as (); }\nreturn enum; }", 2, "keyword `enum`"),
+        ("type A where for<'a> for<'b> First + ?Second: 'a + Third = u8;\ntype B where T, = u8; fn main() {}", 2, "expected `:`"),
+        ("struct S\nwhere\n (): Sized,\n (usize); fn main() {}", 2, "before tuple struct"),
+        ("fn first() {}\n//! misplaced\nfn f() {}\n#![cfg(any())]\nfn main() {}", 2, "expected outer doc comment"),
+        ("trait T {\n fn f([x,y]: [i32; 2]) {} } fn main() {}", 2, "found `,`"),
+        ("fn main() {\n fn nested();\n}", 2, "free function without a body"),
+        ("fn main() { match &2 {\n&1..=2 => {}, _ => {} } }", 2, "ambiguous interpretation"),
+        ("fn main() { println!(\"{}\", {\n#[rustc_intrinsic] unsafe fn f(); 1 }); }", 2, "declare intrinsics"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "fn main() { match &2 { &1...2 => {}, _ => {} } }",
+        "struct S(usize) where (): Sized; fn main() {}",
+        "trait T { fn f(x: [i32; 2]); } fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+    let ds = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() })
+        .check("trait T { fn f([x,y]: [i32; 2]) {} } fn main() {}");
+    assert!(ds.is_empty(), "{ds:?}");
+}

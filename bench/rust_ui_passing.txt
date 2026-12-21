@@ -3683,6 +3683,7 @@ compile-fail	feature-gates/feature-gate-x86_amx_intrinsics.rs
 compile-fail	feature-gates/feature-gate-xop_target_feature.rs
 compile-fail	feature-gates/feature-gate-yeet_expr-in-cfg.rs
 compile-fail	feature-gates/feature-gate-yeet_expr.rs
+compile-fail	feature-gates/feature-gated-feature-in-macro-arg.rs
 check-pass	feature-gates/issue-43106-gating-of-deprecated.rs
 compile-fail	feature-gates/issue-43106-gating-of-derive-2.rs
 compile-fail	feature-gates/issue-43106-gating-of-derive.rs
@@ -5361,6 +5362,7 @@ check-pass	lint/improper-ctypes/mustpass-73249.rs
 check-pass	lint/improper-ctypes/mustpass-73747.rs
 compile-fail	lint/improper-ctypes/nonzero-char.rs
 compile-fail	lint/improper-ctypes/repr-rust-is-undefined.rs
+check-pass	lint/inclusive-range-pattern-syntax.rs
 check-pass	lint/inert-attr-macro.rs
 check-pass	lint/int_to_ptr-no_std.rs
 check-pass	lint/int_to_ptr-unsized.rs
@@ -6946,12 +6948,14 @@ compile-fail	parser/bounds-lifetime-where-1.rs
 compile-fail	parser/bounds-lifetime-where.rs
 compile-fail	parser/bounds-lifetime.rs
 check-pass	parser/bounds-obj-parens.rs
+compile-fail	parser/bounds-type-where.rs
 compile-fail	parser/box-can-begin-expr.rs
 compile-fail	parser/brace-in-let-chain.rs
 compile-fail	parser/break-in-unlabeled-block-parenthesized.rs
 compile-fail	parser/break-in-unlabeled-block.rs
 compile-fail	parser/byte-literals.rs
 compile-fail	parser/byte-string-literals.rs
+compile-fail	parser/can-begin-expr-check.rs
 compile-fail	parser/cast-angle-bracket-precedence.rs
 compile-fail	parser/cfg-keyword-lifetime.rs
 compile-fail	parser/chained-comparison-suggestion.rs
@@ -7040,6 +7044,7 @@ compile-fail	parser/float-field.rs
 build-pass	parser/float-literals.rs
 compile-fail	parser/fn-arg-doc-comment.rs
 compile-fail	parser/fn-body-eq-expr-semi.rs
+compile-fail	parser/fn-body-optional-semantic-fail.rs
 check-pass	parser/fn-body-optional-syntactic-pass.rs
 compile-fail	parser/fn-colon-return-type.rs
 compile-fail	parser/fn-defined-using-def.rs
@@ -7098,6 +7103,7 @@ compile-fail	parser/issue-12187-2.rs
 compile-fail	parser/issues/closure-recovery-across-statements-issue-127223.rs
 compile-fail	parser/issues/diagnostics-parenthesized-type-arguments-issue-120892-2.rs
 compile-fail	parser/issues/diagnostics-parenthesized-type-arguments-issue-120892-3.rs
+compile-fail	parser/issues/error-pattern-issue-50571.rs
 compile-fail	parser/issues/fn-no-semicolon-issue-124935-semi-after-item.rs
 compile-fail	parser/issues/invalid-parse-format-issue-139104.rs
 compile-fail	parser/issues/invalid-path-sep-in-fn-definition-issue-130791.rs
@@ -7171,6 +7177,7 @@ compile-fail	parser/issues/issue-24197.rs
 compile-fail	parser/issues/issue-24375.rs
 compile-fail	parser/issues/issue-24780.rs
 compile-fail	parser/issues/issue-27255.rs
+compile-fail	parser/issues/issue-30318.rs
 compile-fail	parser/issues/issue-3036.rs
 compile-fail	parser/issues/issue-31804.rs
 compile-fail	parser/issues/issue-32214.rs
@@ -7587,6 +7594,7 @@ compile-fail	parser/recover/recover-struct.rs
 compile-fail	parser/recover/recover-tuple-pat.rs
 compile-fail	parser/recover/recover-tuple.rs
 compile-fail	parser/recover/recover-unticked-labels.rs
+compile-fail	parser/recover/recover-where-clause-before-tuple-struct-body-0.rs
 compile-fail	parser/recover/recover-where-clause-before-tuple-struct-body-1.rs
 compile-fail	parser/recover/turbofish-arg-with-stray-colon.rs
 compile-fail	parser/recover/unicode-double-equals-recovery.rs
@@ -8082,6 +8090,7 @@ compile-fail	range/issue-73553-misinterp-range-literal.rs
 compile-fail	range/misleading-field-access-hint.rs
 compile-fail	range/range-1.rs
 run-pass	range/range-implement-clone.rs
+compile-fail	range/range-inclusive-pattern-precedence.rs
 compile-fail	range/range-negative-literal-unsigned-type.rs
 compile-fail	range/range-pattern-out-of-bounds-issue-68972.rs
 compile-fail	range/range-to-iterator-suggestion-issue-147749.rs
