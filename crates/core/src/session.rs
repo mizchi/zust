@@ -2707,6 +2707,17 @@ impl Session {
                 return Err(e);
             }
         }
+        if standalone && !marks.is_empty() && src0.contains("mod ") && src0.contains("fn ") {
+            let tokens = crate::lexer::tokenize_shared(src0.as_bytes());
+            let ends = source_delimiters.get_or_insert_with(|| delimiter_ends(src0.as_bytes(), &tokens));
+            for (i, &(_, start, end)) in tokens.iter().enumerate() {
+                if &src0[start..end] == "mod" && tokens.get(i + 2).is_some_and(|t| &src0[t.1..t.2] == "{")
+                    && let Some(err) = nested_module_call(src0, &tokens, ends, i)
+                {
+                    return Err(err);
+                }
+            }
+        }
         if let Some(e) = import_conflict {
             return Err(e);
         }
@@ -16449,6 +16460,40 @@ fn use_leaves(
     };
     prefix.truncate(depth);
     end
+}
+
+/// A function declared in a block is visible throughout that block,
+/// but a nested module has a separate value namespace.
+#[cold]
+fn nested_module_call(src: &str, tokens: &[(u8, usize, usize)], ends: &[usize], module: usize) -> Option<String> {
+    let word = |k: usize| tokens.get(k).map_or("", |&(_, a, b)| &src[a..b]);
+    let open = (0..module).rev().find(|&i| word(i) == "{" && ends[i] > module)?;
+    let header = (0..open).rev().take_while(|&j| !matches!(word(j), "{" | "}" | ";"));
+    if !header.into_iter().any(|j| word(j) == "fn") { return None; }
+    let end = ends[open].min(tokens.len());
+    let mut functions = FxSet::default();
+    let mut k = open + 1;
+    while k < end {
+        if word(k) == "fn" && word(k + 2) == "(" {
+            functions.insert(word(k + 1));
+        }
+        if matches!(word(k), "(" | "[" | "{") { k = ends[k].min(end); }
+        k += 1;
+    }
+    if functions.is_empty() { return None; }
+    let m = module + 2;
+    let body = m + 1..ends[m].min(end);
+    if body.clone().any(|j| matches!(word(j), "use" | "!" | "extern")) { return None; }
+    for call in body.clone().filter(|&j| word(j + 1) == "(" && !matches!(word(j - 1), "." | ":" | "fn")) {
+        let local = word(call);
+        if functions.contains(local) && !body.clone().any(|j| word(j) == local
+            && (matches!(word(j - 1), "fn" | "let" | "mut" | "struct") || word(j + 1) == ":"))
+        {
+            let line = src[..tokens[call].1].matches('\n').count() + 1;
+            return Some(format!("{line}:1: cannot find function `{local}` in this scope (E0425)"));
+        }
+    }
+    None
 }
 
 const AMBIGUOUS_MAIN: &str = "1:1: `main` is ambiguous (E0659)";

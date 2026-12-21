@@ -27,7 +27,6 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
         before.ends_with(previous) || before.ends_with("*/")
     });
     if has(b"let self") || has(b"#![path") || (has(b"break '") || has(b"continue '")) && has(b"fn ")
-        || has(b"mod ") && memchr::memmem::find_iter(b, b"mod ").any(|i| src[..i].trim_end().ends_with(['}', ';']))
         || has(b"use ") && has(b"fn ") && memchr::memchr(b'<', b).is_some()
             && memchr::memmem::find_iter(b, b"use ").any(|i| b.get(i + 4).is_some_and(u8::is_ascii_uppercase))
     {
@@ -509,25 +508,6 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
                     break;
                 }
                 crossed |= (start..j).any(|b| word(b) == "fn" && tokens[b + 1].0 == 0);
-            }
-        }
-        if name == "mod" && word(k + 2) == "{" && matches!(prev, "}" | ";") {
-            let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
-            let outer = (0..k).rev().find(|&j| word(j) == "{" && ends[j] > k);
-            if let Some(open) = outer {
-                let start = (0..open).rev().find(|&j| matches!(word(j), "{" | "}" | ";")).map_or(0, |p| p + 1);
-                if (start..open).any(|j| word(j) == "fn") {
-                    let end = ends[k + 2].min(tokens.len());
-                    for f in (open + 1..k).filter(|&j| word(j) == "fn" && word(j + 2) == "(") {
-                        let local = word(f + 1);
-                        if (k + 3..end).any(|j| word(j) == "use" || matches!(word(j), "fn" | "let") && word(j + 1) == local
-                            || word(j) == local && word(j + 1) == ":") { continue; }
-                        if let Some(call) = (k + 3..end).find(|&j| word(j) == local && word(j + 1) == "(" && !matches!(word(j - 1), "." | ":")) {
-                            let line = src[..tokens[call].1].matches('\n').count() + 1;
-                            return Some(format!("{line}:1: cannot find function `{local}` in this scope (E0425)"));
-                        }
-                    }
-                }
             }
         }
         if name == "Self" && next == ":" && word(k + 2) == ":" && word(k + 3) == "<" {
