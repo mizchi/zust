@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797868071743,
+  "lastUpdate": 1797869844934,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -244859,6 +244859,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 36.21,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7e1583f0fd9ce99534fec2f12e570ea0fa38bc82",
+          "message": "Prove std-macro and Arc::clone handlers nonsuspending, and check their captures against F: 'static (#2347)\n\naxum shares state with `move || { let state = state.clone(); async\nmove { .. } }`. Such a handler stopped with `cannot infer type parameter\nT`: only a closure whose body is the async block itself was known to\nreturn a nonsuspending future.\n\n- A closure whose body only binds clones of captures (`x.clone()`,\n  `Arc::clone(&x)`, or a clone of such a local) before a nonsuspending\n  async block is tracked as well. Its future holds those clones, which\n  have the captures' types when no capture is a reference, so the\n  inputs-and-captures Send/Sync check covers it.\n- A std macro left in the tree (`format!`, `println!`, `vec!`, ..)\n  whose arguments contain no `await` and invoke no macro is no\n  suspension point. Before, any macro counted as one, so\n  `|| async { format!(\"..\") }` stopped too.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-21T15:54:25Z",
+          "tree_id": "b67ec385273217f2d8a57c98ba99f87536bfd26e",
+          "url": "https://github.com/mizchi/zust/commit/7e1583f0fd9ce99534fec2f12e570ea0fa38bc82"
+        },
+        "date": 1797869838991,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 138.389,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.978,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 19.334,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 17.252,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 39.188,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.359,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.5,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.547,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 973.613,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 786.506,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 526.199,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.989,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 63.434,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 76.857,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 78.516,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.703,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2014.969,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.547,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 618.065,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3913.909,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 65.667,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 115.439,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 50.165,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 63.276,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 127.825,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 178.52,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 47.17,
             "unit": "ms"
           }
         ]
