@@ -4982,17 +4982,18 @@ impl Session {
         }) {
             prog.fmt_write_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "fmt write scopes", lexer::fmt_write_scopes);
         }
-        if src[..user_end].contains(".fmt") {
+        let has_user_text = |needle: &[u8]| memchr::memmem::find(&src.as_bytes()[..user_end], needle).is_some();
+        if has_user_text(b".fmt") {
             prog.fmt_imports = fmt_imports(&src, decls());
             if prog.fmt_imports & 3 != 0 {
                 prog.fmt_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "fmt trait scopes", lexer::fmt_trait_scopes);
             }
         }
-        if src[..user_end].contains("_assign") {
+        if has_user_text(b"_assign") {
             prog.op_assign_imports = use_imports(&src, decls(), "ops", crate::program::op_assign_trait_bit);
         }
         // (and the other operator traits: `x.add(1)` may then be `Add::add` beside an inherent `add`)
-        if src[..user_end].contains("ops") {
+        if has_user_text(b"ops") {
             // (one pass for both: the operators' bits, and Index / IndexMut's above them)
             let bits = use_imports(&src, decls(), "ops", |n| crate::program::op_trait_bit(n) | crate::program::index_trait_bit(n) << 12);
             prog.op_imports = bits & 0x0fff;
@@ -5000,10 +5001,10 @@ impl Session {
         }
         // (and whether they bring std's Borrow into scope, for `x.borrow()` by std's impls: only when the program
         // calls a `borrow`)
-        if src[..user_end].contains("borrow") {
+        if has_user_text(b"borrow") {
             let imports = borrow_imports(&src, decls());
             prog.borrow_imported = imports & 1 != 0;
-            if imports & 2 != 0 && src[..user_end].contains("borrow_mut") {
+            if imports & 2 != 0 && has_user_text(b"borrow_mut") {
                 prog.borrow_mut_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "borrow_mut scopes", lexer::borrow_mut_scopes);
                 prog.trait_import_hoists.clone_from(&marks);
             }

@@ -1072,7 +1072,8 @@ fn unsafe_block_lint(src: &str, toks: &[(u8, usize, usize)], ends: &[usize], k: 
 /// module shadows the extern prelude directly. A macro-generated module
 /// competing with an existing import makes the root ambiguous.
 pub(super) fn expanded_module_error(src: &str, expanded: &str, edition: u16) -> Option<String> {
-    if src.contains("macro_rules") && expanded.contains("super") && expanded.contains("pub") {
+    if memchr::memmem::find(src.as_bytes(), b"macro_rules").is_none() { return None; }
+    if expanded.contains("super") && expanded.contains("pub") {
         let tokens = crate::lexer::tokenize_shared(expanded.as_bytes());
         let word = |k: usize| tokens.get(k).map_or("", |&(_, a, b)| &expanded[a..b]);
         let ends = super::delimiter_ends(expanded.as_bytes(), &tokens);
@@ -1101,7 +1102,7 @@ pub(super) fn expanded_module_error(src: &str, expanded: &str, edition: u16) -> 
             k += 1;
         }
     }
-    if edition < 2018 || !src.contains("macro_rules") || !src.contains("use ") { return None; }
+    if edition < 2018 || memchr::memmem::find(src.as_bytes(), b"use ").is_none() { return None; }
     if !["std", "core", "alloc"].iter().any(|n| expanded.contains(&format!("mod {n}"))) { return None; }
     let tokens = crate::lexer::tokenize_shared(expanded.as_bytes());
     let word = |k: usize| tokens.get(k).map_or("", |&(_, a, b)| &expanded[a..b]);

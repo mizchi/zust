@@ -14286,6 +14286,7 @@ fn formatting_imports_and_numeric_count_arguments() {
         assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("cannot write into")), "{src} {ds:?}");
     }
     for src in [
+        "fn emit<W: std::fmt::Write>(mut w: W) -> std::fmt::Result { write!(w, \"ok\") } fn main() { emit(&mut String::new()).unwrap(); }",
         "fn main() { use std::fmt::Write as _; let mut s=String::new(); let _=write!(s, \"hi\"); }",
         "fn main() { let width=5; println!(\"{:0$}\", w=width); }",
         "fn main() { let n=2; println!(\"{:.1$}\", 1.23, n); }",
