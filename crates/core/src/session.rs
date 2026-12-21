@@ -2162,12 +2162,6 @@ impl Session {
                 {
                     return Err(format!("{line}:1: can't find crate for `{name}` (E0463)"));
                 }
-                if self.edition() >= 2018 && matches!(name, "std" | "core") && words.next().is_none()
-                    && !before.trim_end().ends_with("pub") && !src0.contains("macro_use") && !src0.contains("no_std")
-                    && src0.contains("unused_extern_crates") && written_syntax::level(src0, *at, "unused_extern_crates", "unused", 0)
-                {
-                    return Err(format!("{line}:1: unused extern crate"));
-                }
             }
         }
         let normalized = unicode::prepare(src0, &mut externs)?;
