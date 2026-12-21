@@ -13692,3 +13692,28 @@ fn proc_macro_exports_check_attribute_grammar_scope_and_duplicates() {
         assert!(errors.iter().any(|d| d.line == line && d.msg.contains(msg)), "{body}: {errors:?}");
     }
 }
+
+#[test]
+fn constructor_and_alias_visibility_survives_module_flattening() {
+    let check = |body: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(body);
+    for (src, message) in [
+        ("mod m { pub struct A(i32); } impl m::A { fn f(&self) { let Self(x) = self; } }", "constructor `A` is private"),
+        ("pub use m::A; mod m { pub struct A(i32); mod sub { fn f() { crate::A(1); } } }", "constructor `A` is private"),
+        ("mod m { struct A; pub type T = A; } struct S { field: m::T }", "type `A` is private"),
+        ("mod m { pub struct S { x: u8 } } fn f() { use crate::m::S; let s = S { x: 0 }; }", "field `x`"),
+        ("struct A; pub trait T { type Item; } impl T for u8 { type Item = A; }", "private type `A` in public interface"),
+        ("trait Priv { type Item; } pub trait T { type A; } impl T for u8 { type A = <u8 as Priv>::Item; }", "private associated type"),
+    ] {
+        let errors = check(&format!("{src} fn main() {{}}"));
+        assert!(errors.iter().any(|d| d.msg.contains(message)), "{src} {errors:?}");
+    }
+    for src in [
+        "mod m { pub struct A(i32); impl A { fn f(&self) { let Self(x) = self; } } }",
+        "mod m { pub struct S { pub(crate) x: u8 } } fn f() { use crate::m::S; let s = S { x: 0 }; }",
+        "struct A; trait T { type Item; } impl T for u8 { type Item = A; }",
+        "struct A; pub trait T { type Item; } impl T for A { type Item = A; }",
+    ] {
+        let errors = check(&format!("{src} fn main() {{}}"));
+        assert!(errors.is_empty(), "{src} {errors:?}");
+    }
+}
