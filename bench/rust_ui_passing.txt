@@ -1530,6 +1530,7 @@ run-pass	cast/cast.rs
 compile-fail	cast/cast_lit_suffix-issue-138392.rs
 compile-fail	cast/casts-differing-anon.rs
 compile-fail	cast/casts-issue-46365.rs
+run-pass	cast/codegen-object-shim.rs
 run-pass	cast/coercion-as-explicit-cast.rs
 run-pass	cast/constant-expression-cast-9942.rs
 compile-fail	cast/dyn-any-to-fn-with-missing-generics.rs
@@ -11032,6 +11033,7 @@ compile-fail	use/attr-in-use-tree.rs
 compile-fail	use/pub-use-self-super-crate.rs
 compile-fail	use/unused-trait-with-method-err.rs
 compile-fail	use/use-after-move-based-on-type.rs
+compile-fail	use/use-after-move-implicity-coerced-object.rs
 compile-fail	use/use-after-move-self-based-on-type.rs
 compile-fail	use/use-after-move-self.rs
 compile-fail	use/use-associated-const.rs
