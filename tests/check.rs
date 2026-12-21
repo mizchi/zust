@@ -12880,3 +12880,27 @@ fn lint_inputs_preserve_tools_groups_and_scope() {
         assert!(ds.is_empty(), "{src}\n{ds:?}");
     }
 }
+
+#[test]
+fn written_import_prefixes_resolve_before_namespace_conflicts() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, expected, line) in [
+        ("mod a { pub mod b { pub trait C {} } }\nuse a::*;\nuse e as b;\nuse b::C as e;\nfn e() {}\nfn main() {}", "cannot determine resolution", 4),
+        ("mod m { mod hidden {} }\nuse m::hidden::{};\nfn main() {}", "is private", 2),
+        ("type Alias = ();\nuse Alias::*;\nfn main() {}", "unresolved import", 2),
+        ("extern crate self;\nfn main() {}", "requires renaming", 1),
+        ("mod m { fn f() {}\n pub fn g() { m::f(); } }\nfn main() {}", "cannot find module", 2),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    for src in [
+        "mod m { pub enum Same { Same } }\nuse m::*;\nuse Same::Same;\nfn main() {}",
+        "mod m { pub mod inner {} }\nuse m::inner::{};\nfn main() {}",
+        "extern crate self as this;\nfn main() {}",
+        "mod m { use super::m; fn f() {} pub fn g() { m::f(); } }\nfn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

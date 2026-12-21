@@ -2312,12 +2312,18 @@ impl Session {
             }
         }
         let mut global_allocator = None;
+        let mut import_conflict = None;
         if self.ctx.map.inputs.is_empty() {
             if let Some(e) = unresolved_import(src0, &src, &items[..user_src], &self.ctx.deps) {
                 return Err(e);
             }
             if let Some(e) = duplicate_import(src0, &src, &items[..user_src]) {
-                return Err(e);
+                // A glob can make an unresolved import look like a duplicate
+                // in the wrong namespace. Resolve the import first.
+                if src0_toks.is_none() || !src0.contains("::*") {
+                    return Err(e);
+                }
+                import_conflict = Some(e);
             }
             // (E0428 of an inline module and an item: a whole-text pass, so not on each build of a crate loaded from
             // files, whose incremental builds would pay it every time)
@@ -2635,6 +2641,9 @@ impl Session {
             if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint, PrivacyScan::Full, None) {
                 return Err(e);
             }
+        }
+        if let Some(e) = import_conflict {
+            return Err(e);
         }
         if late_err.is_none() {
             late_err = dyn_err;
@@ -16470,6 +16479,13 @@ fn private_path(
             }
             s += 1;
         }
+        // A glob binds the names inside a module or enum. Its prefix is
+        // still checked, even when the glob itself makes the scope open.
+        if in_use && s == 0 && glob == 2 && segs.len() == 1 && !unknown_mods
+            && !binds[cur].contains(first) && items[cur].iter().any(|it| it.name == first && it.kind == "type alias")
+        {
+            return Some(unresolved(segs, 0));
+        }
         if s >= segs.len() || s == 0 && (bound.contains(first) || mod_names.get(first).is_some_and(|&c| c > 1)) {
             return None;
         }
@@ -16626,8 +16642,9 @@ fn private_path(
     };
     // (E0432 of an import cycle or a glob of a module into itself: a `pub use` of a path through the program's modules,
     // or a glob of `self` / `super` / `crate`)
+    let has_glob = standalone && imps.iter().flatten().any(|imp| imp.glob == 2);
     let local_cycle = |imp: &PImport<'_>| imp.segs.first().is_some_and(|&at| {
-        matches!(t(at), b"crate" | b"self" | b"super") || mod_names.contains_key(t(at))
+        matches!(t(at), b"crate" | b"self" | b"super") || mod_names.contains_key(t(at)) || has_glob
     });
     let cycle_on = !unknown_mods && imps.iter().flatten().any(|imp| match imp.glob {
         0 if imp.segs.len() >= 2 => !matches!(imp.vis, PVis::Priv) || local_cycle(imp),
@@ -16927,7 +16944,7 @@ fn private_path(
                     parens::denied(levels) && imp_at.contains_key(&k)
                 });
                 let mut empty = Vec::new();
-                let end = use_leaves(b, &toks, &close, j, &mut prefix, &mut leaves, check_unused.then_some(&mut empty));
+                let end = use_leaves(b, &toks, &close, j, &mut prefix, &mut leaves, Some(&mut empty));
                 // (`use foo::{::bar}`: the crate root past the start of the path, where the tree's reading stops; not in a
                 // group without a prefix, `use {::{}};`, where it starts the path)
                 let prefixed = |x: usize| {
@@ -16943,7 +16960,7 @@ fn private_path(
                     keep(Some((x, "the crate root in paths can only be used in start position (E0433)".to_string())));
                 }
                 if !lead || injected {
-                    for UseLeaf { segs: l, glob: g, .. } in leaves.iter().filter(|leaf| !leaf.segs.is_empty()) {
+                    for UseLeaf { segs: l, glob: g, .. } in leaves.iter().chain(&empty).filter(|leaf| !leaf.segs.is_empty()) {
                         keep(check(m, l, injected, true, *g));
                         keep(super_depth(m, l));
                     }
@@ -17020,6 +17037,19 @@ fn private_path(
                 if reads {
                     keep(check(m, &segs, false, false, 0));
                     keep(super_depth(m, &segs));
+                    // A module's own name belongs to its parent. Inside the
+                    // module, calling its functions via that name needs a
+                    // binding too (e.g. `use super::inner;`).
+                    if standalone && m != 0 && segs.len() == 2 && t(j + 1) == b"("
+                        && lo >= 3 && t(lo - 2) == first && t(lo - 3) == b"mod"
+                        && closed(m, first) && !opaque[m] && !matches!(first, b"std" | b"core" | b"alloc")
+                        && !items[m].iter().any(|it| it.name == first)
+                        && items[m].iter().any(|it| it.kind == "function" && it.name == t(j))
+                        && !extern_names(externs).any(|name| name.as_bytes() == first)
+                        && !(lo..hi).any(|i| matches!(t(i), b"use" | b"<" | b"!" | b"mod"))
+                    {
+                        keep(Some((k, format!("cannot find module or crate `{}` in this scope (E0433)", String::from_utf8_lossy(first)))));
+                    }
                 }
                 // (E0659: a segment of the path; E0451: a struct literal's or pattern's fields, where its last segment
                 // names a struct with such a field; the scope facts last, as they are read only then)
@@ -18067,6 +18097,22 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
         let segs = &imp.segs;
         self.cycles.clear();
         self.unknown = false;
+        // A path prefix cannot be resolved by falling back to a glob while
+        // the explicit import shadowing that glob depends on this very path.
+        // Check just the prefix so that a cycle between glob reexports of a
+        // leaf with an independent definition is still allowed.
+        if segs.len() > 1 && imp.name != self.t(segs[0]) && self.imps[if imp.root || self.t(segs[0]) == b"crate" { 0 } else { m }]
+            .iter().any(|other| other.glob == 2)
+        {
+            let prefix = self.path(m, &segs[..segs.len() - 1], imp.root, 1);
+            if matches!(prefix, APath::Defs(ref defs) if !defs.is_empty())
+                && !self.unknown && self.cycles.contains(&(m, j))
+            {
+                return Some((segs[0], "cannot determine resolution for the import".to_string()));
+            }
+            self.cycles.clear();
+            self.unknown = false;
+        }
         let unresolved = match self.path(m, segs, imp.root, if imp.glob == 1 { 1 } else { 3 }) {
             APath::Defs(defs) => defs.is_empty(),
             APath::Unknown => through_prefix,
@@ -19031,6 +19077,9 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
                 b"static" if t(k + 1) == b"mut" && is_id(k + 2) => item = Some((2, k + 2, Def::Item)),
                 b"extern" if t(k + 1) == b"crate" && is_id(k + 2) => {
                     let nm = if t(k + 3) == b"as" && (is_id(k + 4) || t(k + 4) == b"_") { k + 4 } else { k + 2 };
+                    if nm == k + 2 && t(nm) == b"self" {
+                        return Some(format!("{}:1: `extern crate self;` requires renaming", line_of(k)));
+                    }
                     // (`as _` binds no name)
                     if t(nm) != b"self" && t(nm) != b"_" {
                         item = Some((1, nm, Def::Crate));
