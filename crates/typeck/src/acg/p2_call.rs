@@ -12217,10 +12217,13 @@ impl Cx<'_> {
                         .or_else(|| self.trait_candidate_where(&f, tr0.unwrap_or(""), |i| self.self_fits(i, args[0])))
                         // (an inherent method answers it only for the prelude's types, which write std's traits' methods so:
                         // never the program's own, `C::baz(&w)` beside `impl<T> W<T> { fn baz(&self) }` is C's)
+                        // (and only for std's traits: a program's trait whose impl for a prelude type leaves the method to
+                        // its default, `impl<T> Size for Vec<T> {}`, calls that default, not Vec's own `len`)
                         .or_else(|| self.prog.method(sid, &m).filter(|&i| {
                             let it = self.prog.sigs[i as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
                             let user = self.prog.item_of.get(i as usize).copied().flatten().is_some_and(|x| x < self.prog.prelude_from);
-                            (it == tr0 && self.self_fits(i, args[0])) || (it.is_none() && !user)
+                            (it == tr0 && self.self_fits(i, args[0]))
+                                || (it.is_none() && !user && !(sig.has_body && self.prog.tdb.user.contains(tr0.unwrap_or(""))))
                         }))
                 }
                 t if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) | Ty::Array(..)) => {
@@ -12768,6 +12771,19 @@ impl Cx<'_> {
         let cands: &Vec<u32> = if self.prog.disambiguate_numeric_from && recv.is_none() && self.prog.number_from_trait(id) == Some(true) {
             std_from = cands.iter().copied().filter(|&c| self.prog.number_from_trait(c) != Some(false)).collect();
             &std_from
+        } else {
+            cands
+        };
+        // (the prelude's Vec / String methods that stand for std's of their deref target, `[T]`'s `first`, beside the
+        // method of a program's trait's impl for the type that self_method_at chose: not before it, as an inherent one
+        // would be below; rustc's probe reaches them only after the type's own steps (Program::deref_target_inherent))
+        let later_inherent: Vec<u32>;
+        let cands = if recv.is_some() && self.explicit_trait.is_none()
+            && self.prog.sigs[id as usize].impl_trait.as_deref().is_some_and(|tr| self.prog.tdb.user.contains(tr.split('<').next().unwrap_or(tr).trim()))
+            && cands.iter().any(|&c| self.prog.deref_target_inherent(c))
+        {
+            later_inherent = cands.iter().copied().filter(|&c| !self.prog.deref_target_inherent(c)).collect();
+            &later_inherent
         } else {
             cands
         };
@@ -18222,7 +18238,16 @@ impl Cx<'_> {
                 }
                 // (the blanket impl's method, named with the bound's trait arguments as this instance has them:
                 // `<str as Equivalent<String>>::equivalent`)
-                if unsized_ref && !struct_method {
+                // (but without one, a program's trait whose method has the name of the str's or the slice's own: the
+                // impl's method or the trait's default below, `<[u32] as Get>::get`, not the slice's `get` the method
+                // call would take (`x.get(0)` of `x: &G`, `G: Get + ?Sized`, G = [u32], beside `impl Get for [u32] {}`))
+                let own_unsized = unsized_ref && !struct_method && self.prog.user_traits.contains(tr)
+                    && matches!(t, Ty::Str | Ty::Slice(_)) && Program::std_inherent(t, method)
+                    && !self.prog.fns_named(method).is_some_and(|fs| fs.iter().any(|&c| {
+                        let bs = &self.prog.sigs[c as usize];
+                        matches!(bs.self_ty, Some(Ty::Param(_))) && bs.impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim() == tr)
+                    }));
+                if unsized_ref && !struct_method && !own_unsized {
                     let prog = self.prog;
                     let blanket = prog.fns_named(method).is_some_and(|fs| {
                         fs.iter().any(|&c| {
@@ -19022,6 +19047,14 @@ impl Cx<'_> {
                                 let other = |i: &u32| self.prog.sigs[*i as usize].impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim() != tr);
                                 if self.trait_candidate(&key, &tr).is_some()
                                     && (self.prog.index.get(&key).is_some_and(other) || self.prog.overloads.get(&key).is_some_and(|os| os.iter().any(other)))
+                                {
+                                    return None;
+                                }
+                                // (and one whose impl of a program's trait leaves the method to the trait's default, beside
+                                // a method of its own of the name: `Size::len(&v)` with `impl<T> Size for Vec<T> {}` is
+                                // Size's `len`, which `v.len()` would not reach)
+                                if self.prog.user_traits.contains(&tr) && self.trait_candidate(&key, &tr).is_none()
+                                    && self.prog.method(sid, &ms).is_some() && self.trait_default(&tr, &ms, t).is_some()
                                 {
                                     return None;
                                 }

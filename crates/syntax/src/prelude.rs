@@ -2258,6 +2258,19 @@ fn box_fn_value(src: &str) -> bool {
 }
 
 /// Whether the source has a type's associated function path, allowing turbofish and trivia.
+/// `String::from('c')` / `String::from(&mut s[..])`: an argument that the inherent `String::from(&str)` does not take,
+/// a char literal or a mutable reference, so one of String's From impls (`__string_from`)
+fn string_from_other_argument(scan: &mut PreludeScan<'_>) -> bool {
+    scan.any_at_by_part("String::from of a char or a mutable reference", "String::from(", &|text, k| {
+        let b = text.as_bytes();
+        if k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_' || b[k - 1] == b':') {
+            return false;
+        }
+        let rest = text[k + "String::from(".len()..].trim_start();
+        rest.starts_with('\'') || rest.strip_prefix('&').is_some_and(|r| r.trim_start().starts_with("mut "))
+    })
+}
+
 fn type_function_path(scan: &mut PreludeScan<'_>, owner: &str, function: &str) -> bool {
     scan.any_at_by_part(&format!("a path to a type's function {owner}::{function}"), owner, &|text, k| type_function_path_at(text, k, owner, function))
 }
@@ -3051,7 +3064,7 @@ fn range_field(src: &str) -> bool {
 
 /// Whether the program names an Rc / Arc of text or a slice, including the Path and OsStr aliases of str.
 fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
-    if ["Rc<str", "Rc<[", "Arc<str", "Arc<["].iter().any(|p| sc.has(p)) {
+    if ["Rc<str", "Rc<[", "Arc<str", "Arc<[", "Rc::<str", "Rc::<[", "Arc::<str", "Arc::<["].iter().any(|p| sc.has(p)) {
         return true;
     }
     // (an alias of a str or a slice, `type Text = str;` named in `Rc<Text>`: taken conservatively; a `type` item's
@@ -4780,6 +4793,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         && (sc.has("&*") || sc.has("[..]"))
     {
         need.insert("as_str");
+        // (and `&mut *s` / `&mut s[..]`: `s.as_mut_str()`)
+        if sc.has("&mut") {
+            need.insert("as_mut_str");
+        }
     }
     if need.contains("String") && (need.contains("escape_debug") || need.contains("escape_default") || need.iter().any(|name| str_method_name(name) != *name)) {
         need.insert("as_str");
@@ -5545,6 +5562,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         op_impls.push("From");
         need.insert("__rc_from");
     }
+    // (and their Default, `let e: Rc<str> = Default::default()`, a derive(Default) of a struct with an `Arc<[T]>`)
+    if (need.contains("Rc") || need.contains("Arc")) && rc_unsized_of(&mut sc) {
+        need.insert("__rc_default_unsized");
+    }
     if (need.contains("Rc") || need.contains("Arc")) && (need.contains("AsRef") || need.contains("as_ref") && rc_unsized_of(&mut sc)) {
         op_impls.push("AsRef");
         // (and its method, which a bound alone (`T: AsRef<u32>` given an `Arc<u32>`) does not name)
@@ -5736,6 +5757,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let mut entry_text: [Option<bool>; 2] = [None; 2];
     let mut fmt_text: [Option<bool>; 7] = [None; 7];
     let mut dyn_write: Option<bool> = None;
+    let mut string_from_text: Option<bool> = None;
+    let mut cow_text: Option<bool> = None;
     loop {
         let mut changed = false;
         // (a VecDeque orders and hashes by its elements, a BTreeMap orders by its entries: the helpers cmp_at and
@@ -5788,7 +5811,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             && need.contains("String")
             && (need.contains("into") || need.contains("Cow") || need.contains("__CowStr") || sc.has("From")
                 // (or by `?`, `o.ok_or("none")?` in a fn of `Result<_, String>`; not the `?` of a `{:?}`)
-                || ["?;", "?)", ")?", "?."].into_iter().any(|q| sc.has(q)) && sc.has("String>"))
+                || ["?;", "?)", ")?", "?."].into_iter().any(|q| sc.has(q)) && sc.has("String>")
+                || *string_from_text.get_or_insert_with(|| string_from_other_argument(&mut sc)))
         {
             if !include_from {
                 include_from = true;
@@ -5800,6 +5824,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 op_impls.push("Deref");
             }
             need.extend(["__string_from", "from"]);
+            // (and std's From<&mut str> among them, for a program that may have a `&mut str`)
+            if sc.has("mut str") || sc.has("as_mut_str") || *string_from_text.get_or_insert_with(|| string_from_other_argument(&mut sc)) {
+                need.insert("__string_from_mut_str");
+            }
             changed = true;
         }
         if str_methods && need.contains("String") {
@@ -5914,6 +5942,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             changed = true;
             op_impls.extend(["Add", "AddAssign"]);
             need.extend(["__cow_str_add", "add", "add_assign"]);
+        }
+        // (std's `collect()` of chars into a `Cow<str>` (gated_impl's `__cow_str_from_iter`), for a program that names
+        // Cow, not for every one whose String conversions bring the prelude's __CowStr)
+        if need.contains("__CowStr") && !need.contains("__cow_str_from_iter") && *cow_text.get_or_insert_with(|| sc.has("Cow")) {
+            need.insert("__cow_str_from_iter");
+            changed = true;
         }
         // (std's set operators of two borrowed sets, `&a & &b`, `&a | &b`, `&a - &b`, `&a ^ &b`, and of two references,
         // `a | b` with `a: &HashSet<T>`: for a program whose own text names a set (an alias's name too, `FxHashSet`) and
@@ -6421,6 +6455,46 @@ fn range_default_selects_its_trait_with_the_impl() {
     let prelude = select(using_default, &items);
     assert!(prelude.contains(impl_header));
     assert!(prelude.contains("pub trait Default"));
+}
+
+/// std's Default of an `Rc<str>` / `Arc<[T]>` comes only for a program that names an Rc or Arc of a str or a slice, not
+/// for every one with an Rc and a derive(Default)
+#[cfg(test)]
+#[test]
+fn rc_default_of_unsized_comes_with_its_types() {
+    let picked = |src: &str| select(src, &crate::lexer::split(src).unwrap());
+    let ordinary = "use std::rc::Rc; use std::cell::RefCell;\n#[derive(Default)] struct S { n: u8 }\n\
+                    fn main() { let s = Rc::new(RefCell::new(S::default())); let d: Rc<u8> = Default::default(); s.borrow_mut().n = *d; }";
+    let prelude = picked(ordinary);
+    assert!(prelude.contains("impl<T: Default> Default for Rc<T>"));
+    assert!(!prelude.contains("impl Default for Rc<str>"));
+    for (src, header) in [
+        ("use std::rc::Rc; fn main() { let e: Rc<str> = Default::default(); let _ = e.len(); }", "impl Default for Rc<str>"),
+        ("use std::sync::Arc; #[derive(Default)] struct N { list: Arc<[u8]> } fn main() { let _ = N::default().list.len(); }",
+         "impl<T> Default for Arc<[T]>"),
+        ("use std::rc::Rc; fn main() { let e = Rc::<str>::default(); let _ = e.len(); }", "impl Default for Rc<str>"),
+    ] {
+        assert!(picked(src).contains(header), "{src}");
+    }
+}
+
+/// Of String's From impls, std's From<&mut str> comes only for a program that may have a `&mut str`; std's
+/// FromIterator<char> for a Cow<str> only for one that names Cow, not for every one whose String conversions bring the
+/// prelude's Cow
+#[cfg(test)]
+#[test]
+fn string_from_mut_str_and_cow_collect_come_with_their_text() {
+    let picked = |src: &str| select(src, &crate::lexer::split(src).unwrap());
+    let ordinary = "fn name(n: u8) -> Result<String, String> { if n > 0 { Ok(String::from(\"a\")) } else { Err(\"none\".into()) } }\n\
+                    fn main() { let s: String = 'x'.into(); let _ = (name(1), s); }";
+    let prelude = picked(ordinary);
+    assert!(prelude.contains("impl From<char> for String"));
+    assert!(!prelude.contains("impl From<&mut str> for String"));
+    assert!(!prelude.contains("impl __FromIter for __CowStr"));
+    let mut_str = "fn main() { let mut s = String::from(\"ab\"); let t = String::from(&mut s[..]); let _ = t; }";
+    assert!(picked(mut_str).contains("impl From<&mut str> for String"));
+    let cow = "use std::borrow::Cow;\nfn main() { let w: Cow<str> = \"abc\".chars().rev().collect(); let _ = w.len(); }";
+    assert!(picked(cow).contains("impl __FromIter for __CowStr"));
 }
 
 /// std::os::fd's descriptors and std::net's sockets come with their names, not with a program's own `impl Drop` /
