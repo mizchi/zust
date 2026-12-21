@@ -12403,7 +12403,7 @@ impl Cx<'_> {
                     return err(span, format!("cannot infer the type parameters of `{}`", self.prog.names[imp as usize]));
                 };
                 let mut g = self.insts.lock().unwrap();
-                let iid = g.request(self.prog, imp, iargs).or_else(|e| err(span, e))?;
+                let iid = g.request_call(self.prog, self.instance, imp, iargs).or_else(|e| err(span, e))?;
                 self.requested.push(iid);
                 return Ok((iid, g.sig(self.prog, iid).clone()));
             }
@@ -12470,7 +12470,7 @@ impl Cx<'_> {
                 }
             }
         }
-        let iid = g.request(self.prog, id, args).or_else(|e| err(span, e))?;
+        let iid = g.request_call(self.prog, self.instance, id, args).or_else(|e| err(span, e))?;
         self.requested.push(iid);
         Ok((iid, g.sig(self.prog, iid).clone()))
     }

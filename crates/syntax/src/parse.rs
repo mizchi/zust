@@ -6328,3 +6328,14 @@ fn future_output_bound(bs: &[Bound]) -> Option<Ty> {
 
 #[path = "parse_penc.rs"]
 mod penc_impl;
+
+/// A direct call on entry that forwards every argument unchanged. No branch,
+/// local binding or argument evaluation can avoid this recursive call.
+pub fn forwards_to_self(body: &Block, name: &str, params: &[String]) -> bool {
+    let Some(Stmt::Expr(Expr::Call(f, args), _)) = body.stmts.first() else { return false };
+    matches!(&**f, Expr::Path(None, p) if !p.global && matches!(p.segs.as_slice(), [seg] if seg.name == name && seg.args.is_empty()))
+        && args.len() == params.len()
+        && args.iter().zip(params).all(|(arg, param)| {
+            matches!(arg, Expr::Path(None, path) if !path.global && matches!(path.segs.as_slice(), [seg] if seg.name == *param))
+        })
+}
