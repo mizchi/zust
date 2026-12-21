@@ -1352,6 +1352,7 @@ impl Cx<'_> {
         if cmp && self.user_code {
             let num = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Char | Ty::Bool);
             let one_ref = match (lt, rt) {
+                (Ty::Ref(_, Ty::Array(..)), Ty::Array(..)) | (Ty::Array(..), Ty::Ref(_, Ty::Array(..))) => true,
                 (Ty::Ref(_, i), t) | (t, Ty::Ref(_, i)) => *i == t && num(t),
                 _ => false,
             };
@@ -4060,6 +4061,18 @@ impl Cx<'_> {
     pub(crate) fn repeat_lit(&mut self, e: &Expr, expected: Option<Ty>, discard: bool) -> R<V> {
         let Expr::Repeat(x, len) = e else { unreachable!() };
         let operand = strip_paren(x);
+        // Array elements must be Sized even when the repeat count is
+        // zero or no concrete instantiation of the function is requested.
+        if self.user_code && let Expr::Path(None, path) = operand
+            && let [owner, item] = path.segs.as_slice()
+            && let Some(bounds) = self.param_bound_traits(&owner.name)
+        {
+            use crate::types::TySyn;
+            let mut types = bounds.iter().filter_map(|tr| self.prog.trait_const_types.get(&format!("{tr}::{}", item.name)));
+            if let Some(TySyn::Str | TySyn::Dyn(_) | TySyn::Slice(_)) = types.next() && types.next().is_none() {
+                return Err(self.at(path.pos, format!("the size for values of type `{}::{}` {}", owner.name, item.name, super::UNSIZED_ASSOC_LOCAL)));
+            }
+        }
         let constant_ty = match operand {
             Expr::Path(owner, p) if owner.is_some() || ident_of(p).is_none_or(|n| self.lookup(n).is_none()) => {
                 self.const_of(operand).and_then(|id| {

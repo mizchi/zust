@@ -6574,6 +6574,17 @@ impl Cx<'_> {
         }
         let mut fns = vec![];
         let callable = crate::ast_summary::parse_fn_bound(tr);
+        if self.user_code && let Some((want, _, _)) = &callable
+            && matches!(want.as_str(), "Fn" | "FnMut")
+            && let Some((_, at)) = self.bk.clo_at.iter().find(|c| c.0 == t)
+        {
+            let actual = if self.bk.fnonce.contains(&t) { Some("FnOnce") }
+                else if want == "Fn" && self.bk.fnmut.contains(&t) { Some("FnMut") }
+                else { None };
+            if let Some(actual) = actual {
+                return Err(self.at(*at, format!("expected a closure that implements the `{want}` trait, but this closure only implements `{actual}` (E0525)")));
+            }
+        }
         let owns_closure = callable.as_ref().is_some_and(|(kind, _, _)| *kind == "FnOnce");
         if callable.as_ref().is_some_and(|(kind, _, _)| kind == "Fn")
             && matches!(t, Ty::Ref(..))
@@ -6592,6 +6603,9 @@ impl Cx<'_> {
             fns.push(iid);
         } else if let (Some((_, bps, _)), Ty::Fn(f)) = (&callable, t) {
             // Function pointer: a prelude shim that calls it from the data (the place holding the function pointer)
+            if self.user_code && f.ret.is_unsized() {
+                return err(span, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(f.ret)));
+            }
             if bps.len() != f.params.len() {
                 return err(span, format!("expected a function with {} arguments", bps.len()));
             }
@@ -6996,6 +7010,9 @@ impl Cx<'_> {
 
     /// A call through a function pointer / vtable
     pub(crate) fn indirect_call(&mut self, callee: Indirect, params: &[Ty], ret: Ty, args: &[&Expr], span: Sp) -> R<V> {
+        if self.user_code && ret.is_unsized() {
+            return err(span, format!("cannot move a value of type `{}` (E0161)", self.prog.tn(ret)));
+        }
         if params.len() != args.len() {
             return err(span, format!("expected {} arguments, found {}", params.len(), args.len()));
         }

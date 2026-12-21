@@ -14538,3 +14538,28 @@ fn cli_inferred_crate_names_and_private_test_dispatch() {
     std::fs::remove_dir_all(&dir).ok();
     assert!(String::from_utf8_lossy(&out.stderr).contains("can only be used at the crate root"));
 }
+
+#[test]
+fn unsized_results_array_comparisons_and_callable_kinds() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("fn main(){let _=&[0u8]==[0u8];}", "can't compare"),
+        ("fn main(){assert_eq!([1u8;2],b\"aa\");}", "can't compare"),
+        ("trait A{const C:[u8];} fn f<T:A>(){let _=[T::C;2];} fn main(){}", "size for values"),
+        ("trait A{fn f(&self)->[u8];} fn g(x:&dyn A){let _=x.f();} fn main(){}", "cannot move"),
+        ("fn f()->Box<dyn Fn()->Vec<u8>>{let v=vec![1u8];let c=move ||{v};Box::new(c)} fn main(){}", "FnOnce"),
+        ("fn a(){} fn b(){} fn main(){let mut v=vec![];v.push(a);v.push(b);}", "different fn items"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "fn main(){let a=[1u8;2]; let b=[2u8;2]; let _=a==b; let _=&a==&b;}",
+        "trait A{fn f(&self)->&[u8];} fn g(x:&dyn A){let _=x.f();} fn main(){}",
+        "fn a(){} fn b(){} fn main(){let mut v:Vec<fn()>=vec![];v.push(a);v.push(b);}",
+        "fn f()->Box<dyn FnOnce()->Vec<u8>>{let v=vec![1u8];let c=move ||{v};Box::new(c)} fn main(){}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
