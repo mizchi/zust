@@ -1009,8 +1009,8 @@ pub(crate) fn expand_items_spanned(
         let derive_path = if is_derive { &text[toks[k + 2].1..toks[j - 1].2] } else { "" };
         let found = if is_derive { None } else { scope.resolve(&seg_refs, Kind::Attr) };
         // (the derives of a `#[derive(..)]`: (start byte, end byte, path, the proc macro))
-        let mut derives: Vec<(usize, usize, Option<(&Lib, String)>)> = vec![];
-        if is_derive {
+        let derive_list = |j: usize| {
+            let mut derives: Vec<(usize, usize, Option<(&Lib, String)>)> = vec![];
             let ce = close[j];
             let mut d = j + 1;
             while d < ce {
@@ -1037,7 +1037,9 @@ pub(crate) fn expand_items_spanned(
                 }
                 d += 1;
             }
-        }
+            derives
+        };
+        let derives = if is_derive { derive_list(j) } else { vec![] };
         if found.is_none() && !derives.iter().any(|d| d.2.is_some()) {
             k = ae + 1;
             continue;
@@ -1047,6 +1049,7 @@ pub(crate) fn expand_items_spanned(
         if found.is_none() {
             let mut q = ae + 1;
             let mut later = false;
+            let mut pending = vec![];
             while sym(q, b'#') && sym(q + 1, b'[') && close[q + 1] != usize::MAX {
                 let mut segs: Vec<&str> = vec![];
                 let mut x = q + 2;
@@ -1062,13 +1065,25 @@ pub(crate) fn expand_items_spanned(
                 // A derive's declared helpers are part of its input, even
                 // when an attribute macro with that name is in scope.
                 let is_macro = scope.resolve(&segs, Kind::Attr).is_some();
-                if is_macro && let [attr] = segs.as_slice() && derives.iter().any(|(_, _, d)| {
-                    d.as_ref().is_some_and(|(lib, name)| lib.derive_helpers.iter().any(|(owner, helper)| owner == name && helper == attr))
-                }) {
-                    let next = close[q + 1] + 1;
-                    inert.push(toks[q].1..toks[next - 1].2);
-                    q = next;
-                    continue;
+                if !is_macro && matches!(segs.as_slice(), ["derive"] | ["core" | "std", "prelude", "v1", "derive"])
+                    && sym(x, b'(') && close[x] < close[q + 1]
+                {
+                    pending.extend(derive_list(x));
+                }
+                if is_macro && let [attr] = segs.as_slice() {
+                    let declares = |(_, _, d): &(_, _, Option<(&Lib, String)>)| {
+                        d.as_ref().is_some_and(|(lib, name)| lib.derive_helpers.iter().any(|(owner, helper)| owner == name && helper == attr))
+                    };
+                    let needed = pending.iter().any(declares);
+                    if needed || derives.iter().any(declares) {
+                        let next = close[q + 1] + 1;
+                        // Only the last derive using this helper can remove it.
+                        if !needed {
+                            inert.push(toks[q].1..toks[next - 1].2);
+                        }
+                        q = next;
+                        continue;
+                    }
                 }
                 // (a builtin `derive` resolves to none; an imported one is an attribute macro, and runs first too)
                 if is_macro {

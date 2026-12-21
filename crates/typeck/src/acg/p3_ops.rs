@@ -2234,13 +2234,20 @@ impl Cx<'_> {
                     let next = self.b.create_block();
                     self.b.ins().brif(is_v, vb, &[], next, &[]);
                     self.b.switch_to_block(vb);
-                    let mut acc = self.b.ins().iconst(types::I8, 1);
-                    for (_, ft, off) in fields {
+                    // A later field may have a user-defined PartialEq.
+                    // Only evaluate it when every earlier field was equal.
+                    let mut fields = fields.into_iter().peekable();
+                    while let Some((_, ft, off)) = fields.next() {
                         let (x, y) = self.load_field(a, b, ft, off);
                         let c = self.agg_or_scalar_eq(x, y, ft, span)?;
-                        acc = self.b.ins().band(acc, c);
+                        if fields.peek().is_none() {
+                            self.b.ins().jump(done, &[c]);
+                            break;
+                        }
+                        let rest = self.b.create_block();
+                        self.b.ins().brif(c, rest, &[], done, &[zero]);
+                        self.b.switch_to_block(rest);
                     }
-                    self.b.ins().jump(done, &[acc]);
                     self.b.switch_to_block(next);
                 }
                 let z2 = self.b.ins().iconst(types::I8, 0);

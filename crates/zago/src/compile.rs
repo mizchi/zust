@@ -215,12 +215,12 @@ fn worker_stamp(stamp: &Path, configuration: &impl Hash) -> Option<(String, Work
 /// ListMacros omits derive helpers. Reuse the scan on a fresh build,
 /// including for dylibs built by rustc. Both the source and the cfg
 /// inputs must match before the stored pairs can be used.
-fn derive_helpers(stub: &Path, src: &str, features: &BTreeSet<String>, debug: bool, cache: bool) -> Vec<(String, String)> {
+fn derive_helpers(stub: &Path, src: &str, features: &BTreeSet<String>, cfgs: &[(String, Option<String>)], debug: bool, cache: bool) -> Vec<(String, String)> {
     if !src.contains("attributes") {
         return vec![];
     }
     let stamp = stub.with_extension("helpers");
-    let configuration = ("derive helpers 1", src, features, debug);
+    let configuration = ("derive helpers 2", src, features, cfgs, debug);
     if cache && let Some((pairs, _)) = worker_stamp(&stamp, &configuration)
         && let Some(helpers) = pairs.split_ascii_whitespace().map(|pair| {
             let (name, attr) = pair.split_once(':')?;
@@ -229,7 +229,7 @@ fn derive_helpers(stub: &Path, src: &str, features: &BTreeSet<String>, debug: bo
     {
         return helpers;
     }
-    let cfg = zust_core::cfg::CfgSet { features: features.iter().cloned().collect(), debug_assertions: debug, ..Default::default() };
+    let cfg = zust_core::cfg::CfgSet { features: features.iter().cloned().collect(), cfgs: cfgs.to_vec(), debug_assertions: debug, ..Default::default() };
     let stripped = zust_core::cfg::strip(src, &cfg);
     let helpers = proc_macro_stub::macros_of(stripped.as_deref().unwrap_or(src)).helpers;
     if cache {
@@ -833,7 +833,11 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 None => None,
             };
             let derive_helpers = if artifact.is_some() {
-                derive_helpers(&stub, &src, &r.nodes[&pn].features, !o.release, !o.no_cache)
+                // Host proc macros may be absent from the target order.
+                // Runner retains their completed build-script outputs.
+                let output = bs.run(pn)?;
+                let cfgs = output.as_ref().map_or(&[][..], |o| o.cfgs.as_slice());
+                derive_helpers(&stub, &src, &r.nodes[&pn].features, cfgs, !o.release, !o.no_cache)
             } else { vec![] };
             let mut stub_macros = None;
             let text = match &artifact {
@@ -1419,14 +1423,18 @@ pub fn derive_first() {}
 pub fn derive_second() {}"#;
     let enabled = BTreeSet::from(["enabled".to_string()]);
     let first = vec![("First".to_string(), "a".to_string()), ("First".to_string(), "b".to_string())];
-    assert_eq!(derive_helpers(&stub, src, &enabled, false, true), first);
+    assert_eq!(derive_helpers(&stub, src, &enabled, &[], false, true), first);
     assert!(stamp.exists());
-    assert_eq!(derive_helpers(&stub, src, &enabled, false, true), first);
-    assert!(derive_helpers(&stub, src, &BTreeSet::new(), false, true).is_empty());
-    assert_eq!(derive_helpers(&stub, src, &enabled, true, true).len(), 3);
+    assert_eq!(derive_helpers(&stub, src, &enabled, &[], false, true), first);
+    assert!(derive_helpers(&stub, src, &BTreeSet::new(), &[], false, true).is_empty());
+    assert_eq!(derive_helpers(&stub, src, &enabled, &[], true, true).len(), 3);
     let changed = src.replace("a, b", "other");
-    assert_eq!(derive_helpers(&stub, &changed, &enabled, true, true).len(), 2);
+    assert_eq!(derive_helpers(&stub, &changed, &enabled, &[], true, true).len(), 2);
     std::fs::write(&stamp, "bad stamp").unwrap();
-    assert_eq!(derive_helpers(&stub, src, &enabled, false, true), first);
+    assert_eq!(derive_helpers(&stub, src, &enabled, &[], false, true), first);
+    let gated = src.replace("feature = \"enabled\"", "host_mode");
+    let cfgs = [("host_mode".into(), None)];
+    assert_eq!(derive_helpers(&stub, &gated, &enabled, &cfgs, false, true), first);
+    assert!(derive_helpers(&stub, &gated, &enabled, &[], false, true).is_empty());
     std::fs::remove_file(stamp).unwrap();
 }

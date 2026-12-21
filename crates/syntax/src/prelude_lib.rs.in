@@ -21968,7 +21968,9 @@ impl<T: __NonZeroUnsigned> NonZero<T> {
         NonZero(self.0.midpoint(rhs.0))
     }
     pub const fn div_ceil(self, rhs: Self) -> Self {
-        NonZero(self.0.div_ceil(rhs.0))
+        // The numerator is nonzero, so neither operation can overflow.
+        let one: T = 1;
+        NonZero((self.0 - one) / rhs.0 + one)
     }
     pub const fn checked_next_power_of_two(self) -> Option<Self> {
         match self.0.checked_next_power_of_two() { Some(n) => Some(NonZero(n)), None => None }
