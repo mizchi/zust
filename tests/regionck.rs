@@ -25234,3 +25234,43 @@ fn main() {}
         (10, "`foo` does not live long enough"),
         (11, "lifetime may not live long enough")], "object of a struct argument");
 }
+
+#[test]
+fn part246_callback_copies_out_of_the_referent() {
+    // (a `map` whose callback copies out what the receiver's references point to (`|s| *s`, `|(k, v)| (*k, *v)`,
+    // `|p| p.1`, a tuple of one with a local, a str's method `s.trim()` of a `&&str`) holds the referent's lifetime,
+    // not the loan of the collection: changing the collection after it is fine, and returning the result names the
+    // parameter's lifetime (2-6, 12-14), also out of a block (13) and from a named `Option` (5, 15). A callback that
+    // returns the reference itself (`|s| s`, `|p| &p.1`, `s.as_ref()`) keeps the loan (7, 8, 10, 18); so does a
+    // referent that is a loan of a local (9), a `Result`'s error that borrows one (11), a str in the collection's own
+    // `String` (16, 17), and the named `Option` itself used after (19))
+    errors_at(r#"use std::collections::BTreeMap;
+pub fn a<'x>(mut v: Vec<&'x str>) -> Option<&'x str> { let t = v.first().map(|s| *s); v.clear(); t }
+pub fn b<'x>(mut m: BTreeMap<u8, &'x str>) -> Option<(u8, &'x str)> { let t = m.first_key_value().map(|(k, v)| (*k, *v)); m.clear(); t }
+pub fn c<'x>(mut v: Vec<(u8, &'x str)>) -> Vec<&'x str> { let t = v.iter().map(|p| p.1).collect(); v.clear(); t }
+pub fn d<'x>(mut v: Vec<&'x str>) -> Option<&'x str> { let f = v.first(); let t = f.map(|s| *s); v.clear(); t }
+pub fn e<'x>(mut v: Vec<&'x str>) -> Option<&'x str> { let t = v.iter().map(|s| *s).max_by_key(|s| s.len()); v.clear(); t }
+pub fn f(mut v: Vec<&str>) -> usize { let t = v.first().map(|s| s); v.clear(); t.map_or(0, |s| s.len()) }
+pub fn g(mut v: Vec<(u8, String)>) -> usize { let t = v.first().map(|p| &p.1); v.clear(); t.map_or(0, |s| s.len()) }
+pub fn h(mut a: String) -> usize { let v = vec![a.as_str()]; let t = v.first().map(|s| *s); a.push('y'); t.map_or(0, |s| s.len()) }
+pub fn i(mut v: Vec<&str>) -> usize { let t = v.iter().map(|s| s).max_by_key(|s| s.len()); v.clear(); t.map_or(0, |s| s.len()) }
+pub fn j(mut a: String, mut v: Vec<&str>) -> usize { let r: Result<&&str, &String> = v.first().ok_or(&a); let q = r.map(|s| *s); a.push('x'); v.clear(); q.map_or(0, |s| s.len()) }
+pub fn k<'x>(mut v: Vec<&'x str>) -> Option<(&'x str, usize)> { let w = 2; let t = v.first().map(|s| (*s, w)); v.clear(); t }
+pub fn l<'x>(mut v: Vec<&'x str>) -> Option<&'x str> { let t = { let f = v.first(); f.map(|s| s.trim()) }; v.clear(); t }
+pub fn m(line: &str) -> Option<&str> { let parts: Vec<&str> = line.split(':').collect(); parts.get(1).map(|s| s.trim()) }
+pub fn n<'x>(mut v: Vec<&'x str>) -> Option<&'x str> { let f = v.first(); let t = f.copied(); v.clear(); t }
+pub fn o(mut v: Vec<String>) -> usize { let t: Vec<&str> = v.iter().map(|s| s.trim()).collect(); v.clear(); t.len() }
+pub fn p(mut v: Vec<(u8, String)>) -> usize { let t = v.first().map(|p| p.1.trim()); v.clear(); t.map_or(0, |s| s.len()) }
+pub fn q(mut v: Vec<&str>) -> usize { let t: Option<&str> = v.first().map(|s| s.as_ref()); v.clear(); t.map_or(0, |s| s.len()) }
+pub fn r(mut v: Vec<&str>) -> usize { let f = v.first(); let t = f.copied(); v.clear(); t.map_or(0, |s| s.len()) + f.map_or(0, |s| s.len()) }
+fn main() {}
+"#, &[(7, "cannot borrow `v` as mutable because it is also borrowed as immutable"),
+        (8, "cannot borrow `v` as mutable because it is also borrowed as immutable"),
+        (9, "cannot borrow `a` as mutable because it is also borrowed as immutable"),
+        (10, "cannot borrow `v` as mutable because it is also borrowed as immutable"),
+        (11, "cannot borrow `a` as mutable because it is also borrowed as immutable"),
+        (16, "cannot borrow `v` as mutable because it is also borrowed as immutable"),
+        (17, "cannot borrow `v` as mutable because it is also borrowed as immutable"),
+        (18, "cannot borrow `v` as mutable because it is also borrowed as immutable"),
+        (19, "cannot borrow `v` as mutable because it is also borrowed as immutable")], "callback copies out of the referent");
+}

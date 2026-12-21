@@ -984,6 +984,7 @@ impl<'p> Solver<'p> {
                 // it was made with, and the coercion is the use's)
                 if !Ty::Struct(i).is_dst_struct() && let Some(may) = self.prog.unsized_params.get(&x) {
                     let prog = self.prog;
+                    let mut coerced = None;
                     for (j, &t) in prog.structs[i as usize].args.iter().enumerate().take(l as usize) {
                         if t.is_dst_struct() && may.contains(&j) {
                             let k = self.known(t);
@@ -993,9 +994,22 @@ impl<'p> Solver<'p> {
                                 // array's (`Rc::new(RefCell::new([1, 2]))` as an `Rc<RefCell<[u32]>>`), an object
                                 // tail any type)
                                 self.unify(arg, k);
-                                return;
+                                coerced = Some(j);
+                                break;
                             }
                         }
+                    }
+                    if let Some(c) = coerced {
+                        // (the other arguments are one type's, as a coercion needs: `P<A, W<u16, S>>` to
+                        // `P<u8, W<u16, dyn Obs>>` gives A)
+                        for (j, &t) in prog.structs[i as usize].args.iter().enumerate().take(l as usize) {
+                            if j != c {
+                                let k = self.known(t);
+                                let arg = self.adt_args[st as usize + j];
+                                self.unify(arg, k);
+                            }
+                        }
+                        return;
                     }
                 }
                 // 具体型の方を代表にする
@@ -3441,13 +3455,28 @@ impl<'p> Solver<'p> {
         ax.into_iter().zip(ay).any(|(p, q)| {
             let (p, q) = (self.find(p), self.find(q));
             match (self.shape[p as usize], self.shape[q as usize]) {
-                (Some(Shape::Known(t)), Some(Shape::Known(u))) if t != u => {
-                    !matches!(t, Ty::Dyn(_) | Ty::Str | Ty::Slice(_)) && !matches!(u, Ty::Dyn(_) | Ty::Str | Ty::Slice(_))
-                        && !self.prog.has_param(t) && !self.prog.has_param(u)
-                }
+                (Some(Shape::Known(t)), Some(Shape::Known(u))) if t != u => self.known_clash(t, u, depth),
                 _ => self.tail_clash(p, q, depth + 1),
             }
         })
+    }
+
+    /// Two known types of tail_clash's arguments are not one type, nor one the other coerces to: not an object or a
+    /// slice, and not two instances of a struct with an unsized tail whose other arguments are one (`W<u16, S>` and
+    /// `W<u16, dyn Obs>`, the second the first's coercion)
+    fn known_clash(&self, t: Ty, u: Ty, depth: u32) -> bool {
+        let unsized_ty = |a: Ty| matches!(a, Ty::Dyn(_) | Ty::Str | Ty::Slice(_));
+        if t == u || depth > 4 || unsized_ty(t) || unsized_ty(u) || self.prog.has_param(t) || self.prog.has_param(u) {
+            return false;
+        }
+        if let (Ty::Struct(i), Ty::Struct(j)) = (t, u) {
+            let b = self.prog.base_of(i);
+            if b == self.prog.base_of(j) && self.prog.unsized_params.contains_key(&b) {
+                let (ta, ua) = (&self.prog.structs[i as usize].args, &self.prog.structs[j as usize].args);
+                return ta.iter().zip(ua).any(|(&a, &c)| self.known_clash(a, c, depth + 1));
+            }
+        }
+        true
     }
 
     /// The arguments s1.. and s2.. (n of them) of two instances of struct x are not one type's: see unify

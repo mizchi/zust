@@ -1,5 +1,6 @@
 // A type with an inherent `deref` / `deref_mut` beside its Deref / DerefMut impl: a call `w.deref()` is the inherent
-// one, but the overloaded deref of a field, a method, `*w`, an index and a deref coercion is the trait's.
+// one, but the overloaded deref of a field, a method, `*w`, an index, a range and a deref coercion is the trait's, and
+// so is `Deref::deref(&w)`. Also to a str: `n.len()` and `n.to_uppercase()` are the str's.
 use std::ops::{Deref, DerefMut, Index};
 
 struct Grid(Vec<u8>);
@@ -48,6 +49,21 @@ impl<T> W<T> {
     }
 }
 
+struct Name(String, u8);
+
+impl Deref for Name {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Name {
+    fn deref(&self) -> &u8 {
+        &self.1
+    }
+}
+
 fn show(g: &Grid) -> usize {
     g.size()
 }
@@ -66,4 +82,10 @@ fn main() {
     v.push(5);
     v[0] = 6;
     println!("{:?} {:?} {} {:?}", v.a, v.b, v.len(), &v[..1]);
+    let s = &mut v[..1];
+    s[0] = 5;
+    println!("{:?} {:?} {}", v.a, v.b, Deref::deref(&v).len());
+
+    let n = Name("abc".into(), 7);
+    println!("{} {} {} {} {:?} {}", n.len(), n.is_empty(), n.to_uppercase(), n.deref(), Deref::deref(&n), &n[1..]);
 }

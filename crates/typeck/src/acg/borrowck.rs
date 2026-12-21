@@ -43,6 +43,15 @@ pub struct BPlace {
 /// The name of a temporary's hidden local
 pub const TEMP: &str = "<temporary>";
 
+/// The str and slice methods whose result borrows only the str or slice they are called on (by their elided
+/// signatures), for bk_copies_referent_value
+const STR_VIEWS: &[&str] = &[
+    "trim", "trim_start", "trim_end", "trim_matches", "trim_start_matches", "trim_end_matches", "strip_prefix", "strip_suffix",
+    "split_once", "rsplit_once", "split_at", "as_bytes", "get", "first", "last", "split_first", "split_last", "chars",
+    "char_indices", "bytes", "lines", "split_whitespace", "split", "rsplit", "splitn", "rsplitn", "split_terminator", "iter",
+    "windows", "chunks",
+];
+
 /// The deref of a `&mut` / `&`
 pub fn ref_deref(m: bool) -> Proj {
     if m { Proj::Deref(false) } else { Proj::Shr }
@@ -245,6 +254,9 @@ pub struct Bk {
     pub call_result_excluded_loans: HashMap<usize, Vec<u32>>,
     /// Returned pinned calls use the sources produced by call lowering, including an empty result.
     pub(crate) returned_pin_calls: HashMap<usize, Vec<Src>>,
+    /// The copies of what a place receiver's references point to (bk_referent_copies) that a call's result holds in
+    /// place of the receiver, by call address: bk_direct's sources for it (`{ let f = v.first(); f.map(|s| *s) }`)
+    pub(crate) referent_copies: HashMap<usize, Vec<u32>>,
     /// Closure captures evaluated by Result::map_err, which can flow only into Err.
     pub result_error_captures: HashMap<usize, Vec<u32>>,
     /// Confined callback loans of a standard FilterMap value, by the call that constructed it.
@@ -7622,6 +7634,220 @@ impl Cx<'_> {
         matches!((ps.as_slice(), strip_paren(b)), ([(Pat::Ident(false, _, n, None), _)], Expr::Unary(op, x, _)) if op == "*" && matches!(strip_paren(x), Expr::Path(None, xp) if ident_of(xp).is_some_and(|xn| xn == n)))
     }
 
+    /// A callback of `map` / `and_then` of an `Option<T>` (or a `Result<T, E>` whose E holds no reference) whose result
+    /// is made of what the references in its T point to, never those references: a closure that reads its bindings by
+    /// value through them (`|s| *s`, `|(k, v)| (*k, *v)`, `|p| p.1`, `|&s| s`, `|s| s.clone()`), or a fn whose result
+    /// names none of its parameter's outer region (`fn de<'a>(s: &&'a str) -> &'a str`). The result holds what the
+    /// receiver's references point to, not their loans (rustc's `v.first().map(|s| *s)` of a `Vec<&str>`, then
+    /// `v.clear()`)
+    pub(crate) fn bk_clo_copies_referent(&self, receiver: Ty, c: &Expr) -> bool {
+        let Ty::Struct(id) = receiver else { return false };
+        if self.prog.has_param(receiver) {
+            return false;
+        }
+        let input = match (self.std_struct_name(id), self.prog.structs[id as usize].args.as_slice()) {
+            ("Option", [input]) => *input,
+            ("Result", [input, error]) if !has_refs(self.prog, *error, 0) => *input,
+            _ => return false,
+        };
+        self.bk_callback_copies_referent(input, c)
+    }
+
+    /// After the sources of a place receiver of type receiver (an `Option` / `Result` of references) were kept apart
+    /// from a call's result that copies out of what they point to (bk_clo_copies_referent, recv_apart_begin): what the
+    /// receiver's local holds, read through those references (bk_copy_out_of of each type they point to), not their
+    /// loans (`let r = v.first().ok_or(0); let q = r.map(|s| *s); v.clear();`)
+    pub(crate) fn bk_referent_copies(&mut self, call: &Expr, receiver: Ty, from: usize) {
+        let Ty::Struct(id) = receiver else { return };
+        let Some(&input) = self.prog.structs[id as usize].args.first() else { return };
+        let pointee = |t: Ty| match t {
+            Ty::Ref(_, &u) => Some(u),
+            _ => None,
+        };
+        let us: Vec<Ty> = match input {
+            Ty::Ref(_, &u) => vec![u],
+            Ty::Struct(s) if self.prog.is_tuple(s) => self.prog.structs[s as usize].args.iter().filter_map(|&a| pointee(a)).collect(),
+            _ => vec![],
+        };
+        if us.is_empty() || !self.bk_on() {
+            return;
+        }
+        let Some(srcs) = self.bk.frames.last().and_then(|f| f.get(from..)).map(<[_]>::to_vec) else { return };
+        let mut out = vec![];
+        let mut copies = vec![];
+        for s in srcs {
+            match s {
+                Src::Local(l) if self.bk.locals[l as usize].ty == receiver => {
+                    for &u in &us {
+                        let c = self.bk_copy_out_of(l, u);
+                        copies.push(c);
+                        out.push(Src::Local(c));
+                    }
+                }
+                s => out.push(s),
+            }
+        }
+        if !copies.is_empty() {
+            self.bk.referent_copies.insert(call as *const Expr as usize, copies);
+        }
+        if let Some(f) = self.bk.frames.last_mut() {
+            f.truncate(from);
+            f.extend(out);
+        }
+    }
+
+    /// An iterator chain whose items a `map` makes with a callback that copies out of its items' referents
+    /// (bk_callback_copies_referent), through adapters that pass the items on: `v.iter().map(|p| p.1)`,
+    /// `v.iter().map(|s| *s).filter(..)`. What is made of its items holds what the items point to, not their loans
+    pub(crate) fn bk_iter_copies_referent(&self, e: &Expr) -> bool {
+        let mut e = strip_paren(e);
+        for _ in 0..16 {
+            let Expr::MethodCall(r, name, _, args, _) = e else { return false };
+            let Some(Ty::Struct(sid)) = self.peek(e) else { return false };
+            if !self.prog.is_prelude_ty(Ty::Struct(self.prog.base_of(sid))) {
+                return false;
+            }
+            match (name.as_str(), self.std_struct_name(sid)) {
+                ("map", "Map") => {
+                    let ([f], [_, callback, _]) = (args.as_slice(), self.prog.structs[sid as usize].args.as_slice()) else { return false };
+                    let Some((params, _)) = self.closure_sig(*callback) else { return false };
+                    let [input] = params.as_slice() else { return false };
+                    return !self.prog.has_param(*input) && self.bk_callback_copies_referent(*input, f);
+                }
+                ("filter", "Filter") | ("take", "Take") | ("skip", "Skip") | ("rev", "Rev") | ("fuse", "Fuse") | ("step_by", "StepBy")
+                | ("take_while", "TakeWhile") | ("skip_while", "SkipWhile") | ("inspect", "Inspect") => e = strip_paren(r),
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// A callback whose input is of type input that makes its result of what the references in its input point to
+    /// (bk_clo_copies_referent)
+    pub(crate) fn bk_callback_copies_referent(&self, input: Ty, c: &Expr) -> bool {
+        let c = strip_paren(c);
+        if let Some(f) = self.fn_item(c) {
+            let sig = &self.prog.sigs[f as usize];
+            return sig.params.len() == 1 && sig.params[0] == input && !sig.is_unsafe && !sig.is_extern
+                && !self.prog.overloads.contains_key(self.prog.names[f as usize].split('#').next().unwrap_or(""))
+                && self.bk_ret_skips_reference_region(f, 0);
+        }
+        let Expr::Closure(_, ps, _, body, _) = c else { return false };
+        let [(p, _)] = ps.as_slice() else { return false };
+        if may_exit(body, 0, true) || has_macro(body) {
+            return false;
+        }
+        let (mut refs, mut copies) = (vec![], vec![]);
+        self.bk_referent_bindings(p, input, 0, &mut refs, &mut copies, 0) && self.bk_copies_referent_value(body, &refs, &copies, 0)
+    }
+
+    /// The bindings of a callback's parameter pattern p of type t: refs, the references to the referent (a binding of
+    /// a reference, or one by reference through it: `(k, v)` of a `&(K, V)`), and copies, what holds nothing of the
+    /// receiver's references (a value that holds no reference, or one under a `&` pattern, a copy out of the referent).
+    /// mode: 0 as written, 1 by reference (default binding modes), 2 under a `&` pattern
+    fn bk_referent_bindings<'p>(&self, p: &'p Pat, t: Ty, mode: u8, refs: &mut Vec<&'p str>, copies: &mut Vec<&'p str>, depth: u8) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match p {
+            Pat::Wild => true,
+            Pat::Ident(false, _, n, None) => {
+                if mode == 2 || mode == 0 && !has_refs(self.prog, t, 0) {
+                    copies.push(n);
+                } else if mode == 1 || matches!(t, Ty::Ref(..)) {
+                    refs.push(n);
+                } else {
+                    return false;
+                }
+                true
+            }
+            Pat::Ref(false, q) if mode == 0 => match t {
+                Ty::Ref(_, &inner) => self.bk_referent_bindings(q, inner, 2, refs, copies, depth + 1),
+                _ => false,
+            },
+            Pat::Tuple(qs) => {
+                let (t, mode) = match t {
+                    Ty::Ref(false, &inner) if mode == 0 => (inner, 1),
+                    _ => (t, mode),
+                };
+                let Ty::Struct(sid) = t else { return false };
+                let ts = &self.prog.structs[sid as usize].args;
+                self.prog.is_tuple(sid) && qs.len() == ts.len()
+                    && qs.iter().zip(ts.iter()).all(|(q, &t)| self.bk_referent_bindings(q, t, mode, refs, copies, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    /// A callback's value made only of what its refs point to and of its copies (bk_clo_copies_referent)
+    fn bk_copies_referent_value(&self, e: &Expr, refs: &[&str], copies: &[&str], depth: u8) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        // (the root binding of a place read through it: `s`, `p.0`, `(*s).f`)
+        fn root<'e>(e: &'e Expr) -> Option<&'e str> {
+            match strip_paren(e) {
+                Expr::Path(None, p) => ident_of(p),
+                Expr::Field(x, ..) => root(x),
+                Expr::Unary(op, x, _) if op == "*" => root(x),
+                _ => None,
+            }
+        }
+        let bound = |n: &str| refs.contains(&n) || copies.contains(&n);
+        let e = strip_paren(e);
+        // (a value that holds no reference holds nothing of the receiver: `s.len()`, `*n + 1`)
+        if self.peek(e).is_some_and(|t| !has_refs(self.prog, t, 0)) && !matches!(e, Expr::Closure(..)) {
+            return true;
+        }
+        match e {
+            Expr::Lit(..) => true,
+            // (a binding: a copy, not a reference to the referent; any other name, a capture's or a const's, holds
+            // what the callback's own sources do)
+            Expr::Path(None, p) => ident_of(p).is_none_or(|n| !refs.contains(&n)),
+            Expr::Path(..) => true,
+            // (`*s`, `*p.1`, `p.1`: read by value through a reference to the referent)
+            Expr::Unary(op, x, _) if op == "*" => root(x).is_some_and(bound),
+            Expr::Field(x, ..) => root(x).is_some_and(bound),
+            // (`s.clone()` of a `&&str`: Clone's Self is the referent's type, `&str`)
+            Expr::MethodCall(x, m, g, a, _) if g.is_empty() && a.is_empty() && matches!(m.as_str(), "clone" | "to_owned") => {
+                root(x).is_some_and(bound)
+            }
+            // (`s.trim()` of a `&&str`, `p.1.trim()` of a `&(u8, &str)`: a str's or a slice's own method of what a
+            // reference in the referent points to, which borrows that through the reference read out, as `*s` copies
+            // it. Not a trait's method of the reference (`s.as_ref()`, `s.deref()`, `s.borrow()` take the outer one),
+            // nor a pattern that may hold a reference (a closure, a captured `&str`))
+            Expr::MethodCall(x, m, g, a, _) if g.is_empty() && STR_VIEWS.contains(&m.as_str()) => {
+                let view = |t: Ty| matches!(t, Ty::Ref(_, Ty::Str | Ty::Slice(_)));
+                let through = match strip_paren(x) {
+                    Expr::Path(None, p) => ident_of(p).is_some_and(|n| {
+                        refs.contains(&n) && matches!(self.peek(x), Some(Ty::Ref(_, &i)) if view(i))
+                            || copies.contains(&n) && self.peek(x).is_some_and(view)
+                    }),
+                    Expr::Field(..) => root(x).is_some_and(bound) && self.peek(x).is_some_and(view),
+                    _ => false,
+                };
+                through && self.prog.user_trait_methods(m).is_empty()
+                    && a.iter().all(|y| match strip_paren(y) {
+                        Expr::Lit(..) => true,
+                        Expr::Closure(..) => false,
+                        y => self.peek(y).is_some_and(|t| !has_refs(self.prog, t, 0)),
+                    })
+            }
+            Expr::Cast(x, _) => self.bk_copies_referent_value(x, refs, copies, depth + 1),
+            Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().all(|x| self.bk_copies_referent_value(x, refs, copies, depth + 1)),
+            // (a tuple struct's or a variant's constructor: `Some(*s)`)
+            Expr::Call(f, args) => {
+                matches!(strip_paren(f), Expr::Path(_, p) if p.segs.last().is_some_and(|s| s.name.starts_with(|c: char| c.is_ascii_uppercase())))
+                    && self.fn_item(f).is_none()
+                    && args.iter().all(|x| self.bk_copies_referent_value(x, refs, copies, depth + 1))
+            }
+            Expr::Block(None, false, blk) if blk.stmts.len() == 1 => {
+                block_tail(blk).is_some_and(|x| self.bk_copies_referent_value(x, refs, copies, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
     /// A closure `|x| x.m(..)` whose method takes x by reference and returns what x points to holds only
     /// (bk_ret_skips_self_region): its result holds the referent's contents, not the reference (object's
     /// `table.as_ref().map(|table| table.descriptors())`)
@@ -8032,7 +8258,10 @@ impl Cx<'_> {
                             crate::ast_closure::pat_idents(p, &mut v);
                             v.iter().all(|n| !mentions(body, n))
                         }));
-                    if rt.is_some_and(prelude) && !made {
+                    if let Some(cs) = self.bk.referent_copies.get(&(e as *const Expr as usize)) {
+                        // (a callback copying out of what a place receiver's references point to: those copies)
+                        out.extend(cs.iter().map(|&c| Src::Local(c)));
+                    } else if rt.is_some_and(prelude) && !made {
                         // (`copied` / `cloned` of an `Option<&T>` take a reference off: what is under it, not the
                         // borrow itself (`parts.first().copied()` holds what parts holds, not a loan of parts). Of an
                         // iterator, the adapter holds the iterator, and so its borrow (`s.0.iter().copied()`); what
@@ -8044,6 +8273,8 @@ impl Cx<'_> {
                         let copies = matches!(name.as_str(), "copied" | "cloned")
                             || (matches!(name.as_str(), "map" | "filter_map" | "find_map" | "map_while")
                                 && args.first().is_some_and(|a| Self::clo_copies_out(a) || self.bk_clo_referent_call(a)))
+                            || matches!(name.as_str(), "map" | "and_then")
+                                && args.first().zip(self.peek(recv)).is_some_and(|(a, t)| self.bk_clo_copies_referent(t, a))
                             || name != "as_str" && self.bk_copies_items(recv);
                         if adapter || !copies && mapped.is_none() {
                             self.bk_direct(recv, out);

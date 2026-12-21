@@ -3306,6 +3306,16 @@ impl Cx<'_> {
 
     /// `e.deref()` / `e.deref_mut()` of an overloaded deref of e (of struct sid), or `Deref::deref(&e)` /
     /// `DerefMut::deref_mut(&mut e)` when an inherent method of the name, which the call would take, is there too
+    /// A call of `deref_mut` that deref_call made: `x.deref_mut()`, or `DerefMut::deref_mut(&mut x)` where the type has
+    /// an inherent `deref_mut` too
+    pub(crate) fn is_deref_mut_call(e: &Expr) -> bool {
+        match e {
+            Expr::MethodCall(_, n, ..) => n == "deref_mut",
+            Expr::Call(f, _) => matches!(&**f, Expr::Path(_, p) if p.segs.len() == 2 && p.segs[0].name == "DerefMut" && p.segs[1].name == "deref_mut"),
+            _ => false,
+        }
+    }
+
     pub(crate) fn deref_call(&self, e: &Expr, sid: u32, m: &str) -> Expr {
         let name = format!("{}::{m}", self.prog.structs[self.prog.base_of(sid) as usize].name);
         let inherent = |id: u32| self.prog.sigs[id as usize].impl_trait.is_none() && self.self_fits(id, Ty::Struct(sid));
@@ -3317,7 +3327,13 @@ impl Cx<'_> {
         let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
         let tr = if m == "deref" { "Deref" } else { "DerefMut" };
         let p = Path { call_origin: None, global: false, segs: vec![seg(tr), seg(m)], pos: Default::default() };
-        Expr::Call(Box::new(Expr::Path(None, p)), vec![Expr::Ref(m == "deref_mut", Box::new(paren(e)))])
+        // (`<W as Deref>::deref(&w)` of a type without arguments, which names the impl: the unqualified call is a method
+        // call that can reach the target itself, a `str` (`w.len()` of `type Target = str`))
+        let name = &self.prog.structs[self.prog.base_of(sid) as usize].name;
+        let qualifier = (self.prog.structs[sid as usize].args.is_empty() && !name.contains("::")).then(|| {
+            Box::new(crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![seg(name)], pos: Default::default() }))
+        });
+        Expr::Call(Box::new(Expr::Path(qualifier, p)), vec![Expr::Ref(m == "deref_mut", Box::new(paren(e)))])
     }
 
     /// Whether t has an Index of its own, or reaches one through the Derefs deref_for_index takes (`V<V<G>>` of
@@ -3500,15 +3516,15 @@ impl Cx<'_> {
         if let Some(Ty::Struct(sid)) = pt {
             if self.vec_fields(sid).is_none() {
                 let m = if self.bk.place_mut && self.prog.method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
-                if let Some(did) = self.prog.method(sid, m) {
+                if let Some(did) = self.deref_impl_method(sid, m) {
                     let ret = self.prog.sigs[did as usize].ret;
                     if matches!(self.strip_refs(ret), Ty::Slice(_)) {
-                        let d = self.keep_expr(mcall(paren(e), m, vec![]));
+                        let d = self.keep_expr(self.deref_call(e, sid, m));
                         return self.indexable(d);
                     }
                     // (a generic `Deref` (`Arc<[T]>`'s `&T`): what it gives for this struct)
                     if self.prog.has_param(ret) {
-                        let d = self.keep_expr(mcall(paren(e), m, vec![]));
+                        let d = self.keep_expr(self.deref_call(e, sid, m));
                         if self.peek(d).is_some_and(|ty| matches!(self.strip_refs(ty), Ty::Slice(_))) {
                             return self.indexable(d);
                         }
@@ -3652,7 +3668,7 @@ impl Cx<'_> {
             && let Some((d, target)) = self.deref_for_index(base, m)
             && self.range_through_deref(target, 0)
         {
-            if m && !matches!(&d, Expr::Unary(_, c, _) if matches!(&**c, Expr::MethodCall(_, n, ..) if n == "deref_mut")) {
+            if m && !matches!(&d, Expr::Unary(_, c, _) if Self::is_deref_mut_call(c)) {
                 return err(expr_start(base), format!("cannot borrow data in dereference of `{}` as mutable (E0596)", self.prog.tn(bt.unwrap())));
             }
             let d = self.keep_expr(d);

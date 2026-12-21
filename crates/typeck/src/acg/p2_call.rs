@@ -818,7 +818,28 @@ impl Cx<'_> {
                 t => t,
             }));
             match u.filter(|&u| self.bk_ty(u).1) {
-                Some(u) => self.bk_copy_out(&srcs, u),
+                Some(u) => {
+                    // (of a place (`let f = v.first(); f.copied()`, `r.clone()` of a `r: &&str`): what its references
+                    // point to, read through them (bk_copy_out_of), not the loans the place holds; bk_direct's sources
+                    // too (Bk::referent_copies))
+                    let receiver = match e {
+                        Expr::MethodCall(r, ..) if copy_out.is_some_and(|c| c.is_some()) && self.bk_place(r).is_some() => self.peek(r),
+                        _ => None,
+                    };
+                    let mut copies = vec![];
+                    let srcs: Vec<borrowck::Src> = srcs.into_iter().map(|source| match source {
+                        borrowck::Src::Local(l) if receiver.is_some_and(|t| self.bk.locals[l as usize].ty == t) => {
+                            let c = self.bk_copy_out_of(l, u);
+                            copies.push(c);
+                            borrowck::Src::Local(c)
+                        }
+                        source => source,
+                    }).collect();
+                    if !copies.is_empty() {
+                        self.bk.referent_copies.insert(e as *const Expr as usize, copies);
+                    }
+                    self.bk_copy_out(&srcs, u)
+                }
                 None => {
                     for s in srcs {
                         self.bk.src(s);
@@ -2862,7 +2883,8 @@ impl Cx<'_> {
                 let Some(target) = self.deref_target(sid) else { break };
                 if mutable && self.prog.method(sid, "deref_mut").is_none() { break; }
                 let place = receiver.take().unwrap_or_else(|| (**recv).clone());
-                let next_place = mcall(paren(place), if mutable { "deref_mut" } else { "deref" }, vec![]);
+                // (the Deref impl's method, not an inherent one of that name: deref_call)
+                let next_place = self.deref_call(&place, sid, if mutable { "deref_mut" } else { "deref" });
                 match target {
                     Ty::Struct(next) => { sid = next; receiver = Some(next_place); }
                     Ty::Str => {
@@ -3013,7 +3035,8 @@ impl Cx<'_> {
                         return converted;
                     }
                 }
-                if let Some(did) = self.prog.method(sid, "deref") {
+                // (the Deref impl's, not an inherent `deref` of the type: deref_impl_method, deref_call)
+                if let Some(did) = self.deref_impl_method(sid, "deref") {
                     let target = match self.prog.sigs[did as usize].ret {
                         Ty::Ref(_, target @ (Ty::Array(..) | Ty::Slice(_) | Ty::Str)) => Some(*target),
                         _ if self.explicit_trait.is_none() => referenced_sequence(self),
@@ -3024,7 +3047,10 @@ impl Cx<'_> {
                         let needs_mut = self.takes_mut_self(self.strip_refs(target), method);
                         let m = if self.prog.method(sid, "deref_mut").is_some() && needs_mut { "deref_mut" } else { "deref" };
                         let deref_ty = Ty::Ref(m == "deref_mut", intern(target));
-                        let d = Expr::MethodCall(Box::new(Expr::Paren(recv.clone())), m.to_string(), vec![], vec![], msp);
+                        let d = match self.deref_call(recv, sid, m) {
+                            Expr::MethodCall(r, m, g, a, _) => Expr::MethodCall(r, m, g, a, msp),
+                            d => d,
+                        };
                         let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(d), method.to_string(), gargs.clone(), margs.clone(), msp));
                         let Expr::MethodCall(deref, ..) = ne else { unreachable!() };
                         self.lets.insert(&**deref as *const Expr as usize, deref_ty);
@@ -4688,9 +4714,10 @@ impl Cx<'_> {
         // (メソッドがなく、Deref の先が構造体でない (`PathBuf` → str): `recv.deref().m(..)` にして str などのメソッドを探す)
         if let Some(Ty::Struct(sid)) = self.peek(recv).map(|t| self.strip_refs(t)) {
             if self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none() {
-                if let Some(did) = self.prog.method(sid, "deref") {
+                // (the Deref impl's, not an inherent `deref` of the type: deref_impl_method, deref_call)
+                if let Some(did) = self.deref_impl_method(sid, "deref") {
                     // (or the receiver's instance gives it: `type Target = L::Target` of an `Either<String, &str>`)
-                    let d = mcall(paren(recv.clone()), "deref", vec![]);
+                    let d = self.deref_call(recv, sid, "deref");
                     let unsized_target = |t: Option<Ty>| match t {
                         Some(Ty::Ref(_, Ty::Str | Ty::Slice(_))) => true,
                         // Reaching an inherent method through a referenced sequence can use the same rewrite.
@@ -5919,7 +5946,8 @@ impl Cx<'_> {
             let sd = &self.prog.structs[sid as usize];
             let gens = sd.args.clone();
             let base = sd.name.split('<').next().unwrap_or("").to_string();
-            if let Some(did) = self.prog.method(sid, "deref") {
+            // (the Deref impl's, not an inherent `deref` of the type that autoderef does not call)
+            if let Some(did) = self.deref_impl_method(sid, "deref") {
                 let target = match self.prog.sigs[did as usize].ret {
                     Ty::Ref(_, t) => *t,
                     _ => return err(SP, "bad `deref` signature"),
@@ -6791,9 +6819,16 @@ impl Cx<'_> {
         // (`opt.map(|x| x.m())` of an Option / Result whose closure's call returns what x points to holds only
         // (bk_clo_referent_call): the result holds what the receiver's references point to, not their loans; object's
         // `let descs = table.as_ref().map(|table| table.descriptors()).transpose()?`)
-        let referent = matches!(e, Expr::MethodCall(_, m, _, a, _) if matches!(m.as_str(), "map" | "and_then")
+        // (or whose callback makes its result of what the references in the receiver point to (bk_clo_copies_referent):
+        // `v.first().map(|s| *s)` of a `Vec<&str>`, `m.first_key_value().map(|(k, v)| (*k, *v))`)
+        let copies_referent = self.bk_on() && matches!(e, Expr::MethodCall(_, m, _, a, _) if matches!(m.as_str(), "map" | "and_then")
+            && a.first().is_some_and(|c| self.bk_clo_copies_referent(recv_ty, c)));
+        let referent = copies_referent || matches!(e, Expr::MethodCall(_, m, _, a, _) if matches!(m.as_str(), "map" | "and_then")
             && a.first().is_some_and(|c| self.bk_clo_referent_call(c)))
             && matches!(recv_ty, Ty::Struct(s) if matches!(self.std_struct_name(s), "Option" | "Result"));
+        // (and an iterator's items collected, or the last or greatest of them, of a `map` that copies out of what its
+        // items point to: `v.iter().map(|p| p.1).collect()` of a `Vec<(u8, &str)>`)
+        let referent = referent || self.bk_on() && self.items_of_iterated(id) && !recv_is_place && self.bk_iter_copies_referent(recv);
         let detached_collect = if self.bk_on() && self.prog.names[id as usize] == "Iterator::collect"
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
             && let Some(copies_referent) = self.bk_mapped_items(recv)
@@ -6814,7 +6849,11 @@ impl Cx<'_> {
             self.ref_recv_apart_begin(recv_mark)
         } else {
             let split = (detached_collect || detached_enum_map).then_some(true).or_else(|| referent.then_some(false));
-            self.recv_apart_begin(id, recv_ty, recv_mark, via_deref, split)
+            let apart = self.recv_apart_begin(id, recv_ty, recv_mark, via_deref, split);
+            if apart.is_some() && copies_referent && !detached_enum_map && recv_is_place && self.bk.frames.len() == recv_mark.0 {
+                self.bk_referent_copies(e, recv_ty, recv_mark.1);
+            }
+            apart
         };
         let zip_receiver = if method == "zip"
             && self.bk.zip_for_sources.as_ref().is_some_and(|(expr, _)| *expr == e as *const Expr as usize)
