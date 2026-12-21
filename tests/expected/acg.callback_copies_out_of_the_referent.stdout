@@ -1,0 +1,4 @@
+Some("a") Some("cc") Some("bbb") Some(("a", 1)) Some("cc") Some("bbb") ["bbb", "cc"] Some("a") Ok("cc")
+Some((1, "x")) Some("y") [(2, "y"), (1, "x")] Some("v") Some("q") 5
+Some("let") Some((3, "1;")) Some(Tok { text: "x", at: 1 }) ["let", "x", "=", "1;"] ["p", "qq"] ["p", "qq"] Some("p")
+Some("v") ["k", "v", ":w"] Some("k:") Some(":w") Some(("k", "")) Some(Some(120))

@@ -3324,6 +3324,8 @@ impl Inf<'_> {
             self.unify(k, recv);
             // (a receiver with an unsized tail, `RefCell<dyn Obs>` of `c.borrow_mut()`: the unification takes it as a
             // coercion's target, T left open (any type implementing Obs), but a receiver is not coerced: T is dyn Obs)
+            // (only the unsized arguments, which that leaves open: another one is unified already, and the resolved
+            // receiver has an open literal's default in it, `i32` for the A of `W<_, dyn Obs>` made with `a: 1`)
             let mut t = self.resolve(recv);
             while let Some(Ty::Ref(_, i) | Ty::Box(i)) = t {
                 t = Some(*i);
@@ -3332,7 +3334,7 @@ impl Inf<'_> {
                 let mut sol = vec![None; vars.len()];
                 if self.prog.match_ty(st, t, &mut sol) {
                     for (p, s) in sol.into_iter().enumerate() {
-                        if let Some(s) = s {
+                        if let Some(s) = s.filter(|s| matches!(s, Ty::Dyn(_) | Ty::Str | Ty::Slice(_)) || s.is_dst_struct()) {
                             let k = self.known(s);
                             match vars[p] {
                                 Some(v) => self.unify(v, k),

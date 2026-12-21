@@ -1033,7 +1033,7 @@ impl Cx<'_> {
             {
                 // (a place written or borrowed `&mut` through a type with no DerefMut: E0596)
                 if self.bk.place_mut && self.index_read != e as *const Expr as usize
-                    && !matches!(&d, Expr::Unary(_, c, _) if matches!(&**c, Expr::MethodCall(_, n, ..) if n == "deref_mut"))
+                    && !matches!(&d, Expr::Unary(_, c, _) if Self::is_deref_mut_call(c))
                 {
                     let shown = self.peek(b).map(|t| self.prog.tn(self.strip_refs(t))).unwrap_or_default();
                     return err(err_pos(e), format!("cannot borrow data in dereference of `{shown}` as mutable (E0596)"));
@@ -10772,8 +10772,11 @@ impl Cx<'_> {
                         }
                     }
                 }
-                // (`Foo::tag(&s)`: the trait's method, not an inherent `tag` of the receiver's type)
-                if user || p.segs[0].name == "Hash" && p.segs[1].name == "hash" {
+                // (`Foo::tag(&s)`: the trait's method, not an inherent `tag` of the receiver's type; also std's
+                // `Deref::deref(&w)` / `DerefMut::deref_mut(&mut w)` of a type with an inherent one of that name)
+                let deref = matches!((p.segs[0].name.as_str(), p.segs[1].name.as_str()), ("Deref", "deref") | ("DerefMut", "deref_mut"))
+                    && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some(p.segs[0].name.as_str()));
+                if user || deref || p.segs[0].name == "Hash" && p.segs[1].name == "hash" {
                     self.explicit_traits.insert(m as *const Expr as usize, p.segs[0].name.clone());
                 }
                 let r = self.expr(m, expected);
