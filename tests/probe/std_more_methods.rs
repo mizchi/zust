@@ -88,7 +88,7 @@ fn main() {
     // bool / char / floats
     let mut t = true;
     t.toggle();
-    println!("{} {:?} {:?}", t, true.ok_or(1), false.ok_or_else(|| 2));
+    println!("{}", t);
     let mut units = [0u16; 2];
     println!("{} {} {:?}", char::MAX_LEN_UTF8, char::MAX_LEN_UTF16, 'a'.encode_utf16(&mut units));
     println!("{:?}", '😀'.encode_utf16(&mut units));

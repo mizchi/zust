@@ -5869,7 +5869,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let mut thread_text: Option<bool> = None;
     // (the text the gates of the prelude's methods of common names look for, below: `Option<`, `IntoIter`, a `&mut
     // str`, `CString`, `Weak`, std::path::absolute's path. Each looked for once)
-    let mut member_text: [Option<bool>; 7] = [None; 7];
+    let mut member_text: [Option<bool>; 6] = [None; 6];
     let mut env_text: Option<bool> = None;
     let mut layout_text: Option<bool> = None;
     // Whether the program names the Rc accessors or the Rc and Arc copy-on-write method.
@@ -6285,12 +6285,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             // (Option's as_slice / as_mut_slice, a vec::IntoIter's as_mut_slice and a slice IterMut's as_slice, of the
             // names a Vec's have, which no prelude code calls on these: only for a program that writes the name, not
             // for the `as_slice` a Vec's own code takes. Likewise a `&mut str`'s get_mut / split_at_mut, iter::Chain's /
-            // io's chain's get_ref / get_mut / into_inner and a bool's ok_or / ok_or_else: methods of common names (a
-            // HashMap's `get_mut`, a slice's `split_at_mut`, an Option's `ok_or`) that are no reason for these)
+            // io's chain's get_ref / get_mut / into_inner: methods of common names (a HashMap's `get_mut`, a slice's
+            // `split_at_mut`) that are no reason for these)
             // (and CString's and the Weaks' `into_raw` / `from_raw`: only for a program that names the type. A prelude
             // type's method `into_raw` changes what `f.into_raw()` of a generic `F: UnsafeFutureObj` resolves to
             // (futures-task's LocalFutureObj::new), and every program with a `fmt` takes CString)
-            if let (ItemKind::ImplMember(h), Some(n @ ("as_slice" | "as_mut_slice" | "get_mut" | "get_ref" | "into_inner" | "split_at_mut" | "split_at_mut_checked" | "into_raw" | "from_raw" | "ok_or" | "ok_or_else"))) = (it.kind, name.as_deref()) {
+            if let (ItemKind::ImplMember(h), Some(n @ ("as_slice" | "as_mut_slice" | "get_mut" | "get_ref" | "into_inner" | "split_at_mut" | "split_at_mut_checked" | "into_raw" | "from_raw"))) = (it.kind, name.as_deref()) {
                 let h = h as usize;
                 let skip = match n {
                     "as_slice" | "as_mut_slice"
@@ -6301,7 +6301,6 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                         let i = if n == "as_slice" { 0 } else { 1 };
                         !*member_text[i].get_or_insert_with(|| sc.has(n))
                     }
-                    "ok_or" | "ok_or_else" if header_words_are(h, &["impl", "bool"]) => !*member_text[6].get_or_insert_with(|| sc.has("bool")),
                     "get_mut" | "split_at_mut" | "split_at_mut_checked" if header_words_are(h, &["impl", "str"]) => {
                         !*member_text[2].get_or_insert_with(|| sc.has("mut str") || sc.has("as_mut_str"))
                     }

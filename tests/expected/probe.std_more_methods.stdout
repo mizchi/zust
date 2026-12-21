@@ -24,7 +24,7 @@ None Some(3)
 7
 [1, 20, 30]
 true
-false Ok(()) Err(2)
+false
 4 2 [97]
 [55357, 56832]
 true true 3

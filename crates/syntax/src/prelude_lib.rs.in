@@ -34114,13 +34114,9 @@ impl Duration {
     }
 }
 
+// (not std's `bool::ok_or` / `ok_or_else`: a method of the name on a receiver whose type is not known yet, an Option
+// through a Deref (rustls's `chain.split_first().ok_or(e)?`), would be taken as bool's, `Result<(), E>`)
 impl bool {
-    pub fn ok_or<E>(self, err: E) -> Result<(), E> {
-        if self { Ok(()) } else { Err(err) }
-    }
-    pub fn ok_or_else<E, F: FnOnce() -> E>(self, f: F) -> Result<(), E> {
-        if self { Ok(()) } else { Err(f()) }
-    }
     pub fn toggle(&mut self) {
         *self = !*self;
     }
