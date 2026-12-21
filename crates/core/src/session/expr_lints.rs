@@ -4,11 +4,12 @@ use crate::parse::{Block, Expr, Pos, Stmt, expr_pos};
 
 const DANGLING: &str = "dangling_pointers_from_temporaries";
 const OLD_DANGLING: &str = "temporary_cstring_as_ptr";
+const RECURSION: &str = "unconditional_recursion";
 const MAP: &str = "map_unit_fn";
 const FALLIBLE: &str = "for_loops_over_fallibles";
 
 pub(super) fn check(src: &str, written: &str, items: &[SrcItem], marks: &[(usize, usize)]) -> Option<String> {
-    if ![DANGLING, OLD_DANGLING, MAP, FALLIBLE].iter().any(|lint| written.contains(lint)) {
+    if ![DANGLING, OLD_DANGLING, MAP, FALLIBLE, RECURSION].iter().any(|lint| written.contains(lint)) {
         return None;
     }
     let mut functions = vec![];
@@ -26,6 +27,16 @@ pub(super) fn check(src: &str, written: &str, items: &[SrcItem], marks: &[(usize
     let starts = super::line_starts(written);
     for (line, f) in functions {
         let scan = Scan { written, starts: &starts, line, owned: &owned, unit: &unit };
+        if written.contains(RECURSION) && f.sig.recv.is_none()
+            && let Some(parameters) = f.sig.params.iter().map(|(pat, _)| match pat {
+                crate::parse::Pat::Ident(false, _, name, None) if name != &f.sig.name => Some(name.clone()),
+                _ => None,
+            }).collect::<Option<Vec<_>>>()
+            && crate::parse::forwards_to_self(&f.block, &f.sig.name, &parameters)
+            && let Some(e) = scan.denied(Pos { line: 1, col: 0 }, RECURSION, "function cannot return without recursing")
+        {
+            return Some(e);
+        }
         if let Some(e) = scan.block(&f.block) {
             return Some(e);
         }

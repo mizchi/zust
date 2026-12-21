@@ -16690,6 +16690,9 @@ impl Program {
                 }
                 let b = crate::parse::parse_expr(&body)?;
                 let Expr::Block(_, _, b) = b else { return Err("unsupported const fn".into()) };
+                if crate::parse::forwards_to_self(&b, name, &ps) && !ps.iter().any(|p| p == name) {
+                    return Err(placed_at("reached the configured maximum number of stack frames (E0080)".into(), p.pos));
+                }
                 let rt = int_of(&rt);
                 let result = self.eval_block_env(&b, &mut env, depth + 1, rt.or(want), true, None);
                 // The scalar evaluator does not carry mutable byte arrays. Reuse the array evaluator when

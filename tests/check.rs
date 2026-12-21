@@ -2985,6 +2985,32 @@ fn main() {
 }
 
 #[test]
+fn const_borrow_tracks_the_variant_of_a_local_across_assignments() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "use std::cell::Cell;\nconst X: &Option<Cell<u32>> = {\n    let mut pair: (Option<Cell<u32>>, Option<Cell<u32>>) = (Some(Cell::new(1)), None);\n    pair.0 = None;\n    &{pair.0}\n};\nfn main() {}";
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 5 && d.msg.contains("E0492")), "{errors:?}");
+    let other = source.replace("&{pair.0}", "&{pair.1}");
+    let errors = check(&other);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check("use std::cell::Cell; const X: &Option<Cell<u8>> = &None; fn main() {}");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn unconditional_recursion_at_entry_is_an_error_when_evaluated_or_denied() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let recursive = "const fn f<T>(x: T) { f(x); }\nconst X: () = f(1);\nfn main() {}";
+    let errors = check(recursive);
+    assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("E0080")), "{errors:?}");
+    let denied = "#![deny(unconditional_recursion)]\nfn f() { f(); }\nfn main() {}";
+    let errors = check(denied);
+    assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("without recursing")), "{errors:?}");
+    let errors = check(&denied.replace("f();", "if false { f(); }"));
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn recursive_specialization_stops_at_the_growing_call() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = "const fn grow<T>() {\n    const { grow::<&T>() }\n}\nconst X: () = grow::<u8>();\nfn main() {}";
