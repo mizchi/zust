@@ -2280,6 +2280,7 @@ impl Session {
                             !prefix.ends_with("pub") || prefix[..prefix.len() - 3].ends_with(|c: char| c == '_' || c.is_alphanumeric())
                         }))))
             .then(|| front_toks.take().or_else(recv_toks).unwrap_or_else(|| crate::lexer::tokenize_shared(src0.as_bytes())));
+        let mut source_delimiters = None;
         let src0_toks: Option<&[(u8, usize, usize)]> = src0_shared.as_deref().map(Vec::as_slice);
         // (src0's tokens for a scan that reads them all: made at most once)
         let src0_tok_cell = std::cell::OnceCell::new();
@@ -2356,7 +2357,7 @@ impl Session {
             }
             // (E0428 of an inline module and an item: a whole-text pass, so not on each build of a crate loaded from
             // files, whose incremental builds would pay it every time)
-            if let Some(e) = duplicate_name(src0, src0_toks.as_deref(), &externs, self.edition() < 2018) {
+            if let Some(e) = duplicate_name(src0, src0_toks.as_deref(), &externs, self.edition() < 2018, &mut source_delimiters) {
                 return Err(e);
             }
             // (E0038: a `dyn` of a trait of the program's that is not dyn compatible. rustc's well-formedness check
@@ -2622,7 +2623,7 @@ impl Session {
                             // error in the same crate.
                             if e == "unsupported impl self type"
                                 && let Some(toks) = src0_toks
-                                && let Some(d) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut None, &mut None, None, None, PrivacyScan::Full, None)
+                                && let Some(d) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut None, &mut None, None, None, PrivacyScan::Full, None, source_delimiters.as_deref())
                             {
                                 return d;
                             }
@@ -2679,7 +2680,7 @@ impl Session {
         let mut unused_import = None;
         if let Some(toks) = &src0_toks {
             let import_lint = self.ctx.lib.is_none().then_some(&mut unused_import);
-            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint, PrivacyScan::Full, None) {
+            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint, PrivacyScan::Full, None, source_delimiters.as_deref()) {
                 return Err(e);
             }
         }
@@ -4450,7 +4451,7 @@ impl Session {
                 })
         }) {
             let tokens = crate::lexer::tokenize(own.as_bytes());
-            let _ = private_path(own, &tokens, &externs, self.edition() < 2018, false, &mut fpriv, &mut None, None, None, PrivacyScan::Methods, None);
+            let _ = private_path(own, &tokens, &externs, self.edition() < 2018, false, &mut fpriv, &mut None, None, None, PrivacyScan::Methods, None, None);
         }
         // Deref to a sequence cannot expose a replacement field. Skip the combined
         // source scan when all tuple wrappers dereference only to these targets.
@@ -16428,7 +16429,7 @@ fn main_globs_are_ambiguous(src: &str, tokens: Option<&[(u8, usize, usize)]>, ex
         }
     };
     let mut ambiguous = false;
-    let _ = private_path(src, tokens, externs, edition < 2018, false, &mut None, &mut None, Some(&mut ambiguous), None, PrivacyScan::Full, None);
+    let _ = private_path(src, tokens, externs, edition < 2018, false, &mut None, &mut None, Some(&mut ambiguous), None, PrivacyScan::Full, None, None);
     ambiguous
 }
 
@@ -16462,6 +16463,7 @@ fn private_path(
     unused: Option<&mut Option<String>>,
     scan: PrivacyScan,
     parts: Option<&mut TupleParts>,
+    delimiters: Option<&[usize]>,
 ) -> Option<String> {
     let methods_only = scan == PrivacyScan::Methods;
     let tuples_only = scan == PrivacyScan::TupleFields;
@@ -16470,21 +16472,14 @@ fn private_path(
     let t = |k: usize| -> &[u8] { toks.get(k).map_or(&b""[..], |&(_, a, e)| &b[a..e]) };
     let is_id = |k: usize| toks.get(k).is_some_and(|x| x.0 == 0);
     let raw = |k: usize| if t(k) == b"r" && t(k + 1) == b"#" && is_id(k + 2) { k + 2 } else { k };
-    let mut close = vec![usize::MAX; n];
-    let mut stack: Vec<usize> = vec![];
-    for k in 0..n {
-        if toks[k].0 == 1 {
-            match b[toks[k].1] {
-                b'(' | b'[' | b'{' => stack.push(k),
-                b')' | b']' | b'}' => {
-                    if let Some(o) = stack.pop() {
-                        close[o] = k;
-                    }
-                }
-                _ => {}
-            }
+    let local;
+    let close = match delimiters {
+        Some(ends) => ends,
+        None => {
+            local = delimiter_ends(b, toks);
+            &local
         }
-    }
+    };
     // (modules: the tokens of the body, the parent; the crate root first)
     let mut mods: Vec<(usize, usize, usize)> = vec![(0, n, usize::MAX)];
     let mut items: Vec<Vec<PItem>> = vec![];
@@ -19557,7 +19552,7 @@ fn delimiter_ends(b: &[u8], toks: &[(u8, usize, usize)]) -> Vec<usize> {
     close
 }
 
-fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &[(usize, String)], injected: bool) -> Option<String> {
+fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &[(usize, String)], injected: bool, shared: &mut Option<Vec<usize>>) -> Option<String> {
     // (a few scans: a program without these has its other duplicates found when its items are collected)
     // (2015's injected `std` meets an item or import of that name: `struct std;`, `use x as std;`, `enum std {`)
     let names_std = || {
@@ -19594,7 +19589,15 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
     };
     let n = toks.len();
     let t = |k: usize| -> &[u8] { toks.get(k).map_or(&b""[..], |&(_, a, e)| &b[a..e]) };
-    let close = delimiter_ends(b, toks);
+    // Privacy checks use the same source tokens. Restoring a blanked
+    // extern crate changes token indices, so keep that table local.
+    let local;
+    let close = if externs.is_empty() && src_toks.is_some() {
+        shared.insert(delimiter_ends(b, toks))
+    } else {
+        local = delimiter_ends(b, toks);
+        &local
+    };
     let line_of = |k: usize| b[..toks[k].1].iter().filter(|&&c| c == b'\n').count() + 1;
     let is_id = |k: usize| toks.get(k).is_some_and(|x| x.0 == 0);
     // (`r#foo` is the name `foo`: the tokens split it into `r`, `#`, `foo`)
@@ -22863,13 +22866,13 @@ impl Session {
     fn tuple_field_priv_by_part(&mut self, src0: &str, toks: &[(u8, usize, usize)], externs: &[(usize, String)], injected: bool, dep: Option<DepPart>) -> Option<Box<crate::program::FieldPriv>> {
         let whole = || {
             let mut fp = None;
-            let _ = private_path(src0, toks, externs, injected, false, &mut fp, &mut None, None, None, PrivacyScan::TupleFields, None);
+            let _ = private_path(src0, toks, externs, injected, false, &mut fp, &mut None, None, None, PrivacyScan::TupleFields, None, None);
             fp
         };
         let Some(dep) = dep else { return whole() };
         let split = toks.partition_point(|x| x.2 <= dep.at);
         let mut own = TupleParts::default();
-        let _ = private_path(&src0[..dep.at], &toks[..split], externs, injected, false, &mut None, &mut None, None, None, PrivacyScan::TupleFields, Some(&mut own));
+        let _ = private_path(&src0[..dep.at], &toks[..split], externs, injected, false, &mut None, &mut None, None, None, PrivacyScan::TupleFields, Some(&mut own), None);
         let mut h = KeyHasher::new();
         h.add(&self.cid);
         h.add("dependency tuple fields");
@@ -22885,7 +22888,7 @@ impl Session {
             None => {
                 let shifted: Vec<(u8, usize, usize)> = toks[split..].iter().map(|&(t, a, e)| (t, a - dep.at, e - dep.at)).collect();
                 let mut d = TupleParts::default();
-                let _ = private_path(&src0[dep.at..], &shifted, externs, injected, false, &mut None, &mut None, None, None, PrivacyScan::TupleFields, Some(&mut d));
+                let _ = private_path(&src0[dep.at..], &shifted, externs, injected, false, &mut None, &mut None, None, None, PrivacyScan::TupleFields, Some(&mut d), None);
                 let d: KeptTupleParts = (d.fp, d.plain, d.root_firsts, d.root_mods);
                 let mut b = vec![];
                 crate::penc::PEnc::penc(&d, &mut b);
