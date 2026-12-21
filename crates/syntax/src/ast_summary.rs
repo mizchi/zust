@@ -5815,6 +5815,7 @@ pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
         ItemKind::Type(n, g, _, Some(t)) if owner.is_some() => summarize_assoc_type(owner, &mut sm, n, g, t)?,
         ItemKind::Fn(fs, Some(body)) if owner.is_some() => summarize_assoc_fn(item, owner, &mut sm, fs, body)?,
         // Type alias (`type Key = u128;`)
+        ItemKind::Type(_, _, _, Some(PTy::Impl(_))) => return err("`impl Trait` in type aliases is unstable (E0658)"),
         ItemKind::Type(n, g, _, Some(t)) => summarize_type_alias(&mut sm, n, g, t)?,
         ItemKind::Trait(n, g, supers, _) => summarize_trait(&mut sm, n, g, supers)?,
         ItemKind::Impl(g, tr, self_ty, _) => summarize_impl(&mut sm, g, tr, self_ty)?,
