@@ -14276,3 +14276,22 @@ fn enum_layout_and_associated_item_checks() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn formatting_imports_and_numeric_count_arguments() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for import in ["", "use std::io::Write;", "fn elsewhere() { use std::fmt::Write; }"] {
+        let src = format!("{import}\nfn main() {{ let mut s=String::new(); let _=write!(s, \"hi\"); }}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("cannot write into")), "{src} {ds:?}");
+    }
+    for src in [
+        "fn main() { use std::fmt::Write as _; let mut s=String::new(); let _=write!(s, \"hi\"); }",
+        "fn main() { let width=5; println!(\"{:0$}\", w=width); }",
+        "fn main() { let n=2; println!(\"{:.1$}\", 1.23, n); }",
+        "use std::collections::HashMap; fn f(m: HashMap<String, u32>) { println!(\"{}\", m[\"key\"]); } fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}

@@ -1397,6 +1397,7 @@ pub struct Program {
     /// scope's): 1 Display, 2 Debug (`use std::fmt::Debug;`, `use core::fmt::{self, Display as _}`; a glob `fmt::*`
     /// both). Which one `x.fmt(f)` calls where x's type has both (#256)
     pub fmt_imports: u8,
+    pub fmt_write_scopes: Vec<crate::lexer::UseScope>,
     pub fmt_scopes: Vec<crate::lexer::UseScope>,
     /// Standard compound assignment traits imported by the program.
     pub op_assign_imports: u16,
@@ -4617,6 +4618,7 @@ impl Program {
             float_mod_uses: 0,
             std_fn_imports: vec![],
             fmt_imports: 0,
+            fmt_write_scopes: vec![],
             fmt_scopes: vec![],
             op_assign_imports: 0,
             op_imports: 0,

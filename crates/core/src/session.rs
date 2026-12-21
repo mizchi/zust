@@ -4976,6 +4976,12 @@ impl Session {
         // (the program's `use` declarations, found once for the scans below)
         let decls = std::cell::OnceCell::new();
         let decls = || -> &[(usize, usize)] { decls.get_or_init(|| use_decls(&src, &items[..user])) };
+        if memchr::memmem::find_iter(src0.as_bytes(), b"write").any(|at| {
+            let tail = &src0[at+5..];
+            tail.strip_prefix("ln").unwrap_or(tail).trim_start().starts_with('!')
+        }) {
+            prog.fmt_write_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "fmt write scopes", lexer::fmt_write_scopes);
+        }
         if src[..user_end].contains(".fmt") {
             prog.fmt_imports = fmt_imports(&src, decls());
             if prog.fmt_imports & 3 != 0 {
@@ -21976,6 +21982,11 @@ impl Session {
         let blanket_scopes = a.prog.has_scoped_blanket_methods();
         let borrow_scopes = !a.prog.borrow_mut_scopes.is_empty() || !a.prog.borrow_name_scopes.is_empty();
         let hash_lexical_imports = |item: usize, h: &mut KeyHasher| {
+            if !a.prog.fmt_write_scopes.is_empty() && item < pf
+                && a.src[a.items[item].start..a.items[item].end].contains("write")
+            {
+                h.add(&a.prog.fmt_write_scopes);
+            }
             if blanket_scopes && item < pf && a.items[item].idents.iter().any(|&(start, end)| {
                 a.prog.has_scoped_blanket_method(&a.src[start as usize..end as usize])
             }) {

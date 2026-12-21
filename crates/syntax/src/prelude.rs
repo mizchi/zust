@@ -3797,7 +3797,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("String")
         && ["HashMap", "HashSet", "BTreeMap", "BTreeSet"].iter().any(|n| need.contains(n))
         && string_keyed(&mut sc)
-        && ["get", "get_mut", "contains_key", "contains", "remove", "remove_entry", "get_key_value", "take"].iter().any(|n| sc.has(n))
+        && ["get", "get_mut", "contains_key", "contains", "remove", "remove_entry", "get_key_value", "take", "index", "["].iter().any(|n| sc.has(n))
     {
         need.insert("from");
     }
