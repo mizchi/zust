@@ -4422,6 +4422,29 @@ impl Session {
         {
             check_required_trait_members(Some(&prog), &src, &items[..user_src], &sums[..user_src], &ext_items)?;
         }
+        if cfg.test_harness {
+            // Dispatch only observes success/failure. Check the success
+            // type too: Result<T, E> implements Termination only if T does.
+            for (id, sig) in prog.sigs.iter().enumerate() {
+                let Some(ii) = prog.item_of[id].map(|v| v as usize).filter(|&v| v < user_src) else { continue };
+                let item = &items[ii];
+                let text = &src[item.start..item.end];
+                let attrs = leading_attrs(text);
+                if !attrs.contains("#[test]") { continue; }
+                let mut ty = sig.ret;
+                while let Ty::Struct(sid) = ty {
+                    let def = &prog.structs[sid as usize];
+                    if prog.structs[prog.base_of(sid) as usize].name != "Result" { break; }
+                    let Some(&ok) = def.args.first() else { break };
+                    ty = ok;
+                }
+                if ty.is_int() || matches!(ty, Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char) {
+                    let line = 1 + attrs.matches('\n').count();
+                    let error = format!("{line}:1: the trait bound `{}: Termination` is not satisfied (E0277)", prog.tn(ty));
+                    return Err(relocate(error, item, &src));
+                }
+            }
+        }
         // (E0605: a constant whose value casts a reference to a fn item to one to a fn pointer, used or not)
         // A braced struct does not introduce a constructor in the value
         // namespace. Check unused const initializers too.

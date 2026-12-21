@@ -1204,6 +1204,19 @@ impl Cx<'_> {
     }
 
     fn validate_const_pattern(&self, ty: Ty, name: &str, initializer: Option<&str>) -> R<()> {
+        // ManuallyDrop suppresses drop glue, but comparing a constant
+        // pattern still reads the reference it wraps.
+        if let Ty::Struct(sid) = ty
+            && self.prog.structs[self.prog.base_of(sid) as usize].name == "ManuallyDrop"
+            && matches!(self.prog.structs[sid as usize].args.as_slice(), [Ty::Ref(..)])
+            && let Some(init) = initializer.filter(|text| text.contains("transmute"))
+            && let Ok(Expr::Block(_, _, block)) = crate::parse::parse_expr(init)
+            && let [Stmt::Expr(Expr::Call(f, args), false)] = block.stmts.as_slice()
+            && matches!(&**f, Expr::Path(None, p) if p.segs.last().is_some_and(|s| s.name == "transmute"))
+            && matches!(args.as_slice(), [Expr::Lit(n, _)] if n.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            return err(SP, format!("constant {name} cannot be used as pattern: dangling reference"));
+        }
         // An empty slice contains no values to match. Its element still needs PartialEq.
         if let Ty::Ref(_, Ty::Slice(element)) = ty
             && let Some(initializer) = initializer
@@ -1973,11 +1986,8 @@ impl Cx<'_> {
                 self.validate_const_pattern(ct, n, Some(&c.expr))?;
                 // (a structural constant of the scrutinee's type (`const C: [u8; 2]`, a struct deriving PartialEq):
                 // equal to its value, as `==` compares)
-                // (`match &[2u8] { C => .. }` with `const C: [u8; 1]`: the scrutinee through its references)
-                let mut p = p;
-                while p.ty() != ct && matches!(p.ty(), Ty::Ref(..)) {
-                    p = self.pat_deref_once(p).0;
-                }
+                // A constant is a value pattern. Unlike destructuring
+                // patterns, it does not auto-dereference a reference.
                 let t = p.ty();
                 // (`match 0 { OR => .. }` with `const OR: usize`: rustc types the literal from the constant; here the
                 // scrutinee kept its own integer type, and the constant's value is compared in it)
