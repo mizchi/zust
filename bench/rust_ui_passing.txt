@@ -1608,6 +1608,7 @@ check-pass	closure-expected-type/expect-infer-var-supply-ty-with-free-region.rs
 compile-fail	closure-expected-type/expect-two-infer-vars-supply-ty-with-bound-region.rs
 check-pass	closure-expected-type/issue-24421.rs
 compile-fail	closure-expected-type/trait-bound-expects-closure-returns-itself.rs
+compile-fail	closure_context/issue-26046-fn-once.rs
 compile-fail	closure_context/issue-42065.rs
 compile-fail	closures/2229_closure_analysis/array_subslice.rs
 compile-fail	closures/2229_closure_analysis/bad-pattern.rs
@@ -3097,6 +3098,7 @@ run-pass	dst/dst-coercions.rs
 run-pass	dst/dst-deref-mut.rs
 run-pass	dst/dst-deref.rs
 run-pass	dst/dst-field-align.rs
+compile-fail	dst/dst-index-fail.rs
 run-pass	dst/dst-index-success.rs
 run-pass	dst/dst-irrefutable-bind.rs
 compile-fail	dst/dst-rvalue.rs
@@ -3105,6 +3107,7 @@ run-pass	dst/dst-struct-sole.rs
 run-pass	dst/dst-struct.rs
 run-pass	dst/dst-trait.rs
 compile-fail	dst/dyn-fn-type-in-generic-enum.rs
+compile-fail	dst/issue-113447.rs
 compile-fail	dst/issue-90528-unsizing-not-suggestion-110063.rs
 compile-fail	dst/issue-90528-unsizing-suggestion-1.rs
 compile-fail	dst/issue-90528-unsizing-suggestion-2.rs
@@ -3824,6 +3827,7 @@ run-pass	fn/expr-fn.rs
 compile-fail	fn/fn-bad-block-type.rs
 compile-fail	fn/fn-closure-mutable-capture.rs
 compile-fail	fn/fn-compare-mismatch.rs
+compile-fail	fn/fn-item-type-note-late-bound-145558.rs
 compile-fail	fn/fn-item-type.rs
 compile-fail	fn/fn-pointer-mismatch.rs
 compile-fail	fn/fn-ptr-pattern.rs
@@ -5033,6 +5037,7 @@ compile-fail	layout/base-layout-is-sized-ice-123078.rs
 compile-fail	layout/cannot-transmute-unnormalizable-type.rs
 compile-fail	layout/failed-to-get-layout-for-type-error-ice-92979.rs
 compile-fail	layout/ice-non-last-unsized-field-issue-121473.rs
+compile-fail	layout/ice-type-error-in-tail-124031.rs
 compile-fail	layout/invalid-unsized-const-eval.rs
 compile-fail	layout/invalid-unsized-in-always-sized-tail.rs
 run-pass	layout/issue-112048-unsizing-field-order.rs
@@ -5791,6 +5796,7 @@ run-pass	macros/assert-eq-macro-success.rs
 run-pass	macros/assert-eq-macro-unsized.rs
 run-pass	macros/assert-ne-macro-success.rs
 run-pass	macros/assert-ne-macro-unsized.rs
+compile-fail	macros/assert-ne-no-invalid-help-issue-146204.rs
 run-pass	macros/assign-to-expr-metavar.rs
 compile-fail	macros/attr-expr.rs
 compile-fail	macros/attr-path-metavar-generic-args.rs
@@ -9140,6 +9146,8 @@ compile-fail	span/gated-features-attr-spans.rs
 compile-fail	span/impl-wrong-item-for-trait.rs
 compile-fail	span/import-ty-params.rs
 compile-fail	span/issue-23338-locals-die-before-temps-of-body.rs
+compile-fail	span/issue-23729.rs
+compile-fail	span/issue-24356.rs
 check-pass	span/issue-24690.rs
 compile-fail	span/issue-24805-dropck-child-has-items-via-parent.rs
 compile-fail	span/issue-24805-dropck-trait-has-items.rs
@@ -10481,6 +10489,7 @@ compile-fail	type-alias-enum-variants/incorrect-variant-form-through-Self-issue-
 compile-fail	type-alias-enum-variants/incorrect-variant-form-through-alias-caught.rs
 check-pass	type-alias-enum-variants/issue-57866.rs
 check-pass	type-alias-enum-variants/issue-63151-dead-code-lint-fields-in-patterns.rs
+compile-fail	type-alias-enum-variants/module-type-args-error.rs
 compile-fail	type-alias-enum-variants/no-type-application-on-aliased-enum-variant.rs
 compile-fail	type-alias-enum-variants/resolve-to-enum-variant-in-type-namespace-and-error.rs
 compile-fail	type-alias-enum-variants/self-in-enum-definition.rs
@@ -10540,6 +10549,7 @@ compile-fail	type/issue-100584.rs
 compile-fail	type/issue-101866.rs
 compile-fail	type/issue-102598.rs
 compile-fail	type/issue-103271.rs
+compile-fail	type/issue-58355.rs
 check-pass	type/issue-67690-type-alias-bound-diagnostic-crash.rs
 compile-fail	type/issue-7607-1.rs
 check-pass	type/issue-7607-2.rs
@@ -10617,6 +10627,7 @@ compile-fail	typeck/consider-borrowing-141810-3.rs
 compile-fail	typeck/consider-borrowing-141810-4.rs
 compile-fail	typeck/const-in-fn-call-generics.rs
 compile-fail	typeck/conversion-methods.rs
+compile-fail	typeck/cyclic_type_ice.rs
 compile-fail	typeck/deref-multi.rs
 compile-fail	typeck/derive-sugg-arg-arity.rs
 compile-fail	typeck/do-not-suggest-adding-missing-zero-to-floating-point-number.rs
@@ -10748,6 +10759,7 @@ compile-fail	typeck/question-mark-operator-suggestion-span.rs
 compile-fail	typeck/quiet-type-err-let-binding.rs
 compile-fail	typeck/remove-extra-argument.rs
 compile-fail	typeck/remove-semi-but-confused-char.rs
+compile-fail	typeck/repeat-expr-checks-wf.rs
 compile-fail	typeck/return-dyn-type-mismatch-2.rs
 compile-fail	typeck/return-dyn-type-mismatch.rs
 compile-fail	typeck/return-expression-invalid-callee.rs
@@ -10765,6 +10777,7 @@ compile-fail	typeck/suggest-method-name-with-maybe-ty-mismatch-146008.rs
 compile-fail	typeck/suggestions/macro-shorthand-issue-140659.rs
 compile-fail	typeck/suggestions/suggest-add-wrapper-issue-145294.rs
 compile-fail	typeck/suggestions/suggest-adding-missing-zero-to-floating-point-number.rs
+compile-fail	typeck/suggestions/suggest-arg-comma-delete-ice.rs
 compile-fail	typeck/suggestions/suggest-box-on-divergent-if-else-arms.rs
 compile-fail	typeck/suggestions/suggest-clone-in-macro-issue-139253.rs
 compile-fail	typeck/suggestions/suggest-similar-impls-for-root-obligation.rs
@@ -10792,6 +10805,7 @@ run-pass	typeck/ufcs-type-params.rs
 compile-fail	typeck/unconstrained-impl-extra-parameter.rs
 run-pass	typeck/unify-return-ty.rs
 compile-fail	typeck/unit-type-add-error-11771.rs
+compile-fail	typeck/unsized-rvalue-issue-41139.rs
 compile-fail	typeck/unused-type-parameter-span-30236.rs
 compile-fail	typeck/while-loop-block-cond.rs
 compile-fail	typeck/while-type-error.rs
@@ -11002,6 +11016,7 @@ check-pass	unsized/maybe-bounds-where-cpass.rs
 run-pass	unsized/nonnull-unsized-slice.rs
 compile-fail	unsized/param-mentioned-by-different-field.rs
 compile-fail	unsized/relaxed-bounds-invalid-places.rs
+compile-fail	unsized/return-unsized-from-trait-method.rs
 compile-fail	unsized/thin-ptr-to-unsized-projection.rs
 compile-fail	unsized/trait-method-unsized-self-param.rs
 run-pass	unsized/unchanged-param.rs
