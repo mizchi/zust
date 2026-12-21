@@ -7808,9 +7808,33 @@ impl Cx<'_> {
             // (`*s`, `*p.1`, `p.1`: read by value through a reference to the referent)
             Expr::Unary(op, x, _) if op == "*" => root(x).is_some_and(bound),
             Expr::Field(x, ..) => root(x).is_some_and(bound),
-            // (`s.clone()` of a `&&str`: Clone's Self is the referent's type, `&str`)
+            // (`s.clone()` of a `&&str`: Clone's Self is the referent's type, `&str`. Only when the call's type says it is
+            // Clone's or ToOwned's copy of the referent: of a reference to it, the referent's type (a `&NonClone`'s
+            // `s.clone()` copies the reference into the receiver); of a place read through one or of a copy, the
+            // place's own type. Not a program's own method of the name (`fn clone(&self) -> &Self` returns a borrow
+            // of what s points to))
             Expr::MethodCall(x, m, g, a, _) if g.is_empty() && a.is_empty() && matches!(m.as_str(), "clone" | "to_owned") => {
-                root(x).is_some_and(bound)
+                let (xt, et) = (self.peek(x), self.peek(e));
+                let pointee = match xt {
+                    Some(Ty::Ref(_, &i)) => Some(i),
+                    _ => None,
+                };
+                let copy = match strip_paren(x) {
+                    Expr::Path(None, p) if ident_of(p).is_some_and(|n| refs.contains(&n)) => et.is_some() && et == pointee,
+                    _ => et.is_some() && (et == xt || et == pointee),
+                };
+                let mut st = xt;
+                while let Some(Ty::Ref(_, &i)) = st {
+                    st = Some(i);
+                }
+                let own = match st {
+                    Some(Ty::Struct(sid)) => self.prog.self_method(sid, m).is_some_and(|id| {
+                        let sig = &self.prog.sigs[id as usize];
+                        sig.impl_trait.is_none() && sig.trait_of.is_none()
+                    }),
+                    _ => false,
+                };
+                root(x).is_some_and(bound) && copy && !own && self.prog.user_trait_methods(m).is_empty()
             }
             // (`s.trim()` of a `&&str`, `p.1.trim()` of a `&(u8, &str)`: a str's or a slice's own method of what a
             // reference in the referent points to, which borrows that through the reference read out, as `*s` copies

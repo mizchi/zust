@@ -25274,3 +25274,28 @@ fn main() {}
         (18, "cannot borrow `v` as mutable because it is also borrowed as immutable"),
         (19, "cannot borrow `v` as mutable because it is also borrowed as immutable")], "callback copies out of the referent");
 }
+
+#[test]
+fn part246_clone_of_the_referent() {
+    // (a callback's `s.clone()` copies out of the referent only as Clone's or ToOwned's copy of it: a program's own
+    // `fn clone(&self) -> &Self` or `fn to_owned(&self) -> &Self` returns a borrow of the element, and a `&N`'s
+    // `s.clone()` of an `N` that is not Clone copies the reference into the collection, so each keeps the loan
+    // (7-9). Clone's copy of a struct with a lifetime, of a reference read out of a tuple and of a `&str` does not
+    // (10-12))
+    errors_at(r#"pub struct S(u8);
+impl S { pub fn clone(&self) -> &Self { self } }
+pub struct T(u8);
+impl T { pub fn to_owned(&self) -> &Self { self } }
+pub struct N(u8);
+#[derive(Clone)] pub struct C<'a>(&'a str);
+pub fn a(mut v: Vec<S>) -> u8 { let t = v.first().map(|s| s.clone()); v.clear(); t.map_or(0, |s| s.0) }
+pub fn b(mut v: Vec<T>) -> u8 { let t = v.first().map(|s| s.to_owned()); v.clear(); t.map_or(0, |s| s.0) }
+pub fn c(mut v: Vec<N>) -> u8 { let t = v.first().map(|s| s.clone()); v.clear(); t.map_or(0, |s| s.0) }
+pub fn d<'x>(mut v: Vec<C<'x>>) -> Option<C<'x>> { let t = v.first().map(|c| c.clone()); v.clear(); t }
+pub fn e<'x>(mut v: Vec<(u8, &'x N)>) -> Option<&'x N> { let t = v.first().map(|p| p.1.clone()); v.clear(); t }
+pub fn f<'x>(mut v: Vec<&'x str>) -> Option<&'x str> { let t = v.first().map(|s| s.clone()); v.clear(); t }
+fn main() {}
+"#, &[(7, "cannot borrow `v` as mutable because it is also borrowed as immutable"),
+        (8, "cannot borrow `v` as mutable because it is also borrowed as immutable"),
+        (9, "cannot borrow `v` as mutable because it is also borrowed as immutable")], "clone of the referent");
+}
