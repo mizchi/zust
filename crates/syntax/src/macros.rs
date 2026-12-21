@@ -1210,7 +1210,8 @@ pub(crate) fn without_opaque_markers(text: &str) -> std::borrow::Cow<'_, str> {
 
 enum PathCheck {
     Generic(String),
-    Template(proc_macro2::Span, &'static str),
+    Type(String, proc_macro2::Span),
+    Template(String, proc_macro2::Span, &'static str),
 }
 
 /// A path fragment keeps its parsed generic arguments. In a use tree, a visibility
@@ -1223,6 +1224,22 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
             Pt::Group(_, ps, _) | Pt::Rep(ps, _, _) => fragment(ps, name),
             _ => None,
         })
+    }
+    // An unselected optional arm has no occurrence in the expansion.
+    // Nested repetitions can contain several empty captures.
+    fn present(bind: &Bind) -> bool {
+        match bind {
+            Bind::One(..) => true,
+            Bind::Many(children) => children.iter().any(present),
+        }
+    }
+    // A type fragment can stand for a path (`#[default]` from
+    // `$attr:ty`), but never and reference types cannot name one.
+    fn non_path_type(bind: &Bind) -> bool {
+        match bind {
+            Bind::One(ts, ..) => matches!(ts.first(), Some(TokenTree::Punct(p)) if matches!(p.as_char(), '!' | '&' | '*')),
+            Bind::Many(children) => children.iter().any(non_path_type),
+        }
     }
     fn generic(bind: &Bind) -> Option<proc_macro2::Span> {
         match bind {
@@ -1258,15 +1275,19 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
                     match fragment(pat, n) {
                         Some("path") if !trait_path => {
                             if prefix {
-                                checks.push(PathCheck::Template(*span, "expected identifier, found metavariable"));
+                                checks.push(PathCheck::Template(n.clone(), *span, "expected identifier, found metavariable"));
                             }
                             checks.push(PathCheck::Generic(n.clone()));
                             if use_path && matches!(body.get(i + 1), Some(Pt::Group(Delimiter::Brace, ..))) {
-                                checks.push(PathCheck::Template(*span, "expected one of `::`, `;`, or `as`, found `{`"));
+                                checks.push(PathCheck::Template(n.clone(), *span, "expected one of `::`, `;`, or `as`, found `{`"));
                             }
                         }
-                        Some("expr" | "expr_2021" | "ty") if attribute || use_path || trait_path =>
-                            checks.push(PathCheck::Template(*span, "expected identifier, found metavariable")),
+                        Some("ty") => {
+                            checks.push(PathCheck::Type(n.clone(), *span));
+                            if !trait_path { checks.push(PathCheck::Generic(n.clone())); }
+                        }
+                        Some("expr" | "expr_2021") if attribute || use_path || trait_path =>
+                            checks.push(PathCheck::Template(n.clone(), *span, "expected identifier, found metavariable")),
                         _ => {}
                     }
                 }
@@ -1282,7 +1303,8 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
     });
     checks.iter().find_map(|check| match check {
         PathCheck::Generic(n) => generic(binds.get(n)?).map(|span| (span, true, "unexpected generic arguments in path")),
-        PathCheck::Template(span, msg) => Some((*span, false, *msg)),
+        PathCheck::Type(name, span) => non_path_type(binds.get(name)?).then_some((*span, false, "expected identifier, found metavariable")),
+        PathCheck::Template(name, span, msg) => present(binds.get(name)?).then_some((*span, false, *msg)),
     })
 }
 
