@@ -2117,6 +2117,8 @@ pub struct CrateSpec {
     /// (a proc-macro crate) what its dylib was built from (zago: the hash it names it by), in the fingerprints in place
     /// of the dylib's path and time, which name the project
     pub proc_macro_key: Option<String>,
+    /// (derive, inert attribute) pairs declared by this proc-macro crate.
+    pub derive_helpers: Vec<(String, String)>,
     /// the crate's sources do not change (a registry package): its outputs may go to the store of outputs shared by
     /// projects (Options::store) and come from it
     pub shared: bool,
@@ -2256,7 +2258,7 @@ pub fn read_workspace(path: &std::path::Path) -> R<Vec<CrateSpec>> {
                 .collect(),
             env: w[3..].iter().filter_map(|s| s.strip_prefix("env=")).filter_map(|s| s.split_once('=')).map(|(k, v)| (ws_unescape(k), ws_unescape(v))).collect(),
             proc_macro,
-            proc_macro_key: None,
+            proc_macro_key: None, derive_helpers: vec![],
             shared: false,
             cap_lints: w[3..].contains(&"cap-lints=allow"),
             test: w[3..].contains(&"test=true"),
@@ -3648,6 +3650,9 @@ fn add_crate_cfg(h: &mut KeyHasher, c: &CrateSpec, opts: &Options, paths: bool) 
     }
     // (and the names it gives its dependencies: its paths, and its dependents' through its items, mean other crates)
     h.add(&c.aliases);
+    if !c.derive_helpers.is_empty() {
+        h.add(&c.derive_helpers);
+    }
     // (a proc macro's dylib: what it was built from, or its path and time, also when it is rebuilt in place)
     if let Some(k) = c.proc_macro.as_ref().and(c.proc_macro_key.as_ref()) {
         h.add(k);
@@ -3774,7 +3779,7 @@ impl Session {
         &self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool, inputs: &WorkspaceInputs,
     ) -> Option<Key> {
         let mut h = KeyHasher::new();
-        h.add("workspace stamp 1");
+        h.add("workspace stamp 2");
         h.add(&self.cid);
         h.add(&(self.opts.opt as u8));
         h.add(&self.opts.backend_id());
@@ -3785,8 +3790,8 @@ impl Session {
         }
         for &i in order {
             let c = &crates[i];
-            h.add(&format!("{c:?}"));
-            h.add(&format!("{:?}", workspace_cfg(&self.opts, c)));
+            h.add(c);
+            h.add(&workspace_cfg(&self.opts, c));
             add_crate_cfg(&mut h, c, &self.opts, true);
             h.add(&std::fs::read_to_string(out_dir.join(format!("{}.fp", c.name).as_str())).ok()?);
             h.add(&file_stat(out_dir.join(format!("{}.o", c.name).as_str()).as_path())?);
@@ -4238,7 +4243,7 @@ impl Session {
             h.add(&spans.key());
             h.add(&src);
             h.add(&names);
-            h.add(&format!("{cfg:?}"));
+            h.add(&cfg);
             h.add(&deps.iter().map(|&k| out[k].is_some()).collect::<Vec<bool>>());
             let key = h.finish().to_le_bytes();
             let path = out_dir.join(format!("{}.rmeta", c.name).as_str());
@@ -5132,7 +5137,10 @@ impl Session {
                     }
                     if let Some(p) = &crates[j].proc_macro {
                         match pm_workers.load(&crates[j].name, p, self.opts.time) {
-                            Ok(l) => pms.push(l),
+                            Ok(mut l) => {
+                                l.derive_helpers.clone_from(&crates[j].derive_helpers);
+                                pms.push(l);
+                            }
                             Err(e) => {
                                 pm_err = Some(format!("the proc-macro crate `{}`: {e}", crates[j].name));
                                 break;
@@ -6268,10 +6276,10 @@ fn path_under(f: &[u8], dir: &str) -> bool {
 /// read (cached_load)
 fn load_key(cid: Key, c: &CrateSpec, cfg: &crate::cfg::CfgSet, inputs: &WorkspaceInputs) -> Key {
     let mut h = KeyHasher::new();
-    h.add("crate load 2");
+    h.add("crate load 3");
     h.add(&cid);
-    h.add(&format!("{c:?}"));
-    h.add(&format!("{cfg:?}"));
+    h.add(c);
+    h.add(cfg);
     // (a crate whose sources do not change (a registry package, CrateSpec::shared): the files in its package's directory
     // by their paths, as cargo takes such a package: its id says what they are, and a crate of hundreds of files
     // (tokio) is not looked at file by file at each build. Any other file it read by its state: its build script's

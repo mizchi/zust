@@ -4250,6 +4250,27 @@ impl Inf<'_> {
         }
     }
 
+    fn operator_rhs_adt(&mut self, r: u32) -> bool {
+        let root = self.find(r) as usize;
+        matches!(self.shape[root], Some(Shape::Adt(..) | Shape::Known(Ty::Struct(_))))
+    }
+
+    #[cold]
+    fn unique_primitive_operator(&mut self, op: &str, l: u32, r: u32) -> Option<(Ty, Ty, u32)> {
+        let root = self.find(l) as usize;
+        if self.shape[root].is_none() && !self.int_lit[root] && !self.float_lit[root] {
+            return None;
+        }
+        let mut found = None;
+        for &(lhs, rhs, operator, id) in &self.prog.primitive_binary_operators {
+            if operator == op && self.fits(l, lhs, 0) && self.fits(r, rhs, 0) {
+                if found.is_some() { return None }
+                found = Some((lhs, rhs, id));
+            }
+        }
+        found
+    }
+
     /// (binary's own, inlined into it: a call of its own cost every operator of every program 0.05% of the check)
     #[inline(always)]
     fn binary_vars(&mut self, op: &str, l: u32, r: u32) -> u32 {
@@ -4260,6 +4281,18 @@ impl Inf<'_> {
             }
             matches!(t, Some(Ty::Struct(_)))
         };
+        // A constructor such as C::new(2, 3) can already have a known
+        // nominal type while its integer arguments still need context.
+        if !self.prog.primitive_binary_operators.is_empty() && self.operator_rhs_adt(r)
+            && let Some((lhs, rhs, id)) = self.unique_primitive_operator(op, l, r)
+        {
+            let left = self.known(lhs);
+            let right = self.known(rhs);
+            self.unify(l, left);
+            self.unify(r, right);
+            let ret = self.prog.sigs[id as usize].ret;
+            return self.known(ret);
+        }
         let adt = is_adt(self, l) || is_adt(self, r);
         if adt && !self.prog.primitive_binary_operators.is_empty() && let Some(rhs) = self.resolve(r) {
             if let Some(lhs) = self.resolve(l) {
@@ -5774,7 +5807,15 @@ impl Inf<'_> {
         };
         let matches_key = |key, index| matches!(index, Some(index @ Ty::Ref(_, pointee))
             if key == index || key == *pointee);
-        match self.shape[r as usize] {
+        // (and std's BTreeMap's, its `impl Index<&Q> for BTreeMap<K, V> where K: Borrow<Q>`, for any reference index:
+        // its value. Coherence leaves a program no impl of its own at a reference (rustc's E0119))
+        let is_btree_map = |prog: &Program, sid| {
+            let base = prog.base_of(sid);
+            prog.structs[base as usize].name == "BTreeMap"
+                && prog.struct_item.get(base as usize).is_some_and(|&item| item >= prog.prelude_from)
+        };
+        let shape = self.shape[r as usize];
+        match shape {
             Some(Shape::Adt(sid, start, count)) if count >= 2 && is_hash_map(self.prog, sid) => {
                 let key = self.adt_args[start as usize];
                 if let Some(key) = self.resolve(key) && matches_key(key, self.resolve(i)) {
@@ -5785,6 +5826,14 @@ impl Inf<'_> {
                 if let [key, value, ..] = self.prog.structs[sid as usize].args.as_slice()
                     && matches_key(*key, self.resolve(i))
                 {
+                    return self.known(*value);
+                }
+            }
+            Some(Shape::Adt(sid, start, count)) if count >= 2 && is_btree_map(self.prog, sid) && matches!(self.resolve(i), Some(Ty::Ref(..))) => {
+                return self.adt_args[start as usize + 1];
+            }
+            Some(Shape::Known(Ty::Struct(sid))) if is_btree_map(self.prog, sid) && matches!(self.resolve(i), Some(Ty::Ref(..))) => {
+                if let [_, value, ..] = self.prog.structs[sid as usize].args.as_slice() {
                     return self.known(*value);
                 }
             }
@@ -6182,6 +6231,19 @@ impl Inf<'_> {
     }
 
     fn call(&mut self, f: &Expr, args: &[Expr], expected: Option<u32>) -> u32 {
+        // Keep a standard numeric alias's concrete type argument when
+        // its constructor is written through std::num or core::num.
+        if let Expr::Path(None, path) = f
+            && let [root, module, owner, member] = path.segs.as_slice()
+            && matches!(root.name.as_str(), "std" | "core") && module.name == "num"
+            && root.args.is_empty() && module.args.is_empty()
+            && self.prog.aliases.contains_key(&owner.name)
+            && let Some(Ty::Struct(id)) = self.prog.path_self(path, self.env)
+            && self.prog.is_prelude_ty(Ty::Struct(id))
+        {
+            let path = Path { global: false, segs: vec![owner.clone(), member.clone()], ..path.clone() };
+            return self.call(&Expr::Path(None, path), args, expected);
+        }
         if let (Expr::Path(None, path), [argument]) = (f, args)
             && self.prog.std_to_owned_path(path)
         {
@@ -6794,6 +6856,20 @@ impl Inf<'_> {
         if let Expr::Path(Some(q), p) = f {
             if let [tseg, mseg] = p.segs.as_slice() {
                 let decl = self.prog.traits.get(&tseg.name).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(mseg.name.as_str())));
+                // In a closure inside an impl, a qualified call can supply
+                // the return type even if its argument is still unknown.
+                if tseg.args.is_empty() && mseg.args.is_empty()
+                    && let Some(owner @ Ty::Struct(sid)) = self.parse_ty(q)
+                    && !self.prog.has_param(owner)
+                    && let Some(id) = self.prog.method(sid, &mseg.name)
+                    && let sig = &self.prog.sigs[id as usize]
+                    && !sig.has_self && sig.self_ty == Some(owner) && sig.generics.is_empty()
+                    && sig.impl_trait.as_deref() == Some(tseg.name.as_str())
+                    && sig.params.len() == args.len()
+                {
+                    let arguments = args.iter().map(|a| self.expr(a)).collect();
+                    return self.apply(Some(id), arguments, 0);
+                }
                 if let (Some(d), false) = (decl, tseg.args.is_empty()) {
                     let sig = &self.prog.sigs[d as usize];
                     let mut sol: Vec<Option<Ty>> = vec![None; sig.generics.len()];
@@ -6984,7 +7060,9 @@ impl Inf<'_> {
                             .filter_map(|(index, variable)| variable.map(|variable| (index, variable))).collect();
                     } else {
                         self.pre_pv = written;
-                        if !owner.args.is_empty() {
+                        // A fixed alias such as NonZeroU128 supplies the impl
+                        // argument even without an explicit turbofish.
+                        if !owner.args.is_empty() || self.prog.aliases.get(&owner.name).is_some_and(|(params, _)| params.is_empty()) {
                             self.constrain_written_owner(id, p);
                         }
                     }
@@ -8232,6 +8310,11 @@ impl Inf<'_> {
                 // definition under references, as the code generator's)
                 let base = &self.prog.structs[sd.base? as usize];
                 let ft = base.fields.iter().find(|x| x.0 == *f)?.1;
+                // (one of std's collections of them, `items: Vec<T>`: with the instance's arguments, as the code
+                // generator's)
+                if sd.args.len() == base.generics.len() && matches!(ft, Ty::Struct(field) if self.prog.std_collection_output(field).is_some()) {
+                    return Some(self.prog.subst(ft, &sd.args));
+                }
                 let mut refs = vec![];
                 let mut b = ft;
                 while let Ty::Ref(m, i) = b {
@@ -8244,6 +8327,20 @@ impl Inf<'_> {
                     out = Ty::Ref(m, intern(out));
                 }
                 Some(out)
+            }
+            // (an element of a slice, an array, or std's Vec or VecDeque of them, `v[0]` of `v: Vec<T>`, and a value of
+            // std's HashMap or BTreeMap, `m[k]` of `m: &HashMap<K, V>`: their Index impls' Output, as the code generator's;
+            // not a range's part)
+            Expr::Index(b, k, _) if !matches!(&**k, Expr::Range(..)) => {
+                let mut g = self.gen_ty(b, depth + 1)?;
+                while let Ty::Ref(_, i) = g {
+                    g = *i;
+                }
+                match g {
+                    Ty::Slice(t) | Ty::Array(t, _) => Some(*t),
+                    Ty::Struct(sid) => self.prog.std_collection_output(sid),
+                    _ => None,
+                }
             }
             _ => None,
         }
@@ -8348,6 +8445,8 @@ impl Inf<'_> {
         match t {
             PTy::Ref(_, m, i) => Some(Ty::Ref(*m, intern(self.gen_ann(i)?))),
             PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => gens.iter().position(|g| g.0 == p.segs[0].name).map(|i| Ty::Param(i as u8)),
+            // (a std collection of them, `Vec<T>`: Program::written_collection_ann)
+            PTy::Path(None, p) if p.segs.last().is_some_and(|segment| !segment.args.is_empty()) => self.prog.written_collection_ann(t, gens),
             _ => None,
         }
     }

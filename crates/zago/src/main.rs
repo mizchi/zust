@@ -5,6 +5,10 @@ use zago::compile::{self, BuildOpts};
 use zago::platform::Target;
 use zago::resolve::{self, Mode, Opts};
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const USAGE: &str = "usage: zago <command> [options]
 
 commands:

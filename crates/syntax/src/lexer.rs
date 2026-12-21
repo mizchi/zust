@@ -6295,6 +6295,9 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             {
                 root -= 3;
             }
+            if root < k && matches!(tok(root), b"super" | b"crate" | b"self") {
+                return true;
+            }
             if root < k && matches!(tok(root), b"std" | b"core" | b"alloc")
                 && !nested_names.iter().any(|(name, _, ns)| *ns != HOIST_NS_VALUE && name == tok(root))
             {
@@ -6402,6 +6405,14 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         // (a local's tokens keep the name, but for a type's use, `let _: n = n {};`: a `let` shadows no type. Not
         // `n <`, which is a comparison of the local, `if n < 3`, unless an annotation's, `x: n<u8>`)
         at.retain(|&(k, ri)| {
+            // In `<X as Trait>::ITEM`, X belongs to the type namespace.
+            // A nested function of that name cannot shadow the type.
+            if rename_ns[ri] == HOIST_NS_VALUE && k > 0 && is_sym(k - 1, b"<")
+                && k + 1 < toks.len() && tok(k + 1) == b"as"
+                && turbofish_end(&toks, s, k - 1).is_some_and(|end| end + 2 < toks.len() && is_sym(end + 1, b":") && is_sym(end + 2, b":"))
+            {
+                return false;
+            }
             if owner_names.is_some() || lifted_anons.contains(&renames[ri].0) {
                 return match scoped_bindings[k] {
                     NS_ANY => false,
@@ -10566,6 +10577,8 @@ fn rename_module_collisions_pass(
         let want = if call {
             NS_VALUE
         } else if type_place_before(&toks, s, start)
+            || (start > 0 && is_sym(start - 1, b'<') && after < toks.len() && is_id(after, b"as")
+                && turbofish_end(&toks, s, start - 1).is_some_and(|end| end + 2 < toks.len() && is_sym(end + 1, b':') && is_sym(end + 2, b':')))
             || (after < toks.len() && is_sym(after, b'{') && !in_cond_head(&toks, s, start))
             || (field_like() && tuple_field_place(&toks, s, start, &variant_tok))
         {

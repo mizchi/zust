@@ -1429,7 +1429,7 @@ pub struct Program {
     /// The source writes a lifetime in a path's generic arguments (regions::src_path_lts)
     pub path_lts: bool,
     /// `#![deny(unused_allocation)]`: `Box::new(x).m()` with m of `&self` on what the box holds is an error
-    pub deny_unused_alloc: bool,
+    pub deny_unused_alloc: Vec<LintScope>,
     /// `#![deny(unused_mut)]` (or `unused` / `warnings`), with no `allow` of it anywhere in the source: a `let mut`
     /// that nothing needs mutable is an error (the borrow check finds it)
     pub deny_unused_mut: bool,
@@ -2605,6 +2605,32 @@ pub const CLOSURE_INPUT: u8 = 0x3f;
 pub const REF_TO_ORIGIN: u8 = 0x40;
 pub const ITEM_OF_PARAM: u8 = 0x80;
 
+impl Program {
+    /// A `let`'s annotation that writes one of std's collections whose Index the generic body's gen_ty sees through
+    /// with a type parameter (`let v: Vec<T>`, `Vec<I::Item>`, `HashMap<K, V>`): the type as written, with the
+    /// parameters of generics
+    pub fn written_collection_ann(&self, t: &crate::parse::Ty, generics: &[(String, Vec<String>)]) -> Option<Ty> {
+        let syn = crate::ast_types::tysyn(t, None).ok()?;
+        let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
+        let ty @ Ty::Struct(sid) = self.resolve_g(&syn, &names).ok()? else { return None };
+        (self.std_collection_output(sid).is_some() && self.has_param(ty)).then_some(ty)
+    }
+
+    /// The Output of the Index of std's Vec, VecDeque, HashMap or BTreeMap instance sid: its element, or its value
+    pub fn std_collection_output(&self, sid: u32) -> Option<Ty> {
+        let base = self.base_of(sid);
+        if !self.struct_item.get(base as usize).is_some_and(|&item| item >= self.prelude_from) {
+            return None;
+        }
+        let args = &self.structs[sid as usize].args;
+        match self.structs[base as usize].name.as_str() {
+            "Vec" | "VecDeque" => args.first().copied(),
+            "HashMap" | "BTreeMap" => args.get(1).copied(),
+            _ => None,
+        }
+    }
+}
+
 /// The type a closure parameter's origin writes (CLOSURE_INPUT)
 pub fn closure_origin_ty((flags, parameter): (u8, u8)) -> Ty {
     let parameter = Ty::Param(parameter);
@@ -3728,9 +3754,13 @@ impl Program {
     }
 
     pub fn denies_const_transmute_at(&self, position: (u32, u32)) -> bool {
+        Self::denied_at(&self.const_transmute_lints, position)
+    }
+
+    pub fn denied_at(scopes: &[LintScope], position: (u32, u32)) -> bool {
         let mut lint = None;
         let mut deny_warnings = false;
-        for &(start, end, level, names) in &self.const_transmute_lints {
+        for &(start, end, level, names) in scopes {
             if start <= position && position < end {
                 if names & 2 != 0 {
                     deny_warnings = level != 0;
@@ -4402,7 +4432,7 @@ impl Program {
             alias_editions: FxMap::default(),
             deny_bare_trait: deny_bare,
             path_lts: false,
-            deny_unused_alloc: false,
+            deny_unused_alloc: vec![],
             deny_unused_mut: false,
             allow_overflowing_literals,
             allow_arithmetic_overflow: false,
@@ -7628,7 +7658,12 @@ impl Program {
         // associated one is evaluated only where it is used)
         for c in p.consts.iter().filter(|c| c.stat.is_none() && (c.item as usize) < user && !c.name.contains("::")) {
             if p.uninhabited_const_storage(c.ty, 0) {
-                // (`const C: ! = panic!();`: the panic is what its evaluation reaches)
+                // Report the initializer's failure before checking its storage.
+                if let Ok(expr) = crate::parse::parse_expr(&c.expr)
+                    && let Some(error) = p.const_macro_failure(&expr, 0)
+                {
+                    return Err(format!("{}:1: {}", items[c.item as usize].line, unplaced(error)));
+                }
                 let why = if c.expr.trim_start().starts_with("panic") {
                     "evaluation panicked: explicit panic".to_string()
                 } else {
@@ -7768,7 +7803,8 @@ impl Program {
                 && let Some((lhs, by_mut)) = lhs_of(lhs0)
                 && let lhs = &lhs
                 // (or a bool's, `impl Mul<M> for bool`)
-                && (lhs.is_int() || lhs.is_float() || *lhs == Ty::Bool)
+                && (lhs.is_int() || lhs.is_float() || *lhs == Ty::Bool
+                    || matches!(lhs, Ty::Ref(false, t) if t.is_int() || t.is_float()))
                 && sg.has_self && !sg.is_generic()
                 && let Some(written_trait) = sg.impl_trait.as_deref().map(|tr| tr.split('<').next().unwrap_or(tr).trim())
             {
@@ -7780,6 +7816,7 @@ impl Program {
                     nominal = *inner;
                 }
                 let method = Self::method_name(&p.names[i]);
+                let method = method.strip_prefix("__ref_").unwrap_or(method);
                 let op = match (trait_name, method) {
                     ("Add", "add") => "+",
                     ("Sub", "sub") => "-",
@@ -8342,6 +8379,14 @@ impl Program {
     fn implements_std(&self, t: Ty, tr: &str) -> Option<bool> {
         if tr == "__SplitCharsPattern" {
             return Some(is_split_chars_pattern(t));
+        }
+        if tr.starts_with("__NonZero") && !self.user_traits.contains(tr) {
+            match tr {
+                "__NonZeroInteger" => return Some(t.is_int()),
+                "__NonZeroUnsigned" => return Some(t.is_int() && !t.signed()),
+                "__NonZeroSigned" => return Some(t.is_int() && t.signed()),
+                _ => {}
+            }
         }
         if tr == "__ZeroablePrimitive" && !self.user_traits.contains(tr) {
             return Some(t.is_int() || t == Ty::Char);
@@ -19544,6 +19589,20 @@ impl Program {
         fails
     }
 
+    /// A concrete instance may satisfy a bound on the impl even though the
+    /// caller's parameter lacks it. Probe only the impl header here.
+    pub fn impl_lacks_placeholder_bound(&self, id: u32, receiver: Ty) -> bool {
+        let Some(bounds) = self.probe_bounds.get(&id) else { return false };
+        let sig = &self.sigs[id as usize];
+        let mut sol = vec![None; sig.generics.len()];
+        sig.self_ty.is_some_and(|st| self.match_ty(st, receiver, &mut sol))
+            && bounds.iter().any(|&(k, j, kind)| {
+                let Some(t) = sol[k as usize] else { return false };
+                let b = sig.generics[k as usize].1[j as usize].trim();
+                kind & PROBE_USER != 0 && self.tdb.placeholder_lacks_own(self, t, b)
+            })
+    }
+
     fn impl_bounds_fail_of(&self, i: u32, t: Ty) -> bool {
         let Some(bounds) = self.probe_bounds.get(&i) else { return false };
         let sg = &self.sigs[i as usize];
@@ -23249,7 +23308,7 @@ impl Program {
             let file = crate::parse::parse_file(&format!("type __B = dyn {text};")).ok()?;
             let ItemKind::Type(_, _, _, Some(PTy::Dyn(mut bounds))) = file.items.into_iter().next()?.kind else { return None };
             let Bound::Trait(false, path) = bounds.pop()? else { return None };
-            if !bounds.is_empty() || path.segs.is_empty() || path.segs.iter().any(|seg| seg.fn_args.is_some()) {
+            if !bounds.is_empty() || path.segs.is_empty() {
                 return None;
             }
             if path.segs[..path.segs.len() - 1].iter().any(|seg| !seg.args.is_empty()) {
@@ -23258,6 +23317,11 @@ impl Program {
             Some(path)
         };
         let (Some(a), Some(b)) = (parse(a), parse(b)) else { return false };
+        // A missing output in Fn(A) means Fn(A) -> (). Preserve the
+        // distinction between parenthesized syntax and ordinary trait args.
+        if !a.segs.iter().map(|seg| seg.fn_args.is_some()).eq(b.segs.iter().map(|seg| seg.fn_args.is_some())) {
+            return false;
+        }
         if a.global != b.global || !a.segs.iter().map(|seg| &seg.name).eq(b.segs.iter().map(|seg| &seg.name)) {
             return false;
         }
@@ -28559,7 +28623,11 @@ impl Program {
                 ("Ref", "map") if !self.index.contains_key("Ref::map") => Some("__exr_ref_map"),
                 ("RefMut", "map") if !self.index.contains_key("RefMut::map") => Some("__exr_refmut_map"),
                 ("Ref", "clone") if !self.index.contains_key("Ref::clone") => Some("__exr_ref_clone"),
+                ("__p_Ref", "filter_map") => Some("__exr_ref_filter_map"),
+                ("Ref", "filter_map") if !self.index.contains_key("Ref::filter_map") => Some("__exr_ref_filter_map"),
                 ("Ref", "map_split") if !self.index.contains_key("Ref::map_split") => Some("__exr_ref_map_split"),
+                ("__p_RefMut", "filter_map") => Some("__exr_refmut_filter_map"),
+                ("RefMut", "filter_map") if !self.index.contains_key("RefMut::filter_map") => Some("__exr_refmut_filter_map"),
                 ("RefMut", "map_split") if !self.index.contains_key("RefMut::map_split") => Some("__exr_refmut_map_split"),
                 ("Vec", "from_raw_parts") if !self.index.contains_key("Vec::from_raw_parts") => Some("__exr_vec_from_raw_parts"),
                 ("String", "from_utf8_unchecked") if !self.index.contains_key("String::from_utf8_unchecked") => Some("__exr_string_from_utf8_unchecked"),

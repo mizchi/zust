@@ -2118,8 +2118,13 @@ impl Cx<'_> {
             return err(expr_start(left), m);
         }
         // (`a[0] += 1` of an Rc's / Arc's slice: its value is shared, rustc's E0594)
+        // (and `m[&k] += 1` of std's HashMap or BTreeMap, which have no IndexMut, as `m[&k] = v` (E0594))
         if let Expr::Index(b, _, _) = strip_paren(left) {
             if let Some(Ty::Struct(sid)) = self.peek(b).map(|t| self.strip_refs(t)) {
+                let map = self.std_struct_name(sid);
+                if matches!(map, "HashMap" | "BTreeMap") {
+                    return err(expr_start(left), format!("cannot assign to data in an index of `{map}` (E0594)"));
+                }
                 if self.prog.is_prelude_rc(self.prog.base_of(sid)) {
                     let n = &self.prog.structs[self.prog.base_of(sid) as usize].name;
                     return err(expr_start(left), format!("cannot assign to data in an `{n}` (E0594)"));
@@ -5438,9 +5443,6 @@ impl Cx<'_> {
         // (with captures too: the future's auto traits are then its inputs' and captures', TraitDb's discharge)
         if super::p2_call::nonsuspending_async_closure(c) {
             self.nonsuspending_closures.push(cd.sid);
-        } else if super::p2_call::cloning_nonsuspending_async_closure(c) {
-            self.nonsuspending_closures.push(cd.sid);
-            self.cloning_closures.push(cd.sid);
         }
         // (one with a parameter annotated with a lifetime, which a cast of a local holding it may coerce)
         if self.user_code && self.bk.level >= 2 && cd.captures.is_empty() && inputs.iter().any(|x| x.1.as_ref().is_some_and(crate::regions::names_lt)) && !self.clo_ann.iter().any(|x| x.0 == cd.sid) {
@@ -5565,6 +5567,44 @@ impl Cx<'_> {
                             continue;
                         }
                         let (copy, refs) = self.bk_ty(lt);
+                        // (a local collection of std's, or an array, of a Copy type that holds references, read only by
+                        // value at an index (`(0..v.len()).map(|i| v[i])` with `v: Vec<&'a str>`), or of a type that
+                        // holds references, cloned there by Clone (`v[i].clone()` of a `Vec<T>` with `T: Clone`): the
+                        // copies hold what the local holds, not the loan (Bk::confined_as)). Clone's `Self` is the
+                        // element's type, which the receiver's borrow is not in
+                        let element = match lt {
+                            _ if !(fs.is_empty() && refs && !mutable) => None,
+                            Ty::Array(element, _) => Some(*element),
+                            Ty::Struct(collection) => self.prog.std_collection_output(collection),
+                            _ => None,
+                        };
+                        if element.is_some_and(|element| self.bk_ty(element).1) {
+                            let own_clone = |element: Ty| match self.strip_refs(element) {
+                                Ty::Struct(sid) => self.prog.self_method(sid, "clone").is_some_and(|id| {
+                                    let sig = &self.prog.sigs[id as usize];
+                                    sig.impl_trait.is_none() && sig.trait_of.is_none()
+                                }),
+                                _ => false,
+                            };
+                            // (and the local's own calls whose value holds no reference, `v.len()`, whose borrow of it
+                            // ends there)
+                            let cloned = |call: &Expr| match call {
+                                Expr::MethodCall(x, m, g, a, _) if matches!(strip_paren(x), Expr::Path(..)) => {
+                                    self.peek(call).is_some_and(|t| !borrowck::has_refs(self.prog, t, 0))
+                                        && a.iter().all(|y| self.peek(y).is_some_and(|t| !borrowck::has_refs(self.prog, t, 0)))
+                                        && g.is_empty() && self.prog.user_trait_methods(m).is_empty()
+                                }
+                                Expr::MethodCall(_, m, g, a, _) => m == "clone" && g.is_empty() && a.is_empty()
+                                    && element.is_some_and(|element| self.peek(call) == Some(element) && !own_clone(element))
+                                    && self.prog.user_trait_methods("clone").is_empty(),
+                                _ => false,
+                            };
+                            if crate::ast_closure::index_copy_uses_only(c, &name, &cloned) {
+                                self.bk.confined.insert(ln, sid);
+                                self.bk.confined_as.insert(ln, local);
+                                continue;
+                            }
+                        }
                         if (refs || mutable && matches!(lt, Ty::Struct(_)))
                             && crate::ast_closure::capture_uses_only(c, &name, &fs, false, &|call, mode| match mode {
                             crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt)
@@ -9806,6 +9846,39 @@ impl Cx<'_> {
         self.dyn_method_call_on(value, name, method, Some(ty), temp, expected, Some(recv_mark)).map(Some)
     }
 
+    /// A unit variant is a value. When its Deref target is a function
+    /// pointer the arguments constrain the enum parameters via that target.
+    fn call_unit_variant(&mut self, sid: u32, vi: usize, args: &[Expr], at: Sp, expected: Option<Ty>) -> R<Option<V>> {
+        let p = self.prog;
+        let Some(d) = self.deref_impl_method(sid, "deref") else { return Ok(None) };
+        let sig = &p.sigs[d as usize];
+        let (Some(receiver), Ty::Ref(false, Ty::Fn(target))) = (sig.self_ty, sig.ret) else { return Ok(None) };
+        if target.params.len() != args.len() || !sig.impl_trait.as_deref().is_some_and(|tr| tr.path_tail() == Some("Deref")) {
+            return Ok(None);
+        }
+        let mut sol = vec![None; sig.generics.len()];
+        for (&param, arg) in target.params.iter().zip(args) {
+            if let Some(ty) = self.peek(arg) {
+                p.match_ty(param, ty, &mut sol);
+            }
+        }
+        if let Some(ret) = expected {
+            p.match_ty(target.ret, ret, &mut sol);
+        }
+        let Some(types) = sol.into_iter().collect::<Option<Vec<_>>>() else { return Ok(None) };
+        let ty = p.subst(receiver, &types);
+        let (value, _) = self.variant_value(sid, vi, &[], Some(ty))?;
+        let name = "#callable_variant";
+        let span = crate::parse::Span { start: at, at };
+        let callee = Expr::Unary("*".to_string(), Box::new(path_expr(name)), span);
+        let call = self.keep_expr(Expr::Call(Box::new(callee), args.to_vec()));
+        self.scopes.push(vec![]);
+        self.bind(name.to_string(), ty, value);
+        let result = self.call_value(call, expected);
+        self.scopes.pop();
+        result.map(Some)
+    }
+
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
         if let Expr::Path(None, path) = strip_paren(func)
@@ -10757,8 +10830,16 @@ impl Cx<'_> {
                 return self.expr(block, expected);
             }
             if let Some(e) = self.builtin_ufcs(q, p, first, &cargs[1..]) {
+                // The qualified trait argument selects the conversion before
+                // the enclosing expression can constrain the result (#2272).
+                let target = if let [.., tr, method] = p.segs.as_slice()
+                    && let [crate::parse::GArg::Ty(ty)] = tr.args.as_slice()
+                    && matches!((tr.name.as_str(), method.name.as_str()), ("AsRef", "as_ref") | ("AsMut", "as_mut") | ("Borrow", "borrow"))
+                {
+                    Some(Ty::Ref(tr.name == "AsMut", crate::types::intern(self.parse_ty(ty)?)))
+                } else { expected };
                 let e = self.keep_expr(e);
-                return self.expr(e, expected);
+                return self.expr(e, target);
             }
             if let Some(e) = self.dyn_ufcs(q, p, first, &cargs[1..])? {
                 return self.expr(e, expected);
@@ -10908,6 +10989,11 @@ impl Cx<'_> {
             self.rg_written_on(p);
             if let Some((sid, vi)) = self.prog.variant_by_p(&PPath::of(p), self.self_sid) {
                 let v = &self.prog.structs[sid as usize].variants[vi];
+                if v.kind == crate::types::VariantKind::Unit && self.prog.has_deref(sid)
+                    && let Some(result) = self.call_unit_variant(sid, vi, cargs, p.pos, expected)?
+                {
+                    return Ok(result);
+                }
                 if v.kind != crate::types::VariantKind::Tuple || v.fields.len() != cargs.len() {
                     return err(SP, format!("variant `{}` takes {} fields", v.name, v.fields.len()));
                 }

@@ -2448,6 +2448,33 @@ impl TraitDb {
         self.select_in(p, t, tr, args, false)
     }
 
+    /// The impl a ground goal `t: tr<args..>` selects by its head alone: exactly one impl's self type and trait
+    /// arguments match, whose where clauses the caller has proved another way (a closure returning a nonsuspending
+    /// async block, whose `Fut: Send` the solver alone leaves undecided: infer_bound_args_for_nonsuspending_callable)
+    pub fn select_by_head(&self, p: &Program, t: Ty, tr: &str, args: &[Ty]) -> Option<(&Clause, Vec<Option<Ty>>)> {
+        if !ground(p, t, 0) || args.iter().any(|&x| !ground(p, x, 0)) {
+            return None;
+        }
+        let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
+        let mut found = None;
+        for c in self.clauses.get(tr)? {
+            let mut sol: Vec<Option<Ty>> = vec![None; c.n];
+            let (Some(st), Some(ha)) = (c.self_ty, c.args.as_ref()) else { return None };
+            if !mtch(p, st, t, &mut sol, false, 0) || ha.len() != args.len()
+                || !ha.iter().zip(args).all(|(&h, &g)| mtch(p, h, g, &mut sol, false, 0))
+            {
+                continue;
+            }
+            // (or one not exact only by a std bound's bindings, `Fut: Future<Output = Res>`, which the proof read)
+            if found.is_some() || !(c.exact || c.loose) || !c.where_ok {
+                return None;
+            }
+            cx.infer_projection_parameters(c, &mut sol);
+            found = Some((c, sol));
+        }
+        found
+    }
+
     /// Select an impl under a type parameter's written bounds.
     pub fn select_rigid(&self, p: &Program, t: Ty, tr: &str, args: &[Ty]) -> Option<(&Clause, Vec<Option<Ty>>)> {
         self.select_in(p, t, tr, Some(args), true)
@@ -2818,6 +2845,27 @@ impl TraitDb {
     pub(crate) fn closure_signature(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<Ty> {
         let ty = Ty::Fn(self.partial_closure_signature(p, tr, args)?);
         (!p.has_param(ty)).then_some(ty)
+    }
+
+    /// Fill omitted trait arguments from a unique callable impl when
+    /// a known argument already fixes its callback signature.
+    pub fn infer_callable_head(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<Vec<Ty>> {
+        let mut choice = None;
+        for clause in self.clauses.get(tr)? {
+            let Some(head) = clause.args.as_deref() else { continue };
+            if head.len() != args.len() || clause.self_ty.is_some_and(|s| !matches!(s, Ty::Param(_))) { continue; }
+            let mut solved = vec![None; clause.n];
+            if !head.iter().zip(args).all(|(&pattern, &ty)| ty == Ty::Param(crate::program::HOLE) || p.match_ty_exact(pattern, ty, &mut solved)) {
+                continue;
+            }
+            if !clause.exact || !clause.where_ok || !self.callable_signatures.contains_key(&clause.item) || choice.is_some() {
+                return None;
+            }
+            let types = head.iter().map(|&ty| p.partial_subst(ty, &solved)).collect::<Vec<_>>();
+            if types.iter().any(|&ty| p.has_param(ty)) { return None; }
+            choice = Some(types);
+        }
+        choice
     }
 
     /// A callable impl can fix the inputs while leaving the output to the closure body.
@@ -6123,7 +6171,7 @@ pub fn mtch(p: &Program, pt: Ty, t: Ty, sol: &mut [Option<Ty>], lenient: bool, d
         }
         (Ty::Dyn(a), Ty::Dyn(b)) if a != b && p.has_param(pt) => {
             let mut inferred = sol.to_vec();
-            if !p.match_ty_exact(pt, t, &mut inferred) || p.partial_subst(pt, &inferred) != t {
+            if !p.match_ty_exact(pt, t, &mut inferred) || !p.same_dyn_alias_type(p.partial_subst(pt, &inferred), t) {
                 return false;
             }
             sol.copy_from_slice(&inferred);

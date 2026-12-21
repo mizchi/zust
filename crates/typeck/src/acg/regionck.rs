@@ -5046,6 +5046,30 @@ impl Cx<'_> {
                     if open.is_empty() {
                         continue;
                     }
+                    if matches!(t, Ty::Struct(s) if prog.is_closure(prog.base_of(s))) {
+                        let partial = pa.iter().map(|&arg| match arg {
+                            Ty::Param(k) => sol_own.get(k as usize).copied().flatten().unwrap_or(Ty::Param(crate::program::HOLE)),
+                            _ => prog.partial_subst(arg, &sol_own),
+                        }).collect::<Vec<_>>();
+                        // (a closure returning a nonsuspending async block: as the call's inference selects its impl,
+                        // whose `Fut: Send` the general one leaves undecided, so that the impl's `F: 'static` is asked
+                        // of its captures too (`let r = &s; get(move || async move { r.len() })`))
+                        let selected = prog.tdb.infer_bound_args(prog, t, tr, &partial).or_else(|| {
+                            matches!(t, Ty::Struct(s) if self.nonsuspending_closures.contains(&prog.base_of(s)))
+                                .then(|| prog.tdb.infer_bound_args_for_nonsuspending_callable(prog, t, tr, &partial))
+                                .flatten()
+                        });
+                        if let Some(selected) = selected {
+                            for &(k, u) in &open {
+                                let Some(&ut) = selected.get(k) else { continue };
+                                if prog.has_param(ut) || prog.holds_placeholder(ut, 0) { continue; }
+                                sol_own[u as usize] = Some(ut);
+                                targs_own[u as usize] = self.rg.fresh(prog, ut);
+                                inferred.push(u as usize);
+                            }
+                            continue;
+                        }
+                    }
                     let Some((c, isol)) = prog.tdb.select_by_self(prog, t, tr) else { continue };
                     let Some(ha) = c.args.as_ref().filter(|ha| ha.len() == pa.len()) else { continue };
                     let Some(isol) = isol.into_iter().collect::<Option<Vec<Ty>>>() else { continue };
@@ -5222,7 +5246,15 @@ impl Cx<'_> {
         if prog.holds_placeholder(t, 0) && (prog.is_placeholder_ty(t) || self.env_names(tr)) {
             return;
         }
-        let sel = prog.tdb.select(prog, t, tr, args);
+        // (a closure returning a nonsuspending async block: the impl the call's inference proved, by its head, as
+        // the solver alone leaves its `Fut: Send` undecided)
+        let sel = prog.tdb.select(prog, t, tr, args).or_else(|| {
+            let args = args?;
+            (matches!(t, Ty::Struct(s) if self.nonsuspending_closures.contains(&prog.base_of(s)))
+                && prog.tdb.infer_bound_args_for_nonsuspending_callable(prog, t, tr, args).is_some_and(|proved| proved == args))
+                .then(|| prog.tdb.select_by_head(prog, t, tr, args))
+                .flatten()
+        });
         if debug() {
             eprintln!("regionck: obligation {}: {b} (args {:?}) selects {:?}", prog.tn(t), args.map(|a| a.iter().map(|&x| prog.tn(x)).collect::<Vec<_>>()), sel.as_ref().map(|x| (x.0.item, x.0.head.is_some())));
         }

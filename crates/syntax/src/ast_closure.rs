@@ -1679,6 +1679,62 @@ pub fn deref_uses_only_by(c: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&st
     ok && seen
 }
 
+/// Whether closure c's body uses its capture n only as the collection of index reads taken by value, `v[i]` (the
+/// caller checks that n's elements are of a Copy type): each is a copy of an element, which holds what n holds, not a
+/// borrow of n. Not one borrowed (`&v[i]`), a method's receiver (`v[i].as_ref()`, which may borrow through the
+/// auto-reference) but where copy says the call makes a copy of the element (Clone's `v[i].clone()`), a field's base,
+/// matched or bound by a `let`, nor n otherwise (`v` in a macro), but as the receiver of a call whose value copy says
+/// holds nothing of it (`v.len()`)
+pub fn index_copy_uses_only(c: &Expr, n: &str, copy: &dyn Fn(&Expr) -> bool) -> bool {
+    let Expr::Closure(_, ps, _, body, _) = c else { return false };
+    if ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name(body, n, 0) || let_ref_of(body, n, &[], 0) {
+        return false;
+    }
+    fn walk(e: &Expr, n: &str, copy: &dyn Fn(&Expr) -> bool, ok: &mut bool, seen: &mut bool, d: u32) {
+        if !*ok {
+            return;
+        }
+        if d > 64 {
+            *ok = false;
+            return;
+        }
+        let read = |x: &Expr| matches!(unparen(x), Expr::Index(b, _, _) if is_name(b, n));
+        match e {
+            Expr::Index(b, k, _) if is_name(b, n) => {
+                *seen = true;
+                walk(k, n, copy, ok, seen, d + 1);
+            }
+            Expr::MethodCall(x, _, _, args, _) if (read(x) || is_name(x, n)) && copy(e) => {
+                if read(x) {
+                    walk(x, n, copy, ok, seen, d + 1);
+                }
+                for a in args {
+                    walk(a, n, copy, ok, seen, d + 1);
+                }
+            }
+            Expr::Ref(_, x) | Expr::RawRef(_, x) | Expr::Field(x, _, _) | Expr::Let(_, x) | Expr::Match(x, _) if read(x) => *ok = false,
+            Expr::MethodCall(x, ..) | Expr::Assign(x, ..) | Expr::AssignOp(_, x, ..) if read(x) => *ok = false,
+            Expr::Macro(_, g, _) => {
+                if g.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
+                    *ok = false;
+                }
+            }
+            Expr::Closure(..) => {
+                let mut inner = false;
+                value_walk_any(e, n, &mut inner, d + 1);
+                if inner {
+                    *ok = false;
+                }
+            }
+            x if is_name(x, n) => *ok = false,
+            _ => each_child(e, &mut |c| walk(c, n, copy, ok, seen, d + 1)),
+        }
+    }
+    let (mut ok, mut seen) = (true, false);
+    walk(body, n, copy, &mut ok, &mut seen, 0);
+    ok && seen
+}
+
 /// Whether closure c's body uses its capture n (the place n.fs) only as the root of the receiver of method calls
 /// whose value goes nowhere, a statement's (`this.names.insert(k, v);`) or an `if` / `while` condition's (a `bool`),
 /// and whose receiver's borrow no argument can be given (apart: the method's signature, which the caller judges: an
@@ -2205,7 +2261,8 @@ fn binds_name_or_item(e: &Expr, n: &str, d: u32, items: bool) -> bool {
     }
 }
 
-/// An unexpanded macro can introduce an await, so it also prevents this proof.
+/// An unexpanded macro can introduce an await, so it also prevents this proof, except a std macro whose arguments
+/// cannot (std_macro_cannot_suspend).
 pub fn may_suspend(block: &Block) -> bool {
     fn expr_may_suspend(expr: &Expr, depth: usize) -> bool {
         if depth == 0 || matches!(expr, Expr::Macro(path, args, _) if !std_macro_cannot_suspend(path, &args.text))

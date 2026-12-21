@@ -2343,6 +2343,15 @@ impl Session {
                 }
             }
         }
+        // A file build normally skips the whole-source attribute pass.
+        // Keep crate-only attribute diagnostics consistent with check.
+        if !self.ctx.map.inputs.is_empty() && self.ctx.standalone_path && has_attrs && attr_denies(src0)
+            && crate::cfg::has_outer_crate_attr(src0)
+            && let Some(e) = malformed_attr(src0, self.sel.prep.expanded_lint_source.as_deref(), &src, &items[..user_src],
+                &self.ctx.map, &cfg, true, self.edition(), &mut global_allocator)
+        {
+            return Err(e);
+        }
         let mut tm = Timer { on: std::env::var_os("ZUSTC_PROF").is_some(), last: now_ns(), start: now_ns() };
         if let Some(p) = std::env::var_os("ZUSTC_DUMP_SRC") {
             let _ = std::fs::write(p, &src);
@@ -3519,7 +3528,6 @@ impl Session {
         let mut deny_unreachable_code = false;
         let mut deny_must_use = false;
         let mut forbid_must_use = false;
-        let mut deny_unused_alloc = false;
         let mut deny_bare = false;
         let mut deny_unused_mut = false;
         let mut deny_trivial_casts = (false, false);
@@ -3680,8 +3688,6 @@ impl Session {
                 Some("warn") | None => matches!(last_level(&["warnings"]), Some("forbid" | "deny")),
                 _ => false,
             };
-            deny_unused_alloc = lint("unused_allocation")
-                || (!levels.contains(&"unused_allocation") && levels.iter().any(|l| matches!(*l, "unused" | "warnings")) && !c.contains("#![allow(unused"));
             deny_unused_mut = lint("unused_mut") || (!levels.contains(&"unused_mut") && levels.iter().any(|l| matches!(*l, "unused" | "warnings")) && !c.contains("#![allow(unused"));
             for (k, n) in ["non_snake_case", "non_camel_case_types", "non_upper_case_globals"].iter().enumerate() {
                 deny_style[k] = levels.iter().any(|l| l == n || *l == "nonstandard_style" || *l == "warnings") && !c.contains(&format!("#![allow({n}"));
@@ -4453,7 +4459,11 @@ impl Session {
             }
         }
         prog.path_lts = crate::regions::src_path_lts(src0);
-        prog.deny_unused_alloc = deny_unused_alloc;
+        prog.deny_unused_alloc = if attrs_deny && attr_denies_matching(own_src0, |attr| attr.contains("warnings") || attr.contains("unused")) {
+            self.lint_scopes_by_part(src0, dep_part_of(), "unused_allocation", "unused")
+        } else {
+            vec![]
+        };
         // (not where an item or a statement may allow it: any `allow` / `warn` / `expect` of unused_mut, unused or
         // warnings in the source turns it off, as the borrow check does not follow lint levels below the crate)
         // (an attribute's: after `#[` / `#![` (not the word in a comment, `// allow (unused_mut)`), also with spaces
@@ -5539,7 +5549,10 @@ impl Session {
                     } else {
                         prog.tdb.holds_rigid(&prog, t, sup)
                     };
-                    if holds == crate::traits::Ans::No {
+                    // Callable bounds alone do not imply marker traits such as Clone.
+                    let missing = holds == crate::traits::Ans::Overflow && rigid.contains(&t)
+                        && prog.tdb.placeholder_lacks(&prog, t, sup);
+                    if missing || holds == crate::traits::Ans::No {
                         let n = crate::traits::display_ty(&prog, t);
                         return Err(format!("{}:1: {} (E0277)", items[ii].line, crate::traits::not_held(&n, sup)));
                     }
@@ -9712,6 +9725,12 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
             if let Some(clo @ Expr::Closure(mv, _, _, body, _)) = async_block(e) {
                 let mut w = vec![];
                 for n in crate::ast_closure::free_vars(clo) {
+                    if n == "self" && b.f.sig.recv.is_some() {
+                        if let Some(&ty) = prog.sigs[c as usize].params.first() {
+                            w.push(W::Held(ty, if *mv { 0 } else { 2 }));
+                        }
+                        continue;
+                    }
                     if !pattern_shadows(&b.f, &n) {
                         continue;
                     }
@@ -21019,6 +21038,9 @@ impl Session {
                 }
                 false
             };
+            if ii < pf && !a.prog.deny_unused_alloc.is_empty() {
+                h.add(&a.prog.deny_unused_alloc);
+            }
             if ii < pf && !a.prog.const_transmute_lints.is_empty() && (inlines || item_names("transmute") || consts_transmute()) {
                 h.add(&a.prog.const_transmute_lints);
             }
@@ -23362,11 +23384,16 @@ fn stricter_impl_where(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<Str
             if mentions_own || implied || trivial {
                 continue;
             }
-            let held = if subj.starts_with('\'') {
-                outlives(&subj, &bound)
-            } else {
-                facts.iter().any(|(a, b)| *a == subj && outlives(b, &bound))
+            // For an aggregate, the outlives requirement follows from
+            // its type and lifetime arguments. A projection can carry
+            // a lifetime independent of its inputs.
+            let holds = |part: &str| {
+                if part.starts_with('\'') { outlives(part, &bound) }
+                else { facts.iter().any(|(a, b)| a == part && outlives(b, &bound)) }
             };
+            let held = holds(&subj) || !simple && !subj.contains("::") && !subj.contains("dyn")
+                && !subj.contains("impl") && !subj.contains("'_")
+                && impl_names.iter().filter(|n| word_in(&subj, n)).all(|n| holds(n));
             if held {
                 continue;
             }
@@ -23567,6 +23594,7 @@ fn stricter_impl_bound_in(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<
     // (a type that is `Self`: a where clause's `Self: Sized`)
     let is_self = |t: &PTy| matches!(t, PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "Self" && p.segs[0].args.is_empty());
     let mut supers: crate::fxhash::FxMap<String, Vec<String>> = Default::default();
+    let mut static_traits = std::collections::BTreeSet::new();
     let mut trait_of: crate::fxhash::FxMap<u32, String> = Default::default();
     for (i, it) in items.iter().enumerate() {
         if it.kind != K::TraitHeader {
@@ -23585,6 +23613,12 @@ fn stricter_impl_bound_in(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<
             crate::parse::ItemKind::Trait(_, g, sup, _) => Some((g, sup)),
             _ => None,
         });
+        if let Some((g, sup)) = &parsed
+            && sup.iter().chain(g.preds.iter().filter(|(t, _)| is_self(t)).flat_map(|(_, bs)| bs))
+                .any(|b| matches!(b, Bound::Lifetime(l) if l == "'static"))
+        {
+            static_traits.insert(name.clone());
+        }
         let sup: Vec<String> = match (parsed, head.find(':')) {
             (Some((g, sup)), _) => sup
                 .iter()
@@ -23829,7 +23863,10 @@ fn stricter_impl_bound_in(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<
                 _ => None,
             }).collect();
             let implied = |n: &str| ds.params.iter().map(|p| &p.1).chain(ds.ret.as_ref()).any(|t| static_implies(t, n));
-            if ms_st.iter().zip(&ds_st).zip(&names).any(|((m, d), n)| *m && !*d && !implied(n)) && !header_static {
+            // A declared supertrait can already require 'static (#2268).
+            let requires_static = |param: &Own| close(param.bounds.iter().map(|b| b.0.clone()).collect())
+                .iter().any(|name| static_traits.contains(name) || name == "Any" && !supers.contains_key("Any"));
+            if ms_st.iter().zip(&ds_st).zip(&names).zip(&dp).any(|(((m, d), n), param)| *m && !*d && !implied(n) && !requires_static(param)) && !header_static {
                 let off = key.find("'static")?;
                 let line = key[..off].matches('\n').count() + 1;
                 let col = off - key[..off].rfind('\n').map_or(0, |k| k + 1);
@@ -26614,13 +26651,14 @@ impl Session {
         let mut done: FxSet<u32> = FxSet::default();
         // 前回の check の記録: 宣言の指紋が同じなら、本体のアイテムが変わっていない関数は検査済み (キーも読み戻しも要らない)。
         // 要求していたインスタンスは名前で辿り、本体が変わったものだけを要求し直す
-        let memo_fp = if a.prog.const_transmute_lints.is_empty() && a.trait_import_scope_key.is_none()
+        let memo_fp = if a.prog.deny_unused_alloc.is_empty() && a.prog.const_transmute_lints.is_empty() && a.trait_import_scope_key.is_none()
             && a.os_string_ext_scope_key.is_none() && a.must_use_key.is_none()
         {
             a.iface_fp
         } else {
             let mut h = KeyHasher::new();
             h.add(&a.iface_fp);
+            h.add(&a.prog.deny_unused_alloc);
             h.add(&a.prog.const_transmute_lints);
             h.add(&a.trait_import_scope_key);
             h.add(&a.os_string_ext_scope_key);
@@ -35559,7 +35597,7 @@ fn lint_bits(p: &Program) -> u16 {
 }
 
 fn lint_bits_for_edition(p: &Program, edition: u16, cast_lints: (bool, bool)) -> u16 {
-    (p.deny_must_use as u8 | (cast_lints.0 as u8) << 1 | (cast_lints.1 as u8) << 2 | (p.deny_unreachable as u8) << 3 | (p.deny_unused_alloc as u8) << 4 | ((edition >= 2024) as u8) << 5
+    (p.deny_must_use as u8 | (cast_lints.0 as u8) << 1 | (cast_lints.1 as u8) << 2 | (p.deny_unreachable as u8) << 3 | (!p.deny_unused_alloc.is_empty() as u8) << 4 | ((edition >= 2024) as u8) << 5
         // (and what a closure captures: `let _ = s;` captures s before 2021 only (ast_closure::WILD_FAKE_READS))
         | ((edition >= 2021) as u8) << 6
         | (p.allow_overflowing_literals as u8) << 7) as u16
