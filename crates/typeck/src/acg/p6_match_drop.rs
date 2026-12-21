@@ -1763,10 +1763,14 @@ impl Cx<'_> {
                 {
                     return Some(t);
                 }
-                // (an enum's variants are not looked into: only the variant the constant holds counts, which is not
-                // evaluated here; a struct's fields all are)
-                let fields: Vec<Ty> = if sd.is_enum { vec![] } else { sd.fields.iter().map(|f| f.1).collect() };
-                fields.into_iter().find_map(|f| self.non_structural(f, depth + 1))
+                // Only the active variant matters. With exactly one
+                // variant its fields are present in every value.
+                let fields = match sd.variants.as_slice() {
+                    [v] => &v.fields,
+                    _ if sd.is_enum => return None,
+                    _ => &sd.fields,
+                };
+                fields.iter().find_map(|f| self.non_structural(f.1, depth + 1))
             }
             _ => None,
         }
@@ -3009,6 +3013,7 @@ impl Cx<'_> {
                 Ok(())
             }
             Pat::Struct(spath, fps, _) => {
+                self.check_record_name(spath)?;
                 let (p, mode) = self.pat_deref(p, mode);
                 self.rg_pat_align(p.ty());
                 self.rg_pat_lifetimes(spath);

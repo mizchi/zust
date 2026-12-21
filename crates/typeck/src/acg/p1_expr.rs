@@ -727,6 +727,12 @@ impl Cx<'_> {
                                     && !self.prog.structs[sid as usize].is_enum
                                     && self.prog.structs[sid as usize].generics.is_empty() =>
                             {
+                                if self.user_code && p.pos.line != 0 && !self.prog.unit_structs.contains(id)
+                                    && id != "Self" && self.prog.struct_index.get(id) == Some(&sid)
+                                    && self.prog.struct_item.get(sid as usize).is_some_and(|&i| i < self.prog.prelude_from)
+                                {
+                                    return err(p.pos, format!("cannot find value `{id}` in this scope (E0425)"));
+                                }
                                 let t = Ty::Struct(sid);
                                 Ok(Place::Mem(self.temp(t), 0, t))
                             }
@@ -1680,6 +1686,17 @@ impl Cx<'_> {
             if *we == **bi && !bi.is_unsized() && (m1 || !m2) {
                 let p = self.load_pointer_word(val, 0);
                 return Ok((Some(p), want));
+            }
+            // (`&Box<String>` → `&str`, `&Box<Vec<T>>` → `&[T]`: the Box's contents, then their deref, two steps of the
+            // coercion (target-lexicon's `CustomVendor::Owned(s) => s` with `s: &Box<String>` for a `&str` result))
+            if let (Ty::Str | Ty::Slice(_), Ty::Struct(sid)) = (*we, **bi)
+                && (m1 || !m2)
+                && (self.vec_fields(sid).is_some() || self.builtin_string(Ty::Struct(sid)))
+            {
+                let p = self.load_pointer_word(val, 0);
+                if let Some((fat, ft)) = self.deref_to_slice(p, sid, m2) && ft == want {
+                    return Ok((Some(fat), want));
+                }
             }
         }
         // Pin's shared dereference borrows the pointee of its standard pointer.
@@ -2713,6 +2730,32 @@ impl Cx<'_> {
             Expr::If(..) => self.if_(e, expected),
             Expr::While(_, cond, _) if matches!(&**cond, Expr::Let(..)) => self.while_let(e),
             Expr::While(label, cond, wbody) => {
+                // A chain has one binding scope through every successful
+                // operand and the loop body. Reuse the if-let lowering so
+                // the first failed condition exits without evaluating the rest.
+                fn chain(e: &Expr) -> bool {
+                    match e {
+                        Expr::Let(..) => true,
+                        Expr::Binary(op, l, r, _) if op == "&&" => chain(l) || chain(r),
+                        _ => false,
+                    }
+                }
+                if chain(cond) {
+                    use super::p3_ops::{expr_type_keys, copy_types};
+                    let at = crate::parse::expr_pos(cond);
+                    let branch = Expr::If(cond.clone(), wbody.clone(), Some(Box::new(Expr::Break(None, None, at))));
+                    let body = crate::parse::Block { stmts: vec![crate::parse::Stmt::Expr(branch, true)], spos: Default::default() };
+                    let lowered = self.keep_expr(Expr::While(label.clone(), Box::new(Expr::Lit("true".into(), at)), body));
+                    let Expr::While(_, _, body) = lowered else { unreachable!() };
+                    let crate::parse::Stmt::Expr(Expr::If(test, yes, _), _) = &body.stmts[0] else { unreachable!() };
+                    let (mut before, mut after) = (Vec::new(), Vec::new());
+                    expr_type_keys(cond, &mut before);
+                    expr_type_keys(test, &mut after);
+                    super::p3_ops::block_type_keys(wbody, &mut before);
+                    super::p3_ops::block_type_keys(yes, &mut after);
+                    copy_types(&mut self.lets, before, after);
+                    return self.expr(lowered, expected);
+                }
                 self.pending_label = label.as_deref().map(label_name);
                 let header = self.b.create_block();
                 let body = self.b.create_block();
@@ -3080,6 +3123,24 @@ impl Cx<'_> {
                     }
                     _ => to,
                 };
+                // (`self as &P` with self: &mut P, or `z as &_`: the coercion of a mutable reference to a shared one, a
+                // reborrow (curve25519-dalek's `add_assign`, subtle's `self as &T`, match/match-ref-mut-stability.rs))
+                if let Ty::Ref(false, inner) = to
+                    && let Some(Ty::Ref(true, a)) = self.peek(x)
+                    && (inner == a || matches!(*inner, Ty::Param(crate::program::HOLE)))
+                {
+                    let to = Ty::Ref(false, a);
+                    if tc {
+                        return err(SP, format!("trivial cast: `{}` as `{}`", self.prog.tn(Ty::Ref(true, a)), self.prog.tn(to)));
+                    }
+                    // (as `&*x`, which the borrow check takes as a reborrow of x's place: `*r = 2` while the cast's
+                    // result is live is E0506)
+                    let reborrow = Expr::Ref(false, Box::new(Expr::Unary("*".into(), Box::new(Expr::Paren(x.clone())), Default::default())));
+                    let reborrow: &Expr = self.keep_expr(reborrow);
+                    let (v, t) = self.expr(reborrow, Some(to))?;
+                    self.same(SP, t, to)?;
+                    return Ok((v, to));
+                }
                 if matches!(to, Ty::Ref(_, Ty::Dyn(_) | Ty::Slice(_))) || matches!(to, Ty::Ref(_, inner) if inner.is_dst_struct()) {
                     // (`#![deny(trivial_casts)]`: `&a as &[u8]` with a: [u8; N], or a cast to the type it has, is a
                     // coercion)
@@ -3131,6 +3192,15 @@ impl Cx<'_> {
                         || self.prog.structs[sid as usize].args.iter().any(|a| matches!(a, Ty::Dyn(_))),
                     _ => false,
                 };
+                // In an unsizing cast to Box<[_]>, the operand supplies the element type.
+                if matches!(to, Ty::Box(Ty::Slice(Ty::Param(crate::program::HOLE)))) {
+                    let (v, t) = self.expr(x, expected.filter(|t| matches!(t, Ty::Box(Ty::Slice(_))) && !has_hole(self.prog, *t)))?;
+                    return match (v, t) {
+                        (Some(v), Ty::Box(Ty::Array(element, n))) => Ok((Some(self.make_fat(v, *n as i64)), Ty::Box(intern(Ty::Slice(*element))))),
+                        (_, Ty::Box(Ty::Slice(_)) | Ty::Never) => Ok((v, t)),
+                        _ => err(SP, "expected a boxed array or slice for this cast"),
+                    };
+                }
                 if unsizing {
                     let (v, t) = self.expr(x, Some(to))?;
                     self.same(SP, t, to)?;
@@ -4644,8 +4714,22 @@ impl Cx<'_> {
         }
     }
 
+    /// Resolve the name before substitution. A generic parameter with the
+    /// same spelling as a record never denotes its constructor.
+    pub(crate) fn check_record_name(&self, path: &Path) -> R<()> {
+        if self.user_code && !path.global && let [seg] = path.segs.as_slice()
+            && seg.name != "Self" && self.names_type_param(&seg.name)
+            && ![self.root, self.rg.base].iter().any(|&id| self.prog.sigs.get(id as usize).is_some_and(|sig|
+                sig.generics.iter().any(|(n, bounds)| *n == seg.name && bounds.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC)))))
+        {
+            return Err(self.at(path.pos, format!("expected struct, variant or union type, found type parameter `{}` (E0574)", seg.name)));
+        }
+        Ok(())
+    }
+
     pub(crate) fn struct_lit(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         if let Expr::Struct(path, ..) = e {
+            self.check_record_name(path)?;
             self.rg_written_on(path);
         }
         let r = self.struct_lit_inner(e, expected);
@@ -11069,7 +11153,9 @@ impl Cx<'_> {
                 // `Deref::deref(&w)` / `DerefMut::deref_mut(&mut w)` of a type with an inherent one of that name)
                 let deref = matches!((p.segs[0].name.as_str(), p.segs[1].name.as_str()), ("Deref", "deref") | ("DerefMut", "deref_mut"))
                     && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some(p.segs[0].name.as_str()));
-                if user || deref || p.segs[0].name == "Hash" && p.segs[1].name == "hash" {
+                if user || deref || p.segs[0].name == "Hash" && p.segs[1].name == "hash"
+                    || p.segs[0].name == "IntoIterator" && p.segs[1].name == "into_iter"
+                {
                     self.explicit_traits.insert(m as *const Expr as usize, p.segs[0].name.clone());
                 }
                 let r = self.expr(m, expected);
@@ -11695,7 +11781,7 @@ pub fn dyn_incompatible(prog: &crate::program::Program, tr: &str, decls: &[u32],
         let self_used = own && ds.trait_of.as_deref() == Some(tr) && (ds.params.iter().skip(1).any(|&p| mentions_self(prog, p)) || mentions_self(prog, ds.ret));
         // (generics of its own: more than Self and the trait's own parameters)
         let own_generics = own && ds.trait_of.as_deref().and_then(|t| prog.trait_ngen.get(t)).is_some_and(|&n| ds.generics.len() > n);
-        if !ds.has_self || self_used || own_generics {
+        if !ds.has_self || self_used || own_generics || ds.variadic {
             let m = prog.names[d as usize].path_tail().unwrap_or("").to_string();
             return Some(format!("the trait `{tr}` is not dyn compatible: `{m}` (E0038)"));
         }

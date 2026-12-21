@@ -2186,6 +2186,8 @@ impl Session {
                     || error.contains("macro fragment here") || error.contains("still repeating at this depth")
                     || error.contains("macro expansion ignores") || error.contains("no rules expected")
                     || error.contains("metavariable in item context") || error.contains("attribute side-steps")
+                    || error.contains("use of undeclared label") || error.contains("cannot find value `")
+                    || error.contains("format argument must be a string literal")
                     || error.contains("macro-expanded `extern crate`") || error.contains("defined multiple times"))
             {
                 let mut spans = crate::macro_spans::MacroSpans::new(self.edition()).with_locations();
@@ -2285,7 +2287,7 @@ impl Session {
         // (shared, not copied: a workspace's joined source has megabytes of tokens)
         let src0_shared = ((self.ctx.map.inputs.is_empty() || standalone_privacy)
             && ((modules || aliased_modules) && src0.contains("::") || has_restricted_visibility(src0)
-                || standalone && modules && has_mod && (src0.contains("struct ") || src0.contains("enum ") || src0.contains("trait "))
+                || standalone && modules && has_mod && (src0.contains("struct ") || src0.contains("enum ") || src0.contains("trait ") || src0.contains("const "))
                 || standalone && memchr::memmem::find(src0.as_bytes(), b"crate::").is_some()
                     && memchr::memmem::find(src0.as_bytes(), b"type ").is_some()
                 || standalone && memchr::memmem::find(src0.as_bytes(), b"pub trait ").is_some()
@@ -2299,6 +2301,7 @@ impl Session {
                             !prefix.ends_with("pub") || prefix[..prefix.len() - 3].ends_with(|c: char| c == '_' || c.is_alphanumeric())
                         }))))
             .then(|| front_toks.take().or_else(recv_toks).unwrap_or_else(|| crate::lexer::tokenize_shared(src0.as_bytes())));
+        let mut source_delimiters = None;
         let src0_toks: Option<&[(u8, usize, usize)]> = src0_shared.as_deref().map(Vec::as_slice);
         // (src0's tokens for a scan that reads them all: made at most once)
         let src0_tok_cell = std::cell::OnceCell::new();
@@ -2375,7 +2378,7 @@ impl Session {
             }
             // (E0428 of an inline module and an item: a whole-text pass, so not on each build of a crate loaded from
             // files, whose incremental builds would pay it every time)
-            if let Some(e) = duplicate_name(src0, src0_toks.as_deref(), &externs, self.edition() < 2018) {
+            if let Some(e) = duplicate_name(src0, src0_toks.as_deref(), &externs, self.edition() < 2018, &mut source_delimiters) {
                 return Err(e);
             }
             // (E0038: a `dyn` of a trait of the program's that is not dyn compatible. rustc's well-formedness check
@@ -2641,7 +2644,7 @@ impl Session {
                             // error in the same crate.
                             if e == "unsupported impl self type"
                                 && let Some(toks) = src0_toks
-                                && let Some(d) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut None, &mut None, None, None, PrivacyScan::Full, None)
+                                && let Some(d) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut None, &mut None, None, None, PrivacyScan::Full, None, source_delimiters.as_deref())
                             {
                                 return d;
                             }
@@ -2703,7 +2706,9 @@ impl Session {
                 Some(at) => &toks[..toks.partition_point(|t| t.1 < at)],
                 None => toks,
             };
-            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint, PrivacyScan::Full, None) {
+            // (the delimiters' ends of those tokens: the harness's own are past them)
+            let delimiters = source_delimiters.as_deref().map(|d| &d[..toks.len().min(d.len())]);
+            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint, PrivacyScan::Full, None, delimiters) {
                 return Err(e);
             }
         }
@@ -2722,7 +2727,18 @@ impl Session {
         }
         // (E0401: an item in a fn body that names a generic parameter, or `Self`, of an item around it; read where an
         // item was moved out of a fn body, after the items parse)
-        if self.ctx.map.inputs.is_empty() && crate::prep::has_hoist_mark(&src) {
+        // The checker may not instantiate a generic body. Check shadowed
+        // constructors at definition time, using the item summaries to
+        // avoid walking crates with no collisions.
+        let shadow_record = standalone && memchr::memchr(b'<', src0.as_bytes()).is_some()
+            && memchr::memmem::find(src0.as_bytes(), b"struct ").is_some() && {
+                let own = &sums[..user_src];
+                let records: FxSet<_> = own.iter().flat_map(|sm| sm.structs.iter().map(|s| s.0.as_str())).collect();
+                !records.is_empty() && own.iter().any(|sm| sm.impl_generics.iter()
+                    .chain(sm.fns.iter().flat_map(|(_, sig)| &sig.generics)).any(|(n, bounds)| records.contains(n.as_str())
+                        && !bounds.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC))))
+            };
+        if self.ctx.map.inputs.is_empty() && (crate::prep::has_hoist_mark(&src) || shadow_record) {
             let own;
             let toks: &[(u8, usize, usize)] = match &src0_toks {
                 Some(t) => t,
@@ -4463,7 +4479,7 @@ impl Session {
                 })
         }) {
             let tokens = crate::lexer::tokenize(own.as_bytes());
-            let _ = private_path(own, &tokens, &externs, self.edition() < 2018, false, &mut fpriv, &mut None, None, None, PrivacyScan::Methods, None);
+            let _ = private_path(own, &tokens, &externs, self.edition() < 2018, false, &mut fpriv, &mut None, None, None, PrivacyScan::Methods, None, None);
         }
         // Deref to a sequence cannot expose a replacement field. Skip the combined
         // source scan when all tuple wrappers dereference only to these targets.
@@ -16459,7 +16475,7 @@ fn main_globs_are_ambiguous(src: &str, tokens: Option<&[(u8, usize, usize)]>, ex
         }
     };
     let mut ambiguous = false;
-    let _ = private_path(src, tokens, externs, edition < 2018, false, &mut None, &mut None, Some(&mut ambiguous), None, PrivacyScan::Full, None);
+    let _ = private_path(src, tokens, externs, edition < 2018, false, &mut None, &mut None, Some(&mut ambiguous), None, PrivacyScan::Full, None, None);
     ambiguous
 }
 
@@ -16493,6 +16509,7 @@ fn private_path(
     unused: Option<&mut Option<String>>,
     scan: PrivacyScan,
     parts: Option<&mut TupleParts>,
+    delimiters: Option<&[usize]>,
 ) -> Option<String> {
     let methods_only = scan == PrivacyScan::Methods;
     let tuples_only = scan == PrivacyScan::TupleFields;
@@ -16501,21 +16518,14 @@ fn private_path(
     let t = |k: usize| -> &[u8] { toks.get(k).map_or(&b""[..], |&(_, a, e)| &b[a..e]) };
     let is_id = |k: usize| toks.get(k).is_some_and(|x| x.0 == 0);
     let raw = |k: usize| if t(k) == b"r" && t(k + 1) == b"#" && is_id(k + 2) { k + 2 } else { k };
-    let mut close = vec![usize::MAX; n];
-    let mut stack: Vec<usize> = vec![];
-    for k in 0..n {
-        if toks[k].0 == 1 {
-            match b[toks[k].1] {
-                b'(' | b'[' | b'{' => stack.push(k),
-                b')' | b']' | b'}' => {
-                    if let Some(o) = stack.pop() {
-                        close[o] = k;
-                    }
-                }
-                _ => {}
-            }
+    let local;
+    let close = match delimiters {
+        Some(ends) => ends,
+        None => {
+            local = delimiter_ends(b, toks);
+            &local
         }
-    }
+    };
     // (modules: the tokens of the body, the parent; the crate root first)
     let mut mods: Vec<(usize, usize, usize)> = vec![(0, n, usize::MAX)];
     let mut items: Vec<Vec<PItem>> = vec![];
@@ -17385,6 +17395,11 @@ fn private_path(
             !(matches!(p, b"struct" | b"enum" | b"union" | b"trait" | b"impl" | b"for" | b"mod" | b"fn" | b"if" | b"while" | b"match" | b"in" | b"dyn" | b"where" | b"type")
                 || p == b">" && t(j.wrapping_sub(1)) == b"-")
         };
+        let scalar_patterns: FxSet<_> = items[m].iter().filter(|c|
+            standalone && c.kind == "constant" && c.name.first().is_some_and(u8::is_ascii_lowercase)
+            && t(c.at + 1) == b":" && t(c.at + 3) == b"="
+            && std::str::from_utf8(t(c.at + 2)).ok().and_then(Ty::prim).is_some_and(|ty| ty.is_int() || matches!(ty, Ty::Bool | Ty::Char))
+        ).map(|c| c.name).collect();
         let mut cache: FxMap<&[u8], ADefs> = FxMap::default();
         let mut ji = 0;
         let mut k = lo;
@@ -17646,6 +17661,15 @@ fn private_path(
                 }
                 k = j + 1;
                 continue;
+            }
+            // In a module the flattened constant table cannot distinguish
+            // an unrelated lowercase constant from a local binding. Resolve
+            // plain scalar patterns in their defining module instead.
+            if !scalar_patterns.is_empty() && t(k) == b"let" && scalar_patterns.contains(t(k + 1)) && t(k + 2) == b"="
+                && matches!(t(k.wrapping_sub(1)), b"{" | b"}" | b";")
+                && (k + 3..hi).take_while(|&j| !matches!(t(j), b"else" | b"{" | b"}")).any(|j| t(j) == b";")
+            {
+                keep(Some((k, "refutable pattern in local binding (E0005)".to_string())));
             }
             if named_types && is_id(k) && matches!(t(k + 1), b"(" | b";" | b"{") && t(k).first().is_some_and(u8::is_ascii_uppercase)
                 && !after_colons(k) && !matches!(t(k.wrapping_sub(1)), b"." | b"$" | b"#" | b"fn" | b"struct" | b"enum" | b"impl" | b"type")
@@ -19206,6 +19230,7 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
     };
     struct Ctx<'s> {
         visible: Vec<&'s [u8]>,
+        consts: Vec<&'s [u8]>,
         beyond: Vec<&'s [u8]>,
         self_ok: bool,
         self_beyond: bool,
@@ -19251,6 +19276,8 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
             if let Some(kind) = item {
                 let lt = if kind == "impl" { k + 1 } else { k + 2 };
                 let (own, mut j) = if t(lt) == b"<" { generics(lt) } else { (vec![], lt) };
+                let mut consts = if body == 1 { vec![] } else { cx.consts.clone() };
+                consts.extend((lt + 1..j).filter(|&i| t(i - 1) == b"const" && own.contains(&t(i))).map(t));
                 // (the item's extent: its body's brace, or its `;`)
                 let mut open = usize::MAX;
                 while j < hi {
@@ -19272,12 +19299,12 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
                     let mut beyond = cx.beyond.clone();
                     beyond.extend(cx.visible.iter().copied());
                     let self_ok = kind == "impl" || tk == b"trait";
-                    Ctx { visible: own.clone(), beyond, self_ok, self_beyond: cx.self_beyond || cx.self_ok, self_generic: if self_ok { generic_self } else { cx.self_generic } }
+                    Ctx { visible: own.clone(), consts, beyond, self_ok, self_beyond: cx.self_beyond || cx.self_ok, self_generic: if self_ok { generic_self } else { cx.self_generic } }
                 } else {
                     let mut visible = cx.visible.clone();
                     visible.extend(own.iter().copied());
                     let opens = kind == "impl" || tk == b"trait";
-                    Ctx { visible, beyond: cx.beyond.clone(), self_ok: cx.self_ok || opens, self_beyond: cx.self_beyond, self_generic: if opens { generic_self } else { cx.self_generic } }
+                    Ctx { visible, consts, beyond: cx.beyond.clone(), self_ok: cx.self_ok || opens, self_beyond: cx.self_beyond, self_generic: if opens { generic_self } else { cx.self_generic } }
                 };
                 // (the header, then the body)
                 let head_end = if open != usize::MAX { open } else { end };
@@ -19294,7 +19321,7 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
                     };
                     let mcx;
                     let bcx = if inner == 3 {
-                        mcx = Ctx { visible: vec![], beyond: vec![], self_ok: false, self_beyond: false, self_generic: false };
+                        mcx = Ctx { visible: vec![], consts: vec![], beyond: vec![], self_ok: false, self_beyond: false, self_generic: false };
                         &mcx
                     } else {
                         &ncx
@@ -19307,6 +19334,12 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
                 continue;
             }
             if is_id(k) && !matches!(prev, b"." | b"'") && !(prev == b":" && t(k.wrapping_sub(2)) == b":") {
+                if body == 1 && t(k + 1) == b"{" && cx.visible.contains(&tk) && !cx.consts.contains(&tk)
+                    && matches!(prev, b"=" | b"return" | b"(" | b"{" | b",")
+                    && (t(k + 3) == b":" || close.get(k + 1).is_some_and(|&end| t(end.wrapping_add(1)) == b"=" && t(end.wrapping_add(2)) == b">"))
+                {
+                    return Some((k, "expected struct, variant or union type, found type parameter (E0574)"));
+                }
                 if tk == b"Self" && cx.self_beyond && !cx.self_ok {
                     // (`Self(0)` / `Self` as a value: the constructor, which a non-generic impl's only warns of)
                     let value = t(k + 1) == b"(" || matches!(prev, b"=" | b"(" | b"," | b"return" | b"{" | b";" | b">") && t(k + 1) != b"::" && t(k + 1) != b"{" && prev != b">";
@@ -19325,11 +19358,14 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
         }
         None
     }
-    let cx = Ctx { visible: vec![], beyond: vec![], self_ok: false, self_beyond: false, self_generic: false };
+    let cx = Ctx { visible: vec![], consts: vec![], beyond: vec![], self_ok: false, self_beyond: false, self_generic: false };
     let (at, msg) = walk(0, n, &cx, 0, &t, &is_id, &close, &generics)?;
     let off = toks[at].1;
     let line = b[..off].iter().filter(|&&c| c == b'\n').count() + 1;
     let col = off - src[..off].rfind('\n').map_or(0, |p| p + 1) + 1;
+    if let Some(prefix) = msg.strip_suffix(" (E0574)") {
+        return Some(format!("{line}:{col}: {prefix} `{}` (E0574)", String::from_utf8_lossy(t(at))));
+    }
     Some(format!("{line}:{col}: {msg}"))
 }
 
@@ -19567,12 +19603,15 @@ fn delimiter_ends(b: &[u8], toks: &[(u8, usize, usize)]) -> Vec<usize> {
     close
 }
 
-fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &[(usize, String)], injected: bool) -> Option<String> {
+fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &[(usize, String)], injected: bool, shared: &mut Option<Vec<usize>>) -> Option<String> {
     // (a few scans: a program without these has its other duplicates found when its items are collected)
     // (2015's injected `std` meets an item or import of that name: `struct std;`, `use x as std;`, `enum std {`)
     let names_std = || {
         ["std", "core"].iter().any(|w| {
-            src.match_indices(w).any(|(i, _)| src[i + w.len()..].trim_start().starts_with([';', '{', '=', '<', '(']))
+            src.match_indices(w).any(|(i, _)| {
+                let rest = src[i + w.len()..].trim_start();
+                rest.starts_with([';', '{', '=', '<', '(']) || rest.strip_prefix("as").is_some_and(|tail| tail.starts_with(char::is_whitespace))
+            })
         })
     };
     if externs.is_empty() && !src.contains("mod ") && !(injected && names_std()) {
@@ -19604,7 +19643,15 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
     };
     let n = toks.len();
     let t = |k: usize| -> &[u8] { toks.get(k).map_or(&b""[..], |&(_, a, e)| &b[a..e]) };
-    let close = delimiter_ends(b, toks);
+    // Privacy checks use the same source tokens. Restoring a blanked
+    // extern crate changes token indices, so keep that table local.
+    let local;
+    let close = if externs.is_empty() && src_toks.is_some() {
+        shared.insert(delimiter_ends(b, toks))
+    } else {
+        local = delimiter_ends(b, toks);
+        &local
+    };
     let line_of = |k: usize| b[..toks[k].1].iter().filter(|&&c| c == b'\n').count() + 1;
     let is_id = |k: usize| toks.get(k).is_some_and(|x| x.0 == 0);
     // (`r#foo` is the name `foo`: the tokens split it into `r`, `#`, `foo`)
@@ -19636,11 +19683,23 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
         }
         let mut k = lo;
         // (the item's first token past its attributes: `pub` included)
+        let mut reexports = Vec::new();
+        let mut doc_inline = None;
+        let mut doc_no_inline = None;
         let mut start = usize::MAX;
         while k < hi {
             // attributes
             if t(k) == b"#" && (t(k + 1) == b"[" || (t(k + 1) == b"!" && t(k + 2) == b"[")) {
                 let o = if t(k + 1) == b"[" { k + 1 } else { k + 2 };
+                if o == k + 1 && t(o + 1) == b"doc" && t(o + 2) == b"(" {
+                    for i in o + 3..close[o + 2].min(hi) {
+                        match t(i) {
+                            b"inline" => doc_inline = Some(k),
+                            b"no_inline" => doc_no_inline = Some(k),
+                            _ => {}
+                        }
+                    }
+                }
                 k = close[o].saturating_add(1);
                 continue;
             }
@@ -19668,6 +19727,12 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
                 continue;
             }
             // (the item's namespaces and name: 1 types, 2 values)
+            // A public extern crate may have been rewritten to a use item by cfg.
+            if (t(k) == b"use" || t(k) == b"extern" && t(k + 1) == b"crate")
+                && let (Some(a), Some(b)) = (doc_inline, doc_no_inline)
+            {
+                return Some(format!("{}:1: conflicting `doc(inline)` and `doc(no_inline)` attributes", line_of(a.min(b))));
+            }
             let mut item: Option<(u8, usize, Def)> = None;
             match t(k) {
                 // (an inline module; a `mod m;` file may be configured away by its own `#![cfg(..)]`)
@@ -19733,6 +19798,12 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
                         if path.first() == Some(&&b""[..]) {
                             path.remove(0);
                         }
+                        if k == start + 1 && t(start) == b"pub" && !own {
+                            match path.as_slice() {
+                                [id] | [b"self", id] => reexports.push((*id, at)),
+                                _ => {}
+                            }
+                        }
                         names.push(DupDef { ns: 0, name, def: Def::Use, at, path, module_only: own });
                     }
                 }
@@ -19741,6 +19812,8 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
             if let Some((ns, at, def)) = item {
                 names.push(DupDef { ns, name: t(raw(at)), def, at: start, path: vec![], module_only: false });
             }
+            doc_inline = None;
+            doc_no_inline = None;
             start = usize::MAX;
             // to the item's end: a `;` or a body `{ .. }` (a body in brackets is skipped whole)
             let mut j = if item.is_some() { k + 1 } else { k };
@@ -19766,6 +19839,13 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
                 j += 1;
             }
             k = j.saturating_add(1);
+        }
+        for (name, at) in reexports {
+            if names.iter().any(|d| d.name == name && (d.def == Def::Injected || (d.def == Def::Crate && (t(d.at) != b"pub" || t(d.at + 1) == b"("))))
+                && !allows_lint(src, "pub_use_of_private_extern_crate")
+            {
+                return Some(format!("{}:1: extern crate `{}` is private and cannot be re-exported (E0365)", line_of(at), String::from_utf8_lossy(name)));
+            }
         }
         defs.push(names);
     }
@@ -20136,6 +20216,7 @@ fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String],
         if edition == 2015 && (rest.trim_end_matches(';') == "core" || rest.starts_with("core as "))
             && !src.contains("extern crate core") && !src.contains("mod core") && !src.contains("as core")
             && !src.contains("no_std") && !deps.iter().any(|d| d == "core")
+            && !externs.iter().any(|(_, text)| text.split_whitespace().nth(2).is_some_and(|name| name.trim_end_matches(';') == "core") && !text.contains(" as "))
         {
             return Some(format!("{}:1: unresolved import `core` (E0432)", it.line));
         }
@@ -22879,13 +22960,13 @@ impl Session {
     fn tuple_field_priv_by_part(&mut self, src0: &str, toks: &[(u8, usize, usize)], externs: &[(usize, String)], injected: bool, dep: Option<DepPart>) -> Option<Box<crate::program::FieldPriv>> {
         let whole = || {
             let mut fp = None;
-            let _ = private_path(src0, toks, externs, injected, false, &mut fp, &mut None, None, None, PrivacyScan::TupleFields, None);
+            let _ = private_path(src0, toks, externs, injected, false, &mut fp, &mut None, None, None, PrivacyScan::TupleFields, None, None);
             fp
         };
         let Some(dep) = dep else { return whole() };
         let split = toks.partition_point(|x| x.2 <= dep.at);
         let mut own = TupleParts::default();
-        let _ = private_path(&src0[..dep.at], &toks[..split], externs, injected, false, &mut None, &mut None, None, None, PrivacyScan::TupleFields, Some(&mut own));
+        let _ = private_path(&src0[..dep.at], &toks[..split], externs, injected, false, &mut None, &mut None, None, None, PrivacyScan::TupleFields, Some(&mut own), None);
         let mut h = KeyHasher::new();
         h.add(&self.cid);
         h.add("dependency tuple fields");
@@ -22901,7 +22982,7 @@ impl Session {
             None => {
                 let shifted: Vec<(u8, usize, usize)> = toks[split..].iter().map(|&(t, a, e)| (t, a - dep.at, e - dep.at)).collect();
                 let mut d = TupleParts::default();
-                let _ = private_path(&src0[dep.at..], &shifted, externs, injected, false, &mut None, &mut None, None, None, PrivacyScan::TupleFields, Some(&mut d));
+                let _ = private_path(&src0[dep.at..], &shifted, externs, injected, false, &mut None, &mut None, None, None, PrivacyScan::TupleFields, Some(&mut d), None);
                 let d: KeptTupleParts = (d.fp, d.plain, d.root_firsts, d.root_mods);
                 let mut b = vec![];
                 crate::penc::PEnc::penc(&d, &mut b);
@@ -27802,7 +27883,7 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
                 }
             } else if scalar || union_projection && c.ty.is_float() || matches!(c.ty, Ty::Char | Ty::Unit | Ty::Array(..) | Ty::Struct(_))
                 || matches!(c.ty, Ty::Ref(_, pointee) if a.prog.uninhabited_const_storage(*pointee, 0)
-                    || !a.prog.const_fns.is_empty() && c.expr.contains('(')) || c.expr.contains('!')
+                    || union_projection || c.expr.contains("transmute") || !a.prog.const_fns.is_empty() && c.expr.contains('(')) || c.expr.contains('!')
             {
                 crate::parse::parse_expr(&c.expr).ok().and_then(|e| const_value_error(&a.prog, &e, c.ty))
             } else { None }
@@ -28267,7 +28348,8 @@ enum ConstValueCheck {
 }
 
 fn const_value_error(prog: &Program, e: &crate::parse::Expr, ty: Ty) -> Option<String> {
-    const_value_check(prog, e, ty, ConstValueCheck::Eval)
+    crate::ast_consteval::invalid_const_storage(prog, e, ty)
+        .or_else(|| const_value_check(prog, e, ty, ConstValueCheck::Eval))
 }
 
 /// Inspect the value placed in its declared type, including the values in

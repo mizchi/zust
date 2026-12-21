@@ -3948,7 +3948,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if boxed_slice && (need.contains(VEC_FROM) || need.contains("Vec") && (need.contains("into") || sc.has("From"))) {
         need.insert("into_vec");
     }
-    if need.contains("into_vec") {
+    if need.contains("BoxedArrayIntoIter") || need.contains("into_iter") && need.contains("Box") && sc.has("Box") && sc.has("[") {
+        need.extend(["BoxedArrayIntoIter", "__exr_box_array_into_iter", "__exr_box_slice_into_vec", "IntoIter", "Vec", "Iterator"]);
+    }
+    if need.contains("into_vec") || boxed_slice && need.contains("into_iter") {
         need.extend(["__exr_box_slice_into_vec", "Vec"]);
     }
     if need.contains("into_boxed_bytes") {
