@@ -348,7 +348,9 @@ fn array_and_box_into_iter_edition_boundaries() {
         let array = if edition < 2021 { "&1" } else { "1" };
         let slice = if edition < 2024 { "&5" } else { "5" };
         std::fs::write(&source, format!(r#"
+fn owned<I: IntoIterator>(i: I) -> I::IntoIter {{ i.into_iter() }}
 fn main() {{
+    assert_eq!(owned([1, 2]).next(), Some(1));
     let a = [1, 2];
     let mut i = a.into_iter();
     assert_eq!(i.next(), Some({array}));
