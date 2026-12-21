@@ -2353,6 +2353,7 @@ run-pass	consts/const-eval/strlen.rs
 compile-fail	consts/const-eval/transmute-const-promotion.rs
 compile-fail	consts/const-eval/transmute-const.rs
 compile-fail	consts/const-eval/ub-enum.rs
+compile-fail	consts/const-eval/ub-write-through-immutable.rs
 compile-fail	consts/const-eval/union-const-eval-field.rs
 compile-fail	consts/const-eval/union-ice.rs
 compile-fail	consts/const-eval/union-ub.rs
@@ -2527,6 +2528,7 @@ build-pass	consts/issue-21562.rs
 run-pass	consts/issue-21721.rs
 run-pass	consts/issue-23833.rs
 run-pass	consts/issue-23968-const-not-overflow.rs
+compile-fail	consts/issue-25826.rs
 compile-fail	consts/issue-28113.rs
 check-pass	consts/issue-28822.rs
 run-pass	consts/issue-29914-2.rs
@@ -2549,6 +2551,7 @@ compile-fail	consts/issue-43105.rs
 run-pass	consts/issue-44255.rs
 run-pass	consts/issue-46553.rs
 check-pass	consts/issue-47789.rs
+compile-fail	consts/issue-52023-array-size-pointer-cast.rs
 check-pass	consts/issue-54387.rs
 run-pass	consts/issue-54582.rs
 compile-fail	consts/issue-54954.rs
@@ -2604,6 +2607,7 @@ compile-fail	consts/missing_assoc_const_type.rs
 compile-fail	consts/missing_assoc_const_type2.rs
 run-pass	consts/module-const-array-size-13763.rs
 compile-fail	consts/nested_erroneous_ctfe.rs
+compile-fail	consts/no-ice-from-static-in-const-issue-52060.rs
 compile-fail	consts/non-const-value-in-const-pat-binding.rs
 compile-fail	consts/non-const-value-in-const.rs
 compile-fail	consts/non-constant-value-in-nested-const.rs
@@ -2643,6 +2647,7 @@ check-pass	consts/self_normalization2.rs
 run-pass	consts/short-circuit-or-with-const-bool.rs
 run-pass	consts/signed_enum_discr.rs
 compile-fail	consts/size_of-requires-type-annotation-in-const.rs
+compile-fail	consts/slice_elem_ty_mismatch_in_unsizing_cast.rs
 check-pass	consts/static-cycle-error.rs
 check-pass	consts/static-default-lifetime/elided-lifetime.rs
 check-pass	consts/static-default-lifetime/inner-item.rs
