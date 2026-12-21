@@ -25409,6 +25409,9 @@ fn part250_clones_of_referents_returned() {
         // (c6: `s.to_owned()` of a `&&str` is std's ToOwned of the `&str`, the `&str` itself, not a String; of a `&&String`,
         // the `&String`)
         ("fn a<'a>(d: &&'a str) -> &'a str { d.to_owned() }\nfn b<'a>(d: &&'a String) -> &'a String { d.to_owned() }\nfn c<'a>(x: &[&'a str]) -> Option<&'a str> { x.iter().map(|s| s.to_owned()).find(|s| !s.is_empty()) }\nfn d(x: &[&str]) -> Vec<String> { x.iter().map(|s| (*s).to_owned()).collect() }\n", None, None),
+        // (but of a `&mut &str`, an `iter_mut()`'s item, X's own through the deref: a String; and of a `&mut &mut String`;
+        // of a `&&mut String`, whose `&mut String` is not Clone, a copy of the receiver)
+        ("fn a(s: &mut &str) -> String { s.to_owned() }\nfn b(x: &mut Vec<&str>) -> Vec<String> { x.iter_mut().map(|s| s.to_owned()).collect() }\nfn c(x: &mut Vec<&str>) -> usize { let mut n = 0; for s in x.iter_mut() { let mut o = s.to_owned(); o.push('!'); n += o.len(); } n }\nfn d(r: &mut &mut String) -> String { r.to_owned() }\nfn e<'a, 'b>(r: &'b &'a mut String) -> &'b String { let o: &&mut String = r.to_owned(); o }\n", None, None),
         ("fn f() -> usize {\n    let v: Vec<&str> = vec![\"a\"];\n    let w: Vec<String> = v.iter().map(|s| s.to_owned()).collect();\n    w.len()\n}\n", Some((3, "cannot be built from an iterator over elements of type `&str`")), Some((3, "cannot be built from an iterator over elements of type `&str`"))),
     ]);
 }
