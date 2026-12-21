@@ -5684,6 +5684,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
     // (and its namespace: HOIST_NS_VALUE (fn / static / const), HOIST_NS_TYPE (a braced struct, enum, trait, ..), or HOIST_NS_BOTH (a
     // tuple or unit struct, and the rest))
     let mut pattern_items = Vec::new();
+    let mut local_statics = Vec::new();
     let mut format_values = vec![];
     let mut nested_names: Vec<(Vec<u8>, usize, u8)> = vec![];
     let mut bodies: Vec<(usize, usize)> = vec![];
@@ -5996,6 +5997,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                         if t == b"const" || (t == b"struct" && ns == HOIST_NS_BOTH) {
                             pattern_items.push((tok(nk), block));
                         }
+                        if t == b"static" && redo == 0 { local_statics.push(nested_names.len()); }
                         if matches!(t, b"const" | b"static") {
                             format_values.push((tok(nk), block));
                         }
@@ -6138,7 +6140,12 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         // (an item of a crate's item: named from its place, whether or not another has its name here)
         let dup = same.iter().any(|&(_, c)| c != *b) || top_names.contains(n.as_slice()) || prefix.is_some_and(|p| p.top.contains(n.as_slice()));
         let stable = stable_names.suffix(same, i, dup, n, *b);
-        if owner_names.is_none() && stable.is_none() && !dup && !(redo == 0 && lifted_anons.contains(b)) {
+        // Lifting a local static under its original name would make a parameter
+        // of another function appear to shadow it (E0530). Use the same scoped
+        // renaming as for statics with duplicate names in different blocks.
+        if owner_names.is_none() && stable.is_none() && !dup && !local_statics.contains(&i)
+            && !(redo == 0 && lifted_anons.contains(b))
+        {
             continue;
         }
         // (the block's `}`: a fn body's is known, another block's is found forward from its `{`)
