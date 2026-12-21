@@ -5037,6 +5037,7 @@ compile-fail	layout/base-layout-is-sized-ice-123078.rs
 compile-fail	layout/cannot-transmute-unnormalizable-type.rs
 compile-fail	layout/failed-to-get-layout-for-type-error-ice-92979.rs
 compile-fail	layout/ice-non-last-unsized-field-issue-121473.rs
+compile-fail	layout/ice-type-error-in-tail-124031.rs
 compile-fail	layout/invalid-unsized-const-eval.rs
 compile-fail	layout/invalid-unsized-in-always-sized-tail.rs
 run-pass	layout/issue-112048-unsizing-field-order.rs
@@ -7279,6 +7280,7 @@ compile-fail	parser/issues/issue-20616-8.rs
 compile-fail	parser/issues/issue-20616-9.rs
 compile-fail	parser/issues/issue-20711-2.rs
 compile-fail	parser/issues/issue-20711.rs
+compile-fail	parser/issues/issue-21146.rs
 compile-fail	parser/issues/issue-21153.rs
 run-pass	parser/issues/issue-21475.rs
 compile-fail	parser/issues/issue-22647.rs
@@ -7919,6 +7921,7 @@ compile-fail	pattern/issue-88074-pat-range-type-inference-err.rs
 check-pass	pattern/issue-88074-pat-range-type-inference.rs
 compile-fail	pattern/issue-94866.rs
 compile-fail	pattern/issue-95878.rs
+compile-fail	pattern/manually-drop-dangling-ref.rs
 run-pass	pattern/match-array-against-slice.rs
 compile-fail	pattern/match-at-pattern-shadows-name.rs
 run-pass	pattern/match-constant-and-byte-literal.rs
@@ -8802,7 +8805,9 @@ compile-fail	rfcs/rfc-1937-termination-trait/termination-trait-impl-trait.rs
 compile-fail	rfcs/rfc-1937-termination-trait/termination-trait-main-i32.rs
 compile-fail	rfcs/rfc-1937-termination-trait/termination-trait-main-wrong-type.rs
 compile-fail	rfcs/rfc-1937-termination-trait/termination-trait-not-satisfied.rs
+compile-fail	rfcs/rfc-1937-termination-trait/termination-trait-test-wrong-type.rs
 compile-fail	rfcs/rfc-2005-default-binding-mode/borrowck-issue-49631.rs
+compile-fail	rfcs/rfc-2005-default-binding-mode/const.rs
 run-pass	rfcs/rfc-2005-default-binding-mode/constref.rs
 run-pass	rfcs/rfc-2005-default-binding-mode/enum-ok.rs
 compile-fail	rfcs/rfc-2005-default-binding-mode/enum.rs
@@ -9145,6 +9150,8 @@ compile-fail	span/gated-features-attr-spans.rs
 compile-fail	span/impl-wrong-item-for-trait.rs
 compile-fail	span/import-ty-params.rs
 compile-fail	span/issue-23338-locals-die-before-temps-of-body.rs
+compile-fail	span/issue-23729.rs
+compile-fail	span/issue-24356.rs
 check-pass	span/issue-24690.rs
 compile-fail	span/issue-24805-dropck-child-has-items-via-parent.rs
 compile-fail	span/issue-24805-dropck-trait-has-items.rs
@@ -9855,6 +9862,7 @@ check-pass	test-attrs/issue-53675-a-test-called-panic.rs
 compile-fail	test-attrs/test-attr-non-associated-functions.rs
 run-pass	test-attrs/test-filter-multiple.rs
 compile-fail	test-attrs/test-function-elided-no-main.rs
+compile-fail	test-attrs/test-function-signature.rs
 run-pass	test-attrs/test-main-not-dead.rs
 compile-fail	test-attrs/test-on-not-fn.rs
 run-pass	test-attrs/test-passed.rs
@@ -10425,6 +10433,7 @@ compile-fail	transmutability/malformed-program-gracefulness/feature-missing.rs
 compile-fail	transmutability/transmute-between-associated-types-with-lifetimers-21174.rs
 check-pass	transmutability/transmute-copy-associated-type.rs
 compile-fail	transmute/ambiguity-in-closure-arg.rs
+compile-fail	transmute/diverging-fn-transmute.rs
 check-pass	transmute/lifetimes.rs
 compile-fail	transmute/main.rs
 compile-fail	transmute/recursive-size-skeleton.rs
@@ -10433,6 +10442,7 @@ compile-fail	transmute/transmute-associated-type-to-slice.rs
 build-pass	transmute/transmute-bool-u8.rs
 compile-fail	transmute/transmute-fat-pointers.rs
 compile-fail	transmute/transmute-from-fn-item-types-error.rs
+compile-fail	transmute/transmute-impl.rs
 compile-fail	transmute/transmute-imut-to-mut.rs
 check-pass	transmute/transmute-same-associated-type.rs
 compile-fail	transmute/transmute-type-parameters.rs
@@ -10486,6 +10496,7 @@ compile-fail	type-alias-enum-variants/incorrect-variant-form-through-Self-issue-
 compile-fail	type-alias-enum-variants/incorrect-variant-form-through-alias-caught.rs
 check-pass	type-alias-enum-variants/issue-57866.rs
 check-pass	type-alias-enum-variants/issue-63151-dead-code-lint-fields-in-patterns.rs
+compile-fail	type-alias-enum-variants/module-type-args-error.rs
 compile-fail	type-alias-enum-variants/no-type-application-on-aliased-enum-variant.rs
 compile-fail	type-alias-enum-variants/resolve-to-enum-variant-in-type-namespace-and-error.rs
 compile-fail	type-alias-enum-variants/self-in-enum-definition.rs
@@ -10623,6 +10634,7 @@ compile-fail	typeck/consider-borrowing-141810-3.rs
 compile-fail	typeck/consider-borrowing-141810-4.rs
 compile-fail	typeck/const-in-fn-call-generics.rs
 compile-fail	typeck/conversion-methods.rs
+compile-fail	typeck/cyclic_type_ice.rs
 compile-fail	typeck/deref-multi.rs
 compile-fail	typeck/derive-sugg-arg-arity.rs
 compile-fail	typeck/do-not-suggest-adding-missing-zero-to-floating-point-number.rs
@@ -10772,6 +10784,7 @@ compile-fail	typeck/suggest-method-name-with-maybe-ty-mismatch-146008.rs
 compile-fail	typeck/suggestions/macro-shorthand-issue-140659.rs
 compile-fail	typeck/suggestions/suggest-add-wrapper-issue-145294.rs
 compile-fail	typeck/suggestions/suggest-adding-missing-zero-to-floating-point-number.rs
+compile-fail	typeck/suggestions/suggest-arg-comma-delete-ice.rs
 compile-fail	typeck/suggestions/suggest-box-on-divergent-if-else-arms.rs
 compile-fail	typeck/suggestions/suggest-clone-in-macro-issue-139253.rs
 compile-fail	typeck/suggestions/suggest-similar-impls-for-root-obligation.rs
