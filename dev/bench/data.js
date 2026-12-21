@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797866803626,
+  "lastUpdate": 1797866813754,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -472397,6 +472397,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 83.808,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2acea4d6ffc2ababa2b63e7572edd573240fe886",
+          "message": "Improve Rust UI diagnostics for edition syntax, lint attributes and macro paths (#2350)\n\nHandle edition-sensitive names, malformed attributes, delimiters and restricted macro paths. Cover optional ICU attribute captures and raise the UI baseline.",
+          "timestamp": "2026-12-22T00:01:50+09:00",
+          "tree_id": "94229d45205897d1f23d1130a64f1a9dea4da76e",
+          "url": "https://github.com/mizchi/zust/commit/2acea4d6ffc2ababa2b63e7572edd573240fe886"
+        },
+        "date": 1797866812017,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.916,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 78.261,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 67.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 72,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 80.769,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 81.25,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 73.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 82.803,
             "unit": "%"
           }
         ]
