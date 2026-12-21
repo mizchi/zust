@@ -5945,6 +5945,14 @@ impl Cx<'_> {
             // (of impls for several instances, `impl AW for C<u8>` and `impl AW for C<u16>`, the one whose `self: Pin<&mut
             //  Self>` is this pin's: the lookup gives the first of them (tokio's AsyncWrite for the io::Cursor kinds))
             let own = self.prog.self_method_at(sid, &name, wrap).and_then(|id| {
+                // A by-value trait method wins before autoref only if its
+                // impl applies under the bounds of the generic body.
+                if !explicit && self.user_code && prog.sigs[id as usize].impl_trait.is_some()
+                    && let Some(other) = self.inherent_after_failed_impl(recv, sid, id)
+                {
+                    self.keep_overload.set(Some(other));
+                    return Some(other);
+                }
                 let id = if self.user_code && !explicit && msp.at.line != 0 && prog.has_scoped_io_method(&name) {
                     let (line, column) = self.origin.diagnostic_pos(msp.at);
                     let position = prog.trait_import_position(line, column.saturating_sub(1));
@@ -8910,6 +8918,22 @@ impl Cx<'_> {
         if let Some(m) = autoref {
             a0 = Expr::Ref(m, Box::new(a0));
         }
+        // The probe determines the receiver step. Implementations for the
+        // same reference type can still differ in their argument types.
+        let id = if !margs.is_empty() && k == n && autoref.is_none()
+            && let Some(args) = margs.iter().map(|arg| self.peek(arg)).collect::<Option<Vec<_>>>()
+        {
+            let mut types = vec![t];
+            types.extend(args);
+            let matched = self.overload_fitting(id, &types);
+            if self.prog.sigs[matched as usize].impl_trait == self.prog.sigs[id as usize].impl_trait {
+                matched
+            } else {
+                id
+            }
+        } else {
+            id
+        };
         let f = self.prog.names[id as usize].clone();
         let mut args = vec![a0];
         args.extend(margs.iter().cloned());
@@ -11036,6 +11060,33 @@ impl Cx<'_> {
             }
         }
         learned
+    }
+
+    #[cold]
+    fn inherent_after_failed_impl(&self, recv: &Expr, sid: u32, id: u32) -> Option<u32> {
+        let p = self.prog;
+        let sig = &p.sigs[id as usize];
+        let tr = sig.impl_trait.as_deref()?;
+        if !matches!(sig.params.first(), Some(Ty::Struct(_))) || !p.tdb.user.contains(tr) || p.targ_traits.contains(tr) {
+            return None;
+        }
+        let group = p.overloads.get(p.names[id as usize].split('#').next()?)?;
+        let t = Ty::Struct(sid);
+        let other = group.iter().copied().filter(|&c| {
+            let s = &p.sigs[c as usize];
+            s.has_self && s.impl_trait.is_none() && matches!(s.params.first(), Some(Ty::Ref(..)))
+                && self.self_fits(c, t) && !p.impl_bounds_surely_fail(c, t)
+        }).min_by_key(|&c| matches!(p.sigs[c as usize].params.first(), Some(Ty::Ref(true, _))))?;
+        let mut subject = t;
+        if !self.env.params.is_empty() && let Some(declared) = self.gen_ty(recv, 0).map(|g| self.strip_refs(g))
+            && matches!(declared, Ty::Struct(s) if p.base_of(s) == p.base_of(sid)) && p.has_param(declared)
+        {
+            let params: Vec<_> = p.sigs[self.root as usize].generics.iter().enumerate().map(|(i, (name, bounds))| {
+                Ty::Struct(p.placeholder(self.root, i as u32, name, bounds))
+            }).collect();
+            subject = p.subst(declared, &params);
+        }
+        (p.tdb.excludes_rigid(p, subject, tr) || p.impl_lacks_placeholder_bound(id, subject)).then_some(other)
     }
 
     /// Recover the receiver's type in the caller's generic declaration.

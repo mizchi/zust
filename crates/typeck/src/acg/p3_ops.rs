@@ -871,7 +871,8 @@ impl Cx<'_> {
             return Ok(v);
         }
         if !assign && !self.prog.primitive_binary_operators.is_empty()
-            && let Some(lhs) = left_ty.filter(|ty| ty.is_int() || ty.is_float() || *ty == Ty::Bool)
+            && let Some(lhs) = left_ty.filter(|ty| ty.is_int() || ty.is_float() || *ty == Ty::Bool
+                || matches!(ty, Ty::Ref(false, t) if t.is_int() || t.is_float()))
             && let Some(rhs) = self.peek(right)
             && let Some(id) = self.prog.primitive_binary_operator(lhs, rhs, op)
         {

@@ -7803,7 +7803,8 @@ impl Program {
                 && let Some((lhs, by_mut)) = lhs_of(lhs0)
                 && let lhs = &lhs
                 // (or a bool's, `impl Mul<M> for bool`)
-                && (lhs.is_int() || lhs.is_float() || *lhs == Ty::Bool)
+                && (lhs.is_int() || lhs.is_float() || *lhs == Ty::Bool
+                    || matches!(lhs, Ty::Ref(false, t) if t.is_int() || t.is_float()))
                 && sg.has_self && !sg.is_generic()
                 && let Some(written_trait) = sg.impl_trait.as_deref().map(|tr| tr.split('<').next().unwrap_or(tr).trim())
             {
@@ -7815,6 +7816,7 @@ impl Program {
                     nominal = *inner;
                 }
                 let method = Self::method_name(&p.names[i]);
+                let method = method.strip_prefix("__ref_").unwrap_or(method);
                 let op = match (trait_name, method) {
                     ("Add", "add") => "+",
                     ("Sub", "sub") => "-",
@@ -19585,6 +19587,20 @@ impl Program {
         let fails = self.impl_bounds_fail_of(i, t);
         self.probe_memo.lock().unwrap().insert((i, t), fails);
         fails
+    }
+
+    /// A concrete instance may satisfy a bound on the impl even though the
+    /// caller's parameter lacks it. Probe only the impl header here.
+    pub fn impl_lacks_placeholder_bound(&self, id: u32, receiver: Ty) -> bool {
+        let Some(bounds) = self.probe_bounds.get(&id) else { return false };
+        let sig = &self.sigs[id as usize];
+        let mut sol = vec![None; sig.generics.len()];
+        sig.self_ty.is_some_and(|st| self.match_ty(st, receiver, &mut sol))
+            && bounds.iter().any(|&(k, j, kind)| {
+                let Some(t) = sol[k as usize] else { return false };
+                let b = sig.generics[k as usize].1[j as usize].trim();
+                kind & PROBE_USER != 0 && self.tdb.placeholder_lacks_own(self, t, b)
+            })
     }
 
     fn impl_bounds_fail_of(&self, i: u32, t: Ty) -> bool {

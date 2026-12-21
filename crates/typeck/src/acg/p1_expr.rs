@@ -9846,6 +9846,39 @@ impl Cx<'_> {
         self.dyn_method_call_on(value, name, method, Some(ty), temp, expected, Some(recv_mark)).map(Some)
     }
 
+    /// A unit variant is a value. When its Deref target is a function
+    /// pointer the arguments constrain the enum parameters via that target.
+    fn call_unit_variant(&mut self, sid: u32, vi: usize, args: &[Expr], at: Sp, expected: Option<Ty>) -> R<Option<V>> {
+        let p = self.prog;
+        let Some(d) = self.deref_impl_method(sid, "deref") else { return Ok(None) };
+        let sig = &p.sigs[d as usize];
+        let (Some(receiver), Ty::Ref(false, Ty::Fn(target))) = (sig.self_ty, sig.ret) else { return Ok(None) };
+        if target.params.len() != args.len() || !sig.impl_trait.as_deref().is_some_and(|tr| tr.path_tail() == Some("Deref")) {
+            return Ok(None);
+        }
+        let mut sol = vec![None; sig.generics.len()];
+        for (&param, arg) in target.params.iter().zip(args) {
+            if let Some(ty) = self.peek(arg) {
+                p.match_ty(param, ty, &mut sol);
+            }
+        }
+        if let Some(ret) = expected {
+            p.match_ty(target.ret, ret, &mut sol);
+        }
+        let Some(types) = sol.into_iter().collect::<Option<Vec<_>>>() else { return Ok(None) };
+        let ty = p.subst(receiver, &types);
+        let (value, _) = self.variant_value(sid, vi, &[], Some(ty))?;
+        let name = "#callable_variant";
+        let span = crate::parse::Span { start: at, at };
+        let callee = Expr::Unary("*".to_string(), Box::new(path_expr(name)), span);
+        let call = self.keep_expr(Expr::Call(Box::new(callee), args.to_vec()));
+        self.scopes.push(vec![]);
+        self.bind(name.to_string(), ty, value);
+        let result = self.call_value(call, expected);
+        self.scopes.pop();
+        result.map(Some)
+    }
+
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
         if let Expr::Path(None, path) = strip_paren(func)
@@ -10956,6 +10989,11 @@ impl Cx<'_> {
             self.rg_written_on(p);
             if let Some((sid, vi)) = self.prog.variant_by_p(&PPath::of(p), self.self_sid) {
                 let v = &self.prog.structs[sid as usize].variants[vi];
+                if v.kind == crate::types::VariantKind::Unit && self.prog.has_deref(sid)
+                    && let Some(result) = self.call_unit_variant(sid, vi, cargs, p.pos, expected)?
+                {
+                    return Ok(result);
+                }
                 if v.kind != crate::types::VariantKind::Tuple || v.fields.len() != cargs.len() {
                     return err(SP, format!("variant `{}` takes {} fields", v.name, v.fields.len()));
                 }

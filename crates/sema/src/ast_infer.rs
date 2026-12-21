@@ -4250,6 +4250,27 @@ impl Inf<'_> {
         }
     }
 
+    fn operator_rhs_adt(&mut self, r: u32) -> bool {
+        let root = self.find(r) as usize;
+        matches!(self.shape[root], Some(Shape::Adt(..) | Shape::Known(Ty::Struct(_))))
+    }
+
+    #[cold]
+    fn unique_primitive_operator(&mut self, op: &str, l: u32, r: u32) -> Option<(Ty, Ty, u32)> {
+        let root = self.find(l) as usize;
+        if self.shape[root].is_none() && !self.int_lit[root] && !self.float_lit[root] {
+            return None;
+        }
+        let mut found = None;
+        for &(lhs, rhs, operator, id) in &self.prog.primitive_binary_operators {
+            if operator == op && self.fits(l, lhs, 0) && self.fits(r, rhs, 0) {
+                if found.is_some() { return None }
+                found = Some((lhs, rhs, id));
+            }
+        }
+        found
+    }
+
     /// (binary's own, inlined into it: a call of its own cost every operator of every program 0.05% of the check)
     #[inline(always)]
     fn binary_vars(&mut self, op: &str, l: u32, r: u32) -> u32 {
@@ -4260,6 +4281,18 @@ impl Inf<'_> {
             }
             matches!(t, Some(Ty::Struct(_)))
         };
+        // A constructor such as C::new(2, 3) can already have a known
+        // nominal type while its integer arguments still need context.
+        if !self.prog.primitive_binary_operators.is_empty() && self.operator_rhs_adt(r)
+            && let Some((lhs, rhs, id)) = self.unique_primitive_operator(op, l, r)
+        {
+            let left = self.known(lhs);
+            let right = self.known(rhs);
+            self.unify(l, left);
+            self.unify(r, right);
+            let ret = self.prog.sigs[id as usize].ret;
+            return self.known(ret);
+        }
         let adt = is_adt(self, l) || is_adt(self, r);
         if adt && !self.prog.primitive_binary_operators.is_empty() && let Some(rhs) = self.resolve(r) {
             if let Some(lhs) = self.resolve(l) {
