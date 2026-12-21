@@ -2442,6 +2442,7 @@ run-pass	consts/const-negation.rs
 run-pass	consts/const-negative.rs
 run-pass	consts/const-nullary-enum.rs
 run-pass	consts/const-nullary-univariant-enum.rs
+compile-fail	consts/const-pattern-irrefutable.rs
 compile-fail	consts/const-pattern-rewrite-error-32086.rs
 run-pass	consts/const-pattern-variant.rs
 compile-fail	consts/const-ptr-nonnull.rs
@@ -2604,6 +2605,7 @@ check-pass	consts/issue-79152-const-array-index.rs
 compile-fail	consts/issue-87046.rs
 check-pass	consts/issue-88071.rs
 check-pass	consts/issue-88649.rs
+compile-fail	consts/issue-89088.rs
 compile-fail	consts/issue-90878-2.rs
 compile-fail	consts/issue-90878-3.rs
 compile-fail	consts/issue-90878.rs
@@ -3283,6 +3285,7 @@ compile-fail	error-codes/E0283.rs
 compile-fail	error-codes/E0297.rs
 compile-fail	error-codes/E0308-4.rs
 compile-fail	error-codes/E0311.rs
+compile-fail	error-codes/E0365.rs
 compile-fail	error-codes/E0370.rs
 compile-fail	error-codes/E0381-duplicated-label.rs
 compile-fail	error-codes/E0389.rs
@@ -6125,6 +6128,7 @@ check-pass	mir/issue-101844.rs
 compile-fail	mir/issue-102389.rs
 compile-fail	mir/issue-106062.rs
 check-pass	mir/issue-109004-drop-large-array.rs
+compile-fail	mir/issue-112269.rs
 compile-fail	mir/issue-121103.rs
 run-pass	mir/issue-29227.rs
 build-pass	mir/issue-75419-validation-impl-trait.rs
@@ -7898,6 +7902,7 @@ compile-fail	pin-macro/lifetime_errors_on_promotion_misusage.rs
 compile-fail	pin/pin-deref-target-partial-eq-67039.rs
 compile-fail	privacy/crate-private-reexport.rs
 compile-fail	privacy/ctor-not-accessible-due-to-inaccessible-field-in-reexport.rs
+compile-fail	privacy/destructure-box-private-fields.rs
 compile-fail	privacy/export-tag-variant.rs
 run-pass	privacy/fn-returns-unnameable-type.rs
 check-pass	privacy/generic_struct_field_projection.rs
@@ -8431,6 +8436,7 @@ compile-fail	resolve/issue-3099-b.rs
 compile-fail	resolve/issue-3214.rs
 compile-fail	resolve/issue-33876.rs
 compile-fail	resolve/issue-35675.rs
+compile-fail	resolve/issue-39226.rs
 compile-fail	resolve/issue-39559-2.rs
 compile-fail	resolve/issue-39559.rs
 compile-fail	resolve/issue-42944.rs
@@ -8477,6 +8483,7 @@ compile-fail	resolve/nonexistent-macro.rs
 compile-fail	resolve/outer-generic-in-trait-method.rs
 compile-fail	resolve/parse_error.rs
 compile-fail	resolve/path-suggestion-duplicated-crate-keyword.rs
+compile-fail	resolve/point-at-type-parameter-shadowing-another-type.rs
 compile-fail	resolve/privacy-enum-ctor.rs
 compile-fail	resolve/private-constructor-self-issue-147343.rs
 compile-fail	resolve/pub-in-path-153848.rs
@@ -8880,6 +8887,7 @@ compile-fail	shadowed/shadow-unit-struct-in-closure.rs
 compile-fail	shadowed/shadowed-lifetime.rs
 compile-fail	shadowed/shadowed-trait-methods.rs
 compile-fail	shadowed/shadowed-use-visibility.rs
+compile-fail	shadowed/shadowing-generic-item.rs
 compile-fail	shadowed/shadowing-in-the-same-pattern.rs
 run-pass	shadowed/use-shadows-reexport.rs
 compile-fail	share-trait/share-trait-no-feature.rs
@@ -9383,6 +9391,7 @@ compile-fail	suggestions/issue-51055-missing-semicolon-between-call-and-tuple.rs
 compile-fail	suggestions/issue-52820.rs
 compile-fail	suggestions/issue-53692.rs
 compile-fail	suggestions/issue-59819.rs
+compile-fail	suggestions/issue-61226.rs
 compile-fail	suggestions/issue-62843.rs
 compile-fail	suggestions/issue-64252-self-type.rs
 compile-fail	suggestions/issue-66968-suggest-sorted-words.rs
