@@ -15091,7 +15091,7 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
                 }
             }
             if (0..3).any(|k| word(k) == "enum")
-                || text.contains("derive") && (0..3).any(|k| matches!(word(k), "struct" | "union"))
+                || (text.contains("derive") || text.contains("test") || text.contains("bench")) && (0..3).any(|k| matches!(word(k), "struct" | "union"))
             {
                 return text.contains('#').then(|| nested_attr_misuse(text, &unknown, unused_attributes_denied)).flatten();
             }
@@ -15269,9 +15269,14 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             }
             // Check trivia-spelled unknown attributes in the written source, where macro
             // arguments can be distinguished from the attributes they expand into.
-            if standalone && unknown(name) && text[at..].starts_with("#[") && !text.contains("<<<<<<<") {
+            if standalone && unknown(name) && !text.contains("<<<<<<<") {
                 let line = it.line + text[..at].matches('\n').count();
-                return Some(format!("{line}:1: cannot find attribute `{name}` in this scope"));
+                let expanded = src0.lines().nth(line.saturating_sub(1)).is_some_and(|l| l.contains('!'));
+                if text[at..].starts_with("#[") || expanded {
+                    let name_off = name.as_ptr() as usize - split.as_ptr() as usize;
+                    let col = split[..name_off].rsplit('\n').next().unwrap_or("").chars().count() + 1;
+                    return Some(format!("{line}:{col}: cannot find attribute `{name}` in this scope"));
+                }
             }
         }
         if attrs.iter().any(|&(_, name, input)| name == "doc" || input.contains("doc"))
@@ -15701,11 +15706,10 @@ fn nested_attr_misuse(text: &str, unknown: &dyn Fn(&str) -> bool, unused_denied:
             }
             let name = String::from_utf8_lossy(t(ident)).into_owned();
             let at = toks[k].1;
-            if matches!(kw, b"struct" | b"union") {
-                if name == "derive" {
-                    return Some((at, "expected non-macro attribute, found attribute macro `derive`".to_owned()));
-                }
-            } else if kw == b"enum" {
+            if kw != b"fn" && matches!(name.as_str(), "derive" | "test" | "bench") {
+                return Some((at, format!("expected non-macro attribute, found attribute macro `{name}`")));
+            }
+            if kw == b"enum" {
                 let hint = (name == "repr" && t(ident + 1) == b"(").then(|| matching(ident + 1)).flatten();
                 let hint = hint.map(|c| (ident + 2..c).map(|x| String::from_utf8_lossy(t(x)).into_owned()).collect::<String>());
                 let shown = match &hint {
@@ -15721,7 +15725,7 @@ fn nested_attr_misuse(text: &str, unknown: &dyn Fn(&str) -> bool, unused_denied:
                     return Some((at, format!("the `{shown}` attribute cannot be used on enum variants")));
                 }
             // (not a `rustc_*` one: its feature gate first, `#[rustc_splat]`)
-            } else if !unknown(&name) && !name.starts_with("rustc_") && !matches!(name.as_str(), "allow" | "cfg" | "cfg_attr" | "deny" | "expect" | "forbid" | "warn") {
+            } else if kw == b"fn" && !unknown(&name) && !name.starts_with("rustc_") && !matches!(name.as_str(), "allow" | "cfg" | "cfg_attr" | "deny" | "expect" | "forbid" | "warn") {
                 return Some((at, "allow, cfg, cfg_attr, deny, expect, forbid, and warn are the only allowed built-in attributes in function parameters".to_string()));
             }
             k = e + 1;
@@ -20176,7 +20180,7 @@ fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String],
     let known = |n: &str| {
         matches!(
             n,
-            "std" | "core" | "crate" | "self" | "super" | "" | "proc_macro" | "Default" | "Option" | "Result" | "Some" | "None" | "Ok" | "Err"
+            "std" | "core" | "crate" | "self" | "super" | "" | "proc_macro" | "derive" | "Default" | "Option" | "Result" | "Some" | "None" | "Ok" | "Err"
                 | "Vec" | "String" | "Box" | "Iterator" | "IntoIterator" | "ToString" | "From" | "Into" | "Clone" | "Copy" | "Drop" | "Fn" | "FnMut"
                 | "FnOnce" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "AsRef" | "AsMut" | "Send" | "Sync" | "Sized" | "ToOwned" | "Extend"
         ) || deps.iter().any(|d| d == n)
