@@ -768,6 +768,7 @@ compile-fail	attributes/doc-test-literal.rs
 compile-fail	attributes/dont-allow-inline-and-repr-at-invalid-positions.rs
 compile-fail	attributes/expected-word.rs
 compile-fail	attributes/export/crate-type.rs
+compile-fail	attributes/extented-attribute-macro-error.rs
 check-pass	attributes/fn-align-nameres-ambiguity-143834.rs
 compile-fail	attributes/illegal-macro-use.rs
 compile-fail	attributes/inline-attribute-enum-variant-error.rs
@@ -4485,11 +4486,16 @@ compile-fail	imports/ambiguous-9.rs
 check-pass	imports/ambiguous-import-visibility-globglob-priv-pass.rs
 check-pass	imports/ambiguous-import-visibility-globglob-reexport.rs
 check-pass	imports/ambiguous-import-visibility-globglob.rs
+compile-fail	imports/ambiguous-panic-glob-vs-multiouter.rs
+compile-fail	imports/ambiguous-panic-globvsglob.rs
+compile-fail	imports/ambiguous-panic-no-implicit-prelude.rs
 check-pass	imports/ambiguous-panic-non-prelude-core-glob.rs
 check-pass	imports/ambiguous-panic-non-prelude-std-glob.rs
 check-pass	imports/ambiguous-panic-pick-core.rs
 check-pass	imports/ambiguous-panic-pick-std.rs
+compile-fail	imports/ambiguous-panic-rename-builtin.rs
 compile-fail	imports/ambiguous-panic-rename-panics.rs
+compile-fail	imports/ambiguous-panic.rs
 check-pass	imports/ambiguous-trait-and-struct-in-scope.rs
 check-pass	imports/ambiguous-trait-with-mixed-import-paths.rs
 compile-fail	imports/append-import-suggestion.rs
@@ -4609,8 +4615,10 @@ check-pass	imports/issue-68103.rs
 compile-fail	imports/issue-81413.rs
 compile-fail	imports/issue-8208.rs
 compile-fail	imports/issue-8640.rs
+compile-fail	imports/issue-99695-b.rs
 check-pass	imports/local-modularized-tricky-pass-1.rs
 check-pass	imports/local-modularized.rs
+compile-fail	imports/macro-export-nested-import-visibility-issue-141134.rs
 compile-fail	imports/nested-import-root-symbol-150103.rs
 check-pass	imports/no-ambiguous-trait-lint-on-redundant-import.rs
 check-pass	imports/no-pub-reexports-but-used.rs
@@ -4648,6 +4656,7 @@ run-pass	imports/use-declaration-no-path-segment-prefix.rs
 run-pass	imports/use-mod.rs
 compile-fail	include-macros/mismatched-types.rs
 run-pass	include-macros/normalization.rs
+compile-fail	include-macros/parent_dir.rs
 compile-fail	include-macros/shebang-in-expr-ctxt.rs
 check-pass	include-macros/shebang-in-item-ctxt.rs
 compile-fail	incoherent-inherent-impls/insufficient-suggestion-issue-141679.rs
@@ -5792,6 +5801,7 @@ check-pass	macros/non-fmt-panic-no_std-extern-std.rs
 check-pass	macros/non-fmt-panic-no_std.rs
 compile-fail	macros/non-function-call-in-macro.rs
 check-pass	macros/none-delim-lookahead.rs
+compile-fail	macros/not-utf8.rs
 check-pass	macros/out-of-scope-macro-calls-lint-registered.rs
 check-pass	macros/panic-temporaries.rs
 compile-fail	macros/paren-or-brace-expected.rs
@@ -7041,6 +7051,7 @@ compile-fail	parser/issues/issue-56031.rs
 compile-fail	parser/issues/issue-57198.rs
 compile-fail	parser/issues/issue-57684.rs
 compile-fail	parser/issues/issue-57819.rs
+compile-fail	parser/issues/issue-5806.rs
 compile-fail	parser/issues/issue-58094-missing-right-square-bracket.rs
 compile-fail	parser/issues/issue-58856-1.rs
 compile-fail	parser/issues/issue-58856-2.rs
@@ -7289,6 +7300,7 @@ compile-fail	parser/misspelled-keywords/where-clause.rs
 compile-fail	parser/misspelled-keywords/while-loop.rs
 compile-fail	parser/misspelled-keywords/while-without-identifiers.rs
 compile-fail	parser/mod_file_not_exist.rs
+compile-fail	parser/mod_file_with_path_attr.rs
 compile-fail	parser/multibyte-char-use-seperator-issue-80134.rs
 compile-fail	parser/multiline-comment-line-tracking.rs
 run-pass	parser/multiline-comments-basic.rs

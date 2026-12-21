@@ -7839,6 +7839,14 @@ impl IncludeLines {
     }
 }
 
+#[cold]
+fn include_failure(src: &str, at: usize, message: String) -> String {
+    let before = &src[..at];
+    let line = 1 + before.matches('\n').count();
+    let column = 1 + before.rsplit('\n').next().unwrap_or_default().chars().count();
+    format!("{line}:{column}: {message}")
+}
+
 /// `include!("path")` (the code, where the call is), `include_str!("path")` / `include_bytes!("path")` (path は文字列
 /// リテラル、`dir` からの相対) を、ファイルの中身のリテラル (改行などはエスケープして 1 行に収める: 後ろの行番号を変えない)
 /// に置き換える。無ければ None
@@ -7893,12 +7901,12 @@ pub fn expand_includes_with(
             continue;
         };
         let path = dir.join(p);
-        let data = read(&path).map_err(|e| format!("couldn't read `{}`: {e}", path.display()))?;
+        let data = read(&path).map_err(|e| include_failure(src, abs, format!("couldn't read `{}`: {e}", path.display())))?;
         out.push_str(&rest[..i]);
         if bytes {
             out.push_str("b\"");
         } else {
-            std::str::from_utf8(&data).map_err(|_| format!("`{}` wasn't a utf-8 file", path.display()))?;
+            std::str::from_utf8(&data).map_err(|_| include_failure(src, abs, format!("`{}` wasn't a utf-8 file", path.display())))?;
             out.push('"');
         }
         if bytes {
@@ -7999,7 +8007,7 @@ fn expand_include_code(
         let path = dir.join(&p);
         let code = read(&path)
             .and_then(|b| String::from_utf8(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
-            .map_err(|e| format!("couldn't read `{}`: {e}", path.display()))?;
+            .map_err(|e| include_failure(src, i, format!("couldn't read `{}`: {e}", path.display())))?;
         // (a `#!` line that is not an inner attribute is a shebang: dropped where items go (outside any braces),
         // kept, as rustc does, in an expression or a statement. Its line break stays, for the lines after it)
         let top = src[..i].bytes().fold(0i32, |d, b| d + (b == b'{') as i32 - (b == b'}') as i32) == 0;
@@ -8009,7 +8017,8 @@ fn expand_include_code(
         };
         let sub = dir.join(&p);
         let mut nested = IncludeLines::default();
-        let code = match expand_include_code(&code, sub.parent().unwrap_or(dir), depth + 1, read, &mut nested)? {
+        let code = match expand_include_code(&code, sub.parent().unwrap_or(dir), depth + 1, read, &mut nested)
+            .map_err(|e| include_failure(src, i, format!("in `{}`: {e}", path.display())))? {
             Some(c) => c,
             None => code,
         };
