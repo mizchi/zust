@@ -641,3 +641,27 @@ fn generic_body_cache_keeps_distinct_instantiations() {
     assert_eq!(build(1, b"2 9 4\n").fns_compiled, 0);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn indexed_references_agree_with_direct_lookup() {
+    let src = r#"
+        struct Counter { n: usize }
+        type Alias = Counter;
+        impl Counter {
+            const LIMIT: usize = 3;
+            fn count(&self) -> usize { self.n }
+        }
+        const LIMIT: usize = 5;
+        fn count(c: Alias) -> usize {
+            let mut result = c.count();
+            for n in 0..Counter::LIMIT { result += n; }
+            result + LIMIT
+        }
+        fn main() { let _ = count(Counter { n: 2 }); }
+    "#;
+    let a = Session::new(Options { jobs: 1, ..Default::default() }).analyze(src).unwrap();
+    let index = a.prog.ref_index();
+    for item in &a.items {
+        assert_eq!(index.lookup(&a.src, item), a.prog.refs_in(&a.src, item, None), "line {}", item.line);
+    }
+}
