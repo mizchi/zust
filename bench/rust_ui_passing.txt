@@ -1481,6 +1481,9 @@ compile-fail	c-variadic/issue-86053-1.rs
 compile-fail	c-variadic/issue-86053-2.rs
 compile-fail	c-variadic/no-closure.rs
 compile-fail	c-variadic/not-async.rs
+compile-fail	c-variadic/not-dyn-compatible.rs
+compile-fail	c-variadic/reject-varargs-without-pattern-post-expansion.rs
+compile-fail	c-variadic/variadic-ffi-4.rs
 compile-fail	c-variadic/variadic-ffi-6.rs
 build-pass	c-variadic/variadic-ffi-no-fixed-args.rs
 check-pass	c-variadic/variadic-unreachable-arg-error.rs
@@ -3231,6 +3234,7 @@ compile-fail	error-codes/E0034.rs
 compile-fail	error-codes/E0038.rs
 compile-fail	error-codes/E0040.rs
 compile-fail	error-codes/E0044.rs
+compile-fail	error-codes/E0045.rs
 compile-fail	error-codes/E0049.rs
 compile-fail	error-codes/E0050.rs
 compile-fail	error-codes/E0054.rs
@@ -5008,6 +5012,7 @@ run-pass	lexer/crlf-in-byte-string-literal.rs
 compile-fail	lexer/dont-ice-on-invalid-lifetime-in-macro-definition.rs
 compile-fail	lexer/emoji-literal-prefix.rs
 run-pass	lexer/floating-point-0e10-issue-40408.rs
+check-pass	lexer/ident_normalization.rs
 compile-fail	lexer/lex-bad-binary-literal.rs
 compile-fail	lexer/lex-bad-char-literals-1.rs
 compile-fail	lexer/lex-bad-char-literals-2.rs
@@ -5513,8 +5518,11 @@ check-pass	lint/rfc-2383-lint-reason/fulfilled_expectation_early_lints.rs
 check-pass	lint/rfc-2383-lint-reason/fulfilled_expectation_late_lints.rs
 compile-fail	lint/rfc-2383-lint-reason/lint-attribute-only-with-reason.rs
 check-pass	lint/rfc-2383-lint-reason/multiple_expect_attrs.rs
+compile-fail	lint/rfc-2457-non-ascii-idents/lint-confusable-idents.rs
 check-pass	lint/rfc-2457-non-ascii-idents/lint-mixed-script-confusables-2.rs
+compile-fail	lint/rfc-2457-non-ascii-idents/lint-mixed-script-confusables.rs
 compile-fail	lint/rfc-2457-non-ascii-idents/lint-non-ascii-idents.rs
+compile-fail	lint/rfc-2457-non-ascii-idents/lint-uncommon-codepoints.rs
 check-pass	lint/runtime-symbols-no-std.rs
 compile-fail	lint/rustdoc-renamed.rs
 compile-fail	lint/semicolon-in-expressions-from-macros/warn-semicolon-in-expressions-from-macros.rs
@@ -8057,6 +8065,8 @@ compile-fail	pub/pub-ident-struct-4.rs
 compile-fail	pub/pub-ident-struct-with-lifetime.rs
 compile-fail	pub/pub-ident-struct.rs
 compile-fail	pub/pub-ident-with-lifetime-incomplete.rs
+compile-fail	pub/pub-reexport-extern-std-issue-163293.rs
+compile-fail	pub/pub-reexport-priv-extern-crate.rs
 compile-fail	pub/pub-restricted-error-fn.rs
 compile-fail	pub/pub-restricted-error.rs
 check-pass	pub/pub-restricted-warning.rs
@@ -8735,6 +8745,8 @@ check-pass	rfcs/rfc-2396-target_feature-11/issue-99876.rs
 run-pass	rfcs/rfc-2396-target_feature-11/return-fn-ptr.rs
 compile-fail	rfcs/rfc-2396-target_feature-11/trait-impl.rs
 run-pass	rfcs/rfc-2421-unreserve-pure-offsetof-sizeof-alignof/offsetof-alignof-sizeof-pure-can-be-used-as-idents.rs
+compile-fail	rfcs/rfc-2457-non-ascii-idents/crate_name_nonascii_forbidden.rs
+check-pass	rfcs/rfc-2457-non-ascii-idents/idents-normalized.rs
 compile-fail	rfcs/rfc-2457-non-ascii-idents/mod_file_nonascii_forbidden.rs
 check-pass	rfcs/rfc-2457-non-ascii-idents/mod_file_nonascii_with_path_allowed.rs
 check-pass	rfcs/rfc-2457-non-ascii-idents/mod_inline_nonascii_allowed.rs
@@ -8823,6 +8835,7 @@ compile-fail	rustdoc/check-doc-alias-attr.rs
 compile-fail	rustdoc/deny-invalid-doc-attrs.rs
 compile-fail	rustdoc/doc-alias-same-name.rs
 check-pass	rustdoc/doc-alias-use-item-list-stem.rs
+compile-fail	rustdoc/doc-inline-extern-crate.rs
 compile-fail	rustdoc/doc-primitive.rs
 check-pass	rustdoc/doc-test-attr-pass.rs
 compile-fail	rustdoc/doc-test-attr.rs
