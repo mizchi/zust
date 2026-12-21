@@ -3163,6 +3163,15 @@ impl Cx<'_> {
                         || self.prog.structs[sid as usize].args.iter().any(|a| matches!(a, Ty::Dyn(_))),
                     _ => false,
                 };
+                // In an unsizing cast to Box<[_]>, the operand supplies the element type.
+                if matches!(to, Ty::Box(Ty::Slice(Ty::Param(crate::program::HOLE)))) {
+                    let (v, t) = self.expr(x, expected.filter(|t| matches!(t, Ty::Box(Ty::Slice(_))) && !has_hole(self.prog, *t)))?;
+                    return match (v, t) {
+                        (Some(v), Ty::Box(Ty::Array(element, n))) => Ok((Some(self.make_fat(v, *n as i64)), Ty::Box(intern(Ty::Slice(*element))))),
+                        (_, Ty::Box(Ty::Slice(_)) | Ty::Never) => Ok((v, t)),
+                        _ => err(SP, "expected a boxed array or slice for this cast"),
+                    };
+                }
                 if unsizing {
                     let (v, t) = self.expr(x, Some(to))?;
                     self.same(SP, t, to)?;
@@ -11115,7 +11124,9 @@ impl Cx<'_> {
                 // `Deref::deref(&w)` / `DerefMut::deref_mut(&mut w)` of a type with an inherent one of that name)
                 let deref = matches!((p.segs[0].name.as_str(), p.segs[1].name.as_str()), ("Deref", "deref") | ("DerefMut", "deref_mut"))
                     && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some(p.segs[0].name.as_str()));
-                if user || deref || p.segs[0].name == "Hash" && p.segs[1].name == "hash" {
+                if user || deref || p.segs[0].name == "Hash" && p.segs[1].name == "hash"
+                    || p.segs[0].name == "IntoIterator" && p.segs[1].name == "into_iter"
+                {
                     self.explicit_traits.insert(m as *const Expr as usize, p.segs[0].name.clone());
                 }
                 let r = self.expr(m, expected);

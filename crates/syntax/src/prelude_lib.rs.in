@@ -6234,6 +6234,38 @@ fn __exr_slice_iter_mut<T>(s: &mut [T]) -> IterMut<T> {
     }
 }
 
+pub struct BoxedArrayIntoIter<T, const N: usize> {
+    inner: IntoIter<T>,
+}
+
+fn __exr_box_array_into_iter<T, const N: usize>(boxed: Box<[T; N]>) -> BoxedArrayIntoIter<T, N> {
+    let slice: Box<[T]> = boxed;
+    let vector: Vec<T> = __exr_box_slice_into_vec(slice);
+    BoxedArrayIntoIter { inner: vector.into_iter() }
+}
+
+impl<T, const N: usize> Iterator for BoxedArrayIntoIter<T, N> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        self.inner.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<T, const N: usize> BoxedArrayIntoIter<T, N> {
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+    pub fn next_back(&mut self) -> Option<T> {
+        self.inner.next_back()
+    }
+    pub fn as_slice(&self) -> &[T] {
+        self.inner.as_slice()
+    }
+}
+
 pub struct __ArrayIntoIter<T, const N: usize> {
     storage: [MaybeUninit<T>; N],
     front: usize,
