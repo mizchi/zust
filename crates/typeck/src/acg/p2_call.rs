@@ -12213,6 +12213,15 @@ impl Cx<'_> {
             None if crate::acg::infer_fallback() => sol.iter().map(|s| s.unwrap_or(Ty::Never)).collect(),
             None => {
                 let i = sol.iter().position(|s| s.is_none()).unwrap();
+                // A fresh function parameter cannot be inferred from the
+                // surrounding impl. Its ambiguity survives substitution of
+                // the placeholder types used to check a generic body.
+                if sig.params.is_empty() && sig.ret == Ty::Unit && sig.impl_trait.is_none()
+                    && sig.generics[i].1.is_empty()
+                    && sig.self_ty.is_some_and(|owner| !names_param(self.prog, owner, i as u8, 0))
+                {
+                    return err(span, format!("type annotations needed for unconstrained associated function parameter `{}` (E0282)", sig.generics[i].0));
+                }
                 return err(span, format!("cannot infer type parameter `{}`", sig.generics[i].0));
             }
         };

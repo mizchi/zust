@@ -13902,3 +13902,25 @@ fn macro_template_names_use_definition_scope() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn inference_requires_an_owner_before_projecting_a_default_binding() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, line) in [
+        ("fn main() {\nlet x = Default::default();\nlet _ = x.0; let _: (i32,) = x; }", 2),
+        ("fn main() { let rows = Default::default();\nfor row in &mut rows { for cell in row {\n*cell = 0; } } let _: [[usize; 2]; 2] = rows; }", 3),
+        ("use std::marker::PhantomData; struct Tag<T>(PhantomData<T>);\nfn main() { let x = Tag(PhantomData); let _ = || x; }", 2),
+        ("struct Tag<T>(T); impl<T> Tag<T> { fn f<U>() {} fn g() {\nSelf::f(); } } fn main() {}", 2),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains("type annotations needed")), "{src} {ds:?}");
+    }
+    for src in [
+        "fn main() { let x = Default::default(); let _: (i32,) = x; let _ = x.0; }",
+        "use std::marker::PhantomData; struct Tag<T>(PhantomData<T>); fn main() { let x = Tag(PhantomData); let _: Tag<u8> = x; }",
+        "struct Tag<T>(T); impl<T> Tag<T> { fn f<U>() {} fn g() { Self::f::<u8>(); } } fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}

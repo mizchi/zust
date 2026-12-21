@@ -667,6 +667,7 @@ compile-fail	async-await/issue-98634.rs
 compile-fail	async-await/issues/issue-102206.rs
 compile-fail	async-await/issues/issue-107280.rs
 check-pass	async-await/issues/issue-112225-1.rs
+compile-fail	async-await/issues/issue-112225-2.rs
 compile-fail	async-await/issues/issue-51719.rs
 compile-fail	async-await/issues/issue-51751.rs
 run-pass	async-await/issues/issue-54752-async-block.rs
@@ -4811,15 +4812,18 @@ compile-fail	inference/need_type_info/do-not-suggest-generic-arguments-for-turbo
 compile-fail	inference/need_type_info/expr-struct-type-relative-enum.rs
 compile-fail	inference/need_type_info/expr-struct-type-relative-gat.rs
 compile-fail	inference/need_type_info/expr-struct-type-relative.rs
+compile-fail	inference/need_type_info/for-loop-nested-array-inference.rs
 compile-fail	inference/need_type_info/infer-var-for-self-param.rs
 compile-fail	inference/need_type_info/issue-103053.rs
 compile-fail	inference/need_type_info/issue-107745-avoid-expr-from-macro-expansion.rs
 compile-fail	inference/need_type_info/issue-109905.rs
 compile-fail	inference/need_type_info/issue-113264-incorrect-impl-trait-in-path-suggestion.rs
+compile-fail	inference/need_type_info/self-ty-in-path.rs
 compile-fail	inference/need_type_info/single-const-generic-suggestion.rs
 compile-fail	inference/need_type_info/single-type-generic-suggestion.rs
 compile-fail	inference/need_type_info/type-alias-indirect.rs
 compile-fail	inference/need_type_info/type-alias.rs
+compile-fail	inference/need_type_info/unconstrained-type-in-closure.rs
 compile-fail	inference/need_type_info/underscore-placeholder-wording.rs
 run-pass	inference/newlambdas-ret-infer.rs
 run-pass	inference/newlambdas-ret-infer2.rs
