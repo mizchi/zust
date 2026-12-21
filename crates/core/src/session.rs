@@ -16881,6 +16881,7 @@ fn private_path(
         amb_names.extend(imps.iter().flatten().map(|x| x.name).filter(|x| !x.is_empty()));
     }
     let mut constructors = FxSet::default();
+    let mut variant_defs = FxSet::default();
     let mut inner_types = FxSet::default();
     if named_types && let Some(a) = &amb {
         for (m, its) in items.iter().enumerate().skip(1) {
@@ -16888,7 +16889,10 @@ fn private_path(
                 match it.kind {
                     "enum" => {
                         inner_types.insert(it.name);
-                        constructors.extend(a.variants_at(it.at, mods[m].1).into_iter().map(|k| t(k)));
+                        for k in a.variants_at(it.at, mods[m].1) {
+                            constructors.insert(t(k));
+                            variant_defs.insert(k);
+                        }
                     }
                     "tuple struct" | "unit struct" => {
                         inner_types.insert(it.name);
@@ -17349,7 +17353,7 @@ fn private_path(
                 k = j + 1;
                 continue;
             }
-            if named_types && is_id(k) && t(k).first().is_some_and(u8::is_ascii_uppercase)
+            if named_types && is_id(k) && matches!(t(k + 1), b"(" | b";") && t(k).first().is_some_and(u8::is_ascii_uppercase)
                 && !after_colons(k) && !matches!(t(k.wrapping_sub(1)), b"." | b"$" | b"#" | b"fn" | b"struct" | b"enum" | b"impl" | b"type")
             {
                 let alias = t(k + 1) == b";" && k >= 3 && t(k - 1) == b"=" && t(k - 3) == b"type" && inner_types.contains(t(k));
@@ -17358,10 +17362,12 @@ fn private_path(
                 if (alias || (call || value) && constructors.contains(t(k)))
                     && !matches!(t(k), b"Some" | b"None" | b"Ok" | b"Err" | b"Self" | b"String" | b"Vec" | b"Box" | b"Option" | b"Result")
                     && !binds[m].contains(t(k))
-                    && let Some(a) = amb.as_mut() && free!(a, k)
+                    && !variant_defs.contains(&k)
+                    && let Some(a) = amb.as_mut()
                 {
+                    // Collect lexical bindings only for a missing module name.
                     a.unknown = false;
-                    if a.lookup(m, t(k), m, if alias { 1 } else { 2 }).is_some_and(|defs| defs.is_empty()) && !a.unknown {
+                    if a.lookup(m, t(k), m, if alias { 1 } else { 2 }).is_some_and(|defs| defs.is_empty()) && !a.unknown && free!(a, k) {
                         let what = if alias { "type" } else if call { "function, tuple struct or tuple variant" } else { "value" };
                         keep(Some((k, format!("cannot find {what} `{}` in this scope (E0425)", String::from_utf8_lossy(t(k))))));
                     }
