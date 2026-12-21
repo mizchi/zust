@@ -4701,7 +4701,7 @@ impl Session {
         }
         // All lint groups read the same source before preprocessing.
         // Reuse its item boundaries for this analysis only.
-        let lint_items = LintItems::new();
+        let lint_items = LintIndexes::default();
         if attrs_deny && own_src0.contains("let_underscore") {
             prog.unused_drop_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "let_underscore_drop", "let_underscore");
         }
@@ -22935,6 +22935,15 @@ fn lint_source_scopes_in(src: &str, name: &str, group: &str) -> Option<Vec<crate
 
 type LintItems = std::cell::OnceCell<Option<(Vec<SrcItem>, Vec<usize>)>>;
 
+// Each input has different offsets. Keep its index local to the
+// analysis, also for groups that need the whole source as a fallback.
+#[derive(Default)]
+struct LintIndexes {
+    own: LintItems,
+    dependencies: LintItems,
+    whole: LintItems,
+}
+
 fn lint_scopes_with_items(src: &str, name: &str, group: &str, index: &LintItems) -> Option<Vec<crate::program::LintScope>> {
     // (the split only for a source where one of the names can be in a lint attribute: it reads the whole crate with
     // its dependencies, and they are mostly in doc comments (`custom warnings`) or a doc attribute's list
@@ -23093,14 +23102,14 @@ impl Session {
     }
 
     /// lint_source_scopes of src0, the own part's and the dependencies' (DepPart) put together
-    fn lint_scopes_by_part(&mut self, src0: &str, dep: Option<DepPart>, own_items: &LintItems, name: &str, group: &str) -> Vec<crate::program::LintScope> {
-        let Some(dep) = dep else { return lint_scopes_with_items(src0, name, group, own_items).unwrap_or_default() };
+    fn lint_scopes_by_part(&mut self, src0: &str, dep: Option<DepPart>, index: &LintIndexes, name: &str, group: &str) -> Vec<crate::program::LintScope> {
+        let Some(dep) = dep else { return lint_scopes_with_items(src0, name, group, &index.whole).unwrap_or_default() };
         let mut joined = || -> Option<Vec<crate::program::LintScope>> {
-            let own = lint_scopes_with_items(&src0[..dep.at], name, group, own_items)?;
-            let deps = self.dep_rows(src0, &dep, "lint scopes", &[name, group], |t| lint_source_scopes_in(t, name, group))?;
+            let own = lint_scopes_with_items(&src0[..dep.at], name, group, &index.own)?;
+            let deps = self.dep_rows(src0, &dep, "lint scopes", &[name, group], |t| lint_scopes_with_items(t, name, group, &index.dependencies))?;
             // (an inner attribute's scope, the whole source, is the crate's root's: not one inside a `pub mod`)
             if deps.iter().any(|r| r.1 == (u32::MAX, u32::MAX)) {
-                return Some(lint_source_scopes(src0, name, group));
+                return Some(lint_scopes_with_items(src0, name, group, &index.whole).unwrap_or_default());
             }
             let mut out = own;
             out.extend(deps.into_iter().map(|r| r.shifted(dep.lines)));
