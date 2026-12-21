@@ -27784,7 +27784,7 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
                 }
             } else if scalar || union_projection && c.ty.is_float() || matches!(c.ty, Ty::Char | Ty::Unit | Ty::Array(..) | Ty::Struct(_))
                 || matches!(c.ty, Ty::Ref(_, pointee) if a.prog.uninhabited_const_storage(*pointee, 0)
-                    || !a.prog.const_fns.is_empty() && c.expr.contains('(')) || c.expr.contains('!')
+                    || union_projection || c.expr.contains("transmute") || !a.prog.const_fns.is_empty() && c.expr.contains('(')) || c.expr.contains('!')
             {
                 crate::parse::parse_expr(&c.expr).ok().and_then(|e| const_value_error(&a.prog, &e, c.ty))
             } else { None }
@@ -28249,7 +28249,8 @@ enum ConstValueCheck {
 }
 
 fn const_value_error(prog: &Program, e: &crate::parse::Expr, ty: Ty) -> Option<String> {
-    const_value_check(prog, e, ty, ConstValueCheck::Eval)
+    crate::ast_consteval::invalid_const_storage(prog, e, ty)
+        .or_else(|| const_value_check(prog, e, ty, ConstValueCheck::Eval))
 }
 
 /// Inspect the value placed in its declared type, including the values in

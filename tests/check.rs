@@ -13835,3 +13835,29 @@ fn boxed_slice_iterator_borrows_before_2024_but_ufcs_always_consumes() {
         assert!(errors.iter().any(|d| d.msg.contains("mismatched types")), "{edition} {errors:?}");
     }
 }
+
+#[test]
+fn constant_blocks_and_storage_respect_the_declared_type() {
+    let check = |src: &str| Session::new(Options { edition: 2018, jobs: 1, ..Options::default() }).check(src);
+    for (src, message, line) in [
+        ("struct S<'a, const N: usize = {\nlet _: &'a u8; 1\n}>(&'a u8); fn main() {}", "generic parameters", 2),
+        ("struct S<const N: usize = {\nlet s: &str; s.len()\n}>; fn main() {}", "isn't initialized", 2),
+        ("static A: [u32; 1] = vec![1]; fn main() {}", "mismatched types", 1),
+        ("const fn f() {\npanic!(123);\n} fn main() {}", "const context", 2),
+        ("const fn f() {\npanic!(\"{:?}\", 42);\n} fn main() {}", "non-const formatting", 2),
+        ("union U<'a> { short: &'a (), long: &'static () }\nconst A: &() = { let x = (); unsafe { U { short: &x }.long } }; fn main() {}", "dangling reference", 2),
+        ("union U { empty: (), value: u32 }\nconst A: [u32; 1] = unsafe { std::mem::transmute([U { empty: () }]) }; fn main() {}", "uninitialized memory", 2),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(message)), "{src} {ds:?}");
+    }
+    for src in [
+        "struct S<'a, const N: usize = { let _: &'static u8; 1 }>(&'a u8); fn main() {}",
+        "static A: [u32; 1] = [1]; fn main() {}",
+        "const fn f() { panic!(\"plain\"); } fn main() {}",
+        "union U { empty: (), value: u32 } const A: [u32; 1] = unsafe { std::mem::transmute([U { value: 1 }]) }; fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}

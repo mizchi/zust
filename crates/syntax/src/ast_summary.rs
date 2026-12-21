@@ -3810,7 +3810,47 @@ fn type_param_in_array_len(t: &PTy, ps: &[&str]) -> Option<crate::parse::Pos> {
     }
 }
 
+/// A const default or an array length has its own parameter environment.
+/// A local annotation in its block cannot name an enclosing lifetime.
+fn check_const_block(e: &Expr, g: &Generics) -> R<()> {
+    let b = match e {
+        Expr::Block(_, _, b) | Expr::Const(b) => b,
+        Expr::Paren(e) => return check_const_block(e, g),
+        _ => return Ok(()),
+    };
+    for (i, stmt) in b.stmts.iter().enumerate() {
+        let Stmt::Let(pat, ty, init, _, at) = stmt else { continue };
+        if let Some(ty) = ty {
+            let mut used = vec![];
+            named_lifetimes(ty, &mut used);
+            if g.params.iter().any(|p| matches!(p, GParam::Lifetime(l) if used.iter().any(|n| *n == l.as_str()))) {
+                return Err(format!("\u{3}{}\u{3}generic parameters may not be used in const operations", at.line));
+            }
+        }
+        // A direct read in the following expression leaves no intervening assignment.
+        if init.is_none() && let Pat::Ident(_, _, name, _) = pat
+            && let Some(Stmt::Expr(x, _)) = b.stmts.get(i + 1)
+        {
+            let mut place = x;
+            while let Expr::MethodCall(r, ..) | Expr::Field(r, ..) | Expr::Paren(r) = place {
+                place = r;
+            }
+            if let Expr::Path(None, p) = place
+                && matches!(p.segs.as_slice(), [s] if s.name == *name)
+            {
+                return Err(format!("\u{3}{}\u{3}used binding `{name}` isn't initialized (E0381)", p.pos.line));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn adt_checks(attrs: &[String], g: &Generics, tys: &[&PTy], union: bool, nfields: usize) -> R<()> {
+    for p in &g.params {
+        if let GParam::Const(_, _, Some(e)) = p {
+            check_const_block(e, g)?;
+        }
+    }
     // (a type parameter in an array length of a field or of a parameter's default: `struct Foo<T, U = [u8;
     //  size_of::<T>()]>` (tests/ui generics/param-in-ct-in-ty-param-default.rs))
     {
@@ -5482,6 +5522,11 @@ fn const_local_borrow_err(item: &Item) -> Option<String> {
         ItemKind::Static(_, _, t, e) => (e, "static", Some(t)),
         _ => return None,
     };
+    if matches!(ty, Some(PTy::Array(..))) && let Expr::Macro(p, _, _) = e
+        && p.segs.last().is_some_and(|s| s.name == "vec")
+    {
+        return Some(format!("\u{3}{}\u{3}mismatched types: expected an array, found a vector (E0308)", p.pos.line));
+    }
     // (the initializer's own block, or one in it whose value it uses: `mem::transmute({ .. { let s = [0; 10]; &s } })`)
     let (line, name, inited) = block_borrowing_own_local(e, 0)?;
     // (a local with no value (`let x; &x`): the borrow of what is not initialized, E0381 there)
@@ -6780,6 +6825,13 @@ fn note_unit_const_fn(item: &Item, sm: &mut Summary, sig: &SigSyn, fs: &PSig, bo
 
 /// [`summarize`] of a free fn with a body: its signature, and the closures in it
 fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()> {
+    for (ty, _) in &fs.generics.preds {
+        if let PTy::Array(_, len) = ty {
+            if let Err(e) = check_const_block(len, &fs.generics) {
+                sm.adt_err.get_or_insert(e);
+            }
+        }
+    }
     let name = fs.name.clone();
     let no_mangle = has_attr(&item.attrs, "no_mangle");
     // The executable uses the root main directly as its native entry point.
