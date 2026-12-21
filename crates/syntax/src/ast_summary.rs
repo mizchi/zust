@@ -67,7 +67,7 @@ fn int_repr(attrs: &[String]) -> Option<String> {
         let c = compact(a);
         let Some(inner) = c.strip_prefix("#[repr(").and_then(|x| x.strip_suffix(")]")) else { continue };
         for part in inner.split(',') {
-            if matches!(part, "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "usize" | "isize") {
+            if matches!(part, "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16" | "i32" | "i64" | "i128" | "usize" | "isize") {
                 return Some(part.to_string());
             }
         }
@@ -7163,6 +7163,7 @@ fn summarize_derives(item: &Item, sm: &mut Summary, sn: &String, g: &Generics) -
 
 /// [`summarize`] of an enum: its variants, layout attributes, generics and derives
 fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars: &Vec<(String, Fields, Option<Expr>)>) -> R<()> {
+    let repr = int_repr(&item.attrs);
     {
         let mut tys: Vec<&PTy> = vec![];
         for (_, f, _) in vars {
@@ -7187,7 +7188,7 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
                 sm.adt_err = Some(format!("\u{1}{l}\u{1}{e}"));
             }
         }
-        if let Some(r) = int_repr(&item.attrs) {
+        if let Some(r) = repr.clone() {
             sm.reprs.push((sn.clone(), r));
         }
         for r in layout_reprs(&item.attrs)? {
@@ -7227,6 +7228,23 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
                 (VariantKind::Struct, fs)
             }
         };
+        // Projecting a literal from a tuple of literals and capture-free
+        // closures need not call the closures. Do not skip other computations.
+        let d = d.as_ref().map(|e| {
+            if let Expr::Field(base, index, _) = e && let Expr::Tuple(fields) = &**base
+                && let Ok(k) = index.parse::<usize>() && let Some(value) = fields.get(k)
+                && fields.iter().all(|f| lit_discr(f) || matches!(f, Expr::Closure(_, _, None, body, _)
+                    if matches!(&**body, Expr::Block(None, _, b) if b.stmts.is_empty())))
+            {
+                return value;
+            }
+            e
+        });
+        if let Some(Expr::Unary(op, operand, pos)) = d && op == "-" && lit_discr(operand)
+            && let Some(ty) = repr.as_deref().filter(|r| r.starts_with('u'))
+        {
+            return Err(format!("{}:{}: cannot apply unary operator `-` to type `{ty}` (E0600)", pos.start.line, pos.start.col + 1));
+        }
         let mut discr_src = String::new();
         let discr = match d {
             None => None,

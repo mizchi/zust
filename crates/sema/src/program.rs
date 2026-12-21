@@ -23824,6 +23824,7 @@ impl Program {
             .map(|t| (t, generics.clone(), 0))
             .collect();
         let mut visited_bases = HashSet::default();
+        let mut visited_aliases = HashSet::default();
         while let Some((t, gs, alias_depth)) = todo.pop() {
             match t {
                 TySyn::Named(n) if !gs.contains(&n) => {
@@ -23831,6 +23832,12 @@ impl Program {
                         if sdefs[sid as usize].3.is_empty() {
                             self.layout(sid as usize, sdefs, items, state, held)?;
                         }
+                    } else if alias_depth < 64 && let Some((params, body)) = self.aliases.get(&n)
+                        && params.is_empty() && !syn_has_assoc(body) && visited_aliases.insert(n)
+                    {
+                        // A non-generic alias can itself be a by-value argument
+                        // of a generic field. Follow it like an applied alias.
+                        todo.push((body.clone(), gs, alias_depth + 1));
                     }
                 }
                 // `Box<T>` is a pointer, so T's layout is not needed
@@ -23939,6 +23946,11 @@ impl Program {
                 }
             }
             AdtShape::Enum(vs) => {
+                if vs.iter().any(|v| v.discr.is_some()) && vs.iter().any(|v| v.kind != VariantKind::Unit)
+                    && !self.reprs.contains_key(&self.structs[id].name)
+                {
+                    return Err(format!("{line}:1: \u{5}\u{5}`#[repr(inttype)]` must be specified for enums with explicit discriminants and non-unit variants (E0732)"));
+                }
                 let mut discrs = vec![0; vs.len()];
                 let name = &sdefs[id].1;
                 let order = enum_discriminant_order(vs, name, line)?;

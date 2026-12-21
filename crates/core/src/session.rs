@@ -3264,6 +3264,45 @@ impl Session {
                     .flat_map(|sm| sm.structs.iter().map(|x| x.0.as_str()).chain(sm.enums.iter().map(|x| x.0.as_str())))
                     .collect()
             };
+            // An unqualified Self::T in an impl signature is ambiguous
+            // when both the trait and the implemented enum supply T.
+            if memchr::memmem::find(src0.as_bytes(), b"Self").is_some()
+                && sums[..user_src].iter().any(|sm| !sm.enums.is_empty())
+            {
+                let enums: crate::fxhash::FxMap<_, _> = sums[..user_src].iter().flat_map(|sm| &sm.enums)
+                    .map(|(name, variants)| (name, variants)).collect();
+                let mut conflicts = crate::fxhash::FxSet::default();
+                for (it, sm) in items[..user_src].iter().zip(&sums[..user_src]) {
+                    let ItemKind::ImplMember(h) = it.kind else { continue };
+                    for assoc in &sm.assocs {
+                        let self_name = match &assoc.self_ty {
+                            crate::types::TySyn::Named(n) | crate::types::TySyn::App(n, _) => n,
+                            _ => continue,
+                        };
+                        if enums.get(self_name).is_some_and(|variants| variants.iter().any(|v| v.name == assoc.name)) {
+                            conflicts.insert((h, assoc.name.as_str()));
+                        }
+                    }
+                }
+                if !conflicts.is_empty() {
+                    for (it, sm) in items[..user_src].iter().zip(&sums[..user_src]) {
+                        let ItemKind::ImplMember(h) = it.kind else { continue };
+                        if sm.fns.is_empty() { continue; }
+                        let text = &src[it.start..it.end];
+                        let signature = &text[..fn_body_start(text).unwrap_or(text.len())];
+                        let tokens = crate::lexer::tokenize(signature.as_bytes());
+                        for w in tokens.windows(4) {
+                            let token = |i: usize| &signature[w[i].1..w[i].2];
+                            if token(0) != "Self" || token(1) != ":" || token(2) != ":" || !conflicts.contains(&(h, token(3))) { continue; }
+                            let line = it.line + signature[..w[0].1].matches('\n').count();
+                            let pos = src0.split_inclusive('\n').take(line-1).map(str::len).sum();
+                            if written_syntax::level(src0, pos, "ambiguous_associated_items", "future_incompatible", 2) {
+                                return Err(format!("{line}:1: ambiguous associated item `{}`", token(3)));
+                            }
+                        }
+                    }
+                }
+            }
             let lt_bounded = |n: &str| bounded.contains(n) || bounded.iter().any(|a| a.rsplit("::").next() == Some(n));
             let aliases: crate::fxhash::FxSet<&str> =
                 if decl.is_empty() && gat_where.is_empty() { Default::default() } else { sums.iter().flat_map(|sm| sm.aliases.iter().map(|a| a.0.as_str())).collect() };
@@ -4604,6 +4643,33 @@ impl Session {
             }
         }
         prog.path_lts = crate::regions::src_path_lts(src0);
+        if attrs_deny && own_src0.contains("variant_size_differences") {
+            for (sid, &idx) in prog.struct_item.iter().enumerate().filter(|(_, idx)| (**idx as usize) < user) {
+                let sd = &prog.structs[sid];
+                if sd.variants.len() < 2 || sd.base.is_some() || !sd.generics.is_empty() || sd.niche.is_some() {
+                    continue;
+                }
+                let (mut big, mut next, mut which) = (0u32, 0u32, 0);
+                for (vi, variant) in sd.variants.iter().enumerate() {
+                    let size = variant.fields.iter().map(|&(_, ty, offset)| {
+                        offset.saturating_add(prog.size_align(ty).0)
+                    }).max().unwrap_or(0).saturating_sub(sd.tag.bits() / 8);
+                    if size > big {
+                        (big, next, which) = (size, big, vi);
+                    } else {
+                        next = next.max(size);
+                    }
+                }
+                if next == 0 || big <= next.saturating_mul(3) { continue; }
+                let item = &items[idx as usize];
+                let text = blank_comments(&src[item.start..item.end]);
+                if let Some((line, col)) = field_pos(&text, true, which, usize::MAX)
+                    && written_syntax::level(src0, src0.split_inclusive('\n').take(item.line + line - 1).map(str::len).sum(), "variant_size_differences", "", 0)
+                {
+                    return Err(format!("{}:{}: enum variant is more than three times larger ({big} bytes) than the next largest", item.line + line, col + 1));
+                }
+            }
+        }
         if attrs_deny && own_src0.contains("let_underscore") {
             prog.unused_drop_lints = self.lint_scopes_by_part(src0, dep_part_of(), "let_underscore_drop", "let_underscore");
         }
@@ -36597,6 +36663,7 @@ fn field_pos(text: &str, is_enum: bool, vi: usize, fi: usize) -> Option<(usize, 
     }
     let (variants, _) = items_of(b, i);
     let v = *variants.get(vi)?;
+    if fi == usize::MAX { return Some(pos(v)); }
     // (the variant's fields: its `(` or `{`)
     let mut k = v;
     while k < b.len() && !matches!(b[k], b'(' | b'{' | b',' | b'=' | b'}') {

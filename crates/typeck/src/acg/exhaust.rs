@@ -734,8 +734,9 @@ impl Cx<'_> {
         }
         let ctors = self.ctors(t);
         let heads: Vec<usize> = rs.iter().filter_map(|r| if let N::Ctor(c, _) = &r[0] { Some(*c) } else { None }).collect();
-        // (constructors that cannot have a value (`V(!)`, an empty enum's) need no arm)
-        let live = |cs: &Vec<(String, Vec<Ty>)>, c: usize| cs[c].1.iter().all(|&f| self.inhabited(f, 0));
+        // Through a reference the payload may not be read. A missing
+        // variant cannot be ruled out merely by its uninhabited field.
+        let live = |cs: &Vec<(String, Vec<Ty>)>, c: usize| matches!(t, Ty::Ref(..)) || cs[c].1.iter().all(|&f| self.inhabited(f, 0));
         let complete = ctors.as_ref().is_some_and(|cs| (0..cs.len()).all(|c| heads.contains(&c) || !live(cs, c)));
         if let (true, Some(cs)) = (complete, &ctors) {
             for (ci, (cname, fts)) in cs.iter().enumerate() {

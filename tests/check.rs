@@ -14227,3 +14227,29 @@ fn lint_levels_use_effective_visibility_and_the_written_argument() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn enum_layout_and_associated_item_checks() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, message) in [
+        ("enum E { X=2, Y() } fn main() {}", "repr(inttype)"),
+        ("#[repr(u16)] enum E { V = -1 } fn main() {}", "cannot apply unary"),
+        ("struct W<T>(T); type A = W<S>; struct S(W<A>); fn main() {}", "infinite size"),
+        ("#![deny(variant_size_differences)]\nenum E { A(u8), B([u8; 40]) } fn main() {}", "three times larger"),
+        ("enum E { X } trait T { type X; fn f() -> Self::X; } impl T for E { type X=u8; fn f() -> Self::X { 1 } } fn main() {}", "ambiguous associated item"),
+        ("fn f() -> Result<u32, !> { Ok(1) } fn main() { let Ok(x) = &f(); }", "refutable pattern"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(message)), "{src} {ds:?}");
+    }
+    for src in [
+        "#[repr(i16)] enum E { X=-2, Y() } fn main() {}",
+        "enum E { X = (|_: u8| {}, 3).1 } fn main() {}",
+        "struct W<T>(T); type A = W<Box<S>>; struct S(W<A>); fn main() {}",
+        "#![deny(variant_size_differences)]\nenum E { A(u8), B([u8; 3]) } fn main() {}",
+        "enum E { X } trait T { type X; fn f() -> Self::X; } impl T for E { type X=u8; fn f() -> <Self as T>::X { 1 } } fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
