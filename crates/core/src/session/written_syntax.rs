@@ -69,7 +69,13 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
         })) {
         return true;
     }
-    if has(b"extern") && (has(b"type ") || after(b"main", "fn"))
+    // Restrict the entry point prefilter to the extern declaration.
+    // An unrelated extern block is common in binaries with a Rust main.
+    if memchr::memmem::find_iter(b, b"extern").any(|at| {
+        let tail = &src[at + 6..];
+        let header = tail.split_once('}').map_or(tail, |(decl, _)| decl);
+        header.contains("main") || header.contains("type ")
+    })
         || memchr::memmem::find_iter(b, b"trait ").any(|i| {
             let body = &src[i + 6..];
             let Some((_, rest)) = body.split_once('{') else { return false };
