@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797861803163,
+  "lastUpdate": 1797861812850,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -569987,6 +569987,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/48735c5d3732676b9632612fac2350486ba90d46"
         },
         "date": 1797860725734,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 93.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2238,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 94.04,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1705,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.21,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6589,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "01f4c1400f3e9278b1dd7515a169c14c7ebddb02",
+          "message": "Resolve generic method receivers, primitive operator operands and callable unit variants (#2349)\n\n- Check by-value trait impl prerequisites in the caller's generic environment before selecting a method ahead of autoref.\n- Choose between implementations for a reference using the argument types. Propagate a unique primitive operator signature to unsuffixed literals in either operand.\n- Preserve qualified type paths when lifting a nested function. Invoke a unit variant through its Deref function pointer, including the case where a braced struct has the same name.\n\nAdded seven rustc-backed run tests and a two-crate test comparing Cargo and zago. On 578a19c31f all 1,445 tests across budget, check, regionck and run_examples passed, as did the two-crate test. The Rust UI baseline showed no regressions and two new passes. num-complex 0.4.6 passes zago check and the conjugation example prints `1-2i`.\n\nIn a combined check with #2346 the Dioxus wasm32 errors at copy_value.rs lines 158 and 180 disappeared. The full check has 56 errors in 16 crates, down from 58 in 17. It now reaches the separate TypeId::of issue in warnings.rs. Repeating the check took 0.131s with all 105 crates fresh and identical error lines.\n\nFixes #2186\nFixes #2189\nFixes #2196\nFixes #2317\nRefs #2305",
+          "timestamp": "2026-12-21T22:33:35+09:00",
+          "tree_id": "ab3a51083c2604a984320799879438598cfcdde1",
+          "url": "https://github.com/mizchi/zust/commit/01f4c1400f3e9278b1dd7515a169c14c7ebddb02"
+        },
+        "date": 1797861811424,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
