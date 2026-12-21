@@ -1145,20 +1145,6 @@ pub fn async_closure_inner(c: &Expr) -> Option<&Expr> {
     args.last().filter(|a| lowered && matches!(a, Expr::Closure(..)))
 }
 
-/// The closure returns an async block that has no suspension point, `|| async { "hi" }` (`|| __exr_async(|| ..)`):
-/// its future holds only what the block captures, and across no await
-pub fn returns_nonsuspending_async(c: &Expr) -> bool {
-    let Expr::Closure(_, _, _, body, _) = c else { return false };
-    let mut body = body.as_ref();
-    while let Expr::Paren(inner) = body {
-        body = &**inner;
-    }
-    let Expr::Call(f, args) = body else { return false };
-    let Expr::Path(None, p) = f.as_ref() else { return false };
-    p.segs.len() == 1 && p.segs[0].text.is_empty() && p.segs[0].name == "__exr_async"
-        && matches!(args.as_slice(), [Expr::Closure(_, _, _, inner, _)] if matches!(inner.as_ref(), Expr::Block(_, _, block) if !may_suspend(block)))
-}
-
 /// As moves_capture_by, with a typed check for moving a capture or one of its fields.
 pub fn moves_capture_places(c: &Expr, caps: &[String], takes: TakesPlace) -> bool {
     let Expr::Closure(_, ps, _, body, _) = c else { return false };

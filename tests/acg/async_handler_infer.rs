@@ -39,6 +39,9 @@ async fn user(n: Path) -> u32 {
 fn main() {
     let x: (i32, Option<()>) = get(|| async { "hi" });
     let y: (i32, Option<()>) = get(user);
+    let hi = || async { "hi" };
+    let z: (i32, Option<()>) = get(hi);
+    assert_eq!(z.0, 0);
     println!("{} {}", x.0, y.0);
 }
 struct Marker;

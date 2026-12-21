@@ -613,7 +613,8 @@ pub struct TextTypes {
     pub as_ref_text_results: crate::fxhash::FxMap<usize, crate::program::TextTarget>,
     pub opaque_call_types: Option<Box<Vec<OpaqueCallTypes>>>,
     pub future_operand_hints: Option<Box<crate::fxhash::FxMap<usize, Ty>>>,
-    /// At a closure literal, pairs of callback input and enclosing type-parameter indices.
+    /// At a closure literal, pairs of callback input and the origin of its type in the enclosing fn's type parameters
+    /// (an index, one's Item, or a reference to either: Program's closure_origin_ty, with the input's flags)
     pub closure_param_bounds: crate::fxhash::FxMap<usize, Vec<(u8, u8)>>,
     /// an error rustc gives at the end of the fn's type check, where no other error is (E0283 of a sum's S nothing
     /// gives: Inf::finish_open_sums): reported once the body's check passes
@@ -2428,10 +2429,10 @@ impl Inf<'_> {
             let start = self.scopes.last().unwrap().len();
             self.pat(p, v, None);
             let inferred = || self.closure_param_bounds.get(&(c as *const Expr as usize))?
-                .iter().find(|&&(argument, _)| argument as usize == i).map(|&(_, parameter)| Ty::Param(parameter));
+                .iter().find(|&&(input, _)| (input & crate::program::CLOSURE_INPUT) as usize == i).copied();
             let written = match annotation {
                 Some(ty) => self.gen_ann(ty),
-                None => inferred(),
+                None => inferred().map(crate::program::closure_origin_ty),
             };
             if let Some(written) = written {
                 self.written_pattern_bindings(p, written, start);
@@ -5982,6 +5983,20 @@ impl Inf<'_> {
             } else {
                 None
             };
+            // A tuple pattern can select a generic adapter's item before
+            // uses of its bindings constrain them (e.g. heterogeneous BitOr).
+            let own_item = own_item.or_else(|| {
+                let Pat::Tuple(parts) = p else { return None };
+                let [adapter] = adapters.as_slice() else { return None };
+                let Expr::MethodCall(_, _, tf, _, _) = it else { return None };
+                if !tf.is_empty() || parts.is_empty() || parts.iter().any(|p| matches!(p, Pat::Rest)) { return None; }
+                let sig = prog.tuple_adapter_signature(adapter)?;
+                let source = self.resolve(bv)?;
+                let base = prog.tuple_base(parts.len());
+                let tuple = prog.instantiate(base, vec![Ty::Param(crate::program::HOLE); parts.len()]).ok()?;
+                let item = prog.tuple_from_projection(Ty::Struct(tuple), sig, 1, &[Some(source), None])?;
+                Some(self.known(item))
+            });
             // (the base's element only through adapters that keep it, `v.iter().rev()`: not through `v.iter().flatten()`,
             // whose Item is the elements' own, `&u8` of a `Vec<Option<u8>>`, nor `keys`, `values` or `chars`)
             let keeps = adapters.iter().all(|a| matches!(a.as_str(), "iter" | "iter_mut" | "into_iter" | "copied" | "cloned" | "rev" | "enumerate"));
@@ -6250,6 +6265,25 @@ impl Inf<'_> {
         // N]>::try_from(&s[..N])` of a slice (chrono))
         if let (Expr::Path(Some(q), p), [x]) = (f, args) {
             if (matches!(&**q, PTy::Array(..)) || matches!(&**q, PTy::Ref(_, false, a) if matches!(**a, PTy::Array(..)))) && p.segs.len() == 1 && p.segs[0].name == "try_from" && self.prog.struct_index.contains_key("Result") {
+                // A slice conversion with an inferred element and a written
+                // length still determines the array type before a later map.
+                if let PTy::Array(element, length) = &**q
+                    && matches!(**element, PTy::Infer)
+                    && let Some(Ty::Array(_, n)) = self.parse_ty(&PTy::Array(Box::new(PTy::Tuple(vec![])), length.clone()))
+                    && let Some(&error) = self.prog.struct_index.get("TryFromSliceError")
+                {
+                    let source = self.expr(x);
+                    let array = self.deref_expr(source);
+                    let root = self.find(array);
+                    if matches!(self.shape[root as usize], Some(Shape::Slc(_) | Shape::Known(Ty::Slice(_))))
+                        && let Some(item) = self.elem_of(array)
+                    {
+                        let target = self.with(Shape::Arr(item, n));
+                        let error = self.known(Ty::Struct(error));
+                        let result = self.prog.struct_index["Result"];
+                        return self.adt(result, vec![target, error]);
+                    }
+                }
                 let target = self.ty_var(q);
                 let r = self.method_call(x, "try_into", &vec![], &[], Default::default());
                 let rb = self.prog.struct_index["Result"];
@@ -7862,6 +7896,29 @@ impl Inf<'_> {
                 return result;
             }
         }
+        // A byte reader can implement the same extension trait for several
+        // integer widths. Only the error type is common to all results. Leave
+        // the success type open for constraints on the value after `?`.
+        if args.is_empty() && tf.is_empty() && named.is_none()
+            && let Some(&id) = self.prog.blanket.get(n)
+            && self.prog.blanket_all.contains_key(n)
+            && let sig = &self.prog.sigs[id as usize]
+            && sig.generics.first().is_some_and(|(_, bs)| bs.iter().any(|b| b == "Read"))
+            && let Ty::Struct(sid) = sig.ret
+            && let Some(&result) = self.prog.struct_index.get("Result")
+            && self.prog.base_of(sid) == result
+            && let [_, error] = self.prog.structs[sid as usize].args.as_slice()
+            && !self.prog.has_param(*error)
+        {
+            let r = self.expr(recv);
+            if !matches!(self.resolve(r), Some(Ty::Ref(false, Ty::Slice(Ty::U8)))) {
+                self.pre_recv = Some((recv as *const Expr as usize, r));
+            } else {
+                let error = self.known(*error);
+                let value = self.var();
+                return self.adt(result, vec![value, error]);
+            }
+        }
         // (#360: a receiver of a number, a char, a bool, a str, a slice or an array under references, beside a method of
         // the program's traits of the name: rustc's probe, Program::prim_probe, as the code generator's)
         let of_param = |this: &Self| {
@@ -8369,6 +8426,21 @@ impl Inf<'_> {
         items.next().is_none().then_some(parameter)
     }
 
+    /// note_iterator_callback_bounds' origin of the item of an iterator whose written type is a type parameter bounded
+    /// by std's Iterator (gen_iter_item): the T of `I: Iterator<Item = T>`, or else I's Item (ITEM_OF_PARAM); not of an
+    /// enumerate's pairs, whose pattern `(k, a)` the code generator binds in the closure's body
+    /// (as the flags of the closure's input and the type parameter, closure_origin_ty's)
+    fn written_item_origin(&self, receiver: &Expr) -> Option<(u8, u8)> {
+        match self.gen_iter_item(receiver, 0)? {
+            (Ty::Param(parameter), false) => Some((0, parameter)),
+            (Ty::Assoc(item), false) if item.name == "Item" => match item.base {
+                Ty::Param(parameter) => Some((crate::program::ITEM_OF_PARAM, parameter)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn written_iterator_receiver(&self, expr: &Expr, depth: u8) -> Option<Ty> {
         if depth >= 8 {
             return None;
@@ -8422,10 +8494,17 @@ impl Inf<'_> {
 
     /// An inferred callback parameter of type Self::Item retains the same
     /// generic origin as the iterator's declared item type.
+    /// (with a program's trait impl for a number, num_trait_methods, a type parameter the item is (written_iterator_item);
+    /// in any program, an `I::Item` of a type parameter I bounded by std's Iterator, or the T of an `I: Iterator<Item =
+    /// T>`, through the adapters that keep the item (gen_iter_item): `a.clone()` of `i.map(|a| a.clone())` with `I::Item:
+    /// Clone` is an `I::Item`, the bound's clone, not what the instance's type has)
     #[cold]
     fn note_iterator_callback_bounds(&mut self, receiver: &Expr, sig: &FnSig, args: &[Expr]) {
         use crate::types::TySyn;
 
+        if !args.iter().any(|argument| matches!(crate::program::strip_parens(argument), Expr::Closure(_, inputs, ..) if inputs.iter().any(|(_, annotation)| annotation.is_none()))) {
+            return;
+        }
         let mut item = None;
         for (&formal, argument) in sig.params.iter().skip(1).zip(args) {
             let Ty::Param(index) = formal else { continue };
@@ -8433,14 +8512,21 @@ impl Inf<'_> {
             let Expr::Closure(_, inputs, _, _, _) = callback else { continue };
             let Some((_, bounds)) = sig.generics.get(index as usize) else { continue };
             let Some((_, parameters, _)) = bounds.iter().find_map(|bound| crate::ast_summary::parse_fn_bound(bound)) else { continue };
+            let self_item = |formal: &TySyn| matches!(formal, TySyn::Assoc(base, name) if matches!(base.as_ref(), TySyn::Named(owner) if owner == "Self") && name == "Item");
             let origins = inputs.iter().zip(&parameters).enumerate().filter_map(|(i, ((_, annotation), formal))| {
-                if annotation.is_some()
-                    || !matches!(formal, TySyn::Assoc(base, name) if matches!(base.as_ref(), TySyn::Named(owner) if owner == "Self") && name == "Item")
-                {
-                    return None;
-                }
-                let item = (*item.get_or_insert_with(|| self.written_iterator_item(receiver)))?;
-                Some((u8::try_from(i).ok()?, item))
+                // (`Self::Item`, or `&Self::Item` of filter's, find's and the like: a reference to the item)
+                let reference = match formal {
+                    _ if annotation.is_some() => return None,
+                    formal if self_item(formal) => 0,
+                    TySyn::Ref(false, formal) if self_item(formal) => crate::program::REF_TO_ORIGIN,
+                    _ => return None,
+                };
+                let (flags, parameter) = (*item.get_or_insert_with(|| {
+                    let written = if self.prog.num_trait_methods.is_empty() { None } else { self.written_iterator_item(receiver) };
+                    written.map(|parameter| (0, parameter)).or_else(|| self.written_item_origin(receiver))
+                }))?;
+                let input = u8::try_from(i).ok().filter(|&input| input <= crate::program::CLOSURE_INPUT)?;
+                Some((input | flags | reference, parameter))
             }).collect::<Vec<_>>();
             if !origins.is_empty() {
                 self.closure_param_bounds.insert(callback as *const Expr as usize, origins);
@@ -8685,25 +8771,6 @@ impl Inf<'_> {
             None
         };
         let r = receiver.unwrap_or_else(|| self.expr(recv));
-        // A byte reader can implement the same extension trait for several
-        // integer widths. Only the error type is common to all results. Leave
-        // the success type open for constraints on the value after `?`.
-        if args.is_empty() && tf.is_empty() && named_trait.is_none()
-            && let Some(&id) = self.prog.blanket.get(n)
-            && self.prog.blanket_all.contains_key(n)
-            && matches!(self.resolve(r), Some(Ty::Ref(false, Ty::Slice(Ty::U8))))
-            && let sig = &self.prog.sigs[id as usize]
-            && sig.generics.first().is_some_and(|(_, bs)| bs.iter().any(|b| b == "Read"))
-            && let Ty::Struct(sid) = sig.ret
-            && let Some(&result) = self.prog.struct_index.get("Result")
-            && self.prog.base_of(sid) == result
-            && let [_, error] = self.prog.structs[sid as usize].args.as_slice()
-            && !self.prog.has_param(*error)
-        {
-            let error = self.known(*error);
-            let value = self.var();
-            return self.adt(result, vec![value, error]);
-        }
         // Box<[T]>::into_vec preserves T for the rest of an iterator chain.
         if n == "into_vec" && args.is_empty() && tf.is_empty()
             && let Some(item) = self.box_slice_item(r)
@@ -9223,7 +9290,7 @@ impl Inf<'_> {
             self.unify(avs[0], rv);
             return rv;
         }
-        if self.gen_root.is_some() && !self.prog.num_trait_methods.is_empty()
+        if self.gen_root.is_some()
             && !args.is_empty()
             && let Some(id) = callee
             && self.prog.sigs[id as usize].trait_of.as_deref() == Some("Iterator")
@@ -9812,6 +9879,26 @@ impl Inf<'_> {
             return self.apply_recv_overloaded(id, avs, rv);
         }
         let callee = callee.map(|id| self.pick_cmp_rhs_impl(id, n, &avs));
+        // For a parameter with a written trait bound, its method stays
+        // selected even when the concrete type has an inherent namesake.
+        // Inference and lowering must agree on the return type.
+        let callee = if self.named_trait.is_none() && prog.bound_inherent_methods.contains(n)
+            && let Some(id) = callee
+            && prog.sigs[id as usize].impl_trait.is_none() && prog.sigs[id as usize].trait_of.is_none()
+            && let Some(Ty::Param(index)) = self.gen_ty(recv, 0).map(Self::strip_refs_ty)
+            && let Some((_, bounds)) = self.gen_root.and_then(|root| prog.sigs[root as usize].generics.get(index as usize))
+            && let Some(concrete) = self.resolve(rv).map(Self::strip_refs_ty)
+        {
+            let mut candidates = bounds.iter().filter_map(|bound| {
+                let tr = bound.split('<').next()?.trim();
+                if !prog.user_traits.contains(tr) { return None; }
+                prog.trait_fn_for(tr, n, concrete)
+            });
+            match (candidates.next(), candidates.next()) {
+                (Some(method), None) => Some(method),
+                _ => callee,
+            }
+        } else { callee };
         self.turbofish = if tf.is_empty() { None } else { Some(tf as *const Vec<GArg>) };
         let r = self.apply_recv(callee, avs, rv);
         self.turbofish = None;
@@ -9966,14 +10053,14 @@ impl Inf<'_> {
                     None => self.var(),
                 }
             }
-            "each_ref" if avs.is_empty() && tf.is_empty() => {
+            "each_ref" | "each_mut" if avs.is_empty() && tf.is_empty() => {
                 let array = self.deref_expr(r);
                 let root = self.find(array);
                 let length = match self.shape[root as usize] {
                     Some(Shape::Arr(_, length) | Shape::Known(Ty::Array(_, length))) => length,
                     _ => return self.var(),
                 };
-                let element = self.with(Shape::Ref(false, el));
+                let element = self.with(Shape::Ref(n == "each_mut", el));
                 if let Some(length_var) = self.len_vars.get(&root).copied() {
                     self.array_with_len_var(element, length, length_var)
                 } else {

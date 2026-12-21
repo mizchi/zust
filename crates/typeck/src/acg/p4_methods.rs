@@ -577,6 +577,19 @@ impl Cx<'_> {
                 return r;
             }
         }
+        if name == "each_mut" && matches!(rt, Ty::Array(..))
+            && mc_args.is_empty() && mc_tf.is_empty()
+            && let Some(&helper) = self.prog.index.get("__exr_array_each_mut")
+        {
+            let mut place = mc_recv.clone();
+            let mut ty = self.peek(mc_recv).unwrap();
+            while let Ty::Ref(_, inner) = ty {
+                place = Expr::Unary("*".into(), Box::new(place), Default::default());
+                ty = *inner;
+            }
+            let receiver = self.keep_expr(Expr::Ref(true, Box::new(place)));
+            return self.call_fn(helper, None, &[receiver], None, expected, SP).map(Some);
+        }
         if name == "each_ref" && matches!(rt, Ty::Array(..))
             && mc_args.is_empty() && mc_tf.is_empty()
             && let Some(&helper) = self.prog.index.get("__exr_array_each_ref")

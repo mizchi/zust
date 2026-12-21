@@ -5,6 +5,15 @@ use crate::parse::{Block as PBlock, Expr, GArg, Pat, Stmt, Ty as PTy};
 use crate::program::{PPath, PathTail};
 use crate::types::{Ty, intern};
 
+/// Recognize the lowered async block while its original syntax is available.
+pub(super) fn nonsuspending_async_closure(expr: &Expr) -> bool {
+    let Expr::Closure(_, _, _, body, _) = expr else { return false };
+    let Expr::Call(f, inner) = strip_paren(body) else { return false };
+    matches!(f.as_ref(), Expr::Path(None, path) if ident_of(path) == Some("__exr_async") && path.segs[0].text.is_empty())
+        && matches!(inner.as_slice(), [Expr::Closure(_, _, _, body, _)]
+            if matches!(body.as_ref(), Expr::Block(_, _, block) if !crate::ast_closure::may_suspend(block)))
+}
+
 /// These iterator items cannot give a crate its own impl of a standard aggregation
 /// trait for a primitive number or a standard vector.
 fn scalar_iterator_item(item: Ty) -> bool {
@@ -2360,6 +2369,26 @@ impl Cx<'_> {
 
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
+        // Read::by_ref hands take a mutable reference. The adapter must
+        // own that reference and leave the reader available after the call.
+        // Keep the helper out of unrelated method sets (Buf::take, Iterator::take).
+        if method == "take" && gargs.is_empty() && let [limit] = margs.as_slice()
+            && let Expr::MethodCall(reader, name, _, args, _) = strip_paren(recv)
+            && name == "by_ref" && args.is_empty()
+            && let Some(&take) = self.prog.index.get("__exr_read_take")
+            && let Some(receiver) = self.peek(reader).map(|t| self.strip_refs(t))
+            && self.prog.implements(receiver, "Read") && !self.prog.implements(receiver, "Iterator")
+        {
+            return self.call_fn(take, None, &[recv, limit], None, expected, msp.at);
+        }
+        if method == "map" && let [callback] = margs.as_slice()
+            && let Expr::Closure(_, params, _, _, _) = strip_paren(callback)
+            && let [(pattern, _)] = params.as_slice()
+            && let Some(iter) = self.tuple_adapter(recv, pattern)
+        {
+            let call = self.keep_expr(Expr::MethodCall(Box::new(iter), method.clone(), gargs.clone(), margs.clone(), *msp));
+            return self.method_call(call, expected);
+        }
         let msp = *msp;
         if self.user_code && self.explicit_trait.is_none() && !self.env.params.is_empty()
             && self.prog.multi_trait_methods.contains(method) && self.ambiguous_bound_method(recv, method)
@@ -2636,6 +2665,26 @@ impl Cx<'_> {
                 && self.prog.self_default_method(sid, method).is_none()
             {
                 return Err(private);
+            }
+        }
+        // A reader's blanket extension may be implemented once per
+        // integer width. Resolve it before primitive probing fixes a width
+        // based only on the receiver.
+        if margs.is_empty() && gargs.is_empty() && self.explicit_trait.is_none()
+            && matches!(receiver_type, Some(Ty::Ref(false, Ty::Slice(Ty::U8))))
+            && let Some(result) = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
+            && let Some(ids) = self.prog.blanket_all.get(method)
+            && let Some(first) = self.prog.blanket_method(method)
+            && let Some(tr) = self.prog.sigs[first as usize].impl_trait.as_deref()
+        {
+            let mut matching = ids.iter().copied().filter(|&id| {
+                let sig = &self.prog.sigs[id as usize];
+                sig.ret == result && matches!(sig.params.as_slice(), [Ty::Ref(true, Ty::Param(_))])
+                    && sig.generics.first().is_some_and(|(_, bs)| bs.iter().any(|b| b == "Read"))
+                    && sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next() == tr.split('<').next())
+            });
+            if let (Some(id), None) = (matching.next(), matching.next()) {
+                return self.ref_impl_call(recv, id, 0, Some(true), gargs, margs, Some(result), msp);
             }
         }
         // (#360: a receiver of a number, a char, a bool, a str, a slice or an array under references, beside a method of
@@ -4737,6 +4786,18 @@ impl Cx<'_> {
                 return self.expr(call, expected);
             }
         }
+        // The prelude also provides Mul<Duration> for u32. A numeric
+        // right operand instead selects the primitive multiplication.
+        if method == "mul" && gargs.is_empty() && let [rhs] = margs.as_slice()
+            && self.peek(recv) == Some(Ty::U32) && self.peek(rhs) == Some(Ty::U32)
+            && let Some(id) = self.prog.prim_self_method(Ty::U32, method)
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+            && matches!(self.prog.sigs[id as usize].params.get(1), Some(Ty::Struct(s)) if self.std_struct_name(*s) == "Duration")
+        {
+            let product = Expr::Binary("*".into(), Box::new(paren(recv.clone())), Box::new(paren(rhs.clone())), msp);
+            let product = self.keep_expr(product);
+            return self.expr(product, expected);
+        }
         if !prim_own {
             // (the result's tree is the call's, as on the other paths: `x.m()` of an `impl X for u8` with
             // `fn m(&self) -> &u8` borrows x)
@@ -5852,7 +5913,31 @@ impl Cx<'_> {
                 }
                 true
             };
-            let found = if check_bound {
+            let found = if own.is_none() && !explicit && prog.multi_blanket_methods.contains(&name)
+                && prog.is_closure(prog.base_of(sid))
+                && let Some(group) = prog.blanket_all.get(&name)
+            {
+                let mut candidates = group.iter().copied().filter(|&id| {
+                    let sig = &prog.sigs[id as usize];
+                    if !sig.has_self || !fits_pin(id, sid) || !allowed(id) || self.struct_trait_out_of_scope(id, sid, &name)
+                        || !prog.blanket_applies(id, receiver)
+                    {
+                        return false;
+                    }
+                    let Some(Ty::Param(g)) = sig.self_ty else { return true };
+                    let mut sol = vec![None; sig.generics.len()];
+                    sol[g as usize] = Some(receiver);
+                    self.solve_from_fn_bounds(sig, &mut sol);
+                    sig.generics.iter().zip(sol).all(|((_, bounds), ty)| {
+                        ty.is_none_or(|t| t == receiver || bounds.iter().all(|bound| prog.implements(t, bound)))
+                    })
+                });
+                let selected = candidates.next();
+                if candidates.next().is_some() {
+                    return err(msp.at, format!("multiple applicable items in scope for `{name}` (E0034)"));
+                }
+                selected
+            } else if check_bound {
                 own.filter(|&id| allowed(id)).or_else(|| {
                     prog.self_default_method_matching(sid, &name, |id| fits_pin(id, sid) && allowed(id))
                 })
@@ -6425,6 +6510,15 @@ impl Cx<'_> {
             if self.prog.structs[base as usize].name == "Pin" && (p0t == Ty::Struct(ps) || (pin_base == Some(base) && fits_pin(id, sid))) {
                 if let Place::Mem(a0, o0, _) = p0 {
                     let v0 = self.addr_plus(a0, o0);
+                    // A by-value Pin<Box<T>> transfers the box into the
+                    // call. Its owner must no longer drop it at scope exit.
+                    let moved_field = if self.needs_drop(p0t) {
+                        match recv_temp {
+                            Some(f) => { self.clear_flag(f); None }
+                            None if matches!(strip_paren(recv), Expr::Field(..)) && self.split_temp_field(recv, p0) => self.own_temp(v0, p0t),
+                            None => { self.mark_moved(recv); None }
+                        }
+                    } else { None };
                     // (a `Pin<&mut Self>` moves into the call, as it is no `&mut` a call reborrows: a use of it after is
                     // E0382 (moves/pin-mut-reborrow.rs))
                     if recv_temp.is_none() && (!self.bk_ty(p0t).0 || super::p6_match_drop::holds_mut_ref(self.prog, p0t, 0)) {
@@ -6449,7 +6543,7 @@ impl Cx<'_> {
                         self.rg_recv(recv, p0t, pin, Some(e), false);
                         self.rg.call_sp = borrowck::pos(e);
                     }
-                    let r = self.call_fn(id, Some((v0, p0t)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP);
+                    let r = self.call_fn_mode(id, Some((v0, p0t)), &margs.iter().collect::<Vec<_>>(), tf, expected, SP, false, false, moved_field, None, None);
                     if track_regions {
                         self.rg_took_call(e);
                     }
@@ -6906,7 +7000,9 @@ impl Cx<'_> {
             self.bk_frame();
             (receiver, left)
         });
-        let selected_overload = text_as_ref.or((recv_sid != sid || borrows_box).then_some(id));
+        // Overload resolution must preserve a closure method selected by its output bounds.
+        let closure_method = self.prog.multi_blanket_methods.contains(&name) && self.prog.is_closure(self.prog.base_of(sid));
+        let selected_overload = text_as_ref.or((recv_sid != sid || borrows_box || closure_method).then_some(id));
         let saved_overload = selected_overload.map(|id| self.keep_overload.replace(Some(id)));
         let r = self.call_fn_mode(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos, false, false, moved_field, None, None);
         if let Some(saved) = saved_overload {
@@ -8789,6 +8885,11 @@ impl Cx<'_> {
     pub(crate) fn prim_trait_method(&mut self, e: &Expr, expected: Option<Ty>) -> R<Option<V>> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
         let recv: &Expr = recv;
+        // A closure's inferred output is not the type of the receiver.
+        // Materialize the closure before probing blanket methods on it.
+        if matches!(strip_paren(recv), Expr::Closure(..)) {
+            return Ok(None);
+        }
         let tf: Option<&[GArg]> = (!gargs.is_empty()).then_some(&gargs[..]);
         // (接尾辞のない整数リテラル `5.d()` は i32)
         let lit_int = matches!(strip_paren(recv), Expr::Lit(t, _) if matches!(lit::lit(t), Some(Lit::Int(i)) if i.suffix().is_empty()));
@@ -10487,7 +10588,7 @@ impl Cx<'_> {
     /// arguments of the trait `tr` in each clause whose subject is `st` in this instance
     #[cold]
     #[inline(never)]
-    fn caller_pred_targs(&self, tr: &str, st: Ty, n: usize, cn: &[&str], cargs: &[Ty], cands: &mut Vec<Vec<Ty>>) {
+    pub(super) fn caller_pred_targs(&self, tr: &str, st: Ty, n: usize, cn: &[&str], cargs: &[Ty], cands: &mut Vec<Vec<Ty>>) {
         let Some(preds) = self.prog.fn_preds.get(&self.root) else { return };
         let csig = &self.prog.sigs[self.root as usize];
         for (syn, q, bs) in preds {
@@ -10747,22 +10848,8 @@ impl Cx<'_> {
                         && let Some(index) = sig.params.iter().position(|&p| p == Ty::Param(subject as u8))
                         && !sig.params[index + 1..].contains(&Ty::Param(subject as u8))
                         && let Some(arg) = index.checked_sub(skip).and_then(|index| args.get(index))
-                        && let Expr::Closure(_, _, _, body, _) = strip_paren(arg)
-                        && let Expr::Call(f, inner) = strip_paren(body)
-                        && matches!(f.as_ref(), Expr::Path(None, path) if ident_of(path) == Some("__exr_async") && path.segs[0].text.is_empty())
-                        && let [Expr::Closure(_, _, _, body, _)] = inner.as_slice()
-                        && let Expr::Block(_, _, block) = body.as_ref()
-                        && !crate::ast_closure::may_suspend(block)
-                    {
-                        return self.prog.tdb.infer_bound_args_for_nonsuspending_callable(self.prog, ty, &tr, &actual);
-                    }
-                    // (likewise one the argument names rather than writes, `let hi = || async { "hi" }; get(hi)`: its
-                    // fn says from the closure's body that its async block cannot suspend)
-                    if let Ty::Struct(s) = ty
-                        && let Some(&closure) = self.prog.closure_of_struct.get(&self.prog.base_of(s))
-                        && self.prog.sigs[closure as usize].async_no_suspend
-                        && let Some((_, Ty::Struct(fut))) = self.prog.callable_sig(ty)
-                        && self.prog.is_async_fut(fut)
+                        && (nonsuspending_async_closure(strip_paren(arg))
+                            || matches!(ty, Ty::Struct(s) if self.nonsuspending_closures.contains(&self.prog.base_of(s))))
                     {
                         return self.prog.tdb.infer_bound_args_for_nonsuspending_callable(self.prog, ty, &tr, &actual);
                     }
@@ -11278,6 +11365,42 @@ impl Cx<'_> {
         }
     }
 
+    /// Carry the item equality from an iterator argument to a default factory.
+    /// The intervening adapters preserve the item but have no concrete type yet.
+    fn hint_default_factory(&mut self, arg: &Expr, sig: &FnSig, param: u8, sol: &[Option<Ty>]) {
+        let mut source = strip_paren(arg);
+        while let Expr::MethodCall(receiver, method, generics, args, _) = source {
+            if !matches!(method.as_str(), "take" | "skip" | "step_by") || !generics.is_empty() || args.len() != 1 {
+                return;
+            }
+            source = strip_paren(receiver);
+        }
+        let Expr::Call(func, args) = source else { return };
+        let [factory] = args.as_slice() else { return };
+        let Expr::Path(None, path) = strip_paren(factory) else { return };
+        if !matches!(path.segs.as_slice(), [owner, member] if owner.name == "Default" && member.name == "default")
+            || !self.fn_item(func).is_some_and(|id| self.prog.names[id as usize] == "__core_repeat_with")
+        {
+            return;
+        }
+        let Some((_, bounds)) = sig.generics.get(param as usize) else { return };
+        for bound in bounds {
+            if !matches!(bound.split('<').next().map(str::trim), Some("Iterator" | "IntoIterator")) {
+                continue;
+            }
+            let names = sig.generics.iter().map(|g| g.0.as_str()).collect::<Vec<_>>();
+            for (name, syn) in assoc_constraints(bound) {
+                if name != "Item" { continue; }
+                let Ok(item) = self.prog.resolve_g(&syn, &names) else { continue };
+                let ret = self.prog.partial_subst(item, sol);
+                if !self.prog.has_param(ret) && !has_hole(self.prog, ret) {
+                    let hint = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params: vec![], ret }));
+                    self.lets.insert(strip_paren(factory) as *const Expr as usize, hint);
+                }
+            }
+        }
+    }
+
     /// A bound `X: Iterator<Item = &T>` whose X yields no reference (`it.cloned()` of an iterator of u8): rustc's
     /// E0271 (the projection's type differs), where the T it leaves unsolved would be an inference failure
     fn ref_item_mismatch(&self, sig: &FnSig, sol: &[Option<Ty>]) -> Option<String> {
@@ -11313,45 +11436,17 @@ impl Cx<'_> {
         self.resolve_call_with_exprs(id, arg_tys, sol, ret_hint, span, None)
     }
 
-    /// In `I: Iterator<Item = T::Elem>`, an explicitly written tuple shape can select
-    /// a unique impl for T. Match the known item against that impl's associated type,
-    /// then substitute the resulting parameters back into its self type.
-    #[cold]
-    fn tuple_from_projection(&self, hint: Ty, sig: &FnSig, index: usize, sol: &[Option<Ty>]) -> Option<Ty> {
-        let Ty::Struct(tuple) = hint else { return None };
-        let prog = self.prog;
-        if !prog.is_tuple(tuple) { return None; }
-        let names: Vec<_> = sig.generics.iter().map(|g| g.0.as_str()).collect();
-        let mut answer = None;
-        for ((_, bounds), &subject) in sig.generics.iter().zip(sol) {
-            let Some(subject) = subject.filter(|&t| !prog.has_param(t)) else { continue };
-            for bound in bounds {
-                for (name, rhs) in assoc_constraints(bound) {
-                    let Ok(Ty::Assoc(proj)) = prog.resolve_g(&rhs, &names) else { continue };
-                    if proj.base != Ty::Param(index as u8) { continue; }
-                    let tr = bound.split('<').next()?.trim();
-                    let Some(actual) = prog.normalize(subject, tr, &name) else { continue };
-                    if prog.has_param(actual) { continue; }
-                    for def in &prog.assocs {
-                        if def.name != proj.name || def.ngat != 0 || def.ngen == 0
-                            || !matches!(def.self_ty, Ty::Struct(s) if prog.is_tuple(s) && prog.structs[s as usize].args.len() == prog.structs[tuple as usize].args.len())
-                            || !sig.generics[index].1.iter().any(|b| b == &def.trait_name
-                                || prog.trait_supers.get(b).is_some_and(|ts| ts.contains(&def.trait_name)))
-                        {
-                            continue;
-                        }
-                        let mut params = vec![None; def.ngen];
-                        if !prog.match_ty_exact(def.value, actual, &mut params) { continue; }
-                        let args = params.into_iter().collect::<Option<Vec<_>>>()?;
-                        let candidate = prog.subst(def.self_ty, &args);
-                        if !hole_fits(prog, hint, candidate) { continue; }
-                        if answer.is_some_and(|ty| ty != candidate) { return None; }
-                        answer = Some(candidate);
-                    }
-                }
-            }
+    /// A tuple pattern fixes the arity of an iterator adapter's item.
+    /// Only introduce holes for the parameter projected by Iterator::Item.
+    pub(super) fn tuple_adapter(&self, receiver: &Expr, pattern: &Pat) -> Option<Expr> {
+        let Pat::Tuple(parts) = pattern else { return None };
+        let Expr::MethodCall(source, adapter, generics, args, span) = strip_paren(receiver) else { return None };
+        if !generics.is_empty() || !args.is_empty() || parts.is_empty() || parts.iter().any(|p| matches!(p, Pat::Rest)) {
+            return None;
         }
-        answer
+        self.prog.tuple_adapter_signature(adapter)?;
+        let ty = crate::parse::Ty::Tuple(vec![crate::parse::Ty::Infer; parts.len()]);
+        Some(Expr::MethodCall(source.clone(), adapter.clone(), vec![GArg::Ty(ty)], vec![], *span))
     }
 
     /// Complete the expected Vec type from Extend's item when only one standard impl can apply.
@@ -11689,7 +11784,7 @@ impl Cx<'_> {
             for index in 0..sol.len() {
                 let Some(hint) = sol[index].filter(|&ty| has_hole(self.prog, ty)) else { continue };
                 let Some(collection) = self.vec_type_from_extend_bound(hint, &sig, index, &sol)
-                    .or_else(|| self.tuple_from_projection(hint, &sig, index, &sol)) else {
+                    .or_else(|| self.prog.tuple_from_projection(hint, &sig, index, &sol)) else {
                     return err(span, format!("cannot infer type parameter `{}`; annotate the type", sig.generics[index].0));
                 };
                 sol[index] = Some(collection);
@@ -14571,6 +14666,9 @@ impl Cx<'_> {
             };
             if top_ref || hold || ref_result || apart || fallback || callback_output || eager_map || poll_context.is_some() || referent.is_some() {
                 self.bk_frame();
+            }
+            if let Ty::Param(g) = pt && exp.is_none() && matches!(strip_paren(a), Expr::Call(..) | Expr::MethodCall(..)) {
+                self.hint_default_factory(a, &sig0, g, &sol);
             }
             // (an overloaded fn by its path, `.map(PathBuf::from)` with `From<&str>` beside `From<String>`: the bound's
             // parameter types, as the earlier arguments solved them, pick it)
@@ -17837,6 +17935,9 @@ impl Cx<'_> {
                     .any(|word| self.prog.struct_index.contains_key(word) && self.env.params.iter().any(|(name, _)| name == word));
                 let mut self_name = if shadowed { declared.clone() } else { shown };
                 if self_is_ref { self_name.insert(0, '&'); }
+                // Associated equalities constrain the receiver but cannot
+                // be written as arguments in a qualified method path.
+                let bound = bound.filter(|_| !self.prog.user_traits.contains(tr) || !b.contains('=') || !crate::ast_summary::bound_args(b).is_some_and(|(_, args)| args.is_empty()));
                 let path = format!("<{self_name} as {}>::{method}", bound.as_deref().unwrap_or(tr));
                 let Ok(Expr::Path(q, mut p)) = crate::parse::parse_expr_at(&path, expr_start(recv)) else { continue };
                 // (the call's own type arguments: `x.m::<u8>()`)
