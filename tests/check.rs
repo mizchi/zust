@@ -14126,3 +14126,29 @@ fn foreign_ordinals_and_unbound_trait_qualifiers_are_checked_at_use() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn configured_impl_blocks_and_renamed_derive_attributes() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("#![deny(unused)]\n#[cfg_attr(false,)] fn f() {} fn main() {}", "does not expand"),
+        ("#![deny(unexpected_cfgs)]\n#[cfg(target_arch=\"gnu\")] fn f() {} fn main() {}", "target_env"),
+        ("\n#[cfg(crate)] fn f() {} fn main() {}", "malformed"),
+        ("use std as derive;\n#[derive(Clone)] struct S; fn main() {}", "cannot determine resolution"),
+        ("enum E {\n#[test] V } fn main() {}", "non-macro attribute"),
+        ("macro_rules! wrap { () => {\n#[cfg_attr(true, missing)] fn f() {} } }\nwrap!(); fn main() {}", "cannot find attribute"),
+        ("fn main() { let _ = cfg_select! {\nfalse => { 1 ++ 2 } _ => { 0 } }; }", "postfix increment"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "struct S; impl S { #![cfg(false)] fn method() -> bool { false } } impl S { fn method() -> bool { true } } fn main() { assert!(S::method()); }",
+        "use derive as copy_impls; #[copy_impls(Clone, Copy)] struct S; fn main() { let _ = S.clone(); }",
+        "#![allow(unused_attributes)] #[cfg_attr(false,)] fn f() {} fn main() {}",
+        "fn main() { let _ = cfg_select! { false => { stringify!(x++) } _ => { 0 } }; }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}

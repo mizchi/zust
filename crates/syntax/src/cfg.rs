@@ -2156,7 +2156,7 @@ pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String
                             continue;
                         }
                         if word(j) == "+" && word(j + 1) == "+" && tokens[j].2 == tokens[j + 1].1
-                            && (tokens[j - 1].0 != 1 || matches!(word(j - 1), ")" | "]" | "}"))
+                            && (tokens[j - 1].0 != 1 || word(j - 1).starts_with(|ch: char| ch.is_ascii_digit()) || matches!(word(j - 1), ")" | "]" | "}"))
                         {
                             let pos = crate::parse::pos_at(src, tokens[j].1, crate::parse::Pos { line: 1, col: 0 });
                             return Some(format!("{}:{}: Rust has no postfix increment operator", pos.line, pos.col + 1));
