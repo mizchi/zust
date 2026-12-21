@@ -1481,6 +1481,9 @@ compile-fail	c-variadic/issue-86053-1.rs
 compile-fail	c-variadic/issue-86053-2.rs
 compile-fail	c-variadic/no-closure.rs
 compile-fail	c-variadic/not-async.rs
+compile-fail	c-variadic/not-dyn-compatible.rs
+compile-fail	c-variadic/reject-varargs-without-pattern-post-expansion.rs
+compile-fail	c-variadic/variadic-ffi-4.rs
 compile-fail	c-variadic/variadic-ffi-6.rs
 build-pass	c-variadic/variadic-ffi-no-fixed-args.rs
 check-pass	c-variadic/variadic-unreachable-arg-error.rs
@@ -3231,6 +3234,7 @@ compile-fail	error-codes/E0034.rs
 compile-fail	error-codes/E0038.rs
 compile-fail	error-codes/E0040.rs
 compile-fail	error-codes/E0044.rs
+compile-fail	error-codes/E0045.rs
 compile-fail	error-codes/E0049.rs
 compile-fail	error-codes/E0050.rs
 compile-fail	error-codes/E0054.rs
@@ -8057,6 +8061,8 @@ compile-fail	pub/pub-ident-struct-4.rs
 compile-fail	pub/pub-ident-struct-with-lifetime.rs
 compile-fail	pub/pub-ident-struct.rs
 compile-fail	pub/pub-ident-with-lifetime-incomplete.rs
+compile-fail	pub/pub-reexport-extern-std-issue-163293.rs
+compile-fail	pub/pub-reexport-priv-extern-crate.rs
 compile-fail	pub/pub-restricted-error-fn.rs
 compile-fail	pub/pub-restricted-error.rs
 check-pass	pub/pub-restricted-warning.rs
@@ -8823,6 +8829,7 @@ compile-fail	rustdoc/check-doc-alias-attr.rs
 compile-fail	rustdoc/deny-invalid-doc-attrs.rs
 compile-fail	rustdoc/doc-alias-same-name.rs
 check-pass	rustdoc/doc-alias-use-item-list-stem.rs
+compile-fail	rustdoc/doc-inline-extern-crate.rs
 compile-fail	rustdoc/doc-primitive.rs
 check-pass	rustdoc/doc-test-attr-pass.rs
 compile-fail	rustdoc/doc-test-attr.rs
