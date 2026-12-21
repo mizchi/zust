@@ -4539,9 +4539,12 @@ impl<'p> Solver<'p> {
         if matches!(name.as_str(), "Vec" | "BinaryHeap") && vars.len() == 1 {
             self.unify(item, vars[0]);
         } else if matches!(name.as_str(), "Option" | "Result") && !vars.is_empty() {
-            // `Option<Vec<T>>` / `Result<Vec<T>, E>`: 要素は Option<T> / Result<T, E>
+            // Option and Result wrap the element of the inner collection,
+            // including a boxed slice collected by a fallible iterator.
             let r0 = self.find(vars[0]);
             let inner = match self.shape[r0 as usize] {
+                Some(Shape::Bx(slice)) => self.slice_element_var(slice),
+                Some(Shape::Known(Ty::Box(Ty::Slice(element)))) => Some(self.known(**element)),
                 Some(Shape::Adt(ib, st, l)) if self.prog.structs[ib as usize].name == "Vec" => {
                     self.adt_vars_of(st, l).first().copied()
                 }

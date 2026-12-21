@@ -15189,6 +15189,16 @@ impl<T: ?Sized> Rc<T> {
     pub unsafe fn from_raw(ptr: *const T) -> Rc<T> {
         Rc { p: ptr as *mut T }
     }
+    // Each call adds or consumes one strong reference to a live raw Rc.
+    pub unsafe fn increment_strong_count(ptr: *const T) {
+        let a = Rc { p: ptr as *mut T };
+        let b = a.clone();
+        __core_forget(a);
+        __core_forget(b);
+    }
+    pub unsafe fn decrement_strong_count(ptr: *const T) {
+        drop(Rc { p: ptr as *mut T });
+    }
 }
 
 impl<T: Clone> Rc<T> {
@@ -20104,6 +20114,30 @@ pub fn __exr_refmut_map<T, U, F: FnOnce(&mut T) -> &mut U>(orig: RefMut<T>, f: F
     RefMut { __v: v, __b: b }
 }
 
+// Transfer the borrow only on success. On failure the caller gets
+// the original guard back with the borrow flag unchanged.
+pub fn __exr_ref_filter_map<T: ?Sized, U: ?Sized, F: FnOnce(&T) -> Option<&U>>(orig: Ref<T>, f: F) -> Result<Ref<U>, Ref<T>> {
+    match f(unsafe { &*orig.__v }) {
+        Some(value) => {
+            let guard = Ref { __v: value as *const U, __b: orig.__b };
+            __core_forget(orig);
+            Ok(guard)
+        }
+        None => Err(orig),
+    }
+}
+
+pub fn __exr_refmut_filter_map<T: ?Sized, U: ?Sized, F: FnOnce(&mut T) -> Option<&mut U>>(orig: RefMut<T>, f: F) -> Result<RefMut<U>, RefMut<T>> {
+    match f(unsafe { &mut *orig.__v }) {
+        Some(value) => {
+            let guard = RefMut { __v: value as *mut U, __b: orig.__b };
+            __core_forget(orig);
+            Ok(guard)
+        }
+        None => Err(orig),
+    }
+}
+
 // `Ref::map_split(r, |v| v.split_at(1))` / `RefMut::map_split(..)`: two guards of the old one's borrow, each counted
 pub fn __exr_ref_map_split<T, U, V, F: FnOnce(&T) -> (&U, &V)>(orig: Ref<T>, f: F) -> (Ref<U>, Ref<V>) {
     let (a, b) = f(unsafe { &*orig.__v });
@@ -21867,9 +21901,122 @@ impl<T: __ZeroablePrimitive> NonZero<T> {
     }
 }
 
-impl NonZero<char> {
-    pub const fn new(value: char) -> Option<Self> {
-        if value == '\0' { None } else { Some(NonZero(value)) }
+impl<T: __ZeroablePrimitive> NonZero<T> {
+    pub const fn new(value: T) -> Option<Self> {
+        let zero: T = __exr_default::<T>();
+        if value == zero { None } else { Some(NonZero(value)) }
+    }
+}
+
+trait __NonZeroInteger: __ZeroablePrimitive {}
+impl<T: __NonZeroInteger> NonZero<T> {
+    pub const fn checked_mul(self, other: Self) -> Option<Self> {
+        match self.0.checked_mul(other.0) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn checked_pow(self, exp: u32) -> Option<Self> {
+        match self.0.checked_pow(exp) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_mul(self, other: Self) -> Self {
+        NonZero(self.0.saturating_mul(other.0))
+    }
+    pub const fn saturating_pow(self, exp: u32) -> Self {
+        NonZero(self.0.saturating_pow(exp))
+    }
+    pub const unsafe fn unchecked_mul(self, other: Self) -> Self {
+        NonZero(self.0.wrapping_mul(other.0))
+    }
+    pub const fn highest_one(self) -> u32 {
+        (core::mem::size_of::<T>() as u32 * 8 - 1) - self.0.leading_zeros()
+    }
+    pub const fn lowest_one(self) -> u32 {
+        self.0.trailing_zeros()
+    }
+    pub const fn isolate_highest_one(self) -> Self {
+        let one: T = 1;
+        NonZero(one << self.highest_one())
+    }
+    pub const fn isolate_lowest_one(self) -> Self {
+        NonZero(self.0 & self.0.wrapping_neg())
+    }
+    pub const fn from_str_radix(src: &str, radix: u32) -> Result<Self, ParseIntError> {
+        let n = T::from_str_radix(src, radix)?;
+        match NonZero::<T>::new(n) {
+            Some(value) => Ok(value),
+            None => Err(ParseIntError { kind: IntErrorKind::Zero }),
+        }
+    }
+    pub const fn count_ones(self) -> NonZero<u32> {
+        NonZero(self.0.count_ones())
+    }
+}
+
+trait __NonZeroUnsigned: __ZeroablePrimitive {}
+impl<T: __NonZeroUnsigned> NonZero<T> {
+    pub const fn bit_width(self) -> NonZero<u32> {
+        NonZero(self.highest_one() + 1)
+    }
+    pub const fn checked_add(self, other: T) -> Option<Self> {
+        match self.0.checked_add(other) { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn saturating_add(self, other: T) -> Self {
+        NonZero(self.0.saturating_add(other))
+    }
+    pub const unsafe fn unchecked_add(self, other: T) -> Self {
+        NonZero(self.0.wrapping_add(other))
+    }
+    pub const fn midpoint(self, rhs: Self) -> Self {
+        NonZero(self.0.midpoint(rhs.0))
+    }
+    pub const fn div_ceil(self, rhs: Self) -> Self {
+        NonZero(self.0.div_ceil(rhs.0))
+    }
+    pub const fn checked_next_power_of_two(self) -> Option<Self> {
+        match self.0.checked_next_power_of_two() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn isqrt(self) -> Self {
+        NonZero(self.0.isqrt())
+    }
+    pub const fn is_power_of_two(self) -> bool {
+        self.0.is_power_of_two()
+    }
+    pub const fn ilog10(self) -> u32 {
+        self.0.ilog10()
+    }
+}
+
+trait __NonZeroSigned: __ZeroablePrimitive {}
+impl<T: __NonZeroSigned> NonZero<T> {
+    pub const fn abs(self) -> Self {
+        NonZero(self.0.abs())
+    }
+    pub const fn checked_abs(self) -> Option<Self> {
+        match self.0.checked_abs() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn overflowing_abs(self) -> (Self, bool) {
+        let (n, overflow) = self.0.overflowing_abs();
+        (NonZero(n), overflow)
+    }
+    pub const fn saturating_abs(self) -> Self {
+        NonZero(self.0.saturating_abs())
+    }
+    pub const fn wrapping_abs(self) -> Self {
+        NonZero(self.0.wrapping_abs())
+    }
+    pub const fn checked_neg(self) -> Option<Self> {
+        match self.0.checked_neg() { Some(n) => Some(NonZero(n)), None => None }
+    }
+    pub const fn overflowing_neg(self) -> (Self, bool) {
+        let (n, overflow) = self.0.overflowing_neg();
+        (NonZero(n), overflow)
+    }
+    pub const fn saturating_neg(self) -> Self {
+        NonZero(self.0.saturating_neg())
+    }
+    pub const fn is_positive(self) -> bool {
+        self.0.is_positive()
+    }
+    pub const fn is_negative(self) -> bool {
+        self.0.is_negative()
     }
 }
 
@@ -21982,12 +22129,12 @@ impl From<NonZero<isize>> for isize {
 
 pub type NonZeroU8 = NonZero<u8>;
 impl NonZero<u8> {
+    pub const fn cast_signed(self) -> NonZero<i8> {
+        NonZero(self.0 as i8)
+    }
     pub const MIN: NonZeroU8 = NonZero(1);
     pub const MAX: NonZeroU8 = NonZero(u8::MAX);
     pub const BITS: u32 = u8::BITS;
-    pub const fn new(n: u8) -> Option<NonZeroU8> {
-        if n == 0 { None } else { Some(NonZero(n)) }
-    }
     pub const fn ilog2(self) -> u32 {
         self.0.ilog2()
     }
@@ -22001,12 +22148,12 @@ impl NonZero<u8> {
 
 pub type NonZeroU16 = NonZero<u16>;
 impl NonZero<u16> {
+    pub const fn cast_signed(self) -> NonZero<i16> {
+        NonZero(self.0 as i16)
+    }
     pub const MIN: NonZeroU16 = NonZero(1);
     pub const MAX: NonZeroU16 = NonZero(u16::MAX);
     pub const BITS: u32 = u16::BITS;
-    pub const fn new(n: u16) -> Option<NonZeroU16> {
-        if n == 0 { None } else { Some(NonZero(n)) }
-    }
     pub const fn ilog2(self) -> u32 {
         self.0.ilog2()
     }
@@ -22020,12 +22167,12 @@ impl NonZero<u16> {
 
 pub type NonZeroU32 = NonZero<u32>;
 impl NonZero<u32> {
+    pub const fn cast_signed(self) -> NonZero<i32> {
+        NonZero(self.0 as i32)
+    }
     pub const MIN: NonZeroU32 = NonZero(1);
     pub const MAX: NonZeroU32 = NonZero(u32::MAX);
     pub const BITS: u32 = u32::BITS;
-    pub const fn new(n: u32) -> Option<NonZeroU32> {
-        if n == 0 { None } else { Some(NonZero(n)) }
-    }
     pub const fn ilog2(self) -> u32 {
         self.0.ilog2()
     }
@@ -22039,12 +22186,12 @@ impl NonZero<u32> {
 
 pub type NonZeroU64 = NonZero<u64>;
 impl NonZero<u64> {
+    pub const fn cast_signed(self) -> NonZero<i64> {
+        NonZero(self.0 as i64)
+    }
     pub const MIN: NonZeroU64 = NonZero(1);
     pub const MAX: NonZeroU64 = NonZero(u64::MAX);
     pub const BITS: u32 = u64::BITS;
-    pub const fn new(n: u64) -> Option<NonZeroU64> {
-        if n == 0 { None } else { Some(NonZero(n)) }
-    }
     pub const fn ilog2(self) -> u32 {
         self.0.ilog2()
     }
@@ -22058,12 +22205,12 @@ impl NonZero<u64> {
 
 pub type NonZeroU128 = NonZero<u128>;
 impl NonZero<u128> {
+    pub const fn cast_signed(self) -> NonZero<i128> {
+        NonZero(self.0 as i128)
+    }
     pub const MIN: NonZeroU128 = NonZero(1);
     pub const MAX: NonZeroU128 = NonZero(u128::MAX);
     pub const BITS: u32 = u128::BITS;
-    pub const fn new(n: u128) -> Option<NonZeroU128> {
-        if n == 0 { None } else { Some(NonZero(n)) }
-    }
     pub const fn ilog2(self) -> u32 {
         self.0.ilog2()
     }
@@ -22090,12 +22237,12 @@ impl From<NonZero<u16>> for NonZero<usize> {
 }
 
 impl NonZero<usize> {
+    pub const fn cast_signed(self) -> NonZero<isize> {
+        NonZero(self.0 as isize)
+    }
     pub const MIN: NonZeroUsize = NonZero(1);
     pub const MAX: NonZeroUsize = NonZero(usize::MAX);
     pub const BITS: u32 = usize::BITS;
-    pub const fn new(n: usize) -> Option<NonZeroUsize> {
-        if n == 0 { None } else { Some(NonZero(n)) }
-    }
     pub const fn ilog2(self) -> u32 {
         self.0.ilog2()
     }
@@ -22109,12 +22256,15 @@ impl NonZero<usize> {
 
 pub type NonZeroI8 = NonZero<i8>;
 impl NonZero<i8> {
+    pub const fn cast_unsigned(self) -> NonZero<u8> {
+        NonZero(self.0 as u8)
+    }
+    pub const fn unsigned_abs(self) -> NonZero<u8> {
+        NonZero(self.0.unsigned_abs())
+    }
     pub const MIN: NonZeroI8 = NonZero(i8::MIN);
     pub const MAX: NonZeroI8 = NonZero(i8::MAX);
     pub const BITS: u32 = i8::BITS;
-    pub const fn new(n: i8) -> Option<NonZeroI8> {
-        if n == 0 { None } else { Some(NonZero(n)) }
-    }
     pub const fn leading_zeros(self) -> u32 {
         self.0.leading_zeros()
     }
@@ -22128,12 +22278,15 @@ impl NonZero<i8> {
 
 pub type NonZeroI16 = NonZero<i16>;
 impl NonZero<i16> {
+    pub const fn cast_unsigned(self) -> NonZero<u16> {
+        NonZero(self.0 as u16)
+    }
+    pub const fn unsigned_abs(self) -> NonZero<u16> {
+        NonZero(self.0.unsigned_abs())
+    }
     pub const MIN: NonZeroI16 = NonZero(i16::MIN);
     pub const MAX: NonZeroI16 = NonZero(i16::MAX);
     pub const BITS: u32 = i16::BITS;
-    pub const fn new(n: i16) -> Option<NonZeroI16> {
-        if n == 0 { None } else { Some(NonZero(n)) }
-    }
     pub const fn leading_zeros(self) -> u32 {
         self.0.leading_zeros()
     }
@@ -22147,12 +22300,15 @@ impl NonZero<i16> {
 
 pub type NonZeroI32 = NonZero<i32>;
 impl NonZero<i32> {
+    pub const fn cast_unsigned(self) -> NonZero<u32> {
+        NonZero(self.0 as u32)
+    }
+    pub const fn unsigned_abs(self) -> NonZero<u32> {
+        NonZero(self.0.unsigned_abs())
+    }
     pub const MIN: NonZeroI32 = NonZero(i32::MIN);
     pub const MAX: NonZeroI32 = NonZero(i32::MAX);
     pub const BITS: u32 = i32::BITS;
-    pub const fn new(n: i32) -> Option<NonZeroI32> {
-        if n == 0 { None } else { Some(NonZero(n)) }
-    }
     pub const fn leading_zeros(self) -> u32 {
         self.0.leading_zeros()
     }
@@ -22166,12 +22322,15 @@ impl NonZero<i32> {
 
 pub type NonZeroI64 = NonZero<i64>;
 impl NonZero<i64> {
+    pub const fn cast_unsigned(self) -> NonZero<u64> {
+        NonZero(self.0 as u64)
+    }
+    pub const fn unsigned_abs(self) -> NonZero<u64> {
+        NonZero(self.0.unsigned_abs())
+    }
     pub const MIN: NonZeroI64 = NonZero(i64::MIN);
     pub const MAX: NonZeroI64 = NonZero(i64::MAX);
     pub const BITS: u32 = i64::BITS;
-    pub const fn new(n: i64) -> Option<NonZeroI64> {
-        if n == 0 { None } else { Some(NonZero(n)) }
-    }
     pub const fn leading_zeros(self) -> u32 {
         self.0.leading_zeros()
     }
@@ -22185,12 +22344,15 @@ impl NonZero<i64> {
 
 pub type NonZeroI128 = NonZero<i128>;
 impl NonZero<i128> {
+    pub const fn cast_unsigned(self) -> NonZero<u128> {
+        NonZero(self.0 as u128)
+    }
+    pub const fn unsigned_abs(self) -> NonZero<u128> {
+        NonZero(self.0.unsigned_abs())
+    }
     pub const MIN: NonZeroI128 = NonZero(i128::MIN);
     pub const MAX: NonZeroI128 = NonZero(i128::MAX);
     pub const BITS: u32 = i128::BITS;
-    pub const fn new(n: i128) -> Option<NonZeroI128> {
-        if n == 0 { None } else { Some(NonZero(n)) }
-    }
     pub const fn leading_zeros(self) -> u32 {
         self.0.leading_zeros()
     }
@@ -22204,12 +22366,15 @@ impl NonZero<i128> {
 
 pub type NonZeroIsize = NonZero<isize>;
 impl NonZero<isize> {
+    pub const fn cast_unsigned(self) -> NonZero<usize> {
+        NonZero(self.0 as usize)
+    }
+    pub const fn unsigned_abs(self) -> NonZero<usize> {
+        NonZero(self.0.unsigned_abs())
+    }
     pub const MIN: NonZeroIsize = NonZero(isize::MIN);
     pub const MAX: NonZeroIsize = NonZero(isize::MAX);
     pub const BITS: u32 = isize::BITS;
-    pub const fn new(n: isize) -> Option<NonZeroIsize> {
-        if n == 0 { None } else { Some(NonZero(n)) }
-    }
     pub const fn leading_zeros(self) -> u32 {
         self.0.leading_zeros()
     }

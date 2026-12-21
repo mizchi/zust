@@ -446,7 +446,7 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
         env: vec![],
         native_archives: vec![],
         proc_macro: None,
-        proc_macro_key: None,
+        proc_macro_key: None, derive_helpers: vec![],
         shared: false,
         cap_lints: false,
         test: false,
@@ -735,7 +735,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             env: vec![],
             native_archives: vec![],
             proc_macro: None,
-            proc_macro_key: None,
+            proc_macro_key: None, derive_helpers: vec![],
             shared: false,
             cap_lints: false,
             test: false,
@@ -801,6 +801,13 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 },
                 None => None,
             };
+            // ListMacros reports derives and attributes, but omits the
+            // helper attributes that must stay inert in the derive input.
+            let derive_helpers = if artifact.is_some() && src.contains("attributes") {
+                let cfg = zust_core::cfg::CfgSet { features: r.nodes[&pn].features.iter().cloned().collect(), debug_assertions: !o.release, ..Default::default() };
+                let stripped = zust_core::cfg::strip(&src, &cfg);
+                proc_macro_stub::macros_of(stripped.as_deref().unwrap_or(&src)).helpers
+            } else { vec![] };
             let mut stub_macros = None;
             let text = match &artifact {
                 Some(Artifact::Dylib(_)) => format!("// (zago: `{}` is a proc-macro crate: rustc builds it, the toolchain's proc-macro server runs its macros)\n", pk.name),
@@ -848,6 +855,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 native_archives: vec![],
                 proc_macro: artifact,
                 proc_macro_key,
+                derive_helpers,
                 shared: false,
                 cap_lints: false,
                 test: false,
@@ -890,7 +898,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             env,
             native_archives: bs_out.get(&n).map_or_else(Vec::new, |output| output.native_archives(&pk.m.dir)),
             proc_macro: None,
-            proc_macro_key: None,
+            proc_macro_key: None, derive_helpers: vec![],
             // (a registry package's sources do not change: its crate may come from the store shared by projects)
             shared: pk.source.is_some(),
             // (and its lints fail nothing, as cargo's `--cap-lints allow` for a package that is not a path one)
@@ -957,7 +965,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 native_archives: bs_out.get(&n).filter(|_| pk.m.lib.is_none())
                     .map_or_else(Vec::new, |output| output.native_archives(&pk.m.dir)),
                 proc_macro: None,
-                proc_macro_key: None,
+                proc_macro_key: None, derive_helpers: vec![],
                 shared: false,
                 cap_lints: pk.source.is_some(),
                 test: false,
@@ -1059,7 +1067,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                     native_archives: bs_out.get(&n).filter(|_| !with_lib)
                         .map_or_else(Vec::new, |output| output.native_archives(&pk.m.dir)),
                     proc_macro: None,
-                    proc_macro_key: None,
+                    proc_macro_key: None, derive_helpers: vec![],
                     shared: false,
                     cap_lints: pk.source.is_some(),
                     test: t.harness,

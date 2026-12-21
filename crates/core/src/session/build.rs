@@ -2117,6 +2117,8 @@ pub struct CrateSpec {
     /// (a proc-macro crate) what its dylib was built from (zago: the hash it names it by), in the fingerprints in place
     /// of the dylib's path and time, which name the project
     pub proc_macro_key: Option<String>,
+    /// (derive, inert attribute) pairs declared by this proc-macro crate.
+    pub derive_helpers: Vec<(String, String)>,
     /// the crate's sources do not change (a registry package): its outputs may go to the store of outputs shared by
     /// projects (Options::store) and come from it
     pub shared: bool,
@@ -2256,7 +2258,7 @@ pub fn read_workspace(path: &std::path::Path) -> R<Vec<CrateSpec>> {
                 .collect(),
             env: w[3..].iter().filter_map(|s| s.strip_prefix("env=")).filter_map(|s| s.split_once('=')).map(|(k, v)| (ws_unescape(k), ws_unescape(v))).collect(),
             proc_macro,
-            proc_macro_key: None,
+            proc_macro_key: None, derive_helpers: vec![],
             shared: false,
             cap_lints: w[3..].contains(&"cap-lints=allow"),
             test: w[3..].contains(&"test=true"),
@@ -3648,6 +3650,9 @@ fn add_crate_cfg(h: &mut KeyHasher, c: &CrateSpec, opts: &Options, paths: bool) 
     }
     // (and the names it gives its dependencies: its paths, and its dependents' through its items, mean other crates)
     h.add(&c.aliases);
+    if !c.derive_helpers.is_empty() {
+        h.add(&c.derive_helpers);
+    }
     // (a proc macro's dylib: what it was built from, or its path and time, also when it is rebuilt in place)
     if let Some(k) = c.proc_macro.as_ref().and(c.proc_macro_key.as_ref()) {
         h.add(k);
@@ -5132,7 +5137,10 @@ impl Session {
                     }
                     if let Some(p) = &crates[j].proc_macro {
                         match pm_workers.load(&crates[j].name, p, self.opts.time) {
-                            Ok(l) => pms.push(l),
+                            Ok(mut l) => {
+                                l.derive_helpers.clone_from(&crates[j].derive_helpers);
+                                pms.push(l);
+                            }
                             Err(e) => {
                                 pm_err = Some(format!("the proc-macro crate `{}`: {e}", crates[j].name));
                                 break;
