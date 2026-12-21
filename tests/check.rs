@@ -14176,3 +14176,29 @@ fn pattern_type_context_and_range_endpoint_lints() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn lexical_scopes_and_macro_generated_module_roots() {
+    let check = |src: &str| Session::new(Options { edition: 2018, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("fn f<T>() {\nuse T as _; } fn main() {}", "imports cannot refer"),
+        ("struct S; impl S { fn f(self) {\nlet self = S; } } fn main() {}", "found local variable"),
+        ("fn f() { 'outside: loop { fn g() { loop {\nbreak 'outside; } } } } fn main() {}", "unreachable label"),
+        ("fn f() { fn outer() {} mod m { fn inner() {\nouter(); } } } fn main() {}", "cannot find function"),
+        ("fn main() { const {\n#![path = absent!()] } }", "cannot find macro"),
+        ("\nuse std::absent::{a,b}; fn main() {}", "unresolved import"),
+        ("macro_rules! m { () => { mod std { pub struct io; } } }\nuse std::io;\nm!(); fn main() {}", "ambiguous"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "use std::io; mod std { pub struct io; } fn main() {}",
+        "fn f() { fn g() {} mod m { fn h() {} } g() } fn main() {}",
+        "fn main() { 'outer: loop { loop { break 'outer; } } }",
+        "use std::collections::{BTreeMap,HashSet}; fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}

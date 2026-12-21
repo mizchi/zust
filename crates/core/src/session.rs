@@ -4423,6 +4423,11 @@ impl Session {
         }
         let scope_source = self.sel.prep.module_scope_source.as_ref();
         let expanded_scopes = scope_source.map(|scope| &scope.source[..own_source(&scope.source)]);
+        if self.ctx.map.inputs.is_empty() && let Some(expanded) = expanded_scopes
+            && let Some(err) = written_syntax::expanded_module_error(own, expanded, self.edition())
+        {
+            return Err(err);
+        }
         if scoped_io_methods || (has_mod_word || own_lines != 0) && src0.contains("trait") {
             prog.own_src = own.to_string();
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
@@ -20380,6 +20385,20 @@ fn unstable_std_use(src: &str, text: &str, rest: &str, line: usize) -> Option<St
         let std = p.strip_prefix("core::").map(|r| format!("std::{r}")).unwrap_or_else(|| p.to_string());
         if found.is_some() {
             return;
+        }
+        if let Some((module, _)) = p.strip_prefix("std::").and_then(|p| p.split_once("::"))
+            && module.starts_with(|c: char| c.is_ascii_lowercase())
+            && module.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') && Ty::prim(module).is_none()
+            && !matches!(module, "prelude" | "rt" | "any" | "array" | "async_iter" | "cell" | "char" | "clone" | "cmp" | "convert"
+                | "default" | "field" | "future" | "hint" | "intrinsics" | "iter" | "marker" | "mem" | "ops" | "option" | "pin" | "ptr"
+                | "range" | "result" | "unsafe_binder" | "borrow" | "boxed" | "fmt" | "rc" | "slice" | "str" | "string" | "vec"
+                | "f128" | "f16" | "thread" | "ascii" | "backtrace" | "bstr" | "collections" | "env" | "error" | "ffi" | "fs"
+                | "hash" | "io" | "net" | "num" | "os" | "panic" | "pat" | "path" | "process" | "random" | "sync" | "time"
+                | "view" | "simd" | "autodiff" | "offload" | "task" | "arch" | "alloc" | "primitive" | "assert_matches"
+                | "lazy" | "stream" | "macros" | "reflect")
+            && !src.contains("mod std") && !src.contains("as std")
+        {
+            missing.get_or_insert_with(|| (col(at), format!("std::{module}")));
         }
         if let Some(name) = std.strip_prefix("std::time::") {
             // Standard items are renamed during prelude selection if the user shadows their names.
