@@ -14027,3 +14027,29 @@ fn check_uninstantiated_generic_declarations_and_receiver_limits() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn constant_pointer_validation_follows_addresses_through_expressions() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("const fn invalid(x: i32) -> &'static i32 { unsafe { std::mem::transmute(&x) } }\nconst X: i32 = *invalid(1); fn main() {}", "dangling"),
+        ("use std::ptr::NonNull; const P: NonNull<u8> = NonNull::dangling();\nconst _: () = assert!(1 == *unsafe { P.as_ref() }); fn main() {}", "dangling"),
+        ("const fn read(p: *const bool) { unsafe { let _b = *p as u8; } }\nconst _: () = { let n = 2u8; read(&n as *const u8 as *const bool); }; fn main() {}", "invalid 8-bit"),
+        ("const _: () = { let x = 0i32; let p = &x as *const i32;\nassert!(!p.wrapping_sub(7).is_null()); }; fn main() {}", "null-ness"),
+        ("use std::cell::Cell;\nconst P: *mut i32 = Cell::new(2).as_ptr(); fn main() {}", "dangling"),
+        ("trait T {}\nconst R: &dyn T = unsafe { std::mem::transmute((&1u8, &[0usize, 1, 2])) }; fn main() {}", "vtable"),
+        ("const _: () = { let x = [1u32,2]; let raw = std::ptr::slice_from_raw_parts(x.as_ptr(), usize::MAX);\nunsafe { let _x = (*raw)[usize::MAX - 1]; } }; fn main() {}", "overflow"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "const _: () = { let x = 0i32; let p = &x as *const i32; assert!(!p.wrapping_byte_add(17).is_null()); }; fn main() {}",
+        "const fn read(p: *const bool) { unsafe { let _b = *p as u8; } } const _: () = { let n = 1u8; read(&n as *const u8 as *const bool); }; fn main() {}",
+        "const _: () = { let x = 1u8; let p = &x as *const u8; let q = p.wrapping_add(2).wrapping_sub(2); let v = unsafe { *q }; }; fn main() {}",
+        "const _: () = { if false { let n = 2u8; let b = unsafe { *(&n as *const u8 as *const bool) }; } }; fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}

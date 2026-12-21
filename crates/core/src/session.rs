@@ -27803,7 +27803,7 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
             errors.push(error);
             continue;
         }
-        if ["as_ptr", "as_mut_ptr", "offset", "read", "as *", "as char", ". len"].iter().any(|word| c.expr.contains(word))
+        if ["as_ptr", "as_mut_ptr", "offset", "read", "as *", "as char", ". len", "is_null", "as_ref", "slice_from_raw_parts", "*"].iter().any(|word| c.expr.contains(word))
             && let Some(error) = const_initializer_diagnostic(a, src, c, |expr| crate::const_pointer::invalid_access(&a.prog, expr))
         {
             if !errors.contains(&error) { errors.push(error); }
@@ -28042,7 +28042,7 @@ fn const_borrow_error(a: &Analysis, src: &str, c: &crate::program::ConstDef) -> 
         return Some(error);
     }
     if !matches!(c.ty, Ty::Ref(..) | Ty::Ptr(..) | Ty::Array(..) | Ty::Struct(_))
-        || !(c.expr.contains('&') || c.expr.contains("addr_of"))
+        || !(c.expr.contains('&') || c.expr.contains("addr_of") || c.expr.contains("as_ptr"))
     {
         return None;
     }
@@ -28341,6 +28341,18 @@ fn const_value_check(prog: &Program, e: &crate::parse::Expr, ty: Ty, mode: Const
             return escaped_const_reference(prog, value, *pointee, *mutable, mutable_static, &[]);
         }
         if matches!(ty, Ty::Ptr(..)) {
+            // A pointer extracted from a temporary cell cannot outlive
+            // its allocation. A named static cell is valid storage.
+            if let Expr::MethodCall(receiver, method, _, args, span) = e
+                && method == "as_ptr" && args.is_empty()
+                && let Expr::Call(callee, _) = crate::acg::strip_paren(receiver)
+                && let Expr::Path(None, path) = &**callee
+                && matches!(path.segs.as_slice(), [.., owner, ctor] if owner.name == "Cell" && ctor.name == "new")
+                && let Some(&id) = prog.struct_index.get("Cell")
+                && prog.struct_item.get(id as usize).is_some_and(|&item| item >= prog.prelude_from)
+            {
+                return Some(format!("{}:{}: encountered dangling pointer to a temporary cell in final value (E0080)", span.at.line, span.at.col + 1));
+            }
             let macro_place;
             let place = match e {
                 Expr::RawRef(_, value) => Some(value.as_ref()),
