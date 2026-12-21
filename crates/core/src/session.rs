@@ -27826,6 +27826,20 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
             if !errors.contains(&error) { errors.push(error); }
             continue;
         }
+        if c.expr.contains("'static") && c.expr.contains("String") && !a.prog.const_trait_impl
+            && let Some(error) = const_initializer_diagnostic(a, src, c, |expr| {
+                use crate::parse::{Expr, Stmt, Ty};
+                let (Expr::Block(_, _, b) | Expr::Const(b)) = crate::acg::strip_paren(expr) else { return None };
+                b.stmts.iter().find_map(|st| {
+                    let Stmt::Let(_, Some(Ty::Ref(Some(lt), _, _)), Some(init), _, pos) = st else { return None };
+                    (lt == "'static" && crate::program::borrows_new_string(&a.prog, init)).then(||
+                        format!("{}:{}: destructor of `String` cannot be evaluated at compile-time (E0493)", pos.line, pos.col + 1))
+                })
+            })
+        {
+            errors.push(error);
+            continue;
+        }
         if a.prog.has_drop && !a.prog.const_trait_impl && c.expr.contains('.') && c.expr.contains(',')
             && let Some(error) = const_initializer_diagnostic(a, src, c, |expr| const_tuple_drop_error(&a.prog, expr))
         {
@@ -27925,95 +27939,6 @@ fn const_referent<'a>(prog: &'a Program, value: &crate::parse::Expr) -> ConstRef
     }
 }
 
-/// True when every value of this type contains interior-mutable storage at this place.
-/// Variant selection and indirection are separate from the storage being borrowed.
-fn const_contains_cell(prog: &Program, ty: Ty, depth: u8) -> bool {
-    if depth >= 16 {
-        return false;
-    }
-    match ty {
-        Ty::Array(element, n) if n != 0 => const_contains_cell(prog, *element, depth + 1),
-        Ty::Struct(id) => {
-            let base = prog.base_of(id) as usize;
-            let name = &prog.structs[base].name;
-            if prog.struct_item.get(base).is_some_and(|&item| item >= prog.prelude_from)
-                && matches!(crate::prelude::unrenamed(name), "UnsafeCell" | "Cell" | "RefCell" | "AtomicBool" | "AtomicPtr" | "AtomicUsize" | "AtomicIsize"
-                    | "AtomicU8" | "AtomicI8" | "AtomicU16" | "AtomicI16" | "AtomicU32" | "AtomicI32" | "AtomicU64" | "AtomicI64" | "AtomicU128" | "AtomicI128")
-            {
-                return true;
-            }
-            let def = &prog.structs[id as usize];
-            !def.is_enum && !prog.unions.contains(name)
-                && def.fields.iter().any(|&(_, field, _)| const_contains_cell(prog, field, depth + 1))
-        }
-        _ => false,
-    }
-}
-
-/// Borrow qualification is conservative over the assignments to a local. A
-/// later assignment of a fieldless variant does not unqualify the earlier
-/// payload. Inspect only the borrowed projection, not unrelated tuple fields.
-fn const_variant_cell(prog: &Program, value: &crate::parse::Expr, ty: Ty, prefix: &[crate::parse::Stmt]) -> bool {
-    use crate::acg::strip_paren;
-    use crate::parse::{Expr, Pat, Stmt};
-    use crate::program::PPath;
-    let Ty::Struct(id) = ty else { return false };
-    let def = &prog.structs[id as usize];
-    if !def.is_enum { return false; }
-    let payload = |e: &Expr| {
-        let p = match strip_paren(e) {
-            Expr::Call(f, _) => match strip_paren(f) {
-                Expr::Path(None, p) => p,
-                _ => return false,
-            },
-            Expr::Struct(p, ..) => p,
-            _ => return false,
-        };
-        prog.variant_by_p(&PPath::of(p), None).is_some_and(|(base, v)| {
-            prog.base_of(base) == prog.base_of(id)
-                && def.variants[v].fields.iter().any(|&(_, field, _)| const_contains_cell(prog, field, 0))
-        })
-    };
-    let value = match strip_paren(value) {
-        Expr::Block(None, _, b) if let [Stmt::Expr(x, false)] = b.stmts.as_slice() => strip_paren(x),
-        x => x,
-    };
-    if payload(value) { return true; }
-    let projection = |e: &Expr| match strip_paren(e) {
-        Expr::Field(_, field, _) => field.parse::<usize>().ok(),
-        _ => None,
-    };
-    fn local(e: &Expr) -> Option<&str> {
-        let base = match strip_paren(e) {
-            Expr::Field(base, field, _) if field.parse::<usize>().is_ok() => strip_paren(base),
-            x => x,
-        };
-        match base {
-            Expr::Path(None, p) if !p.global && p.segs.len() == 1 => Some(&p.segs[0].name),
-            _ => None,
-        }
-    }
-    let Some(name) = local(value) else { return false };
-    let field = projection(value);
-    let assigned = |init: &Expr| match (field, strip_paren(init)) {
-        (Some(i), Expr::Tuple(xs)) => xs.get(i).is_some_and(payload),
-        (None, x) => payload(x),
-        _ => false,
-    };
-    for stmt in prefix.iter().rev() {
-        match stmt {
-            Stmt::Let(Pat::Ident(false, _, n, None), _, init, ..) if n == name => return init.as_ref().is_some_and(assigned),
-            Stmt::Expr(Expr::Assign(lhs, rhs, _), _) if local(lhs) == Some(name) => {
-                if (projection(lhs) == field && payload(rhs)) || (projection(lhs).is_none() && assigned(rhs)) {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
 fn escaped_const_reference(
     prog: &Program, value: &crate::parse::Expr, pointee: Ty, mutable: bool, mutable_static: bool,
     prefix: &[crate::parse::Stmt],
@@ -28025,7 +27950,7 @@ fn escaped_const_reference(
         ConstReferent::Temporary if mutable && !mutable_static => {
             "mutable borrows of temporaries that have their lifetime extended until the end of the program are not allowed (E0764)".to_owned()
         }
-        ConstReferent::Temporary if !mutable && (const_contains_cell(prog, pointee, 0) || const_variant_cell(prog, value, pointee, prefix)) => {
+        ConstReferent::Temporary if !mutable && (crate::program::const_contains_cell(prog, pointee, 0, false) || crate::program::const_variant_cell(prog, value, pointee, prefix)) => {
             "interior mutable shared borrows of temporaries that have their lifetime extended until the end of the program are not allowed (E0492)".to_owned()
         }
         _ => return None,

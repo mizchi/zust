@@ -14081,3 +14081,25 @@ fn entry_imports_and_signature_names_follow_their_namespaces() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn static_let_promotion_tracks_the_borrowed_place_across_branches() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("use std::cell::Cell; const A: Option<Cell<u8>> = { let mut x = None; if false { x = Some(Cell::new(1)); } x };\nfn main() { let _: &'static _ = &A; }", "temporary value"),
+        ("use std::cell::Cell; use std::mem::ManuallyDrop; union U { x: u8, y: ManuallyDrop<Cell<u8>> } const A: U = U { x: 0 };\nfn main() { let _: &'static _ = &A; }", "temporary value"),
+        ("const C: () = {\nlet _: &'static _ = &String::new(); }; fn main() {}", "destructor"),
+        ("fn main() {\nlet _: &'static _ = &String::new(); }", "temporary value"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "use std::cell::Cell; const A: Option<Cell<u8>> = { let x = None; x }; fn main() { let _: &'static _ = &A; }",
+        "use std::cell::Cell; const A: Option<Cell<u8>> = { let x = None; let y = Some(Cell::new(0)); x }; fn main() { let _: &'static _ = &A; }",
+        "fn main() { let s = &String::new(); let _ = s.len(); }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
