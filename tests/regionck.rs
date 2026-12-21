@@ -25348,3 +25348,39 @@ fn part248_std_projections_and_slice_bounds() {
         ("fn largest(b: impl AsRef<[u8]>) -> u8 { b.as_ref().iter().copied().max().unwrap_or(0) }\nfn f() -> u8 {\n    largest(vec![1, 300])\n}\n", Some((3, "literal out of range for `u8`")), Some((3, "literal out of range for `u8`"))),
     ]);
 }
+
+#[test]
+fn part249_iterator_items_in_generic_code() {
+    // (an `I::Item` that a generic fn takes from its iterator, `I: Iterator` called with a `slice::Iter<i32>`: its
+    // `a.clone()` is `<I::Item as Clone>::clone`, the `&i32` itself, not the i32 behind it, as rustc 1.97 in both
+    // editions; and the items of `i.by_ref()` borrow nothing from i)
+    part118_cases(&[
+        // (m1: an item of `next().unwrap()` and of `next().expect(..)`)
+        ("fn first<I: Iterator>(mut i: I) -> Vec<I::Item> where I::Item: Clone { let a = i.next().unwrap(); let b = i.next().expect(\"b\"); let mut o = Vec::new(); o.push(a.clone()); o.push(b.clone()); o }\nfn f() -> usize { let v = [1, 2]; let r: Vec<&i32> = first(v.iter()); r.len() }\n", None, None),
+        // (m2: a `for` over the iterator, through `skip` and `enumerate`)
+        ("fn every<I: Iterator>(i: I) -> Vec<(usize, I::Item)> where I::Item: Clone { let mut o = Vec::new(); for (k, a) in i.skip(1).enumerate() { o.push((k, a.clone())); } o }\nfn f() -> usize { let v = [1, 2, 3]; let r: Vec<(usize, &i32)> = every(v.iter()); r.len() }\n", None, None),
+        // (m3: a `while let Some(a) = i.next()`)
+        ("fn drained<I: Iterator>(mut i: I) -> Vec<I::Item> where I::Item: Clone { let mut o = Vec::new(); while let Some(a) = i.next() { o.push(a.clone()); } o }\nfn f() -> usize { let v = [1, 2]; let r: Vec<&i32> = drained(v.iter()); r.len() }\n", None, None),
+        // (m4: the items of `i.by_ref().take(2)`, kept after the loop while i is used again)
+        ("fn split<I: Iterator>(mut i: I) -> Vec<I::Item> { let mut o = Vec::new(); for a in i.by_ref().take(2) { o.push(a); } for a in &mut i { o.push(a); } o }\nfn f() -> usize { let v = [1, 2, 3]; split(v.iter()).len() }\n", None, None),
+        // (m6: an item of `let Some(a) = i.next() else`, of `if let`, of `unwrap_or`, and of a `let mut it =
+        // i.peekable()` and its `while let`)
+        ("fn pairs<I: Iterator>(mut i: I) -> Vec<(I::Item, I::Item)> where I::Item: Clone { let mut o = Vec::new(); let Some(p) = i.next() else { return o }; if let Some(q) = i.next() { o.push((p.clone(), q.clone())); } o }\nfn firsts<I: Iterator>(i: I, d: I::Item) -> Vec<I::Item> where I::Item: Clone { let mut it = i.peekable(); let mut o = Vec::new(); while let Some(a) = it.next() { o.push(a.clone()); } o.push(it.next().unwrap_or(d.clone())); o }\nfn f() -> usize { let v = [1, 2]; let z = 0; let p: Vec<(&i32, &i32)> = pairs(v.iter()); let q: Vec<&i32> = firsts(v.iter(), &z); p.len() + q.len() }\n", None, None),
+        // (m7: a T of `I: Iterator<Item = T>`, whose own bounds choose `a.clone()`)
+        ("fn longest<I: Iterator<Item = J>, J: Clone + AsRef<str>>(i: I) -> Option<J> { let mut best: Option<J> = None; for a in i { if best.as_ref().is_none_or(|b| a.as_ref().len() > b.as_ref().len()) { best = Some(a.clone()); } } best }\nfn f() -> usize { let w = [String::from(\"ab\")]; let m: Option<&String> = longest(w.iter()); m.map_or(0, |s| s.len()) }\n", None, None),
+        // (m5: but the `&mut` of `i.by_ref()` itself is still a borrow of i, rustc's E0499)
+        ("fn both<I: Iterator>(mut i: I) -> Option<I::Item> {\n    let r = i.by_ref();\n    let x = i.next();\n    r.next();\n    x\n}\nfn f() -> usize { let v = [1, 2]; both(v.iter()).map_or(0, |x| *x as usize) }\n", Some((3, "mutably borrowed")), Some((3, "mutably borrowed"))),
+        // (m8: the same for an iterator of a Vec, its items kept while it is collected; m9: but a `&mut` item still
+        // borrows the Vec, rustc's E0499 at its push)
+        ("fn f() -> usize { let v = vec![1, 2, 3]; let mut it = v.iter(); let mut out = Vec::new(); for x in it.by_ref().take(2) { out.push(x); } let rest: Vec<&i32> = it.collect(); out.len() + rest.len() }\n", None, None),
+        ("fn f() -> usize {\n    let mut v = vec![1, 2, 3];\n    let mut it = v.iter_mut();\n    let mut out = Vec::new();\n    for x in it.by_ref().take(1) { out.push(x); }\n    v.push(4);\n    out.len()\n}\n", Some((6, "mutably borrowed")), Some((6, "mutably borrowed"))),
+        // (m11: the iterator rebound by its own adapter, `let mut i = i.peekable();`, and a payload that shadows it:
+        // the item is found before the new binding)
+        ("fn h<I: Iterator>(i: I) -> usize where I::Item: Clone { let mut i = i.peekable(); let a = i.next().unwrap(); let v = vec![a.clone(), a]; v.len() }\nfn g<I: Iterator>(i: I) -> Vec<I::Item> where I::Item: Clone { let mut i = i.skip(0); let mut o = Vec::new(); while let Some(a) = i.next() { o.push(a.clone()); } o }\nfn k<I: Iterator<Item = J>, J: Iterator>(mut i: I) -> Vec<J::Item> where J::Item: Clone { let mut o = Vec::new(); while let Some(mut i) = i.next() { if let Some(a) = i.next() { o.push(a.clone()); } } o }\nfn f() -> usize { let v = [1, 2]; let w = [[3, 4]]; let r: Vec<&i32> = g(v.iter()); let s: Vec<&i32> = k(w.iter().map(|x| x.iter())); h(v.iter()) + r.len() + s.len() }\n", None, None),
+        // (m12: but the item of `once(&mut it)` is the `&mut it` itself, which out keeps: rustc's E0505 at the drop, at
+        // its line and column)
+        ("fn f() -> usize {\n    let v = vec![1, 2];\n    let mut it = v.iter();\n    let mut out = Vec::new();\n    for r in std::iter::once(&mut it) { out.push(r); }\n    drop(it);\n    out[0].next().map_or(0, |x| *x)\n}\n", Some((6, "mutably borrowed")), Some((6, "mutably borrowed"))),
+        // (m10: part 248's review: `<T as ToOwned>::Owned` of std's sized Clone type, named with the trait, is T)
+        ("fn a(x: &u8) -> <u8 as ToOwned>::Owned { x.to_owned() }\nfn b(x: &String) -> <String as ToOwned>::Owned { x.to_owned() }\nfn c(x: &(u8, char)) -> <(u8, char) as ToOwned>::Owned { x.to_owned() }\nfn f() -> usize { a(&1) as usize + b(&String::new()).len() + c(&(2, 'c')).0 as usize }\n", None, None),
+    ]);
+}

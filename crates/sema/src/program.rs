@@ -21524,6 +21524,9 @@ impl Program {
                     let &base = self.struct_index.get("Vec")?;
                     return self.instantiate(base, vec![*element]).ok().map(Ty::Struct);
                 }
+                // (std's `impl<T: Clone> ToOwned for T`, as assoc_of0's: `<u8 as ToOwned>::Owned` is u8)
+                t if !matches!(t, Ty::Dyn(_) | Ty::Param(_) | Ty::Assoc(_)) && !self.has_param(t)
+                    && self.evaluate(t, "Clone") == Certainty::Yes => return Some(t),
                 _ => {}
             }
         }

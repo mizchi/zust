@@ -1243,7 +1243,8 @@ impl Cx<'_> {
                 self.explicit_traits.insert(call as *const Expr as usize, "Iterator".to_string());
             }
             let pat = Pat::TupleStruct(path_of("Some"), vec![(**fpat).clone()]);
-            let r = self.while_let_parts(&pat, call, fbody, "for", zip_sources);
+            let written_item = self.gen_iter_item(fexpr, 0);
+            let r = self.while_let_parts(&pat, call, fbody, "for", zip_sources, written_item);
             self.pop_scope();
             r?;
             return Ok((None, Ty::Unit));
@@ -1514,7 +1515,8 @@ impl Cx<'_> {
     }
 
     pub(crate) fn for_body(&mut self, f: &Expr, val: Option<Value>, vt: Ty, step: Block, exit: Block) -> R<()> {
-        let Expr::For(_, fpat, _, fbody) = f else { unreachable!() };
+        let Expr::For(_, fpat, fexpr, fbody) = f else { unreachable!() };
+        let written_item = self.gen_iter_item(fexpr, 0);
         // (what the pattern leaves of the item: dropped at the end of each pass, after the bindings)
         let (t_rest, bk_rest) = (self.temps.len(), self.bk.stmt_temps.len());
         self.scopes.push(vec![]);
@@ -1542,6 +1544,7 @@ impl Cx<'_> {
             self.bk_for_item_end(saved);
             self.bk.bind_srcs = srcs0;
             r?;
+            self.bind_written_item(fpat, written_item);
             self.for_item_rest(pv, ob, pv0);
         } else {
             let place = to_place(self, val, vt);
@@ -1555,6 +1558,7 @@ impl Cx<'_> {
             self.bk_for_item_end(saved);
             self.bk.bind_srcs = srcs0;
             r?;
+            self.bind_written_item(fpat, written_item);
             self.for_item_rest(place, ob, pv0);
             self.rg.pat = None;
         }

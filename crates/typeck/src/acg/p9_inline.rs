@@ -193,6 +193,7 @@ impl<'p> Cx<'p> {
         let s_bound_call = std::mem::take(&mut self.bound_call);
         let s_glets = std::mem::take(&mut self.gen_lets);
         let s_gpend = self.gen_pending.take();
+        let s_giter = (std::mem::take(&mut self.gen_iter_lets), self.gen_iter_pending.take());
         let s_cix = std::mem::take(&mut self.closure_ix);
         let s_hint = self.closure_hint.take();
         let s_seg = self.seg_self.take();
@@ -247,6 +248,7 @@ impl<'p> Cx<'p> {
         self.bound_call = s_bound_call;
         self.gen_lets = s_glets;
         self.gen_pending = s_gpend;
+        (self.gen_iter_lets, self.gen_iter_pending) = s_giter;
         self.closure_ix = s_cix;
         self.closure_hint = s_hint;
         self.seg_self = s_seg;

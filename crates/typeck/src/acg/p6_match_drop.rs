@@ -833,6 +833,7 @@ impl Cx<'_> {
         let pm = self.bk.pat_moves;
         self.bk_bind_begin();
         let pv0 = (self.pat_moved.len(), self.pat_vars.len());
+        let next_item = self.next_item(lpat, lexpr);
         let r = self.pat_bind(lpat, place, BindMode::Move);
         self.bk_bind_end();
         r?;
@@ -849,6 +850,8 @@ impl Cx<'_> {
             && let Some((_, location, _)) = self.scopes.last().and_then(|scope| scope.iter().find(|(bound, _, _)| bound == name))
         {
             self.gen_lets.push((*location, *payload));
+        } else {
+            self.bind_next_item(lpat, next_item);
         }
         if self.owned_binds > ob {
             self.rel_parts = self.pat_parts(place, pv0);
@@ -911,13 +914,52 @@ impl Cx<'_> {
             unreachable!()
         };
         self.presplit_loop(Some(e), body);
-        self.while_let_parts(pat, e, body, "while", None)
+        self.while_let_parts(pat, e, body, "while", None, None)
     }
 
     /// `while let pat = e { body }` (for ループのイテレータ版からも使う)
     /// (kind: the loop the source wrote, `while` or `for`, for E0571)
+    /// Record the written type of a loop's item (gen_iter_item's) for the binding of the pattern p that takes it, `a` of
+    /// `for a in i` or of `for (k, a) in i.enumerate()`, in the innermost scope
+    pub(crate) fn bind_written_item(&mut self, p: &Pat, written_item: Option<(Ty, bool)>) {
+        // (the innermost binding of the name: a pattern may shadow one of the same scope)
+        let Some((item, enumerated)) = written_item else { return };
+        let Some(Pat::Ident(false, _, name, None)) = (match (p, enumerated) {
+            (Pat::Tuple(parts), true) if parts.len() == 2 => Some(&parts[1]),
+            (p, false) => Some(p),
+            _ => None,
+        }) else { return };
+        if let Some(&(_, location, _)) = self.scopes.last().and_then(|scope| scope.iter().rev().find(|(bound, _, _)| bound == name)) {
+            self.gen_lets.push((location, item));
+        }
+    }
+
+    /// The item that the payload of `Some(a)` matched against `i.next()` takes (`if let`, `while let`, `let .. else`),
+    /// found before the pattern binds its names, which may shadow the iterator's (`while let Some(i) = i.next()`)
+    pub(crate) fn next_item(&self, p: &Pat, e: &Expr) -> Option<(Ty, bool)> {
+        if let Pat::TupleStruct(path, items) = p
+            && path.segs.last().is_some_and(|segment| segment.name == "Some")
+            && items.len() == 1
+            && let Some(iterator) = self.item_call(e)
+            && let Some(item @ (_, false)) = self.gen_iter_item(iterator, 0)
+        {
+            return Some(item);
+        }
+        None
+    }
+
+    /// Record next_item's item for the payload's binding, after the pattern bound it
+    pub(crate) fn bind_next_item(&mut self, p: &Pat, item: Option<(Ty, bool)>) {
+        if let Pat::TupleStruct(_, items) = p
+            && let [inner] = items.as_slice()
+        {
+            self.bind_written_item(inner, item);
+        }
+    }
+
     pub(crate) fn while_let_parts(
         &mut self, pat: &Pat, e: &Expr, body: &PBlock, kind: &'static str, fields: Option<Vec<Vec<borrowck::Src>>>,
+        written_item: Option<(Ty, bool)>,
     ) -> R<V> {
         let header = self.b.create_block();
         let exit = self.b.create_block();
@@ -950,9 +992,19 @@ impl Cx<'_> {
             self.bk.bind_fields = fields;
         }
         let pv0 = (self.pat_moved.len(), self.pat_vars.len());
+        // (the item as the generic body writes it, `I::Item` of `for a in i` (the loop's written_item) or of `while let
+        // Some(a) = i.next()` with `i: I` and `I: Iterator`: its bounds choose `a.clone()`, gen_ty)
+        let written_item = written_item.or_else(|| self.next_item(pat, e));
         let r = self.pat_bind(pat, place, BindMode::Move);
         self.bk_bind_end();
         r?;
+        if written_item.is_some()
+            && let Pat::TupleStruct(path, items) = pat
+            && path.segs.last().is_some_and(|segment| segment.name == "Some")
+            && let [inner] = items.as_slice()
+        {
+            self.bind_written_item(inner, written_item);
+        }
         if self.owned_binds > ob {
             self.rel_parts = self.pat_parts(place, pv0);
             let r = self.release_outer(e, sflag);
