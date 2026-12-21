@@ -13304,3 +13304,27 @@ fn unused_unsafe_distinguishes_empty_blocks_from_raw_reads() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn const_pointer_operations_retain_their_location_and_borrow_origin() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, message, line) in [
+        ("fn main() { let _ = [0; {\n(&0 as *const i32) as usize\n}]; }", "cannot be cast to integers", 2),
+        ("const C: bool = 0 as *const i32 == 0 as *const i32; fn main() {}", "cannot be reliably compared", 1),
+        ("const S: *const [u8] = 1usize as *const [i32; 0] as *const [u8]; fn main() {}", "thin pointer", 1),
+        ("static mut A: &[u32] = &[1];\nstatic B: [u32; 1] = [0; unsafe { A.len() }]; fn main() {}", "mutable global memory", 2),
+        ("const C: () = unsafe { let x = 0; let p = &x as *const i32 as *mut i32;\n*p = 3; }; fn main() {}", "immutable memory", 2),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(message)), "{src}: {ds:?}");
+    }
+    for src in [
+        "fn main() { let p = &1 as *const i32; let _ = p == p; let _ = p as usize; }",
+        "const S: *const [u8] = 1usize as *const [u8; 0] as *const [u8]; fn main() {}",
+        "const C: () = unsafe { let mut x = 0i32; let p = &mut x as *mut i32; *p = 1; }; fn main() {}",
+        "const C: () = unsafe { let x = 0; let p = &x as *const i32 as *mut i32; if false { *p = 3; } }; fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
