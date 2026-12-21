@@ -2340,7 +2340,14 @@ impl Cx<'_> {
             "panic" | "unreachable" | "todo" | "unimplemented" => {
                 if self.prog.panic_handler.is_none() {
                     // Message: a plain string as it is; with a format, formatted first; then panics through a prelude function
-                    let args = self.macro_args(p, g).unwrap_or_default();
+                    let args = self.macro_args(p, g)?;
+                    if name == "panic" && let [Expr::Call(f, inputs)] = args.as_slice()
+                        && inputs.is_empty() && let Expr::Path(None, path) = strip_paren(f)
+                        && matches!(path.segs.as_slice(), [.., tr, method] if tr.name == "Default" && tr.args.is_empty() && method.name == "default")
+                        && self.lookup("Default").is_none()
+                    {
+                        return err(path.pos, "type annotations needed for the panic payload (E0283)");
+                    }
                     let head = match name.as_str() {
                         "unreachable" => "internal error: entered unreachable code",
                         "todo" => "not yet implemented",

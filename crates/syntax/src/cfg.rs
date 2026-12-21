@@ -29,6 +29,8 @@ pub struct CfgSet {
     pub source_files: Option<Box<[(u32, String)]>>,
     /// The name of the crate containing built-in location macros.
     pub crate_name: Option<String>,
+    /// Explicit crate bindings stripped before expanding root item macros.
+    pub extern_bindings: Vec<String>,
     /// Built-in macros made public by dependencies.
     pub builtin_reexports: Vec<(Vec<String>, crate::macros::ReexportedBuiltinMacro)>,
     /// Exported declarative macros reached under alternate names in dependencies.
@@ -745,7 +747,7 @@ pub(crate) fn may_have_test_attr(src: &str) -> bool {
             return bytes.get(skip_trivia(bytes, start + 4)) == Some(&b']');
         }
         bytes[start..].starts_with(b"cfg_attr")
-            && *nested.get_or_insert_with(|| src.match_indices("test").any(|(i, _)| {
+            && *nested.get_or_insert_with(|| crate::lexer::match_indices_mm(src, "test").any(|(i, _)| {
                 matches!(bytes.get(skip_trivia(bytes, i + 4)), Some(b',' | b')'))
                     && !src[..i].trim_end_matches([' ', '\t', '\r']).ends_with('(')
             }))
@@ -786,7 +788,7 @@ pub(crate) fn strip_extern_crates(src: &str, c: &CfgSet, externs: &mut Vec<(usiz
 
 fn has_extern_crate(src: &str) -> bool {
     let bytes = src.as_bytes();
-    src.contains("crate") && src.contains("extern") && src.match_indices("extern").any(|(at, _)| {
+    src.contains("crate") && src.contains("extern") && crate::lexer::match_indices_mm(src, "extern").any(|(at, _)| {
         let end = at + "extern".len();
         let next = skip_trivia(bytes, end);
         next > end && bytes[next..].starts_with(b"crate")
@@ -797,7 +799,7 @@ fn has_extern_crate(src: &str) -> bool {
 fn may_configure(src: &str) -> bool {
     let b = src.as_bytes();
     let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    src.match_indices("cfg").any(|(i, _)| {
+    crate::lexer::match_indices_mm(src, "cfg").any(|(i, _)| {
         if i > 0 && id(b[i - 1]) {
             return false;
         }
@@ -2076,7 +2078,7 @@ fn gated_cfg(p: &str, src: &str) -> Option<(usize, String)> {
     let toks = crate::lexer::tokenize(b);
     let tk = |k: usize| &p[toks[k].1..toks[k].2];
     let enabled = |f: &str| {
-        src.match_indices("#![feature(").any(|(k, _)| src[k + 11..].split(')').next().is_some_and(|l| l.split(',').any(|x| x.trim() == f)))
+        crate::lexer::match_indices_mm(src, "#![feature(").any(|(k, _)| src[k + 11..].split(')').next().is_some_and(|l| l.split(',').any(|x| x.trim() == f)))
     };
     for k in 0..toks.len() {
         if toks[k].0 != 0 || (k > 0 && tk(k - 1) == "=") {
@@ -2104,6 +2106,35 @@ fn gated_cfg(p: &str, src: &str) -> Option<(usize, String)> {
 pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String> {
     if !src.contains("cfg") {
         return None;
+    }
+    // Parse the boundary of an attributed expression before removing disabled
+    // statements. A call without a semicolon cannot precede an outer attribute.
+    if memchr::memmem::find(src.as_bytes(), b"#[cfg").is_some() && (memchr::memmem::find(src.as_bytes(), b"#[expect(").is_some() || memchr::memmem::find_iter(src.as_bytes(), b"#[").any(|i| {
+        let prev = src[..i].trim_end();
+        prev.ends_with(')') || prev.lines().next_back().is_some_and(|line| line.contains("//"))
+    })) {
+        let tokens = crate::lexer::tokenize(src.as_bytes());
+        let word = |k: usize| tokens.get(k).map_or("", |&(_, a, b)| &src[a..b]);
+        let mut quoted = 0;
+        for (k, &(_, start, _)) in tokens.iter().enumerate() {
+            match word(k) {
+                "(" | "{" | "[" if quoted > 0 || k > 0 && word(k - 1) == "!"
+                    || k >= 3 && word(k - 3) == "macro_rules" && word(k - 2) == "!" => quoted += 1,
+                ")" | "}" | "]" if quoted > 0 => quoted -= 1,
+                // The parser checks nested lint arguments in an expectation
+                // even when a later cfg removes the annotated item.
+                "#" if quoted == 0 && word(k + 1) == "[" && word(k + 2) == "expect"
+                    && word(k + 3) == "(" && tokens.get(k + 4).is_some_and(|t| t.0 == 0) && word(k + 5) == "(" => {
+                    let line = src[..tokens[k + 4].1].matches('\n').count() + 1;
+                    return Some(format!("{line}:1: malformed lint attribute input"));
+                }
+                ")" if quoted == 0 && word(k + 1) == "#" && word(k + 2) == "[" => {
+                    let line = src[..start].matches('\n').count() + 1;
+                    return Some(format!("{line}:1: expected `;`, found `#`"));
+                }
+                _ => {}
+            }
+        }
     }
     let b = src.as_bytes();
     let mut at = 0;

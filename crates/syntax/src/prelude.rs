@@ -3157,7 +3157,7 @@ fn imports_unix_prelude(src: &str) -> bool {
 fn has_io_error_other(src: &str) -> bool {
     // Most occurrences of "other" are bindings. Only tokenize if one could
     // follow a path separator, allowing whitespace, comments and raw names.
-    if !src.match_indices("other").any(|(at, name)| {
+    if !crate::lexer::match_indices_mm(src, "other").any(|(at, name)| {
         if src[at + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_') {
             return false;
         }
@@ -3824,6 +3824,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     //  Option::map or a fold on the program's own type alone does not add them)
     let producer = ["iter", "iter_mut", "into_iter"].iter().any(|n| need.contains(n));
     let ptr_path = sc.has("ptr::");
+    if ptr_path && sc.has("ptr::addr_eq") {
+        need.insert("__exr_ptr_addr_eq");
+    }
     if ptr_path && sc.has("ptr::eq") {
         need.insert("__exr_ptr_eq");
     }
