@@ -2109,7 +2109,7 @@ pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String
     }
     // Parse the boundary of an attributed expression before removing disabled
     // statements. A call without a semicolon cannot precede an outer attribute.
-    if src.contains("#[cfg") && (src.contains("#[expect(") || src.match_indices("#[").any(|(i, _)| {
+    if memchr::memmem::find(src.as_bytes(), b"#[cfg").is_some() && (memchr::memmem::find(src.as_bytes(), b"#[expect(").is_some() || memchr::memmem::find_iter(src.as_bytes(), b"#[").any(|i| {
         let prev = src[..i].trim_end();
         prev.ends_with(')') || prev.lines().next_back().is_some_and(|line| line.contains("//"))
     })) {
