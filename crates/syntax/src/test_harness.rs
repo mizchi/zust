@@ -268,11 +268,6 @@ pub fn start(src: &str) -> Option<usize> {
     memchr::memmem::rfind(src.as_bytes(), HEAD.as_bytes())
 }
 
-/// The original lines used for unused-import analysis.
-pub fn written_source(src: &str) -> &str {
-    start(src).map_or(src, |at| src[..at].trim_end_matches('\n'))
-}
-
 /// How the harness's text starts
 const HEAD: &str = "#[allow(dead_code)] fn __zust_test_run(";
 
