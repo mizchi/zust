@@ -13377,3 +13377,26 @@ fn slice_patterns_use_the_declared_type_and_check_enum_coverage() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn sibling_modules_do_not_share_unqualified_constructors() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, message) in [
+        ("mod a { pub struct S(pub u8); } mod b { fn f() { S(1); } } fn main() {}", "cannot find function"),
+        ("mod a { pub enum E { Item } } fn main() { Item; }", "cannot find value"),
+        ("mod a { struct S; } mod b { use crate::a::*; type T = S; } fn main() {}", "cannot find type"),
+        ("mod a { use std::mem; } fn main() { use crate::a::mem; }", "private"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(message)), "{src}: {ds:?}");
+    }
+    for src in [
+        "mod a { pub struct S(pub u8); } mod b { use crate::a::S; fn f() { S(1); } } fn main() {}",
+        "mod a { pub enum E { Item } } use a::E::*; fn main() { Item; }",
+        "mod a { pub struct S; } mod b { use crate::a::*; type T = S; } fn main() {}",
+        "mod a { pub use std::mem; } fn main() { use crate::a::mem; }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

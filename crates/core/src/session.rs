@@ -2262,7 +2262,8 @@ impl Session {
         let recv_toks = || toks_rx.take().and_then(|rx| rx.recv().ok().flatten());
         // (shared, not copied: a workspace's joined source has megabytes of tokens)
         let src0_shared = ((self.ctx.map.inputs.is_empty() || standalone_privacy)
-            && ((modules || aliased_modules) && src0.contains("::") || has_restricted_visibility(src0)))
+            && ((modules || aliased_modules) && src0.contains("::") || has_restricted_visibility(src0)
+                || standalone && modules && has_mod && (src0.contains("struct ") || src0.contains("enum "))))
             .then(|| front_toks.take().or_else(recv_toks).unwrap_or_else(|| crate::lexer::tokenize_shared(src0.as_bytes())));
         let src0_toks: Option<&[(u8, usize, usize)]> = src0_shared.as_deref().map(Vec::as_slice);
         // (src0's tokens for a scan that reads them all: made at most once)
@@ -16857,7 +16858,11 @@ fn private_path(
         cycles: vec![],
         unknown: false,
     };
-    let mut amb = (amb_on || entry_needs_lookup || priv_on || assoc_on || !imp_priv_names.is_empty() || restricted_globs || reexp_on || cycle_on || !ctor_names.is_empty()).then(make_resolver);
+    // Flattening must not make a sibling's constructors or type aliases
+    // available as unqualified names. Resolve candidates before flattening.
+    let named_types = standalone && !unknown_mods && mods.len() > 1
+        && items.iter().skip(1).flatten().any(|it| matches!(it.kind, "tuple struct" | "enum" | "unit struct"));
+    let mut amb = (named_types || amb_on || entry_needs_lookup || priv_on || assoc_on || !imp_priv_names.is_empty() || restricted_globs || reexp_on || cycle_on || !ctor_names.is_empty()).then(make_resolver);
     // (the names a glob may bring: the program's items, enum variants and import names; for E0451 alone, the names a
     // literal's path starts with: those structs' and the modules')
     let mut amb_names: FxSet<&[u8]> = FxSet::default();
@@ -16874,6 +16879,28 @@ fn private_path(
             }
         }
         amb_names.extend(imps.iter().flatten().map(|x| x.name).filter(|x| !x.is_empty()));
+    }
+    let mut constructors = FxSet::default();
+    let mut inner_types = FxSet::default();
+    if named_types && let Some(a) = &amb {
+        for (m, its) in items.iter().enumerate().skip(1) {
+            for it in its {
+                match it.kind {
+                    "enum" => {
+                        inner_types.insert(it.name);
+                        constructors.extend(a.variants_at(it.at, mods[m].1).into_iter().map(|k| t(k)));
+                    }
+                    "tuple struct" | "unit struct" => {
+                        inner_types.insert(it.name);
+                        constructors.insert(it.name);
+                    }
+                    "struct" => { inner_types.insert(it.name); }
+                    _ => {}
+                }
+            }
+        }
+        amb_names.extend(constructors.iter().copied());
+        amb_names.extend(inner_types.iter().copied());
     }
     // E0624: record each inherent member's visibility when its impls agree.
     // The method probe uses this table for types with unique names.
@@ -17134,6 +17161,15 @@ fn private_path(
                         keep(super_depth(m, l));
                     }
                 }
+                // Block-scoped imports have no entry in the module table,
+                // but the visibility of each segment is still checked.
+                if !imp_at.contains_key(&k) && !imp_priv_names.is_empty() && let Some(a) = amb.as_mut() {
+                    for leaf in &leaves {
+                        if leaf.segs.len() > 1 && leaf.segs.iter().any(|&idx| imp_priv_names.contains(t(idx))) {
+                            keep(a.import_privacy(m, &leaf.segs, injected || lead, false));
+                        }
+                    }
+                }
                 // (E0603 of a private import on the path; E0364 / E0365: a re-export wider than what it names)
                 if let (Some(a), Some(&j0)) = (amb.as_mut(), imp_at.get(&k)) {
                     for (li, leaf) in leaves.iter().enumerate() {
@@ -17312,6 +17348,24 @@ fn private_path(
                 }
                 k = j + 1;
                 continue;
+            }
+            if named_types && is_id(k) && t(k).first().is_some_and(u8::is_ascii_uppercase)
+                && !after_colons(k) && !matches!(t(k.wrapping_sub(1)), b"." | b"$" | b"#" | b"fn" | b"struct" | b"enum" | b"impl" | b"type")
+            {
+                let alias = t(k + 1) == b";" && k >= 3 && t(k - 1) == b"=" && t(k - 3) == b"type" && inner_types.contains(t(k));
+                let call = t(k + 1) == b"(";
+                let value = t(k + 1) == b";" && matches!(t(k.wrapping_sub(1)), b"{" | b";" | b"=");
+                if (alias || (call || value) && constructors.contains(t(k)))
+                    && !matches!(t(k), b"Some" | b"None" | b"Ok" | b"Err" | b"Self" | b"String" | b"Vec" | b"Box" | b"Option" | b"Result")
+                    && !binds[m].contains(t(k))
+                    && let Some(a) = amb.as_mut() && free!(a, k)
+                {
+                    a.unknown = false;
+                    if a.lookup(m, t(k), m, if alias { 1 } else { 2 }).is_some_and(|defs| defs.is_empty()) && !a.unknown {
+                        let what = if alias { "type" } else if call { "function, tuple struct or tuple variant" } else { "value" };
+                        keep(Some((k, format!("cannot find {what} `{}` in this scope (E0425)", String::from_utf8_lossy(t(k))))));
+                    }
+                }
             }
             // (E0423 / E0532: `S(1)` / `S(x) =>` of a tuple struct with a field the module may not see)
             if !ctor_names.is_empty()
@@ -18228,6 +18282,16 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
                 let j = js[0];
                 if self.busy_imp.contains(&(cur, j)) {
                     return None;
+                }
+                // An imported standard module does not have a local item
+                // definition. Its binding is private just like a local one.
+                if let [root, module] = self.imps[cur][j].segs.as_slice()
+                    && matches!(self.t(*root), b"std" | b"core")
+                    && self.t(*module).first().is_some_and(u8::is_ascii_lowercase)
+                    && std_path_ns(&[self.t(*root), self.t(*module)]) == 1
+                    && !self.named[0].contains_key(self.t(*root))
+                {
+                    return Some((segs[i], format!("module import `{}` is private (E0603)", String::from_utf8_lossy(name))));
                 }
                 let defs = self.resolve_import(cur, j)?;
                 let d = defs.iter().find(|x| x.0 & 1 != 0).or(defs.first())?.1;
