@@ -2457,6 +2457,7 @@ run-pass	consts/const-int-sign-rpass.rs
 compile-fail	consts/const-int-sign.rs
 run-pass	consts/const-int-wrapping-rpass.rs
 compile-fail	consts/const-int-wrapping.rs
+compile-fail	consts/const-integer-bool-ops.rs
 compile-fail	consts/const-item-no-type/dont-suggest-type-error.rs
 compile-fail	consts/const-item-no-type/empty-array.rs
 compile-fail	consts/const-item-no-type/in-macro.rs
@@ -2489,6 +2490,7 @@ run-pass	consts/const-repeated-values.rs
 compile-fail	consts/const-result-no-expect-suggestion.rs
 compile-fail	consts/const-return-outside-fn.rs
 run-pass	consts/const-size_of-align_of.rs
+compile-fail	consts/const-size_of-cycle.rs
 run-pass	consts/const-size_of_val-align_of_val.rs
 compile-fail	consts/const-slice-array-deref.rs
 compile-fail	consts/const-slice-oob.rs
@@ -2497,6 +2499,7 @@ run-pass	consts/const-struct-offsets.rs
 run-pass	consts/const-struct.rs
 run-pass	consts/const-trait-to-trait.rs
 compile-fail	consts/const-try-feature-gate.rs
+compile-fail	consts/const-tup-index-span.rs
 run-pass	consts/const-tuple-struct.rs
 compile-fail	consts/const-type-mismatch.rs
 run-pass	consts/const-typeid-of-rpass.rs
@@ -2549,6 +2552,7 @@ check-pass	consts/control-flow/exhaustive-c-like-enum-match.rs
 check-pass	consts/control-flow/feature-gate-const-if-match.rs
 compile-fail	consts/control-flow/interior-mutability.rs
 compile-fail	consts/control-flow/issue-46843.rs
+compile-fail	consts/control-flow/issue-50577.rs
 run-pass	consts/control-flow/short-circuit-let.rs
 run-pass	consts/control-flow/short-circuit.rs
 check-pass	consts/control-flow/single_variant_match_ice.rs
@@ -2654,6 +2658,7 @@ compile-fail	consts/issue-91560.rs
 check-pass	consts/issue-94371.rs
 run-pass	consts/issue-broken-mir.rs
 build-pass	consts/large-zst-array-77062.rs
+compile-fail	consts/large_const_alloc.rs
 check-pass	consts/let-irrefutable-pattern-ice-120337.rs
 run-pass	consts/load-preserves-partial-init.rs
 compile-fail	consts/local-var-in-associated-const.rs
@@ -2959,6 +2964,7 @@ compile-fail	did_you_mean/issue-53280-expected-float-found-integer-literal.rs
 compile-fail	did_you_mean/issue-54109-and_instead_of_ampersands.rs
 compile-fail	did_you_mean/issue-54109-without-witness.rs
 compile-fail	did_you_mean/issue-56028-there-is-an-enum-variant.rs
+compile-fail	did_you_mean/issue-87830-try-brackets-for-arrays.rs
 compile-fail	did_you_mean/println-typo.rs
 compile-fail	did_you_mean/pub-macro-rules.rs
 compile-fail	did_you_mean/recursion_limit_macro.rs
@@ -3554,6 +3560,7 @@ run-pass	extern/issue-10025.rs
 build-pass	extern/issue-10763.rs
 run-pass	extern/issue-10764-rpass.rs
 compile-fail	extern/issue-112363-extern-item-where-clauses-debug-ice.rs
+compile-fail	extern/issue-116203.rs
 build-pass	extern/issue-1251.rs
 compile-fail	extern/issue-16250.rs
 compile-fail	extern/issue-18819.rs
@@ -7993,6 +8000,8 @@ run-pass	pattern/usefulness/integer-ranges/regression-switchint-sorting-with-ran
 run-pass	pattern/usefulness/irrefutable-let-patterns.rs
 run-pass	pattern/usefulness/irrefutable-unit.rs
 compile-fail	pattern/usefulness/issue-105479-str-non-exhaustiveness.rs
+compile-fail	pattern/usefulness/issue-119493-type-error-ice.rs
+compile-fail	pattern/usefulness/issue-119778-type-error-ice.rs
 compile-fail	pattern/usefulness/issue-12369.rs
 compile-fail	pattern/usefulness/issue-13727.rs
 compile-fail	pattern/usefulness/issue-15129.rs
