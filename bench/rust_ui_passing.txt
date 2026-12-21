@@ -2743,6 +2743,7 @@ check-pass	consts/unnormalized-param-env.rs
 check-pass	consts/unsafe_cell_in_const.rs
 check-pass	consts/unwind-abort.rs
 compile-fail	consts/validate_never_arrays.rs
+compile-fail	consts/value-suggestion-ice-123906.rs
 compile-fail	consts/write-to-static-mut-in-static.rs
 run-pass	consts/write_to_mut_ref_dest.rs
 compile-fail	consts/write_to_static_via_mut_ref.rs
@@ -6347,6 +6348,7 @@ compile-fail	mismatched_types/issue-26480.rs
 compile-fail	mismatched_types/issue-36053-2.rs
 compile-fail	mismatched_types/issue-38371-unfixable.rs
 compile-fail	mismatched_types/issue-38371.rs
+compile-fail	mismatched_types/issue-47706-trait.rs
 compile-fail	mismatched_types/issue-47706.rs
 compile-fail	mismatched_types/issue-74918-missing-lifetime.rs
 compile-fail	mismatched_types/issue-75361-mismatched-impl.rs
@@ -9149,6 +9151,7 @@ check-pass	span/let-offset-of.rs
 compile-fail	span/lint-unused-unsafe.rs
 check-pass	span/macro-span-replacement.rs
 compile-fail	span/macro-ty-params.rs
+compile-fail	span/method-and-field-eager-resolution.rs
 compile-fail	span/missing-unit-argument.rs
 compile-fail	span/move-closure.rs
 compile-fail	span/multiline-span-E0072.rs
@@ -9160,6 +9163,7 @@ compile-fail	span/mutability-suggestion-fullwidth-ampersand.rs
 compile-fail	span/non-existing-module-import.rs
 compile-fail	span/pub-struct-field.rs
 compile-fail	span/range-2.rs
+compile-fail	span/recursive-type-field.rs
 compile-fail	span/regionck-unboxed-closure-lifetimes.rs
 compile-fail	span/regions-close-over-borrowed-ref-in-obj.rs
 compile-fail	span/regions-close-over-type-parameter-2.rs
@@ -10223,6 +10227,8 @@ run-pass	traits/multidispatch1.rs
 run-pass	traits/multidispatch2.rs
 run-pass	traits/mut-trait-in-struct-8249.rs
 compile-fail	traits/negative-impls/feature-gate-negative_impls.rs
+compile-fail	traits/negative-impls/pin-unsound-issue-66544-clone.rs
+compile-fail	traits/negative-impls/pin-unsound-issue-66544-derefmut.rs
 compile-fail	traits/nested-mod-trait-method-lookup-leak-10465.rs
 compile-fail	traits/next-solver/coherence/issue-102048.rs
 compile-fail	traits/next-solver/diagnostics/where-clause-doesnt-apply.rs
@@ -10627,6 +10633,7 @@ compile-fail	typeck/issue-112007-leaked-writeln-macro-internals.rs
 compile-fail	typeck/issue-112252-ptr-arithmetics-help.rs
 compile-fail	typeck/issue-112385-while-assign-lhs-place-expr-ice.rs
 compile-fail	typeck/issue-114423-ice-regression-in-suggestion.rs
+compile-fail	typeck/issue-114529-illegal-break-with-value.rs
 compile-fail	typeck/issue-114918/const-in-fn-return-type.rs
 compile-fail	typeck/issue-114918/const-in-struct-type-arg.rs
 compile-fail	typeck/issue-114918/const-in-trait-fn-return-type.rs
@@ -10667,6 +10674,8 @@ compile-fail	typeck/issue-82772.rs
 compile-fail	typeck/issue-83621-placeholder-static-in-extern.rs
 compile-fail	typeck/issue-84160.rs
 compile-fail	typeck/issue-84831.rs
+compile-fail	typeck/issue-87181/empty-tuple-method.rs
+compile-fail	typeck/issue-87181/enum-variant.rs
 compile-fail	typeck/issue-87181/tuple-field.rs
 compile-fail	typeck/issue-87181/tuple-method.rs
 compile-fail	typeck/issue-87771-ice-assign-assign-to-bool.rs
@@ -10770,6 +10779,7 @@ compile-fail	typeck/unused-type-parameter-span-30236.rs
 compile-fail	typeck/while-loop-block-cond.rs
 compile-fail	typeck/while-type-error.rs
 compile-fail	typeck/wrong-ret-type.rs
+compile-fail	ufcs/bad-builder.rs
 compile-fail	ufcs/ufcs-explicit-self-bad.rs
 compile-fail	ufcs/ufcs-qpath-missing-params.rs
 compile-fail	ufcs/ufcs-qpath-self-mismatch.rs
