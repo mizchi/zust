@@ -238,6 +238,14 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
         let line = src[..start].matches('\n').count() + 1;
         return Some(format!("{line}:1: missing documentation for the crate"));
     }
+    if src.contains("missing_copy_implementations") && let Some(issue) = missing_copy(src) {
+        return Some(issue);
+    }
+    let unused_unsafe = src.contains("unused_unsafe");
+    let snake_modules = src.contains("non_snake_case") || src.contains("nonstandard_style");
+    let upper_consts = src.contains("non_upper_case_globals") || src.contains("nonstandard_style");
+    let redundant = src.contains("redundant_imports");
+    let shorthand = src.contains("non_shorthand_field_patterns");
     let mut close = None;
     if src.contains('!') && src.contains("use ")
         && (src.contains("macro_export") || src.contains("::*") && (src.contains("prelude") || src.contains("macro_rules")))
@@ -285,7 +293,7 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
                 if matches!(attr, "deprecated" | "link") && word(k + 2) == "(" {
                     let mut j = k + 3;
                     while j + 3 < ends[k] {
-                        if matches!(word(j), "(" | "{" | "[") { j = ends[j] + 1; continue; }
+                        if matches!(word(j), "(" | "{" | "[") { j = ends[j].saturating_add(1); continue; }
                         if word(j) == "=" && tokens[j + 1].0 == 2 && tokens[j + 2].0 == 0 && word(j + 3) == "=" {
                             return issue(j + 1, "attribute items not separated with `,`");
                         }
@@ -360,6 +368,68 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
         let ident = if pos == 0 { name.trim_start_matches('\u{feff}') } else { name };
         if tokens[k].0 == 0 && !ident.is_ascii() && let Some(ch) = crate::parse::invalid_identifier_char(ident) {
             return error(&format!("unknown start of token: {ch:?}"));
+        }
+        if unused_unsafe && name == "unsafe" && next == "{" {
+            let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
+            if let Some(issue) = unsafe_block_lint(src, &tokens, ends, k) { return Some(issue); }
+        }
+        if redundant && name == "use" && prev != "pub" {
+            // The primitive namespace is already in scope. A block-local import
+            // of a top-level declaration is also redundant in the same module.
+            let primitive = matches!(next, "std" | "core") && word(k + 2) == ":" && word(k + 3) == ":"
+                && word(k + 4) == "primitive" && word(k + 5) == ":" && word(k + 6) == ":" && word(k + 8) == ";"
+                && matches!(word(k + 7), "bool" | "char" | "str" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+                    | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64");
+            let local = word(k + 2) == ";" && !src.contains("mod ") && {
+                let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
+                let mut j = 0;
+                let mut declared = false;
+                while j < k {
+                    if matches!(word(j), "struct" | "enum" | "fn" | "const" | "static" | "type" | "trait") && word(j + 1) == next {
+                        declared = true;
+                    }
+                    if matches!(word(j), "(" | "[" | "{") { j = ends[j].saturating_add(1); } else { j += 1; }
+                }
+                declared && j > k
+            };
+            if (primitive || local) && level(src, pos, "redundant_imports", "", 1) {
+                let imported = if primitive { word(k + 7) } else { next };
+                return error(&format!("the item `{imported}` is imported redundantly"));
+            }
+        }
+        if snake_modules && name == "mod" && next.chars().any(char::is_uppercase)
+            && level(src, pos, "non_snake_case", "nonstandard_style", 1)
+        {
+            return error(&format!("module `{next}` should have a snake case name"));
+        }
+        if upper_consts && name == "const" && matches!(prev, "<" | ",")
+            && word(k + 2) == ":" && next.chars().any(char::is_lowercase)
+            && level(src, pos, "non_upper_case_globals", "nonstandard_style", 1)
+        {
+            return error(&format!("const parameter `{next}` should have an upper case name"));
+        }
+        // In a destructuring let, a same-name binding may be written once,
+        // even when the pattern has `ref` or `mut`. Exclude value expressions.
+        if shorthand && name == "let" && word(k + 2) == "{" {
+            let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
+            let end = ends[k + 2].min(tokens.len());
+            let mut j = k + 3;
+            while j < end {
+                if matches!(word(j), "{" | "[" | "(") { j = ends[j].saturating_add(1); continue; }
+                if matches!(word(j - 1), "{" | ",") && word(j + 1) == ":" && word(j).starts_with(char::is_lowercase) {
+                    let mut value = j + 2;
+                    if word(value) == "ref" { value += 1; }
+                    if word(value) == "mut" { value += 1; }
+                    if word(value) == word(j) && matches!(word(value + 1), "," | "}")
+                        && !tokens.iter().enumerate().any(|(x, _)| matches!(word(x), "const" | "struct") && word(x + 1) == word(j))
+                        && level(src, tokens[j].1, "non_shorthand_field_patterns", "", 1)
+                    {
+                        let line = src[..tokens[j].1].matches('\n').count() + 1;
+                        return Some(format!("{line}:1: the `{}:` in this pattern is redundant", word(j)));
+                    }
+                }
+                j += 1;
+            }
         }
         if name == "while" && next == "true" && word(k + 2) == "{" && level(src, pos, "while_true", "", 1) {
             return error("denote infinite loops with `loop { ... }`");
@@ -472,4 +542,109 @@ fn misplaced_doc(src: &str, mut start: usize, end: usize, prev: &str, before: &s
         return Some(format!("{line}:{col}: {message}"));
     }
     None
+}
+
+/// A public struct can escape a private module through a public signature
+/// or an impl of a public trait. Restrict suggestions to simple value types
+/// with known small, Copy fields. Stateful and opaque handles are excluded.
+fn missing_copy(src: &str) -> Option<String> {
+    use crate::parse::{Fields, GArg, Item, ItemKind, Ty};
+    fn leaf(ty: &Ty) -> Option<&str> {
+        let Ty::Path(None, p) = ty else { return None };
+        Some(&p.segs.last()?.name)
+    }
+    fn small(ty: &Ty) -> bool {
+        matches!(leaf(ty), Some("bool" | "char" | "u8" | "u16" | "u32" | "u64" | "usize"
+            | "i8" | "i16" | "i32" | "i64" | "isize" | "f32" | "f64"))
+    }
+    fn collect<'a>(items: &'a [Item], public: bool, all: &mut Vec<(&'a Item, bool)>) {
+        for item in items {
+            if let ItemKind::Mod(_, Some(inner)) = &item.kind {
+                collect(inner, public && item.vis, all);
+            } else {
+                all.push((item, public && item.vis));
+            }
+        }
+    }
+    let file = crate::parse::parse_file(src).ok()?;
+    let mut all = Vec::new();
+    collect(&file.items, true, &mut all);
+    let starts = super::line_starts(src);
+    for &(item, public) in &all {
+        let ItemKind::Struct(name, generics, fields) = &item.kind else { continue };
+        if !item.vis || !generics.params.is_empty() || item.attrs.iter().any(|a| a.contains("non_exhaustive")
+            || a.contains("derive") && a.split(|c: char| !c.is_alphanumeric()).any(|p| p == "Copy"))
+        { continue; }
+        let eligible = match fields {
+            Fields::Unit => true,
+            Fields::Tuple(ts) => ts.len() <= 2 && ts.iter().all(small),
+            Fields::Named(ns) => ns.len() <= 2 && ns.iter().all(|(_, ty)| small(ty)),
+        };
+        if !eligible { continue; }
+        let mut reachable = public;
+        let mut excluded = false;
+        for &(other, exported) in &all {
+            match &other.kind {
+                ItemKind::Fn(sig, _) if exported => {
+                    reachable |= sig.params.iter().map(|(_, ty)| ty).chain(&sig.ret).any(|ty| leaf(ty) == Some(name));
+                }
+                ItemKind::Impl(_, Some((_, path)), ty, _) => {
+                    let Some(tr) = path.segs.last() else { continue };
+                    excluded |= leaf(ty) == Some(name) && matches!(tr.name.as_str(), "Copy" | "Drop" | "Iterator");
+                    reachable |= small(ty) && tr.args.iter().any(|a| matches!(a, GArg::Ty(t) if leaf(t) == Some(name)));
+                }
+                _ => {}
+            }
+        }
+        if !reachable || excluded { continue; }
+        let start = *starts.get((item.line as usize).saturating_sub(1))?;
+        let offset = start + src[start..].chars().take(item.col as usize).map(char::len_utf8).sum::<usize>();
+        if level(src, offset, "missing_copy_implementations", "", 0) {
+            return Some(format!("{}:1: type could implement `Copy`; consider adding `impl Copy`", item.line));
+        }
+    }
+    None
+}
+
+/// Check explicit unsafe blocks at their written locations. Only diagnose
+/// blocks whose operations are known safe; leave unknown macros, field
+/// accesses, dereferences and calls to the type checker.
+fn unsafe_block_lint(src: &str, toks: &[(u8, usize, usize)], ends: &[usize], k: usize) -> Option<String> {
+    let word = |i: usize| toks.get(i).map_or("", |&(_, a, b)| &src[a..b]);
+    let end = *ends.get(k + 1)?;
+    if end >= toks.len() { return None; }
+    let mut nested = vec![];
+    let mut required = false;
+    let mut unknown = false;
+    let mut j = k + 2;
+    while j < end {
+        match word(j) {
+            "unsafe" if word(j + 1) == "{" => {
+                nested.push(j);
+                j = ends[j + 1].saturating_add(1);
+                continue;
+            }
+            "println" | "print" | "eprintln" | "eprint" if word(j + 1) == "!" && word(j + 2) == "("
+                && toks.get(j + 3).is_some_and(|t| t.0 == 2) && word(j + 4) == ")"
+                && !word(j + 3).contains('{') && !src.contains("macro_rules!") => {
+                j += 5;
+                continue;
+            }
+            "set_len" | "get_unchecked" | "get_unchecked_mut" | "unwrap_unchecked"
+                if word(j - 1) == "." && word(j + 1) == "(" => required = true,
+            "async" | "await" | "{" | "}" | ";" | "(" | ")" | "," | "true" | "false" => {}
+            "." if word(j + 1) == "await" => {}
+            _ if toks[j].0 == 2 => {}
+            _ => unknown = true,
+        }
+        j += 1;
+    }
+    // When the outer block is needed, nested blocks in closures inherit
+    // its permission. A nested function starts its own safety context.
+    let at = if !unknown && !required { k }
+        else if required && !(k + 2..end).any(|i| matches!(word(i), "fn" | "const" | "static")) { *nested.first()? }
+        else { return None };
+    if !level(src, toks[at].1, "unused_unsafe", "unused", 1) { return None; }
+    let line = src[..toks[at].1].matches('\n').count() + 1;
+    Some(format!("{line}:1: unnecessary `unsafe` block"))
 }

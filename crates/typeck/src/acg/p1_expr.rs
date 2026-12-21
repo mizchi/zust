@@ -2575,6 +2575,21 @@ impl Cx<'_> {
             Expr::Ref(..) => self.reference(e, expected),
             // `&raw const p` / `&raw mut p`: the address of the place, as a raw pointer (also of a `static mut`)
             Expr::RawRef(m, x) => {
+                // A raw borrow directly cancelling a dereference forms a
+                // pointer without accessing its pointee. Evaluate the operand
+                // normally: an inner dereference in `&raw const **pp` still reads.
+                if let Expr::Unary(op, ptr, _) = strip_paren(x)
+                    && op == "*" && matches!(self.peek(ptr), Some(Ty::Ptr(..)))
+                {
+                    let (v, ty) = self.read_no_move(ptr)?;
+                    if let Ty::Ptr(mutable, pointee) = ty {
+                        if *m && !mutable {
+                            return err(expr_start(x), "cannot borrow as mutable behind a `*const` pointer (E0596)");
+                        }
+                        return Ok((v, Ty::Ptr(*m, pointee)));
+                    }
+                    return err(expr_start(ptr), "expected raw pointer");
+                }
                 let r = self.keep_expr(Expr::Ref(*m, x.clone()));
                 self.raw_ref += 1;
                 let v = self.reference(r, None);
@@ -9159,6 +9174,9 @@ impl Cx<'_> {
                 if self.user_code && (self.const_fn || self.const_initializer) {
                     let context = if self.const_initializer { "constants" } else { "constant functions" };
                     return Err(self.at(expr_start(func), format!("function pointer calls are not allowed in {context}")));
+                }
+                if f.is_unsafe && self.user_code && self.unsafe_ok == 0 {
+                    return Err(self.at(expr_start(func), "call to unsafe function is unsafe and requires unsafe block (E0133)".into()));
                 }
                 let r = self.indirect_call(Indirect::Ptr(v, f.foreign_abi), &f.params, f.ret, &args, SP);
                 self.rg_fnptr_call(func, t, &args);

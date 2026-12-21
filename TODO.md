@@ -55,7 +55,6 @@ invariants.
 
 | case | what is accepted that rustc rejects |
 |---|---|
-| `unsafe_fn_pointer` | fn pointer types do not record `unsafe`, so calling an `unsafe fn` pointer needs no unsafe block |
 | `cve_2019_12083_error_type_id` | an impl may define a method its trait does not declare (E0407). zustc has no downcast, so no type confusion follows |
 
 ### Runtime

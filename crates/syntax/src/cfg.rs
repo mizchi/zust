@@ -29,6 +29,8 @@ pub struct CfgSet {
     pub source_files: Option<Box<[(u32, String)]>>,
     /// The name of the crate containing built-in location macros.
     pub crate_name: Option<String>,
+    /// Explicit crate bindings stripped before expanding root item macros.
+    pub extern_bindings: Vec<String>,
     /// Built-in macros made public by dependencies.
     pub builtin_reexports: Vec<(Vec<String>, crate::macros::ReexportedBuiltinMacro)>,
     /// Exported declarative macros reached under alternate names in dependencies.
@@ -2107,10 +2109,10 @@ pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String
     }
     // Parse the boundary of an attributed expression before removing disabled
     // statements. A call without a semicolon cannot precede an outer attribute.
-    if memchr::memmem::find(src.as_bytes(), b"#[cfg").is_some() && memchr::memmem::find_iter(src.as_bytes(), b"#[").any(|i| {
+    if memchr::memmem::find(src.as_bytes(), b"#[cfg").is_some() && (memchr::memmem::find(src.as_bytes(), b"#[expect(").is_some() || memchr::memmem::find_iter(src.as_bytes(), b"#[").any(|i| {
         let prev = src[..i].trim_end();
         prev.ends_with(')') || prev.lines().next_back().is_some_and(|line| line.contains("//"))
-    }) {
+    })) {
         let tokens = crate::lexer::tokenize(src.as_bytes());
         let word = |k: usize| tokens.get(k).map_or("", |&(_, a, b)| &src[a..b]);
         let mut quoted = 0;
@@ -2119,6 +2121,13 @@ pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String
                 "(" | "{" | "[" if quoted > 0 || k > 0 && word(k - 1) == "!"
                     || k >= 3 && word(k - 3) == "macro_rules" && word(k - 2) == "!" => quoted += 1,
                 ")" | "}" | "]" if quoted > 0 => quoted -= 1,
+                // The parser checks nested lint arguments in an expectation
+                // even when a later cfg removes the annotated item.
+                "#" if quoted == 0 && word(k + 1) == "[" && word(k + 2) == "expect"
+                    && word(k + 3) == "(" && tokens.get(k + 4).is_some_and(|t| t.0 == 0) && word(k + 5) == "(" => {
+                    let line = src[..tokens[k + 4].1].matches('\n').count() + 1;
+                    return Some(format!("{line}:1: malformed lint attribute input"));
+                }
                 ")" if quoted == 0 && word(k + 1) == "#" && word(k + 2) == "[" => {
                     let line = src[..start].matches('\n').count() + 1;
                     return Some(format!("{line}:1: expected `;`, found `#`"));
