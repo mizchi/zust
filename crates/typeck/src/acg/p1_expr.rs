@@ -5083,6 +5083,47 @@ impl Cx<'_> {
         !inputs.is_empty() && tail(body, &inputs) && explicit_returns(body, &inputs)
     }
 
+    /// Before edition 2021 a capture could move a whole aggregate even
+    /// though the closure only consumed one of its fields.
+    #[cold]
+    fn capture_migration(&self, c: &Expr, name: &str, owner: Ty) -> Option<&'static str> {
+        let Expr::Closure(by_move, _, _, body, _) = c else { return None };
+        let Ty::Struct(sid) = owner else { return None };
+        let prog = self.prog;
+        let base = prog.base_of(sid);
+        let names = [name.to_string()];
+        if *by_move && prog.needs_drop(owner)
+            && let Expr::Block(_, _, block) = &**body
+            && let [Stmt::Let(Pat::Wild, None, Some(Expr::Path(None, p)), None, _)] = block.stmts.as_slice()
+            && ident_of(p) == Some(name)
+        {
+            return Some("drop order");
+        }
+        let mut paths = Vec::new();
+        let mut whole = false;
+        crate::ast_closure::capture_fields(body, &names, &mut |_, field| match field {
+            Some((path, _)) => paths.push(path.to_string()),
+            None => whole = true,
+        });
+        if whole || paths.is_empty() { return None; }
+        let mut moved = Vec::new();
+        for path in &paths {
+            let first = path.split('.').next()?;
+            let ty = prog.capture_field_path_ty(owner, first)?;
+            if *by_move && matches!(ty, Ty::Ptr(..)) && prog.impls.contains(&(base, "Send".to_string())) {
+                return Some("which traits the closure implements");
+            }
+            if *by_move || prog.closure_capture_field(c, name, owner, first, false, 2021).is_some() {
+                moved.push(first);
+            }
+        }
+        if !moved.is_empty() && prog.structs[sid as usize].fields.iter().any(|(f, t, _)| !moved.contains(&f.as_str()) && prog.needs_drop(*t)) {
+            return Some("drop order");
+        }
+        None
+    }
+
+
     /// `|..| ..`: the captures packed in a struct. Its type arguments (capture, argument, return types) are set here
     pub(crate) fn closure_value(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Closure(by_move, inputs, _, body, pos) = c else { return err(SP, "internal: expected a closure") };
@@ -5170,6 +5211,18 @@ impl Cx<'_> {
                 let mut g = self.insts.lock().unwrap();
                 g.kind_free.insert(cid);
                 g.fx_log.push(cid);
+            }
+        }
+        if !prog.capture_migration_lints.is_empty() && self.edition() < 2021 {
+            let (line, column) = self.origin.diagnostic_pos(*pos);
+            if crate::program::Program::denied_at(&prog.capture_migration_lints, (line, column.saturating_sub(1))) {
+                for name in &cd.captures {
+                    if let Some((_, owner)) = self.lookup(name)
+                        && let Some(change) = self.capture_migration(c, name, owner)
+                    {
+                        return Err(self.at(*pos, format!("changes to closure capture in Rust 2021 will affect {change}")));
+                    }
+                }
             }
         }
         let mut caps = vec![];

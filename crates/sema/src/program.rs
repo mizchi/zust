@@ -1430,6 +1430,7 @@ pub struct Program {
     pub path_lts: bool,
     /// `#![deny(unused_allocation)]`: `Box::new(x).m()` with m of `&self` on what the box holds is an error
     pub deny_unused_alloc: Vec<LintScope>,
+    pub capture_migration_lints: Vec<LintScope>,
     /// `#![deny(unused_mut)]` (or `unused` / `warnings`), with no `allow` of it anywhere in the source: a `let mut`
     /// that nothing needs mutable is an error (the borrow check finds it)
     pub deny_unused_mut: bool,
@@ -4456,6 +4457,7 @@ impl Program {
             deny_bare_trait: deny_bare,
             path_lts: false,
             deny_unused_alloc: vec![],
+            capture_migration_lints: vec![],
             deny_unused_mut: false,
             allow_overflowing_literals,
             allow_arithmetic_overflow: false,

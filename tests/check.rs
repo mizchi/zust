@@ -13629,3 +13629,45 @@ fn written_lints_respect_expression_context_and_aliases() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn pre_2021_capture_changes_follow_lint_scopes_and_move_semantics() {
+    let source = r#"#![deny(rust_2021_incompatible_closure_captures)]
+struct X;
+impl Drop for X { fn drop(&mut self) {} }
+fn main() {
+    let x = X;
+    let c = move || { let _ = x; };
+    c();
+}"#;
+    for edition in [2018, 2021] {
+        let mut sess = Session::new(Options { edition, jobs: 1, ..Options::default() });
+        let errors = sess.check(source);
+        if edition == 2018 {
+            assert!(errors.iter().any(|d| d.line == 6 && d.msg.contains("affect drop order")), "{errors:?}");
+        } else { assert!(errors.is_empty(), "{errors:?}"); }
+        let errors = sess.check(&source.replace("deny(", "allow("));
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    let src = r#"#![deny(rust_2021_incompatible_closure_captures)]
+struct Pair(String, String);
+fn main() {
+    let p = Pair(String::new(), String::new());
+    let _ = move || p.0;
+}"#;
+    let mut sess = Session::new(Options { edition: 2018, jobs: 1, ..Options::default() });
+    let errors = sess.check(src);
+    assert!(errors.iter().any(|d| d.msg.contains("affect drop order")), "{errors:?}");
+    let errors = sess.check(&src.replace("|| p.0", "|| p"));
+    assert!(!errors.iter().any(|d| d.msg.contains("changes to closure capture")), "{errors:?}");
+}
+
+#[test]
+fn shared_const_referents_must_be_copy_to_move_into_calls() {
+    let src = "struct X(u8); const A: X = X(2); const fn take(x: X) -> u8 { x.0 }\nstatic Y: u8 = take(*&A); fn main() {}";
+    let mut sess = Session::new(Options::default());
+    let errors = sess.check(src);
+    assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("E0507")), "{errors:?}");
+    let errors = sess.check(&format!("#[derive(Copy, Clone)] {src}"));
+    assert!(!errors.iter().any(|d| d.msg.contains("E0507")), "{errors:?}");
+}

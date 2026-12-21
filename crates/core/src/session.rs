@@ -4524,6 +4524,11 @@ impl Session {
             }
         }
         prog.path_lts = crate::regions::src_path_lts(src0);
+        prog.capture_migration_lints = if attrs_deny && self.edition() < 2021
+            && (own_src0.contains("rust_2021_incompatible_closure_captures") || own_src0.contains("rust_2021_compatibility"))
+        {
+            self.lint_scopes_by_part(src0, dep_part_of(), "rust_2021_incompatible_closure_captures", "rust_2021_compatibility")
+        } else { vec![] };
         prog.deny_unused_alloc = if attrs_deny && attr_denies_matching(own_src0, |attr| attr.contains("warnings") || attr.contains("unused")) {
             self.lint_scopes_by_part(src0, dep_part_of(), "unused_allocation", "unused")
         } else {
@@ -21473,6 +21478,9 @@ impl Session {
                 }
                 false
             };
+            if ii < pf && !a.prog.capture_migration_lints.is_empty() {
+                h.add(&a.prog.capture_migration_lints);
+            }
             if ii < pf && !a.prog.deny_unused_alloc.is_empty() {
                 h.add(&a.prog.deny_unused_alloc);
             }
@@ -27098,7 +27106,7 @@ impl Session {
         let mut done: FxSet<u32> = FxSet::default();
         // 前回の check の記録: 宣言の指紋が同じなら、本体のアイテムが変わっていない関数は検査済み (キーも読み戻しも要らない)。
         // 要求していたインスタンスは名前で辿り、本体が変わったものだけを要求し直す
-        let memo_fp = if a.prog.deny_unused_alloc.is_empty() && a.prog.const_transmute_lints.is_empty() && a.trait_import_scope_key.is_none()
+        let memo_fp = if a.prog.deny_unused_alloc.is_empty() && a.prog.capture_migration_lints.is_empty() && a.prog.const_transmute_lints.is_empty() && a.trait_import_scope_key.is_none()
             && a.os_string_ext_scope_key.is_none() && a.must_use_key.is_none()
         {
             a.iface_fp
@@ -27107,6 +27115,7 @@ impl Session {
             h.add(&a.iface_fp);
             h.add(&a.prog.deny_unused_alloc);
             h.add(&a.prog.const_transmute_lints);
+            h.add(&a.prog.capture_migration_lints);
             h.add(&a.trait_import_scope_key);
             h.add(&a.os_string_ext_scope_key);
             h.add(&a.must_use_key);
@@ -27619,6 +27628,26 @@ fn escaped_const_reference(
 /// compute that result does not keep the borrowed allocation alive.
 #[cold]
 fn const_borrow_error(a: &Analysis, src: &str, c: &crate::program::ConstDef) -> Option<String> {
+    // A by-value argument still moves out of the referent when a
+    // shared borrow is immediately dereferenced, even in a scalar initializer.
+    if c.expr.contains('*') && c.expr.contains('&')
+        && let Some(error) = const_initializer_diagnostic(a, src, c, |expr| {
+            use crate::parse::Expr;
+            let Expr::Call(_, args) = expr else { return None };
+            args.iter().find_map(|arg| {
+                let Expr::Unary(op, value, _) = crate::acg::strip_paren(arg) else { return None };
+                if op != "*" { return None; }
+                let Expr::Ref(false, place) = crate::acg::strip_paren(value) else { return None };
+                let Expr::Path(None, path) = crate::acg::strip_paren(place) else { return None };
+                let name = crate::acg::ident_of(path)?;
+                let ty = a.prog.consts[*a.prog.const_index.get(name)? as usize].ty;
+                a.prog.moved_by_name(ty).then(|| crate::parse::err_at_expr(arg,
+                    &format!("cannot move out of a shared reference: `{}` does not implement `Copy` (E0507)", a.prog.tn(ty))))
+            })
+        })
+    {
+        return Some(error);
+    }
     if !matches!(c.ty, Ty::Ref(..) | Ty::Ptr(..) | Ty::Array(..) | Ty::Struct(_))
         || !(c.expr.contains('&') || c.expr.contains("addr_of"))
     {
