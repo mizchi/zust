@@ -10874,11 +10874,50 @@ impl Cx<'_> {
                 candidates.push(args);
             }
         }
+        // (std's RangeBounds of a range of references, `impl<T> RangeBounds<T> for Range<&T>`, is of a sized T: a
+        // `Range<&str>` is a `RangeBounds<&str>` alone, `m.range("a".."c")` of a `BTreeMap<&str, V>`. The pair of
+        // Bounds and RangeFull take an unsized T)
+        if candidates.len() > 1 && tr == "RangeBounds" && !self.prog.tdb.user.contains(tr)
+            && matches!(st, Ty::Struct(sid) if matches!(self.std_struct_name(sid), "Range" | "RangeInclusive" | "RangeFrom" | "RangeTo" | "RangeToInclusive"))
+        {
+            candidates.retain(|args| !matches!(args.as_slice(), [Ty::Str | Ty::Slice(_) | Ty::Dyn(_)]));
+        }
         if candidates.len() > 1 && self.prog.tdb.user.contains(tr) {
             // A matching impl head can still be excluded by its own predicates.
             candidates.retain(|args| self.prog.tdb.holds_with(self.prog, st, tr, args.clone()) != crate::traits::Ans::No);
         }
         candidates
+    }
+
+    /// A BTreeMap's or a BTreeSet's `range::<Q, R>` of a std range of references to an unsized type (`"a".."c"`), whose
+    /// Q is that reference (impl_args_for_bound), where the key surely does not borrow as it: neither the key itself,
+    /// its standard view (`String` as `str`) nor an impl of the program's. None for any other
+    #[cold]
+    #[inline(never)]
+    fn unmet_range_key_borrow(&self, sig: &FnSig, args: &[Ty]) -> Option<String> {
+        let Some(Ty::Struct(sid)) = sig.self_ty else { return None };
+        let base = self.prog.base_of(sid);
+        let key = match self.std_struct_name(base) {
+            "BTreeMap" => "K",
+            "BTreeSet" => "T",
+            _ => return None,
+        };
+        let at = |g: &str| sig.generics.iter().position(|(n, _)| n == g).and_then(|i| args.get(i).copied());
+        let (k, q, r) = (at(key)?, at("Q")?, at("R")?);
+        if [k, q, r].iter().any(|&t| self.prog.has_param(t) || self.prog.holds_placeholder(t, 0)) || k == q {
+            return None;
+        }
+        let Ty::Struct(rs) = r else { return None };
+        if !matches!(self.std_struct_name(rs), "Range" | "RangeInclusive" | "RangeFrom" | "RangeTo" | "RangeToInclusive")
+            || self.prog.structs[rs as usize].args.first() != Some(&q)
+            || !matches!(q, Ty::Ref(false, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)))
+            || crate::traits::standard_borrows(self.prog, k, q)
+            || self.impl_args_for_bound("Borrow", k).contains(&vec![q])
+        {
+            return None;
+        }
+        let shown = |t: Ty| crate::traits::display_ty(self.prog, t);
+        Some(format!("the trait bound `{}: Borrow<{}>` is not satisfied (E0277)", shown(k), shown(q)))
     }
 
     /// The concrete arguments supplied by a bound on a generic associated type.
@@ -12001,6 +12040,11 @@ impl Cx<'_> {
             // (at the range, as rustc's)
             let at = expressions.and_then(|(es, skip, _)| 1usize.checked_sub(skip).and_then(|i| es.get(i)).map(|&e| expr_start(e)));
             return Err(self.at(at.unwrap_or(SP), e));
+        }
+        // (and of a key that does not borrow as the range's ends, `m.range("a".."c")` of a `BTreeMap<String, V>`:
+        // E0277 `String: Borrow<&str>`, at the method, as rustc's)
+        if self.user_code && self.prog.names[id as usize].rsplit(':').next() == Some("range") && let Some(e) = self.unmet_range_key_borrow(&sig, &args) {
+            return err(span, e);
         }
         // (std's Iterator::max / min / cmp of an item, and its collect into a set, a map or a heap of a key, that surely
         // lacks Ord / Eq / Hash: unmet_item_bound)

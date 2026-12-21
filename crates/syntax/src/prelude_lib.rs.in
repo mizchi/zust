@@ -3018,6 +3018,33 @@ fn __exr_concat_vec<T: Clone>(s: &[Vec<T>]) -> Vec<T> {
     r
 }
 
+// (std's `[V]::join` for `V: Borrow<[T]>`, of a separator `&T` or `&[T]`: `[vec![1], vec![2, 3]].join(&0)`)
+fn __exr_join_vec<T: Clone>(parts: &[Vec<T>], separator: &[T]) -> Vec<T> {
+    let mut joined = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        if i != 0 {
+            joined.extend_from_slice(separator);
+        }
+        joined.extend_from_slice(parts[i].as_slice());
+        i += 1;
+    }
+    joined
+}
+
+fn __exr_join_slices<T: Clone>(parts: &[&[T]], separator: &[T]) -> Vec<T> {
+    let mut joined = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        if i != 0 {
+            joined.extend_from_slice(separator);
+        }
+        joined.extend_from_slice(parts[i]);
+        i += 1;
+    }
+    joined
+}
+
 fn __exr_concat_slices<T: Clone>(parts: &[&[T]]) -> Vec<T> {
     let mut len = 0usize;
     let mut i = 0;
@@ -15773,6 +15800,13 @@ impl<T> __FromIter for Rc<[T]> {
 impl<T> From<T> for Arc<T> {
     fn from(value: T) -> Arc<T> {
         Arc::new(value)
+    }
+}
+
+// (std's `impl<T> From<T> for Rc<T>`, as Arc's: `Rc::from(String::from("q"))` as an `Rc<String>`)
+impl<T> From<T> for Rc<T> {
+    fn from(value: T) -> Rc<T> {
+        Rc::new(value)
     }
 }
 

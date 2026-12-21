@@ -25299,3 +25299,27 @@ fn main() {}
         (8, "cannot borrow `v` as mutable because it is also borrowed as immutable"),
         (9, "cannot borrow `v` as mutable because it is also borrowed as immutable")], "clone of the referent");
 }
+
+#[test]
+fn part247_std_conversions_joins_paths_cursors_and_ranges() {
+    // (std's impls and methods that everyday code calls: `Box::from` of a Vec and `Rc::from` / `Arc::from` of a value,
+    // the join of Vecs or slices and the concat of `Cow<str>`s, a `P: AsRef<Path>` at a PathBuf, `write!` to a Cursor,
+    // and the range of `&str` keys, each as rustc 1.97 in both editions)
+    part118_cases(&[
+        // (x1: a Vec boxed as a slice by `Box::from`; x2: a value in an Rc or an Arc by `from`)
+        ("fn f(v: Vec<u8>) -> Box<[u8]> { Box::from(v) }\n", None, None),
+        ("use std::rc::Rc;\nuse std::sync::Arc;\nfn f(s: String, v: Vec<u8>) -> (Rc<String>, Arc<Vec<u8>>) { (Rc::from(s), Arc::from(v)) }\n", None, None),
+        // (j1: the join of Vecs by an element and of slices by a slice; j2: the concat of `Cow<str>`s)
+        ("fn f(v: &[Vec<u8>], s: &[&[u8]]) -> (Vec<u8>, Vec<u8>) { (v.join(&0), s.join(&b\"--\"[..])) }\n", None, None),
+        ("use std::borrow::Cow;\nfn f(v: &[Cow<str>]) -> String { v.concat() }\n", None, None),
+        // (p1: a generic fn's `P: AsRef<Path>` at a PathBuf and a `&PathBuf`, its path's own methods)
+        ("use std::path::{Path, PathBuf};\nfn show<P: AsRef<Path>>(p: P) -> usize { p.as_ref().as_os_str().len() + p.as_ref().display().to_string().len() }\nfn f() -> usize { show(PathBuf::from(\"a\")) + show(&PathBuf::new()) }\n", None, None),
+        // (w1: `write!` and `writeln!` to a Cursor of a `Vec::new()`, std's `Write for Cursor<Vec<u8>>`)
+        ("use std::io::{Cursor, Write};\nfn f() -> Vec<u8> { let mut c = Cursor::new(Vec::new()); writeln!(c, \"x\").unwrap(); write!(c, \"{}\", 1).unwrap(); c.into_inner() }\n", None, None),
+        // (r1: the ranges of `&str` keys, a `RangeBounds<&str>` (std's impl for `Range<&T>` asks a sized T); r2, r3: a
+        // key that does not borrow as the range's ends, E0277 at the method)
+        ("use std::collections::{BTreeMap, BTreeSet};\nfn f(m: &BTreeMap<&str, u8>, s: &BTreeSet<&str>, k: &str) -> usize { m.range(\"a\"..\"c\").count() + s.range(k..).count() + m.range(..=\"b\").count() }\n", None, None),
+        ("use std::collections::BTreeMap;\nfn f(m: &BTreeMap<String, u8>) -> usize {\n    m.range(\"a\"..\"c\").count()\n}\n", Some((3, "the trait bound `String: Borrow<&str>` is not satisfied")), Some((3, "the trait bound `String: Borrow<&str>` is not satisfied"))),
+        ("use std::collections::BTreeSet;\nfn f(s: &BTreeSet<Vec<u8>>) -> usize {\n    s.range(&b\"a\"[..]..).count()\n}\n", Some((3, "the trait bound `Vec<u8>: Borrow<&[u8]>` is not satisfied")), Some((3, "the trait bound `Vec<u8>: Borrow<&[u8]>` is not satisfied"))),
+    ]);
+}

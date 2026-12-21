@@ -259,9 +259,20 @@ impl Cx<'_> {
                         return Ok(Some((v, t)));
                     }
                 }
-                if let (Ty::Struct(es), "join", [separator]) = (elem, name.as_str(), &mc_args[..])
-                    && self.prog.struct_index.get("Cow") == Some(&self.prog.base_of(es))
-                    && let Some(&inner) = self.prog.structs[es as usize].args.first()
+                // (a join of `Cow<[T]>`s, and std's `[V]::join` for `V: Borrow<[T]>` of a Vec's or a slice's elements:
+                // `[vec![1], vec![2, 3]].join(&0)`, of a separator `&T` or `&[T]`)
+                let slice_join = match elem {
+                    Ty::Struct(es) if self.prog.struct_index.get("Cow") == Some(&self.prog.base_of(es)) => {
+                        self.prog.structs[es as usize].args.first().map(|&inner| ("__exr_join_cow", inner))
+                    }
+                    Ty::Struct(es) if self.prog.structs[self.prog.base_of(es) as usize].name == "Vec" => {
+                        self.vec_fields(es).map(|(_, _, inner)| ("__exr_join_vec", inner))
+                    }
+                    Ty::Ref(false, Ty::Slice(inner)) => Some(("__exr_join_slices", **inner)),
+                    _ => None,
+                };
+                if let ("join", [separator], Some((join_fn, inner))) = (name.as_str(), &mc_args[..], slice_join)
+                    && self.prog.index.contains_key(join_fn)
                 {
                     let contents = self.make_fat_v(base, len);
                     let contents_ty = Ty::Ref(false, intern(Ty::Slice(intern(elem))));
@@ -280,12 +291,13 @@ impl Cx<'_> {
                         Ty::Ref(false, Ty::Slice(i)) if **i == inner => value,
                         _ => return err(SP, format!("invalid separator type for slice join: `{}`", self.prog.tn(ty))),
                     };
-                    return self.call_named("__exr_join_cow", vec![inner], &[(contents, contents_ty), (value, slice_ty)], SP).map(Some);
+                    return self.call_named(join_fn, vec![inner], &[(contents, contents_ty), (value, slice_ty)], SP).map(Some);
                 }
                 let f = match elem {
                     Ty::Ref(_, Ty::Str) => "__exr_join_str",
                     Ty::Struct(es) if self.prog.structs[es as usize].name == "String" => "__exr_join_string",
-                    Ty::Struct(es) if name == "join" && self.prog.structs[es as usize].name == "__CowStr" && self.prog.index.contains_key("__exr_join_cowstr") => "__exr_join_cowstr",
+                    // (and a concat, the join with no separator: std's `[S]::concat` for `S: Borrow<str>`)
+                    Ty::Struct(es) if self.prog.structs[es as usize].name == "__CowStr" && self.prog.index.contains_key("__exr_join_cowstr") => "__exr_join_cowstr",
                     t => return err(SP, format!("`{name}` on elements of type `{}` is not supported", self.prog.tn(t))),
                 };
                 let fat = self.make_fat_v(base, len);

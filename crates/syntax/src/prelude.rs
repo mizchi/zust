@@ -4607,6 +4607,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         }
         if need.contains("concat") {
             need.extend(["__exr_concat_vec", "__exr_concat_slices", "__exr_clone", "extend_from_slice"]);
+            // (a concat of `Cow<str>`s, the join with no separator)
+            if need.contains("Cow") || need.contains("__CowStr") {
+                need.insert("__exr_join_cowstr");
+            }
+        }
+        // (a join of Vecs or slices: `[vec![1], vec![2, 3]].join(&0)`)
+        if need.contains("join") && (need.contains("Vec") || need.contains("vec")) {
+            need.extend(["__exr_join_vec", "__exr_join_slices", "__exr_clone", "extend_from_slice"]);
         }
     }
     // (a map or set keyed by a Vec, looked up by a slice: `Vec<T>: Borrow<[T]>`, the slice copied into a Vec, #304)
@@ -5505,6 +5513,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("Arc") && ["From", "Into", "from", "into"].iter().any(|name| need.contains(name)) {
         op_impls.push("From");
         need.insert("__arc_from_value");
+    }
+    // (and Rc's: `Rc::from(String::from("q"))` as an `Rc<String>`)
+    if need.contains("Rc") && ["From", "Into", "from", "into"].iter().any(|name| need.contains(name)) {
+        op_impls.push("From");
+        need.insert("__rc_from_value");
     }
     // (only where the program writes an Rc / Arc of a str or a slice, the targets of these impls: `Rc<RefCell<T>>`
     // beside a `String::from` takes none of them)
