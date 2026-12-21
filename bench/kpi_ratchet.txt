@@ -11,11 +11,11 @@ check	454.143	0.5	412c0696
 cache	2015.0	0.5	405e422d
 LSP session	4.1736	1	616cccd6
 traits check	281.119	0.5	4d9666cb
-traits edit	280.195	0.5	412c0696
+traits edit	277.118	0.5	a1bbeb54
 crates no-op	2.852	2	01f4c140
 crates edit	11.205	0.5	59b99005
 patterns check	212.71	0.5	e6120b59
-patterns edit	217.472	0.5	e6120b59
+patterns edit	215.397	0.5	a1bbeb54
 rw errors no-op	5.057	2	01f4c140
 rw errors edit-app	210.35	0.5	e6120b59
 rw errors edit-type	252.922	0.5	e6120b59
