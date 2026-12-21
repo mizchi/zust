@@ -38,6 +38,7 @@ mod dead;
 mod docattrs;
 mod dyncompat;
 mod written_syntax;
+mod expr_lints;
 mod ffi;
 mod lifetimes;
 mod lint_names;
@@ -3756,6 +3757,9 @@ impl Session {
                 }
                 None => (src0, own0, src0.len() - own_src0.len()),
             };
+            if standalone && ol == 0 && let Some(e) = expr_lints::check(&src, src0, &items[..user_src], &marks) {
+                return Err(e);
+            }
             if let Some(around) = parens::levels_around(own0, offset, "unused_parens", true) {
                 if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], &marks, ol, parens::crate_levels(own0), &around) {
                     return Err(e);
@@ -14585,6 +14589,8 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             _ => false,
         })
     };
+    let group_conflicts = src0.contains("forbidden_lint_groups")
+        && parens::denied(parens::crate_levels_in_group(src0, "forbidden_lint_groups", "", (1, false)));
     let mut forbid = Vec::new();
     let allow_lints = |mode: &str, input: &str, forbidden: &[String]| {
         if !matches!(mode, "allow" | "expect" | "warn") || forbidden.is_empty() {
@@ -14594,6 +14600,11 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
         let list = input.trim().strip_prefix('(')?.strip_suffix(')')?;
         for lint in attr_entries(list) {
             let lint = lint.trim().strip_prefix("r#").unwrap_or(lint.trim());
+            if group_conflicts && matches!(lint, "nonstandard_style" | "unused" | "bad_style")
+                && forbidden.iter().any(|group| group == "warnings")
+            {
+                return Some(format!("{mode}({lint}) incompatible with previous forbid(warnings)"));
+            }
             if lint_override_forbidden(lint, forbidden) {
                 return Some(format!("{mode}({lint}) incompatible with previous forbid (E0453)"));
             }
@@ -14611,7 +14622,7 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             if let Some(list) = input.trim().strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
                 for lint in attr_entries(list) {
                     let lint = lint.trim().strip_prefix("r#").unwrap_or(lint.trim());
-                    if lint_forbid_group(lint).is_some() && !matches!(lint, "unused" | "nonstandard_style" | "warnings") {
+                    if group_conflicts && lint == "warnings" || lint_forbid_group(lint).is_some() && !matches!(lint, "unused" | "nonstandard_style" | "warnings") {
                         forbid.push(lint.to_owned());
                     }
                 }
@@ -19756,7 +19767,21 @@ fn first_bad_name<'a, 't>(
         }
         let t = crate::lexer::tokenize(text.as_bytes());
         let tw = |k: usize| -> &str { if t[k].0 == 0 { &text[t[k].1..t[k].2] } else { "" } };
-        let mut k = 0;
+        // Attributes precede the item's keyword. A local allow(warnings)
+        // affects warning levels, but not individually denied style lints.
+        let start = leading_attrs(text).len();
+        let deny = if start > 0 {
+            let names = ["non_snake_case", "non_camel_case_types", "non_upper_case_globals"];
+            std::array::from_fn::<_, 3, _>(|k| {
+                if !deny[k] { return false; }
+                let mut levels = parens::crate_levels_in_group(orig, names[k], "nonstandard_style", (1, false));
+                for (_, _, level, targets) in lint_attrs_in_group(&text[..start], names[k], "nonstandard_style") {
+                    parens::apply(&mut levels, level, targets);
+                }
+                parens::denied(levels)
+            })
+        } else { deny };
+        let mut k = t.partition_point(|&(_, a, _)| a < start);
         while k < t.len() && (t[k].0 != 0 || matches!(tw(k), "pub" | "unsafe" | "async" | "crate" | "default")) {
             // (skip attributes and visibility: `#[..]`, `pub(crate)`)
             if tw(k) == "impl" {
@@ -19840,7 +19865,9 @@ fn first_bad_name<'a, 't>(
                     }
                 }
                 for (pos, n) in crate::ast_closure::let_bindings(&f.block, &is_value_path) {
-                    if !snake(&n) && n.chars().any(|c| c.is_lowercase()) && !n.starts_with("__") && pos.line > 0
+                    if !snake(&n) && !n.starts_with("__") && pos.line > 0
+                        && (n.chars().any(|c| c.is_lowercase()) || f.block.stmts.iter().any(|s|
+                            matches!(s, crate::parse::Stmt::Let(Pat::Ident(_, _, name, None), _, _, _, p) if name == &n && *p == pos)))
                         && !is_local_value(i, pos, &n)
                     {
                         return Some((it.line + pos.line as usize - 1, format!("variable `{n}` should have a snake case name")));

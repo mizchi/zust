@@ -11333,6 +11333,13 @@ impl Cx<'_> {
         });
         if let Expr::Path(q, p) = &**func {
             self.check_unsafe_path_call(id, p)?;
+            if self.user_code && matches!(self.prog.names[id as usize].as_str(), "__core_fence" | "__core_compiler_fence")
+                && let [arg] = cargs.as_slice()
+                && let Expr::Path(None, ordering) = strip_paren(arg)
+                && ordering.segs.last().is_some_and(|s| s.name == "Relaxed")
+            {
+                return Err(self.at(ordering.pos, "memory fences cannot have `Relaxed` ordering".into()));
+            }
             // (`<&'a u8 as Foo>::f()`: the type must implement the trait, with its regions)
             if q.is_some() && !self.prog.tdb.lt_traits.is_empty() {
                 self.rg_qpath_obligation(func);
