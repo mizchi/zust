@@ -2624,6 +2624,9 @@ impl Cx<'_> {
                     let Some((ft, fo)) = self.prog.field(sid, f) else {
                         return err(SP, format!("no field `{f}` on type `{}`", self.prog.tn(t)));
                     };
+                    if ft.is_unsized() || matches!(ft, Ty::Struct(id) if self.prog.struct_tail_unsized(id, 0)) {
+                        return err(SP, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(ft)));
+                    }
                     off += fo;
                     t = ft;
                 }

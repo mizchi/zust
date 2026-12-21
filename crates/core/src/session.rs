@@ -2707,6 +2707,17 @@ impl Session {
                 return Err(e);
             }
         }
+        if standalone && !marks.is_empty() && src0.contains("mod ") && src0.contains("fn ") {
+            let tokens = crate::lexer::tokenize_shared(src0.as_bytes());
+            let ends = source_delimiters.get_or_insert_with(|| delimiter_ends(src0.as_bytes(), &tokens));
+            for (i, &(_, start, end)) in tokens.iter().enumerate() {
+                if &src0[start..end] == "mod" && tokens.get(i + 2).is_some_and(|t| &src0[t.1..t.2] == "{")
+                    && let Some(err) = nested_module_call(src0, &tokens, ends, i)
+                {
+                    return Err(err);
+                }
+            }
+        }
         if let Some(e) = import_conflict {
             return Err(e);
         }
@@ -3851,15 +3862,20 @@ impl Session {
         }
         // (dead_code, in a binary: the first fn / struct / enum / const / static / trait of the program's whose name
         // appears nowhere but in its own definition and in `impl` headers)
+        // Flattened items retain their written visibility even when
+        // an enclosing private module limits their effective visibility.
+        let private_exports = if deny_dead_code && self.ctx.lib.is_none() && src0.contains("mod ") {
+            dead::private_module_exports(src0)
+        } else { Default::default() };
         let check_public = deny_dead_pub && !lib_attr;
         if self.ctx.lib.is_none() && (deny_dead_code || check_public) {
-            if let Some((line, msg)) = first_dead_item(&src, &items[..user_src], &sums[..user_src], deny_dead_code, check_public, warn_denied) {
+            if let Some((line, msg)) = first_dead_item(&src, &items[..user_src], &sums[..user_src], deny_dead_code, check_public, warn_denied, &private_exports) {
                 return Err(format!("{line}:1: {msg}"));
             }
         }
         // Fields, variants and inherent members can set their own lint level.
         if self.ctx.lib.is_none() && (deny_dead_code || scoped_dead_code) {
-            if let Some((line, msg)) = dead::first_dead_part(&src, &items[..user_src], deny_dead_code, warn_denied) {
+            if let Some((line, msg)) = dead::first_dead_part(&src, &items[..user_src], deny_dead_code, warn_denied, &private_exports) {
                 return Err(format!("{line}:1: {msg}"));
             }
         }
@@ -4423,6 +4439,11 @@ impl Session {
         }
         let scope_source = self.sel.prep.module_scope_source.as_ref();
         let expanded_scopes = scope_source.map(|scope| &scope.source[..own_source(&scope.source)]);
+        if self.ctx.map.inputs.is_empty() && let Some(expanded) = expanded_scopes
+            && let Some(err) = written_syntax::expanded_module_error(own, expanded, self.edition())
+        {
+            return Err(err);
+        }
         if scoped_io_methods || (has_mod_word || own_lines != 0) && src0.contains("trait") {
             prog.own_src = own.to_string();
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
@@ -4583,6 +4604,12 @@ impl Session {
             }
         }
         prog.path_lts = crate::regions::src_path_lts(src0);
+        if attrs_deny && own_src0.contains("let_underscore") {
+            prog.unused_drop_lints = self.lint_scopes_by_part(src0, dep_part_of(), "let_underscore_drop", "let_underscore");
+        }
+        if attrs_deny && (own_src0.contains("named_arguments_used_positionally") || own_src0.contains("warnings")) {
+            prog.positional_format_lints = self.lint_scopes_by_part(src0, dep_part_of(), "named_arguments_used_positionally", "");
+        }
         if attrs_deny && own_src0.contains("range_endpoints") {
             prog.range_gap_lints = self.lint_scopes_by_part(src0, dep_part_of(), "non_contiguous_range_endpoints", "");
             prog.range_overlap_lints = self.lint_scopes_by_part(src0, dep_part_of(), "overlapping_range_endpoints", "");
@@ -4883,17 +4910,18 @@ impl Session {
         // (the program's `use` declarations, found once for the scans below)
         let decls = std::cell::OnceCell::new();
         let decls = || -> &[(usize, usize)] { decls.get_or_init(|| use_decls(&src, &items[..user])) };
-        if src[..user_end].contains(".fmt") {
+        let has_user_text = |needle: &[u8]| memchr::memmem::find(&src.as_bytes()[..user_end], needle).is_some();
+        if has_user_text(b".fmt") {
             prog.fmt_imports = fmt_imports(&src, decls());
             if prog.fmt_imports & 3 != 0 {
                 prog.fmt_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "fmt trait scopes", lexer::fmt_trait_scopes);
             }
         }
-        if src[..user_end].contains("_assign") {
+        if has_user_text(b"_assign") {
             prog.op_assign_imports = use_imports(&src, decls(), "ops", crate::program::op_assign_trait_bit);
         }
         // (and the other operator traits: `x.add(1)` may then be `Add::add` beside an inherent `add`)
-        if src[..user_end].contains("ops") {
+        if has_user_text(b"ops") {
             // (one pass for both: the operators' bits, and Index / IndexMut's above them)
             let bits = use_imports(&src, decls(), "ops", |n| crate::program::op_trait_bit(n) | crate::program::index_trait_bit(n) << 12);
             prog.op_imports = bits & 0x0fff;
@@ -4901,10 +4929,10 @@ impl Session {
         }
         // (and whether they bring std's Borrow into scope, for `x.borrow()` by std's impls: only when the program
         // calls a `borrow`)
-        if src[..user_end].contains("borrow") {
+        if has_user_text(b"borrow") {
             let imports = borrow_imports(&src, decls());
             prog.borrow_imported = imports & 1 != 0;
-            if imports & 2 != 0 && src[..user_end].contains("borrow_mut") {
+            if imports & 2 != 0 && has_user_text(b"borrow_mut") {
                 prog.borrow_mut_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "borrow_mut scopes", lexer::borrow_mut_scopes);
                 prog.trait_import_hoists.clone_from(&marks);
             }
@@ -5967,7 +5995,7 @@ impl Session {
         let mut srefs: Vec<Vec<u32>> = Vec::with_capacity(prog.item_of.len());
         let mut crefs: Vec<Vec<u32>> = Vec::with_capacity(prog.item_of.len());
         // (built at the first item no memo has)
-        let names: std::cell::OnceCell<FxSet<&str>> = std::cell::OnceCell::new();
+        let names = std::cell::OnceCell::new();
         // (keep_for_edits: the refs of an item of the same hash, read in a program of the same name tables, are the
         // same: an item's hash is of its tokens, identifiers and all. zago's check and build keep them so in the
         // crate's cache, by the tables' fingerprint: the next one after an edit of fn bodies reads them back)
@@ -5998,14 +6026,14 @@ impl Session {
                         None => {
                             let r = match m.take(&it.hash) {
                                 Some(r) => {
-                                    if verify && r != prog.refs_in(&src, it, Some(names.get_or_init(|| prog.ref_names()))) {
+                                    if verify && r != prog.refs_in(&src, it, None) {
                                         panic!("internal: the kept refs of an item differ from its own: {}", &src[it.start..it.end.min(it.start + 200)]);
                                     }
                                     r
                                 }
                                 None => {
                                     missed += 1;
-                                    prog.refs_in(&src, it, Some(names.get_or_init(|| prog.ref_names())))
+                                    names.get_or_init(|| prog.ref_index()).lookup(&src, it)
                                 }
                             };
                             first_of.insert(it.hash, refs.len() as u32);
@@ -6013,9 +6041,13 @@ impl Session {
                         }
                     }
                 }
-                (Some(ii), None) => prog.refs_in(&src, &items[*ii as usize], Some(names.get_or_init(|| prog.ref_names()))),
+                (Some(ii), None) => names.get_or_init(|| prog.ref_index()).lookup(&src, &items[*ii as usize]),
                 (None, _) => Default::default(),
             };
+            if verify && let Some(ii) = ii {
+                let direct = prog.refs_in(&src, &items[*ii as usize], None);
+                assert_eq!((&f, &st, &c), (&direct.0, &direct.1, &direct.2), "indexed references for item {ii}");
+            }
             refs.push(f);
             srefs.push(st);
             crefs.push(c);
@@ -16446,6 +16478,40 @@ fn use_leaves(
     end
 }
 
+/// A function declared in a block is visible throughout that block,
+/// but a nested module has a separate value namespace.
+#[cold]
+fn nested_module_call(src: &str, tokens: &[(u8, usize, usize)], ends: &[usize], module: usize) -> Option<String> {
+    let word = |k: usize| tokens.get(k).map_or("", |&(_, a, b)| &src[a..b]);
+    let open = (0..module).rev().find(|&i| word(i) == "{" && ends[i] > module)?;
+    let header = (0..open).rev().take_while(|&j| !matches!(word(j), "{" | "}" | ";"));
+    if !header.into_iter().any(|j| word(j) == "fn") { return None; }
+    let end = ends[open].min(tokens.len());
+    let mut functions = FxSet::default();
+    let mut k = open + 1;
+    while k < end {
+        if word(k) == "fn" && word(k + 2) == "(" {
+            functions.insert(word(k + 1));
+        }
+        if matches!(word(k), "(" | "[" | "{") { k = ends[k].min(end); }
+        k += 1;
+    }
+    if functions.is_empty() { return None; }
+    let m = module + 2;
+    let body = m + 1..ends[m].min(end);
+    if body.clone().any(|j| matches!(word(j), "use" | "!" | "extern")) { return None; }
+    for call in body.clone().filter(|&j| word(j + 1) == "(" && !matches!(word(j - 1), "." | ":" | "fn")) {
+        let local = word(call);
+        if functions.contains(local) && !body.clone().any(|j| word(j) == local
+            && (matches!(word(j - 1), "fn" | "let" | "mut" | "struct") || word(j + 1) == ":"))
+        {
+            let line = src[..tokens[call].1].matches('\n').count() + 1;
+            return Some(format!("{line}:1: cannot find function `{local}` in this scope (E0425)"));
+        }
+    }
+    None
+}
+
 const AMBIGUOUS_MAIN: &str = "1:1: `main` is ambiguous (E0659)";
 
 fn has_restricted_visibility(src: &str) -> bool {
@@ -20381,6 +20447,20 @@ fn unstable_std_use(src: &str, text: &str, rest: &str, line: usize) -> Option<St
         if found.is_some() {
             return;
         }
+        if let Some((module, _)) = p.strip_prefix("std::").and_then(|p| p.split_once("::"))
+            && module.starts_with(|c: char| c.is_ascii_lowercase())
+            && module.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') && Ty::prim(module).is_none()
+            && !matches!(module, "prelude" | "rt" | "any" | "array" | "async_iter" | "cell" | "char" | "clone" | "cmp" | "convert"
+                | "default" | "field" | "future" | "hint" | "intrinsics" | "iter" | "marker" | "mem" | "ops" | "option" | "pin" | "ptr"
+                | "range" | "result" | "unsafe_binder" | "borrow" | "boxed" | "fmt" | "rc" | "slice" | "str" | "string" | "vec"
+                | "f128" | "f16" | "thread" | "ascii" | "backtrace" | "bstr" | "collections" | "env" | "error" | "ffi" | "fs"
+                | "hash" | "io" | "net" | "num" | "os" | "panic" | "pat" | "path" | "process" | "random" | "sync" | "time"
+                | "view" | "simd" | "autodiff" | "offload" | "task" | "arch" | "alloc" | "primitive" | "assert_matches"
+                | "lazy" | "stream" | "macros" | "reflect")
+            && !src.contains("mod std") && !src.contains("as std")
+        {
+            missing.get_or_insert_with(|| (col(at), format!("std::{module}")));
+        }
         if let Some(name) = std.strip_prefix("std::time::") {
             // Standard items are renamed during prelude selection if the user shadows their names.
             let name = name.strip_prefix("__p_").unwrap_or(name);
@@ -20676,7 +20756,7 @@ fn first_bad_name<'a, 't>(
 }
 
 /// `#![deny(dead_code)]`: the first top-level item of the program that nothing uses (see the caller)
-fn first_dead_item(src: &str, items: &[SrcItem], sums: &[Summary], check_private: bool, check_pub: bool, warn_denied: bool) -> Option<(usize, String)> {
+fn first_dead_item(src: &str, items: &[SrcItem], sums: &[Summary], check_private: bool, check_pub: bool, warn_denied: bool, private_exports: &FxSet<String>) -> Option<(usize, String)> {
     let (Some(first), Some(last)) = (items.first(), items.last()) else { return None };
     let region = &src[first.start..last.end];
     let b = region.as_bytes();
@@ -20709,11 +20789,11 @@ fn first_dead_item(src: &str, items: &[SrcItem], sums: &[Summary], check_private
     // blanket and foreign impls as roots because their receivers can escape
     // the set of local declarations examined here.
     let impl_roots: Vec<_> = items.iter().zip(sums).map(|(it, sum)| {
-        let trait_name = sum.impl_trait.as_deref()?;
+        let trait_name = sum.impl_trait.as_deref();
         let crate::types::TySyn::Named(receiver) = sum.impl_self_ty.as_ref()? else { return None };
         if sum.impl_self_path || !sum.impl_trait_args.is_empty() || !sum.impl_generics.is_empty()
             || !local_adts.contains(receiver.as_str()) || public_adts.contains(receiver.as_str())
-            || unchecked_traits.contains(trait_name) || allowed(&src[it.start..it.end])
+            || trait_name.is_some_and(|t| unchecked_traits.contains(t)) || allowed(&src[it.start..it.end])
         {
             return None;
         }
@@ -20728,6 +20808,12 @@ fn first_dead_item(src: &str, items: &[SrcItem], sums: &[Summary], check_private
         while next_item < items.len() && items[next_item].start <= at {
             let item = &items[next_item];
             member_root = match item.kind {
+                // A chain of private functions (including a cycle through
+                // an inherent method) is reachable only from a live root.
+                ItemKind::Normal if check_private && !check_pub && src[item.start..item.end].starts_with("fn ") => {
+                    sums[next_item].fns.first().map(|f| f.0.as_str())
+                        .filter(|name| *name != "main" && !name.starts_with('_'))
+                }
                 ItemKind::ImplMember(header) if !allowed(&src[item.start..item.end]) => impl_roots[header as usize],
                 _ => None,
             };
@@ -20867,7 +20953,8 @@ fn first_dead_item(src: &str, items: &[SrcItem], sums: &[Summary], check_private
         if kw == "trait" && used_traits.contains(name) {
             continue;
         }
-        let is_public = (0..k).any(|j| tw(j) == "pub");
+        let is_public = (0..k).any(|j| tw(j) == "pub")
+            && !private_exports.contains(name.rsplit("__").next().unwrap_or(name));
         if is_public {
             if !check_pub || match item_lint_level(text, "dead_code_pub_in_binary") {
                 Some("allow" | "expect") => true,
@@ -21920,7 +22007,10 @@ impl Session {
                 }
                 false
             };
-            if ii < pf && (!a.prog.range_gap_lints.is_empty() || !a.prog.range_overlap_lints.is_empty()) {
+            if ii < pf && (!a.prog.range_gap_lints.is_empty() || !a.prog.range_overlap_lints.is_empty()
+                || !a.prog.unused_drop_lints.is_empty() || !a.prog.positional_format_lints.is_empty()) {
+                h.add(&a.prog.unused_drop_lints);
+                h.add(&a.prog.positional_format_lints);
                 h.add(&a.prog.range_gap_lints);
                 h.add(&a.prog.range_overlap_lints);
             }
@@ -22280,29 +22370,21 @@ impl Session {
         any.then_some(k)
     }
 
-    /// 関数かインスタンスのキー (インスタンスは元の関数のキー + 型引数)
-    fn key_of(&self, a: &Analysis, insts: &Mutex<Insts>, id: u32) -> Key {
-        self.key_of_for(a, insts, id, None).0
-    }
-
-    /// Return both build and check keys when a check supplies its body memo.
-    fn key_of_for(&self, a: &Analysis, insts: &Mutex<Insts>, id: u32, checked: Option<&mut FxMap<(usize, bool), (Key, Key)>>) -> (Key, Key) {
+    /// Share the prefix for instances of the same body with the same
+    /// visible dependency set. The memo belongs to one build or check.
+    /// A closure or an open dependency set (None) differs from an empty
+    /// closed set. Instance arguments and calling mode are hashed below.
+    fn key_of_for(
+        &self, a: &Analysis, insts: &Mutex<Insts>, id: u32, check: bool,
+        memo: &mut FxMap<(usize, Option<Vec<bool>>), (Key, Key)>,
+    ) -> (Key, Key) {
         let g = insts.lock().unwrap();
         let body = g.body_of(id) as usize;
         let closed = a.closed_univ(&*g, id);
-        // In a single crate, the universe is either absent or empty.
-        // Instances of one body share the two prefix keys in each case.
-        // Keep this memo local to one check and hash every instance's
-        // own type arguments below.
-        let (k, kc) = if let Some(memo) = checked {
-            let keys = || self.fn_key_r(a, body, closed.as_deref(), true);
-            if a.dep_ranges.is_empty() && g.get(id).is_some() {
-                *memo.entry((body, closed.is_some())).or_insert_with(keys)
-            } else {
-                keys()
-            }
+        let (k, kc) = if g.get(id).is_some() {
+            *memo.entry((body, closed)).or_insert_with_key(|(_, deps)| self.fn_key_r(a, body, deps.as_deref(), check))
         } else {
-            self.fn_key_r(a, body, closed.as_deref(), false)
+            self.fn_key_r(a, body, closed.as_deref(), check)
         };
         match g.get(id) {
             None => (k, kc),
@@ -27593,7 +27675,8 @@ impl Session {
         let mut done: FxSet<u32> = FxSet::default();
         // 前回の check の記録: 宣言の指紋が同じなら、本体のアイテムが変わっていない関数は検査済み (キーも読み戻しも要らない)。
         // 要求していたインスタンスは名前で辿り、本体が変わったものだけを要求し直す
-        let memo_fp = if a.prog.deny_unused_alloc.is_empty() && a.prog.capture_migration_lints.is_empty() && a.prog.range_gap_lints.is_empty() && a.prog.range_overlap_lints.is_empty() && a.prog.const_transmute_lints.is_empty() && a.trait_import_scope_key.is_none()
+        let memo_fp = if a.prog.deny_unused_alloc.is_empty() && a.prog.capture_migration_lints.is_empty() && a.prog.range_gap_lints.is_empty() && a.prog.range_overlap_lints.is_empty()
+            && a.prog.unused_drop_lints.is_empty() && a.prog.positional_format_lints.is_empty() && a.prog.const_transmute_lints.is_empty() && a.trait_import_scope_key.is_none()
             && a.os_string_ext_scope_key.is_none() && a.must_use_key.is_none()
         {
             a.iface_fp
@@ -27604,6 +27687,8 @@ impl Session {
             h.add(&a.prog.const_transmute_lints);
             h.add(&a.prog.range_gap_lints);
             h.add(&a.prog.range_overlap_lints);
+            h.add(&a.prog.unused_drop_lints);
+            h.add(&a.prog.positional_format_lints);
             h.add(&a.prog.capture_migration_lints);
             h.add(&a.trait_import_scope_key);
             h.add(&a.os_string_ext_scope_key);
@@ -27700,7 +27785,7 @@ impl Session {
                             }
                         }
                     }
-                    let (k, kc) = self.key_of_for(&a, &insts, id, Some(&mut checked_keys));
+                    let (k, kc) = self.key_of_for(&a, &insts, id, true, &mut checked_keys);
                     let kc = kc ^ CHECK_SALT;
                     n_keys += 1;
                     // (キャッシュにあれば検査済み: 読み戻すと要求していたインスタンスも要求し直す)

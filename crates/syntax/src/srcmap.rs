@@ -877,7 +877,7 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
 /// declare the module a second time. Invocations inside inline modules are left as they were.
 #[allow(clippy::too_many_arguments)]
 fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, start: u32, map: &mut SrcMap, cfg: &crate::cfg::CfgSet, open: &mut Vec<(String, String)>, fi: u32, end_line: u32) -> Result<String, String> {
-    if !text.contains("macro_rules") || !text.contains("mod") {
+    if memchr::memmem::find(text.as_bytes(), b"macro_rules").is_none() || memchr::memmem::find(text.as_bytes(), b"mod").is_none() {
         return Ok(text);
     }
     let b = text.as_bytes();
@@ -1264,7 +1264,7 @@ fn inside_macro_tokens(src: &[u8], tokens: &[(u8, usize, usize)]) -> bool {
 
 #[inline(never)]
 fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<ModuleFile>), String> {
-    if !src.contains("mod") {
+    if memchr::memmem::find(src.as_bytes(), b"mod").is_none() {
         return Ok((src.to_string(), vec![]));
     }
     // (the branches of `cfg_if!` calls not taken: their `mod x;` is blanked and not read)
