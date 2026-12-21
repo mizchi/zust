@@ -3132,6 +3132,55 @@ impl Cx<'_> {
             self.lets.insert(&**place as *const Expr as usize, *inner);
             return self.expr(call, expected);
         }
+        // (`r.split_at(1)` with r: &Arc<W> (or a Box<W>) and `W: Deref<Target = [u8]>`, aws-lc-rs's hkdf: a slice's
+        // method one step further than the pointer's target, which the step below takes once the receiver is W: the
+        // receiver dereferenced to W, as `(**r).split_at(1)`)
+        // (a Deref impl's, not an inherent `deref` of the name, which autoderef does not take)
+        let deref_impl = |cx: &Self, sid: u32| cx.prog.implements(Ty::Struct(sid), "Deref");
+        if self.explicit_trait.is_none()
+            && let Some(receiver_ty) = receiver_type
+            && let outer = self.strip_refs(receiver_ty)
+            && let Some(Ty::Struct(sid)) = match outer {
+                Ty::Box(inner) if self.prog.prim_method(outer, method).is_none() => Some(*inner),
+                Ty::Struct(pointer) if self.prog.self_method(pointer, method).is_none()
+                    && self.prog.self_default_method(pointer, method).is_none()
+                    && !self.prog.deref_to_seq.contains(&self.prog.base_of(pointer))
+                    && deref_impl(self, pointer) => self.deref_target(pointer),
+                _ => None,
+            }
+            && self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
+            && deref_impl(self, sid)
+            && self.vec_fields(sid).is_none()
+            && self.prog.self_method(sid, method).is_none()
+            && self.prog.self_default_method(sid, method).is_none()
+            // (a slice's: one that derefs to str is taken by the str steps above, which keep the receiver's regions)
+            && self.deref_target(sid).is_some_and(|target| {
+                let sequence = self.strip_refs(target);
+                matches!(sequence, Ty::Slice(_) | Ty::Array(..)) && Program::std_inherent(sequence, method)
+            })
+        {
+            let mut derefs = 1;
+            let mut ty = receiver_ty;
+            while let Ty::Ref(_, inner) = ty {
+                derefs += 1;
+                ty = *inner;
+            }
+            let mut place = strip_paren(recv).clone();
+            for _ in 0..derefs {
+                place = Expr::Unary("*".into(), Box::new(paren(place)), crate::parse::Span::default());
+            }
+            let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(paren(place)), method.to_string(), gargs.clone(), margs.clone(), msp));
+            let Expr::MethodCall(place, ..) = ne else { unreachable!() };
+            // (W, the place the step below takes the sequence's method of)
+            self.lets.insert(&**place as *const Expr as usize, Ty::Struct(sid));
+            if let Expr::Paren(inner) = &**place {
+                self.lets.insert(&**inner as *const Expr as usize, Ty::Struct(sid));
+            }
+            if let Some(ty) = self.lets.get(&(e as *const Expr as usize)).copied() {
+                self.lets.insert(ne as *const Expr as usize, ty);
+            }
+            return self.expr(ne, expected);
+        }
         // When a struct dereferences to a sequence, lower its methods on that sequence after a single Deref call.
         // (not a derived `clone`, which is the struct's own: `pb.clone()` of a PathBuf (`Deref<Target = str>`) is a PathBuf)
         if let Some(receiver_ty) = receiver_type

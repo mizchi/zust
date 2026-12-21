@@ -6967,7 +6967,9 @@ impl Cx<'_> {
             }
             // `m::S` (a static in a module): the type of `S`, as `expr` / `place` read it
             Expr::Path(None, p) if p.segs.len() >= 2 && self.static_of(e).is_some() => Some(self.prog.consts[self.static_of(e)? as usize].ty),
-            Expr::Path(None, p) if p.segs.len() == 2 => self.prog.variant_by_p(&PPath::of(p), self.self_sid).map(|v| Ty::Struct(v.0)),
+            // (and a module's, `io::ErrorKind::Interrupted`, which a macro's argument re-read from its text has no
+            // inference record of: an overload of `io::Error::from` is picked by it)
+            Expr::Path(None, p) if p.segs.len() >= 2 => self.prog.variant_by_p(&PPath::of(p), self.self_sid).map(|v| Ty::Struct(v.0)),
             // タプル構造体の構築 `V(1, 2)` (ジェネリックでないもの)
             Expr::Call(f, _)
                 if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 1
@@ -7727,6 +7729,17 @@ impl Cx<'_> {
             return None;
         }
         let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
+        self.parse_ty(&ty).ok().filter(|t| !matches!(t, Ty::Param(_)))
+    }
+
+    /// The type of a path's segments before its last, `m::D::<u8>` of `m::D::<u8>::pos` (path_self_ty, and a module's
+    /// type too, png's `decoder::Decoder::<R>::new`), or None
+    pub fn path_owner_ty(&self, p: &Path) -> Option<Ty> {
+        if p.segs.len() <= 2 {
+            return self.path_self_ty(p);
+        }
+        let segs = p.segs[..p.segs.len() - 1].to_vec();
+        let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: p.global, segs, pos: Default::default() });
         self.parse_ty(&ty).ok().filter(|t| !matches!(t, Ty::Param(_)))
     }
 

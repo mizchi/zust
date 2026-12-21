@@ -4220,6 +4220,10 @@ impl Program {
                 TySyn::Tuple(v) => return Some(format!("#tuple{}", v.len())),
                 TySyn::Prim(pt) => return Some(format!("{pt:?}").to_lowercase()),
                 TySyn::Str => return Some("str".into()),
+                // (`type Slice<T> = [T]; impl<T, U> As<Slice<T>> for Slice<U>`, serde_with's: the impl of a slice, as
+                // the summary names one written `[U]`)
+                TySyn::Slice(_) => return Some("__slice".into()),
+                TySyn::Array(..) => return Some("__array".into()),
                 _ => return None,
             }
         }

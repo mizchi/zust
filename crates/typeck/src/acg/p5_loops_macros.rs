@@ -4811,7 +4811,7 @@ impl Cx<'_> {
         // A trait's default function item takes Self from the qualified type.
         if alias_owner.is_none() && sig0.trait_of.is_some() && sol.first() == Some(&None) {
             let written_owner = || q.as_deref().and_then(|ty| self.parse_ty(ty).ok());
-            if let Some(t) = owner.or_else(written_owner).or_else(|| self.path_self_ty(p)).filter(|&t| !self.prog.has_param(t)) {
+            if let Some(t) = owner.or_else(written_owner).or_else(|| self.path_owner_ty(p)).filter(|&t| !self.prog.has_param(t)) {
                 sol[0] = Some(t);
             }
         }
@@ -4820,7 +4820,7 @@ impl Cx<'_> {
         if let (Some(st), true) = (sig0.self_ty, sol.iter().any(Option::is_none))
             && alias_owner.is_none()
         {
-            let qt = q.as_deref().and_then(|q| self.parse_ty(q).ok()).or_else(|| self.path_self_ty(p));
+            let qt = q.as_deref().and_then(|q| self.parse_ty(q).ok()).or_else(|| self.path_owner_ty(p));
             if let Some(qt) = qt.filter(|&t| !self.prog.has_param(t)) {
                 self.prog.match_ty(st, qt, &mut sol);
             }
