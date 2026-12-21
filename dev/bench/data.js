@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797852583383,
+  "lastUpdate": 1797852592948,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -568132,6 +568132,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/83bc50aee03ebd1849540221918822fa11655d34"
         },
         "date": 1797848964108,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 93.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2238,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 94.04,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1705,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.21,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6589,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f62289fbc7ea485dcd990b236385fdbaab23b9a4",
+          "message": "Infer handler shapes beyond axum's: user-trait call on callables, cloned callables, bound projections (#2342)\n\nFollow-up to #2312 on top of #2319.\n\n- A program's trait with a by-value `call` implemented for closures, fn items or\n  fn pointers no longer reports E0658 (`h.call(req)`, `Handler::call(h, ..)`):\n  rustc's probe takes that method by value before `Fn::call(&self)`.\n- `h.clone()` of a closure, fn item or fn pointer is the callable's own type in\n  the inference pre-pass. It was typed `bool` through the scalar fallback, which\n  miscompiled a following trait method call (picked a `bool` impl).\n- The closure-receiver inference allows `T: 'static` bounds, so `Fut` of\n  `impl<F, Fut> Handler for F where F: FnOnce() -> Fut + 'static` is inferred.\n- Impl selection keeps a candidate whose only undecided predicates are standard\n  non-auto traits the solver doesn't model (`&str: ToString`), as rustc's\n  winnowing selects the only candidate left.\n- `let f: H::Future` in an instance with a closure H falls back to the\n  projection of H's bound with its arguments, as the signature does, and an\n  impl's associated value that names no open parameter is used as is.\n\nAdds five run tests compared with rustc.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-21T20:10:21+09:00",
+          "tree_id": "2f646ff0f0bdf69b7a151194cc25a2d1597671dc",
+          "url": "https://github.com/mizchi/zust/commit/f62289fbc7ea485dcd990b236385fdbaab23b9a4"
+        },
+        "date": 1797852591527,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
