@@ -14053,3 +14053,30 @@ fn constant_pointer_validation_follows_addresses_through_expressions() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn entry_imports_and_signature_names_follow_their_namespaces() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("fn main() {\n#[cfg(false)] <() as module>::mac!(); }", "qualified paths"),
+        ("trait Foo {}\n#[derive(Foo::Missing)] struct S; fn main() {}", "cannot find"),
+        ("// feature(rustc_private)\nextern crate cfg_if; fn main() {}", "rustc_private"),
+        ("\nstruct S<const N: u8>(N); fn main() {}", "cannot find type"),
+        ("fn main() {\nlet _: Option<impl Send> = None; }", "variable bindings"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    let ds = check("mod inner { pub fn main() {} }");
+    assert!(ds.iter().any(|d| d.msg.contains("main")), "{ds:?}");
+    for src in [
+        "mod inner { pub fn entry() {} } use inner::entry as main;",
+        "mod inner { pub fn main() {} } use inner::main;",
+        "mod inner { pub fn main() {} } fn main() { inner::main() }",
+        "struct N; struct S<const N: u8>(N); fn main() {}",
+        "#![feature( rustc_private )] extern crate cfg_if; fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}

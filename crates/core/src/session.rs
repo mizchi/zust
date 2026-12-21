@@ -2122,6 +2122,23 @@ impl Session {
         } else {
             src0
         };
+        // A sysroot dependency is not a stable extern crate. Explicit
+        // workspace dependencies of the same name remain usable.
+        if self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty() && self.ctx.externs.is_empty() && !externs.is_empty()
+            && !crate::cfg::leading_inner_attrs(src0).iter().any(|&(_, a)| {
+                crate::cfg::trim_trivia(a).strip_prefix("feature")
+                    .and_then(|s| crate::cfg::trim_trivia(s).strip_prefix('('))
+                    .is_some_and(|args| args.trim_end_matches(')').split(',').any(|f| f.trim() == "rustc_private"))
+            })
+        {
+            for (at, external) in &externs {
+                let Some(name) = external.split_whitespace().nth(2).map(|s| s.trim_end_matches(';')) else { continue };
+                if matches!(name, "cfg_if" | "rustc_std_workspace_core" | "rustc_std_workspace_alloc" | "rustc_std_workspace_std") {
+                    let line = src0.get(..*at).unwrap_or(src0).matches('\n').count() + 1;
+                    return Err(format!("{line}:1: use of unstable library feature `rustc_private`: crate `{name}` is loaded from the sysroot (E0658)"));
+                }
+            }
+        }
         let normalized = unicode::prepare(src0, &mut externs)?;
         let src0 = normalized.as_deref().unwrap_or(src0);
         let has_attrs = memchr::memchr(b'#', src0.as_bytes()).is_some();
@@ -36943,6 +36960,27 @@ fn check_const_arguments_and_patterns(
         let parsed = if in_trait { crate::parse::parse_trait_member(text) } else { crate::parse::parse_file(text) };
         let Ok(file) = parsed else { continue };
         let Some(parsed) = file.items.first() else { continue };
+        // Const parameters introduce values, not types. In field types
+        // continue to accept an independently defined type of the same name.
+        if !values.is_empty() && let Parsed::Struct(_, _, fields) | Parsed::Union(_, _, fields) = &parsed.kind {
+            use crate::parse::{Fields, Ty};
+            let invalid = |ty: &Ty| {
+                let Ty::Path(None, p) = ty else { return None };
+                let [seg] = p.segs.as_slice() else { return None };
+                let name = seg.name.as_str();
+                if p.global || !values.contains(&name)
+                    || sums.iter().any(|s| s.structs.iter().any(|v| v.0 == name) || s.enums.iter().any(|v| v.0 == name) || s.aliases.iter().any(|v| v.0 == name))
+                { return None; }
+                let (glob, used) = written_use_names(original);
+                if glob || used.contains(name) { return None; }
+                Some(relocate(format!("{}:{}: cannot find type `{name}` in this scope (E0412)", p.pos.line, p.pos.col + 1), item, src))
+            };
+            if let Some(e) = match fields {
+                Fields::Named(fields) => fields.iter().find_map(|(_, ty)| invalid(ty)),
+                Fields::Tuple(fields) => fields.iter().find_map(invalid),
+                Fields::Unit => None,
+            } { return Some(e); }
+        }
         if !values.is_empty() && let Some((at, message)) = const_signature_error(parsed, &values) {
             return Some(relocate(format!("{}:{}: {message}", at.line.max(1), at.col + 1), item, src));
         }

@@ -8782,6 +8782,9 @@ fn rename_module_collisions_pass(
     }
     let trie = ModTrie::new(&mods);
     // 各スコープのトップレベルのアイテムの名前 (そのスコープの深さの `fn x` / `struct X` など)
+    // Flattening must preserve which function, if any, the root imports
+    // as its entry point. A private module's own main is an ordinary fn.
+    let mut entry_imports = Vec::new();
     let mut defs: Vec<(Vec<u8>, usize, usize)> = vec![]; // (名前, スコープ, 名前のトークン)
     let mut extern_close: Vec<i32> = vec![];
     let mut extern_defs: Vec<(usize, Vec<u8>, usize)> = vec![]; // (スコープ, 名前, 宣言の先頭のトークン)
@@ -8824,6 +8827,24 @@ fn rename_module_collisions_pass(
             depth -= 1;
         } else if toks[k].0 == 0 && scope_depth.last().is_some_and(|&(_, d)| d == depth) {
             let kw = tok(k);
+            if depth == 0 && kw == b"use" {
+                let mut j = k + 1;
+                let mut path = Vec::new();
+                while j + 2 < toks.len() && toks[j].0 == 0 && is_sym(j+1, b':') && is_sym(j+2, b':') {
+                    if j != k+1 || !matches!(tok(j), b"crate" | b"self") {
+                        path.push(tok(j).to_vec());
+                    }
+                    j += 3;
+                }
+                if !path.is_empty() && j + 1 < toks.len() {
+                    let simple = is_sym(j+1, b';') && (is_id(j, b"main") || is_sym(j, b'*'));
+                    let alias = j + 3 < toks.len() && is_id(j+1, b"as") && is_id(j+2, b"main") && is_sym(j+3, b';');
+                    if (simple || alias) && let Some(&m) = mod_of_path.get(&path) {
+                        entry_imports.push((m, if alias { tok(j) } else { b"main" as &[u8] }));
+                    }
+                }
+            }
+
             // (`*const T` の const / `&'static` の static は定義でない)
             let after_star = k >= 1 && is_sym(k - 1, b'*');
             let after_tick = toks[k].1 >= 1 && s[toks[k].1 - 1] == b'\'';
@@ -8939,16 +8960,26 @@ fn rename_module_collisions_pass(
     for d in &defs {
         def_set.insert((d.1, d.0.as_slice()));
     }
+    // Multiple globs are resolved by the root's ambiguity check, only
+    // when an executable actually needs the entry point.
+    entry_imports.retain(|path| def_set.contains(path));
+    entry_imports.sort_unstable();
+    entry_imports.dedup();
+    if entry_imports.len() > 1 || def_set.contains(&(usize::MAX, b"main" as &[u8])) {
+        entry_imports.clear();
+    }
     let mut renamed_map: LMap<(usize, &[u8]), Vec<u8>> = LMap::default();
     for d in &defs {
+        let entry = !entry_imports.is_empty() && d.1 != usize::MAX && is_id(d.2-1, b"fn")
+            && entry_imports.contains(&(d.1, d.0.as_slice()));
         if d.1 != usize::MAX && !renamed_map.contains_key(&(d.1, d.0.as_slice()))
-            && (in_crate(d.1) || colliding(&d.0)
+            && (in_crate(d.1) || entry || d.0 == b"main" && is_id(d.2-1, b"fn") || colliding(&d.0)
                 // Flatten a qualified alias to its declaration even where another alias shadows its name.
                 || is_id(d.2 - 1, b"type")
                 // Preserve the distinction between a program's fs::copy and the prelude helper.
                 || d.0 == b"copy" && mods[d.1].0.last().is_some_and(|n| n == b"fs"))
         {
-            let nn = new_name(d.1, &d.0);
+            let nn = if entry { b"main".to_vec() } else { new_name(d.1, &d.0) };
             renamed_map.insert((d.1, d.0.as_slice()), nn.clone());
             renamed.push((d.1, d.0.clone(), nn));
         }
