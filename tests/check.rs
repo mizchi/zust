@@ -13534,3 +13534,20 @@ fn async_lints_and_bounds_distinguish_callables_from_their_futures() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn borrowed_const_calls_evaluate_unconditional_panics_with_opaque_arguments() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let errors = check(r#"
+const X: &() = &f(&|_| {});
+const fn f<F>(_: &F) where F: FnMut(&u8) { panic!() }
+fn main() {}
+"#);
+    assert!(errors.iter().any(|e| e.line == 2 && e.msg.contains("explicit panic") && e.msg.contains("E0080")), "{errors:?}");
+    let errors = check(r#"
+const OK: &() = &f(false);
+const fn f(p: bool) { if p { panic!() } }
+fn main() {}
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+}

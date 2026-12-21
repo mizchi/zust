@@ -6707,6 +6707,7 @@ fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver:
     }
     let ps: Option<Vec<String>> = fs.params.iter().map(|(p, _)| match p {
         Pat::Ident(false, _, n, None) => Some(n.clone()),
+        Pat::Wild => Some("_".to_string()),
         _ => None,
     }).collect();
     let Some(mut ps) = ps else { return };

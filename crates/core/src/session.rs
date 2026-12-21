@@ -27373,7 +27373,8 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
                     Err(_) => crate::parse::parse_expr(&c.expr).ok().and_then(|e| const_value_error(&a.prog, &e, c.ty)),
                 }
             } else if scalar || union_projection && c.ty.is_float() || matches!(c.ty, Ty::Char | Ty::Unit | Ty::Array(..) | Ty::Struct(_))
-                || matches!(c.ty, Ty::Ref(_, pointee) if a.prog.uninhabited_const_storage(*pointee, 0)) || c.expr.contains('!')
+                || matches!(c.ty, Ty::Ref(_, pointee) if a.prog.uninhabited_const_storage(*pointee, 0)
+                    || !a.prog.const_fns.is_empty() && c.expr.contains('(')) || c.expr.contains('!')
             {
                 crate::parse::parse_expr(&c.expr).ok().and_then(|e| const_value_error(&a.prog, &e, c.ty))
             } else { None }
@@ -27899,6 +27900,28 @@ fn const_value_check(prog: &Program, e: &crate::parse::Expr, ty: Ty, mode: Const
             if !eval && matches!(written.as_ref(), crate::parse::Ty::Ptr(..)) => {
             let cast = prog.resolve(&crate::ast_types::tysyn(written, None).ok()?).ok()?;
             child(value, cast)
+        }
+        (Expr::Ref(_, value), Ty::Ref(..)) if eval => {
+            // Borrowing a call still evaluates it. If the only statement is
+            // an unconditional panic, no argument values are needed, even
+            // for closures that the scalar evaluator cannot represent.
+            let Expr::Call(f, args) = crate::acg::strip_paren(value) else { return None };
+            let Expr::Path(None, path) = crate::acg::strip_paren(f) else { return None };
+            let (params, body) = prog.const_fns.get(prog.const_fn_name(path)?)?;
+            if params.len() != args.len() || !body.contains('!') { return None; }
+            let body = crate::parse::parse_expr(body).ok()?;
+            let expr = match &body {
+                Expr::Block(None, _, b) => {
+                    let [crate::parse::Stmt::Expr(x, _)] = b.stmts.as_slice() else { return None };
+                    x
+                }
+                x => x,
+            };
+            let Expr::Macro(path, ..) = expr else { return None };
+            if path.segs.last()?.name == "assert" { return None; }
+            let failure = prog.const_macro_failure(expr, 0)?;
+            let (_, message) = failure.split_once(": ")?;
+            Some(crate::parse::err_at_expr(f, message))
         }
         (Expr::Call(..), Ty::Unit) if eval => prog.eval_const_placed(e, ty).err().filter(|m| m.ends_with("(E0080)")),
         (Expr::Block(None, _, b), _) => tail(b).or_else(|| {
