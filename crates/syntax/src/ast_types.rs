@@ -385,6 +385,23 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
         PTy::Ptr(m, i) => TySyn::Ptr(*m, Box::new(auto_dyn(i).map(TySyn::Dyn).map(Ok).unwrap_or_else(|| tysyn(i, self_ty))?)),
         PTy::Slice(i) => TySyn::Slice(Box::new(tysyn(i, self_ty)?)),
         PTy::Array(e, n) => {
+            // A length must type-check even when its enclosing type is a
+            // default that will never be instantiated. Keep the original span
+            // of an invalid expression before the summary stores its tokens.
+            if let Expr::Block(_, _, block) | Expr::Const(block) = &**n {
+                if matches!(block.stmts.last(), Some(Stmt::Expr(Expr::Tuple(_), false))) {
+                    return Err(crate::parse::err_at_expr(n, "mismatched types: expected `usize`, found tuple (E0308)"));
+                }
+                for stmt in &block.stmts {
+                    if let Stmt::Let(_, _, Some(value @ Expr::Repeat(element, count)), ..) = stmt
+                        && matches!(&**element, Expr::Lit(..))
+                        && matches!(&**count, Expr::Unary(op, x, _) if op == "!" && matches!(&**x, Expr::Lit(token, _) if token.ends_with("usize")))
+                        && crate::ast_summary::const_int(count).is_ok_and(|n| n < 0)
+                    {
+                        return Err(crate::parse::err_at_expr(value, "values of this array type are too big for the target architecture (E0080)"));
+                    }
+                }
+            }
             let len = match &**n {
                 Expr::Lit(t, _) if t.starts_with(|c: char| c.is_ascii_digit()) => match lit_u64(t) {
                     Some(v) => ArrLen::Lit(v),

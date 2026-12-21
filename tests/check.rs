@@ -13500,6 +13500,8 @@ fn anonymous_array_lengths_preserve_blocks_and_local_patterns() {
         "fn main() { let _: [u8; 4] = [0; { let a = 2; if let Some(n) = Some(a) { n + 1 } else { 1 } }]; }",
         "fn main() { let _: [u8; 3] = [0; { let a = 1; let addr = &raw const a; 4 }]; }",
         "fn main() { let _ = [0u8; { let x = 1 / 0; 5 }]; }",
+        "fn f() -> [u8; { () }] { loop {} } fn main() {}",
+        "struct S<T = [(); { let a = [1u8; !0usize]; 3 }]>(T); fn main() {}",
     ] {
         let ds = check(src);
         assert!(!ds.is_empty(), "{src}: {ds:?}");
