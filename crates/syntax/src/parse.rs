@@ -1005,7 +1005,7 @@ pub fn pat_pos(p: &Pat) -> Pos {
 pub struct Block {
     pub stmts: Vec<Stmt>,
     /// Positions of statements that have no span of their own. For an empty `else` block, index zero holds
-    /// the position of the opening brace.
+    /// the position of the opening brace. For an empty loop it holds the keyword.
     pub spos: Spos,
 }
 
@@ -3960,8 +3960,12 @@ impl Parser<'_> {
                 return Ok(Expr::While(None, Box::new(c), b));
             }
             "loop" => {
+                let at = self.pos();
                 self.i += 1;
-                let b = self.block()?;
+                let mut b = self.block()?;
+                if b.stmts.is_empty() {
+                    b.spos = Spos::with_edition(vec![(0, at)], b.spos.edition());
+                }
                 self.loop_else("loop")?;
                 return Ok(Expr::Loop(None, b));
             }

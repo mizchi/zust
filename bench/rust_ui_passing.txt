@@ -2313,10 +2313,12 @@ compile-fail	consts/const-eval/issue-43197.rs
 check-pass	consts/const-eval/issue-47971.rs
 check-pass	consts/const-eval/issue-50706.rs
 check-pass	consts/const-eval/issue-51300.rs
+compile-fail	consts/const-eval/issue-52475.rs
 check-pass	consts/const-eval/issue-53157.rs
 check-pass	consts/const-eval/issue-53401.rs
 run-pass	consts/const-eval/issue-64908.rs
 run-pass	consts/const-eval/issue-64970.rs
+compile-fail	consts/const-eval/issue-70723.rs
 check-pass	consts/const-eval/issue-70804-fn-subtyping.rs
 build-pass	consts/const-eval/issue-84957-const-str-as-bytes.rs
 compile-fail	consts/const-eval/livedrop.rs
@@ -2576,6 +2578,7 @@ build-pass	consts/large-zst-array-77062.rs
 check-pass	consts/let-irrefutable-pattern-ice-120337.rs
 run-pass	consts/load-preserves-partial-init.rs
 compile-fail	consts/local-var-in-associated-const.rs
+compile-fail	consts/long-constant-evaluation-cause-dead-code.rs
 compile-fail	consts/long-constant-evaluation-cause-ice-in-sty.rs
 check-pass	consts/manually_drop_structural_eq.rs
 run-pass	consts/match-const-fn-structs.rs
@@ -4494,6 +4497,7 @@ check-pass	imports/empty-import-prefix-pass.rs
 run-pass	imports/enum-variant-import-path-15774.rs
 run-pass	imports/export-glob-imports-target.rs
 run-pass	imports/export-multi.rs
+compile-fail	imports/extern-crate-self/extern-crate-self-fail.rs
 check-pass	imports/extern-crate-self/extern-crate-self-macro-item.rs
 check-pass	imports/extern-crate-self/extern-crate-self-pass.rs
 check-pass	imports/glob-cycles.rs
@@ -4545,6 +4549,7 @@ run-pass	imports/import7.rs
 run-pass	imports/import8.rs
 run-pass	imports/imports.rs
 compile-fail	imports/inaccessible_type_aliases.rs
+compile-fail	imports/inconsistent-resolution-153842.rs
 compile-fail	imports/issue-109343.rs
 compile-fail	imports/issue-113953.rs
 compile-fail	imports/issue-1697.rs
@@ -4557,7 +4562,9 @@ compile-fail	imports/issue-26886.rs
 check-pass	imports/issue-26930.rs
 compile-fail	imports/issue-28134.rs
 compile-fail	imports/issue-28388-1.rs
+compile-fail	imports/issue-28388-2.rs
 compile-fail	imports/issue-2937.rs
+compile-fail	imports/issue-30560.rs
 compile-fail	imports/issue-31212.rs
 check-pass	imports/issue-32119.rs
 check-pass	imports/issue-32222.rs
@@ -4614,6 +4621,10 @@ run-pass	imports/reexport-star.rs
 compile-fail	imports/reexports.rs
 compile-fail	imports/resolve_self_super_hint.rs
 compile-fail	imports/rfc-1560-warning-cycle.rs
+compile-fail	imports/shadow-glob-module-resolution-1.rs
+compile-fail	imports/shadow-glob-module-resolution-2.rs
+compile-fail	imports/shadow-glob-module-resolution-3.rs
+compile-fail	imports/shadow-glob-module-resolution-4.rs
 compile-fail	imports/show-private-items-issue-138626.rs
 compile-fail	imports/tool-mod-child.rs
 compile-fail	imports/underscore-imports/shadow.rs
@@ -7725,6 +7736,7 @@ compile-fail	privacy/issue-75906.rs
 compile-fail	privacy/issue-75907.rs
 compile-fail	privacy/issue-79593.rs
 compile-fail	privacy/locally-pub-private-module-access.rs
+compile-fail	privacy/no-ice-on-inference-failure.rs
 compile-fail	privacy/priv-in-bad-locations.rs
 compile-fail	privacy/privacy-in-paths.rs
 run-pass	privacy/privacy-ns.rs
@@ -8160,6 +8172,8 @@ compile-fail	resolve/enum-expected-value-suggest-variants.rs
 build-pass	resolve/enum-variant-import-2904.rs
 compile-fail	resolve/enums-pats-not-idents.rs
 compile-fail	resolve/explicit-self-lowercase-param.rs
+compile-fail	resolve/export-fully-qualified-2018.rs
+compile-fail	resolve/export-fully-qualified.rs
 check-pass	resolve/extern-crate-lint-issue-141785.rs
 compile-fail	resolve/field-and-method-in-self-not-available-in-assoc-fn.rs
 compile-fail	resolve/filter-intrinsics.rs
