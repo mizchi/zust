@@ -13328,3 +13328,32 @@ fn const_pointer_operations_retain_their_location_and_borrow_origin() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn foreign_entry_points_and_function_attributes() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, message) in [
+        (r#"extern "C" fn main() {}"#, "wrong type"),
+        (r#"#[no_mangle] pub fn other() {} extern "C" fn main() {}"#, "wrong type"),
+        ("extern { fn main(); }", "cannot be declared"),
+        ("#[track_caller] extern fn f() {} fn main() {}", "Rust ABI"),
+        ("#[target_feature(enable = \"sse2\")] fn main() {}", "target_feature"),
+        ("trait T { #[target_feature(enable = \"sse2\")] fn f() {} } fn main() {}", "safe trait method"),
+        ("#[deny(improper_ctypes_definitions)] type F = extern \"C\" fn(&[i32]); fn main() {}", "not FFI-safe"),
+        ("#![deny(c_void_returns)] use std::ffi::c_void; fn f() -> c_void { loop {} } fn main() {}", "return type"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(message)), "{src}: {ds:?}");
+    }
+    for src in [
+        r#"#[track_caller] extern "Rust" fn f() {} fn main() {}"#,
+        r#"#[no_mangle] pub extern "C" fn main() -> i32 { 0 }"#,
+        "mod m { pub extern \"C\" fn main() {} } fn main() {}",
+        "trait T { #[target_feature(enable = \"sse2\")] unsafe fn f() {} } fn main() {}",
+        "#![deny(c_void_returns)] use std::ffi::c_void; fn f() -> *mut c_void { loop {} } fn main() {}",
+        "#![allow(improper_ctypes_definitions)] type F = extern \"C\" fn(&[i32]); fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

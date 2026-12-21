@@ -54,7 +54,7 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
             || input.starts_with("rustc_") || input.starts_with("core::prelude") || input.starts_with("std::prelude")
             || input.starts_with('/') || input.starts_with("cfg_attr")
             || input.starts_with("doc") && input[3..].trim_start().strip_prefix('=').is_some_and(|s| s.trim_start().starts_with('$'))
-            || input.starts_with("macro_use")
+            || input.starts_with("macro_use") || input.starts_with("target_feature") || input.starts_with("track_caller")
             || input.starts_with("deprecated") || input.starts_with("link(") || input.starts_with("crate_type")
             || input.starts_with("inline") && input.split_once(']').is_some_and(|(_, tail)| {
                 let tail = tail.trim_start();
@@ -69,7 +69,13 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
         })) {
         return true;
     }
-    if memchr::memchr(b'y', b).is_some() && has(b"extern") && has(b"type ")
+    // Restrict the entry point prefilter to the extern declaration.
+    // An unrelated extern block is common in binaries with a Rust main.
+    if memchr::memmem::find_iter(b, b"extern").any(|at| {
+        let tail = &src[at + 6..];
+        let header = tail.split_once('}').map_or(tail, |(decl, _)| decl);
+        header.contains("main") || header.contains("type ")
+    })
         || memchr::memmem::find_iter(b, b"trait ").any(|i| {
             let body = &src[i + 6..];
             let Some((_, rest)) = body.split_once('{') else { return false };
@@ -221,6 +227,17 @@ fn macro_glob_error(src: &str, tokens: &[(u8, usize, usize)], ends: &[usize]) ->
     None
 }
 
+// This pass runs before cfg expansion. Only diagnose an unconditional
+// root entry point. Library crates may export a function named main.
+fn entry_point(src: &str) -> bool {
+    !src.contains("cfg(") && !crate::cfg::leading_inner_attrs(src).iter().any(|&(_, attr)| {
+        let attr = crate::cfg::trim_trivia(attr);
+        attr == "no_main" || attr.strip_prefix("crate_type").is_some_and(|tail| {
+            tail.trim_start().strip_prefix('=').is_some_and(|kind| kind.trim() != "\"bin\"")
+        })
+    })
+}
+
 pub(super) fn check(src: &str, edition: u16) -> Option<String> {
     let migration = edition < 2024 && (src.contains("keyword_idents") || src.contains("_compatibility"));
     let paths = edition < 2018 && (src.contains("absolute_paths_not_starting_with_crate") || src.contains("rust_2018_compatibility"));
@@ -287,6 +304,37 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
                 if attr == "macro_use" && word(k + 2) == "(" && word(i) == "mod" {
                     return issue(k, "arguments to `macro_use` are not allowed here");
                 }
+                if matches!(attr, "track_caller" | "target_feature") {
+                    let mut f = i;
+                    let mut foreign = false;
+                    let mut unsafe_fn = false;
+                    while f < tokens.len() {
+                        match word(f) {
+                            "pub" | "async" | "const" | "default" => f += 1,
+                            "unsafe" => { unsafe_fn = true; f += 1; }
+                            "(" if f > i && word(f - 1) == "pub" => f = ends[f] + 1,
+                            "extern" => {
+                                foreign = word(f + 1) != "\"Rust\"";
+                                f += 1;
+                                if tokens.get(f).is_some_and(|t| t.0 == 2) { f += 1; }
+                            }
+                            _ => break,
+                        }
+                    }
+                    if word(f) == "fn" {
+                        if attr == "track_caller" && (foreign || bodies.last() == Some(&"foreign")) {
+                            return issue(k, "`#[track_caller]` can only be used with the Rust ABI");
+                        }
+                        if attr == "target_feature" {
+                            if bodies.is_empty() && word(f + 1) == "main" && entry_point(src) {
+                                return issue(f, "`main` function is not allowed to have `#[target_feature]`");
+                            }
+                            if !unsafe_fn && matches!(bodies.last(), Some(&"trait" | &"trait impl")) {
+                                return issue(k, "`#[target_feature]` cannot be applied to safe trait method");
+                            }
+                        }
+                    }
+                }
                 if attr == "inline" && matches!(word(i), "struct" | "enum" | "union") {
                     return issue(k, &format!("the `inline` attribute cannot be used on {}s", word(i)));
                 }
@@ -333,10 +381,19 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
         };
         if inspect_groups && name == "{" {
             let owner = if prev == "extern" || before == "extern" && tokens[k - 1].0 == 2 {
-                "extern"
+                if prev == "\"Rust\"" { "extern" } else { "foreign" }
             } else {
-                (0..k).rev().take_while(|&j| !matches!(word(j), "{" | "}" | ";" | "="))
-                    .map(word).find(|w| matches!(*w, "impl" | "trait" | "enum" | "fn")).unwrap_or("")
+                let header = (0..k).rev().take_while(|&j| !matches!(word(j), "{" | "}" | ";" | "=")).map(word);
+                let mut trait_impl = false;
+                let mut owner = "";
+                for w in header {
+                    if w == "for" { trait_impl = true; }
+                    if matches!(w, "impl" | "trait" | "enum" | "fn") {
+                        owner = if w == "impl" && trait_impl { "trait impl" } else { w };
+                        break;
+                    }
+                }
+                owner
             };
             bodies.push(owner);
         } else if inspect_groups && name == "}" {
@@ -347,7 +404,37 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
         {
             return error("fields are not allowed in trait definitions");
         }
-        if name == "type" && bodies.last() == Some(&"extern") {
+        if name == "fn" && next == "main"
+            && (prev == "extern" || before == "extern" || matches!(bodies.as_slice(), ["extern" | "foreign"]))
+            && entry_point(src)
+        {
+            if matches!(bodies.as_slice(), ["extern" | "foreign"]) {
+                return error("the `main` function cannot be declared in an `extern` block");
+            }
+            if bodies.is_empty() && (prev == "extern" || before == "extern" && prev != "\"Rust\"") {
+                // An explicitly exported symbol is an ordinary native function
+                // (see summarize_fn), even when it provides the C entry point.
+                let mut start = k - if prev == "extern" { 1 } else { 2 };
+                while start > 0 && matches!(word(start - 1), "unsafe" | "pub") { start -= 1; }
+                let mut exported = false;
+                if start > 0 && word(start - 1) == "]" {
+                    let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
+                    for j in (1..start).rev() {
+                        if word(j) != "[" || ends[j] != start.saturating_sub(1) || word(j - 1) != "#" { continue; }
+                        if word(j + 1) == "no_mangle" || word(j + 1) == "unsafe" && word(j + 3) == "no_mangle" {
+                            exported = true;
+                            break;
+                        }
+                        start = j - 1;
+                        if start == 0 || word(start - 1) != "]" { break; }
+                    }
+                }
+                if !exported {
+                    return error("`main` function has wrong type (E0580)");
+                }
+            }
+        }
+        if name == "type" && matches!(bodies.last(), Some(&"extern" | &"foreign")) {
             if word(k + 2) == "=" {
                 return error("incorrect `type` inside `extern` block");
             }
@@ -355,7 +442,7 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
                 return error("extern types are experimental (E0658)");
             }
         }
-        if name == "_" && prev == "const" && next == ":" && matches!(bodies.last(), Some(&"impl" | &"trait")) {
+        if name == "_" && prev == "const" && next == ":" && matches!(bodies.last(), Some(&"impl" | &"trait impl" | &"trait")) {
             return error("`const` items in this context need a name");
         }
         if name == "_" && matches!(prev, "{" | ",") && matches!(next, "=" | "," | "}" | "{" | "(")
@@ -372,6 +459,29 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
         if unused_unsafe && name == "unsafe" && next == "{" {
             let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
             if let Some(issue) = unsafe_block_lint(src, &tokens, ends, k) { return Some(issue); }
+        }
+        if name == "c_void" && prev == ">" && before == "-" && src.contains("c_void_returns")
+            && (src.contains("ffi::c_void") || src.contains("raw::c_void"))
+            && level(src, pos, "c_void_returns", "", 1)
+        {
+            return error("`c_void` should not be used as a return type");
+        }
+        // An extern function pointer has an ABI even inside a Rust item.
+        // A reference to a slice still carries metadata across that ABI.
+        if name == "extern" && next == "\"C\"" && word(k + 2) == "fn" && word(k + 3) == "("
+            && src.contains("improper_ctypes_definitions")
+        {
+            let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
+            let mut j = k + 4;
+            while j < ends[k + 3] {
+                if word(j) == "[" && ends[j] == j + 2 && tokens[j + 1].0 == 0
+                    && matches!(word(j - 1), "(" | "," | "&" | "mut" | "const" | ":")
+                    && level(src, pos, "improper_ctypes_definitions", "", 1)
+                {
+                    return error(&format!("`extern` fn uses type `[{}]`, which is not FFI-safe", word(j + 1)));
+                }
+                if matches!(word(j), "(" | "{" | "[") { j = ends[j] + 1; } else { j += 1; }
+            }
         }
         if redundant && name == "use" && prev != "pub" {
             // The primitive namespace is already in scope. A block-local import
