@@ -2563,6 +2563,17 @@ impl Cx<'_> {
             // (deref coercion of a guard: `&g` where a `&T` (or `&[U]` / `&str` of a Vec / String T) is expected, with
             // g a RefCell's Ref / RefMut or a MutexGuard: `&*g`)
             Expr::Ref(m, x) if self.guard_coercion(x, *m, expected).is_some() => {
+                // A shared Borrow implementation on Rc or Arc wins before
+                // autoderef can reach the RefCell method returning a guard.
+                if self.user_code && self.prog.borrow_imported && !self.prog.user_traits.contains("Borrow")
+                    && let Expr::MethodCall(recv, method, _, args, span) = strip_paren(x)
+                    && method == "borrow" && args.is_empty()
+                    && let Some(ty @ Ty::Struct(sid)) = self.peek(recv)
+                    && matches!(self.std_struct_name(sid), "Rc" | "Arc") && self.is_refcell(ty)
+                    && let Some(Ty::Ref(_, want)) = expected
+                {
+                    return err(span.at, format!("the trait bound `{}: Borrow<{}>` is not satisfied (E0277)", self.prog.tn(ty), self.prog.tn(*want)));
+                }
                 let ne = self.guard_coercion(x, *m, expected).unwrap();
                 let ne: &Expr = self.keep_expr(ne);
                 self.expr(ne, expected)
@@ -9581,6 +9592,19 @@ impl Cx<'_> {
             && let Expr::Call(f, _) = c
         {
             self.fallback_never_use(f)?;
+        }
+        // The prelude implements some slice methods on Vec for dot calls.
+        // A type-qualified path does not perform receiver autoderef.
+        if self.user_code && let Expr::Call(f, _) = c
+            && let Expr::Path(None, path) = strip_paren(f)
+            && let [owner, method] = path.segs.as_slice()
+            && owner.name == "Vec"
+            && matches!(method.name.as_str(), "contains" | "binary_search" | "sort" | "sort_unstable" | "fill_with")
+            && self.prog.struct_index.get("Vec").is_some_and(|&id| self.std_struct_name(id) == "Vec")
+            && !self.prog.traits.values().flatten().any(|&id| self.prog.names[id as usize].path_tail() == Some(method.name.as_str())
+                && self.prog.item_of[id as usize].is_some_and(|i| i < self.prog.prelude_from))
+        {
+            return err(path.pos, format!("no associated function or constant named `{}` found for struct `Vec` (E0599)", method.name));
         }
         // A derived Clone has no written fn signature. Infer the omitted owner
         // arguments of W::clone(&w) from the concrete receiver, as for w.clone().
