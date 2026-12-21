@@ -2730,6 +2730,32 @@ impl Cx<'_> {
             Expr::If(..) => self.if_(e, expected),
             Expr::While(_, cond, _) if matches!(&**cond, Expr::Let(..)) => self.while_let(e),
             Expr::While(label, cond, wbody) => {
+                // A chain has one binding scope through every successful
+                // operand and the loop body. Reuse the if-let lowering so
+                // the first failed condition exits without evaluating the rest.
+                fn chain(e: &Expr) -> bool {
+                    match e {
+                        Expr::Let(..) => true,
+                        Expr::Binary(op, l, r, _) if op == "&&" => chain(l) || chain(r),
+                        _ => false,
+                    }
+                }
+                if chain(cond) {
+                    use super::p3_ops::{expr_type_keys, copy_types};
+                    let at = crate::parse::expr_pos(cond);
+                    let branch = Expr::If(cond.clone(), wbody.clone(), Some(Box::new(Expr::Break(None, None, at))));
+                    let body = crate::parse::Block { stmts: vec![crate::parse::Stmt::Expr(branch, true)], spos: Default::default() };
+                    let lowered = self.keep_expr(Expr::While(label.clone(), Box::new(Expr::Lit("true".into(), at)), body));
+                    let Expr::While(_, _, body) = lowered else { unreachable!() };
+                    let crate::parse::Stmt::Expr(Expr::If(test, yes, _), _) = &body.stmts[0] else { unreachable!() };
+                    let (mut before, mut after) = (Vec::new(), Vec::new());
+                    expr_type_keys(cond, &mut before);
+                    expr_type_keys(test, &mut after);
+                    super::p3_ops::block_type_keys(wbody, &mut before);
+                    super::p3_ops::block_type_keys(yes, &mut after);
+                    copy_types(&mut self.lets, before, after);
+                    return self.expr(lowered, expected);
+                }
                 self.pending_label = label.as_deref().map(label_name);
                 let header = self.b.create_block();
                 let body = self.b.create_block();

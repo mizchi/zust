@@ -309,3 +309,33 @@ fn main() {
         assert!(run.status.success(), "{backend}: {}", String::from_utf8_lossy(&run.stderr));
     }
 }
+
+#[test]
+fn while_let_chains_stop_at_the_first_failed_condition() {
+    let dir = private_dir("zust_while_let");
+    let source = dir.join("main.rs");
+    std::fs::write(&source, r#"
+fn next(n: i32) -> Option<Option<i32>> {
+    if n < 3 { Some(Some(n + 1)) } else { Some(None) }
+}
+
+fn main() {
+    let mut n = 0;
+    let mut checks = 0;
+    while let Some(a) = next(n) && let Some(b) = a && { checks += 1; b < 10 } {
+        n = b;
+        if n == 2 { continue; }
+    }
+    assert_eq!(n, 3);
+    assert_eq!(checks, 3);
+}
+"#).unwrap();
+    for backend in ["--backend=cranelift", "--backend=minclif"] {
+        let exe = dir.join("chain");
+        let built = std::process::Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["--no-cache", "--edition=2024", backend]).arg(&source).arg("-o").arg(&exe).output().unwrap();
+        assert!(built.status.success(), "{backend}: {}", String::from_utf8_lossy(&built.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{backend}: {}", String::from_utf8_lossy(&run.stderr));
+    }
+}

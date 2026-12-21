@@ -13813,3 +13813,27 @@ fn record_and_constant_patterns_keep_their_namespaces() {
         assert!(errors.is_empty(), "{src} {errors:?}");
     }
 }
+
+#[test]
+fn written_signatures_and_panic_arguments_preserve_their_context() {
+    let check = |edition, body: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(body);
+    for (src, msg) in [
+        ("struct S<T>(T); impl S<_> {} fn main() {}", "placeholder"),
+        ("#[derive(Debug)]\nstruct S<S> { x: S } fn main() {}", "type parameter `S`"),
+        ("fn main() { let Some(x) = { Some(1) } else { return; }; }", "right curly brace"),
+        ("fn main() { panic!(1); }", "format argument"),
+        ("fn main() { debug_assert!(false, 1); }", "format argument"),
+        ("fn main() { assert_eq!(1, 2, 1); }", "format argument"),
+    ] {
+        let errors = check(2021, src);
+        assert!(errors.iter().any(|d| d.msg.contains(msg)), "{src} {errors:?}");
+    }
+    for (ed, src) in [
+        (2018, "fn main() { panic!(1); }"),
+        (2021, "struct S<'a>(&'a u8); impl S<'_> {} fn main() {}"),
+        (2021, "fn main() { let Some(x) = ({ Some(1) }) else { return; }; }"),
+    ] {
+        let errors = check(ed, src);
+        assert!(errors.is_empty(), "{src} {errors:?}");
+    }
+}

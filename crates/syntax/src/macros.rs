@@ -8214,6 +8214,14 @@ fn expand_include_code(
             Some(r) if top && !r.trim_start().starts_with('[') => r.find('\n').map_or(String::new(), |e| r[e..].to_string()),
             _ => code,
         };
+        // include! parses an item or expression fragment, not a new
+        // crate. An inner attribute cannot annotate the enclosing file.
+        if let Some(rest) = crate::cfg::trim_trivia(&code).strip_prefix("#!")
+            && crate::cfg::trim_trivia(rest).starts_with('[')
+        {
+            let line = code[..code.len() - rest.len()].matches('\n').count() + 1;
+            return Err(include_failure(src, i, format!("in `{}:{line}`: an inner attribute is not permitted in this context", path.display())));
+        }
         let sub = dir.join(&p);
         let mut nested = IncludeLines::default();
         let code = match expand_include_code(&code, sub.parent().unwrap_or(dir), depth + 1, read, &mut nested)
@@ -8356,6 +8364,13 @@ b"#"##, r#"b"a\nb""#),
     }
 
     use super::*;
+
+    #[test]
+    fn include_rejects_inner_attributes_after_comments() {
+        let read = |_: &std::path::Path| Ok(b"// generated\n#![allow(dead_code)]\nstruct S;".to_vec());
+        let error = expand_includes_with(r#"include!("part.rs");"#, std::path::Path::new(""), &read, &mut IncludeLines::default()).unwrap_err();
+        assert!(error.contains("part.rs:2") && error.contains("inner attribute"), "{error}");
+    }
 
     #[test]
     fn include_preserves_the_semicolon_of_an_expression() {

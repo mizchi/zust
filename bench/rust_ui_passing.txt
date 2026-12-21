@@ -878,6 +878,7 @@ run-pass	binding/inconsistent-lifetime-mismatch.rs
 run-pass	binding/inferred-suffix-in-pattern-range.rs
 compile-fail	binding/invalid-assignment-in-while-77218.rs
 compile-fail	binding/irrefutable-if-let-without-else.rs
+check-pass	binding/irrefutable-in-let-chains.rs
 run-pass	binding/irrefutable-slice-patterns.rs
 compile-fail	binding/issue-40402-1.rs
 compile-fail	binding/issue-40402-2.rs
@@ -2814,6 +2815,7 @@ compile-fail	derives/issue-36617.rs
 compile-fail	derives/issue-43023.rs
 compile-fail	derives/issue-91492.rs
 compile-fail	derives/issue-91550.rs
+compile-fail	derives/issue-97343.rs
 check-pass	derives/no-ice-on-derived-copy-with-associated-type-field.rs
 compile-fail	derives/no-send-sync-derives.rs
 run-pass	derives/no-spurious-unused-variable-warning-on-derive-hash.rs
@@ -4053,6 +4055,7 @@ compile-fail	generics/issue-59508-1.rs
 compile-fail	generics/issue-59508.rs
 compile-fail	generics/issue-61631-default-type-param-can-reference-self-in-trait.rs
 compile-fail	generics/issue-61631-default-type-param-cannot-reference-self.rs
+compile-fail	generics/issue-79605.rs
 compile-fail	generics/issue-80512-param-reordering-with-defaults.rs
 compile-fail	generics/issue-83556.rs
 compile-fail	generics/issue-95208-ignore-qself.rs
@@ -4954,6 +4957,7 @@ compile-fail	let-else/let-else-binding-explicit-mut-borrow.rs
 check-pass	let-else/let-else-binding-explicit-mut-pass.rs
 compile-fail	let-else/let-else-binding-explicit-mut.rs
 compile-fail	let-else/let-else-binding-immutable.rs
+compile-fail	let-else/let-else-brace-before-else.rs
 compile-fail	let-else/let-else-break-help-issue-142602.rs
 compile-fail	let-else/let-else-check.rs
 compile-fail	let-else/let-else-deref-coercion.rs
@@ -6830,6 +6834,7 @@ run-pass	packed/packed-tuple-struct-size.rs
 compile-fail	packed/packed-union-borrow-element.rs
 run-pass	packed/packed-with-inference-vars-issue-61402.rs
 compile-fail	panic-runtime/needs-gate.rs
+compile-fail	panics/panic-2021.rs
 run-pass	panics/panic-handler-chain.rs
 check-pass	panics/panic-handler-closures.rs
 run-pass	panics/panic-handler-flail-wildly.rs
@@ -7262,6 +7267,7 @@ compile-fail	parser/issues/issue-91421.rs
 compile-fail	parser/issues/issue-91461.rs
 compile-fail	parser/issues/issue-93282.rs
 compile-fail	parser/issues/issue-93867.rs
+compile-fail	parser/issues/issue-94340.rs
 compile-fail	parser/issues/issue-98601-delimiter-error-1.rs
 compile-fail	parser/issues/issue-98601-delimiter-error-unexpected-close.rs
 compile-fail	parser/issues/issue-99625-enum-struct-mutually-exclusive.rs
@@ -8712,11 +8718,13 @@ check-pass	rfcs/rfc-2497-if-let-chains/chains-without-let.rs
 compile-fail	rfcs/rfc-2497-if-let-chains/edition-gate.rs
 compile-fail	rfcs/rfc-2497-if-let-chains/ensure-that-let-else-does-not-interact-with-let-chains.rs
 run-pass	rfcs/rfc-2497-if-let-chains/if_let_guard_indirect_let_chains.rs
+check-pass	rfcs/rfc-2497-if-let-chains/irrefutable-lets.rs
 check-pass	rfcs/rfc-2497-if-let-chains/issue-88498.rs
 check-pass	rfcs/rfc-2497-if-let-chains/issue-90722.rs
 check-pass	rfcs/rfc-2497-if-let-chains/issue-92145.rs
 check-pass	rfcs/rfc-2497-if-let-chains/no-double-assigments.rs
 run-pass	rfcs/rfc-2497-if-let-chains/protect-precedences.rs
+run-pass	rfcs/rfc-2497-if-let-chains/then-else-blocks.rs
 compile-fail	rfcs/rfc-2528-type-changing-struct-update/issue-92010-trait-bound-not-satisfied.rs
 compile-fail	rfcs/rfc-2565-param-attrs/attr-without-param.rs
 compile-fail	rfcs/rfc-2565-param-attrs/param-attrs-builtin-attrs.rs
@@ -8759,6 +8767,7 @@ compile-fail	rust-2021/ice-return-unsized-can-impl.rs
 compile-fail	rust-2021/ice-unsized-fn-params.rs
 check-pass	rust-2021/inherent-dyn-collision.rs
 check-pass	rust-2021/inherent-method-collision.rs
+compile-fail	rust-2021/panic.rs
 check-pass	rust-2021/prelude2021.rs
 check-pass	rust-2021/reserved-prefixes-migration.rs
 compile-fail	rust-2021/reserved-prefixes.rs

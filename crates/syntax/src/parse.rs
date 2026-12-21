@@ -4386,6 +4386,11 @@ impl Parser<'_> {
             } else {
                 None
             };
+            if self.is_ident("else") && init.is_some() && !matches!(init, Some(Expr::Macro(..)))
+                && let Some(last) = self.toks.get(self.i.wrapping_sub(1)).filter(|t| t.text == "}")
+            {
+                return Err(format!("{}:{}: right curly brace `}}` before `else` in a `let...else` statement not allowed", last.line, last.col + 1));
+            }
             let els = if self.eat_ident("else") { Some(self.block()?) } else { None };
             if !macro_capture {
                 self.expect_punct(";")?;

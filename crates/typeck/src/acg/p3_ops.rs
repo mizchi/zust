@@ -18,7 +18,7 @@ fn paren(e: &Expr) -> Expr {
     Expr::Paren(Box::new(e.clone()))
 }
 
-fn block_type_keys(block: &crate::parse::Block, keys: &mut Vec<usize>) {
+pub(super) fn block_type_keys(block: &crate::parse::Block, keys: &mut Vec<usize>) {
     for stmt in &block.stmts {
         match stmt {
             Stmt::Let(_, _, init, otherwise, _) => {
