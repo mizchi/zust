@@ -13879,3 +13879,26 @@ fn constant_blocks_and_storage_respect_the_declared_type() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn macro_template_names_use_definition_scope() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, message, line) in [
+        ("macro_rules! stop { () => {\nbreak 'outside;\n} }\nfn main() { 'outside: loop { stop!(); } }", "undeclared label", 2),
+        ("macro_rules! get { () => { self.0 } }\nstruct S(u8); impl S { fn f(&self) -> u8 { get!() } } fn main() {}", "cannot find value", 1),
+        ("macro_rules! get { () => (v) }\nfn main() { let v = 3; let _ = get!(); }", "cannot find value", 1),
+        ("macro_rules! pat { () => (a) }\nfn main() { let pat!() = 3; let _ = a; }", "cannot find value", 2),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(message)), "{src} {ds:?}");
+    }
+    for src in [
+        "trait Marker {} impl Marker for u32 {} macro_rules! ty { () => (u32) } fn main() { let _: ty!() = 1; }",
+        "macro_rules! get { ($x:ident) => ($x) } fn main() { let v = 3; let _ = get!(v); }",
+        "fn main() { let v = 3; macro_rules! get { () => (v) } let _ = get!(); }",
+        "macro_rules! inner { () => (\"text\") } macro_rules! outer { () => (inner!()) } fn main() { format_args!(outer!()); }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
