@@ -2148,7 +2148,7 @@ impl Session {
         let (mut src, mut items, mut user, prelude_line0) = prepared.map_err(|error| {
             // Expansion can fail before front_key is set. Retry only a local expansion
             // diagnostic with locations, as place_in_expansions does for later errors.
-            if self.checking && self.ctx.deps.is_empty() && src0.contains("macro_rules")
+            if self.checking && self.ctx.deps.is_empty() && memchr::memmem::find(src0.as_bytes(), b"macro_rules").is_some()
                 && (error.contains("recursion limit reached while expanding") || error.contains("found metavariable")
                     || error.contains("unexpected generic arguments in path") || error.contains("trailing semicolon in macro") || error.contains("meta-variable `")
                     || error.contains("expected expression, found"))
@@ -2162,7 +2162,7 @@ impl Session {
             }
             error
         })?;
-        if self.checking && memchr::memchr(b'!', src0.as_bytes()).is_some() && src0.contains("macro_rules") {
+        if self.checking && memchr::memchr(b'!', src0.as_bytes()).is_some() && memchr::memmem::find(src0.as_bytes(), b"macro_rules").is_some() {
             let mut h = KeyHasher::new();
             h.add(src.as_str());
             self.front_key = Some(h.finish());
@@ -2228,7 +2228,7 @@ impl Session {
         let has_use = memchr::memmem::find(src0.as_bytes(), b"use").is_some();
         let has_mod = memchr::memmem::find(src0.as_bytes(), b"mod").is_some();
         let modules = has_mod && src0.contains("mod ") || memchr::memmem::find(src0.as_bytes(), b"::*").is_some()
-            || has_use && (self.edition() < 2018 && src0.contains("use ") || src0.contains("use crate::"));
+            || has_use && (self.edition() < 2018 && src0.contains("use ") || memchr::memmem::find(src0.as_bytes(), b"use crate::").is_some());
         let standalone = self.ctx.deps.is_empty() && self.ctx.externs.is_empty();
         let aliased_modules = standalone && !modules && has_use && src0.match_indices("self").any(|(at, name)| {
             crate::cfg::trim_trivia(&src0[at + name.len()..]).strip_prefix("as").is_some_and(|tail| {
@@ -2291,12 +2291,12 @@ impl Session {
         // Preprocessing can reuse a chunk or flatten a module. Resolve crate imports against the
         // whole expanded module tree when this crate can export macros.
         let has_exports = crate::macros::EXPORTED.with(|c| !c.borrow().is_empty());
-        let check_exports = has_exports || has_attrs && self.sel.prep.was_incremental() && src0.contains("macro_export");
-        let has_binding_lint = has_attrs && src0.contains("bindings_with_variant_name");
+        let check_exports = has_exports || has_attrs && self.sel.prep.was_incremental() && memchr::memmem::find(src0.as_bytes(), b"macro_export").is_some();
+        let has_binding_lint = has_attrs && memchr::memmem::find(src0.as_bytes(), b"bindings_with_variant_name").is_some();
         let expanded = if check_exports {
             crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
             crate::macros::expand_cfg(src0, Some(&cfg))?
-        } else if has_binding_lint && src0.contains("macro_rules") {
+        } else if has_binding_lint && memchr::memmem::find(src0.as_bytes(), b"macro_rules").is_some() {
             // The enclosing module is still present here. Its extent includes the full
             // expansion, even if a one-line invocation is shorter than the emitted item.
             crate::macros::expand_cfg(src0, Some(&cfg)).ok().flatten()
@@ -2362,10 +2362,10 @@ impl Session {
             // (a `macro_rules!` definition rustc rejects as it reads it: no rule, a matcher outside delimiters, a rule cut
             // short; noted by the expansion, its place read from the text then)
             let bad_def = crate::macros::BAD_DEF.with(|c| c.replace(false));
-            if bad_def || has_attrs && memchr::memmem::find(src0.as_bytes(), b"meta_variable_misuse").is_some()
-            {
+            let check_misuse = has_attrs && memchr::memmem::find(src0.as_bytes(), b"meta_variable_misuse").is_some();
+            if bad_def || check_misuse {
                 if let Some(e) = crate::macros::macro_def_err_with_lints(src0, |at| {
-                    has_attrs && written_syntax::level(src0, at, "meta_variable_misuse", "", 1)
+                    check_misuse && written_syntax::level(src0, at, "meta_variable_misuse", "", 1)
                 }) {
                     return Err(e);
                 }
@@ -3322,8 +3322,9 @@ impl Session {
         // (E0658: an attribute behind a feature gate the file does not enable)
         // (attributes start items: only the text at the start of the program's items, not the whole source)
         let mut feats: Option<Vec<String>> = None;
-        let loop_hints = src.contains("rustc_unroll");
-        let splat = items[..user_src].last().is_some_and(|item| src[..item.end].contains("rustc_splat"));
+        let user_bytes = &src.as_bytes()[..items[..user_src].last().map_or(0, |item| item.end)];
+        let loop_hints = memchr::memmem::find(user_bytes, b"rustc_unroll").is_some();
+        let splat = memchr::memmem::find(user_bytes, b"rustc_splat").is_some();
         if has_attrs && let Some(e) = stripped_item_attr_gate(src0, self.ctx.own_lines as usize, !cfg.target.is_wasm()) {
             return Err(e);
         }
@@ -3844,7 +3845,7 @@ impl Session {
         // say)
         // (mismatched_lifetime_syntaxes: a lifetime of a signature's inputs its output writes another way. Denied for
         // the crate, or for the items that deny it (`#[deny(mismatched_lifetime_syntaxes)] fn f`))
-        let marked_mls = !deny_mismatched_lts && src.contains("mismatched_lifetime_syntaxes");
+        let marked_mls = !deny_mismatched_lts && memchr::memmem::find(user_bytes, b"mismatched_lifetime_syntaxes").is_some();
         if deny_mismatched_lts || marked_mls {
             let mut adts: crate::fxhash::FxMap<&str, usize> = Default::default();
             for sm in &sums[..user_src] {
@@ -3947,7 +3948,7 @@ impl Session {
         // (`#![no_main]`: a binary crate without a `main` of Rust's, `fn main` not required)
         // (the crate's own leading inner attributes, of any length: not text in a literal, nor an item's, nor a workspace
         // dependency's on lines past the crate's own)
-        let no_main_attr = src.contains("no_main") && crate::cfg::leading_inner_attrs(&src).iter().any(|&(at, a)| {
+        let no_main_attr = memchr::memmem::find(src.as_bytes(), b"no_main").is_some() && crate::cfg::leading_inner_attrs(&src).iter().any(|&(at, a)| {
             (own_lines == 0 || src[..at].matches('\n').count() < own_lines)
                 && crate::cfg::trim_trivia(a).strip_prefix("no_main").is_some_and(|a| crate::cfg::trim_trivia(a).is_empty())
         });
