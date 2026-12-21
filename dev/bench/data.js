@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797848935762,
+  "lastUpdate": 1797848946455,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -349228,6 +349228,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 399.375,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "83bc50aee03ebd1849540221918822fa11655d34",
+          "message": "Resolve async handler and callable inference, and advance T0 crate compatibility (#2341)\n\n## Summary\n\n- Retain the no-suspension fact for a noncapturing async handler assigned to a local, and check competing callable implementations against their output bounds.\n- Carry iterator item constraints through tuple patterns and default factories. Resolve trait methods on generic receivers consistently during inference and lowering.\n- Support array borrowing and slice conversions used by image, plus bounded reads through a borrowed reader.\n- Add rustc-derived execution fixtures and negative checks for ambiguous methods, escaping borrows and non-Send futures.\n- Transfer ownership of `Pin<Box<Self>>` receivers to the callee and test drop order on locals, fields, temporaries and trait calls.\n- Lock in existing support for `Into<crate::Alias>`, `self::Alias` and `super::Alias` with a regression fixture.\n\n## Verification\n\nThe axum 0.8.9 application with the handler bound by let printed `bound true` under both cargo and zago. The reduced examples for the four callable issues now run. More integration work remains on ratatui, image and reqwest, so those issues stay open.\n\nThe pinned receiver regression matches rustc with both minclif and Cranelift under optimization on editions 2015, 2021 and 2024. The qualified alias repro already passed on the base and prints `W(2) W(3) W(4)` in the expanded fixture.\n\nFixes #2168\nFixes #2263\nFixes #2328\nFixes #2329\nFixes #2330\nFixes #2331\n\nRefs #2281, #2282, #2302",
+          "timestamp": "2026-12-21T19:08:52+09:00",
+          "tree_id": "ef10e956587b1d24c5770ed1f338318c74272d7e",
+          "url": "https://github.com/mizchi/zust/commit/83bc50aee03ebd1849540221918822fa11655d34"
+        },
+        "date": 1797848944765,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.331,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.559,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.548,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 12.381,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.381,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.509,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.475,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 627.049,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 363.418,
             "unit": "MiB"
           }
         ]
