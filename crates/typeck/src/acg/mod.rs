@@ -934,6 +934,7 @@ impl<'p> Cx<'p> {
             generic_args: vec![],
             gen_params: vec![],
             closure_body: false,
+            borrowing_closure: false,
             gen_lets: vec![],
             gen_pending: None,
             gen_iter_lets: vec![],
@@ -952,6 +953,7 @@ impl<'p> Cx<'p> {
             lub_fnptr: 0,
             hr_lost: vec![],
             clo_ann: vec![],
+            nonsuspending_closures: vec![],
             clo_ret_param: vec![],
             clo_ret_from: vec![],
             clo_ret_no_caps: vec![],
@@ -1436,6 +1438,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     cx.root = root;
     cx.concrete_generic_inst = !placeholder && prog.sigs[root as usize].is_generic();
     cx.closure_body = root != body_id;
+    // A returned future retains the async closure's capture loans.
+    cx.borrowing_closure = cx.closure_body && !matches!(sig.ret, Ty::Struct(s) if prog.is_async_fut(s))
+        && prog.closures.get(&body_id).is_some_and(|cd| !cd.by_move);
     cx.edition = prog.edition_of_fn(root);
     cx.generic_args = {
         let mut g = generic_args_of(prog, &f.sig.params, root, root == body_id);
@@ -2574,6 +2579,7 @@ pub struct Cx<'p> {
     pub fake_reads: Vec<String>,
     /// The body being lowered is a closure's (its parameters may be of inferred types: an opaque type's values)
     pub closure_body: bool,
+    pub borrowing_closure: bool,
     pub root: u32,
     edition: u16,
     /// The fn's parameters declared as one of its type parameters (`x: T` / `x: &T`): (name, type parameter)
@@ -2623,6 +2629,9 @@ pub struct Cx<'p> {
     /// Closures made where nothing was expected (their kind, signature: from the body), by their definition: the
     /// parameters with no type written that are references (one region each, not higher-ranked)
     pub hr_lost: Vec<(u32, Vec<usize>)>,
+    /// Noncapturing closures seen in this body that return an async block
+    /// with no suspension points. The erased future alone loses that fact.
+    pub nonsuspending_closures: Vec<u32>,
     /// The closures made with a parameter annotated with a lifetime (`|_: &'static u32| {}`), by struct: their
     /// expressions, for a cast of a local holding one to a fn pointer type (rg_closure_fnptr)
     pub clo_ann: Vec<(u32, Expr)>,

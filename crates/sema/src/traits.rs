@@ -3924,7 +3924,7 @@ impl Cx<'_> {
         let def = &self.p.closures[closure];
         match predicate.tr.as_str() {
             "FnOnce" => {},
-            "FnMut" if def.captures.is_empty() || def.by_move && def.moved.iter().all(|&moved| moved)
+            "FnMut" if def.captures.is_empty() || def.moved.iter().all(|&moved| moved)
                 && self.p.structs[sid as usize].fields.iter().all(|field| {
                     self.p.evaluate(field.1, "Copy") == crate::program::Certainty::Yes
                 }) => {},
@@ -5677,6 +5677,16 @@ impl Cx<'_> {
     /// A trait that is not the program's: `implements`, believed when it says no only for the types and the
     /// prelude's traits it judges exactly
     fn std_goal(&self, t: Ty, tr: &str, raw: &str) -> Ans {
+        // std's Display impls for primitive values, and its forwarding
+        // impl for references, prove the blanket ToString bound even
+        // when no formatting method selected those traits in the prelude.
+        if tr == "ToString" && raw.trim() == tr && !self.db.user.contains("Display") && !self.db.user.contains(tr) {
+            let mut value = t;
+            while let Ty::Ref(_, inner) = value { value = *inner; }
+            if value.is_int() || value.is_float() || matches!(value, Ty::Bool | Ty::Char | Ty::Str) {
+                return Ans::Yes;
+            }
+        }
         if matches!(tr, "Copy" | "Clone") && raw.trim() == tr
             && (matches!(t, Ty::Fn(_)) || matches!(t, Ty::Struct(sid)
                 if self.p.closure_of_struct.get(&self.p.base_of(sid))

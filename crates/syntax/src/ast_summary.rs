@@ -5109,7 +5109,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
                 _ => false,
             }));
         }
-        let by_move = *mv || (!moved.is_empty() && moved.iter().all(|&m| m));
+
         let has_self = sig_ast.recv_ty.is_some() as u64;
         let param_caps: Vec<u64> = caps
             .iter()
@@ -5142,7 +5142,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             fields: fields,
             owning_fields,
             sig: csig,
-            by_move: by_move,
+            by_move: *mv,
             moved: moved,
             consumed_params,
             ret_ann: ret_ann,
@@ -5189,8 +5189,9 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             return Ok(());
         }
         let mut args: Vec<TySyn> = sig.generics.iter().map(|g| TySyn::Named(g.0.clone())).collect();
+        let by_value = cl.by_move || cl.moved.iter().all(|&m| m);
         for (i, (n, _)) in cl.fields.iter().enumerate() {
-            if cl.by_move {
+            if by_value {
                 let ty = cl.param_caps.get(i).and_then(|position| position.checked_sub(1))
                     .filter(|&position| position >= u64::from(sig.has_self))
                     .and_then(|position| sig.params.get(position as usize)).cloned();

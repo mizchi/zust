@@ -212,6 +212,18 @@ pub fn __exr_array_from_fn<T, const N: usize, F: FnMut(usize) -> T>(mut f: F) ->
     }
     a
 }
+pub fn __exr_array_each_mut<'a, T, const N: usize>(array: &'a mut [T; N]) -> [&'a mut T; N] {
+    let mut output: MaybeUninit<[&mut T; N]> = MaybeUninit::uninit();
+    let slots = output.as_mut_ptr() as *mut &mut T;
+    let base = array.as_mut_ptr();
+    let mut index = 0;
+    // Each slot receives a distinct element of the exclusively borrowed array.
+    while index < N {
+        unsafe { slots.add(index).write(&mut *base.add(index)) };
+        index += 1;
+    }
+    unsafe { output.assume_init() }
+}
 pub fn __exr_array_each_ref<'a, T, const N: usize>(array: &'a [T; N]) -> [&'a T; N] {
     let mut output: MaybeUninit<[&T; N]> = MaybeUninit::uninit();
     let slots = output.as_mut_ptr() as *mut &T;
@@ -8803,6 +8815,21 @@ impl<'a> DerefMut for IoSliceMut<'a> {
 }
 
 // std::io::Read / BufRead (バイト列 `&[u8]` の実装。Stdin などは固有のメソッドを持つ)
+pub struct __IoTake<R> {
+    inner: R,
+    remaining: u64,
+}
+impl<R: Read> Read for __IoTake<R> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let len = if self.remaining < buf.len() as u64 { self.remaining as usize } else { buf.len() };
+        let read = self.inner.read(&mut buf[..len])?;
+        self.remaining -= read as u64;
+        Ok(read)
+    }
+}
 pub trait Read {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError>;
     fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize, IoError> {
@@ -8829,6 +8856,10 @@ pub trait Read {
     }
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize, IoError> { __exr_read_to_end(self, buf) }
     fn read_to_string(&mut self, buf: &mut String) -> Result<usize, IoError> { __exr_read_to_string(self, buf) }
+    fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
+    fn take(self, limit: u64) -> __IoTake<Self> where Self: Sized {
+        __IoTake { inner: self, remaining: limit }
+    }
     fn bytes(self) -> IoBytes<Self> where Self: Sized { IoBytes { inner: self } }
 }
 

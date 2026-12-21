@@ -5339,6 +5339,26 @@ impl Cx<'_> {
         }
         // (a body that ends by diverging (`panic!()`, `loop { .. }`, `return`), with no value to say otherwise: `()`,
         // rustc's fallback for `!`)
+        // Into::into as a callback is lowered to |v| Into::into(v).
+        // A unique equality on the caller's projection can supply its result.
+        if sol[ri].is_none() && self.prog.fn_preds.contains_key(&self.root)
+            && let [(0, slot)] = pslots.as_slice() && let Some(input) = sol[*slot]
+            && let Expr::Call(func, args) = strip_paren(body)
+            && let Expr::Path(None, path) = func.as_ref()
+            && matches!(path.segs.as_slice(), [tr, method] if tr.name == "Into" && tr.args.is_empty() && method.name == "into")
+            && !self.prog.tdb.user.contains("Into")
+            && let [Expr::Path(None, arg)] = args.as_slice()
+            && matches!(&inputs[0].0, Pat::Ident(_, _, n, None) if ident_of(arg) == Some(n.as_str()))
+        {
+            let names: Vec<_> = self.prog.sigs[self.root as usize].generics.iter().map(|g| g.0.as_str()).collect();
+            if let Some(types) = names.iter().map(|name| self.env.params.iter().find(|g| g.0 == *name).map(|g| g.1)).collect::<Option<Vec<_>>>() {
+                let mut targets = vec![];
+                self.caller_pred_targs("Into", input, 1, &names, &types, &mut targets);
+                if let [only] = targets.as_slice() {
+                    sol[ri] = only.first().copied();
+                }
+            }
+        }
         if sol[ri].is_none() && diverging_tail(&c_body(c)) {
             sol[ri] = Some(Ty::Unit);
         }
@@ -5355,6 +5375,9 @@ impl Cx<'_> {
         let Some(args) = sol.into_iter().collect::<Option<Vec<Ty>>>() else {
             return err(SP, "cannot infer the return type of this closure; annotate it (`|..| -> T { .. }`)");
         };
+        if cd.captures.is_empty() && super::p2_call::nonsuspending_async_closure(c) {
+            self.nonsuspending_closures.push(cd.sid);
+        }
         // (one with a parameter annotated with a lifetime, which a cast of a local holding it may coerce)
         if self.user_code && self.bk.level >= 2 && cd.captures.is_empty() && inputs.iter().any(|x| x.1.as_ref().is_some_and(crate::regions::names_lt)) && !self.clo_ann.iter().any(|x| x.0 == cd.sid) {
             self.clo_ann.push((cd.sid, c.clone()));
@@ -8110,6 +8133,10 @@ impl Cx<'_> {
                             }).collect::<Option<Vec<_>>>() else { continue };
                             let actual = self.prog.tdb.infer_binding(self.prog, gt, tr, &name, &args);
                             let actual = actual.or_else(|| {
+                                if matches!(target, Ty::Param(_)) && args.is_empty() {
+                                    let value = self.prog.unique_assoc_of_targs(gt, tr, &args, &name)?;
+                                    return (self.prog.evaluate(gt, tr) == crate::program::Certainty::Yes).then_some(value);
+                                }
                                 // Match a concrete iterator item with a still-open Result shape.
                                 if name != "Item" || !args.is_empty()
                                     || !matches!(target, Ty::Struct(id) if self.std_struct_name(id) == "Result")
@@ -10042,7 +10069,11 @@ impl Cx<'_> {
             && !self.prog.tdb.user.contains("From")
             && let [GArg::Ty(source)] = tr.args.as_slice()
             && let Ok(target) = self.parse_ty(q)
-            && let Ok(from) = self.parse_ty(source)
+            && let Some(from) = (if matches!(source, crate::parse::Ty::Infer) {
+                self.peek(x).filter(|_| numeric_literal_fallback(x).is_none())
+            } else {
+                self.parse_ty(source).ok()
+            })
             && (target.is_int() || target.is_float())
             && (from.is_int() || from.is_float() || matches!(from, Ty::Bool | Ty::Char))
         {
@@ -10939,6 +10970,9 @@ impl Cx<'_> {
                     return err(expr_start(arg), format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(actual)));
                 }
             } else if let Some(declaration) = receiver_trait
+                // An inline closure is materialized when evaluating arguments.
+                // Its inferred output cannot supply Self.
+                && !cargs.first().is_some_and(|arg| matches!(strip_paren(arg), Expr::Closure(..)))
                 && let Some(actual) = cargs.first().and_then(|arg| self.peek(arg))
             {
                 let signature = &self.prog.sigs[declaration as usize];

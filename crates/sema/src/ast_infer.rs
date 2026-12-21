@@ -6250,6 +6250,25 @@ impl Inf<'_> {
         // N]>::try_from(&s[..N])` of a slice (chrono))
         if let (Expr::Path(Some(q), p), [x]) = (f, args) {
             if (matches!(&**q, PTy::Array(..)) || matches!(&**q, PTy::Ref(_, false, a) if matches!(**a, PTy::Array(..)))) && p.segs.len() == 1 && p.segs[0].name == "try_from" && self.prog.struct_index.contains_key("Result") {
+                // A slice conversion with an inferred element and a written
+                // length still determines the array type before a later map.
+                if let PTy::Array(element, length) = &**q
+                    && matches!(**element, PTy::Infer)
+                    && let Some(Ty::Array(_, n)) = self.parse_ty(&PTy::Array(Box::new(PTy::Tuple(vec![])), length.clone()))
+                    && let Some(&error) = self.prog.struct_index.get("TryFromSliceError")
+                {
+                    let source = self.expr(x);
+                    let array = self.deref_expr(source);
+                    let root = self.find(array);
+                    if matches!(self.shape[root as usize], Some(Shape::Slc(_) | Shape::Known(Ty::Slice(_))))
+                        && let Some(item) = self.elem_of(array)
+                    {
+                        let target = self.with(Shape::Arr(item, n));
+                        let error = self.known(Ty::Struct(error));
+                        let result = self.prog.struct_index["Result"];
+                        return self.adt(result, vec![target, error]);
+                    }
+                }
                 let target = self.ty_var(q);
                 let r = self.method_call(x, "try_into", &vec![], &[], Default::default());
                 let rb = self.prog.struct_index["Result"];
@@ -9809,6 +9828,26 @@ impl Inf<'_> {
             return self.apply_recv_overloaded(id, avs, rv);
         }
         let callee = callee.map(|id| self.pick_cmp_rhs_impl(id, n, &avs));
+        // For a parameter with a written trait bound, its method stays
+        // selected even when the concrete type has an inherent namesake.
+        // Inference and lowering must agree on the return type.
+        let callee = if self.named_trait.is_none() && prog.bound_inherent_methods.contains(n)
+            && let Some(id) = callee
+            && prog.sigs[id as usize].impl_trait.is_none() && prog.sigs[id as usize].trait_of.is_none()
+            && let Some(Ty::Param(index)) = self.gen_ty(recv, 0).map(Self::strip_refs_ty)
+            && let Some((_, bounds)) = self.gen_root.and_then(|root| prog.sigs[root as usize].generics.get(index as usize))
+            && let Some(concrete) = self.resolve(rv).map(Self::strip_refs_ty)
+        {
+            let mut candidates = bounds.iter().filter_map(|bound| {
+                let tr = bound.split('<').next()?.trim();
+                if !prog.user_traits.contains(tr) { return None; }
+                prog.trait_fn_for(tr, n, concrete)
+            });
+            match (candidates.next(), candidates.next()) {
+                (Some(method), None) => Some(method),
+                _ => callee,
+            }
+        } else { callee };
         self.turbofish = if tf.is_empty() { None } else { Some(tf as *const Vec<GArg>) };
         let r = self.apply_recv(callee, avs, rv);
         self.turbofish = None;
@@ -9963,14 +10002,14 @@ impl Inf<'_> {
                     None => self.var(),
                 }
             }
-            "each_ref" if avs.is_empty() && tf.is_empty() => {
+            "each_ref" | "each_mut" if avs.is_empty() && tf.is_empty() => {
                 let array = self.deref_expr(r);
                 let root = self.find(array);
                 let length = match self.shape[root as usize] {
                     Some(Shape::Arr(_, length) | Shape::Known(Ty::Array(_, length))) => length,
                     _ => return self.var(),
                 };
-                let element = self.with(Shape::Ref(false, el));
+                let element = self.with(Shape::Ref(n == "each_mut", el));
                 if let Some(length_var) = self.len_vars.get(&root).copied() {
                     self.array_with_len_var(element, length, length_var)
                 } else {

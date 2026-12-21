@@ -2472,6 +2472,7 @@ pub struct ClosureDef {
     pub captures: Vec<String>,
     /// The direct field that accounts for all uses of each candidate capture.
     pub owning_fields: Vec<(usize, String)>,
+    /// An explicit move differs from an environment of copied scalars.
     pub by_move: bool,
     /// For each capture, whether it is held by value (the rest are held by reference)
     pub moved: Vec<bool>,
@@ -6578,7 +6579,7 @@ impl Program {
                         captures: c.fields.iter().map(|f| f.0.clone()).collect(),
                         owning_fields: c.owning_fields.iter().map(|(i, field)| (*i as usize, field.clone())).collect(),
                         // (from edition 2021, a shared reference used only through a deref is held by value)
-                        by_move: c.by_move || (p.edition >= 2021 && !c.moved.is_empty() && c.moved.iter().zip(&c.deref).all(|(m, d)| *m || *d)),
+                        by_move: c.by_move,
                         moved: if p.edition >= 2021 { c.moved.iter().zip(c.deref.iter().chain(std::iter::repeat(&false))).map(|(m, d)| *m || *d).collect() } else { c.moved.clone() },
                         consumed_params: c.consumed_params.clone(),
                         n_parent: c.n_parent as usize,
@@ -8986,7 +8987,7 @@ impl Program {
         Certainty::any(bs.iter().map(|bs| {
             Certainty::all(bs.iter().map(|b| {
                 let name = b.split('<').next().unwrap_or(b).trim();
-                if self.user_traits.contains(name) {
+                if name == "Future" || self.user_traits.contains(name) {
                     self.goal(t, name)
                 } else if b.trim_start().starts_with("Fn") && (parse_fn_bound(b).is_some() || matches!(name, "Fn" | "FnMut" | "FnOnce")) && self.never_callable(t, 0) {
                     Certainty::No

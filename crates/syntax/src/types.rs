@@ -806,6 +806,7 @@ pub struct ClosureSyn {
     /// Potential owning projections, as a capture index and its direct field.
     pub owning_fields: Vec<(u64, String)>,
     pub sig: SigSyn,
+    /// Whether the closure was written with the move keyword.
     pub by_move: bool,
     /// Per capture, whether it is held by value (`move`, or the body passes / returns that capture by value). The rest are held by reference
     pub moved: Vec<bool>,

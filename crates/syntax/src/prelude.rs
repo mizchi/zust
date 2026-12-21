@@ -3867,6 +3867,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("array::from_fn") || sc.has_text("array :: from_fn") {
         need.insert("__exr_array_from_fn");
     }
+    if sc.has_text("each_mut") {
+        need.extend(["__exr_array_each_mut", "MaybeUninit"]);
+    }
     if sc.has_text("each_ref") {
         need.extend(["__exr_array_each_ref", "MaybeUninit"]);
     }
@@ -3874,7 +3877,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // a repeat, `[T; N]` / `[0; 4]`, or a `.map(` on a `[..]` or on a name bound to an array literal, `let a = [1, 2]`)
     // (writes_array_len by part, kept for the dependencies' part: the scan of their megabytes. A `[` that is no array's
     //  does not run on past an item's end, which a `}` or a call's `(` ends it at)
-    if sc.has(".map(") && (sc.whole_by_part("prelude: writes an array type or a repeat", &writes_array_len) || map_on_array(sc.src)) {
+    if sc.has(".map(") && (sc.whole_by_part("prelude: writes an array type or a repeat", &writes_array_len) || map_on_array(sc.src) || sc.has_text("each_mut") || sc.has_text("each_ref")) {
         need.extend(["__exr_array_map", "MaybeUninit"]);
     }
     // (`R: RangeBounds<usize>`: what a caller passes for it, `1..2` / `..7` / `..`, are the range types, which a
@@ -5066,6 +5069,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if (need.contains("BufReader") || need.contains("Cursor")) && need.contains("BufRead") {
         need.extend(["fill_buf", "consume"]);
+    }
+    if need.contains("Read") && need.contains("take") {
+        need.extend(["__IoTake", "read"]);
     }
     if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
         need.insert("IoBytes");
