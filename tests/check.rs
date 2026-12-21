@@ -13357,3 +13357,25 @@ fn foreign_entry_points_and_function_attributes() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn slice_patterns_use_the_declared_type_and_check_enum_coverage() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, message) in [
+        ("#![deny(unreachable_patterns)] const C: &[u8] = b\"ab\"; fn main() { match &[0; 2][..] { C => (), [97, 98] => (), _ => () } }", "unreachable pattern"),
+        ("#[derive(PartialEq)] enum E { A } const C: &[E] = &[E::A]; fn main() { match &[][..] { C => () } }", "non-exhaustive"),
+        ("#![deny(irrefutable_let_patterns)] fn main() { if let _ = 3 {} }", "irrefutable"),
+        ("struct Z; impl Into<[u8; 2]> for Z { fn into(self) -> [u8; 2] { [0; 2] } } fn main() { if let [a, b] = Z.into() {} }", "type annotations"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(message)), "{src}: {ds:?}");
+    }
+    for src in [
+        "#![deny(unreachable_patterns)] const C: &[u32] = &[3, 5]; fn main() { match &[0; 2][..] { C => (), [3, 4] => (), _ => () } }",
+        "struct Z; impl Z { fn into(self) -> [u8; 2] { [0; 2] } } fn main() { if let [a, b] = Z.into() {} }",
+        "#![deny(irrefutable_let_patterns)] fn main() { if let Some(x) = Some(3) {} }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
