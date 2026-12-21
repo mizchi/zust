@@ -15206,6 +15206,12 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
                 continue;
             }
         };
+        if matches!(kw, "struct" | "enum" | "union") && let Some(&(at, _, _)) = attrs.iter().find(|a| a.1 == "repr")
+            && let Some(e) = repr_error(split, items, text, kw, it.line + text[..at].matches('\n').count(),
+                it.line + text[..text.len() - after.len()].matches('\n').count(), &attrs)
+        {
+            return Some(e);
+        }
         for &(at, name, input) in &attrs {
             // (E0774: a derive is a struct's, an enum's or a union's)
             if name == "derive" && !matches!(kw, "struct" | "enum" | "union") {
@@ -15302,6 +15308,112 @@ fn has_byte(b: &[u8], x: u8) -> bool {
         }
     }
     chunks.remainder().contains(&x)
+}
+
+/// Validate representation combinations before the layout pass loses the
+/// locations of individual attributes. Only follow by-value fields: a pointer
+/// to an aligned value does not impose that alignment on its container.
+#[cold]
+fn repr_error(src: &str, items: &[SrcItem], text: &str, kw: &str, attr_line: usize, line: usize, attrs: &[(usize, &str, &str)]) -> Option<String> {
+    use crate::parse::{Fields, ItemKind, Ty};
+    let mut transparent = false;
+    let mut packed = false;
+    let mut c = false;
+    let mut ints = 0;
+    let mut other = false;
+    for &(_, name, input) in attrs {
+        if name != "repr" { continue; }
+        for hint in attr_entries(input.trim().strip_prefix('(')?.strip_suffix(')')?) {
+            match hint.trim() {
+                "transparent" => transparent = true,
+                "C" => c = true,
+                x if int_repr(x) => ints += 1,
+                x if x.starts_with("packed") => packed = true,
+                x if !x.is_empty() => other = true,
+                _ => {}
+            }
+        }
+    }
+    if transparent && (c || ints > 0 || packed || other) {
+        return Some(format!("{attr_line}:1: transparent {kw} cannot have other repr hints (E0692)"));
+    }
+    if !(transparent || packed || ints > 1 || c && ints > 0) { return None; }
+    let item = crate::parse::parse_file(text).ok()?.items.into_iter().next()?;
+    let fields = match &item.kind {
+        ItemKind::Enum(_, _, variants) => {
+            if transparent && variants.len() != 1 {
+                return Some(format!("{line}:1: transparent enum needs exactly one variant, but has {} (E0731)", variants.len()));
+            }
+            if (ints > 1 || c && ints > 0 && variants.iter().all(|(_, fields, _)| matches!(fields, Fields::Unit)))
+                && !item.attrs.iter().any(|a| a.contains("allow") && a.contains("conflicting_repr_hints"))
+                && !src.contains("#![allow(conflicting_repr_hints")
+            {
+                return Some(format!("{attr_line}:1: conflicting representation hints (E0566)"));
+            }
+            if !transparent { return None; }
+            &variants.first()?.1
+        }
+        ItemKind::Struct(_, _, fields) | ItemKind::Union(_, _, fields) => fields,
+        _ => return None,
+    };
+    fn field_types(fields: &Fields) -> Vec<&Ty> {
+        match fields {
+            Fields::Unit => vec![],
+            Fields::Tuple(ts) => ts.iter().collect(),
+            Fields::Named(ts) => ts.iter().map(|(_, t)| t).collect(),
+        }
+    }
+    let types = field_types(fields);
+    if !packed && types.len() <= 1 { return None; }
+    // Walk aliases and aggregates on demand. Do not speculate about an
+    // unresolved type, a generic parameter or a recursive declaration.
+    if packed && types.iter().all(|t| matches!(t, Ty::Ptr(..) | Ty::Ref(..) | Ty::Fn(..))
+        || matches!(t, Ty::Path(None,p) if p.segs.last().is_some_and(|s| int_repr(&s.name)))) { return None; }
+    let mut defs = crate::fxhash::FxMap::default();
+    for it in items {
+        let decl = &src[it.start..it.end];
+        if !matches!(it.kind, crate::lexer::ItemKind::Normal) || !(decl.contains("struct ") || decl.contains("union ") || decl.contains("type ")) { continue; }
+        let Ok(file) = crate::parse::parse_file(decl) else { continue };
+        for d in file.items {
+            if let ItemKind::Struct(n, ..) | ItemKind::Union(n, ..) | ItemKind::Type(n, ..) = &d.kind {
+                defs.insert(n.clone(), d);
+            }
+        }
+    }
+    fn significant(ty: &Ty, packed: bool, defs: &crate::fxhash::FxMap<String, crate::parse::Item>, seen: &mut crate::fxhash::FxSet<String>) -> bool {
+        match ty {
+            Ty::Ref(..) | Ty::Ptr(..) | Ty::Fn(..) => !packed,
+            Ty::Tuple(ts) => ts.iter().any(|t| significant(t, packed, defs, seen)),
+            Ty::Array(t, _) if packed => significant(t, packed, defs, seen),
+            Ty::Path(None, p) => {
+                let Some(seg) = p.segs.last() else { return false };
+                let n = &seg.name;
+                if !packed && (int_repr(n) || matches!(n.as_str(), "f32" | "f64" | "char" | "bool")) { return true; }
+                let Some(d) = defs.get(n) else { return false };
+                if seen.len() >= 128 || !seen.insert(n.clone()) { return false; }
+                let attr = d.attrs.iter().any(|a| {
+                    let attr = a.split_whitespace().collect::<String>();
+                    attr.strip_prefix("#[repr(").and_then(|a| a.strip_suffix(")]")).is_some_and(|a|
+                        a.split(',').any(|h| h.starts_with("align(") && (packed || h != "align(1)") || !packed && h == "C"))
+                });
+                attr || match &d.kind {
+                    ItemKind::Struct(_, _, fields) | ItemKind::Union(_, _, fields) =>
+                        field_types(fields).iter().any(|t| significant(t, packed, defs, seen)),
+                    ItemKind::Type(_, _, _, Some(t)) => significant(t, packed, defs, seen),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+    let count = types.iter().filter(|ty| significant(ty, packed, &defs, &mut Default::default())).count();
+    if packed && count > 0 {
+        return Some(format!("{line}:1: packed type cannot transitively contain a `#[repr(align)]` type (E0588)"));
+    }
+    if transparent && count > 1 {
+        return Some(format!("{line}:1: transparent {kw} needs at most one non-trivial field, but has {count} (E0690)"));
+    }
+    None
 }
 
 /// An integer type a `repr` may name: an enum's

@@ -13215,3 +13215,27 @@ fn macro_expanded_externs_use_ordinary_aliases_and_check_root_conflicts() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn representation_checks_follow_by_value_fields() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for (src, line, msg) in [
+        ("#[repr(C)]\n#[repr(u8)] enum E { A, B } fn main() {}", 1, "conflicting representation"),
+        ("#[repr(transparent, C)] struct T(u8); fn main() {}", 1, "other repr"),
+        ("#[repr(transparent)]\nenum E { A(u8), B(u8) } fn main() {}", 2, "exactly one variant"),
+        ("#[repr(C)] struct Z(());\n#[repr(transparent)] struct T(u8, Z); fn main() {}", 2, "non-trivial field"),
+        ("#[repr(align(8))] struct A(u8); struct B(A);\n#[repr(packed)] struct C(B); fn main() {}", 2, "transitively contain"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+    for src in [
+        "#[repr(C, u8)] enum E { A(u8), B } fn main() {}",
+        "#[repr(transparent)] struct T((), u32); fn main() {}",
+        "#[repr(align(8))] struct A(u8); #[repr(packed)] struct B(*const A); fn main() {}",
+        "#[allow(conflicting_repr_hints)] #[repr(C, u8)] enum E { A, B } fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
