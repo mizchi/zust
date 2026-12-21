@@ -6478,6 +6478,9 @@ fn projected_impl_self(generics: &Generics, ty: &PTy) -> Option<(Generics, PTy)>
 
 /// [`summarize`] of an impl: inherent or of a trait, with the checks its header needs (E0207, coherence's inputs)
 fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, self_ty: &PTy) -> R<()> {
+    if has_infer(self_ty) {
+        return err("the placeholder `_` is not allowed within types on item signatures for implementations (E0121)");
+    }
     if tr.is_some() && (matches!(self_ty, PTy::Path(Some(_), _)) || matches!(self_ty, PTy::Path(None, path) if path.segs.len() == 2))
         && let Some((generics, self_ty)) = projected_impl_self(g, self_ty)
     {
@@ -7074,6 +7077,21 @@ fn summarize_extern(sm: &mut Summary, items: &[Item], rust_abi: bool) -> R<()> {
     Ok(())
 }
 
+fn summarize_derives(item: &Item, sm: &mut Summary, sn: &String, g: &Generics) -> R<()> {
+    let d = derive_names(&item.attrs);
+    if !d.is_empty() {
+        // The generated impl names the item with its generic arguments.
+        // A type parameter in that impl can shadow the generated path.
+        if g.params.iter().any(|param| matches!(param, GParam::Ty(name, ..) if name == sn))
+            && d.iter().any(|name| matches!(name.as_str(), "Debug" | "Clone" | "Copy" | "PartialEq" | "Eq" | "Default" | "Hash" | "PartialOrd" | "Ord"))
+        {
+            return Err(format!("{}:{}: type arguments are not allowed on type parameter `{sn}` (E0109)", item.line, item.col + 1));
+        }
+        sm.derives.push((sn.clone(), d));
+    }
+    Ok(())
+}
+
 /// [`summarize`] of an enum: its variants, layout attributes, generics and derives
 fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars: &Vec<(String, Fields, Option<Expr>)>) -> R<()> {
     {
@@ -7173,10 +7191,7 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
         vs.push(VariantSyn { name: vn.clone(), kind: kind, fields: fs, discr: discr, discr_src, is_default });
     }
     sm.adt_field_bounds = adt_field_bounds(g, vs.iter().flat_map(|variant| variant.fields.iter().map(|(_, ty)| ty)));
-    let d = derive_names(&item.attrs);
-    if !d.is_empty() {
-        sm.derives.push((sn.clone(), d));
-    }
+    summarize_derives(item, sm, sn, g)?;
     sm.enums.push((sn.clone(), vs));
     Ok(())
 }
@@ -7286,10 +7301,7 @@ fn summarize_struct(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, fi
         }
         Fields::Unit => {}
     }
-    let d = derive_names(&item.attrs);
-    if !d.is_empty() {
-        sm.derives.push((sn.clone(), d));
-    }
+    summarize_derives(item, sm, sn, g)?;
     sm.adt_field_bounds = adt_field_bounds(g, fs.iter().map(|(_, ty)| ty));
     sm.structs.push((sn.clone(), fs));
     Ok(())
