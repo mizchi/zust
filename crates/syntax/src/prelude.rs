@@ -2258,6 +2258,19 @@ fn box_fn_value(src: &str) -> bool {
 }
 
 /// Whether the source has a type's associated function path, allowing turbofish and trivia.
+/// `String::from('c')` / `String::from(&mut s[..])`: an argument that the inherent `String::from(&str)` does not take,
+/// a char literal or a mutable reference, so one of String's From impls (`__string_from`)
+fn string_from_other_argument(scan: &mut PreludeScan<'_>) -> bool {
+    scan.any_at_by_part("String::from of a char or a mutable reference", "String::from(", &|text, k| {
+        let b = text.as_bytes();
+        if k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_' || b[k - 1] == b':') {
+            return false;
+        }
+        let rest = text[k + "String::from(".len()..].trim_start();
+        rest.starts_with('\'') || rest.strip_prefix('&').is_some_and(|r| r.trim_start().starts_with("mut "))
+    })
+}
+
 fn type_function_path(scan: &mut PreludeScan<'_>, owner: &str, function: &str) -> bool {
     scan.any_at_by_part(&format!("a path to a type's function {owner}::{function}"), owner, &|text, k| type_function_path_at(text, k, owner, function))
 }
@@ -4777,6 +4790,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         && (sc.has("&*") || sc.has("[..]"))
     {
         need.insert("as_str");
+        // (and `&mut *s` / `&mut s[..]`: `s.as_mut_str()`)
+        if sc.has("&mut") {
+            need.insert("as_mut_str");
+        }
     }
     if need.contains("String") && (need.contains("escape_debug") || need.contains("escape_default") || need.iter().any(|name| str_method_name(name) != *name)) {
         need.insert("as_str");
@@ -5733,6 +5750,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let mut entry_text: [Option<bool>; 2] = [None; 2];
     let mut fmt_text: [Option<bool>; 7] = [None; 7];
     let mut dyn_write: Option<bool> = None;
+    let mut string_from_text: Option<bool> = None;
     loop {
         let mut changed = false;
         // (a VecDeque orders and hashes by its elements, a BTreeMap orders by its entries: the helpers cmp_at and
@@ -5785,7 +5803,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             && need.contains("String")
             && (need.contains("into") || need.contains("Cow") || need.contains("__CowStr") || sc.has("From")
                 // (or by `?`, `o.ok_or("none")?` in a fn of `Result<_, String>`; not the `?` of a `{:?}`)
-                || ["?;", "?)", ")?", "?."].into_iter().any(|q| sc.has(q)) && sc.has("String>"))
+                || ["?;", "?)", ")?", "?."].into_iter().any(|q| sc.has(q)) && sc.has("String>")
+                || *string_from_text.get_or_insert_with(|| string_from_other_argument(&mut sc)))
         {
             if !include_from {
                 include_from = true;

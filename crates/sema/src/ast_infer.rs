@@ -6999,7 +6999,7 @@ impl Inf<'_> {
         // the argument's type)
         let callee = callee.map(|id| {
             let name = &self.prog.names[id as usize];
-            if (name == "Arc::from" || name.starts_with("Arc::from#"))
+            if ["Arc::from", "Rc::from"].iter().any(|group| name == group || name.strip_prefix(group).is_some_and(|rest| rest.starts_with('#')))
                 && let Expr::Path(None, path) = f
                 && let [.., owner, _] = path.segs.as_slice()
                 && owner.args.is_empty()
@@ -7321,7 +7321,7 @@ impl Inf<'_> {
         if !prog.is_prelude_rc(base) {
             return None;
         }
-        let candidates = prog.overloads.get("Arc::from")?;
+        let candidates = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or(""))?;
         let source = self.resolve(argument).filter(|ty| !prog.has_param(*ty))?;
         let target = expected.and_then(|var| self.resolve(var)).filter(|ty| !prog.has_param(*ty));
         let fits = |candidate: u32| {
@@ -7347,7 +7347,18 @@ impl Inf<'_> {
 
     fn pick_by_trait_args(&mut self, id: u32, avs: &[u32], skip: usize) -> u32 {
         let prog = self.prog;
-        let base = |c: u32| prog.sigs[c as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
+        // (std has no inherent `from`: the prelude's `String::from(&str)` beside its `From` impls for String stands for
+        // `From<&str>`'s, so that `String::from('c')` is From<char>'s)
+        let prelude_inherent_from = |c: u32| {
+            let sig = &prog.sigs[c as usize];
+            skip == 0 && sig.impl_trait.is_none() && !sig.has_self && sig.params.len() == 1
+                && prog.names[c as usize].split('#').next().is_some_and(|name| name.ends_with("::from"))
+                && prog.item_of.get(c as usize).copied().flatten().is_some_and(|item| item >= prog.prelude_from)
+        };
+        let base = |c: u32| {
+            prog.sigs[c as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim())
+                .or_else(|| prelude_inherent_from(c).then_some("From"))
+        };
         let s0 = &prog.sigs[id as usize];
         // (also, for a path call (no receiver), impls for other instances of the type: `Formatter::from(self)` with
         // `From<&ast::Error> for Formatter<ast::ErrorKind>` beside `From<&hir::Error> for Formatter<hir::ErrorKind>`
@@ -9992,7 +10003,15 @@ impl Inf<'_> {
             let mut candidates = bounds.iter().filter_map(|bound| {
                 let tr = bound.split('<').next()?.trim();
                 if !prog.user_traits.contains(tr) { return None; }
-                prog.trait_fn_for(tr, n, concrete)
+                // (or the trait's default method, where the impl leaves it out: `trait Size { fn len(&self) -> u8 {
+                // .. } }` with `impl<T> Size for Vec<T> {}`, whose `c.len()` of a `c: &C`, `C: Size`, is Size's, not
+                // Vec's own, as the code generator's trait_default)
+                prog.trait_fn_for(tr, n, concrete).or_else(|| {
+                    let d = prog.traits.get(tr)?.iter().copied().find(|&d| {
+                        prog.sigs[d as usize].has_body && prog.sigs[d as usize].has_self && prog.names[d as usize].rsplit("::").next() == Some(n)
+                    })?;
+                    prog.implements(concrete, tr).then_some(d)
+                })
             });
             match (candidates.next(), candidates.next()) {
                 (Some(method), None) => Some(method),
