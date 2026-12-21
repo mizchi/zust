@@ -19,7 +19,7 @@ pub(super) fn level(src: &str, pos: usize, lint: &str, group: &str, initial: u8)
 
 /// Do not tokenize a whole crate for an uncommon spelling. These are only
 /// candidate tests. Check word boundaries and token context in the full pass.
-pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> bool {
+pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool, has_bang: bool, has_use: bool) -> bool {
     let b = src.as_bytes();
     let has = |word: &[u8]| memchr::memmem::find(b, word).is_some();
     let after = |word: &[u8], previous: &str| memchr::memmem::find_iter(b, word).any(|at| {
@@ -31,13 +31,14 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
     {
         return true;
     }
-    if has(b"let self") || has(b"#![path") || (has(b"break '") || has(b"continue '")) && has(b"fn ")
-        || has(b"use ") && has(b"fn ") && memchr::memchr(b'<', b).is_some()
+    if has(b"let self") || attrs && has(b"#![path")
+        || memchr::memchr(b'\'', b).is_some() && (has(b"break '") || has(b"continue '")) && has(b"fn ")
+        || has_use && has(b"use ") && has(b"fn ") && memchr::memchr(b'<', b).is_some()
             && memchr::memmem::find_iter(b, b"use ").any(|i| b.get(i + 4).is_some_and(u8::is_ascii_uppercase))
     {
         return true;
     }
-    if memchr::memchr(b'!', b).is_some() && has(b"use ") && (has(b"macro_export") || has(b"::*") && (has(b"macro_rules") || has(b"prelude"))) {
+    if has_bang && has_use && has(b"use ") && (has(b"macro_export") || has(b"::*") && (has(b"macro_rules") || has(b"prelude"))) {
         return true;
     }
     if memchr::memchr(b'*', b).is_some()
@@ -50,7 +51,8 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
     if memchr::memchr(b'/', b).is_some() && (has(b"//!") || has(b"/*!")) {
         return true;
     }
-    if has_await || has(b"Self::<") || !src.is_ascii() || memchr::memchr(b'!', b).is_some() && after(b"macro_rules", "pub") {
+    let has_upper_s = memchr::memchr(b'S', b).is_some();
+    if has_await || has_upper_s && has(b"Self::<") || !src.is_ascii() || has_bang && after(b"macro_rules", "pub") {
         return true;
     }
     // Search for attribute introducers once. Only inspect the name here,
@@ -126,7 +128,7 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
             && has(b"enum ")
     })
         || memchr::memchr_iter(b'/', b).any(|i| matches!(b.get(i + 1..i + 3), Some(b"//" | b"**" | b"/!" | b"*!")))
-        || after(b"Self", "let") || after(b"super", "let") || after(b"crate", "let")
+        || has_upper_s && after(b"Self", "let") || after(b"super", "let") || after(b"crate", "let")
         || memchr::memmem::find_iter(b, b"static").any(|i| src[i + 6..].trim_start().starts_with("fn"))
 }
 

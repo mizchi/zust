@@ -2176,7 +2176,7 @@ impl Session {
         let has_use = memchr::memmem::find(src0.as_bytes(), b"use").is_some();
         let has_mod = memchr::memmem::find(src0.as_bytes(), b"mod").is_some();
         if (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path) && self.ctx.own_lines == 0
-            && written_syntax::needed(src0, self.edition(), has_attrs, has_await)
+            && written_syntax::needed(src0, self.edition(), has_attrs, has_await, has_bang, has_use)
             && let Some(e) = written_syntax::check(src0, self.edition(), &externs)
         {
             return Err(e);
@@ -23028,11 +23028,13 @@ fn lint_attrs(text: &str, n: &str) -> Vec<(usize, usize, u8, u8)> {
 }
 
 fn lint_attrs_in_group(text: &str, n: &str, group: &str) -> Vec<(usize, usize, u8, u8)> {
-    if !text.contains('#') { return Vec::new(); }
     let b = text.as_bytes();
+    // Attributes commonly precede a long function body. A literal
+    // or comment may hide the last hash, but cannot add a later one.
+    let Some(last) = memchr::memrchr(b'#', b) else { return Vec::new() };
     let mut out = vec![];
     let (mut i, mut outer) = (0, true);
-    while i < b.len() {
+    while i <= last {
         // (a literal ends the item's own attributes; a comment does not)
         if let Some(e) = literal_or_comment_end(b, i) {
             outer = outer && b[i] == b'/';
@@ -23144,6 +23146,9 @@ fn names_lint_raising(text: &str, n: &str) -> bool {
 fn lint_attr_in_group(attr: &str, n: &str, group: &str) -> Option<(u8, u8)> {
     let (name, rest) = attr.split_once('(')?;
     let name = name.strip_prefix("r#").unwrap_or(name);
+    if !matches!(name, "allow" | "expect" | "warn" | "deny" | "forbid") {
+        return None;
+    }
     // A reason is a separate meta item and its string can contain arbitrary commas.
     let lints: Vec<&str> = attr_entries(rest.strip_suffix(')')?).into_iter()
         .map(|lint| lint.strip_prefix("r#").unwrap_or(lint))

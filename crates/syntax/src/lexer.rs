@@ -301,10 +301,17 @@ impl St<'_> {
             self.hash_at = at;
         }
         // (種類, 長さ, 本体) の列にする。長さを入れるので曖昧さがない
-        self.buf.push(kind << 1 | joint as u8);
+        let tag = kind << 1 | joint as u8;
         let text = if text.is_empty() { &self.s[st..en] } else { text };
-        self.buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
-        self.buf.extend_from_slice(text);
+        // Punctuation and one-byte names fit in a single append.
+        // Keep the exact tag / little-endian length / bytes encoding.
+        if let [byte] = text {
+            self.buf.extend_from_slice(&[tag, 1, 0, 0, 0, *byte]);
+        } else {
+            let [a, b, c, d] = (text.len() as u32).to_le_bytes();
+            self.buf.extend_from_slice(&[tag, a, b, c, d]);
+            self.buf.extend_from_slice(text);
+        }
         self.last_tok = (at, self.buf.len());
         self.prev_punct = op;
         if kind == 2 {
