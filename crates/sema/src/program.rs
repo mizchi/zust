@@ -5937,6 +5937,7 @@ impl Program {
         let sums: &[Summary] = &*sums_mut;
         // (the impls of each trait for each type so far: their self types and trait arguments, and parameters)
         let mut self_tys: FxMap<(&str, &str), Vec<usize>> = FxMap::default();
+        let mut auto_object_impls: FxMap<(&str, &str), usize> = FxMap::default();
         let mut deferred_projection_conflicts = vec![];
         let trait_self = TySyn::Named("Self".into());
         // An implementation can also depend on the trait's arguments for an otherwise unique associated name.
@@ -6891,6 +6892,15 @@ impl Program {
                     }
                 }
                 if let Some(TySyn::Dyn(d)) = &sm.impl_self_ty {
+                    // dyn Send + Sync and dyn Sync + Send have the same
+                    // canonical set of bounds, even with different first names.
+                    if ii < user && sm.impl_generics.is_empty() && sm.impl_trait_args.is_empty()
+                        && d.split(" + ").all(|name| crate::ast_types::is_auto_trait(name) && !p.user_traits.contains(name))
+                        && let Some(j) = auto_object_impls.insert((tr, d), ii)
+                        && !(dependency_items.get(ii) == Some(&true) && dependency_items.get(j) == Some(&true))
+                    {
+                        return Err(format!("{}:1: conflicting implementations of trait `{tr}` for type `dyn {d}` (E0119)", it.line));
+                    }
                     // (whether its object writes a lifetime other than 'static: the header's regions say, as the
                     // text the summary keeps of the object does not)
                     let any_lt = !sm.hdr_regions.as_deref().is_some_and(|r| r.self_slots.first() == Some(&crate::types::R_STATIC));
@@ -7030,6 +7040,14 @@ impl Program {
                         p.impl_targ_bounds.entry(tr.clone()).or_default().push(sm.impl_generics.iter().map(|g| g.1.clone()).collect());
                     }
                 }
+            }
+            // Into<U> is already provided whenever U: From<Self>. An
+            // unrestricted target can be a downstream type implementing From.
+            if ii < user && tr == "Into" && !p.user_traits.contains("Into")
+                && let [TySyn::Named(target)] = sm.impl_trait_args.as_slice()
+                && sm.impl_generics.iter().any(|(n, bounds)| n == target && bounds.is_empty())
+            {
+                return Err(format!("{}:1: conflicting implementations of trait `Into<{target}>` for type `{sn}` (E0119)", it.line));
             }
             // (`impl From<S> for S` / `impl TryFrom<S> for S`: std's `impl<T> From<T> for T`, and the TryFrom it gives,
             //  already cover it (E0119))
@@ -7230,6 +7248,19 @@ impl Program {
                 p.static_copy.insert(sid);
             }
 
+            // A blanket From<T> may overlap From<()> even if T requires
+            // a foreign trait: its owner may add an impl for a primitive
+            // or tuple. Local trait bounds can prove disjointness.
+            if ii < user && tr == "From" && !p.user_traits.contains(tr)
+                && match sm.impl_trait_args.as_slice() {
+                    [TySyn::Prim(_) | TySyn::Tuple(_)] => true,
+                    [TySyn::Named(n)] => sm.impl_generics.iter().any(|(t, _)| t == n),
+                    _ => false,
+                }
+                && impl_overlaps(&p, &mut self_tys, &mut deferred_projection_conflicts, sums, user, ii, sn, tr, dup, dependency_items)
+            {
+                return Err(format!("{}:1: conflicting implementations of trait `From` for type `{sn}` (E0119)", it.line));
+            }
             if !matches!(
                     tr.as_str(),
                     "From" | "TryFrom" | "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr"

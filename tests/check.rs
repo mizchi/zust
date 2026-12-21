@@ -13581,3 +13581,24 @@ fn recursive_box_assignments_point_to_unification() {
         assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("overflow assigning")), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn auto_object_sets_and_blanket_conversions_check_for_overlap() {
+    let check = |src: &str| Session::new(Options::default()).check(src);
+    for src in [
+        "trait X {} impl X for dyn Sync + Send {} impl X for dyn Send + Sync {} fn main() {}",
+        "trait X {} impl X for dyn Unpin {} impl X for dyn Unpin + Unpin {} fn main() {}",
+        "struct S; impl From<()> for S { fn from(_: ()) -> Self { S } } impl<I: Iterator> From<I> for S { fn from(_: I) -> Self { S } } fn main() {}",
+        "struct Wrapper<T>(T); impl<T> Into<T> for Wrapper<T> { fn into(self) -> T { self.0 } } fn main() {}",
+    ] {
+        let errors = check(src);
+        assert!(errors.iter().any(|d| d.msg.contains("E0119")), "{src}: {errors:?}");
+    }
+    for src in [
+        "trait X {} impl X for dyn Sync {} impl X for dyn Send + Sync {} impl X for dyn Send + Unpin {} impl X for dyn Send {} fn main() {}",
+        "trait Local {} struct S; impl From<()> for S { fn from(_: ()) -> Self { S } } impl<I: Local> From<I> for S { fn from(_: I) -> Self { S } } fn main() {}",
+    ] {
+        let errors = check(src);
+        assert!(errors.is_empty(), "{src}: {errors:?}");
+    }
+}
