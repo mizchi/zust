@@ -6780,6 +6780,9 @@ fn first_return_site(b: &crate::parse::Block) -> Option<crate::parse::Pos> {
                 Stmt::Let(crate::parse::Pat::Ident(_, _, n, None), None, Some(_), None, at) if *n == p.segs[0].name => Some(*at),
                 _ => None,
             }) => Some(crate::parse::Pos { col: at.col + 4, ..at }),
+        // A diverging loop supplies no return value to infer. Diagnose the
+        // unconstrained opaque return type at its declaration instead.
+        Some(Stmt::Expr(Expr::Loop(_, body), false)) if body.stmts.is_empty() => None,
         Some(Stmt::Expr(e, false)) => Some(crate::parse::expr_pos(e)),
         _ => None,
     }
