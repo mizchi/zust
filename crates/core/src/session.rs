@@ -4747,12 +4747,12 @@ impl Session {
         if attrs_deny && prog.index.contains_key("__core_transmute")
             && attr_denies_matching(own_src0, |attr| attr.contains("unnecessary_transmutes") || attr.contains("warnings"))
         {
-            prog.unnecessary_transmute_lints = self.lint_scopes_by_part(src0, dep_part_of(), "unnecessary_transmutes", "");
+            prog.unnecessary_transmute_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "unnecessary_transmutes", "");
         }
         if attrs_deny && attr_denies_matching(own_src0, |attr| attr.contains("unsafe_op_in_unsafe_fn")
             || attr.contains("rust_2024_compatibility") || self.edition() >= 2024 && attr.contains("warnings"))
         {
-            prog.unsafe_op_lints = self.lint_scopes_by_part(src0, dep_part_of(), "unsafe_op_in_unsafe_fn", "rust_2024_compatibility");
+            prog.unsafe_op_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "unsafe_op_in_unsafe_fn", "rust_2024_compatibility");
         }
         const CONST_TRANSMUTE_LINT: &str = "ptr_to_integer_transmute_in_consts";
         prog.const_transmute_lints = if attrs_deny && prog.index.contains_key("__core_transmute")
