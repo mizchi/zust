@@ -75,7 +75,11 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
     {
         return true;
     }
-    if has(b"enum ") && (after(b"_", ",") || after(b"_", "{")) {
+    if has(b"enum ") && memchr::memchr_iter(b'_', b).any(|i| {
+        let rest = src[i + 1..].trim_start();
+        (rest.starts_with([',', '}', '(', '{']) || rest.starts_with('=') && !rest.starts_with("=>"))
+            && src[..i].trim_end().ends_with([',', '{'])
+    }) {
         return true;
     }
     if edition >= 2024 && memchr::memmem::find_iter(b, b"gen").any(|at| {

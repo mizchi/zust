@@ -4156,6 +4156,10 @@ impl Parser<'_> {
         self.expect_open("{")?;
         if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) && self.peek_is(1, ":")
             && !self.peek_is(2, ":") && !self.fragment
+            // `x: Ty = ...;` and `std:io::stdin();` are malformed statements,
+            // not the comma- or brace-terminated fields of a literal.
+            && self.toks[self.i + 2..].iter().find(|t| matches!(t.text.as_str(), "=" | ";" | "," | "}"))
+                .is_some_and(|t| matches!(t.text.as_str(), "," | "}"))
         {
             let start = &self.toks[open];
             return Err(format!("{}:{}: struct literal body without path", start.line, start.col + 1));
@@ -4206,11 +4210,7 @@ impl Parser<'_> {
                 spos.push((stmts.len() as u32, self.pos()));
             }
             if !(self.is_ident("let") && self.peek_is(1, "(")) {
-                let statement = self.stmt()?;
-                if let Stmt::Item(Item { kind: ItemKind::Fn(_, None), line, col, .. }) = &statement && !self.fragment {
-                    return Err(format!("{line}:{}: free function without a body", col + 1));
-                }
-                stmts.push(statement);
+                stmts.push(self.stmt()?);
                 continue;
             }
             let st = self.stmt()?;
@@ -4318,6 +4318,9 @@ impl Parser<'_> {
             }
             // (a `const` / `static` in a body (often from a macro): an immutable binding of its value)
             match it.kind {
+                ItemKind::Fn(_, None) if !macro_capture && !self.fragment => {
+                    return Err(format!("{}:{}: free function without a body", it.line, it.col + 1));
+                }
                 ItemKind::Const(n, t, Some(e)) => {
                     let p = if n == "_" { Pat::Wild } else { Pat::Ident(false, false, n, None) };
                     return Ok(Stmt::Let(p, t, Some(e), None, spos));
