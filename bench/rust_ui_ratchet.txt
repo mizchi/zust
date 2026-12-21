@@ -3,4 +3,4 @@
 run-pass	2250
 check-pass	1734
 build-pass	129
-compile-fail	7052
+compile-fail	7058
