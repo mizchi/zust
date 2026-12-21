@@ -14450,6 +14450,22 @@ impl Program {
         });
     }
 
+    // A tuple variant can survive a local binding before its payload is
+    // extracted by an or-pattern or an if-let in an anonymous constant.
+    fn const_payload<'a>(&self, pat: &'a crate::parse::Pat, init: &'a crate::parse::Expr) -> Option<(&'a str, &'a crate::parse::Expr)> {
+        use crate::parse::{Expr, Pat};
+        let Expr::Call(f, args) = strip_parens(init) else { return None };
+        let Expr::Path(None, ctor) = strip_parens(f) else { return None };
+        let [value] = args.as_slice() else { return None };
+        let variant = self.variant_by_p(&PPath::of(ctor), None)?;
+        let alts = if let Pat::Or(alts, _) = pat { alts.as_slice() } else { std::slice::from_ref(pat) };
+        alts.iter().find_map(|p| {
+            let Pat::TupleStruct(path, fields) = p else { return None };
+            let [Pat::Ident(false, _, name, None)] = fields.as_slice() else { return None };
+            (self.variant_by_p(&PPath::of(path), None) == Some(variant)).then_some((name.as_str(), value))
+        })
+    }
+
     fn eval_block_in<T>(
         &self, mut b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>,
         mut depth: u32, function_body: bool, statement_block: bool, types: Option<&TyEnv>, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
@@ -14484,6 +14500,12 @@ impl Program {
                 return finish(&value);
             }
             match s {
+                Stmt::Let(Pat::Wild, None, Some(Expr::Closure(..)), None, _) => {}
+                Stmt::Let(pat @ Pat::Or(..), None, Some(init), None, _) => {
+                    let value = subst_consts(init, env);
+                    let (name, payload) = self.const_payload(pat, &value).ok_or("unsupported or-pattern in a constant")?;
+                    env.push((name.to_owned(), 0, None, Some(payload.clone())));
+                }
                 Stmt::Let(Pat::Tuple(patterns), annotation, Some(init), None, _) => {
                     let init = subst_consts(init, env);
                     self.note_refs(&init);
@@ -14502,6 +14524,23 @@ impl Program {
                 Stmt::Let(Pat::Ident(false, _, name, None), ty, Some(init), None, ..) => {
                     // (`let x: u8 = ..`: the annotation is the value's type)
                     let x = subst_consts(init, env);
+                    // Keep local addresses and sum values as expressions. They
+                    // are not scalar integers. A constructor still evaluates its
+                    // argument even when the local is never read.
+                    if ty.is_none() && matches!(strip_parens(init), Expr::RawRef(_, value) if matches!(&**value, Expr::Path(None, p)
+                        if p.segs.len() == 1 && env.iter().any(|(n, ..)| *n == p.segs[0].name)))
+                    {
+                        env.push((name.clone(), 0, None, Some(x)));
+                        continue;
+                    }
+                    if ty.is_none() && let Expr::Call(f, args) = strip_parens(&x)
+                        && let [payload] = args.as_slice() && let Expr::Path(None, p) = strip_parens(f)
+                        && self.variant_by_p(&PPath::of(p), None).is_some()
+                        && self.eval_t_in(payload, depth + 1, None, types).is_ok()
+                    {
+                        env.push((name.clone(), 0, None, Some(x)));
+                        continue;
+                    }
                     self.note_refs(&x);
                     if let Some(types) = types
                         && let Expr::Ref(false, referent) = strip_parens(init)
@@ -16393,6 +16432,11 @@ impl Program {
             // Generic scalar calls must keep references distinct from their referents.
             Expr::Ref(..) if env.is_some() => Err("reference is not a scalar constant".into()),
             Expr::Ref(false, x) => eval(x, depth, want),
+            Expr::If(c, t, Some(_)) if let Expr::Let(pattern, input) = strip_parens(c)
+                && let Some((name, payload)) = self.const_payload(pattern, input) => {
+                let mut locals = vec![(name.to_owned(), 0, None, Some(payload.clone()))];
+                self.eval_block_in(t, &mut locals, depth + 1, false, false, env, |e| self.eval_t_in(e, depth + 1, want, env))
+            }
             Expr::If(c, t, Some(els)) => {
                 let tail = |b: &crate::parse::Block| match b.stmts.as_slice() {
                     [crate::parse::Stmt::Expr(x, false)] => Some(x.clone()),
@@ -28955,6 +28999,10 @@ fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option
         ),
         Expr::Index(a, b, s) => Expr::Index(r(a), r(b), *s),
         Expr::Field(x, f, s) => Expr::Field(r(x), f.clone(), *s),
+        Expr::If(c, t, els) if let Expr::Let(pattern, init) = &**c => {
+            let condition = Expr::Let(pattern.clone(), r(init));
+            Expr::If(Box::new(condition), t.clone(), els.as_ref().map(|x| r(x)))
+        }
         Expr::If(c, t, els) => {
             let mut t = t.clone();
             for st in &mut t.stmts {

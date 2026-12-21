@@ -13483,3 +13483,25 @@ fn ambiguous_conversions_and_pointer_method_receivers() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn anonymous_array_lengths_preserve_blocks_and_local_patterns() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    for src in [
+        "struct A([(); match || 0 { _f => 5 }]); type B = [(); { let _ = || 3; 7 }]; fn main() {}",
+        "fn main() { let _: [i32; 3] = [0; { let a = 2; let addr = &raw const a; 3 }]; }",
+        "fn main() { let _: [(); { let r = Ok(3); let (Ok(y) | Err(y)) = r; y }]; }",
+        "fn main() { let _: [u8; 3] = [0; { let a = 2; if let Some(n) = Some(a) { n + 1 } else { 1 } }]; }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+    for src in [
+        "fn main() { let _: [u8; 4] = [0; { let a = 2; if let Some(n) = Some(a) { n + 1 } else { 1 } }]; }",
+        "fn main() { let _: [u8; 3] = [0; { let a = 1; let addr = &raw const a; 4 }]; }",
+        "fn main() { let _ = [0u8; { let x = 1 / 0; 5 }]; }",
+    ] {
+        let ds = check(src);
+        assert!(!ds.is_empty(), "{src}: {ds:?}");
+    }
+}

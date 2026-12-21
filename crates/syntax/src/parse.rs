@@ -1017,6 +1017,9 @@ pub struct Spos(Option<Box<BlockSource>>);
 enum BlockSource {
     Positions { entries: Vec<(u32, Pos)>, edition: Option<u16> },
     Assignment(usize),
+    // Retain tokens of complex anonymous constants that have to cross
+    // the item-summary boundary before their names can be resolved.
+    ArrayLength(Box<(Vec<(u32, Pos)>, Option<u16>, String)>),
 }
 
 impl Spos {
@@ -1026,8 +1029,15 @@ impl Spos {
     pub fn with_edition(entries: Vec<(u32, Pos)>, edition: Option<u16>) -> Spos {
         Spos((!entries.is_empty() || edition.is_some()).then(|| Box::new(BlockSource::Positions { entries, edition })))
     }
+    pub(crate) fn length_text(&self) -> Option<&str> {
+        match self.0.as_deref() {
+            Some(BlockSource::ArrayLength(length)) => Some(&length.2),
+            _ => None,
+        }
+    }
     pub fn edition(&self) -> Option<u16> {
         match self.0.as_deref() {
+            Some(BlockSource::ArrayLength(length)) => length.1,
             Some(BlockSource::Positions { edition, .. }) => *edition,
             _ => None,
         }
@@ -1046,6 +1056,7 @@ impl Spos {
     }
     pub fn entries(&self) -> &[(u32, Pos)] {
         match self.0.as_deref() {
+            Some(BlockSource::ArrayLength(length)) => &length.0,
             Some(BlockSource::Positions { entries, .. }) => entries,
             _ => &[],
         }
@@ -2489,7 +2500,7 @@ impl Parser<'_> {
             self.i += 1;
             let t = self.ty()?;
             if self.eat_punct(";") {
-                let n = self.const_expr()?;
+                let n = self.array_length()?;
                 self.expect_close("]")?;
                 return Ok(Ty::Array(Box::new(t), Box::new(n)));
             }
@@ -3704,6 +3715,20 @@ impl Parser<'_> {
     }
 
     /// An expression that must be a constant (E0572 for a `return` in it)
+    fn array_length(&mut self) -> R<Expr> {
+        let start = self.i;
+        let mut expr = self.const_expr()?;
+        if matches!(&expr, Expr::Block(None, _, _) | Expr::Const(_))
+            && crate::ast_types::const_expr_text(&expr).is_none()
+            && let Expr::Block(_, _, block) | Expr::Const(block) = &mut expr
+        {
+            let text = self.tokens_text(start, self.i);
+            let length = (block.spos.entries().to_vec(), block.spos.edition(), text);
+            block.spos = Spos(Some(Box::new(BlockSource::ArrayLength(Box::new(length)))));
+        }
+        Ok(expr)
+    }
+
     fn const_expr(&mut self) -> R<Expr> {
         let o = std::mem::replace(&mut self.in_const, true);
         let e = self.expr(true);
@@ -3836,7 +3861,7 @@ impl Parser<'_> {
                     }
                     let first = self.expr(true)?;
                     if self.eat_punct(";") {
-                        let n = self.const_expr()?;
+                        let n = self.array_length()?;
                         self.expect_close("]")?;
                         return Ok(Expr::Repeat(Box::new(first), Box::new(n)));
                     }
