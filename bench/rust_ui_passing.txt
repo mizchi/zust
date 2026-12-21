@@ -1521,6 +1521,7 @@ run-pass	cast/cast.rs
 compile-fail	cast/cast_lit_suffix-issue-138392.rs
 compile-fail	cast/casts-differing-anon.rs
 compile-fail	cast/casts-issue-46365.rs
+run-pass	cast/codegen-object-shim.rs
 run-pass	cast/coercion-as-explicit-cast.rs
 run-pass	cast/constant-expression-cast-9942.rs
 compile-fail	cast/dyn-any-to-fn-with-missing-generics.rs
@@ -4591,6 +4592,7 @@ run-pass	imports/extern-crate-self/extern-crate-self-macro-alias.rs
 check-pass	imports/extern-crate-self/extern-crate-self-macro-item.rs
 run-pass	imports/extern-crate-self/extern-crate-self-macro-self.rs
 check-pass	imports/extern-crate-self/extern-crate-self-pass.rs
+compile-fail	imports/extern-crate-used.rs
 check-pass	imports/extern-prelude-extern-crate-absolute-expanded.rs
 check-pass	imports/glob-cycles.rs
 compile-fail	imports/glob-resolve1.rs
@@ -4735,6 +4737,7 @@ check-pass	imports/unused-import-in-macro-expansion-rustfix.rs
 check-pass	imports/unused-import-issue-157420.rs
 compile-fail	imports/unused-import-issue-163294.rs
 compile-fail	imports/unused-import-issue-87973.rs
+compile-fail	imports/unused-imports-in-test-mode.rs
 compile-fail	imports/unused-imports-in-test-module.rs
 compile-fail	imports/unused-macro-use.rs
 compile-fail	imports/unused.rs
@@ -9685,6 +9688,7 @@ run-pass	test-attrs/issue-16597.rs
 run-pass	test-attrs/issue-20823.rs
 run-pass	test-attrs/issue-36768.rs
 run-pass	test-attrs/issue-52557.rs
+check-pass	test-attrs/issue-53675-a-test-called-panic.rs
 compile-fail	test-attrs/test-attr-non-associated-functions.rs
 run-pass	test-attrs/test-filter-multiple.rs
 compile-fail	test-attrs/test-function-elided-no-main.rs
@@ -10843,8 +10847,10 @@ compile-fail	unsized/vec-of-unsized-type.rs
 compile-fail	unstable-feature-bound/unstable_feature_bound_staged_api.rs
 build-pass	unwind-abis/ffi-unwind-calls-lint.rs
 compile-fail	use/attr-in-use-tree.rs
+compile-fail	use/pub-use-self-super-crate.rs
 compile-fail	use/unused-trait-with-method-err.rs
 compile-fail	use/use-after-move-based-on-type.rs
+compile-fail	use/use-after-move-implicity-coerced-object.rs
 compile-fail	use/use-after-move-self-based-on-type.rs
 compile-fail	use/use-after-move-self.rs
 compile-fail	use/use-associated-const.rs
@@ -10862,6 +10868,7 @@ compile-fail	use/use-nested-groups-error.rs
 compile-fail	use/use-nested-groups-unused-imports.rs
 compile-fail	use/use-paths-as-items.rs
 compile-fail	use/use-self-type.rs
+compile-fail	use/use-super-global-path.rs
 compile-fail	use/use-super-in-middle.rs
 compile-fail	variance/leaking-unnameables.rs
 check-pass	variance/smart-pointers-covariant.rs
