@@ -6084,7 +6084,7 @@ impl Session {
         let mut srefs: Vec<Vec<u32>> = Vec::with_capacity(prog.item_of.len());
         let mut crefs: Vec<Vec<u32>> = Vec::with_capacity(prog.item_of.len());
         // (built at the first item no memo has)
-        let names: std::cell::OnceCell<FxSet<&str>> = std::cell::OnceCell::new();
+        let names = std::cell::OnceCell::new();
         // (keep_for_edits: the refs of an item of the same hash, read in a program of the same name tables, are the
         // same: an item's hash is of its tokens, identifiers and all. zago's check and build keep them so in the
         // crate's cache, by the tables' fingerprint: the next one after an edit of fn bodies reads them back)
@@ -6115,14 +6115,14 @@ impl Session {
                         None => {
                             let r = match m.take(&it.hash) {
                                 Some(r) => {
-                                    if verify && r != prog.refs_in(&src, it, Some(names.get_or_init(|| prog.ref_names()))) {
+                                    if verify && r != prog.refs_in(&src, it, None) {
                                         panic!("internal: the kept refs of an item differ from its own: {}", &src[it.start..it.end.min(it.start + 200)]);
                                     }
                                     r
                                 }
                                 None => {
                                     missed += 1;
-                                    prog.refs_in(&src, it, Some(names.get_or_init(|| prog.ref_names())))
+                                    names.get_or_init(|| prog.ref_index()).lookup(&src, it)
                                 }
                             };
                             first_of.insert(it.hash, refs.len() as u32);
@@ -6130,9 +6130,13 @@ impl Session {
                         }
                     }
                 }
-                (Some(ii), None) => prog.refs_in(&src, &items[*ii as usize], Some(names.get_or_init(|| prog.ref_names()))),
+                (Some(ii), None) => names.get_or_init(|| prog.ref_index()).lookup(&src, &items[*ii as usize]),
                 (None, _) => Default::default(),
             };
+            if verify && let Some(ii) = ii {
+                let direct = prog.refs_in(&src, &items[*ii as usize], None);
+                assert_eq!((&f, &st, &c), (&direct.0, &direct.1, &direct.2), "indexed references for item {ii}");
+            }
             refs.push(f);
             srefs.push(st);
             crefs.push(c);

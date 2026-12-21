@@ -659,3 +659,27 @@ fn write_cache_observes_lexical_trait_imports() {
         assert!(s.check(&valid).is_empty());
     }
 }
+
+#[test]
+fn indexed_references_agree_with_direct_lookup() {
+    let src = r#"
+        struct Counter { n: usize }
+        type Alias = Counter;
+        impl Counter {
+            const LIMIT: usize = 3;
+            fn count(&self) -> usize { self.n }
+        }
+        const LIMIT: usize = 5;
+        fn count(c: Alias) -> usize {
+            let mut result = c.count();
+            for n in 0..Counter::LIMIT { result += n; }
+            result + LIMIT
+        }
+        fn main() { let _ = count(Counter { n: 2 }); }
+    "#;
+    let a = Session::new(Options { jobs: 1, ..Default::default() }).analyze(src).unwrap();
+    let index = a.prog.ref_index();
+    for item in &a.items {
+        assert_eq!(index.lookup(&a.src, item), a.prog.refs_in(&a.src, item, None), "line {}", item.line);
+    }
+}
