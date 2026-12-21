@@ -843,7 +843,11 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             ("str", "SplitWhitespace" | "SplitAsciiWhitespace" | "Lines") => return Ok(TySyn::Named("Split".into())),
             ("str", "Matches") => return Ok(TySyn::Named("Matches".into())),
             ("str", "MatchIndices") => return Ok(TySyn::Named("MatchIndices".into())),
-            ("str", "SplitTerminator") => return Ok(TySyn::Named("SplitTerminator".into())),
+            // (split_terminator's by its pattern, as the call makes it: a `&str`'s, or a char's (the others' too))
+            ("str", "SplitTerminator") => {
+                let by_str = tys()?.last().is_some_and(|p| matches!(p, TySyn::Ref(_, t) if matches!(**t, TySyn::Str)));
+                return Ok(TySyn::Named(if by_str { "__SplitTerminatorStr" } else { "SplitTerminator" }.into()));
+            }
             ("str", "SplitInclusive") => return Ok(TySyn::Named("__SplitInclusiveStr".into())),
             ("str", "SplitN") => return Ok(TySyn::Named("SplitNStr".into())),
             ("str", "RSplitN") => return Ok(TySyn::Named("__RSplitNStr".into())),

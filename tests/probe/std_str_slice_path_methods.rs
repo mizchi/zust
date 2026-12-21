@@ -102,10 +102,23 @@ fn io() {
     println!("{:?}", &*one);
 }
 
+// (an empty pattern from the end, a range's `&mut self` method of a trait, a capacity past what can be allocated)
+fn edges() {
+    println!("{:?} {:?}", "aé".rmatches("").collect::<Vec<_>>(), "aé".rmatch_indices("").collect::<Vec<_>>());
+    println!("{:?} {:?}", "aéb".rsplit_terminator("").collect::<Vec<_>>(), "".rsplit_terminator("").collect::<Vec<_>>());
+    let (mut a, mut b) = ([1, 2, 3], [4, 5]);
+    a[1..].swap_with_slice(&mut b);
+    println!("{:?} {:?}", a, b);
+    let mut m: std::collections::HashMap<u8, u8> = std::collections::HashMap::new();
+    let mut d: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
+    println!("{} {} {}", m.try_reserve(usize::MAX).is_err(), d.try_reserve(usize::MAX).is_err(), d.try_reserve(2).is_ok());
+}
+
 fn main() {
     strs();
     values();
     slices();
     paths();
     io();
+    edges();
 }

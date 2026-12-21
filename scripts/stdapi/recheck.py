@@ -50,8 +50,7 @@ if __name__ == '__main__':
     print('items, without trait impls: %.1f%% pass' % (100 * sum(1 for r in items if r[at['ok']]) / len(items)))
     print('now passing', sum(1 for ok, _ in changed if ok), 'now failing', sum(1 for ok, _ in changed if not ok))
     for ok, api in changed:
-        if not ok:
-            print('  now failing:', api)
+        print('  now passing:' if ok else '  now failing:', api)
     if dry:
         sys.exit(0)
     rows.sort(key=lambda r: (r[at['ok']], r[at['module']], r[at['owner']], r[at['api']]))

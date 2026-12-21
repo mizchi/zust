@@ -3794,7 +3794,16 @@ impl Cx<'_> {
                     }
                     true
                 };
-                let m = crate::program::Program::slice_mut_self(method) && !shared_trait();
+                // (or a `&mut self` method of a trait the slice has, the prelude's `__SliceExt::swap_with_slice`)
+                let mut_trait = || {
+                    let st = match self.peek(recv).map(|t| self.strip_refs(t)) {
+                        Some(Ty::Slice(e)) | Some(Ty::Array(e, _)) => Ty::Slice(e),
+                        _ => return false,
+                    };
+                    self.prog.prim_self_method(st, method)
+                        .is_some_and(|id| matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _))))
+                };
+                let m = (crate::program::Program::slice_mut_self(method) || mut_trait()) && !shared_trait();
                 let ne = Expr::MethodCall(Box::new(Expr::Ref(m, Box::new(strip_paren(recv).clone()))), method.clone(), gargs.clone(), margs.clone(), crate::parse::Span::default());
                 let ne = self.keep_expr(ne);
                 return self.method_call(ne, expected);

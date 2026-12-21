@@ -766,7 +766,7 @@ const STD_ITER_TYPE_PATHS: &[(&str, &[&str])] = &[
     ("str::Lines", &["Split"]),
     ("str::Matches", &["Matches", "MatchIndices"]),
     ("str::MatchIndices", &["MatchIndices"]),
-    ("str::SplitTerminator", &["SplitTerminator"]),
+    ("str::SplitTerminator", &["SplitTerminator", "__SplitTerminatorStr"]),
     ("str::SplitInclusive", &["__SplitInclusiveStr"]),
     ("str::SplitN", &["SplitNStr"]),
     ("str::RSplitN", &["__RSplitNStr"]),
@@ -1961,6 +1961,8 @@ pub fn rename_shadowed(defined: &[&str], prelude: String) -> String {
 const VEC_FROM: &str = "#Vec::from";
 /// `fmt::format(args)` written, a path's last segment (the fn, not the macro `format!`): a mark, as VEC_FROM
 const FMT_FORMAT: &str = "#fmt::format";
+/// A method call `.write(..)` in an item: NonNull's or MaybeUninit's `write` where the program names one of the types
+const WRITE_CALL: &str = "#.write";
 
 /// The mark in need of `align` written as a Formatter's (`.align()`, `fmt::Formatter::align(f)`): its member is wanted
 const FMT_ALIGN: &str = "#Formatter::align";
@@ -3416,11 +3418,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 // (and `p.write(v)` is the method of the prelude types that have one, NonNull's and MaybeUninit's:
                 // only for a program that names one. A raw pointer's is built in, and io::Write's comes with its
                 // trait's name; the name alone would take every `write` (io::Write's impls, String, fmt) into a
-                // no_std program's `q.add(2).write(30)`)
-                if *n == "write" && method_call_at(bytes, a as usize, b as usize) && !names.contains(n)
-                    && (user_src.contains("NonNull") || user_src.contains("MaybeUninit"))
-                {
-                    names.push(*n);
+                // no_std program's `q.add(2).write(30)`. A mark, WRITE_CALL: the item's names are kept by its own
+                // text, and whether the program names one of the types is asked of the whole selection)
+                if *n == "write" && method_call_at(bytes, a as usize, b as usize) && !names.contains(&WRITE_CALL) {
+                    names.push(WRITE_CALL);
                 }
                 continue;
             }
@@ -4211,6 +4212,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if sc.has("from_vec") && sc.has("OsString") {
         need.extend(["__exr_os_string_from_vec", "__exr_os_string_into_vec", "into_bytes"]);
+    }
+    if need.contains(WRITE_CALL) && (need.contains("NonNull") || need.contains("MaybeUninit")) {
+        need.insert("write");
     }
     // (a vec::IntoIter's Debug: for a program that writes the type, `vec::IntoIter<T>`, or that formats with `{:?}` /
     // dbg! and makes one; not for every IntoIterator bound)
@@ -6284,8 +6288,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             }
             // (Option's as_slice / as_mut_slice, a vec::IntoIter's as_mut_slice and a slice IterMut's as_slice, of the
             // names a Vec's have, which no prelude code calls on these: only for a program that writes the name, not
-            // for the `as_slice` a Vec's own code takes. Likewise a `&mut str`'s get_mut / split_at_mut, iter::Chain's /
-            // io's chain's get_ref / get_mut / into_inner: methods of common names (a HashMap's `get_mut`, a slice's
+            // for the `as_slice` a Vec's own code takes. Likewise a `&mut str`'s get_mut / split_at_mut (for a program
+            // that writes `mut str`, or a String's `leak()` / a `from_utf8_mut` that gives one), iter::Chain's / io's
+            // chain's get_ref / get_mut / into_inner: methods of common names (a HashMap's `get_mut`, a slice's
             // `split_at_mut`) that are no reason for these)
             // (and CString's and the Weaks' `into_raw` / `from_raw`: only for a program that names the type. A prelude
             // type's method `into_raw` changes what `f.into_raw()` of a generic `F: UnsafeFutureObj` resolves to
@@ -6302,7 +6307,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                         !*member_text[i].get_or_insert_with(|| sc.has(n))
                     }
                     "get_mut" | "split_at_mut" | "split_at_mut_checked" if header_words_are(h, &["impl", "str"]) => {
-                        !*member_text[2].get_or_insert_with(|| sc.has("mut str") || sc.has("as_mut_str"))
+                        !*member_text[2].get_or_insert_with(|| {
+                            ["mut str", "as_mut_str", "leak()", "from_utf8_mut", "from_utf8_unchecked_mut"].iter().any(|p| sc.has(p))
+                        })
                     }
                     "get_mut" | "get_ref" | "into_inner" if header_words_are(h, &["impl", "A", "B", "Chain", "A", "B"]) => !need.contains("Chain"),
                     "into_raw" | "from_raw" => match owner(h) {

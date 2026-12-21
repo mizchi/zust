@@ -34003,13 +34003,16 @@ impl<T> Vec<T> {
         __core_forget(self);
         parts
     }
+    // (an unallocated Vec's pointer is null here: given out dangling and aligned, as std's, and taken back null)
     pub fn into_parts(self) -> (NonNull<T>, usize, usize) {
-        let parts = (NonNull { p: self.ptr }, self.len, self.cap);
+        let p = if self.ptr.is_null() { core::mem::align_of::<T>() as *mut T } else { self.ptr };
+        let parts = (NonNull { p }, self.len, self.cap);
         __core_forget(self);
         parts
     }
     pub unsafe fn from_parts(ptr: NonNull<T>, length: usize, capacity: usize) -> Vec<T> {
-        Vec { ptr: ptr.p, cap: capacity, len: length }
+        let p = if capacity == 0 || core::mem::size_of::<T>() == 0 { core::ptr::null_mut() } else { ptr.p };
+        Vec { ptr: p, cap: capacity, len: length }
     }
     pub fn from_fn<F: FnMut(usize) -> T>(length: usize, f: F) -> Vec<T> {
         let mut f = f;
@@ -34436,10 +34439,20 @@ impl<T> AtomicPtr<T> {
 }
 
 // (the collections' capacity requests, which these allocate for as they grow or do not need)
+// (a request past what can be allocated: CapacityOverflow, the collection as it was, where reserve would panic)
+fn __exr_try_reserve_room(len: usize, additional: usize, size: usize) -> Result<(), TryReserveError> {
+    let limit = if size == 0 { usize::MAX } else { isize::MAX as usize / size };
+    if additional > limit - len.min(limit) {
+        return Err(TryReserveError { kind: __TryReserveErrorKind::CapacityOverflow });
+    }
+    Ok(())
+}
+
 impl<K, V, S> HashMap<K, V, S> {
     pub fn shrink_to_fit(&mut self) {}
     pub fn shrink_to(&mut self, _min_capacity: usize) {}
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        __exr_try_reserve_room(self.len(), additional, core::mem::size_of::<(K, V)>())?;
         self.reserve(additional);
         Ok(())
     }
@@ -34449,6 +34462,7 @@ impl<T, S> HashSet<T, S> {
     pub fn shrink_to_fit(&mut self) {}
     pub fn shrink_to(&mut self, _min_capacity: usize) {}
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        __exr_try_reserve_room(self.len(), additional, core::mem::size_of::<T>())?;
         self.m.reserve(additional);
         Ok(())
     }
@@ -34498,10 +34512,12 @@ impl<T> VecDeque<T> {
     }
     pub fn shrink_to(&mut self, _min_capacity: usize) {}
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        __exr_try_reserve_room(self.len(), additional, core::mem::size_of::<T>())?;
         self.reserve(additional);
         Ok(())
     }
     pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        __exr_try_reserve_room(self.len(), additional, core::mem::size_of::<T>())?;
         self.reserve(additional);
         Ok(())
     }
@@ -34915,8 +34931,19 @@ impl str {
         }
         IntoIter { v: out, i: 0 }
     }
+    // (the empty pattern, which matches "" itself: a match at every char boundary, from the end; not a search of
+    // what is left before the match, which an empty match leaves as it was)
     pub fn rmatches<P: __StrTrimPattern>(&self, pat: P) -> IntoIter<&str> {
         let mut v: Vec<&str> = Vec::new();
+        if pat.__find_last_in("").is_some() {
+            let mut at = self.len();
+            v.push(&self[at..]);
+            while at > 0 {
+                at = __exr_str_prev_boundary(self, at);
+                v.push(&self[at..at]);
+            }
+            return IntoIter { v, i: 0 };
+        }
         let mut rest = self;
         while let Some((at, len)) = pat.__find_last_in(rest) {
             v.push(&rest[at..at + len]);
@@ -34926,6 +34953,15 @@ impl str {
     }
     pub fn rmatch_indices<P: __StrTrimPattern>(&self, pat: P) -> IntoIter<(usize, &str)> {
         let mut v: Vec<(usize, &str)> = Vec::new();
+        if pat.__find_last_in("").is_some() {
+            let mut at = self.len();
+            v.push((at, &self[at..]));
+            while at > 0 {
+                at = __exr_str_prev_boundary(self, at);
+                v.push((at, &self[at..at]));
+            }
+            return IntoIter { v, i: 0 };
+        }
         let mut rest = self;
         while let Some((at, len)) = pat.__find_last_in(rest) {
             v.push((at, &self[at..at + len]));
@@ -34935,6 +34971,17 @@ impl str {
     }
     pub fn rsplit_terminator<P: __StrTrimPattern>(&self, pat: P) -> IntoIter<&str> {
         let mut v: Vec<&str> = Vec::new();
+        // (the empty pattern: each char, from the last, then the "" before the first)
+        if pat.__find_last_in("").is_some() {
+            let mut end = self.len();
+            while end > 0 {
+                let at = __exr_str_prev_boundary(self, end);
+                v.push(&self[at..end]);
+                end = at;
+            }
+            v.push(&self[..0]);
+            return IntoIter { v, i: 0 };
+        }
         let mut rest = self;
         let mut first = true;
         loop {
@@ -34957,6 +35004,16 @@ impl str {
         }
         IntoIter { v, i: 0 }
     }
+}
+
+// (the char boundary before i (> 0) in s)
+fn __exr_str_prev_boundary(s: &str, i: usize) -> usize {
+    let b = s.as_bytes();
+    let mut at = i - 1;
+    while at > 0 && (b[at] & 0xC0) == 0x80 {
+        at -= 1;
+    }
+    at
 }
 
 // (whether i is at a char's start in s, or at its end: the &mut str methods' check, without str's own helper)
@@ -35589,7 +35646,12 @@ pub trait FileExt {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<(), IoError> {
         let mut at = 0;
         while at < buf.len() {
-            let n = self.read_at(&mut buf[at..], offset + at as u64)?;
+            // (Interrupted: read again, as std's)
+            let n = match self.read_at(&mut buf[at..], offset + at as u64) {
+                Ok(n) => n,
+                Err(e) if matches!(e.kind(), ErrorKind::Interrupted) => continue,
+                Err(e) => return Err(e),
+            };
             if n == 0 {
                 return Err(IoError { code: -3, os: false, cx: 0 });
             }
@@ -35600,7 +35662,11 @@ pub trait FileExt {
     fn write_all_at(&self, buf: &[u8], offset: u64) -> Result<(), IoError> {
         let mut at = 0;
         while at < buf.len() {
-            let n = self.write_at(&buf[at..], offset + at as u64)?;
+            let n = match self.write_at(&buf[at..], offset + at as u64) {
+                Ok(n) => n,
+                Err(e) if matches!(e.kind(), ErrorKind::Interrupted) => continue,
+                Err(e) => return Err(e),
+            };
             if n == 0 {
                 return Err(IoError { code: -4, os: false, cx: 0 });
             }
@@ -36505,13 +36571,14 @@ impl IoError {
 impl<R: Seek> BufReader<R> {
     // (within the buffer only the place moves; else the reader seeks, past the bytes it has buffered)
     pub fn seek_relative(&mut self, offset: i64) -> Result<(), IoError> {
-        let pos = self.pos as i64;
-        if (offset < 0 && pos + offset >= 0) || (offset >= 0 && pos + offset <= self.filled as i64) {
-            self.pos = (pos + offset) as usize;
-            return Ok(());
+        if let Some(to) = (self.pos as i64).checked_add(offset) {
+            if to >= 0 && to <= self.filled as i64 {
+                self.pos = to as usize;
+                return Ok(());
+            }
         }
-        let unread = (self.filled - self.pos) as i64;
-        self.inner.seek(SeekFrom::Current(offset - unread))?;
+        // (Seek for BufReader's: the bytes still buffered taken off without overflow)
+        Seek::seek(self, SeekFrom::Current(offset))?;
         self.pos = 0;
         self.filled = 0;
         Ok(())
