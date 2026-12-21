@@ -4232,6 +4232,10 @@ impl Program {
                 TySyn::Tuple(v) => return Some(format!("#tuple{}", v.len())),
                 TySyn::Prim(pt) => return Some(format!("{pt:?}").to_lowercase()),
                 TySyn::Str => return Some("str".into()),
+                // (`type Slice<T> = [T]; impl<T, U> As<Slice<T>> for Slice<U>`, serde_with's: the impl of a slice, as
+                // the summary names one written `[U]`)
+                TySyn::Slice(_) => return Some("__slice".into()),
+                TySyn::Array(..) => return Some("__array".into()),
                 _ => return None,
             }
         }
@@ -9446,8 +9450,9 @@ impl Program {
             "OnceCell" | "OnceLock" if matches!(tr, "PartialEq" | "Eq") => first(tr),
             "__RcWeak" | "__ArcWeak" if tr == "Default" => true,
             n if tr == "Default" && n.starts_with("Atomic") => true,
-            // (`impl<T: Default> Default for Rc<T>`, which the prelude keeps only for a program that asks a default)
-            "Rc" | "Arc" if tr == "Default" => first(tr),
+            // (`impl<T: Default> Default for Rc<T>`, which the prelude keeps only for a program that asks a default, and
+            // std's for `Rc<str>` and `Rc<[T]>`)
+            "Rc" | "Arc" if tr == "Default" => first(tr) || matches!(args.first(), Some(Ty::Str | Ty::Slice(_))),
             "__CowStr" | "CString" if tr == "Default" => true,
             _ => return None,
         };
@@ -12310,11 +12315,18 @@ impl Program {
             _ => false,
         };
         let first = self.sigs[inherent as usize].params.first();
-        let step = Self::receiver_step(first, wrap);
-        if step == 0 || self.tdb.user.is_empty() || !plain(first) {
+        if self.tdb.user.is_empty() || !plain(first) {
             return None;
         }
         if !names.contains(name) && (self.has_mods || !self.blanket.contains_key(name)) {
+            return None;
+        }
+        // (std's method of the type's deref target, the prelude's Vec's `contains`: at the steps after the Vec's own, so
+        // that a default method of a trait this instance implements comes first, not one of an impl for another instance,
+        // `impl First for Vec<i32> {}` beside `w.first()` of a `Vec<u8>`)
+        let deref_target = self.deref_target_inherent(inherent);
+        let step = Self::receiver_step(first, wrap) + if deref_target { 3 } else { 0 };
+        if step == 0 {
             return None;
         }
         let by_type = self.impls_by_type.as_ref()?;
@@ -12322,7 +12334,9 @@ impl Program {
             let sig = &self.sigs[d as usize];
             sig.has_body && sig.has_self && plain(sig.params.first()) && Self::receiver_step(sig.params.first(), wrap) < step
         };
-        let own = by_type.get(&base).into_iter().flatten().filter(|tr| self.tdb.user.contains(tr.split('<').next().unwrap_or(tr).trim())).filter_map(|tr| {
+        let own = by_type.get(&base).into_iter().flatten()
+            .filter(|tr| self.tdb.user.contains(tr.split('<').next().unwrap_or(tr).trim()) && (!deref_target || self.implements(Ty::Struct(sid), tr)))
+            .filter_map(|tr| {
             self.traits.get(tr)?.iter().copied().find(|&d| self.names[d as usize].path_tail() == Some(name) && earlier(d))
         });
         // (a blanket impl's method, its own or its trait's default, `impl<X: Copy> T for X {}`: where the impl is surely
@@ -12332,6 +12346,29 @@ impl Program {
             .filter(|&d| earlier(d) && self.user_trait_of(d).is_some_and(|tr| self.blanket_surely_for(tr, Ty::Struct(sid))));
         // (of several, the one at the earliest step, the first declared of a step: not by the order of the set)
         own.chain(blanket).min_by_key(|&d| (Self::receiver_step(self.sigs[d as usize].params.first(), wrap), d))
+    }
+
+    /// Whether id, an inherent method of the prelude's Vec or String, is std's method of what the type derefs to, `[T]`'s
+    /// `contains` / `first` / `iter` or str's `trim` / `chars`, which the prelude writes on the type itself: rustc's probe
+    /// reaches it only after the steps of the Vec or String (by value, `&`, `&mut`), where a method of a program's trait
+    /// implemented for it comes first (`v.contains(&1)` beside `impl Has for Vec<i32> { fn contains(&self, ..) }`)
+    pub fn deref_target_inherent(&self, id: u32) -> bool {
+        let sig = &self.sigs[id as usize];
+        let Some(Ty::Struct(owner)) = sig.self_ty else { return false };
+        if sig.impl_trait.is_some() || !sig.has_self || self.item_of.get(id as usize).copied().flatten().is_none_or(|item| item < self.prelude_from) {
+            return false;
+        }
+        let base = self.base_of(owner);
+        if self.struct_item.get(base as usize).is_none_or(|&item| item < self.prelude_from) {
+            return false;
+        }
+        let name = self.names[id as usize].path_tail().unwrap_or("");
+        let name = name.split('#').next().unwrap_or(name);
+        match self.structs[base as usize].name.as_str() {
+            "Vec" => Self::std_inherent(Ty::Slice(intern(Ty::U8)), name) && !matches!(name, "len" | "is_empty" | "as_ptr" | "as_mut_ptr"),
+            "String" => Self::std_inherent(Ty::Str, name) && !matches!(name, "len" | "is_empty" | "as_bytes" | "as_ptr"),
+            _ => false,
+        }
     }
 
     /// The program's trait whose method (or default method) id is, without its arguments
@@ -12807,6 +12844,8 @@ impl Program {
             TySyn::Dyn(s) => {
                 let explicit = if edition < 2021 { self.explicit_legacy_dyn_bounds(s, names)? } else { None };
                 let s = explicit.as_deref().unwrap_or(s);
+                let display = self.std_to_string_object(s);
+                let s = display.as_deref().unwrap_or(s);
                 Ty::Dyn(intern_str(self.dyn_canon(s, names).as_deref().unwrap_or(s)))
             }
             TySyn::Infer => Ty::Param(HOLE),
@@ -23650,6 +23689,19 @@ impl Program {
     /// a type replaced: a type parameter by its mark `__zp{i}_{name}`, another type by its text (dyn_src). So the
     /// type is the same where it is written in a generic fn's or type's declaration and where it is used, its
     /// parameters given (Program::subst) or named in the env of an instance. None where nothing is replaced
+    /// std's `dyn ToString` (`Box<dyn ToString + 'static>`) as `dyn Display`, in a program with no ToString of its own:
+    /// the prelude has no ToString trait, and std's only impl of it is the blanket one over Display, whose `to_string`
+    /// the object calls
+    fn std_to_string_object(&self, s: &str) -> Option<String> {
+        // (asked at each `dyn` type resolved: a look at its first byte and then its text before the split)
+        if !matches!(s.as_bytes().first(), Some(b'T' | b's' | b':' | b'a' | b' ')) || !s.contains("ToString") {
+            return None;
+        }
+        let head = s.split('+').next()?.trim();
+        let std = matches!(head, "ToString" | "std::string::ToString" | "::std::string::ToString" | "alloc::string::ToString");
+        (std && !self.trait_decls.contains("ToString") && !self.traits.contains_key("ToString")).then(|| s.replacen(head, "Display", 1))
+    }
+
     fn dyn_canon(&self, s: &str, names: &dyn Fn(&str) -> Option<Ty>) -> Option<String> {
         if !s.contains(['<', '(']) {
             return None;
@@ -25210,10 +25262,13 @@ impl Program {
             0
         };
         let out_of_scope = |c: u32| group.iter().position(|&g| g == c).is_some_and(|i| i < 64 && hidden & 1 << i != 0);
+        // (an inherent method of the prelude's Vec / String that is std's of its deref target, beside a program's trait's
+        // impl of the name for it: at the steps after the type's own, deref_target_inherent)
+        let user_rival = inherent_self && group.iter().any(|&c| self.user_trait_of(c).is_some());
         let rank = |c: u32| -> (u8, bool) {
             let sig = &self.sigs[c as usize];
             if inherent_self && (std_op(c) || out_of_scope(c)) {
-                return (4, true);
+                return (9, true);
             }
             let step = match (sig.params.first(), wrap) {
                 (Some(Ty::Ref(false, _)), Some(false)) | (Some(Ty::Ref(true, _)), Some(true)) => 0,
@@ -25222,7 +25277,8 @@ impl Program {
                 (Some(Ty::Ref(..)), _) => 2,
                 _ => 3,
             };
-            (step, sig.impl_trait.is_some())
+            let later = if user_rival && self.deref_target_inherent(c) { 4 } else { 0 };
+            (step + later, sig.impl_trait.is_some())
         };
         let t = Ty::Struct(sid);
         let fits = |c: u32| {
