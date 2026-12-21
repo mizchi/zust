@@ -5999,6 +5999,13 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
 
 /// [`summarize`] of a type alias (`type Key = u128;`)
 fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> R<()> {
+    // Only associated types carry an enclosing Self. Look through
+    // generics and associated type bindings in a free alias's definition.
+    let mut roots = Vec::new();
+    ty_path_names(t, &mut roots, false);
+    if roots.iter().any(|name| name == "Self") {
+        return err("cannot find `Self` in this scope (E0433)");
+    }
     let mut gs = Vec::new();
     // Ordinary type alias bounds are recorded, but Rust does not enforce them here.
     collect_generics(g, &mut gs, None)?;

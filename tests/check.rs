@@ -13741,3 +13741,31 @@ fn module_import_lints_and_public_record_fields() {
         assert!(errors.is_empty(), "{src} {errors:?}");
     }
 }
+
+#[test]
+fn module_and_type_paths_resolve_before_flattening() {
+    let check = |edition, body: &str| {
+        Session::new(Options { edition, jobs: 1, ..Options::default() }).check(&format!("{body} fn main() {{}}"))
+    };
+    for (edition, src, msg) in [
+        (2021, "type A = Self::Item;", "cannot find `Self`"),
+        (2015, "type A = crate::r#break;", "cannot find type `r#break` in the crate root"),
+        (2015, "struct S { #[rustfmt::skip] pub(in nowhere) f: u8 }", "cannot find module or crate `nowhere`"),
+        (2015, "mod a { pub trait T {} } mod b { use T; }", "unresolved import `T`"),
+        (2018, "mod core { use crate::*; use core; }", "`core` is ambiguous"),
+        (2018, "mod a { pub struct S; } fn f() { let s = S {}; }", "cannot find struct"),
+        (2015, "#![deny(unused_qualifications)] mod a { pub fn f() {} } fn g() { use a::f; a::f(); f(); }", "unnecessary qualification"),
+    ] {
+        let errors = check(edition, src);
+        assert!(errors.iter().any(|d| d.msg.contains(msg)), "{src} {errors:?}");
+    }
+    for src in [
+        "trait T { type Output; fn f() -> Self::Output; }",
+        "struct S; type A = crate::S;",
+        "mod a { pub trait T {} } mod b { use crate::a::T; }",
+        "#![deny(unused_qualifications)] mod a { pub fn f() {} } fn g() { use crate::a::f as h; a::f(); h(); }",
+    ] {
+        let errors = check(2021, src);
+        assert!(errors.is_empty(), "{src} {errors:?}");
+    }
+}
