@@ -3430,6 +3430,8 @@ compile-fail	extern/extern-ffi-fn-with-body.rs
 check-pass	extern/extern-fn-pointer-clone-copy.rs
 run-pass	extern/extern-foreign-crate.rs
 compile-fail	extern/extern-macro.rs
+compile-fail	extern/extern-main-fn.rs
+compile-fail	extern/extern-main-issue-86110.rs
 run-pass	extern/extern-mod-abi.rs
 build-pass	extern/extern-no-mangle.rs
 run-pass	extern/extern-prelude-core.rs
@@ -5139,6 +5141,7 @@ build-pass	linkage-attr/unreferenced-used-static-issue-127052.rs
 check-pass	lint/ambiguous_wide_pointer_comparisons_suggestions.rs
 compile-fail	lint/anonymous-reexport.rs
 check-pass	lint/break-with-label-and-unsafe-block.rs
+compile-fail	lint/c-void-returns.rs
 build-pass	lint/clashing-extern-fn-issue-130851.rs
 check-pass	lint/clashing-extern-fn-recursion.rs
 check-pass	lint/clashing-extern-fn-wasm.rs
@@ -5239,6 +5242,7 @@ check-pass	lint/expect-future_breakage-crash-issue-126521.rs
 check-pass	lint/expect-unused-imports.rs
 check-pass	lint/explicit-outlives-unsized-object-lifetime.rs
 check-pass	lint/expr-field.rs
+compile-fail	lint/extern-C-fnptr-lints-slices.rs
 check-pass	lint/fn-ptr-comparisons-134345.rs
 check-pass	lint/fn-ptr-comparisons-no_std.rs
 check-pass	lint/fn-ptr-comparisons-some.rs
@@ -5261,6 +5265,7 @@ build-pass	lint/ice-unions-known-panics-lint-issue-121534.rs
 run-pass	lint/improper-ctypes/allow-phantomdata-in-ffi.rs
 check-pass	lint/improper-ctypes/ice-irregular-recursive-types.rs
 compile-fail	lint/improper-ctypes/lint-113436-1.rs
+compile-fail	lint/improper-ctypes/lint-94223.rs
 compile-fail	lint/improper-ctypes/lint-cstr.rs
 compile-fail	lint/improper-ctypes/lint-fn.rs
 compile-fail	lint/improper-ctypes/lint-non-recursion-limit.rs
@@ -8530,6 +8535,7 @@ check-pass	rfcs/rfc-2008-non-exhaustive/uninhabited/match_same_crate.rs
 check-pass	rfcs/rfc-2008-non-exhaustive/uninhabited/match_with_exhaustive_patterns_same_crate.rs
 run-pass	rfcs/rfc-2008-non-exhaustive/variants_same_crate.rs
 compile-fail	rfcs/rfc-2091-track-caller/error-odd-syntax.rs
+compile-fail	rfcs/rfc-2091-track-caller/error-with-invalid-abi.rs
 compile-fail	rfcs/rfc-2091-track-caller/error-with-main.rs
 check-pass	rfcs/rfc-2091-track-caller/macro-declaration.rs
 compile-fail	rfcs/rfc-2091-track-caller/only-for-fns.rs
@@ -8574,9 +8580,11 @@ check-pass	rfcs/rfc-2396-target_feature-11/check-pass.rs
 check-pass	rfcs/rfc-2396-target_feature-11/closures-inherit-target_feature.rs
 compile-fail	rfcs/rfc-2396-target_feature-11/fn-ptr.rs
 compile-fail	rfcs/rfc-2396-target_feature-11/fn-traits.rs
+compile-fail	rfcs/rfc-2396-target_feature-11/issue-108645-target-feature-on-main.rs
 check-pass	rfcs/rfc-2396-target_feature-11/issue-108655-inline-always-closure.rs
 check-pass	rfcs/rfc-2396-target_feature-11/issue-99876.rs
 run-pass	rfcs/rfc-2396-target_feature-11/return-fn-ptr.rs
+compile-fail	rfcs/rfc-2396-target_feature-11/trait-impl.rs
 run-pass	rfcs/rfc-2421-unreserve-pure-offsetof-sizeof-alignof/offsetof-alignof-sizeof-pure-can-be-used-as-idents.rs
 compile-fail	rfcs/rfc-2457-non-ascii-idents/mod_file_nonascii_forbidden.rs
 check-pass	rfcs/rfc-2457-non-ascii-idents/mod_file_nonascii_with_path_allowed.rs
