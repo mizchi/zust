@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797861784574,
+  "lastUpdate": 1797861794269,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -350596,6 +350596,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 279.75,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "01f4c1400f3e9278b1dd7515a169c14c7ebddb02",
+          "message": "Resolve generic method receivers, primitive operator operands and callable unit variants (#2349)\n\n- Check by-value trait impl prerequisites in the caller's generic environment before selecting a method ahead of autoref.\n- Choose between implementations for a reference using the argument types. Propagate a unique primitive operator signature to unsuffixed literals in either operand.\n- Preserve qualified type paths when lifting a nested function. Invoke a unit variant through its Deref function pointer, including the case where a braced struct has the same name.\n\nAdded seven rustc-backed run tests and a two-crate test comparing Cargo and zago. On 578a19c31f all 1,445 tests across budget, check, regionck and run_examples passed, as did the two-crate test. The Rust UI baseline showed no regressions and two new passes. num-complex 0.4.6 passes zago check and the conjugation example prints `1-2i`.\n\nIn a combined check with #2346 the Dioxus wasm32 errors at copy_value.rs lines 158 and 180 disappeared. The full check has 56 errors in 16 crates, down from 58 in 17. It now reaches the separate TypeId::of issue in warnings.rs. Repeating the check took 0.131s with all 105 crates fresh and identical error lines.\n\nFixes #2186\nFixes #2189\nFixes #2196\nFixes #2317\nRefs #2305",
+          "timestamp": "2026-12-21T22:33:35+09:00",
+          "tree_id": "ab3a51083c2604a984320799879438598cfcdde1",
+          "url": "https://github.com/mizchi/zust/commit/01f4c1400f3e9278b1dd7515a169c14c7ebddb02"
+        },
+        "date": 1797861792877,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.035,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.037,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.508,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 8.287,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.089,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.319,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 3.23,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 550.476,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 418.891,
             "unit": "MiB"
           }
         ]
