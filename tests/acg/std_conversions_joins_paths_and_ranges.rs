@@ -32,6 +32,8 @@ fn main() {
     println!("{:?} {:?}", ss.join(&b'-'), ss.join(&b"--"[..]));
     let one: Vec<Vec<i32>> = vec![vec![5]];
     println!("{:?} {:?}", one.join(&7), Vec::<Vec<i32>>::new().join(&7));
+    // (the result is a Vec, whose methods a chain calls)
+    println!("{} {:?} {}", vv.join(&0u8).as_slice().len(), ss.join(&b'+').first(), ss.concat().as_slice().len());
     let cows: Vec<Cow<str>> = vec!["x".into(), String::from("y").into(), Cow::Borrowed("z")];
     let joined: String = cows.concat();
     println!("{} {}", joined, cows.join("+"));

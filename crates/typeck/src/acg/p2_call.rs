@@ -10912,7 +10912,9 @@ impl Cx<'_> {
             || self.prog.structs[rs as usize].args.first() != Some(&q)
             || !matches!(q, Ty::Ref(false, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)))
             || crate::traits::standard_borrows(self.prog, k, q)
-            || self.impl_args_for_bound("Borrow", k).contains(&vec![q])
+            // (and an impl of the program's that the whole goal proves, a blanket one too: `impl<'a, T: ?Sized>
+            // Borrow<&'a T> for Key`, whose T only Q decides)
+            || !self.prog.tdb.excludes_standard_borrow(self.prog, k, q)
         {
             return None;
         }
