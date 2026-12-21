@@ -953,14 +953,16 @@ impl Cx<'_> {
         }
         // (an entry for every loop, empty for one over a value: its items hold nothing of an enclosing loop's)
         self.bk.for_items.push(items.unwrap_or_default());
+        self.bk.for_temps.push(temp);
         let st0 = self.bk.stmt_temps.len();
         let r = self.for_inner(f, subslice_loan);
         // (the temporaries of the iterator's expression go away with the loop, a terminating scope: after it, before
         // the locals of a block whose tail it is)
         self.bk_temps_end(st0);
         self.bk.for_items.pop();
+        self.bk.for_temps.pop();
         if let Some(t0) = temp {
-            self.bk_call_temps_end(t0);
+            self.bk_for_temps_end(t0);
         }
         r
     }
@@ -1381,6 +1383,7 @@ impl Cx<'_> {
         let exit = self.b.create_block();
         self.b.ins().jump(head, &[]);
         self.b.switch_to_block(head);
+        self.bk_for_head();
         let iv = self.b.use_var(i);
         let c = if rev { self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, iv, 0) } else { self.b.ins().icmp(IntCC::UnsignedLessThan, iv, len) };
         self.b.ins().brif(c, body, &[], exit, &[]);

@@ -985,6 +985,9 @@ impl Cx<'_> {
         let exit = self.b.create_block();
         self.b.ins().jump(header, &[]);
         self.b.switch_to_block(header);
+        if kind == "for" {
+            self.bk_for_head();
+        }
         // 毎回 match 対象を評価し直す (一時値は 1 回ごとに drop する)
         let t0 = self.temps.len();
         let bk_t0 = self.bk.stmt_temps.len();
@@ -2651,7 +2654,7 @@ impl Cx<'_> {
                         // (so reset, a Copy value holding references is copied out of the place the reference
                         // reaches: it holds what that place holds, not the loan of it (anyhow's `Linked { mut next }`))
                         let mut restore = None;
-                        if reset && self.bk_on() && self.bk.level >= 2 && self.bk_ty(t) == (true, true) {
+                        if (reset || self.bk.pat_ref_depth > 0) && self.bk_on() && self.bk.level >= 2 && self.bk_ty(t) == (true, true) {
                             if let Some(bs) = self.bk.bind_srcs.clone().filter(|s| !s.is_empty()) {
                                 let c = self.bk_copy_out_srcs(bs, t);
                                 restore = Some(self.bk.bind_srcs.replace(vec![borrowck::Src::Local(c)]));
@@ -2722,7 +2725,9 @@ impl Cx<'_> {
                 self.rg_pat_align(q.ty());
                 // (an explicit `&` pattern: what it binds is by value again)
                 self.rg.pat_ref = None;
+                self.bk.pat_ref_depth += 1;
                 let r = self.pat_bind(inner, q, BindMode::Move);
+                self.bk.pat_ref_depth -= 1;
                 self.rg.pat = rs.0;
                     self.rg.pat_ref = rs.1;
                 self.bk.pat_path = saved;
