@@ -4757,7 +4757,14 @@ fn crate_only_outer_attribute_lint() {
     for (outer, name) in [("feature(rustc_attrs)", "feature"), ("no_core", "no_core"), ("compiler_builtins", "compiler_builtins")] {
         let src = format!("#[deny(unused_attributes)]\n#[{outer}]\nfn f() {{}}\nfn main() {{ f(); }}");
         assert_eq!(check(&src), Some((2, format!("crate-level attribute should be an inner attribute: add an exclamation mark: `#![{name}]`"))));
-        assert_eq!(check(&src.replace("deny(", "allow(")), None);
+        let allowed = src.replace("deny(", "allow(");
+        if name == "feature" {
+            assert_eq!(check(&allowed), None);
+        } else {
+            // Allowing the lint leaves the independent feature gate in force.
+            assert!(check(&allowed).is_some_and(|(_, msg)| msg.contains("E0658")));
+            assert_eq!(check(&format!("#![feature({name})]\n{allowed}")), None);
+        }
     }
     let error = |line| Some((line, "crate-level attribute should be an inner attribute: add an exclamation mark: `#![crate_name]`".to_string()));
     assert_eq!(check("#![deny(unused)]\n#[crate_name = \"example\"]\nfn main() {}"), error(2));
