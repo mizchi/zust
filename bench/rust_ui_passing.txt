@@ -1477,6 +1477,7 @@ run-pass	cast/as-cast-unifies-raw-pointer-and-fn-type.rs
 check-pass	cast/associated-type-bounds-cast-54094.rs
 compile-fail	cast/cast-array-issue-138836.rs
 compile-fail	cast/cast-as-bool.rs
+compile-fail	cast/cast-char.rs
 run-pass	cast/cast-does-fallback.rs
 run-pass	cast/cast-enum-const.rs
 compile-fail	cast/cast-enum-to-int-issue-151116.rs
@@ -3086,6 +3087,8 @@ compile-fail	dyn-keyword/unresolved-associated-item.rs
 compile-fail	editions/async-block-2015.rs
 compile-fail	editions/dyn-trait-sugg-2021.rs
 compile-fail	editions/edition-cstr-2015-2018.rs
+compile-fail	editions/edition-raw-pointer-method-2015.rs
+compile-fail	editions/edition-raw-pointer-method-2018.rs
 run-pass	editions/edition-specific-identifier-shadowing-53333.rs
 compile-fail	entry-point/async-main.rs
 build-pass	entry-point/hello-world.rs
@@ -4703,6 +4706,7 @@ run-pass	indexing/indexing-spans-caller-location.rs
 compile-fail	indexing/point-at-index-for-obligation-failure.rs
 run-pass	indexing/ref-array-indexing.rs
 compile-fail	inference/ambiguity-errors-single-diagnostic.rs
+compile-fail	inference/ambiguous-cast-suggestion-issue-41261.rs
 compile-fail	inference/ambiguous-numeric-in-closure-ref.rs
 compile-fail	inference/ambiguous_type_parameter.rs
 compile-fail	inference/array-len-mismatch.rs
@@ -4737,8 +4741,11 @@ compile-fail	inference/issue-113354.rs
 check-pass	inference/issue-28935.rs
 run-pass	inference/issue-36053.rs
 run-pass	inference/issue-3743.rs
+compile-fail	inference/issue-70082.rs
 check-pass	inference/issue-70703.rs
 compile-fail	inference/issue-71309.rs
+compile-fail	inference/issue-71584.rs
+compile-fail	inference/issue-71732.rs
 compile-fail	inference/issue-72616.rs
 compile-fail	inference/issue-72690.rs
 compile-fail	inference/issue-80816.rs
@@ -10215,6 +10222,7 @@ check-pass	type-inference/generalize-subtyped-variables.rs
 compile-fail	type-inference/index-expr-ambiguous-type.rs
 run-pass	type-inference/issue-113283-alllocator-trait-eq.rs
 compile-fail	type-inference/or_else-multiple-type-params.rs
+compile-fail	type-inference/panic-with-unspecified-type.rs
 run-pass	type-inference/partial-type-hint-12909.rs
 compile-fail	type-inference/sort_by_key.rs
 compile-fail	type-inference/swap-with-unspecified-type.rs

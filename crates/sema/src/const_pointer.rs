@@ -23,7 +23,7 @@ struct InvalidAccess(Pos, String);
 type Check = Result<Option<Value>, InvalidAccess>;
 
 /// Expressions like repeat counts may be folded without lowering the casts.
-/// Validate the written pointer operations before integer evaluation erases them.
+/// Validate casts and pointer operations before integer evaluation erases them.
 pub fn illegal_operation(program: &Program, expr: &Expr) -> Option<(Pos, &'static str)> {
     let written = |mut e: &Expr| {
         while let Expr::Paren(inner) = e { e = inner; }
@@ -33,6 +33,12 @@ pub fn illegal_operation(program: &Program, expr: &Expr) -> Option<(Pos, &'stati
     let pointer = |e| matches!(written(e), Some(Ty::Ptr(..) | Ty::Fn(_)));
     match expr {
         Expr::Closure(..) | Expr::Lit(..) | Expr::Path(..) => return None,
+        Expr::Cast(from, _) if let Expr::Lit(text, pos) = &**from
+            && written(expr) == Some(Ty::Char) && let Some(crate::lit::Lit::Int(i)) = crate::lit::lit(text)
+            && (i.suffix().is_empty() && i.base10_digits().parse::<u8>().is_err()
+                || !matches!(i.suffix(), "" | "u8")) => {
+            return Some((*pos, "only `u8` can be cast into `char` (E0604)"));
+        }
         Expr::Cast(from, _) if pointer(from) && written(expr).is_some_and(|ty| ty.is_int()) => {
             return Some((crate::parse::expr_pos(expr), "pointers cannot be cast to integers during const eval"));
         }

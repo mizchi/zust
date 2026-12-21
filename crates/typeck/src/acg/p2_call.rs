@@ -534,6 +534,34 @@ impl Cx<'_> {
         }
         // (`s[r].copy_from_slice(..)` with a Range value: the receiver as its written range, #304)
         if let Expr::MethodCall(r, m, g, a, sp) = e {
+            if self.user_code && !self.concrete_generic_inst && g.is_empty() && a.len() == 1
+                && matches!(m.as_str(), "get" | "get_mut" | "get_key_value" | "contains_key" | "remove")
+            {
+                // An inferred slice index may be a range or a single offset.
+                // Resolving the call as a usize index would hide that choice.
+                if let Expr::Cast(x, ty) = strip_paren(&a[0])
+                    && matches!(&**ty, crate::parse::Ty::Infer) && matches!(m.as_str(), "get" | "get_mut")
+                    && self.peek(r).is_some_and(|t| match self.strip_refs(t) {
+                        Ty::Array(..) | Ty::Slice(..) => true,
+                        Ty::Struct(s) => self.vec_fields(s).is_some(),
+                        _ => false,
+                    })
+                {
+                    return err(err_pos(x), "type annotations needed for the slice index (E0282)");
+                }
+                // A String key supports lookup by both String and str. Borrow
+                // does not supply a unique target for an unqualified Into.
+                if let Expr::Ref(false, key) = strip_paren(&a[0])
+                    && let Expr::MethodCall(x, method, args, inputs, span) = strip_paren(key)
+                    && method == "into" && args.is_empty() && inputs.is_empty()
+                    && let Some(Ty::Struct(s)) = self.peek(r).map(|t| self.strip_refs(t))
+                    && matches!(self.std_struct_name(s), "HashMap" | "BTreeMap")
+                    && matches!(self.prog.structs[s as usize].args.first(), Some(Ty::Struct(k)) if self.std_struct_name(*k) == "String")
+                    && matches!(self.peek(x), Some(Ty::Ref(_, Ty::Str)))
+                {
+                    return err(span.at, "type annotations needed for the borrowed key (E0283)");
+                }
+            }
             if matches!(&**r, Expr::Index(..) | Expr::Paren(..)) {
                 if let Some(nr) = self.range_value_index(strip_paren(r)) {
                     let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(nr), m.clone(), g.clone(), a.clone(), *sp));

@@ -95,7 +95,7 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
     memchr::memchr_iter(b'_', b).any(|i| {
         if b.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') { return false; }
         let before = src[..i].trim_end();
-        if before.ends_with("mut") || before.ends_with("const") && (has(b"trait ") || has(b"impl ")) {
+        if before.ends_with("mut") || before.ends_with("const") && (before[..before.len() - 5].trim_end().ends_with('*') || has(b"trait ") || has(b"impl ")) {
             return true;
         }
         let rest = src[i + 1..].trim_start();
@@ -379,6 +379,26 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
             let col = pos - src[..pos].rfind('\n').map_or(0, |p| p + 1) + 1;
             Some(format!("{line}:{col}: {msg}"))
         };
+        // Method selection needs the pointee type before the fallback that
+        // would unify a cast hole with the source reference's pointee.
+        if name == "_" && matches!(prev, "const" | "mut") && before == "*" && word(k.wrapping_sub(3)) == "as" && next == ";" {
+            let start = (0..k).rev().take_while(|&j| !matches!(word(j), "{" | "}" | ";")).last().unwrap_or(k);
+            let binding = start + 1 + usize::from(word(start + 1) == "mut");
+            if word(start) == "let" && tokens.get(binding).is_some_and(|t| t.0 == 0) && word(binding + 1) == "="
+                && let Some(site) = (k + 2..tokens.len()).take_while(|&j| !matches!(word(j), "{" | "}"))
+                    .find(|&j| word(j) == word(binding))
+                && word(site + 1) == "." && word(site + 3) == "("
+                && !matches!(word(site - 1), "." | ":" | "let")
+            {
+                if edition >= 2018 {
+                    return error("type annotations needed for the raw pointer (E0282)");
+                }
+                if level(src, tokens[site].1, "tyvar_behind_raw_pointer", "rust_2018_compatibility", 1) {
+                    let line = src[..tokens[site].1].matches('\n').count() + 1;
+                    return Some(format!("{line}:1: type annotations needed (tyvar_behind_raw_pointer)"));
+                }
+            }
+        }
         if inspect_groups && name == "{" {
             let owner = if prev == "extern" || before == "extern" && tokens[k - 1].0 == 2 {
                 if prev == "\"Rust\"" { "extern" } else { "foreign" }

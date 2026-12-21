@@ -691,6 +691,18 @@ impl Cx<'_> {
             }
             return err(pos, format!("binary operation `{op}` cannot be applied to type `{}` (E0369)", self.fn_item_ty_shown(item)));
         }
+        // Primitive arithmetic is overloaded for both owned and borrowed
+        // operands. The result type cannot select the RHS of an Into call.
+        if !assign && self.user_code && !self.concrete_generic_inst && matches!(op, "+" | "-" | "*" | "/" | "%" | "<<" | ">>" | "&" | "|" | "^")
+            && let Expr::MethodCall(x, method, args, inputs, span) = strip_paren(right)
+            && method == "into" && args.is_empty() && inputs.is_empty()
+            && self.peek(left).is_some_and(|t| t.is_int() || t.is_float())
+            && self.peek(x).is_some_and(|t| t.is_int() || t.is_float())
+            && matches!(strip_paren(x), Expr::Path(..) | Expr::Lit(..))
+            && !matches!(self.gen_ty(x, 0), Some(Ty::Param(_)))
+        {
+            return Err(self.at(span.at, "type annotations needed for the conversion target (E0283)".to_owned()));
+        }
         // (`s == x.try_into().unwrap()` / `s == x.into()` with s a String: its PartialEq impls are several (`str`,
         // `&str`, `String`, `Path`, ..), so nothing chooses the conversion's target (E0283 at the conversion). Not in
         // a concrete instance of a generic fn: there `x: T` is a String, but the body's `T: Into<String>` chose it)
