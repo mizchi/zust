@@ -8873,6 +8873,7 @@ pub trait Read {
 
 // std::io::Write (bytes; Stdout and the others have methods of their own)
 pub trait Write {
+    fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError>;
     fn write_fmt<'a>(&mut self, args: Arguments<'a>) -> Result<(), IoError> {
         self.write_all(args.__args_str().as_bytes())

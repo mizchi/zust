@@ -61,11 +61,14 @@ pub(crate) fn closure_synth(c: &Expr) -> ItemFn {
 }
 
 impl Cx<'_> {
-    /// The instance of a generic struct that an alias without parameters names, `Vector3f` of `type Vector3f =
-    /// Vector3<f32>` (moxcms), for a struct literal or pattern through it
+    /// Resolve an alias to a concrete record for a struct literal or pattern.
+    /// This includes an explicit argument to `type Type<T> = T`.
     pub(crate) fn alias_struct_instance(&self, path: &Path) -> Option<u32> {
         let [seg] = path.segs.as_slice() else { return None };
-        if !seg.args.is_empty() || !self.prog.aliases.get(&seg.name).is_some_and(|(params, rhs)| params.is_empty() && matches!(rhs, crate::types::TySyn::App(..))) {
+        let (params, rhs) = self.prog.aliases.get(&seg.name)?;
+        let explicit_parameter = !seg.args.is_empty()
+            && matches!(rhs, crate::types::TySyn::Named(name) if params.contains(name));
+        if !explicit_parameter && !(seg.args.is_empty() && params.is_empty() && matches!(rhs, crate::types::TySyn::App(..))) {
             return None;
         }
         match self.parse_ty(&crate::parse::Ty::Path(None, path.clone())) {
@@ -8582,6 +8585,12 @@ impl Cx<'_> {
         let base = self.prog.base_of(sid);
         let Some(cid) = self.prog.closure_of_struct.get(&base) else { return false };
         if self.bk.fnonce.contains(&ty) || self.insts.lock().unwrap().fnonce_clo.contains(cid) { return true; }
+        // The async shim takes F out of an Option and invokes it once,
+        // either inline or from the coroutine entry. Both calls own F
+        // even when the local no longer carries its FnOnce bound.
+        if matches!(self.prog.names[self.root as usize].as_str(), "__exr_async" | "__exr_async_args") {
+            return true;
+        }
         // A generic body chooses the call trait from its bounds, even if the concrete closure implements Fn.
         if let Some(Ty::Param(i)) = self.gen_ty(func, 0) {
             if let Some((_, bounds)) = self.prog.sigs[self.root as usize].generics.get(i as usize) {
@@ -9859,6 +9868,19 @@ impl Cx<'_> {
                 }
                 return self.call(ne, expected);
             }
+        }
+        // A type alias whose target is one of its parameters has no
+        // nominal owner until the parameter is supplied.
+        if let Expr::Path(None, path) = &**func
+            && let [owner, member] = path.segs.as_slice()
+            && !owner.args.is_empty()
+            && let Some((params, crate::types::TySyn::Named(name))) = self.prog.aliases.get(&owner.name)
+            && let Some(index) = params.iter().position(|p| p == name)
+            && let Some(GArg::Ty(ty)) = owner.args.get(index)
+        {
+            let callee = Expr::Path(Some(Box::new(ty.clone())), Path { segs: vec![member.clone()], ..path.clone() });
+            let call = self.keep_expr(Expr::Call(Box::new(callee), cargs.clone()));
+            return self.expr(call, expected);
         }
         // (`Word::from_ne_bytes(b)`, Word an alias of a primitive: `u64::from_ne_bytes(b)`, as inference reads it, #265)
         if let Expr::Path(None, p) = &**func {

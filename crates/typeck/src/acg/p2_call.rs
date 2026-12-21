@@ -1841,17 +1841,23 @@ impl Cx<'_> {
         let param = match self.gen_ty(recv, 0).and_then(|ty| self.prog.pinned_reference(ty)) {
             Some((_, Ty::Param(k))) => k,
             _ => {
-                // Forwarding from impl<R: Tr> Tr for &mut R via Pin::new(&mut **self).
+                // Pin::new on a reborrow of R, including an extra
+                // reference in a reader field or a forwarding impl.
                 let Expr::Call(f, args) = strip_paren(recv) else { return None };
                 let Expr::Path(None, path) = strip_paren(f) else { return None };
-                if path.segs.last()?.name != "new" || !root.has_self { return None; }
+                let [.., pin, new] = path.segs.as_slice() else { return None };
+                if pin.name != "Pin" || new.name != "new" { return None; }
                 let [Expr::Ref(true, ptr)] = args.as_slice() else { return None };
-                let Expr::Unary(op, inner, _) = strip_paren(ptr) else { return None };
-                let Expr::Unary(op2, arg, _) = strip_paren(inner) else { return None };
-                let Expr::Path(None, arg) = strip_paren(arg) else { return None };
-                if op != "*" || op2 != "*" || ident_of(arg)? != "self" { return None; }
-                let (_, Ty::Ref(_, Ty::Param(k))) = self.prog.pinned_reference(*root.params.first()?)? else { return None };
-                *k
+                let item = self.gen_ty(ptr, 0);
+                if let Some(Ty::Param(k)) = item.map(|t| self.strip_refs(t)) {
+                    k
+                } else {
+                    let target = self.strip_refs(self.peek(ptr)?);
+                    let mut matches = self.env.params.iter().filter(|(_, t)| *t == target);
+                    let (name, _) = matches.next()?;
+                    if matches.next().is_some() { return None; }
+                    return Some(&root.generics.iter().find(|g| g.0 == *name)?.1);
+                }
             }
         };
         Some(&root.generics.get(param as usize)?.1)
@@ -11175,6 +11181,42 @@ impl Cx<'_> {
         }
     }
 
+    /// Infer literal coordinates in e.g. `buffer[(0, 1)]` with `Index<P> where P: Into<Position>`.
+    fn tuple_into_source(&self, items: &[Expr], target: Ty) -> Option<Ty> {
+        if !items.iter().any(is_unsuffixed_int_lit) || self.prog.has_param(target) || self.prog.names_placeholder(target, 0) {
+            return None;
+        }
+        let mut choice = None;
+        for (name, into) in [("From", false), ("Into", true)] {
+            for &(receiver, ref args, n) in self.prog.impl_targs.get(name).into_iter().flatten() {
+                let &[arg] = args.as_slice() else { continue };
+                let (dst, src) = if into { (arg, receiver) } else { (receiver, arg) };
+                let mut solved = vec![None; n];
+                if !self.prog.match_ty_exact(dst, target, &mut solved) {
+                    continue;
+                }
+                let src = self.prog.partial_subst(src, &solved);
+                if matches!(src, Ty::Param(_)) {
+                    return None;
+                }
+                let Ty::Struct(id) = src else { continue };
+                let fields = &self.prog.structs[id as usize].args;
+                if !self.prog.is_tuple(id) || fields.len() != items.len() {
+                    continue;
+                }
+                if self.prog.has_param(src) {
+                    return None;
+                }
+                if fields.iter().zip(items).all(|(&ty, item)| {
+                    if is_unsuffixed_int_lit(item) { ty.is_int() } else { self.peek(item) == Some(ty) }
+                }) && choice.replace(src).is_some_and(|previous| previous != src) {
+                    return None;
+                }
+            }
+        }
+        choice
+    }
+
     /// A trait bound can select the type of a tuple, a unit struct, or an empty Option argument.
     #[cold]
     fn nominal_argument_type_from_bounds(
@@ -11228,7 +11270,7 @@ impl Cx<'_> {
         let mut result = None;
         for bound in bounds {
             let Some((trait_name, arguments)) = crate::ast_summary::bound_args(bound) else { continue };
-            let standard_into = empty_option && trait_name == "Into"
+            let standard_into = (empty_option || matches!(argument, Expr::Tuple(_))) && trait_name == "Into"
                 && !self.prog.user_traits.contains("Into") && !self.prog.user_traits.contains("From");
             if arguments.is_empty() || !(standard_into || self.prog.tdb.user.contains(&trait_name)) {
                 continue;
@@ -11238,16 +11280,20 @@ impl Cx<'_> {
                 Some(self.prog.partial_subst(ty, &solved))
             }).collect::<Option<Vec<_>>>()?;
             let inferred = if standard_into {
-                match arguments.as_slice() {
-                    [target @ Ty::Struct(id)] if self.prog.base_of(*id) == base
-                        && !self.prog.has_param(*target) && !self.prog.names_placeholder(*target, 0) =>
-                    {
-                        let [item] = self.prog.structs[*id as usize].args.as_slice() else { continue };
-                        // From<T> for Option<T> also accepts a None when T is itself Option.
-                        // If the payload has that same nominal head, the two choices remain ambiguous.
-                        (!matches!(item, Ty::Struct(id) if self.prog.base_of(*id) == base)).then_some(*target)
+                if let (Expr::Tuple(items), [target]) = (argument, arguments.as_slice()) {
+                    self.tuple_into_source(items, *target)
+                } else {
+                    match arguments.as_slice() {
+                        [target @ Ty::Struct(id)] if self.prog.base_of(*id) == base
+                            && !self.prog.has_param(*target) && !self.prog.names_placeholder(*target, 0) =>
+                        {
+                            let [item] = self.prog.structs[*id as usize].args.as_slice() else { continue };
+                            // From<T> for Option<T> also accepts a None when T is itself Option.
+                            // If the payload has that same nominal head, the two choices remain ambiguous.
+                            (!matches!(item, Ty::Struct(id) if self.prog.base_of(*id) == base)).then_some(*target)
+                        }
+                        _ => None,
                     }
-                    _ => None,
                 }
             } else {
                 self.prog.tdb.infer_nominal_bound_subject(self.prog, base, &trait_name, &arguments)

@@ -5735,7 +5735,12 @@ impl Program {
                     header.impl_generics.iter().map(|(name, _)| name.as_str())
                 }).collect();
                 let hole_ok = n.contains("::") && header.is_some() && !format!("{t:?}").contains("Assoc(");
-                let names_param = hole_ok && !gn.is_empty() && {
+                // Self and Self::Assoc expand to the impl type, which can itself
+                // contain projections. An unrelated C::Assoc is still abstract.
+                let on_self = header.and_then(|h| h.impl_self_ty.as_ref()).is_some_and(|owner| {
+                    t == owner || matches!(t, TySyn::Assoc(base, _) if base.as_ref() == owner)
+                });
+                let names_param = (hole_ok || on_self) && !gn.is_empty() && {
                     let syntax = format!("{t:?}");
                     gn.iter().any(|name| names_word(&syntax, name))
                 };
@@ -16461,9 +16466,10 @@ impl Program {
                         || (matches!(i, crate::parse::Ty::Path(None, _))
                             && crate::ast_types::tysyn(i, None).ok().and_then(|syn| self.resolve_const_ty(&syn)).is_some_and(|t| t.is_unsized()))
                 };
+                let word = self.target.pointer_size() as i128;
                 let size = match t {
-                    crate::parse::Ty::Ptr(_, i) | crate::parse::Ty::Ref(_, _, i) if fat(i) => Some(if seg.name == "align_of" { 8 } else { 16 }),
-                    crate::parse::Ty::Ptr(..) | crate::parse::Ty::Ref(..) => Some(8),
+                    crate::parse::Ty::Ptr(_, i) | crate::parse::Ty::Ref(_, _, i) if fat(i) => Some(if seg.name == "align_of" { word } else { 2 * word }),
+                    crate::parse::Ty::Ptr(..) | crate::parse::Ty::Ref(..) => Some(word),
                     crate::parse::Ty::Tuple(v) if v.is_empty() => Some(0),
                     crate::parse::Ty::Path(None, tp) if tp.segs.len() == 1 && tp.segs[0].args.is_empty() => {
                         // (C's types of core::ffi, `c_int`: their primitive, as in a signature (libc 0.2's
@@ -16477,14 +16483,15 @@ impl Program {
                             "u8" | "i8" | "bool" => Some(1),
                             "u16" | "i16" => Some(2),
                             "u32" | "i32" | "f32" | "char" => Some(4),
-                            "u64" | "i64" | "f64" | "usize" | "isize" => Some(8),
+                            "u64" | "i64" | "f64" => Some(8),
+                            "usize" | "isize" => Some(word),
                             "u128" | "i128" => Some(16),
                             _ => None,
                         }
                     }
                     _ => None,
                 };
-                // (on x86-64 these types' alignment is their size, except the empty tuple's, which is 1)
+                // (these types' alignment is their size, except the empty tuple's, which is 1)
                 let v = match size {
                     Some(0) if seg.name == "align_of" => 1,
                     Some(n) => n,
@@ -20310,8 +20317,12 @@ impl Program {
                 .is_some_and(|&item| item >= self.std_items_from)
         {
             let ty = *ty;
+            // A reference has a non-null data pointer, even in a fat pair.
+            // On wasm32 its null niche occupies the first 32-bit word.
             let niche = if matches!(ty, Ty::Fn(_)) {
                 None
+            } else if self.target.is_wasm() && matches!(ty, Ty::Ref(..)) {
+                Some((0, NonZeroU32::new(32).unwrap(), 0))
             } else {
                 match self.niche_range(ty, None).and_then(|(offset, scalar, start, end)| {
                     let bits = NonZeroU32::new(scalar.bits())?;

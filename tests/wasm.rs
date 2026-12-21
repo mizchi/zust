@@ -284,6 +284,13 @@ fn wasm_runs_like_rustc() {
             safe: false,
             reference: Reference::Wasi,
         });
+        progs.push(Prog {
+            path: PathBuf::from("tests/wasm/const_layout.rs"),
+            edition: Some("2024"),
+            args: vec![],
+            safe: false,
+            reference: Reference::Wasi,
+        });
     }
     for p in files("examples", "") {
         // (no_std programs have no `main` of the usual kind: they are native only)

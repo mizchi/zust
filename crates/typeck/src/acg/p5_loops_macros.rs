@@ -5854,6 +5854,27 @@ impl Cx<'_> {
         if let (Some(q), [.., tr, m]) = (q.as_deref(), &p.segs[..]) && let Some(msg) = self.unmet_qself_trait(q, &tr.name, &m.name) {
             return err(SP, msg);
         }
+        // A conversion trait's associated function can be used as a
+        // callback. Its expected return type identifies Self, and the
+        // callback inputs distinguish impls for different source types.
+        if q.is_none() && let [tr, member] = p.segs.as_slice()
+            && tr.args.is_empty() && member.args.is_empty()
+            && let Some(Ty::Fn(signature)) = _expected
+            && let Ty::Struct(owner) = signature.ret
+            && self.prog.traits.get(&tr.name).is_some_and(|items| items.iter().any(|&id| {
+                let sig = &self.prog.sigs[id as usize];
+                !sig.has_self && sig.ret == Ty::Param(0)
+                    && self.prog.names[id as usize].rsplit("::").next() == Some(member.name.as_str())
+            }))
+        {
+            let key = format!("{}::{}", self.prog.structs[self.prog.base_of(owner) as usize].name, member.name);
+            if let Some(id) = self.trait_candidate_where(&key, &tr.name, |id| {
+                let sig = &self.prog.sigs[id as usize];
+                sig.generics.is_empty() && sig.ret == signature.ret && sig.params == signature.params
+            }) {
+                return self.fn_value(e, id, _expected);
+            }
+        }
         unsupported_path(q.as_deref(), p)
     }
 
