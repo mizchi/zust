@@ -3064,7 +3064,7 @@ fn range_field(src: &str) -> bool {
 
 /// Whether the program names an Rc / Arc of text or a slice, including the Path and OsStr aliases of str.
 fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
-    if ["Rc<str", "Rc<[", "Arc<str", "Arc<["].iter().any(|p| sc.has(p)) {
+    if ["Rc<str", "Rc<[", "Arc<str", "Arc<[", "Rc::<str", "Rc::<[", "Arc::<str", "Arc::<["].iter().any(|p| sc.has(p)) {
         return true;
     }
     // (an alias of a str or a slice, `type Text = str;` named in `Rc<Text>`: taken conservatively; a `type` item's
@@ -5559,6 +5559,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         op_impls.push("From");
         need.insert("__rc_from");
     }
+    // (and their Default, `let e: Rc<str> = Default::default()`, a derive(Default) of a struct with an `Arc<[T]>`)
+    if (need.contains("Rc") || need.contains("Arc")) && rc_unsized_of(&mut sc) {
+        need.insert("__rc_default_unsized");
+    }
     if (need.contains("Rc") || need.contains("Arc")) && (need.contains("AsRef") || need.contains("as_ref") && rc_unsized_of(&mut sc)) {
         op_impls.push("AsRef");
         // (and its method, which a bound alone (`T: AsRef<u32>` given an `Arc<u32>`) does not name)
@@ -6437,6 +6441,27 @@ fn range_default_selects_its_trait_with_the_impl() {
     let prelude = select(using_default, &items);
     assert!(prelude.contains(impl_header));
     assert!(prelude.contains("pub trait Default"));
+}
+
+/// std's Default of an `Rc<str>` / `Arc<[T]>` comes only for a program that names an Rc or Arc of a str or a slice, not
+/// for every one with an Rc and a derive(Default)
+#[cfg(test)]
+#[test]
+fn rc_default_of_unsized_comes_with_its_types() {
+    let picked = |src: &str| select(src, &crate::lexer::split(src).unwrap());
+    let ordinary = "use std::rc::Rc; use std::cell::RefCell;\n#[derive(Default)] struct S { n: u8 }\n\
+                    fn main() { let s = Rc::new(RefCell::new(S::default())); let d: Rc<u8> = Default::default(); s.borrow_mut().n = *d; }";
+    let prelude = picked(ordinary);
+    assert!(prelude.contains("impl<T: Default> Default for Rc<T>"));
+    assert!(!prelude.contains("impl Default for Rc<str>"));
+    for (src, header) in [
+        ("use std::rc::Rc; fn main() { let e: Rc<str> = Default::default(); let _ = e.len(); }", "impl Default for Rc<str>"),
+        ("use std::sync::Arc; #[derive(Default)] struct N { list: Arc<[u8]> } fn main() { let _ = N::default().list.len(); }",
+         "impl<T> Default for Arc<[T]>"),
+        ("use std::rc::Rc; fn main() { let e = Rc::<str>::default(); let _ = e.len(); }", "impl Default for Rc<str>"),
+    ] {
+        assert!(picked(src).contains(header), "{src}");
+    }
 }
 
 /// std::os::fd's descriptors and std::net's sockets come with their names, not with a program's own `impl Drop` /

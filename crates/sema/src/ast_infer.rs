@@ -7347,12 +7347,14 @@ impl Inf<'_> {
 
     fn pick_by_trait_args(&mut self, id: u32, avs: &[u32], skip: usize) -> u32 {
         let prog = self.prog;
+        // (the overloads' name, which each candidate has)
+        let key = prog.names[id as usize].split('#').next().unwrap_or("");
         // (std has no inherent `from`: the prelude's `String::from(&str)` beside its `From` impls for String stands for
         // `From<&str>`'s, so that `String::from('c')` is From<char>'s)
+        let from_group = skip == 0 && key.ends_with("::from");
         let prelude_inherent_from = |c: u32| {
             let sig = &prog.sigs[c as usize];
-            skip == 0 && sig.impl_trait.is_none() && !sig.has_self && sig.params.len() == 1
-                && prog.names[c as usize].split('#').next().is_some_and(|name| name.ends_with("::from"))
+            from_group && sig.impl_trait.is_none() && !sig.has_self && sig.params.len() == 1
                 && prog.item_of.get(c as usize).copied().flatten().is_some_and(|item| item >= prog.prelude_from)
         };
         let base = |c: u32| {
@@ -7367,12 +7369,19 @@ impl Inf<'_> {
             t == s0.self_ty
                 || skip == 0 && matches!((t, s0.self_ty), (Some(Ty::Struct(a)), Some(Ty::Struct(b))) if prog.base_of(a) == prog.base_of(b))
         };
+        let Some(group) = prog.overloads.get(key).filter(|c| c.len() > 1) else {
+            return id;
+        };
+        // (the inherent `String::from(&str)` itself for a `&str`, the usual `String::from("..")`: no impl to look for)
+        if prelude_inherent_from(id) && avs.first().is_some_and(|&a| matches!(self.resolve(a), Some(Ty::Ref(false, Ty::Str)))) {
+            return id;
+        }
+        // (id's trait, asked only of a candidate that passes the cheaper tests)
+        let base0 = std::cell::OnceCell::new();
+        let base0 = || *base0.get_or_init(|| base(id));
         let same = |c: &u32| {
             let s = &prog.sigs[*c as usize];
-            s.has_self == s0.has_self && same_ty(s.self_ty) && base(*c).is_some() && base(*c) == base(id) && s.params.len() == s0.params.len()
-        };
-        let Some(group) = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or("")).filter(|c| c.len() > 1) else {
-            return id;
+            s.has_self == s0.has_self && same_ty(s.self_ty) && s.params.len() == s0.params.len() && base0().is_some() && base(*c) == base0()
         };
         // (of a method call whose method self_method_at found among a trait's impls, also beside an inherent method of
         // the name: that trait's impls for this Self, `self.data.pow(rhs)` of an `rhs: &u8` among num-bigint's
@@ -7380,7 +7389,7 @@ impl Inf<'_> {
         let mine: Vec<u32>;
         let cands: &Vec<u32> = if group.iter().all(same) {
             group
-        } else if skip == 1 && base(id).is_some() {
+        } else if skip == 1 && base0().is_some() {
             mine = group.iter().copied().filter(same).collect();
             if mine.len() < 2 {
                 return id;

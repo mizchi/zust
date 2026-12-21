@@ -388,6 +388,9 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // as_deref: only for a program that names Rc / Arc with those)
         ["impl", "T", "From", "T", "for", "Arc", "T"] => Some("__arc_from_value"),
         ["impl", "T", "From", "T", "for", "Rc", "T"] => Some("__rc_from_value"),
+        // (std's Default of an Rc / Arc of a str or a slice: only for a program that names one, not for every
+        // `Rc<RefCell<T>>` beside a derive(Default))
+        ["impl", "Default", "for", "Rc" | "Arc", "str"] | ["impl", "T", "Default", "for", "Rc" | "Arc", "T"] => Some("__rc_default_unsized"),
         _ if matches!(words.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && words.contains(&"From") => Some("__rc_from"),
         _ if matches!(words.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && words.contains(&"AsRef") => Some("__rc_asref"),
         ["impl", "AsRef", "str", "for", "String"] => Some("__string_asref"),

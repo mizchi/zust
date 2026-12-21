@@ -12198,15 +12198,18 @@ impl Program {
             _ => false,
         };
         let first = self.sigs[inherent as usize].params.first();
+        if self.tdb.user.is_empty() || !plain(first) {
+            return None;
+        }
+        if !names.contains(name) && (self.has_mods || !self.blanket.contains_key(name)) {
+            return None;
+        }
         // (std's method of the type's deref target, the prelude's Vec's `contains`: at the steps after the Vec's own, so
         // that a default method of a trait this instance implements comes first, not one of an impl for another instance,
         // `impl First for Vec<i32> {}` beside `w.first()` of a `Vec<u8>`)
         let deref_target = self.deref_target_inherent(inherent);
         let step = Self::receiver_step(first, wrap) + if deref_target { 3 } else { 0 };
-        if step == 0 || self.tdb.user.is_empty() || !plain(first) {
-            return None;
-        }
-        if !names.contains(name) && (self.has_mods || !self.blanket.contains_key(name)) {
+        if step == 0 {
             return None;
         }
         let by_type = self.impls_by_type.as_ref()?;
@@ -12214,8 +12217,9 @@ impl Program {
             let sig = &self.sigs[d as usize];
             sig.has_body && sig.has_self && plain(sig.params.first()) && Self::receiver_step(sig.params.first(), wrap) < step
         };
-        let own = by_type.get(&base).into_iter().flatten().filter(|tr| self.tdb.user.contains(tr.split('<').next().unwrap_or(tr).trim()))
-            .filter(|tr| !deref_target || self.implements(Ty::Struct(sid), tr)).filter_map(|tr| {
+        let own = by_type.get(&base).into_iter().flatten()
+            .filter(|tr| self.tdb.user.contains(tr.split('<').next().unwrap_or(tr).trim()) && (!deref_target || self.implements(Ty::Struct(sid), tr)))
+            .filter_map(|tr| {
             self.traits.get(tr)?.iter().copied().find(|&d| self.names[d as usize].path_tail() == Some(name) && earlier(d))
         });
         // (a blanket impl's method, its own or its trait's default, `impl<X: Copy> T for X {}`: where the impl is surely
