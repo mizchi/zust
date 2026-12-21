@@ -13671,3 +13671,24 @@ fn shared_const_referents_must_be_copy_to_move_into_calls() {
     let errors = sess.check(&format!("#[derive(Copy, Clone)] {src}"));
     assert!(!errors.iter().any(|d| d.msg.contains("E0507")), "{errors:?}");
 }
+
+#[test]
+fn proc_macro_exports_check_attribute_grammar_scope_and_duplicates() {
+    let check = |body: &str| {
+        let source = format!("#![crate_type = \"proc-macro\"]\nextern crate proc_macro;\nuse proc_macro::TokenStream;\n{body}");
+        Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&source)
+    };
+    let valid = check("#[proc_macro_derive(A, attributes(b, c))] pub fn derive_a(_: TokenStream) -> TokenStream { TokenStream::new() }");
+    assert!(valid.is_empty(), "{valid:?}");
+    for (body, line, msg) in [
+        ("#[proc_macro()] pub fn a(t: TokenStream) -> TokenStream { t }", 4, "malformed"),
+        ("#[proc_macro_derive(A, attributes(foo = 1))] pub fn a(t: TokenStream) -> TokenStream { t }", 4, "malformed"),
+        ("#[proc_macro_derive(A)] pub fn a(t: TokenStream) -> TokenStream { t }\n#[proc_macro_derive(A)] pub fn b(t: TokenStream) -> TokenStream { t }", 5, "defined multiple times"),
+        ("fn f() { #[proc_macro]\npub fn nested(t: TokenStream) -> TokenStream { t } }", 5, "root of the crate"),
+        ("#[proc_macro_attribute] pub fn cfg(a: TokenStream, b: TokenStream) -> TokenStream { a }", 4, "reserved"),
+        ("#[proc_macro] pub fn a(t: TokenStream) -> TokenStream { t }\nfn f(){ crate::a!(); }", 5, "same crate"),
+    ] {
+        let errors = check(body);
+        assert!(errors.iter().any(|d| d.line == line && d.msg.contains(msg)), "{body}: {errors:?}");
+    }
+}
