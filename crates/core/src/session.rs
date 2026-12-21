@@ -1224,6 +1224,7 @@ impl Options {
             macro_editions: Vec::new(),
             source_files: None,
             crate_name: None,
+            extern_bindings: Vec::new(),
             builtin_reexports: Vec::new(),
             macro_reexports: Vec::new(),
             source_lines: Vec::new(),
@@ -2130,7 +2131,14 @@ impl Session {
         }
         let archive = !self.checking && !self.opts.test && self.opts.module_writer.is_none()
             && self.ctx.lib.is_none() && self.ctx.own_lines == 0 && native_archive(src0);
-        let (crates, cfg) = self.front_config(src0);
+        let (crates, mut cfg) = self.front_config(src0);
+        if !externs.is_empty() && self.ctx.own_lines == 0 && src0.contains("macro_rules") {
+            for declaration in &externs {
+                if let Some(name) = extern_names(std::slice::from_ref(declaration)).last() {
+                    cfg.extern_bindings.push(name.to_owned());
+                }
+            }
+        }
         let mut fix = vec![];
         crate::macros::BAD_FRAGMENT.with(|c| c.borrow_mut().take());
         crate::macros::BAD_DEF.with(|c| c.set(false));
@@ -2153,7 +2161,8 @@ impl Session {
                     || error.contains("unexpected generic arguments in path") || error.contains("trailing semicolon in macro") || error.contains("meta-variable `")
                     || error.contains("expected expression, found") || error.contains("metavariable after")
                     || error.contains("macro fragment here") || error.contains("still repeating at this depth")
-                    || error.contains("metavariable in item context") || error.contains("attribute side-steps"))
+                    || error.contains("metavariable in item context") || error.contains("attribute side-steps")
+                    || error.contains("macro-expanded `extern crate`") || error.contains("defined multiple times"))
             {
                 let mut spans = crate::macro_spans::MacroSpans::new(self.edition()).with_locations();
                 if let Err(located) = with_prelude_with_spans(src0, &crates, &mut vec![], Some(&cfg), &mut FrontMemo::default(), Some(&mut spans))

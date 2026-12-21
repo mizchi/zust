@@ -6638,8 +6638,8 @@ fn note_blanking(old: &[u8], new: &[u8], mut ranges: Vec<(usize, usize)>) {
     note_rewrite(old, new, &edits);
 }
 
-/// `thread_local! { static N: T = init; }` を、スレッドごとの値 (`__exr_tls_slot`、遅延初期化) を指す鍵と `N.with(|v| ..)` を持つ unit struct にする
-/// (zustc の生成するプログラムはスレッドを作らないので、スレッドごとの値は 1 つでよい)。
+/// `thread_local! { static N: T = init; }` を、スレッドごとの値を遅延初期化する関数と
+/// 公開用の `const N: LocalKey<T>` に展開する。スロットを識別する内部キーだけを static にする。
 /// 展開は 1 行に収め、後ろの行番号は変えない
 pub fn expand_thread_local(src: &str) -> Option<String> {
     expand_thread_local_with_spans(src, None)
@@ -6753,7 +6753,7 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
             // Replay the initializer without comments so the expansion stays on one line.
             expanded.push_str(&format!(
                 "static {name}__tk: __TlsKey = __TlsKey::new(); \
-                 {vis} static {name}: ::std::thread::LocalKey<{ty}> = unsafe {{ ::std::thread::LocalKey::__new({name}__get) }}; \
+                 {vis} const {name}: ::std::thread::LocalKey<{ty}> = unsafe {{ ::std::thread::LocalKey::__new({name}__get) }}; \
                  #[allow(non_snake_case)] fn {name}__get({local}input: Option<&mut Option<{ty}>>) -> *const {ty} \
                  {{ let {local}slot = __exr_tls_slot::<{ty}>(&{name}__tk); if {local}slot.is_null() {{ return ::std::ptr::null(); }} \
                  unsafe {{ if (*{local}slot).is_none() {{ \

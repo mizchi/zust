@@ -1292,6 +1292,24 @@ fn fragment<'a>(pat: &'a [Pt], name: &str) -> Option<&'a str> {
     })
 }
 
+fn expanded_extern_error(body: &str, cfg: &crate::cfg::CfgSet, src: &str) -> Option<String> {
+    let tokens = crate::lexer::tokenize(body.as_bytes());
+    let word = |i: usize| tokens.get(i).map_or("", |&(_, a, b)| &body[a..b]);
+    if word(0) != "extern" || word(1) != "crate" { return None; }
+    let (original, alias, _) = crate::cfg::extern_crate_names(body.as_bytes(), &tokens, 0)?;
+    let name = word(alias.unwrap_or(original));
+    if name == "_" { return None; }
+    if cfg.extern_bindings.iter().any(|n| n == name) {
+        return Some(format!("the name `{name}` is defined multiple times (E0259)"));
+    }
+    if cfg.edition >= 2018 && name != word(original)
+        && (name == "core" || name == "std" && !src.contains("#![no_std]")) && !src.contains("#![no_core]")
+    {
+        return Some("macro-expanded `extern crate` items cannot shadow names passed with `--extern`".into());
+    }
+    None
+}
+
 /// Inspect the selected rule only. Attributes on macro definitions produced
 /// by it disappear before the ordinary item gate can see them.
 fn nested_macro_gate(body: &[Pt], src: &str) -> Option<(proc_macro2::Span, &'static str)> {
@@ -5662,7 +5680,7 @@ fn expand_joined(
     // (where the tokens of local macros' expansions are in the source: asked for again for a check's errors)
     let track_locations = origins.spans.as_ref().is_some_and(MacroSpans::tracks_locations);
     let lines = track_locations.then(|| LineIndex::new(src));
-    let gated_macros = src.contains("allow_internal_");
+    let gated_macros = memchr::memmem::find(src.as_bytes(), b"allow_internal_").is_some();
     let mut text = rename_shadowed_macros(src, &mut origins, None, crate_module).unwrap_or_else(|| src.to_string());
     let mut macros = MacroRules::default();
     let mut local_macros = LocalMacros::default();
@@ -6246,6 +6264,23 @@ fn expand_joined(
                                 }
                             }
                             transcribe_h(r, &binds, &mut body, editions.as_mut(), arguments.contains("__mh"), &rules_macro)?;
+                            // Root extern bindings introduced during expansion cannot shadow
+                            // an explicit crate or an entry in the extern prelude. Check the
+                            // actual substitution before cfg lowers the item to a use alias.
+                            if !r.external && depth[i] == 0 && body.trim_start().starts_with("extern")
+                                && let Some(cfg) = cfg
+                                && let Some(message) = expanded_extern_error(&body, cfg, src)
+                            {
+                                let at = match r.body.first() {
+                                    Some(Pt::Tok(TokenTree::Ident(kw))) => span_start(kw.span()).and_then(template_location),
+                                    _ => None,
+                                };
+                                let (line, col) = at.unwrap_or_else(|| {
+                                    let (line, col) = pos();
+                                    (line as u32, col as u32)
+                                });
+                                return Err(format!("{line}:{}: {message}", col + 1));
+                            }
                             if let Some(editions) = editions {
                                 definition_editions = editions.marks;
                             }
@@ -6426,7 +6461,7 @@ fn expand_joined(
             may_have_std_aliases = reps.iter().any(|r| may_import_std_macro_alias(&r.2));
         }
         let has_cfg = cfg.is_some_and(|c| {
-            pm_done || reps.iter().any(|r| r.2.contains("cfg") || (!c.test_harness && crate::cfg::may_have_test_attr(&r.2)))
+            pm_done || reps.iter().any(|r| r.2.contains("cfg") || memchr::memmem::find(r.2.as_bytes(), b"extern crate").is_some() || (!c.test_harness && crate::cfg::may_have_test_attr(&r.2)))
         });
         let has_select = !has_cfg && reps.iter().any(|r| r.2.contains("cfg_select"));
         // (`env!($k)` in a template: its name is known only now)

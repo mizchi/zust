@@ -29,6 +29,8 @@ pub struct CfgSet {
     pub source_files: Option<Box<[(u32, String)]>>,
     /// The name of the crate containing built-in location macros.
     pub crate_name: Option<String>,
+    /// Explicit crate bindings stripped before expanding root item macros.
+    pub extern_bindings: Vec<String>,
     /// Built-in macros made public by dependencies.
     pub builtin_reexports: Vec<(Vec<String>, crate::macros::ReexportedBuiltinMacro)>,
     /// Exported declarative macros reached under alternate names in dependencies.
