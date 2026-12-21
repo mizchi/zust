@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797844127445,
+  "lastUpdate": 1797848935762,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -243428,6 +243428,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 38.874,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "83bc50aee03ebd1849540221918822fa11655d34",
+          "message": "Resolve async handler and callable inference, and advance T0 crate compatibility (#2341)\n\n## Summary\n\n- Retain the no-suspension fact for a noncapturing async handler assigned to a local, and check competing callable implementations against their output bounds.\n- Carry iterator item constraints through tuple patterns and default factories. Resolve trait methods on generic receivers consistently during inference and lowering.\n- Support array borrowing and slice conversions used by image, plus bounded reads through a borrowed reader.\n- Add rustc-derived execution fixtures and negative checks for ambiguous methods, escaping borrows and non-Send futures.\n- Transfer ownership of `Pin<Box<Self>>` receivers to the callee and test drop order on locals, fields, temporaries and trait calls.\n- Lock in existing support for `Into<crate::Alias>`, `self::Alias` and `super::Alias` with a regression fixture.\n\n## Verification\n\nThe axum 0.8.9 application with the handler bound by let printed `bound true` under both cargo and zago. The reduced examples for the four callable issues now run. More integration work remains on ratatui, image and reqwest, so those issues stay open.\n\nThe pinned receiver regression matches rustc with both minclif and Cranelift under optimization on editions 2015, 2021 and 2024. The qualified alias repro already passed on the base and prints `W(2) W(3) W(4)` in the expanded fixture.\n\nFixes #2168\nFixes #2263\nFixes #2328\nFixes #2329\nFixes #2330\nFixes #2331\n\nRefs #2281, #2282, #2302",
+          "timestamp": "2026-12-21T19:08:52+09:00",
+          "tree_id": "ef10e956587b1d24c5770ed1f338318c74272d7e",
+          "url": "https://github.com/mizchi/zust/commit/83bc50aee03ebd1849540221918822fa11655d34"
+        },
+        "date": 1797848932827,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 158.148,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.21,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 20.508,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 18.68,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 39.695,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.359,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.5,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.547,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 973.814,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 789.187,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 1346.526,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 1.226,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 66.942,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 79.69,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 193.344,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.703,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2014.969,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.547,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 618.534,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3910.519,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 73.254,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 133.194,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 49.151,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 84.185,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 89.649,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 232.797,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 76.934,
             "unit": "ms"
           }
         ]
