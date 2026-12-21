@@ -2985,6 +2985,25 @@ fn main() {
 }
 
 #[test]
+fn recursive_specialization_stops_at_the_growing_call() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = "const fn grow<T>() {\n    const { grow::<&T>() }\n}\nconst X: () = grow::<u8>();\nfn main() {}";
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 2 && d.msg.contains("recursion limit")), "{errors:?}");
+
+    let same = "fn recur<T>(n: u8) { if n > 0 { recur::<T>(n - 1); } } fn main() { recur::<u8>(3); }";
+    let errors = check(same);
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut siblings = String::from("fn take<T>() {} fn main() {");
+    for len in 1..=140 {
+        siblings.push_str(&format!("take::<[u8; {len}]>();"));
+    }
+    siblings.push('}');
+    let errors = check(&siblings);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn expanded_standard_assertions_are_checked_during_const_evaluation() {
     let source = include_str!("acg/expanded_const_assertions.rs");
     let bad = source.replace("guard::assumed(true)", "guard::assumed(false)");
