@@ -5512,36 +5512,37 @@ impl Cx<'_> {
                         // copies hold what the local holds, not the loan (Bk::confined_as)). Clone's `Self` is the
                         // element's type, which the receiver's borrow is not in
                         let element = match lt {
+                            _ if !(fs.is_empty() && refs && !mutable) => None,
                             Ty::Array(element, _) => Some(*element),
                             Ty::Struct(collection) => self.prog.std_collection_output(collection),
                             _ => None,
                         };
-                        let element_refs = element.is_some_and(|element| self.bk_ty(element).1);
-                        let own_clone = |element: Ty| match self.strip_refs(element) {
-                            Ty::Struct(sid) => self.prog.self_method(sid, "clone").is_some_and(|id| {
-                                let sig = &self.prog.sigs[id as usize];
-                                sig.impl_trait.is_none() && sig.trait_of.is_none()
-                            }),
-                            _ => false,
-                        };
-                        // (and the local's own calls whose value holds no reference, `v.len()`, whose borrow of it ends
-                        // there)
-                        let cloned = |call: &Expr| match call {
-                            Expr::MethodCall(x, m, g, a, _) if matches!(strip_paren(x), Expr::Path(..)) => {
-                                self.peek(call).is_some_and(|t| !borrowck::has_refs(self.prog, t, 0))
-                                    && a.iter().all(|y| self.peek(y).is_some_and(|t| !borrowck::has_refs(self.prog, t, 0)))
-                                    && g.is_empty() && self.prog.user_trait_methods(m).is_empty()
+                        if element.is_some_and(|element| self.bk_ty(element).1) {
+                            let own_clone = |element: Ty| match self.strip_refs(element) {
+                                Ty::Struct(sid) => self.prog.self_method(sid, "clone").is_some_and(|id| {
+                                    let sig = &self.prog.sigs[id as usize];
+                                    sig.impl_trait.is_none() && sig.trait_of.is_none()
+                                }),
+                                _ => false,
+                            };
+                            // (and the local's own calls whose value holds no reference, `v.len()`, whose borrow of it
+                            // ends there)
+                            let cloned = |call: &Expr| match call {
+                                Expr::MethodCall(x, m, g, a, _) if matches!(strip_paren(x), Expr::Path(..)) => {
+                                    self.peek(call).is_some_and(|t| !borrowck::has_refs(self.prog, t, 0))
+                                        && a.iter().all(|y| self.peek(y).is_some_and(|t| !borrowck::has_refs(self.prog, t, 0)))
+                                        && g.is_empty() && self.prog.user_trait_methods(m).is_empty()
+                                }
+                                Expr::MethodCall(_, m, g, a, _) => m == "clone" && g.is_empty() && a.is_empty()
+                                    && element.is_some_and(|element| self.peek(call) == Some(element) && !own_clone(element))
+                                    && self.prog.user_trait_methods("clone").is_empty(),
+                                _ => false,
+                            };
+                            if crate::ast_closure::index_copy_uses_only(c, &name, &cloned) {
+                                self.bk.confined.insert(ln, sid);
+                                self.bk.confined_as.insert(ln, local);
+                                continue;
                             }
-                            Expr::MethodCall(_, m, g, a, _) => m == "clone" && g.is_empty() && a.is_empty()
-                                && element.is_some_and(|element| self.peek(call) == Some(element) && !own_clone(element))
-                                && self.prog.user_trait_methods("clone").is_empty(),
-                            _ => false,
-                        };
-                        if fs.is_empty() && refs && !mutable && element_refs && crate::ast_closure::index_copy_uses_only(c, &name, &cloned)
-                        {
-                            self.bk.confined.insert(ln, sid);
-                            self.bk.confined_as.insert(ln, local);
-                            continue;
                         }
                         if (refs || mutable && matches!(lt, Ty::Struct(_)))
                             && crate::ast_closure::capture_uses_only(c, &name, &fs, false, &|call, mode| match mode {

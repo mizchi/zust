@@ -5781,8 +5781,8 @@ impl Inf<'_> {
             prog.structs[base as usize].name == "BTreeMap"
                 && prog.struct_item.get(base as usize).is_some_and(|&item| item >= prog.prelude_from)
         };
-        let reference_index = matches!(self.resolve(i), Some(Ty::Ref(..)));
-        match self.shape[r as usize] {
+        let shape = self.shape[r as usize];
+        match shape {
             Some(Shape::Adt(sid, start, count)) if count >= 2 && is_hash_map(self.prog, sid) => {
                 let key = self.adt_args[start as usize];
                 if let Some(key) = self.resolve(key) && matches_key(key, self.resolve(i)) {
@@ -5796,10 +5796,10 @@ impl Inf<'_> {
                     return self.known(*value);
                 }
             }
-            Some(Shape::Adt(sid, start, count)) if count >= 2 && reference_index && is_btree_map(self.prog, sid) => {
+            Some(Shape::Adt(sid, start, count)) if count >= 2 && is_btree_map(self.prog, sid) && matches!(self.resolve(i), Some(Ty::Ref(..))) => {
                 return self.adt_args[start as usize + 1];
             }
-            Some(Shape::Known(Ty::Struct(sid))) if reference_index && is_btree_map(self.prog, sid) => {
+            Some(Shape::Known(Ty::Struct(sid))) if is_btree_map(self.prog, sid) && matches!(self.resolve(i), Some(Ty::Ref(..))) => {
                 if let [_, value, ..] = self.prog.structs[sid as usize].args.as_slice() {
                     return self.known(*value);
                 }
