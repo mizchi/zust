@@ -12845,6 +12845,7 @@ fn written_syntax_distinguishes_raw_identifiers_and_token_trees() {
         (2015, "#![deny(keyword_idents)]\n#[allow(keyword_idents)] fn async() {} fn main() {}"),
         (2015, "#![deny(keyword_idents)]\nfn r#async() {} fn main() {}"),
         (2018, "fn main() { let r#try = 1; let _ = r#try; }"),
+        (2021, "\u{feff}fn main() { let\u{200e}_x = 1; }"),
         (2021, "fn take(_: *mut dyn Send, _: &'static fn()) {} fn main() {}"),
         (2024, "macro_rules! ignore { ($($x:tt)*) => {} } fn main() { ignore!(let gen = 0;); }"),
         (2024, "fn main() { let _ = \"/// }\"; /* /** nested */ */ let 日本語 = 1; }"),

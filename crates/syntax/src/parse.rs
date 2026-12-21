@@ -57,7 +57,7 @@ fn is_ident_cont(c: char) -> bool {
 pub fn invalid_identifier_char(word: &str) -> Option<char> {
     word.chars().enumerate().find_map(|(i, c)| {
         let valid = if i == 0 { is_ident_start(c) } else { is_ident_cont(c) };
-        (!valid && !c.is_ascii() && !c.is_whitespace()).then_some(c)
+        (!valid && !c.is_ascii() && !other_white_space(c)).then_some(c)
     })
 }
 

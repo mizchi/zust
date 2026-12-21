@@ -53,7 +53,9 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
             let col = pos - src[..pos].rfind('\n').map_or(0, |p| p + 1) + 1;
             Some(format!("{line}:{col}: {msg}"))
         };
-        if tokens[k].0 == 0 && !name.is_ascii() && let Some(ch) = crate::parse::invalid_identifier_char(name) {
+        // The byte lexer can include the UTF-8 signature in the first token.
+        let ident = if pos == 0 { name.trim_start_matches('\u{feff}') } else { name };
+        if tokens[k].0 == 0 && !ident.is_ascii() && let Some(ch) = crate::parse::invalid_identifier_char(ident) {
             return error(&format!("unknown start of token: {ch:?}"));
         }
         if prev == "let" && matches!(next, "=" | ":" | ";") && !(next == ":" && word(k + 2) == ":") {

@@ -547,8 +547,13 @@ compile-fail	async-await/async-fn/recurse-ice-129215.rs
 compile-fail	async-await/async-outside-of-await-issue-121096.rs
 check-pass	async-await/async-trait-fn.rs
 compile-fail	async-await/async-unsafe-fn-call-in-safe.rs
+compile-fail	async-await/await-keyword/2015-edition-error-various-positions.rs
+compile-fail	async-await/await-keyword/2015-edition-warning.rs
+compile-fail	async-await/await-keyword/2018-edition-error-in-non-macro-position.rs
+compile-fail	async-await/await-keyword/2018-edition-error.rs
 compile-fail	async-await/await-keyword/await-macro-rustfix.rs
 compile-fail	async-await/await-keyword/incorrect-syntax-suggestions.rs
+compile-fail	async-await/await-keyword/post_expansion_error.rs
 compile-fail	async-await/await-ref-future.rs
 build-pass	async-await/await-sequence.rs
 check-pass	async-await/await-unsize.rs
@@ -567,6 +572,7 @@ compile-fail	async-await/drop-live-upvar.rs
 check-pass	async-await/drop-option-future.rs
 compile-fail	async-await/drop-order/drop-order-locals-are-hidden.rs
 compile-fail	async-await/drop-track-bad-field-in-fru.rs
+compile-fail	async-await/edition-deny-async-fns-2015.rs
 check-pass	async-await/expansion-in-attrs.rs
 compile-fail	async-await/feature-self-return-type.rs
 compile-fail	async-await/field-assign-nonsend.rs
@@ -3042,6 +3048,7 @@ compile-fail	dyn-keyword/misspelled-associated-item.rs
 compile-fail	dyn-keyword/suggest-dyn-on-bare-trait-in-pat.rs
 compile-fail	dyn-keyword/suggest-struct-or-union-add-generic-impl-trait.rs
 compile-fail	dyn-keyword/unresolved-associated-item.rs
+compile-fail	editions/async-block-2015.rs
 compile-fail	editions/dyn-trait-sugg-2021.rs
 compile-fail	editions/edition-cstr-2015-2018.rs
 run-pass	editions/edition-specific-identifier-shadowing-53333.rs
@@ -4765,7 +4772,10 @@ compile-fail	keyword/extern/keyword-extern-as-identifier-expr.rs
 compile-fail	keyword/extern/keyword-extern-as-identifier-pat.rs
 compile-fail	keyword/extern/keyword-extern-as-identifier-type.rs
 compile-fail	keyword/keyword-false-as-identifier.rs
+compile-fail	keyword/keyword-self-as-identifier.rs
 compile-fail	keyword/keyword-self-as-type-param.rs
+compile-fail	keyword/keyword-super-as-identifier.rs
+compile-fail	keyword/keyword-super.rs
 compile-fail	keyword/keyword-true-as-identifier.rs
 compile-fail	keyword/meta-is-not-reserved.rs
 run-pass	keyword/raw-identifier-for-function-57198.rs
@@ -4930,6 +4940,7 @@ compile-fail	lifetimes/issue-79187-2.rs
 compile-fail	lifetimes/issue-79187.rs
 check-pass	lifetimes/issue-84398.rs
 compile-fail	lifetimes/issue-90170-elision-mismatch.rs
+compile-fail	lifetimes/issue-90600-expected-return-static-indirect.rs
 check-pass	lifetimes/issue-93911.rs
 compile-fail	lifetimes/issue-95023.rs
 compile-fail	lifetimes/issue-97193.rs
@@ -5181,6 +5192,7 @@ compile-fail	lint/improper-ctypes/lint-option-nonnull-unsized.rs
 check-pass	lint/improper-ctypes/mustpass-113436.rs
 check-pass	lint/improper-ctypes/mustpass-113900.rs
 check-pass	lint/improper-ctypes/mustpass-134060.rs
+check-pass	lint/improper-ctypes/mustpass-66202.rs
 check-pass	lint/improper-ctypes/mustpass-73249-1.rs
 check-pass	lint/improper-ctypes/mustpass-73249-4.rs
 check-pass	lint/improper-ctypes/mustpass-73249.rs
@@ -6735,13 +6747,17 @@ compile-fail	parser/doc-before-bad-variant.rs
 compile-fail	parser/doc-before-eof.rs
 compile-fail	parser/doc-before-extern-rbrace.rs
 compile-fail	parser/doc-before-fn-rbrace.rs
+compile-fail	parser/doc-before-identifier.rs
+compile-fail	parser/doc-before-mod-rbrace.rs
 compile-fail	parser/doc-before-rbrace.rs
 compile-fail	parser/doc-before-semi.rs
 compile-fail	parser/doc-before-struct-rbrace-1.rs
 compile-fail	parser/doc-before-struct-rbrace-2.rs
 compile-fail	parser/doc-before-syntax-error.rs
 compile-fail	parser/doc-comment-after-missing-comma-issue-142311.rs
+compile-fail	parser/doc-comment-in-generic-tuple-type.rs
 check-pass	parser/doc-comment-in-generic.rs
+compile-fail	parser/doc-comment-in-if-statement.rs
 compile-fail	parser/doc-comment-in-stmt.rs
 run-pass	parser/doc-comment-parsing.rs
 compile-fail	parser/doc-inside-trait-item.rs
@@ -6751,6 +6767,7 @@ compile-fail	parser/double-pointer.rs
 compile-fail	parser/duplicate-visibility.rs
 compile-fail	parser/duplicate-where-clauses.rs
 compile-fail	parser/else-no-if.rs
+compile-fail	parser/emoji-identifiers.rs
 compile-fail	parser/empty-impl-semicolon.rs
 compile-fail	parser/eq-gt-to-gt-eq.rs
 compile-fail	parser/eq-less-to-less-eq.rs
@@ -6867,6 +6884,7 @@ compile-fail	parser/issues/issue-112458.rs
 compile-fail	parser/issues/issue-113110-non-item-at-module-root.rs
 compile-fail	parser/issues/issue-113203.rs
 compile-fail	parser/issues/issue-113342.rs
+compile-fail	parser/issues/issue-114219.rs
 check-pass	parser/issues/issue-115780-pat-lt-bracket-in-macro-call.rs
 compile-fail	parser/issues/issue-13483.rs
 compile-fail	parser/issues/issue-14303-fncall.rs
@@ -6905,6 +6923,7 @@ compile-fail	parser/issues/issue-3036.rs
 compile-fail	parser/issues/issue-31804.rs
 compile-fail	parser/issues/issue-32214.rs
 compile-fail	parser/issues/issue-32446.rs
+compile-fail	parser/issues/issue-32501.rs
 compile-fail	parser/issues/issue-32505.rs
 compile-fail	parser/issues/issue-33262.rs
 compile-fail	parser/issues/issue-33413.rs
@@ -6921,6 +6940,7 @@ compile-fail	parser/issues/issue-44406.rs
 compile-fail	parser/issues/issue-45296.rs
 compile-fail	parser/issues/issue-46186.rs
 check-pass	parser/issues/issue-48137-macros-cannot-interpolate-impl-items.rs
+compile-fail	parser/issues/issue-48636.rs
 compile-fail	parser/issues/issue-49040.rs
 compile-fail	parser/issues/issue-49257.rs
 compile-fail	parser/issues/issue-51602.rs
@@ -6945,6 +6965,7 @@ compile-fail	parser/issues/issue-62554.rs
 compile-fail	parser/issues/issue-62660.rs
 compile-fail	parser/issues/issue-62881.rs
 compile-fail	parser/issues/issue-62894.rs
+compile-fail	parser/issues/issue-62895.rs
 compile-fail	parser/issues/issue-62913.rs
 compile-fail	parser/issues/issue-62973.rs
 check-pass	parser/issues/issue-63115-range-pat-interpolated.rs
@@ -7077,6 +7098,7 @@ compile-fail	parser/keyword-return-as-identifier.rs
 compile-fail	parser/keyword-static-as-identifier.rs
 compile-fail	parser/keyword-struct-as-identifier.rs
 compile-fail	parser/keyword-trait-as-identifier.rs
+compile-fail	parser/keyword-try-as-identifier-edition2018.rs
 compile-fail	parser/keyword-type-as-identifier.rs
 compile-fail	parser/keyword-typeof.rs
 check-pass	parser/keyword-union-as-identifier.rs
@@ -7092,6 +7114,7 @@ compile-fail	parser/label-is-actually-char.rs
 compile-fail	parser/labeled-no-colon-expr.rs
 compile-fail	parser/let-binop.rs
 compile-fail	parser/let-chains-assign-add-incorrect.rs
+compile-fail	parser/let-else-fullwidth-brace.rs
 compile-fail	parser/lifetime-in-pattern-recover.rs
 compile-fail	parser/lifetime-in-pattern.rs
 compile-fail	parser/lifetime-semicolon.rs
@@ -7117,6 +7140,8 @@ compile-fail	parser/macro/macro-expand-to-match-arm.rs
 compile-fail	parser/macro/macro-in-attribute.rs
 compile-fail	parser/macro/macro-incomplete-parse.rs
 compile-fail	parser/macro/macro-keyword.rs
+compile-fail	parser/macro/macro-mismatched-delim-brace-paren.rs
+compile-fail	parser/macro/macro-mismatched-delim-paren-brace.rs
 compile-fail	parser/macro/macro-missing-right-paren.rs
 compile-fail	parser/macro/macros-no-semicolon-items.rs
 compile-fail	parser/macro/macros-no-semicolon.rs
@@ -7323,6 +7348,7 @@ compile-fail	parser/removed-syntax/removed-syntax-mut-vec-ty.rs
 compile-fail	parser/removed-syntax/removed-syntax-obsolete-in-place.rs
 compile-fail	parser/removed-syntax/removed-syntax-ptr-lifetime.rs
 compile-fail	parser/removed-syntax/removed-syntax-record.rs
+compile-fail	parser/removed-syntax/removed-syntax-static-fn.rs
 compile-fail	parser/removed-syntax/removed-syntax-uniq-mut-ty.rs
 compile-fail	parser/removed-syntax/removed-syntax-with-1.rs
 compile-fail	parser/removed-syntax/removed-syntax-with-2.rs
@@ -7405,6 +7431,7 @@ compile-fail	parser/underscore_item_not_const.rs
 compile-fail	parser/unicode-character-literal.rs
 compile-fail	parser/unicode-chars.rs
 compile-fail	parser/unicode-control-codepoints.rs
+compile-fail	parser/unicode-control-doc-comment-issue-153096.rs
 run-pass	parser/unicode-escape-sequences.rs
 run-pass	parser/unicode-multibyte-chars-no-ice.rs
 compile-fail	parser/unicode-quote-chars.rs
@@ -8367,6 +8394,7 @@ compile-fail	rfcs/rfc-2093-infer-outlives/regions-outlives-nominal-type-type-rev
 compile-fail	rfcs/rfc-2093-infer-outlives/regions-outlives-nominal-type-type.rs
 compile-fail	rfcs/rfc-2093-infer-outlives/regions-struct-not-wf.rs
 compile-fail	rfcs/rfc-2126-crate-paths/crate-path-non-absolute.rs
+compile-fail	rfcs/rfc-2126-crate-paths/keyword-crate-as-identifier.rs
 compile-fail	rfcs/rfc-2126-extern-absolute-paths/non-existent-1.rs
 compile-fail	rfcs/rfc-2126-extern-absolute-paths/non-existent-2.rs
 compile-fail	rfcs/rfc-2126-extern-absolute-paths/non-existent-3.rs
@@ -8424,9 +8452,15 @@ run-pass	rfcs/rfc-3348-c-string-literals/basic.rs
 compile-fail	rfcs/rfc-3348-c-string-literals/no-nuls.rs
 run-pass	rfcs/rfc-3348-c-string-literals/non-ascii.rs
 run-pass	runtime/deep_recursion.rs
+compile-fail	rust-2018/async-ident-allowed.rs
+compile-fail	rust-2018/async-ident.rs
+compile-fail	rust-2018/dyn-keyword.rs
+compile-fail	rust-2018/edition-lint-fully-qualified-paths.rs
 compile-fail	rust-2018/edition-lint-inter-outlives/edition-lint-infer-outlives-multispan.rs
 compile-fail	rust-2018/edition-lint-inter-outlives/edition-lint-infer-outlives.rs
 check-pass	rust-2018/edition-lint-inter-outlives/explicit-outlives-recursive-119228.rs
+compile-fail	rust-2018/edition-lint-nested-empty-paths.rs
+compile-fail	rust-2018/edition-lint-nested-paths.rs
 check-pass	rust-2018/issue-51008-1.rs
 check-pass	rust-2018/issue-51008.rs
 compile-fail	rust-2018/issue-54006.rs
@@ -8890,6 +8924,7 @@ run-pass	structs/newtype-struct-drop-run.rs
 check-pass	structs/newtype-struct-with-dtor.rs
 compile-fail	structs/non-struct-in-struct-position.rs
 compile-fail	structs/nonexistent-struct-field-error-5439.rs
+compile-fail	structs/parse-error-with-type-param.rs
 compile-fail	structs/struct-base-wrong-type.rs
 compile-fail	structs/struct-construct-with-call-issue-138931.rs
 compile-fail	structs/struct-duplicate-comma.rs
