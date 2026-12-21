@@ -5898,7 +5898,9 @@ impl Inf<'_> {
         let mut targets = generics.iter().zip(&instance).filter(|&(_, it)| *it == Some(t))
             .filter_map(|((_, bounds), _)| into_bound_target(self.prog, bounds, self.env, self.edition));
         let target = targets.next()?;
-        (targets.next().is_none() && target != t).then_some(target)
+        // (the bound's target the receiver's own type too: std's `impl<T> From<T> for T`, as rustc's body takes it,
+        // `(*self).into()` of `T: Into<ItemId>` with T = ItemId, not a `From<_> for ItemId` impl's source)
+        targets.next().is_none().then_some(target)
     }
 
     fn into_target_for(&mut self, variable: u32, iterator_item: bool) -> Option<Ty> {

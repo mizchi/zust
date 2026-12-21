@@ -4896,6 +4896,7 @@ impl Cx<'_> {
         if sig.is_extern != sig.foreign_abi
             && !wasm_address
             && wasm_c_result(self.prog, &sig).is_none()
+            && !super::c_entry(self.prog, &sig)
             && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg()))
         {
             return err(SP, "a pointer to an extern fn that takes or returns a struct by value is not supported");

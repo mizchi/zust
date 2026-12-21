@@ -3192,8 +3192,42 @@ pub(crate) fn closure_value_uses(e: &Expr, names: &[String], depth: u32) -> bool
                 || block(t)
                 || els.as_deref().is_some_and(|x| closure_value_uses(x, names, depth + 1))
         }
-        // (a macro's arguments are not walked by `mentions`: one may name a capture, `|| vec![s.as_str()]`)
-        _ => has_macro(e) || names.iter().any(|n| mentions(e, n)),
+        // (a macro's arguments are not walked by `mentions`: one may name a capture, `|| vec![s.as_str()]`. Not
+        // `format!`'s, whose String holds none of them: `|name| format!("{prefix}_{name}").into()` (bindgen's
+        // sanitized_name))
+        _ => has_value_macro(e) || names.iter().any(|n| mentions_in_value(e, n)),
+    }
+}
+
+/// p is `format!`'s path, whose String holds nothing its arguments borrow
+fn is_format_macro(p: &crate::parse::Path) -> bool {
+    match p.segs.as_slice() {
+        [m] => m.name == "format",
+        [root, m] => matches!(root.name.as_str(), "std" | "alloc") && m.name == "format",
+        _ => false,
+    }
+}
+
+/// e has a macro call whose value may hold what its arguments borrow: any but `format!`
+fn has_value_macro(e: &Expr) -> bool {
+    if let Expr::Macro(p, ..) = e {
+        return !is_format_macro(p);
+    }
+    let mut found = false;
+    crate::ast_closure::each_child_pub(e, &mut |c| found |= !found && has_value_macro(c));
+    found
+}
+
+/// mentions, but not in the arguments of a `format!`
+fn mentions_in_value(e: &Expr, n: &str) -> bool {
+    match e {
+        Expr::Macro(p, ..) if is_format_macro(p) => false,
+        Expr::Path(None, p) if super::ident_of(p) == Some(n) => true,
+        _ => {
+            let mut found = false;
+            crate::ast_closure::each_child_pub(e, &mut |c| found |= !found && mentions_in_value(c, n));
+            found
+        }
     }
 }
 
@@ -8213,11 +8247,16 @@ impl Cx<'_> {
                 // returned. Not `find(|a| ..)`, whose result does not)
                 let holds = matches!(name.as_str(), "map" | "filter" | "filter_map" | "flat_map" | "take_while" | "skip_while" | "map_while" | "inspect" | "scan");
                 // (and what it holds by value holds: `it.map(|_| r)` with `r = st.as_str()`, E0515)
-                for a in args.iter().filter(|_| holds) {
+                // (not an Option's or a Result's `map`, which calls it there: its result holds the closure's value only,
+                // none of what it captures where that value is made of none of them, `.map(|name| format!("{prefix}_{name}")
+                // .into())` to a `Cow<'a, str>` (bindgen's sanitized_name))
+                let option_map = name == "map" && matches!(self.peek(recv).map(|ty| self.strip_refs(ty)),
+                    Some(Ty::Struct(id)) if matches!(self.std_struct_name(id), "Option" | "Result"));
+                let value_apart = |a: &Expr| option_map && matches!(super::strip_paren(a), c @ Expr::Closure(_, _, _, body, _)
+                    if !closure_value_uses(body, &crate::ast_closure::free_vars(c), 0));
+                for a in args.iter().filter(|a| holds && !value_apart(a)) {
                     if let Some(ls) = self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize)) {
-                        let eager_map = !self.bk.eager_callback_loans.is_empty() && name == "map"
-                            && matches!(self.peek(recv).map(|ty| self.strip_refs(ty)),
-                                Some(Ty::Struct(id)) if matches!(self.std_struct_name(id), "Option" | "Result"));
+                        let eager_map = !self.bk.eager_callback_loans.is_empty() && option_map;
                         if eager_map {
                             out.extend(ls.iter().copied().filter(|loan| !self.bk.eager_callback_loans.contains(loan)).map(Src::Loan));
                         } else {

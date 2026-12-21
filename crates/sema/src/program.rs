@@ -21590,6 +21590,11 @@ impl Program {
         {
             return self.std_into_iter_assoc(source, "IntoIter").filter(|&iter| iter != source);
         }
+        // (and a reference to a slice or an array: its slice iterator, `fields.iter().flat_map(|f| &*f.items)` (bindgen's
+        // `&*bu.bitfields`))
+        if let Ty::Ref(_, Ty::Slice(_) | Ty::Array(..)) = source {
+            return self.std_into_iter_assoc(source, "IntoIter");
+        }
         if self.user_traits.contains("IntoIterator") {
             return None;
         }
@@ -24300,7 +24305,10 @@ impl Program {
         if prefix.is_empty() && env.params.iter().any(|(parameter, _)| parameter == &owner.name) {
             return None;
         }
-        let &base = self.struct_index.get(&owner.name)?;
+        // (or through an alias of the type, `ItemSet::new()` with `type ItemSet = BTreeSet<ItemId>` beside bindgen's
+        // `impl TraversalStorage for ItemSet { fn new(ctx) }`: BTreeSet's, which is there for every instance)
+        let aliased = self.aliases.contains_key(&owner.name).then(|| self.alias_base(&owner.name)).flatten();
+        let &base = self.struct_index.get(aliased.as_ref().unwrap_or(&owner.name))?;
         if self.adt_regions.get(&base).is_some_and(|regions| !regions.lts.is_empty()) {
             return None;
         }

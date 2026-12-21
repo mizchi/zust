@@ -559,10 +559,159 @@ pub(crate) fn has_fat(s: &FnSig) -> bool {
     (s.ret.is_fat() && !s.is_main) || s.params.iter().any(|p| p.is_fat())
 }
 
+/// The scalars of a C-shaped type t at off: (offset, whether a float, size) each. None where it is not C-shaped (an
+/// enum, a fat pointer, an i128)
+pub(crate) fn c_leaves_of(prog: &Program, t: Ty, off: u32, out: &mut Vec<(u32, bool, u32)>) -> Option<()> {
+    match t {
+        Ty::Struct(sid) => {
+            let sd = &prog.structs[sid as usize];
+            if sd.nullable_fn_pointer {
+                out.push((off, false, sd.size));
+                return Some(());
+            }
+            if sd.is_enum {
+                return None;
+            }
+            for &(_, ft, fo) in &sd.fields {
+                c_leaves_of(prog, ft, off + fo, out)?;
+            }
+        }
+        Ty::Array(e, n) => {
+            let (es, _) = prog.size_align(*e);
+            for i in 0..n {
+                c_leaves_of(prog, *e, off + i * es, out)?;
+            }
+        }
+        t if t.is_fat() => return None,
+        t => {
+            let ct = clif_ty(t)?;
+            if ct == types::I128 {
+                return None;
+            }
+            out.push((off, t.is_float(), prog.size_align(t).0));
+        }
+    }
+    Some(())
+}
+
+/// System V x86-64: how a struct of at most 16 bytes goes in registers, one scalar per eightbyte (SSE when every
+/// scalar in it is a float, else INTEGER). None: in memory (larger, or not C-shaped)
+pub(crate) fn c_classes_x86(prog: &Program, t: Ty) -> Option<Vec<Type>> {
+    let (size, _) = prog.size_align(t);
+    if size > 16 {
+        return None;
+    }
+    let mut leaves = vec![];
+    c_leaves_of(prog, t, 0, &mut leaves)?;
+    Some(
+        (0..size.div_ceil(8))
+            .map(|k| {
+                let lv: Vec<_> = leaves.iter().filter(|l| l.0 / 8 == k).collect();
+                if !lv.is_empty() && lv.iter().all(|l| l.1) {
+                    if lv.len() == 1 && lv[0].2 == 4 { types::F32 } else { types::F64 }
+                } else {
+                    types::I64
+                }
+            })
+            .collect(),
+    )
+}
+
+/// A fn of the program's with the C calling convention that takes a C struct by value, on System V x86-64: its
+/// machine parameters are C's (c_entry_layout), as a pointer to it is called from C (clang's `clang_visitChildren`
+/// with bindgen's `visit_children::<Visitor>`), and its calls go through Cx::c_call. Not one returning a struct
+pub(crate) fn c_entry(prog: &Program, s: &FnSig) -> bool {
+    s.foreign_abi && !s.is_extern && !s.extern_rust && !s.is_main && !s.variadic
+        && !prog.target.is_wasm() && !prog.target.is_aarch64()
+        && !s.ret.is_agg() && !s.ret.is_fat()
+        && s.params.iter().any(|p| p.is_agg())
+        && s.params.iter().all(|&p| if p.is_agg() {
+            let (size, align) = prog.size_align(p);
+            !matches!(p, Ty::Struct(sid) if prog.structs[sid as usize].nullable_fn_pointer)
+                && align <= 8 && (size == 0 || c_leaves_of(prog, p, 0, &mut vec![]).is_some())
+        } else {
+            !p.is_fat() && clif_ty(p) != Some(types::I128)
+        })
+}
+
+/// One machine parameter of a c_entry fn: the fn's parameter it is part of (None: a general register filled so that
+/// the rest goes on the stack), its type, and whether it is a float passed as its bits
+#[derive(Clone, Copy)]
+pub(crate) struct CEntryPart {
+    pub param: Option<usize>,
+    pub ty: Type,
+    pub float_bits: Option<Type>,
+}
+
+/// The machine parameters of a c_entry fn, in Cx::c_call's order: the parameters' scalars and the eightbytes of their
+/// structs, a struct whole in registers or whole on the stack (in memory: more than 16 bytes, or more than the
+/// registers left hold). With one in memory, the register parts come first, then the general registers left are
+/// filled, then the parts on the stack in their order, a float as its bits
+pub(crate) fn c_entry_layout(prog: &Program, s: &FnSig) -> Vec<CEntryPart> {
+    let (gprs, fprs) = (6, 8);
+    let (mut ngrn, mut nsrn) = (0usize, 0usize);
+    let mut placed: Vec<(usize, Type, bool)> = vec![];
+    let mut in_memory = false;
+    for (i, &pt) in s.params.iter().enumerate() {
+        if !pt.is_agg() {
+            let Some(t) = clif_ty(pt) else { continue };
+            let fits = if t.is_float() {
+                nsrn += 1;
+                nsrn <= fprs
+            } else {
+                ngrn += 1;
+                ngrn <= gprs
+            };
+            placed.push((i, t, !fits));
+            continue;
+        }
+        let words = prog.size_align(pt).0.div_ceil(8);
+        let memory = match c_classes_x86(prog, pt) {
+            Some(cls) => {
+                let floats = cls.iter().filter(|c| c.is_float()).count();
+                let ints = cls.len() - floats;
+                if (ints > 0 && ngrn + ints > gprs) || (floats > 0 && nsrn + floats > fprs) {
+                    true
+                } else {
+                    ngrn += ints;
+                    nsrn += floats;
+                    placed.extend(cls.into_iter().map(|c| (i, c, false)));
+                    false
+                }
+            }
+            None => true,
+        };
+        if memory {
+            placed.extend((0..words).map(|_| (i, types::I64, true)));
+            in_memory = true;
+        }
+    }
+    let part = |&(i, ty, _): &(usize, Type, bool)| CEntryPart { param: Some(i), ty, float_bits: None };
+    if !in_memory {
+        return placed.iter().map(part).collect();
+    }
+    let mut out: Vec<CEntryPart> = placed.iter().filter(|p| !p.2).map(part).collect();
+    let used = out.iter().filter(|p| !p.ty.is_float()).count();
+    out.extend((used..gprs).map(|_| CEntryPart { param: None, ty: types::I64, float_bits: None }));
+    out.extend(placed.iter().filter(|p| p.2).map(|&(i, ty, _)| {
+        if ty.is_float() {
+            CEntryPart { param: Some(i), ty: if ty == types::F32 { types::I32 } else { types::I64 }, float_bits: Some(ty) }
+        } else {
+            CEntryPart { param: Some(i), ty, float_bits: None }
+        }
+    }));
+    out
+}
+
 pub fn clif_sig(prog: &Program, s: &FnSig) -> Signature {
     let mut sig = Signature::default();
     let ret_fat = !s.is_main && s.ret.is_fat();
     let wasm_scalar = wasm_c_result(prog, s);
+    if c_entry(prog, s) {
+        sig.params = c_entry_layout(prog, s).iter().map(|p| AbiParam::new(p.ty)).collect();
+        sig.returns = abi_rets(s, ret_fat, wasm_scalar);
+        return sig;
+    }
     if abi_sret(s, wasm_scalar) {
         sig.params.push(AbiParam::new(PTR));
     }
@@ -4042,6 +4191,9 @@ impl Cx<'_> {
     /// is_sret; [`Cx::return_place`] returns what it holds). Call it in the entry block.
     pub(crate) fn entry_params(&mut self, sig: &FnSig) -> Vec<Value> {
         let wasm_scalar = wasm_c_result(self.prog, sig);
+        if c_entry(self.prog, sig) {
+            return self.c_entry_params(sig);
+        }
         if !has_fat(sig) && wasm_scalar.is_none() {
             return self.b.func_params();
         }
@@ -4060,6 +4212,35 @@ impl Cx<'_> {
                 let Some(v) = ps.next() else { break };
                 out.push(v);
             }
+        }
+        out
+    }
+
+    /// The parameters of a c_entry fn from its C ones (c_entry_layout): a scalar as it is (a float given as its bits
+    /// back to its type), a struct's parts stored in a slot of the frame of whole eightbytes, its address
+    fn c_entry_params(&mut self, sig: &FnSig) -> Vec<Value> {
+        let layout = c_entry_layout(self.prog, sig);
+        let values = self.b.func_params();
+        let mut out = Vec::with_capacity(sig.params.len());
+        for (i, &pt) in sig.params.iter().enumerate() {
+            if !pt.is_agg() && clif_ty(pt).is_none() {
+                continue;
+            }
+            let parts: Vec<(CEntryPart, Value)> = layout.iter().zip(&values).filter(|(p, _)| p.param == Some(i)).map(|(p, &v)| (*p, v)).collect();
+            if !pt.is_agg() {
+                let Some(&(part, v)) = parts.first() else { continue };
+                out.push(match part.float_bits {
+                    Some(f) => self.b.ins().bitcast(f, mf(), v),
+                    None => v,
+                });
+                continue;
+            }
+            let words = self.prog.size_align(pt).0.div_ceil(8).max(1);
+            let slot = self.temp(Ty::Array(intern(Ty::U64), words));
+            for (k, (_, v)) in parts.into_iter().enumerate() {
+                self.b.ins().store(mf(), v, slot, 8 * k as i32);
+            }
+            out.push(slot);
         }
         out
     }

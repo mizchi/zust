@@ -5714,6 +5714,18 @@ impl<I: Iterator, P: FnMut(&I::Item) -> bool> Filter<I, P> {
     }
 }
 
+// (bindgen's `self.parse_callbacks.iter().filter_map(|cb| f(cb.as_ref())).next_back()`)
+impl<I: Iterator, F: FnMut(I::Item) -> Option<B>, B> FilterMap<I, F, B> {
+    pub fn next_back(&mut self) -> Option<B> {
+        while let Some(x) = self.iter.next_back() {
+            if let Some(y) = (self.f)(x) {
+                return Some(y);
+            }
+        }
+        None
+    }
+}
+
 // The back index is the number consumed from the front plus the exact length after consuming the back item.
 impl<J: ExactSizeIterator + DoubleEndedIterator> Enumerate<J> {
     pub fn next_back(&mut self) -> Option<(usize, J::Item)> {

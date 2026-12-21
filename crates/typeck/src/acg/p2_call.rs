@@ -4413,6 +4413,11 @@ impl Cx<'_> {
                 (_, Some(r)) => self.conversion_bound_target(recv, r, "Into").or(target),
                 _ => target,
             };
+            // (the bound's target the receiver's own type, `(*self).into()` of `T: Into<ItemId>` with T = ItemId:
+            // std's `impl<T> From<T> for T` too, the value itself, not the program's `From<TypeId> for ItemId`)
+            if let (Some(t), Some(r), false) = (target, rt, recv_own) && t == r && !self.prog.has_param(t) {
+                return self.expr(recv, Some(t));
+            }
             // (a fn pointer with nothing expected of it, `foo().into()(&())` of an `impl Into<for<'a> fn(&'a ())>`:
             // std's only impl for it, into itself)
             if let (None, Some(r @ Ty::Fn(_))) = (target, rt) {
@@ -14561,7 +14566,14 @@ impl Cx<'_> {
                     }
                 }
             }
-            if fb.is_none() && exp.is_none() && let Expr::Closure(_, inputs, ..) = strip_paren(a) {
+            // (or a reference to one, for a reference to a type parameter of such a bound: bindgen's
+            // `item.trace(ctx, &mut |sub_item: ItemId, _| ..)` of `T: Tracer`, a blanket impl for `F: FnMut(ItemId, EdgeKind)`)
+            let closure_arg = match (strip_paren(a), pt) {
+                (c @ Expr::Closure(..), _) => Some((c, pt)),
+                (Expr::Ref(_, inner), Ty::Ref(_, target)) if matches!(strip_paren(inner), Expr::Closure(..)) => Some((strip_paren(inner), *target)),
+                _ => None,
+            };
+            if fb.is_none() && exp.is_none() && let Some((Expr::Closure(_, inputs, ..), pt)) = closure_arg {
                 if let Some(Ty::Fn(hint)) = result_hint.and_then(|result| self.projected_callable_hint(&sig0, pt, result)) {
                     // The projection fixes the signature without coercing a capturing closure to a fn pointer.
                     self.closure_hint = Some((hint.params.clone(), Some(hint.ret)));
@@ -14720,8 +14732,12 @@ impl Cx<'_> {
                 // (a consumed callable whose output holds no reference: nothing it borrows reaches the result, not
                 // even what a captured Copy reference holds (Bk::confined_as): `Some(*e).ok_or_else(|| e.to_string())?`
                 // with `e = &c[0]` returned (cc))
+                // (or whose value is made of none of its captures (Cx::clo_ret_no_caps), a reference in its output
+                // its parameters' or a String's: `.map(|name| format!("{prefix}_{name}").into())` to a `Cow<'a, str>`
+                // (bindgen's sanitized_name))
                 let output_apart = (fallback || callback_output)
-                    && r.as_ref().is_ok_and(|x| self.closure_sig(x.1).is_some_and(|(_, out)| !self.prog.has_param(out) && !self.bk_ty(out).1));
+                    && r.as_ref().is_ok_and(|x| self.closure_sig(x.1).is_some_and(|(_, out)| !self.prog.has_param(out) && !self.bk_ty(out).1)
+                        || matches!(x.1, Ty::Struct(sid) if self.clo_ret_no_caps.contains(&self.prog.base_of(sid))));
                 if !apart && !output_apart {
                     if let Some((_, pin, future)) = poll_context {
                         let pointee = self.bk_pinned_contents(pin, future);
@@ -15759,8 +15775,9 @@ impl Cx<'_> {
             return self.non_const_call(id, &sig0, span);
         }
         let result = if dyn_bindings.is_empty() { sig.ret } else { super::dyn_call_result(self.prog, sig.ret, &dyn_bindings) };
-        // (a foreign fn that takes or returns a struct by value: the C calling convention)
-        if sig.is_extern && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg())) {
+        // (a foreign fn that takes or returns a struct by value: the C calling convention; a fn of the program's whose
+        // machine parameters are C's too, super::c_entry)
+        if (sig.is_extern && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg()))) || super::c_entry(self.prog, &sig) {
             return self.c_call(CCall::Symbol(target), &sig, cv, sret, span).map(|(v, _)| (v, result));
         }
         // (-O: 小さい prelude の関数は呼ばずに本体を展開する)
@@ -15861,63 +15878,18 @@ impl Cx<'_> {
 
     /// The scalars at the leaves of a C struct: (offset, float, size). None: a type C cannot take by value (an enum ..)
     fn c_leaves(&self, t: Ty, off: u32, out: &mut Vec<(u32, bool, u32)>) -> Option<()> {
-        match t {
-            Ty::Struct(sid) => {
-                let sd = &self.prog.structs[sid as usize];
-                if sd.nullable_fn_pointer {
-                    out.push((off, false, sd.size));
-                    return Some(());
-                }
-                if sd.is_enum {
-                    return None;
-                }
-                for &(_, ft, fo) in &sd.fields {
-                    self.c_leaves(ft, off + fo, out)?;
-                }
-            }
-            Ty::Array(e, n) => {
-                let (es, _) = self.prog.size_align(*e);
-                for i in 0..n {
-                    self.c_leaves(*e, off + i * es, out)?;
-                }
-            }
-            t if t.is_fat() => return None,
-            t => {
-                let ct = clif_ty(t)?;
-                if ct == types::I128 {
-                    return None;
-                }
-                out.push((off, t.is_float(), self.prog.size_align(t).0));
-            }
-        }
-        Some(())
+        super::c_leaves_of(self.prog, t, off, out)
     }
 
     /// System V x86-64: how a struct of at most 16 bytes goes in registers (one scalar per eightbyte: SSE when every
     /// scalar in it is a float, else INTEGER). None: in memory (larger, or not C-shaped). On AArch64, AAPCS64's
     /// (c_classes_a64)
     fn c_classes(&self, t: Ty) -> Option<Vec<Type>> {
-        let (size, _) = self.prog.size_align(t);
         if self.prog.target.is_aarch64() {
+            let (size, _) = self.prog.size_align(t);
             return self.c_classes_a64(t, size);
         }
-        if size > 16 {
-            return None;
-        }
-        let mut leaves = vec![];
-        self.c_leaves(t, 0, &mut leaves)?;
-        Some(
-            (0..size.div_ceil(8))
-                .map(|k| {
-                    let lv: Vec<_> = leaves.iter().filter(|l| l.0 / 8 == k).collect();
-                    if !lv.is_empty() && lv.iter().all(|l| l.1) {
-                        if lv.len() == 1 && lv[0].2 == 4 { types::F32 } else { types::F64 }
-                    } else {
-                        types::I64
-                    }
-                })
-                .collect(),
-        )
+        super::c_classes_x86(self.prog, t)
     }
 
     /// AAPCS64: a homogeneous floating-point aggregate (one to four floats of one type) goes in that many FP

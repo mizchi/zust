@@ -176,3 +176,104 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+/// C calls back the program's `extern "C"` fns that take C structs by value: in registers, in memory, past the
+/// registers (bindgen's `visit_children::<Visitor>` given to clang's `clang_visitChildren`); and the program calls
+/// them too, directly and through a pointer
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn c_calls_back_extern_c_fns_taking_structs_by_value() {
+    let dir = directory("callback");
+    std::fs::write(dir.join("cb.c"), r#"#include <stdint.h>
+typedef struct { int kind; int xdata; const void *data[3]; } Cursor;
+typedef struct { double a, b; } Pair;
+typedef struct { int64_t a; double b; } Mixed;
+typedef struct { float x, y, z; } F3;
+typedef struct { int64_t a, b; } Two;
+typedef int (*Visitor)(Cursor c, Cursor parent, void *data);
+int visit(int n, Visitor v, void *data) {
+  int r = 0;
+  for (int i = 0; i < n; i++) {
+    Cursor c = { i, i * 2, { 0, 0, (void*)(intptr_t)(i * 3) } };
+    Cursor p = { 100 + i, 7, { (void*)5, 0, 0 } };
+    r = r * 10 + v(c, p, data);
+  }
+  return r;
+}
+double regs(double (*f)(Pair, Mixed, F3, int), int k) {
+  Pair p = { 1.5, 2.25 }; Mixed m = { 40, 0.5 }; F3 t = { 1.0f, 2.0f, 4.0f };
+  return f(p, m, t, k);
+}
+int64_t spill(int64_t (*f)(int64_t, int64_t, int64_t, int64_t, int64_t, Two, int64_t, Cursor, double, int64_t)) {
+  Two t = { 6, 7 }; Cursor c = { 9, 1, { 0, 0, (void*)10 } };
+  return f(1, 2, 3, 4, 5, t, 8, c, 0.25, 11);
+}
+double floats(double (*f)(double, double, double, double, double, double, double, Pair, double, float)) {
+  Pair p = { 100, 1000 };
+  return f(1, 2, 3, 4, 5, 6, 7, p, 0.5, 0.25f);
+}
+"#).unwrap();
+    let object = dir.join("cb.o");
+    let compile = Command::new("cc").arg("-c").arg(dir.join("cb.c")).arg("-o").arg(&object).output().unwrap();
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    let archive = Command::new("ar").arg("rcs").arg(dir.join("libcb.a")).arg(&object).output().unwrap();
+    assert!(archive.status.success(), "{}", String::from_utf8_lossy(&archive.stderr));
+    let src = dir.join("cb.rs");
+    std::fs::write(&src, r#"use std::os::raw::{c_int, c_void};
+#[repr(C)] #[derive(Copy, Clone)] pub struct Cursor { kind: c_int, xdata: c_int, data: [*const c_void; 3] }
+#[repr(C)] #[derive(Copy, Clone)] pub struct Pair { a: f64, b: f64 }
+#[repr(C)] #[derive(Copy, Clone)] pub struct Mixed { a: i64, b: f64 }
+#[repr(C)] #[derive(Copy, Clone)] pub struct F3 { x: f32, y: f32, z: f32 }
+#[repr(C)] #[derive(Copy, Clone)] pub struct Two { a: i64, b: i64 }
+#[link(name = "cb")]
+unsafe extern "C" {
+    fn visit(n: c_int, v: extern "C" fn(Cursor, Cursor, *mut c_void) -> c_int, data: *mut c_void) -> c_int;
+    fn regs(f: extern "C" fn(Pair, Mixed, F3, c_int) -> f64, k: c_int) -> f64;
+    fn spill(f: extern "C" fn(i64, i64, i64, i64, i64, Two, i64, Cursor, f64, i64) -> i64) -> i64;
+    fn floats(f: extern "C" fn(f64, f64, f64, f64, f64, f64, f64, Pair, f64, f32) -> f64) -> f64;
+}
+extern "C" fn visit_children<V: FnMut(Cursor) -> c_int>(cur: Cursor, parent: Cursor, data: *mut c_void) -> c_int {
+    let f: &mut V = unsafe { &mut *(data as *mut V) };
+    f(cur) + (parent.kind - 100 - cur.kind) + (parent.data[0] as usize as c_int - 5)
+}
+extern "C" fn on_regs(p: Pair, m: Mixed, t: F3, k: c_int) -> f64 {
+    p.a + p.b * 10.0 + m.a as f64 * 100.0 + m.b * 1000.0 + (t.x + t.y * 2.0 + t.z * 4.0) as f64 * 10000.0 + k as f64
+}
+extern "C" fn on_spill(a: i64, b: i64, c: i64, d: i64, e: i64, t: Two, f: i64, cu: Cursor, g: f64, h: i64) -> i64 {
+    a + b * 2 + c * 3 + d * 4 + e * 5 + t.a * 6 + t.b * 7 + f * 8 + cu.kind as i64 * 9 + cu.data[2] as usize as i64 * 10 + (g * 100.0) as i64 + h * 1000
+}
+extern "C" fn on_floats(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, p: Pair, h: f64, i: f32) -> f64 {
+    a + b * 2.0 + c * 3.0 + d * 4.0 + e * 5.0 + f * 6.0 + g * 7.0 + p.a + p.b + h * 10000.0 + i as f64 * 100000.0
+}
+fn walk<V: FnMut(Cursor) -> c_int>(n: c_int, mut visitor: V) -> c_int {
+    let data = &raw mut visitor;
+    unsafe { visit(n, visit_children::<V>, data.cast()) }
+}
+fn main() {
+    let mut seen = vec![];
+    let r = walk(3, |c| { seen.push((c.kind, c.xdata, c.data[2] as usize)); c.kind + 1 });
+    println!("{} {:?}", r, seen);
+    println!("{}", unsafe { regs(on_regs, 3) });
+    println!("{}", unsafe { spill(on_spill) });
+    println!("{}", unsafe { floats(on_floats) });
+    // (called from Rust too: directly and through a pointer)
+    let t = Two { a: 6, b: 7 };
+    let cu = Cursor { kind: 9, xdata: 1, data: [std::ptr::null(), std::ptr::null(), 10 as *const c_void] };
+    println!("{}", on_spill(1, 2, 3, 4, 5, t, 8, cu, 0.25, 11));
+    let p: extern "C" fn(Pair, Mixed, F3, c_int) -> f64 = on_regs;
+    println!("{}", p(Pair { a: 1.5, b: 2.25 }, Mixed { a: 40, b: 0.5 }, F3 { x: 1.0, y: 2.0, z: 4.0 }, 3));
+    println!("{}", on_floats(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, Pair { a: 100.0, b: 1000.0 }, 0.5, 0.25));
+}
+"#).unwrap();
+    for flags in [&[][..], &["-O"][..]] {
+        let exe = dir.join("cb");
+        let result = Command::new(ZUSTC).args(["--edition=2024", "--no-cache", "-L"]).arg(&dir).args(flags).arg(&src).arg("-o").arg(&exe)
+            .output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let run = Command::new(&exe).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "123 [(0, 0, 0), (1, 2, 3), (2, 4, 6)]\n214527\n11410\n31240\n11410\n214527\n31240\n", "{flags:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
