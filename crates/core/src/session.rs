@@ -3745,6 +3745,12 @@ impl Session {
         // source as written)
         let attrs_deny = has_attrs && attr_denies(own_src0);
         let mut scoped_dead_code = false;
+        if standalone && own_lines == 0 && (self.edition() >= 2024 || attrs_deny)
+            && memchr::memmem::find(own_src0.as_bytes(), b"static").is_some()
+            && let Some(e) = expr_lints::static_references(&src, src0, &items[..user_src], &marks, self.edition())
+        {
+            return Err(e);
+        }
         if attrs_deny {
             let ol = own_lines;
             let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };

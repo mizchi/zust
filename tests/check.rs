@@ -13143,3 +13143,48 @@ fn macro_template_diagnostics_use_the_selected_arm_and_opaque_fragment_kind() {
         assert!(errors.is_empty(), "{source}\n{errors:?}");
     }
 }
+
+#[test]
+fn item_style_and_static_borrow_lints_respect_scope_and_edition() {
+    let check = |src: &str, edition| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
+    for (src, expected) in [
+        ("#![deny(nonstandard_style)]\nmod Upper {} fn main() {}", "snake case"),
+        ("#![deny(non_upper_case_globals)]\nstruct Array<const size: usize>; fn main() {}", "upper case"),
+        ("#![deny(non_shorthand_field_patterns)] struct S { x: u8 }\nfn f(s: S) { let S { x: ref x } = s; } fn main() {}", "redundant"),
+        ("static mut X: u32 = 0;\nfn main() { unsafe { let _ = &X; } }", "shared reference"),
+        ("static mut X: u32 = 0;\nfn main() { unsafe { let _ = &mut X; } }", "mutable reference"),
+    ] {
+        let ds = check(src, 2024);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    for (src, edition) in [
+        ("#![deny(nonstandard_style)] #[allow(non_snake_case)] mod Upper {} fn main() {}", 2024),
+        ("#![deny(non_shorthand_field_patterns)] struct S { x: u8 } fn main() { let x = 0; let S { x: y } = S { x: x }; }", 2024),
+        ("static mut X: u32 = 0; fn main() { unsafe { let _ = &X; } }", 2021),
+        ("static mut X: u32 = 0; #[allow(static_mut_refs)] fn main() { unsafe { let _ = &X; } }", 2024),
+        ("static mut X: u32 = 0; fn main() { let _ = &raw mut X; }", 2024),
+    ] {
+        let ds = check(src, edition);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn public_copy_suggestions_and_cfg_expectations() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    for (src, expected) in [
+        ("#![deny(missing_copy_implementations)]\nmod m { pub struct Pair(i32, bool); } pub fn f(p: m::Pair) {} fn main() {}", "could implement"),
+        ("#[expect(unused(unused_mut))]\n#[cfg(any())] fn f() {} fn main() {}", "malformed lint"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    for src in [
+        "#![deny(missing_copy_implementations)] mod m { pub struct Private; } fn main() {}",
+        "#![deny(missing_copy_implementations)] #[derive(Clone, Copy)] pub struct S(u8); fn main() {}",
+        "#![deny(missing_copy_implementations)] pub struct Handle(*mut ()); fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
