@@ -6295,6 +6295,9 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             {
                 root -= 3;
             }
+            if root < k && matches!(tok(root), b"super" | b"crate" | b"self") {
+                return true;
+            }
             if root < k && matches!(tok(root), b"std" | b"core" | b"alloc")
                 && !nested_names.iter().any(|(name, _, ns)| *ns != HOIST_NS_VALUE && name == tok(root))
             {
@@ -6402,6 +6405,13 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         // (a local's tokens keep the name, but for a type's use, `let _: n = n {};`: a `let` shadows no type. Not
         // `n <`, which is a comparison of the local, `if n < 3`, unless an annotation's, `x: n<u8>`)
         at.retain(|&(k, ri)| {
+            // In `<X as Trait>::ITEM`, X belongs to the type namespace.
+            // A nested function of that name cannot shadow the type.
+            if rename_ns[ri] == HOIST_NS_VALUE && k > 0 && is_sym(k - 1, b"<")
+                && k + 1 < toks.len() && tok(k + 1) == b"as"
+            {
+                return false;
+            }
             if owner_names.is_some() || lifted_anons.contains(&renames[ri].0) {
                 return match scoped_bindings[k] {
                     NS_ANY => false,
