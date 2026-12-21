@@ -614,3 +614,72 @@ fn reference_impl_header_invalidates_its_callers() {
     assert_eq!(run(&ab, false, true), run(&ab, false, false));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn generic_body_cache_keeps_distinct_instantiations() {
+    let dir = std::env::temp_dir().join(format!("generic_body_keys_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("p");
+    let cache = dir.join("p.cache");
+    let build = |extra: u32, expected: &[u8]| {
+        let src = format!(r#"
+            fn size<T>() -> usize {{ std::mem::size_of::<T>() + {extra} }}
+            fn main() {{ println!("{{}} {{}} {{}}", size::<u8>(), size::<u64>(), size::<[u8; 3]>()); }}
+        "#);
+        let mut session = Session::new(Options { jobs: 1, ..Default::default() });
+        session.load_cache(&cache);
+        let result = session.build(&src, &out).unwrap();
+        session.save_cache(&cache).unwrap();
+        let run = std::process::Command::new(&out).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(run.stdout, expected);
+        result
+    };
+    build(0, b"1 8 3\n");
+    assert_eq!(build(0, b"1 8 3\n").fns_compiled, 0);
+    assert!(build(1, b"2 9 4\n").fns_compiled >= 3);
+    assert_eq!(build(1, b"2 9 4\n").fns_compiled, 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn write_cache_observes_lexical_trait_imports() {
+    let src = |import: &str| format!(r#"
+        {import}
+        fn render() {{ let mut s = String::new(); let _ = write!(s, "hi"); }}
+        fn main() {{ render(); }}
+    "#);
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Default::default() });
+    let valid = src("use std::fmt::Write;");
+    assert!(s.check(&valid).is_empty());
+    assert!(s.check(&valid).is_empty());
+    for wrong in ["use std::io::Write;", "mod other { use std::fmt::Write; }", ""] {
+        let ds = s.check(&src(wrong));
+        assert!(ds.iter().any(|d| d.msg.contains("write_fmt") || d.msg.contains("cannot write")), "{wrong}: {ds:?}");
+        assert!(s.check(&valid).is_empty());
+    }
+}
+
+#[test]
+fn indexed_references_agree_with_direct_lookup() {
+    let src = r#"
+        struct Counter { n: usize }
+        type Alias = Counter;
+        impl Counter {
+            const LIMIT: usize = 3;
+            fn count(&self) -> usize { self.n }
+        }
+        const LIMIT: usize = 5;
+        fn count(c: Alias) -> usize {
+            let mut result = c.count();
+            for n in 0..Counter::LIMIT { result += n; }
+            result + LIMIT
+        }
+        fn main() { let _ = count(Counter { n: 2 }); }
+    "#;
+    let a = Session::new(Options { jobs: 1, ..Default::default() }).analyze(src).unwrap();
+    let index = a.prog.ref_index();
+    for item in &a.items {
+        assert_eq!(index.lookup(&a.src, item), a.prog.refs_in(&a.src, item, None), "line {}", item.line);
+    }
+}

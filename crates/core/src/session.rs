@@ -4981,11 +4981,28 @@ impl Session {
         // (the program's `use` declarations, found once for the scans below)
         let decls = std::cell::OnceCell::new();
         let decls = || -> &[(usize, usize)] { decls.get_or_init(|| use_decls(&src, &items[..user])) };
+        prog.fmt_write_scopes.clear();
         if memchr::memmem::find_iter(src0.as_bytes(), b"write").any(|at| {
             let tail = &src0[at+5..];
             tail.strip_prefix("ln").unwrap_or(tail).trim_start().starts_with('!')
         }) {
-            prog.fmt_write_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "fmt write scopes", lexer::fmt_write_scopes);
+            // A name such as Write outside a use tree (for example an
+            // enum variant) cannot import a trait. If a comment could
+            // contain the terminator, leave the decision to the lexer.
+            let may_import = memchr::memmem::find_iter(src0.as_bytes(), b"use").any(|i| {
+                if i > 0 && (src0.as_bytes()[i-1].is_ascii_alphanumeric() || src0.as_bytes()[i-1] == b'_') { return false; }
+                let tail = &src0[i + 3..];
+                let Some(end) = memchr::memchr(b';', tail.as_bytes()) else { return false };
+                let tree = &tail[..end];
+                memchr::memchr2(b'*', b'/', tree.as_bytes()).is_some() || tree.contains("Write") || tree.contains("__FWr")
+            });
+            if may_import {
+                prog.fmt_write_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "fmt write scopes", lexer::fmt_write_scopes);
+            }
+            if prog.fmt_write_scopes.iter().all(|s| s.2 == 0) {
+                prog.fmt_write_scopes.clear();
+                prog.fmt_write_scopes.push(((1, 0), (u32::MAX, u32::MAX), 0));
+            }
         }
         let has_user_text = |needle: &[u8]| memchr::memmem::find(&src.as_bytes()[..user_end], needle).is_some();
         if has_user_text(b".fmt") {
@@ -6072,7 +6089,7 @@ impl Session {
         let mut srefs: Vec<Vec<u32>> = Vec::with_capacity(prog.item_of.len());
         let mut crefs: Vec<Vec<u32>> = Vec::with_capacity(prog.item_of.len());
         // (built at the first item no memo has)
-        let names: std::cell::OnceCell<FxSet<&str>> = std::cell::OnceCell::new();
+        let names = std::cell::OnceCell::new();
         // (keep_for_edits: the refs of an item of the same hash, read in a program of the same name tables, are the
         // same: an item's hash is of its tokens, identifiers and all. zago's check and build keep them so in the
         // crate's cache, by the tables' fingerprint: the next one after an edit of fn bodies reads them back)
@@ -6103,14 +6120,14 @@ impl Session {
                         None => {
                             let r = match m.take(&it.hash) {
                                 Some(r) => {
-                                    if verify && r != prog.refs_in(&src, it, Some(names.get_or_init(|| prog.ref_names()))) {
+                                    if verify && r != prog.refs_in(&src, it, None) {
                                         panic!("internal: the kept refs of an item differ from its own: {}", &src[it.start..it.end.min(it.start + 200)]);
                                     }
                                     r
                                 }
                                 None => {
                                     missed += 1;
-                                    prog.refs_in(&src, it, Some(names.get_or_init(|| prog.ref_names())))
+                                    names.get_or_init(|| prog.ref_index()).lookup(&src, it)
                                 }
                             };
                             first_of.insert(it.hash, refs.len() as u32);
@@ -6118,9 +6135,13 @@ impl Session {
                         }
                     }
                 }
-                (Some(ii), None) => prog.refs_in(&src, &items[*ii as usize], Some(names.get_or_init(|| prog.ref_names()))),
+                (Some(ii), None) => names.get_or_init(|| prog.ref_index()).lookup(&src, &items[*ii as usize]),
                 (None, _) => Default::default(),
             };
+            if verify && let Some(ii) = ii {
+                let direct = prog.refs_in(&src, &items[*ii as usize], None);
+                assert_eq!((&f, &st, &c), (&direct.0, &direct.1, &direct.2), "indexed references for item {ii}");
+            }
             refs.push(f);
             srefs.push(st);
             crefs.push(c);
@@ -21991,7 +22012,23 @@ impl Session {
             if !a.prog.fmt_write_scopes.is_empty() && item < pf
                 && a.src[a.items[item].start..a.items[item].end].contains("write")
             {
-                h.add(&a.prog.fmt_write_scopes);
+                // Like item_trait_scope_key, retain only the visibility
+                // within the body, relative to it. Edits above a dependency
+                // can shift the entire module without changing any import.
+                let it = &a.items[item];
+                let first = it.line as u32;
+                let base = first.saturating_sub(1);
+                let last = first + memchr::memchr_iter(b'\n', &a.src.as_bytes()[it.start..it.end]).count() as u32;
+                if crate::prep::hoisted_at(&a.prog.trait_import_hoists, it.line).is_some() {
+                    h.add(&a.prog.fmt_write_scopes);
+                } else {
+                    for &(lo, hi, visible) in &a.prog.fmt_write_scopes {
+                        if hi.0 < base || lo.0 > last { continue; }
+                        let lo = if lo.0 < base { (0, 0) } else { (lo.0 - base + 1, lo.1) };
+                        let hi = if hi.0 > last { (last - base + 2, 0) } else { (hi.0 - base + 1, hi.1) };
+                        h.add(&(lo, hi, visible));
+                    }
+                }
             }
             if blanket_scopes && item < pf && a.items[item].idents.iter().any(|&(start, end)| {
                 a.prog.has_scoped_blanket_method(&a.src[start as usize..end as usize])
@@ -22333,7 +22370,7 @@ impl Session {
                             }
                         }
                     }
-                    if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes {
+                    if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.fmt_write_scopes.is_empty() {
                         hash_lexical_imports(ri as usize, h);
                     }
                     // (and the macro spans of the inlined body, and of the user fns inlined into it in turn: its parse
@@ -22351,14 +22388,14 @@ impl Session {
                     }
                     // (and the traits in scope there, which the inlined body's method calls resolve with; and those of
                     // the user fns inlined into it in turn, inlining going two deep)
-                    if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
+                    if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() || !a.prog.fmt_write_scopes.is_empty() {
                         if let Some(vis) = a.prog.traits_at_item(ri) {
                             h.add(&vis.join(","));
                         }
                         for r2 in a.ref_fns(r as usize) {
                             if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
                                 hash_variant_imports(r2 as usize, h);
-                                if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes {
+                                if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.fmt_write_scopes.is_empty() {
                                     hash_lexical_imports(ri2 as usize, h);
                                 }
                                 if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri2 as usize) {
@@ -22456,29 +22493,21 @@ impl Session {
         any.then_some(k)
     }
 
-    /// 関数かインスタンスのキー (インスタンスは元の関数のキー + 型引数)
-    fn key_of(&self, a: &Analysis, insts: &Mutex<Insts>, id: u32) -> Key {
-        self.key_of_for(a, insts, id, None).0
-    }
-
-    /// Return both build and check keys when a check supplies its body memo.
-    fn key_of_for(&self, a: &Analysis, insts: &Mutex<Insts>, id: u32, checked: Option<&mut FxMap<(usize, bool), (Key, Key)>>) -> (Key, Key) {
+    /// Share the prefix for instances of the same body with the same
+    /// visible dependency set. The memo belongs to one build or check.
+    /// A closure or an open dependency set (None) differs from an empty
+    /// closed set. Instance arguments and calling mode are hashed below.
+    fn key_of_for(
+        &self, a: &Analysis, insts: &Mutex<Insts>, id: u32, check: bool,
+        memo: &mut FxMap<(usize, Option<Vec<bool>>), (Key, Key)>,
+    ) -> (Key, Key) {
         let g = insts.lock().unwrap();
         let body = g.body_of(id) as usize;
         let closed = a.closed_univ(&*g, id);
-        // In a single crate, the universe is either absent or empty.
-        // Instances of one body share the two prefix keys in each case.
-        // Keep this memo local to one check and hash every instance's
-        // own type arguments below.
-        let (k, kc) = if let Some(memo) = checked {
-            let keys = || self.fn_key_r(a, body, closed.as_deref(), true);
-            if a.dep_ranges.is_empty() && g.get(id).is_some() {
-                *memo.entry((body, closed.is_some())).or_insert_with(keys)
-            } else {
-                keys()
-            }
+        let (k, kc) = if g.get(id).is_some() {
+            *memo.entry((body, closed)).or_insert_with_key(|(_, deps)| self.fn_key_r(a, body, deps.as_deref(), check))
         } else {
-            self.fn_key_r(a, body, closed.as_deref(), false)
+            self.fn_key_r(a, body, closed.as_deref(), check)
         };
         match g.get(id) {
             None => (k, kc),
@@ -27771,7 +27800,7 @@ impl Session {
         // 要求していたインスタンスは名前で辿り、本体が変わったものだけを要求し直す
         let memo_fp = if a.prog.deny_unused_alloc.is_empty() && a.prog.capture_migration_lints.is_empty() && a.prog.range_gap_lints.is_empty() && a.prog.range_overlap_lints.is_empty()
             && a.prog.unused_drop_lints.is_empty() && a.prog.positional_format_lints.is_empty() && a.prog.const_transmute_lints.is_empty() && a.trait_import_scope_key.is_none()
-            && a.os_string_ext_scope_key.is_none() && a.must_use_key.is_none()
+            && a.os_string_ext_scope_key.is_none() && a.must_use_key.is_none() && a.prog.fmt_write_scopes.is_empty()
         {
             a.iface_fp
         } else {
@@ -27785,6 +27814,7 @@ impl Session {
             h.add(&a.prog.positional_format_lints);
             h.add(&a.prog.capture_migration_lints);
             h.add(&a.trait_import_scope_key);
+            h.add(&a.prog.fmt_write_scopes);
             h.add(&a.os_string_ext_scope_key);
             h.add(&a.must_use_key);
             h.finish() as u64
@@ -27879,7 +27909,7 @@ impl Session {
                             }
                         }
                     }
-                    let (k, kc) = self.key_of_for(&a, &insts, id, Some(&mut checked_keys));
+                    let (k, kc) = self.key_of_for(&a, &insts, id, true, &mut checked_keys);
                     let kc = kc ^ CHECK_SALT;
                     n_keys += 1;
                     // (キャッシュにあれば検査済み: 読み戻すと要求していたインスタンスも要求し直す)
