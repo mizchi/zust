@@ -2161,6 +2161,7 @@ impl Session {
                     || error.contains("unexpected generic arguments in path") || error.contains("trailing semicolon in macro") || error.contains("meta-variable `")
                     || error.contains("expected expression, found") || error.contains("metavariable after")
                     || error.contains("macro fragment here") || error.contains("still repeating at this depth")
+                    || error.contains("macro expansion ignores") || error.contains("no rules expected")
                     || error.contains("metavariable in item context") || error.contains("attribute side-steps")
                     || error.contains("macro-expanded `extern crate`") || error.contains("defined multiple times"))
             {
@@ -23127,6 +23128,12 @@ impl Session {
     #[inline(never)]
     pub(crate) fn analysis_error_location(&self, src: &str, e: String) -> String {
         let e = self.unhoist_analysis_err(src, e);
+        if e.contains("is interpreted as a start of generic arguments") && src.contains("macro_rules!") {
+            let d = Diagnostic::parse(&e);
+            if let Some((l, c)) = macro_body_at(src, d.line, d.col, "<", self.edition()) {
+                return format!("{l}:{c}: {}", d.msg);
+            }
+        }
         if e.contains("found `") && src.contains("macro_rules!") {
             let d = Diagnostic::parse(&e);
             let found = d.msg.strip_prefix("expected ").and_then(|m| m.rsplit_once("found `")).and_then(|(_, r)| r.split_once('`'));
