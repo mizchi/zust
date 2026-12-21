@@ -1288,6 +1288,7 @@ pub(crate) fn without_opaque_markers(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 enum PathCheck {
+    Pattern(String),
     Generic(String),
     Type(String, proc_macro2::Span),
     Template(String, proc_macro2::Span, &'static str),
@@ -1354,6 +1355,20 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
             Bind::Many(children) => children.iter().any(present),
         }
     }
+    // An opaque expression in a pattern retains its expression grammar.
+    // Rust lowers literal expressions (including negative ones) directly.
+    fn invalid_pattern(bind: &Bind) -> Option<proc_macro2::Span> {
+        let tokens = match bind {
+            Bind::One(ts, ..) => ts.as_slice(),
+            Bind::Many(children) => return children.iter().find_map(invalid_pattern),
+        };
+        match tokens {
+            [TokenTree::Literal(_)] => None,
+            [TokenTree::Ident(id)] if id == "true" || id == "false" => None,
+            [TokenTree::Punct(p), TokenTree::Literal(_)] if p.as_char() == '-' => None,
+            _ => Some(tokens.first()?.span()),
+        }
+    }
     // A type fragment can stand for a path (`#[default]` from
     // `$attr:ty`), but never and reference types cannot name one.
     fn non_path_type(bind: &Bind) -> bool {
@@ -1405,6 +1420,12 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
                             checks.push(PathCheck::Template(n.clone(), *span, msg));
                         }
                     }
+                    let binding = i > 0 && word(i - 1, "let") && punct(i + 1, '=');
+                    let arm = (i == 0 || punct(i - 1, ',') || matches!(body.get(i - 1), Some(Pt::Group(Delimiter::Brace, ..))))
+                        && punct(i + 1, '=') && punct(i + 2, '>');
+                    if (binding || arm) && matches!(fragment(pat, n), Some("expr" | "expr_2021")) {
+                        checks.push(PathCheck::Pattern(n.clone()));
+                    }
                     let use_path = i > 0 && word(i - 1, "use");
                     let visibility = i == 1 && word(0, "in");
                     let attribute = attr && i == 0 || cfg_attrs && i > 0 && punct(i - 1, ',');
@@ -1441,6 +1462,7 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
         out
     });
     checks.iter().find_map(|check| match check {
+        PathCheck::Pattern(n) => invalid_pattern(binds.get(n)?).map(|span| (span, true, "arbitrary expressions aren't allowed in patterns")),
         PathCheck::Generic(n) => generic(binds.get(n)?).map(|span| (span, true, "unexpected generic arguments in path")),
         PathCheck::Type(name, span) => non_path_type(binds.get(name)?).then_some((*span, false, "expected identifier, found metavariable")),
         PathCheck::Template(name, span, msg) => present(binds.get(name)?).then_some((*span, false, *msg)),
@@ -1585,7 +1607,7 @@ fn take_frag(toks: &[TokenTree], kind: &str, stop: Option<&Stop>, edition: u16) 
             if matches!(kind, "expr" | "expr_2021") {
                 // Leading inline consts are expression fragments in edition 2024.
                 let legacy_expr = kind == "expr_2021" || edition < 2024;
-                if !expr_may_begin(toks) || (legacy_expr && word_at(toks, 0, "const")) {
+                if word_at(toks, 0, "let") || !expr_may_begin(toks) || (legacy_expr && word_at(toks, 0, "const")) {
                     return None;
                 }
             }
@@ -6260,7 +6282,9 @@ fn expand_joined(
                             });
                             if !binds.is_empty() && let Some((span, input, msg)) = restricted_path(r, &binds) {
                                 let location = span_start(span).and_then(|at| {
-                                    if input { input_location(at) } else { template_location(at) }
+                                    if input {
+                                        input_location(at).or_else(|| LineIndex::new(&text).at(args_start + at))
+                                    } else { template_location(at) }
                                 });
                                 let (line, col) = location.unwrap_or_else(|| {
                                     let (l, c) = pos();

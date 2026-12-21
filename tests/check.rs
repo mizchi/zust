@@ -13551,3 +13551,54 @@ fn main() {}
 "#);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn expression_fragments_in_patterns_keep_input_spans_and_allow_guards() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    for (src, line, msg) in [
+        ("macro_rules! p { ($e:expr) => { if let $e = Some(1) {} } }\nfn main() { p!(Some(2)); }", 2, "arbitrary expressions"),
+        ("macro_rules! p { ($($e:expr),*) => { match 3 { $($e => {},)* _ => {} } } }\nfn main() { p!(1,\n 2 + 3); }", 3, "arbitrary expressions"),
+        ("fn main() { match 1 { x if x == 1 {\nself.f();\n} } }", 2, "expected identifier"),
+        ("struct S;\nimpl S {\ndefault do\n} fn main() {}", 3, "not followed by an item"),
+        ("impl ! {}\nimpl Tr S {} fn main() {}", 2, "missing `for`"),
+        ("impl ! {} fn main() {}", 1, "E0390"),
+    ] {
+        let errors = check(src);
+        assert!(errors.iter().any(|e| e.line == line && e.msg.contains(msg)), "{src}: {errors:?}");
+    }
+    let errors = check("macro_rules! g { ($p:pat if $e:expr) => { match 2 { $p if $e => {}, _ => {} } } } fn main() { g!(x if x > 1); }");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn recursive_box_assignments_point_to_unification() {
+    for src in [
+        "fn main(){let x;\nx = Box::new(x);}",
+        "fn main(){let x; let y;\ny = x;\nx = Box::new(y);}",
+        "fn main(){let mut x; loop {\nx = Box::new(x); }}",
+    ] {
+        let ds = Session::new(Options::default()).check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("overflow assigning")), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn auto_object_sets_and_blanket_conversions_check_for_overlap() {
+    let check = |src: &str| Session::new(Options::default()).check(src);
+    for src in [
+        "trait X {} impl X for dyn Sync + Send {} impl X for dyn Send + Sync {} fn main() {}",
+        "trait X {} impl X for dyn Unpin {} impl X for dyn Unpin + Unpin {} fn main() {}",
+        "struct S; impl From<()> for S { fn from(_: ()) -> Self { S } } impl<I: Iterator> From<I> for S { fn from(_: I) -> Self { S } } fn main() {}",
+        "struct Wrapper<T>(T); impl<T> Into<T> for Wrapper<T> { fn into(self) -> T { self.0 } } fn main() {}",
+    ] {
+        let errors = check(src);
+        assert!(errors.iter().any(|d| d.msg.contains("E0119")), "{src}: {errors:?}");
+    }
+    for src in [
+        "trait X {} impl X for dyn Sync {} impl X for dyn Send + Sync {} impl X for dyn Send + Unpin {} impl X for dyn Send {} fn main() {}",
+        "trait Local {} struct S; impl From<()> for S { fn from(_: ()) -> Self { S } } impl<I: Local> From<I> for S { fn from(_: I) -> Self { S } } fn main() {}",
+    ] {
+        let errors = check(src);
+        assert!(errors.is_empty(), "{src}: {errors:?}");
+    }
+}

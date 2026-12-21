@@ -317,11 +317,13 @@ fn auto_dyn(t: &PTy) -> Option<String> {
             _ => return None,
         }
     }
-    let first = autos.first()?.clone();
-    if autos.iter().any(|a| a == "Send") && autos.iter().any(|a| a == "Sync") {
-        return Some("Send + Sync".to_string());
-    }
-    Some(first)
+    // Auto traits form a set. Keep all of them for coherence, preserving
+    // the trailing Send / Sync order consumed by dyn_autos.
+    if autos.is_empty() { return None; }
+    autos.sort_unstable_by_key(|s| match s.as_str() {
+        "RefUnwindSafe" => 0, "Unpin" => 1, "UnwindSafe" => 2, "Send" => 3, _ => 4,
+    });
+    Some(autos.join(" + "))
 }
 
 pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
