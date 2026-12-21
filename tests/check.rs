@@ -13452,3 +13452,34 @@ fn macro_syntax_diagnostics_keep_pattern_and_rule_locations() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn ambiguous_conversions_and_pointer_method_receivers() {
+    let check = |edition, src: &str| Session::new(Options { jobs: 1, edition, ..Options::default() }).check(src);
+    for src in [
+        "fn main() { let x: u8 = 1; let _: u32 = 4u32 + x.into(); }",
+        "fn main() { let v = vec![1u8]; let _: Option<&u8> = v.get(0u32 as _); }",
+        "fn main() { let v: std::collections::HashMap<String, i32> = std::collections::HashMap::new(); let _ = v.get(&\"k\".into()); }",
+        "fn main() { panic!(std::default::Default::default()); }",
+    ] {
+        let ds = check(2018, src);
+        assert!(ds.iter().any(|d| d.msg.contains("type annotations needed")), "{src}: {ds:?}");
+    }
+    let ds = check(2021, "const INVALID: char = 0x100 as char; fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("only `u8`")), "{ds:?}");
+    let ptr = "fn main() { let x = 1;\nlet p = &x as *const _;\nlet _ = p.is_null(); }";
+    assert!(check(2015, ptr).is_empty());
+    for (edition, line) in [(2015, 3), (2018, 2), (2021, 2)] {
+        let ds = check(edition, &format!("#[deny(warnings)] {ptr}"));
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains("type annotations needed")), "{edition}: {ds:?}");
+    }
+    for src in [
+        "fn main() { let x: u8 = 1; let y: u32 = x.into(); let _ = 4u32 + y; }",
+        "fn main() { let v = vec![0u8]; let _ = v.get(0u32 as usize); }",
+        "fn main() { let x = 1; let p: *const i32 = &x as *const _; let _ = p.is_null(); }",
+        "const C: char = 255 as char; fn main() {}",
+    ] {
+        let ds = check(2021, src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

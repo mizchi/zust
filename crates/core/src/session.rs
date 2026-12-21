@@ -27331,7 +27331,7 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
             errors.push(error);
             continue;
         }
-        if ["as_ptr", "as_mut_ptr", "offset", "read", "as *", ". len"].iter().any(|word| c.expr.contains(word))
+        if ["as_ptr", "as_mut_ptr", "offset", "read", "as *", "as char", ". len"].iter().any(|word| c.expr.contains(word))
             && let Some(error) = const_initializer_diagnostic(a, src, c, |expr| crate::const_pointer::invalid_access(&a.prog, expr))
         {
             if !errors.contains(&error) { errors.push(error); }
