@@ -1429,7 +1429,7 @@ pub struct Program {
     /// The source writes a lifetime in a path's generic arguments (regions::src_path_lts)
     pub path_lts: bool,
     /// `#![deny(unused_allocation)]`: `Box::new(x).m()` with m of `&self` on what the box holds is an error
-    pub deny_unused_alloc: bool,
+    pub deny_unused_alloc: Vec<LintScope>,
     /// `#![deny(unused_mut)]` (or `unused` / `warnings`), with no `allow` of it anywhere in the source: a `let mut`
     /// that nothing needs mutable is an error (the borrow check finds it)
     pub deny_unused_mut: bool,
@@ -3728,9 +3728,13 @@ impl Program {
     }
 
     pub fn denies_const_transmute_at(&self, position: (u32, u32)) -> bool {
+        Self::denied_at(&self.const_transmute_lints, position)
+    }
+
+    pub fn denied_at(scopes: &[LintScope], position: (u32, u32)) -> bool {
         let mut lint = None;
         let mut deny_warnings = false;
-        for &(start, end, level, names) in &self.const_transmute_lints {
+        for &(start, end, level, names) in scopes {
             if start <= position && position < end {
                 if names & 2 != 0 {
                     deny_warnings = level != 0;
@@ -4402,7 +4406,7 @@ impl Program {
             alias_editions: FxMap::default(),
             deny_bare_trait: deny_bare,
             path_lts: false,
-            deny_unused_alloc: false,
+            deny_unused_alloc: vec![],
             deny_unused_mut: false,
             allow_overflowing_literals,
             allow_arithmetic_overflow: false,
@@ -7628,7 +7632,12 @@ impl Program {
         // associated one is evaluated only where it is used)
         for c in p.consts.iter().filter(|c| c.stat.is_none() && (c.item as usize) < user && !c.name.contains("::")) {
             if p.uninhabited_const_storage(c.ty, 0) {
-                // (`const C: ! = panic!();`: the panic is what its evaluation reaches)
+                // Report the initializer's failure before checking its storage.
+                if let Ok(expr) = crate::parse::parse_expr(&c.expr)
+                    && let Some(error) = p.const_macro_failure(&expr, 0)
+                {
+                    return Err(format!("{}:1: {}", items[c.item as usize].line, unplaced(error)));
+                }
                 let why = if c.expr.trim_start().starts_with("panic") {
                     "evaluation panicked: explicit panic".to_string()
                 } else {

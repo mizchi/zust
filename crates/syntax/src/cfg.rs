@@ -175,6 +175,7 @@ fn blank(out: &mut [u8], a: usize, b: usize) {
 /// Attributes that must be written on the crate root using the inner syntax.
 pub const CRATE_ONLY_ATTRS: &[&str] = &[
     "crate_name", "crate_type", "recursion_limit", "type_length_limit", "windows_subsystem", "no_std", "no_main", "no_builtins",
+    "feature", "no_core", "compiler_builtins",
 ];
 
 /// Whether written or expanded text may contain an outer spelling of a crate-only attribute.

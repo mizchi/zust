@@ -4754,6 +4754,11 @@ fn crate_only_outer_attribute_lint() {
         let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
         s.check(src).first().map(|d| (d.line, d.msg.clone()))
     };
+    for (outer, name) in [("feature(rustc_attrs)", "feature"), ("no_core", "no_core"), ("compiler_builtins", "compiler_builtins")] {
+        let src = format!("#[deny(unused_attributes)]\n#[{outer}]\nfn f() {{}}\nfn main() {{ f(); }}");
+        assert_eq!(check(&src), Some((2, format!("crate-level attribute should be an inner attribute: add an exclamation mark: `#![{name}]`"))));
+        assert_eq!(check(&src.replace("deny(", "allow(")), None);
+    }
     let error = |line| Some((line, "crate-level attribute should be an inner attribute: add an exclamation mark: `#![crate_name]`".to_string()));
     assert_eq!(check("#![deny(unused)]\n#[crate_name = \"example\"]\nfn main() {}"), error(2));
     assert_eq!(check("#[deny(unused_attributes)]\n#[crate_name = \"example\"]\nfn main() {}"), error(2));
@@ -12720,5 +12725,52 @@ fn scoped_threads_keep_borrows_until_scope_exit() {
         let src = format!("fn main() {{ {body} }}");
         let diagnostics = Session::new(Options::default()).check(&src);
         assert!(diagnostics.iter().any(|d| d.msg.contains(message)), "{src}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn allocation_lint_uses_its_own_scope_and_method_mutability() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let source = r#"
+struct S(i32);
+impl S {
+    fn get(&self) -> i32 { self.0 }
+    fn change(&mut self) -> i32 { self.0 }
+}
+#[deny(unused)]
+#[allow(unused_variables)]
+fn main() { let _ = Box::new(S(1)).change(); }
+"#;
+    for (method, borrow) in [("change", "&mut"), ("get", "&")] {
+        let src = source.replace(".change()", &format!(".{method}()"));
+        let diagnostics = session.check(&src);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(&format!("unnecessary allocation, use `{borrow}` instead"))), "{diagnostics:?}");
+        for lint in ["unused_allocation", "unused"] {
+            let errors = session.check(&src.replace("allow(unused_variables)", &format!("allow({lint})")));
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+    let array = "#![deny(warnings)]\n#![allow(unused_variables)]\nfn main() { let _ = Box::new([1, 2]).len(); }";
+    assert!(session.check(array).iter().any(|d| d.msg.contains("unnecessary allocation")));
+}
+
+#[test]
+fn never_const_reports_initializer_failure() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (name, text) in [("todo", "not yet implemented"), ("panic", "explicit panic"), ("unimplemented", "not implemented")] {
+        let src = format!("const C: ! = {name}!();\nfn main() {{ let _x = C; }}");
+        let errors = session.check(&src);
+        assert!(errors.iter().any(|d| d.msg.contains(&format!("evaluation panicked: {text}"))), "{errors:?}");
+    }
+}
+
+#[test]
+fn stricter_impl_negative_cases() {
+    for src in [
+        "trait Tr<'a> { fn f(); } impl<'a, T> Tr<'a> for Vec<T> { fn f() where Self: 'a {} }",
+        "trait Any {} trait Tr { fn f<T: Any>(); } impl Tr for () { fn f<T: Any + 'static>() {} }",
+    ] {
+        let errors = Session::new(Options { jobs: 1, ..Options::default() }).check(&format!("{src}\nfn main() {{}}"));
+        assert!(errors.iter().any(|d| d.msg.contains("stricter requirements")), "{errors:?}");
     }
 }

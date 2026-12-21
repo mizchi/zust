@@ -10754,8 +10754,16 @@ impl Cx<'_> {
                 return self.expr(block, expected);
             }
             if let Some(e) = self.builtin_ufcs(q, p, first, &cargs[1..]) {
+                // The qualified trait argument selects the conversion before
+                // the enclosing expression can constrain the result (#2272).
+                let target = if let [.., tr, method] = p.segs.as_slice()
+                    && let [crate::parse::GArg::Ty(ty)] = tr.args.as_slice()
+                    && matches!((tr.name.as_str(), method.name.as_str()), ("AsRef", "as_ref") | ("AsMut", "as_mut") | ("Borrow", "borrow"))
+                {
+                    Some(Ty::Ref(tr.name == "AsMut", crate::types::intern(self.parse_ty(ty)?)))
+                } else { expected };
                 let e = self.keep_expr(e);
-                return self.expr(e, expected);
+                return self.expr(e, target);
             }
             if let Some(e) = self.dyn_ufcs(q, p, first, &cargs[1..])? {
                 return self.expr(e, expected);

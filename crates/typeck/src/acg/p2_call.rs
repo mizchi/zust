@@ -130,6 +130,11 @@ pub(crate) fn vec_of(es: &[Expr]) -> Expr {
 const OPAQUE: u8 = u8::MAX;
 
 impl Cx<'_> {
+    fn allocation_denied(&self, at: crate::parse::Pos) -> bool {
+        let (line, column) = self.origin.diagnostic_pos(at);
+        crate::program::Program::denied_at(&self.prog.deny_unused_alloc, (line, column.saturating_sub(1)))
+    }
+
     /// `recv.m(args)`: レシーバを自動 deref して struct を見つけ、
     /// メソッドの self 型に合わせて自動参照 (`&self` / `&mut self`) かコピー (`self`) で渡す
     /// A prelude iterator adapter that holds a `Copied` / `Cloned` iterator (`Filter<Copied<Iter<&str>>, F>`): what it
@@ -3227,7 +3232,7 @@ impl Cx<'_> {
             return err(msp.at, format!("no method named `{method}` found for type parameter `{name}` (E0599)"));
         }
         // (unused_allocation: `Box::new([1]).len()`, a `&self` method of the array / slice the box holds)
-        if self.prog.deny_unused_alloc && self.user_code && is_box_new(recv) {
+        if !self.prog.deny_unused_alloc.is_empty() && self.user_code && is_box_new(recv) && self.allocation_denied(msp.at) {
             if let Some(Ty::Box(Ty::Array(..) | Ty::Slice(_) | Ty::Str)) = receiver_type {
                 if matches!(method.as_str(), "len" | "is_empty" | "iter" | "first" | "last" | "get" | "contains" | "to_vec" | "starts_with" | "ends_with") {
                     return err(expr_start(recv), "unnecessary allocation, use `&` instead");
@@ -6355,10 +6360,11 @@ impl Cx<'_> {
         let mut recv_v = self.addr_plus(a, o);
         let st = Ty::Struct(sid);
         // (unused_allocation: `Box::new(s).m()` with `fn m(&self)` of S itself (not `self: &Box<Self>`))
-        if self.prog.deny_unused_alloc && self.user_code && recv_box.is_some() && derefs == 0 && is_box_new(recv) {
-            if let Some(Ty::Ref(_, Ty::Struct(ps))) = self.prog.sigs[id as usize].params.first() {
+        if !self.prog.deny_unused_alloc.is_empty() && self.user_code && recv_box.is_some() && derefs == 0 && is_box_new(recv) && self.allocation_denied(msp.at) {
+            if let Some(Ty::Ref(mutable, Ty::Struct(ps))) = self.prog.sigs[id as usize].params.first() {
                 if self.prog.base_of(*ps) == self.prog.base_of(sid) {
-                    return err(expr_start(recv), "unnecessary allocation, use `&` instead");
+                    let borrow = if *mutable { "&mut" } else { "&" };
+                    return err(expr_start(recv), format!("unnecessary allocation, use `{borrow}` instead"));
                 }
             }
         }
