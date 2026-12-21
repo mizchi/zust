@@ -3287,6 +3287,8 @@ impl Cx<'_> {
                 // (the Deref impl's, not an inherent `deref` of the type: deref_impl_method, deref_call)
                 if let Some(did) = self.deref_impl_method(sid, "deref") {
                     let target = match self.prog.sigs[did as usize].ret {
+                        // Since 2021 an array's own IntoIterator takes precedence over the slice borrow.
+                        Ty::Ref(_, Ty::Array(..)) if method == "into_iter" && self.edition() >= 2021 => None,
                         Ty::Ref(_, target @ (Ty::Array(..) | Ty::Slice(_) | Ty::Str)) => Some(*target),
                         _ if self.explicit_trait.is_none() => referenced_sequence(self),
                         _ => None,
@@ -3437,6 +3439,68 @@ impl Cx<'_> {
                     }
                     return self.expr(ne, expected);
                 }
+            }
+        }
+        if method == "into_iter" && margs.is_empty() && gargs.is_empty() {
+            let ty = box_receiver.or_else(|| self.peek(recv));
+            // Resolve I: IntoIterator on the generic receiver before
+            // applying the edition fallback for a concrete array or box.
+            let via_bound = matches!(ty, Some(Ty::Array(..) | Ty::Box(Ty::Slice(_))))
+                && !self.env.params.is_empty()
+                && matches!(self.gen_ty(recv, 0), Some(Ty::Param(i)) if self.prog.sigs[self.root as usize].generics.get(i as usize)
+                    .is_some_and(|(_, bounds)| bounds.iter().any(|b| b.split('<').next().unwrap_or(b).rsplit("::").next() == Some("IntoIterator")
+                        || self.prog.bound_implies(b, &["IntoIterator"], false, 0))));
+            let explicit = via_bound || self.explicit_trait.as_ref().is_some_and(|(_, tr)| tr.rsplit("::").next() == Some("IntoIterator"));
+            let target = match ty {
+                Some(Ty::Box(inner @ Ty::Box(_))) if !explicit => Some(*inner),
+                Some(Ty::Struct(sid)) if self.prog.method(sid, method).is_none() && !explicit => {
+                    self.deref_target(sid).filter(|t| matches!(t, Ty::Array(..) | Ty::Box(Ty::Slice(_))))
+                }
+                _ => None,
+            };
+            if let Some(target) = target {
+                let consumes = match target {
+                    Ty::Array(..) => self.edition() >= 2021,
+                    Ty::Box(Ty::Slice(_)) => self.edition() >= 2024,
+                    _ => false,
+                };
+                if consumes && matches!(ty, Some(Ty::Struct(_))) && !borrowck::is_copy(self.prog, target, 0) {
+                    return err(msp.at, "cannot move out of dereference (E0507)");
+                }
+                let deref = Expr::Unary("*".into(), recv.clone(), Default::default());
+                let next: &Expr = self.keep_expr(Expr::MethodCall(Box::new(paren(deref)), method.clone(), vec![], vec![], msp));
+                if let Expr::MethodCall(r, ..) = next {
+                    self.lets.insert(&**r as *const Expr as usize, target);
+                    self.lets.insert(strip_paren(r) as *const Expr as usize, target);
+                }
+                return self.expr(next, expected);
+            }
+            if let Some(Ty::Box(Ty::Array(element, len))) = ty
+                && self.prog.index.contains_key("__exr_box_array_into_iter")
+            {
+                let (v, boxed) = self.expr(recv, ty)?;
+                let Some(v) = v else { return Ok((None, boxed)) };
+                return self.call_named("__exr_box_array_into_iter", vec![**element, Ty::Array(intern(Ty::Unit), *len)], &[(v, boxed)], msp.at);
+            }
+            let borrow = match ty {
+                Some(Ty::Box(Ty::Slice(_))) if !explicit && self.edition() < 2024 => Some("iter"),
+                Some(Ty::Ref(m, Ty::Slice(_) | Ty::Array(..))) => Some(if m { "iter_mut" } else { "iter" }),
+                Some(Ty::Slice(_)) if !explicit => Some("iter"),
+                Some(Ty::Array(..)) if !explicit && self.edition() < 2021 && self.user_code => Some("iter"),
+                _ => None,
+            };
+            if let Some(borrow) = borrow {
+                let call: &Expr = self.keep_expr(mcall(paren((**recv).clone()), borrow, vec![]));
+                if let (Expr::MethodCall(r, ..), Some(ty)) = (call, ty) {
+                    self.lets.insert(&**r as *const Expr as usize, ty);
+                    self.lets.insert(strip_paren(r) as *const Expr as usize, ty);
+                }
+                return self.expr(call, expected);
+            }
+            if matches!(ty, Some(Ty::Box(Ty::Slice(_)))) && self.prog.index.contains_key("__exr_box_slice_into_vec") {
+                let into_vec = Expr::Call(Box::new(path_expr("__exr_box_slice_into_vec")), vec![(**recv).clone()]);
+                let call = self.keep_expr(mcall(into_vec, "into_iter", vec![]));
+                return self.expr(call, expected);
             }
         }
         if method == "into_vec" && margs.is_empty() && gargs.is_empty()

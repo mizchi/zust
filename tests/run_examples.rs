@@ -339,3 +339,42 @@ fn main() {
         assert!(run.status.success(), "{backend}: {}", String::from_utf8_lossy(&run.stderr));
     }
 }
+
+#[test]
+fn array_and_box_into_iter_edition_boundaries() {
+    let dir = private_dir("zust_into_iter_editions");
+    let source = dir.join("main.rs");
+    for edition in [2018, 2021, 2024] {
+        let array = if edition < 2021 { "&1" } else { "1" };
+        let slice = if edition < 2024 { "&5" } else { "5" };
+        std::fs::write(&source, format!(r#"
+fn owned<I: IntoIterator>(i: I) -> I::IntoIter {{ i.into_iter() }}
+fn main() {{
+    assert_eq!(owned([1, 2]).next(), Some(1));
+    let a = [1, 2];
+    let mut i = a.into_iter();
+    assert_eq!(i.next(), Some({array}));
+    let mut j = IntoIterator::into_iter(a);
+    assert_eq!(j.next(), Some(1));
+    let mut b = Box::new([3, 4]).into_iter();
+    assert_eq!(b.len(), 2);
+    assert_eq!(b.next(), Some(3));
+    assert_eq!(b.next_back(), Some(4));
+    assert_eq!(b.next(), None);
+    let s = vec![5, 6].into_boxed_slice();
+    let mut it = s.into_iter();
+    assert_eq!(it.next(), Some({slice}));
+    let mut k = IntoIterator::into_iter(vec![7, 8].into_boxed_slice());
+    assert_eq!(k.next(), Some(7));
+}}
+"#)).unwrap();
+        for backend in ["--backend=cranelift", "--backend=minclif"] {
+            let exe = dir.join("iter");
+            let built = std::process::Command::new(env!("CARGO_BIN_EXE_zustc"))
+                .args(["--no-cache", backend]).arg(format!("--edition={edition}")).arg(&source).arg("-o").arg(&exe).output().unwrap();
+            assert!(built.status.success(), "{edition} {backend} {}", String::from_utf8_lossy(&built.stderr));
+            let run = std::process::Command::new(&exe).output().unwrap();
+            assert!(run.status.success(), "{edition} {backend} {}", String::from_utf8_lossy(&run.stderr));
+        }
+    }
+}

@@ -13837,3 +13837,19 @@ fn written_signatures_and_panic_arguments_preserve_their_context() {
         assert!(errors.is_empty(), "{src} {errors:?}");
     }
 }
+
+#[test]
+fn boxed_slice_iterator_borrows_before_2024_but_ufcs_always_consumes() {
+    let check = |edition, body: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(body);
+    let borrowed = "fn main() { let b = vec![1,2].into_boxed_slice(); let _: std::slice::Iter<'_, i32> = b.into_iter(); }";
+    let owned = "fn main() { let b = Box::new([1,2]) as Box<[_]>; let _: std::vec::IntoIter<i32> = b.into_iter(); }";
+    let ufcs = "fn main() { let b = vec![1,2].into_boxed_slice(); let _: std::vec::IntoIter<i32> = IntoIterator::into_iter(b); }";
+    for (edition, src) in [(2021, borrowed), (2024, owned), (2021, ufcs), (2024, ufcs)] {
+        let errors = check(edition, src);
+        assert!(errors.is_empty(), "{edition} {src} {errors:?}");
+    }
+    for (edition, src) in [(2021, owned), (2024, borrowed)] {
+        let errors = check(edition, src);
+        assert!(errors.iter().any(|d| d.msg.contains("mismatched types")), "{edition} {errors:?}");
+    }
+}
