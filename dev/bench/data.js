@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797855286206,
+  "lastUpdate": 1797855296578,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -568874,6 +568874,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/8013e2c57dd1ea3513699dd184f26ad62e642be9"
         },
         "date": 1797853658046,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 93.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2238,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 94.04,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1705,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 89.21,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6589,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "4d9666cbed70f732c46a325f4200493415a46cf8",
+          "message": "Cache failed workspace checks and run image, ratatui and reqwest consumers (#2343)\n\n## Changes\n\n- Promote shared trait object casts and layout queries to static data. Track nonzero temporaries left in the frame when promotion fails. Preserve const parameters and inline const blocks when evaluating integers.\n- Resolve associated constructors through the enclosing impl and the arguments of named trait bounds. Infer tuple items from iterator equalities, including qualified projections.\n- Preserve raw identifiers across module collisions and raw format captures in dependency code. Resolve glob imports of modules before falling back to an external crate.\n- Expand braced file includes, using the source path in both fixture runners.\n- Infer array chunks borrowed from vectors, map borrowed arrays, and clone the item of a repeat iterator at its own type.\n- Evaluate associated arrays and generic vtables with their initializer's type arguments. Fast-path ordinary punctuation in the lexer.\n- Resolve qualified function items and primitive Self in callbacks. Transfer ownership when forwarding boxed trait objects. Track borrowed captures in iterator adapters and detach owned line conversions.\n- Reuse each generic body's cache key prefix within a single-crate check. Split off the check hash only at the first differing group.\n- Replay cached workspace diagnostics in dependency order and keep check workers busy. Reuse a previous proc-macro fallback in auto mode when the worker inputs match.\n- Resolve pinned method calls, infer tuple elements through flat_map and enumerate, and support slice fill_with and unchecked Vec element access.\n\n- Infer tuple coordinates for Index through Into, select trait conversions as callbacks, and provide Write::by_ref. Preserve receiver ownership through async entry points and use pinned field bounds in method resolution.\n- Resolve generic Self projections in associated constants and identity aliases in literals, patterns and associated paths. Use target pointer layout during constant evaluation and for the wasm32 reference niche.\n\n## Verification\n\nThe trait-object repro and layout queries match rustc after stack reuse. The two Rust UI promotion examples pass individually. The num-complex 0.4.6 check went from 82 diagnostics to 12, eliminating all 70 errors at lib.rs:1179. The new two-package zago test compares raw format captures against cargo. The new run fixtures have rustc-derived expected output.\n\nThe local warm traits check dropped from 287.08M to 281.08M instructions. The incremental, parallel check and dashboard cache suites passed (24 tests). The image 0.25.10 PNG consumer prints `2 3` with both cargo and zago. Both bytes and zlib-rs build in the local crate survey. The ratatui 0.30.2 Paragraph/Buffer example with inferred coordinates prints `h`. The reqwest 0.12.28 blocking request to localhost port 9 prints `true`. Both outputs match cargo. The tokio-util framed flush test and the wasm32 runtime comparison passed locally.\n\nDioxus web on wasm32 with four check jobs took 325.66s on the first run and 34.54s on repeat before caching worker fallback decisions. All 105 crates were fresh. The 69 errors across 21 crates matched byte for byte. With worker fallback caching and the Vec inference change, a second pair of runs took 282.943s and 0.222s. All 105 crates were fresh and the 65 errors in 19 crates were byte-identical between runs. The three slotmap errors disappeared. The eight zago check tests and two auto proc-macro tests passed locally. Pinned dispatch, tuple, fill and Vec probes matched rustc.\n\nA later Dioxus run with target layout and generic const changes took 331.625s and 0.175s, with identical diagnostics and 105 fresh crates. Fixing earlier blockers exposed more diagnostics (71 in 20 crates). once_cell passed and the generic impl errors in enumset and konst_macro_rules disappeared. Other errors remain under #2305.\n\nFixes #2281\nFixes #2282\nFixes #2302\nFixes #2304\nFixes #852\nFixes #2188\nFixes #2291\nFixes #2292\nFixes #2293\nFixes #2294\nFixes #2295\nFixes #2297\nFixes #2298\n\nRefs #2305",
+          "timestamp": "2026-12-21T20:57:58+09:00",
+          "tree_id": "7cdb428daba3ce78073be03b0ac3f244775ed8c4",
+          "url": "https://github.com/mizchi/zust/commit/4d9666cbed70f732c46a325f4200493415a46cf8"
+        },
+        "date": 1797855295211,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
