@@ -12820,3 +12820,63 @@ fn main() {
         assert!(ok.is_empty(), "{ok:?}");
     }
 }
+
+#[test]
+fn written_syntax_reports_errors_before_expansion() {
+    for (edition, src, expected) in [
+        (2015, "#![deny(rust_2018_compatibility)]\nfn async() {}\nfn main() {}", "keyword in the 2018 edition"),
+        (2015, "mod a { pub fn f() {} }\n#[deny(absolute_paths_not_starting_with_crate)] use a::f;\nfn main() { f(); }", "absolute paths"),
+        (2015, "fn main() {}\nasync fn f() {}", "E0670"),
+        (2018, "fn main() {\nlet try = 1;\n}", "reserved keyword"),
+        (2024, "fn main() {\nlet gen = 1;\n}", "reserved keyword"),
+        (2021, "fn main() {\nlet mut _ = 1;\n}", "named binding"),
+        (2021, "mod nested {\n/// misplaced\n}\nfn main() {}", "documentation comment"),
+        (2021, "fn main() {\nlet x = 1｝;\n}", "unknown start of token"),
+        (2021, "macro_rules! sink { ($($x:tt)*) => {} }\nfn main() { sink! { 1 ) }", "mismatched closing delimiter"),
+    ] {
+        let ds = Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(expected)), "{src}\n{ds:?}");
+    }
+}
+
+#[test]
+fn written_syntax_distinguishes_raw_identifiers_and_token_trees() {
+    for (edition, src) in [
+        (2015, "#![deny(keyword_idents)]\n#[allow(keyword_idents)] fn async() {} fn main() {}"),
+        (2015, "#![deny(keyword_idents)]\nfn r#async() {} fn main() {}"),
+        (2018, "fn main() { let r#try = 1; let _ = r#try; }"),
+        (2021, "\u{feff}fn main() { let\u{200e}_x = 1; }"),
+        (2021, "fn take(_: *mut dyn Send, _: &'static fn()) {} fn main() {}"),
+        (2024, "macro_rules! ignore { ($($x:tt)*) => {} } fn main() { ignore!(let gen = 0;); }"),
+        (2024, "fn main() { let _ = \"/// }\"; /* /** nested */ */ let 日本語 = 1; }"),
+    ] {
+        let ds = Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
+        assert!(ds.is_empty(), "{src}\n{ds:?}");
+    }
+}
+
+#[test]
+fn lint_inputs_preserve_tools_groups_and_scope() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("#![deny(unknown_lints)]\n#[allow(does_not_exist)] fn main() {}", "unknown lint"),
+        ("#![deny(warnings)]\n#[diagnostic::invalid] trait T {} fn main() {}", "unknown diagnostic"),
+        ("#[warn(other_tool::check)] fn main() {}", "unknown tool"),
+        ("#[ignore(abc)] fn main() {}", "valid forms"),
+        ("#[should_panic(expected)] fn main() {}", "malformed"),
+        ("#![deny(while_true)]\nfn main() { while true {} }", "infinite loops"),
+        ("#![deny(non_ascii_idents)]\nfn main() { let 数 = 3; }", "non-ASCII"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src}\n{ds:?}");
+    }
+    for src in [
+        "#![deny(unknown_lints)]\n#[allow(clippy::pedantic, unused, reason = \"why\")] fn main() {}",
+        "#![deny(while_true)]\n#[allow(while_true)] fn main() { while true {} }",
+        "fn main() { let _ = \"#[deny(foo::bar)]\"; }",
+        "#[allow(unknown_lints, future_lint)] fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}\n{ds:?}");
+    }
+}

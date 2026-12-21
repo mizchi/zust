@@ -328,8 +328,7 @@ pub fn split(src: &str) -> Result<Vec<SrcItem>, String> {
     // block comment the file ends in: `(1; }` then `/* x` is E0758 at the comment, `"abc` E0765 at the string)
     split_items(src).map_err(|e| {
         let b = src.as_bytes();
-        match mismatched_delim(b) {
-            Some(m) if m.contains(": mismatched closing delimiter") => unterminated_literal(b).unwrap_or(m),
+        match delimiter_error(b, &tokenize(b)) {
             Some(m) => m,
             None => e,
         }
@@ -350,10 +349,8 @@ pub fn diff_marker_line(b: &[u8]) -> Option<usize> {
 /// closing delimiter with none open is "unexpected closing delimiter: `}`" there, which rustc reports in place of the
 /// mismatches before it; without one, the first mismatch is "mismatched closing delimiter: `)`" at that delimiter
 /// (where rustc labels it). None when every one matches (an unclosed one at the end is another error)
-#[cold]
 #[inline(never)]
-fn mismatched_delim(b: &[u8]) -> Option<String> {
-    let toks = tokenize(b);
+pub fn delimiter_error(b: &[u8], toks: &[(u8, usize, usize)]) -> Option<String> {
     let at = |a: usize, what: &str| {
         let ls = b[..a].iter().rposition(|&x| x == b'\n').map_or(0, |p| p + 1);
         let line = b[..a].iter().filter(|&&x| x == b'\n').count() + 1;
@@ -394,7 +391,7 @@ fn mismatched_delim(b: &[u8]) -> Option<String> {
             }
         }
     }
-    mismatch.map(|a| at(a, "mismatched"))
+    mismatch.map(|a| unterminated_literal(b).unwrap_or_else(|| at(a, "mismatched")))
 }
 
 #[inline(never)]

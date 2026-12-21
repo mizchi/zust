@@ -1,0 +1,253 @@
+//! Check delimiters and edition-sensitive names before module flattening or macro expansion changes their spelling.
+use super::parens;
+
+fn denied(src: &str, pos: usize, lint: &str, group: &str) -> bool {
+    level(src, pos, lint, group, 0)
+}
+
+pub(super) fn level(src: &str, pos: usize, lint: &str, group: &str, initial: u8) -> bool {
+    let line = src[..pos].matches('\n').count() as u32 + 1;
+    let column = src[..pos].rsplit('\n').next().unwrap_or("").chars().count() as u32;
+    let mut levels = (initial, false);
+    for (start, end, level, names) in super::lint_source_scopes(src, lint, group) {
+        if start <= (line, column) && (line, column) < end {
+            parens::apply(&mut levels, level, names);
+        }
+    }
+    parens::denied(levels)
+}
+
+/// Do not tokenize a whole crate for an uncommon spelling. These are only
+/// candidate tests. Check word boundaries and token context in the full pass.
+pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> bool {
+    let b = src.as_bytes();
+    let has = |word: &[u8]| memchr::memmem::find(b, word).is_some();
+    let after = |word: &[u8], previous: &str| memchr::memmem::find_iter(b, word).any(|at| {
+        let before = src[..at].trim_end();
+        before.ends_with(previous) || before.ends_with("*/")
+    });
+    if has_await || !src.is_ascii() || memchr::memchr(b'!', b).is_some() && after(b"macro_rules", "pub") {
+        return true;
+    }
+    // Search for attribute introducers once. Only inspect the name here,
+    // leaving nested inputs and comments to the token pass.
+    if attrs && memchr::memchr_iter(b'#', b).any(|i| {
+        let rest = src[i + 1..].trim_start();
+        let rest = rest.strip_prefix('!').map(str::trim_start).unwrap_or(rest);
+        let Some(input) = rest.strip_prefix('[').map(str::trim_start) else {
+            return rest.starts_with('/');
+        };
+        if input.starts_with("derive(") {
+            return false;
+        }
+        if let Some(rest) = input.strip_prefix("allow") {
+            let args = rest.trim_start();
+            return args.starts_with(['[', '{', ':']) || args.strip_prefix('(').is_some_and(|args| {
+                args.split(')').next().is_some_and(|list| list.contains(['-', ':', '=', '(']))
+            });
+        }
+        input.starts_with("deny") || input.starts_with("forbid") || input.starts_with("warn")
+            || input.starts_with("expect") || input.starts_with("ignore") || input.starts_with("should_panic")
+            || input.starts_with("rustc_") || input.starts_with("core::prelude") || input.starts_with("std::prelude")
+            || input.starts_with('/') || input.starts_with("cfg_attr")
+    }) {
+        return true;
+    }
+    if memchr::memchr(b'y', b).is_some() && (has(b"async") || has(b"try") && memchr::memmem::find_iter(b, b"try")
+        .any(|i| i == 0 || !b[i - 1].is_ascii_alphanumeric()) || memchr::memmem::find_iter(b, b"dyn").any(|i| {
+            src[i + 3..].trim_start().starts_with(['=', ':', ';', '(', '{', '<', ',', ')', '}'])
+        })) {
+        return true;
+    }
+    if edition >= 2024 && memchr::memmem::find_iter(b, b"gen").any(|at| {
+        let id = |ch: u8| ch == b'_' || ch.is_ascii_alphanumeric();
+        (at == 0 || !id(b[at - 1])) && !b.get(at + 3).is_some_and(|&c| id(c))
+    }) {
+        return true;
+    }
+    memchr::memchr_iter(b'_', b).any(|i| src[..i].trim_end().ends_with("mut") && !b.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_'))
+        || memchr::memchr_iter(b'/', b).any(|i| matches!(b.get(i + 1..i + 3), Some(b"//" | b"**" | b"/!" | b"*!")))
+        || after(b"Self", "let") || after(b"super", "let") || after(b"crate", "let")
+        || memchr::memmem::find_iter(b, b"static").any(|i| src[i + 6..].trim_start().starts_with("fn"))
+}
+
+pub(super) fn check(src: &str, edition: u16) -> Option<String> {
+    let migration = edition < 2024 && (src.contains("keyword_idents") || src.contains("_compatibility"));
+    let paths = edition < 2018 && (src.contains("absolute_paths_not_starting_with_crate") || src.contains("rust_2018_compatibility"));
+    let docs = src.contains("///") || src.contains("/**") || src.contains("//!") || src.contains("/*!");
+
+    let tokens = crate::lexer::tokenize_shared(src.as_bytes());
+    if let Some(e) = crate::lexer::delimiter_error(src.as_bytes(), &tokens) {
+        return Some(e);
+    }
+    let word = |i: usize| tokens.get(i).and_then(|&(_, a, b)| src.get(a..b)).unwrap_or("");
+    if src.contains("missing_docs") && !src.contains("//!") && !src.contains("/*!") && !src.contains("doc =") && !src.contains("doc=")
+        && parens::denied(parens::crate_levels_in_group(src, "missing_docs", "", (0, false)))
+    {
+        let start = tokens.first()?.1;
+        let line = src[..start].matches('\n').count() + 1;
+        return Some(format!("{line}:1: missing documentation for the crate"));
+    }
+    let mut close = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        let k = i;
+        i += 1;
+        let name = word(k);
+        let prev = word(k.wrapping_sub(1));
+        let before = word(k.wrapping_sub(2));
+        let next = word(k + 1);
+        if docs {
+            let start = if k == 0 { 0 } else { tokens[k - 1].2 };
+            if let Some(e) = misplaced_doc(src, start, tokens[k].1, prev, before, name, next) {
+                return Some(e);
+            }
+        }
+        // Attributes and token trees have their own grammar. A raw identifier is three tokens.
+        if matches!(name, "(" | "[" | "{") && (prev == "!" && (before == "#" || k >= 2 && tokens[k - 2].0 == 0) || prev == "#" || before == "!" && word(k.wrapping_sub(3)) == "macro_rules") {
+            let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
+            i = ends[k].saturating_add(1);
+            if name == "[" && (prev == "#" || prev == "!" && before == "#") && i <= tokens.len() {
+                let input = &src[tokens[k].2..tokens[ends[k]].1];
+                // A macro definition is gone by the time gated_attr checks other items.
+                if word(i) == "macro_rules" && word(k + 1).starts_with("rustc_") && !src.contains("rustc_attrs") {
+                    let line = src[..tokens[k].1].matches('\n').count() + 1;
+                    return Some(format!("{line}:1: attributes starting with `rustc` are reserved for use by the `rustc` compiler"));
+                }
+                if let Some((at, message)) = super::lint_names::diagnostic(src, input) {
+                    let line = src[..tokens[k].2 + at].matches('\n').count() + 1;
+                    return Some(format!("{line}:1: {message}"));
+                }
+                if let Some(message) = super::lint_names::attribute(src, tokens[k - 1].1, prev == "!", input) {
+                    let line = src[..tokens[k].1].matches('\n').count() + 1;
+                    return Some(format!("{line}:1: {message}"));
+                }
+            }
+            continue;
+        }
+        if prev == "#" && before == "r" || src[..tokens[k].1].ends_with("'") {
+            continue;
+        }
+        let pos = tokens[k].1;
+        let error = |msg: &str| {
+            let line = src[..pos].matches('\n').count() + 1;
+            let col = pos - src[..pos].rfind('\n').map_or(0, |p| p + 1) + 1;
+            Some(format!("{line}:{col}: {msg}"))
+        };
+        // The byte lexer can include the UTF-8 signature in the first token.
+        let ident = if pos == 0 { name.trim_start_matches('\u{feff}') } else { name };
+        if tokens[k].0 == 0 && !ident.is_ascii() && let Some(ch) = crate::parse::invalid_identifier_char(ident) {
+            return error(&format!("unknown start of token: {ch:?}"));
+        }
+        if name == "while" && next == "true" && word(k + 2) == "{" && level(src, pos, "while_true", "", 1) {
+            return error("denote infinite loops with `loop { ... }`");
+        }
+        if name == "{" && prev == ":" && before == ":" && word(k + 2) == "}" && next != "self"
+            && src.contains("unused_import_braces") && (0..k).rev().take_while(|&j| !matches!(word(j), ";" | "{" | "}")).any(|j| word(j) == "use")
+            && denied(src, pos, "unused_import_braces", "")
+        {
+            return error(&format!("braces around {next} are unnecessary"));
+        }
+        if tokens[k].0 == 0 && !name.is_ascii() && src.contains("non_ascii_idents") && denied(src, pos, "non_ascii_idents", "") {
+            return error("identifier contains non-ASCII characters");
+        }
+        if name == "macro_rules" && next == "!" && prev == "pub" {
+            return error("can't qualify macro_rules invocation with `pub`");
+        }
+        if prev == "let" && matches!(next, "=" | ":" | ";") && !(next == ":" && word(k + 2) == ":") {
+            match name {
+                "crate" => return error("cannot find unit struct, unit variant or constant `crate` in this scope (E0531)"),
+                "Self" if !src.contains("impl") && !src.contains("trait") =>
+                    return error("cannot find unit struct, unit variant or constant `Self` in this scope (E0531)"),
+                "super" => return error("`super` cannot be used as a binding"),
+                _ => {}
+            }
+        }
+        if before == "let" && prev == "mut" && name == "_" {
+            return error("`mut` must be followed by a named binding");
+        }
+        if prev == "static" && name == "fn" && !src[..tokens[k - 1].1].ends_with("'") {
+            return error("expected identifier, found keyword `fn`");
+        }
+        if paths && (prev == "use" || prev == ":" && before == ":" && matches!(word(k.wrapping_sub(3)), "<" | "as" | "=" | "use" | "("))
+            && tokens[k].0 == 0 && !matches!(name, "crate" | "super" | "self")
+            && tokens.windows(2).any(|w| &src.as_bytes()[w[0].1..w[0].2] == b"mod" && &src.as_bytes()[w[1].1..w[1].2] == name.as_bytes())
+            && denied(src, pos, "absolute_paths_not_starting_with_crate", "rust_2018_compatibility")
+        {
+            return error("absolute paths must start with `self`, `super`, `crate`, or an external crate name in the 2018 edition");
+        }
+        let since = match name {
+            "gen" => 2024,
+            "async" | "await" | "try" | "dyn" => 2018,
+            _ => continue,
+        };
+        if edition < 2018 && name == "async" {
+            if matches!(next, "fn" | "unsafe" | "extern") {
+                return error("`async fn` is not permitted in Rust 2015 (E0670)");
+            }
+            if next == "move" && word(k + 2) == "{" {
+                return error("`async move` blocks are only allowed in Rust 2018 or later");
+            }
+        }
+        if name == "dyn" && !matches!(next, "=" | ":" | ";" | "(" | "{" | "<" | "," | ")" | "}") {
+            continue;
+        }
+        let declaration = matches!(prev, "mod" | "struct" | "fn" | "enum" | "trait" | "type" | "union" | "let" | "ref" | "static")
+            || prev == "mut" && matches!(before, "let" | "ref" | "static")
+            || prev == "const" && next == ":"
+            || prev == "!" && before == "macro_rules"
+            || matches!(prev, "(" | "," | "{") && next == ":" && word(k + 2) != ":";
+        if !declaration && !(name == "await" && next == "!") {
+            continue;
+        }
+        if edition >= since {
+            let kind = if matches!(name, "try" | "gen") { "reserved keyword" } else { "keyword" };
+            return error(&format!("expected identifier, found {kind} `{name}`"));
+        }
+        if migration {
+            let (lint, group) = if since == 2018 { ("keyword_idents_2018", "rust_2018_compatibility") }
+                else { ("keyword_idents_2024", "rust_2024_compatibility") };
+            if denied(src, pos, lint, group) || denied(src, pos, lint, "keyword_idents") {
+                return error(&format!("`{name}` is a keyword in the {since} edition"));
+            }
+        }
+    }
+    None
+}
+
+/// Only the gaps between tokens can contain a doc comment. Skip whole comments, including
+/// nested block comments, so examples inside an ordinary comment are never parsed as docs.
+fn misplaced_doc(src: &str, mut start: usize, end: usize, prev: &str, before: &str, name: &str, next: &str) -> Option<String> {
+    let b = src.as_bytes();
+    while start < end {
+        let at = start + b[start..end].iter().position(|&c| c == b'/')?;
+        start = super::comment_end(b, at)?;
+        let doc = src.get(at..start)?;
+        let inner = doc.starts_with("//!") || doc.starts_with("/*!");
+        if !inner && !(doc.starts_with("///") && !doc.starts_with("////")
+            || doc.starts_with("/**") && !doc.starts_with("/***") && doc != "/**/") {
+            continue;
+        }
+        let message = if doc.chars().any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+            && !src.contains("text_direction_codepoint_in_comment") {
+            "unicode codepoint changing visible direction of text present in doc comment"
+        } else if inner {
+            if matches!(prev, "" | "{" | "]" | "(" | "[") {
+                continue;
+            }
+            "expected outer doc comment"
+        } else if prev == "fn" {
+            "expected identifier, found doc comment"
+        } else if prev == "(" && before == "<" {
+            "doc comments cannot be applied to types"
+        } else if name == "}" || next == ":" && !matches!(prev, "{" | "," | "(" | "]" | "<" | ";" | "}") {
+            "found a documentation comment that doesn't document anything (E0585)"
+        } else {
+            continue;
+        };
+        let line = src[..at].matches('\n').count() + 1;
+        let col = at - src[..at].rfind('\n').map_or(0, |p| p + 1) + 1;
+        return Some(format!("{line}:{col}: {message}"));
+    }
+    None
+}

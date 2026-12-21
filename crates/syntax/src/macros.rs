@@ -47,6 +47,7 @@ struct Rule {
     pat: Vec<Pt>,
     body: Vec<Pt>,
     lets: std::cell::OnceCell<TemplateLocals>,
+    path_checks: std::cell::OnceCell<Vec<PathCheck>>,
     edition: u16,
     external: bool,
     /// Where the definition's tokens are in the source, when the expansion records it (MacroSpans::with_locations)
@@ -347,6 +348,12 @@ pub fn macro_def_err(src: &str) -> Option<String> {
             // found `[`" at the `[`)
             if let Some(q) = (j + 1..close[j]).find(|&q| sym(q, b'$') && tx(q + 1) == b"[" && toks[q].2 == toks[q + 1].1) {
                 return err(q + 1, "expected `(` or `{`, found `[`");
+            }
+            for q in j + 1..close[j] {
+                if sym(q, b'$') && sym(q + 1, b'{') && matches!(tx(q + 2), b"concat" | b"concat_str") && sym(q + 3, b'(') {
+                    let name = String::from_utf8_lossy(tx(q + 2));
+                    return err(q, &format!("the `{name}` meta-variable expression is unstable (E0658)"));
+                }
             }
             j = close[j] + 1;
             if sym(j, b';') {
@@ -1199,6 +1206,106 @@ pub(crate) fn without_opaque_markers(text: &str) -> std::borrow::Cow<'_, str> {
         blank_opaque_markers(text.to_mut());
     }
     text
+}
+
+enum PathCheck {
+    Generic(String),
+    Type(String, proc_macro2::Span),
+    Template(String, proc_macro2::Span, &'static str),
+}
+
+/// A path fragment keeps its parsed generic arguments. In a use tree, a visibility
+/// restriction or an attribute name, those arguments are invalid even if expanding
+/// the macro to text would leave a usable prefix of the path.
+fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_macro2::Span, bool, &'static str)> {
+    fn fragment<'a>(pat: &'a [Pt], name: &str) -> Option<&'a str> {
+        pat.iter().find_map(|part| match part {
+            Pt::Var(n, kind, _) if n == name => Some(kind.as_str()),
+            Pt::Group(_, ps, _) | Pt::Rep(ps, _, _) => fragment(ps, name),
+            _ => None,
+        })
+    }
+    // An unselected optional arm has no occurrence in the expansion.
+    // Nested repetitions can contain several empty captures.
+    fn present(bind: &Bind) -> bool {
+        match bind {
+            Bind::One(..) => true,
+            Bind::Many(children) => children.iter().any(present),
+        }
+    }
+    // A type fragment can stand for a path (`#[default]` from
+    // `$attr:ty`), but never and reference types cannot name one.
+    fn non_path_type(bind: &Bind) -> bool {
+        match bind {
+            Bind::One(ts, ..) => matches!(ts.first(), Some(TokenTree::Punct(p)) if matches!(p.as_char(), '!' | '&' | '*')),
+            Bind::Many(children) => children.iter().any(non_path_type),
+        }
+    }
+    fn generic(bind: &Bind) -> Option<proc_macro2::Span> {
+        match bind {
+            Bind::One(ts, ..) => ts.iter().find_map(|t| match t {
+                TokenTree::Punct(p) if p.as_char() == '<' => Some(p.span()),
+                _ => None,
+            }),
+            Bind::Many(children) => children.iter().find_map(generic),
+        }
+    }
+    fn walk(body: &[Pt], attr: bool, cfg_attrs: bool, pat: &[Pt], checks: &mut Vec<PathCheck>) {
+        let word = |i, w: &str| matches!(body.get(i), Some(Pt::Tok(TokenTree::Ident(id))) if id == w);
+        let punct = |i, c| matches!(body.get(i), Some(Pt::Tok(TokenTree::Punct(p))) if p.as_char() == c);
+        for (i, part) in body.iter().enumerate() {
+            match part {
+                Pt::Group(d, ps, _) => {
+                    // Input to another macro has no prescribed grammar.
+                    if i > 0 && punct(i - 1, '!') { continue; }
+                    let is_attr = *d == Delimiter::Bracket && i > 0 && punct(i - 1, '#');
+                    let cfg_attr = attr && i == 1 && word(0, "cfg_attr");
+                    walk(ps, is_attr, cfg_attr, pat, checks);
+                }
+                Pt::Rep(ps, ..) => {
+                    walk(ps, attr, cfg_attrs, pat, checks);
+                }
+                Pt::Var(n, _, span) => {
+                    let use_path = i > 0 && word(i - 1, "use");
+                    let visibility = i == 1 && word(0, "in");
+                    let attribute = attr && i == 0 || cfg_attrs && i > 0 && punct(i - 1, ',');
+                    let trait_path = i >= 3 && word(i - 1, "as") && punct(i - 3, '<') && punct(i + 1, '>') && punct(i + 2, ':');
+                    let prefix = i >= 3 && word(i - 3, "use") && punct(i - 2, ':') && punct(i - 1, ':');
+                    if !(use_path || visibility || attribute || prefix || trait_path) { continue; }
+                    match fragment(pat, n) {
+                        Some("path") if !trait_path => {
+                            if prefix {
+                                checks.push(PathCheck::Template(n.clone(), *span, "expected identifier, found metavariable"));
+                            }
+                            checks.push(PathCheck::Generic(n.clone()));
+                            if use_path && matches!(body.get(i + 1), Some(Pt::Group(Delimiter::Brace, ..))) {
+                                checks.push(PathCheck::Template(n.clone(), *span, "expected one of `::`, `;`, or `as`, found `{`"));
+                            }
+                        }
+                        Some("ty") => {
+                            checks.push(PathCheck::Type(n.clone(), *span));
+                            if !trait_path { checks.push(PathCheck::Generic(n.clone())); }
+                        }
+                        Some("expr" | "expr_2021") if attribute || use_path || trait_path =>
+                            checks.push(PathCheck::Template(n.clone(), *span, "expected identifier, found metavariable")),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Classify each occurrence once per rule. Only the path arguments vary between calls.
+    let checks = rule.path_checks.get_or_init(|| {
+        let mut out = Vec::new();
+        walk(&rule.body, false, false, &rule.pat, &mut out);
+        out
+    });
+    checks.iter().find_map(|check| match check {
+        PathCheck::Generic(n) => generic(binds.get(n)?).map(|span| (span, true, "unexpected generic arguments in path")),
+        PathCheck::Type(name, span) => non_path_type(binds.get(name)?).then_some((*span, false, "expected identifier, found metavariable")),
+        PathCheck::Template(name, span, msg) => present(binds.get(name)?).then_some((*span, false, *msg)),
+    })
 }
 
 /// A committed fragment parse error, at the call (col counted from 0)
@@ -3248,6 +3355,7 @@ fn dollar_bracket(ts: TokenStream) -> bool {
 fn parse_rules(inner: &str, edition: u16, external: bool, mut lint_sites: Option<&mut Vec<Option<usize>>>) -> Result<Vec<Rule>, String> {
     let ts = TokenStream::from_str(inner).map_err(|e| format!("1:1: {e}"))?;
     let body: Vec<TokenTree> = ts.into_iter().collect();
+    let meta_concat = inner.contains("concat") && inner.contains("${");
     // (no rule, or one rustc rejects: noted, for the driver to read where it is)
     if body.is_empty() {
         BAD_DEF.with(|c| c.set(true));
@@ -3279,13 +3387,13 @@ fn parse_rules(inner: &str, edition: u16, external: bool, mut lint_sites: Option
             bad_follow(e);
         }
         // (`$[..]` in the body: macro_def_err places rustc's error)
-        if dollar_bracket(t.stream()) {
+        if meta_concat || dollar_bracket(t.stream()) {
             BAD_DEF.with(|c| c.set(true));
         }
         if let Some(sites) = &mut lint_sites {
             sites.push((!unused::has_compile_error(t.stream())).then(|| m.span().byte_range().start));
         }
-        rules.push(Rule { pat, body: parse_pt(t.stream(), false), lets: Default::default(), edition, external, site: None });
+        rules.push(Rule { pat, body: parse_pt(t.stream(), false), lets: Default::default(), path_checks: Default::default(), edition, external, site: None });
         j += 4;
         if let Some(TokenTree::Punct(p)) = body.get(j) {
             if p.as_char() == ';' {
@@ -3757,7 +3865,13 @@ fn collect_defs(
                 && (sym(i + 2, b'(') || sym(i + 2, b'[') || sym(i + 2, b'{'))
                 && !macro_arguments_are_code(std_aliases.standard_call(i, tk_str).map_or(tk_str(i), |(_, _, name)| name))
             {
-                i = close[i + 2] + 1;
+                // Do not consume a mismatched closing delimiter as part of an invocation.
+                let open = i + 2;
+                let expected = match b[toks[open].1] { b'(' => b')', b'[' => b']', _ => b'}' };
+                if !sym(close[open], expected) && let Some(e) = crate::lexer::delimiter_error(b, &toks) {
+                    return Err(e);
+                }
+                i = close[open] + 1;
                 continue;
             }
             if !is_def {
@@ -5510,6 +5624,13 @@ fn expand_joined(
     let limit = text.len().saturating_mul(64).max(16 << 20);
     let depth_limit = recursion_limit(&text);
     let mut deep: Option<(String, usize)> = None;
+    // When expanding with source locations, report the nested call that exceeded
+    // the limit. Without them, retain the original invocation as the fallback.
+    let depth_error = |origins: &ExpansionOrigins, at: usize, name: &str| {
+        let (line, col) = origins.spans.as_ref()?.proc_location(at)?;
+        let name = display_macro_name(name);
+        Some(format!("{line}:{}: recursion limit reached while expanding `{name}!` (recursion limit {depth_limit})", col + 1))
+    };
     let mut recheck_local_imports = true;
     let mut may_have_local_imports = false;
     // (whether the last round's expansions wrote `macro_rules`: a definition they gave)
@@ -5839,7 +5960,8 @@ fn expand_joined(
             }
             // Each enclosing eager builtin uses a recursion level of its own.
             if !eager_concat.is_empty() && round.saturating_add(eager_concat.len()) >= depth_limit {
-                return Err(too_deep(src, Some((name.to_owned(), origins.source_offset(ident_start))), depth_limit));
+                return Err(depth_error(&origins, ident_start, name).unwrap_or_else(||
+                    too_deep(src, Some((name.to_owned(), origins.source_offset(ident_start))), depth_limit)));
             }
             // (textual scope: a `macro_rules!` macro is usable only after its definition; E0433-like
             // "cannot find macro" for `m!()` above the only `macro_rules! m` (not `crate::m!` / exported ones))
@@ -5944,6 +6066,16 @@ fn expand_joined(
                                 occurrence: None,
                                 struct_fields: false,
                             });
+                            if !binds.is_empty() && let Some((span, input, msg)) = restricted_path(r, &binds) {
+                                let location = span_start(span).and_then(|at| {
+                                    if input { input_location(at) } else { template_location(at) }
+                                });
+                                let (line, col) = location.unwrap_or_else(|| {
+                                    let (l, c) = pos();
+                                    (l as u32, c as u32)
+                                });
+                                return Err(format!("{line}:{}: {msg}", col + 1));
+                            }
                             transcribe_h(r, &binds, &mut body, editions.as_mut(), arguments.contains("__mh"), &rules_macro)?;
                             if let Some(editions) = editions {
                                 definition_editions = editions.marks;
@@ -6079,6 +6211,9 @@ fn expand_joined(
                 e = toks[ge + 1].2;
             }
             if round == depth_limit && deep.is_none() {
+                if let Some(error) = depth_error(&origins, toks[i].1, tk_str(i)) {
+                    return Err(error);
+                }
                 deep = Some((String::from_utf8_lossy(tk(i)).into_owned(), origins.source_offset(a)));
             }
             reps.push((a, e, rep, definition_editions, template_context));
@@ -6771,7 +6906,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                     // (matcher) => {transcriber} ;
                     let TokenTree::Group(m) = &body[j] else { j += 1; continue };
                     let Some(TokenTree::Group(t)) = body.get(j + 3) else { break };
-                    rules.push(Rule { pat: parse_pt(m.stream(), true), body: parse_pt(t.stream(), false), lets: Default::default(), edition: 2021, external: false, site: None });
+                    rules.push(Rule { pat: parse_pt(m.stream(), true), body: parse_pt(t.stream(), false), lets: Default::default(), path_checks: Default::default(), edition: 2021, external: false, site: None });
                     j += 4;
                     if let Some(TokenTree::Punct(p)) = body.get(j) {
                         if p.as_char() == ';' {
@@ -7006,6 +7141,10 @@ fn find_calls(
                             };
                             if matched {
                                 let mut body = String::new();
+                                if !binds.is_empty() && let Some((_, _, msg)) = restricted_path(r, &binds) {
+                                    let lc = name.span().start();
+                                    return Err(format!("{}:{}: {msg}", lc.line, lc.column + 1));
+                                }
                                 transcribe_h(r, &binds, &mut body, None, original.is_none_or(|args| args.is_empty() || args.contains("__mh")), &rules_macro)?;
                                 // 式の位置は `({ .. })`、トップレベルはアイテムとしてそのまま
                                 // (as expand_cfg: a call in statement position in a block puts its statements into the
