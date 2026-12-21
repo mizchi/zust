@@ -4238,7 +4238,7 @@ impl Session {
         }
         // (E0405 / E0404 for trait bounds in a standalone file)
         if self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty() {
-            if let Some(e) = unknown_trait_bound(&prog, &src, src0, &items, &sums, user, self.edition()) {
+            if let Some(e) = unknown_trait_bound(&prog, &src, src0, &items, &sums, user, self.edition(), &externs) {
                 return Err(e);
             }
             if let Some(e) = unknown_impl_type(&prog, &src, src0, &items, &sums, user) {
@@ -15049,6 +15049,28 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
                         let attrs = leading(&text[k..]);
                         if let Some(&(at, name, inp)) = attrs.iter().find(|&&(_, n, inp)| matches!(n, "link_name" | "link_ordinal") && !check(n, inp)) {
                             return Some((k + at, attr_name_msg(name, inp.trim()).unwrap_or_else(|| format!("malformed `{name}` attribute input"))));
+                        }
+                        if foreign && let Some(&(at, _, input)) = attrs.iter().find(|&&(_, n, _)| n == "link_ordinal") {
+                            if attrs.iter().any(|&(_, n, _)| n == "link_name") {
+                                return Some((k + at, "cannot use `#[link_name]` with `#[link_ordinal]`".into()));
+                            }
+                            let literal = input.trim().trim_start_matches('(').trim_end_matches(')').trim().replace('_', "");
+                            let (digits, radix) = match literal.get(..2) {
+                                Some("0x") => (&literal[2..], 16),
+                                Some("0o") => (&literal[2..], 8),
+                                Some("0b") => (&literal[2..], 2),
+                                _ => (literal.as_str(), 10),
+                            };
+                            if let Ok(value) = u128::from_str_radix(digits, radix) && value > u16::MAX as u128 {
+                                return Some((k + at, format!("ordinal value in `link_ordinal` is too large: `{value}`")));
+                            }
+                            let raw = leading(text).iter().any(|&(_, name, args)| {
+                                name == "link" && attr_entries(args.trim().trim_start_matches('(').trim_end_matches(')')).iter()
+                                    .any(|a| a.split_once('=').is_some_and(|(key, v)| key.trim() == "kind" && v.trim() == "\"raw-dylib\""))
+                            });
+                            if !raw {
+                                return Some((k + at, "`#[link_ordinal]` is only supported if link kind is `raw-dylib`".into()));
+                            }
                         }
                         if let Some(&(at, _, _)) = attrs.iter().find(|&&(_, n, _)| n == "derive") {
                             return Some((k + at, "`derive` may only be applied to `struct`s, `enum`s and `union`s (E0774)".to_string()));
@@ -26402,7 +26424,7 @@ fn invalid_builtin_operator_impl(prog: &Program, src: &str, items: &[SrcItem], s
 /// supply traits that the prelude did not load.
 #[cold]
 #[inline(never)]
-fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem], sums: &[Summary], user: usize, edition: u16) -> Option<String> {
+fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem], sums: &[Summary], user: usize, edition: u16, externs: &[(usize, String)]) -> Option<String> {
     use crate::parse::{Bound, GParam, ItemKind as Parsed};
 
     fn generic_bounds(generics: &crate::parse::Generics) -> impl Iterator<Item = &Bound> {
@@ -26421,6 +26443,7 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
 
     enum InvalidBound {
         Missing,
+        Module,
         Type(&'static str),
     }
     // (the names the `use`s of the source as written write, read once at the first std trait outside the prelude:
@@ -26460,6 +26483,7 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
     let hoist_marks = std::cell::OnceCell::new();
     let mut diagnostic = |item: &SrcItem, off: usize, name: &str, problem: InvalidBound| {
         let message = match problem {
+            InvalidBound::Module => format!("cannot find module or crate `{name}` in this scope (E0433)"),
             InvalidBound::Missing if imported(name) => return None,
             InvalidBound::Missing => {
                 let code = if matches!(name, "Debug" | "Hash") { "E0404" } else { "E0405" };
@@ -26475,7 +26499,7 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
     // predicates on projections. Visit their syntax only when a candidate exists.
     let header_error = items.iter().zip(sums).take(user).find_map(|(item, summary)| {
         let is_impl = item.kind == crate::lexer::ItemKind::ImplHeader;
-        if !is_impl && summary.structs.is_empty() && summary.enums.is_empty() && summary.unions.is_empty() {
+        if !is_impl && summary.aliases.is_empty() && summary.structs.is_empty() && summary.enums.is_empty() && summary.unions.is_empty() {
             return None;
         }
         let raw = src.get(item.start..item.end)?;
@@ -26483,16 +26507,40 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
             summary.impl_generics.iter().any(|(parameter, _)| parameter == name)
         });
         let projected_where = raw.split_once("where").is_some_and(|(_, rest)| rest.contains("::"));
-        if !shadowed_impl && !projected_where {
+        let qualified = (is_impl || !summary.aliases.is_empty()) && raw.contains("::");
+        if !shadowed_impl && !projected_where && !qualified {
             return None;
         }
         let fragment = if is_impl { std::borrow::Cow::Owned(format!("{raw}}}")) } else { std::borrow::Cow::Borrowed(raw) };
         let parsed = crate::parse::parse_file(&fragment).ok()?;
         let (generics, implemented) = match &parsed.items.first()?.kind {
             Parsed::Struct(_, generics, _) | Parsed::Enum(_, generics, _) | Parsed::Union(_, generics, _) => (generics, None),
+            Parsed::Type(_, generics, _, Some(crate::parse::Ty::Path(Some(_), path))) => (generics, Some(path)),
             Parsed::Impl(generics, implemented, ..) => (generics, implemented.as_ref().map(|(_, path)| path)),
             _ => return None,
         };
+        // After module flattening a trait's final name can resolve even
+        // when its original qualifier did not. Check unbound module roots
+        // separately from type parameters and associated projections.
+        if qualified {
+            let bounds = generic_bounds(generics).filter_map(|b| match b { Bound::Trait(_, p) => Some(p), _ => None });
+            for path in implemented.into_iter().chain(bounds) {
+                let [first, _, ..] = path.segs.as_slice() else { continue };
+                let root = first.name.as_str();
+                if !root.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                    || matches!(root, "std" | "core" | "alloc" | "proc_macro" | "test" | "crate" | "self" | "super" | "str")
+                    || Ty::prim(root).is_some() || root.contains("__") || prog.use_names.contains(root)
+                    || prog.struct_index.contains_key(root) || prog.aliases.contains_key(root)
+                    || generics.params.iter().any(|p| matches!(p, GParam::Ty(n, ..) if n == root))
+                    || imported(root) || extern_names(externs).any(|n| n == root)
+                    || src0.contains(&format!("mod {root}")) || src0.contains(&format!("extern crate {root}"))
+                { continue; }
+                let off = bound_offset(raw, path.pos)?;
+                if !raw.get(off..)?.starts_with(root) { continue; }
+                return diagnostic(item, off, root, InvalidBound::Module);
+            }
+            if !shadowed_impl && !projected_where { return None; }
+        }
         let check_path = |path: &crate::parse::Path| {
             let [segment] = path.segs.as_slice() else { return None };
             if path.global || segment.name.contains("__") {
@@ -26604,11 +26652,25 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
                 first_error = Some(error);
             }
         }
+        let result_impl = result_impl_at(raw);
+        if let Some((at, end)) = result_impl
+            && let Some(rest) = raw[at..end].strip_prefix("impl")
+            && let ident = rest.trim_start()
+            && let n = &ident[..ident.find(|c: char| c != '_' && !c.is_alphanumeric()).unwrap_or(ident.len())]
+            && n.starts_with(|c: char| c.is_ascii_uppercase()) && !n.contains("__")
+            && !ident[n.len()..].trim_start().starts_with(':')
+            && !ident[n.len()..].trim_start().starts_with('!')
+            && !STD_TRAITS.contains(&n) && let Some(problem) = classify(n, false)
+            && let Some(error) = diagnostic(item, end - ident.len(), n, problem)
+            && first_error.as_ref().is_none_or(|first| error.0 < first.0)
+        {
+            first_error = Some(error);
+        }
         // (a type an `impl Trait` result's bounds name that nothing declares, `-> impl Into<Missing>` or `-> impl Fn()
         // -> T` of a trait's method (impl-trait/in-trait/refine-err.rs): rustc's "cannot find type". Its text is read
         // as a bound's arguments)
         // (not through a const block's expression, `[(); { |x: &String| Some(false); 4 }]`, nor a comment's words)
-        if let Some((at, end)) = result_impl_at(raw)
+        if let Some((at, end)) = result_impl
             && let t = blank_comments(&raw[at..end])
             && !t.contains('{')
         {
@@ -26624,7 +26686,7 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
         }
         // (and an `impl Trait` result's, `-> impl Iterator<Item = Vec>` (impl-trait/issues/issue-92305))
         if prog.opaque.binary_search(&(i as u32)).is_ok()
-            && let Some((at, end)) = result_impl_at(raw)
+            && let Some((at, end)) = result_impl
             && let Some((k, kind)) = bare_generic_type(prog, &raw[at..end], sg, bound_owner(ii), user, src0, &imported)
             && first_error.as_ref().is_none_or(|first| item.start + at + k < first.0)
         {

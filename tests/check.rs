@@ -14103,3 +14103,26 @@ fn static_let_promotion_tracks_the_borrowed_place_across_branches() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn foreign_ordinals_and_unbound_trait_qualifiers_are_checked_at_use() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("#[link(name=\"foo\")] extern \"C\" { #[link_name=\"bar\"]\n#[link_ordinal(1)] fn x(); } fn main() {}", "cannot use"),
+        ("#[link(name=\"foo\")] extern \"C\" {\n#[link_ordinal(0x1_0000)] fn x(); } fn main() {}", "too large"),
+        ("#[link(name=\"foo\")] extern \"C\" {\n#[link_ordinal(7)] fn x(); } fn main() {}", "raw-dylib"),
+        ("struct S;\nimpl fmt::Debug for S { fn fmt(&self, _: &mut fmt::Formatter) -> fmt::Result { Ok(()) } } fn main() {}", "module or crate `fmt`"),
+        ("\ntype T = <u8 as absent::Trait>::Item; fn main() {}", "module or crate `absent`"),
+        ("\nfn f() -> impl Missing<Item = [(); { 4 }]> {} fn main() {}", "cannot find trait"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "mod a { pub trait Test {} } struct S; impl a::Test for S {} fn main() {}",
+        "use std::fmt; fn f() -> impl fmt::Debug { 1 } fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
