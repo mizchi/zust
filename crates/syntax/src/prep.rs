@@ -104,6 +104,7 @@ fn expands_module_scope(written: &str, expanded: &str) -> bool {
         }
     }
     let scope_keyword = |line: &str| {
+        if line.contains("super") && line.contains("pub") { return true; }
         [b"mod", b"use"].iter().any(|word| {
             let b = line.as_bytes();
             memchr::memmem::find_iter(b, *word).any(|at| {

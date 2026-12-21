@@ -301,10 +301,17 @@ impl St<'_> {
             self.hash_at = at;
         }
         // (種類, 長さ, 本体) の列にする。長さを入れるので曖昧さがない
-        self.buf.push(kind << 1 | joint as u8);
+        let tag = kind << 1 | joint as u8;
         let text = if text.is_empty() { &self.s[st..en] } else { text };
-        self.buf.extend_from_slice(&(text.len() as u32).to_le_bytes());
-        self.buf.extend_from_slice(text);
+        // Punctuation and one-byte names fit in a single append.
+        // Keep the exact tag / little-endian length / bytes encoding.
+        if let [byte] = text {
+            self.buf.extend_from_slice(&[tag, 1, 0, 0, 0, *byte]);
+        } else {
+            let [a, b, c, d] = (text.len() as u32).to_le_bytes();
+            self.buf.extend_from_slice(&[tag, a, b, c, d]);
+            self.buf.extend_from_slice(text);
+        }
         self.last_tok = (at, self.buf.len());
         self.prev_punct = op;
         if kind == 2 {
@@ -388,6 +395,21 @@ pub fn delimiter_error(b: &[u8], toks: &[(u8, usize, usize)]) -> Option<String> 
                 if !open.contains(&want) {
                     k += 1;
                 }
+            }
+        }
+    }
+    // A Unicode lookalike such as a fullwidth parenthesis can itself be
+    // the cause of the mismatch. Report the earlier invalid token first.
+    if let Some(pos) = mismatch && !b[..pos].is_ascii() {
+        for &(kind, start, end) in toks.iter().take_while(|t| t.1 < pos) {
+            if kind == 0 && !b[start..end].is_ascii()
+                && let Ok(word) = std::str::from_utf8(&b[start..end])
+                && let Some(ch) = crate::parse::invalid_identifier_char(word.trim_start_matches('\u{feff}'))
+            {
+                let offset = start + word.find(ch)?;
+                let line = b[..offset].iter().filter(|&&c| c == b'\n').count() + 1;
+                let col = std::str::from_utf8(&b[..offset]).ok()?.rsplit('\n').next()?.chars().count() + 1;
+                return Some(format!("{line}:{col}: unknown start of token: {ch:?}"));
             }
         }
     }
@@ -3583,7 +3605,9 @@ impl Kept {
 
 /// The smallest text whose tokens tokenize keeps, and how many it keeps
 const TOKENIZED_MIN: usize = 1 << 13;
-const TOKENIZED_KEEP: usize = 2;
+// A combined workspace input and the module sources used by the next
+// passes can alternate. Retain a short working set per thread.
+const TOKENIZED_KEEP: usize = 5;
 
 /// The tokens of s: (kind, start, end), kind 0 an identifier, 1 a one-byte symbol, 2 a literal
 pub fn tokenize(s: &[u8]) -> Vec<(u8, usize, usize)> {
@@ -5823,7 +5847,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             // (`mod m { .. }` / `trait T { .. }` / `impl S { .. }` / `type A = ..;` / `union U { .. }` too; `union` is a
             // keyword only before a name)
             let item_kw = matches!(t, b"fn" | b"struct" | b"enum" | b"const" | b"use" | b"static" | b"mod" | b"trait" | b"impl" | b"type")
-                || (t == b"union" && ik + 1 < toks.len() && toks[ik + 1].0 == 0)
+                || (t == b"union" && ik + 1 < toks.len() && toks[ik + 1].0 == 0 && tok(ik + 1) != b"as")
                 || extern_block;
             let impl_like = t == b"impl";
             // (in an anonymous const's body, only its impls, `use`s, fns, traits and extern blocks go out: its consts,
@@ -6729,6 +6753,7 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
         }
         let mut expanded = String::new();
         let mut origins = Vec::new();
+        let mut declaration_lines = Vec::new();
         let mut j = k + 3;
         while j < e {
             // [属性] [pub(..)] static NAME: TYPE = [const] INIT;
@@ -6759,6 +6784,9 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
             if j + 2 >= e || !is_sym(j + 2, b':') {
                 return None;
             }
+            // Keep each generated static on the declaration's line,
+            // including when several are inside one invocation.
+            declaration_lines.push((expanded.len(), toks[j].1));
             let name = text(j + 1, j + 2);
             let t0 = j + 3;
             let mut t1 = t0;
@@ -6825,9 +6853,20 @@ pub(crate) fn expand_thread_local_with_spans(src: &str, spans: Option<&mut Macro
         let a = toks[ak].1.max(last);
         out.push_str(&src[last..a]);
         let at = out.len();
-        out.push_str(expanded.replace('\n', " ").as_str());
-        for _ in 0..s[a..end].iter().filter(|&&c| c == b'\n').count() {
-            out.push('\n');
+        let flat = expanded.replace('\n', " ");
+        let (mut generated, mut written) = (0, a);
+        let mut remaining = origins.as_mut_slice();
+        for (offset, start) in declaration_lines.into_iter().chain([(flat.len(), end)]) {
+            out.push_str(&flat[generated..offset]);
+            let split = remaining.partition_point(|(pos, _)| *pos < offset);
+            let (before, after) = remaining.split_at_mut(split);
+            for (pos, _) in before {
+                *pos += out.len() - at - offset;
+            }
+            remaining = after;
+            out.extend(s[written..start].iter().filter(|&&c| c == b'\n').map(|_| '\n'));
+            written = start;
+            generated = offset;
         }
         tok_edits.push((a, end, out.len() - at));
         if let Some(spans) = spans.as_deref() {
@@ -7734,6 +7773,15 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool>(
 
 /// Source range and visible formatting traits in a lexical scope.
 pub type UseScope = ((u32, u32), (u32, u32), u8);
+
+pub fn fmt_write_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
+    trait_import_scopes(src, tokens, |path, binding| {
+        // A glob can re-export the trait. A direct io::Write cannot
+        // provide write_fmt on a String.
+        let io = path.iter().any(|part| part == b"io");
+        (!io && (binding == b"*" || path.last().is_some_and(|name| name == b"Write" || name == b"__FWr"))) as u8
+    })
+}
 
 pub fn fmt_trait_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
     trait_import_scopes(src, tokens, |path, binding| {
