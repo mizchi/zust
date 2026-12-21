@@ -9460,6 +9460,8 @@ fn __exr_io_kind<G>(code: i32, os: bool) -> &str {
     if !os {
         return if code <= -5 && code >= -9 || code <= -10 && code >= -13 || code <= -15 && code >= -20 {
             "InvalidInput"
+        } else if code == -22 || code == -23 {
+            "Unsupported"
         } else if code == -14 {
             "TimedOut"
         } else if code == -1 {
@@ -9727,6 +9729,10 @@ impl IoError {
             __exr_io_kind_text(self.cx >> 1).1
         } else if self.os {
             __exr_cstr::<()>(unsafe { __exr_strerror(self.code) })
+        } else if self.code == -22 {
+            "creation time is not available for the filesystem"
+        } else if self.code == -23 {
+            "creation time is not available on this platform currently"
         } else if self.code == -1 {
             "stream did not contain valid UTF-8"
         } else if self.code == -3 {
@@ -12736,6 +12742,69 @@ pub fn __exr_env_split_paths<P: __AsPathStr>(p: &P) -> IntoIter<PathBuf> {
     v.into_iter()
 }
 
+// `env::join_paths(paths)`: the paths joined with `:`, an error where one has a `:` in it
+pub fn __exr_env_join_paths<I>(paths: I) -> Result<OsString, JoinPathsError> {
+    let mut joined = String::new();
+    let mut first = true;
+    for p in paths {
+        let s = p.__as_path_str();
+        if s.contains(':') {
+            return Err(JoinPathsError { __inner: () });
+        }
+        if !first {
+            joined.push(':');
+        }
+        joined.push_str(s);
+        first = false;
+    }
+    Ok(joined)
+}
+
+// (std's `env::JoinPathsError`)
+pub struct JoinPathsError {
+    __inner: (),
+}
+
+impl Display for JoinPathsError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("path segment contains separator `:`")
+    }
+}
+
+impl Debug for JoinPathsError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("JoinPathsError { inner: JoinPathsError }")
+    }
+}
+
+impl Error for JoinPathsError {
+    fn __err_mark(&self) {}
+}
+
+unsafe extern "C" {
+    #[link_name = "getuid"]
+    fn __exr_getuid() -> u32;
+}
+
+// `env::home_dir()`: `$HOME`, or else the user's entry in /etc/passwd (std asks getpwuid_r)
+pub fn __exr_env_home_dir() -> Option<PathBuf> {
+    if let Some(h) = __exr_env_var_os("HOME") {
+        return Some(PathBuf { s: h });
+    }
+    let uid = unsafe { __exr_getuid() };
+    let text = match __exr_fs_read_to_string("/etc/passwd") {
+        Ok(t) => t,
+        Err(_) => return None,
+    };
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() >= 6 && fields[2].parse::<u32>().ok() == Some(uid) {
+            return Some(PathBuf { s: String::from(fields[5]) });
+        }
+    }
+    None
+}
+
 // --- std::process::Command (fork / execvp / pipe / waitpid) ---
 
 unsafe extern "C" {
@@ -12816,6 +12885,146 @@ pub struct Command {
     // (the user id, the group id and the process group the child takes: -1 where none was set)
     __ids: [i64; 3],
     __pre: Vec<Box<dyn FnMut() -> Result<(), IoError> + Send + Sync>>,
+}
+
+// (std's on unix: the command as a shell would run it, `cd "/tmp" && env -u A B="1" "ls" "-l"`, the variables in
+// their names' order; with `{:#?}`, its fields)
+impl Debug for Command {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        // (each list in its names' byte order, as std's BTreeMap of them)
+        let mut removed: Vec<&str> = Vec::new();
+        for k in self.__env_rm.iter() {
+            let mut i = removed.len();
+            while i > 0 && __exr_bytes_less::<()>(k.as_bytes(), removed[i - 1].as_bytes()) {
+                i -= 1;
+            }
+            removed.insert(i, k.as_str());
+        }
+        let mut set: Vec<(&str, &str)> = Vec::new();
+        for pair in self.env.iter() {
+            let mut i = set.len();
+            while i > 0 && __exr_bytes_less::<()>(pair.0.as_bytes(), set[i - 1].0.as_bytes()) {
+                i -= 1;
+            }
+            set.insert(i, (pair.0.as_str(), pair.1.as_str()));
+        }
+        let arg0: &str = match &self.__arg0 {
+            Some(a) => a.as_str(),
+            None => self.prog.as_str(),
+        };
+        if f.alternate() {
+            let mut args: Vec<&str> = Vec::new();
+            args.push(arg0);
+            for a in self.args.iter() {
+                args.push(a.as_str());
+            }
+            let changed = self.__env_clear || !removed.is_empty() || !set.is_empty();
+            let mut vars: Vec<(String, Option<String>)> = Vec::new();
+            let (mut i, mut j) = (0, 0);
+            while i < removed.len() || j < set.len() {
+                if j == set.len() || i < removed.len() && __exr_bytes_less::<()>(removed[i].as_bytes(), set[j].0.as_bytes()) {
+                    vars.push((String::from(removed[i]), None));
+                    i += 1;
+                } else {
+                    vars.push((String::from(set[j].0), Some(String::from(set[j].1))));
+                    j += 1;
+                }
+            }
+            let mut d = f.debug_struct("Command");
+            d.field("program", &self.prog);
+            d.field("args", &args);
+            if changed {
+                d.field("env", &__CommandEnvDebug { clear: self.__env_clear, vars });
+            }
+            if self.__cwd.is_some() {
+                d.field("cwd", &self.__cwd);
+            }
+            if self.__ids[0] >= 0 {
+                d.field("uid", &Some(self.__ids[0] as u32));
+            }
+            if self.__ids[1] >= 0 {
+                d.field("gid", &Some(self.__ids[1] as u32));
+            }
+            if self.__ids[2] >= 0 {
+                d.field("pgroup", &Some(self.__ids[2] as i32));
+            }
+            d.field("create_pidfd", &false);
+            return d.finish();
+        }
+        if let Some(cwd) = &self.__cwd {
+            __exr_fmt_str::<()>(f, "cd ");
+            __exr_fmt_str_debug::<()>(f, cwd.as_str());
+            __exr_fmt_str::<()>(f, " && ");
+        }
+        if self.__env_clear {
+            __exr_fmt_str::<()>(f, "env -i ");
+        } else if !removed.is_empty() {
+            __exr_fmt_str::<()>(f, "env ");
+            for k in removed.iter() {
+                __exr_fmt_str::<()>(f, "-u ");
+                __exr_fmt_str::<()>(f, *k);
+                __exr_fmt_str::<()>(f, " ");
+            }
+        }
+        for (k, v) in set.iter() {
+            __exr_fmt_str::<()>(f, *k);
+            __exr_fmt_str::<()>(f, "=");
+            __exr_fmt_str_debug::<()>(f, *v);
+            __exr_fmt_str::<()>(f, " ");
+        }
+        if arg0 != self.prog.as_str() {
+            __exr_fmt_str::<()>(f, "[");
+            __exr_fmt_str_debug::<()>(f, self.prog.as_str());
+            __exr_fmt_str::<()>(f, "] ");
+        }
+        __exr_fmt_str_debug::<()>(f, arg0);
+        for a in self.args.iter() {
+            __exr_fmt_str::<()>(f, " ");
+            __exr_fmt_str_debug::<()>(f, a.as_str());
+        }
+        Ok(())
+    }
+}
+
+// (whether a's bytes sort before b's)
+fn __exr_bytes_less<G>(a: &[u8], b: &[u8]) -> bool {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+// (std's `CommandEnv` in a Command's `{:#?}`: whether it starts empty, and the variables set (Some) or removed (None))
+pub struct __CommandEnvDebug {
+    clear: bool,
+    vars: Vec<(String, Option<String>)>,
+}
+
+impl Debug for __CommandEnvDebug {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut d = f.debug_struct("CommandEnv");
+        d.field("clear", &self.clear);
+        d.field("vars", &__CommandEnvVars { vars: &self.vars });
+        d.finish()
+    }
+}
+
+pub struct __CommandEnvVars<'a> {
+    vars: &'a Vec<(String, Option<String>)>,
+}
+
+impl<'a> Debug for __CommandEnvVars<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut m = f.debug_map();
+        for (k, v) in self.vars.iter() {
+            m.entry(k, v);
+        }
+        m.finish()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -17006,7 +17215,8 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     #[link_name = "syscall"]
-    fn __exr_syscall(n: i64, a: *mut u32, op: i32, v: u32, t: usize, b: usize, c: u32) -> i64;
+    // (each argument a register's word: a futex's, statx's)
+    fn __exr_syscall(n: i64, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> i64;
 }
 
 // Whether the target is AArch64 Linux: `false` here, `true` where Session builds for aarch64-unknown-linux-gnu (it
@@ -17023,25 +17233,25 @@ const __EXR_SYS_FUTEX: i64 = if __EXR_AARCH64 { 98 } else { 202 };
 // the caller checks again), and wake up to n waiters
 fn __exr_futex_wait(p: *mut u32, v: u32) {
     unsafe {
-        __exr_syscall(__EXR_SYS_FUTEX, p, 128, v, 0, 0, 0);
+        __exr_syscall(__EXR_SYS_FUTEX, p as usize, 128, v as usize, 0, 0, 0);
     }
 }
 fn __exr_futex_wake(p: *mut u32, n: u32) {
     unsafe {
-        __exr_syscall(__EXR_SYS_FUTEX, p, 129, n, 0, 0, 0);
+        __exr_syscall(__EXR_SYS_FUTEX, p as usize, 129, n as usize, 0, 0, 0);
     }
 }
 // (as __exr_futex_wait, for at most ts (seconds, nanoseconds))
 fn __exr_futex_wait_for(p: *mut u32, v: u32, ts: &[i64; 2]) {
     unsafe {
-        __exr_syscall(__EXR_SYS_FUTEX, p, 128, v, ts as *const [i64; 2] as usize, 0, 0);
+        __exr_syscall(__EXR_SYS_FUTEX, p as usize, 128, v as usize, ts as *const [i64; 2] as usize, 0, 0);
     }
 }
 // (as __exr_futex_wait_for, and whether the wait ended at its timeout (ETIMEDOUT), not by a wakeup or a changed word)
 fn __exr_futex_wait_timed_out(p: *mut u32, v: u32, ts: &[i64; 2]) -> bool {
     // (libc's syscall returns -1 and sets errno: ETIMEDOUT is 110)
     unsafe {
-        let r = __exr_syscall(__EXR_SYS_FUTEX, p, 128, v, ts as *const [i64; 2] as usize, 0, 0);
+        let r = __exr_syscall(__EXR_SYS_FUTEX, p as usize, 128, v as usize, ts as *const [i64; 2] as usize, 0, 0);
         r == -110 || (r == -1 && *__exr_errno_location() == 110)
     }
 }
@@ -28312,6 +28522,7 @@ fn __exr_char_escape_default<G>(c: char) -> CharEscape {
 
 // `core::ascii::escape_default(b)`: the bytes of a byte's escape (`\t`, `\r`, `\n`, `\'`, `\"`, `\\`, `\xNN` past
 // the printable ASCII), an iterator of u8 and a Display of them
+#[derive(Clone)]
 pub struct AsciiEscape {
     buf: [u8; 4],
     n: usize,
@@ -29109,6 +29320,24 @@ fn __exr_char_encode_utf8<G>(c: char, dst: &mut [u8]) -> &mut str {
     unsafe { &mut *(&mut dst[..n] as *mut [u8] as *mut str) }
 }
 
+// (`c.encode_utf16(&mut buf)`: the code units written at the start of buf, one or a surrogate pair. Too short a
+// buf panics, as std's)
+fn __exr_char_encode_utf16<G>(c: char, dst: &mut [u16]) -> &mut [u16] {
+    let u = c as u32;
+    let n = if u < 0x10000 { 1 } else { 2 };
+    if dst.len() < n {
+        panic!("encode_utf16: need {} bytes to encode U+{:X} but buffer has just {}", n, u, dst.len());
+    }
+    if n == 1 {
+        dst[0] = u as u16;
+    } else {
+        let v = u - 0x10000;
+        dst[0] = (0xD800 | (v >> 10)) as u16;
+        dst[1] = (0xDC00 | (v & 0x3FF)) as u16;
+    }
+    &mut dst[..n]
+}
+
 fn __exr_char_utf8<G>(c: char, p: *mut u8) -> usize {
     let c = c as u32;
     unsafe {
@@ -29665,6 +29894,8 @@ fn __exr_fd_metadata<G>(fd: i32) -> Result<Metadata, IoError> {
     if unsafe { __exr_fstat(fd, m.__md.as_mut_ptr() as *mut u8) } != 0 {
         return Err(IoError::last_os_error());
     }
+    // (AT_EMPTY_PATH: fd's own file)
+    __exr_md_btime(&mut m.__md, fd, b"\0".as_ptr(), 0x1000);
     Ok(m)
 }
 
@@ -31829,6 +32060,43 @@ impl Metadata {
     pub fn accessed(&self) -> Result<SystemTime, IoError> {
         Ok(UNIX_EPOCH.__shifted(self.__md[9] as i64, self.__md[10] as u32))
     }
+    // (statx's stx_btime, which __exr_md_btime put in words 15 and 16: Unsupported where the filesystem keeps none, or
+    // the kernel has no statx)
+    pub fn created(&self) -> Result<SystemTime, IoError> {
+        match self.__md[17] {
+            1 => Ok(UNIX_EPOCH.__shifted(self.__md[15] as i64, self.__md[16] as u32)),
+            2 => Err(IoError { code: -23, os: false, cx: 0 }),
+            _ => Err(IoError { code: -22, os: false, cx: 0 }),
+        }
+    }
+}
+
+// Whether the program names `created` (Session sets this constant's initializer, as __EXR_AARCH64's): a Metadata
+// then also has its file's birth time, by statx(2)
+const __EXR_BTIME: bool = false;
+// statx(2)'s number: x86-64's, AArch64's
+const __EXR_SYS_STATX: i64 = if __EXR_AARCH64 { 291 } else { 332 };
+
+// (the birth time of what stat / lstat / fstat just described into words 15 and 16 of md (x86-64's reserved ones),
+// and word 17 1 where the filesystem gave it, 2 where the kernel has no statx: statx(dirfd, path, flags,
+// STATX_BTIME), whose stx_btime is at byte 80 of struct statx)
+fn __exr_md_btime(md: &mut [u64; 18], dirfd: i32, path: *const u8, flags: i32) {
+    if !__EXR_BTIME {
+        return;
+    }
+    let mut sx = [0u64; 32];
+    let r = unsafe { __exr_syscall(__EXR_SYS_STATX, dirfd as i64 as usize, path as usize, flags as usize, 0x800, sx.as_mut_ptr() as usize, 0) };
+    if r != 0 {
+        if unsafe { *__exr_errno_location() } == 38 {
+            md[17] = 2;
+        }
+        return;
+    }
+    if sx[0] as u32 & 0x800 != 0 {
+        md[15] = sx[10];
+        md[16] = sx[11] & 0xFFFF_FFFF;
+        md[17] = 1;
+    }
 }
 
 impl Debug for Metadata {
@@ -31963,6 +32231,7 @@ pub fn __core_metadata<P>(path: P) -> Result<Metadata, IoError> {
     if unsafe { __exr_stat(c.as_ptr(), m.__md.as_mut_ptr() as *mut u8) } != 0 {
         return Err(IoError::last_os_error());
     }
+    __exr_md_btime(&mut m.__md, -100, c.as_ptr(), 0);
     Ok(m)
 }
 
@@ -31987,6 +32256,8 @@ pub fn __core_symlink_metadata<P>(path: P) -> Result<Metadata, IoError> {
     if unsafe { __exr_lstat(c.as_ptr(), m.__md.as_mut_ptr() as *mut u8) } != 0 {
         return Err(IoError::last_os_error());
     }
+    // (AT_SYMLINK_NOFOLLOW: the link's own)
+    __exr_md_btime(&mut m.__md, -100, c.as_ptr(), 0x100);
     Ok(m)
 }
 
@@ -33513,4 +33784,58 @@ fn __exr_slice_utf8_chunks<'a, G>(s: &'a [u8]) -> Utf8Chunks<'a> {
 // `b.escape_ascii()` of a u8: `ascii::escape_default(b)` (std's `ascii::EscapeDefault`, jiff's escape.rs)
 fn __exr_u8_escape_ascii<G>(c: u8) -> AsciiEscape {
     escape_default(c)
+}
+
+// `bytes.escape_ascii()` of a slice: each byte's `ascii::escape_default`, an iterator of u8 and a Display of them
+// (std's `slice::EscapeAscii`)
+#[derive(Clone)]
+pub struct EscapeAscii<'a> {
+    rest: &'a [u8],
+    cur: AsciiEscape,
+}
+
+impl<'a> Iterator for EscapeAscii<'a> {
+    type Item = u8;
+    fn next(&mut self) -> Option<u8> {
+        loop {
+            if let Some(b) = self.cur.next() {
+                return Some(b);
+            }
+            if self.rest.is_empty() {
+                return None;
+            }
+            self.cur = escape_default(self.rest[0]);
+            self.rest = &self.rest[1..];
+        }
+    }
+}
+
+impl<'a> Display for EscapeAscii<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut s = String::new();
+        let mut k = self.cur.i;
+        while k < self.cur.n {
+            s.push(self.cur.buf[k] as char);
+            k += 1;
+        }
+        for &b in self.rest {
+            let e = escape_default(b);
+            let mut j = 0;
+            while j < e.n {
+                s.push(e.buf[j] as char);
+                j += 1;
+            }
+        }
+        f.write_str(s.as_str())
+    }
+}
+
+impl<'a> Debug for EscapeAscii<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("EscapeAscii { .. }")
+    }
+}
+
+fn __exr_slice_escape_ascii<'a, G>(s: &'a [u8]) -> EscapeAscii<'a> {
+    EscapeAscii { rest: s, cur: AsciiEscape { buf: [0; 4], n: 0, i: 0 } }
 }

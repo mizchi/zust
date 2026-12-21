@@ -11874,7 +11874,7 @@ impl Program {
                     | "clone_from_slice" | "copy_from_slice" | "copy_within" | "swap_with_slice" | "to_vec" | "into_vec" | "repeat"
                     | "concat" | "join" | "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" | "align_to" | "align_to_mut" | "is_sorted" | "is_sorted_by" | "is_sorted_by_key"
                     | "partition_point" | "is_ascii" | "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case"
-                    | "utf8_chunks"
+                    | "utf8_chunks" | "escape_ascii"
             ),
             Ty::Ptr(m, _) => name == "as_ref" || m && name == "as_mut",
             Ty::Str => matches!(
@@ -25800,7 +25800,7 @@ impl Program {
         // (`fs::read_to_string` / `env::args` and the like are looked up by path, so names do not reach them)
         for n in [
             "__exr_fs_read", "__exr_fs_read_to_string", "__exr_fs_write", "__exr_env_args", "__exr_env_var", "__exr_env_set_var", "__exr_env_remove_var",
-            "__exr_env_var_os", "__exr_env_split_paths", "__exr_fs_remove_file", "__exr_fs_rename", "__exr_path_new", "__exr_path_is_separator", "__exr_ptr_eq",
+            "__exr_env_var_os", "__exr_env_split_paths", "__exr_env_join_paths", "__exr_env_home_dir", "__exr_fs_remove_file", "__exr_fs_rename", "__exr_path_new", "__exr_path_is_separator", "__exr_ptr_eq",
             "__core_ptr_swap",
         ] {
             stack.extend(self.index.get(n).copied());
@@ -28608,6 +28608,12 @@ impl Program {
                 }
                 ("env", "__vrsos") => Some("__vrsos"),
                 ("env", "split_paths") => Some("__exr_env_split_paths"),
+                ("env", "join_paths") if n == 3 && name(0) == "std" || n == 2 && !self.index.contains_key("join_paths") => {
+                    Some("__exr_env_join_paths")
+                }
+                ("env", "home_dir") if n == 3 && name(0) == "std" || n == 2 && !self.index.contains_key("home_dir") => {
+                    Some("__exr_env_home_dir")
+                }
                 ("fs", "remove_file") => Some("__exr_fs_remove_file"),
                 ("fs", "rename") => Some("__exr_fs_rename"),
                 ("fs", "hard_link" | "soft_link" | "canonicalize") if n == 3 && name(0) == "std"

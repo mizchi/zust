@@ -1146,7 +1146,7 @@ const SHADOWABLE: &[&str] = &[
     "SocketAddr", "AddrParseError", "RwLock", "SystemTime", "SystemTimeError", "Bound", "Arguments", "Thread", "ThreadId",
     "Once", "OnceState", "Layout", "LayoutError", "System", "GlobalAlloc", "Condvar", "WaitTimeoutResult", "RandomState", "ControlFlow", "Repeat",
     "File", "OpenOptions", "Metadata", "FileType", "FileTimes", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "OwnedFd", "BorrowedFd", "AsFd", "TcpStream", "TcpListener", "UdpSocket", "Shutdown", "ToSocketAddrs", "Incoming", "UnixStream", "UnixListener", "UnixDatagram", "SocketAddrExt", "CommandExt", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
-    "DirBuilder", "DirBuilderExt", "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
+    "DirBuilder", "DirBuilderExt", "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory", "JoinPathsError", "EscapeAscii",
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
     "LockResult", "TryLockResult", "TryLockError", "ErrorKind", "Alignment", "Backtrace", "BacktraceStatus", "Location", "ParseBoolError", "ParseCharError",
@@ -4126,7 +4126,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let into_boxed_path = need.contains("into_boxed_path");
     if into_boxed_path || need.contains("current_exe") || need.contains("canonicalize") || need.contains(UNIX_ADDR) && sc.has("as_pathname")
         || need.contains("__vros") && need.contains("to_str")
-        || ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr", "read_link", "read_dir", "create_dir", "remove_dir", "temp_dir", "current_dir", "DirEntry", "ReadDir", "fs::rename", "DirBuilder"]
+        || ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "join_paths", "home_dir", "remove_file", "OsStr", "read_link", "read_dir", "create_dir", "remove_dir", "temp_dir", "current_dir", "DirEntry", "ReadDir", "fs::rename", "DirBuilder"]
         .iter()
         .any(|n| sc.has(n))
     {
@@ -4140,6 +4140,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         ]);
         if sc.has("to_owned") {
             need.insert("to_path_buf");
+        }
+        // (`env::join_paths(..)`, its error, and `env::home_dir()`, by $HOME or /etc/passwd)
+        if sc.has("join_paths") {
+            need.extend(["__exr_env_join_paths", "JoinPathsError", "Error", "Formatter", "__FmtError", "contains", "push"]);
+        }
+        if sc.has("home_dir") {
+            need.extend(["__exr_env_home_dir", "__exr_getuid", "__exr_fs_read_to_string", "lines", "parse", "collect"]);
         }
         if into_boxed_path || names_boxed_path {
             need.extend(["__BoxPath", "AsRef"]);
@@ -4690,8 +4697,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         // lookup, as no prelude item has them; raw too, `b.r#escape_ascii()`)
         ("utf8_chunks", "__exr_slice_utf8_chunks"),
         ("escape_ascii", "__exr_u8_escape_ascii"),
+        ("escape_ascii", "__exr_slice_escape_ascii"),
         ("r#utf8_chunks", "__exr_slice_utf8_chunks"),
         ("r#escape_ascii", "__exr_u8_escape_ascii"),
+        ("r#escape_ascii", "__exr_slice_escape_ascii"),
     ] {
         if need.contains(m) {
             need.extend([f, "Iterator", "next"]);

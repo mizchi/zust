@@ -227,6 +227,8 @@ impl Cx<'_> {
             "is_ascii" if self.slice_recv(mc_recv) => Some(("__exr_slice_is_ascii", false)),
             // (`[u8]::utf8_chunks`, jiff's strtime printer)
             "utf8_chunks" if self.slice_recv(mc_recv) => Some(("__exr_slice_utf8_chunks", false)),
+            // (`[u8]::escape_ascii`, each byte's `ascii::escape_default`)
+            "escape_ascii" if self.slice_recv(mc_recv) => Some(("__exr_slice_escape_ascii", false)),
             _ => None,
         }
         .filter(|(f, _)| self.prog.index.contains_key(*f));

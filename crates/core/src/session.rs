@@ -4521,6 +4521,12 @@ impl Session {
                 prog.consts[ci as usize].expr = "true".to_string();
             }
         }
+        // (a program that names `created` (`metadata.created()`): its Metadata also reads the birth time, by statx)
+        if src0.contains("created") {
+            if let Some(&ci) = prog.const_index.get("__EXR_BTIME") {
+                prog.consts[ci as usize].expr = "true".to_string();
+            }
+        }
         prog.path_lts = crate::regions::src_path_lts(src0);
         prog.deny_unused_alloc = if attrs_deny && attr_denies_matching(own_src0, |attr| attr.contains("warnings") || attr.contains("unused")) {
             self.lint_scopes_by_part(src0, dep_part_of(), "unused_allocation", "unused")
