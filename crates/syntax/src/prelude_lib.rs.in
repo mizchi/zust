@@ -21884,6 +21884,38 @@ impl<T: __WrapSat + Copy> MulAssign for Saturating<T> {
 impl<T: __WrapSat + Copy> MulAssign<T> for Saturating<T> {
     fn mul_assign(&mut self, o: T) { self.0 = self.0.__s_mul(o); }
 }
+// (the bitwise operators of a Saturating, and their assignments of both wrappers: on the value, as std's)
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAnd for Saturating<T> {
+    type Output = Saturating<T>;
+    fn bitand(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0 & o.0) }
+}
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOr for Saturating<T> {
+    type Output = Saturating<T>;
+    fn bitor(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0 | o.0) }
+}
+impl<T: __WrapSat + Copy + Not<Output = T>> Not for Saturating<T> {
+    type Output = Saturating<T>;
+    fn not(self) -> Saturating<T> { Saturating(!self.0) }
+}
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXor for Saturating<T> {
+    type Output = Saturating<T>;
+    fn bitxor(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0 ^ o.0) }
+}
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXorAssign for Saturating<T> {
+    fn bitxor_assign(&mut self, o: Saturating<T>) { self.0 = self.0 ^ o.0; }
+}
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAndAssign for Saturating<T> {
+    fn bitand_assign(&mut self, o: Saturating<T>) { self.0 = self.0 & o.0; }
+}
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOrAssign for Saturating<T> {
+    fn bitor_assign(&mut self, o: Saturating<T>) { self.0 = self.0 | o.0; }
+}
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAndAssign for Wrapping<T> {
+    fn bitand_assign(&mut self, o: Wrapping<T>) { self.0 = self.0 & o.0; }
+}
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOrAssign for Wrapping<T> {
+    fn bitor_assign(&mut self, o: Wrapping<T>) { self.0 = self.0 | o.0; }
+}
 
 trait __ZeroablePrimitive: Copy {}
 
@@ -33513,4 +33545,982 @@ fn __exr_slice_utf8_chunks<'a, G>(s: &'a [u8]) -> Utf8Chunks<'a> {
 // `b.escape_ascii()` of a u8: `ascii::escape_default(b)` (std's `ascii::EscapeDefault`, jiff's escape.rs)
 fn __exr_u8_escape_ascii<G>(c: u8) -> AsciiEscape {
     escape_default(c)
+}
+
+// --- More of std's inherent methods and constants, each written in terms of what the prelude has above ----------
+
+impl<T> NonNull<T> {
+    pub const fn from_ref(r: &T) -> NonNull<T> {
+        NonNull { p: r as *const T as *mut T }
+    }
+    pub const fn from_mut(r: &mut T) -> NonNull<T> {
+        NonNull { p: r as *mut T }
+    }
+    pub fn addr(self) -> NonZero<usize> {
+        NonZero(self.p as usize)
+    }
+    pub fn expose_provenance(self) -> NonZero<usize> {
+        NonZero(self.p as usize)
+    }
+    pub fn with_addr(self, addr: NonZero<usize>) -> NonNull<T> {
+        NonNull { p: addr.0 as *mut T }
+    }
+    pub fn map_addr<F: FnOnce(NonZero<usize>) -> NonZero<usize>>(self, f: F) -> NonNull<T> {
+        NonNull { p: f(NonZero(self.p as usize)).0 as *mut T }
+    }
+    pub fn with_exposed_provenance(addr: NonZero<usize>) -> NonNull<T> {
+        NonNull { p: addr.0 as *mut T }
+    }
+    pub const fn without_provenance(addr: NonZero<usize>) -> NonNull<T> {
+        NonNull { p: addr.0 as *mut T }
+    }
+    pub fn is_aligned(self) -> bool {
+        (self.p as usize) % core::mem::align_of::<T>() == 0
+    }
+    pub fn align_offset(self, align: usize) -> usize {
+        self.p.align_offset(align)
+    }
+    pub const unsafe fn offset(self, count: isize) -> NonNull<T> {
+        NonNull { p: unsafe { self.p.offset(count) } }
+    }
+    pub const unsafe fn sub(self, count: usize) -> NonNull<T> {
+        NonNull { p: unsafe { self.p.sub(count) } }
+    }
+    pub const unsafe fn byte_add(self, count: usize) -> NonNull<T> {
+        NonNull { p: ((self.p as usize) + count) as *mut T }
+    }
+    pub const unsafe fn byte_sub(self, count: usize) -> NonNull<T> {
+        NonNull { p: ((self.p as usize) - count) as *mut T }
+    }
+    pub const unsafe fn byte_offset(self, count: isize) -> NonNull<T> {
+        NonNull { p: (self.p as usize).wrapping_add(count as usize) as *mut T }
+    }
+    pub const unsafe fn offset_from(self, origin: NonNull<T>) -> isize {
+        unsafe { self.p.offset_from(origin.p) }
+    }
+    pub const unsafe fn offset_from_unsigned(self, origin: NonNull<T>) -> usize {
+        unsafe { self.p.offset_from_unsigned(origin.p) }
+    }
+    pub const unsafe fn byte_offset_from(self, origin: NonNull<T>) -> isize {
+        (self.p as usize).wrapping_sub(origin.p as usize) as isize
+    }
+    pub const unsafe fn byte_offset_from_unsigned(self, origin: NonNull<T>) -> usize {
+        (self.p as usize) - (origin.p as usize)
+    }
+    pub const unsafe fn read(self) -> T {
+        unsafe { self.p.read() }
+    }
+    pub const unsafe fn read_unaligned(self) -> T {
+        unsafe { self.p.read_unaligned() }
+    }
+    pub unsafe fn read_volatile(self) -> T {
+        unsafe { self.p.read_volatile() }
+    }
+    pub const unsafe fn write(self, value: T) {
+        unsafe { self.p.write(value) }
+    }
+    pub const unsafe fn write_unaligned(self, value: T) {
+        unsafe { self.p.write_unaligned(value) }
+    }
+    pub unsafe fn write_volatile(self, value: T) {
+        unsafe { self.p.write_volatile(value) }
+    }
+    pub const unsafe fn write_bytes(self, value: u8, count: usize) {
+        unsafe { self.p.write_bytes(value, count) }
+    }
+    pub const unsafe fn replace(self, value: T) -> T {
+        unsafe { self.p.replace(value) }
+    }
+    pub const unsafe fn swap(self, with: NonNull<T>) {
+        unsafe { __core_ptr_swap(self.p, with.p) }
+    }
+    pub const unsafe fn copy_to(self, dest: NonNull<T>, count: usize) {
+        unsafe { self.p.copy_to(dest.p, count) }
+    }
+    pub const unsafe fn copy_to_nonoverlapping(self, dest: NonNull<T>, count: usize) {
+        unsafe { self.p.copy_to_nonoverlapping(dest.p, count) }
+    }
+    pub const unsafe fn copy_from(self, src: NonNull<T>, count: usize) {
+        unsafe { self.p.copy_from(src.p, count) }
+    }
+    pub const unsafe fn copy_from_nonoverlapping(self, src: NonNull<T>, count: usize) {
+        unsafe { self.p.copy_from_nonoverlapping(src.p, count) }
+    }
+    pub unsafe fn drop_in_place(self) {
+        unsafe { self.p.drop_in_place() }
+    }
+}
+
+impl<T> UnsafeCell<T> {
+    pub const unsafe fn as_ref_unchecked(&self) -> &T {
+        &self.value
+    }
+    pub const unsafe fn as_mut_unchecked(&self) -> &mut T {
+        unsafe { &mut *(&self.value as *const T as *mut T) }
+    }
+    pub const fn from_mut(value: &mut T) -> &mut UnsafeCell<T> {
+        unsafe { &mut *(value as *mut T as *mut UnsafeCell<T>) }
+    }
+    pub const fn raw_get(this: *const UnsafeCell<T>) -> *mut T {
+        this as *const T as *mut T
+    }
+    pub const unsafe fn replace(&self, value: T) -> T {
+        unsafe { (&self.value as *const T as *mut T).replace(value) }
+    }
+}
+
+impl<T> Cell<T> {
+    pub fn swap(&self, other: &Cell<T>) {
+        let (a, b) = (&self.val as *const T as *mut T, &other.val as *const T as *mut T);
+        if a != b {
+            unsafe { __core_ptr_swap(a, b) }
+        }
+    }
+    pub fn update<F: FnOnce(T) -> T>(&self, f: F) {
+        let old = unsafe { (&self.val as *const T).read() };
+        unsafe { (&self.val as *const T as *mut T).write(f(old)) }
+    }
+}
+
+impl<T> OnceLock<T> {
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        if self.__ol_once.is_completed() { self.val.as_mut() } else { None }
+    }
+    pub fn take(&mut self) -> Option<T> {
+        if self.__ol_once.is_completed() {
+            self.__ol_once = Once { __once_st: 0 };
+            self.val.take()
+        } else {
+            None
+        }
+    }
+    pub fn into_inner(self) -> Option<T> {
+        let mut this = self;
+        this.take()
+    }
+    // (blocks until another thread has set the value)
+    pub fn wait(&self) -> &T {
+        loop {
+            if let Some(value) = self.get() {
+                return value;
+            }
+        }
+    }
+}
+
+// (std's `get` / `get_mut` ask nothing of F: a cell whose value was made, or not)
+impl<T, F> LazyCell<T, F> {
+    pub fn get(this: &LazyCell<T, F>) -> Option<&T> {
+        this.__lz_val.as_ref()
+    }
+    pub fn get_mut(this: &mut LazyCell<T, F>) -> Option<&mut T> {
+        this.__lz_val.as_mut()
+    }
+}
+
+impl<T, F: FnOnce() -> T> LazyCell<T, F> {
+    pub fn force_mut(this: &mut LazyCell<T, F>) -> &mut T {
+        LazyCell::force(this);
+        this.__lz_val.as_mut().unwrap()
+    }
+}
+
+impl<T, F> LazyLock<T, F> {
+    pub fn get(this: &LazyLock<T, F>) -> Option<&T> {
+        this.__ll_once.get()
+    }
+    pub fn get_mut(this: &mut LazyLock<T, F>) -> Option<&mut T> {
+        this.__ll_once.get_mut()
+    }
+}
+
+impl<T, F: FnOnce() -> T> LazyLock<T, F> {
+    pub fn force_mut(this: &mut LazyLock<T, F>) -> &mut T {
+        LazyLock::force(this);
+        this.__ll_once.get_mut().unwrap()
+    }
+}
+
+impl<T> Option<T> {
+    pub fn map_or_default<U, F: FnOnce(T) -> U>(self, f: F) -> U {
+        match self {
+            Some(x) => f(x),
+            None => __exr_default::<U>(),
+        }
+    }
+    pub fn as_slice(&self) -> &[T] {
+        match self {
+            Some(x) => unsafe { core::slice::from_raw_parts(x as *const T, 1) },
+            None => &[],
+        }
+    }
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Some(x) => unsafe { core::slice::from_raw_parts_mut(x as *mut T, 1) },
+            None => &mut [],
+        }
+    }
+}
+
+impl<T, U> Option<(T, U)> {
+    pub fn unzip(self) -> (Option<T>, Option<U>) {
+        match self {
+            Some((a, b)) => (Some(a), Some(b)),
+            None => (None, None),
+        }
+    }
+}
+
+impl<T, E> Result<T, E> {
+    pub fn expect_err(self, msg: &str) -> E {
+        match self {
+            Ok(t) => panic!("{}: {:?}", msg, t),
+            Err(e) => e,
+        }
+    }
+    pub fn map_or_default<U, F: FnOnce(T) -> U>(self, f: F) -> U {
+        match self {
+            Ok(x) => f(x),
+            Err(_) => __exr_default::<U>(),
+        }
+    }
+    // (undefined behavior on Ok in rustc: a panic here)
+    pub unsafe fn unwrap_err_unchecked(self) -> E {
+        match self {
+            Ok(_) => panic!("called `Result::unwrap_err_unchecked()` on an `Ok` value"),
+            Err(e) => e,
+        }
+    }
+}
+
+impl<T, E> Result<Result<T, E>, E> {
+    pub fn flatten(self) -> Result<T, E> {
+        match self {
+            Ok(inner) => inner,
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl<T> Vec<T> {
+    pub fn pop_if<F: FnOnce(&mut T) -> bool>(&mut self, f: F) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        let last = unsafe { &mut *self.ptr.add(self.len - 1) };
+        if f(last) { self.pop() } else { None }
+    }
+    pub fn push_mut(&mut self, value: T) -> &mut T {
+        self.push(value);
+        unsafe { &mut *self.ptr.add(self.len - 1) }
+    }
+    pub fn insert_mut(&mut self, index: usize, element: T) -> &mut T {
+        self.insert(index, element);
+        unsafe { &mut *self.ptr.add(index) }
+    }
+    pub fn leak<'a>(self) -> &'a mut [T] {
+        let (ptr, len) = (self.ptr, self.len);
+        __core_forget(self);
+        unsafe { core::slice::from_raw_parts_mut(ptr, len) }
+    }
+    pub fn into_raw_parts(self) -> (*mut T, usize, usize) {
+        let parts = (self.ptr, self.len, self.cap);
+        __core_forget(self);
+        parts
+    }
+    pub fn into_parts(self) -> (NonNull<T>, usize, usize) {
+        let parts = (NonNull { p: self.ptr }, self.len, self.cap);
+        __core_forget(self);
+        parts
+    }
+    pub unsafe fn from_parts(ptr: NonNull<T>, length: usize, capacity: usize) -> Vec<T> {
+        Vec { ptr: ptr.p, cap: capacity, len: length }
+    }
+    pub fn from_fn<F: FnMut(usize) -> T>(length: usize, f: F) -> Vec<T> {
+        let mut f = f;
+        let mut v = Vec::with_capacity(length);
+        let mut i = 0;
+        while i < length {
+            v.push(f(i));
+            i += 1;
+        }
+        v
+    }
+}
+
+impl<T, const N: usize> Vec<[T; N]> {
+    pub fn into_flattened(self) -> Vec<T> {
+        let (ptr, len, cap) = (self.ptr, self.len, self.cap);
+        __core_forget(self);
+        Vec { ptr: ptr as *mut T, cap: cap * N, len: len * N }
+    }
+}
+
+impl String {
+    pub fn leak<'a>(self) -> &'a mut str {
+        let bytes = self.vec.leak();
+        unsafe { core::str::from_utf8_unchecked_mut(bytes) }
+    }
+    pub fn into_raw_parts(self) -> (*mut u8, usize, usize) {
+        self.vec.into_raw_parts()
+    }
+}
+
+/// `std::time::TryFromFloatSecsError`: why `Duration::try_from_secs_f64` / `_f32` took no value
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TryFromFloatSecsError {
+    negative: bool,
+}
+
+impl Display for TryFromFloatSecsError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.pad(if self.negative {
+            "cannot convert float seconds to Duration: value is negative"
+        } else {
+            "cannot convert float seconds to Duration: value is either too big or NaN"
+        })
+    }
+}
+
+impl Duration {
+    pub const fn from_mins(mins: u64) -> Duration {
+        match mins.checked_mul(60) {
+            Some(secs) => Duration { secs, nanos: 0 },
+            None => panic!("overflow in Duration::from_mins"),
+        }
+    }
+    pub const fn from_hours(hours: u64) -> Duration {
+        match hours.checked_mul(3600) {
+            Some(secs) => Duration { secs, nanos: 0 },
+            None => panic!("overflow in Duration::from_hours"),
+        }
+    }
+    pub const fn from_nanos_u128(nanos: u128) -> Duration {
+        let secs = nanos / 1000000000;
+        if secs > u64::MAX as u128 {
+            panic!("overflow in `Duration::from_nanos_u128`");
+        }
+        Duration { secs: secs as u64, nanos: (nanos % 1000000000) as u32 }
+    }
+    pub fn saturating_mul(self, rhs: u32) -> Duration {
+        match self.checked_mul(rhs) {
+            Some(d) => d,
+            None => Duration::MAX,
+        }
+    }
+    pub fn mul_f64(self, rhs: f64) -> Duration {
+        Duration::from_secs_f64(rhs * self.as_secs_f64())
+    }
+    pub fn div_f64(self, rhs: f64) -> Duration {
+        Duration::from_secs_f64(self.as_secs_f64() / rhs)
+    }
+    pub fn div_f32(self, rhs: f32) -> Duration {
+        Duration::from_secs_f64(self.as_secs_f64() / (rhs as f64))
+    }
+    pub fn div_duration_f64(self, rhs: Duration) -> f64 {
+        let a = (self.secs as f64) * 1000000000.0 + (self.nanos as f64);
+        let b = (rhs.secs as f64) * 1000000000.0 + (rhs.nanos as f64);
+        a / b
+    }
+    pub fn div_duration_f32(self, rhs: Duration) -> f32 {
+        self.div_duration_f64(rhs) as f32
+    }
+    pub fn try_from_secs_f64(secs: f64) -> Result<Duration, TryFromFloatSecsError> {
+        if secs < 0.0 {
+            Err(TryFromFloatSecsError { negative: true })
+        } else if !(secs < (u64::MAX as f64)) {
+            Err(TryFromFloatSecsError { negative: false })
+        } else {
+            Ok(Duration::from_secs_f64(secs))
+        }
+    }
+    pub fn try_from_secs_f32(secs: f32) -> Result<Duration, TryFromFloatSecsError> {
+        Duration::try_from_secs_f64(secs as f64)
+    }
+}
+
+impl bool {
+    pub fn ok_or<E>(self, err: E) -> Result<(), E> {
+        if self { Ok(()) } else { Err(err) }
+    }
+    pub fn ok_or_else<E, F: FnOnce() -> E>(self, f: F) -> Result<(), E> {
+        if self { Ok(()) } else { Err(f()) }
+    }
+    pub fn toggle(&mut self) {
+        *self = !*self;
+    }
+}
+
+impl char {
+    pub const MAX_LEN_UTF8: usize = 4;
+    pub const MAX_LEN_UTF16: usize = 2;
+    pub fn encode_utf16(self, dst: &mut [u16]) -> &mut [u16] {
+        let c = self as u32;
+        if c < 0x10000 {
+            dst[0] = c as u16;
+            &mut dst[..1]
+        } else {
+            let c = c - 0x10000;
+            dst[0] = 0xD800 | ((c >> 10) as u16);
+            dst[1] = 0xDC00 | ((c as u16) & 0x3FF);
+            &mut dst[..2]
+        }
+    }
+}
+
+impl f64 {
+    pub fn algebraic_add(self, rhs: f64) -> f64 {
+        self + rhs
+    }
+    pub fn algebraic_sub(self, rhs: f64) -> f64 {
+        self - rhs
+    }
+    pub fn algebraic_mul(self, rhs: f64) -> f64 {
+        self * rhs
+    }
+    pub fn algebraic_div(self, rhs: f64) -> f64 {
+        self / rhs
+    }
+    pub fn algebraic_rem(self, rhs: f64) -> f64 {
+        self % rhs
+    }
+    // (std's: halves first where the sum could overflow, or where a half would lose a subnormal's last bit)
+    pub fn midpoint(self, other: f64) -> f64 {
+        let lo = f64::MIN_POSITIVE * 2.0;
+        let hi = f64::MAX / 2.0;
+        let (abs_a, abs_b) = (self.abs(), other.abs());
+        if abs_a <= hi && abs_b <= hi {
+            (self + other) / 2.0
+        } else if abs_a < lo {
+            self + other / 2.0
+        } else if abs_b < lo {
+            self / 2.0 + other
+        } else {
+            self / 2.0 + other / 2.0
+        }
+    }
+    pub fn next_up(self) -> f64 {
+        let bits = self.to_bits();
+        if self.is_nan() || bits == f64::INFINITY.to_bits() {
+            return self;
+        }
+        let abs = bits & 0x7fff_ffff_ffff_ffff;
+        let next = if abs == 0 { 1 } else if bits == abs { bits + 1 } else { bits - 1 };
+        f64::from_bits(next)
+    }
+    pub fn next_down(self) -> f64 {
+        let bits = self.to_bits();
+        if self.is_nan() || bits == f64::NEG_INFINITY.to_bits() {
+            return self;
+        }
+        let abs = bits & 0x7fff_ffff_ffff_ffff;
+        let next = if abs == 0 { 0x8000_0000_0000_0001 } else if bits == abs { bits - 1 } else { bits + 1 };
+        f64::from_bits(next)
+    }
+}
+
+impl f32 {
+    pub fn algebraic_add(self, rhs: f32) -> f32 {
+        self + rhs
+    }
+    pub fn algebraic_sub(self, rhs: f32) -> f32 {
+        self - rhs
+    }
+    pub fn algebraic_mul(self, rhs: f32) -> f32 {
+        self * rhs
+    }
+    pub fn algebraic_div(self, rhs: f32) -> f32 {
+        self / rhs
+    }
+    pub fn algebraic_rem(self, rhs: f32) -> f32 {
+        self % rhs
+    }
+    pub fn midpoint(self, other: f32) -> f32 {
+        ((self as f64 + other as f64) / 2.0) as f32
+    }
+    pub fn next_up(self) -> f32 {
+        let bits = self.to_bits();
+        if self.is_nan() || bits == f32::INFINITY.to_bits() {
+            return self;
+        }
+        let abs = bits & 0x7fff_ffff;
+        let next = if abs == 0 { 1 } else if bits == abs { bits + 1 } else { bits - 1 };
+        f32::from_bits(next)
+    }
+    pub fn next_down(self) -> f32 {
+        let bits = self.to_bits();
+        if self.is_nan() || bits == f32::NEG_INFINITY.to_bits() {
+            return self;
+        }
+        let abs = bits & 0x7fff_ffff;
+        let next = if abs == 0 { 0x8000_0001 } else if bits == abs { bits - 1 } else { bits + 1 };
+        f32::from_bits(next)
+    }
+}
+
+// (an atomic's value as a pointer, and a value or a slice of values seen as atomics: the same layout)
+impl AtomicUsize {
+    pub const fn as_ptr(&self) -> *mut usize {
+        &self.v as *const usize as *mut usize
+    }
+    pub const unsafe fn from_ptr<'a>(ptr: *mut usize) -> &'a AtomicUsize {
+        unsafe { &*(ptr as *const AtomicUsize) }
+    }
+    pub fn from_mut(v: &mut usize) -> &mut AtomicUsize {
+        unsafe { &mut *(v as *mut usize as *mut AtomicUsize) }
+    }
+    pub fn from_mut_slice(v: &mut [usize]) -> &mut [AtomicUsize] {
+        unsafe { &mut *(v as *mut [usize] as *mut [AtomicUsize]) }
+    }
+    pub fn get_mut_slice(this: &mut [AtomicUsize]) -> &mut [usize] {
+        unsafe { &mut *(this as *mut [AtomicUsize] as *mut [usize]) }
+    }
+}
+impl AtomicIsize {
+    pub const fn as_ptr(&self) -> *mut isize {
+        &self.v as *const isize as *mut isize
+    }
+    pub const unsafe fn from_ptr<'a>(ptr: *mut isize) -> &'a AtomicIsize {
+        unsafe { &*(ptr as *const AtomicIsize) }
+    }
+    pub fn from_mut(v: &mut isize) -> &mut AtomicIsize {
+        unsafe { &mut *(v as *mut isize as *mut AtomicIsize) }
+    }
+    pub fn from_mut_slice(v: &mut [isize]) -> &mut [AtomicIsize] {
+        unsafe { &mut *(v as *mut [isize] as *mut [AtomicIsize]) }
+    }
+    pub fn get_mut_slice(this: &mut [AtomicIsize]) -> &mut [isize] {
+        unsafe { &mut *(this as *mut [AtomicIsize] as *mut [isize]) }
+    }
+}
+impl AtomicU8 {
+    pub const fn as_ptr(&self) -> *mut u8 {
+        &self.v as *const u8 as *mut u8
+    }
+    pub const unsafe fn from_ptr<'a>(ptr: *mut u8) -> &'a AtomicU8 {
+        unsafe { &*(ptr as *const AtomicU8) }
+    }
+    pub fn from_mut(v: &mut u8) -> &mut AtomicU8 {
+        unsafe { &mut *(v as *mut u8 as *mut AtomicU8) }
+    }
+    pub fn from_mut_slice(v: &mut [u8]) -> &mut [AtomicU8] {
+        unsafe { &mut *(v as *mut [u8] as *mut [AtomicU8]) }
+    }
+    pub fn get_mut_slice(this: &mut [AtomicU8]) -> &mut [u8] {
+        unsafe { &mut *(this as *mut [AtomicU8] as *mut [u8]) }
+    }
+}
+impl AtomicU16 {
+    pub const fn as_ptr(&self) -> *mut u16 {
+        &self.v as *const u16 as *mut u16
+    }
+    pub const unsafe fn from_ptr<'a>(ptr: *mut u16) -> &'a AtomicU16 {
+        unsafe { &*(ptr as *const AtomicU16) }
+    }
+    pub fn from_mut(v: &mut u16) -> &mut AtomicU16 {
+        unsafe { &mut *(v as *mut u16 as *mut AtomicU16) }
+    }
+    pub fn from_mut_slice(v: &mut [u16]) -> &mut [AtomicU16] {
+        unsafe { &mut *(v as *mut [u16] as *mut [AtomicU16]) }
+    }
+    pub fn get_mut_slice(this: &mut [AtomicU16]) -> &mut [u16] {
+        unsafe { &mut *(this as *mut [AtomicU16] as *mut [u16]) }
+    }
+}
+impl AtomicU32 {
+    pub const fn as_ptr(&self) -> *mut u32 {
+        &self.v as *const u32 as *mut u32
+    }
+    pub const unsafe fn from_ptr<'a>(ptr: *mut u32) -> &'a AtomicU32 {
+        unsafe { &*(ptr as *const AtomicU32) }
+    }
+    pub fn from_mut(v: &mut u32) -> &mut AtomicU32 {
+        unsafe { &mut *(v as *mut u32 as *mut AtomicU32) }
+    }
+    pub fn from_mut_slice(v: &mut [u32]) -> &mut [AtomicU32] {
+        unsafe { &mut *(v as *mut [u32] as *mut [AtomicU32]) }
+    }
+    pub fn get_mut_slice(this: &mut [AtomicU32]) -> &mut [u32] {
+        unsafe { &mut *(this as *mut [AtomicU32] as *mut [u32]) }
+    }
+}
+impl AtomicU64 {
+    pub const fn as_ptr(&self) -> *mut u64 {
+        &self.v as *const u64 as *mut u64
+    }
+    pub const unsafe fn from_ptr<'a>(ptr: *mut u64) -> &'a AtomicU64 {
+        unsafe { &*(ptr as *const AtomicU64) }
+    }
+    pub fn from_mut(v: &mut u64) -> &mut AtomicU64 {
+        unsafe { &mut *(v as *mut u64 as *mut AtomicU64) }
+    }
+    pub fn from_mut_slice(v: &mut [u64]) -> &mut [AtomicU64] {
+        unsafe { &mut *(v as *mut [u64] as *mut [AtomicU64]) }
+    }
+    pub fn get_mut_slice(this: &mut [AtomicU64]) -> &mut [u64] {
+        unsafe { &mut *(this as *mut [AtomicU64] as *mut [u64]) }
+    }
+}
+impl AtomicI8 {
+    pub const fn as_ptr(&self) -> *mut i8 {
+        &self.v as *const i8 as *mut i8
+    }
+    pub const unsafe fn from_ptr<'a>(ptr: *mut i8) -> &'a AtomicI8 {
+        unsafe { &*(ptr as *const AtomicI8) }
+    }
+    pub fn from_mut(v: &mut i8) -> &mut AtomicI8 {
+        unsafe { &mut *(v as *mut i8 as *mut AtomicI8) }
+    }
+    pub fn from_mut_slice(v: &mut [i8]) -> &mut [AtomicI8] {
+        unsafe { &mut *(v as *mut [i8] as *mut [AtomicI8]) }
+    }
+    pub fn get_mut_slice(this: &mut [AtomicI8]) -> &mut [i8] {
+        unsafe { &mut *(this as *mut [AtomicI8] as *mut [i8]) }
+    }
+}
+impl AtomicI16 {
+    pub const fn as_ptr(&self) -> *mut i16 {
+        &self.v as *const i16 as *mut i16
+    }
+    pub const unsafe fn from_ptr<'a>(ptr: *mut i16) -> &'a AtomicI16 {
+        unsafe { &*(ptr as *const AtomicI16) }
+    }
+    pub fn from_mut(v: &mut i16) -> &mut AtomicI16 {
+        unsafe { &mut *(v as *mut i16 as *mut AtomicI16) }
+    }
+    pub fn from_mut_slice(v: &mut [i16]) -> &mut [AtomicI16] {
+        unsafe { &mut *(v as *mut [i16] as *mut [AtomicI16]) }
+    }
+    pub fn get_mut_slice(this: &mut [AtomicI16]) -> &mut [i16] {
+        unsafe { &mut *(this as *mut [AtomicI16] as *mut [i16]) }
+    }
+}
+impl AtomicI32 {
+    pub const fn as_ptr(&self) -> *mut i32 {
+        &self.v as *const i32 as *mut i32
+    }
+    pub const unsafe fn from_ptr<'a>(ptr: *mut i32) -> &'a AtomicI32 {
+        unsafe { &*(ptr as *const AtomicI32) }
+    }
+    pub fn from_mut(v: &mut i32) -> &mut AtomicI32 {
+        unsafe { &mut *(v as *mut i32 as *mut AtomicI32) }
+    }
+    pub fn from_mut_slice(v: &mut [i32]) -> &mut [AtomicI32] {
+        unsafe { &mut *(v as *mut [i32] as *mut [AtomicI32]) }
+    }
+    pub fn get_mut_slice(this: &mut [AtomicI32]) -> &mut [i32] {
+        unsafe { &mut *(this as *mut [AtomicI32] as *mut [i32]) }
+    }
+}
+impl AtomicI64 {
+    pub const fn as_ptr(&self) -> *mut i64 {
+        &self.v as *const i64 as *mut i64
+    }
+    pub const unsafe fn from_ptr<'a>(ptr: *mut i64) -> &'a AtomicI64 {
+        unsafe { &*(ptr as *const AtomicI64) }
+    }
+    pub fn from_mut(v: &mut i64) -> &mut AtomicI64 {
+        unsafe { &mut *(v as *mut i64 as *mut AtomicI64) }
+    }
+    pub fn from_mut_slice(v: &mut [i64]) -> &mut [AtomicI64] {
+        unsafe { &mut *(v as *mut [i64] as *mut [AtomicI64]) }
+    }
+    pub fn get_mut_slice(this: &mut [AtomicI64]) -> &mut [i64] {
+        unsafe { &mut *(this as *mut [AtomicI64] as *mut [i64]) }
+    }
+}
+impl AtomicBool {
+    pub const fn as_ptr(&self) -> *mut bool {
+        &self.v as *const bool as *mut bool
+    }
+    pub const unsafe fn from_ptr<'a>(ptr: *mut bool) -> &'a AtomicBool {
+        unsafe { &*(ptr as *const AtomicBool) }
+    }
+    pub fn from_mut(v: &mut bool) -> &mut AtomicBool {
+        unsafe { &mut *(v as *mut bool as *mut AtomicBool) }
+    }
+    pub fn from_mut_slice(v: &mut [bool]) -> &mut [AtomicBool] {
+        unsafe { &mut *(v as *mut [bool] as *mut [AtomicBool]) }
+    }
+    pub fn get_mut_slice(this: &mut [AtomicBool]) -> &mut [bool] {
+        unsafe { &mut *(this as *mut [AtomicBool] as *mut [bool]) }
+    }
+}
+impl<T> AtomicPtr<T> {
+    pub const fn as_ptr(&self) -> *mut *mut T {
+        &self.v as *const *mut T as *mut *mut T
+    }
+    pub const unsafe fn from_ptr<'a>(ptr: *mut *mut T) -> &'a AtomicPtr<T> {
+        unsafe { &*(ptr as *const AtomicPtr<T>) }
+    }
+    pub fn from_mut(v: &mut *mut T) -> &mut AtomicPtr<T> {
+        unsafe { &mut *(v as *mut *mut T as *mut AtomicPtr<T>) }
+    }
+    pub fn from_mut_slice(v: &mut [*mut T]) -> &mut [AtomicPtr<T>] {
+        unsafe { &mut *(v as *mut [*mut T] as *mut [AtomicPtr<T>]) }
+    }
+    pub fn get_mut_slice(this: &mut [AtomicPtr<T>]) -> &mut [*mut T] {
+        unsafe { &mut *(this as *mut [AtomicPtr<T>] as *mut [*mut T]) }
+    }
+}
+
+// (the collections' capacity requests, which these allocate for as they grow or do not need)
+impl<K, V, S> HashMap<K, V, S> {
+    pub fn shrink_to_fit(&mut self) {}
+    pub fn shrink_to(&mut self, _min_capacity: usize) {}
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.reserve(additional);
+        Ok(())
+    }
+}
+
+impl<T, S> HashSet<T, S> {
+    pub fn shrink_to_fit(&mut self) {}
+    pub fn shrink_to(&mut self, _min_capacity: usize) {}
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.m.reserve(additional);
+        Ok(())
+    }
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) {
+        let mut f = f;
+        self.m.retain(|k: &T, _: &mut ()| f(k));
+    }
+    pub fn take(&mut self, value: &T) -> Option<T> {
+        match self.m.remove_entry(value) {
+            Some((k, _)) => Some(k),
+            None => None,
+        }
+    }
+    pub fn drain(&mut self) -> IntoIter<T> {
+        let mut keys = Vec::new();
+        let mut pairs = self.m.drain();
+        while let Some((k, _)) = pairs.next() {
+            keys.push(k);
+        }
+        keys.into_iter()
+    }
+}
+
+impl<T> BinaryHeap<T> {
+    pub fn as_slice(&self) -> &[T] {
+        self.data.as_slice()
+    }
+    pub fn reserve(&mut self, additional: usize) {
+        self.data.reserve(additional);
+    }
+    pub fn reserve_exact(&mut self, additional: usize) {
+        self.data.reserve_exact(additional);
+    }
+    pub fn shrink_to_fit(&mut self) {}
+    pub fn shrink_to(&mut self, _min_capacity: usize) {}
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.data.try_reserve(additional)
+    }
+    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.data.try_reserve_exact(additional)
+    }
+}
+
+impl<T> VecDeque<T> {
+    pub fn reserve_exact(&mut self, additional: usize) {
+        self.reserve(additional);
+    }
+    pub fn shrink_to(&mut self, _min_capacity: usize) {}
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.reserve(additional);
+        Ok(())
+    }
+    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.reserve(additional);
+        Ok(())
+    }
+    pub fn pop_front_if<F: FnOnce(&mut T) -> bool>(&mut self, f: F) -> Option<T> {
+        let take = match self.front_mut() {
+            Some(first) => f(first),
+            None => false,
+        };
+        if take { self.pop_front() } else { None }
+    }
+    pub fn pop_back_if<F: FnOnce(&mut T) -> bool>(&mut self, f: F) -> Option<T> {
+        let take = match self.back_mut() {
+            Some(last) => f(last),
+            None => false,
+        };
+        if take { self.pop_back() } else { None }
+    }
+    pub fn push_back_mut(&mut self, value: T) -> &mut T {
+        self.push_back(value);
+        self.back_mut().unwrap()
+    }
+    pub fn push_front_mut(&mut self, value: T) -> &mut T {
+        self.push_front(value);
+        self.front_mut().unwrap()
+    }
+    pub fn insert_mut(&mut self, index: usize, value: T) -> &mut T {
+        self.insert(index, value);
+        self.get_mut(index).unwrap()
+    }
+}
+
+impl PathBuf {
+    pub fn with_capacity(capacity: usize) -> PathBuf {
+        PathBuf { s: String::with_capacity(capacity) }
+    }
+    pub fn capacity(&self) -> usize {
+        self.s.capacity()
+    }
+    pub fn clear(&mut self) {
+        self.s.clear()
+    }
+    pub fn reserve(&mut self, additional: usize) {
+        self.s.reserve(additional)
+    }
+    pub fn reserve_exact(&mut self, additional: usize) {
+        self.s.reserve_exact(additional)
+    }
+    pub fn shrink_to_fit(&mut self) {}
+    pub fn shrink_to(&mut self, _min_capacity: usize) {}
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.s.try_reserve(additional)
+    }
+    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.s.try_reserve_exact(additional)
+    }
+    pub fn leak<'a>(self) -> &'a mut Path {
+        self.s.leak()
+    }
+}
+
+impl String {
+    pub fn shrink_to(&mut self, _min_capacity: usize) {}
+}
+
+// (std::net's address classes, by their prefixes as std tests them)
+impl Ipv4Addr {
+    pub const BITS: u32 = 32;
+    pub const fn from_octets(octets: [u8; 4]) -> Ipv4Addr {
+        Ipv4Addr { o: octets }
+    }
+    pub const fn is_private(&self) -> bool {
+        self.o[0] == 10 || (self.o[0] == 172 && (self.o[1] & 0xf0) == 16) || (self.o[0] == 192 && self.o[1] == 168)
+    }
+    pub const fn is_link_local(&self) -> bool {
+        self.o[0] == 169 && self.o[1] == 254
+    }
+    pub const fn is_multicast(&self) -> bool {
+        self.o[0] >= 224 && self.o[0] <= 239
+    }
+    pub const fn is_broadcast(&self) -> bool {
+        self.o[0] == 255 && self.o[1] == 255 && self.o[2] == 255 && self.o[3] == 255
+    }
+    pub const fn is_documentation(&self) -> bool {
+        (self.o[0] == 192 && self.o[1] == 0 && self.o[2] == 2)
+            || (self.o[0] == 198 && self.o[1] == 51 && self.o[2] == 100)
+            || (self.o[0] == 203 && self.o[1] == 0 && self.o[2] == 113)
+    }
+    pub const fn to_ipv6_compatible(&self) -> Ipv6Addr {
+        Ipv6Addr { o: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, self.o[0], self.o[1], self.o[2], self.o[3]] }
+    }
+}
+
+impl Ipv6Addr {
+    pub const BITS: u32 = 128;
+    pub const fn from_octets(octets: [u8; 16]) -> Ipv6Addr {
+        Ipv6Addr { o: octets }
+    }
+    pub fn from_segments(segments: [u16; 8]) -> Ipv6Addr {
+        let s = segments;
+        Ipv6Addr::new(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7])
+    }
+    pub const fn is_multicast(&self) -> bool {
+        self.o[0] == 0xff
+    }
+    pub const fn is_unique_local(&self) -> bool {
+        (self.o[0] & 0xfe) == 0xfc
+    }
+    pub const fn is_unicast_link_local(&self) -> bool {
+        self.o[0] == 0xfe && (self.o[1] & 0xc0) == 0x80
+    }
+    // (`::a.b.c.d` and `::ffff:a.b.c.d`)
+    pub const fn to_ipv4(&self) -> Option<Ipv4Addr> {
+        let mut i = 0;
+        while i < 10 {
+            if self.o[i] != 0 {
+                return None;
+            }
+            i += 1;
+        }
+        if (self.o[10] == 0 && self.o[11] == 0) || (self.o[10] == 0xff && self.o[11] == 0xff) {
+            Some(Ipv4Addr { o: [self.o[12], self.o[13], self.o[14], self.o[15]] })
+        } else {
+            None
+        }
+    }
+    pub const fn to_canonical(&self) -> IpAddr {
+        match self.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(*self),
+        }
+    }
+}
+
+impl IpAddr {
+    pub const fn is_multicast(&self) -> bool {
+        match self {
+            IpAddr::V4(a) => a.is_multicast(),
+            IpAddr::V6(a) => a.is_multicast(),
+        }
+    }
+    pub const fn to_canonical(&self) -> IpAddr {
+        match self {
+            IpAddr::V4(_) => *self,
+            IpAddr::V6(a) => a.to_canonical(),
+        }
+    }
+}
+
+impl SocketAddrV4 {
+    pub fn set_ip(&mut self, new_ip: Ipv4Addr) {
+        self.ip = new_ip;
+    }
+    pub fn set_port(&mut self, new_port: u16) {
+        self.port = new_port;
+    }
+}
+
+impl SocketAddrV6 {
+    pub fn set_ip(&mut self, new_ip: Ipv6Addr) {
+        self.ip = new_ip;
+    }
+    pub fn set_port(&mut self, new_port: u16) {
+        self.port = new_port;
+    }
+    pub fn set_flowinfo(&mut self, new_flowinfo: u32) {
+        self.flowinfo = new_flowinfo;
+    }
+    pub fn set_scope_id(&mut self, new_scope_id: u32) {
+        self.scope_id = new_scope_id;
+    }
+}
+
+impl SocketAddr {
+    // (the same family keeps the rest of the address: a V6's flow info and scope id)
+    pub fn set_ip(&mut self, new_ip: IpAddr) {
+        match (self.is_ipv4(), new_ip) {
+            (true, IpAddr::V4(ip)) => {
+                if let SocketAddr::V4(a) = self {
+                    a.ip = ip;
+                }
+            }
+            (false, IpAddr::V6(ip)) => {
+                if let SocketAddr::V6(a) = self {
+                    a.ip = ip;
+                }
+            }
+            (_, ip) => {
+                let port = self.port();
+                *self = SocketAddr::new(ip, port);
+            }
+        }
+    }
 }

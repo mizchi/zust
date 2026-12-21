@@ -1,0 +1,336 @@
+// std's inherent integer methods that the code generator does not build in, written once for all twelve integer types.
+// build.rs writes a copy of each section for each type it is for, after the prelude (prelude_lib.rs.in), with
+// `$T` the type, `$U` / `$S` its unsigned / signed type of the same width and `$W` the unsigned type of twice its
+// width. A section starts at a `//@ <for>` line, where <for> is `all`, `signed`, `unsigned`, `unsigned-narrow` (all
+// but u128) or `u128`, and ends at the next one. Members are selected by name as the prelude's are; an inherent
+// method of std comes before a trait method of the same name, as these do.
+
+//@ all
+impl $T {
+    pub const fn highest_one(self) -> Option<u32> {
+        if self == 0 { None } else { Some($T::BITS - 1 - self.leading_zeros()) }
+    }
+    pub const fn lowest_one(self) -> Option<u32> {
+        if self == 0 { None } else { Some(self.trailing_zeros()) }
+    }
+    pub const fn isolate_highest_one(self) -> $T {
+        let u = self as $U;
+        let top: $U = 1;
+        (u & (top << ($T::BITS - 1)).wrapping_shr(u.leading_zeros())) as $T
+    }
+    pub const fn isolate_lowest_one(self) -> $T {
+        self & self.wrapping_neg()
+    }
+    pub const fn strict_add(self, rhs: $T) -> $T {
+        let (value, overflow) = self.overflowing_add(rhs);
+        if overflow { panic!("attempt to add with overflow") }
+        value
+    }
+    pub const fn strict_sub(self, rhs: $T) -> $T {
+        let (value, overflow) = self.overflowing_sub(rhs);
+        if overflow { panic!("attempt to subtract with overflow") }
+        value
+    }
+    pub const fn strict_mul(self, rhs: $T) -> $T {
+        let (value, overflow) = self.overflowing_mul(rhs);
+        if overflow { panic!("attempt to multiply with overflow") }
+        value
+    }
+    pub const fn strict_div(self, rhs: $T) -> $T {
+        if rhs == 0 { panic!("attempt to divide by zero") }
+        match self.checked_div(rhs) {
+            Some(value) => value,
+            None => panic!("attempt to divide with overflow"),
+        }
+    }
+    pub const fn strict_rem(self, rhs: $T) -> $T {
+        if rhs == 0 { panic!("attempt to calculate the remainder with a divisor of zero") }
+        match self.checked_rem(rhs) {
+            Some(value) => value,
+            None => panic!("attempt to calculate the remainder with overflow"),
+        }
+    }
+    pub const fn strict_div_euclid(self, rhs: $T) -> $T {
+        if rhs == 0 { panic!("attempt to divide by zero") }
+        match self.checked_div_euclid(rhs) {
+            Some(value) => value,
+            None => panic!("attempt to divide with overflow"),
+        }
+    }
+    pub const fn strict_rem_euclid(self, rhs: $T) -> $T {
+        if rhs == 0 { panic!("attempt to calculate the remainder with a divisor of zero") }
+        match self.checked_rem_euclid(rhs) {
+            Some(value) => value,
+            None => panic!("attempt to calculate the remainder with overflow"),
+        }
+    }
+    pub const fn strict_neg(self) -> $T {
+        match self.checked_neg() {
+            Some(value) => value,
+            None => panic!("attempt to negate with overflow"),
+        }
+    }
+    pub const fn strict_pow(self, exp: u32) -> $T {
+        match self.checked_pow(exp) {
+            Some(value) => value,
+            None => panic!("attempt to multiply with overflow"),
+        }
+    }
+    pub const fn strict_shl(self, rhs: u32) -> $T {
+        match self.checked_shl(rhs) {
+            Some(value) => value,
+            None => panic!("attempt to shift left with overflow"),
+        }
+    }
+    pub const fn strict_shr(self, rhs: u32) -> $T {
+        match self.checked_shr(rhs) {
+            Some(value) => value,
+            None => panic!("attempt to shift right with overflow"),
+        }
+    }
+    pub const fn unbounded_shl(self, rhs: u32) -> $T {
+        if rhs < $T::BITS { self.wrapping_shl(rhs) } else { 0 }
+    }
+    pub const unsafe fn unchecked_shl(self, rhs: u32) -> $T {
+        self.wrapping_shl(rhs)
+    }
+    pub const unsafe fn unchecked_shr(self, rhs: u32) -> $T {
+        self.wrapping_shr(rhs)
+    }
+}
+
+impl Saturating<$T> {
+    pub const MIN: Saturating<$T> = Saturating($T::MIN);
+    pub const MAX: Saturating<$T> = Saturating($T::MAX);
+    pub const BITS: u32 = $T::BITS;
+    pub const fn count_ones(self) -> u32 {
+        self.0.count_ones()
+    }
+    pub const fn count_zeros(self) -> u32 {
+        self.0.count_zeros()
+    }
+    pub const fn leading_zeros(self) -> u32 {
+        self.0.leading_zeros()
+    }
+    pub const fn trailing_zeros(self) -> u32 {
+        self.0.trailing_zeros()
+    }
+    pub const fn rotate_left(self, n: u32) -> Saturating<$T> {
+        Saturating(self.0.rotate_left(n))
+    }
+    pub const fn rotate_right(self, n: u32) -> Saturating<$T> {
+        Saturating(self.0.rotate_right(n))
+    }
+    pub const fn swap_bytes(self) -> Saturating<$T> {
+        Saturating(self.0.swap_bytes())
+    }
+    pub const fn reverse_bits(self) -> Saturating<$T> {
+        Saturating(self.0.reverse_bits())
+    }
+    pub const fn from_be(x: Saturating<$T>) -> Saturating<$T> {
+        Saturating(x.0.to_be())
+    }
+    pub const fn from_le(x: Saturating<$T>) -> Saturating<$T> {
+        Saturating(x.0.to_le())
+    }
+    pub const fn to_be(self) -> Saturating<$T> {
+        Saturating(self.0.to_be())
+    }
+    pub const fn to_le(self) -> Saturating<$T> {
+        Saturating(self.0.to_le())
+    }
+    pub const fn pow(self, exp: u32) -> Saturating<$T> {
+        Saturating(self.0.saturating_pow(exp))
+    }
+}
+
+impl Wrapping<$T> {
+    pub const fn reverse_bits(self) -> Wrapping<$T> {
+        Wrapping(self.0.reverse_bits())
+    }
+}
+
+//@ signed
+impl $T {
+    pub const fn unbounded_shr(self, rhs: u32) -> $T {
+        if rhs < $T::BITS { self.wrapping_shr(rhs) } else { self.wrapping_shr($T::BITS - 1) }
+    }
+    pub const fn strict_abs(self) -> $T {
+        match self.checked_abs() {
+            Some(value) => value,
+            None => panic!("attempt to negate with overflow"),
+        }
+    }
+    pub const unsafe fn unchecked_neg(self) -> $T {
+        self.wrapping_neg()
+    }
+    pub const fn overflowing_add_unsigned(self, rhs: $U) -> ($T, bool) {
+        let rhs = rhs as $T;
+        let (value, overflow) = self.overflowing_add(rhs);
+        (value, overflow ^ (rhs < 0))
+    }
+    pub const fn overflowing_sub_unsigned(self, rhs: $U) -> ($T, bool) {
+        let rhs = rhs as $T;
+        let (value, overflow) = self.overflowing_sub(rhs);
+        (value, overflow ^ (rhs < 0))
+    }
+    pub const fn saturating_add_unsigned(self, rhs: $U) -> $T {
+        let (value, overflow) = self.overflowing_add_unsigned(rhs);
+        if overflow { $T::MAX } else { value }
+    }
+    pub const fn saturating_sub_unsigned(self, rhs: $U) -> $T {
+        let (value, overflow) = self.overflowing_sub_unsigned(rhs);
+        if overflow { $T::MIN } else { value }
+    }
+    pub const fn strict_add_unsigned(self, rhs: $U) -> $T {
+        let (value, overflow) = self.overflowing_add_unsigned(rhs);
+        if overflow { panic!("attempt to add with overflow") }
+        value
+    }
+    pub const fn strict_sub_unsigned(self, rhs: $U) -> $T {
+        let (value, overflow) = self.overflowing_sub_unsigned(rhs);
+        if overflow { panic!("attempt to subtract with overflow") }
+        value
+    }
+}
+
+impl Saturating<$T> {
+    pub const fn abs(self) -> Saturating<$T> {
+        Saturating(self.0.saturating_abs())
+    }
+    pub const fn signum(self) -> Saturating<$T> {
+        Saturating(self.0.signum())
+    }
+    pub const fn is_positive(self) -> bool {
+        self.0 > 0
+    }
+    pub const fn is_negative(self) -> bool {
+        self.0 < 0
+    }
+}
+
+//@ unsigned
+impl $T {
+    pub const fn unbounded_shr(self, rhs: u32) -> $T {
+        if rhs < $T::BITS { self.wrapping_shr(rhs) } else { 0 }
+    }
+    pub const fn bit_width(self) -> u32 {
+        $T::BITS - self.leading_zeros()
+    }
+    pub const fn carrying_add(self, rhs: $T, carry: bool) -> ($T, bool) {
+        let (a, b) = self.overflowing_add(rhs);
+        let (c, d) = a.overflowing_add(carry as $T);
+        (c, b | d)
+    }
+    pub const fn borrowing_sub(self, rhs: $T, borrow: bool) -> ($T, bool) {
+        let (a, b) = self.overflowing_sub(rhs);
+        let (c, d) = a.overflowing_sub(borrow as $T);
+        (c, b | d)
+    }
+    pub const fn overflowing_add_signed(self, rhs: $S) -> ($T, bool) {
+        let (value, overflow) = self.overflowing_add(rhs as $T);
+        (value, overflow ^ (rhs < 0))
+    }
+    pub const fn overflowing_sub_signed(self, rhs: $S) -> ($T, bool) {
+        let (value, overflow) = self.overflowing_sub(rhs as $T);
+        (value, overflow ^ (rhs < 0))
+    }
+    pub const fn checked_sub_signed(self, rhs: $S) -> Option<$T> {
+        let (value, overflow) = self.overflowing_sub_signed(rhs);
+        if overflow { None } else { Some(value) }
+    }
+    pub const fn saturating_sub_signed(self, rhs: $S) -> $T {
+        let (value, overflow) = self.overflowing_sub_signed(rhs);
+        if !overflow { value } else if rhs < 0 { $T::MAX } else { 0 }
+    }
+    pub const fn wrapping_sub_signed(self, rhs: $S) -> $T {
+        self.wrapping_sub(rhs as $T)
+    }
+    pub const fn strict_add_signed(self, rhs: $S) -> $T {
+        let (value, overflow) = self.overflowing_add_signed(rhs);
+        if overflow { panic!("attempt to add with overflow") }
+        value
+    }
+    pub const fn strict_sub_signed(self, rhs: $S) -> $T {
+        let (value, overflow) = self.overflowing_sub_signed(rhs);
+        if overflow { panic!("attempt to subtract with overflow") }
+        value
+    }
+    pub const fn checked_signed_diff(self, rhs: $T) -> Option<$S> {
+        let value = self.wrapping_sub(rhs) as $S;
+        if (self >= rhs) == (value < 0) { None } else { Some(value) }
+    }
+}
+
+impl Saturating<$T> {
+    pub const fn is_power_of_two(self) -> bool {
+        self.0.is_power_of_two()
+    }
+}
+
+//@ unsigned-narrow
+impl $T {
+    pub const fn carrying_mul(self, rhs: $T, carry: $T) -> ($T, $T) {
+        let wide = (self as $W) * (rhs as $W) + (carry as $W);
+        (wide as $T, (wide >> $T::BITS) as $T)
+    }
+    pub const fn carrying_mul_add(self, rhs: $T, carry: $T, add: $T) -> ($T, $T) {
+        let wide = (self as $W) * (rhs as $W) + (carry as $W) + (add as $W);
+        (wide as $T, (wide >> $T::BITS) as $T)
+    }
+}
+
+//@ u128
+impl u128 {
+    pub const fn carrying_mul(self, rhs: u128, carry: u128) -> (u128, u128) {
+        self.carrying_mul_add(rhs, carry, 0)
+    }
+    pub const fn carrying_mul_add(self, rhs: u128, carry: u128, add: u128) -> (u128, u128) {
+        // (by 64-bit halves: the low and high words of self * rhs, then the two additions with their carries)
+        let mask: u128 = 0xffff_ffff_ffff_ffff;
+        let (a0, a1) = (self & mask, self >> 64);
+        let (b0, b1) = (rhs & mask, rhs >> 64);
+        let low = a0 * b0;
+        let mid1 = a1 * b0;
+        let mid2 = a0 * b1;
+        let high = a1 * b1;
+        let mid = (low >> 64) + (mid1 & mask) + (mid2 & mask);
+        let lo = (low & mask) | (mid << 64);
+        let hi = high + (mid1 >> 64) + (mid2 >> 64) + (mid >> 64);
+        let (lo, c1) = lo.overflowing_add(carry);
+        let (lo, c2) = lo.overflowing_add(add);
+        (lo, hi + c1 as u128 + c2 as u128)
+    }
+    pub const fn div_ceil(self, rhs: u128) -> u128 {
+        let q = self / rhs;
+        if self % rhs > 0 { q + 1 } else { q }
+    }
+    pub const fn wrapping_div_euclid(self, rhs: u128) -> u128 {
+        self / rhs
+    }
+    pub const fn wrapping_rem_euclid(self, rhs: u128) -> u128 {
+        self % rhs
+    }
+    pub const fn overflowing_div_euclid(self, rhs: u128) -> (u128, bool) {
+        (self / rhs, false)
+    }
+    pub const fn overflowing_rem_euclid(self, rhs: u128) -> (u128, bool) {
+        (self % rhs, false)
+    }
+}
+
+//@ i128
+impl i128 {
+    pub const fn wrapping_div_euclid(self, rhs: i128) -> i128 {
+        if self == i128::MIN && rhs == -1 { self } else { self.div_euclid(rhs) }
+    }
+    pub const fn wrapping_rem_euclid(self, rhs: i128) -> i128 {
+        if self == i128::MIN && rhs == -1 { 0 } else { self.rem_euclid(rhs) }
+    }
+    pub const fn overflowing_div_euclid(self, rhs: i128) -> (i128, bool) {
+        if self == i128::MIN && rhs == -1 { (self, true) } else { (self.div_euclid(rhs), false) }
+    }
+    pub const fn overflowing_rem_euclid(self, rhs: i128) -> (i128, bool) {
+        if self == i128::MIN && rhs == -1 { (0, true) } else { (self.rem_euclid(rhs), false) }
+    }
+}

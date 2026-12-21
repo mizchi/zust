@@ -5709,6 +5709,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let mut set_ops = false;
     let mut wrap_xor = false;
     let mut wrap_bits = false;
+    let mut wrap_bit_assign = false;
+    let mut push_auto = false;
     let mut fmt_write = false;
     let mut any_trait = false;
     let mut include_from = op_impls.contains(&"From");
@@ -5929,17 +5931,34 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             // (with std's bounds on the keys: Eq and Hash of a HashSet's, Ord of a BTreeSet's)
             need.extend(["__set_ops", "bitand", "bitor", "sub", "bitxor", "Eq", "Hash", "Ord"]);
         }
-        if !wrap_bits && need.contains("Wrapping") {
+        let wrapper = need.contains("Wrapping") || need.contains("Saturating");
+        if !wrap_bits && wrapper {
             wrap_bits = true;
             changed = true;
             op_impls.extend(["BitAnd", "BitOr", "Not"]);
             need.extend(["bitand", "bitor", "not"]);
         }
-        if !wrap_xor && need.contains("Wrapping") && (sc.has("^") || need.contains("BitXor") || need.contains("BitXorAssign")) {
+        if !wrap_xor && wrapper && (sc.has("^") || need.contains("BitXor") || need.contains("BitXorAssign")) {
             wrap_xor = true;
             changed = true;
             op_impls.extend(["BitXor", "BitXorAssign"]);
             need.extend(["bitxor", "bitxor_assign"]);
+        }
+        // (`w &= m` / `w |= m` of a wrapper, or the traits named)
+        if !wrap_bit_assign && wrapper
+            && (sc.has("&=") || sc.has("|=") || need.contains("BitAndAssign") || need.contains("BitOrAssign"))
+        {
+            wrap_bit_assign = true;
+            changed = true;
+            op_impls.extend(["BitAndAssign", "BitOrAssign"]);
+            need.extend(["bitand_assign", "bitor_assign"]);
+        }
+        // (Iterator::partition's `__push_auto`, which the code generator makes a Vec's push: `r.partition::<Vec<i32>, _>(..)`
+        // in a program that pushes nothing itself)
+        if !push_auto && need.contains("__push_auto") {
+            push_auto = true;
+            changed = true;
+            need.insert("push");
         }
         // (NonNull's `impl From<&T>`: the trait's declaration, where NonNull comes only now, by another prelude
         // item's body (VecDeque's `as_slices`), and a `from` is wanted by a third's (a pointer's `{:?}`). It was
@@ -6105,7 +6124,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             }
             if let (ItemKind::ImplMember(h), Some(n @ ("from_raw_parts" | "reserve" | "reserve_exact" | "shrink_to_fit" | "shrink_to" | "set_len"))) = (it.kind, name.as_deref()) {
                 let user_only = match n {
-                    "from_raw_parts" | "reserve" | "reserve_exact" => owner(h as usize) == Some("String"),
+                    // (PathBuf's reserve calls its String's)
+                    "from_raw_parts" | "reserve" | "reserve_exact" => matches!(owner(h as usize), Some("String" | "PathBuf")),
                     "shrink_to_fit" => matches!(owner(h as usize), Some("String" | "Vec")),
                     _ => owner(h as usize) == Some("Vec"),
                 };

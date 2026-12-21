@@ -51,6 +51,7 @@ const STRING_PARSE: &str = "#String::parse";
 
 fn main() {
     println!("cargo:rerun-if-changed=src/prelude_lib.rs.in");
+    println!("cargo:rerun-if-changed=src/prelude_int.rs.in");
     println!("cargo:rerun-if-changed=src/lexer.rs");
     println!("cargo:rerun-if-changed=src/prelude_names.rs");
     println!("cargo:rerun-if-changed=src/macro_spans.rs");
@@ -58,6 +59,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../base/src/key.rs");
     let mut src = std::fs::read_to_string("src/prelude_lib.rs.in").unwrap();
     append_unicode_tables(&mut src);
+    append_integer_methods(&mut src, &std::fs::read_to_string("src/prelude_int.rs.in").unwrap());
     let mut out = String::new();
     // A function item needs an address even though a direct call folds to MIN or MAX.
     let integers = ["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize"];
@@ -296,7 +298,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "File" | "OpenOptions" | "DirBuilder" | "Metadata" | "FileType" | "FileTimes" | "Permissions" | "FpCategory" | "ReadDir" | "DirEntry" | "DecodeUtf16" | "DecodeUtf16Error"
             | "OwnedFd" | "BorrowedFd" | "TcpStream" | "TcpListener" | "UdpSocket" | "Incoming"
             | "UnixStream" | "UnixListener" | "UnixDatagram" | "__UnixAddr" | "__UnixIncoming"
-            | "Instant" | "TryLockError" | "__IterFromFn" | "__VecSplice" | "StrDrain" | "__VecDrain" | "__ArrayIntoIter" => Some(w),
+            | "Instant" | "TryLockError" | "TryFromFloatSecsError" | "__IterFromFn" | "__VecSplice" | "StrDrain" | "__VecDrain" | "__ArrayIntoIter" => Some(w),
             "__LinkedListIter" | "__ResultIter" | "__ExrResultValues" | "RepeatN" => Some(w),
             // (an async body's stack and its thread's coroutine state: only with async)
             "__CoroOwner" | "__CoroTls" => Some(w),
@@ -445,6 +447,43 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // (std's ExactSizeIterator of Copied and Range: their `len` only with the trait, not with every `len`)
         _ if words.windows(2).any(|w| w == ["ExactSizeIterator", "for"]) => Some("ExactSizeIterator"),
         _ => None,
+    }
+}
+
+/// The copies of prelude_int.rs.in's sections, one for each integer type a section is for (its header says how
+/// `$T`, `$U`, `$S` and `$W` are written)
+fn append_integer_methods(src: &mut String, template: &str) {
+    // (type, its unsigned and signed types of the same width, the unsigned type of twice its width)
+    const TYPES: [(&str, &str, &str, &str); 12] = [
+        ("i8", "u8", "i8", "u16"), ("i16", "u16", "i16", "u32"), ("i32", "u32", "i32", "u64"), ("i64", "u64", "i64", "u128"),
+        ("i128", "u128", "i128", ""), ("isize", "usize", "isize", "u128"),
+        ("u8", "u8", "i8", "u16"), ("u16", "u16", "i16", "u32"), ("u32", "u32", "i32", "u64"), ("u64", "u64", "i64", "u128"),
+        ("u128", "u128", "i128", ""), ("usize", "usize", "isize", "u128"),
+    ];
+    let mut sections: Vec<(&str, String)> = Vec::new();
+    for line in template.lines() {
+        if let Some(head) = line.strip_prefix("//@ ") {
+            sections.push((head.trim(), String::new()));
+        } else if let Some((_, text)) = sections.last_mut() {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    for (head, text) in &sections {
+        for &(ty, unsigned, signed, wide) in &TYPES {
+            let is_signed = ty.starts_with('i');
+            let wanted = match *head {
+                "all" => true,
+                "signed" => is_signed,
+                "unsigned" => !is_signed,
+                "unsigned-narrow" => !is_signed && !wide.is_empty(),
+                other => other == ty,
+            };
+            if wanted {
+                src.push('\n');
+                src.push_str(&text.replace("$T", ty).replace("$U", unsigned).replace("$S", signed).replace("$W", wide));
+            }
+        }
     }
 }
 
