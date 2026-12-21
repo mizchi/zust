@@ -2264,7 +2264,7 @@ impl Session {
         // (shared, not copied: a workspace's joined source has megabytes of tokens)
         let src0_shared = ((self.ctx.map.inputs.is_empty() || standalone_privacy)
             && ((modules || aliased_modules) && src0.contains("::") || has_restricted_visibility(src0)
-                || standalone && modules && has_mod && (src0.contains("struct ") || src0.contains("enum ") || src0.contains("trait "))
+                || standalone && modules && has_mod && (src0.contains("struct ") || src0.contains("enum ") || src0.contains("trait ") || src0.contains("const "))
                 || standalone && memchr::memmem::find(src0.as_bytes(), b"crate::").is_some()
                     && memchr::memmem::find(src0.as_bytes(), b"type ").is_some()
                 || standalone && memchr::memmem::find(src0.as_bytes(), b"pub trait ").is_some()
@@ -2696,7 +2696,18 @@ impl Session {
         }
         // (E0401: an item in a fn body that names a generic parameter, or `Self`, of an item around it; read where an
         // item was moved out of a fn body, after the items parse)
-        if self.ctx.map.inputs.is_empty() && crate::prep::has_hoist_mark(&src) {
+        // The checker may not instantiate a generic body. Check shadowed
+        // constructors at definition time, using the item summaries to
+        // avoid walking crates with no collisions.
+        let shadow_record = standalone && memchr::memchr(b'<', src0.as_bytes()).is_some()
+            && memchr::memmem::find(src0.as_bytes(), b"struct ").is_some() && {
+                let own = &sums[..user_src];
+                let records: FxSet<_> = own.iter().flat_map(|sm| sm.structs.iter().map(|s| s.0.as_str())).collect();
+                !records.is_empty() && own.iter().any(|sm| sm.impl_generics.iter()
+                    .chain(sm.fns.iter().flat_map(|(_, sig)| &sig.generics)).any(|(n, bounds)| records.contains(n.as_str())
+                        && !bounds.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC))))
+            };
+        if self.ctx.map.inputs.is_empty() && (crate::prep::has_hoist_mark(&src) || shadow_record) {
             let own;
             let toks: &[(u8, usize, usize)] = match &src0_toks {
                 Some(t) => t,
@@ -17341,6 +17352,11 @@ fn private_path(
             !(matches!(p, b"struct" | b"enum" | b"union" | b"trait" | b"impl" | b"for" | b"mod" | b"fn" | b"if" | b"while" | b"match" | b"in" | b"dyn" | b"where" | b"type")
                 || p == b">" && t(j.wrapping_sub(1)) == b"-")
         };
+        let scalar_patterns: FxSet<_> = items[m].iter().filter(|c|
+            standalone && c.kind == "constant" && c.name.first().is_some_and(u8::is_ascii_lowercase)
+            && t(c.at + 1) == b":" && t(c.at + 3) == b"="
+            && std::str::from_utf8(t(c.at + 2)).ok().and_then(Ty::prim).is_some_and(|ty| ty.is_int() || matches!(ty, Ty::Bool | Ty::Char))
+        ).map(|c| c.name).collect();
         let mut cache: FxMap<&[u8], ADefs> = FxMap::default();
         let mut ji = 0;
         let mut k = lo;
@@ -17597,6 +17613,15 @@ fn private_path(
                 }
                 k = j + 1;
                 continue;
+            }
+            // In a module the flattened constant table cannot distinguish
+            // an unrelated lowercase constant from a local binding. Resolve
+            // plain scalar patterns in their defining module instead.
+            if !scalar_patterns.is_empty() && t(k) == b"let" && scalar_patterns.contains(t(k + 1)) && t(k + 2) == b"="
+                && matches!(t(k.wrapping_sub(1)), b"{" | b"}" | b";")
+                && (k + 3..hi).take_while(|&j| !matches!(t(j), b"else" | b"{" | b"}")).any(|j| t(j) == b";")
+            {
+                keep(Some((k, "refutable pattern in local binding (E0005)".to_string())));
             }
             if named_types && is_id(k) && matches!(t(k + 1), b"(" | b";" | b"{") && t(k).first().is_some_and(u8::is_ascii_uppercase)
                 && !after_colons(k) && !matches!(t(k.wrapping_sub(1)), b"." | b"$" | b"#" | b"fn" | b"struct" | b"enum" | b"impl" | b"type")
@@ -19157,6 +19182,7 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
     };
     struct Ctx<'s> {
         visible: Vec<&'s [u8]>,
+        consts: Vec<&'s [u8]>,
         beyond: Vec<&'s [u8]>,
         self_ok: bool,
         self_beyond: bool,
@@ -19202,6 +19228,8 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
             if let Some(kind) = item {
                 let lt = if kind == "impl" { k + 1 } else { k + 2 };
                 let (own, mut j) = if t(lt) == b"<" { generics(lt) } else { (vec![], lt) };
+                let mut consts = if body == 1 { vec![] } else { cx.consts.clone() };
+                consts.extend((lt + 1..j).filter(|&i| t(i - 1) == b"const" && own.contains(&t(i))).map(t));
                 // (the item's extent: its body's brace, or its `;`)
                 let mut open = usize::MAX;
                 while j < hi {
@@ -19223,12 +19251,12 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
                     let mut beyond = cx.beyond.clone();
                     beyond.extend(cx.visible.iter().copied());
                     let self_ok = kind == "impl" || tk == b"trait";
-                    Ctx { visible: own.clone(), beyond, self_ok, self_beyond: cx.self_beyond || cx.self_ok, self_generic: if self_ok { generic_self } else { cx.self_generic } }
+                    Ctx { visible: own.clone(), consts, beyond, self_ok, self_beyond: cx.self_beyond || cx.self_ok, self_generic: if self_ok { generic_self } else { cx.self_generic } }
                 } else {
                     let mut visible = cx.visible.clone();
                     visible.extend(own.iter().copied());
                     let opens = kind == "impl" || tk == b"trait";
-                    Ctx { visible, beyond: cx.beyond.clone(), self_ok: cx.self_ok || opens, self_beyond: cx.self_beyond, self_generic: if opens { generic_self } else { cx.self_generic } }
+                    Ctx { visible, consts, beyond: cx.beyond.clone(), self_ok: cx.self_ok || opens, self_beyond: cx.self_beyond, self_generic: if opens { generic_self } else { cx.self_generic } }
                 };
                 // (the header, then the body)
                 let head_end = if open != usize::MAX { open } else { end };
@@ -19245,7 +19273,7 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
                     };
                     let mcx;
                     let bcx = if inner == 3 {
-                        mcx = Ctx { visible: vec![], beyond: vec![], self_ok: false, self_beyond: false, self_generic: false };
+                        mcx = Ctx { visible: vec![], consts: vec![], beyond: vec![], self_ok: false, self_beyond: false, self_generic: false };
                         &mcx
                     } else {
                         &ncx
@@ -19258,6 +19286,12 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
                 continue;
             }
             if is_id(k) && !matches!(prev, b"." | b"'") && !(prev == b":" && t(k.wrapping_sub(2)) == b":") {
+                if body == 1 && t(k + 1) == b"{" && cx.visible.contains(&tk) && !cx.consts.contains(&tk)
+                    && matches!(prev, b"=" | b"return" | b"(" | b"{" | b",")
+                    && (t(k + 3) == b":" || close.get(k + 1).is_some_and(|&end| t(end.wrapping_add(1)) == b"=" && t(end.wrapping_add(2)) == b">"))
+                {
+                    return Some((k, "expected struct, variant or union type, found type parameter (E0574)"));
+                }
                 if tk == b"Self" && cx.self_beyond && !cx.self_ok {
                     // (`Self(0)` / `Self` as a value: the constructor, which a non-generic impl's only warns of)
                     let value = t(k + 1) == b"(" || matches!(prev, b"=" | b"(" | b"," | b"return" | b"{" | b";" | b">") && t(k + 1) != b"::" && t(k + 1) != b"{" && prev != b">";
@@ -19276,11 +19310,14 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
         }
         None
     }
-    let cx = Ctx { visible: vec![], beyond: vec![], self_ok: false, self_beyond: false, self_generic: false };
+    let cx = Ctx { visible: vec![], consts: vec![], beyond: vec![], self_ok: false, self_beyond: false, self_generic: false };
     let (at, msg) = walk(0, n, &cx, 0, &t, &is_id, &close, &generics)?;
     let off = toks[at].1;
     let line = b[..off].iter().filter(|&&c| c == b'\n').count() + 1;
     let col = off - src[..off].rfind('\n').map_or(0, |p| p + 1) + 1;
+    if let Some(prefix) = msg.strip_suffix(" (E0574)") {
+        return Some(format!("{line}:{col}: {prefix} `{}` (E0574)", String::from_utf8_lossy(t(at))));
+    }
     Some(format!("{line}:{col}: {msg}"))
 }
 

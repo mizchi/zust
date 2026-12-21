@@ -2987,7 +2987,11 @@ impl Cx<'_> {
     /// `let None = ..` / `let MAX = ..`: an identifier pattern naming a unit variant or a constant
     pub(crate) fn names_variant_or_const(&self, p: &Pat) -> bool {
         let Pat::Ident(false, false, n, None) = p else { return false };
-        if !n.starts_with(|c: char| c.is_uppercase()) || self.lookup(n).is_some() {
+        if !n.starts_with(|c: char| c.is_uppercase()) {
+            return self.user_code && self.prog.lower_consts && !self.prog.has_mods
+                && const_ident_pat(self.prog, p).is_some() && self.lookup(n).is_none();
+        }
+        if self.lookup(n).is_some() {
             return false;
         }
         // (a constant, not a static: module scopes are flattened away, so a static of another module (`mod config {
@@ -5697,6 +5701,14 @@ impl Cx<'_> {
             match st {
                 // (`let None = x;`: a unit variant or a constant, a pattern to test (E0005), not a new name)
                 Stmt::Let(pat, ann_ty, init, els, let_at) if !is_simple_let(pat) || els.is_some() || self.names_variant_or_const(pat) => {
+                    // Resolve the private Box constructor before checking
+                    // the initializer, which may diverge and have no place.
+                    if let Pat::TupleStruct(path, _) = pat
+                        && path.segs.len() == 1 && path.segs[0].name == "Box"
+                        && !self.prog.struct_index.contains_key("Box") && self.prog.variant_by_name("Box").is_none()
+                    {
+                        return Err(self.at(path.pos, "cannot match against a tuple struct which contains private fields (E0532)".to_string()));
+                    }
                     // 分解する let (`let S { x, y } = s;`): 反駁不能パターンとして束縛だけ行う
                     let Some(init) = init else {
                         // (a pattern that binds no name declares nothing: `let S { field: _, .. };`, libc 0.2's
@@ -5792,10 +5804,18 @@ impl Cx<'_> {
                         }
                     }
                     // (E0005: without `else`, the pattern must cover the value's type)
-                    if els.is_none() && self.user_code && !plainly_irrefutable(pat) {
+                    if els.is_none() && self.user_code && (!plainly_irrefutable(pat) || self.names_variant_or_const(pat)) {
                         // (`let false = 22;`: the literal's type first)
                         self.lit_pat_type_check(pat, place.ty())?;
-                        match self.coverage(&[pat], place.ty()) {
+                        // A plain name can denote a lowercase scalar constant
+                        // in this crate. Leave generated prelude bindings alone.
+                        let literal = if plainly_irrefutable(pat) && self.prog.lower_consts
+                            && let Some(name) = const_ident_pat(self.prog, pat)
+                            && let Ok(e @ Expr::Lit(..)) = crate::parse::parse_expr(&self.prog.consts[self.prog.const_index[name] as usize].expr)
+                        {
+                            Some(Pat::Lit(Box::new(e)))
+                        } else { None };
+                        match self.coverage(&[literal.as_ref().unwrap_or(pat)], place.ty()) {
                             Some(Some(w)) => return err(SP, format!("refutable pattern in local binding: `{w}` not covered (E0005)")),
                             Some(None) => {}
                             // (a pattern coverage does not model (`let [Some(x)] = xs;`): tested at run time, a trap where it
