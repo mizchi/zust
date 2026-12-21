@@ -6,10 +6,11 @@ const DANGLING: &str = "dangling_pointers_from_temporaries";
 const OLD_DANGLING: &str = "temporary_cstring_as_ptr";
 const RECURSION: &str = "unconditional_recursion";
 const MAP: &str = "map_unit_fn";
+const IRREFUTABLE: &str = "irrefutable_let_patterns";
 const FALLIBLE: &str = "for_loops_over_fallibles";
 
 pub(super) fn check(src: &str, written: &str, items: &[SrcItem], marks: &[(usize, usize)]) -> Option<String> {
-    if ![DANGLING, OLD_DANGLING, MAP, FALLIBLE, RECURSION].iter().any(|lint| written.contains(lint)) {
+    if ![DANGLING, OLD_DANGLING, MAP, FALLIBLE, RECURSION, IRREFUTABLE].iter().any(|lint| written.contains(lint)) {
         return None;
     }
     let mut functions = vec![];
@@ -118,6 +119,22 @@ impl Scan<'_> {
 
     fn nested(&self, x: &Expr, at: Option<Pos>) -> Option<String> {
         if let Expr::Block(_, _, b) = x { return self.block(b); }
+        // Standalone let conditions have no later let-chain operands
+        // that can make an otherwise irrefutable condition useful.
+        let condition = |cond: &Expr, what: &str| {
+            let Expr::Let(pat, value) = cond else { return None };
+            if !matches!(&**pat, crate::parse::Pat::Wild)
+                && !matches!(&**pat, crate::parse::Pat::Tuple(ps) if ps.iter().all(|p| matches!(p, crate::parse::Pat::Wild)))
+            { return None; }
+            self.denied(expr_pos(value), IRREFUTABLE, &format!("irrefutable {what} pattern"))
+        };
+        let issue = match x {
+            Expr::If(cond, ..) => condition(cond, "`if let`"),
+            Expr::While(_, cond, _) => condition(cond, "`while let`"),
+            Expr::Match(_, arms) => arms.iter().filter_map(|arm| arm.guard.as_ref()).find_map(|g| condition(g, "`if let` guard")),
+            _ => None,
+        };
+        if issue.is_some() { return issue; }
         if let Expr::For(_, _, seq, _) = x {
             let mut seq = &**seq;
             loop {
