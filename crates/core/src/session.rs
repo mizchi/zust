@@ -2125,7 +2125,7 @@ impl Session {
         let has_await = memchr::memmem::find(src0.as_bytes(), b"await").is_some();
         if (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path) && self.ctx.own_lines == 0
             && written_syntax::needed(src0, self.edition(), has_attrs, has_await)
-            && let Some(e) = written_syntax::check(src0, self.edition())
+            && let Some(e) = written_syntax::check(src0, self.edition(), &externs)
         {
             return Err(e);
         }
@@ -18334,6 +18334,44 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
                 !defs.is_empty()
                     && defs.iter().all(|(_, def)| self.items[def.m as usize][def.i as usize].kind != "trait")
             }),
+            // Module flattening loses the distinction between imports
+            // spelling the same name in sibling modules. Count mentions
+            // in the importing module and in modules importing its glob.
+            0 if cur != 0 && no_externs && !self.opaque[cur] && matches!(self.imps[cur][j].vis, PVis::Priv | PVis::Super) => {
+                let imp = &self.imps[cur][j];
+                let name = imp.name;
+                let Some(&last) = imp.segs.last() else { return false };
+                let at = if self.t(last + 1) == b"as" { last + 2 } else { last };
+                if self.t(at) != name || !self.resolve_import(cur, j).is_some_and(|defs| !defs.is_empty()
+                    && defs.iter().all(|(_, d)| matches!(self.items[d.m as usize][d.i as usize].kind,
+                        "static" | "constant" | "function" | "struct" | "unit struct" | "tuple struct" | "enum")))
+                {
+                    return false;
+                }
+                let mentioned = |this: &Self, m: usize| {
+                    let (lo, hi, _) = this.mods[m];
+                    (lo..hi).any(|i| i != at && this.t(i) == name)
+                };
+                if mentioned(self, cur) { return false; }
+                if matches!(imp.vis, PVis::Super) {
+                    let parent = self.parent(cur);
+                    let module_name = self.items[parent].iter().find(|it| it.child == cur).map(|it| it.name);
+                    let (lo, hi, _) = self.mods[parent];
+                    if (lo..hi).any(|i| i != at && self.t(i) == name && i >= 3 && self.t(i - 1) == b":"
+                        && self.t(i - 2) == b":" && Some(self.t(i - 3)) == module_name) { return false; }
+                    for m in 0..self.mods.len() {
+                        for idx in 0..self.imps[m].len() {
+                            let other = &self.imps[m][idx];
+                            if other.glob != 2 { continue; }
+                            let private = matches!(other.vis, PVis::Priv);
+                            if self.glob_target(m, idx) == Some((cur, None)) && (!private || mentioned(self, m) || self.opaque[m]) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            }
             2 if no_externs => {
                 self.busy_imp.push((cur, j));
                 let target = self.glob_target(cur, j);

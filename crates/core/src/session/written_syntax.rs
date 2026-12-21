@@ -36,7 +36,7 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
     {
         return true;
     }
-    if has_await || !src.is_ascii() || memchr::memchr(b'!', b).is_some() && after(b"macro_rules", "pub") {
+    if has_await || has(b"Self::<") || !src.is_ascii() || memchr::memchr(b'!', b).is_some() && after(b"macro_rules", "pub") {
         return true;
     }
     // Search for attribute introducers once. Only inspect the name here,
@@ -245,7 +245,7 @@ fn entry_point(src: &str) -> bool {
     })
 }
 
-pub(super) fn check(src: &str, edition: u16) -> Option<String> {
+pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Option<String> {
     let migration = edition < 2024 && (src.contains("keyword_idents") || src.contains("_compatibility"));
     let paths = edition < 2018 && (src.contains("absolute_paths_not_starting_with_crate") || src.contains("rust_2018_compatibility"));
     let docs = src.contains("///") || src.contains("/**") || src.contains("//!") || src.contains("/*!");
@@ -311,6 +311,17 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
                 };
                 if attr == "doc" && word(k + 2) == "=" && word(k + 3) == "$" {
                     return issue(k + 3, "expected expression, found `$`");
+                }
+                // cfg has already blanked extern crate declarations in place.
+                if attr == "macro_use" && externs.iter().any(|(at, _)| tokens[ends[k]].2 <= *at && *at < tokens.get(i).map_or(src.len(), |tok| tok.1))
+                    && parens::levels_around_in_group(src, 0, "unused_imports", "unused", true).is_some_and(|scopes| {
+                        let mut level = parens::crate_levels_in_group(src, "unused_imports", "unused", (1, false));
+                        parens::apply_surrounding(&mut level, &scopes, tokens[k].1);
+                        parens::denied(level)
+                    })
+                    && !(1..tokens.len()).any(|j| word(j) == "!" && tokens[j - 1].0 == 0 && matches!(word(j + 1), "(" | "{" | "["))
+                {
+                    return issue(k, "unused `#[macro_use]` import");
                 }
                 if attr == "macro_use" && word(k + 2) == "(" && word(i) == "mod" {
                     return issue(k, "arguments to `macro_use` are not allowed here");
@@ -390,6 +401,25 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
             let col = pos - src[..pos].rfind('\n').map_or(0, |p| p + 1) + 1;
             Some(format!("{line}:{col}: {msg}"))
         };
+        if name == "Self" && next == ":" && word(k + 2) == ":" && word(k + 3) == "<" {
+            let mut depth = 1;
+            for j in k + 4..tokens.len() {
+                match word(j) {
+                    "<" => depth += 1,
+                    ">" if word(j - 1) != "-" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            if word(j + 1) == "(" {
+                                return error("type arguments are not allowed on self constructor (E0109)");
+                            }
+                            break;
+                        }
+                    }
+                    ";" => break,
+                    _ => {}
+                }
+            }
+        }
         // Method selection needs the pointee type before the fallback that
         // would unify a cast hole with the source reference's pointee.
         if name == "_" && matches!(prev, "const" | "mut") && before == "*" && word(k.wrapping_sub(3)) == "as" && next == ";" {
