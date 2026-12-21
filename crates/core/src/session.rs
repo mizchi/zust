@@ -15303,6 +15303,24 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             if let Some(message) = allow_lints(name, input, &forbid) {
                 return Some(format!("{}:1: {message}", line()));
             }
+            if name == "link" && let Some(list) = input.trim().strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+                let mut modifiers = false;
+                for entry in attr_entries(&crate::cfg::blank_comments(list)) {
+                    let Some((key, value)) = entry.split_once('=') else { continue };
+                    match key.trim() {
+                        "kind" if !cfg.target.kv("target_vendor", "apple") && str_value(value).as_deref() == Some("framework") => {
+                            return Some(format!("{}:1: link kind `framework` is only supported on Apple targets", line()));
+                        }
+                        "modifiers" if modifiers => return Some(format!("{}:1: malformed `link` attribute input", line())),
+                        "modifiers" => modifiers = true,
+                        _ => {}
+                    }
+                }
+            }
+            if name == "panic_handler" && standalone && !crate::cfg::leading_inner_attrs(src0).iter().any(|(_, a)| a.trim() == "no_std") {
+                let row = it.line + text[..leading_attrs(text).len()].matches('\n').count();
+                return Some(format!("{row}:1: found duplicate lang item `panic_impl` (E0152)"));
+            }
             // An outer spelling of a crate-only attribute is an unused_attributes lint.
             if CRATE_ONLY_ATTRS.contains(&name) {
                 let mut levels = unused_levels;

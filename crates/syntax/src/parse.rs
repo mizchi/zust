@@ -3756,7 +3756,7 @@ impl Parser<'_> {
         } else {
             self.expect_punct("|")?;
             while !self.is_punct("|") {
-                if self.fragment && self.is_punct("#") {
+                if self.is_punct("#") {
                     self.attrs()?;
                 }
                 let p = self.pat_no_or()?;
@@ -5184,6 +5184,11 @@ impl Parser<'_> {
                         return Err(format!("{}:{}: patterns aren't allowed in {kind} without bodies (E0642)", at.line, at.col + 1));
                     }
                     return Ok(ItemKind::Fn(sig, None));
+                }
+                if self.in_extern && self.peek_is(0, "}") {
+                    let prev = &self.toks[self.i - 1];
+                    let end = self.shift(prev.line, prev.col + prev.text.chars().count() as u32);
+                    return Err(format!("{}:{}: expected `;` after foreign function declaration", end.line, end.col + 1));
                 }
                 // (E0415: a name bound by two parameters of a fn with a body; a declaration (a trait's, an extern
                 // one) may repeat one)
