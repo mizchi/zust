@@ -791,6 +791,25 @@ impl Cx<'_> {
             .map(|(_, loc, ty)| (*loc, *ty)));
     }
 
+    /// A refutable slice pattern can match either a slice or an array.
+    /// Its length does not select a conversion target for `Into::into`.
+    pub(super) fn check_slice_conversion(&self, pat: &Pat, value: &Expr) -> R<()> {
+        if !self.user_code { return Ok(()); }
+        let Pat::Slice(parts) = (match pat { Pat::Ref(_, inner) => &**inner, other => other }) else { return Ok(()) };
+        if !parts.iter().all(|p| matches!(p, Pat::Wild | Pat::Ident(false, _, _, None))) { return Ok(()); }
+        let Expr::MethodCall(receiver, name, types, args, span) = strip_paren(value) else { return Ok(()) };
+        if name == "into" && types.is_empty() && args.is_empty()
+            && !self.prog.user_traits.contains("Into") && self.prog.user_trait_methods(name).is_empty()
+            && let Some(source @ Ty::Struct(sid)) = self.peek(receiver)
+            && self.prog.self_method(sid, name).is_none_or(|id| self.prog.sigs[id as usize].impl_trait.as_deref() == Some("Into")) && !self.prog.has_deref(sid)
+            && self.prog.impl_targs.get("Into").into_iter().flatten().any(|(input, targets, _)|
+                *input == source && matches!(targets.as_slice(), [Ty::Array(..) | Ty::Ref(_, Ty::Array(..) | Ty::Slice(_))]))
+        {
+            return Err(self.at(span.at, "type annotations needed for the target of `into` (E0283)".into()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn if_let(&mut self, i: &Expr, l: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::If(_, then_branch, else_branch) = i else {
             return err(SP, "internal: if_let on a non-if expression");
@@ -798,6 +817,7 @@ impl Cx<'_> {
         let Expr::Let(lpat, lexpr) = l else {
             return err(SP, "internal: if_let without `let`");
         };
+        self.check_slice_conversion(lpat, lexpr)?;
         // (an or-pattern whose alternatives move out of a local's place, `if let (E::A(x, _), _, 0) | (_, x, 1) = p`:
         // the `match` of it, whose arms take each alternative apart (match_), so that only the alternative that matched
         // moves out and names its variant)
@@ -1178,6 +1198,9 @@ impl Cx<'_> {
             return Ok(());
         }
         if let Ty::Struct(sid) = self.strip_refs(ty) {
+            if self.strip_refs(ty).is_dst_struct() {
+                return err(SP, format!("cannot use unsized non-slice type `{}` in constant patterns", self.prog.tn(self.strip_refs(ty))));
+            }
             if self.prog.unions.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name) {
                 return err(SP, "cannot use unions in constant patterns".to_string());
             }

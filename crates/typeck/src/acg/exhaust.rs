@@ -495,7 +495,7 @@ impl Cx<'_> {
 
     fn norm_const_sequence(&self, name: &str, ty: Ty, base: Ty) -> Result<N, Unknown> {
         let elem = match base {
-            Ty::Array(elem, _) | Ty::Slice(elem) if elem.is_int() || matches!(elem, Ty::Bool | Ty::Ref(_, Ty::Str)) => *elem,
+            Ty::Array(elem, _) | Ty::Slice(elem) if elem.is_int() || matches!(elem, Ty::Bool | Ty::Struct(_) | Ty::Ref(_, Ty::Str)) => *elem,
             _ => return Err(Unknown),
         };
         let &ci = self.prog.const_index.get(name).ok_or(Unknown)?;
@@ -518,6 +518,11 @@ impl Cx<'_> {
             let value = strip_paren(value);
             if let Some(domain) = int_domain(elem_base) {
                 self.integer_pattern_bound(value, elem_base, domain).map(integer_point)
+            } else if let (Ty::Struct(sid), Expr::Path(None, path)) = (elem, value) {
+                let index = self.variant_index(path, elem).ok_or(Unknown)?;
+                let variant = self.prog.structs[sid as usize].variants.get(index).ok_or(Unknown)?;
+                if !variant.fields.is_empty() { return Err(Unknown); }
+                Ok(N::Ctor(index, Vec::new()))
             } else {
                 self.norm_literal(value, elem, elem_base)
             }

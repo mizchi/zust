@@ -2281,6 +2281,49 @@ pub fn pat_mut(p: &Pat) -> Option<bool> {
     }
 }
 
+/// For an unresolved deferred binding, follow assignments between untyped
+/// locals. A cycle containing a Box constructor would require T = Box<T>.
+/// Keep the first equality's span, where the types were constrained.
+#[cold]
+fn recursive_box_assignment<'a>(name: &'a str, statements: &'a [Stmt]) -> Option<Sp> {
+    fn local(e: &Expr) -> Option<&str> {
+        let Expr::Path(None, p) = strip_paren(e) else { return None };
+        ident_of(p)
+    }
+    let mut locals = vec![name];
+    let mut aliases = vec![name];
+    let mut first = None;
+    for stmt in statements {
+        match stmt {
+            Stmt::Let(Pat::Ident(false, _, n, None), None, None, None, _) if !locals.contains(&n.as_str()) => locals.push(n),
+            Stmt::Let(..) => break,
+            Stmt::Expr(Expr::Assign(lhs, rhs, _), _) => {
+                let left = local(lhs)?;
+                let boxed = p2_call::is_box_new(rhs);
+                let right = if boxed {
+                    let Expr::Call(_, args) = strip_paren(rhs) else { return None };
+                    let [inner] = args.as_slice() else { return None };
+                    local(inner)?
+                } else { local(rhs)? };
+                if !locals.contains(&left) || !locals.contains(&right) { return None; }
+                if boxed {
+                    return (aliases.contains(&left) && aliases.contains(&right)).then(|| first.unwrap_or_else(|| expr_start(lhs)));
+                }
+                if aliases.contains(&left) != aliases.contains(&right) {
+                    aliases.push(if aliases.contains(&left) { right } else { left });
+                    first.get_or_insert_with(|| expr_start(lhs));
+                }
+            }
+            Stmt::Expr(Expr::Loop(_, block) | Expr::Block(_, _, block), _) => {
+                if let Some(at) = recursive_box_assignment(name, &block.stmts) { return Some(at); }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+
 pub fn ident_of(p: &Path) -> Option<&str> {
     if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() && p.segs[0].fn_args.is_none() {
         Some(&p.segs[0].name)
@@ -5686,6 +5729,7 @@ impl Cx<'_> {
                         }
                         return err(SP, "`let` without initializer is not supported");
                     };
+                    if els.is_some() && ann_ty.is_none() { self.check_slice_conversion(pat, init)?; }
                     // (a Sized error of the annotation stands: `let (a, b): (Vec<str>, u8) = loop {};`)
                     let ann = match ann_ty.as_ref().map(|t| self.parse_let_ty(t, st)) {
                         // (the holes are what inference found, as for a plain `let`: `let (Ok(y) | Err(y)): Result<_, _>
@@ -6081,6 +6125,11 @@ impl Cx<'_> {
                     let Some(init) = init else {
                         let ann = ann.filter(|&a| !has_hole(self.prog, a));
                         let Some(ty) = ann.filter(|&t| !self.prog.has_param(t)) else {
+                            if !self.prog.struct_index.contains_key("Box") && !self.prog.aliases.contains_key("Box")
+                                && let Some(at) = recursive_box_assignment(&name, &blk.stmts[i + 1..])
+                            {
+                                return Err(self.at(at, "overflow assigning `Box<_>` to `_` (E0275)".to_string()));
+                            }
                             return err(SP, "cannot infer the type of this `let`; annotate it");
                         };
                         if self.check_unsized_assoc_locals {

@@ -174,6 +174,7 @@ pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
             }
         }
         // (`unsafe { 1 + 2 }` inside another expression keeps its `unsafe`: `1 + (unsafe { 1 + 2 })`)
+        Expr::Block(None, _, b) | Expr::Const(b) if let Some(text) = b.spos.length_text() => text.to_owned(),
         Expr::Block(None, true, b) if b.stmts.len() == 1 => match &b.stmts[0] {
             Stmt::Expr(x, false) => format!("(unsafe {{ {} }})", const_expr_text(x)?),
             _ => return None,
@@ -316,11 +317,13 @@ fn auto_dyn(t: &PTy) -> Option<String> {
             _ => return None,
         }
     }
-    let first = autos.first()?.clone();
-    if autos.iter().any(|a| a == "Send") && autos.iter().any(|a| a == "Sync") {
-        return Some("Send + Sync".to_string());
-    }
-    Some(first)
+    // Auto traits form a set. Keep all of them for coherence, preserving
+    // the trailing Send / Sync order consumed by dyn_autos.
+    if autos.is_empty() { return None; }
+    autos.sort_unstable_by_key(|s| match s.as_str() {
+        "RefUnwindSafe" => 0, "Unpin" => 1, "UnwindSafe" => 2, "Send" => 3, _ => 4,
+    });
+    Some(autos.join(" + "))
 }
 
 pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
@@ -384,6 +387,23 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
         PTy::Ptr(m, i) => TySyn::Ptr(*m, Box::new(auto_dyn(i).map(TySyn::Dyn).map(Ok).unwrap_or_else(|| tysyn(i, self_ty))?)),
         PTy::Slice(i) => TySyn::Slice(Box::new(tysyn(i, self_ty)?)),
         PTy::Array(e, n) => {
+            // A length must type-check even when its enclosing type is a
+            // default that will never be instantiated. Keep the original span
+            // of an invalid expression before the summary stores its tokens.
+            if let Expr::Block(_, _, block) | Expr::Const(block) = &**n {
+                if matches!(block.stmts.last(), Some(Stmt::Expr(Expr::Tuple(_), false))) {
+                    return Err(crate::parse::err_at_expr(n, "mismatched types: expected `usize`, found tuple (E0308)"));
+                }
+                for stmt in &block.stmts {
+                    if let Stmt::Let(_, _, Some(value @ Expr::Repeat(element, count)), ..) = stmt
+                        && matches!(&**element, Expr::Lit(..))
+                        && matches!(&**count, Expr::Unary(op, x, _) if op == "!" && matches!(&**x, Expr::Lit(token, _) if token.ends_with("usize")))
+                        && crate::ast_summary::const_int(count).is_ok_and(|n| n < 0)
+                    {
+                        return Err(crate::parse::err_at_expr(value, "values of this array type are too big for the target architecture (E0080)"));
+                    }
+                }
+            }
             let len = match &**n {
                 Expr::Lit(t, _) if t.starts_with(|c: char| c.is_ascii_digit()) => match lit_u64(t) {
                     Some(v) => ArrLen::Lit(v),

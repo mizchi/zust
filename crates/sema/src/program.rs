@@ -1430,6 +1430,7 @@ pub struct Program {
     pub path_lts: bool,
     /// `#![deny(unused_allocation)]`: `Box::new(x).m()` with m of `&self` on what the box holds is an error
     pub deny_unused_alloc: Vec<LintScope>,
+    pub capture_migration_lints: Vec<LintScope>,
     /// `#![deny(unused_mut)]` (or `unused` / `warnings`), with no `allow` of it anywhere in the source: a `let mut`
     /// that nothing needs mutable is an error (the borrow check finds it)
     pub deny_unused_mut: bool,
@@ -4456,6 +4457,7 @@ impl Program {
             deny_bare_trait: deny_bare,
             path_lts: false,
             deny_unused_alloc: vec![],
+            capture_migration_lints: vec![],
             deny_unused_mut: false,
             allow_overflowing_literals,
             allow_arithmetic_overflow: false,
@@ -5937,6 +5939,7 @@ impl Program {
         let sums: &[Summary] = &*sums_mut;
         // (the impls of each trait for each type so far: their self types and trait arguments, and parameters)
         let mut self_tys: FxMap<(&str, &str), Vec<usize>> = FxMap::default();
+        let mut auto_object_impls: FxMap<(&str, &str), usize> = FxMap::default();
         let mut deferred_projection_conflicts = vec![];
         let trait_self = TySyn::Named("Self".into());
         // An implementation can also depend on the trait's arguments for an otherwise unique associated name.
@@ -6891,6 +6894,15 @@ impl Program {
                     }
                 }
                 if let Some(TySyn::Dyn(d)) = &sm.impl_self_ty {
+                    // dyn Send + Sync and dyn Sync + Send have the same
+                    // canonical set of bounds, even with different first names.
+                    if ii < user && sm.impl_generics.is_empty() && sm.impl_trait_args.is_empty()
+                        && d.split(" + ").all(|name| crate::ast_types::is_auto_trait(name) && !p.user_traits.contains(name))
+                        && let Some(j) = auto_object_impls.insert((tr, d), ii)
+                        && !(dependency_items.get(ii) == Some(&true) && dependency_items.get(j) == Some(&true))
+                    {
+                        return Err(format!("{}:1: conflicting implementations of trait `{tr}` for type `dyn {d}` (E0119)", it.line));
+                    }
                     // (whether its object writes a lifetime other than 'static: the header's regions say, as the
                     // text the summary keeps of the object does not)
                     let any_lt = !sm.hdr_regions.as_deref().is_some_and(|r| r.self_slots.first() == Some(&crate::types::R_STATIC));
@@ -7030,6 +7042,14 @@ impl Program {
                         p.impl_targ_bounds.entry(tr.clone()).or_default().push(sm.impl_generics.iter().map(|g| g.1.clone()).collect());
                     }
                 }
+            }
+            // Into<U> is already provided whenever U: From<Self>. An
+            // unrestricted target can be a downstream type implementing From.
+            if ii < user && tr == "Into" && !p.user_traits.contains("Into")
+                && let [TySyn::Named(target)] = sm.impl_trait_args.as_slice()
+                && sm.impl_generics.iter().any(|(n, bounds)| n == target && bounds.is_empty())
+            {
+                return Err(format!("{}:1: conflicting implementations of trait `Into<{target}>` for type `{sn}` (E0119)", it.line));
             }
             // (`impl From<S> for S` / `impl TryFrom<S> for S`: std's `impl<T> From<T> for T`, and the TryFrom it gives,
             //  already cover it (E0119))
@@ -7230,6 +7250,19 @@ impl Program {
                 p.static_copy.insert(sid);
             }
 
+            // A blanket From<T> may overlap From<()> even if T requires
+            // a foreign trait: its owner may add an impl for a primitive
+            // or tuple. Local trait bounds can prove disjointness.
+            if ii < user && tr == "From" && !p.user_traits.contains(tr)
+                && match sm.impl_trait_args.as_slice() {
+                    [TySyn::Prim(_) | TySyn::Tuple(_)] => true,
+                    [TySyn::Named(n)] => sm.impl_generics.iter().any(|(t, _)| t == n),
+                    _ => false,
+                }
+                && impl_overlaps(&p, &mut self_tys, &mut deferred_projection_conflicts, sums, user, ii, sn, tr, dup, dependency_items)
+            {
+                return Err(format!("{}:1: conflicting implementations of trait `From` for type `{sn}` (E0119)", it.line));
+            }
             if !matches!(
                     tr.as_str(),
                     "From" | "TryFrom" | "Add" | "Sub" | "Mul" | "Div" | "Rem" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr"
@@ -14450,6 +14483,22 @@ impl Program {
         });
     }
 
+    // A tuple variant can survive a local binding before its payload is
+    // extracted by an or-pattern or an if-let in an anonymous constant.
+    fn const_payload<'a>(&self, pat: &'a crate::parse::Pat, init: &'a crate::parse::Expr) -> Option<(&'a str, &'a crate::parse::Expr)> {
+        use crate::parse::{Expr, Pat};
+        let Expr::Call(f, args) = strip_parens(init) else { return None };
+        let Expr::Path(None, ctor) = strip_parens(f) else { return None };
+        let [value] = args.as_slice() else { return None };
+        let variant = self.variant_by_p(&PPath::of(ctor), None)?;
+        let alts = if let Pat::Or(alts, _) = pat { alts.as_slice() } else { std::slice::from_ref(pat) };
+        alts.iter().find_map(|p| {
+            let Pat::TupleStruct(path, fields) = p else { return None };
+            let [Pat::Ident(false, _, name, None)] = fields.as_slice() else { return None };
+            (self.variant_by_p(&PPath::of(path), None) == Some(variant)).then_some((name.as_str(), value))
+        })
+    }
+
     fn eval_block_in<T>(
         &self, mut b: &crate::parse::Block, env: &mut Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>,
         mut depth: u32, function_body: bool, statement_block: bool, types: Option<&TyEnv>, finish: impl FnOnce(&crate::parse::Expr) -> R<T>,
@@ -14484,6 +14533,12 @@ impl Program {
                 return finish(&value);
             }
             match s {
+                Stmt::Let(Pat::Wild, None, Some(Expr::Closure(..)), None, _) => {}
+                Stmt::Let(pat @ Pat::Or(..), None, Some(init), None, _) => {
+                    let value = subst_consts(init, env);
+                    let (name, payload) = self.const_payload(pat, &value).ok_or("unsupported or-pattern in a constant")?;
+                    env.push((name.to_owned(), 0, None, Some(payload.clone())));
+                }
                 Stmt::Let(Pat::Tuple(patterns), annotation, Some(init), None, _) => {
                     let init = subst_consts(init, env);
                     self.note_refs(&init);
@@ -14502,6 +14557,23 @@ impl Program {
                 Stmt::Let(Pat::Ident(false, _, name, None), ty, Some(init), None, ..) => {
                     // (`let x: u8 = ..`: the annotation is the value's type)
                     let x = subst_consts(init, env);
+                    // Keep local addresses and sum values as expressions. They
+                    // are not scalar integers. A constructor still evaluates its
+                    // argument even when the local is never read.
+                    if ty.is_none() && matches!(strip_parens(init), Expr::RawRef(_, value) if matches!(&**value, Expr::Path(None, p)
+                        if p.segs.len() == 1 && env.iter().any(|(n, ..)| *n == p.segs[0].name)))
+                    {
+                        env.push((name.clone(), 0, None, Some(x)));
+                        continue;
+                    }
+                    if ty.is_none() && let Expr::Call(f, args) = strip_parens(&x)
+                        && let [payload] = args.as_slice() && let Expr::Path(None, p) = strip_parens(f)
+                        && self.variant_by_p(&PPath::of(p), None).is_some()
+                        && self.eval_t_in(payload, depth + 1, None, types).is_ok()
+                    {
+                        env.push((name.clone(), 0, None, Some(x)));
+                        continue;
+                    }
                     self.note_refs(&x);
                     if let Some(types) = types
                         && let Expr::Ref(false, referent) = strip_parens(init)
@@ -16393,6 +16465,11 @@ impl Program {
             // Generic scalar calls must keep references distinct from their referents.
             Expr::Ref(..) if env.is_some() => Err("reference is not a scalar constant".into()),
             Expr::Ref(false, x) => eval(x, depth, want),
+            Expr::If(c, t, Some(_)) if let Expr::Let(pattern, input) = strip_parens(c)
+                && let Some((name, payload)) = self.const_payload(pattern, input) => {
+                let mut locals = vec![(name.to_owned(), 0, None, Some(payload.clone()))];
+                self.eval_block_in(t, &mut locals, depth + 1, false, false, env, |e| self.eval_t_in(e, depth + 1, want, env))
+            }
             Expr::If(c, t, Some(els)) => {
                 let tail = |b: &crate::parse::Block| match b.stmts.as_slice() {
                     [crate::parse::Stmt::Expr(x, false)] => Some(x.clone()),
@@ -25800,7 +25877,7 @@ impl Program {
         // (`fs::read_to_string` / `env::args` and the like are looked up by path, so names do not reach them)
         for n in [
             "__exr_fs_read", "__exr_fs_read_to_string", "__exr_fs_write", "__exr_env_args", "__exr_env_var", "__exr_env_set_var", "__exr_env_remove_var",
-            "__exr_env_var_os", "__exr_env_split_paths", "__exr_env_join_paths", "__exr_env_home_dir", "__exr_fs_remove_file", "__exr_fs_rename", "__exr_path_new", "__exr_path_is_separator", "__exr_ptr_eq",
+            "__exr_env_var_os", "__exr_env_split_paths", "__exr_env_join_paths", "__exr_env_home_dir", "__exr_fs_remove_file", "__exr_fs_rename", "__exr_path_new", "__exr_path_is_separator", "__exr_ptr_eq", "__exr_ptr_addr_eq",
             "__core_ptr_swap",
         ] {
             stack.extend(self.index.get(n).copied());
@@ -28646,6 +28723,7 @@ impl Program {
                 ("Self", "from_encoded_bytes_unchecked") if self_sid.is_none() => Some("__exr_os_from_bytes"),
                 ("env", "args_os") => Some("__exr_env_args"),
                 // (not a program's own `ptr` type's or module's)
+                ("ptr", "addr_eq") if !self.index.contains_key("ptr::addr_eq") => Some("__exr_ptr_addr_eq"),
                 ("ptr", "eq") if !self.index.contains_key("ptr::eq") => Some("__exr_ptr_eq"),
                 ("ptr", "swap") if !self.index.contains_key("ptr::swap") => Some("__core_ptr_swap"),
                 ("ptr", "replace") if n == 2 && !self.index.contains_key("ptr::replace") && !(self.has_mods && self.index.contains_key("replace")) => Some("__core_ptr_replace"),
@@ -28961,6 +29039,10 @@ fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option
         ),
         Expr::Index(a, b, s) => Expr::Index(r(a), r(b), *s),
         Expr::Field(x, f, s) => Expr::Field(r(x), f.clone(), *s),
+        Expr::If(c, t, els) if let Expr::Let(pattern, init) = &**c => {
+            let condition = Expr::Let(pattern.clone(), r(init));
+            Expr::If(Box::new(condition), t.clone(), els.as_ref().map(|x| r(x)))
+        }
         Expr::If(c, t, els) => {
             let mut t = t.clone();
             for st in &mut t.stmts {
