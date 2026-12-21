@@ -1010,6 +1010,7 @@ compile-fail	binop/shift-various-bad-types.rs
 compile-fail	binop/spaceship.rs
 compile-fail	binop/struct-field-generic-type-binary-assignment-error-6738.rs
 run-pass	binop/structured-compare.rs
+compile-fail	blind/blind-item-block-middle.rs
 compile-fail	blind/blind-item-item-shadow.rs
 compile-fail	block-result/block-must-not-have-result-do.rs
 compile-fail	block-result/block-must-not-have-result-res.rs
@@ -1547,6 +1548,7 @@ compile-fail	cast/issue-84213.rs
 compile-fail	cast/issue-88621.rs
 compile-fail	cast/issue-89497.rs
 run-pass	cast/negative-integer-cast-to-pointer.rs
+compile-fail	cast/non-primitive-cast-self-to-dyn-index.rs
 compile-fail	cast/non-primitive-cast-suggestion.rs
 compile-fail	cast/non-primitive-isize-ref-cast.rs
 run-pass	cast/owned-struct-to-trait-cast-6318.rs
@@ -2973,6 +2975,7 @@ compile-fail	did_you_mean/println-typo.rs
 compile-fail	did_you_mean/pub-macro-rules.rs
 compile-fail	did_you_mean/recursion_limit_macro.rs
 compile-fail	did_you_mean/replace-impl-infer-ty-from-trait.rs
+compile-fail	did_you_mean/sugg-stable-import-first-issue-140240.rs
 compile-fail	did_you_mean/trait-object-reference-without-parens-suggestion.rs
 compile-fail	did_you_mean/typo-suggestion-improvement-46332.rs
 compile-fail	did_you_mean/use_instead_of_import.rs
@@ -9818,6 +9821,7 @@ compile-fail	suggestions/type-ascription-and-other-error.rs
 compile-fail	suggestions/type-ascription-instead-of-let.rs
 compile-fail	suggestions/type-ascription-instead-of-method.rs
 compile-fail	suggestions/type-ascription-instead-of-path-2.rs
+compile-fail	suggestions/type-ascription-instead-of-path-in-type.rs
 compile-fail	suggestions/type-ascription-instead-of-path.rs
 compile-fail	suggestions/type-ascription-instead-of-variant.rs
 compile-fail	suggestions/type-mismatch-byte-literal.rs
