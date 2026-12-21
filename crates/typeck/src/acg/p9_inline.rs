@@ -120,7 +120,7 @@ impl<'p> Cx<'p> {
         let distinguish_bound_receivers = super::needs_bound_receiver(self.prog, root);
         let mut gen_params = gen_params_of(self.prog, f, root, body_id, distinguish_bound_receivers);
         if let (Some(closure), Some(bounds)) = (self.prog.closures.get(&body_id), closure_param_bounds) {
-            add_inferred_closure_params(&mut gen_params, f, sig, &env, closure.n_parent, fnptr, &bounds);
+            add_inferred_closure_params(self.prog, &mut gen_params, f, sig, &env, closure.n_parent, fnptr, &bounds);
         }
         // A specialized body is rebuilt for this expansion. Its expression addresses are valid only for this call.
         let shared_body = flat_adapter.is_none() && projected_body.is_none();
