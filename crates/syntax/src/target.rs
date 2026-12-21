@@ -4,7 +4,7 @@
 //! variant here, its cfg values, and its backend and object writer.
 
 /// A target zustc builds for
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Target {
     /// x86_64-unknown-linux-gnu (the default)
     X86_64Linux,

@@ -282,7 +282,6 @@ const BUILTIN_DERIVES: &[&str] = &["Clone", "Copy", "Debug", "Default", "Eq", "H
 #[derive(Debug, Default, PartialEq)]
 pub struct Uses {
     pub derives: Vec<String>,
-    pub helpers: Vec<(String, String)>,
     pub attrs: Vec<String>,
     pub renames: Vec<(String, String)>,
 }

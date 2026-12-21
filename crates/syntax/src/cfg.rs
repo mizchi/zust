@@ -7,7 +7,7 @@
 //! other values of the target (crate::target), `test` / `doc` / `miri` are false, `not` / `all` / `any`. Unknown names are false
 
 /// Settings for evaluating cfg predicates
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, Hash, PartialEq)]
 pub struct CfgSet {
     pub features: Vec<String>,
     pub debug_assertions: bool,

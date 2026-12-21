@@ -212,6 +212,35 @@ fn worker_stamp(stamp: &Path, configuration: &impl Hash) -> Option<(String, Work
     (key == inputs.fingerprint(configuration)).then(|| (exports.to_owned(), inputs))
 }
 
+/// ListMacros omits derive helpers. Reuse the scan on a fresh build,
+/// including for dylibs built by rustc. Both the source and the cfg
+/// inputs must match before the stored pairs can be used.
+fn derive_helpers(stub: &Path, src: &str, features: &BTreeSet<String>, debug: bool, cache: bool) -> Vec<(String, String)> {
+    if !src.contains("attributes") {
+        return vec![];
+    }
+    let stamp = stub.with_extension("helpers");
+    let configuration = ("derive helpers 1", src, features, debug);
+    if cache && let Some((pairs, _)) = worker_stamp(&stamp, &configuration)
+        && let Some(helpers) = pairs.split_ascii_whitespace().map(|pair| {
+            let (name, attr) = pair.split_once(':')?;
+            Some((name.to_owned(), attr.to_owned()))
+        }).collect::<Option<Vec<_>>>()
+    {
+        return helpers;
+    }
+    let cfg = zust_core::cfg::CfgSet { features: features.iter().cloned().collect(), debug_assertions: debug, ..Default::default() };
+    let stripped = zust_core::cfg::strip(src, &cfg);
+    let helpers = proc_macro_stub::macros_of(stripped.as_deref().unwrap_or(src)).helpers;
+    if cache {
+        let inputs = WorkspaceInputs::default();
+        let key = inputs.fingerprint(&configuration);
+        let pairs = helpers.iter().map(|(name, attr)| format!("{name}:{attr}")).collect::<Vec<_>>().join(" ");
+        inputs.write_stamp(&stamp, format!("{key}\t{pairs}"));
+    }
+    helpers
+}
+
 fn worker_artifact(path: &Path, exports: &str) -> Artifact {
     let macros = exports.split_ascii_whitespace().map(|export| {
         let (name, kind) = Kind::parse_worker_export(export);
@@ -446,7 +475,8 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
         env: vec![],
         native_archives: vec![],
         proc_macro: None,
-        proc_macro_key: None, derive_helpers: vec![],
+        proc_macro_key: None,
+        derive_helpers: vec![],
         shared: false,
         cap_lints: false,
         test: false,
@@ -735,7 +765,8 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             env: vec![],
             native_archives: vec![],
             proc_macro: None,
-            proc_macro_key: None, derive_helpers: vec![],
+            proc_macro_key: None,
+            derive_helpers: vec![],
             shared: false,
             cap_lints: false,
             test: false,
@@ -801,12 +832,8 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 },
                 None => None,
             };
-            // ListMacros reports derives and attributes, but omits the
-            // helper attributes that must stay inert in the derive input.
-            let derive_helpers = if artifact.is_some() && src.contains("attributes") {
-                let cfg = zust_core::cfg::CfgSet { features: r.nodes[&pn].features.iter().cloned().collect(), debug_assertions: !o.release, ..Default::default() };
-                let stripped = zust_core::cfg::strip(&src, &cfg);
-                proc_macro_stub::macros_of(stripped.as_deref().unwrap_or(&src)).helpers
+            let derive_helpers = if artifact.is_some() {
+                derive_helpers(&stub, &src, &r.nodes[&pn].features, !o.release, !o.no_cache)
             } else { vec![] };
             let mut stub_macros = None;
             let text = match &artifact {
@@ -898,7 +925,8 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             env,
             native_archives: bs_out.get(&n).map_or_else(Vec::new, |output| output.native_archives(&pk.m.dir)),
             proc_macro: None,
-            proc_macro_key: None, derive_helpers: vec![],
+            proc_macro_key: None,
+            derive_helpers: vec![],
             // (a registry package's sources do not change: its crate may come from the store shared by projects)
             shared: pk.source.is_some(),
             // (and its lints fail nothing, as cargo's `--cap-lints allow` for a package that is not a path one)
@@ -965,7 +993,8 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 native_archives: bs_out.get(&n).filter(|_| pk.m.lib.is_none())
                     .map_or_else(Vec::new, |output| output.native_archives(&pk.m.dir)),
                 proc_macro: None,
-                proc_macro_key: None, derive_helpers: vec![],
+                proc_macro_key: None,
+                derive_helpers: vec![],
                 shared: false,
                 cap_lints: pk.source.is_some(),
                 test: false,
@@ -1067,7 +1096,8 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                     native_archives: bs_out.get(&n).filter(|_| !with_lib)
                         .map_or_else(Vec::new, |output| output.native_archives(&pk.m.dir)),
                     proc_macro: None,
-                    proc_macro_key: None, derive_helpers: vec![],
+                    proc_macro_key: None,
+                    derive_helpers: vec![],
                     shared: false,
                     cap_lints: pk.source.is_some(),
                     test: t.harness,
@@ -1375,4 +1405,28 @@ pub fn build(g: &Graph, o: &BuildOpts) -> R<Built> {
         })
         .collect();
     Ok(Built { out_dir: out, bins, tests, crates })
+}
+
+#[test]
+fn cached_derive_helpers_follow_source_and_cfg() {
+    let stub = std::env::temp_dir().join(format!("zago-helpers-{}.rs", std::process::id()));
+    let stamp = stub.with_extension("helpers");
+    let src = r#"#[cfg(feature = "enabled")]
+#[proc_macro_derive(First, attributes(a, b))]
+pub fn derive_first() {}
+#[cfg(debug_assertions)]
+#[proc_macro_derive(Second, attributes(c))]
+pub fn derive_second() {}"#;
+    let enabled = BTreeSet::from(["enabled".to_string()]);
+    let first = vec![("First".to_string(), "a".to_string()), ("First".to_string(), "b".to_string())];
+    assert_eq!(derive_helpers(&stub, src, &enabled, false, true), first);
+    assert!(stamp.exists());
+    assert_eq!(derive_helpers(&stub, src, &enabled, false, true), first);
+    assert!(derive_helpers(&stub, src, &BTreeSet::new(), false, true).is_empty());
+    assert_eq!(derive_helpers(&stub, src, &enabled, true, true).len(), 3);
+    let changed = src.replace("a, b", "other");
+    assert_eq!(derive_helpers(&stub, &changed, &enabled, true, true).len(), 2);
+    std::fs::write(&stamp, "bad stamp").unwrap();
+    assert_eq!(derive_helpers(&stub, src, &enabled, false, true), first);
+    std::fs::remove_file(stamp).unwrap();
 }

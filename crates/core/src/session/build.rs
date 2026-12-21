@@ -3779,7 +3779,7 @@ impl Session {
         &self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool, inputs: &WorkspaceInputs,
     ) -> Option<Key> {
         let mut h = KeyHasher::new();
-        h.add("workspace stamp 1");
+        h.add("workspace stamp 2");
         h.add(&self.cid);
         h.add(&(self.opts.opt as u8));
         h.add(&self.opts.backend_id());
@@ -3790,8 +3790,8 @@ impl Session {
         }
         for &i in order {
             let c = &crates[i];
-            h.add(&format!("{c:?}"));
-            h.add(&format!("{:?}", workspace_cfg(&self.opts, c)));
+            h.add(c);
+            h.add(&workspace_cfg(&self.opts, c));
             add_crate_cfg(&mut h, c, &self.opts, true);
             h.add(&std::fs::read_to_string(out_dir.join(format!("{}.fp", c.name).as_str())).ok()?);
             h.add(&file_stat(out_dir.join(format!("{}.o", c.name).as_str()).as_path())?);
@@ -4243,7 +4243,7 @@ impl Session {
             h.add(&spans.key());
             h.add(&src);
             h.add(&names);
-            h.add(&format!("{cfg:?}"));
+            h.add(&cfg);
             h.add(&deps.iter().map(|&k| out[k].is_some()).collect::<Vec<bool>>());
             let key = h.finish().to_le_bytes();
             let path = out_dir.join(format!("{}.rmeta", c.name).as_str());
@@ -6276,10 +6276,10 @@ fn path_under(f: &[u8], dir: &str) -> bool {
 /// read (cached_load)
 fn load_key(cid: Key, c: &CrateSpec, cfg: &crate::cfg::CfgSet, inputs: &WorkspaceInputs) -> Key {
     let mut h = KeyHasher::new();
-    h.add("crate load 2");
+    h.add("crate load 3");
     h.add(&cid);
-    h.add(&format!("{c:?}"));
-    h.add(&format!("{cfg:?}"));
+    h.add(c);
+    h.add(cfg);
     // (a crate whose sources do not change (a registry package, CrateSpec::shared): the files in its package's directory
     // by their paths, as cargo takes such a package: its id says what they are, and a crate of hundreds of files
     // (tokio) is not looked at file by file at each build. Any other file it read by its state: its build script's
