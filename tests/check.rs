@@ -13569,3 +13569,15 @@ fn expression_fragments_in_patterns_keep_input_spans_and_allow_guards() {
     let errors = check("macro_rules! g { ($p:pat if $e:expr) => { match 2 { $p if $e => {}, _ => {} } } } fn main() { g!(x if x > 1); }");
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn recursive_box_assignments_point_to_unification() {
+    for src in [
+        "fn main(){let x;\nx = Box::new(x);}",
+        "fn main(){let x; let y;\ny = x;\nx = Box::new(y);}",
+        "fn main(){let mut x; loop {\nx = Box::new(x); }}",
+    ] {
+        let ds = Session::new(Options::default()).check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("overflow assigning")), "{src}: {ds:?}");
+    }
+}
