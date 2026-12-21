@@ -2366,10 +2366,11 @@ impl Cx<'_> {
             return self.method_call_inner(call, expected);
         }
         // (`r.to_owned()` with `r: &&X`: the ToOwned of `&X` that std's `impl<T: Clone> ToOwned for T` gives, a copy of
-        // the inner reference, as `r.clone()`; the inference's type of it (method_call_rest))
+        // the inner reference, as `r.clone()`, and of a `&&mut X` a copy of r (Program::ref_clone); the inference's type of
+        // it (method_call_rest). Not of a `&mut &X`, as there)
         if method == "to_owned" && gargs.is_empty() && margs.is_empty() && self.explicit_trait.is_none()
             && self.prog.user_trait_methods(method).is_empty()
-            && matches!(self.peek(recv), Some(Ty::Ref(_, Ty::Ref(..))))
+            && matches!(self.peek(recv), Some(Ty::Ref(false, Ty::Ref(..))))
             && matches!(self.peek(e), Some(Ty::Ref(..)))
             && self.gen_ty(recv, 0).is_none()
         {
