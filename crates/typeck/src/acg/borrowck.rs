@@ -5845,7 +5845,17 @@ impl Cx<'_> {
             return false;
         }
         let Some(ty @ Ty::Struct(id)) = self.peek(receiver).map(|ty| self.strip_refs(ty)) else { return false };
-        let Some(closure) = self.prog.closure_of_struct.get(&self.prog.base_of(id)).and_then(|id| self.prog.closures.get(id)) else { return false };
+        // A stateless function may be wrapped by an adapter such as a
+        // newtype applying the function only to successful results.
+        let mut inner = id;
+        for _ in 0..8 {
+            if self.prog.is_closure(self.prog.base_of(inner)) { break; }
+            let data = &self.prog.structs[inner as usize];
+            let [(_, Ty::Struct(field), _)] = data.fields.as_slice() else { return false };
+            if data.is_enum || data.args.as_slice() != [Ty::Struct(*field)] { return false; }
+            inner = *field;
+        }
+        let Some(closure) = self.prog.closure_of_struct.get(&self.prog.base_of(inner)).and_then(|id| self.prog.closures.get(id)) else { return false };
         if !closure.captures.is_empty() || self.prog.ref_dispatch.contains_key(method)
             || self.prog.multi_blanket_methods.contains(method)
         {

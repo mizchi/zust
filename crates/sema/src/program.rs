@@ -12221,6 +12221,21 @@ impl Program {
                 return (allowed(preferred) && (!(placeholder || require_blanket()) || applies(preferred)))
                     .then_some(preferred);
             };
+            // A Pin forwarding impl can constrain P::Target through a
+            // projection. At a trait object, prefer the unique applicable
+            // extension of its principal trait over an unrelated blanket
+            // whose projection is still unresolved.
+            if let Some((_, Ty::Dyn(object))) = self.pinned_reference(receiver) {
+                let principal = crate::types::dyn_autos(object).0.split('<').next()?.trim();
+                let mut matching = group.iter().copied().filter(|&id| {
+                    self.blanket_trait_head(id).and_then(|tr| self.trait_supers.get(tr))
+                        .is_some_and(|supers| supers.iter().any(|bound| bound == principal))
+                        && allowed(id) && applies(id)
+                });
+                if let (Some(id), None) = (matching.next(), matching.next()) {
+                    return Some(id);
+                }
+            }
             let preferred_allowed = allowed(preferred);
             if preferred_allowed && applies(preferred) {
                 return Some(preferred);
@@ -21720,12 +21735,47 @@ impl Program {
             {
                 return Some(value);
             }
-            return self.tdb.normalize_open_projection(self, t, name, tr, args);
+            return self.tdb.normalize_open_projection(self, t, name, tr, args).or_else(|| {
+                if args.is_some_and(|args| !args.is_empty()) { return None; }
+                self.wrapper_item_projection(t, tr, name)
+            });
         }
         if tr == "Future" && name == "Output" && !self.has_param(t) && self.tdb.has_future_output_binding(self, t) {
             return self.tdb.normalize_layout_projection(self, t, name, tr, args);
         }
         None
+    }
+
+    /// In `impl<S, D, E> Body for Wrapper<S> where S: Stream<Item = Result<Frame<D>, E>>`,
+    /// the concrete Item of the inner stream determines D and E. The layout
+    /// lookup can know Item even when the full trait search was inconclusive.
+    fn wrapper_item_projection(&self, t: Ty, tr: &str, name: &str) -> Option<Ty> {
+        let Ty::Struct(owner) = t else { return None };
+        let clauses = self.tdb.clauses.get(tr)?;
+        let mut candidates = clauses.iter().filter(|clause| {
+            matches!(clause.self_ty, Some(Ty::Struct(s)) if self.base_of(s) == self.base_of(owner))
+        });
+        let (Some(clause), None) = (candidates.next(), candidates.next()) else { return None };
+        if !clause.where_ok || clause.args.as_deref() != Some(&[]) { return None; }
+        let Ty::Param(output) = clause.assocs.iter().find(|(member, _)| member == name)?.1 else { return None };
+        let mut solution = vec![None; clause.n];
+        if !self.match_ty_exact(clause.self_ty?, t, &mut solution) || solution.get(output as usize)?.is_some() {
+            return None;
+        }
+        let mut equalities = clause.body.iter().filter_map(|pred| {
+            let Ty::Param(input) = pred.ty else { return None };
+            let [(member, pattern @ Ty::Struct(_))] = pred.eqs.as_slice() else { return None };
+            (member == "Item" && pred.hr.is_none() && pred.eqs_read && pred.args.as_deref() == Some(&[])
+                && self.names_param(*pattern, output) && self.tdb.user.contains(&pred.tr))
+                .then_some((input, *pattern, &pred.tr))
+        });
+        let (Some((input, pattern, source)), None) = (equalities.next(), equalities.next()) else { return None };
+        let input = (*solution.get(input as usize)?)?;
+        // Only descend into a direct type argument of the wrapper.
+        if !self.structs[owner as usize].args.contains(&input) { return None; }
+        let found = self.assoc_of_qualified(input, "Item", Some(source), true)?;
+        if !self.match_ty_exact(pattern, found, &mut solution) { return None; }
+        solution[output as usize]
     }
 
     /// How many traits' impls give an associated type of the name
@@ -22033,6 +22083,17 @@ impl Program {
                     let owner = tr.and_then(|path| path.path_tail()).or_else(|| {
                         if a.trait_name == "Future" && name == "Output" {
                             return Some("Future");
+                        }
+                        // An impl for a wrapper can bind a remaining parameter
+                        // through its input's associated type. Use the declaring
+                        // trait only when the nominal owner is unambiguous.
+                        if ex && matches!(a.value, Ty::Param(i) if sol.get(i as usize) == Some(&None))
+                            && let Ty::Struct(owner) = a.self_ty
+                            && a.trait_args.as_deref() == Some(&[])
+                            && self.assoc_defs_named(name).all(|other| other.trait_name == a.trait_name
+                                || !matches!(other.self_ty, Ty::Struct(s) if self.base_of(s) == self.base_of(owner)))
+                        {
+                            return Some(&a.trait_name);
                         }
                         (matches!(name, "Ok" | "Error")
                             && self.tdb.result_projection_pattern(&a.trait_name, name).is_some())

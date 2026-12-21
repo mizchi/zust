@@ -5395,8 +5395,8 @@ impl Cx<'_> {
         // (a body that ends by diverging (`panic!()`, `loop { .. }`, `return`), with no value to say otherwise: `()`,
         // rustc's fallback for `!`)
         // Into::into as a callback is lowered to |v| Into::into(v).
-        // A unique equality on the caller's projection can supply its result.
-        if sol[ri].is_none() && self.prog.fn_preds.contains_key(&self.root)
+        // The caller can constrain the input directly or through an associated type.
+        if sol[ri].is_none() && !self.env.params.is_empty()
             && let [(0, slot)] = pslots.as_slice() && let Some(input) = sol[*slot]
             && let Expr::Call(func, args) = strip_paren(body)
             && let Expr::Path(None, path) = func.as_ref()
@@ -5407,10 +5407,12 @@ impl Cx<'_> {
         {
             let names: Vec<_> = self.prog.sigs[self.root as usize].generics.iter().map(|g| g.0.as_str()).collect();
             if let Some(types) = names.iter().map(|name| self.env.params.iter().find(|g| g.0 == *name).map(|g| g.1)).collect::<Option<Vec<_>>>() {
-                let mut targets = vec![];
-                self.caller_pred_targs("Into", input, 1, &names, &types, &mut targets);
-                if let [only] = targets.as_slice() {
-                    sol[ri] = only.first().copied();
+                let mut projected = vec![];
+                self.caller_pred_targs("Into", input, 1, &names, &types, &mut projected);
+                let mut targets = self.conversion_bound_targets(&args[0], input, "Into").unwrap_or_default();
+                targets.extend(projected.into_iter().flatten());
+                if let Some(&first) = targets.first() && targets.iter().all(|&t| t == first) {
+                    sol[ri] = Some(first);
                 }
             }
         }

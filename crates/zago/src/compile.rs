@@ -371,6 +371,17 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
         built.insert(pm, artifact.clone());
         return Ok(artifact);
     }
+    // A failed native build with a working rustc fallback can be as
+    // expensive as checking the whole app. Only auto mode may reuse
+    // this decision. The dylib still goes through its usual checks.
+    let fallback = dir.join("worker.fallback");
+    let remember = !o.no_cache && o.pm_compiler == Compiler::Auto;
+    if remember && let Some((reason, _)) = worker_stamp(&fallback, &configuration)
+        && zust_core::pm::server_path().is_some()
+    {
+        return Err(format!("cached worker failure: {reason}"));
+    }
+    let _ = std::fs::remove_file(&fallback);
     let _ = std::fs::remove_file(&stamp);
     // A nested proc macro can read inputs through its own process while compiling this worker.
     let shared = bs.store.as_ref().filter(|_| !o.no_cache && crates.iter().all(|c| c.proc_macro.is_none()))
@@ -446,7 +457,8 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
     spec.exe = Some("worker".into());
     spec.deps.push("proc_macro".into());
     crates.push(spec);
-    let compile = || match Session::new(opts.clone()).build_workspace(&crates, &dir) {
+    let mut failure = None;
+    let compile = || match Session::new(opts.clone()).build_workspace_tracking_errors(&crates, &dir, remember.then_some(&mut failure)) {
         Err(wrapper_error) if !wrapped.is_empty() => {
             if o.time {
                 eprintln!("  proc-macro worker {name}: retrying with proc-macro2's text bridge: {wrapper_error}");
@@ -454,8 +466,14 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
             for index in wrapped {
                 crates[index].cfgs.retain(|(name, _)| name != "wrap_proc_macro");
             }
-            Session::new(opts).build_workspace(&crates, &dir)
-                .map_err(|error| format!("{wrapper_error}; proc-macro2 text bridge: {error}"))
+            let mut retry = None;
+            let report = Session::new(opts).build_workspace_tracking_errors(&crates, &dir, remember.then_some(&mut retry));
+            failure = failure.take().zip(retry).map(|(mut first, second)| {
+                first.files.extend(second.files);
+                first.env.extend(second.env);
+                first
+            });
+            report.map_err(|error| format!("{wrapper_error}; proc-macro2 text bridge: {error}"))
         }
         report => report,
     };
@@ -466,6 +484,20 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
             (compile(), vec![])
         }
     });
+    if let (Err(error), Some(mut inputs)) = (&report, failure) {
+        let compiler = Path::new("/proc/self/exe");
+        inputs.add_source_map(&map);
+        inputs.files.extend(nested_workers.iter().cloned());
+        inputs.files.push(compiler.to_owned());
+        inputs.env.extend(env.iter().chain(&compile_env).cloned());
+        if inputs.normalize() && inputs.unchanged_since(loaded_at, &[&root, &shim_root, &stub, compiler])
+            && map.inputs.iter().all(|p| p.is_file()) && zust_core::pm::server_path().is_some()
+        {
+            let key = inputs.fingerprint(&configuration);
+            let reason = error.lines().next().unwrap_or_default();
+            inputs.write_stamp(&fallback, format!("{key}\t{reason}"));
+        }
+    }
     let report = report?;
     if o.time {
         let action = if report.linked != 0 { "built by zustc" } else { "reused" };

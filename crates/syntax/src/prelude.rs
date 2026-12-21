@@ -5656,6 +5656,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     for (m, f) in [
         ("reverse", "__exr_slice_reverse"),
         ("fill", "__exr_slice_fill"),
+        ("fill_with", "__exr_slice_fill_with"),
         ("rotate_left", "__exr_slice_rotate_left"),
         ("rotate_right", "__exr_slice_rotate_right"),
     ] {

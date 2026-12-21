@@ -209,6 +209,7 @@ impl Cx<'_> {
             "to_owned" if matches!(self.peek(mc_recv).map(|t| self.strip_refs(t)), Some(Ty::Slice(_))) => Some(("__exr_slice_to_vec", false)),
             "reverse" => Some(("__exr_slice_reverse", true)),
             "fill" => Some(("__exr_slice_fill", true)),
+            "fill_with" => Some(("__exr_slice_fill_with", true)),
             "rotate_left" => Some(("__exr_slice_rotate_left", true)),
             "copy_within" => Some(("__exr_slice_copy_within", true)),
             "rotate_right" => Some(("__exr_slice_rotate_right", true)),
