@@ -14744,3 +14744,26 @@ fn constant_patterns_and_calls_preserve_their_declared_types() {
     let ds = session.check(&zustc::test_harness::apply("#[test]\nfn fails()->Result<f32,()>{Ok(1.0)}"));
     assert!(ds.iter().any(|d| d.msg.contains("Termination")), "{ds:?}");
 }
+
+#[test]
+fn local_types_resolve_before_patterns_and_conversions() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("fn main(){const _: Range = 0..1;}", "cannot find type `Range`"),
+        ("enum A{B} fn main(){let _:Vec<A:B>=A::B;}", "cannot find trait `B`"),
+        ("mod m{pub struct item;}fn main(){let item=5;use m::item;}", "mismatched types"),
+        ("trait T:Sized{fn f(&self){let _=*self as &dyn std::fmt::Debug;}}fn main(){}", "non-primitive cast"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "use std::ops::Range;fn main(){const _:Range<i32>=0..1;}",
+        "struct Range;fn main(){const _:Range=Range;}",
+        "mod m{pub struct item;}fn main(){let item=5;let _=item+1;}",
+        "trait T:std::fmt::Debug+Sized{fn f(&self){let _=self as &dyn std::fmt::Debug;}}fn main(){}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
