@@ -1,4 +1,4 @@
-{"generated_at":"2026-12-21T21:37:22Z","zust_commit":"c02e01d","zust_dirty":false,"rustc":"rustc 1.100.1 (20ddd0171 2026-11-25)","docs":"rustc 1.102.0-nightly (20fe935d5 2026-11-23)","probes":13659,"unverified":366,"cols":["api","kind","module","owner","since","deprecated","ok","reason","error","probe"],"rows":[
+{"generated_at":"2026-12-21T22:03:56Z","zust_commit":"3ebfba5","zust_dirty":false,"rustc":"rustc 1.100.1 (20ddd0171 2026-11-25)","docs":"rustc 1.102.0-nightly (20fe935d5 2026-11-23)","probes":13659,"unverified":366,"cols":["api","kind","module","owner","since","deprecated","ok","reason","error","probe"],"rows":[
 ["*const T::byte_offset_from","method","primitive","*const T","1.75.0",false,false,"no such method or associated item","unsupported raw pointer method `byte_offset_from`","fn __P(recv: *const i32, a1: *const i32) {  let _r = unsafe { recv.byte_offset_from(a1) }; }"],
 ["*const T::byte_offset_from_unsigned","method","primitive","*const T","1.87.0",false,false,"no such method or associated item","unsupported raw pointer method `byte_offset_from_unsigned`","fn __P(recv: *const i32, a1: *const i32) {  let _r = unsafe { recv.byte_offset_from_unsigned(a1) }; }"],
 ["*const T::expose_provenance","method","primitive","*const T","1.84.0",false,false,"no such method or associated item","unsupported raw pointer method `expose_provenance`","fn __P(recv: *const i32) {  let _r = recv.expose_provenance(); }"],
@@ -9,6 +9,8 @@
 ["*mut T::swap","method","primitive","*mut T","1.26.0",false,false,"no such method or associated item","unsupported raw pointer method `swap`","fn __P(recv: *mut i32, a1: *mut i32) {  let _r = unsafe { recv.swap(a1) }; }"],
 ["*mut [T]::as_mut_array","method","primitive","*mut [T]","1.93.0",false,false,"no such method or associated item","unsupported raw pointer method `as_mut_array`","fn __P(recv: *mut [i32]) {  let _r = recv.as_mut_array::<2>(); }"],
 ["[T]::array_windows","method","primitive","[T]","1.94.0",false,false,"no such method or associated item","no method `array_windows` on type `[i32]`","fn __P(recv: &[i32]) {  let _r = recv.array_windows::<2>(); }"],
+["bool::ok_or","method","primitive","bool","1.98.0",false,false,"no such method or associated item","no method `ok_or` on type `bool`","fn __P(recv: bool, a1: i32) {  let _r = recv.ok_or(a1); }"],
+["bool::ok_or_else","method","primitive","bool","1.98.0",false,false,"no such method or associated item","no method `ok_or_else` on type `bool`","fn __P(recv: bool) {  let _r = recv.ok_or_else(|| -> i32 { loop {} }); }"],
 ["impl std::ascii::AsciiExt for [u8]","trait impl","primitive","std::ascii::AsciiExt","1.0.0",false,false,"no such trait impl","the trait bound `[u8]: AsciiExt` is not satisfied (for `X`)","fn __N<X: ?Sized + std::ascii::AsciiExt>() {}\nfn __P() { __N::<[u8]>(); }"],
 ["impl std::ascii::AsciiExt for char","trait impl","primitive","std::ascii::AsciiExt","1.0.0",false,false,"no such trait impl","the trait bound `char: AsciiExt` is not satisfied (for `X`)","fn __N<X: std::ascii::AsciiExt>() {}\nfn __P() { __N::<char>(); }"],
 ["impl std::ascii::AsciiExt for str","trait impl","primitive","std::ascii::AsciiExt","1.0.0",false,false,"no such trait impl","the trait bound `str: AsciiExt` is not satisfied (for `X`)","fn __N<X: ?Sized + std::ascii::AsciiExt>() {}\nfn __P() { __N::<str>(); }"],
@@ -3308,8 +3310,6 @@
 ["[T]::windows","method","primitive","[T]","1.0.0",false,true,null,null,"fn __P(recv: &[i32], a1: usize) {  let _r = recv.windows(a1); }"],
 ["[T]::write_clone_of_slice","method","primitive","[T]","1.93.0",false,true,null,null,"fn __P(recv: &mut [std::mem::MaybeUninit<i32>], a1: &[i32]) {  let _r = recv.write_clone_of_slice(a1); }"],
 ["[T]::write_copy_of_slice","method","primitive","[T]","1.93.0",false,true,null,null,"fn __P(recv: &mut [std::mem::MaybeUninit<i32>], a1: &[i32]) {  let _r = recv.write_copy_of_slice(a1); }"],
-["bool::ok_or","method","primitive","bool","1.98.0",false,true,null,null,"fn __P(recv: bool, a1: i32) {  let _r = recv.ok_or(a1); }"],
-["bool::ok_or_else","method","primitive","bool","1.98.0",false,true,null,null,"fn __P(recv: bool) {  let _r = recv.ok_or_else(|| -> i32 { loop {} }); }"],
 ["bool::then","method","primitive","bool","1.50.0",false,true,null,null,"fn __P(recv: bool) {  let _r = recv.then(|| -> i32 { loop {} }); }"],
 ["bool::then_some","method","primitive","bool","1.62.0",false,true,null,null,"fn __P(recv: bool, a1: i32) {  let _r = recv.then_some(a1); }"],
 ["bool::toggle","method","primitive","bool","1.100.0",false,true,null,null,"fn __P(recv: &mut bool) {  let _r = recv.toggle(); }"],
