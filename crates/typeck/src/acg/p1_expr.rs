@@ -727,6 +727,12 @@ impl Cx<'_> {
                                     && !self.prog.structs[sid as usize].is_enum
                                     && self.prog.structs[sid as usize].generics.is_empty() =>
                             {
+                                if self.user_code && p.pos.line != 0 && !self.prog.unit_structs.contains(id)
+                                    && id != "Self" && self.prog.struct_index.get(id) == Some(&sid)
+                                    && self.prog.struct_item.get(sid as usize).is_some_and(|&i| i < self.prog.prelude_from)
+                                {
+                                    return err(p.pos, format!("cannot find value `{id}` in this scope (E0425)"));
+                                }
                                 let t = Ty::Struct(sid);
                                 Ok(Place::Mem(self.temp(t), 0, t))
                             }
@@ -4644,8 +4650,20 @@ impl Cx<'_> {
         }
     }
 
+    /// Resolve the name before substitution. A generic parameter with the
+    /// same spelling as a record never denotes its constructor.
+    pub(crate) fn check_record_name(&self, path: &Path) -> R<()> {
+        if self.user_code && !path.global && let [seg] = path.segs.as_slice()
+            && seg.name != "Self" && self.names_type_param(&seg.name)
+        {
+            return Err(self.at(path.pos, format!("expected struct, variant or union type, found type parameter `{}` (E0574)", seg.name)));
+        }
+        Ok(())
+    }
+
     pub(crate) fn struct_lit(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         if let Expr::Struct(path, ..) = e {
+            self.check_record_name(path)?;
             self.rg_written_on(path);
         }
         let r = self.struct_lit_inner(e, expected);

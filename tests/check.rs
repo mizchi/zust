@@ -13770,3 +13770,28 @@ fn module_and_type_paths_resolve_before_flattening() {
         assert!(errors.is_empty(), "{src} {errors:?}");
     }
 }
+
+#[test]
+fn record_and_constant_patterns_keep_their_namespaces() {
+    let check = |body: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(body);
+    for (src, msg) in [
+        ("fn main() { const limit: i32 = 7; let limit = 1; }", "refutable pattern"),
+        ("const n: u8 = 2; mod other {} fn main() { let n = 1; }", "refutable pattern"),
+        ("struct Item {} fn main() { let x = Item; }", "cannot find value `Item`"),
+        ("fn main() { let Box(x) = loop {}; }", "private fields"),
+        ("struct Data { a: u8 } fn f<Data>() { let d = Data { a: 0 }; } fn main() {}", "found type parameter `Data`"),
+    ] {
+        let errors = check(src);
+        assert!(errors.iter().any(|d| d.msg.contains(msg)), "{src} {errors:?}");
+    }
+    for src in [
+        "const a: isize = 1; const b: isize = a + 2; fn main() { assert_eq!(b, 3); }",
+        "mod m { pub const n: i32 = 1; } fn main() { let n = 2; assert_eq!(n, 2); }",
+        "const n: u8 = 2; fn main() { if let n = 1u8 {} }",
+        "struct Item; fn main() { let x = Item; }",
+        "struct Data { a: u8 } fn f<T>() { let d = Data { a: 0 }; } fn main() {}",
+    ] {
+        let errors = check(src);
+        assert!(errors.is_empty(), "{src} {errors:?}");
+    }
+}
