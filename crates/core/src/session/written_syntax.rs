@@ -26,21 +26,31 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
         let before = src[..at].trim_end();
         before.ends_with(previous) || before.ends_with("*/")
     });
-    // Plain derives and allow lists are common. A simple allow list does not
-    // activate a deny-level lint and has no nested inputs to validate.
-    if attrs && (has(b"deny") || has(b"forbid") || has(b"warn(") || has(b"expect(")
-        || has(b"ignore") || has(b"should_panic") || has(b"rustc_") || has(b"::test]")
-        || memchr::memmem::find_iter(b, b"allow").any(|at| {
-            let args = src[at + 5..].trim_start();
-            args.starts_with(['[', '{', ':']) || args.strip_prefix('(').is_some_and(|args| {
-                args.split(')').next().is_some_and(|list| list.contains(['-', ':', '=', '(']))
-            })
-        }))
-        || memchr::memchr(b'!', b).is_some() && after(b"macro_rules", "pub")
-    {
+    if has_await || !src.is_ascii() || memchr::memchr(b'!', b).is_some() && after(b"macro_rules", "pub") {
         return true;
     }
-    if has_await || !src.is_ascii() || attrs && (has(b"keyword_idents") || has(b"_compatibility") || has(b"absolute_paths_not_starting_with_crate")) {
+    // Search for attribute introducers once. Only inspect the name here,
+    // leaving nested inputs and comments to the token pass.
+    if attrs && memchr::memchr_iter(b'#', b).any(|i| {
+        let rest = src[i + 1..].trim_start();
+        let rest = rest.strip_prefix('!').map(str::trim_start).unwrap_or(rest);
+        let Some(input) = rest.strip_prefix('[').map(str::trim_start) else {
+            return rest.starts_with('/');
+        };
+        if input.starts_with("derive(") {
+            return false;
+        }
+        if let Some(rest) = input.strip_prefix("allow") {
+            let args = rest.trim_start();
+            return args.starts_with(['[', '{', ':']) || args.strip_prefix('(').is_some_and(|args| {
+                args.split(')').next().is_some_and(|list| list.contains(['-', ':', '=', '(']))
+            });
+        }
+        input.starts_with("deny") || input.starts_with("forbid") || input.starts_with("warn")
+            || input.starts_with("expect") || input.starts_with("ignore") || input.starts_with("should_panic")
+            || input.starts_with("rustc_") || input.starts_with("core::prelude") || input.starts_with("std::prelude")
+            || input.starts_with('/') || input.starts_with("cfg_attr")
+    }) {
         return true;
     }
     if memchr::memchr(b'y', b).is_some() && (has(b"async") || has(b"try") && memchr::memmem::find_iter(b, b"try")
