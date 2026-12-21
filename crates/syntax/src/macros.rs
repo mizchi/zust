@@ -225,6 +225,11 @@ thread_local! {
 /// group, a rule without its `=>` or its body
 #[cold]
 pub fn macro_def_err(src: &str) -> Option<String> {
+    macro_def_err_with_lints(src, |_| false)
+}
+
+/// Check even unused arms when the definition's lint level requires it.
+pub fn macro_def_err_with_lints(src: &str, misuse_denied: impl Fn(usize) -> bool) -> Option<String> {
     let b = src.as_bytes();
     let toks = crate::lexer::tokenize(b);
     let (close, _) = brackets(b, &toks);
@@ -269,6 +274,7 @@ pub fn macro_def_err(src: &str) -> Option<String> {
             if !open(j) {
                 return err(j, "invalid macro matcher; matchers must be contained in balanced delimiters");
             }
+            let matcher = j;
             let m = close[j];
             // (the matcher's `$name:kind` / `$( .. ) sep op`, as bad_matcher reads them)
             let kleene = |k: usize| sym(k, b'*') || sym(k, b'+') || sym(k, b'?');
@@ -353,6 +359,70 @@ pub fn macro_def_err(src: &str) -> Option<String> {
                 if sym(q, b'$') && sym(q + 1, b'{') && matches!(tx(q + 2), b"concat" | b"concat_str") && sym(q + 3, b'(') {
                     let name = String::from_utf8_lossy(tx(q + 2));
                     return err(q, &format!("the `{name}` meta-variable expression is unstable (E0658)"));
+                }
+            }
+            let deny = misuse_denied(toks[i].1);
+            let mut arms = vec![(matcher, j, false)];
+            while let Some((lhs, rhs, nested)) = arms.pop() {
+                // A reference inherits the repetitions enclosing its binding.
+                // Additional repetitions may be driven by a different binding.
+                let mut bindings = HashMap::default();
+                let mut enclosing = Vec::new();
+                for side in [lhs, rhs] {
+                    let mut q = side + 1;
+                    enclosing.clear();
+                    while q < close[side] {
+                        enclosing.retain(|&(end, _)| q < end);
+                        if side == rhs && tx(q) == b"macro_rules" && sym(q + 1, b'!') {
+                            let open_at = q + if sym(q + 2, b'$') { 4 } else { 3 };
+                            if open(open_at) && close[open_at] <= close[side] {
+                                let mut arm = open_at + 1;
+                                while open(arm) && close[arm] < close[open_at] {
+                                    let body = close[arm] + 3;
+                                    if !open(body) || close[body] >= close[open_at] { break; }
+                                    arms.push((arm, body, true));
+                                    arm = close[body] + 1;
+                                    if sym(arm, b';') { arm += 1; }
+                                }
+                                q = close[open_at] + 1;
+                                continue;
+                            }
+                        }
+                        if !sym(q, b'$') {
+                            q += 1;
+                            continue;
+                        }
+                        if side == rhs && (sym(q + 1, b'$') || sym(q + 1, b'{') && matches!(tx(q + 2), b"count" | b"ignore" | b"index" | b"len"))
+                            && !src.contains("macro_metavar_expr")
+                        {
+                            return err(q, "meta-variable expressions are unstable (E0658)");
+                        }
+                        if deny {
+                            if sym(q + 1, b'(') && open(q + 1) && let Some(op) = op_at(close[q + 1]) {
+                                enclosing.push((close[q + 1], tx(op)));
+                            } else if toks[q + 1].0 == 0 && tx(q + 1) != b"crate" {
+                                let name = tx(q + 1);
+                                if side == lhs && kind_at(q + 2) {
+                                    let ops: Vec<_> = enclosing.iter().map(|&(_, op)| op).collect();
+                                    if bindings.insert(name, ops).is_some() {
+                                        return err(q, "duplicate matcher binding");
+                                    }
+                                } else if side == rhs {
+                                    if let Some(ops) = bindings.get(name) {
+                                        if ops.len() > enclosing.len() {
+                                            return err(q, &format!("variable `{}` is still repeating at this depth", String::from_utf8_lossy(name)));
+                                        }
+                                        if ops.iter().zip(&enclosing).any(|(expected, (_, actual))| expected != actual) {
+                                            return err(q, "meta-variable repeats with different Kleene operator");
+                                        }
+                                    } else if !nested {
+                                        return err(q, &format!("unknown macro variable `{}`", String::from_utf8_lossy(name)));
+                                    }
+                                }
+                            }
+                        }
+                        q += 1;
+                    }
                 }
             }
             j = close[j] + 1;
