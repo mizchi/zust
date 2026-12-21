@@ -151,7 +151,8 @@ pub(super) fn static_references(
         let text = &src[item.start..item.end];
         // A block-local static hoisted out of a function is not a binding
         // in its parent module and cannot shadow another function's arguments.
-        if !text.contains("static") || crate::prep::hoisted_at(marks, item.line).is_some() { continue; }
+        if !memchr::memmem::find_iter(text.as_bytes(), b"static").any(|i| !text[..i].ends_with('\''))
+            || crate::prep::hoisted_at(marks, item.line).is_some() { continue; }
         let Ok(file) = crate::parse::parse_file(text) else { continue };
         if let Some(ItemKind::Static(mutable, name, ty, _)) = file.items.into_iter().next().map(|item| item.kind) {
             names.push(name.clone());
@@ -164,8 +165,14 @@ pub(super) fn static_references(
         }
     }
     if names.is_empty() { return None; }
-    let starts = super::line_starts(written);
+    // An item that never names a static cannot borrow it or bind a
+    // parameter with that name. Avoid reparsing every unrelated body.
+    let finders: Vec<_> = names.iter().take(8).map(|n| memchr::memmem::Finder::new(n.as_bytes())).collect();
+    let starts = (!statics.is_empty()).then(|| super::line_starts(written)).unwrap_or_default();
     for item in items {
+        if finders.len() == names.len() && !finders.iter().any(|f| f.find(&src.as_bytes()[item.start..item.end]).is_some()) {
+            continue;
+        }
         let Ok(Some(f)) = parse_fn(src, item) else { continue };
         let first = crate::prep::hoisted_at(marks, item.line).unwrap_or(item.line);
         // A parameter introduces a binding and cannot shadow a static in
