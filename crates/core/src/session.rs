@@ -2344,7 +2344,7 @@ impl Session {
         let mut global_allocator = None;
         let mut import_conflict = None;
         if self.ctx.map.inputs.is_empty() {
-            if let Some(e) = unresolved_import(src0, &src, &items[..user_src], &self.ctx.deps, self.edition()) {
+            if let Some(e) = unresolved_import(src0, &src, &items[..user_src], &self.ctx.deps, self.edition(), &externs) {
                 return Err(e);
             }
             if let Some(e) = duplicate_import(src0, &src, &items[..user_src]) {
@@ -19557,7 +19557,10 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
     // (2015's injected `std` meets an item or import of that name: `struct std;`, `use x as std;`, `enum std {`)
     let names_std = || {
         ["std", "core"].iter().any(|w| {
-            src.match_indices(w).any(|(i, _)| src[i + w.len()..].trim_start().starts_with([';', '{', '=', '<', '(']))
+            src.match_indices(w).any(|(i, _)| {
+                let rest = src[i + w.len()..].trim_start();
+                rest.starts_with([';', '{', '=', '<', '(']) || rest.strip_prefix("as").is_some_and(|tail| tail.starts_with(char::is_whitespace))
+            })
         })
     };
     if externs.is_empty() && !src.contains("mod ") && !(injected && names_std()) {
@@ -19629,11 +19632,23 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
         }
         let mut k = lo;
         // (the item's first token past its attributes: `pub` included)
+        let mut reexports = Vec::new();
+        let mut doc_inline = None;
+        let mut doc_no_inline = None;
         let mut start = usize::MAX;
         while k < hi {
             // attributes
             if t(k) == b"#" && (t(k + 1) == b"[" || (t(k + 1) == b"!" && t(k + 2) == b"[")) {
                 let o = if t(k + 1) == b"[" { k + 1 } else { k + 2 };
+                if o == k + 1 && t(o + 1) == b"doc" && t(o + 2) == b"(" {
+                    for i in o + 3..close[o + 2].min(hi) {
+                        match t(i) {
+                            b"inline" => doc_inline = Some(k),
+                            b"no_inline" => doc_no_inline = Some(k),
+                            _ => {}
+                        }
+                    }
+                }
                 k = close[o].saturating_add(1);
                 continue;
             }
@@ -19661,6 +19676,12 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
                 continue;
             }
             // (the item's namespaces and name: 1 types, 2 values)
+            // A public extern crate may have been rewritten to a use item by cfg.
+            if (t(k) == b"use" || t(k) == b"extern" && t(k + 1) == b"crate")
+                && let (Some(a), Some(b)) = (doc_inline, doc_no_inline)
+            {
+                return Some(format!("{}:1: conflicting `doc(inline)` and `doc(no_inline)` attributes", line_of(a.min(b))));
+            }
             let mut item: Option<(u8, usize, Def)> = None;
             match t(k) {
                 // (an inline module; a `mod m;` file may be configured away by its own `#![cfg(..)]`)
@@ -19726,6 +19747,12 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
                         if path.first() == Some(&&b""[..]) {
                             path.remove(0);
                         }
+                        if k == start + 1 && t(start) == b"pub" && !own {
+                            match path.as_slice() {
+                                [id] | [b"self", id] => reexports.push((*id, at)),
+                                _ => {}
+                            }
+                        }
                         names.push(DupDef { ns: 0, name, def: Def::Use, at, path, module_only: own });
                     }
                 }
@@ -19734,6 +19761,8 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
             if let Some((ns, at, def)) = item {
                 names.push(DupDef { ns, name: t(raw(at)), def, at: start, path: vec![], module_only: false });
             }
+            doc_inline = None;
+            doc_no_inline = None;
             start = usize::MAX;
             // to the item's end: a `;` or a body `{ .. }` (a body in brackets is skipped whole)
             let mut j = if item.is_some() { k + 1 } else { k };
@@ -19759,6 +19788,13 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
                 j += 1;
             }
             k = j.saturating_add(1);
+        }
+        for (name, at) in reexports {
+            if names.iter().any(|d| d.name == name && (d.def == Def::Injected || (d.def == Def::Crate && (t(d.at) != b"pub" || t(d.at + 1) == b"("))))
+                && !allows_lint(src, "pub_use_of_private_extern_crate")
+            {
+                return Some(format!("{}:1: extern crate `{}` is private and cannot be re-exported (E0365)", line_of(at), String::from_utf8_lossy(name)));
+            }
         }
         defs.push(names);
     }
@@ -20088,7 +20124,7 @@ fn undeclared_std_collection(src: &str) -> Option<String> {
     None
 }
 
-fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String], edition: u16) -> Option<String> {
+fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String], edition: u16, externs: &[(usize, String)]) -> Option<String> {
     // (and the names std's prelude brings: `use Default::default` / `use Option::*`)
     let known = |n: &str| {
         matches!(
@@ -20123,6 +20159,7 @@ fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String],
         if edition == 2015 && (rest.trim_end_matches(';') == "core" || rest.starts_with("core as "))
             && !src.contains("extern crate core") && !src.contains("mod core") && !src.contains("as core")
             && !src.contains("no_std") && !deps.iter().any(|d| d == "core")
+            && !externs.iter().any(|(_, text)| text.split_whitespace().nth(2).is_some_and(|name| name.trim_end_matches(';') == "core") && !text.contains(" as "))
         {
             return Some(format!("{}:1: unresolved import `core` (E0432)", it.line));
         }

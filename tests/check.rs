@@ -13924,3 +13924,45 @@ fn inference_requires_an_owner_before_projecting_a_default_binding() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn variadic_declarations_and_definitions_have_distinct_rules() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        (r#"extern "Rust" { fn f(n: i32, ...); } fn main() {}"#, "E0045"),
+        (r#"unsafe extern "C" fn f(n: i32, ...) {} fn main() {}"#, "missing pattern"),
+        (r#"unsafe extern "C" fn f(n: i32, ap: ...) -> core::ffi::VaList<'static> { ap } fn main() {}"#, "lifetime"),
+        (r#"trait T { unsafe extern "C" fn f(&self, ap: ...); } fn bad(_: &dyn T) {} fn main() {}"#, "E0038"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        r#"extern "C" { fn f(n: i32, ap: ...); } fn main() { unsafe { f(1, 2); } }"#,
+        r#"macro_rules! eat { ($i:item) => {} } eat!(unsafe extern "C" fn f(n: i32, ...) {}) fn main() {}"#,
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
+
+#[test]
+fn private_extern_reexports_and_conflicting_inline_attributes() {
+    let check = |src: &str| Session::new(Options { edition: 2015, jobs: 1, ..Options::default() }).check(src);
+    for (src, line, msg) in [
+        ("pub use std as a; fn main() {}", 1, "E0365"),
+        ("extern crate core;\npub use core as c; fn main() {}", 2, "E0365"),
+        ("#[doc(no_inline)]\n#[doc(inline)] pub extern crate core; fn main() {}", 1, "conflicting"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "pub extern crate core; pub use core as c; fn main() {}",
+        "#[doc(inline)] pub extern crate core; #[doc(no_inline)] pub extern crate alloc; fn main() {}",
+        "#![allow(pub_use_of_private_extern_crate)] extern crate core; pub use core as c; fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
