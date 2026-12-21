@@ -1763,20 +1763,23 @@ fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind
                 let mut both = false;
                 let fatal = FRAG_FATAL.with(|c| c.get());
                 loop {
-                    if i >= toks.len() {
+                    // After a separator the next group can itself be empty,
+                    // even at end of input. A '+' also needs its first group.
+                    let required = sep_at.is_some() || (*op == '+' && items.is_empty() && sep.is_some());
+                    if i >= toks.len() && !required {
                         break;
                     }
                     // (not when the repetition starts with that token itself: `$(,)? $($g:ident),*` of `, T`, where the
                     //  `,` that the second repetition's separator stands for is the first's; or with a group of that
                     //  delimiter, `$([a])? [a]`)
-                    if let Some(s) = &stop {
+                    if let Some(s) = &stop && i < toks.len() {
                         if sep.as_ref().is_none_or(|x| !same_tok(x, &s.t)) && at_stop(toks, i, s) {
                             let starts = match (inner.first(), &s.t) {
                                 (Some(Pt::Tok(t)), _) => same_tok(t, &s.t),
                                 (Some(Pt::Group(d, _, _)), TokenTree::Group(g)) => g.delimiter() == *d,
                                 _ => false,
                             };
-                            if !starts {
+                            if !starts && !required {
                                 break;
                             }
                             both = true;
@@ -1789,7 +1792,9 @@ fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind
                         if FRAG_FATAL.with(|c| c.get()) != fatal { return None; }
                         break;
                     };
-                    if n == 0 {
+                    // A separator guarantees progress between iterations.
+                    // Without one, accepting zero tokens would loop forever.
+                    if n == 0 && sep.is_none() {
                         break;
                     }
                     i += n;

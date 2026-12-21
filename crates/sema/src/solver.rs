@@ -3133,6 +3133,15 @@ impl<'p> Solver<'p> {
                 v
             }
             Ty::Dyn(s) if self.prog.has_param(t) => {
+                // The receiver can already determine a callback type in
+                // a later call, e.g. Promise<E>::catch(&Callback<dyn FnMut(E)>).
+                if s.contains('(') && pv.iter().any(Option::is_some) {
+                    let args: Vec<_> = pv.iter().map(|v| v.and_then(|i| self.resolve(i))).collect();
+                    let concrete = self.prog.partial_subst(t, &args);
+                    if !self.prog.has_param(concrete) {
+                        return self.with(Shape::Known(concrete));
+                    }
+                }
                 let v = self.with(Shape::Known(t));
                 self.dyn_param_args(v, s, pv);
                 v

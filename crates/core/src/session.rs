@@ -5549,7 +5549,10 @@ impl Session {
                     } else {
                         prog.tdb.holds_rigid(&prog, t, sup)
                     };
-                    if holds == crate::traits::Ans::No {
+                    // Callable bounds alone do not imply marker traits such as Clone.
+                    let missing = holds == crate::traits::Ans::Overflow && rigid.contains(&t)
+                        && prog.tdb.placeholder_lacks(&prog, t, sup);
+                    if missing || holds == crate::traits::Ans::No {
                         let n = crate::traits::display_ty(&prog, t);
                         return Err(format!("{}:1: {} (E0277)", items[ii].line, crate::traits::not_held(&n, sup)));
                     }
@@ -9722,6 +9725,12 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
             if let Some(clo @ Expr::Closure(mv, _, _, body, _)) = async_block(e) {
                 let mut w = vec![];
                 for n in crate::ast_closure::free_vars(clo) {
+                    if n == "self" && b.f.sig.recv.is_some() {
+                        if let Some(&ty) = prog.sigs[c as usize].params.first() {
+                            w.push(W::Held(ty, if *mv { 0 } else { 2 }));
+                        }
+                        continue;
+                    }
                     if !pattern_shadows(&b.f, &n) {
                         continue;
                     }

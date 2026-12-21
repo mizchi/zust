@@ -23266,7 +23266,7 @@ impl Program {
             let file = crate::parse::parse_file(&format!("type __B = dyn {text};")).ok()?;
             let ItemKind::Type(_, _, _, Some(PTy::Dyn(mut bounds))) = file.items.into_iter().next()?.kind else { return None };
             let Bound::Trait(false, path) = bounds.pop()? else { return None };
-            if !bounds.is_empty() || path.segs.is_empty() || path.segs.iter().any(|seg| seg.fn_args.is_some()) {
+            if !bounds.is_empty() || path.segs.is_empty() {
                 return None;
             }
             if path.segs[..path.segs.len() - 1].iter().any(|seg| !seg.args.is_empty()) {
@@ -23275,6 +23275,11 @@ impl Program {
             Some(path)
         };
         let (Some(a), Some(b)) = (parse(a), parse(b)) else { return false };
+        // A missing output in Fn(A) means Fn(A) -> (). Preserve the
+        // distinction between parenthesized syntax and ordinary trait args.
+        if !a.segs.iter().map(|seg| seg.fn_args.is_some()).eq(b.segs.iter().map(|seg| seg.fn_args.is_some())) {
+            return false;
+        }
         if a.global != b.global || !a.segs.iter().map(|seg| &seg.name).eq(b.segs.iter().map(|seg| &seg.name)) {
             return false;
         }

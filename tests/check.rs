@@ -12781,3 +12781,42 @@ fn stricter_impl_negative_cases() {
         assert!(errors.iter().any(|d| d.msg.contains("stricter requirements")), "{errors:?}");
     }
 }
+
+#[test]
+fn callable_blanket_impl_obligations() {
+    let cases = [
+        (r#"
+trait A: Clone + Send { fn a(self) -> u8 { 1 } }
+impl<F: FnOnce() -> u8 + Send + 'static> A for F {}
+fn main() { let f = || 3u8; println!("{}", f.a()); }
+"#, "F: Clone", "FnOnce()", "Clone + FnOnce()"),
+        (r#"
+use std::future::Future;
+use std::pin::Pin;
+trait Tr { fn f(self) -> Pin<Box<dyn Future<Output = u8> + Send>>; }
+impl<F: FnOnce() -> u8 + 'static> Tr for F {
+    fn f(self) -> Pin<Box<dyn Future<Output = u8> + Send>> { Box::pin(async move { self() }) }
+}
+fn main() { let g = || 1u8; let _ = g.f(); }
+"#, "future cannot be sent", "FnOnce()", "Send + FnOnce()"),
+        (r#"
+trait Handler<T, S> { fn call(self, state: S) -> u32; }
+impl<F, S> Handler<((),), S> for F where F: FnOnce() -> u32 + Clone + Send + 'static {
+    fn call(self, _state: S) -> u32 { self() }
+}
+fn get<H: Handler<T, ()>, T>(h: H) -> u32 { h.call(()) }
+fn main() {
+    let m = std::sync::Mutex::new(1u32);
+    let r = &m;
+    println!("{}", get(move || *r.lock().unwrap()));
+}
+"#, "does not live long enough", " + 'static", ""),
+    ];
+    for (src, msg, from, to) in cases {
+        let mut session = Session::new(Options { edition: 2024, jobs: 1, ..Options::default() });
+        let errors = session.check(src);
+        assert!(errors.iter().any(|d| d.msg.contains(msg)), "{errors:?}");
+        let ok = session.check(&src.replace(from, to));
+        assert!(ok.is_empty(), "{ok:?}");
+    }
+}
