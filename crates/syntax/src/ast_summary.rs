@@ -2142,6 +2142,9 @@ pub fn foreign_impl_self_err(src: &str, imp: &SrcItem, std_trait: &dyn Fn(&str) 
     if !std_trait(&tseg.name) || tp.segs.first().is_some_and(|s| matches!(s.name.as_str(), "crate" | "self" | "super")) || tseg.fn_args.is_some() {
         return None;
     }
+    if tseg.name == "Copy" && matches!(st, PTy::Ref(_, true, _)) {
+        return Some((tp.pos.line as usize, tp.pos.col as usize + 1, "the trait `Copy` cannot be implemented for this type (E0206)".into()));
+    }
     let drop = tseg.name == "Drop" && tseg.args.is_empty();
     let params: Vec<&str> = ig.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
     fn single(t: &PTy) -> Option<&crate::parse::Seg> {
@@ -7495,16 +7498,16 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
         };
         return Err(crate::wf::at((Some(path.pos), message)));
     }
-    // (E0496 / E0403: a generic associated type's own parameters named as its trait's or impl's: `type Bar<'a>` in
-    // `trait Shadow<'a>`)
-    if let (ItemKind::Type(_, g, ..), Some(ow)) = (&item.kind, owner) {
+    // Associated types and methods share the enclosing trait or impl's
+    // parameter namespace, even when the method has no default body.
+    if let (ItemKind::Type(_, g, ..) | ItemKind::Fn(PSig { generics: g, .. }, _), Some(ow)) = (&item.kind, owner) {
         let lts: &[String] = ow.regions.as_ref().map(|r| r.lts.as_slice()).unwrap_or(&[]);
         for p in &g.params {
             match p {
                 GParam::Lifetime(l) if lts.iter().any(|x| x == l) => {
                     return Err(format!("lifetime name `{l}` shadows a lifetime name that is already in scope (E0496)"));
                 }
-                GParam::Ty(n, ..) if n != "Self" && ow.generics.iter().any(|x| x.0 == *n) => {
+                GParam::Ty(n, ..) | GParam::Const(n, ..) if n != "Self" && ow.generics.iter().any(|x| x.0 == *n) => {
                     return Err(format!("the name `{n}` is already used for a generic parameter in this item's generic parameters (E0403)"));
                 }
                 _ => {}

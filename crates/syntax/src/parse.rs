@@ -2004,6 +2004,10 @@ impl Parser<'_> {
                 && !self.punct_at(1, "==")
             {
                 let n = self.ident()?;
+                if !self.fragment && v.iter().any(|arg| matches!(arg, GArg::Bind(previous, _) if *previous == n)) {
+                    self.i = start;
+                    return Err(self.err_plain(&format!("the value of the associated type `{n}` is already specified (E0719)")));
+                }
                 self.expect_punct("=")?;
                 v.push(GArg::Bind(n, self.ty()?));
             } else if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) && self.punct_at(1, ":") && !self.punct_at(1, "::") {
@@ -4389,7 +4393,14 @@ impl Parser<'_> {
             let pattern_start = self.i;
             let p = self.pat()?;
             self.check_top_alt(&p, pattern_start, "`let` bindings require top-level or-patterns in parentheses")?;
-            let t = if self.eat_punct(":") { Some(self.ty()?) } else { None };
+            let t = if self.eat_punct(":") {
+                let start = self.i;
+                let ty = self.ty()?;
+                if !self.fragment && self.deferred.is_none() {
+                    self.defer_opaque_type(start, opaque_bound_pos(&ty), "`impl Trait` is not allowed in the type of variable bindings");
+                }
+                Some(ty)
+            } else { None };
             let init = if !(macro_capture && self.punct_at(0, "=>")) && self.eat_punct("=") {
                 Some(self.expr(true)?)
             } else {

@@ -1140,7 +1140,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                         b"{" => t(rb + 1) == b"extern",
                         _ => false,
                     };
-                    if item {
+                    if item || t(head) == b"<" && (head..e).any(|j| t(j) == b"!" && j >= 3 && t(j-2) == b":" && t(j-3) == b":") {
                         record(toks[rb + 1].1, toks[e].2);
                     }
                 }
@@ -1162,6 +1162,15 @@ fn record_disabled_error(src: &str, start: usize, end: usize, error: &mut Option
 
 /// Place the parser's item-relative diagnostic at the original source position.
 pub(crate) fn disabled_item_error(src: &str, start: usize, end: usize) -> Option<String> {
+    if src[start..end].trim_start().starts_with('<') {
+        let text = &src[start..end];
+        let tokens = crate::lexer::tokenize(text.as_bytes());
+        if tokens.windows(5).any(|window| window.iter().zip([">", ":", ":", "", "!"]).all(|(&(_, a, b), word)| word.is_empty() || &text[a..b] == word)) {
+            let pos = crate::parse::pos_at(src, start, crate::parse::Pos { line: 1, col: 0 });
+            return Some(format!("{}:{}: macros cannot use qualified paths", pos.line, pos.col + 1));
+        }
+        return None;
+    }
     let error = crate::parse::validate_disabled_item(&src[start..end]).err()?;
     if let Some(message) = error.strip_prefix("end of input: ") {
         let pos = crate::parse::pos_at(src, end, crate::parse::Pos { line: 1, col: 0 });

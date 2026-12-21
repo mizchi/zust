@@ -9,6 +9,7 @@ struct Address {
     offset: i128,
     pointee: Ty,
     shared: bool,
+    byte: Option<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -16,6 +17,9 @@ enum Value {
     Stored(Ty),
     Borrowed(Ty, bool),
     Pointer(Address),
+    Byte(u8),
+    InvalidReference,
+    RawSlice(Address, i128),
     Unspecified,
 }
 
@@ -76,8 +80,13 @@ fn block<'a>(program: &Program, body: &'a Block, bindings: &mut Vec<(&'a str, Va
         for statement in &body.stmts {
             result = match statement {
                 Stmt::Let(Pat::Ident(false, _, name, None), _, Some(value), None, _) => {
-                    let Some(value) = evaluate(program, value, bindings, depth + 1)? else { return Ok(None) };
-                    bindings.push((name, value));
+                    let Some(mut result) = evaluate(program, value, bindings, depth + 1)? else { return Ok(None) };
+                    if matches!(result, Value::Stored(Ty::U8))
+                        && let Some(byte) = integer(program, value, bindings).and_then(|n| u8::try_from(n).ok())
+                    {
+                        result = Value::Byte(byte);
+                    }
+                    bindings.push((name, result));
                     unit
                 }
                 Stmt::Let(Pat::Wild, _, Some(value), None, _) | Stmt::Expr(value, true) => {
@@ -96,6 +105,16 @@ fn block<'a>(program: &Program, body: &'a Block, bindings: &mut Vec<(&'a str, Va
     })();
     bindings.truncate(outer);
     evaluation
+}
+
+fn tail(mut e: &Expr) -> &Expr {
+    loop {
+        match e {
+            Expr::Paren(x) => e = x,
+            Expr::Block(_, _, b) | Expr::Const(b) if let [Stmt::Expr(x, false)] = b.stmts.as_slice() => e = x,
+            _ => return e,
+        }
+    }
 }
 
 fn evaluate<'a>(program: &Program, expression: &'a Expr, bindings: &mut Vec<(&'a str, Value)>, depth: u8) -> Check {
@@ -137,15 +156,31 @@ fn evaluate<'a>(program: &Program, expression: &'a Expr, bindings: &mut Vec<(&'a
                 // Each initializer reports its own diagnostic at its original source position.
                 return Ok(evaluate(program, &initializer, &mut Vec::new(), depth + 1).ok().flatten().filter(|value| matches!(value, Value::Pointer(_))));
             }
+            if let Ty::Struct(sid) = constant.ty
+                && program.struct_index.get("NonNull") == Some(&program.base_of(sid))
+                && let Ok(init) = crate::parse::parse_expr(&constant.expr)
+                && let Expr::Call(callee, args) = tail(&init)
+                && args.is_empty() && let Expr::Path(None, path) = &**callee
+                && path.segs.last().is_some_and(|s| s.name == "dangling")
+                && let Some(&element) = program.structs[sid as usize].args.first()
+                && layout(program, element).is_some_and(|(size, _)| size != 0)
+            {
+                return Ok(Some(Value::InvalidReference));
+            }
             Value::Stored(constant.ty)
         }
         Expr::Array(elements) => {
             let mut element_type = None;
             for element in elements {
-                let Some(Value::Stored(ty)) = evaluate(program, element, bindings, depth + 1)? else { return Ok(None) };
+                let ty = match evaluate(program, element, bindings, depth + 1)? {
+                    Some(Value::Stored(ty)) => ty,
+                    Some(Value::Unspecified) if matches!(element, Expr::Lit(..)) => continue,
+                    _ => return Ok(None),
+                };
                 if element_type.replace(ty).is_some_and(|previous| previous != ty) { return Ok(None); }
             }
-            let Some(element_type) = element_type else { return Ok(None) };
+            if elements.is_empty() { return Ok(None); }
+            let element_type = element_type.unwrap_or(Ty::I32);
             Value::Stored(Ty::Array(intern(element_type), elements.len() as u32))
         }
         Expr::Repeat(value, length) => {
@@ -158,13 +193,20 @@ fn evaluate<'a>(program: &Program, expression: &'a Expr, bindings: &mut Vec<(&'a
         Expr::Ref(mutable, value) => {
             let ty = match evaluate(program, value, bindings, depth + 1)? {
                 Some(Value::Stored(ty)) => ty,
+                Some(Value::Byte(byte)) => {
+                    let Some(address) = address_of(program, Ty::U8, Ty::U8) else { return Ok(None) };
+                    return Ok(Some(Value::Pointer(Address { byte: Some(byte), shared: !mutable, ..address })));
+                }
                 Some(Value::Unspecified) => return Ok(Some(Value::Unspecified)),
                 _ => return Ok(None),
             };
             Value::Borrowed(ty, !mutable)
         }
         Expr::Cast(value, ty) => {
-            let Some(Ty::Ptr(_, pointee)) = resolve(ty) else { return Ok(None) };
+            let Some(Ty::Ptr(_, pointee)) = resolve(ty) else {
+                evaluate(program, value, bindings, depth + 1)?;
+                return Ok(None);
+            };
             let address = match evaluate(program, value, bindings, depth + 1)? {
                 Some(Value::Pointer(address)) => Address { pointee: *pointee, ..address },
                 Some(Value::Borrowed(referent, shared)) => {
@@ -178,6 +220,59 @@ fn evaluate<'a>(program: &Program, expression: &'a Expr, bindings: &mut Vec<(&'a
                 _ => return Ok(None),
             };
             Value::Pointer(address)
+        }
+        Expr::Macro(path, group, span) if path.segs.last().is_some_and(|seg| seg.name == "assert") => {
+            let Some(args) = crate::ast_closure::macro_args_in(group, span.at) else { return Ok(None) };
+            if let Some(test) = args.first() {
+                evaluate(program, test, &mut bindings.clone(), depth + 1)?;
+            }
+            Value::Stored(Ty::Unit)
+        }
+        Expr::Unary(op, inner, _) if op == "!" => return evaluate(program, inner, bindings, depth + 1),
+        Expr::Binary(op, lhs, rhs, _) if !matches!(op.as_str(), "&&" | "||") => {
+            evaluate(program, lhs, bindings, depth + 1)?;
+            evaluate(program, rhs, bindings, depth + 1)?;
+            return Ok(None);
+        }
+        Expr::Call(callee, args) if let Expr::Path(None, path) = &**callee => {
+            if let [ptr, len] = args.as_slice()
+                && matches!(path.segs.as_slice(), [.., module, f] if module.name == "ptr" && f.name == "slice_from_raw_parts")
+                && let Some(Value::Pointer(address)) = evaluate(program, ptr, bindings, depth + 1)?
+                && let Some(len) = integer(program, len, bindings)
+            {
+                return Ok(Some(Value::RawSlice(address, len)));
+            }
+            let Some((params, source)) = program.const_fn_name(path).and_then(|name| program.const_fns.get(name)) else { return Ok(None) };
+            if params.len() != args.len() { return Ok(None); }
+            let mut locals = vec![];
+            for (param, arg) in params.iter().zip(args) {
+                let Some(v) = evaluate(program, arg, bindings, depth + 1)? else { return Ok(None) };
+                locals.push((param.as_str(), v));
+            }
+            let Ok(body) = crate::parse::parse_expr(source) else { return Ok(None) };
+            // Extending a borrow of a by-value parameter by transmuting
+            // its lifetime does not extend the callee's stack frame.
+            if let Expr::Call(f, values) = tail(&body)
+                && let Expr::Path(None, p) = &**f && p.segs.last().is_some_and(|seg| seg.name == "transmute")
+                && let [Expr::Ref(_, value)] = values.as_slice()
+                && let Expr::Path(None, local) = &**value
+                && matches!(local.segs.as_slice(), [s] if params.contains(&s.name))
+            {
+                return Ok(Some(Value::InvalidReference));
+            }
+            return evaluate(program, &body, &mut locals, depth + 1)
+                .map_err(|InvalidAccess(_, msg)| InvalidAccess(path.pos, msg));
+        }
+        Expr::Index(base, index, span) if let Expr::Unary(op, ptr, _) = tail(base) && op == "*" => {
+            if let Some(Value::RawSlice(address, len)) = evaluate(program, ptr, bindings, depth + 1)?
+                && let Some(i) = integer(program, index, bindings)
+                && i >= 0 && i < len
+                && let Some((stride, _)) = layout(program, address.pointee)
+                && i.checked_mul(stride).is_none_or(|offset| offset >= (1i128 << (program.size_align(Ty::Usize).0 * 8 - 1)))
+            {
+                return Err(InvalidAccess(span.at, "overflowing pointer arithmetic in slice index".into()));
+            }
+            return Ok(None);
         }
         Expr::MethodCall(receiver, name, types, args, span) => {
             if name == "len" && args.is_empty() && let Expr::Path(None, path) = &**receiver
@@ -196,10 +291,28 @@ fn evaluate<'a>(program: &Program, expression: &'a Expr, bindings: &mut Vec<(&'a
                     let Some(address) = address_of(program, ty, *element) else { return Ok(None) };
                     return Ok(Some(Value::Pointer(address)));
                 }
+                Value::InvalidReference if name == "as_ref" && args.is_empty() => {
+                    return Err(InvalidAccess(span.at, "dangling pointer used to construct a reference".into()));
+                }
                 Value::Pointer(address) => address,
                 _ => return Ok(None),
             };
             match (name.as_str(), types.as_slice(), args.as_slice()) {
+                ("is_null", [], []) => {
+                    if (address.offset < 0 || address.offset > address.bytes) && address.offset % i128::from(address.align) == 0 {
+                        return Err(InvalidAccess(span.at, "null-ness of this pointer cannot be determined in const context".into()));
+                    }
+                    Value::Stored(Ty::Bool)
+                }
+                (name, [], [count]) if matches!(name, "wrapping_add" | "wrapping_sub" | "wrapping_offset" | "wrapping_byte_add" | "wrapping_byte_sub" | "wrapping_byte_offset") => {
+                    let Some(count) = integer(program, count, bindings) else { return Ok(None) };
+                    let Some((size, _)) = layout(program, address.pointee) else { return Ok(None) };
+                    let stride = if name.starts_with("wrapping_byte_") { 1 } else { size };
+                    let delta = (count as i64).wrapping_mul(stride as i64);
+                    let offset = (address.offset as i64).wrapping_add(if name.ends_with("sub") { delta.wrapping_neg() } else { delta });
+                    let offset = if program.size_align(Ty::Usize).0 == 4 { i128::from(offset as i32) } else { i128::from(offset) };
+                    Value::Pointer(Address { offset, ..address })
+                }
                 ("cast", [GArg::Ty(ty)], []) => {
                     let Some(pointee) = resolve(ty) else { return Ok(None) };
                     Value::Pointer(Address { pointee, ..address })
@@ -233,7 +346,11 @@ fn evaluate<'a>(program: &Program, expression: &'a Expr, bindings: &mut Vec<(&'a
             }
         }
         Expr::Unary(op, operand, span) if op == "*" => {
-            let Some(Value::Pointer(address)) = evaluate(program, operand, bindings, depth + 1)? else { return Ok(None) };
+            let address = match evaluate(program, operand, bindings, depth + 1)? {
+                Some(Value::Pointer(address)) => address,
+                Some(Value::InvalidReference) => return Err(InvalidAccess(span.at, "dangling reference at dereference".into())),
+                _ => return Ok(None),
+            };
             check_access(program, address, span.at, true)?;
             Value::Stored(address.pointee)
         }
@@ -260,7 +377,16 @@ fn evaluate<'a>(program: &Program, expression: &'a Expr, bindings: &mut Vec<(&'a
 fn integer(program: &Program, e: &Expr, bindings: &[(&str, Value)]) -> Option<i128> {
     match e {
         Expr::Lit(..) => {}
+        Expr::Paren(x) => return integer(program, x, bindings),
+        Expr::Binary(op, lhs, rhs, _) if matches!(op.as_str(), "-" | "+" | "*") => {
+            let a = integer(program, lhs, bindings)?;
+            let b = integer(program, rhs, bindings)?;
+            return match op.as_str() { "-" => a.checked_sub(b), "+" => a.checked_add(b), _ => a.checked_mul(b) };
+        }
         Expr::Unary(op, operand, _) if op == "-" => return integer(program, operand, bindings)?.checked_neg(),
+        Expr::Path(None, p) if matches!(p.segs.as_slice(), [ty, name] if ty.name == "usize" && name.name == "MAX") => {
+            return Some((1i128 << (program.size_align(Ty::Usize).0 * 8)) - 1);
+        }
         Expr::Path(None, path) if path.segs.first().is_some_and(|first| !bindings.iter().any(|(name, _)| *name == first.name)) => {}
         _ => return None,
     }
@@ -280,17 +406,23 @@ fn layout(program: &Program, ty: Ty) -> Option<(i128, u32)> {
 
 fn address_of(program: &Program, allocation: Ty, pointee: Ty) -> Option<Address> {
     let (bytes, align) = layout(program, allocation)?;
-    i64::try_from(bytes).ok().map(|_| Address { bytes, align, offset: 0, pointee, shared: false })
+    i64::try_from(bytes).ok().map(|_| Address { bytes, align, offset: 0, pointee, shared: false, byte: None })
 }
 
 fn check_access(program: &Program, address: Address, position: Pos, aligned: bool) -> Result<(), InvalidAccess> {
     let Some((size, required)) = layout(program, address.pointee) else { return Ok(()) };
     if size == 0 { return Ok(()); }
+    if address.offset < 0 {
+        return Err(InvalidAccess(position, "pointer is before the start of the allocation".into()));
+    }
     if address.offset >= address.bytes {
         return Err(InvalidAccess(position, "pointer is at or beyond the end of the allocation".into()));
     }
     if size > address.bytes - address.offset {
         return Err(InvalidAccess(position, format!("pointer is only {} bytes from the end of the allocation", address.bytes - address.offset)));
+    }
+    if address.pointee == Ty::Bool && address.offset == 0 && address.byte.is_some_and(|b| b > 1) {
+        return Err(InvalidAccess(position, "interpreting an invalid 8-bit value as a bool".into()));
     }
     let guaranteed = (1u128 << address.offset.trailing_zeros().min(32)).min(u128::from(address.align));
     if aligned && u128::from(required) > guaranteed {

@@ -14019,3 +14019,83 @@ fn rust_2015_statement_and_predicate_boundaries() {
         .check("trait T { fn f([x,y]: [i32; 2]) {} } fn main() {}");
     assert!(ds.is_empty(), "{ds:?}");
 }
+
+#[test]
+fn check_uninstantiated_generic_declarations_and_receiver_limits() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("trait T<X> { fn f<X>(&self); } fn main() {}", "E0403"),
+        ("struct S; impl Copy for &'static mut S {} fn main() {}", "E0206"),
+        ("fn main() { let _: &dyn Iterator<Item=u8, Item=u8>; }", "E0719"),
+        ("fn f<const N: usize>(x: [u8; N]) { match x { [0, 1] => {}, _ => {} } } fn main() {}", "E0308"),
+        ("fn f<const N: usize>(x: [u8; N]) { match x { [0, ..] => {}, _ => {} } } fn main() {}", "E0730"),
+        ("use std::sync::atomic::AtomicUsize; const A: AtomicUsize = AtomicUsize::new(1); const B: &AtomicUsize = &A; fn main() {}", "E0492"),
+        (r#"#![recursion_limit="3"] struct S; impl S { fn m(&self) {} } fn main() { let r = &&&&S; r.m(); }"#, "E0055"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "trait T<X> { fn f<Y>(&self); } fn main() {}",
+        "trait Copy {} struct S; impl Copy for &'static mut S {} fn main() {}",
+        "fn f<const N: usize>(x: [u8; N]) { match x { [..] => {} } } fn main() {}",
+        "fn f<const N: usize>(x: [u8; N]) { let x = [1,2]; match x { [0, ..] => {}, _ => {} } } fn main() {}",
+        r#"#![recursion_limit="4"] struct S; impl S { fn m(&self) {} } fn main() { let r = &&&S; r.m(); }"#,
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
+
+#[test]
+fn constant_pointer_validation_follows_addresses_through_expressions() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("const fn invalid(x: i32) -> &'static i32 { unsafe { std::mem::transmute(&x) } }\nconst X: i32 = *invalid(1); fn main() {}", "dangling"),
+        ("use std::ptr::NonNull; const P: NonNull<u8> = NonNull::dangling();\nconst _: () = assert!(1 == *unsafe { P.as_ref() }); fn main() {}", "dangling"),
+        ("const fn read(p: *const bool) { unsafe { let _b = *p as u8; } }\nconst _: () = { let n = 2u8; read(&n as *const u8 as *const bool); }; fn main() {}", "invalid 8-bit"),
+        ("const _: () = { let x = 0i32; let p = &x as *const i32;\nassert!(!p.wrapping_sub(7).is_null()); }; fn main() {}", "null-ness"),
+        ("use std::cell::Cell;\nconst P: *mut i32 = Cell::new(2).as_ptr(); fn main() {}", "dangling"),
+        ("trait T {}\nconst R: &dyn T = unsafe { std::mem::transmute((&1u8, &[0usize, 1, 2])) }; fn main() {}", "vtable"),
+        ("const _: () = { let x = [1u32,2]; let raw = std::ptr::slice_from_raw_parts(x.as_ptr(), usize::MAX);\nunsafe { let _x = (*raw)[usize::MAX - 1]; } }; fn main() {}", "overflow"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "const _: () = { let x = 0i32; let p = &x as *const i32; assert!(!p.wrapping_byte_add(17).is_null()); }; fn main() {}",
+        "const fn read(p: *const bool) { unsafe { let _b = *p as u8; } } const _: () = { let n = 1u8; read(&n as *const u8 as *const bool); }; fn main() {}",
+        "const _: () = { let x = 1u8; let p = &x as *const u8; let q = p.wrapping_add(2).wrapping_sub(2); let v = unsafe { *q }; }; fn main() {}",
+        "const _: () = { if false { let n = 2u8; let b = unsafe { *(&n as *const u8 as *const bool) }; } }; fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
+
+#[test]
+fn entry_imports_and_signature_names_follow_their_namespaces() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("fn main() {\n#[cfg(false)] <() as module>::mac!(); }", "qualified paths"),
+        ("trait Foo {}\n#[derive(Foo::Missing)] struct S; fn main() {}", "cannot find"),
+        ("// feature(rustc_private)\nextern crate cfg_if; fn main() {}", "rustc_private"),
+        ("\nstruct S<const N: u8>(N); fn main() {}", "cannot find type"),
+        ("fn main() {\nlet _: Option<impl Send> = None; }", "variable bindings"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    let ds = check("mod inner { pub fn main() {} }");
+    assert!(ds.iter().any(|d| d.msg.contains("main")), "{ds:?}");
+    for src in [
+        "mod inner { pub fn entry() {} } use inner::entry as main;",
+        "mod inner { pub fn main() {} } use inner::main;",
+        "mod inner { pub fn main() {} } fn main() { inner::main() }",
+        "struct N; struct S<const N: u8>(N); fn main() {}",
+        "#![feature( rustc_private )] extern crate cfg_if; fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}

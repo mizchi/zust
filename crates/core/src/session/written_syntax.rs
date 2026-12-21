@@ -51,7 +51,7 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
             return rest.starts_with('/');
         };
         if input.starts_with("derive(") {
-            return false;
+            return input.split_once(')').is_some_and(|(paths, _)| paths.contains("::"));
         }
         if let Some(rest) = input.strip_prefix("allow") {
             let args = rest.trim_start();
@@ -333,6 +333,16 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
                     let line = src[..tokens[at].1].matches('\n').count() + 1;
                     Some(format!("{line}:1: {msg}"))
                 };
+                if attr == "derive" && word(k + 2) == "(" {
+                    for root in k + 3..ends[k] {
+                        if matches!(word(root - 1), "(" | ",") && word(root + 1) == ":" && word(root + 2) == ":"
+                            && (0..tokens.len()).any(|j| word(j) == "trait" && word(j + 1) == word(root))
+                            && !(0..tokens.len()).any(|j| word(j) == "mod" && word(j + 1) == word(root))
+                        {
+                            return issue(root, &format!("cannot find derive macro `{}` in trait `{}`", word(root + 3), word(root)));
+                        }
+                    }
+                }
                 if attr == "doc" && word(k + 2) == "=" && word(k + 3) == "$" {
                     return issue(k + 3, "expected expression, found `$`");
                 }

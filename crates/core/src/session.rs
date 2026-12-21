@@ -2122,6 +2122,23 @@ impl Session {
         } else {
             src0
         };
+        // A sysroot dependency is not a stable extern crate. Explicit
+        // workspace dependencies of the same name remain usable.
+        if self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty() && self.ctx.externs.is_empty() && !externs.is_empty()
+            && !crate::cfg::leading_inner_attrs(src0).iter().any(|&(_, a)| {
+                crate::cfg::trim_trivia(a).strip_prefix("feature")
+                    .and_then(|s| crate::cfg::trim_trivia(s).strip_prefix('('))
+                    .is_some_and(|args| args.trim_end_matches(')').split(',').any(|f| f.trim() == "rustc_private"))
+            })
+        {
+            for (at, external) in &externs {
+                let Some(name) = external.split_whitespace().nth(2).map(|s| s.trim_end_matches(';')) else { continue };
+                if matches!(name, "cfg_if" | "rustc_std_workspace_core" | "rustc_std_workspace_alloc" | "rustc_std_workspace_std") {
+                    let line = src0.get(..*at).unwrap_or(src0).matches('\n').count() + 1;
+                    return Err(format!("{line}:1: use of unstable library feature `rustc_private`: crate `{name}` is loaded from the sysroot (E0658)"));
+                }
+            }
+        }
         let normalized = unicode::prepare(src0, &mut externs)?;
         let src0 = normalized.as_deref().unwrap_or(src0);
         let has_attrs = memchr::memchr(b'#', src0.as_bytes()).is_some();
@@ -2995,6 +3012,7 @@ impl Session {
                 .filter(|&i| {
                     let sm = &sums[i];
                     ext_items.get(i) != Some(&true) && sm.impl_trait.as_deref().is_some_and(|t| {
+                        (t == "Copy" && src[items[i].start..items[i].end].contains('&')) ||
                         sm.impl_self.as_deref().is_some_and(|n| t == "Drop" || !sm.impl_generics.is_empty() && sm.impl_generics.iter().any(|g| g.0 == n))
                     })
                 })
@@ -3002,7 +3020,7 @@ impl Session {
             if !cands.is_empty() {
                 let mine: crate::fxhash::FxSet<String> = sums[..user_src].iter().filter_map(|sm| sm.trait_decl.as_deref().map(short)).collect();
                 let std_traits: crate::fxhash::FxSet<String> = sums[user_src..].iter().filter_map(|sm| sm.trait_decl.as_deref().map(short)).collect();
-                let std_trait = |n: &str| !mine.contains(n) && std_traits.contains(n);
+                let std_trait = |n: &str| !mine.contains(n) && (n == "Copy" || std_traits.contains(n));
                 let adts: crate::fxhash::FxSet<String> = sums[..user_src]
                     .iter()
                     .flat_map(|sm| sm.structs.iter().map(|s| short(&s.0)).chain(sm.enums.iter().map(|e| short(&e.0))).chain(sm.unions.iter().map(|n| short(n))))
@@ -4528,6 +4546,7 @@ impl Session {
         prog.lower_consts = prog.consts.iter().any(|c| !c.name.contains("::") && c.name.trim_start_matches('_').starts_with(|ch: char| ch.is_lowercase()));
         prog.deny_must_use = deny_must_use;
         prog.edition = self.edition();
+        prog.recursion_limit = crate::macros::recursion_limit(src0);
         if prog.target.is_wasm() {
             // Foreign signatures have no body item, so use the configured prelude's declarations.
             for (name, _) in sums[user..].iter().flat_map(|summary| &summary.fns).filter(|(_, sig)| sig.is_extern) {
@@ -27801,7 +27820,7 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
             errors.push(error);
             continue;
         }
-        if ["as_ptr", "as_mut_ptr", "offset", "read", "as *", "as char", ". len"].iter().any(|word| c.expr.contains(word))
+        if ["as_ptr", "as_mut_ptr", "offset", "read", "as *", "as char", ". len", "is_null", "as_ref", "slice_from_raw_parts", "*"].iter().any(|word| c.expr.contains(word))
             && let Some(error) = const_initializer_diagnostic(a, src, c, |expr| crate::const_pointer::invalid_access(&a.prog, expr))
         {
             if !errors.contains(&error) { errors.push(error); }
@@ -27918,7 +27937,8 @@ fn const_contains_cell(prog: &Program, ty: Ty, depth: u8) -> bool {
             let base = prog.base_of(id) as usize;
             let name = &prog.structs[base].name;
             if prog.struct_item.get(base).is_some_and(|&item| item >= prog.prelude_from)
-                && matches!(crate::prelude::unrenamed(name), "UnsafeCell" | "Cell" | "RefCell")
+                && matches!(crate::prelude::unrenamed(name), "UnsafeCell" | "Cell" | "RefCell" | "AtomicBool" | "AtomicPtr" | "AtomicUsize" | "AtomicIsize"
+                    | "AtomicU8" | "AtomicI8" | "AtomicU16" | "AtomicI16" | "AtomicU32" | "AtomicI32" | "AtomicU64" | "AtomicI64" | "AtomicU128" | "AtomicI128")
             {
                 return true;
             }
@@ -28039,7 +28059,7 @@ fn const_borrow_error(a: &Analysis, src: &str, c: &crate::program::ConstDef) -> 
         return Some(error);
     }
     if !matches!(c.ty, Ty::Ref(..) | Ty::Ptr(..) | Ty::Array(..) | Ty::Struct(_))
-        || !(c.expr.contains('&') || c.expr.contains("addr_of"))
+        || !(c.expr.contains('&') || c.expr.contains("addr_of") || c.expr.contains("as_ptr"))
     {
         return None;
     }
@@ -28338,6 +28358,18 @@ fn const_value_check(prog: &Program, e: &crate::parse::Expr, ty: Ty, mode: Const
             return escaped_const_reference(prog, value, *pointee, *mutable, mutable_static, &[]);
         }
         if matches!(ty, Ty::Ptr(..)) {
+            // A pointer extracted from a temporary cell cannot outlive
+            // its allocation. A named static cell is valid storage.
+            if let Expr::MethodCall(receiver, method, _, args, span) = e
+                && method == "as_ptr" && args.is_empty()
+                && let Expr::Call(callee, _) = crate::acg::strip_paren(receiver)
+                && let Expr::Path(None, path) = &**callee
+                && matches!(path.segs.as_slice(), [.., owner, ctor] if owner.name == "Cell" && ctor.name == "new")
+                && let Some(&id) = prog.struct_index.get("Cell")
+                && prog.struct_item.get(id as usize).is_some_and(|&item| item >= prog.prelude_from)
+            {
+                return Some(format!("{}:{}: encountered dangling pointer to a temporary cell in final value (E0080)", span.at.line, span.at.col + 1));
+            }
             let macro_place;
             let place = match e {
                 Expr::RawRef(_, value) => Some(value.as_ref()),
@@ -36816,6 +36848,40 @@ fn const_signature_error(item: &crate::parse::Item, values: &[&str]) -> Option<(
     let generics = match &item.kind {
         Parsed::Struct(_, g, _) | Parsed::Union(_, g, _) | Parsed::Enum(_, g, _) | Parsed::Type(_, g, ..) => g,
         Parsed::Fn(sig, body) => {
+            // Check the declared length before monomorphization gives it a
+            // concrete value. A bare rest pattern does not constrain the length.
+            if let Some(body) = body {
+                for (pat, ty) in &sig.params {
+                    let Pat::Ident(_, _, id, None) = pat else { continue };
+                    let ty = if let Written::Ref(_, _, t) = ty { &**t } else { ty };
+                    let Written::Array(_, count) = ty else { continue };
+                    if !name(count).is_some_and(|n| values.contains(&n)) { continue; }
+                    let invalid = |p: &Pat| {
+                        let p = if let Pat::Ref(_, p) = p { &**p } else { p };
+                        let Pat::Slice(parts) = p else { return None };
+                        let rest = parts.iter().any(|part| matches!(part, Pat::Rest)
+                            || matches!(part, Pat::Ident(_, _, _, Some(p)) if matches!(&**p, Pat::Rest)));
+                        if !rest {
+                            Some("mismatched types: expected a generic array length, found a fixed length (E0308)")
+                        } else if parts.len() > 1 {
+                            Some("cannot pattern-match on an array without a fixed length (E0730)")
+                        } else {
+                            None
+                        }
+                    };
+                    for st in &body.stmts {
+                        let issue = match st {
+                            Stmt::Let(p, _, Some(value), _, at) if name(value) == Some(id) && invalid(p).is_some() =>
+                                invalid(p).map(|msg| (*at, msg)),
+                            Stmt::Let(p, ..) if crate::ast_closure::pat_binds_name_pub(p, id) => break,
+                            Stmt::Expr(Expr::Match(value, arms), _) if name(value) == Some(id) =>
+                                arms.iter().find_map(|arm| invalid(&arm.pat).map(|msg| (arm.pos, msg))),
+                            _ => None,
+                        };
+                        if issue.is_some() { return issue; }
+                    }
+                }
+            }
             if let Some(body) = body && let Some(Stmt::Expr(tail, false)) = body.stmts.last() {
                 let conflict = |expected: &Expr, actual: &Expr| {
                     let Some(expected) = name(expected).filter(|n| values.contains(n)) else { return false };
@@ -36902,6 +36968,27 @@ fn check_const_arguments_and_patterns(
         let parsed = if in_trait { crate::parse::parse_trait_member(text) } else { crate::parse::parse_file(text) };
         let Ok(file) = parsed else { continue };
         let Some(parsed) = file.items.first() else { continue };
+        // Const parameters introduce values, not types. In field types
+        // continue to accept an independently defined type of the same name.
+        if !values.is_empty() && let Parsed::Struct(_, _, fields) | Parsed::Union(_, _, fields) = &parsed.kind {
+            use crate::parse::{Fields, Ty};
+            let invalid = |ty: &Ty| {
+                let Ty::Path(None, p) = ty else { return None };
+                let [seg] = p.segs.as_slice() else { return None };
+                let name = seg.name.as_str();
+                if p.global || !values.contains(&name)
+                    || sums.iter().any(|s| s.structs.iter().any(|v| v.0 == name) || s.enums.iter().any(|v| v.0 == name) || s.aliases.iter().any(|v| v.0 == name))
+                { return None; }
+                let (glob, used) = written_use_names(original);
+                if glob || used.contains(name) { return None; }
+                Some(relocate(format!("{}:{}: cannot find type `{name}` in this scope (E0412)", p.pos.line, p.pos.col + 1), item, src))
+            };
+            if let Some(e) = match fields {
+                Fields::Named(fields) => fields.iter().find_map(|(_, ty)| invalid(ty)),
+                Fields::Tuple(fields) => fields.iter().find_map(invalid),
+                Fields::Unit => None,
+            } { return Some(e); }
+        }
         if !values.is_empty() && let Some((at, message)) = const_signature_error(parsed, &values) {
             return Some(relocate(format!("{}:{}: {message}", at.line.max(1), at.col + 1), item, src));
         }
