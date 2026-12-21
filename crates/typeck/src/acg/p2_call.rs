@@ -2462,6 +2462,18 @@ impl Cx<'_> {
 
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
+        // Rust probes &T before &mut T and before dereferencing T.
+        // Borrow's shared receiver therefore wins over a mutable method
+        // and over a RefCell method reached through an Rc.
+        if self.user_code && self.prog.borrow_imported && method == "borrow" && !self.prog.user_traits.contains("Borrow")
+            && let Some(Ty::Struct(sid)) = self.peek(recv)
+        {
+            if !margs.is_empty() && let Some(id) = self.prog.method(sid, method)
+                && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _)))
+            {
+                return err(msp.at, format!("this method takes 0 arguments but {} supplied (E0061)", margs.len()));
+            }
+        }
         if self.user_code && self.prog.recursion_limit < 128 && let Some(mut ty) = self.peek(recv) {
             let mut depth = 0;
             while let Ty::Ref(_, inner) = ty {
