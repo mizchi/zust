@@ -3444,6 +3444,9 @@ impl Session {
         // (attributes start items: only the text at the start of the program's items, not the whole source)
         let mut feats: Option<Vec<String>> = None;
         let user_bytes = &src.as_bytes()[..own_end];
+        // The CMSE calling conventions can also be named by a function
+        // pointer nested in a signature or expression.
+        let cmse = memchr::memmem::find(user_bytes, b"cmse-nonsecure-").is_some();
         let loop_hints = item_attrs && memchr::memmem::find(user_bytes, b"rustc_unroll").is_some();
         let splat = item_attrs && memchr::memmem::find(user_bytes, b"rustc_splat").is_some();
         if has_attrs && let Some(e) = stripped_item_attr_gate(src0, self.ctx.own_lines as usize, !cfg.target.is_wasm()) {
@@ -3502,7 +3505,9 @@ impl Session {
             // search of its text)
             const KEYWORDS: &[&str] = &["fn", "struct", "enum", "union", "trait", "impl", "type", "const", "static", "mod", "use", "macro_rules"];
             let ids = || it.idents.iter().map(|&(a, b)| src.get(a as usize..b as usize).unwrap_or(""));
-            if ids().take_while(|w| !KEYWORDS.contains(w)).any(|w| w == "extern") {
+            if ids().take_while(|w| !KEYWORDS.contains(w)).any(|w| w == "extern")
+                || cmse && ids().any(|w| w == "extern")
+            {
                 if let Some(e) = gated_abi(&src, it.start, it.end, &mut feats) {
                     return Err(e);
                 }
@@ -31804,7 +31809,7 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         .iter()
         .any(|sm| sm.impl_self.as_deref() == Some("__fnptr") || sm.impl_self_ty.as_ref().is_some_and(|t| matches!(t, crate::types::TySyn::App(..)) && has_fnptr(t)));
     // (or a derivable trait of std's through a qualified path, `<X as Default>::default()`: std_trait_unmet)
-    if prog.user_traits.is_empty() && !fnptr_impls && !(src.contains(">::") && src.contains(" as ")) {
+    if prog.user_traits.is_empty() && !fnptr_impls && !(memchr::memmem::find(src.as_bytes(), b">::").is_some() && memchr::memmem::find(src.as_bytes(), b" as ").is_some()) {
         return None;
     }
     // (the program's traits whose header has a where clause, which may give supertraits (`where Self: Get`) the
@@ -37990,6 +37995,13 @@ fn gated_abi(src: &str, from: usize, to: usize, feats: &mut Option<Vec<String>>)
                 return Some(format!("{line}:{col}: suffixes on string literals are invalid"));
             }
             return Some(format!("{line}:{col}: invalid ABI: found `{abi}` (E0703)"));
+        }
+        // Neither supported target implements the Arm security extension.
+        if matches!(abi.as_str(), "cmse-nonsecure-call" | "cmse-nonsecure-entry") {
+            let i = from + toks[k].1;
+            let line = src[..i].matches('\n').count() + 1;
+            let col = i - src[..i].rfind('\n').map_or(0, |n| n + 1) + 1;
+            return Some(format!("{line}:{col}: {abi:?} is not a supported ABI for the current target (E0570)"));
         }
         let (feat, how) = match abi.as_str() {
             "rust-cold" => ("rust_cold_cc", "is experimental and subject to change"),

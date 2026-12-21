@@ -19264,7 +19264,9 @@ impl Cx<'_> {
         let rest: Vec<Expr> = args.cloned().collect();
         // (リテラルは型を付ける: `i32::pow(2, 10)` の 2 は i32)
         let recv = if matches!(a0, Expr::Lit(_, _)) { paren(Expr::Cast(Box::new(a0.clone()), ty_named(&self.prog.tn(t)))) } else { paren(a0.clone()) };
-        Some(Expr::MethodCall(Box::new(recv), ms.to_string(), vec![], rest, crate::parse::Span::default()))
+        let generics = p.segs[1].args.clone();
+        let span = crate::parse::Span { start: p.pos, at: p.pos };
+        Some(Expr::MethodCall(Box::new(recv), ms.to_string(), generics, rest, span))
     }
 }
 

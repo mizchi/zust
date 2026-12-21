@@ -3279,6 +3279,9 @@ impl Cx<'_> {
                     // `ToString::to_string as fn(&u8) -> String`: its parameters, Self among them, from the pointer type,
                     // as a `let` of the type gives them)
                     Some(to)
+                } else if matches!(to, Ty::Ptr(..)) && matches!(strip_paren(x), Expr::Ref(_, inner) if self.fn_item(strip_paren(inner)).is_some()) {
+                    // A pointer cast supplies no expected fn pointer for a borrowed item.
+                    None
                 } else {
                     self.peek(x).or(match &**x {
                         Expr::Lit(l, _) if matches!(lit::lit(l), Some(Lit::Float(_))) => Some(Ty::F64),
@@ -3481,6 +3484,9 @@ impl Cx<'_> {
                 if let Ty::Struct(sid) = from {
                     let sd = &self.prog.structs[sid as usize];
                     if to.is_int() && sd.is_enum && sd.variants.iter().all(|v| v.fields.is_empty()) {
+                        if self.prog.explicit_payload_discr.contains(&self.prog.base_of(sid)) {
+                            return err(expr_start(x), format!("non-primitive cast: `{}` as `{}` (E0605)", self.prog.tn(from), self.prog.tn(to)));
+                        }
                         // (not one with a `Drop` impl: the cast would move the value out without dropping it)
                         if self.user_code && self.prog.has_drop && self.prog.drop_impls.contains(&sid) {
                             return err(expr_start(x), format!("cannot cast enum `{}` into integer `{}` because it implements `Drop`", self.prog.tn(from), self.prog.tn(to)));
@@ -4325,6 +4331,15 @@ impl Cx<'_> {
 
     pub(crate) fn reference(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Ref(m, rexpr) = e else { return err(SP, "internal: expected a reference") };
+        // The item-to-pointer coercion must take place before borrowing.
+        // A reference to the zero-sized item has no function pointer slot.
+        if self.user_code && !self.bk.exp_hint && let Some(want @ Ty::Ref(_, Ty::Fn(_))) = expected
+            && matches!(strip_paren(rexpr), Expr::Path(..))
+            && let Some(id) = self.fn_item(strip_paren(rexpr))
+        {
+            let name = &self.prog.names[id as usize];
+            return err(expr_start(rexpr), format!("mismatched types: expected `{}`, found a reference to fn item `{name}` (E0308)", self.prog.tn(want)));
+        }
         let m = *m;
         // (`&RawWakerVTable::new(clone, wake, wake_by_ref, drop)`, which std marks `#[rustc_promotable]`: a `&'static
         // RawWakerVTable` (tokio's `waker_vtable::<W>()`), as the prelude's struct literal of the four fns is)
@@ -4624,6 +4639,9 @@ impl Cx<'_> {
         let promote_consts = if mark.is_some() && !self.prog.const_generics.is_empty() { self.promoted_const_values(rexpr) } else { vec![] };
         let (v, t) = self.expr(rexpr, inner_exp)?;
         if t == Ty::Never {
+            if self.user_code && expected == Some(Ty::Unit) {
+                return err(expr_start(rexpr), "mismatched types: expected `()`, found `&_` (E0308)");
+            }
             return Ok((None, Ty::Never));
         }
         // A shared reference to a const expression is promoted to static data (`fn f() -> &'static S { &S { x: 1 } }`).
