@@ -14227,3 +14227,26 @@ fn lint_levels_use_effective_visibility_and_the_written_argument() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn restricted_imports_and_exported_macro_origins() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("mod a { pub use self as this; } fn main() {}", "only public within"),
+        ("struct S; mod a { use ::super::S; } fn main() {}", "global paths cannot"),
+        ("macro_rules! pass { ($i:item) => { $i }; }\npass! { #[macro_export] macro_rules! a { () => {} } }\n#[macro_export] macro_rules! a { () => {} } fn main() {}", "defined multiple times"),
+        ("macro_rules! def { () => { #[macro_export] macro_rules! f { () => {} } }; } def!(); mod m { use crate::f; } fn main() {}", "absolute paths"),
+        ("macro_rules! pass { ($($t:tt)*) => { $($t)* }; } struct S; impl S { pass! { pub(super) fn f() {} } } fn main() {}", "too many leading"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "pub mod a { pub use self as this; } fn main() {}",
+        "struct S; mod a { use super::S; } fn main() {}",
+        "macro_rules! pass { ($($t:tt)*) => { $($t)* }; } mod m { struct S; impl S { pass! { pub(super) fn f() {} } } } fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}

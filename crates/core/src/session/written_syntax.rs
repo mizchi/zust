@@ -137,6 +137,7 @@ fn macro_glob_error(src: &str, tokens: &[(u8, usize, usize)], ends: &[usize]) ->
     let mut explicit = Vec::new();
     let mut imports = Vec::new();
     let mut defs = Vec::new();
+    let mut generated_exports = Vec::new();
     let mut calls = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
@@ -148,6 +149,21 @@ fn macro_glob_error(src: &str, tokens: &[(u8, usize, usize)], ends: &[usize]) ->
                 defs.push((current, word(k + 2), k));
                 if k >= 4 && word(k - 4) == "#" && word(k - 2) == "macro_export" && word(k - 1) == "]" {
                     exports.push((current, word(k + 2)));
+                }
+                // A single-arm definition that always exports a nested
+                // macro creates a macro-expanded root binding on invocation.
+                let end = *ends.get(k + 3)?;
+                let arm = ends.get(k + 4).copied().unwrap_or(usize::MAX);
+                if arm < end && word(arm+1) == "=" && word(arm+2) == ">"
+                    && ends.get(arm+3).is_some_and(|&close| close < end && (close+1..end).all(|j| matches!(word(j), ";" | ",")))
+                {
+                    for j in arm+4..end {
+                        if word(j) == "macro_export" && word(j+1) == "]" && word(j+2) == "macro_rules"
+                            && word(j+3) == "!" && tokens.get(j+4).is_some_and(|t| t.0 == 0)
+                        {
+                            generated_exports.push((word(k+2), word(j+4)));
+                        }
+                    }
                 }
                 i = ends.get(k + 3)?.checked_add(1)?;
             }
@@ -185,6 +201,12 @@ fn macro_glob_error(src: &str, tokens: &[(u8, usize, usize)], ends: &[usize]) ->
     // textual macro scope does not create a named module member.
     for (from, path, at) in explicit {
         let (name, prefix) = path.split_last()?;
+        if prefix == ["crate"] && generated_exports.iter().any(|&(outer, inner)| {
+            inner == *name && calls.iter().any(|(idx, _)| word(*idx) == outer)
+        }) && level(src, tokens[at].1, "macro_expanded_macro_exports_accessed_by_absolute_paths", "future_incompatible", 2) {
+            let line = src[..tokens[at].1].matches('\n').count() + 1;
+            return Some(format!("{line}:1: macro-expanded `macro_export` macros from the current crate cannot be referred to by absolute paths"));
+        }
         if !exports.iter().any(|(_, n)| n == name) { continue; }
         let target = match prefix {
             ["super"] => modules.iter().filter(|&&(_, open)| open + 1 < from && from < ends[open])
@@ -1050,6 +1072,35 @@ fn unsafe_block_lint(src: &str, toks: &[(u8, usize, usize)], ends: &[usize], k: 
 /// module shadows the extern prelude directly. A macro-generated module
 /// competing with an existing import makes the root ambiguous.
 pub(super) fn expanded_module_error(src: &str, expanded: &str, edition: u16) -> Option<String> {
+    if src.contains("macro_rules") && expanded.contains("super") && expanded.contains("pub") {
+        let tokens = crate::lexer::tokenize_shared(expanded.as_bytes());
+        let word = |k: usize| tokens.get(k).map_or("", |&(_, a, b)| &expanded[a..b]);
+        let ends = super::delimiter_ends(expanded.as_bytes(), &tokens);
+        let mut k = 0;
+        while k < tokens.len() {
+            if word(k) == "mod" && word(k+2) == "{" {
+                k = ends[k+2].checked_add(1)?;
+                continue;
+            }
+            if word(k) == "pub" && word(k+1) == "(" && word(k+2) == "super" && word(k+3) == ")" {
+                // A forwarded visibility retains its input location.
+                let mut line = expanded[..tokens[k].1].matches('\n').count()+1;
+                let input = crate::lexer::tokenize_shared(src.as_bytes());
+                let ends = super::delimiter_ends(src.as_bytes(), &input);
+                let spelling = |i: usize| input.get(i).map_or("", |&(_, a, b)| &src[a..b]);
+                if let Some(open) = (1..input.len()).find(|&i| {
+                    spelling(i-1) == "!" && matches!(spelling(i), "(" | "[" | "{")
+                        && src[..input[i].1].matches('\n').count()+1 == line
+                }) && let Some(at) = (open+1..ends[open].min(input.len())).find(|&i| {
+                    (0..4).all(|j| spelling(i+j) == word(k+j))
+                }) {
+                    line = src[..input[at].1].matches('\n').count()+1;
+                }
+                return Some(format!("{line}:1: too many leading `super` keywords within `crate` (E0433)"));
+            }
+            k += 1;
+        }
+    }
     if edition < 2018 || !src.contains("macro_rules") || !src.contains("use ") { return None; }
     if !["std", "core", "alloc"].iter().any(|n| expanded.contains(&format!("mod {n}"))) { return None; }
     let tokens = crate::lexer::tokenize_shared(expanded.as_bytes());

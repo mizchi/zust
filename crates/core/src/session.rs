@@ -2285,7 +2285,7 @@ impl Session {
         let recv_toks = || toks_rx.take().and_then(|rx| rx.recv().ok().flatten());
         // (shared, not copied: a workspace's joined source has megabytes of tokens)
         let src0_shared = ((self.ctx.map.inputs.is_empty() || standalone_privacy)
-            && ((modules || aliased_modules) && src0.contains("::") || has_restricted_visibility(src0)
+            && ((modules || aliased_modules) && (src0.contains("::") || has_use && src0.contains("use self")) || has_restricted_visibility(src0)
                 || standalone && modules && has_mod && (src0.contains("struct ") || src0.contains("enum ") || src0.contains("trait ") || src0.contains("const "))
                 || standalone && memchr::memmem::find(src0.as_bytes(), b"crate::").is_some()
                     && memchr::memmem::find(src0.as_bytes(), b"type ").is_some()
@@ -17521,6 +17521,14 @@ fn private_path(
                 };
                 if let Some(x) = (j..end).find(|&x| t(x) == b":" && t(x + 1) == b":" && matches!(t(x.wrapping_sub(1)), b"{" | b",") && prefixed(x)) {
                     keep(Some((x, "the crate root in paths can only be used in start position (E0433)".to_string())));
+                }
+                if lead && matches!(t(j), b"super" | b"self") {
+                    keep(Some((j, format!("global paths cannot start with `{}`", String::from_utf8_lossy(t(j))))));
+                }
+                if t(k.wrapping_sub(1)) == b"pub" && m != 0 && t(j) == b"self" && t(j+1) == b"as"
+                    && items[mods[m].2].iter().any(|it| it.child == m && !matches!(it.vis, PVis::Pub))
+                {
+                    keep(Some((j, "`self` is only public within the crate, and cannot be re-exported outside (E0365)".into())));
                 }
                 if !lead || injected {
                     for UseLeaf { segs: l, glob: g, .. } in leaves.iter().chain(&empty).filter(|leaf| !leaf.segs.is_empty()) {

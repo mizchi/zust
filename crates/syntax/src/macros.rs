@@ -4128,8 +4128,13 @@ fn collect_defs(
             }
             let exported = st != toks[i].1 && text[st..toks[i].1].contains("macro_export");
             if exported {
-                if exported_here.contains(&name) {
-                    dup_export(&name);
+                // Definitions forwarded as item fragments can arrive in
+                // later expansion rounds. They share the crate root.
+                if dependency.is_none() && !appended {
+                    if local.exported.contains(&name) {
+                        dup_export(&name);
+                    }
+                    local.exported.push(name.clone());
                 }
                 EXPORTED.with(|c| c.borrow_mut().push(name.clone()));
                 exported_here.push(name.clone());
@@ -4188,6 +4193,7 @@ struct LocalMacros {
     names: HashMap<String, Vec<usize>>,
     definitions: Vec<LocalMacro>,
     dependency_collisions: Vec<String>,
+    exported: Vec<String>,
 }
 
 struct LocalMacro {
