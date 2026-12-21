@@ -3583,7 +3583,9 @@ impl Kept {
 
 /// The smallest text whose tokens tokenize keeps, and how many it keeps
 const TOKENIZED_MIN: usize = 1 << 13;
-const TOKENIZED_KEEP: usize = 2;
+// A combined workspace input and the module sources used by the next
+// passes can alternate. Retain a short working set per thread.
+const TOKENIZED_KEEP: usize = 5;
 
 /// The tokens of s: (kind, start, end), kind 0 an identifier, 1 a one-byte symbol, 2 a literal
 pub fn tokenize(s: &[u8]) -> Vec<(u8, usize, usize)> {

@@ -3978,7 +3978,7 @@ impl Parser<'_> {
                 self.i += 1;
                 let e = self.expr(false)?;
                 self.expect_open("{")?;
-                self.fragment_inner_attrs()?;
+                while self.is_punct("#") && self.peek_is(1, "!") { self.attr()?; }
                 let mut arms = Vec::new();
                 while !self.is_close() {
                     self.attrs()?;
