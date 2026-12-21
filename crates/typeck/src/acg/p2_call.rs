@@ -16,10 +16,18 @@ pub(super) fn nonsuspending_async_closure(expr: &Expr) -> bool {
         let Some((Stmt::Expr(value, false), prefix)) = block.stmts.split_last() else { return false };
         for stmt in prefix {
             let Stmt::Let(Pat::Ident(false, _, _, None), None, Some(init), None, _) = stmt else { return false };
-            let Expr::MethodCall(receiver, name, types, args, _) = strip_paren(init) else { return false };
-            if name != "clone" || !types.is_empty() || !args.is_empty()
-                || !matches!(strip_paren(receiver), Expr::Path(None, p) if ident_of(p).is_some())
-            {
+            // (`state.clone()`, or the path form `Arc::clone(&state)`)
+            let receiver = match strip_paren(init) {
+                Expr::MethodCall(receiver, name, types, args, _) if name == "clone" && types.is_empty() && args.is_empty() => &**receiver,
+                Expr::Call(f, args) if matches!(f.as_ref(), Expr::Path(None, path) if path.segs.len() > 1
+                    && path.segs.last().is_some_and(|seg| seg.name == "clone" && seg.args.is_empty())) =>
+                {
+                    let [Expr::Ref(false, receiver)] = args.as_slice() else { return false };
+                    &**receiver
+                }
+                _ => return false,
+            };
+            if !matches!(strip_paren(receiver), Expr::Path(None, p) if ident_of(p).is_some()) {
                 return false;
             }
         }
