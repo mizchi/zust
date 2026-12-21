@@ -2151,7 +2151,7 @@ impl Session {
                 let Some(name) = words.next() else { continue };
                 let Some(before) = src0.get(..*at) else { continue };
                 let line = before.matches('\n').count() + 1;
-                if !matches!(name, "std" | "core" | "alloc" | "proc_macro" | "self" | "test" | "compiler_builtins")
+                if name.is_ascii() && !matches!(name, "std" | "core" | "alloc" | "proc_macro" | "self" | "test" | "compiler_builtins")
                     && !name.contains(['/', '#']) && !src0.contains("rustc_private")
                 {
                     return Err(format!("{line}:1: can't find crate for `{name}` (E0463)"));
