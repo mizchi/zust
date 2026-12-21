@@ -12875,6 +12875,7 @@ fn written_declarations_report_the_invalid_member() {
         ("trait T {\n    const _: () = ();\n} fn main() {}", 2, "need a name"),
         ("enum E { A,\n    _ = 1,\n} fn main() {}", 2, "unnamed enum"),
         ("fn main() {\n    #[inline] struct S;\n}", 2, "cannot be used"),
+        ("fn main() {\n    foo::/* type args */(123, 456);\n}", 2, "expected"),
         ("fn main() {\n    let _ = { name: () };\n}", 2, "struct literal body"),
         ("#[deprecated(\n since = \"1\" note = \"n\")] fn f() {} fn main() {}", 2, "not separated"),
         ("fn main() {\n    #[cfg(any())] f()\n    #[allow(unused)] let x = 1;\n}", 2, "expected `;`"),
