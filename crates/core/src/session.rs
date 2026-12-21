@@ -40,6 +40,7 @@ mod dyncompat;
 mod written_syntax;
 mod ffi;
 mod lifetimes;
+mod lint_names;
 mod parens;
 mod unreachable;
 mod receiver;

@@ -2,9 +2,13 @@
 use super::parens;
 
 fn denied(src: &str, pos: usize, lint: &str, group: &str) -> bool {
+    level(src, pos, lint, group, 0)
+}
+
+fn level(src: &str, pos: usize, lint: &str, group: &str, initial: u8) -> bool {
     let line = src[..pos].matches('\n').count() as u32 + 1;
     let column = src[..pos].rsplit('\n').next().unwrap_or("").chars().count() as u32;
-    let mut levels = (0, false);
+    let mut levels = (initial, false);
     for (start, end, level, names) in super::lint_source_scopes(src, lint, group) {
         if start <= (line, column) && (line, column) < end {
             parens::apply(&mut levels, level, names);
@@ -72,6 +76,17 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
         if matches!(name, "(" | "[" | "{") && (prev == "!" && (before == "#" || k >= 2 && tokens[k - 2].0 == 0) || prev == "#" || before == "!" && word(k.wrapping_sub(3)) == "macro_rules") {
             let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
             i = ends[k].saturating_add(1);
+            if name == "[" && (prev == "#" || prev == "!" && before == "#") && i <= tokens.len() {
+                let input = &src[tokens[k].2..tokens[ends[k]].1];
+                if let Some((at, message)) = super::lint_names::diagnostic(src, input) {
+                    let line = src[..tokens[k].2 + at].matches('\n').count() + 1;
+                    return Some(format!("{line}:1: {message}"));
+                }
+                if let Some(message) = super::lint_names::attribute(src, prev == "!", input) {
+                    let line = src[..tokens[k].1].matches('\n').count() + 1;
+                    return Some(format!("{line}:1: {message}"));
+                }
+            }
             continue;
         }
         if prev == "#" && before == "r" || src[..tokens[k].1].ends_with("'") {
@@ -87,6 +102,18 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
         let ident = if pos == 0 { name.trim_start_matches('\u{feff}') } else { name };
         if tokens[k].0 == 0 && !ident.is_ascii() && let Some(ch) = crate::parse::invalid_identifier_char(ident) {
             return error(&format!("unknown start of token: {ch:?}"));
+        }
+        if name == "while" && next == "true" && word(k + 2) == "{" && level(src, pos, "while_true", "", 1) {
+            return error("denote infinite loops with `loop { ... }`");
+        }
+        if name == "{" && prev == ":" && before == ":" && word(k + 2) == "}" && next != "self"
+            && src.contains("unused_import_braces") && (0..k).rev().take_while(|&j| !matches!(word(j), ";" | "{" | "}")).any(|j| word(j) == "use")
+            && denied(src, pos, "unused_import_braces", "")
+        {
+            return error(&format!("braces around {next} are unnecessary"));
+        }
+        if tokens[k].0 == 0 && !name.is_ascii() && src.contains("non_ascii_idents") && denied(src, pos, "non_ascii_idents", "") {
+            return error("identifier contains non-ASCII characters");
         }
         if prev == "let" && matches!(next, "=" | ":" | ";") && !(next == ":" && word(k + 2) == ":") {
             match name {
