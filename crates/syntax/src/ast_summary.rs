@@ -5083,6 +5083,9 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             generics: gs,
             has_body: true,
             self_ty: sig.self_ty.clone(),
+            // (as an `async fn`'s: a closure whose result is an async block that cannot suspend, whose future's
+            // auto traits then hang on its inputs and captures only)
+            async_no_suspend: ast_closure::returns_nonsuspending_async(c),
             ..Default::default()
         };
         let assigns = ast_closure::assigns_capture(c, &caps);

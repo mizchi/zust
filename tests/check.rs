@@ -957,6 +957,30 @@ fn callable_impl_inference_requires_the_future_bounds() {
 }
 
 #[test]
+fn let_bound_async_closure_handler_requires_send_futures() {
+    let source = include_str!("acg/let_async_closure_handler.rs");
+    let check = |text: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for (valid, invalid) in [
+        // (an Rc held across an await: the async block suspends, so its future is not Send)
+        ("let hi = || async { \"hi\" };", "let hi = || async { let r = std::rc::Rc::new(1u8); async {}.await; *r };"),
+        // (an Rc input moved into the future, where A's own bound does not ask Send)
+        ("let plus = |x: u32| async move { x + 1 };", "let plus = |x: std::rc::Rc<u32>| async move { *x + 1 };"),
+        // (an Rc capture moved into the future)
+        ("let count = move || async move { n };", "let rc = std::rc::Rc::new(n); let count = move || async move { *rc };"),
+    ] {
+        let mut invalid = source.replace(valid, invalid);
+        if valid.contains("plus") {
+            invalid = invalid.replace("A: Default + Send,", "A: Default,");
+        }
+        assert_ne!(invalid, source);
+        let diagnostics = check(&invalid);
+        assert!(!diagnostics.is_empty(), "{invalid}");
+    }
+}
+
+#[test]
 fn iterator_map_with_future_extension_in_scope() {
     let source = r#"
 use std::future::Future;

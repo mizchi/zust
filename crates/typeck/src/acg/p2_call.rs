@@ -10738,13 +10738,12 @@ impl Cx<'_> {
                     }
                     (self.prog.tdb.holds_with(self.prog, ty, &tr, result.clone()) != crate::traits::Ans::No).then_some(result)
                 }).or_else(|| {
-                    // A noncapturing closure returning a nonsuspending async
-                    // block carries only its arguments into the erased future.
+                    // A closure returning a nonsuspending async block carries
+                    // only its arguments and captures into the erased future.
                     if let Some((args, skip)) = expressions
                         && matches!(ty, Ty::Fn(_) | Ty::Struct(_))
                         && let Some((_, Ty::Struct(fut))) = self.prog.callable_sig(ty)
                         && self.prog.is_async_fut(fut)
-                        && !matches!(ty, Ty::Struct(s) if !self.prog.structs[s as usize].fields.is_empty())
                         && let Some(index) = sig.params.iter().position(|&p| p == Ty::Param(subject as u8))
                         && !sig.params[index + 1..].contains(&Ty::Param(subject as u8))
                         && let Some(arg) = index.checked_sub(skip).and_then(|index| args.get(index))
@@ -10754,6 +10753,16 @@ impl Cx<'_> {
                         && let [Expr::Closure(_, _, _, body, _)] = inner.as_slice()
                         && let Expr::Block(_, _, block) = body.as_ref()
                         && !crate::ast_closure::may_suspend(block)
+                    {
+                        return self.prog.tdb.infer_bound_args_for_nonsuspending_callable(self.prog, ty, &tr, &actual);
+                    }
+                    // (likewise one the argument names rather than writes, `let hi = || async { "hi" }; get(hi)`: its
+                    // fn says from the closure's body that its async block cannot suspend)
+                    if let Ty::Struct(s) = ty
+                        && let Some(&closure) = self.prog.closure_of_struct.get(&self.prog.base_of(s))
+                        && self.prog.sigs[closure as usize].async_no_suspend
+                        && let Some((_, Ty::Struct(fut))) = self.prog.callable_sig(ty)
+                        && self.prog.is_async_fut(fut)
                     {
                         return self.prog.tdb.infer_bound_args_for_nonsuspending_callable(self.prog, ty, &tr, &actual);
                     }
