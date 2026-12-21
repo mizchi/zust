@@ -2129,6 +2129,10 @@ impl Session {
         };
         let has_attrs = memchr::memchr(b'#', src0.as_bytes()).is_some();
         let has_await = memchr::memmem::find(src0.as_bytes(), b"await").is_some();
+        // (and `use` and `mod`, for the scans of paths: a global path from a keyword (global_paths) is in a module or a
+        // `use`; and the module scans below)
+        let has_use = memchr::memmem::find(src0.as_bytes(), b"use").is_some();
+        let has_mod = memchr::memmem::find(src0.as_bytes(), b"mod").is_some();
         if (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path) && self.ctx.own_lines == 0
             && written_syntax::needed(src0, self.edition(), has_attrs, has_await)
             && let Some(e) = written_syntax::check(src0, self.edition(), &externs)
@@ -2136,7 +2140,7 @@ impl Session {
             return Err(e);
         }
         if (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path) && self.ctx.own_lines == 0
-            && global_paths::needed(src0)
+            && (has_use || has_mod) && global_paths::needed(src0)
             && let Some(e) = global_paths::check(src0)
         {
             return Err(e);
@@ -2256,8 +2260,6 @@ impl Session {
         // (the configured text's tokens, for the scans of its modules (E0428, E0603, E0432, E0659): read once, where it
         // has a module, a `use` of 2015, whose paths start at the crate root (`use main::bar;`), or a glob import)
         // (or a `use` through the crate root with no module, `use crate::foo::self;`: E0432)
-        let has_use = memchr::memmem::find(src0.as_bytes(), b"use").is_some();
-        let has_mod = memchr::memmem::find(src0.as_bytes(), b"mod").is_some();
         let modules = has_mod && src0.contains("mod ") || memchr::memmem::find(src0.as_bytes(), b"::*").is_some()
             || has_use && (self.edition() < 2018 && src0.contains("use ") || memchr::memmem::find(src0.as_bytes(), b"use crate::").is_some());
         let standalone = self.ctx.deps.is_empty() && self.ctx.externs.is_empty();

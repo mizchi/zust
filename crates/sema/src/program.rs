@@ -23632,6 +23632,10 @@ impl Program {
     /// the prelude has no ToString trait, and std's only impl of it is the blanket one over Display, whose `to_string`
     /// the object calls
     fn std_to_string_object(&self, s: &str) -> Option<String> {
+        // (asked at each `dyn` type resolved: a look at its first byte and then its text before the split)
+        if !matches!(s.as_bytes().first(), Some(b'T' | b's' | b':' | b'a' | b' ')) || !s.contains("ToString") {
+            return None;
+        }
         let head = s.split('+').next()?.trim();
         let std = matches!(head, "ToString" | "std::string::ToString" | "::std::string::ToString" | "alloc::string::ToString");
         (std && !self.trait_decls.contains("ToString") && !self.traits.contains_key("ToString")).then(|| s.replacen(head, "Display", 1))

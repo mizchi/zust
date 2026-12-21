@@ -3,10 +3,17 @@
 //! "`self` in paths can only be used in start position or last position" instead. Not in a macro's definition, whose
 //! body is resolved where it expands
 
-/// Whether the source may have one: `::` and then, past any spaces, `super`, `self` or `crate`
+/// Whether the source may have one: `::` and then, past any spaces, `super`, `self` or `crate`. Not a `::` after a
+/// segment, a type or a call (`io::{self}`, `<T>::`, `f()::`), which starts no path
 pub(super) fn needed(src: &str) -> bool {
     let b = src.as_bytes();
     memchr::memmem::find_iter(b, b"::").any(|at| {
+        if at > 0 && (b[at - 1].is_ascii_alphanumeric() || matches!(b[at - 1], b'_' | b'>' | b')')) {
+            return false;
+        }
+        if !b.get(at + 2).is_some_and(|c| matches!(c, b's' | b'c' | b'{' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
+            return false;
+        }
         let rest = src[at + 2..].trim_start();
         let rest = rest.strip_prefix('{').map(str::trim_start).unwrap_or(rest);
         ["super", "self", "crate"].iter().any(|k| {
