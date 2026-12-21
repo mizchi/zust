@@ -37,7 +37,6 @@ compile-fail	feature-gates/feature-gate-mgca-type-const-syntax.rs
 compile-fail	lint/must_not_suspend/feature-gate-must_not_suspend.rs
 compile-fail	traits/const-traits/const_derives/derive-const-gate.rs
 compile-fail	traits/const-traits/partial/attr-gate.rs
-compile-fail	error-codes/e0119/issue-27403.rs
 compile-fail	pattern/non-structural-match-types-cycle-err.rs
 compile-fail	pattern/non-structural-match-types.rs
 compile-fail	cast/ptr-to-trait-obj-drop-principal.rs

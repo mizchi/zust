@@ -598,6 +598,9 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
                     let col = std::str::from_utf8(&s[s[..sp].iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1)..sp]).map_or(1, |l| l.chars().count() + 1);
                     return Err(format!("{}:{col}: expected item after attributes", st.line_at(sp)));
                 }
+                if s[sp..start].strip_prefix(b"default").is_some_and(|rest| rest.first().is_some_and(u8::is_ascii_whitespace)) {
+                    return Err(format!("{}:1: `default` is not followed by an item", st.line_at(sp)));
+                }
                 return Err(format!(
                     "{}:1: unterminated item in impl block",
                     st.line_at(start)
@@ -2944,7 +2947,7 @@ fn qualify_crate_std_aliases_with_spans(
     }
     // (one pass over the `crate::`s: the name after one, followed by `::`)
     let used = !names.is_empty()
-        && src.match_indices("crate::").any(|(i, m)| {
+        && match_indices_mm(src, "crate::").any(|(i, m)| {
             let r = &src[i + m.len()..];
             let n = r.bytes().take_while(|&c| word(c)).count();
             r[n..].starts_with("::") && names.contains(&&r[..n])
@@ -3097,7 +3100,7 @@ pub fn qualify_glob_variants(src: &str, fix: &mut Vec<(u32, u32, i32)>) -> Optio
 pub(crate) fn qualify_glob_variants_with_spans(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, spans: Option<&mut MacroSpans>) -> Option<String> {
     // (a glob, or a list through a type's name, `use Item::{Literal, Space};`: a module's list, `std::io::{..}`, has
     // a lowercase segment before it)
-    let type_list = || src.match_indices("::{").any(|(i, _)| {
+    let type_list = || match_indices_mm(src, "::{").any(|(i, _)| {
         let head = &src.as_bytes()[..i];
         let start = head.iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |p| p + 1);
         head.get(start).is_some_and(|c| c.is_ascii_uppercase())
@@ -6928,7 +6931,7 @@ pub fn trait_scopes_for_crate(src: &str, has_mod: bool, src_toks: Option<&[(u8, 
         let b = src.as_bytes();
         let mut names: Vec<&str> = vec![];
         let mut unsure = false;
-        for (i, _) in src.match_indices("trait") {
+        for (i, _) in match_indices_mm(src, "trait") {
             let before_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
             let after = &src[i + 5..];
             if !before_ok || !after.starts_with(|c: char| c.is_whitespace() || c == '/') {
@@ -8688,9 +8691,9 @@ fn rename_module_collisions_pass(
     src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, rename_local_owners: bool, mut spans: Option<&mut MacroSpans>,
 ) -> Option<String> {
     let has_mod = src.contains("mod");
-    let variant_aliases = src.contains("enum") && src.match_indices('u').any(|(i, _)| {
+    let variant_aliases = src.contains("enum") && memchr::memmem::find_iter(src.as_bytes(), b"use").any(|i| {
         let b = src.as_bytes();
-        if !b[i..].starts_with(b"use") || (i != 0 && is_ident_cont(b[i - 1]))
+        if (i != 0 && is_ident_cont(b[i - 1]))
             || b.get(i + 3).is_none_or(|&c| is_ident_cont(c))
         {
             return false;
@@ -9132,13 +9135,8 @@ fn rename_module_collisions_pass(
     let mut sync_uses = Vec::new();
     let mut deferred_module_imports = Vec::new();
     let module_names: LSet<&[u8]> = mods.iter().filter_map(|m| m.0.last().map(Vec::as_slice)).collect();
-    // A single-byte search skips most of the source before comparing either name.
-    let uses_spin_hint = src.match_indices('_').any(|(at, _)| {
-        at.checked_sub(4).is_some_and(|start| s[start..].starts_with(b"spin_loop_hint"))
-    });
-    let uses_atomic = uses_spin_hint || src.match_indices('c').any(|(at, _)| {
-        at.checked_sub(5).is_some_and(|start| &s[start..=at] == b"atomic")
-    });
+    let uses_spin_hint = memchr::memmem::find(s, b"spin_loop_hint").is_some();
+    let uses_atomic = uses_spin_hint || memchr::memmem::find(s, b"atomic").is_some();
     let mut k = 0;
     while k < toks.len() {
         // Precise capture bounds (`impl Trait + use<T>`) do not introduce an import range.

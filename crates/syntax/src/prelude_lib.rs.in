@@ -20226,8 +20226,12 @@ pub struct Cell<T: ?Sized> {
     val: T,
 }
 
-// `std::ptr::eq(a, b)`: whether they are one address (raw pointers, or references coerced to them)
-pub fn __exr_ptr_eq<T>(a: *const T, b: *const T) -> bool {
+// addr_eq discards metadata. eq compares the complete pointers.
+pub fn __exr_ptr_addr_eq<T: ?Sized, U: ?Sized>(a: *const T, b: *const U) -> bool {
+    (a as *const ()) == (b as *const ())
+}
+
+pub fn __exr_ptr_eq<T: ?Sized>(a: *const T, b: *const T) -> bool {
     a == b
 }
 

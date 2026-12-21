@@ -1288,6 +1288,7 @@ pub(crate) fn without_opaque_markers(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 enum PathCheck {
+    Pattern(String),
     Generic(String),
     Type(String, proc_macro2::Span),
     Template(String, proc_macro2::Span, &'static str),
@@ -1354,6 +1355,20 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
             Bind::Many(children) => children.iter().any(present),
         }
     }
+    // An opaque expression in a pattern retains its expression grammar.
+    // Rust lowers literal expressions (including negative ones) directly.
+    fn invalid_pattern(bind: &Bind) -> Option<proc_macro2::Span> {
+        let tokens = match bind {
+            Bind::One(ts, ..) => ts.as_slice(),
+            Bind::Many(children) => return children.iter().find_map(invalid_pattern),
+        };
+        match tokens {
+            [TokenTree::Literal(_)] => None,
+            [TokenTree::Ident(id)] if id == "true" || id == "false" => None,
+            [TokenTree::Punct(p), TokenTree::Literal(_)] if p.as_char() == '-' => None,
+            _ => Some(tokens.first()?.span()),
+        }
+    }
     // A type fragment can stand for a path (`#[default]` from
     // `$attr:ty`), but never and reference types cannot name one.
     fn non_path_type(bind: &Bind) -> bool {
@@ -1405,6 +1420,12 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
                             checks.push(PathCheck::Template(n.clone(), *span, msg));
                         }
                     }
+                    let binding = i > 0 && word(i - 1, "let") && punct(i + 1, '=');
+                    let arm = (i == 0 || punct(i - 1, ',') || matches!(body.get(i - 1), Some(Pt::Group(Delimiter::Brace, ..))))
+                        && punct(i + 1, '=') && punct(i + 2, '>');
+                    if (binding || arm) && matches!(fragment(pat, n), Some("expr" | "expr_2021")) {
+                        checks.push(PathCheck::Pattern(n.clone()));
+                    }
                     let use_path = i > 0 && word(i - 1, "use");
                     let visibility = i == 1 && word(0, "in");
                     let attribute = attr && i == 0 || cfg_attrs && i > 0 && punct(i - 1, ',');
@@ -1441,6 +1462,7 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
         out
     });
     checks.iter().find_map(|check| match check {
+        PathCheck::Pattern(n) => invalid_pattern(binds.get(n)?).map(|span| (span, true, "arbitrary expressions aren't allowed in patterns")),
         PathCheck::Generic(n) => generic(binds.get(n)?).map(|span| (span, true, "unexpected generic arguments in path")),
         PathCheck::Type(name, span) => non_path_type(binds.get(name)?).then_some((*span, false, "expected identifier, found metavariable")),
         PathCheck::Template(name, span, msg) => present(binds.get(name)?).then_some((*span, false, *msg)),
@@ -1449,7 +1471,13 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
 
 /// A committed fragment parse error, at the call (col counted from 0)
 #[cold]
-fn bad_type_fragment(line: usize, col: usize, name: &[u8], kind: &str) -> String {
+fn bad_fragment_error(line: usize, col: usize, name: &[u8], kind: &str) -> String {
+    if kind == "test attribute" {
+        return format!("{line}:{}: macro attributes on expressions are unstable (E0658)", col + 1);
+    }
+    if kind == "box" {
+        return format!("{line}:{}: expected expression, found reserved keyword `box`", col + 1);
+    }
     format!("{line}:{}: the tokens of `{}!`'s `{kind}` fragment do not parse as a {kind_name}", col + 1, String::from_utf8_lossy(name), kind_name = if kind == "ty" { "type" } else { "path" })
 }
 
@@ -1579,7 +1607,7 @@ fn take_frag(toks: &[TokenTree], kind: &str, stop: Option<&Stop>, edition: u16) 
             if matches!(kind, "expr" | "expr_2021") {
                 // Leading inline consts are expression fragments in edition 2024.
                 let legacy_expr = kind == "expr_2021" || edition < 2024;
-                if !expr_may_begin(toks) || (legacy_expr && word_at(toks, 0, "const")) {
+                if word_at(toks, 0, "let") || !expr_may_begin(toks) || (legacy_expr && word_at(toks, 0, "const")) {
                     return None;
                 }
             }
@@ -1709,6 +1737,24 @@ fn keyword_lifetime_fragment(pat: &[Pt], binds: &HashMap<String, Bind>) -> Optio
     })
 }
 
+/// Bounds in captured items are parsed even when transcription discards them.
+fn async_bound_fragment(pat: &[Pt], binds: &HashMap<String, Bind>) -> Option<proc_macro2::LineColumn> {
+    fn check(binding: &Bind) -> Option<proc_macro2::LineColumn> {
+        match binding {
+            Bind::Many(items) => items.iter().find_map(check),
+            Bind::One(ts, ..) => ts.windows(3).find_map(|w| {
+                (word_at(w, 0, "impl") && word_at(w, 1, "async") && matches!(w[2], TokenTree::Ident(_)))
+                    .then(|| w[1].span().start())
+            }),
+        }
+    }
+    pat.iter().find_map(|p| match p {
+        Pt::Var(n, kind, _) if matches!(kind.as_str(), "item" | "ty") => binds.get(n).and_then(check),
+        Pt::Group(_, inner, _) | Pt::Rep(inner, ..) => async_bound_fragment(inner, binds),
+        _ => None,
+    })
+}
+
 /// The first lifetime named by a keyword in toks, outside a macro call's and an attribute's tokens (`m!('ref)`,
 /// `#[a('ref)]`, which the parser does not read), and whether it is a label's (`'ref: loop`, `break 'ref`)
 fn keyword_lifetime_in(toks: &[TokenTree]) -> Option<(proc_macro2::LineColumn, bool)> {
@@ -1771,7 +1817,7 @@ fn literal_reach(pat: &[Pt], toks: &[TokenTree], edition: u16) -> usize {
 /// tokens reach, when one reaches past the first: None when none does, or the arguments do not tokenize
 #[cold]
 #[inline(never)]
-fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&[Rule]>) -> Option<String> {
+fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&[Rule]>, spans: Option<&MacroSpans>) -> Option<String> {
     let arguments = text.get(a..b)?;
     let mut args: Vec<TokenTree> = macro_arguments(arguments).ok()?.into_iter().collect();
     if arguments.contains(OPAQUE_FRAGMENT) && !opaque_off() {
@@ -1788,6 +1834,9 @@ fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&[Rule]>) -> 
         },
         x => x.to_string(),
     };
+    if let Some((line, col)) = spans.and_then(|spans| spans.proc_location(a + span_start(t.span())?)) {
+        return Some(format!("{line}:{}: no rules expected `{what}`", col + 1));
+    }
     let lc = t.span().start();
     let base_line = text[..a].matches('\n').count() + 1;
     let base_col = a - text[..a].rfind('\n').map_or(0, |k| k + 1);
@@ -1824,9 +1873,9 @@ fn macro_arguments(source: &str) -> Result<TokenStream, proc_macro2::LexError> {
     Ok(raw_doc_arguments(tokens, source, source))
 }
 
-/// Report a tokenization error at its position in the macro invocation.
+/// Report a tokenization error at its position in a macro definition or invocation.
 #[cold]
-fn macro_argument_lex_error(text: &str, start: usize, args: &str, error: proc_macro2::LexError) -> String {
+fn macro_lex_error(text: &str, start: usize, args: &str, error: proc_macro2::LexError) -> String {
     let base = crate::parse::pos_at(text, start, crate::parse::Pos { line: 1, col: 0 });
     let shift = |line: u32, col: u32| {
         (base.line + line.saturating_sub(1), col + if line == 1 { base.col } else { 0 })
@@ -1975,6 +2024,21 @@ fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind
                     return None;
                 }
                 let stop = next_lit(pat, k + 1, follow);
+                // Once the parser has started an expression on a reserved keyword,
+                // another matcher cannot reinterpret that keyword as a literal token.
+                if matches!(kind.as_str(), "expr" | "expr_2021") && word_at(toks, i, "box") {
+                    FRAG_FATAL.with(|c| c.set(Some("box")));
+                    return None;
+                }
+                if matches!(kind.as_str(), "expr" | "expr_2021")
+                    && matches!(toks.get(i), Some(TokenTree::Punct(p)) if p.as_char() == '#')
+                    && let Some(TokenTree::Group(g)) = toks.get(i + 1)
+                    && g.delimiter() == Delimiter::Bracket
+                    && matches!(g.stream().into_iter().next(), Some(TokenTree::Ident(name)) if name == "test" || name == "bench")
+                {
+                    FRAG_FATAL.with(|c| c.set(Some("test attribute")));
+                    return None;
+                }
                 let fragment = if kind == "stmt" {
                     statements.take(&toks[i..]).map(|n| (n, false))
                 } else {
@@ -3253,6 +3317,9 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                     if name == "crate" {
                         out.push_str(if preserve_crate { "$crate" } else { "crate" });
                     } else {
+                        if let Some(e) = editions.as_deref_mut() {
+                            e.template_token(out.len(), || span_start(*var_span));
+                        }
                         unbound(name, false);
                         out.push('$');
                         out.push_str(name);
@@ -4021,7 +4088,12 @@ fn collect_defs(
             let rules = if appended && !deny_macro && !deny_rules {
                 Rules::later(&text[body_start..toks[ge].1], edition, external, site)
             } else {
-                let mut rules = parse_rules(&text[body_start..toks[ge].1], edition, external, deny_rules.then_some(&mut lint_sites))?;
+                let inner = &text[body_start..toks[ge].1];
+                let mut rules = parse_rules(inner, edition, external, deny_rules.then_some(&mut lint_sites))
+                    .map_err(|msg| match TokenStream::from_str(inner) {
+                        Err(e) => macro_lex_error(text, body_start, inner, e),
+                        Ok(_) => msg,
+                    })?;
                 if let Some(site) = site {
                     for rule in &mut rules {
                         rule.site = Some(site.clone());
@@ -4135,7 +4207,7 @@ impl LocalMacros {
         if self.names.is_empty() {
             return false;
         }
-        text.match_indices("use").any(|(at, _)| {
+        crate::lexer::match_indices_mm(text, "use").any(|(at, _)| {
             let Ok(i) = tokens.binary_search_by_key(&at, |token| token.1) else { return false };
             if tokens[i].2 != at + 3 {
                 return false;
@@ -4224,7 +4296,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         };
         let mut names: Vec<(&[u8], &[u8])> = vec![];
         let mut twice = false;
-        for (k, _) in text.match_indices("macro_rules!") {
+        for (k, _) in crate::lexer::match_indices_mm(text, "macro_rules!") {
             let rest = crate::cfg::trim_trivia(&text[k + "macro_rules!".len()..]);
             let a = text.len() - rest.len();
             let mut e = a;
@@ -5363,7 +5435,7 @@ pub fn expand_with(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm
 /// of the crate is expanded.
 pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {
     if !src.contains('$') || !src.contains("macro_rules")
-        || !src.match_indices("mod").any(|(offset, keyword)| {
+        || !crate::lexer::match_indices_mm(src, "mod").any(|(offset, keyword)| {
             crate::cfg::trim_trivia(&src[offset + keyword.len()..]).starts_with('$')
         })
     {
@@ -5567,7 +5639,7 @@ pub fn join_macro_rules_bang(src: &str) -> Option<String> {
     let b = src.as_bytes();
     // (the text's candidates first; the tokens, only when there is one, keep a string's or a comment's text as is)
     let mut cands: Vec<(usize, usize)> = vec![];
-    for (k, _) in src.match_indices("macro_rules") {
+    for (k, _) in crate::lexer::match_indices_mm(src, "macro_rules") {
         let a = k + "macro_rules".len();
         let e = src.len() - crate::cfg::trim_trivia(&src[a..]).len();
         if e > a && e < b.len() && b[e] == b'!' {
@@ -6136,7 +6208,7 @@ fn expand_joined(
                 Some(rules) => {
                     let args_start = toks[i + 2].2;
                     let arguments = &text[args_start..toks[ge].1];
-                    let ts = macro_arguments(arguments).map_err(|e| macro_argument_lex_error(&text, args_start, arguments, e))?;
+                    let ts = macro_arguments(arguments).map_err(|e| macro_lex_error(&text, args_start, arguments, e))?;
                     let mut args: Vec<TokenTree> = ts.into_iter().collect();
                     let mut found = None;
                     FRAG_FATAL.with(|c| c.set(None));
@@ -6159,6 +6231,14 @@ fn expand_joined(
                         if matched {
                             if let Some(usage) = &mut usage {
                                 usage.mark(rules, index);
+                            }
+                            if r.edition >= 2018 && arguments.contains("async") && !src.contains("async_trait_bounds")
+                                && let Some(lc) = async_bound_fragment(&r.pat, &binds)
+                            {
+                                let base = crate::parse::pos_at(&text, args_start, crate::parse::Pos { line: 1, col: 0 });
+                                let line = base.line as usize + lc.line - 1;
+                                let col = if lc.line == 1 { base.col as usize + lc.column } else { lc.column };
+                                return Err(format!("{line}:{}: `async` trait bounds are unstable (E0658)", col + 1));
                             }
                             if may_name_keyword_lifetime(arguments) {
                                 if let Some((lc, label)) = keyword_lifetime_fragment(&r.pat, &binds) {
@@ -6202,7 +6282,9 @@ fn expand_joined(
                             });
                             if !binds.is_empty() && let Some((span, input, msg)) = restricted_path(r, &binds) {
                                 let location = span_start(span).and_then(|at| {
-                                    if input { input_location(at) } else { template_location(at) }
+                                    if input {
+                                        input_location(at).or_else(|| LineIndex::new(&text).at(args_start + at))
+                                    } else { template_location(at) }
                                 });
                                 let (line, col) = location.unwrap_or_else(|| {
                                     let (l, c) = pos();
@@ -6234,6 +6316,15 @@ fn expand_joined(
                                     return Err(format!("{line}:{}: {msg}", col + 1));
                                 }
                             }
+                            if !r.external && let [Pt::Tok(TokenTree::Ident(kw))] = r.body.as_slice()
+                                && kw == "let" && in_items()
+                            {
+                                let (line, col) = span_start(kw.span()).and_then(template_location).unwrap_or_else(|| {
+                                    let (line, col) = pos();
+                                    (line as u32, col as u32)
+                                });
+                                return Err(format!("{line}:{}: macro expansion ignores keyword `let` in item context", col + 1));
+                            }
                             // A parenthesized invocation at the end of a block
                             // or directly after `=` must supply an expression.
                             // Check before wrapping the expansion in a block.
@@ -6246,7 +6337,7 @@ fn expand_joined(
                                     [] => Some((None, "macro expansion ends with an incomplete expression")),
                                     [Pt::Tok(TokenTree::Punct(p)), ..] if p.as_char() == ';' =>
                                         Some((Some(p.span()), "expected expression, found `;`")),
-                                    [Pt::Tok(TokenTree::Ident(name)), ..] if name == "struct" || name == "enum" || name == "let" =>
+                                    [Pt::Tok(TokenTree::Ident(name)), ..] if name == "struct" || name == "enum" || name == "let" || name == "extern" =>
                                         Some((Some(name.span()), "expected expression, found keyword")),
                                     [.., Pt::Tok(TokenTree::Punct(p))] if p.as_char() == ';'
                                         && memchr::memmem::find(text.as_bytes(), b"semicolon_in_expressions_from_macros").is_none() && memchr::memmem::find(text.as_bytes(), b"allow(future_incompatible").is_none() =>
@@ -6287,7 +6378,7 @@ fn expand_joined(
                         }
                         if let Some(kind) = FRAG_FATAL.with(|c| c.get()) {
                             let (line, col) = pos();
-                            return Err(bad_type_fragment(line, col, tk(i), kind));
+                            return Err(bad_fragment_error(line, col, tk(i), kind));
                         }
                     }
                     found
@@ -6313,7 +6404,7 @@ fn expand_joined(
             let Some(body) = body else {
                 // (rustc's "no rules expected `!`", at the furthest token a rule's leading literal tokens reach: the
                 // `//!` a `(#[$m:meta])` rule cannot take)
-                if let Some(e) = no_rules_expected(&text, toks[i + 2].2, toks[ge].1, rules.map(|rules| rules.as_ref())) {
+                if let Some(e) = no_rules_expected(&text, toks[i + 2].2, toks[ge].1, rules.map(|rules| rules.as_ref()), origins.spans.as_ref()) {
                     return Err(e);
                 }
                 let (line, col) = pos();
@@ -7454,7 +7545,7 @@ fn find_calls(
                             }
                             if let Some(kind) = FRAG_FATAL.with(|c| c.get()) {
                                 let lc = name.span().start();
-                                return Err(bad_type_fragment(lc.line, lc.column, name.to_string().as_bytes(), kind));
+                                return Err(bad_fragment_error(lc.line, lc.column, name.to_string().as_bytes(), kind));
                             }
                         }
                         if !done {
@@ -7573,7 +7664,7 @@ fn may_reference_pin_module(src: &str) -> bool {
     if !src.contains("pin") {
         return false;
     }
-    src.match_indices("pin").any(|(at, _)| {
+    crate::lexer::match_indices_mm(src, "pin").any(|(at, _)| {
         let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
         (at == 0 || !word(src.as_bytes()[at - 1]))
             && crate::cfg::trim_trivia(&src[at + 3..]).starts_with("::")
@@ -7591,7 +7682,7 @@ fn may_import_std_macro_alias(src: &str) -> bool {
     }
     let s = src.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    src.match_indices("use").any(|(at, _)| {
+    crate::lexer::match_indices_mm(src, "use").any(|(at, _)| {
         if at > 0 && word(s[at - 1]) || s.get(at + 3).is_some_and(|&c| word(c)) {
             return false;
         }
@@ -7610,7 +7701,7 @@ fn may_import_std_macro_alias(src: &str) -> bool {
 }
 
 fn may_import_as_stringify(src: &str) -> bool {
-    src.match_indices("stringify").any(|(at, name)| {
+    crate::lexer::match_indices_mm(src, "stringify").any(|(at, name)| {
         // An imported name ends its use item or a branch of its use tree. Most occurrences are calls.
         crate::cfg::trim_trivia(&src[at + name.len()..]).starts_with([';', ',', '}'])
     })
@@ -7761,7 +7852,7 @@ pub fn may_use_env(src: &str) -> bool {
         return false;
     }
     let b = src.as_bytes();
-    src.match_indices("env").any(|(k, _)| {
+    crate::lexer::match_indices_mm(src, "env").any(|(k, _)| {
         let mut j = k + 3;
         loop {
             while j < b.len() && b[j].is_ascii_whitespace() {

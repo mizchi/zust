@@ -747,7 +747,7 @@ pub(crate) fn may_have_test_attr(src: &str) -> bool {
             return bytes.get(skip_trivia(bytes, start + 4)) == Some(&b']');
         }
         bytes[start..].starts_with(b"cfg_attr")
-            && *nested.get_or_insert_with(|| src.match_indices("test").any(|(i, _)| {
+            && *nested.get_or_insert_with(|| crate::lexer::match_indices_mm(src, "test").any(|(i, _)| {
                 matches!(bytes.get(skip_trivia(bytes, i + 4)), Some(b',' | b')'))
                     && !src[..i].trim_end_matches([' ', '\t', '\r']).ends_with('(')
             }))
@@ -788,7 +788,7 @@ pub(crate) fn strip_extern_crates(src: &str, c: &CfgSet, externs: &mut Vec<(usiz
 
 fn has_extern_crate(src: &str) -> bool {
     let bytes = src.as_bytes();
-    src.contains("crate") && src.contains("extern") && src.match_indices("extern").any(|(at, _)| {
+    src.contains("crate") && src.contains("extern") && crate::lexer::match_indices_mm(src, "extern").any(|(at, _)| {
         let end = at + "extern".len();
         let next = skip_trivia(bytes, end);
         next > end && bytes[next..].starts_with(b"crate")
@@ -799,7 +799,7 @@ fn has_extern_crate(src: &str) -> bool {
 fn may_configure(src: &str) -> bool {
     let b = src.as_bytes();
     let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    src.match_indices("cfg").any(|(i, _)| {
+    crate::lexer::match_indices_mm(src, "cfg").any(|(i, _)| {
         if i > 0 && id(b[i - 1]) {
             return false;
         }
@@ -2078,7 +2078,7 @@ fn gated_cfg(p: &str, src: &str) -> Option<(usize, String)> {
     let toks = crate::lexer::tokenize(b);
     let tk = |k: usize| &p[toks[k].1..toks[k].2];
     let enabled = |f: &str| {
-        src.match_indices("#![feature(").any(|(k, _)| src[k + 11..].split(')').next().is_some_and(|l| l.split(',').any(|x| x.trim() == f)))
+        crate::lexer::match_indices_mm(src, "#![feature(").any(|(k, _)| src[k + 11..].split(')').next().is_some_and(|l| l.split(',').any(|x| x.trim() == f)))
     };
     for k in 0..toks.len() {
         if toks[k].0 != 0 || (k > 0 && tk(k - 1) == "=") {
