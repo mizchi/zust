@@ -25,7 +25,7 @@ enum Pt {
     Tok(TokenTree),
     Group(Delimiter, Vec<Pt>, proc_macro2::Span),
     Var(String, String, proc_macro2::Span),
-    Rep(Vec<Pt>, Option<TokenTree>, char),
+    Rep(Vec<Pt>, Option<TokenTree>, char, proc_macro2::Span),
 }
 
 #[derive(Clone, Debug)]
@@ -429,7 +429,7 @@ pub fn macro_def_err_with_lints(src: &str, misuse_denied: impl Fn(usize) -> bool
             if sym(j, b';') {
                 j += 1;
             } else if j < c {
-                return None;
+                return err(j, "expected `;` between macro rules");
             }
         }
         i = c + 1;
@@ -599,7 +599,7 @@ fn parse_pt(ts: TokenStream, is_pat: bool) -> Vec<Pt> {
                         }
                         op = '*';
                     }
-                    out.push(Pt::Rep(inner, sep, op));
+                    out.push(Pt::Rep(inner, sep, op, toks[i].span()));
                     i = j;
                 }
                 _ => {
@@ -743,7 +743,7 @@ fn next_lit(pat: &[Pt], k: usize, follow: Option<&Stop>) -> Option<Stop> {
         Some(Pt::Group(d, _, _)) if *d != Delimiter::None => {
             Some(Stop { t: TokenTree::Group(proc_macro2::Group::new(*d, TokenStream::new())), op: [' '; 3], len: 0 })
         }
-        Some(Pt::Rep(_, Some(s), _)) => Some(Stop::of_sep(s)),
+        Some(Pt::Rep(_, Some(s), _, _)) => Some(Stop::of_sep(s)),
         Some(_) => None,
         None => follow.cloned(),
     }
@@ -1291,7 +1291,7 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_m
     fn fragment<'a>(pat: &'a [Pt], name: &str) -> Option<&'a str> {
         pat.iter().find_map(|part| match part {
             Pt::Var(n, kind, _) if n == name => Some(kind.as_str()),
-            Pt::Group(_, ps, _) | Pt::Rep(ps, _, _) => fragment(ps, name),
+            Pt::Group(_, ps, _) | Pt::Rep(ps, _, _, _) => fragment(ps, name),
             _ => None,
         })
     }
@@ -1927,7 +1927,7 @@ fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind
                 binds.insert(name.clone(), Bind::One(toks[i..i + n].to_vec(), wrap, kind == "ty", origin));
                 i += n;
             }
-            Pt::Rep(inner, sep, op) => {
+            Pt::Rep(inner, sep, op, _) => {
                 let stop = next_lit(pat, k + 1, follow);
                 let sep_stop = sep.as_ref().map(Stop::of_sep);
                 let start = i;
@@ -2042,7 +2042,7 @@ fn collect_vars(p: &[Pt], out: &mut Vec<String>) {
     for x in p {
         match x {
             Pt::Var(n, _, _) => out.push(n.clone()),
-            Pt::Group(_, i, _) | Pt::Rep(i, _, _) => collect_vars(i, out),
+            Pt::Group(_, i, _) | Pt::Rep(i, _, _, _) => collect_vars(i, out),
             Pt::Tok(_) => {}
         }
     }
@@ -2395,7 +2395,7 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
                     body_lets(inner, out, arms, kept, functions);
                 }
             }
-            Pt::Group(_, inner, _) | Pt::Rep(inner, _, _) => body_lets(inner, out, arms, kept, functions),
+            Pt::Group(_, inner, _) | Pt::Rep(inner, _, _, _) => body_lets(inner, out, arms, kept, functions),
             _ => {}
         }
         i += 1;
@@ -2413,7 +2413,7 @@ fn init_calls(stmt: &[Pt], name: &str) -> bool {
                     && !(k > 0 && matches!(&tokens[k - 1], Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '.'))
                     && !path_segment(tokens, k)
             }
-            Pt::Group(_, inner, _) | Pt::Rep(inner, _, _) => calls(inner, name),
+            Pt::Group(_, inner, _) | Pt::Rep(inner, _, _, _) => calls(inner, name),
             _ => false,
         })
     }
@@ -2437,7 +2437,7 @@ fn kept_calls(body: &[Pt], template: &TemplateLocals, out: &mut Vec<usize>) {
     fn defines_fn(body: &[Pt], name: &str) -> bool {
         body.iter().enumerate().any(|(k, t)| match t {
             Pt::Tok(TokenTree::Ident(f)) if f == "fn" => matches!(body.get(k + 1), Some(Pt::Tok(TokenTree::Ident(n))) if *n == name),
-            Pt::Rep(inner, _, _) => defines_fn(inner, name),
+            Pt::Rep(inner, _, _, _) => defines_fn(inner, name),
             _ => false,
         })
     }
@@ -2459,7 +2459,7 @@ fn kept_calls(body: &[Pt], template: &TemplateLocals, out: &mut Vec<usize>) {
                 {
                     out.push(t as *const Pt as usize);
                 }
-                Pt::Group(_, inner, _) | Pt::Rep(inner, _, _) => calls(inner, name, out),
+                Pt::Group(_, inner, _) | Pt::Rep(inner, _, _, _) => calls(inner, name, out),
                 _ => {}
             }
         }
@@ -2490,7 +2490,7 @@ fn kept_calls(body: &[Pt], template: &TemplateLocals, out: &mut Vec<usize>) {
                     walk(inner, scopes, names, functions, out);
                     scopes.pop();
                 }
-                Pt::Rep(inner, _, _) => walk(inner, scopes, locals, functions, out),
+                Pt::Rep(inner, _, _, _) => walk(inner, scopes, locals, functions, out),
                 _ => {}
             }
         }
@@ -3191,7 +3191,7 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                     out.push(' ');
                 }
             },
-            Pt::Rep(inner, sep, op) => {
+            Pt::Rep(inner, sep, op, dollar) => {
                 let mut names = vec![];
                 collect_vars(inner, &mut names);
                 // (no variable of it bound here: a repetition of an inner `macro_rules!` that this body holds (a module
@@ -3210,14 +3210,19 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                     out.push(' ');
                     continue;
                 }
-                let n = names
-                    .iter()
-                    .filter_map(|v| match binds.get(v) {
-                        Some(Bind::Many(xs)) => Some(xs.len()),
-                        _ => None,
-                    })
-                    .max()
-                    .unwrap_or(0);
+                let mut counts = names.iter().filter_map(|v| match binds.get(v) {
+                    Some(Bind::Many(xs)) => Some((v, xs.len())),
+                    _ => None,
+                });
+                let n = if let Some((first, count)) = counts.next() {
+                    if let Some((other, different)) = counts.find(|&(_, n)| n != count) {
+                        let location = editions.as_deref().and_then(|e| e.locations.as_ref())
+                            .and_then(|loc| (loc.template)(span_start(*dollar)?));
+                        let (line, col) = location.unwrap_or((1, 0));
+                        return Err(format!("{line}:{}: meta-variable `{first}` repeats {count} times, but `{other}` repeats {different} times", col + 1));
+                    }
+                    count
+                } else { 0 };
                 let mark_metavariable = sep.is_some() || *op == '?' || !matches!(inner.as_slice(), [Pt::Var(..)]);
                 for k in 0..n {
                     if k > 0 {
@@ -3295,7 +3300,7 @@ fn first_tok(seq: &[Pt], i: usize) -> Ft {
 fn first_of(seq: &[Pt]) -> (Vec<Ft>, bool) {
     let mut out = vec![];
     for i in 0..seq.len() {
-        let Pt::Rep(inner, sep, op) = &seq[i] else {
+        let Pt::Rep(inner, sep, op, _) = &seq[i] else {
             out.push(first_tok(seq, i));
             return (out, false);
         };
@@ -3353,7 +3358,7 @@ fn check_follow<'a>(seq: &'a [Pt], follow: &[Ft], pat_with_or: bool) -> Result<(
                 last.clear();
                 empty = false;
             }
-            Pt::Rep(inner, sep, _) => {
+            Pt::Rep(inner, sep, _, _) => {
                 let mut mine = next.clone();
                 if let Some(s) = sep {
                     mine.push(Ft::Tok(s.to_string()));
@@ -3405,7 +3410,7 @@ fn bad_matcher<'a>(pat: &'a [Pt], seen: &mut Vec<&'a str>) -> bool {
             seen.push(n);
             false
         },
-        Pt::Rep(inner, None, _) if inner.iter().all(|p| matches!(p, Pt::Var(_, k, _) if k == "vis") || matches!(p, Pt::Rep(_, _, '*' | '?'))) => true,
+        Pt::Rep(inner, None, _, _) if inner.iter().all(|p| matches!(p, Pt::Var(_, k, _) if k == "vis") || matches!(p, Pt::Rep(_, _, '*' | '?', _))) => true,
         Pt::Group(_, inner, _) | Pt::Rep(inner, ..) => bad_matcher(inner, seen),
         _ => false,
     })
@@ -3425,7 +3430,7 @@ fn dollar_bracket(ts: TokenStream) -> bool {
 fn parse_rules(inner: &str, edition: u16, external: bool, mut lint_sites: Option<&mut Vec<Option<usize>>>) -> Result<Vec<Rule>, String> {
     let ts = TokenStream::from_str(inner).map_err(|e| format!("1:1: {e}"))?;
     let body: Vec<TokenTree> = ts.into_iter().collect();
-    let meta_concat = inner.contains("concat") && inner.contains("${");
+    let meta_expr = inner.contains("${") || inner.contains("$$");
     // (no rule, or one rustc rejects: noted, for the driver to read where it is)
     if body.is_empty() {
         BAD_DEF.with(|c| c.set(true));
@@ -3457,7 +3462,7 @@ fn parse_rules(inner: &str, edition: u16, external: bool, mut lint_sites: Option
             bad_follow(e);
         }
         // (`$[..]` in the body: macro_def_err places rustc's error)
-        if meta_concat || dollar_bracket(t.stream()) {
+        if meta_expr || dollar_bracket(t.stream()) {
             BAD_DEF.with(|c| c.set(true));
         }
         if let Some(sites) = &mut lint_sites {
@@ -3465,10 +3470,10 @@ fn parse_rules(inner: &str, edition: u16, external: bool, mut lint_sites: Option
         }
         rules.push(Rule { pat, body: parse_pt(t.stream(), false), lets: Default::default(), path_checks: Default::default(), edition, external, site: None });
         j += 4;
-        if let Some(TokenTree::Punct(p)) = body.get(j) {
-            if p.as_char() == ';' {
-                j += 1;
-            }
+        if matches!(body.get(j), Some(TokenTree::Punct(p)) if p.as_char() == ';') {
+            j += 1;
+        } else if j < body.len() {
+            BAD_DEF.with(|c| c.set(true));
         }
     }
     Ok(rules)
@@ -6145,6 +6150,33 @@ fn expand_joined(
                                     (l as u32, c as u32)
                                 });
                                 return Err(format!("{line}:{}: {msg}", col + 1));
+                            }
+                            // A parenthesized invocation at the end of a block
+                            // or directly after `=` must supply an expression.
+                            // Check before wrapping the expansion in a block.
+                            if !r.external && sym(ge, b')') && i > 0
+                                && (sym(i - 1, b'=') || i > 1 && sym(i - 2, b'=') && sym(i - 1, b'>')
+                                    || sym(ge + 1, b'}') && matches!(tk(i - 1), b"{" | b";" | b"}")
+                                    && depth[i] != 0 && !item_scope(b, &toks, &close, &depth, i))
+                            {
+                                let error = match r.body.as_slice() {
+                                    [] => Some((None, "macro expansion ends with an incomplete expression")),
+                                    [Pt::Tok(TokenTree::Punct(p)), ..] if p.as_char() == ';' =>
+                                        Some((Some(p.span()), "expected expression, found `;`")),
+                                    [Pt::Tok(TokenTree::Ident(name)), ..] if name == "struct" || name == "enum" || name == "let" =>
+                                        Some((Some(name.span()), "expected expression, found keyword")),
+                                    [.., Pt::Tok(TokenTree::Punct(p))] if p.as_char() == ';'
+                                        && !text.contains("semicolon_in_expressions_from_macros") && !text.contains("allow(future_incompatible") =>
+                                        Some((Some(p.span()), "trailing semicolon in macro used in expression position")),
+                                    _ => None,
+                                };
+                                if let Some((span, message)) = error {
+                                    let (line, col) = span.and_then(span_start).and_then(template_location).unwrap_or_else(|| {
+                                        let (line, col) = pos();
+                                        (line as u32, col as u32)
+                                    });
+                                    return Err(format!("{line}:{}: {message}", col + 1));
+                                }
                             }
                             transcribe_h(r, &binds, &mut body, editions.as_mut(), arguments.contains("__mh"), &rules_macro)?;
                             if let Some(editions) = editions {

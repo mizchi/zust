@@ -12974,3 +12974,26 @@ fn macro_definition_lints_check_unused_arms_and_preserve_nested_bindings() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn macro_expression_context_and_repetition_arity() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, expected) in [
+        ("macro_rules! m { () => { 1; } }\nfn main() { let _ = m!(); }", "trailing semicolon"),
+        ("macro_rules! m { () => {} }\nfn main() { m!() }", "incomplete expression"),
+        ("macro_rules! m { () => {} (x) => {} }\nfn main() {}", "between macro rules"),
+        ("macro_rules! m { ($($a:ident),* ; $($b:ident),*) => { $(let $a = $b;)* } }\nfn main() { m!(x,y;z); }", "repeats 2 times"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    for src in [
+        "macro_rules! m { () => { let _ = 1; } } fn main() { m!(); }",
+        "macro_rules! m { () => { struct S; } } fn main() { m!{} }",
+        "macro_rules! m { () => {} } fn main() { m!(); }",
+        "macro_rules! m { ($($a:ident),* ; $($b:literal),*) => { $(let $a = $b;)* } } fn main() { m!(x,y;1,2); }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

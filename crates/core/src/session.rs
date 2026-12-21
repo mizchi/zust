@@ -2150,7 +2150,8 @@ impl Session {
             // diagnostic with locations, as place_in_expansions does for later errors.
             if self.checking && self.ctx.deps.is_empty() && src0.contains("macro_rules")
                 && (error.contains("recursion limit reached while expanding") || error.contains("found metavariable")
-                    || error.contains("unexpected generic arguments in path"))
+                    || error.contains("unexpected generic arguments in path") || error.contains("trailing semicolon in macro") || error.contains("meta-variable `")
+                    || error.contains("expected expression, found"))
             {
                 let mut spans = crate::macro_spans::MacroSpans::new(self.edition()).with_locations();
                 if let Err(located) = with_prelude_with_spans(src0, &crates, &mut vec![], Some(&cfg), &mut FrontMemo::default(), Some(&mut spans))
@@ -2361,8 +2362,7 @@ impl Session {
             // (a `macro_rules!` definition rustc rejects as it reads it: no rule, a matcher outside delimiters, a rule cut
             // short; noted by the expansion, its place read from the text then)
             let bad_def = crate::macros::BAD_DEF.with(|c| c.replace(false));
-            if bad_def || memchr::memchr(b'$', src0.as_bytes()).is_some() && src0.contains("macro_rules")
-                && (src0.contains("meta_variable_misuse") || src0.contains("${") || src0.contains("$$"))
+            if bad_def || has_attrs && memchr::memchr(b'$', src0.as_bytes()).is_some() && src0.contains("meta_variable_misuse")
             {
                 if let Some(e) = crate::macros::macro_def_err_with_lints(src0, |at| {
                     has_attrs && written_syntax::level(src0, at, "meta_variable_misuse", "", 1)
