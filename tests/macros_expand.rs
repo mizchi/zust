@@ -108,3 +108,16 @@ fn path_fragments_keep_generic_arguments_until_their_context_is_known() {
         assert!(result.is_ok(), "{template}: {result:?}");
     }
 }
+
+#[test]
+fn absent_optional_path_fragments_do_not_validate_an_unwritten_attribute() {
+    let definition = "macro_rules! generate { ($($([$attr:ty])? $variant:ident),*) => { enum E { $($(#[$attr])? $variant),* } } }";
+    for input in ["", "First", "First, Second"] {
+        let source = format!("{definition} generate!({input});");
+        let result = zustc::macros::expand(&source);
+        assert!(result.is_ok(), "{source}: {result:?}");
+    }
+    let source = format!("{definition} generate!(First, [inline] Second);");
+    let error = zustc::macros::expand(&source).unwrap_err();
+    assert!(error.contains("expected identifier, found metavariable"), "{error}");
+}
