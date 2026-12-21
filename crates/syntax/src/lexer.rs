@@ -598,6 +598,9 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
                     let col = std::str::from_utf8(&s[s[..sp].iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1)..sp]).map_or(1, |l| l.chars().count() + 1);
                     return Err(format!("{}:{col}: expected item after attributes", st.line_at(sp)));
                 }
+                if s[sp..start].strip_prefix(b"default").is_some_and(|rest| rest.first().is_some_and(u8::is_ascii_whitespace)) {
+                    return Err(format!("{}:1: `default` is not followed by an item", st.line_at(sp)));
+                }
                 return Err(format!(
                     "{}:1: unterminated item in impl block",
                     st.line_at(start)

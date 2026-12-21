@@ -6639,6 +6639,14 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
         sm.impl_self_ty = Some(tysyn(self_ty, None)?);
         return Ok(());
     }
+    if matches!(self_path, PTy::Never) {
+        if tr.is_none() && matches!(self_ty, PTy::Never) {
+            sm.adt_err = Some("cannot define inherent `impl` for primitive types (E0390)".to_string());
+        }
+        sm.impl_self = Some("!".to_string());
+        sm.impl_self_ty = Some(tysyn(self_ty, None)?);
+        return Ok(());
+    }
     let PTy::Path(None, tp) = self_path else {
         return err("unsupported impl self type");
     };

@@ -3975,6 +3975,15 @@ impl Parser<'_> {
                     let pat = self.pat()?;
                     let guard = if self.eat_ident("if") { Some(self.expr(true)?) } else { None };
                     if let Err(error) = self.expect_punct("=>") {
+                        // In a guard a path followed by a brace can start a
+                        // struct literal. Report an invalid first field there.
+                        if guard.is_some() && self.is_open("{")
+                            && self.tok(1).is_some_and(|t| t.kind == TokKind::Ident && reserved_kw(&t.text, true))
+                            && matches!(guard.as_ref(), Some(Expr::Path(..) | Expr::Binary(..)))
+                        {
+                            self.i += 1;
+                            self.decl_ident()?;
+                        }
                         if self.peek_is(0, "}") || guard.is_some() && self.is_punct(",") {
                             let t = &self.toks[start];
                             return Err(format!("{}:{}: `match` arm with no body", t.line, t.col + 1));
@@ -4156,7 +4165,7 @@ impl Parser<'_> {
                         self.i += 1;
                         s
                     }
-                    _ => self.ident()?,
+                    _ => self.decl_ident()?,
                 };
                 if self.eat_punct(":") {
                     fs.push((field_name(n), self.expr(true)?));
@@ -5296,7 +5305,8 @@ impl Parser<'_> {
                 if self.is_punct("<") && self.punct_at(1, ">") {
                     self.i += 2;
                 }
-                let neg = self.eat_punct("!");
+                // `impl ! {}` implements methods on the never type.
+                let neg = !self.peek_is(1, "{") && !self.peek_ident(1, "where") && self.eat_punct("!");
                 // (`impl dyn Tr + 'a { .. }` / `impl X for dyn Tr + Send`: the self type takes bounds)
                 let first = if self.is_ident("dyn") { self.ty()? } else { self.ty_no_bounds()? };
                 let (tr, self_ty) = if self.eat_ident("for") {
@@ -5317,6 +5327,9 @@ impl Parser<'_> {
                     };
                     (Some((neg, p)), ty)
                 } else {
+                    if !self.is_ident("where") && self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) {
+                        return Err(self.err_plain("missing `for` in a trait impl"));
+                    }
                     (None, first)
                 };
                 self.where_clause_inner(&mut g)?;

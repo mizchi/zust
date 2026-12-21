@@ -13551,3 +13551,21 @@ fn main() {}
 "#);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn expression_fragments_in_patterns_keep_input_spans_and_allow_guards() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    for (src, line, msg) in [
+        ("macro_rules! p { ($e:expr) => { if let $e = Some(1) {} } }\nfn main() { p!(Some(2)); }", 2, "arbitrary expressions"),
+        ("macro_rules! p { ($($e:expr),*) => { match 3 { $($e => {},)* _ => {} } } }\nfn main() { p!(1,\n 2 + 3); }", 3, "arbitrary expressions"),
+        ("fn main() { match 1 { x if x == 1 {\nself.f();\n} } }", 2, "expected identifier"),
+        ("struct S;\nimpl S {\ndefault do\n} fn main() {}", 3, "not followed by an item"),
+        ("impl ! {}\nimpl Tr S {} fn main() {}", 2, "missing `for`"),
+        ("impl ! {} fn main() {}", 1, "E0390"),
+    ] {
+        let errors = check(src);
+        assert!(errors.iter().any(|e| e.line == line && e.msg.contains(msg)), "{src}: {errors:?}");
+    }
+    let errors = check("macro_rules! g { ($p:pat if $e:expr) => { match 2 { $p if $e => {}, _ => {} } } } fn main() { g!(x if x > 1); }");
+    assert!(errors.is_empty(), "{errors:?}");
+}
