@@ -2118,8 +2118,13 @@ impl Cx<'_> {
             return err(expr_start(left), m);
         }
         // (`a[0] += 1` of an Rc's / Arc's slice: its value is shared, rustc's E0594)
+        // (and `m[&k] += 1` of std's HashMap or BTreeMap, which have no IndexMut, as `m[&k] = v` (E0594))
         if let Expr::Index(b, _, _) = strip_paren(left) {
             if let Some(Ty::Struct(sid)) = self.peek(b).map(|t| self.strip_refs(t)) {
+                let map = self.std_struct_name(sid);
+                if matches!(map, "HashMap" | "BTreeMap") {
+                    return err(expr_start(left), format!("cannot assign to data in an index of `{map}` (E0594)"));
+                }
                 if self.prog.is_prelude_rc(self.prog.base_of(sid)) {
                     let n = &self.prog.structs[self.prog.base_of(sid) as usize].name;
                     return err(expr_start(left), format!("cannot assign to data in an `{n}` (E0594)"));
@@ -5562,6 +5567,44 @@ impl Cx<'_> {
                             continue;
                         }
                         let (copy, refs) = self.bk_ty(lt);
+                        // (a local collection of std's, or an array, of a Copy type that holds references, read only by
+                        // value at an index (`(0..v.len()).map(|i| v[i])` with `v: Vec<&'a str>`), or of a type that
+                        // holds references, cloned there by Clone (`v[i].clone()` of a `Vec<T>` with `T: Clone`): the
+                        // copies hold what the local holds, not the loan (Bk::confined_as)). Clone's `Self` is the
+                        // element's type, which the receiver's borrow is not in
+                        let element = match lt {
+                            _ if !(fs.is_empty() && refs && !mutable) => None,
+                            Ty::Array(element, _) => Some(*element),
+                            Ty::Struct(collection) => self.prog.std_collection_output(collection),
+                            _ => None,
+                        };
+                        if element.is_some_and(|element| self.bk_ty(element).1) {
+                            let own_clone = |element: Ty| match self.strip_refs(element) {
+                                Ty::Struct(sid) => self.prog.self_method(sid, "clone").is_some_and(|id| {
+                                    let sig = &self.prog.sigs[id as usize];
+                                    sig.impl_trait.is_none() && sig.trait_of.is_none()
+                                }),
+                                _ => false,
+                            };
+                            // (and the local's own calls whose value holds no reference, `v.len()`, whose borrow of it
+                            // ends there)
+                            let cloned = |call: &Expr| match call {
+                                Expr::MethodCall(x, m, g, a, _) if matches!(strip_paren(x), Expr::Path(..)) => {
+                                    self.peek(call).is_some_and(|t| !borrowck::has_refs(self.prog, t, 0))
+                                        && a.iter().all(|y| self.peek(y).is_some_and(|t| !borrowck::has_refs(self.prog, t, 0)))
+                                        && g.is_empty() && self.prog.user_trait_methods(m).is_empty()
+                                }
+                                Expr::MethodCall(_, m, g, a, _) => m == "clone" && g.is_empty() && a.is_empty()
+                                    && element.is_some_and(|element| self.peek(call) == Some(element) && !own_clone(element))
+                                    && self.prog.user_trait_methods("clone").is_empty(),
+                                _ => false,
+                            };
+                            if crate::ast_closure::index_copy_uses_only(c, &name, &cloned) {
+                                self.bk.confined.insert(ln, sid);
+                                self.bk.confined_as.insert(ln, local);
+                                continue;
+                            }
+                        }
                         if (refs || mutable && matches!(lt, Ty::Struct(_)))
                             && crate::ast_closure::capture_uses_only(c, &name, &fs, false, &|call, mode| match mode {
                             crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt)

@@ -16703,6 +16703,8 @@ impl Cx<'_> {
                 None => self.peek(e).filter(|t| matches!(t, Ty::Ref(..))),
             },
             // (an element of a slice or an array of them, `xs[0]` of `xs: &[T]`; not a range's part of it)
+            // (or of std's Vec or VecDeque of them, `v[0]` of `v: Vec<T>`, and a value of std's HashMap or BTreeMap, `m[k]`
+            // of `m: &HashMap<K, V>`: their Index impls' Output)
             Expr::Index(b, k, _) if !matches!(&**k, Expr::Range(..)) => {
                 let mut g = self.gen_ty(b, depth + 1)?;
                 while let Ty::Ref(_, i) = g {
@@ -16710,6 +16712,7 @@ impl Cx<'_> {
                 }
                 match g {
                     Ty::Slice(t) | Ty::Array(t, _) => Some(*t),
+                    Ty::Struct(sid) => self.prog.std_collection_output(sid),
                     _ => None,
                 }
             }
@@ -16817,6 +16820,13 @@ impl Cx<'_> {
             }
             Expr::Match(scrutinee, arms) => self.gen_match_type(scrutinee, arms, depth + 1),
             Expr::MethodCall(r, m, generic_args, arguments, _) => {
+                // (the Index call that `m[k]` of std's BTreeMap is rewritten to, `*m.index(k)` of `m: &BTreeMap<K, V>`: a
+                // reference to its value as written, as the Index arm's)
+                if matches!(m.as_str(), "index" | "index_mut") && generic_args.is_empty() && arguments.len() == 1
+                    && let Some(Ty::Struct(sid)) = self.gen_ty(r, depth + 1).map(|t| self.strip_refs(t))
+                {
+                    return self.prog.std_collection_output(sid).map(|v| Ty::Ref(m == "index_mut", intern(v)));
+                }
                 // (`i.next().unwrap()` / `.expect(..)` of an iterator of a type parameter: its item as written, `I::Item`)
                 if matches!((m.as_str(), arguments.len()), ("unwrap" | "unwrap_or_default" | "unwrap_unchecked", 0) | ("expect" | "unwrap_or" | "unwrap_or_else", 1)) && generic_args.is_empty()
                     && let Some(iterator) = self.item_call(r)
@@ -16906,6 +16916,11 @@ impl Cx<'_> {
                 }
                 if !self.prog.has_param(ft) && !self.prog.mentions_assoc(ft) {
                     return Some(ft);
+                }
+                // (one of std's collections of them, `items: Vec<T>`: with the instance's arguments, so its index is
+                // one of them (the Index arm))
+                if sd.args.len() == base.generics.len() && matches!(ft, Ty::Struct(field) if self.prog.std_collection_output(field).is_some()) {
+                    return Some(self.prog.subst(ft, &sd.args));
                 }
                 let mut refs = vec![];
                 let mut b = ft;
@@ -17054,7 +17069,11 @@ impl Cx<'_> {
                 }
                 let d = format!("{t:?}");
                 if gens.iter().any(|g| d.contains(&format!("\"{}\"", g.0))) {
-                    return None;
+                    // (a std collection of them, `Vec<T>`, as the inference's gen_ann)
+                    return match t {
+                        crate::parse::Ty::Path(None, p) if p.segs.last().is_some_and(|segment| !segment.args.is_empty()) => self.prog.written_collection_ann(t, gens),
+                        _ => None,
+                    };
                 }
                 self.parse_ty(t).ok()
             }

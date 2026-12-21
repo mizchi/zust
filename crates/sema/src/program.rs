@@ -2605,6 +2605,32 @@ pub const CLOSURE_INPUT: u8 = 0x3f;
 pub const REF_TO_ORIGIN: u8 = 0x40;
 pub const ITEM_OF_PARAM: u8 = 0x80;
 
+impl Program {
+    /// A `let`'s annotation that writes one of std's collections whose Index the generic body's gen_ty sees through
+    /// with a type parameter (`let v: Vec<T>`, `Vec<I::Item>`, `HashMap<K, V>`): the type as written, with the
+    /// parameters of generics
+    pub fn written_collection_ann(&self, t: &crate::parse::Ty, generics: &[(String, Vec<String>)]) -> Option<Ty> {
+        let syn = crate::ast_types::tysyn(t, None).ok()?;
+        let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
+        let ty @ Ty::Struct(sid) = self.resolve_g(&syn, &names).ok()? else { return None };
+        (self.std_collection_output(sid).is_some() && self.has_param(ty)).then_some(ty)
+    }
+
+    /// The Output of the Index of std's Vec, VecDeque, HashMap or BTreeMap instance sid: its element, or its value
+    pub fn std_collection_output(&self, sid: u32) -> Option<Ty> {
+        let base = self.base_of(sid);
+        if !self.struct_item.get(base as usize).is_some_and(|&item| item >= self.prelude_from) {
+            return None;
+        }
+        let args = &self.structs[sid as usize].args;
+        match self.structs[base as usize].name.as_str() {
+            "Vec" | "VecDeque" => args.first().copied(),
+            "HashMap" | "BTreeMap" => args.get(1).copied(),
+            _ => None,
+        }
+    }
+}
+
 /// The type a closure parameter's origin writes (CLOSURE_INPUT)
 pub fn closure_origin_ty((flags, parameter): (u8, u8)) -> Ty {
     let parameter = Ty::Param(parameter);
