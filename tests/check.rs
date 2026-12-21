@@ -14348,3 +14348,29 @@ fn invalid_expression_forms_and_storage_limits() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn syntax_checks_before_cfg_and_after_parameter_attributes() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("fn main(){ match 2 { 1...3 => {}, _ => {} } }", "range patterns"),
+        ("trait T { fn f(#[allow(unused)] i32); } fn main(){}", "parameter name"),
+        ("fn f(x: &dyn Fn<(), Output=()>){} fn main(){}", "Fn`-family"),
+        ("struct S {} const Z:S=S(1); fn main(){}", "tuple struct or tuple variant"),
+        ("#[cfg(false)] fn f(){let _ = static || {}; } fn main(){}", "coroutine syntax"),
+        ("fn main(){#[cfg(false)] { let _ = &&let Some(x) = Some(1); }}", "found `let`"),
+        ("#![deny(improper_ctypes)]\nunion U { x:u8 } extern \"C\" { static X: U; } fn main(){}", "not FFI-safe"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "fn main(){ match 2 { 1..=3 => {}, _ => {} } }",
+        "trait T { fn f(#[allow(unused)] x:i32); } fn main(){}",
+        "struct S(u8); const Z:S=S(1); fn main(){}",
+        "#![deny(improper_ctypes)]\n#[repr(C)] union U { x:u8 } extern \"C\" { static X: U; } fn main(){}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
