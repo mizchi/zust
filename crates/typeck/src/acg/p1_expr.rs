@@ -3279,6 +3279,9 @@ impl Cx<'_> {
                     // `ToString::to_string as fn(&u8) -> String`: its parameters, Self among them, from the pointer type,
                     // as a `let` of the type gives them)
                     Some(to)
+                } else if matches!(to, Ty::Ptr(..)) && matches!(strip_paren(x), Expr::Ref(_, inner) if self.fn_item(strip_paren(inner)).is_some()) {
+                    // A pointer cast supplies no expected fn pointer for a borrowed item.
+                    None
                 } else {
                     self.peek(x).or(match &**x {
                         Expr::Lit(l, _) if matches!(lit::lit(l), Some(Lit::Float(_))) => Some(Ty::F64),
