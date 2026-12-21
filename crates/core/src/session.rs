@@ -3948,7 +3948,7 @@ impl Session {
         // (`#![no_main]`: a binary crate without a `main` of Rust's, `fn main` not required)
         // (the crate's own leading inner attributes, of any length: not text in a literal, nor an item's, nor a workspace
         // dependency's on lines past the crate's own)
-        let no_main_attr = memchr::memmem::find(src.as_bytes(), b"no_main").is_some() && crate::cfg::leading_inner_attrs(&src).iter().any(|&(at, a)| {
+        let no_main_attr = memchr::memmem::find(src[..own_end].as_bytes(), b"no_main").is_some() && crate::cfg::leading_inner_attrs(&src).iter().any(|&(at, a)| {
             (own_lines == 0 || src[..at].matches('\n').count() < own_lines)
                 && crate::cfg::trim_trivia(a).strip_prefix("no_main").is_some_and(|a| crate::cfg::trim_trivia(a).is_empty())
         });
@@ -15189,6 +15189,18 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             if name == "derive" && !matches!(kw, "struct" | "enum" | "union") {
                 let line = it.line + text[..at].matches('\n').count();
                 return Some(format!("{line}:1: `derive` may only be applied to `struct`s, `enum`s and `union`s (E0774)"));
+            }
+            if name == "proc_macro_derive" && let Some((_, helpers)) = input.split_once("attributes")
+                && let Some((_, helpers)) = helpers.split_once('(')
+                && let Some((helpers, _)) = helpers.split_once(')')
+                && let Some(helper) = helpers.split(',').map(str::trim)
+                    .find(|h| !h.is_empty() && !unknown(h) && !matches!(*h, "default" | "rustfmt" | "clippy"))
+            {
+                let line = it.line + text[..at].matches('\n').count();
+                let offset = lint_source.split_inclusive('\n').take(line.saturating_sub(1)).map(str::len).sum();
+                if written_syntax::level(lint_source, offset, "ambiguous_derive_helpers", "", 1) {
+                    return Some(format!("{line}:1: there exists a built-in attribute with the same name `{helper}`"));
+                }
             }
             // (a proc macro: a fn of a `proc-macro` crate)
             if matches!(name, "proc_macro" | "proc_macro_derive" | "proc_macro_attribute") && !proc_macro_crate {

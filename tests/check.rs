@@ -12890,6 +12890,33 @@ fn main() {
 }
 
 #[test]
+fn written_declarations_report_the_invalid_member() {
+    for (src, line, expected) in [
+        ("extern \"C\" {\n    type Opaque;\n} fn main() {}", 2, "extern types are experimental"),
+        ("extern \"C\" {\n    type Alias = u8;\n} fn main() {}", 2, "incorrect `type`"),
+        ("trait T {\n    field: String,\n} fn main() {}", 2, "fields are not allowed"),
+        ("trait T {\n    const _: () = ();\n} fn main() {}", 2, "need a name"),
+        ("enum E { A,\n    _ = 1,\n} fn main() {}", 2, "unnamed enum"),
+        ("fn main() {\n    #[inline] struct S;\n}", 2, "cannot be used"),
+        ("fn main() {\n    foo::/* type args */(123, 456);\n}", 2, "expected"),
+        ("fn main() {\n    let _ = { name: () };\n}", 2, "struct literal body"),
+        ("#[deprecated(\n since = \"1\" note = \"n\")] fn f() {} fn main() {}", 2, "not separated"),
+        ("fn main() {\n    #[cfg(any())] f()\n    #[allow(unused)] let x = 1;\n}", 2, "expected `;`"),
+    ] {
+        let errors = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+        assert!(errors.iter().any(|d| d.line == line && d.msg.contains(expected)), "{src}\n{errors:?}");
+    }
+    for src in [
+        "const _: () = (); trait T { fn f(); } fn main() {}",
+        "macro_rules! sink { ($($x:tt)*) => {} } sink! { extern { type T; } #[cfg(any())] f() #[attr] } fn main() {}",
+        "#[deprecated(since = \"1\", note = \"n\")] fn f() {} fn main() {}",
+    ] {
+        let errors = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+        assert!(errors.is_empty(), "{src}\n{errors:?}");
+    }
+}
+
+#[test]
 fn written_syntax_reports_errors_before_expansion() {
     for (edition, src, expected) in [
         (2015, "#![deny(rust_2018_compatibility)]\nfn async() {}\nfn main() {}", "keyword in the 2018 edition"),

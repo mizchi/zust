@@ -4308,6 +4308,9 @@ impl Parser<'_> {
             }
             // (a `const` / `static` in a body (often from a macro): an immutable binding of its value)
             match it.kind {
+                ItemKind::Fn(_, None) if !macro_capture && !self.fragment => {
+                    return Err(format!("{}:{}: free function without a body", it.line, it.col + 1));
+                }
                 ItemKind::Const(n, t, Some(e)) => {
                     let p = if n == "_" { Pat::Wild } else { Pat::Ident(false, false, n, None) };
                     return Ok(Stmt::Let(p, t, Some(e), None, spos));
@@ -4368,6 +4371,17 @@ impl Parser<'_> {
         let mac_brace = matches!(&e, Expr::Macro(_, g, _) if g.starts_with('{'));
         if blocky || mac_brace || self.is_close() {
             return Ok(Stmt::Expr(e, false));
+        }
+        // At a missing semicolon, a leading `{ name: value, ... }` is a
+        // literal missing its path. Keep malformed statements like `x: T = v;`
+        // or `std:io::stdin();` at the colon instead.
+        if self.is_punct(":") && !self.is_punct("::") && self.i >= 2 && self.toks[self.i - 2].text == "{"
+            && self.toks[self.i - 1].kind == TokKind::Ident && !self.fragment
+            && self.toks[self.i + 1..].iter().find(|t| matches!(t.text.as_str(), "=" | ";" | "," | "}"))
+                .is_some_and(|t| matches!(t.text.as_str(), "," | "}"))
+        {
+            let start = &self.toks[self.i - 2];
+            return Err(format!("{}:{}: struct literal body without path", start.line, start.col + 1));
         }
         // (where expect_punct puts a missing `;`: right after the expression when the next token is on a later line)
         self.expect_punct(";")?;
