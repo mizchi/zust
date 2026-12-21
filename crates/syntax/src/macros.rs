@@ -233,7 +233,7 @@ pub fn macro_def_err(src: &str) -> Option<String> {
 pub fn macro_def_err_with_lints(src: &str, misuse_denied: impl Fn(usize) -> bool) -> Option<String> {
     let b = src.as_bytes();
     let toks = crate::lexer::tokenize(b);
-    let (close, _) = brackets(b, &toks);
+    let (close, _) = bracket_tables::<false>(b, &toks);
     let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && b[toks[k].1] == c;
     let open = |k: usize| (sym(k, b'(') || sym(k, b'[') || sym(k, b'{')) && close[k] != usize::MAX;
     let err = |k: usize, m: &str| {
@@ -478,7 +478,7 @@ pub fn unbound_err(expanded: &str, src: &str, name: &str, rep: bool) -> Option<S
     let mut k = at[0] - 1;
     if rep {
         // (the `$(` around it)
-        let (close, _) = brackets(b, &toks);
+        let (close, _) = bracket_tables::<false>(b, &toks);
         let o = (1..k).rev().find(|&j| toks[j - 1].0 == 1 && b[toks[j - 1].1] == b'$' && toks[j].0 == 1 && b[toks[j].1] == b'(' && close[j] > k)?;
         k = o - 1;
     }
@@ -1256,7 +1256,7 @@ pub(crate) fn blank_opaque_markers(text: &mut String) {
         return;
     }
     let toks = crate::lexer::tokenize(text.as_bytes());
-    let (close, _) = brackets(text.as_bytes(), &toks);
+    let (close, _) = bracket_tables::<false>(text.as_bytes(), &toks);
     let mut blank = vec![];
     for k in 1..toks.len() {
         let (kind, start, end) = toks[k];
@@ -3608,11 +3608,17 @@ pub(crate) fn brackets_of(s: &[u8], toks: &[(u8, usize, usize)]) -> (Vec<usize>,
 }
 
 fn brackets(s: &[u8], toks: &[(u8, usize, usize)]) -> (Vec<usize>, Vec<u32>) {
+    bracket_tables::<true>(s, toks)
+}
+
+// Checks of individual macro arguments and definitions only need the
+// delimiter pairs. Avoid allocating and filling a depth table for them.
+fn bracket_tables<const DEPTH: bool>(s: &[u8], toks: &[(u8, usize, usize)]) -> (Vec<usize>, Vec<u32>) {
     let mut close = vec![usize::MAX; toks.len()];
-    let mut depth = vec![0u32; toks.len()];
+    let mut depth = if DEPTH { vec![0u32; toks.len()] } else { vec![] };
     let mut st: Vec<usize> = vec![];
     for (k, t) in toks.iter().enumerate() {
-        depth[k] = st.len() as u32;
+        if DEPTH { depth[k] = st.len() as u32; }
         if t.0 != 1 {
             continue;
         }
@@ -3622,7 +3628,7 @@ fn brackets(s: &[u8], toks: &[(u8, usize, usize)]) -> (Vec<usize>, Vec<u32>) {
                 if let Some(o) = st.pop() {
                     close[o] = k;
                 }
-                depth[k] = st.len() as u32;
+                if DEPTH { depth[k] = st.len() as u32; }
             }
             _ => {}
         }
@@ -3722,7 +3728,7 @@ pub const DEP_MACROS_MARKER: &str = "\n// __zustc_dep_macros__\n";
 
 /// How deep macro expansion may go: the crate's `#![recursion_limit = "N"]`, else rustc's default, 128
 pub fn recursion_limit(src: &str) -> usize {
-    if !src.contains("recursion_limit") {
+    if memchr::memmem::find(src.as_bytes(), b"recursion_limit").is_none() {
         return 128;
     }
     // (by tokens, so a comment or a string that spells the attribute changes nothing)
@@ -3751,12 +3757,12 @@ pub fn expand(src: &str) -> Result<Option<String>, String> {
 /// expands to items, is not the `cfg_if!` that getrandom imports from cfg-if)
 pub fn macro_defs(src: &str) -> String {
     let mut out = String::new();
-    if !src.contains("macro_rules!") {
+    if memchr::memmem::find(src.as_bytes(), b"macro_rules!").is_none() {
         return out;
     }
     let b = src.as_bytes();
     let toks = crate::lexer::tokenize(b);
-    let (close, _) = brackets(b, &toks);
+    let (close, _) = bracket_tables::<false>(b, &toks);
     let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
     let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && b[toks[k].1] == c;
     let mut i = 0;
@@ -4007,7 +4013,7 @@ fn calls_only(body: &str) -> bool {
         if !(k + 2 < n && toks[k].0 == 0 && sym(k + 1, b'!') && (sym(k + 2, b'(') || sym(k + 2, b'[') || sym(k + 2, b'{'))) {
             return false;
         }
-        let close: &Vec<usize> = close.get_or_insert_with(|| brackets(b, &toks).0);
+        let close: &Vec<usize> = close.get_or_insert_with(|| bracket_tables::<false>(b, &toks).0);
         let e = close[k + 2];
         if e == usize::MAX {
             return false;
@@ -5254,7 +5260,7 @@ pub fn exported_macro_aliases(source: &str, crate_module: &str, definitions: &st
         return Vec::new();
     }
     let tokens = crate::lexer::tokenize(definitions.as_bytes());
-    let (close, _) = brackets(definitions.as_bytes(), &tokens);
+    let (close, _) = bracket_tables::<false>(definitions.as_bytes(), &tokens);
     let mut names = Vec::new();
     let mut i = 0;
     while i + 3 < tokens.len() && close[i + 3] != usize::MAX {
@@ -5266,7 +5272,7 @@ pub fn exported_macro_aliases(source: &str, crate_module: &str, definitions: &st
         return aliases;
     }
     let tokens = crate::lexer::tokenize(source.as_bytes());
-    let (close, _) = brackets(source.as_bytes(), &tokens);
+    let (close, _) = bracket_tables::<false>(source.as_bytes(), &tokens);
     let scope = MacroAliases::new(source, &tokens, &close, Some(crate_module), MacroSources::Exported {
         names: &names, dependencies: None, public_only: true, local: None,
     });
@@ -5435,7 +5441,7 @@ pub fn expand_with(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm
 /// metavariable. Module loading needs the concrete declaration before the rest
 /// of the crate is expanded.
 pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {
-    if !src.contains('$') || !src.contains("macro_rules")
+    if !src.contains('$') || memchr::memmem::find(src.as_bytes(), b"macro_rules").is_none()
         || !crate::lexer::match_indices_mm(src, "mod").any(|(offset, keyword)| {
             crate::cfg::trim_trivia(&src[offset + keyword.len()..]).starts_with('$')
         })
@@ -5610,9 +5616,9 @@ fn expand_with_alias_hint(
     resolve_columns: bool, spans: Option<&mut MacroSpans>, generated_exports: Option<&mut String>,
 ) -> Result<(Option<String>, bool), String> {
     // (one scan, as before, for a source with no macro at all)
-    if pms.is_empty() && !src.contains("macro_rules") && !may_use_pin_module(src)
+    if pms.is_empty() && memchr::memmem::find(src.as_bytes(), b"macro_rules").is_none() && !may_use_pin_module(src)
         && cfg.is_none_or(|cfg| cfg.source_files.is_none() && cfg.source_lines.is_empty()
-            && (cfg.crate_name.is_none() || !src.contains("module_path")))
+            && (cfg.crate_name.is_none() || memchr::memmem::find(src.as_bytes(), b"module_path").is_none()))
     {
         return Ok((None, true));
     }
@@ -5842,7 +5848,7 @@ fn expand_joined(
     if memchr::memmem::find(text.as_bytes(), b"macro_use").is_some() {
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
-        let (close, _) = brackets(b, &toks);
+        let (close, _) = bracket_tables::<false>(b, &toks);
         let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
         let mut spans: Vec<(usize, usize)> = vec![];
         for k in 0..toks.len().saturating_sub(4) {
@@ -6768,7 +6774,7 @@ pub fn exported_builtin_macros(source: &str, crate_name: &str) -> Vec<(Vec<Strin
     }
     let bytes = source.as_bytes();
     let tokens = crate::lexer::tokenize(bytes);
-    let (close, _) = brackets(bytes, &tokens);
+    let (close, _) = bracket_tables::<false>(bytes, &tokens);
     let token = |i: usize| tokens.get(i).map_or("", |&(_, a, b)| &source[a..b]);
     let mut exported = Vec::new();
     let mut modules = vec![crate_name.to_owned()];
@@ -7352,7 +7358,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
             Vec::new()
         };
         let aliases = (!tokens.is_empty()).then(|| {
-            let (close, _) = brackets(text.as_bytes(), &tokens);
+            let (close, _) = bracket_tables::<false>(text.as_bytes(), &tokens);
             MacroAliases::new(&text, &tokens, &close, None, MacroSources::Exported {
                 names: &exported, dependencies: None, public_only: false,
                 local: Some(LocalMacroSources { macros: &local_macros, edits: &origins.edits }),
@@ -7730,7 +7736,7 @@ fn standard_code_alias_offsets(text: &str) -> Vec<usize> {
         return Vec::new();
     }
     let toks = crate::lexer::tokenize(text.as_bytes());
-    let (close, _) = brackets(text.as_bytes(), &toks);
+    let (close, _) = bracket_tables::<false>(text.as_bytes(), &toks);
     let aliases = standard_aliases_for_definitions(text, &toks, &close, None);
     let tk = |k: usize| toks.get(k).map_or("", |&(_, a, e)| &text[a..e]);
     toks.iter().enumerate().filter_map(|(i, &(_, start, _))| {
@@ -7750,7 +7756,7 @@ pub fn may_use_pin_module(src: &str) -> bool {
 }
 
 fn may_reference_pin_module(src: &str) -> bool {
-    if !src.contains("pin") {
+    if memchr::memmem::find(src.as_bytes(), b"pin").is_none() {
         return false;
     }
     crate::lexer::match_indices_mm(src, "pin").any(|(at, _)| {
@@ -7766,7 +7772,7 @@ fn may_use_std_macro_alias(src: &str) -> bool {
 
 fn may_import_std_macro_alias(src: &str) -> bool {
     // Use the substring check to skip the occurrence iterator on sources without imports.
-    if !src.contains("use") {
+    if memchr::memmem::find(src.as_bytes(), b"use").is_none() {
         return false;
     }
     let s = src.as_bytes();
@@ -7842,7 +7848,7 @@ pub fn lower_std_macro_aliases_with_spans(
     }
     let s = src.as_bytes();
     let toks = crate::lexer::tokenize_shared(s);
-    let (close, _) = brackets(s, &toks);
+    let (close, _) = bracket_tables::<false>(s, &toks);
     let t = |k: usize| toks.get(k).map_or("", |&(_, a, b)| &src[a..b]);
     let id = |k: usize| toks.get(k).is_some_and(|x| x.0 == 0);
     let colons = |k: usize| k >= 2 && t(k - 2) == ":" && t(k - 1) == ":";
@@ -7897,18 +7903,18 @@ pub fn lower_std_macro_aliases_with_spans(
 /// Check for a direct `file!` call or an import that gives it another name.
 #[inline]
 pub fn may_use_file_macro(src: &str) -> bool {
-    src.contains("file") && contains_macro_token(src, "file")
+    memchr::memmem::find(src.as_bytes(), b"file").is_some() && contains_macro_token(src, "file")
 }
 
 /// Check for a direct `line!` call or an import that gives it another name.
 #[inline]
 pub fn may_use_line_macro(src: &str) -> bool {
-    src.contains("line") && contains_macro_token(src, "line")
+    memchr::memmem::find(src.as_bytes(), b"line").is_some() && contains_macro_token(src, "line")
 }
 
 /// An explicit crate name overrides the standalone source file's stem.
 pub fn crate_name_attribute(src: &str) -> Option<&str> {
-    if !src.contains("crate_name") {
+    if memchr::memmem::find(src.as_bytes(), b"crate_name").is_none() {
         return None;
     }
     crate::lexer::tokenize(src.as_bytes()).windows(7).find_map(|attr| {
@@ -7937,7 +7943,7 @@ fn contains_macro_token(src: &str, macro_name: &str) -> bool {
 /// Whether src may call `env!` / `option_env!` (also written `env !` or `env /* .. */ !`): the one look a file gets
 /// before expand_env
 pub fn may_use_env(src: &str) -> bool {
-    if !src.contains("env") {
+    if memchr::memmem::find(src.as_bytes(), b"env").is_none() {
         return false;
     }
     let b = src.as_bytes();
@@ -8142,7 +8148,7 @@ pub fn expand_includes_with(
     src: &str, dir: &std::path::Path, read: &dyn Fn(&std::path::Path) -> std::io::Result<Vec<u8>>, lines: &mut IncludeLines,
 ) -> Result<Option<String>, String> {
     // (one look at the source for all three macros)
-    if !src.contains("include") {
+    if memchr::memmem::find(src.as_bytes(), b"include").is_none() {
         return Ok(None);
     }
     let code = expand_include_code(src, dir, 0, read, lines)?;
