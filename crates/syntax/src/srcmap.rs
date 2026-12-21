@@ -1910,7 +1910,7 @@ mod missing_mod_tests {
     /// E0583: a `mod x;` with no file is reported at the declaration's line (tests/ui error-codes/E0583.rs)
     #[test]
     fn file_not_found_at_the_declaration() {
-        let dir = std::env::temp_dir().join(format!("srcmap_missing_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("srcmap_missing_mod_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("main.rs"), "// a comment\nfn main() {}\n\nmod nowhere;\n").unwrap();
