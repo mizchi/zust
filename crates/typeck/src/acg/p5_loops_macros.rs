@@ -3886,6 +3886,13 @@ impl Cx<'_> {
             }
             // (`Box::from(s)` of a `&[T]` into a `Box<[T]>`: a copy, `s.to_vec().into_boxed_slice()`)
             let to_slice = matches!(expected, Some(Ty::Box(Ty::Slice(_))));
+            // (of a Vec: its buffer, `v.into_boxed_slice()`, std's `From<Vec<T>> for Box<[T]>`)
+            let vec_arg = matches!(arg, Some(Ty::Struct(sid)) if self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec");
+            if !user_from && to_slice && vec_arg {
+                let sp = crate::parse::Span { start: p.pos, at: p.pos };
+                let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(cargs[0].clone()), "into_boxed_slice".into(), vec![], vec![], sp));
+                return self.expr(ne, expected).map(Some);
+            }
             if !user_from && (to_slice || matches!(arg, Some(Ty::Ref(_, Ty::Slice(_))))) && !matches!(arg, Some(Ty::Box(_) | Ty::Struct(_))) {
                 let sp = crate::parse::Span { start: p.pos, at: p.pos };
                 let v = Expr::MethodCall(Box::new(cargs[0].clone()), "to_vec".into(), vec![], vec![], sp);

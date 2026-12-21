@@ -2179,14 +2179,24 @@ impl Inf<'_> {
         if self.resolve(v).is_none() {
             let d = self.deref_expr(v);
             let r = self.find(d);
-            if matches!(self.shape[r as usize], Some(Shape::Adt(b, _, 1)) if self.is_vec(b)) {
-                let p = self.prog;
-                let mut impls: Vec<Ty> = p.index.get("Vec::write").into_iter().chain(p.overloads.get("Vec::write").into_iter().flatten())
+            // (and of a `Cursor::new(Vec::new())`: the one of std's impls of io::Write for a Cursor that fits it,
+            // `Cursor<Vec<u8>>`'s, not `Cursor<&mut Vec<u8>>`'s, `Cursor<&mut [u8]>`'s or `Cursor<Box<[u8]>>`'s)
+            let p = self.prog;
+            let owner = match self.shape[r as usize] {
+                Some(Shape::Adt(b, _, 1)) if self.is_vec(b) => Some("Vec::write"),
+                Some(Shape::Adt(b, _, 1)) if crate::prelude::unrenamed(&p.structs[b as usize].name) == "Cursor"
+                    && p.struct_item.get(b as usize).is_some_and(|&item| item >= p.std_items_from) => Some("Cursor::write"),
+                _ => None,
+            };
+            if let Some(owner) = owner {
+                let mut impls: Vec<Ty> = p.index.get(owner).into_iter().chain(p.overloads.get(owner).into_iter().flatten())
                     .filter(|&&c| p.sigs[c as usize].impl_trait.as_deref().is_some_and(|t| t.trim() == "Write"))
                     .filter_map(|&c| p.sigs[c as usize].self_ty)
+                    .filter(|&st| !p.has_param(st))
                     .collect();
                 impls.dedup();
-                if let [st] = impls[..] && !p.has_param(st) && self.fits(d, st, 0) {
+                impls.retain(|&st| self.fits(d, st, 0));
+                if let [st] = impls[..] {
                     let k = self.known(st);
                     self.unify(d, k);
                 }
@@ -8366,6 +8376,13 @@ impl Inf<'_> {
                     _ => {}
                 }
             }
+            // (std's PathBuf, whose AsRef<Path> / AsRef<OsStr> is its path, a str in the prelude, as the code generator's
+            // `as_path()`: `p.as_ref().as_os_str().len()` of a `P: AsRef<Path>` at a PathBuf)
+            if tf.is_empty() && !self.prog.user_traits.contains("AsRef") && self.prog.user_trait_methods("as_ref").is_empty()
+                && self.is_std_path_buf(rv)
+            {
+                return self.known(Ty::Ref(false, intern(Ty::Str)));
+            }
             let text = match self.resolve(rv) {
                 Some(Ty::Str) => true,
                 Some(Ty::Ref(_, t)) => matches!(Self::strip_refs_ty(*t), Ty::Str),
@@ -9694,7 +9711,9 @@ impl Inf<'_> {
     }
 
     fn join_result(&mut self, method: &str, elem: Option<Ty>) -> Option<u32> {
-        if method == "concat"
+        // (the concat of slices, and the join of slices by a separator, `[&[1u8][..], &[2]].join(&0)`: a Vec of their
+        // element, as the code generator's helpers give)
+        if matches!(method, "concat" | "join")
             && let Some(Ty::Ref(false, Ty::Slice(inner))) = elem
             && let Some(&vec) = self.prog.struct_index.get("Vec")
         {
@@ -9703,7 +9722,8 @@ impl Inf<'_> {
         }
         if let Some(element @ Ty::Struct(sid)) = elem && let Some(&vec) = self.prog.struct_index.get("Vec") {
             let base = self.prog.base_of(sid);
-            if method == "concat" && base == vec {
+            // (and of Vecs, the element's type: `vv.join(&0u8).as_slice()`)
+            if matches!(method, "concat" | "join") && base == vec {
                 return Some(self.known(element));
             }
             if method == "join" && self.prog.struct_index.get("Cow") == Some(&base)
