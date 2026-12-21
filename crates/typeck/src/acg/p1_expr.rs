@@ -3193,6 +3193,13 @@ impl Cx<'_> {
                     && matches!(strip_paren(value), Expr::Array(elements) if elements.is_empty())
                 {
                     Some(Ty::Ref(*mutable, intern(Ty::Array(elem, 0))))
+                } else if let Ty::Ptr(_, target) = to
+                    && !target.is_unsized() && !has_hole(self.prog, *target)
+                    && let Expr::MethodCall(receiver, name, generics, args, _) = strip_paren(x)
+                    && name == "cast" && generics.is_empty() && args.is_empty()
+                    && let Some(Ty::Ptr(mutable, _)) = self.peek(receiver)
+                {
+                    Some(Ty::Ptr(mutable, target))
                 } else if int_lit && matches!(to, Ty::Ptr(..)) {
                     // (`0 as *mut u8`: an address)
                     Some(Ty::Usize)
