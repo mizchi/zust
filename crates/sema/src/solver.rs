@@ -3133,6 +3133,15 @@ impl<'p> Solver<'p> {
                 v
             }
             Ty::Dyn(s) if self.prog.has_param(t) => {
+                // The receiver can already determine a callback type in
+                // a later call, e.g. Promise<E>::catch(&Callback<dyn FnMut(E)>).
+                if s.contains('(') && pv.iter().any(Option::is_some) {
+                    let args: Vec<_> = pv.iter().map(|v| v.and_then(|i| self.resolve(i))).collect();
+                    let concrete = self.prog.partial_subst(t, &args);
+                    if !self.prog.has_param(concrete) {
+                        return self.with(Shape::Known(concrete));
+                    }
+                }
                 let v = self.with(Shape::Known(t));
                 self.dyn_param_args(v, s, pv);
                 v
@@ -4539,9 +4548,12 @@ impl<'p> Solver<'p> {
         if matches!(name.as_str(), "Vec" | "BinaryHeap") && vars.len() == 1 {
             self.unify(item, vars[0]);
         } else if matches!(name.as_str(), "Option" | "Result") && !vars.is_empty() {
-            // `Option<Vec<T>>` / `Result<Vec<T>, E>`: 要素は Option<T> / Result<T, E>
+            // Option and Result wrap the element of the inner collection,
+            // including a boxed slice collected by a fallible iterator.
             let r0 = self.find(vars[0]);
             let inner = match self.shape[r0 as usize] {
+                Some(Shape::Bx(slice)) => self.slice_element_var(slice),
+                Some(Shape::Known(Ty::Box(Ty::Slice(element)))) => Some(self.known(**element)),
                 Some(Shape::Adt(ib, st, l)) if self.prog.structs[ib as usize].name == "Vec" => {
                     self.adt_vars_of(st, l).first().copied()
                 }

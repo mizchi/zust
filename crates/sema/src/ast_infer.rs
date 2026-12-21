@@ -4250,6 +4250,27 @@ impl Inf<'_> {
         }
     }
 
+    fn operator_rhs_adt(&mut self, r: u32) -> bool {
+        let root = self.find(r) as usize;
+        matches!(self.shape[root], Some(Shape::Adt(..) | Shape::Known(Ty::Struct(_))))
+    }
+
+    #[cold]
+    fn unique_primitive_operator(&mut self, op: &str, l: u32, r: u32) -> Option<(Ty, Ty, u32)> {
+        let root = self.find(l) as usize;
+        if self.shape[root].is_none() && !self.int_lit[root] && !self.float_lit[root] {
+            return None;
+        }
+        let mut found = None;
+        for &(lhs, rhs, operator, id) in &self.prog.primitive_binary_operators {
+            if operator == op && self.fits(l, lhs, 0) && self.fits(r, rhs, 0) {
+                if found.is_some() { return None }
+                found = Some((lhs, rhs, id));
+            }
+        }
+        found
+    }
+
     /// (binary's own, inlined into it: a call of its own cost every operator of every program 0.05% of the check)
     #[inline(always)]
     fn binary_vars(&mut self, op: &str, l: u32, r: u32) -> u32 {
@@ -4260,6 +4281,18 @@ impl Inf<'_> {
             }
             matches!(t, Some(Ty::Struct(_)))
         };
+        // A constructor such as C::new(2, 3) can already have a known
+        // nominal type while its integer arguments still need context.
+        if !self.prog.primitive_binary_operators.is_empty() && self.operator_rhs_adt(r)
+            && let Some((lhs, rhs, id)) = self.unique_primitive_operator(op, l, r)
+        {
+            let left = self.known(lhs);
+            let right = self.known(rhs);
+            self.unify(l, left);
+            self.unify(r, right);
+            let ret = self.prog.sigs[id as usize].ret;
+            return self.known(ret);
+        }
         let adt = is_adt(self, l) || is_adt(self, r);
         if adt && !self.prog.primitive_binary_operators.is_empty() && let Some(rhs) = self.resolve(r) {
             if let Some(lhs) = self.resolve(l) {
@@ -6198,6 +6231,19 @@ impl Inf<'_> {
     }
 
     fn call(&mut self, f: &Expr, args: &[Expr], expected: Option<u32>) -> u32 {
+        // Keep a standard numeric alias's concrete type argument when
+        // its constructor is written through std::num or core::num.
+        if let Expr::Path(None, path) = f
+            && let [root, module, owner, member] = path.segs.as_slice()
+            && matches!(root.name.as_str(), "std" | "core") && module.name == "num"
+            && root.args.is_empty() && module.args.is_empty()
+            && self.prog.aliases.contains_key(&owner.name)
+            && let Some(Ty::Struct(id)) = self.prog.path_self(path, self.env)
+            && self.prog.is_prelude_ty(Ty::Struct(id))
+        {
+            let path = Path { global: false, segs: vec![owner.clone(), member.clone()], ..path.clone() };
+            return self.call(&Expr::Path(None, path), args, expected);
+        }
         if let (Expr::Path(None, path), [argument]) = (f, args)
             && self.prog.std_to_owned_path(path)
         {
@@ -6810,6 +6856,20 @@ impl Inf<'_> {
         if let Expr::Path(Some(q), p) = f {
             if let [tseg, mseg] = p.segs.as_slice() {
                 let decl = self.prog.traits.get(&tseg.name).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(mseg.name.as_str())));
+                // In a closure inside an impl, a qualified call can supply
+                // the return type even if its argument is still unknown.
+                if tseg.args.is_empty() && mseg.args.is_empty()
+                    && let Some(owner @ Ty::Struct(sid)) = self.parse_ty(q)
+                    && !self.prog.has_param(owner)
+                    && let Some(id) = self.prog.method(sid, &mseg.name)
+                    && let sig = &self.prog.sigs[id as usize]
+                    && !sig.has_self && sig.self_ty == Some(owner) && sig.generics.is_empty()
+                    && sig.impl_trait.as_deref() == Some(tseg.name.as_str())
+                    && sig.params.len() == args.len()
+                {
+                    let arguments = args.iter().map(|a| self.expr(a)).collect();
+                    return self.apply(Some(id), arguments, 0);
+                }
                 if let (Some(d), false) = (decl, tseg.args.is_empty()) {
                     let sig = &self.prog.sigs[d as usize];
                     let mut sol: Vec<Option<Ty>> = vec![None; sig.generics.len()];
@@ -7000,7 +7060,9 @@ impl Inf<'_> {
                             .filter_map(|(index, variable)| variable.map(|variable| (index, variable))).collect();
                     } else {
                         self.pre_pv = written;
-                        if !owner.args.is_empty() {
+                        // A fixed alias such as NonZeroU128 supplies the impl
+                        // argument even without an explicit turbofish.
+                        if !owner.args.is_empty() || self.prog.aliases.get(&owner.name).is_some_and(|(params, _)| params.is_empty()) {
                             self.constrain_written_owner(id, p);
                         }
                     }

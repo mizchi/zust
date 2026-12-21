@@ -5046,6 +5046,23 @@ impl Cx<'_> {
                     if open.is_empty() {
                         continue;
                     }
+                    if matches!(t, Ty::Struct(s) if prog.is_closure(prog.base_of(s))) {
+                        let partial = pa.iter().map(|&arg| match arg {
+                            Ty::Param(k) => sol_own.get(k as usize).copied().flatten().unwrap_or(Ty::Param(crate::program::HOLE)),
+                            _ => prog.partial_subst(arg, &sol_own),
+                        }).collect::<Vec<_>>();
+                        let selected = prog.tdb.infer_bound_args(prog, t, tr, &partial);
+                        if let Some(selected) = selected {
+                            for &(k, u) in &open {
+                                let Some(&ut) = selected.get(k) else { continue };
+                                if prog.has_param(ut) || prog.holds_placeholder(ut, 0) { continue; }
+                                sol_own[u as usize] = Some(ut);
+                                targs_own[u as usize] = self.rg.fresh(prog, ut);
+                                inferred.push(u as usize);
+                            }
+                            continue;
+                        }
+                    }
                     let Some((c, isol)) = prog.tdb.select_by_self(prog, t, tr) else { continue };
                     let Some(ha) = c.args.as_ref().filter(|ha| ha.len() == pa.len()) else { continue };
                     let Some(isol) = isol.into_iter().collect::<Option<Vec<Ty>>>() else { continue };

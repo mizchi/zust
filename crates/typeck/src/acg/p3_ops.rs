@@ -871,7 +871,8 @@ impl Cx<'_> {
             return Ok(v);
         }
         if !assign && !self.prog.primitive_binary_operators.is_empty()
-            && let Some(lhs) = left_ty.filter(|ty| ty.is_int() || ty.is_float() || *ty == Ty::Bool)
+            && let Some(lhs) = left_ty.filter(|ty| ty.is_int() || ty.is_float() || *ty == Ty::Bool
+                || matches!(ty, Ty::Ref(false, t) if t.is_int() || t.is_float()))
             && let Some(rhs) = self.peek(right)
             && let Some(id) = self.prog.primitive_binary_operator(lhs, rhs, op)
         {
@@ -2021,9 +2022,6 @@ impl Cx<'_> {
     }
 
     pub(crate) fn eq_at(&mut self, a: Value, b: Value, t: Ty, span: Sp) -> R<Value> {
-        // (a type that holds itself through a slice or a reference (`enum Node { Branch(&'static [Node]) }`), with no `eq`
-        //  called on the way: its comparison, written out field by field, holds the same comparison again, without end.
-        //  An error at the `==`, not a stack overflow)
         struct Pop;
         impl Drop for Pop {
             fn drop(&mut self) {
@@ -2034,6 +2032,14 @@ impl Cx<'_> {
             let path = path.borrow();
             (path.contains(&t), path.len(), path.first().copied().unwrap_or(t))
         });
+        // Re-entering an aggregate through a slice would expand the same
+        // fields indefinitely. Both operands are addresses, so the existing
+        // monomorphized equality helper can call itself for the nested pair.
+        if again && t.is_agg() && self.prog.index.contains_key("__exr_eq") {
+            let r = Ty::Ref(false, intern(t));
+            let (v, _) = self.call_named("__exr_eq", vec![t], &[(a, r), (b, r)], span)?;
+            return Ok(v.unwrap());
+        }
         if again || depth >= EQ_DEPTH_LIMIT {
             let top = self.prog.tn(top);
             return err(span, if again {
@@ -2229,13 +2235,20 @@ impl Cx<'_> {
                     let next = self.b.create_block();
                     self.b.ins().brif(is_v, vb, &[], next, &[]);
                     self.b.switch_to_block(vb);
-                    let mut acc = self.b.ins().iconst(types::I8, 1);
-                    for (_, ft, off) in fields {
+                    // A later field may have a user-defined PartialEq.
+                    // Only evaluate it when every earlier field was equal.
+                    let mut fields = fields.into_iter().peekable();
+                    while let Some((_, ft, off)) = fields.next() {
                         let (x, y) = self.load_field(a, b, ft, off);
                         let c = self.agg_or_scalar_eq(x, y, ft, span)?;
-                        acc = self.b.ins().band(acc, c);
+                        if fields.peek().is_none() {
+                            self.b.ins().jump(done, &[c]);
+                            break;
+                        }
+                        let rest = self.b.create_block();
+                        self.b.ins().brif(c, rest, &[], done, &[zero]);
+                        self.b.switch_to_block(rest);
                     }
-                    self.b.ins().jump(done, &[acc]);
                     self.b.switch_to_block(next);
                 }
                 let z2 = self.b.ins().iconst(types::I8, 0);

@@ -64,7 +64,7 @@ impl Workers {
                     path: path.clone(), process: None, dylib: None, time,
                 })));
                 let backend = Backend::Worker { worker: worker.clone(), fallback: fallback.clone() };
-                Ok(Lib { name: name.into(), backend, macros: macros.clone(), via: vec![], named: true })
+                Ok(Lib { name: name.into(), backend, macros: macros.clone(), derive_helpers: vec![], via: vec![], named: true })
             }
         }
     }

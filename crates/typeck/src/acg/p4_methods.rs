@@ -2236,7 +2236,7 @@ impl Cx<'_> {
             ),
             "pow" | "wrapping_pow" | "checked_pow" | "saturating_pow" | "overflowing_pow" => {
                 // exponentiation by squaring (also keeps the overflow flag: of the multiplied result and of the square still to be used)
-                let checked = ((name != "pow" && name != "wrapping_pow") || (name == "pow" && self.overflow_checks)) && t.bits() < 128;
+                let checked = (name != "pow" && name != "wrapping_pow") || (name == "pow" && self.overflow_checks);
                 let e0 = arg(self, 0, Ty::U32)?;
                 let ofv = self.b.declare_var(types::I8);
                 let f0 = self.b.ins().iconst(types::I8, 0);
@@ -2261,8 +2261,8 @@ impl Cx<'_> {
                 let rv = self.b.use_var(r);
                 let bb = self.b.use_var(bv);
                 let (rm, b2, e2) = if checked {
-                    let (rm, o1) = if s { self.b.ins().smul_overflow(rv, bb) } else { self.b.ins().umul_overflow(rv, bb) };
-                    let (b2, o2) = if s { self.b.ins().smul_overflow(bb, bb) } else { self.b.ins().umul_overflow(bb, bb) };
+                    let (rm, o1) = self.integer_method_overflow(2, s, rv, bb, t);
+                    let (b2, o2) = self.integer_method_overflow(2, s, bb, bb, t);
                     let e2 = self.b.ins().ushr_imm_u(e, 1);
                     // (the last square is not used, so its overflow is not counted)
                     let more = self.b.ins().icmp_imm_u(IntCC::NotEqual, e2, 0);

@@ -684,6 +684,16 @@ pub fn items(src: &str) -> Vec<StubItem> {
     let id = |k: usize, w: &[u8]| k < n && toks[k].0 == 0 && t(k) == w;
     let sym = |k: usize, c: u8| k < n && toks[k].0 == 1 && s[toks[k].1] == c;
     let own_std = own_std_tys(s, &toks);
+    let mut glob_enums = crate::fxhash::FxSet::default();
+    // An enum imported by glob can be reached through a call to one
+    // of its unit variants. Whitespace around :: varies after expansion.
+    if src.contains("enum") && src.contains("Deref") {
+        for i in 3..n {
+            if sym(i, b'*') && sym(i - 1, b':') && sym(i - 2, b':') && toks[i - 3].0 == 0 {
+                glob_enums.insert(t(i - 3));
+            }
+        }
+    }
     let mut out: Vec<StubItem> = vec![];
     let mut k = 0;
     while k < n {
@@ -895,6 +905,25 @@ pub fn items(src: &str) -> Vec<StubItem> {
                 let nm = if w == b"static" && id(q + 1, b"mut") { q + 2 } else { q + 1 };
                 if !(w == b"const" && const_fn(q)) {
                     names.push(String::from_utf8_lossy(t(nm)).into_owned());
+                    if w == b"enum" && glob_enums.contains(t(nm)) && let Some(o) = open {
+                        let mut pos = o + 1;
+                        while pos < e {
+                            if sym(pos, b'#') && sym(pos + 1, b'[') && close[pos + 1] < e {
+                                pos = close[pos + 1] + 1;
+                                continue;
+                            }
+                            if toks[pos].0 == 0 && t(pos)[0].is_ascii_lowercase() && (sym(pos + 1, b',') || sym(pos + 1, b'}')) {
+                                names.push(word(pos));
+                            }
+                            while pos < e && !sym(pos, b',') {
+                                if matches!(t(pos), b"{" | b"(" | b"[") && close[pos] < e {
+                                    pos = close[pos];
+                                }
+                                pos += 1;
+                            }
+                            pos += 1;
+                        }
+                    }
                     break;
                 }
             }

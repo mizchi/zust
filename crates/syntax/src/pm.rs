@@ -67,6 +67,7 @@ pub struct Lib {
     backend: worker::Backend,
     /// its macros, as the server lists them
     pub macros: Vec<(String, Kind)>,
+    pub derive_helpers: Vec<(String, String)>,
     /// the libraries that re-export them: (the library, the name it gives, the macro's own name), `*` for a glob
     /// (`pub use pm::{scaled, Describe};` in `re`: ("re", "scaled", "scaled"), ..)
     pub via: Vec<(String, String, String)>,
@@ -216,7 +217,7 @@ pub fn load(name: &str, dylib: &Path) -> Result<Lib, String> {
 }
 
 fn dylib_lib(name: &str, dylib: &Path, macros: Vec<(String, Kind)>) -> Lib {
-    Lib { name: name.into(), backend: worker::Backend::Dylib(dylib.into()), macros, via: vec![], named: true }
+    Lib { name: name.into(), backend: worker::Backend::Dylib(dylib.into()), macros, derive_helpers: vec![], via: vec![], named: true }
 }
 
 fn list(dylib: &Path) -> Result<Vec<(String, Kind)>, String> {
@@ -1008,8 +1009,8 @@ pub(crate) fn expand_items_spanned(
         let derive_path = if is_derive { &text[toks[k + 2].1..toks[j - 1].2] } else { "" };
         let found = if is_derive { None } else { scope.resolve(&seg_refs, Kind::Attr) };
         // (the derives of a `#[derive(..)]`: (start byte, end byte, path, the proc macro))
-        let mut derives: Vec<(usize, usize, Option<(&Lib, String)>)> = vec![];
-        if is_derive {
+        let derive_list = |j: usize| {
+            let mut derives: Vec<(usize, usize, Option<(&Lib, String)>)> = vec![];
             let ce = close[j];
             let mut d = j + 1;
             while d < ce {
@@ -1036,15 +1037,19 @@ pub(crate) fn expand_items_spanned(
                 }
                 d += 1;
             }
-        }
+            derives
+        };
+        let derives = if is_derive { derive_list(j) } else { vec![] };
         if found.is_none() && !derives.iter().any(|d| d.2.is_some()) {
             k = ae + 1;
             continue;
         }
+        let mut inert = Vec::new();
         // (a derive with an attribute macro after it on the same item: the attribute first, its output has the derive)
         if found.is_none() {
             let mut q = ae + 1;
             let mut later = false;
+            let mut pending = vec![];
             while sym(q, b'#') && sym(q + 1, b'[') && close[q + 1] != usize::MAX {
                 let mut segs: Vec<&str> = vec![];
                 let mut x = q + 2;
@@ -1057,8 +1062,31 @@ pub(crate) fn expand_items_spanned(
                         break;
                     }
                 }
+                // A derive's declared helpers are part of its input, even
+                // when an attribute macro with that name is in scope.
+                let is_macro = scope.resolve(&segs, Kind::Attr).is_some();
+                if !is_macro && matches!(segs.as_slice(), ["derive"] | ["core" | "std", "prelude", "v1", "derive"])
+                    && sym(x, b'(') && close[x] < close[q + 1]
+                {
+                    pending.extend(derive_list(x));
+                }
+                if is_macro && let [attr] = segs.as_slice() {
+                    let declares = |(_, _, d): &(_, _, Option<(&Lib, String)>)| {
+                        d.as_ref().is_some_and(|(lib, name)| lib.derive_helpers.iter().any(|(owner, helper)| owner == name && helper == attr))
+                    };
+                    let needed = pending.iter().any(declares);
+                    if needed || derives.iter().any(declares) {
+                        let next = close[q + 1] + 1;
+                        // Only the last derive using this helper can remove it.
+                        if !needed {
+                            inert.push(toks[q].1..toks[next - 1].2);
+                        }
+                        q = next;
+                        continue;
+                    }
+                }
                 // (a builtin `derive` resolves to none; an imported one is an attribute macro, and runs first too)
-                if scope.resolve(&segs, Kind::Attr).is_some() {
+                if is_macro {
                     later = true;
                     break;
                 }
@@ -1128,7 +1156,14 @@ pub(crate) fn expand_items_spanned(
             if !keep.is_empty() {
                 s.push_str(&format!("#[{derive_path}({})]", keep.join(", ")));
             }
-            s.push_str(&text[e..iend]);
+            // The derive receives the original item. Remove its helpers
+            // from the retained item so the next pass cannot expand them.
+            let mut cursor = e;
+            for range in inert {
+                s.push_str(&text[cursor..range.start]);
+                cursor = range.end;
+            }
+            s.push_str(&text[cursor..iend]);
             // (on one line: comments in the item would comment out the rest of the line once its line breaks go, so
             // then the item goes as tokens, read from its lines)
             // (and so does one with a literal, whose line breaks are its own: written `\n` there)
@@ -1505,7 +1540,7 @@ mod tests {
             name: "pm".into(),
             backend: worker::Backend::Dylib(PathBuf::new()),
             macros: vec![("route".into(), Kind::Attr), ("Error".into(), Kind::Derive), ("html".into(), Kind::Bang)],
-            via: vec![],
+            derive_helpers: vec![], via: vec![],
             named: true,
         }];
         let src = "use pm::route as get;\nuse derive_more::Debug;\n";
