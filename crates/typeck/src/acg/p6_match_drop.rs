@@ -1126,7 +1126,7 @@ impl Cx<'_> {
         }
         let traits = self.param_bound_traits(&ty.name)?;
         let e0158 = || Some((p.pos, "constant pattern cannot depend on generic parameters (E0158)".to_string()));
-        if self.prog.const_by_last.contains_key(&item.name) || traits.iter().any(|t| self.prog.trait_const_names.contains(&format!("{t}::{}", item.name))) {
+        if self.prog.const_by_last.contains_key(&item.name) || traits.iter().any(|t| self.prog.trait_const_types.contains_key(&format!("{t}::{}", item.name))) {
             return e0158();
         }
         if !traits.iter().all(|t| self.prog.user_traits.contains(t)) {
@@ -1142,7 +1142,7 @@ impl Cx<'_> {
 
     /// The traits a type parameter the fn declares (or its base fn, for an instance; `Self` of a trait's default
     /// method) is bound by, with their supertraits: not `?Sized` nor a lifetime, each named by its path's head
-    fn param_bound_traits(&self, name: &str) -> Option<Vec<String>> {
+    pub(crate) fn param_bound_traits(&self, name: &str) -> Option<Vec<String>> {
         let declared = |id: u32| self.prog.sigs.get(id as usize).and_then(|sig| sig.generics.iter().find(|(n, _)| n == name).map(|(_, bounds)| bounds));
         let bounds = declared(self.root).or_else(|| declared(self.rg.base))?;
         let head = |b: &str| b.split('<').next().unwrap_or(b).trim().to_string();
@@ -1189,8 +1189,8 @@ impl Cx<'_> {
         }
         let traits = self.param_bound_traits(&ty.name)?;
         let found = match tr {
-            [] => self.prog.const_by_last.contains_key(&item.name) || traits.iter().any(|t| self.prog.trait_const_names.contains(&format!("{t}::{}", item.name))),
-            [.., t] => traits.contains(&t.name) && self.prog.trait_const_names.contains(&format!("{}::{}", t.name, item.name)),
+            [] => self.prog.const_by_last.contains_key(&item.name) || traits.iter().any(|t| self.prog.trait_const_types.contains_key(&format!("{t}::{}", item.name))),
+            [.., t] => traits.contains(&t.name) && self.prog.trait_const_types.contains_key(&format!("{}::{}", t.name, item.name)),
         };
         if found { before(qp.pos) } else { None }
     }
@@ -1509,7 +1509,7 @@ impl Cx<'_> {
     fn trait_pattern_constant(&self, path: &Path, ty: Ty) -> Option<Expr> {
         let [tr, item] = path.segs.as_slice() else { return None };
         if !tr.args.is_empty() || !item.args.is_empty() || !self.prog.user_traits.contains(&tr.name)
-            || !self.prog.trait_const_names.contains(&format!("{}::{}", tr.name, item.name))
+            || !self.prog.trait_const_types.contains_key(&format!("{}::{}", tr.name, item.name))
         { return None; }
         let Expr::Path(Some(owner), _) = crate::parse::parse_expr(&format!("<{} as {}>::{}", self.prog.tn(ty), tr.name, item.name)).ok()? else { return None };
         if self.parse_ty(&owner).ok()? != ty { return None; }

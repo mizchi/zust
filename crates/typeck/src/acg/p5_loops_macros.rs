@@ -2480,6 +2480,11 @@ impl Cx<'_> {
                 }
                 // Compare as `a == b` / `a != b` (structural comparison, a hand-written eq, String and &str too)
                 let (a, b) = (&args[0], &args[1]);
+                if self.user_code && let (Some(lhs), Some(rhs)) = (self.peek(a), self.peek(b))
+                    && matches!((lhs, rhs), (Ty::Ref(_, Ty::Array(..)), Ty::Array(..)) | (Ty::Array(..), Ty::Ref(_, Ty::Array(..))))
+                {
+                    return Err(self.at(self.mstart, format!("can't compare `{}` with `{}` (E0277)", self.prog.tn(lhs), self.prog.tn(rhs))));
+                }
                 // (`assert_eq!(foo, foo)` of a fn item, whose own type, `fn() {foo}`, has no PartialEq: E0369 at the
                 // macro, as std's `*left_val == *right_val`)
                 if self.user_code && let Some(item) = self.fn_item_value(a).filter(|&f| !self.prog.sigs[f as usize].is_generic()) {

@@ -4254,6 +4254,15 @@ impl Session {
                     {
                         return error;
                     }
+                    // Resolving a projected field during layout can fail before
+                    // checking the impl which omitted that associated type.
+                    if let Some((_, projection)) = e.split_once("cannot find associated type `")
+                        && let Some((name, _)) = projection.split_once('`')
+                        && let Err(missing) = check_required_trait_members(None, &src, &items[..user_src], &sums[..user_src], &ext_items)
+                        && missing.contains(&format!("`{name}`"))
+                    {
+                        return missing;
+                    }
                     if e == "no `main` function" && main_globs_are_ambiguous(src0, src0_toks.as_deref(), &externs, edition) {
                         AMBIGUOUS_MAIN.to_owned()
                     } else if e == "no `main` function" {
@@ -4408,8 +4417,10 @@ impl Session {
             // (the program's own `dyn` scan, when it found one: at the `dyn`, naming the trait rustc names)
             return Err(late_err.take().filter(|l| l.ends_with("is not dyn compatible (E0038)")).unwrap_or(e));
         }
-        if !prog.tdb.user.is_empty() {
-            check_required_trait_members(&prog, &src, &items[..user_src], &sums[..user_src], &ext_items)?;
+        if !prog.tdb.user.is_empty() || memchr::memmem::find(src0.as_bytes(), b"Iterator").is_some()
+            || memchr::memmem::find(src0.as_bytes(), b"Deref").is_some()
+        {
+            check_required_trait_members(Some(&prog), &src, &items[..user_src], &sums[..user_src], &ext_items)?;
         }
         // (E0605: a constant whose value casts a reference to a fn item to one to a fn pointer, used or not)
         // A braced struct does not introduce a constructor in the value
@@ -17882,7 +17893,7 @@ fn private_path(
             }
             // (a path's first segment: not after `::`, `.` or a macro's `$`)
             let after_colons = |k: usize| t(k.wrapping_sub(1)) == b":" && t(k.wrapping_sub(2)) == b":";
-            if is_id(k) && t(k + 1) == b":" && t(k + 2) == b":" && is_id(k + 3) && !(after_colons(k) || matches!(t(k.wrapping_sub(1)), b"." | b"$" | b"'")) {
+            if is_id(k) && t(k + 1) == b":" && t(k + 2) == b":" && (is_id(k + 3) || t(k + 3) == b"<") && !(after_colons(k) || matches!(t(k.wrapping_sub(1)), b"." | b"$" | b"'")) {
                 // (a path can reach a module of the program only from one of their names, `crate`, `self` or `super`)
                 let first = t(raw(k));
                 let reads = matches!(first, b"crate" | b"self" | b"super") || mod_names.contains_key(first);
@@ -17895,6 +17906,11 @@ fn private_path(
                     }
                 }
                 if reads {
+                    if t(j + 1) == b":" && t(j + 2) == b":" && t(j + 3) == b"<"
+                        && module_at(&segs.iter().map(|&s| t(s)).collect::<Vec<_>>(), m).is_some()
+                    {
+                        keep(Some((j, format!("type arguments are not allowed on module `{}` (E0109)", String::from_utf8_lossy(t(j))))));
+                    }
                     keep(check(m, &segs, false, false, 0));
                     if check_qualifications && t(j + 1) == b"(" && !after_colons(k) {
                         let scope = sc.get_or_init(|| make_resolver().scope(lo, hi, &jumps, &amb_names));
@@ -21846,7 +21862,7 @@ fn after_word<'a>(t: &'a str, w: &str) -> Option<&'a str> {
 /// ext: the dependencies' items (ext_items): their traits' members are read, their impls not checked (their own builds
 /// did)
 #[cold]
-fn check_required_trait_members(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summary], ext: &[bool]) -> R<()> {
+fn check_required_trait_members(prog: Option<&Program>, src: &str, items: &[SrcItem], sums: &[Summary], ext: &[bool]) -> R<()> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Member<'a> {
         Method(&'a str),
@@ -21874,7 +21890,7 @@ fn check_required_trait_members(prog: &Program, src: &str, items: &[SrcItem], su
     let mut traits = FxMap::default();
     // (each with its trait member's item: whether its where clause asks Sized of Self, which an impl for an unsized
     // type may leave out, is asked only of a missing one)
-    let mut requirements = FxMap::<u32, Vec<(Member<'_>, usize)>>::default();
+    let mut requirements = FxMap::<u32, Vec<(Member<'_>, Option<usize>)>>::default();
     for (i, (item, summary)) in items.iter().zip(sums).enumerate() {
         match item.kind {
             ItemKind::TraitHeader => {
@@ -21893,7 +21909,7 @@ fn check_required_trait_members(prog: &Program, src: &str, items: &[SrcItem], su
                     None
                 };
                 if let Some(required) = required {
-                    requirements.entry(owner).or_default().push((required, i));
+                    requirements.entry(owner).or_default().push((required, Some(i)));
                 }
             }
             _ => {}
@@ -21906,6 +21922,7 @@ fn check_required_trait_members(prog: &Program, src: &str, items: &[SrcItem], su
         if item.kind != ItemKind::ImplHeader {
             continue;
         }
+        let Some(prog) = prog else { break };
         let Some(tr) = summary.impl_trait.as_deref().filter(|tr| !tr.contains('<') && prog.tdb.user.contains(*tr)) else { continue };
         let text = &src[item.start..item.end];
         if !text.contains("dyn") {
@@ -21918,14 +21935,19 @@ fn check_required_trait_members(prog: &Program, src: &str, items: &[SrcItem], su
             return Err(relocate(error, item, src));
         }
     }
-    if requirements.is_empty() {
-        return Ok(());
-    }
-
+    // Built-in traits have no source declaration in a standalone crate. Their
+    // required types still need checking, including on block-local impls.
+    let builtin = |name: &str| match name {
+        "Iterator" => Some(("Iterator", &[(Member::Type("Item"), None)][..])),
+        "Deref" => Some(("Deref", &[(Member::Type("Target"), None)][..])),
+        _ => None,
+    };
     let declaration = |summary: &Summary| {
         let name = summary.impl_trait.as_deref()?.split('<').next()?.trim();
-        let (&name, owner) = traits.get_key_value(name)?;
-        requirements.get(&(*owner)?).map(|list| (name, list))
+        if let Some((&name, owner)) = traits.get_key_value(name) {
+            return requirements.get(&(*owner)?).map(|list| (name, list.as_slice()));
+        }
+        builtin(name)
     };
     let mut supplied = FxMap::<u32, Vec<Member<'_>>>::default();
     for (item, summary) in items.iter().zip(sums) {
@@ -21959,18 +21981,24 @@ fn check_required_trait_members(prog: &Program, src: &str, items: &[SrcItem], su
         let mut missing: Vec<_> = required.iter().filter(|(entry, _)| !members.contains(entry)).collect();
         // (a method whose where clause asks Sized of Self (`fn foo() where Self: Sized;`), which rustc lets an impl for
         // an unsized type leave out (trivial_impl_sized): `impl Foo for str {}`, `.. for dyn Debug`, `.. for [T]`)
-        let sized = |&&(entry, at): &&(Member<'_>, usize)| match entry {
-            Member::Method(_) => sums[at].fns.last().is_some_and(|(_, sig)| prog.self_sized_method(&sig.generics)),
-            Member::Type(_) => assoc_type_self_sized(prog, item_text(&src[items[at].start..items[at].end])),
-            Member::Const(_) => false,
+        let sized = |&&(entry, at): &&(Member<'_>, Option<usize>)| {
+            let (Some(at), Some(prog)) = (at, prog) else { return false };
+            match entry {
+                Member::Method(_) => sums[at].fns.last().is_some_and(|(_, sig)| prog.self_sized_method(&sig.generics)),
+                Member::Type(_) => assoc_type_self_sized(prog, item_text(&src[items[at].start..items[at].end])),
+                Member::Const(_) => false,
+            }
         };
         if missing.iter().any(sized) && impl_self_unsized(src, items, sums, item) {
             missing.retain(|entry| !sized(entry));
         }
         let missing: Vec<_> = missing.iter().map(|(entry, _)| format!("`{}`", entry.name())).collect();
         if !missing.is_empty() {
-            let error = format!("1:1: not all trait items implemented, missing: {} in `impl {name}` (E0046)", missing.join(", "));
-            return Err(relocate(error, item, src));
+            let message = format!("not all trait items implemented, missing: {} in `impl {name}` (E0046)", missing.join(", "));
+            if let Some(line) = crate::prep::hoisted_at(&crate::prep::hoist_marks(src), item.line) {
+                return Err(format!("{line}:1: {message}"));
+            }
+            return Err(relocate(format!("1:1: {message}"), item, src));
         }
     }
     Ok(())
