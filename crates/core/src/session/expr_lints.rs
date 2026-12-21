@@ -147,11 +147,12 @@ pub(super) fn static_references(
     use crate::parse::{ItemKind, Ty};
     let mut statics = Vec::new();
     let mut names = Vec::new();
+    let static_word = memchr::memmem::Finder::new(b"static");
     for item in items {
         let text = &src[item.start..item.end];
         // A block-local static hoisted out of a function is not a binding
         // in its parent module and cannot shadow another function's arguments.
-        if !memchr::memmem::find_iter(text.as_bytes(), b"static").any(|i| !text[..i].ends_with('\''))
+        if !static_word.find_iter(text.as_bytes()).any(|i| !text[..i].ends_with('\''))
             || crate::prep::hoisted_at(marks, item.line).is_some() { continue; }
         let Ok(file) = crate::parse::parse_file(text) else { continue };
         if let Some(ItemKind::Static(mutable, name, ty, _)) = file.items.into_iter().next().map(|item| item.kind) {
@@ -170,9 +171,15 @@ pub(super) fn static_references(
     let finders: Vec<_> = names.iter().take(8).map(|n| memchr::memmem::Finder::new(n.as_bytes())).collect();
     let starts = (!statics.is_empty()).then(|| super::line_starts(written)).unwrap_or_default();
     for item in items {
-        if finders.len() == names.len() && !finders.iter().any(|f| f.find(&src.as_bytes()[item.start..item.end]).is_some()) {
-            continue;
-        }
+        let text = &src[item.start..item.end];
+        if finders.len() == names.len() && !finders.iter().any(|f| {
+            f.find_iter(text.as_bytes()).any(|at| {
+                // A simple parameter binding must be followed by a colon,
+                // possibly after trivia. Body-only reads need no check.
+                !statics.is_empty() || text[at + f.needle().len()..].trim_start().starts_with([':', '/'])
+            })
+        }) { continue; }
+        if statics.is_empty() && !text.contains("fn") { continue; }
         let Ok(Some(f)) = parse_fn(src, item) else { continue };
         let first = crate::prep::hoisted_at(marks, item.line).unwrap_or(item.line);
         // A parameter introduces a binding and cannot shadow a static in
