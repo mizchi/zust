@@ -26,6 +26,11 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
         let before = src[..at].trim_end();
         before.ends_with(previous) || before.ends_with("*/")
     });
+    if edition >= 2021 && has(b"...") || has(b"Fn") && (has(b"Fn<") || has(b"FnMut<") || has(b"FnOnce<"))
+        || attrs && edition >= 2018 && has(b"trait ") && has(b"#[allow")
+    {
+        return true;
+    }
     if has(b"let self") || has(b"#![path") || (has(b"break '") || has(b"continue '")) && has(b"fn ")
         || has(b"use ") && has(b"fn ") && memchr::memchr(b'<', b).is_some()
             && memchr::memmem::find_iter(b, b"use ").any(|i| b.get(i + 4).is_some_and(u8::is_ascii_uppercase))
@@ -341,6 +346,13 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
             // Formatting inputs are expressions. A gated declaration in an
             // argument block must be reported before the format parser
             // turns that block's failure into an argument-list diagnostic.
+            if before == "thread_local" && prev == "!" && !src.contains("used_with_arg")
+                && (k + 1..ends[k].min(tokens.len())).any(|j| word(j) == "#" && word(j + 1) == "[" && word(j + 2) == "used"
+                    && word(j + 3) == "(" && matches!(word(j + 4), "linker" | "compiler"))
+            {
+                let line = src[..tokens[k - 2].1].matches('\n').count() + 1;
+                return Some(format!("{line}:1: the `#[used(linker)]` attribute is currently unstable (E0658)"));
+            }
             if before == "thread_local" && prev == "!" && src.contains("rustc_align_static")
                 && !super::enabled_features(src).iter().any(|f| f == "static_align")
                 && (k + 1..ends[k].min(tokens.len())).any(|j| word(j) == "#" && word(j + 1) == "[" && word(j + 2) == "rustc_align_static")
@@ -487,6 +499,29 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
             let col = pos - src[..pos].rfind('\n').map_or(0, |p| p + 1) + 1;
             Some(format!("{line}:{col}: {msg}"))
         };
+        if edition >= 2021 && name == "." && next == "." && word(k + 2) == "."
+            && tokens[k].2 == tokens[k + 1].1 && tokens[k + 1].2 == tokens[k + 2].1
+            && !matches!(prev, "(" | "," | "[" | "{" | "=" | ":" | ";" | ">" | "return")
+            && (k + 3..tokens.len()).take_while(|&j| !matches!(word(j), ";" | "," | "{" | "}"))
+                .any(|j| word(j) == "=" && word(j + 1) == ">")
+        {
+            return error("`...` range patterns are deprecated (E0783)");
+        }
+        if matches!(name, "Fn" | "FnMut" | "FnOnce") && next == "<"
+            && matches!(prev, "dyn" | "impl" | ":" | "+")
+            && !features.get_or_init(|| super::enabled_features(src)).iter().any(|f| f == "unboxed_closures")
+            && !(0..tokens.len()).any(|j| word(j) == "trait" && word(j + 1) == name)
+        {
+            return error("the precise format of `Fn`-family traits' type parameters is subject to change (E0658)");
+        }
+        if edition >= 2018 && name == "fn" && word(k + 2) == "(" && matches!(bodies.last(), Some(&"trait")) {
+            let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
+            let mut j = k + 3;
+            while word(j) == "#" && word(j + 1) == "[" && ends[j + 1] < tokens.len() { j = ends[j + 1] + 1; }
+            if j > k + 3 && tokens.get(j).is_some_and(|t| t.0 == 0) && word(j) != "self" && matches!(word(j + 1), "," | ")") {
+                return error("expected one of `:`, `@`, or `|` after parameter name");
+            }
+        }
         if name == "self" && prev == "let" && matches!(next, "=" | ";" | ":") && word(k + 2) != ":" {
             return error("expected unit struct, unit variant or constant, found local variable `self` (E0530)");
         }
