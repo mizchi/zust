@@ -241,6 +241,7 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
     if src.contains("missing_copy_implementations") && let Some(issue) = missing_copy(src) {
         return Some(issue);
     }
+    let unused_unsafe = src.contains("unused_unsafe");
     let snake_modules = src.contains("non_snake_case") || src.contains("nonstandard_style");
     let upper_consts = src.contains("non_upper_case_globals") || src.contains("nonstandard_style");
     let redundant = src.contains("redundant_imports");
@@ -367,6 +368,10 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
         let ident = if pos == 0 { name.trim_start_matches('\u{feff}') } else { name };
         if tokens[k].0 == 0 && !ident.is_ascii() && let Some(ch) = crate::parse::invalid_identifier_char(ident) {
             return error(&format!("unknown start of token: {ch:?}"));
+        }
+        if unused_unsafe && name == "unsafe" && next == "{" {
+            let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
+            if let Some(issue) = unsafe_block_lint(src, &tokens, ends, k) { return Some(issue); }
         }
         if redundant && name == "use" && prev != "pub" {
             // The primitive namespace is already in scope. A block-local import
@@ -599,4 +604,47 @@ fn missing_copy(src: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Check explicit unsafe blocks at their written locations. Only diagnose
+/// blocks whose operations are known safe; leave unknown macros, field
+/// accesses, dereferences and calls to the type checker.
+fn unsafe_block_lint(src: &str, toks: &[(u8, usize, usize)], ends: &[usize], k: usize) -> Option<String> {
+    let word = |i: usize| toks.get(i).map_or("", |&(_, a, b)| &src[a..b]);
+    let end = *ends.get(k + 1)?;
+    if end >= toks.len() { return None; }
+    let mut nested = vec![];
+    let mut required = false;
+    let mut unknown = false;
+    let mut j = k + 2;
+    while j < end {
+        match word(j) {
+            "unsafe" if word(j + 1) == "{" => {
+                nested.push(j);
+                j = ends[j + 1].saturating_add(1);
+                continue;
+            }
+            "println" | "print" | "eprintln" | "eprint" if word(j + 1) == "!" && word(j + 2) == "("
+                && toks.get(j + 3).is_some_and(|t| t.0 == 2) && word(j + 4) == ")"
+                && !word(j + 3).contains('{') && !src.contains("macro_rules!") => {
+                j += 5;
+                continue;
+            }
+            "set_len" | "get_unchecked" | "get_unchecked_mut" | "unwrap_unchecked"
+                if word(j - 1) == "." && word(j + 1) == "(" => required = true,
+            "async" | "await" | "{" | "}" | ";" | "(" | ")" | "," | "true" | "false" => {}
+            "." if word(j + 1) == "await" => {}
+            _ if toks[j].0 == 2 => {}
+            _ => unknown = true,
+        }
+        j += 1;
+    }
+    // When the outer block is needed, nested blocks in closures inherit
+    // its permission. A nested function starts its own safety context.
+    let at = if !unknown && !required { k }
+        else if required && !(k + 2..end).any(|i| matches!(word(i), "fn" | "const" | "static")) { *nested.first()? }
+        else { return None };
+    if !level(src, toks[at].1, "unused_unsafe", "unused", 1) { return None; }
+    let line = src[..toks[at].1].matches('\n').count() + 1;
+    Some(format!("{line}:1: unnecessary `unsafe` block"))
 }
