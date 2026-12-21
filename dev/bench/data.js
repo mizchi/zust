@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797866813754,
+  "lastUpdate": 1797866823686,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -570398,6 +570398,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 6589,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2acea4d6ffc2ababa2b63e7572edd573240fe886",
+          "message": "Improve Rust UI diagnostics for edition syntax, lint attributes and macro paths (#2350)\n\nHandle edition-sensitive names, malformed attributes, delimiters and restricted macro paths. Cover optional ICU attribute captures and raise the UI baseline.",
+          "timestamp": "2026-12-22T00:01:50+09:00",
+          "tree_id": "94229d45205897d1f23d1130a64f1a9dea4da76e",
+          "url": "https://github.com/mizchi/zust/commit/2acea4d6ffc2ababa2b63e7572edd573240fe886"
+        },
+        "date": 1797866822169,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 93.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2238,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 94.04,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1705,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 90.2,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 6662,
             "unit": "tests"
           }
         ]
