@@ -9711,7 +9711,9 @@ impl Inf<'_> {
     }
 
     fn join_result(&mut self, method: &str, elem: Option<Ty>) -> Option<u32> {
-        if method == "concat"
+        // (the concat of slices, and the join of slices by a separator, `[&[1u8][..], &[2]].join(&0)`: a Vec of their
+        // element, as the code generator's helpers give)
+        if matches!(method, "concat" | "join")
             && let Some(Ty::Ref(false, Ty::Slice(inner))) = elem
             && let Some(&vec) = self.prog.struct_index.get("Vec")
         {
@@ -9720,7 +9722,8 @@ impl Inf<'_> {
         }
         if let Some(element @ Ty::Struct(sid)) = elem && let Some(&vec) = self.prog.struct_index.get("Vec") {
             let base = self.prog.base_of(sid);
-            if method == "concat" && base == vec {
+            // (and of Vecs, the element's type: `vv.join(&0u8).as_slice()`)
+            if matches!(method, "concat" | "join") && base == vec {
                 return Some(self.known(element));
             }
             if method == "join" && self.prog.struct_index.get("Cow") == Some(&base)

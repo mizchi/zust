@@ -25321,6 +25321,8 @@ fn part247_std_conversions_joins_paths_cursors_and_ranges() {
         ("use std::collections::{BTreeMap, BTreeSet};\nfn f(m: &BTreeMap<&str, u8>, s: &BTreeSet<&str>, k: &str) -> usize { m.range(\"a\"..\"c\").count() + s.range(k..).count() + m.range(..=\"b\").count() }\n", None, None),
         ("use std::collections::BTreeMap;\nfn f(m: &BTreeMap<String, u8>) -> usize {\n    m.range(\"a\"..\"c\").count()\n}\n", Some((3, "the trait bound `String: Borrow<&str>` is not satisfied")), Some((3, "the trait bound `String: Borrow<&str>` is not satisfied"))),
         ("use std::collections::BTreeSet;\nfn f(s: &BTreeSet<Vec<u8>>) -> usize {\n    s.range(&b\"a\"[..]..).count()\n}\n", Some((3, "the trait bound `Vec<u8>: Borrow<&[u8]>` is not satisfied")), Some((3, "the trait bound `Vec<u8>: Borrow<&[u8]>` is not satisfied"))),
+        // (r4: a key with a blanket Borrow impl of its own, whose T the range's Q decides)
+        ("use std::borrow::Borrow;\nuse std::collections::BTreeMap;\n#[derive(PartialEq, Eq, PartialOrd, Ord)]\nstruct Key(&'static str);\nimpl<'a, T: ?Sized> Borrow<&'a T> for Key {\n    fn borrow(&self) -> &&'a T { unimplemented!() }\n}\nfn f(m: &BTreeMap<Key, u8>) -> usize { m.range::<&str, _>(\"a\"..\"c\").count() }\n", None, None),
     ]);
 }
 
