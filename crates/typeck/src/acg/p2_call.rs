@@ -3394,7 +3394,14 @@ impl Cx<'_> {
         }
         if method == "into_iter" && margs.is_empty() && gargs.is_empty() {
             let ty = box_receiver.or_else(|| self.peek(recv));
-            let explicit = self.explicit_trait.as_ref().is_some_and(|(_, tr)| tr.rsplit("::").next() == Some("IntoIterator"));
+            // Resolve I: IntoIterator on the generic receiver before
+            // applying the edition fallback for a concrete array or box.
+            let via_bound = matches!(ty, Some(Ty::Array(..) | Ty::Box(Ty::Slice(_))))
+                && !self.env.params.is_empty()
+                && matches!(self.gen_ty(recv, 0), Some(Ty::Param(i)) if self.prog.sigs[self.root as usize].generics.get(i as usize)
+                    .is_some_and(|(_, bounds)| bounds.iter().any(|b| b.split('<').next().unwrap_or(b).rsplit("::").next() == Some("IntoIterator")
+                        || self.prog.bound_implies(b, &["IntoIterator"], false, 0))));
+            let explicit = via_bound || self.explicit_trait.as_ref().is_some_and(|(_, tr)| tr.rsplit("::").next() == Some("IntoIterator"));
             let target = match ty {
                 Some(Ty::Box(inner @ Ty::Box(_))) if !explicit => Some(*inner),
                 Some(Ty::Struct(sid)) if self.prog.method(sid, method).is_none() && !explicit => {
