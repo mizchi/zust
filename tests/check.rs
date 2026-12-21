@@ -13983,6 +13983,8 @@ fn rust_2015_statement_and_predicate_boundaries() {
         ("fn first() {}\n//! misplaced\nfn f() {}\n#![cfg(any())]\nfn main() {}", 2, "expected outer doc comment"),
         ("trait T {\n fn f([x,y]: [i32; 2]) {} } fn main() {}", 2, "found `,`"),
         ("fn main() {\n fn nested();\n}", 2, "free function without a body"),
+        ("fn main() { match &2 {\n&1..=2 => {}, _ => {} } }", 2, "ambiguous interpretation"),
+        ("fn main() { println!(\"{}\", {\n#[rustc_intrinsic] unsafe fn f(); 1 }); }", 2, "declare intrinsics"),
     ] {
         let ds = check(src);
         assert!(ds.iter().any(|d| d.line == line && d.msg.contains(msg)), "{src} {ds:?}");

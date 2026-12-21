@@ -5798,6 +5798,9 @@ pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
         ItemKind::Trait(n, g, supers, _) => summarize_trait(&mut sm, n, g, supers)?,
         ItemKind::Impl(g, tr, self_ty, _) => summarize_impl(&mut sm, g, tr, self_ty)?,
         ItemKind::Fn(fs, Some(body)) => summarize_fn(item, &mut sm, fs, body)?,
+        ItemKind::Fn(_, None) if has_attr(&item.attrs, "rustc_intrinsic") => {
+            return err("the `rustc_intrinsic` attribute is used to declare intrinsics as function items (E0658)");
+        }
         ItemKind::Fn(_, None) if owner.is_none() => return err("free function without a body"),
         ItemKind::Use(_) => {}
         ItemKind::Const(n, Some(t), Some(_)) => summarize_const(item, owner, &mut sm, n, t)?,
