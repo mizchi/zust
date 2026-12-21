@@ -11752,7 +11752,7 @@ pub fn dyn_incompatible(prog: &crate::program::Program, tr: &str, decls: &[u32],
         let self_used = own && ds.trait_of.as_deref() == Some(tr) && (ds.params.iter().skip(1).any(|&p| mentions_self(prog, p)) || mentions_self(prog, ds.ret));
         // (generics of its own: more than Self and the trait's own parameters)
         let own_generics = own && ds.trait_of.as_deref().and_then(|t| prog.trait_ngen.get(t)).is_some_and(|&n| ds.generics.len() > n);
-        if !ds.has_self || self_used || own_generics {
+        if !ds.has_self || self_used || own_generics || ds.variadic {
             let m = prog.names[d as usize].path_tail().unwrap_or("").to_string();
             return Some(format!("the trait `{tr}` is not dyn compatible: `{m}` (E0038)"));
         }

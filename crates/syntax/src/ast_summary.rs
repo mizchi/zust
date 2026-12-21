@@ -1443,7 +1443,9 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         foreign_abi: sig.quals.iter().any(|qualifier| qualifier.starts_with("extern ") && qualifier != "extern \"Rust\""),
         target_features: None,
         async_no_suspend: false,
-        variadic: is_extern && sig.quals.iter().any(|q| q == crate::parse::VARIADIC),
+        // Foreign declarations use the variadic calling convention. Trait
+        // declarations also need this flag for dyn compatibility checks.
+        variadic: (is_extern || owner.is_some_and(|o| o.is_trait)) && sig.quals.iter().any(|q| q == crate::parse::VARIADIC),
         is_main: is_main,
         impl_of: owner.filter(|o| !o.is_trait).map(|o| o.base.clone()),
         has_self: has_self,
@@ -7120,6 +7122,9 @@ fn summarize_extern(sm: &mut Summary, items: &[Item], rust_abi: bool) -> R<()> {
         }
         // (an error at the fn's line in the block)
         let mut sig = parse_sig(fs, true, false, None).map_err(|e| if e.starts_with(|c: char| c.is_ascii_digit()) { e } else { format!("{}:1: {e}", fi.line) })?;
+        if rust_abi && sig.variadic {
+            return Err(format!("{}:1: C-variadic functions with the Rust calling convention are not supported (E0045)", fi.line));
+        }
         sig.extern_rust = rust_abi;
         if let Some(l) = link_name(&fi.attrs) {
             sig.symbol = l;

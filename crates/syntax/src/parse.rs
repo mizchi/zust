@@ -4867,6 +4867,11 @@ impl Parser<'_> {
             // (C variadics `extern "C" { fn printf(f: *const u8, ...); }`: the arguments past the named ones are passed
             // as they are, FnSig::quals' VARIADIC)
             if self.punct_at(0, "...") {
+                // A macro may discard an item fragment, so enforce the
+                // pattern requirement only on its actual expansion.
+                if !self.in_extern && !self.fragment {
+                    return Err(self.err_plain("missing pattern for `...` argument"));
+                }
                 self.i += 3;
                 variadic = true;
                 if self.fragment && self.eat_punct(",") {
@@ -4921,7 +4926,15 @@ impl Parser<'_> {
             }
             self.expect_punct(":")?;
             let t = if self.punct_at(0, "...") {
+                variadic = true;
+                if !self.fragment && !self.in_extern && !quals.iter().any(|q| q.starts_with("extern ") && q != "extern \"Rust\"") {
+                    return Err(self.err_plain("C-variadic functions with the Rust calling convention are not supported (E0045)"));
+                }
                 self.i += 3;
+                if self.in_extern {
+                    self.eat_punct(",");
+                    break;
+                }
                 Ty::Infer
             } else {
                 let ty_at = self.i;
@@ -5187,6 +5200,17 @@ impl Parser<'_> {
                 } else {
                     b
                 };
+                // The argument list borrows the current call frame and
+                // cannot be returned with a caller-provided lifetime.
+                if !self.fragment && sig.quals.iter().any(|q| q == VARIADIC)
+                    && let Some((Pat::Ident(_, _, param, _), Ty::Infer)) = sig.params.last()
+                    && let Some(Ty::Path(None, ret)) = &sig.ret
+                    && ret.segs.last().is_some_and(|s| s.name == "VaList")
+                    && let Some(Stmt::Expr(Expr::Path(None, p), false)) = b.stmts.last()
+                    && matches!(p.segs.as_slice(), [s] if s.name == *param)
+                {
+                    return Err(format!("{}:{}: lifetime may not live long enough to return the variadic arguments", p.pos.line, p.pos.col + 1));
+                }
                 // (a `const fn`'s body text: constants may call it)
                 if sig.quals.iter().any(|q| q == "const") {
                     self.init_text = self.tokens_text(st, self.i);
