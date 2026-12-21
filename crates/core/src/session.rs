@@ -36856,21 +36856,29 @@ fn const_signature_error(item: &crate::parse::Item, values: &[&str]) -> Option<(
                     let ty = if let Written::Ref(_, _, t) = ty { &**t } else { ty };
                     let Written::Array(_, count) = ty else { continue };
                     if !name(count).is_some_and(|n| values.contains(&n)) { continue; }
-                    let constrained = |p: &Pat| {
+                    let invalid = |p: &Pat| {
                         let p = if let Pat::Ref(_, p) = p { &**p } else { p };
-                        matches!(p, Pat::Slice(parts) if !matches!(parts.as_slice(), [Pat::Rest]) && !matches!(parts.as_slice(), [Pat::Ident(_, _, _, Some(p))] if matches!(&**p, Pat::Rest)))
+                        let Pat::Slice(parts) = p else { return None };
+                        let rest = parts.iter().any(|part| matches!(part, Pat::Rest)
+                            || matches!(part, Pat::Ident(_, _, _, Some(p)) if matches!(&**p, Pat::Rest)));
+                        if !rest {
+                            Some("mismatched types: expected a generic array length, found a fixed length (E0308)")
+                        } else if parts.len() > 1 {
+                            Some("cannot pattern-match on an array without a fixed length (E0730)")
+                        } else {
+                            None
+                        }
                     };
                     for st in &body.stmts {
-                        let at = match st {
-                            Stmt::Let(p, _, Some(value), _, at) if name(value) == Some(id) && constrained(p) => Some(*at),
+                        let issue = match st {
+                            Stmt::Let(p, _, Some(value), _, at) if name(value) == Some(id) && invalid(p).is_some() =>
+                                invalid(p).map(|msg| (*at, msg)),
                             Stmt::Let(p, ..) if crate::ast_closure::pat_binds_name_pub(p, id) => break,
                             Stmt::Expr(Expr::Match(value, arms), _) if name(value) == Some(id) =>
-                                arms.iter().find(|arm| constrained(&arm.pat)).map(|arm| arm.pos),
+                                arms.iter().find_map(|arm| invalid(&arm.pat).map(|msg| (arm.pos, msg))),
                             _ => None,
                         };
-                        if let Some(at) = at {
-                            return Some((at, "cannot pattern-match on an array without a fixed length (E0730)"));
-                        }
+                        if issue.is_some() { return issue; }
                     }
                 }
             }
