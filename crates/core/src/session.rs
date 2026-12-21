@@ -4524,6 +4524,11 @@ impl Session {
             }
         }
         prog.path_lts = crate::regions::src_path_lts(src0);
+        prog.capture_migration_lints = if attrs_deny && self.edition() < 2021
+            && (own_src0.contains("rust_2021_incompatible_closure_captures") || own_src0.contains("rust_2021_compatibility"))
+        {
+            self.lint_scopes_by_part(src0, dep_part_of(), "rust_2021_incompatible_closure_captures", "rust_2021_compatibility")
+        } else { vec![] };
         prog.deny_unused_alloc = if attrs_deny && attr_denies_matching(own_src0, |attr| attr.contains("warnings") || attr.contains("unused")) {
             self.lint_scopes_by_part(src0, dep_part_of(), "unused_allocation", "unused")
         } else {
@@ -14104,6 +14109,23 @@ fn first_unused_import(src: &str, written: &str, items: &[SrcItem], own_lines: u
             }
         }
     }
+    // str::lines is inherent. Do not count a call on an &str
+    // parameter as a use of std::io::BufRead.
+    fn only_string_lines(text: &str) -> bool {
+        let tokens = crate::lexer::tokenize(text.as_bytes());
+        let word = |i| tokens.get(i).map_or("", |&(_, a, b)| &text[a..b]);
+        let ends = delimiter_ends(text.as_bytes(), &tokens);
+        tokens.iter().enumerate().all(|(i, _)| {
+            if word(i) != "lines" { return true; }
+            if i < 2 || word(i - 1) != "." || word(i + 1) != "(" { return false; }
+            let recv = word(i - 2);
+            let Some(f) = (0..i).rev().find(|&j| word(j) == "fn") else { return false };
+            if word(f + 2) != "(" || ends[f + 2] >= i { return false; }
+            let params = f + 3..ends[f + 2];
+            params.into_iter().any(|j| word(j) == recv && word(j + 1) == ":" && word(j + 2) == "&" && word(j + 3) == "str")
+                && !(ends[f + 2] + 1..i - 2).any(|j| word(j) == recv)
+        })
+    }
     let mut used: crate::fxhash::FxSet<&str> = Default::default();
     let mut traits: crate::fxhash::FxSet<&str> = Default::default();
     mentions(region, &mut used, &mut traits);
@@ -14195,8 +14217,10 @@ fn first_unused_import(src: &str, written: &str, items: &[SrcItem], own_lines: u
             // Trait methods can consume an import without mentioning its name.
             // For BufRead, rule out all such uses before reporting an unused import.
             let buf_read = name == "BufRead" && (path == "std::io::BufRead" || prefix == "std::io::")
-                && !["fill_buf", "consume", "read_until", "skip_until", "read_line", "split", "lines", "has_data_left"]
-                    .iter().any(|n| used.contains(n) || written_used().contains(n));
+                && !["fill_buf", "consume", "read_until", "skip_until", "read_line", "split", "has_data_left"]
+                    .iter().any(|n| used.contains(n) || written_used().contains(n))
+                && (!used.contains("lines") && !written_used().contains("lines")
+                    || only_string_lines(written) && only_string_lines(region));
             if name == "_" || name == "self" || name.is_empty() || TRAITS.contains(&name) && !buf_read || traits.contains(name) {
                 continue;
             }
@@ -20124,6 +20148,46 @@ fn first_bad_name<'a, 't>(
                 i = e.max(a);
             }
         }
+        // A local allow on a constant declaration does not apply to a
+        // use of that name as a bare pattern in another item.
+        if kw == "fn" && deny[2] && text.contains("match")
+            && let Ok(Some(f)) = parse_fn(src, it)
+        {
+            fn visit(e: &crate::parse::Expr, constants: &[&str], issue: &mut Option<(usize, String)>) {
+                if issue.is_some() { return; }
+                if let crate::parse::Expr::Match(_, arms) = e {
+                    for arm in arms {
+                        let mut names = Vec::new();
+                        crate::ast_closure::pat_idents(&arm.pat, &mut names);
+                        if let Some(n) = names.into_iter().find(|n| constants.contains(&n.as_str())) {
+                            *issue = Some((arm.pos.line as usize, n));
+                            return;
+                        }
+                    }
+                }
+                crate::ast_closure::each_child_pub(e, &mut |child| visit(child, constants, issue));
+            }
+            let constants = sums.iter().flat_map(|s| &s.consts).map(|c| c.0.as_str())
+                .filter(|n| !upper(n) && !n.contains("::")).collect::<Vec<_>>();
+            if !constants.is_empty() {
+                let mut issue = None;
+                for stmt in &f.block.stmts {
+                    if let crate::parse::Stmt::Let(_, _, Some(e), ..) | crate::parse::Stmt::Expr(e, _) = stmt {
+                        visit(e, &constants, &mut issue);
+                    }
+                }
+                if let Some((relative, n)) = issue {
+                    let line = it.line + relative.saturating_sub(1);
+                    // Expansion follows aliases. Only lint the spelling
+                    // actually used in the pattern (`use m::small as BIG`).
+                    if let Some(written) = orig_lines.get(line.saturating_sub(1))
+                        && written.split(|c: char| c != '_' && !c.is_alphanumeric()).any(|word| word == n)
+                    {
+                        return Some((line, format!("constant in pattern `{n}` should have an upper case name")));
+                    }
+                }
+            }
+        }
         // (a fn's parameters and `let`s: "variable `X`")
         if kw == "fn" && deny[0] {
             if let Ok(Some(f)) = parse_fn(src, it) {
@@ -21414,6 +21478,9 @@ impl Session {
                 }
                 false
             };
+            if ii < pf && !a.prog.capture_migration_lints.is_empty() {
+                h.add(&a.prog.capture_migration_lints);
+            }
             if ii < pf && !a.prog.deny_unused_alloc.is_empty() {
                 h.add(&a.prog.deny_unused_alloc);
             }
@@ -27039,7 +27106,7 @@ impl Session {
         let mut done: FxSet<u32> = FxSet::default();
         // 前回の check の記録: 宣言の指紋が同じなら、本体のアイテムが変わっていない関数は検査済み (キーも読み戻しも要らない)。
         // 要求していたインスタンスは名前で辿り、本体が変わったものだけを要求し直す
-        let memo_fp = if a.prog.deny_unused_alloc.is_empty() && a.prog.const_transmute_lints.is_empty() && a.trait_import_scope_key.is_none()
+        let memo_fp = if a.prog.deny_unused_alloc.is_empty() && a.prog.capture_migration_lints.is_empty() && a.prog.const_transmute_lints.is_empty() && a.trait_import_scope_key.is_none()
             && a.os_string_ext_scope_key.is_none() && a.must_use_key.is_none()
         {
             a.iface_fp
@@ -27048,6 +27115,7 @@ impl Session {
             h.add(&a.iface_fp);
             h.add(&a.prog.deny_unused_alloc);
             h.add(&a.prog.const_transmute_lints);
+            h.add(&a.prog.capture_migration_lints);
             h.add(&a.trait_import_scope_key);
             h.add(&a.os_string_ext_scope_key);
             h.add(&a.must_use_key);
@@ -27560,6 +27628,26 @@ fn escaped_const_reference(
 /// compute that result does not keep the borrowed allocation alive.
 #[cold]
 fn const_borrow_error(a: &Analysis, src: &str, c: &crate::program::ConstDef) -> Option<String> {
+    // A by-value argument still moves out of the referent when a
+    // shared borrow is immediately dereferenced, even in a scalar initializer.
+    if c.expr.contains('*') && c.expr.contains('&')
+        && let Some(error) = const_initializer_diagnostic(a, src, c, |expr| {
+            use crate::parse::Expr;
+            let Expr::Call(_, args) = expr else { return None };
+            args.iter().find_map(|arg| {
+                let Expr::Unary(op, value, _) = crate::acg::strip_paren(arg) else { return None };
+                if op != "*" { return None; }
+                let Expr::Ref(false, place) = crate::acg::strip_paren(value) else { return None };
+                let Expr::Path(None, path) = crate::acg::strip_paren(place) else { return None };
+                let name = crate::acg::ident_of(path)?;
+                let ty = a.prog.consts[*a.prog.const_index.get(name)? as usize].ty;
+                a.prog.moved_by_name(ty).then(|| crate::parse::err_at_expr(arg,
+                    &format!("cannot move out of a shared reference: `{}` does not implement `Copy` (E0507)", a.prog.tn(ty))))
+            })
+        })
+    {
+        return Some(error);
+    }
     if !matches!(c.ty, Ty::Ref(..) | Ty::Ptr(..) | Ty::Array(..) | Ty::Struct(_))
         || !(c.expr.contains('&') || c.expr.contains("addr_of"))
     {

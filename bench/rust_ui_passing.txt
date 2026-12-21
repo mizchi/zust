@@ -1355,6 +1355,7 @@ compile-fail	borrowck/move-from-union-field-issue-66500.rs
 compile-fail	borrowck/move-in-pattern-mut-in-loop.rs
 compile-fail	borrowck/move-in-pattern-mut.rs
 compile-fail	borrowck/move-in-pattern.rs
+compile-fail	borrowck/move-in-static-initializer-issue-38520.rs
 compile-fail	borrowck/moved-value-in-closure-suggestion-64559.rs
 compile-fail	borrowck/moved-value-suggest-reborrow-issue-127285.rs
 compile-fail	borrowck/multiple-mutable-borrows-error-65131.rs
@@ -1616,6 +1617,7 @@ compile-fail	closures/2229_closure_analysis/diagnostics/union.rs
 compile-fail	closures/2229_closure_analysis/incompatible-captures-without-drop-location.rs
 compile-fail	closures/2229_closure_analysis/issue-118144.rs
 run-pass	closures/2229_closure_analysis/issue-88118-2.rs
+compile-fail	closures/2229_closure_analysis/issue-90465.rs
 check-pass	closures/2229_closure_analysis/issue-92724-needsdrop-query-cycle.rs
 check-pass	closures/2229_closure_analysis/issue_88118.rs
 run-pass	closures/2229_closure_analysis/match/issue-87097.rs
@@ -1625,14 +1627,17 @@ compile-fail	closures/2229_closure_analysis/match/issue-88331.rs
 run-pass	closures/2229_closure_analysis/match/match-edge-cases_1.rs
 compile-fail	closures/2229_closure_analysis/match/match-edge-cases_2.rs
 compile-fail	closures/2229_closure_analysis/match/pattern-matching-should-fail.rs
+compile-fail	closures/2229_closure_analysis/migrations/auto_traits.rs
 run-pass	closures/2229_closure_analysis/migrations/insignificant_drop.rs
 check-pass	closures/2229_closure_analysis/migrations/issue-86753.rs
 check-pass	closures/2229_closure_analysis/migrations/issue-90024-adt-correct-subst.rs
 compile-fail	closures/2229_closure_analysis/migrations/macro.rs
 compile-fail	closures/2229_closure_analysis/migrations/migrations_rustfix.rs
+compile-fail	closures/2229_closure_analysis/migrations/multi_diagnostics.rs
 run-pass	closures/2229_closure_analysis/migrations/nested-copy-drops-83176.rs
 run-pass	closures/2229_closure_analysis/migrations/no_migrations.rs
 check-pass	closures/2229_closure_analysis/migrations/old_name.rs
+compile-fail	closures/2229_closure_analysis/migrations/precise.rs
 compile-fail	closures/2229_closure_analysis/migrations/significant_drop.rs
 run-pass	closures/2229_closure_analysis/migrations/unpin_no_migration.rs
 compile-fail	closures/2229_closure_analysis/only-inhabited-variant-stable.rs
@@ -5326,6 +5331,7 @@ compile-fail	lint/issue-104897.rs
 compile-fail	lint/issue-106991.rs
 check-pass	lint/issue-108155.rs
 compile-fail	lint/issue-109152.rs
+compile-fail	lint/issue-109529.rs
 check-pass	lint/issue-110573.rs
 compile-fail	lint/issue-111359.rs
 check-pass	lint/issue-121070-let-range.rs
@@ -5353,6 +5359,7 @@ compile-fail	lint/lint-attr-everywhere-late.rs
 compile-fail	lint/lint-attr-non-item-node.rs
 compile-fail	lint/lint-change-warnings.rs
 check-pass	lint/lint-const-item-mutation.rs
+compile-fail	lint/lint-deref-nullptr.rs
 check-pass	lint/lint-double-negations-macro.rs
 check-pass	lint/lint-double-negations.rs
 run-pass	lint/lint-expr-stmt-attrs-for-early-lints.rs
@@ -5373,6 +5380,7 @@ compile-fail	lint/lint-invalid-atomic-ordering-update.rs
 check-pass	lint/lint-level-macro-def-mod.rs
 check-pass	lint/lint-level-macro-def.rs
 check-pass	lint/lint-lowercase-static-const-pattern-rename.rs
+compile-fail	lint/lint-lowercase-static-const-pattern.rs
 compile-fail	lint/lint-malformed.rs
 compile-fail	lint/lint-match-arms-2.rs
 compile-fail	lint/lint-match-arms.rs
@@ -5439,6 +5447,7 @@ check-pass	lint/pre-expansion-expect.rs
 compile-fail	lint/pre-expansion-parsing.rs
 check-pass	lint/reasons.rs
 compile-fail	lint/recommend-literal.rs
+compile-fail	lint/redundant-semicolon/item-stmt-semi.rs
 check-pass	lint/removed-lints/ptr_cast_add_auto_to_object.rs
 check-pass	lint/removed-lints/undefined_naked_function_abi.rs
 check-pass	lint/rfc-2383-lint-reason/avoid_delayed_good_path_ice.rs
@@ -5488,6 +5497,7 @@ compile-fail	lint/unsafe_code/unsafe-extern-blocks.rs
 compile-fail	lint/unused-borrows.rs
 check-pass	lint/unused-braces-macro-arg-issue-158747.rs
 check-pass	lint/unused-braces-while-let-with-mutable-value.rs
+compile-fail	lint/unused-parens-for-macro-call-with-brace.rs
 check-pass	lint/unused-parens-labeled-break-issue-143256.rs
 compile-fail	lint/unused-parens-trailing-space-issue-158583.rs
 check-pass	lint/unused-qualifications-global-paths.rs
@@ -5510,6 +5520,7 @@ check-pass	lint/unused/issue-117142-invalid-remove-parens.rs
 compile-fail	lint/unused/issue-117284-arg-in-macro.rs
 compile-fail	lint/unused/issue-119383-if-let-guard.rs
 compile-fail	lint/unused/issue-30730.rs
+compile-fail	lint/unused/issue-46576.rs
 check-pass	lint/unused/issue-47390-unused-variable-in-struct-pattern.rs
 compile-fail	lint/unused/issue-54180-unused-ref-field.rs
 compile-fail	lint/unused/issue-59896.rs

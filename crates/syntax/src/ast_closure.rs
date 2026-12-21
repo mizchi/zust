@@ -1224,7 +1224,7 @@ pub fn moves_capture_field(closure: &Expr, name: &str, field: &str, moves: &dyn 
 }
 
 /// Visit the field paths (`a.b` of `s.a.b`) or an unsplittable use of each captured binding.
-fn capture_fields(expr: &Expr, names: &[String], visit: &mut dyn FnMut(&str, Option<(&str, Pos)>)) {
+pub fn capture_fields(expr: &Expr, names: &[String], visit: &mut dyn FnMut(&str, Option<(&str, Pos)>)) {
     if names.is_empty() {
         return;
     } else if let Some((name, path, pos)) = capture_field_path(expr, names) {

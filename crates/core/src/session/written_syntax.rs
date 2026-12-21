@@ -29,6 +29,13 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
     if memchr::memchr(b'!', b).is_some() && has(b"use ") && (has(b"macro_export") || has(b"::*") && (has(b"macro_rules") || has(b"prelude"))) {
         return true;
     }
+    if memchr::memchr(b'*', b).is_some()
+        && (has(b"null") || memchr::memmem::find_iter(b, b"as").any(|i| {
+            src[..i].trim_end().ends_with('0') && src[i + 2..].trim_start().starts_with('*')
+        }))
+    {
+        return true;
+    }
     if has_await || !src.is_ascii() || memchr::memchr(b'!', b).is_some() && after(b"macro_rules", "pub") {
         return true;
     }
@@ -273,6 +280,8 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
     let mut bodies = Vec::new();
     let async_trait_lint = src.contains("async_fn_in_trait") || src.contains("warnings");
     let async_closure_lint = src.contains("closure_returning_async_block");
+    let redundant_semis = src.contains("redundant_semicolons");
+    let unused_parens = src.contains("unused_parens");
     let inspect_groups = src.contains("extern") || src.contains("enum ") || src.contains("trait ") || src.contains("impl ");
     let features = std::cell::OnceCell::new();
     let mut i = 0;
@@ -519,6 +528,55 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
         let ident = if pos == 0 { name.trim_start_matches('\u{feff}') } else { name };
         if tokens[k].0 == 0 && !ident.is_ascii() && let Some(ch) = crate::parse::invalid_identifier_char(ident) {
             return error(&format!("unknown start of token: {ch:?}"));
+        }
+        // A braced item ends at its closing delimiter. A following
+        // semicolon in a block is an independent empty statement.
+        if redundant_semis && matches!(name, "fn" | "struct" | "enum" | "union" | "trait" | "impl")
+            && prev != "!" && (name != "fn" || tokens.get(k + 1).is_some_and(|t| t.0 == 0))
+        {
+            let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
+            let mut j = k + 1;
+            while j < tokens.len() && !matches!(word(j), ";" | "}" | "{") {
+                j = if matches!(word(j), "(" | "[") { ends[j] + 1 } else { j + 1 };
+            }
+            if word(j) == "{" && word(ends[j] + 1) == ";" {
+                let at = tokens[ends[j] + 1].1;
+                if level(src, at, "redundant_semicolons", "unused", 1) {
+                    let line = src[..at].matches('\n').count() + 1;
+                    return Some(format!("{line}:1: unnecessary trailing semicolon"));
+                }
+            }
+        }
+        // let-else needs parentheses around a value ending in a brace.
+        // Other assignments can directly contain a braced macro invocation.
+        if unused_parens && name == "(" && prev == "=" && word(k + 2) == "!" && word(k + 3) == "{" {
+            let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
+            if ends[k + 3] + 1 == ends[k] && word(ends[k] + 1) == ";"
+                && level(src, pos, "unused_parens", "unused", 1)
+            {
+                return error("unnecessary parentheses around assigned value");
+            }
+        }
+        // A direct zero cast to a primitive pointer is known null. Raw
+        // borrows form an address without accessing the pointee.
+        if name == "*" && matches!(prev, "=" | "(" | "{" | ";" | "&" | "return")
+            && matches!(next, "(" | "std" | "core" | "ptr")
+        {
+            let zero_cast = next == "(" && word(k + 2) == "0" && word(k + 3) == "as"
+                && word(k + 4) == "*" && matches!(word(k + 5), "const" | "mut")
+                && crate::types::Ty::prim(word(k + 6)).is_some() && word(k + 7) == ")";
+            let j = if matches!(next, "std" | "core") && word(k + 2) == ":" && word(k + 3) == ":" {
+                k + 4
+            } else { k + 1 };
+            let null_call = word(j) == "ptr" && word(j + 1) == ":" && word(j + 2) == ":"
+                && matches!(word(j + 3), "null" | "null_mut")
+                && word(j + 4) == ":" && word(j + 5) == ":" && word(j + 6) == "<"
+                && crate::types::Ty::prim(word(j + 7)).is_some()
+                && word(j + 8) == ">" && word(j + 9) == "(" && word(j + 10) == ")"
+                && (j != k + 1 || src.contains("use std::ptr;") || src.contains("use core::ptr;"));
+            if (zero_cast || null_call) && level(src, pos, "deref_nullptr", "", 2) {
+                return error("dereferencing a null pointer");
+            }
         }
         if unused_unsafe && name == "unsafe" && next == "{" {
             let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
