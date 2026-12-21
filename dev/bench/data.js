@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797866793218,
+  "lastUpdate": 1797866803626,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -350824,6 +350824,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 418.891,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2acea4d6ffc2ababa2b63e7572edd573240fe886",
+          "message": "Improve Rust UI diagnostics for edition syntax, lint attributes and macro paths (#2350)\n\nHandle edition-sensitive names, malformed attributes, delimiters and restricted macro paths. Cover optional ICU attribute captures and raise the UI baseline.",
+          "timestamp": "2026-12-22T00:01:50+09:00",
+          "tree_id": "94229d45205897d1f23d1130a64f1a9dea4da76e",
+          "url": "https://github.com/mizchi/zust/commit/2acea4d6ffc2ababa2b63e7572edd573240fe886"
+        },
+        "date": 1797866802085,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.381,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.425,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 4.957,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 5.523,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.281,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.81,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 3.603,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 643.476,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 347.066,
             "unit": "MiB"
           }
         ]
