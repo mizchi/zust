@@ -6349,6 +6349,13 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                 blocks[e].2.entry(r.2.as_slice()).or_default().push(ri);
             }
         }
+        // (nor an enum's variant of the name, `enum ExprVerbatim { Become(Become), .. }` beside a nested `struct Become`
+        // (prettyplease's `expr_verbatim`): a variant is no item, and its paths keep the name)
+        let mut variant_decl: Option<LSet<usize>> = None;
+        let mut variant_decl_at = |k: usize| {
+            k >= 1 && toks[k - 1].0 == 1 && matches!(tok(k - 1), b"{" | b"," | b"]")
+                && variant_decl.get_or_insert_with(|| enum_variant_decls(s, &toks).into_iter().map(|(_, v)| v).collect()).contains(&k)
+        };
         for (open, close, names) in &blocks {
             let anon_local = lifted_anons.contains(open);
             for k in open + 1..*close {
@@ -6356,6 +6363,9 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                     continue;
                 }
                 let Some(ris) = names.get(tok(k)) else { continue };
+                if variant_decl_at(k) {
+                    continue;
+                }
                 // A block-local item can start a path, but no module path leads into the block.
                 let qualified = anon_local && k >= 2 && is_sym(k - 1, b":") && is_sym(k - 2, b":");
                 // Labels and lifetime parameters have their own namespace, including raw labels.
@@ -10074,8 +10084,10 @@ fn rename_module_collisions_pass(
                 // (as module p.2 sees it: what its globs bring is what it imports)
                 match names.item_at(p.2, p.2, &p.3, p.5) {
                     GlobHit::Item(nn, ns) => {
-                        // (not for a `self` entry, which is the module (the type namespace) only)
-                        let second = if p.5 == NS_ANY && p.4.is_none() { other_ns_item(&names, p.2, &p.3, ns, &nn) } else { None };
+                        // (not for a `self` entry, which is the module (the type namespace) only. A block's import too:
+                        //  prettyplease's `fn expr_verbatim(..) { use syn::Ident; struct Builtin { name: Ident } .. }`,
+                        //  syn's struct in a type's place)
+                        let second = if p.5 == NS_ANY { other_ns_item(&names, p.2, &p.3, ns, &nn) } else { None };
                         hits.push((p, nn, ns, second));
                     }
                     _ => rest.push(p),
@@ -10086,13 +10098,15 @@ fn rename_module_collisions_pass(
             //  crate::ident::Ident;`, a fn there and proc_macro2's struct, whose struct the root's `Ident#t` names)
             let found_now: Vec<(usize, Vec<u8>)> = hits.iter().map(|h| (h.0 .0, h.0 .1.clone())).collect();
             for (p, nn, ns, second) in hits {
-                let defer = second.is_none() && p.5 == NS_ANY && p.4.is_none() && (ns == NS_TYPE || ns == NS_VALUE) && found_now.contains(&(p.2, ns_key(&p.3, NS_ANY ^ ns)));
+                let defer = second.is_none() && p.5 == NS_ANY && (ns == NS_TYPE || ns == NS_VALUE) && found_now.contains(&(p.2, ns_key(&p.3, NS_ANY ^ ns)));
                 if defer {
                     rest.push(p);
                     continue;
                 }
                 if let Some((n2, other)) = second {
-                    seconds.push((p.0, ns_key(&p.1, other), n2, other));
+                    // (a block's import keeps the name as written, with the namespace beside it)
+                    let key = if p.4.is_some() { p.1.clone() } else { ns_key(&p.1, other) };
+                    seconds.push((p.0, key, n2, other, p.4));
                 }
                 found_any.push((p, nn, ns))
             }
@@ -10184,7 +10198,11 @@ fn rename_module_collisions_pass(
             }
             continue;
         }
-        for (sc, k2, n2, other) in seconds {
+        for (sc, k2, n2, other, in_block) in seconds {
+            if let Some((o, c)) = in_block {
+                block_imports.push((o, c, k2, n2, sc, other));
+                continue;
+            }
             import_ns.insert((sc, k2.clone()), other);
             imports.push((sc, k2, n2));
         }

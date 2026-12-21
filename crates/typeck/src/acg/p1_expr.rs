@@ -3216,6 +3216,12 @@ impl Cx<'_> {
                                 _ => to,
                             }
                         }
+                        // (a hole under the pointee, `&self.pointer as *const *mut _` of libloading's `Symbol::deref`:
+                        // the expected pointer's pointee where it fits, else the source's)
+                        (ex, Ty::Ref(_, a) | Ty::Ptr(_, a)) if crate::acg::hole_fits(self.prog, *i, *a) => match ex {
+                            Some(Ty::Ptr(_, e)) if !has_hole(self.prog, *e) && crate::acg::hole_fits(self.prog, *i, *e) => Ty::Ptr(m, e),
+                            _ => Ty::Ptr(m, a),
+                        },
                         _ => match expected {
                             Some(e @ Ty::Ptr(..)) if !has_hole(self.prog, e) => e,
                             _ => to,
@@ -5457,6 +5463,17 @@ impl Cx<'_> {
                             _ => false,
                         }) {
                             self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
+                            continue;
+                        }
+                        // (one that holds references, borrowed mutably only as the receiver of methods whose results
+                        // borrow nothing of it: what the result holds of it is what the local holds (Bk::confined_as))
+                        if refs && mutable && fs.is_empty()
+                            && crate::ast_closure::capture_uses_only(c, &name, &fs, false, &|call, mode| {
+                                matches!(mode, crate::ast_closure::CaptureBorrow::Receiver) && self.bk_mut_receiver_result_apart(call)
+                            })
+                        {
+                            self.bk.confined.insert(ln, sid);
+                            self.bk.confined_as.insert(ln, local);
                             continue;
                         }
                         // Before edition 2021 the whole reference is captured even when

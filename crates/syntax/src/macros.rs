@@ -7660,20 +7660,15 @@ pub fn expand_includes_with(
         let in_comment = src[line_start..abs].contains("//")
             || src[..abs].ends_with(|c: char| c == '"' || c == '_' || c.is_alphanumeric());
         let after = &rest[i + head.len()..];
-        let lit = after.trim_start();
-        let parsed = (!in_comment && lit.starts_with('"'))
-            .then(|| lit[1..].find('"').map(|e| (&lit[1..1 + e], &lit[1 + e + 1..])))
-            .flatten()
-            .and_then(|(p, tail)| {
-                let t = tail.trim_start();
-                t.starts_with(')').then(|| (p, src.len() - (t.len() - 1)))
-            });
-        let Some((p, end_abs)) = parsed.filter(|(p, _)| !p.contains('\\')) else {
+        // (a literal, or `concat!` of literals: bindgen's `include_str!(concat!(env!("OUT_DIR"), "/host-target.txt"))`,
+        // whose `env!` is expanded before)
+        let parsed = (!in_comment).then(|| include_path(after)).flatten().map(|(p, tail)| (p, src.len() - tail.len()));
+        let Some((p, end_abs)) = parsed else {
             out.push_str(&rest[..i + head.len()]);
             rest = &rest[i + head.len()..];
             continue;
         };
-        let path = dir.join(p);
+        let path = dir.join(&p);
         let data = read(&path).map_err(|e| format!("couldn't read `{}`: {e}", path.display()))?;
         out.push_str(&rest[..i]);
         if bytes {
@@ -7734,7 +7729,12 @@ fn include_path(after: &str) -> Option<(String, &str)> {
         path.push_str(&r[..e]);
         t = r[e + 1..].trim_start();
         match t.strip_prefix(',') {
-            Some(x) if concat => t = x.trim_start(),
+            // (and a trailing comma: `concat!("a", "b",)`)
+            Some(x) if concat && !x.trim_start().starts_with(')') => t = x.trim_start(),
+            Some(x) if concat => {
+                t = x.trim_start();
+                break;
+            }
             _ => break,
         }
     }
@@ -7947,6 +7947,21 @@ const VALUE: V = include!("value.rs");
         assert!(expanded.ends_with(&format!("\n{});\n", " ".repeat(call.len()))), "{expanded:?}");
         assert_eq!(lines.files, [std::path::Path::new("items.rs"), std::path::Path::new("value.rs")]);
         assert_eq!(lines.segs, [(1, 1, 1), (2, 0, 1), (4, 2, 1), (5, 0, 2)]);
+    }
+
+    /// `include_str!` / `include_bytes!` of a `concat!` of literals, as `include!` takes it: bindgen's
+    /// `include_str!(concat!(env!("OUT_DIR"), "/host-target.txt"))`, once `env!` has given the directory
+    #[test]
+    fn include_str_of_a_concat() {
+        let source = "const T: &str = include_str!(concat!(\"out\", \"/t.txt\"));\nconst B: &[u8] = include_bytes!(concat!(\"out/\", \"b.bin\",));\n";
+        let read = |path: &std::path::Path| match path.to_str().unwrap() {
+            "out/t.txt" => Ok(b"x86_64\n".to_vec()),
+            "out/b.bin" => Ok(vec![1, b'"']),
+            other => unreachable!("{other}"),
+        };
+        let mut lines = IncludeLines::default();
+        let expanded = expand_includes_with(source, std::path::Path::new(""), &read, &mut lines).unwrap().unwrap();
+        assert_eq!(expanded, "const T: &str = \"x86_64\\n\";\nconst B: &[u8] = b\"\\x01\\\"\";\n");
     }
 
     /// The lines and columns of the code `include!` puts in are its file's, and those after the call the including

@@ -5283,6 +5283,21 @@ impl Inf<'_> {
                         }
                     }
                 }
+                // (`p.parent().unwrap()`, `.expect(..)`: the path an Option or a Result of one holds, as `?` gives it, so
+                // that its `to_owned()` is a PathBuf (clang-sys's `path.parent().unwrap().to_owned()`))
+                if self.prog.track_path_values && matches!(name.as_str(), "unwrap" | "expect") && tf.is_empty()
+                    && self.named_trait.is_none()
+                {
+                    let receiver = self.expr(recv);
+                    self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
+                    let result = self.method_call(recv, name, tf, args, sp.at);
+                    if let Some(path) = self.path_values.get(&receiver)
+                        .and_then(|path| path.unwrap(PathWrapper::Option).or_else(|| path.unwrap(PathWrapper::Result)))
+                    {
+                        self.path_values.insert(result, path);
+                    }
+                    return result;
+                }
                 if let Some(id) = self.prog.path_to_owned
                     && name == "to_owned" && tf.is_empty() && args.is_empty()
                 {
@@ -5293,7 +5308,7 @@ impl Inf<'_> {
                     }
                     let dereferenced = matches!(source, Expr::Unary(op, _, _) if op == "*");
                     if path || dereferenced || matches!(source, Expr::Field(..) | Expr::Try(..))
-                        || matches!(source, Expr::MethodCall(_, name, _, _, _) if name == "as_ref")
+                        || matches!(source, Expr::MethodCall(_, name, _, _, _) if matches!(name.as_str(), "as_ref" | "unwrap" | "expect"))
                         || !self.prog.path_returns.is_empty()
                     {
                         let receiver = self.expr(recv);
@@ -5408,6 +5423,9 @@ impl Inf<'_> {
         let name = match &p.segs[..] {
             [s] => s.name.as_str(),
             [k, s] if matches!(k.name.as_str(), "std" | "alloc" | "core") => s.name.as_str(),
+            // (and a crate's re-export of std's format_args, as the code generator takes it: log's
+            // `$crate::__private_api::format_args!(..)`, whose arguments are typed as format_args!'s)
+            [.., s] if s.name == "format_args" => "format_args",
             _ => "",
         };
         // These macros have the same inference as a raw borrow of the place.
@@ -9060,7 +9078,10 @@ impl Inf<'_> {
                 return result;
             }
         }
-        if callee.is_none() && matches!(n, "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk") && args.is_empty()
+        // (and `split_first` / `split_last` of a Vec, the prelude's `__exr_slice_<n>`: `Option<(&T, &[T])>` of its T,
+        // bindgen's `input_headers.split_last()` of a `Vec<Box<str>>`, whose `header.clone().into()` is a String)
+        if callee.is_none() && matches!(n, "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk"
+            | "split_first" | "split_last" | "split_first_mut" | "split_last_mut") && args.is_empty()
             && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)))
             && let Some(elem) = self.elem_of(rv)
         {

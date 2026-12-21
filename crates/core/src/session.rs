@@ -34878,6 +34878,7 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                 } else if def.placeholder.is_none() && !p.is_tuple(s)
                     && p.struct_item.get(s as usize).is_some_and(|&item| (item as usize) < user)
                     && !p.implements(t, tr)
+                    && !generic_rhs_cmp(s, tr, cmp)
                 {
                     return Some((t, None));
                 } else if p.struct_item.get(s as usize).is_some_and(|&item| item >= p.prelude_from) {
@@ -35071,6 +35072,12 @@ fn unmet_in_instance(p: &Program, t: Ty, tr: &str, user: usize, cmp: &[CmpImpl],
         return None;
     }
     unmet_impl(p, b, &def.args, tr, cmp, param).map(|(a, bound)| (a.unwrap_or(t), bound))
+}
+
+/// Whether a comparison impl of the program's for any right-hand side, `impl<T: Copy + Into<ItemId>> PartialEq<T> for
+/// ItemId` (bindgen's), is for the type s: one with s itself on the right too, as unmet_impl takes it
+fn generic_rhs_cmp(s: u32, tr: &str, cmp: &[CmpImpl]) -> bool {
+    cmp.iter().any(|(sid, trait_name, imp)| *sid == s && trait_name == tr && imp.is_some())
 }
 
 /// An impl of a comparison with another right-hand side than Self (`impl<U> PartialEq<U> for I<T>`), which Program

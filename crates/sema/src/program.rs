@@ -11865,14 +11865,6 @@ impl Program {
         sig.generics.get(index as usize).is_some_and(|(_, bounds)| callable(bounds))
     }
 
-    /// A primitive, `str`, a slice or an array, or a reference to one: never callable
-    fn never_callable_prim(mut t: Ty) -> bool {
-        while let Ty::Ref(_, inner) = t {
-            t = *inner;
-        }
-        t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit | Ty::Str | Ty::Slice(_) | Ty::Array(..))
-    }
-
     /// Whether `[T]` has a `&mut self` method of the name (std_inherent's)
     pub fn slice_mut_self(name: &str) -> bool {
         matches!(
@@ -12092,7 +12084,15 @@ impl Program {
     /// `impl<F: FnMut(I) -> IResult<I, O, E>> Parser<I, O, E> for F`, whose `into` is no method of a `&[u8]`
     /// (cexpr's `map(is_not(..), |c: &[u8]| c.into())`)
     fn prim_blanket_method(&self, t: Ty, name: &str) -> Option<u32> {
-        self.blanket_method(name).filter(|&i| !(Self::never_callable_prim(t) && self.blanket_for_callables(i)))
+        self.blanket_method(name).filter(|&i| !self.callable_blanket_misses(t, i))
+    }
+
+    /// Whether the blanket method id is of an impl for callables only (nom's `impl<I, O, E, F: FnMut(I) -> IResult<I, O,
+    /// E>> Parser<I, O, E> for F`) and t is a type no call takes (never_callable: a number, `str`, a struct that is no
+    /// closure's, ..), which no such impl is for: `path.into()` of a `&Path` is std's Into and `s.parse()` of a
+    /// `&String` str's, not nom's `Parser::into` / `Parser::parse`
+    pub fn callable_blanket_misses(&self, t: Ty, id: u32) -> bool {
+        self.never_callable(t, 0) && self.blanket_for_callables(id)
     }
 
     /// When struct sid has no method named name, the default method of a trait it implements
@@ -12241,11 +12241,13 @@ impl Program {
             // of a `R: ReadRef` passes over object's `impl<T: Read + Seek> ReadCacheOps for T`)
             let placeholder = self.is_placeholder(sid);
             let require_blanket = || REQUIRE || infer && !self.has_param(receiver) && self.method(sid, "deref").is_some();
+            // (never one for callables only of a type no call takes: `s.parse()` of a `&String` beside nom's
+            // `impl<I, O, E, F: FnMut(I) -> IResult<I, O, E>> Parser<I, O, E> for F` is str's)
+            let preferred_allowed = allowed(preferred) && !self.callable_blanket_misses(receiver, preferred);
             let Some(group) = self.blanket_all.get(name) else {
-                return (allowed(preferred) && (!(placeholder || require_blanket()) || applies(preferred)))
+                return (preferred_allowed && (!(placeholder || require_blanket()) || applies(preferred)))
                     .then_some(preferred);
             };
-            let preferred_allowed = allowed(preferred);
             if preferred_allowed && applies(preferred) {
                 return Some(preferred);
             }
@@ -12415,7 +12417,7 @@ impl Program {
         let sig = &self.sigs[id as usize];
         let Some(tr) = sig.trait_of.as_deref().or(sig.impl_trait.as_deref()) else { return false };
         let tr = tr.split('<').next().unwrap_or(tr).trim();
-        sig.has_self && self.implements(receiver, tr)
+        sig.has_self && !self.callable_blanket_misses(receiver, id) && self.implements(receiver, tr)
             && self.trait_supers.get(tr).into_iter().flatten()
                 // The summary marker records that Clone may be implied.
                 // Its actual Clone or Copy requirement is stored separately.

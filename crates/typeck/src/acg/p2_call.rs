@@ -4052,7 +4052,11 @@ impl Cx<'_> {
         // (and `()`, and a reference to one (`r.use_mut()` with `r: &mut ()`): Self is the referent, and the reference
         // itself is the receiver, as rustc's probe matches `&mut self` with it)
         // (not where Program::prim_probe found the number's own method first, #360)
-        if let Some(&bid) = self.prog.blanket_method(method).as_ref().filter(|_| !prim_own) {
+        // (nor a blanket impl's for callables only, of a number or a `&str`: `path.into()` of a `&Path` beside nom's
+        // `Parser::into` is std's Into)
+        if let Some(&bid) = self.prog.blanket_method(method).as_ref()
+            .filter(|&&bid| !prim_own && !self.peek(recv).is_some_and(|t| self.prog.callable_blanket_misses(t, bid)))
+        {
             let pt = self.peek(recv).or_else(|| {
                 let sig = &self.prog.sigs[self.fn_item(strip_paren(recv))? as usize];
                 (!sig.is_generic() && !sig.is_unsafe && !sig.is_extern).then(|| {
@@ -15939,6 +15943,16 @@ impl Cx<'_> {
         Some(vec![types::I64; size.div_ceil(8) as usize])
     }
 
+    /// A struct of size bytes at v passed in memory (System V x86-64): its eightbytes, each to go on the stack
+    fn push_in_memory(&mut self, v: Value, t: Ty, size: u32, placed: &mut Vec<(Value, bool)>) {
+        let words = size.div_ceil(8);
+        let copy = self.temp(Ty::Array(intern(Ty::U64), words));
+        self.copy(copy, v, t);
+        for k in 0..words {
+            placed.push((self.b.ins().load(types::I64, mf(), copy, 8 * k as i32), true));
+        }
+    }
+
     /// Where the k-th register of a struct's c_classes is in it: its eightbyte, or an AAPCS64 HFA's k-th float
     fn c_class_off(&self, k: usize, ct: Type) -> i32 {
         if self.prog.target.is_aarch64() && ct == types::F32 { 4 * k as i32 } else { 8 * k as i32 }
@@ -16024,6 +16038,12 @@ impl Cx<'_> {
         // stack, which the struct's scalars, each a Cranelift argument, would not do)
         let (gprs, fprs) = if self.prog.target.is_aarch64() { (8, 8) } else { (6, 8) };
         let (mut ngrn, mut nsrn) = (args.len(), 0);
+        // (the arguments in the parameters' order, each with whether it goes on the stack: a scalar past the
+        // registers, or on System V x86-64 an eightbyte of a struct in memory (in_memory), one of more than 16 bytes
+        // or one the registers left cannot hold whole. With such a struct, the register arguments come first and the
+        // general registers are filled, so that the backend puts the rest on the stack in their order)
+        let mut placed: Vec<(Value, bool)> = vec![];
+        let mut in_memory = false;
         for &pt in &sig.params {
             if !pt.is_agg() && clif_ty(pt).is_none() {
                 continue;
@@ -16032,18 +16052,27 @@ impl Cx<'_> {
             let tag = if imported_c { self.c_enum_tag(pt) } else { None };
             if !pt.is_agg() || tag.is_some() {
                 let v = if let Some(tag) = tag { self.b.ins().load(tag, mf(), v, 0) } else { v };
-                match tag.or_else(|| clif_ty(pt)) {
-                    Some(t) if t.is_float() => nsrn += 1,
+                let fits = match tag.or_else(|| clif_ty(pt)) {
+                    Some(t) if t.is_float() => {
+                        nsrn += 1;
+                        nsrn <= fprs
+                    }
                     // (AAPCS64 starts an i128 at an even register)
-                    Some(types::I128) => ngrn = if self.prog.target.is_aarch64() { ngrn.next_multiple_of(2) } else { ngrn } + 2,
-                    _ => ngrn += 1,
-                }
-                args.push(v);
+                    Some(types::I128) => {
+                        ngrn = if self.prog.target.is_aarch64() { ngrn.next_multiple_of(2) } else { ngrn } + 2;
+                        ngrn <= gprs
+                    }
+                    _ => {
+                        ngrn += 1;
+                        ngrn <= gprs
+                    }
+                };
+                placed.push((v, !fits));
                 continue;
             }
             if sig.extern_rust && pt.is_fat() {
-                args.push(self.load_pointer_word(v, 0));
-                args.push(self.load_fat_metadata(v, 0));
+                placed.push((self.load_pointer_word(v, 0), ngrn >= gprs));
+                placed.push((self.load_fat_metadata(v, 0), ngrn + 1 >= gprs));
                 ngrn += 2;
                 continue;
             }
@@ -16052,21 +16081,46 @@ impl Cx<'_> {
             }
             if let Ty::Struct(id) = pt && self.prog.structs[id as usize].nullable_fn_pointer {
                 // This scalar can still go on the stack after the argument registers are full.
-                args.push(self.load_pointer_word(v, 0));
+                placed.push((self.load_pointer_word(v, 0), ngrn >= gprs));
                 ngrn += 1;
                 continue;
             }
+            let (size, align) = self.prog.size_align(pt);
             let Some(cls) = self.c_classes(pt) else {
-                return err(span, "passing this struct by value to an extern fn is not supported (only C structs of up to 16 bytes are)");
+                // (only a C-shaped struct: no enum with a payload, nor a field of a fat pointer)
+                let c_shaped = size > 16 && self.c_leaves(pt, 0, &mut vec![]).is_some();
+                // (AAPCS64: a struct of more than 16 bytes that is no HFA is copied by the caller, and the copy's
+                // address passed in its place)
+                if self.prog.target.is_aarch64() && c_shaped {
+                    let copy = self.temp(pt);
+                    self.copy(copy, v, pt);
+                    placed.push((copy, ngrn >= gprs));
+                    ngrn += 1;
+                    continue;
+                }
+                // (System V x86-64: a struct of more than 16 bytes goes in memory, its eightbytes on the stack. One
+                // aligned to more than 8 bytes would start at a 16-byte boundary there, which is not done)
+                if self.prog.target.is_wasm() || !c_shaped || align > 8 {
+                    return err(span, "passing this struct by value to an extern fn is not supported (only C structs of up to 16 bytes, or larger ones aligned to at most 8 bytes, are)");
+                }
+                self.push_in_memory(v, pt, size, &mut placed);
+                in_memory = true;
+                continue;
             };
             if cls.is_empty() {
                 continue;
             }
-            // (scalars past the registers go on the stack alone: a struct is refused only for the kind it needs)
+            // (a struct the registers left cannot hold whole goes on the stack whole, and the registers stay for the
+            // arguments after it)
             let floats = cls.iter().filter(|c| c.is_float()).count();
             let ints = cls.len() - floats;
             if (ints > 0 && ngrn + ints > gprs) || (floats > 0 && nsrn + floats > fprs) {
-                return err(span, "passing a struct by value to an extern fn after the argument registers are used up is not supported (it would go on the stack)");
+                if self.prog.target.is_aarch64() || self.prog.target.is_wasm() {
+                    return err(span, "passing a struct by value to an extern fn after the argument registers are used up is not supported (it would go on the stack)");
+                }
+                self.push_in_memory(v, pt, size, &mut placed);
+                in_memory = true;
+                continue;
             }
             ngrn += ints;
             nsrn += floats;
@@ -16074,8 +16128,25 @@ impl Cx<'_> {
             self.copy(tmp, v, pt);
             for (k, &ct) in cls.iter().enumerate() {
                 let off = self.c_class_off(k, ct);
-                args.push(self.b.ins().load(ct, mf(), tmp, off));
+                placed.push((self.b.ins().load(ct, mf(), tmp, off), false));
             }
+        }
+        if in_memory {
+            // (the general registers the register arguments leave are filled, so that each value after them goes on
+            // the stack, a float as its bits)
+            let registers: Vec<Value> = placed.iter().filter(|p| !p.1).map(|p| p.0).collect();
+            let used = args.len() + registers.iter().filter(|&&v| !self.b.value_type(v).is_float())
+                .map(|&v| if self.b.value_type(v) == types::I128 { 2 } else { 1 }).sum::<usize>();
+            args.extend(registers);
+            for _ in used..gprs {
+                args.push(self.b.ins().iconst(types::I64, 0));
+            }
+            for (v, _) in placed.into_iter().filter(|p| p.1) {
+                let t = self.b.value_type(v);
+                args.push(if t.is_float() { self.b.ins().bitcast(if t == types::F32 { types::I32 } else { types::I64 }, mf(), v) } else { v });
+            }
+        } else {
+            args.extend(placed.into_iter().map(|p| p.0));
         }
         // (a variadic fn's arguments past its named ones, in their order: scalars, as E0617 leaves them)
         args.extend(it);

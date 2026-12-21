@@ -5787,12 +5787,14 @@ impl Cx<'_> {
             return true;
         }
         let (Expr::MethodCall(_, name, generics, args, _), Ty::Struct(sid)) = (call, receiver) else { return false };
-        if !generics.is_empty() || !args.is_empty() || !self.prog.user_trait_methods(name).is_empty() {
+        // (a trait's method of the name that takes `&self` / `&mut self` comes after an inherent `&self` one, which the
+        // receiver's type must have (below): bitflags' `Flags::contains` beside its types' own `contains`)
+        if !generics.is_empty() || self.prog.user_trait_methods(name).iter().any(|(_, by_ref)| by_ref.is_none()) {
             return false;
         }
         // (a derived `Clone`'s `clone()` of a type that holds no reference: a new value with nowhere to keep the borrow,
         // `|registry| registry.start_close(id.clone())` (tracing-subscriber))
-        if name == "clone" && !has_refs(self.prog, receiver, 0)
+        if name == "clone" && args.is_empty() && !has_refs(self.prog, receiver, 0)
             && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|ds| ds.iter().any(|d| d == "Clone"))
             && self.prog.self_method_of(sid, name).is_none()
         {
@@ -5802,7 +5804,10 @@ impl Cx<'_> {
         let sig = &self.prog.sigs[id as usize];
         !sig.is_generic() && !sig.is_extern && !sig.is_unsafe && sig.impl_trait.is_none()
             && sig.trait_of.is_none() && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
-            && matches!(sig.params.as_slice(), [Ty::Ref(false, inner)] if **inner == receiver)
+            // (and arguments that hold no reference, which have nowhere to keep the borrow either: bindgen's
+            // `|&(flag, derive)| derivable_traits.contains(flag).then_some(derive)`)
+            && matches!(sig.params.as_slice(), [Ty::Ref(false, inner), rest @ ..] if **inner == receiver
+                && rest.len() == args.len() && rest.iter().all(|&p| !has_refs(self.prog, p, 0)))
             && sig.ret_from & crate::types::OPAQUE_FROM == 0
             && sig.regions.as_deref().map_or_else(
                 || !has_refs(self.prog, sig.ret, 0) && !has_refs(self.prog, receiver, 0),
@@ -5993,6 +5998,31 @@ impl Cx<'_> {
         sig.regions.as_deref().and_then(|r| r.slots.get(index)).is_some_and(|codes| {
             matches!(codes.as_slice(), [R_ELIDED, remaining @ ..] if remaining.iter().all(|code| matches!(*code, R_ELIDED | R_ELIDED_ADT)))
         }) && self.bk_arg_apart(id, index)
+    }
+
+    /// A `&mut self` method of the capture's own type whose result borrows nothing of the receiver, and whose other
+    /// arguments hold no reference: what the result holds of the receiver is what its value holds, `|| deque.pop_front()`
+    /// of a `VecDeque<&T>` (bindgen's `iter.next().or_else(|| constified_variants.pop_front())`)
+    pub(crate) fn bk_mut_receiver_result_apart(&self, call: &Expr) -> bool {
+        let Expr::MethodCall(receiver, name, generics, args, _) = call else { return false };
+        let Some(Ty::Struct(sid)) = self.peek(receiver) else { return false };
+        if !generics.is_empty() || self.prog.is_placeholder(sid) || self.prog.has_deref(sid)
+            || self.prog.blanket_method(name).is_some() || self.prog.ref_dispatch.contains_key(name)
+            || !self.prog.ref_impl_defaults(name).is_empty() || !self.prog.user_trait_methods(name).is_empty()
+        {
+            return false;
+        }
+        // (a generic type's method too, `VecDeque<T>::pop_front`: its own type parameters, not a method's)
+        let Some(id) = self.prog.self_method_of(sid, name) else { return false };
+        let sig = &self.prog.sigs[id as usize];
+        let base = self.prog.base_of(sid);
+        sig.params.len() == args.len() + 1 && !sig.is_extern && !sig.is_unsafe && sig.impl_trait.is_none() && sig.trait_of.is_none()
+            && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
+            && sig.generics.len() == self.prog.structs[base as usize].generics.len()
+            && matches!(sig.params.first(), Some(Ty::Ref(true, Ty::Struct(s))) if self.prog.base_of(*s) == base)
+            && sig.params[1..].iter().all(|&p| !self.prog.has_param(p) && !has_refs(self.prog, p, 0))
+            && sig.ret_from & crate::types::OPAQUE_FROM == 0
+            && !self.bk_ret_from(id, 0)
     }
 
     /// The receiver's access loan cannot reach a result whose regions are static.

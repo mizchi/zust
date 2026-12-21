@@ -241,7 +241,8 @@ fn cabi(dir: &Path, cc: &str, target: Option<&str>) -> String {
 }
 
 /// A struct by value after the argument registers are used up would go on the stack, whole, which c_call does not
-/// do: refused on both targets (seven doubles, then a struct of two: the eighth FP register and the stack)
+/// do on AArch64: refused there (seven doubles, then a struct of two: the eighth FP register and the stack). System V
+/// x86-64 puts it in memory (native_archive's extern_c_structs_larger_than_16_bytes_pass_by_value)
 #[test]
 fn c_struct_past_the_registers_is_refused() {
     let dir = directory("cabi-spill");
@@ -251,15 +252,9 @@ fn c_struct_past_the_registers_is_refused() {
 unsafe extern "C" { fn seven_p2d(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, p: P2d) -> f64; }
 fn main() { println!("{}", unsafe { seven_p2d(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, P2d { x: 1.0, y: 2.0 }) }); }
 "#).unwrap();
-    for target in [None, Some(TARGET)] {
-        let mut z = Command::new(ZUSTC);
-        z.env("ZUSTC_CC_AARCH64", "true").arg("--no-cache").arg(&src).arg("-o").arg(dir.join("s"));
-        if let Some(t) = target {
-            z.args(["--target", t]);
-        }
-        let r = z.output().unwrap();
-        assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("argument registers are used up"), "{target:?}: {}", String::from_utf8_lossy(&r.stderr));
-    }
+    let r = Command::new(ZUSTC).env("ZUSTC_CC_AARCH64", "true").args(["--target", TARGET, "--no-cache"]).arg(&src).arg("-o").arg(dir.join("s"))
+        .output().unwrap();
+    assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("argument registers are used up"), "{}", String::from_utf8_lossy(&r.stderr));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
