@@ -4976,11 +4976,28 @@ impl Session {
         // (the program's `use` declarations, found once for the scans below)
         let decls = std::cell::OnceCell::new();
         let decls = || -> &[(usize, usize)] { decls.get_or_init(|| use_decls(&src, &items[..user])) };
+        prog.fmt_write_scopes.clear();
         if memchr::memmem::find_iter(src0.as_bytes(), b"write").any(|at| {
             let tail = &src0[at+5..];
             tail.strip_prefix("ln").unwrap_or(tail).trim_start().starts_with('!')
         }) {
-            prog.fmt_write_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "fmt write scopes", lexer::fmt_write_scopes);
+            // A name such as Write outside a use tree (for example an
+            // enum variant) cannot import a trait. If a comment could
+            // contain the terminator, leave the decision to the lexer.
+            let may_import = memchr::memmem::find_iter(src0.as_bytes(), b"use").any(|i| {
+                if i > 0 && (src0.as_bytes()[i-1].is_ascii_alphanumeric() || src0.as_bytes()[i-1] == b'_') { return false; }
+                let tail = &src0[i + 3..];
+                let Some(end) = memchr::memchr(b';', tail.as_bytes()) else { return false };
+                let tree = &tail[..end];
+                memchr::memchr2(b'*', b'/', tree.as_bytes()).is_some() || tree.contains("Write") || tree.contains("__FWr")
+            });
+            if may_import {
+                prog.fmt_write_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "fmt write scopes", lexer::fmt_write_scopes);
+            }
+            if prog.fmt_write_scopes.iter().all(|s| s.2 == 0) {
+                prog.fmt_write_scopes.clear();
+                prog.fmt_write_scopes.push(((1, 0), (u32::MAX, u32::MAX), 0));
+            }
         }
         let has_user_text = |needle: &[u8]| memchr::memmem::find(&src.as_bytes()[..user_end], needle).is_some();
         if has_user_text(b".fmt") {
@@ -21986,7 +22003,23 @@ impl Session {
             if !a.prog.fmt_write_scopes.is_empty() && item < pf
                 && a.src[a.items[item].start..a.items[item].end].contains("write")
             {
-                h.add(&a.prog.fmt_write_scopes);
+                // Like item_trait_scope_key, retain only the visibility
+                // within the body, relative to it. Edits above a dependency
+                // can shift the entire module without changing any import.
+                let it = &a.items[item];
+                let first = it.line as u32;
+                let base = first.saturating_sub(1);
+                let last = first + memchr::memchr_iter(b'\n', &a.src.as_bytes()[it.start..it.end]).count() as u32;
+                if crate::prep::hoisted_at(&a.prog.trait_import_hoists, it.line).is_some() {
+                    h.add(&a.prog.fmt_write_scopes);
+                } else {
+                    for &(lo, hi, visible) in &a.prog.fmt_write_scopes {
+                        if hi.0 < base || lo.0 > last { continue; }
+                        let lo = if lo.0 < base { (0, 0) } else { (lo.0 - base + 1, lo.1) };
+                        let hi = if hi.0 > last { (last - base + 2, 0) } else { (hi.0 - base + 1, hi.1) };
+                        h.add(&(lo, hi, visible));
+                    }
+                }
             }
             if blanket_scopes && item < pf && a.items[item].idents.iter().any(|&(start, end)| {
                 a.prog.has_scoped_blanket_method(&a.src[start as usize..end as usize])
@@ -22328,7 +22361,7 @@ impl Session {
                             }
                         }
                     }
-                    if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes {
+                    if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.fmt_write_scopes.is_empty() {
                         hash_lexical_imports(ri as usize, h);
                     }
                     // (and the macro spans of the inlined body, and of the user fns inlined into it in turn: its parse
@@ -22346,14 +22379,14 @@ impl Session {
                     }
                     // (and the traits in scope there, which the inlined body's method calls resolve with; and those of
                     // the user fns inlined into it in turn, inlining going two deep)
-                    if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() {
+                    if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.trait_scopes.is_empty() || !a.imported_variant_keys.is_empty() || !a.prog.fmt_scopes.is_empty() || !a.prog.fmt_write_scopes.is_empty() {
                         if let Some(vis) = a.prog.traits_at_item(ri) {
                             h.add(&vis.join(","));
                         }
                         for r2 in a.ref_fns(r as usize) {
                             if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
                                 hash_variant_imports(r2 as usize, h);
-                                if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes {
+                                if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.fmt_write_scopes.is_empty() {
                                     hash_lexical_imports(ri2 as usize, h);
                                 }
                                 if !a.prog.fmt_scopes.is_empty() && let Some(mask) = fmt_mask(ri2 as usize) {
@@ -27758,7 +27791,7 @@ impl Session {
         // 要求していたインスタンスは名前で辿り、本体が変わったものだけを要求し直す
         let memo_fp = if a.prog.deny_unused_alloc.is_empty() && a.prog.capture_migration_lints.is_empty() && a.prog.range_gap_lints.is_empty() && a.prog.range_overlap_lints.is_empty()
             && a.prog.unused_drop_lints.is_empty() && a.prog.positional_format_lints.is_empty() && a.prog.const_transmute_lints.is_empty() && a.trait_import_scope_key.is_none()
-            && a.os_string_ext_scope_key.is_none() && a.must_use_key.is_none()
+            && a.os_string_ext_scope_key.is_none() && a.must_use_key.is_none() && a.prog.fmt_write_scopes.is_empty()
         {
             a.iface_fp
         } else {
@@ -27772,6 +27805,7 @@ impl Session {
             h.add(&a.prog.positional_format_lints);
             h.add(&a.prog.capture_migration_lints);
             h.add(&a.trait_import_scope_key);
+            h.add(&a.prog.fmt_write_scopes);
             h.add(&a.os_string_ext_scope_key);
             h.add(&a.must_use_key);
             h.finish() as u64
