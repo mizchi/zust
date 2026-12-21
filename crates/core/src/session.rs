@@ -4004,15 +4004,8 @@ impl Session {
             // (the own text as written: a workspace crate's before its dependencies' macros were expanded in it)
             let written = self.ctx.written.clone().filter(|w| attr_denies(w));
             let own_written = written.as_deref().unwrap_or(own_src0);
-            let own_written = if cfg.test_harness { crate::test_harness::written_source(own_written) } else { own_written };
             let own_written = if own_lines == 0 { own_written } else { own_written.match_indices('\n').nth(own_lines - 1).map_or(own_written, |(k, _)| &own_written[..k]) };
-            let import_items = &items[..user_src];
-            let import_items = if cfg.test_harness {
-                let written = crate::test_harness::written_source(src0);
-                let lines = written.split('\n').count();
-                &import_items[..import_items.partition_point(|it| it.line <= lines)]
-            } else { import_items };
-            if let Some((line, col, msg)) = first_unused_import(&src, own_written, import_items, own_lines, imports_denied, warn_denied) {
+            if let Some((line, col, msg)) = first_unused_import(&src, own_written, &items[..user_src], own_lines, imports_denied, warn_denied) {
                 return Err(format!("{line}:{col}: {msg}"));
             }
         }
