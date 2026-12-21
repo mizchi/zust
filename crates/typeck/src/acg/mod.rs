@@ -1796,7 +1796,11 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         || e.ends_with(RIGID_NO_BOUND)
         || e.contains(RIGID_UFCS_BOUND);
     // (nor a sum's S nothing gives: the parameters give it nothing either)
-    let sum_ambiguity = |e: &str| e.contains("parameter `S` declared on the method `sum` (E028") || e.contains("parameter `P` declared on the method `product` (E028");
+    // Fresh call parameters with no inputs remain ambiguous under every
+    // substitution for the enclosing impl.
+    let call_ambiguity = |e: &str| e.contains("parameter `S` declared on the method `sum` (E028")
+        || e.contains("parameter `P` declared on the method `product` (E028")
+        || e.contains("type annotations needed for unconstrained associated function parameter `");
     // (a placeholder instance made with `!` for an `impl Trait` result whose hidden type its body does not give
     // (Insts::opaque_unknown): only a method or a name the body does not find, which no result type changes. Not one
     // of `!`, which the result's `!` may be)
@@ -1831,7 +1835,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     {
         return Err(e);
     }
-    if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !non_const_ref_eq(e) && !borrow_error(e) && !closure_kind(e) && !member_capture(e) && !placeholder_mismatch(e, &bound_eqs, &free, &letters) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !sum_ambiguity(e)) {
+    if placeholder && r.as_ref().is_err_and(|e| !unfound_ground(e) && !e.ends_with("(E0512)") && !e.ends_with("(E0320)") && !non_const_ref_eq(e) && !borrow_error(e) && !closure_kind(e) && !member_capture(e) && !placeholder_mismatch(e, &bound_eqs, &free, &letters) && !undeclared(e) && !undeclared_type(e) && !held(e) && !option_ref_method(e) && !solved(e) && !call_ambiguity(e)) {
         if regionck::debug() {
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
@@ -2987,7 +2991,11 @@ impl Cx<'_> {
     /// `let None = ..` / `let MAX = ..`: an identifier pattern naming a unit variant or a constant
     pub(crate) fn names_variant_or_const(&self, p: &Pat) -> bool {
         let Pat::Ident(false, false, n, None) = p else { return false };
-        if !n.starts_with(|c: char| c.is_uppercase()) || self.lookup(n).is_some() {
+        if !n.starts_with(|c: char| c.is_uppercase()) {
+            return self.user_code && self.prog.lower_consts && !self.prog.has_mods
+                && const_ident_pat(self.prog, p).is_some() && self.lookup(n).is_none();
+        }
+        if self.lookup(n).is_some() {
             return false;
         }
         // (a constant, not a static: module scopes are flattened away, so a static of another module (`mod config {
@@ -5697,6 +5705,14 @@ impl Cx<'_> {
             match st {
                 // (`let None = x;`: a unit variant or a constant, a pattern to test (E0005), not a new name)
                 Stmt::Let(pat, ann_ty, init, els, let_at) if !is_simple_let(pat) || els.is_some() || self.names_variant_or_const(pat) => {
+                    // Resolve the private Box constructor before checking
+                    // the initializer, which may diverge and have no place.
+                    if let Pat::TupleStruct(path, _) = pat
+                        && path.segs.len() == 1 && path.segs[0].name == "Box"
+                        && !self.prog.struct_index.contains_key("Box") && self.prog.variant_by_name("Box").is_none()
+                    {
+                        return Err(self.at(path.pos, "cannot match against a tuple struct which contains private fields (E0532)".to_string()));
+                    }
                     // 分解する let (`let S { x, y } = s;`): 反駁不能パターンとして束縛だけ行う
                     let Some(init) = init else {
                         // (a pattern that binds no name declares nothing: `let S { field: _, .. };`, libc 0.2's
@@ -5792,10 +5808,18 @@ impl Cx<'_> {
                         }
                     }
                     // (E0005: without `else`, the pattern must cover the value's type)
-                    if els.is_none() && self.user_code && !plainly_irrefutable(pat) {
+                    if els.is_none() && self.user_code && (!plainly_irrefutable(pat) || self.names_variant_or_const(pat)) {
                         // (`let false = 22;`: the literal's type first)
                         self.lit_pat_type_check(pat, place.ty())?;
-                        match self.coverage(&[pat], place.ty()) {
+                        // A plain name can denote a lowercase scalar constant
+                        // in this crate. Leave generated prelude bindings alone.
+                        let literal = if plainly_irrefutable(pat) && self.prog.lower_consts
+                            && let Some(name) = const_ident_pat(self.prog, pat)
+                            && let Ok(e @ Expr::Lit(..)) = crate::parse::parse_expr(&self.prog.consts[self.prog.const_index[name] as usize].expr)
+                        {
+                            Some(Pat::Lit(Box::new(e)))
+                        } else { None };
+                        match self.coverage(&[literal.as_ref().unwrap_or(pat)], place.ty()) {
                             Some(Some(w)) => return err(SP, format!("refutable pattern in local binding: `{w}` not covered (E0005)")),
                             Some(None) => {}
                             // (a pattern coverage does not model (`let [Some(x)] = xs;`): tested at run time, a trap where it
@@ -6967,7 +6991,9 @@ impl Cx<'_> {
             }
             // `m::S` (a static in a module): the type of `S`, as `expr` / `place` read it
             Expr::Path(None, p) if p.segs.len() >= 2 && self.static_of(e).is_some() => Some(self.prog.consts[self.static_of(e)? as usize].ty),
-            Expr::Path(None, p) if p.segs.len() == 2 => self.prog.variant_by_p(&PPath::of(p), self.self_sid).map(|v| Ty::Struct(v.0)),
+            // (and a module's, `io::ErrorKind::Interrupted`, which a macro's argument re-read from its text has no
+            // inference record of: an overload of `io::Error::from` is picked by it)
+            Expr::Path(None, p) if p.segs.len() >= 2 => self.prog.variant_by_p(&PPath::of(p), self.self_sid).map(|v| Ty::Struct(v.0)),
             // タプル構造体の構築 `V(1, 2)` (ジェネリックでないもの)
             Expr::Call(f, _)
                 if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 1
@@ -7727,6 +7753,17 @@ impl Cx<'_> {
             return None;
         }
         let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
+        self.parse_ty(&ty).ok().filter(|t| !matches!(t, Ty::Param(_)))
+    }
+
+    /// The type of a path's segments before its last, `m::D::<u8>` of `m::D::<u8>::pos` (path_self_ty, and a module's
+    /// type too, png's `decoder::Decoder::<R>::new`), or None
+    pub fn path_owner_ty(&self, p: &Path) -> Option<Ty> {
+        if p.segs.len() <= 2 {
+            return self.path_self_ty(p);
+        }
+        let segs = p.segs[..p.segs.len() - 1].to_vec();
+        let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: p.global, segs, pos: Default::default() });
         self.parse_ty(&ty).ok().filter(|t| !matches!(t, Ty::Param(_)))
     }
 

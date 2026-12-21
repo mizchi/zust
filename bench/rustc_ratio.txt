@@ -4,106 +4,153 @@
 # goes down. Lower one only on purpose, in a pull request that says why. The floors hold in the `env` they were
 # measured in: in another one nothing is checked, and the next run on main sets them anew.
 # metric	floor (rustc / zustc)	commit measured
-env	rustc 1.100.1 (20ddd0171 2026-11-25) | 4 CPUs AMD EPYC 9V45 96-Core Processor
-base64 add-fn	4.38	ac658c49
-base64 app	2.20	ac658c49
-base64 body	4.38	ac658c49
-base64 check	2.48	ac658c49
-base64 cold	1.96	ac658c49
-base64 comment	3.38	ac658c49
-base64 error	2.31	ac658c49
-base64 field	3.39	ac658c49
-base64 fix	11.58	ac658c49
-base64 generic	4.48	ac658c49
-base64 no-op	1.09	ac658c49
-base64 revert	3.19	ac658c49
-base64 sig	4.30	ac658c49
-base64 test	3.63	ac658c49
-deps app-body	2.77	ac658c49
-deps cold	1.72	ac658c49
-deps low-body	29.45	ac658c49
-deps low-sig	12.80	ac658c49
-deps noop	2.96	ac658c49
-gen1000 cold	3.62	ac658c49
-gen1000 disk	22.91	ac658c49
-gen1000 edit	11.07	ac658c49
-gen1000 no-op	10.28	ac658c49
-gen1000 peak RSS	4.06	ac658c49
-hashbrown add-fn	1.93	ac658c49
-hashbrown app	0.96	ac658c49
-hashbrown body	1.98	ac658c49
-hashbrown check	0.80	ac658c49
-hashbrown cold	0.89	ac658c49
-hashbrown comment	2.03	ac658c49
-hashbrown error	1.09	ac658c49
-hashbrown field	2.06	ac658c49
-hashbrown fix	6.88	ac658c49
-hashbrown generic	1.86	ac658c49
-hashbrown no-op	1.21	ac658c49
-hashbrown revert	1.83	ac658c49
-hashbrown sig	1.91	ac658c49
-hashbrown test	1.59	ac658c49
-rand add-fn	1.37	ac658c49
-rand app	0.54	ac658c49
-rand body	1.40	ac658c49
-rand check	0.79	ac658c49
-rand cold	0.55	ac658c49
-rand comment	1.34	ac658c49
-rand error	0.83	ac658c49
-rand field	1.39	ac658c49
-rand fix	3.50	ac658c49
-rand generic	1.36	ac658c49
-rand no-op	1.00	ac658c49
-rand revert	1.25	ac658c49
-rand sig	1.34	ac658c49
-rand test	1.44	ac658c49
-rw async check	0.08	ac658c49
-rw async cold	0.39	ac658c49
-rw async edit-app	0.24	ac658c49
-rw async edit-field	0.24	ac658c49
-rw async edit-type	0.25	ac658c49
-rw async error	0.08	ac658c49
-rw async fix	1.75	ac658c49
-rw async no-op	1.57	ac658c49
-rw async test	0.10	ac658c49
-rw derive check	0.43	ac658c49
-rw derive cold	0.45	ac658c49
-rw derive edit-app	0.73	ac658c49
-rw derive edit-field	0.50	ac658c49
-rw derive edit-type	0.51	ac658c49
-rw derive error	0.43	ac658c49
-rw derive fix	18.82	ac658c49
-rw derive no-op	1.42	ac658c49
-rw derive test	0.41	ac658c49
-rw errors check	1.12	ac658c49
-rw errors cold	0.57	ac658c49
-rw errors edit-app	2.72	ac658c49
-rw errors edit-field	2.04	ac658c49
-rw errors edit-type	1.95	ac658c49
-rw errors error	1.36	ac658c49
-rw errors fix	17.68	ac658c49
-rw errors no-op	1.30	ac658c49
-rw errors test	1.20	ac658c49
-rw service check	0.06	ac658c49
-rw service cold	0.28	ac658c49
-rw service edit-app	0.17	ac658c49
-rw service edit-field	0.16	ac658c49
-rw service edit-type	0.15	ac658c49
-rw service error	0.06	ac658c49
-rw service fix	1.68	ac658c49
-rw service no-op	1.35	ac658c49
-rw service test	0.13	ac658c49
-syn add-fn	1.04	ac658c49
-syn app	0.39	ac658c49
-syn body	1.03	ac658c49
-syn check	0.45	ac658c49
-syn cold	0.57	ac658c49
-syn comment	1.02	ac658c49
-syn error	0.56	ac658c49
-syn field	1.02	ac658c49
-syn fix	1.60	ac658c49
-syn generic	1.02	ac658c49
-syn no-op	1.34	ac658c49
-syn revert	1.08	ac658c49
-syn sig	0.96	ac658c49
-syn test	1.00	ac658c49
+env	rustc 1.100.1 (20ddd0171 2026-11-25) | 4 CPUs Intel(R) Xeon(R) 6975P-C
+base64 add-fn	4.73	ae30580f
+base64 app	3.32	ae30580f
+base64 body	5.51	ae30580f
+base64 check	3.47	ae30580f
+base64 cold	1.88	ae30580f
+base64 comment	6.98	ae30580f
+base64 error	3.66	ae30580f
+base64 field	4.12	ae30580f
+base64 fix	21.07	ae30580f
+base64 generic	4.28	ae30580f
+base64 no-op	1.04	ae30580f
+base64 revert	2.62	ae30580f
+base64 sig	5.27	ae30580f
+base64 test	5.05	ae30580f
+deps app-body	4.21	ae30580f
+deps cold	1.24	ae30580f
+deps low-body	29.82	ae30580f
+deps low-sig	8.06	ae30580f
+deps noop	2.56	ae30580f
+gen1000 cold	2.47	ae30580f
+gen1000 disk	21.62	ae30580f
+gen1000 edit	15.48	ae30580f
+gen1000 no-op	9.71	ae30580f
+gen1000 peak RSS	2.21	ae30580f
+hashbrown add-fn	3.10	ae30580f
+hashbrown app	1.90	ae30580f
+hashbrown body	4.23	ae30580f
+hashbrown check	2.86	ae30580f
+hashbrown cold	1.16	ae30580f
+hashbrown comment	4.57	ae30580f
+hashbrown error	2.81	ae30580f
+hashbrown field	4.52	ae30580f
+hashbrown fix	17.24	ae30580f
+hashbrown generic	3.08	ae30580f
+hashbrown no-op	1.05	ae30580f
+hashbrown revert	2.68	ae30580f
+hashbrown sig	2.93	ae30580f
+hashbrown test	3.60	ae30580f
+rand add-fn	2.82	ae30580f
+rand app	1.03	ae30580f
+rand body	4.26	ae30580f
+rand check	2.72	ae30580f
+rand cold	0.67	ae30580f
+rand comment	4.25	ae30580f
+rand error	2.78	ae30580f
+rand field	3.62	ae30580f
+rand fix	15.62	ae30580f
+rand generic	2.76	ae30580f
+rand no-op	1.18	ae30580f
+rand revert	1.87	ae30580f
+rand sig	2.51	ae30580f
+rand test	3.88	ae30580f
+rw async check	1.18	ae30580f
+rw async check-build	0.97	ae30580f
+rw async check-field	0.50	ae30580f
+rw async cold	0.47	ae30580f
+rw async edit-app	0.78	ae30580f
+rw async edit-field	1.51	ae30580f
+rw async edit-type	0.79	ae30580f
+rw async error	1.00	ae30580f
+rw async fix	20.36	ae30580f
+rw async no-op	1.47	ae30580f
+rw async test	1.00	ae30580f
+rw derive build-after-test	1.29	ae30580f
+rw derive check	2.39	ae30580f
+rw derive check-build	1.92	ae30580f
+rw derive check-field	0.89	ae30580f
+rw derive cold	0.52	ae30580f
+rw derive derive-add	0.89	ae30580f
+rw derive edit-app	3.82	ae30580f
+rw derive edit-field	2.23	ae30580f
+rw derive edit-type	3.00	ae30580f
+rw derive error	2.63	ae30580f
+rw derive feature-off	1.32	ae30580f
+rw derive feature-on	1.31	ae30580f
+rw derive fix	64.74	ae30580f
+rw derive no-op	1.30	ae30580f
+rw derive test	2.33	ae30580f
+rw derive test-after-build	1.42	ae30580f
+rw errors check	2.98	ae30580f
+rw errors check-build	3.23	ae30580f
+rw errors check-field	1.19	ae30580f
+rw errors cold	0.64	ae30580f
+rw errors edit-app	5.39	ae30580f
+rw errors edit-field	2.34	ae30580f
+rw errors edit-type	3.97	ae30580f
+rw errors error	3.22	ae30580f
+rw errors fix	19.12	ae30580f
+rw errors no-op	1.21	ae30580f
+rw errors test	3.21	ae30580f
+rw service build-after-test	1.99	ae30580f
+rw service check	1.04	ae30580f
+rw service check-build	0.76	ae30580f
+rw service check-field	0.37	ae30580f
+rw service check-mod	1.02	ae30580f
+rw service cold	0.36	ae30580f
+rw service derive-add	0.70	ae30580f
+rw service edit-app	0.88	ae30580f
+rw service edit-field	1.06	ae30580f
+rw service edit-mod	0.79	ae30580f
+rw service edit-type	0.87	ae30580f
+rw service error	1.14	ae30580f
+rw service error-mod	1.08	ae30580f
+rw service feature-off	2.02	ae30580f
+rw service feature-on	2.03	ae30580f
+rw service fix	17.20	ae30580f
+rw service fix-mod	16.59	ae30580f
+rw service no-op	2.10	ae30580f
+rw service rename	1.04	ae30580f
+rw service test	2.10	ae30580f
+rw service test-after-build	1.80	ae30580f
+rw workspace build-after-test	1.96	ae30580f
+rw workspace build-all	1.14	ae30580f
+rw workspace build-lib	1.54	ae30580f
+rw workspace check	0.55	ae30580f
+rw workspace check-build	0.40	ae30580f
+rw workspace check-field	0.30	ae30580f
+rw workspace check-mod	1.69	ae30580f
+rw workspace cold	0.30	ae30580f
+rw workspace derive-add	0.92	ae30580f
+rw workspace edit-app	0.83	ae30580f
+rw workspace edit-field	0.78	ae30580f
+rw workspace edit-mod	1.62	ae30580f
+rw workspace edit-pm	3.74	ae30580f
+rw workspace edit-type	0.97	ae30580f
+rw workspace error	0.58	ae30580f
+rw workspace error-mod	1.19	ae30580f
+rw workspace feature-off	2.02	ae30580f
+rw workspace feature-on	2.02	ae30580f
+rw workspace fix	12.74	ae30580f
+rw workspace fix-mod	12.90	ae30580f
+rw workspace no-op	2.08	ae30580f
+rw workspace rename	0.85	ae30580f
+rw workspace test	1.70	ae30580f
+rw workspace test-after-build	1.80	ae30580f
+syn add-fn	4.09	ae30580f
+syn app	0.62	ae30580f
+syn body	5.47	ae30580f
+syn check	2.91	ae30580f
+syn cold	0.69	ae30580f
+syn comment	5.76	ae30580f
+syn error	2.69	ae30580f
+syn field	5.73	ae30580f
+syn fix	49.88	ae30580f
+syn generic	4.23	ae30580f
+syn no-op	1.12	ae30580f
+syn revert	3.40	ae30580f
+syn sig	3.74	ae30580f
+syn test	5.50	ae30580f
