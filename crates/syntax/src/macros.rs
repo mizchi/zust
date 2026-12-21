@@ -4167,7 +4167,7 @@ impl LocalMacros {
         if self.names.is_empty() {
             return false;
         }
-        text.match_indices("use").any(|(at, _)| {
+        crate::lexer::match_indices_mm(text, "use").any(|(at, _)| {
             let Ok(i) = tokens.binary_search_by_key(&at, |token| token.1) else { return false };
             if tokens[i].2 != at + 3 {
                 return false;
@@ -4256,7 +4256,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         };
         let mut names: Vec<(&[u8], &[u8])> = vec![];
         let mut twice = false;
-        for (k, _) in text.match_indices("macro_rules!") {
+        for (k, _) in crate::lexer::match_indices_mm(text, "macro_rules!") {
             let rest = crate::cfg::trim_trivia(&text[k + "macro_rules!".len()..]);
             let a = text.len() - rest.len();
             let mut e = a;
@@ -5395,7 +5395,7 @@ pub fn expand_with(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm
 /// of the crate is expanded.
 pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {
     if !src.contains('$') || !src.contains("macro_rules")
-        || !src.match_indices("mod").any(|(offset, keyword)| {
+        || !crate::lexer::match_indices_mm(src, "mod").any(|(offset, keyword)| {
             crate::cfg::trim_trivia(&src[offset + keyword.len()..]).starts_with('$')
         })
     {
@@ -5599,7 +5599,7 @@ pub fn join_macro_rules_bang(src: &str) -> Option<String> {
     let b = src.as_bytes();
     // (the text's candidates first; the tokens, only when there is one, keep a string's or a comment's text as is)
     let mut cands: Vec<(usize, usize)> = vec![];
-    for (k, _) in src.match_indices("macro_rules") {
+    for (k, _) in crate::lexer::match_indices_mm(src, "macro_rules") {
         let a = k + "macro_rules".len();
         let e = src.len() - crate::cfg::trim_trivia(&src[a..]).len();
         if e > a && e < b.len() && b[e] == b'!' {
@@ -7614,7 +7614,7 @@ fn may_reference_pin_module(src: &str) -> bool {
     if !src.contains("pin") {
         return false;
     }
-    src.match_indices("pin").any(|(at, _)| {
+    crate::lexer::match_indices_mm(src, "pin").any(|(at, _)| {
         let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
         (at == 0 || !word(src.as_bytes()[at - 1]))
             && crate::cfg::trim_trivia(&src[at + 3..]).starts_with("::")
@@ -7632,7 +7632,7 @@ fn may_import_std_macro_alias(src: &str) -> bool {
     }
     let s = src.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    src.match_indices("use").any(|(at, _)| {
+    crate::lexer::match_indices_mm(src, "use").any(|(at, _)| {
         if at > 0 && word(s[at - 1]) || s.get(at + 3).is_some_and(|&c| word(c)) {
             return false;
         }
@@ -7651,7 +7651,7 @@ fn may_import_std_macro_alias(src: &str) -> bool {
 }
 
 fn may_import_as_stringify(src: &str) -> bool {
-    src.match_indices("stringify").any(|(at, name)| {
+    crate::lexer::match_indices_mm(src, "stringify").any(|(at, name)| {
         // An imported name ends its use item or a branch of its use tree. Most occurrences are calls.
         crate::cfg::trim_trivia(&src[at + name.len()..]).starts_with([';', ',', '}'])
     })
@@ -7802,7 +7802,7 @@ pub fn may_use_env(src: &str) -> bool {
         return false;
     }
     let b = src.as_bytes();
-    src.match_indices("env").any(|(k, _)| {
+    crate::lexer::match_indices_mm(src, "env").any(|(k, _)| {
         let mut j = k + 3;
         loop {
             while j < b.len() && b[j].is_ascii_whitespace() {
