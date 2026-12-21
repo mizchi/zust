@@ -7678,6 +7678,17 @@ impl Cx<'_> {
         self.parse_ty(&ty).ok().filter(|t| !matches!(t, Ty::Param(_)))
     }
 
+    /// The type of a path's segments before its last, `m::D::<u8>` of `m::D::<u8>::pos` (path_self_ty, and a module's
+    /// type too, png's `decoder::Decoder::<R>::new`), or None
+    pub fn path_owner_ty(&self, p: &Path) -> Option<Ty> {
+        if p.segs.len() <= 2 {
+            return self.path_self_ty(p);
+        }
+        let segs = p.segs[..p.segs.len() - 1].to_vec();
+        let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: p.global, segs, pos: Default::default() });
+        self.parse_ty(&ty).ok().filter(|t| !matches!(t, Ty::Param(_)))
+    }
+
     /// 関数 id (インスタンスも) を呼ぶための参照
     pub fn fref(&mut self, id: u32, sig: &FnSig) -> FuncRef {
         if let Some(&f) = self.frefs.get(&id) {

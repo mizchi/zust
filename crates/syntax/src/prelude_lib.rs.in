@@ -9458,7 +9458,7 @@ fn __exr_cstr<G>(p: *const u8) -> &str {
 // (std's ErrorKind name of an error: of Linux's errnos as std maps them, and of the prelude's own codes below 0)
 fn __exr_io_kind<G>(code: i32, os: bool) -> &str {
     if !os {
-        return if code <= -5 && code >= -9 || code <= -10 && code >= -13 || code <= -15 && code >= -20 {
+        return if code <= -5 && code >= -9 || code <= -10 && code >= -13 || code <= -15 && code >= -21 {
             "InvalidInput"
         } else if code == -14 {
             "TimedOut"
@@ -9765,6 +9765,8 @@ impl IoError {
             "file descriptor did not correspond to a Unix socket"
         } else if self.code == -20 {
             "nul byte found in provided data"
+        } else if self.code == -21 {
+            "data provided contains a nul byte"
         } else {
             __exr_cstr::<()>(unsafe { __exr_strerror(self.code) })
         }
@@ -9824,6 +9826,13 @@ impl Debug for IoError {
             __exr_fmt_str::<()>(f, " }");
         }
         Ok(())
+    }
+}
+
+// (std's, for `?` on `CString::new(..)` in a fn returning `io::Result`: InvalidInput, the bytes dropped)
+impl From<NulError> for IoError {
+    fn from(_: NulError) -> IoError {
+        IoError { code: -21, os: false, cx: 0 }
     }
 }
 
