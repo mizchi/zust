@@ -2946,6 +2946,7 @@ impl Parser<'_> {
                 Pat::Lit(e) => e,
                 Pat::Path(pa) => Box::new(Expr::Path(None, pa)),
                 Pat::Ident(false, false, n, None) => Box::new(Expr::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: n, args: Vec::new(), fn_args: None, text: String::new() }], pos: Default::default() })),
+                Pat::Ref(..) => return Err(self.err_plain("the range pattern here has ambiguous interpretation; add parentheses to clarify the precedence")),
                 _ => return Err(self.err("bad range pattern")),
             };
             self.i += 3;

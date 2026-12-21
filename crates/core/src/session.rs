@@ -2621,7 +2621,7 @@ impl Session {
                     None => {
                         let ow = if pass == 1 { crate::ast_summary::owner_of(it, &sums) } else { None };
                         summarize(i, ow.as_ref()).map_err(|e| {
-                            if e == "free function without a body" && let Some(line) = crate::prep::hoisted_at(&marks, it.line) {
+                            if (e == "free function without a body" || e.starts_with("the `rustc_intrinsic` attribute")) && let Some(line) = crate::prep::hoisted_at(&marks, it.line) {
                                 return format!("{line}:1: {e}");
                             }
                             // Unsupported projections need not hide a name resolution
