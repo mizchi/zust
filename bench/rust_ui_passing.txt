@@ -4202,11 +4202,14 @@ compile-fail	higher-ranked/trait-bounds/trivial-does-not-hold.rs
 compile-fail	higher-ranked/unbound-hrtb-lifetime.rs
 compile-fail	higher-ranked/well-formed-aliases.rs
 check-pass	hygiene/eager-from-opaque-2.rs
+check-pass	hygiene/eager-from-opaque.rs
 compile-fail	hygiene/expansion-info-reset.rs
 compile-fail	hygiene/fields-numeric-borrowck.rs
 compile-fail	hygiene/for-loop.rs
 run-pass	hygiene/hygiene-dodging-1.rs
+compile-fail	hygiene/hygienic-label-1.rs
 compile-fail	hygiene/hygienic-label-2.rs
+compile-fail	hygiene/hygienic-label-3.rs
 compile-fail	hygiene/hygienic-label-4.rs
 run-pass	hygiene/hygienic-labels-in-let.rs
 run-pass	hygiene/hygienic-labels.rs
@@ -4214,8 +4217,10 @@ run-pass	hygiene/issue-15221.rs
 check-pass	hygiene/issue-32922.rs
 run-pass	hygiene/issue-40847.rs
 check-pass	hygiene/issue-61574-const-parameters.rs
+compile-fail	hygiene/missing-self-diag.rs
 compile-fail	hygiene/no_implicit_prelude-2018.rs
 check-pass	hygiene/no_implicit_prelude-2021.rs
+compile-fail	hygiene/pattern-macro.rs
 run-pass	hygiene/thread-local-not-in-prelude.rs
 compile-fail	illegal-sized-bound/mutability-mismatch-arg.rs
 compile-fail	illegal-sized-bound/mutability-mismatch.rs
@@ -5713,6 +5718,7 @@ compile-fail	macros/cross-file-errors.rs
 compile-fail	macros/defined-later-issue-121061-2.rs
 compile-fail	macros/defined-later-issue-121061.rs
 compile-fail	macros/deref-raw-pointer-issue-158158.rs
+compile-fail	macros/derive-in-eager-expansion-hang.rs
 check-pass	macros/doc-attr-macro.rs
 check-pass	macros/doc-attr-nested-macro.rs
 check-pass	macros/doc-comment.rs
@@ -5840,7 +5846,9 @@ check-pass	macros/macro-follow-rpass.rs
 compile-fail	macros/macro-followed-by-seq-bad.rs
 check-pass	macros/macro-followed-by-seq.rs
 compile-fail	macros/macro-fragment-ident-underscore-error.rs
+compile-fail	macros/macro-hygiene-help-issue-148580.rs
 compile-fail	macros/macro-hygiene-help-issue-149604.rs
+compile-fail	macros/macro-hygiene-scope-15167.rs
 run-pass	macros/macro-in-array-len-expr.rs
 compile-fail	macros/macro-in-expression-context-2.rs
 compile-fail	macros/macro-in-expression-context.rs
