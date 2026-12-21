@@ -5936,6 +5936,29 @@ fn check_exported_generics(item: &Item, sig: &SigSyn) -> R<()> {
     Ok(())
 }
 
+// An explicit Sized predicate on the returned object postpones
+// the implicit return-size obligation. Check concrete tail values first.
+fn object_tail(fs: &PSig, body: &Block, owner: Option<&Owner>) -> R<()> {
+    let Some(PTy::Dyn(_)) = &fs.ret else { return Ok(()) };
+    let sized = fs.generics.preds.iter().any(|(ty, bounds)| matches!(ty, PTy::Dyn(_))
+        && bounds.iter().any(|b| matches!(b, Bound::Trait(false, p) if p.segs.last().is_some_and(|s| s.name == "Sized"))));
+    if !sized && !owner.is_some_and(|o| matches!(o.self_ty, TySyn::Dyn(_))) { return Ok(()); }
+    let Some(Stmt::Expr(tail, false)) = body.stmts.last() else { return Ok(()) };
+    let concrete = |x: &Expr| matches!(x, Expr::Lit(..) | Expr::Tuple(..) | Expr::Array(..) | Expr::Struct(..))
+        || matches!(x, Expr::Path(None, p) if p.segs.last().is_some_and(|s| s.name == "None"));
+    let value = match tail {
+        Expr::Match(_, arms) => arms.iter().map(|a| &a.body).find(|e| concrete(e)),
+        _ => concrete(tail).then_some(tail),
+    };
+    if let Some(x) = value {
+        let pos = crate::parse::expr_pos(x);
+        if pos.line != 0 {
+            return Err(format!("{}:{}: mismatched types: expected a trait object, found a concrete value (E0308)", pos.line, pos.col + 1));
+        }
+    }
+    Ok(())
+}
+
 /// [`summarize`] of a fn with a body in a trait or an impl: its signature with the owner's generics, and the closures in it
 fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()> {
     let ow = owner.unwrap();
@@ -5965,6 +5988,7 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
             }
         }
     }
+    object_tail(fs, body, Some(ow))?;
     let mut sig = parse_sig(fs, false, false, Some(ow))?;
     sig.target_features = target_features(&item.attrs);
     sig.async_no_suspend = fs.quals.iter().any(|qualifier| qualifier == "async") && !crate::ast_closure::may_suspend(body);
@@ -6860,6 +6884,7 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     //  the entry. The summary does not depend on the rest of the crate, as it is cached by the item's text)
     let named_main = name == "main" && !export && !entry;
     let generic = named_main && !fs.generics.params.is_empty();
+    object_tail(fs, body, None)?;
     let mut sig = parse_sig(fs, false, (named_main && !generic) || entry, None)?;
     sig.target_features = target_features(&item.attrs);
     sig.async_no_suspend = fs.quals.iter().any(|qualifier| qualifier == "async") && !crate::ast_closure::may_suspend(body);
@@ -6987,7 +7012,19 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
         }
         Some(_) => item.init_text.clone(),
     };
-    sm.consts.push((name, tysyn(t, owner.map(|o| &o.self_ty))?, initializer));
+    let declared = tysyn(t, owner.map(|o| &o.self_ty))?;
+    // A Self constructor denotes the impl's instantiation even when a
+    // different instantiation of the same ADT is expected.
+    if let Some(ow) = owner && let TySyn::App(base, args) = &ow.self_ty
+        && let TySyn::App(other, expected) = &declared && base == other
+        && args.iter().zip(expected).any(|(a, b)| matches!((a, b), (TySyn::Prim(x), TySyn::Prim(y)) if x != y))
+        && let ItemKind::Const(_, _, Some(init)) = &item.kind
+        && matches!(init, Expr::Call(f, _) if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "Self"))
+    {
+        let pos = crate::parse::expr_pos(init);
+        return Err(format!("{}:{}: mismatched types: `Self` has different type arguments (E0308)", pos.line, pos.col + 1));
+    }
+    sm.consts.push((name, declared, initializer));
     Ok(())
 }
 

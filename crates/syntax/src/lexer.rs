@@ -5823,7 +5823,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             // (`mod m { .. }` / `trait T { .. }` / `impl S { .. }` / `type A = ..;` / `union U { .. }` too; `union` is a
             // keyword only before a name)
             let item_kw = matches!(t, b"fn" | b"struct" | b"enum" | b"const" | b"use" | b"static" | b"mod" | b"trait" | b"impl" | b"type")
-                || (t == b"union" && ik + 1 < toks.len() && toks[ik + 1].0 == 0)
+                || (t == b"union" && ik + 1 < toks.len() && toks[ik + 1].0 == 0 && tok(ik + 1) != b"as")
                 || extern_block;
             let impl_like = t == b"impl";
             // (in an anonymous const's body, only its impls, `use`s, fns, traits and extern blocks go out: its consts,

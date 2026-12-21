@@ -4333,7 +4333,7 @@ impl Parser<'_> {
         match t.text.as_str() {
             "fn" | "struct" | "enum" | "trait" | "impl" | "mod" | "use" | "static" | "type" | "extern" => true,
             "union" => self.tok(k + 1).is_some_and(|name| {
-                name.kind == TokKind::Ident && (!self.fragment || !reserved_kw(&name.text, true) && !unused_kw(&name.text))
+                name.kind == TokKind::Ident && name.text != "as" && (!self.fragment || !reserved_kw(&name.text, true) && !unused_kw(&name.text))
             }),
             "const" => self.tok(k + 1).is_some_and(|x| x.kind == TokKind::Ident && x.text != "move") || self.peek_is(k + 1, "_"),
             "unsafe" => self.peek_ident(k + 1, "fn") || self.peek_ident(k + 1, "impl") || self.peek_ident(k + 1, "trait") || self.peek_ident(k + 1, "extern"),

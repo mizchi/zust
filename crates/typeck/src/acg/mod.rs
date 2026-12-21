@@ -6013,7 +6013,7 @@ impl Cx<'_> {
                     // annotation's type, so the local's own is read: `let _: &dyn Baz = x;` of an `x: &dyn Bar` is E0308)
                     let local_object = || match strip_paren(init) {
                         Expr::Path(None, p) => ident_of(p).and_then(|n| self.lookup(n)).map(|(_, t)| t)
-                            .filter(|&t| matches!((t, full), (Ty::Ref(false, Ty::Dyn(_)), Some(Ty::Ref(_, Ty::Dyn(_)))))),
+                            .filter(|&t| matches!((t, full), (Ty::Ref(false, Ty::Dyn(_)), Some(Ty::Ref(_, Ty::Dyn(_)))) | (Ty::Struct(_), Some(Ty::Struct(_))))),
                         _ => None,
                     };
                     let coerced = || full.is_some_and(|a| local_object().or_else(|| self.peek(init)).is_some_and(|pt| pt != a));
@@ -6090,6 +6090,15 @@ impl Cx<'_> {
                 }
                 Stmt::Let(pat, ann_ty, init, _, let_at) => {
                     let name = pat_name(pat)?;
+                    // Range expressions use ops::Range and its siblings.
+                    // The new range module has distinct nominal types.
+                    if let (Some(crate::parse::Ty::Path(None, path)), Some(Expr::Range(..))) = (ann_ty, init)
+                        && let [root, module, ty] = path.segs.as_slice()
+                        && matches!(root.name.as_str(), "core" | "std") && module.name == "range"
+                        && matches!(ty.name.as_str(), "Range" | "RangeFrom" | "RangeInclusive")
+                    {
+                        return Err(self.at(*let_at, format!("mismatched types: expected `{}::range::{}`, found an `ops` range (E0308)", root.name, ty.name)));
+                    }
                     if let Some(t) = ann_ty {
                         self.body_lifetimes(t, *let_at)?;
                     }
@@ -6232,6 +6241,32 @@ impl Cx<'_> {
                             self.fn_aliases.retain(|x| x.0 != name);
                             self.fn_aliases.push((name.clone(), a));
                             continue;
+                        }
+                    }
+                    // Later uses can infer an array element type, but cannot
+                    // retroactively unsize a field of an unannotated aggregate.
+                    let mut ann = ann;
+                    if ann_ty.is_none() && self.user_code && let Some(Ty::Struct(sid)) = ann {
+                        let fields = match strip_paren(init) {
+                            Expr::Tuple(xs) => Some(xs),
+                            Expr::Call(f, xs) if xs.len() == 1 && self.std_struct_name(sid) == "Option"
+                                && matches!(&**f, Expr::Path(None, path) if path.segs.last().is_some_and(|seg| seg.name == "Some")
+                                    && path.segs.iter().all(|seg| seg.args.is_empty())) => Some(xs),
+                            _ => None,
+                        };
+                        if let Some(fields) = fields {
+                            let args = &self.prog.structs[sid as usize].args;
+                            let mut fixed = None;
+                            for (i, (field, ty)) in fields.iter().zip(args).enumerate() {
+                                if let (Expr::Ref(m, x), Ty::Ref(_, Ty::Slice(elem))) = (strip_paren(field), ty)
+                                    && let Expr::Array(elems) = strip_paren(x)
+                                {
+                                    fixed.get_or_insert_with(|| args.clone())[i] = Ty::Ref(*m, intern(Ty::Array(*elem, elems.len() as u32)));
+                                }
+                            }
+                            if let Some(args) = fixed {
+                                ann = Some(Ty::Struct(self.prog.instantiate(self.prog.base_of(sid), args)?));
+                            }
                         }
                     }
                     // (`let x: &[_] = &[1, 2];`: the slice of the array's element type)

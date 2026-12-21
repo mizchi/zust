@@ -4694,6 +4694,26 @@ impl Session {
             }
         }
         prog.path_lts = crate::regions::src_path_lts(src0);
+        // An owned field may need drop glue even if its type was a
+        // simple user-defined name when the union was first parsed.
+        if !prog.unions.is_empty() && !prog.drop_impls.is_empty() {
+            for name in &prog.unions {
+                let Some(&sid) = prog.struct_index.get(name) else { continue };
+                let Some(&idx) = prog.struct_item.get(sid as usize) else { continue };
+                if idx as usize >= user { continue; }
+                let def = &prog.structs[sid as usize];
+                if !def.generics.is_empty() { continue; }
+                if let Some((field, _, _)) = def.fields.iter().find(|(_, ty, _)| prog.needs_drop(*ty)) {
+                    let it = &items[idx as usize];
+                    let text = &src[it.start..it.end];
+                    let ts = lexer::tokenize(text.as_bytes());
+                    let at = ts.windows(2).find(|w| &text[w[0].1..w[0].2] == field && &text[w[1].1..w[1].2] == ":")
+                        .map_or(0, |w| w[0].1);
+                    let line = it.line + text[..at].matches('\n').count();
+                    return Err(format!("{line}:1: field must implement `Copy` or be wrapped in `ManuallyDrop<...>` to be used in a union (E0740)"));
+                }
+            }
+        }
         if attrs_deny && own_src0.contains("variant_size_differences") {
             for (sid, &idx) in prog.struct_item.iter().enumerate().filter(|(_, idx)| (**idx as usize) < user) {
                 let sd = &prog.structs[sid];

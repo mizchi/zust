@@ -14404,3 +14404,30 @@ fn template_identifier_errors_and_method_lookup_order() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn annotated_and_inferred_aggregate_coercions() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, msg) in [
+        ("fn main(){ let x=(&[1u8],); let _:(&[u8],)=x; }", "mismatched types"),
+        ("fn f(_:Option<&[u8]>){ } fn main(){let x=Some(&[1u8]);f(x);}", "mismatched types"),
+        ("struct X<T>(T); impl X<bool> {const C:X<u32> = Self(1);} fn main(){}", "mismatched types"),
+        ("struct A(i32); impl Drop for A {fn drop(&mut self){}} union U {a:A} fn main(){}", "field must implement"),
+        ("fn main(){let a:core::range::Range<u8> = 1..2;}", "mismatched types"),
+        ("#[link(name=\"m\",modifiers=\"+bundle\",modifiers=\"-bundle\")] extern \"C\" {} fn main(){}", "malformed"),
+        ("extern \"C\" {\nfn foo()\n}\nfn main(){}", "expected `;`"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src} {ds:?}");
+    }
+    for src in [
+        "fn main(){let x:(&[u8],)=(&[1u8],); let _:(&[u8],)=x;}",
+        "fn f(_:Option<&[u8]>){} fn main(){f(Some(&[1u8]));}",
+        "fn main(){let union=1; let _=union as u8;}",
+        "fn main(){let f=|#[allow(unused)] x:i32| 1; f(2);}",
+        "struct X<T>(T); impl X<bool> {const C:X<bool> = Self(true);} fn main(){}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}

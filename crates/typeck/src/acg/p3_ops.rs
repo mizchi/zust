@@ -1024,6 +1024,14 @@ impl Cx<'_> {
             let rm = format!("__ref_{m}");
             if !m.is_empty() && self.prog.method(*sid, &rm).is_some() {
                 let (sid, lt) = (*sid, self.peek(left));
+                // A binary operator takes the lhs by value. A shared
+                // reference impl cannot implicitly reborrow a mutable lhs.
+                if self.user_code && let (Some(t @ Ty::Ref(true, inner)), Some(tr)) = (lt, arithmetic)
+                    && self.prog.ref_impls.contains(&(Ty::Ref(false, inner), tr.to_owned()))
+                    && !self.prog.ref_impls.contains(&(t, tr.to_owned())) && !self.prog.ref_impl_pat_holds(t, tr)
+                {
+                    return Err(self.at(self.op_pos(e), self.cannot_op(op, t, right)));
+                }
                 let ne = mcall(paren(left), &rm, vec![right.clone()]);
                 let ne = self.keep_expr(ne);
                 let r = self.expr(ne, expected);
