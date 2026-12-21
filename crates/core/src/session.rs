@@ -5200,6 +5200,14 @@ impl Session {
                     let line = it.line + rel.max(1) - 1;
                     let col = if rel <= 1 { col + it.start - src[..it.start].rfind('\n').map_or(0, |n| n + 1) } else { col };
                     let line = crate::prep::hoisted_at(&crate::prep::hoist_marks(&src), line).unwrap_or(line);
+                    let lint = if m.starts_with("types that do not implement") { "dyn_drop" } else { "drop_bounds" };
+                    let line_start = src0.split_inclusive('\n').take(line.saturating_sub(1)).map(str::len).sum::<usize>();
+                    let offset = line_start + src0[line_start..].split('\n').next().unwrap_or("")
+                        .char_indices().nth(col.saturating_sub(1)).map_or(0, |(i, _)| i);
+                    let mut level = parens::crate_levels_in_group(src0, lint, "", (1, false));
+                    let scopes = parens::levels_around_in_group(src0, 0, lint, "", false).unwrap_or_default();
+                    parens::apply_surrounding(&mut level, &scopes, offset);
+                    if !parens::denied(level) { continue; }
                     return Err(format!("{line}:{col}: {m}"));
                 }
             }

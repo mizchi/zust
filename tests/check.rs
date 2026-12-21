@@ -14431,3 +14431,10 @@ fn annotated_and_inferred_aggregate_coercions() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn inner_dyn_drop_deny_does_not_leak_to_preceding_functions() {
+    let src = "#![allow(dyn_drop)]\nfn allowed(_:Box<dyn Drop>) {}\nstruct S;\nimpl S { #![deny(dyn_drop)]\n fn denied(_:Box<dyn Drop>) {}\n}\nfn main() {}";
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 5 && d.msg.contains("drop glue")), "{ds:?}");
+}
