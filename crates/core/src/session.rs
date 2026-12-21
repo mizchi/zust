@@ -4523,11 +4523,12 @@ impl Session {
                 prog.consts[ci as usize].expr = "true".to_string();
             }
         }
-        // (a program that names `created` (`metadata.created()`): its Metadata also reads the birth time, by statx)
-        if src0.contains("created") {
-            if let Some(&ci) = prog.const_index.get("__EXR_BTIME") {
-                prog.consts[ci as usize].expr = "true".to_string();
-            }
+        // (a program that names `created` (`metadata.created()`): its Metadata also reads the birth time, by statx. The
+        // const is there only with Metadata, so the source is searched only then)
+        if let Some(&ci) = prog.const_index.get("__EXR_BTIME")
+            && src0.contains("created")
+        {
+            prog.consts[ci as usize].expr = "true".to_string();
         }
         prog.path_lts = crate::regions::src_path_lts(src0);
         prog.capture_migration_lints = if attrs_deny && self.edition() < 2021
