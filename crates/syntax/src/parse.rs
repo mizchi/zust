@@ -4288,16 +4288,7 @@ impl Parser<'_> {
                 spos.push((stmts.len() as u32, self.pos()));
             }
             if !(self.is_ident("let") && self.peek_is(1, "(")) {
-                let statement = self.stmt().map_err(|error| {
-                    if stmts.is_empty() && self.is_punct(",") && error.starts_with(&format!("{}:", self.pos().line))
-                        && error.contains("expected `;`") && !self.fragment
-                    {
-                        let start = &self.toks[open];
-                        return format!("{}:{}: this is a block expression, not an array", start.line, start.col + 1);
-                    }
-                    error
-                })?;
-                stmts.push(statement);
+                stmts.push(self.stmt()?);
                 continue;
             }
             let st = self.stmt()?;
@@ -4485,6 +4476,13 @@ impl Parser<'_> {
         let mac_brace = matches!(&e, Expr::Macro(_, g, _) if g.starts_with('{'));
         if blocky || mac_brace || self.is_close() {
             return Ok(Stmt::Expr(e, false));
+        }
+        // A comma after the first expression directly inside a
+        // block suggests an array. Keep errors inside let statements
+        // and other nested syntax at the unexpected token.
+        if self.is_punct(",") && !self.fragment && attr_start > 0 && self.toks[attr_start - 1].text == "{" {
+            let start = &self.toks[attr_start - 1];
+            return Err(format!("{}:{}: this is a block expression, not an array", start.line, start.col + 1));
         }
         // At a missing semicolon, a leading `{ name: value, ... }` is a
         // literal missing its path. Keep malformed statements like `x: T = v;`
