@@ -26,6 +26,20 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool) -> b
         let before = src[..at].trim_end();
         before.ends_with(previous) || before.ends_with("*/")
     });
+    // Plain derives and allow lists are common. A simple allow list does not
+    // activate a deny-level lint and has no nested inputs to validate.
+    if attrs && (has(b"deny") || has(b"forbid") || has(b"warn(") || has(b"expect(")
+        || has(b"ignore") || has(b"should_panic") || has(b"rustc_") || has(b"::test]")
+        || memchr::memmem::find_iter(b, b"allow").any(|at| {
+            let args = src[at + 5..].trim_start();
+            args.starts_with(['[', '{', ':']) || args.strip_prefix('(').is_some_and(|args| {
+                args.split(')').next().is_some_and(|list| list.contains(['-', ':', '=', '(']))
+            })
+        }))
+        || memchr::memchr(b'!', b).is_some() && after(b"macro_rules", "pub")
+    {
+        return true;
+    }
     if has_await || !src.is_ascii() || attrs && (has(b"keyword_idents") || has(b"_compatibility") || has(b"absolute_paths_not_starting_with_crate")) {
         return true;
     }
