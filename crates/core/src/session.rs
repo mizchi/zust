@@ -37,8 +37,11 @@ mod messages;
 mod dead;
 mod docattrs;
 mod dyncompat;
+mod written_syntax;
+mod expr_lints;
 mod ffi;
 mod lifetimes;
+mod lint_names;
 mod parens;
 mod unreachable;
 mod receiver;
@@ -1728,7 +1731,7 @@ impl Session {
         if self.ctx.standalone_path && !self.ctx.map.included_code.is_empty() && crate::macros::may_use_line_macro(src0) {
             cfg.source_lines = self.ctx.map.source_lines();
         }
-        if src0.contains("module_path") && self.ctx.own_lines == 0 {
+        if self.ctx.own_lines == 0 && memchr::memmem::find(src0.as_bytes(), b"module_path").is_some() {
             let stem = self.ctx.map.inputs.first().and_then(|path| path.file_stem()).and_then(|name| name.to_str());
             cfg.crate_name = Some(crate::macros::crate_name_attribute(src0).map(str::to_owned)
                 .unwrap_or_else(|| stem.unwrap_or("rust_out").replace('-', "_")));
@@ -2117,6 +2120,14 @@ impl Session {
         } else {
             src0
         };
+        let has_attrs = memchr::memchr(b'#', src0.as_bytes()).is_some();
+        let has_await = memchr::memmem::find(src0.as_bytes(), b"await").is_some();
+        if (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path) && self.ctx.own_lines == 0
+            && written_syntax::needed(src0, self.edition(), has_attrs, has_await)
+            && let Some(e) = written_syntax::check(src0, self.edition())
+        {
+            return Err(e);
+        }
         let archive = !self.checking && !self.opts.test && self.opts.module_writer.is_none()
             && self.ctx.lib.is_none() && self.ctx.own_lines == 0 && native_archive(src0);
         let (crates, cfg) = self.front_config(src0);
@@ -2134,8 +2145,26 @@ impl Session {
         let prepared = with_prelude_with_spans(src0, &crates, &mut fix, Some(&cfg), &mut self.sel, macro_spans.as_mut());
         // (ws_source's word for this source only)
         self.sel.prep.expanded = false;
-        let (mut src, mut items, mut user, prelude_line0) = prepared?;
-        if self.checking && src0.contains("macro_rules") {
+        let (mut src, mut items, mut user, prelude_line0) = prepared.map_err(|error| {
+            // Expansion can fail before front_key is set. Retry only a local expansion
+            // diagnostic with locations, as place_in_expansions does for later errors.
+            if self.checking && self.ctx.deps.is_empty() && memchr::memmem::find(src0.as_bytes(), b"macro_rules").is_some()
+                && (error.contains("recursion limit reached while expanding") || error.contains("found metavariable")
+                    || error.contains("unexpected generic arguments in path") || error.contains("trailing semicolon in macro") || error.contains("meta-variable `")
+                    || error.contains("expected expression, found") || error.contains("metavariable after")
+                    || error.contains("macro fragment here") || error.contains("still repeating at this depth")
+                    || error.contains("metavariable in item context") || error.contains("attribute side-steps"))
+            {
+                let mut spans = crate::macro_spans::MacroSpans::new(self.edition()).with_locations();
+                if let Err(located) = with_prelude_with_spans(src0, &crates, &mut vec![], Some(&cfg), &mut FrontMemo::default(), Some(&mut spans))
+                    && located.splitn(3, ':').nth(2) == error.splitn(3, ':').nth(2)
+                {
+                    return located;
+                }
+            }
+            error
+        })?;
+        if self.checking && memchr::memchr(b'!', src0.as_bytes()).is_some() && memchr::memmem::find(src0.as_bytes(), b"macro_rules").is_some() {
             let mut h = KeyHasher::new();
             h.add(src.as_str());
             self.front_key = Some(h.finish());
@@ -2198,9 +2227,12 @@ impl Session {
         // (the configured text's tokens, for the scans of its modules (E0428, E0603, E0432, E0659): read once, where it
         // has a module, a `use` of 2015, whose paths start at the crate root (`use main::bar;`), or a glob import)
         // (or a `use` through the crate root with no module, `use crate::foo::self;`: E0432)
-        let modules = src0.contains("mod ") || self.edition() < 2018 && src0.contains("use ") || src0.contains("::*") || src0.contains("use crate::");
+        let has_use = memchr::memmem::find(src0.as_bytes(), b"use").is_some();
+        let has_mod = memchr::memmem::find(src0.as_bytes(), b"mod").is_some();
+        let modules = has_mod && src0.contains("mod ") || memchr::memmem::find(src0.as_bytes(), b"::*").is_some()
+            || has_use && (self.edition() < 2018 && src0.contains("use ") || memchr::memmem::find(src0.as_bytes(), b"use crate::").is_some());
         let standalone = self.ctx.deps.is_empty() && self.ctx.externs.is_empty();
-        let aliased_modules = standalone && !modules && src0.contains("use") && src0.match_indices("self").any(|(at, name)| {
+        let aliased_modules = standalone && !modules && has_use && src0.match_indices("self").any(|(at, name)| {
             crate::cfg::trim_trivia(&src0[at + name.len()..]).strip_prefix("as").is_some_and(|tail| {
                 !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_')
             })
@@ -2249,7 +2281,7 @@ impl Session {
         if let Some(e) = item_decl_err(&src, &items[..user_src], self.ctx.deps.is_empty()) {
             return Err(e);
         }
-        if src0.contains("await") {
+        if has_await {
             let user_items = &items[..user_src];
             // (the dependencies' items, as ext_items below has them)
             let ol = self.ctx.own_lines as usize;
@@ -2261,13 +2293,12 @@ impl Session {
         // Preprocessing can reuse a chunk or flatten a module. Resolve crate imports against the
         // whole expanded module tree when this crate can export macros.
         let has_exports = crate::macros::EXPORTED.with(|c| !c.borrow().is_empty());
-        let has_attrs = src0.contains('#');
-        let check_exports = has_exports || has_attrs && self.sel.prep.was_incremental() && src0.contains("macro_export");
-        let has_binding_lint = has_attrs && src0.contains("bindings_with_variant_name");
+        let check_exports = has_exports || has_attrs && self.sel.prep.was_incremental() && memchr::memmem::find(src0.as_bytes(), b"macro_export").is_some();
+        let has_binding_lint = has_attrs && memchr::memmem::find(src0.as_bytes(), b"bindings_with_variant_name").is_some();
         let expanded = if check_exports {
             crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
             crate::macros::expand_cfg(src0, Some(&cfg))?
-        } else if has_binding_lint && src0.contains("macro_rules") {
+        } else if has_binding_lint && memchr::memmem::find(src0.as_bytes(), b"macro_rules").is_some() {
             // The enclosing module is still present here. Its extent includes the full
             // expansion, even if a one-line invocation is shorter than the emitted item.
             crate::macros::expand_cfg(src0, Some(&cfg)).ok().flatten()
@@ -2285,12 +2316,18 @@ impl Session {
             }
         }
         let mut global_allocator = None;
+        let mut import_conflict = None;
         if self.ctx.map.inputs.is_empty() {
             if let Some(e) = unresolved_import(src0, &src, &items[..user_src], &self.ctx.deps) {
                 return Err(e);
             }
             if let Some(e) = duplicate_import(src0, &src, &items[..user_src]) {
-                return Err(e);
+                // A glob can make an unresolved import look like a duplicate
+                // in the wrong namespace. Resolve the import first.
+                if src0_toks.is_none() || !src0.contains("::*") {
+                    return Err(e);
+                }
+                import_conflict = Some(e);
             }
             // (E0428 of an inline module and an item: a whole-text pass, so not on each build of a crate loaded from
             // files, whose incremental builds would pay it every time)
@@ -2326,8 +2363,12 @@ impl Session {
             }
             // (a `macro_rules!` definition rustc rejects as it reads it: no rule, a matcher outside delimiters, a rule cut
             // short; noted by the expansion, its place read from the text then)
-            if crate::macros::BAD_DEF.with(|c| c.replace(false)) {
-                if let Some(e) = crate::macros::macro_def_err(src0) {
+            let bad_def = crate::macros::BAD_DEF.with(|c| c.replace(false));
+            let check_misuse = has_attrs && memchr::memmem::find(src0.as_bytes(), b"meta_variable_misuse").is_some();
+            if bad_def || check_misuse {
+                if let Some(e) = crate::macros::macro_def_err_with_lints(src0, |at| {
+                    check_misuse && written_syntax::level(src0, at, "meta_variable_misuse", "", 1)
+                }) {
                     return Err(e);
                 }
             }
@@ -2608,6 +2649,9 @@ impl Session {
             if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint, PrivacyScan::Full, None) {
                 return Err(e);
             }
+        }
+        if let Some(e) = import_conflict {
+            return Err(e);
         }
         if late_err.is_none() {
             late_err = dyn_err;
@@ -3280,8 +3324,9 @@ impl Session {
         // (E0658: an attribute behind a feature gate the file does not enable)
         // (attributes start items: only the text at the start of the program's items, not the whole source)
         let mut feats: Option<Vec<String>> = None;
-        let loop_hints = src.contains("rustc_unroll");
-        let splat = items[..user_src].last().is_some_and(|item| src[..item.end].contains("rustc_splat"));
+        let user_bytes = &src.as_bytes()[..items[..user_src].last().map_or(0, |item| item.end)];
+        let loop_hints = memchr::memmem::find(user_bytes, b"rustc_unroll").is_some();
+        let splat = memchr::memmem::find(user_bytes, b"rustc_splat").is_some();
         if has_attrs && let Some(e) = stripped_item_attr_gate(src0, self.ctx.own_lines as usize, !cfg.target.is_wasm()) {
             return Err(e);
         }
@@ -3720,6 +3765,9 @@ impl Session {
                 }
                 None => (src0, own0, src0.len() - own_src0.len()),
             };
+            if standalone && ol == 0 && let Some(e) = expr_lints::check(&src, src0, &items[..user_src], &marks) {
+                return Err(e);
+            }
             if let Some(around) = parens::levels_around(own0, offset, "unused_parens", true) {
                 if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], &marks, ol, parens::crate_levels(own0), &around) {
                     return Err(e);
@@ -3799,7 +3847,7 @@ impl Session {
         // say)
         // (mismatched_lifetime_syntaxes: a lifetime of a signature's inputs its output writes another way. Denied for
         // the crate, or for the items that deny it (`#[deny(mismatched_lifetime_syntaxes)] fn f`))
-        let marked_mls = !deny_mismatched_lts && src.contains("mismatched_lifetime_syntaxes");
+        let marked_mls = !deny_mismatched_lts && memchr::memmem::find(user_bytes, b"mismatched_lifetime_syntaxes").is_some();
         if deny_mismatched_lts || marked_mls {
             let mut adts: crate::fxhash::FxMap<&str, usize> = Default::default();
             for sm in &sums[..user_src] {
@@ -3902,7 +3950,7 @@ impl Session {
         // (`#![no_main]`: a binary crate without a `main` of Rust's, `fn main` not required)
         // (the crate's own leading inner attributes, of any length: not text in a literal, nor an item's, nor a workspace
         // dependency's on lines past the crate's own)
-        let no_main_attr = src.contains("no_main") && crate::cfg::leading_inner_attrs(&src).iter().any(|&(at, a)| {
+        let no_main_attr = memchr::memmem::find(src[..own_end].as_bytes(), b"no_main").is_some() && crate::cfg::leading_inner_attrs(&src).iter().any(|&(at, a)| {
             (own_lines == 0 || src[..at].matches('\n').count() < own_lines)
                 && crate::cfg::trim_trivia(a).strip_prefix("no_main").is_some_and(|a| crate::cfg::trim_trivia(a).is_empty())
         });
@@ -4154,7 +4202,7 @@ impl Session {
         // For traits of one name in two modules, lookup uses the crate's own source before module flattening.
         // (whether the source has modules: one search, for trait scopes and for has_mods below)
         // (the keyword, not `mode`: a `mod` not after an identifier's letter and followed by a space)
-        let has_mod_word = memchr::memmem::find_iter(src0.as_bytes(), b"mod").any(|i| {
+        let has_mod_word = has_mod && memchr::memmem::find_iter(src0.as_bytes(), b"mod").any(|i| {
             let b = src0.as_bytes();
             (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
                 && b.get(i + 3).is_some_and(u8::is_ascii_whitespace)
@@ -6744,6 +6792,9 @@ fn first_return_site(b: &crate::parse::Block) -> Option<crate::parse::Pos> {
                 Stmt::Let(crate::parse::Pat::Ident(_, _, n, None), None, Some(_), None, at) if *n == p.segs[0].name => Some(*at),
                 _ => None,
             }) => Some(crate::parse::Pos { col: at.col + 4, ..at }),
+        // A diverging loop supplies no return value to infer. Diagnose the
+        // unconstrained opaque return type at its declaration instead.
+        Some(Stmt::Expr(Expr::Loop(_, body), false)) if body.stmts.is_empty() => None,
         Some(Stmt::Expr(e, false)) => Some(crate::parse::expr_pos(e)),
         _ => None,
     }
@@ -14546,6 +14597,8 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             _ => false,
         })
     };
+    let group_conflicts = src0.contains("forbidden_lint_groups")
+        && parens::denied(parens::crate_levels_in_group(src0, "forbidden_lint_groups", "", (1, false)));
     let mut forbid = Vec::new();
     let allow_lints = |mode: &str, input: &str, forbidden: &[String]| {
         if !matches!(mode, "allow" | "expect" | "warn") || forbidden.is_empty() {
@@ -14555,6 +14608,11 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
         let list = input.trim().strip_prefix('(')?.strip_suffix(')')?;
         for lint in attr_entries(list) {
             let lint = lint.trim().strip_prefix("r#").unwrap_or(lint.trim());
+            if group_conflicts && matches!(lint, "nonstandard_style" | "unused" | "bad_style")
+                && forbidden.iter().any(|group| group == "warnings")
+            {
+                return Some(format!("{mode}({lint}) incompatible with previous forbid(warnings)"));
+            }
             if lint_override_forbidden(lint, forbidden) {
                 return Some(format!("{mode}({lint}) incompatible with previous forbid (E0453)"));
             }
@@ -14572,7 +14630,7 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             if let Some(list) = input.trim().strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
                 for lint in attr_entries(list) {
                     let lint = lint.trim().strip_prefix("r#").unwrap_or(lint.trim());
-                    if lint_forbid_group(lint).is_some() && !matches!(lint, "unused" | "nonstandard_style" | "warnings") {
+                    if group_conflicts && lint == "warnings" || lint_forbid_group(lint).is_some() && !matches!(lint, "unused" | "nonstandard_style" | "warnings") {
                         forbid.push(lint.to_owned());
                     }
                 }
@@ -15133,6 +15191,18 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             if name == "derive" && !matches!(kw, "struct" | "enum" | "union") {
                 let line = it.line + text[..at].matches('\n').count();
                 return Some(format!("{line}:1: `derive` may only be applied to `struct`s, `enum`s and `union`s (E0774)"));
+            }
+            if name == "proc_macro_derive" && let Some((_, helpers)) = input.split_once("attributes")
+                && let Some((_, helpers)) = helpers.split_once('(')
+                && let Some((helpers, _)) = helpers.split_once(')')
+                && let Some(helper) = helpers.split(',').map(str::trim)
+                    .find(|h| !h.is_empty() && !unknown(h) && !matches!(*h, "default" | "rustfmt" | "clippy"))
+            {
+                let line = it.line + text[..at].matches('\n').count();
+                let offset = lint_source.split_inclusive('\n').take(line.saturating_sub(1)).map(str::len).sum();
+                if written_syntax::level(lint_source, offset, "ambiguous_derive_helpers", "", 1) {
+                    return Some(format!("{line}:1: there exists a built-in attribute with the same name `{helper}`"));
+                }
             }
             // (a proc macro: a fn of a `proc-macro` crate)
             if matches!(name, "proc_macro" | "proc_macro_derive" | "proc_macro_attribute") && !proc_macro_crate {
@@ -16045,7 +16115,7 @@ const AMBIGUOUS_MAIN: &str = "1:1: `main` is ambiguous (E0659)";
 
 fn has_restricted_visibility(src: &str) -> bool {
     let b = src.as_bytes();
-    src.match_indices("pub").any(|(start, _)| {
+    memchr::memmem::find_iter(b, b"pub").any(|start| {
         let open = skip_space(b, start + 3);
         if b.get(open) != Some(&b'(') {
             return false;
@@ -16443,6 +16513,13 @@ fn private_path(
             }
             s += 1;
         }
+        // A glob binds the names inside a module or enum. Its prefix is
+        // still checked, even when the glob itself makes the scope open.
+        if in_use && s == 0 && glob == 2 && segs.len() == 1 && !unknown_mods
+            && !binds[cur].contains(first) && items[cur].iter().any(|it| it.name == first && it.kind == "type alias")
+        {
+            return Some(unresolved(segs, 0));
+        }
         if s >= segs.len() || s == 0 && (bound.contains(first) || mod_names.get(first).is_some_and(|&c| c > 1)) {
             return None;
         }
@@ -16599,8 +16676,9 @@ fn private_path(
     };
     // (E0432 of an import cycle or a glob of a module into itself: a `pub use` of a path through the program's modules,
     // or a glob of `self` / `super` / `crate`)
+    let has_glob = standalone && imps.iter().flatten().any(|imp| imp.glob == 2);
     let local_cycle = |imp: &PImport<'_>| imp.segs.first().is_some_and(|&at| {
-        matches!(t(at), b"crate" | b"self" | b"super") || mod_names.contains_key(t(at))
+        matches!(t(at), b"crate" | b"self" | b"super") || mod_names.contains_key(t(at)) || has_glob
     });
     let cycle_on = !unknown_mods && imps.iter().flatten().any(|imp| match imp.glob {
         0 if imp.segs.len() >= 2 => !matches!(imp.vis, PVis::Priv) || local_cycle(imp),
@@ -16900,7 +16978,7 @@ fn private_path(
                     parens::denied(levels) && imp_at.contains_key(&k)
                 });
                 let mut empty = Vec::new();
-                let end = use_leaves(b, &toks, &close, j, &mut prefix, &mut leaves, check_unused.then_some(&mut empty));
+                let end = use_leaves(b, &toks, &close, j, &mut prefix, &mut leaves, Some(&mut empty));
                 // (`use foo::{::bar}`: the crate root past the start of the path, where the tree's reading stops; not in a
                 // group without a prefix, `use {::{}};`, where it starts the path)
                 let prefixed = |x: usize| {
@@ -16916,7 +16994,7 @@ fn private_path(
                     keep(Some((x, "the crate root in paths can only be used in start position (E0433)".to_string())));
                 }
                 if !lead || injected {
-                    for UseLeaf { segs: l, glob: g, .. } in leaves.iter().filter(|leaf| !leaf.segs.is_empty()) {
+                    for UseLeaf { segs: l, glob: g, .. } in leaves.iter().chain(&empty).filter(|leaf| !leaf.segs.is_empty()) {
                         keep(check(m, l, injected, true, *g));
                         keep(super_depth(m, l));
                     }
@@ -16993,6 +17071,19 @@ fn private_path(
                 if reads {
                     keep(check(m, &segs, false, false, 0));
                     keep(super_depth(m, &segs));
+                    // A module's own name belongs to its parent. Inside the
+                    // module, calling its functions via that name needs a
+                    // binding too (e.g. `use super::inner;`).
+                    if standalone && m != 0 && segs.len() == 2 && t(j + 1) == b"("
+                        && lo >= 3 && t(lo - 2) == first && t(lo - 3) == b"mod"
+                        && closed(m, first) && !opaque[m] && !matches!(first, b"std" | b"core" | b"alloc")
+                        && !items[m].iter().any(|it| it.name == first)
+                        && items[m].iter().any(|it| it.kind == "function" && it.name == t(j))
+                        && !extern_names(externs).any(|name| name.as_bytes() == first)
+                        && !(lo..hi).any(|i| matches!(t(i), b"use" | b"<" | b"!" | b"mod"))
+                    {
+                        keep(Some((k, format!("cannot find module or crate `{}` in this scope (E0433)", String::from_utf8_lossy(first)))));
+                    }
                 }
                 // (E0659: a segment of the path; E0451: a struct literal's or pattern's fields, where its last segment
                 // names a struct with such a field; the scope facts last, as they are read only then)
@@ -18040,6 +18131,22 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
         let segs = &imp.segs;
         self.cycles.clear();
         self.unknown = false;
+        // A path prefix cannot be resolved by falling back to a glob while
+        // the explicit import shadowing that glob depends on this very path.
+        // Check just the prefix so that a cycle between glob reexports of a
+        // leaf with an independent definition is still allowed.
+        if segs.len() > 1 && imp.name != self.t(segs[0]) && self.imps[if imp.root || self.t(segs[0]) == b"crate" { 0 } else { m }]
+            .iter().any(|other| other.glob == 2)
+        {
+            let prefix = self.path(m, &segs[..segs.len() - 1], imp.root, 1);
+            if matches!(prefix, APath::Defs(ref defs) if !defs.is_empty())
+                && !self.unknown && self.cycles.contains(&(m, j))
+            {
+                return Some((segs[0], "cannot determine resolution for the import".to_string()));
+            }
+            self.cycles.clear();
+            self.unknown = false;
+        }
         let unresolved = match self.path(m, segs, imp.root, if imp.glob == 1 { 1 } else { 3 }) {
             APath::Defs(defs) => defs.is_empty(),
             APath::Unknown => through_prefix,
@@ -19004,6 +19111,9 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
                 b"static" if t(k + 1) == b"mut" && is_id(k + 2) => item = Some((2, k + 2, Def::Item)),
                 b"extern" if t(k + 1) == b"crate" && is_id(k + 2) => {
                     let nm = if t(k + 3) == b"as" && (is_id(k + 4) || t(k + 4) == b"_") { k + 4 } else { k + 2 };
+                    if nm == k + 2 && t(nm) == b"self" {
+                        return Some(format!("{}:1: `extern crate self;` requires renaming", line_of(k)));
+                    }
                     // (`as _` binds no name)
                     if t(nm) != b"self" && t(nm) != b"_" {
                         item = Some((1, nm, Def::Crate));
@@ -19677,7 +19787,21 @@ fn first_bad_name<'a, 't>(
         }
         let t = crate::lexer::tokenize(text.as_bytes());
         let tw = |k: usize| -> &str { if t[k].0 == 0 { &text[t[k].1..t[k].2] } else { "" } };
-        let mut k = 0;
+        // Attributes precede the item's keyword. A local allow(warnings)
+        // affects warning levels, but not individually denied style lints.
+        let start = leading_attrs(text).len();
+        let deny = if start > 0 {
+            let names = ["non_snake_case", "non_camel_case_types", "non_upper_case_globals"];
+            std::array::from_fn::<_, 3, _>(|k| {
+                if !deny[k] { return false; }
+                let mut levels = parens::crate_levels_in_group(orig, names[k], "nonstandard_style", (1, false));
+                for (_, _, level, targets) in lint_attrs_in_group(&text[..start], names[k], "nonstandard_style") {
+                    parens::apply(&mut levels, level, targets);
+                }
+                parens::denied(levels)
+            })
+        } else { deny };
+        let mut k = t.partition_point(|&(_, a, _)| a < start);
         while k < t.len() && (t[k].0 != 0 || matches!(tw(k), "pub" | "unsafe" | "async" | "crate" | "default")) {
             // (skip attributes and visibility: `#[..]`, `pub(crate)`)
             if tw(k) == "impl" {
@@ -19761,7 +19885,9 @@ fn first_bad_name<'a, 't>(
                     }
                 }
                 for (pos, n) in crate::ast_closure::let_bindings(&f.block, &is_value_path) {
-                    if !snake(&n) && n.chars().any(|c| c.is_lowercase()) && !n.starts_with("__") && pos.line > 0
+                    if !snake(&n) && !n.starts_with("__") && pos.line > 0
+                        && (n.chars().any(|c| c.is_lowercase()) || f.block.stmts.iter().any(|s|
+                            matches!(s, crate::parse::Stmt::Let(Pat::Ident(_, _, name, None), _, _, _, p) if name == &n && *p == pos)))
                         && !is_local_value(i, pos, &n)
                     {
                         return Some((it.line + pos.line as usize - 1, format!("variable `{n}` should have a snake case name")));
@@ -26522,7 +26648,8 @@ impl Session {
         let mut a = match r {
             Ok(a) => a,
             Err(e) => {
-                let e = diff_marker_first(src, e);
+                let e = crate::lexer::delimiter_error(src.as_bytes(), &crate::lexer::tokenize_shared(src.as_bytes()))
+                    .unwrap_or_else(|| diff_marker_first(src, e));
                 let mut placed = Diagnostic::parse(&e);
                 let d = if self.place_in_expansions(src, std::slice::from_mut(&mut placed), &hoisted_err_holds)[0] {
                     placed
@@ -26584,6 +26711,11 @@ impl Session {
         self.const_lines.clear();
         if errs.is_empty() {
             errs.extend(a.late_err.clone());
+        }
+        // A macro left for body checking may consume an unexpected closer.
+        // Prefer the original lexer's diagnostic without rescanning successful builds.
+        if !errs.is_empty() && let Some(error) = crate::lexer::delimiter_error(src.as_bytes(), &crate::lexer::tokenize_shared(src.as_bytes())) {
+            return vec![Diagnostic::parse(&error)];
         }
         let mut d: Vec<Diagnostic> = errs.iter().map(|e| Diagnostic::parse(e)).collect();
         let placed = self.place_in_expansions(src, &mut d, &|m| acg::borrow_check_error(m) || hoisted_check_err_holds(m));
@@ -26968,7 +27100,7 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
             continue;
         }
         let union_projection = !a.prog.unions.is_empty() && c.expr.contains('.');
-        let has_op = union_projection || c.expr.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!' | b'=' | b':'));
+        let has_op = union_projection || c.expr.contains("loop") || c.expr.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!' | b'=' | b':'));
         if !has_op && !c.expr.match_indices('[').any(|(i, _)| {
             c.expr[..i].trim_end().chars().next_back().is_some_and(|c| {
                 c.is_alphanumeric() || matches!(c, '_' | ']' | ')' | '}' | '"')
@@ -27083,8 +27215,73 @@ fn const_contains_cell(prog: &Program, ty: Ty, depth: u8) -> bool {
     }
 }
 
+/// Borrow qualification is conservative over the assignments to a local. A
+/// later assignment of a fieldless variant does not unqualify the earlier
+/// payload. Inspect only the borrowed projection, not unrelated tuple fields.
+fn const_variant_cell(prog: &Program, value: &crate::parse::Expr, ty: Ty, prefix: &[crate::parse::Stmt]) -> bool {
+    use crate::acg::strip_paren;
+    use crate::parse::{Expr, Pat, Stmt};
+    use crate::program::PPath;
+    let Ty::Struct(id) = ty else { return false };
+    let def = &prog.structs[id as usize];
+    if !def.is_enum { return false; }
+    let payload = |e: &Expr| {
+        let p = match strip_paren(e) {
+            Expr::Call(f, _) => match strip_paren(f) {
+                Expr::Path(None, p) => p,
+                _ => return false,
+            },
+            Expr::Struct(p, ..) => p,
+            _ => return false,
+        };
+        prog.variant_by_p(&PPath::of(p), None).is_some_and(|(base, v)| {
+            prog.base_of(base) == prog.base_of(id)
+                && def.variants[v].fields.iter().any(|&(_, field, _)| const_contains_cell(prog, field, 0))
+        })
+    };
+    let value = match strip_paren(value) {
+        Expr::Block(None, _, b) if let [Stmt::Expr(x, false)] = b.stmts.as_slice() => strip_paren(x),
+        x => x,
+    };
+    if payload(value) { return true; }
+    let projection = |e: &Expr| match strip_paren(e) {
+        Expr::Field(_, field, _) => field.parse::<usize>().ok(),
+        _ => None,
+    };
+    fn local(e: &Expr) -> Option<&str> {
+        let base = match strip_paren(e) {
+            Expr::Field(base, field, _) if field.parse::<usize>().is_ok() => strip_paren(base),
+            x => x,
+        };
+        match base {
+            Expr::Path(None, p) if !p.global && p.segs.len() == 1 => Some(&p.segs[0].name),
+            _ => None,
+        }
+    }
+    let Some(name) = local(value) else { return false };
+    let field = projection(value);
+    let assigned = |init: &Expr| match (field, strip_paren(init)) {
+        (Some(i), Expr::Tuple(xs)) => xs.get(i).is_some_and(payload),
+        (None, x) => payload(x),
+        _ => false,
+    };
+    for stmt in prefix.iter().rev() {
+        match stmt {
+            Stmt::Let(Pat::Ident(false, _, n, None), _, init, ..) if n == name => return init.as_ref().is_some_and(assigned),
+            Stmt::Expr(Expr::Assign(lhs, rhs, _), _) if local(lhs) == Some(name) => {
+                if (projection(lhs) == field && payload(rhs)) || (projection(lhs).is_none() && assigned(rhs)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn escaped_const_reference(
     prog: &Program, value: &crate::parse::Expr, pointee: Ty, mutable: bool, mutable_static: bool,
+    prefix: &[crate::parse::Stmt],
 ) -> Option<String> {
     let message = match const_referent(prog, value) {
         ConstReferent::Static(def) if mutable && def.stat == Some(false) => {
@@ -27093,7 +27290,7 @@ fn escaped_const_reference(
         ConstReferent::Temporary if mutable && !mutable_static => {
             "mutable borrows of temporaries that have their lifetime extended until the end of the program are not allowed (E0764)".to_owned()
         }
-        ConstReferent::Temporary if !mutable && const_contains_cell(prog, pointee, 0) => {
+        ConstReferent::Temporary if !mutable && (const_contains_cell(prog, pointee, 0) || const_variant_cell(prog, value, pointee, prefix)) => {
             "interior mutable shared borrows of temporaries that have their lifetime extended until the end of the program are not allowed (E0492)".to_owned()
         }
         _ => return None,
@@ -27402,7 +27599,7 @@ fn const_value_check(prog: &Program, e: &crate::parse::Expr, ty: Ty, mode: Const
         }
     } else if let ConstValueCheck::Borrow { mutable_static } = mode {
         if let (Expr::Ref(mutable, value), Ty::Ref(_, pointee) | Ty::Ptr(_, pointee)) = (e, ty) {
-            return escaped_const_reference(prog, value, *pointee, *mutable, mutable_static);
+            return escaped_const_reference(prog, value, *pointee, *mutable, mutable_static, &[]);
         }
         if matches!(ty, Ty::Ptr(..)) {
             let macro_place;
@@ -27422,6 +27619,12 @@ fn const_value_check(prog: &Program, e: &crate::parse::Expr, ty: Ty, mode: Const
         }
     }
     let tail = |b: &crate::parse::Block| match b.stmts.as_slice() {
+        [prefix @ .., crate::parse::Stmt::Expr(x, false)] if !eval => {
+            if let (Expr::Ref(mutable, value), Ty::Ref(_, pointee) | Ty::Ptr(_, pointee), ConstValueCheck::Borrow { mutable_static }) = (crate::acg::strip_paren(x), ty, mode) {
+                return escaped_const_reference(prog, value, *pointee, *mutable, mutable_static, prefix);
+            }
+            child(x, ty)
+        }
         [crate::parse::Stmt::Expr(x, false)] => child(x, ty),
         [crate::parse::Stmt::Expr(x @ Expr::Macro(..), true)] if eval => prog.const_macro_failure(x, 0),
         _ => None,
@@ -27433,6 +27636,7 @@ fn const_value_check(prog: &Program, e: &crate::parse::Expr, ty: Ty, mode: Const
         (prog.base_of(base) == prog.base_of(sid)).then(|| sd.variants[v].fields.as_slice())
     };
     match (e, ty) {
+        (Expr::Loop(_, body), _) if eval && body.stmts.is_empty() => prog.eval_const_placed(e, ty).err(),
         (Expr::Macro(..), _) if eval => prog.const_macro_failure(e, 0),
         (Expr::Paren(x), _) => child(x, ty),
         (Expr::Cast(value, written), Ty::Ptr(..))

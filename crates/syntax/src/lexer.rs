@@ -328,8 +328,7 @@ pub fn split(src: &str) -> Result<Vec<SrcItem>, String> {
     // block comment the file ends in: `(1; }` then `/* x` is E0758 at the comment, `"abc` E0765 at the string)
     split_items(src).map_err(|e| {
         let b = src.as_bytes();
-        match mismatched_delim(b) {
-            Some(m) if m.contains(": mismatched closing delimiter") => unterminated_literal(b).unwrap_or(m),
+        match delimiter_error(b, &tokenize(b)) {
             Some(m) => m,
             None => e,
         }
@@ -350,10 +349,8 @@ pub fn diff_marker_line(b: &[u8]) -> Option<usize> {
 /// closing delimiter with none open is "unexpected closing delimiter: `}`" there, which rustc reports in place of the
 /// mismatches before it; without one, the first mismatch is "mismatched closing delimiter: `)`" at that delimiter
 /// (where rustc labels it). None when every one matches (an unclosed one at the end is another error)
-#[cold]
 #[inline(never)]
-fn mismatched_delim(b: &[u8]) -> Option<String> {
-    let toks = tokenize(b);
+pub fn delimiter_error(b: &[u8], toks: &[(u8, usize, usize)]) -> Option<String> {
     let at = |a: usize, what: &str| {
         let ls = b[..a].iter().rposition(|&x| x == b'\n').map_or(0, |p| p + 1);
         let line = b[..a].iter().filter(|&&x| x == b'\n').count() + 1;
@@ -394,7 +391,7 @@ fn mismatched_delim(b: &[u8]) -> Option<String> {
             }
         }
     }
-    mismatch.map(|a| at(a, "mismatched"))
+    mismatch.map(|a| unterminated_literal(b).unwrap_or_else(|| at(a, "mismatched")))
 }
 
 #[inline(never)]
@@ -1122,6 +1119,21 @@ fn string_lit(s: &[u8], mut i: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appended_items_compose_with_pending_token_edits() {
+        let base = "fn x() {}\n".repeat(1100);
+        let _ = tokenize_shared(base.as_bytes());
+        let mut text = base.clone();
+        text.replace_range(3..4, "long_name");
+        note_rewrite(base.as_bytes(), text.as_bytes(), &[(3, 4, 9)]);
+        for tail in ["\nfn added() { let a = r##", "\"body\"##; }", "\n"] {
+            let old = text.len();
+            text.push_str(tail);
+            note_rewrite(&text.as_bytes()[..old], text.as_bytes(), &[(old, old, tail.len())]);
+        }
+        assert_eq!(*tokenize_shared(text.as_bytes()), tokenize_text(text.as_bytes()));
+    }
 
     /// The tokens retokenize works out from a text's and a rewrite's edits are the rewritten text's: edits at random
     /// places of texts of every kind of token, comments and raw strings, with replacements that join, split or open them
@@ -3806,7 +3818,11 @@ fn retokenize(old: &[u8], old_toks: &[(u8, usize, usize)], new: &[u8], edits: &[
         }
         if end > oi {
             let d = delta as usize;
-            out.extend(old_toks[oi..end].iter().map(|&(k, a, b)| (k, a.wrapping_add(d), b.wrapping_add(d))));
+            if d == 0 {
+                out.extend_from_slice(&old_toks[oi..end]);
+            } else {
+                out.extend(old_toks[oi..end].iter().map(|&(k, a, b)| (k, a.wrapping_add(d), b.wrapping_add(d))));
+            }
             i = old_toks[end - 1].2.wrapping_add(d);
             oi = end;
         }
@@ -3873,9 +3889,27 @@ pub(crate) fn note_rewrite(old: &[u8], new: &[u8], edits: &[(usize, usize, usize
     let from = TOKENIZED.with(|m| {
         let mut m = m.borrow_mut();
         let (text, kept) = m.iter_mut().rev().find(|e| &*e.0 == old)?;
-        edits_rewrite(old, new, edits).then(|| (text.clone(), kept.tokens(text)))
+        if !edits_rewrite(old, new, edits) { return None; }
+        // Hoisting can append several batches of items, then a final newline.
+        // Compose appends with a pending rewrite instead of materializing the
+        // intermediate token stream for the entire crate at each boundary.
+        if let [(a, _, len)] = edits && *a == old.len()
+            && let Kept::Rewrite(base, tokens, prior) = kept
+        {
+            let mut combined = prior.clone();
+            let end = base.len();
+            if let Some((_, last, size)) = combined.last_mut() && *last == end {
+                *size += len;
+            } else {
+                combined.push((end, end, *len));
+            }
+            debug_assert!(edits_rewrite(base, new, &combined));
+            return Some(Kept::Rewrite(base.clone(), tokens.clone(), combined));
+        }
+        let tokens = kept.tokens(text);
+        Some(if edits.is_empty() { Kept::Tokens(tokens) } else { Kept::Rewrite(text.clone(), tokens, edits.to_vec()) })
     });
-    let Some((old_text, old_toks)) = from else {
+    let Some(mut kept) = from else {
         if std::env::var_os("ZUSTC_TOK_LOG").is_some() {
             eprintln!("tok: no rewrite of {} bytes to {} ({} edits{}, {})", old.len(), new.len(), edits.len(),
                 if edits_rewrite(old, new, edits) { "" } else { ", which do not rewrite it" }, std::panic::Location::caller());
@@ -3885,7 +3919,6 @@ pub(crate) fn note_rewrite(old: &[u8], new: &[u8], edits: &[(usize, usize, usize
     if std::env::var_os("ZUSTC_TOK_LOG").is_some() {
         eprintln!("tok: {} bytes to {} by {} edits ({})", old.len(), new.len(), edits.len(), std::panic::Location::caller());
     }
-    let mut kept = if edits.is_empty() { Kept::Tokens(old_toks) } else { Kept::Rewrite(old_text, old_toks, edits.to_vec()) };
     if std::env::var_os("ZUSTC_TOK_VERIFY").is_some() && *kept.tokens(new) != tokenize_text(new) {
         panic!("internal: the tokens worked out from a rewrite's edits ({}) are not the text's", edits.len());
     }

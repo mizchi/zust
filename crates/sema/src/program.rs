@@ -339,7 +339,7 @@ impl StructDef {
 
 /// The untyped locals of the blocks being evaluated (Program::eval_block_env): their expressions, and their values
 /// at each type a use wanted (memoized, so a chain `let x1 = x0 & x0; let x2 = x1 & x1; ..` is linear)
-type LazyLocals = (u64, FxMap<u64, (crate::parse::Expr, Vec<(Option<It>, Result<(i128, Option<It>), String>)>, Option<String>, bool)>);
+type LazyLocals = (u64, FxMap<u64, (crate::parse::Expr, Vec<(Option<It>, Result<(i128, Option<It>), String>)>, Option<String>, bool)>, usize);
 // (the third: the error of its untyped value, reported if no use evaluates it: `let _x = 1 / 0;`; the fourth: whether
 // the block refers to it, where it may not be evaluated (an `if` arm not taken))
 
@@ -359,7 +359,7 @@ thread_local! {
 thread_local! {
     // Active only while recovering the source declaration of a failed scalar initializer.
     static CONST_ERROR_ROOT: std::cell::Cell<Option<Option<u32>>> = const { std::cell::Cell::new(None) };
-    static LAZY: std::cell::RefCell<LazyLocals> = std::cell::RefCell::new((0, FxMap::default()));
+    static LAZY: std::cell::RefCell<LazyLocals> = std::cell::RefCell::new((0, FxMap::default(), 0));
     static CONST_LOOP_STEPS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// The instances under construction (base type, type arguments) and the ids reserved for them midway
     static INSTANTIATING: std::cell::RefCell<Vec<((u32, Vec<Ty>), Option<u32>)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2524,6 +2524,8 @@ pub struct Inst {
     pub once: bool,
     /// Whether bounds were checked with the written types of the arguments.
     checked_explicit: bool,
+    /// First call that queued this body. Older ids only, so following the chain terminates.
+    caller: u32,
 }
 
 /// The instance table. Fn IDs continue after the Program's fns.
@@ -2869,10 +2871,30 @@ impl Insts {
 
     /// Requests an instance (makes it and pushes it on pending if absent). Trait bounds are checked here too
     pub fn request(&mut self, prog: &Program, base: u32, args: Vec<Ty>) -> R<u32> {
+        self.request_call(prog, u32::MAX, base, args)
+    }
+
+    /// The driver processes calls in waves, so recursive specialization does not
+    /// grow the Rust stack. Count occurrences of the same definition along the
+    /// request chain, excluding cached calls (ordinary recursion) and siblings.
+    pub fn request_call(&mut self, prog: &Program, caller: u32, base: u32, args: Vec<Ty>) -> R<u32> {
         let explicit = crate::traits::EXPLICIT_ARGS.with(|flag| flag.get());
         let cached = self.map.get(&(base, args.clone())).copied();
         if let Some(id) = cached && (!explicit || self.list[(id - self.n_fns) as usize].checked_explicit) {
             return Ok(id);
+        }
+        if cached.is_none() && self.list.len() >= 128 && caller != u32::MAX {
+            let mut ancestor = caller;
+            let mut depth = 0;
+            while let Some(inst) = self.get(ancestor) {
+                if inst.base == base {
+                    depth += 1;
+                    if depth == 128 {
+                        return Err(format!("reached the recursion limit while instantiating `{}`", prog.names[base as usize]));
+                    }
+                }
+                ancestor = inst.caller;
+            }
         }
         let b = &prog.sigs[base as usize];
         if b.generics.len() != args.len() {
@@ -3342,6 +3364,7 @@ impl Insts {
             fnptr: false,
             once: false,
             checked_explicit: explicit,
+            caller,
         });
         if fallback {
             if prog.names[base as usize].contains("::{closure#") {
@@ -3363,7 +3386,7 @@ impl Insts {
         let mut sig = self.sig(prog, target).clone();
         sig.symbol.push_str("#once");
         let id = self.n_fns + self.list.len() as u32;
-        self.list.push(Inst { base, args, sig, fnptr: false, once: true, checked_explicit: false });
+        self.list.push(Inst { base, args, sig, fnptr: false, once: true, checked_explicit: false, caller: u32::MAX });
         self.map.insert((base, key), id);
         self.pending.push(id);
         id
@@ -3384,7 +3407,7 @@ impl Insts {
         sig.has_self = false;
         sig.symbol = format!("{}#fnptr", sig.symbol);
         let id = self.n_fns + self.list.len() as u32;
-        self.list.push(Inst { base, args, sig, fnptr: true, once: false, checked_explicit: false });
+        self.list.push(Inst { base, args, sig, fnptr: true, once: false, checked_explicit: false, caller: u32::MAX });
         self.map.insert((base, key), id);
         self.pending.push(id);
         Ok(id)
@@ -13491,7 +13514,7 @@ impl Program {
             let previous = root.replace(Some(None));
             let error = evaluate();
             let index = root.replace(previous).flatten();
-            let error = error.filter(|e| e.ends_with("(E0080)"))?;
+            let error = error.filter(|e| e.ends_with("(E0080)") || e.ends_with("(long_running_const_eval)"))?;
             Some((error, index.map(|i| &self.consts[i as usize])))
         })
     }
@@ -14388,6 +14411,9 @@ impl Program {
         // (`{ let _x = 1 / 0; 1 }`), or if it fails at the block's type too (`let x = 1 / 0; if false { x } else { 1 }`);
         // `let x = 1 / ((!0 >> 7) + 1); if false { x } else { 0u8 }` is a u8's 0)
         let pending: Vec<(crate::parse::Expr, String, bool)> = LAZY.with(|l| {
+            if r.is_err() {
+                return Vec::new();
+            }
             l.borrow().1.iter().filter(|(k, e)| **k >= start && e.1.is_empty()).filter_map(|(_, e)| e.2.clone().map(|er| (e.0.clone(), er, e.3))).collect()
         });
         let mut unused = None;
@@ -14401,7 +14427,15 @@ impl Program {
                 unused = Some(er);
             }
         }
-        LAZY.with(|l| l.borrow_mut().1.retain(|&k, _| k < start));
+        LAZY.with(|l| {
+            let (_, locals, unreferenced) = &mut *l.borrow_mut();
+            locals.retain(|&k, e| {
+                if k >= start && e.2.is_some() && !e.3 {
+                    *unreferenced -= 1;
+                }
+                k < start
+            });
+        });
         if root {
             CONST_LOOP_STEPS.with(|steps| steps.set(None));
         }
@@ -14417,6 +14451,7 @@ impl Program {
             let mut l = l.borrow_mut();
             let id = l.0;
             l.0 += 1;
+            l.2 += usize::from(failed.is_some());
             l.1.insert(id, (x, vec![], failed, false));
             id
         });
@@ -14428,13 +14463,21 @@ impl Program {
     fn note_refs(&self, x: &crate::parse::Expr) {
         LAZY.with(|l| {
             let mut l = l.borrow_mut();
-            if l.1.values().all(|e| e.2.is_none() || e.3) {
+            // A loop can create a new untyped local on every iteration.
+            // Look up the markers in this expression rather than scanning
+            // every previous iteration to see if its local was referenced.
+            if l.2 == 0 {
                 return;
             }
-            let t = format!("{x:?}");
-            for (id, e) in l.1.iter_mut() {
-                if e.2.is_some() && t.contains(&format!("\"__zust_lazy_{id}\"")) {
+            let text = format!("{x:?}");
+            for part in text.split("\"__zust_lazy_").skip(1) {
+                if let Some((id, _)) = part.split_once('"')
+                    && let Ok(id) = id.parse::<u64>()
+                    && let Some(e) = l.1.get_mut(&id)
+                    && e.2.is_some() && !e.3
+                {
                     e.3 = true;
+                    l.2 -= 1;
                 }
             }
         });
@@ -14661,7 +14704,7 @@ impl Program {
                         CONST_LOOP_STEPS.with(|steps| {
                             let count = steps.get().unwrap_or(0);
                             if count >= 65_536 {
-                                return Err("constant evaluation exceeded loop limit".to_string());
+                                return Err(crate::parse::err_at_expr(condition, "constant evaluation is taking a long time (long_running_const_eval)"));
                             }
                             steps.set(Some(count + 1));
                             Ok(())
@@ -16310,6 +16353,7 @@ impl Program {
         let un = |v: i128| Ok((v, None));
         let boolean = |value: bool| Ok((i128::from(value), Some(It::BOOL)));
         match e {
+            Expr::Loop(_, body) if body.stmts.is_empty() => Err("constant evaluation is taking a long time (long_running_const_eval)".into()),
             Expr::Lit(t, _) if t == "true" || t == "false" => boolean(t == "true"),
             Expr::Lit(t, _) if t.starts_with('\'') => {
                 Ok((lit_int(t).ok_or("invalid character constant")?, Some(It::CHAR)))
@@ -16679,6 +16723,9 @@ impl Program {
                 }
                 let b = crate::parse::parse_expr(&body)?;
                 let Expr::Block(_, _, b) = b else { return Err("unsupported const fn".into()) };
+                if crate::parse::forwards_to_self(&b, name, &ps) && !ps.iter().any(|p| p == name) {
+                    return Err(placed_at("reached the configured maximum number of stack frames (E0080)".into(), p.pos));
+                }
                 let rt = int_of(&rt);
                 let result = self.eval_block_env(&b, &mut env, depth + 1, rt.or(want), true, None);
                 // The scalar evaluator does not carry mutable byte arrays. Reuse the array evaluator when

@@ -25,7 +25,7 @@ enum Pt {
     Tok(TokenTree),
     Group(Delimiter, Vec<Pt>, proc_macro2::Span),
     Var(String, String, proc_macro2::Span),
-    Rep(Vec<Pt>, Option<TokenTree>, char),
+    Rep(Vec<Pt>, Option<TokenTree>, char, proc_macro2::Span),
 }
 
 #[derive(Clone, Debug)]
@@ -47,6 +47,7 @@ struct Rule {
     pat: Vec<Pt>,
     body: Vec<Pt>,
     lets: std::cell::OnceCell<TemplateLocals>,
+    path_checks: std::cell::OnceCell<Vec<PathCheck>>,
     edition: u16,
     external: bool,
     /// Where the definition's tokens are in the source, when the expansion records it (MacroSpans::with_locations)
@@ -224,6 +225,11 @@ thread_local! {
 /// group, a rule without its `=>` or its body
 #[cold]
 pub fn macro_def_err(src: &str) -> Option<String> {
+    macro_def_err_with_lints(src, |_| false)
+}
+
+/// Check even unused arms when the definition's lint level requires it.
+pub fn macro_def_err_with_lints(src: &str, misuse_denied: impl Fn(usize) -> bool) -> Option<String> {
     let b = src.as_bytes();
     let toks = crate::lexer::tokenize(b);
     let (close, _) = brackets(b, &toks);
@@ -268,6 +274,7 @@ pub fn macro_def_err(src: &str) -> Option<String> {
             if !open(j) {
                 return err(j, "invalid macro matcher; matchers must be contained in balanced delimiters");
             }
+            let matcher = j;
             let m = close[j];
             // (the matcher's `$name:kind` / `$( .. ) sep op`, as bad_matcher reads them)
             let kleene = |k: usize| sym(k, b'*') || sym(k, b'+') || sym(k, b'?');
@@ -348,11 +355,81 @@ pub fn macro_def_err(src: &str) -> Option<String> {
             if let Some(q) = (j + 1..close[j]).find(|&q| sym(q, b'$') && tx(q + 1) == b"[" && toks[q].2 == toks[q + 1].1) {
                 return err(q + 1, "expected `(` or `{`, found `[`");
             }
+            for q in j + 1..close[j] {
+                if sym(q, b'$') && sym(q + 1, b'{') && matches!(tx(q + 2), b"concat" | b"concat_str") && sym(q + 3, b'(') {
+                    let name = String::from_utf8_lossy(tx(q + 2));
+                    return err(q, &format!("the `{name}` meta-variable expression is unstable (E0658)"));
+                }
+            }
+            let deny = misuse_denied(toks[i].1);
+            let mut arms = vec![(matcher, j, false)];
+            while let Some((lhs, rhs, nested)) = arms.pop() {
+                // A reference inherits the repetitions enclosing its binding.
+                // Additional repetitions may be driven by a different binding.
+                let mut bindings = HashMap::default();
+                let mut enclosing = Vec::new();
+                for side in [lhs, rhs] {
+                    let mut q = side + 1;
+                    enclosing.clear();
+                    while q < close[side] {
+                        enclosing.retain(|&(end, _)| q < end);
+                        if side == rhs && tx(q) == b"macro_rules" && sym(q + 1, b'!') {
+                            let open_at = q + if sym(q + 2, b'$') { 4 } else { 3 };
+                            if open(open_at) && close[open_at] <= close[side] {
+                                let mut arm = open_at + 1;
+                                while open(arm) && close[arm] < close[open_at] {
+                                    let body = close[arm] + 3;
+                                    if !open(body) || close[body] >= close[open_at] { break; }
+                                    arms.push((arm, body, true));
+                                    arm = close[body] + 1;
+                                    if sym(arm, b';') { arm += 1; }
+                                }
+                                q = close[open_at] + 1;
+                                continue;
+                            }
+                        }
+                        if !sym(q, b'$') {
+                            q += 1;
+                            continue;
+                        }
+                        if side == rhs && (sym(q + 1, b'$') || sym(q + 1, b'{') && matches!(tx(q + 2), b"count" | b"ignore" | b"index" | b"len"))
+                            && !src.contains("macro_metavar_expr")
+                        {
+                            return err(q, "meta-variable expressions are unstable (E0658)");
+                        }
+                        if deny {
+                            if sym(q + 1, b'(') && open(q + 1) && let Some(op) = op_at(close[q + 1]) {
+                                enclosing.push((close[q + 1], tx(op)));
+                            } else if toks[q + 1].0 == 0 && tx(q + 1) != b"crate" {
+                                let name = tx(q + 1);
+                                if side == lhs && kind_at(q + 2) {
+                                    let ops: Vec<_> = enclosing.iter().map(|&(_, op)| op).collect();
+                                    if bindings.insert(name, ops).is_some() {
+                                        return err(q, "duplicate matcher binding");
+                                    }
+                                } else if side == rhs {
+                                    if let Some(ops) = bindings.get(name) {
+                                        if ops.len() > enclosing.len() {
+                                            return err(q, &format!("variable `{}` is still repeating at this depth", String::from_utf8_lossy(name)));
+                                        }
+                                        if ops.iter().zip(&enclosing).any(|(expected, (_, actual))| expected != actual) {
+                                            return err(q, "meta-variable repeats with different Kleene operator");
+                                        }
+                                    } else if !nested {
+                                        return err(q, &format!("unknown macro variable `{}`", String::from_utf8_lossy(name)));
+                                    }
+                                }
+                            }
+                        }
+                        q += 1;
+                    }
+                }
+            }
             j = close[j] + 1;
             if sym(j, b';') {
                 j += 1;
             } else if j < c {
-                return None;
+                return err(j, "expected `;` between macro rules");
             }
         }
         i = c + 1;
@@ -522,10 +599,19 @@ fn parse_pt(ts: TokenStream, is_pat: bool) -> Vec<Pt> {
                         }
                         op = '*';
                     }
-                    out.push(Pt::Rep(inner, sep, op));
+                    out.push(Pt::Rep(inner, sep, op, toks[i].span()));
                     i = j;
                 }
                 _ => {
+                    // This is already a recursive walk of the transcriber.
+                    // Flag a misplaced `$[...]` or gated `${...}` / `$$` here,
+                    // without reparsing the stream or scanning literal contents.
+                    if !is_pat && (matches!(&toks[i + 1], TokenTree::Group(g)
+                        if matches!(g.delimiter(), Delimiter::Bracket | Delimiter::Brace))
+                        || matches!(&toks[i + 1], TokenTree::Punct(p) if p.as_char() == '$'))
+                    {
+                        BAD_DEF.with(|c| c.set(true));
+                    }
                     out.push(Pt::Tok(toks[i].clone()));
                     i += 1;
                 }
@@ -666,7 +752,7 @@ fn next_lit(pat: &[Pt], k: usize, follow: Option<&Stop>) -> Option<Stop> {
         Some(Pt::Group(d, _, _)) if *d != Delimiter::None => {
             Some(Stop { t: TokenTree::Group(proc_macro2::Group::new(*d, TokenStream::new())), op: [' '; 3], len: 0 })
         }
-        Some(Pt::Rep(_, Some(s), _)) => Some(Stop::of_sep(s)),
+        Some(Pt::Rep(_, Some(s), _, _)) => Some(Stop::of_sep(s)),
         Some(_) => None,
         None => follow.cloned(),
     }
@@ -1199,6 +1285,148 @@ pub(crate) fn without_opaque_markers(text: &str) -> std::borrow::Cow<'_, str> {
         blank_opaque_markers(text.to_mut());
     }
     text
+}
+
+enum PathCheck {
+    Generic(String),
+    Type(String, proc_macro2::Span),
+    Template(String, proc_macro2::Span, &'static str),
+}
+
+fn fragment<'a>(pat: &'a [Pt], name: &str) -> Option<&'a str> {
+    pat.iter().find_map(|part| match part {
+        Pt::Var(n, kind, _) if n == name => Some(kind.as_str()),
+        Pt::Group(_, ps, _) | Pt::Rep(ps, _, _, _) => fragment(ps, name),
+        _ => None,
+    })
+}
+
+/// Inspect the selected rule only. Attributes on macro definitions produced
+/// by it disappear before the ordinary item gate can see them.
+fn nested_macro_gate(body: &[Pt], src: &str) -> Option<(proc_macro2::Span, &'static str)> {
+    for parts in body.windows(4) {
+        let [Pt::Tok(TokenTree::Punct(hash)), Pt::Group(Delimiter::Bracket, attr, span),
+             Pt::Tok(TokenTree::Ident(kind)), Pt::Tok(TokenTree::Punct(bang))] = parts else { continue };
+        if hash.as_char() != '#' || kind != "macro_rules" || bang.as_char() != '!' { continue; }
+        let Some(Pt::Tok(TokenTree::Ident(name))) = attr.first() else { continue };
+        let (feature, message) = if name == "allow_internal_unsafe" {
+            ("allow_internal_unsafe", "the `allow_internal_unsafe` attribute side-steps the `unsafe_code` lint")
+        } else if name == "allow_internal_unstable" {
+            ("allow_internal_unstable", "the `allow_internal_unstable` attribute side-steps feature gating and stability checks")
+        } else { continue };
+        if !crate::cfg::leading_inner_attrs(src).iter().any(|(_, attr)| {
+            attr.trim().strip_prefix("feature").and_then(|s| s.trim().strip_prefix('('))
+                .and_then(|s| s.strip_suffix(')')).is_some_and(|s| s.split(',').any(|s| s.trim() == feature))
+        }) {
+            return Some((*span, message));
+        }
+    }
+    None
+}
+
+/// A path fragment keeps its parsed generic arguments. In a use tree, a visibility
+/// restriction or an attribute name, those arguments are invalid even if expanding
+/// the macro to text would leave a usable prefix of the path.
+fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>) -> Option<(proc_macro2::Span, bool, &'static str)> {
+    // An unselected optional arm has no occurrence in the expansion.
+    // Nested repetitions can contain several empty captures.
+    fn present(bind: &Bind) -> bool {
+        match bind {
+            Bind::One(..) => true,
+            Bind::Many(children) => children.iter().any(present),
+        }
+    }
+    // A type fragment can stand for a path (`#[default]` from
+    // `$attr:ty`), but never and reference types cannot name one.
+    fn non_path_type(bind: &Bind) -> bool {
+        match bind {
+            Bind::One(ts, ..) => matches!(ts.first(), Some(TokenTree::Punct(p)) if matches!(p.as_char(), '!' | '&' | '*')),
+            Bind::Many(children) => children.iter().any(non_path_type),
+        }
+    }
+    fn generic(bind: &Bind) -> Option<proc_macro2::Span> {
+        match bind {
+            Bind::One(ts, ..) => ts.iter().find_map(|t| match t {
+                TokenTree::Punct(p) if p.as_char() == '<' => Some(p.span()),
+                _ => None,
+            }),
+            Bind::Many(children) => children.iter().find_map(generic),
+        }
+    }
+    fn walk(body: &[Pt], attr: bool, cfg_attrs: bool, variants: bool, pat: &[Pt], checks: &mut Vec<PathCheck>) {
+        let word = |i, w: &str| matches!(body.get(i), Some(Pt::Tok(TokenTree::Ident(id))) if id == w);
+        let punct = |i, c| matches!(body.get(i), Some(Pt::Tok(TokenTree::Punct(p))) if p.as_char() == c);
+        for (i, part) in body.iter().enumerate() {
+            match part {
+                Pt::Group(d, ps, _) => {
+                    // Input to another macro has no prescribed grammar.
+                    if i > 0 && punct(i - 1, '!') { continue; }
+                    let is_attr = *d == Delimiter::Bracket && i > 0 && punct(i - 1, '#');
+                    let cfg_attr = attr && i == 1 && word(0, "cfg_attr");
+                    let enum_body = *d == Delimiter::Brace && i >= 2 && word(i - 2, "enum");
+                    walk(ps, is_attr, cfg_attr, enum_body, pat, checks);
+                }
+                Pt::Rep(ps, ..) => {
+                    let variant = variants && (i == 0 || punct(i - 1, ',') || matches!(body.get(i - 1), Some(Pt::Var(..))));
+                    walk(ps, attr, cfg_attrs, variant, pat, checks);
+                }
+                Pt::Var(n, _, span) => {
+                    // These positions require a token, not an opaque parsed
+                    // fragment whose printed text happens to look like one.
+                    let field = i > 0 && punct(i - 1, '.') && (i == 1 || !punct(i - 2, '.'));
+                    let block = i > 0 && word(i - 1, "unsafe");
+                    let variant = variants && (i == 0 || punct(i - 1, ','));
+                    if field || block || variant {
+                        let issue = match fragment(pat, n) {
+                            Some("expr" | "expr_2021" | "literal") if field => Some("unexpected token: metavariable after `.`"),
+                            Some("block") if block => Some("cannot use a `block` macro fragment here"),
+                            Some("ty" | "expr" | "path") if variant => Some("expected identifier, found metavariable"),
+                            _ => None,
+                        };
+                        if let Some(msg) = issue {
+                            checks.push(PathCheck::Template(n.clone(), *span, msg));
+                        }
+                    }
+                    let use_path = i > 0 && word(i - 1, "use");
+                    let visibility = i == 1 && word(0, "in");
+                    let attribute = attr && i == 0 || cfg_attrs && i > 0 && punct(i - 1, ',');
+                    let trait_path = i >= 3 && word(i - 1, "as") && punct(i - 3, '<') && punct(i + 1, '>') && punct(i + 2, ':');
+                    let prefix = i >= 3 && word(i - 3, "use") && punct(i - 2, ':') && punct(i - 1, ':');
+                    if !(use_path || visibility || attribute || prefix || trait_path) { continue; }
+                    match fragment(pat, n) {
+                        Some("path") if !trait_path => {
+                            if prefix {
+                                checks.push(PathCheck::Template(n.clone(), *span, "expected identifier, found metavariable"));
+                            }
+                            checks.push(PathCheck::Generic(n.clone()));
+                            if use_path && matches!(body.get(i + 1), Some(Pt::Group(Delimiter::Brace, ..))) {
+                                checks.push(PathCheck::Template(n.clone(), *span, "expected one of `::`, `;`, or `as`, found `{`"));
+                            }
+                        }
+                        Some("ty") => {
+                            checks.push(PathCheck::Type(n.clone(), *span));
+                            if !trait_path { checks.push(PathCheck::Generic(n.clone())); }
+                        }
+                        Some("expr" | "expr_2021") if attribute || use_path || trait_path =>
+                            checks.push(PathCheck::Template(n.clone(), *span, "expected identifier, found metavariable")),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Classify each occurrence once per rule. Only the path arguments vary between calls.
+    let checks = rule.path_checks.get_or_init(|| {
+        let mut out = Vec::new();
+        walk(&rule.body, false, false, false, &rule.pat, &mut out);
+        out
+    });
+    checks.iter().find_map(|check| match check {
+        PathCheck::Generic(n) => generic(binds.get(n)?).map(|span| (span, true, "unexpected generic arguments in path")),
+        PathCheck::Type(name, span) => non_path_type(binds.get(name)?).then_some((*span, false, "expected identifier, found metavariable")),
+        PathCheck::Template(name, span, msg) => present(binds.get(name)?).then_some((*span, false, *msg)),
+    })
 }
 
 /// A committed fragment parse error, at the call (col counted from 0)
@@ -1750,7 +1978,7 @@ fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind
                 binds.insert(name.clone(), Bind::One(toks[i..i + n].to_vec(), wrap, kind == "ty", origin));
                 i += n;
             }
-            Pt::Rep(inner, sep, op) => {
+            Pt::Rep(inner, sep, op, _) => {
                 let stop = next_lit(pat, k + 1, follow);
                 let sep_stop = sep.as_ref().map(Stop::of_sep);
                 let start = i;
@@ -1865,7 +2093,7 @@ fn collect_vars(p: &[Pt], out: &mut Vec<String>) {
     for x in p {
         match x {
             Pt::Var(n, _, _) => out.push(n.clone()),
-            Pt::Group(_, i, _) | Pt::Rep(i, _, _) => collect_vars(i, out),
+            Pt::Group(_, i, _) | Pt::Rep(i, _, _, _) => collect_vars(i, out),
             Pt::Tok(_) => {}
         }
     }
@@ -2218,7 +2446,7 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
                     body_lets(inner, out, arms, kept, functions);
                 }
             }
-            Pt::Group(_, inner, _) | Pt::Rep(inner, _, _) => body_lets(inner, out, arms, kept, functions),
+            Pt::Group(_, inner, _) | Pt::Rep(inner, _, _, _) => body_lets(inner, out, arms, kept, functions),
             _ => {}
         }
         i += 1;
@@ -2236,7 +2464,7 @@ fn init_calls(stmt: &[Pt], name: &str) -> bool {
                     && !(k > 0 && matches!(&tokens[k - 1], Pt::Tok(TokenTree::Punct(q)) if q.as_char() == '.'))
                     && !path_segment(tokens, k)
             }
-            Pt::Group(_, inner, _) | Pt::Rep(inner, _, _) => calls(inner, name),
+            Pt::Group(_, inner, _) | Pt::Rep(inner, _, _, _) => calls(inner, name),
             _ => false,
         })
     }
@@ -2260,7 +2488,7 @@ fn kept_calls(body: &[Pt], template: &TemplateLocals, out: &mut Vec<usize>) {
     fn defines_fn(body: &[Pt], name: &str) -> bool {
         body.iter().enumerate().any(|(k, t)| match t {
             Pt::Tok(TokenTree::Ident(f)) if f == "fn" => matches!(body.get(k + 1), Some(Pt::Tok(TokenTree::Ident(n))) if *n == name),
-            Pt::Rep(inner, _, _) => defines_fn(inner, name),
+            Pt::Rep(inner, _, _, _) => defines_fn(inner, name),
             _ => false,
         })
     }
@@ -2282,7 +2510,7 @@ fn kept_calls(body: &[Pt], template: &TemplateLocals, out: &mut Vec<usize>) {
                 {
                     out.push(t as *const Pt as usize);
                 }
-                Pt::Group(_, inner, _) | Pt::Rep(inner, _, _) => calls(inner, name, out),
+                Pt::Group(_, inner, _) | Pt::Rep(inner, _, _, _) => calls(inner, name, out),
                 _ => {}
             }
         }
@@ -2313,7 +2541,7 @@ fn kept_calls(body: &[Pt], template: &TemplateLocals, out: &mut Vec<usize>) {
                     walk(inner, scopes, names, functions, out);
                     scopes.pop();
                 }
-                Pt::Rep(inner, _, _) => walk(inner, scopes, locals, functions, out),
+                Pt::Rep(inner, _, _, _) => walk(inner, scopes, locals, functions, out),
                 _ => {}
             }
         }
@@ -3014,7 +3242,7 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                     out.push(' ');
                 }
             },
-            Pt::Rep(inner, sep, op) => {
+            Pt::Rep(inner, sep, op, dollar) => {
                 let mut names = vec![];
                 collect_vars(inner, &mut names);
                 // (no variable of it bound here: a repetition of an inner `macro_rules!` that this body holds (a module
@@ -3033,14 +3261,19 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                     out.push(' ');
                     continue;
                 }
-                let n = names
-                    .iter()
-                    .filter_map(|v| match binds.get(v) {
-                        Some(Bind::Many(xs)) => Some(xs.len()),
-                        _ => None,
-                    })
-                    .max()
-                    .unwrap_or(0);
+                let mut counts = names.iter().filter_map(|v| match binds.get(v) {
+                    Some(Bind::Many(xs)) => Some((v, xs.len())),
+                    _ => None,
+                });
+                let n = if let Some((first, count)) = counts.next() {
+                    if let Some((other, different)) = counts.find(|&(_, n)| n != count) {
+                        let location = editions.as_deref().and_then(|e| e.locations.as_ref())
+                            .and_then(|loc| (loc.template)(span_start(*dollar)?));
+                        let (line, col) = location.unwrap_or((1, 0));
+                        return Err(format!("{line}:{}: meta-variable `{first}` repeats {count} times, but `{other}` repeats {different} times", col + 1));
+                    }
+                    count
+                } else { 0 };
                 let mark_metavariable = sep.is_some() || *op == '?' || !matches!(inner.as_slice(), [Pt::Var(..)]);
                 for k in 0..n {
                     if k > 0 {
@@ -3118,7 +3351,7 @@ fn first_tok(seq: &[Pt], i: usize) -> Ft {
 fn first_of(seq: &[Pt]) -> (Vec<Ft>, bool) {
     let mut out = vec![];
     for i in 0..seq.len() {
-        let Pt::Rep(inner, sep, op) = &seq[i] else {
+        let Pt::Rep(inner, sep, op, _) = &seq[i] else {
             out.push(first_tok(seq, i));
             return (out, false);
         };
@@ -3176,7 +3409,7 @@ fn check_follow<'a>(seq: &'a [Pt], follow: &[Ft], pat_with_or: bool) -> Result<(
                 last.clear();
                 empty = false;
             }
-            Pt::Rep(inner, sep, _) => {
+            Pt::Rep(inner, sep, _, _) => {
                 let mut mine = next.clone();
                 if let Some(s) = sep {
                     mine.push(Ft::Tok(s.to_string()));
@@ -3228,23 +3461,13 @@ fn bad_matcher<'a>(pat: &'a [Pt], seen: &mut Vec<&'a str>) -> bool {
             seen.push(n);
             false
         },
-        Pt::Rep(inner, None, _) if inner.iter().all(|p| matches!(p, Pt::Var(_, k, _) if k == "vis") || matches!(p, Pt::Rep(_, _, '*' | '?'))) => true,
+        Pt::Rep(inner, None, _, _) if inner.iter().all(|p| matches!(p, Pt::Var(_, k, _) if k == "vis") || matches!(p, Pt::Rep(_, _, '*' | '?', _))) => true,
         Pt::Group(_, inner, _) | Pt::Rep(inner, ..) => bad_matcher(inner, seen),
         _ => false,
     })
 }
 
 /// 規則の並び `(matcher) => {transcriber}; ..` (macro_rules! の `{ .. }` の中身のテキスト)
-/// Whether a rule's body has a `$` right before a `[..]` group, in its groups too
-fn dollar_bracket(ts: TokenStream) -> bool {
-    let toks: Vec<TokenTree> = ts.into_iter().collect();
-    toks.iter().enumerate().any(|(k, t)| match t {
-        TokenTree::Punct(p) => p.as_char() == '$' && matches!(toks.get(k + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket),
-        TokenTree::Group(g) => dollar_bracket(g.stream()),
-        _ => false,
-    })
-}
-
 fn parse_rules(inner: &str, edition: u16, external: bool, mut lint_sites: Option<&mut Vec<Option<usize>>>) -> Result<Vec<Rule>, String> {
     let ts = TokenStream::from_str(inner).map_err(|e| format!("1:1: {e}"))?;
     let body: Vec<TokenTree> = ts.into_iter().collect();
@@ -3278,19 +3501,15 @@ fn parse_rules(inner: &str, edition: u16, external: bool, mut lint_sites: Option
         if let Err(e) = check_follow(&pat, &[], edition >= 2021) {
             bad_follow(e);
         }
-        // (`$[..]` in the body: macro_def_err places rustc's error)
-        if dollar_bracket(t.stream()) {
-            BAD_DEF.with(|c| c.set(true));
-        }
         if let Some(sites) = &mut lint_sites {
             sites.push((!unused::has_compile_error(t.stream())).then(|| m.span().byte_range().start));
         }
-        rules.push(Rule { pat, body: parse_pt(t.stream(), false), lets: Default::default(), edition, external, site: None });
+        rules.push(Rule { pat, body: parse_pt(t.stream(), false), lets: Default::default(), path_checks: Default::default(), edition, external, site: None });
         j += 4;
-        if let Some(TokenTree::Punct(p)) = body.get(j) {
-            if p.as_char() == ';' {
-                j += 1;
-            }
+        if matches!(body.get(j), Some(TokenTree::Punct(p)) if p.as_char() == ';') {
+            j += 1;
+        } else if j < body.len() {
+            BAD_DEF.with(|c| c.set(true));
         }
     }
     Ok(rules)
@@ -3757,7 +3976,13 @@ fn collect_defs(
                 && (sym(i + 2, b'(') || sym(i + 2, b'[') || sym(i + 2, b'{'))
                 && !macro_arguments_are_code(std_aliases.standard_call(i, tk_str).map_or(tk_str(i), |(_, _, name)| name))
             {
-                i = close[i + 2] + 1;
+                // Do not consume a mismatched closing delimiter as part of an invocation.
+                let open = i + 2;
+                let expected = match b[toks[open].1] { b'(' => b')', b'[' => b']', _ => b'}' };
+                if !sym(close[open], expected) && let Some(e) = crate::lexer::delimiter_error(b, &toks) {
+                    return Err(e);
+                }
+                i = close[open] + 1;
                 continue;
             }
             if !is_def {
@@ -5369,9 +5594,9 @@ fn expand_joined(
     let source_lines = cfg.map_or(&[][..], |cfg| &cfg.source_lines);
     let src_lines = SourceLines { source: src, newlines: std::cell::OnceCell::new() };
     let crate_name = cfg.and_then(|cfg| cfg.crate_name.as_deref());
-    let track_module_path = crate_name.is_some() && (src.contains("module_path") || !pms.is_empty()
+    let track_module_path = crate_name.is_some() && (memchr::memmem::find(src.as_bytes(), b"module_path").is_some() || !pms.is_empty()
         || builtin_reexports.iter().any(|(_, builtin)| *builtin == ReexportedBuiltinMacro::ModulePath));
-    if !src.contains("macro_rules!") && pms.is_empty() && !has_pin_module && source_files.is_empty() && source_lines.is_empty()
+    if memchr::memmem::find(src.as_bytes(), b"macro_rules!").is_none() && pms.is_empty() && !has_pin_module && source_files.is_empty() && source_lines.is_empty()
         && !track_module_path
     {
         return Ok((None, true));
@@ -5424,13 +5649,14 @@ fn expand_joined(
     }
     origins.track_file = !source_files.is_empty();
     origins.track_module_path = track_module_path;
-    let resolve_columns = resolve_columns && (src.contains("column") || !pms.is_empty());
+    let resolve_columns = resolve_columns && (memchr::memmem::find(src.as_bytes(), b"column").is_some() || !pms.is_empty());
     if resolve_columns && origins.spans.is_none() {
         origins.spans = Some(MacroSpans::new(edition));
     }
     // (where the tokens of local macros' expansions are in the source: asked for again for a check's errors)
     let track_locations = origins.spans.as_ref().is_some_and(MacroSpans::tracks_locations);
     let lines = track_locations.then(|| LineIndex::new(src));
+    let gated_macros = src.contains("allow_internal_");
     let mut text = rename_shadowed_macros(src, &mut origins, None, crate_module).unwrap_or_else(|| src.to_string());
     let mut macros = MacroRules::default();
     let mut local_macros = LocalMacros::default();
@@ -5475,7 +5701,7 @@ fn expand_joined(
     // (and so are the macros of a `#[macro_use] mod m { .. }`: srcmap appends a file's modules at its end, keeping
     //  that attribute, so `#[macro_use] mod macros;` at the top of lib.rs puts libc's `cfg_if!` below its uses)
     let mut has_macro_use_extern = false;
-    if text.contains("macro_use") {
+    if memchr::memmem::find(text.as_bytes(), b"macro_use").is_some() {
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize(b);
         let (close, _) = brackets(b, &toks);
@@ -5510,6 +5736,13 @@ fn expand_joined(
     let limit = text.len().saturating_mul(64).max(16 << 20);
     let depth_limit = recursion_limit(&text);
     let mut deep: Option<(String, usize)> = None;
+    // When expanding with source locations, report the nested call that exceeded
+    // the limit. Without them, retain the original invocation as the fallback.
+    let depth_error = |origins: &ExpansionOrigins, at: usize, name: &str| {
+        let (line, col) = origins.spans.as_ref()?.proc_location(at)?;
+        let name = display_macro_name(name);
+        Some(format!("{line}:{}: recursion limit reached while expanding `{name}!` (recursion limit {depth_limit})", col + 1))
+    };
     let mut recheck_local_imports = true;
     let mut may_have_local_imports = false;
     // (whether the last round's expansions wrote `macro_rules`: a definition they gave)
@@ -5523,7 +5756,7 @@ fn expand_joined(
     // (one more round than the limit: the last one only finds that nothing is left to expand)
     for round in 0..=depth_limit {
         // (definitions an expansion produced: `macro_rules! foo { () => { macro_rules! bar { .. } } }`)
-        if round > 0 && text.contains("macro_rules") {
+        if round > 0 && memchr::memmem::find(text.as_bytes(), b"macro_rules").is_some() {
             if module_discovery_marker
                 .and_then(|marker| text.rsplit_once(marker))
                 .is_some_and(|(_, emitted)| emitted.contains("macro_rules"))
@@ -5551,7 +5784,7 @@ fn expand_joined(
         if pm_done && !may_have_std_aliases {
             may_have_std_aliases = may_use_std_macro_alias(&text);
         }
-        if pm_done && text.contains("macro_rules") {
+        if pm_done && memchr::memmem::find(text.as_bytes(), b"macro_rules").is_some() {
             origins.rename_forwarded(&mut text, src, crate_module);
             let lint_location = |at| lint_at(&origins, at);
             exported.extend(collect_defs(&mut text, &mut macros, None, crate_module, may_have_std_aliases,
@@ -5839,7 +6072,8 @@ fn expand_joined(
             }
             // Each enclosing eager builtin uses a recursion level of its own.
             if !eager_concat.is_empty() && round.saturating_add(eager_concat.len()) >= depth_limit {
-                return Err(too_deep(src, Some((name.to_owned(), origins.source_offset(ident_start))), depth_limit));
+                return Err(depth_error(&origins, ident_start, name).unwrap_or_else(||
+                    too_deep(src, Some((name.to_owned(), origins.source_offset(ident_start))), depth_limit)));
             }
             // (textual scope: a `macro_rules!` macro is usable only after its definition; E0433-like
             // "cannot find macro" for `m!()` above the only `macro_rules! m` (not `crate::m!` / exported ones))
@@ -5867,6 +6101,10 @@ fn expand_joined(
                 }
             }
             let ge = close[i + 2];
+            // The expression guard and replacement both need the containing
+            // scope. Scanning back to the opening brace can cross a large body.
+            let item_position = std::cell::OnceCell::new();
+            let in_items = || *item_position.get_or_init(|| depth[i] == 0 || item_scope(b, &toks, &close, &depth, i));
             // (`line:col` of the call, for an error: counted only then, as it reads the text up to the call)
             let at = toks[i].1;
             let pos = || {
@@ -5944,6 +6182,67 @@ fn expand_joined(
                                 occurrence: None,
                                 struct_fields: false,
                             });
+                            if !binds.is_empty() && let Some((span, input, msg)) = restricted_path(r, &binds) {
+                                let location = span_start(span).and_then(|at| {
+                                    if input { input_location(at) } else { template_location(at) }
+                                });
+                                let (line, col) = location.unwrap_or_else(|| {
+                                    let (l, c) = pos();
+                                    (l as u32, c as u32)
+                                });
+                                return Err(format!("{line}:{}: {msg}", col + 1));
+                            }
+                            if gated_macros && !r.external && let Some((span, msg)) = nested_macro_gate(&r.body, src) {
+                                let (line, col) = span_start(span).and_then(template_location).unwrap_or_else(|| {
+                                    let (line, col) = pos();
+                                    (line as u32, col as u32)
+                                });
+                                return Err(format!("{line}:{}: {msg} (E0658)", col + 1));
+                            }
+                            if !r.external && let [Pt::Var(name, _, span)] = r.body.as_slice() {
+                                let diagnostic = if matches!(binds.get(name), Some(Bind::Many(_))) {
+                                    Some(format!("variable `{name}` is still repeating at this depth"))
+                                } else if matches!(fragment(&r.pat, name), Some("expr" | "expr_2021"))
+                                    && i > 0 && matches!(tk(i - 1), b"{" | b";" | b"}")
+                                    && item_scope(b, &toks, &close, &depth, i)
+                                {
+                                    Some("macro expansion ignores `expr` metavariable in item context".to_owned())
+                                } else { None };
+                                if let Some(msg) = diagnostic {
+                                    let (line, col) = span_start(*span).and_then(template_location).unwrap_or_else(|| {
+                                        let (line, col) = pos();
+                                        (line as u32, col as u32)
+                                    });
+                                    return Err(format!("{line}:{}: {msg}", col + 1));
+                                }
+                            }
+                            // A parenthesized invocation at the end of a block
+                            // or directly after `=` must supply an expression.
+                            // Check before wrapping the expansion in a block.
+                            if !r.external && sym(ge, b')') && i > 0
+                                && (sym(i - 1, b'=') || i > 1 && sym(i - 2, b'=') && sym(i - 1, b'>')
+                                    || sym(ge + 1, b'}') && matches!(tk(i - 1), b"{" | b";" | b"}")
+                                    && !in_items())
+                            {
+                                let error = match r.body.as_slice() {
+                                    [] => Some((None, "macro expansion ends with an incomplete expression")),
+                                    [Pt::Tok(TokenTree::Punct(p)), ..] if p.as_char() == ';' =>
+                                        Some((Some(p.span()), "expected expression, found `;`")),
+                                    [Pt::Tok(TokenTree::Ident(name)), ..] if name == "struct" || name == "enum" || name == "let" =>
+                                        Some((Some(name.span()), "expected expression, found keyword")),
+                                    [.., Pt::Tok(TokenTree::Punct(p))] if p.as_char() == ';'
+                                        && memchr::memmem::find(text.as_bytes(), b"semicolon_in_expressions_from_macros").is_none() && memchr::memmem::find(text.as_bytes(), b"allow(future_incompatible").is_none() =>
+                                        Some((Some(p.span()), "trailing semicolon in macro used in expression position")),
+                                    _ => None,
+                                };
+                                if let Some((span, message)) = error {
+                                    let (line, col) = span.and_then(span_start).and_then(template_location).unwrap_or_else(|| {
+                                        let (line, col) = pos();
+                                        (line as u32, col as u32)
+                                    });
+                                    return Err(format!("{line}:{}: {message}", col + 1));
+                                }
+                            }
                             transcribe_h(r, &binds, &mut body, editions.as_mut(), arguments.contains("__mh"), &rules_macro)?;
                             if let Some(editions) = editions {
                                 definition_editions = editions.marks;
@@ -6003,7 +6302,7 @@ fn expand_joined(
                 ps -= 3;
             }
             // (`const N: i32 = pm::sum!() * 3;`: after `=` from the path's start)
-            let top = (depth[i] == 0 || item_scope(b, &toks, &close, &depth, i)) && !(ps > 0 && sym(ps - 1, b'='));
+            let top = in_items() && !(ps > 0 && sym(ps - 1, b'='));
             // (a call in statement position: the items it expands to are items of the enclosing block, not
             // of the `({ .. })` around the rest: `fn main() { m!(); S }` with `struct S;` from m)
             let stmt_pos = ps == 0 || sym(ps - 1, b';') || sym(ps - 1, b'{') || sym(ps - 1, b'}');
@@ -6079,6 +6378,9 @@ fn expand_joined(
                 e = toks[ge + 1].2;
             }
             if round == depth_limit && deep.is_none() {
+                if let Some(error) = depth_error(&origins, toks[i].1, tk_str(i)) {
+                    return Err(error);
+                }
                 deep = Some((String::from_utf8_lossy(tk(i)).into_owned(), origins.source_offset(a)));
             }
             reps.push((a, e, rep, definition_editions, template_context));
@@ -6426,7 +6728,7 @@ struct ProcEdit<'a> {
 impl ExpansionOrigins {
     fn names_builtin(&self, text: &str) -> bool {
         text.contains("stringify") || text.contains("assert") || self.track_file && text.contains("file")
-            || self.track_module_path && text.contains("module_path")
+            || self.track_module_path && memchr::memmem::find(text.as_bytes(), b"module_path").is_some()
     }
 
     fn scoped_name<'a>(&'a self, original: &'a str, at: usize) -> &'a str {
@@ -6453,7 +6755,7 @@ impl ExpansionOrigins {
 
     fn rename_forwarded(&mut self, text: &mut String, src: &str, crate_module: Option<&str>) {
         // The transcriber can supply the definition's name through a metavariable.
-        if text.contains("macro_rules") && self.names_builtin(text) {
+        if memchr::memmem::find(text.as_bytes(), b"macro_rules").is_some() && self.names_builtin(text) {
             if let Some(joined) = join_macro_rules_bang(text) { *text = joined; }
             if let Some(renamed) = rename_shadowed_macros(text, self, Some(src), crate_module) { *text = renamed; }
         }
@@ -6720,7 +7022,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
     let joined = join_macro_rules_bang(src);
     let src = joined.as_deref().unwrap_or(src);
     let _opaque = OpaqueScope::new(src);
-    if !src.contains("macro_rules!") {
+    if memchr::memmem::find(src.as_bytes(), b"macro_rules!").is_none() {
         return Ok(None);
     }
     // (macro names two textual scopes define, as expand_cfg renames them)
@@ -6771,7 +7073,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                     // (matcher) => {transcriber} ;
                     let TokenTree::Group(m) = &body[j] else { j += 1; continue };
                     let Some(TokenTree::Group(t)) = body.get(j + 3) else { break };
-                    rules.push(Rule { pat: parse_pt(m.stream(), true), body: parse_pt(t.stream(), false), lets: Default::default(), edition: 2021, external: false, site: None });
+                    rules.push(Rule { pat: parse_pt(m.stream(), true), body: parse_pt(t.stream(), false), lets: Default::default(), path_checks: Default::default(), edition: 2021, external: false, site: None });
                     j += 4;
                     if let Some(TokenTree::Punct(p)) = body.get(j) {
                         if p.as_char() == ';' {
@@ -6822,7 +7124,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
     let mut deep: Option<(String, usize)> = None;
     let mut exported = Vec::new();
     for round in 0..=depth_limit {
-        if round > 0 && text.contains("macro_rules") {
+        if round > 0 && memchr::memmem::find(text.as_bytes(), b"macro_rules").is_some() {
             origins.rename_forwarded(&mut text, src, None);
             let may_have_std_aliases = may_use_std_macro_alias(&text);
             exported.extend(collect_defs(&mut text, &mut macros, None, None, may_have_std_aliases, &|_| (2021, false, None), None, None, None,
@@ -7006,6 +7308,10 @@ fn find_calls(
                             };
                             if matched {
                                 let mut body = String::new();
+                                if !binds.is_empty() && let Some((_, _, msg)) = restricted_path(r, &binds) {
+                                    let lc = name.span().start();
+                                    return Err(format!("{}:{}: {msg}", lc.line, lc.column + 1));
+                                }
                                 transcribe_h(r, &binds, &mut body, None, original.is_none_or(|args| args.is_empty() || args.contains("__mh")), &rules_macro)?;
                                 // 式の位置は `({ .. })`、トップレベルはアイテムとしてそのまま
                                 // (as expand_cfg: a call in statement position in a block puts its statements into the
@@ -7600,6 +7906,14 @@ impl IncludeLines {
     }
 }
 
+#[cold]
+fn include_failure(src: &str, at: usize, message: String) -> String {
+    let before = &src[..at];
+    let line = 1 + before.matches('\n').count();
+    let column = 1 + before.rsplit('\n').next().unwrap_or_default().chars().count();
+    format!("{line}:{column}: {message}")
+}
+
 /// `include!("path")` (the code, where the call is), `include_str!("path")` / `include_bytes!("path")` (path は文字列
 /// リテラル、`dir` からの相対) を、ファイルの中身のリテラル (改行などはエスケープして 1 行に収める: 後ろの行番号を変えない)
 /// に置き換える。無ければ None
@@ -7654,12 +7968,12 @@ pub fn expand_includes_with(
             continue;
         };
         let path = dir.join(p);
-        let data = read(&path).map_err(|e| format!("couldn't read `{}`: {e}", path.display()))?;
+        let data = read(&path).map_err(|e| include_failure(src, abs, format!("couldn't read `{}`: {e}", path.display())))?;
         out.push_str(&rest[..i]);
         if bytes {
             out.push_str("b\"");
         } else {
-            std::str::from_utf8(&data).map_err(|_| format!("`{}` wasn't a utf-8 file", path.display()))?;
+            std::str::from_utf8(&data).map_err(|_| include_failure(src, abs, format!("`{}` wasn't a utf-8 file", path.display())))?;
             out.push('"');
         }
         if bytes {
@@ -7760,7 +8074,7 @@ fn expand_include_code(
         let path = dir.join(&p);
         let code = read(&path)
             .and_then(|b| String::from_utf8(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
-            .map_err(|e| format!("couldn't read `{}`: {e}", path.display()))?;
+            .map_err(|e| include_failure(src, i, format!("couldn't read `{}`: {e}", path.display())))?;
         // (a `#!` line that is not an inner attribute is a shebang: dropped where items go (outside any braces),
         // kept, as rustc does, in an expression or a statement. Its line break stays, for the lines after it)
         let top = src[..i].bytes().fold(0i32, |d, b| d + (b == b'{') as i32 - (b == b'}') as i32) == 0;
@@ -7770,7 +8084,8 @@ fn expand_include_code(
         };
         let sub = dir.join(&p);
         let mut nested = IncludeLines::default();
-        let code = match expand_include_code(&code, sub.parent().unwrap_or(dir), depth + 1, read, &mut nested)? {
+        let code = match expand_include_code(&code, sub.parent().unwrap_or(dir), depth + 1, read, &mut nested)
+            .map_err(|e| include_failure(src, i, format!("in `{}`: {e}", path.display())))? {
             Some(c) => c,
             None => code,
         };

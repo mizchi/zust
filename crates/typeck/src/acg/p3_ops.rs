@@ -4007,6 +4007,19 @@ impl Cx<'_> {
 
     /// An array length that is an expression over other consts: Program evaluates its text
     fn array_len_expr(&self, e: &Expr) -> R<u32> {
+        // Evaluate loops on the original AST. Serializing the array type
+        // first loses the position of the condition that used up the budget.
+        if matches!(e, Expr::Loop(..)) || matches!(e, Expr::Block(_, _, b) | Expr::Const(b)
+            if b.stmts.iter().any(|s| matches!(s, crate::parse::Stmt::Expr(Expr::While(..) | Expr::Loop(..), _))))
+        {
+            match self.prog.eval_const_placed(e, Ty::Usize) {
+                Err(er) if er.ends_with("(long_running_const_eval)") => {
+                    let error = if matches!(e, Expr::Loop(..)) { crate::parse::err_at_expr(e, &er) } else { er };
+                    return err(SP, self.item_line_err(error));
+                }
+                _ => {}
+            }
+        }
         // (`Self::N` in an impl's fn body, zmij's `[0; if Self::COMPRESS { .. } else { .. }]`: Self by its name)
         let st = self.parse_ty(&crate::parse::Ty::Path(None, path_of("Self"))).ok().map(|t| match t {
             t if t.is_int() || t.is_float() || t == Ty::Char || t == Ty::Bool => crate::types::TySyn::Prim(t),
