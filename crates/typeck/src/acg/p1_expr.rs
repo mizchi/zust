@@ -9899,6 +9899,17 @@ impl Cx<'_> {
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
+        // Pin::new requires the dereference target to implement Unpin.
+        // A reference itself is Unpin even when its referent is not.
+        if self.user_code && let [Expr::Ref(_, place)] = cargs.as_slice()
+            && let Expr::Path(None, path) = strip_paren(func)
+            && matches!(path.segs.as_slice(), [.., owner, method] if owner.name == "Pin" && method.name == "new")
+            && self.prog.struct_index.get("Pin").is_some_and(|&pin| self.prog.is_prelude_pin(pin))
+            && let Some(target) = self.peek(place)
+            && let Some(bad) = self.prog.not_unpin(target, 0)
+        {
+            return err(path.pos, format!("`{}` cannot be unpinned (E0277)", self.prog.tn(bad)));
+        }
         if let Expr::Path(None, path) = strip_paren(func)
             && matches!(path.segs.as_slice(), [.., owner, method] if owner.name == "OsString" && method.name == "from_vec")
             && self.prog.index.contains_key("__exr_os_string_from_vec")

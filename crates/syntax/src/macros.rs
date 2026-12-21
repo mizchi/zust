@@ -1715,6 +1715,24 @@ fn keyword_lifetime_fragment(pat: &[Pt], binds: &HashMap<String, Bind>) -> Optio
     })
 }
 
+/// Bounds in captured items are parsed even when transcription discards them.
+fn async_bound_fragment(pat: &[Pt], binds: &HashMap<String, Bind>) -> Option<proc_macro2::LineColumn> {
+    fn check(binding: &Bind) -> Option<proc_macro2::LineColumn> {
+        match binding {
+            Bind::Many(items) => items.iter().find_map(check),
+            Bind::One(ts, ..) => ts.windows(3).find_map(|w| {
+                (word_at(w, 0, "impl") && word_at(w, 1, "async") && matches!(w[2], TokenTree::Ident(_)))
+                    .then(|| w[1].span().start())
+            }),
+        }
+    }
+    pat.iter().find_map(|p| match p {
+        Pt::Var(n, kind, _) if matches!(kind.as_str(), "item" | "ty") => binds.get(n).and_then(check),
+        Pt::Group(_, inner, _) | Pt::Rep(inner, ..) => async_bound_fragment(inner, binds),
+        _ => None,
+    })
+}
+
 /// The first lifetime named by a keyword in toks, outside a macro call's and an attribute's tokens (`m!('ref)`,
 /// `#[a('ref)]`, which the parser does not read), and whether it is a label's (`'ref: loop`, `break 'ref`)
 fn keyword_lifetime_in(toks: &[TokenTree]) -> Option<(proc_macro2::LineColumn, bool)> {
@@ -6191,6 +6209,14 @@ fn expand_joined(
                         if matched {
                             if let Some(usage) = &mut usage {
                                 usage.mark(rules, index);
+                            }
+                            if r.edition >= 2018 && arguments.contains("async") && !src.contains("async_trait_bounds")
+                                && let Some(lc) = async_bound_fragment(&r.pat, &binds)
+                            {
+                                let base = crate::parse::pos_at(&text, args_start, crate::parse::Pos { line: 1, col: 0 });
+                                let line = base.line as usize + lc.line - 1;
+                                let col = if lc.line == 1 { base.col as usize + lc.column } else { lc.column };
+                                return Err(format!("{line}:{}: `async` trait bounds are unstable (E0658)", col + 1));
                             }
                             if may_name_keyword_lifetime(arguments) {
                                 if let Some((lc, label)) = keyword_lifetime_fragment(&r.pat, &binds) {

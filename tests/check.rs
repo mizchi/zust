@@ -13507,3 +13507,30 @@ fn anonymous_array_lengths_preserve_blocks_and_local_patterns() {
         assert!(!ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn async_lints_and_bounds_distinguish_callables_from_their_futures() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2024, ..Options::default() }).check(src);
+    for (src, error) in [
+        ("#![deny(async_fn_in_trait)] pub trait T { async fn foo(); } fn main() {}", "public traits"),
+        ("#![deny(closure_returning_async_block)] fn main() { let c = move || async move {}; }", "async closure"),
+        ("macro_rules! take { ($x:item) => {} } take! { fn f() -> impl async Fn() {} } fn main() {}", "trait bounds"),
+        ("async fn f<O>() -> O { Ok::<(), ()>(())?; loop {} } fn main() {}", "operator"),
+        ("fn send<T: Send>(_: T) {} fn f<F: AsyncFn() + Send>(g: F) { send(g()); } fn main() {}", "cannot be sent"),
+        ("use std::pin::Pin; struct S(std::marker::PhantomPinned); fn main() { let s = S(std::marker::PhantomPinned); let _ = Pin::new(&s); }", "unpinned"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(error)), "{src}: {ds:?}");
+    }
+    for src in [
+        "#![deny(async_fn_in_trait)] trait Private { async fn f(); } fn main() {}",
+        "#![deny(async_fn_in_trait)] mod m { pub trait T { async fn f(); } } fn main() {}",
+        "#![deny(closure_returning_async_block)] fn main() { let _c = async || {}; }",
+        "macro_rules! take { ($x:tt) => {} } take! { (impl async Fn()) } fn main() {}",
+        "async fn f<T>(t: T) -> Result<T, ()> { Ok::<(), ()>(())?; Ok(t) } fn main() {}",
+        "use std::pin::Pin; fn main() { let mut v = 0; let _ = Pin::new(&mut v); }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

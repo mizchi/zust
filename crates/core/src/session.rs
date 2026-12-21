@@ -4865,11 +4865,12 @@ impl Session {
             }
         }
         // (after the auto traits of the program's traits' supertraits: `T: Tr` of a `trait Tr: Send` is Send)
-        if src[..user_end].contains("async") && src[..user_end].contains("Send")
+        if src[..user_end].contains("Send") && (src[..user_end].contains("async") || src[..user_end].contains("AsyncFn"))
             && items[..user].iter().zip(&sums).any(|(item, summary)| {
                 !summary.fns.is_empty()
                     && item.idents.iter().any(|&(start, end)| {
-                        end - start == 5 && sb.get(start as usize..end as usize) == Some(b"async")
+                        matches!(end - start, 5 | 7 | 10 | 11)
+                            && matches!(sb.get(start as usize..end as usize), Some(b"async" | b"AsyncFn" | b"AsyncFnMut" | b"AsyncFnOnce"))
                     })
             })
             && let Some(e) = future_send_error(&prog, &src, &items, &ext_items)
@@ -9828,6 +9829,17 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
                     let Expr::Path(None, p) = &**callee else { return None };
                     if p.segs.len() == 1 {
                         let name = p.segs[0].name.as_str();
+                        // Send on the callable says nothing about the
+                        // future returned by its AsyncFn implementation.
+                        if let Some((_, WrittenTy::Path(None, ty))) = b.f.sig.params.iter()
+                            .find(|(pat, _)| matches!(pat, Pat::Ident(_, _, n, None) if n == name))
+                            && let [param] = ty.segs.as_slice()
+                            && b.f.sig.generics.params.iter().any(|g| matches!(g, crate::parse::GParam::Ty(n, bounds, _)
+                                if *n == param.name && bounds.iter().any(|bound| matches!(bound, Bound::Trait(false, path)
+                                    if path.segs.last().is_some_and(|seg| matches!(seg.name.as_str(), "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce"))))))
+                        {
+                            return Some(vec![W::Opaque(format!("future returned by `{name}`"))]);
+                        }
                         let &g = self.free.get(name).filter(|_| !pattern_shadows(&b.f, name))?;
                         let gs = &prog.sigs[g as usize];
                         if !matches!(gs.ret, Ty::Struct(s) if prog.is_async_fut(s)) {
