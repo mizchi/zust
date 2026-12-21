@@ -6409,6 +6409,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             // A nested function of that name cannot shadow the type.
             if rename_ns[ri] == HOIST_NS_VALUE && k > 0 && is_sym(k - 1, b"<")
                 && k + 1 < toks.len() && tok(k + 1) == b"as"
+                && turbofish_end(&toks, s, k - 1).is_some_and(|end| end + 2 < toks.len() && is_sym(end + 1, b":") && is_sym(end + 2, b":"))
             {
                 return false;
             }
@@ -10576,6 +10577,8 @@ fn rename_module_collisions_pass(
         let want = if call {
             NS_VALUE
         } else if type_place_before(&toks, s, start)
+            || (start > 0 && is_sym(start - 1, b'<') && after < toks.len() && is_id(after, b"as")
+                && turbofish_end(&toks, s, start - 1).is_some_and(|end| end + 2 < toks.len() && is_sym(end + 1, b':') && is_sym(end + 2, b':')))
             || (after < toks.len() && is_sym(after, b'{') && !in_cond_head(&toks, s, start))
             || (field_like() && tuple_field_place(&toks, s, start, &variant_tok))
         {

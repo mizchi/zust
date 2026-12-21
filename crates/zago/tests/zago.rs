@@ -2344,6 +2344,51 @@ fn generated_exported_macro_passes_its_type_on_in_a_dependent() {
     assert_eq!(actual, expected);
 }
 
+#[test]
+fn a_dependency_keeps_a_callable_unit_variant_imported_by_glob() {
+    let sc = Scratch::new("callable-unit-variant");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"dep\" }\n[workspace]\n"),
+        ("src/main.rs", "fn main() { dep::run(&vec![1u32, 2]); }"),
+        ("dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("dep/src/lib.rs", r#"
+mod warn {
+    pub trait Warning { const ID: u32; }
+    #[allow(non_camel_case_types)]
+    pub struct hoisted {}
+    impl Warning for hoisted { const ID: u32 = 7; }
+    mod inner {
+        use super::*;
+        pub(crate) enum Callable<T: 'static> {
+            #[allow(non_camel_case_types)]
+            hoisted,
+            Marker(std::marker::PhantomData<T>),
+        }
+        impl<T: 'static> Callable<T> {
+            fn call(arg: &Vec<T>) {
+                fn hoisted<T>(v: &Vec<T>) { println!("{}", v.len()); }
+                if <hoisted as Warning>::ID == 7 { hoisted(arg); }
+            }
+        }
+        impl<T: 'static> std::ops::Deref for Callable<T> {
+            type Target = fn(&Vec<T>);
+            fn deref(&self) -> &Self::Target { &(Self::call as fn(&Vec<T>)) }
+        }
+    }
+    pub use inner::Callable::*;
+}
+pub fn run<T: 'static>(v: &Vec<T>) { crate::warn::hoisted(v); }
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &sc.0.join("cargo"));
+    assert!(ok, "{err}");
+    assert_eq!(expected, "2\n");
+    let (ok, actual, err) = zago_no_server(&["run", "--offline"], &manifest, &sc.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, expected);
+}
+
 /// rustc's host libraries are named by what they are built from: a proc macro whose dependency has a build script
 /// that writes to OUT_DIR, built into two target directories, gets the same names (and so the same rustc commands,
 /// which a cache in front of rustc can serve)
