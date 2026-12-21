@@ -3162,6 +3162,7 @@ compile-fail	entry-point/main-where-fn-bound.rs
 compile-fail	entry-point/main-with-invalid-signature.rs
 compile-fail	entry-point/main-with-lifetime-param.rs
 compile-fail	entry-point/return-ty-has-bound-vars.rs
+compile-fail	enum-discriminant/arbitrary_enum_discriminant-no-repr.rs
 run-pass	enum-discriminant/const-implicit-enum-discriminant.rs
 compile-fail	enum-discriminant/discriminant-ill-typed.rs
 compile-fail	enum-discriminant/discriminant-overflow-2.rs
@@ -3173,6 +3174,7 @@ run-pass	enum-discriminant/get_discr.rs
 compile-fail	enum-discriminant/ice-from-type-error-issue-148515.rs
 run-pass	enum-discriminant/issue-104519.rs
 compile-fail	enum-discriminant/issue-41394.rs
+run-pass	enum-discriminant/issue-50689.rs
 run-pass	enum-discriminant/issue-61696.rs
 compile-fail	enum-discriminant/issue-72554.rs
 run-pass	enum-discriminant/issue-90038.rs
@@ -3187,6 +3189,7 @@ compile-fail	enum/enum-and-module-in-same-scope.rs
 compile-fail	enum/enum-discrim-autosizing.rs
 run-pass	enum/enum-discrim-manual-sizing.rs
 check-pass	enum/enum-discrim-range-overflow.rs
+compile-fail	enum/enum-discrim-too-small.rs
 compile-fail	enum/enum-discrim-too-small2.rs
 run-pass	enum/enum-discrim-width-stuff.rs
 compile-fail	enum/enum-discriminant-missing-variant.rs
@@ -3599,6 +3602,7 @@ compile-fail	feature-gates/feature-gate-doc_cfg.rs
 compile-fail	feature-gates/feature-gate-doc_masked.rs
 compile-fail	feature-gates/feature-gate-doc_notable_trait.rs
 compile-fail	feature-gates/feature-gate-ergonomic-clones.rs
+compile-fail	feature-gates/feature-gate-exhaustive-patterns.rs
 compile-fail	feature-gates/feature-gate-explicit_tail_calls.rs
 compile-fail	feature-gates/feature-gate-export_stable.rs
 compile-fail	feature-gates/feature-gate-extern-item-impls.rs
@@ -4729,6 +4733,7 @@ compile-fail	imports/issue-81413.rs
 compile-fail	imports/issue-8208.rs
 compile-fail	imports/issue-8640.rs
 compile-fail	imports/issue-99695-b.rs
+compile-fail	imports/local-modularized-tricky-fail-2.rs
 check-pass	imports/local-modularized-tricky-pass-1.rs
 check-pass	imports/local-modularized.rs
 compile-fail	imports/macro-export-nested-import-visibility-issue-141134.rs
@@ -5381,6 +5386,7 @@ compile-fail	lint/forbid-member-group.rs
 check-pass	lint/forgetting_copy_types.rs
 check-pass	lint/forgetting_references.rs
 compile-fail	lint/function_casts_as_integer.rs
+compile-fail	lint/future-incompatible-lint-group.rs
 compile-fail	lint/ice-array-into-iter-lint-issue-121532.rs
 compile-fail	lint/ice-const-prop-unions-known-panics-lint-123710.rs
 build-pass	lint/ice-unions-known-panics-lint-issue-121534.rs
@@ -5817,6 +5823,7 @@ run-pass	macros/issue-25274.rs
 compile-fail	macros/issue-25385.rs
 compile-fail	macros/issue-26094.rs
 run-pass	macros/issue-26322.rs
+check-pass	macros/issue-2804-2.rs
 check-pass	macros/issue-2804.rs
 compile-fail	macros/issue-29084.rs
 compile-fail	macros/issue-30007.rs
@@ -5840,6 +5847,7 @@ compile-fail	macros/issue-51848.rs
 run-pass	macros/issue-52169.rs
 compile-fail	macros/issue-54441.rs
 compile-fail	macros/issue-57597.rs
+compile-fail	macros/issue-58490.rs
 compile-fail	macros/issue-61033-1.rs
 compile-fail	macros/issue-61033-2.rs
 compile-fail	macros/issue-61053-different-kleene.rs
@@ -5868,6 +5876,7 @@ check-pass	macros/issue-95533.rs
 check-pass	macros/issue-98466-allow.rs
 check-pass	macros/issue-98466.rs
 check-pass	macros/issue-99261.rs
+check-pass	macros/issue-99265.rs
 check-pass	macros/issue-99907.rs
 compile-fail	macros/lint-trailing-macro-call.rs
 compile-fail	macros/local-ambiguity-multiple-parsing-options.rs
@@ -5980,6 +5989,7 @@ compile-fail	macros/metavar-expressions/required-feature.rs
 compile-fail	macros/missing-bang-in-decl.rs
 compile-fail	macros/missing-comma.rs
 compile-fail	macros/missing-semi.rs
+compile-fail	macros/missing-writer-issue-139830.rs
 compile-fail	macros/missing-writer.rs
 compile-fail	macros/module-macro_use-arguments.rs
 run-pass	macros/module-path-in-nested-modules.rs
@@ -5993,6 +6003,7 @@ compile-fail	macros/non-function-call-in-macro.rs
 check-pass	macros/none-delim-lookahead.rs
 compile-fail	macros/not-utf8.rs
 check-pass	macros/out-of-scope-macro-calls-lint-registered.rs
+check-pass	macros/panic-temporaries-2018.rs
 check-pass	macros/panic-temporaries.rs
 compile-fail	macros/paren-or-brace-expected.rs
 check-pass	macros/parse-complex-macro-invoc-op.rs
@@ -8498,6 +8509,7 @@ compile-fail	resolve/ice-inconsistent-resolution-with-import-separators-issue-14
 compile-fail	resolve/ice-inconsistent-resolution-with-mod-issue-147208.rs
 compile-fail	resolve/ice-on-shadowing-std-with-attr.rs
 compile-fail	resolve/ice-on-shadowing-std-with-macro.rs
+compile-fail	resolve/impl-items-vis-unresolved.rs
 compile-fail	resolve/impl-method-cant-capture-env.rs
 compile-fail	resolve/impl-on-non-type.rs
 compile-fail	resolve/impl-trait-for-type-cant-capture-env.rs
@@ -9253,6 +9265,7 @@ run-pass	structs-enums/functional-struct-upd.rs
 run-pass	structs-enums/generic-recursive-list-struct.rs
 compile-fail	structs-enums/issue-103869.rs
 run-pass	structs-enums/issue-1701.rs
+compile-fail	structs-enums/issue-2718-a.rs
 compile-fail	structs-enums/issue-3008-1.rs
 compile-fail	structs-enums/issue-3008-2.rs
 compile-fail	structs-enums/issue-3008-3.rs
@@ -10385,6 +10398,7 @@ compile-fail	tuple/wrong_argument_ice.rs
 run-pass	type-alias-enum-variants/enum-variant-generic-args-pass.rs
 compile-fail	type-alias-enum-variants/enum-variant-generic-args.rs
 compile-fail	type-alias-enum-variants/enum-variant-priority-higher-than-other-inherent.rs
+compile-fail	type-alias-enum-variants/enum-variant-priority-lint-ambiguous_associated_items.rs
 compile-fail	type-alias-enum-variants/incorrect-variant-form-through-Self-issue-58006.rs
 compile-fail	type-alias-enum-variants/incorrect-variant-form-through-alias-caught.rs
 check-pass	type-alias-enum-variants/issue-57866.rs
@@ -10553,6 +10567,7 @@ compile-fail	typeck/issue-106929.rs
 compile-fail	typeck/issue-107087.rs
 compile-fail	typeck/issue-110017-format-into-help-deletes-macro.rs
 compile-fail	typeck/issue-110052.rs
+compile-fail	typeck/issue-112007-leaked-writeln-macro-internals.rs
 compile-fail	typeck/issue-112252-ptr-arithmetics-help.rs
 compile-fail	typeck/issue-112385-while-assign-lhs-place-expr-ice.rs
 compile-fail	typeck/issue-114423-ice-regression-in-suggestion.rs
@@ -10646,6 +10661,7 @@ compile-fail	typeck/prim-with-args.rs
 run-pass	typeck/project-cache-issue-37154.rs
 compile-fail	typeck/ptr-null-mutability-suggestions.rs
 compile-fail	typeck/qualified-path-params.rs
+compile-fail	typeck/question-mark-operator-suggestion-span.rs
 compile-fail	typeck/quiet-type-err-let-binding.rs
 compile-fail	typeck/remove-extra-argument.rs
 compile-fail	typeck/remove-semi-but-confused-char.rs
@@ -10922,6 +10938,7 @@ compile-fail	unsized/vec-of-unsized-type.rs
 compile-fail	unstable-feature-bound/unstable_feature_bound_staged_api.rs
 build-pass	unwind-abis/ffi-unwind-calls-lint.rs
 compile-fail	use/attr-in-use-tree.rs
+compile-fail	use/pub-use-self-super-crate.rs
 compile-fail	use/unused-trait-with-method-err.rs
 compile-fail	use/use-after-move-based-on-type.rs
 compile-fail	use/use-after-move-self-based-on-type.rs
@@ -10941,6 +10958,7 @@ compile-fail	use/use-nested-groups-error.rs
 compile-fail	use/use-nested-groups-unused-imports.rs
 compile-fail	use/use-paths-as-items.rs
 compile-fail	use/use-self-type.rs
+compile-fail	use/use-super-global-path.rs
 compile-fail	use/use-super-in-middle.rs
 compile-fail	variance/leaking-unnameables.rs
 check-pass	variance/smart-pointers-covariant.rs
@@ -10970,6 +10988,7 @@ compile-fail	variance/variance-use-covariant-struct-1.rs
 check-pass	variance/variance-use-covariant-struct-2.rs
 compile-fail	variance/variance-use-invariant-struct-1.rs
 compile-fail	variants/variant-result-noresult-used-as-type.rs
+compile-fail	variants/variant-size-differences.rs
 compile-fail	variants/variant-used-as-type.rs
 run-pass	view-types/regression-156016.rs
 compile-fail	wf/closure-wf.rs
