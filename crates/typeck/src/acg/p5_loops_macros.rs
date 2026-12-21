@@ -1199,7 +1199,10 @@ impl Cx<'_> {
             };
             let src_e: &Expr = match via {
                 Some(v) => self.keep_expr(v),
-                None => fexpr,
+                None => match self.tuple_adapter(fexpr, fpat) {
+                    Some(iter) => self.keep_expr(iter),
+                    None => fexpr,
+                },
             };
             self.scopes.push(vec![]);
             // (the iterator holds what the iterable expression borrows: `for x in &mut xs { xs.push(1) }`)
@@ -5404,12 +5407,14 @@ impl Cx<'_> {
             && self.lookup("Default").is_none()
             && !self.prog.user_traits.contains("Default") && !self.prog.struct_index.contains_key("Default")
             && !self.prog.aliases.contains_key("Default")
-            && let (Some(Ty::Fn(f)), Some(&id)) = (_expected, self.prog.index.get("__exr_default"))
+            && let Some(Ty::Fn(f)) = _expected.filter(|&t| !self.prog.has_param(t))
+                .or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
+            && let Some(&id) = self.prog.index.get("__exr_default")
             && f.params.is_empty() && !self.prog.has_param(f.ret) && self.prog.implements(f.ret, "Default")
             && let Ok(Expr::Path(None, path)) = crate::parse::parse_expr(&format!("__exr_default::<{}>", self.prog.tn(f.ret)))
         {
             let default = self.keep_expr(Expr::Path(None, path));
-            return self.fn_value(default, id, _expected);
+            return self.fn_value(default, id, Some(Ty::Fn(f)));
         }
         // (`Tr::f` of a trait's fn where a fn of known types is expected, `.map_err(ser::Error::custom)` (serde): Self
         // is what the expected fn's result and parameters make it, `<Fail as Error>::custom`)

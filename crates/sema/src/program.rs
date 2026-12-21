@@ -2472,6 +2472,7 @@ pub struct ClosureDef {
     pub captures: Vec<String>,
     /// The direct field that accounts for all uses of each candidate capture.
     pub owning_fields: Vec<(usize, String)>,
+    /// An explicit move differs from an environment of copied scalars.
     pub by_move: bool,
     /// For each capture, whether it is held by value (the rest are held by reference)
     pub moved: Vec<bool>,
@@ -6597,7 +6598,7 @@ impl Program {
                         captures: c.fields.iter().map(|f| f.0.clone()).collect(),
                         owning_fields: c.owning_fields.iter().map(|(i, field)| (*i as usize, field.clone())).collect(),
                         // (from edition 2021, a shared reference used only through a deref is held by value)
-                        by_move: c.by_move || (p.edition >= 2021 && !c.moved.is_empty() && c.moved.iter().zip(&c.deref).all(|(m, d)| *m || *d)),
+                        by_move: c.by_move,
                         moved: if p.edition >= 2021 { c.moved.iter().zip(c.deref.iter().chain(std::iter::repeat(&false))).map(|(m, d)| *m || *d).collect() } else { c.moved.clone() },
                         consumed_params: c.consumed_params.clone(),
                         n_parent: c.n_parent as usize,
@@ -9005,7 +9006,7 @@ impl Program {
         Certainty::any(bs.iter().map(|bs| {
             Certainty::all(bs.iter().map(|b| {
                 let name = b.split('<').next().unwrap_or(b).trim();
-                if self.user_traits.contains(name) {
+                if name == "Future" || self.user_traits.contains(name) {
                     self.goal(t, name)
                 } else if b.trim_start().starts_with("Fn") && (parse_fn_bound(b).is_some() || matches!(name, "Fn" | "FnMut" | "FnOnce")) && self.never_callable(t, 0) {
                     Certainty::No
@@ -20838,7 +20839,12 @@ impl Program {
             // I::It; }`), which normalize leaves: by the trait solver's normalization, of the program's traits)
             if found.is_none() {
                 for tr in traits.iter().filter(|t| self.tdb.user.contains(t.path_tail().unwrap_or(t))) {
-                    if let Some(v) = self.tdb.normalize(self, base, &a.name, Some(tr)).filter(|&v| !self.has_param(v) && !self.mentions_assoc(v)) {
+                    if let Some(v) = self.tdb.normalize(self, base, &a.name, Some(tr))
+                        // A blanket impl can determine Ok and Error from
+                        // another trait's associated Result<T, E>.
+                        .or_else(|| matches!(a.name.as_str(), "Ok" | "Error")
+                            .then(|| self.tdb.infer_result_projection(self, base, tr, &a.name)).flatten())
+                        .filter(|&v| !self.has_param(v) && !self.mentions_assoc(v)) {
                         if found.is_some_and(|f| f != v) {
                             return None;
                         }
@@ -21533,6 +21539,70 @@ impl Program {
         without_index.iter().filter(move |def| def.name == name).chain(
             indices.iter().map(|&id| &self.assocs[id as usize]),
         )
+    }
+
+    /// The iterator adapter yields the generic parameter selected by its item equality.
+    pub fn tuple_adapter_signature(&self, adapter: &str) -> Option<&FnSig> {
+        let id = self.blanket_method(adapter)?;
+        let sig = &self.sigs[id as usize];
+        let Ty::Struct(ret) = sig.ret else { return None };
+        if sig.generics.len() != 2 || !sig.generics[0].1.iter().any(|b| b.contains("Item") && b.contains("::")) {
+            return None;
+        }
+        let yields_param = self.assocs.iter().any(|def| {
+            def.trait_name == "Iterator" && def.name == "Item"
+                && matches!(def.self_ty, Ty::Struct(s) if self.base_of(s) == self.base_of(ret))
+                && matches!(def.value, Ty::Param(i) if self.structs[ret as usize].args.get(i as usize) == Some(&Ty::Param(1)))
+        });
+        if !yields_param { return None; }
+        Some(sig)
+    }
+
+    /// In `I: Iterator<Item = T::Elem>`, an explicitly written tuple shape can select
+    /// a unique impl for T. Match the known item against that impl's associated type,
+    /// then substitute the resulting parameters back into its self type.
+    #[cold]
+    pub fn tuple_from_projection(&self, hint: Ty, sig: &FnSig, index: usize, sol: &[Option<Ty>]) -> Option<Ty> {
+        let Ty::Struct(tuple) = hint else { return None };
+        let prog = self;
+        if !prog.is_tuple(tuple) { return None; }
+        let names: Vec<_> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        let mut answer = None;
+        for ((_, bounds), &subject) in sig.generics.iter().zip(sol) {
+            let Some(subject) = subject.filter(|&t| !prog.has_param(t)) else { continue };
+            for bound in bounds {
+                for (name, rhs) in crate::ast_summary::assoc_bindings(bound) {
+                    let Ok(Ty::Assoc(proj)) = prog.resolve_g(&rhs, &names) else { continue };
+                    if proj.base != Ty::Param(index as u8) { continue; }
+                    let tr = bound.split('<').next()?.trim();
+                    let Some(actual) = prog.normalize(subject, tr, &name).or_else(|| {
+                        // Prelude adapters such as Skip forward their item through an internal projection.
+                        if tr != "Iterator" || name != "Item" { return None; }
+                        let Ty::Struct(sid) = subject else { return None };
+                        let item = *prog.struct_item.get(prog.base_of(sid) as usize)?;
+                        (item >= prog.prelude_from).then(|| prog.assoc_of(subject, "Item")).flatten()
+                    }) else { continue };
+                    if prog.has_param(actual) { continue; }
+                    for def in &prog.assocs {
+                        if def.name != proj.name || def.ngat != 0 || def.ngen == 0
+                            || !matches!(def.self_ty, Ty::Struct(s) if prog.is_tuple(s) && prog.structs[s as usize].args.len() == prog.structs[tuple as usize].args.len())
+                            || !sig.generics[index].1.iter().any(|b| b == &def.trait_name
+                                || prog.trait_supers.get(b).is_some_and(|ts| ts.contains(&def.trait_name)))
+                        {
+                            continue;
+                        }
+                        let mut params = vec![None; def.ngen];
+                        if !prog.match_ty_exact(def.value, actual, &mut params) { continue; }
+                        let args = params.into_iter().collect::<Option<Vec<_>>>()?;
+                        let candidate = prog.subst(def.self_ty, &args);
+                        if !prog.fits_holes(hint, candidate, 0) { continue; }
+                        if answer.is_some_and(|ty| ty != candidate) { return None; }
+                        answer = Some(candidate);
+                    }
+                }
+            }
+        }
+        answer
     }
 
     pub fn assoc_of_trait(&self, t: Ty, name: &str, tr: &str) -> Option<Ty> {

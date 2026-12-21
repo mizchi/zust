@@ -6266,7 +6266,16 @@ impl Cx<'_> {
                 // (a call of a parameter declared `F: FnOnce` consumes F in the generic body. Instantiating F
                 // with a Copy closure does not turn this capture into a borrow of the parameter's slot.)
                 // Any loans held by the captured value are tracked separately in cap_held.
-                let capture_by_value = move_kw || consumes_param;
+                // A non-move outer closure can store a copy of a parameter it
+                // borrows. When a nested closure also copies it, the loan
+                // belongs to the outer environment, not its invocation.
+                let copied_capture = by_move && p.proj.is_empty()
+                    && (t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char))
+                    && self.bk.cap_vals.contains(&l)
+                    && self.borrowing_closure.and_then(|id| self.prog.closures.get(&id)).is_some_and(|cd| {
+                        cd.captures.iter().zip(&cd.param_caps).any(|(name, &param)| name == n && param != 0)
+                    });
+                let capture_by_value = move_kw || consumes_param || copied_capture;
                 let moved = move_kw || let_moved || mode == CapMode::ValMove;
                 let copy = pt.is_none_or(|t| self.bk_ty(t).0 && !(matches!(t, Ty::Ref(true, _)) && moved));
                 // (a copy a closure with no `move` holds of what it only reads: rustc's closure borrows it. Not of a
