@@ -8737,6 +8737,16 @@ impl Inf<'_> {
         if self.named_trait.is_none() && self.has_user_seq_impls() {
             self.narrow_literal_elems(r, n);
         }
+        // (`r.to_owned()` with `r: &&X`: std's `impl<T: Clone> ToOwned for T` at `&X`, the receiver as it is, which
+        // rustc's probe takes before any deref: the `&X`, as `r.clone()` (`s.to_owned()` of a `&&str` is a `&str`, not a
+        // String). Not where the body writes the receiver's type with a type parameter, whose bounds choose)
+        if n == "to_owned" && args.is_empty() && tf.is_empty() && self.named_trait.is_none()
+            && self.prog.user_trait_methods(n).is_empty()
+            && let Some(Ty::Ref(_, inner @ Ty::Ref(..))) = self.resolve(r)
+            && self.gen_ty(recv, 0).is_none()
+        {
+            return self.known(*inner);
+        }
         // (a `Box<[T]>`'s, also behind references: std's `Clone for Box<[T]>` and the ToOwned of it give the Box, not the slice's to_vec)
         if args.is_empty() && matches!(n, "clone" | "to_owned") {
             if let Some(b) = self.box_slice_of(r) {

@@ -25378,3 +25378,31 @@ fn part249_iterator_items_in_generic_code() {
         ("fn a(x: &u8) -> <u8 as ToOwned>::Owned { x.to_owned() }\nfn b(x: &String) -> <String as ToOwned>::Owned { x.to_owned() }\nfn c(x: &(u8, char)) -> <(u8, char) as ToOwned>::Owned { x.to_owned() }\nfn f() -> usize { a(&1) as usize + b(&String::new()).len() + c(&(2, 'c')).0 as usize }\n", None, None),
     ]);
 }
+
+#[test]
+fn part250_clones_of_referents_returned() {
+    // (a callback that copies out of its items' referents, `x.iter().map(|a| a.clone())` of a `Vec<&str>`, and what is
+    // taken out of the chain by value returned as the fn's value: what the items point to, not x's loan, as at a `let`;
+    // rustc 1.97 in both editions)
+    const E0515: &str = "cannot return a reference to a local variable: `x` is dropped when the function returns (E0515)";
+    part118_cases(&[
+        // (c1: `collect`, `next`, `last`, `nth`, `max_by_key` and `find` of the clones, also under `return`)
+        ("fn a<'a>(x: Vec<&'a str>) -> Vec<&'a str> { x.iter().map(|a| a.clone()).collect() }\nfn b<'a>(x: Vec<&'a str>) -> Option<&'a str> { x.iter().map(|a| a.clone()).next() }\nfn c<'a>(x: Vec<&'a str>) -> Option<&'a str> { x.iter().map(|a| a.clone()).last() }\nfn d<'a>(x: Vec<&'a str>) -> Option<&'a str> { x.iter().map(|a| a.clone()).nth(1) }\nfn e<'a>(x: Vec<&'a str>) -> Option<&'a str> { return x.iter().map(|a| a.clone()).max_by_key(|s| s.len()); }\nfn g<'a>(x: Vec<&'a str>) -> Option<&'a str> { x.iter().map(|a| a.to_owned()).find(|s| !s.is_empty()) }\n", None, None),
+        // (c2: a derived Clone of a struct with a lifetime, through `filter`, `rev` and `take`; a field's clone; an
+        // `Option<&str>`'s)
+        ("#[derive(Clone)]\nstruct Tok<'a>(&'a str, usize);\nfn a<'a>(s: &'a str) -> Vec<Tok<'a>> { let x: Vec<Tok<'a>> = s.split(',').map(|t| Tok(t, t.len())).collect(); x.iter().filter(|t| t.1 > 1).map(|t| t.clone()).rev().take(2).collect() }\nfn b<'a>(x: Vec<Tok<'a>>) -> Vec<&'a str> { x.iter().map(|t| t.0.clone()).collect() }\nfn c<'a>(x: Vec<Option<&'a str>>) -> Vec<Option<&'a str>> { x.iter().map(|o| o.clone()).collect() }\n", None, None),
+        // (c3: `Clone::clone(a)`, a tuple of clones, a generic fn's clone at a reference, a struct literal's field)
+        ("fn a<'a>(x: Vec<&'a str>) -> Vec<&'a str> { x.iter().map(|a| Clone::clone(a)).filter(|s| !s.is_empty()).collect() }\nfn b<'a>(x: Vec<(&'a str, &'a str)>) -> Vec<(&'a str, &'a str)> { x.iter().map(|p| (p.0.clone(), p.1.clone())).collect() }\nfn c<T: Clone>(x: Vec<T>) -> Vec<T> { x.iter().map(|a| a.clone()).collect() }\nstruct Out<'a> { items: Vec<&'a str> }\nfn d<'a>(s: &'a str) -> Out<'a> { let x: Vec<&'a str> = s.split(' ').collect(); Out { items: x.iter().map(|a| a.clone()).collect() } }\nfn f() -> usize { let v = [1, 2]; let r: Vec<&i32> = c(v.iter().collect()); r.len() + d(\"a b\").items.len() }\n", None, None),
+        // (c4: but the clone of a reference to a type that is not Clone is that reference, which borrows x; and the items
+        // themselves are references into x)
+        ("struct N(u8);\nfn a(x: Vec<N>) -> Vec<&'static N> { x.iter().map(|a| a.clone()).collect() }\n", Some((2, E0515)), Some((2, E0515))),
+        ("fn a<'a>(x: Vec<&'a str>) -> Option<&'a &'a str> { x.iter().map(|a| a).next() }\n", Some((1, E0515)), Some((1, E0515))),
+        // (c5: and a capture's borrow, or a referent that borrows a local, still counts)
+        ("fn a<'a>(x: Vec<&'a str>) -> Vec<&'a str> { let local = String::from(\"z\"); x.iter().map(|_a| local.as_str()).collect() }\n", Some((1, "closure may outlive the current function, but it borrows `local`")), Some((1, "closure may outlive the current function, but it borrows `local`"))),
+        ("fn a() -> Vec<&'static str> { let s = String::from(\"a\"); let x = vec![s.as_str()]; x.iter().map(|a| a.clone()).collect() }\n", Some((1, "(E0515)")), Some((1, "(E0515)"))),
+        // (c6: `s.to_owned()` of a `&&str` is std's ToOwned of the `&str`, the `&str` itself, not a String; of a `&&String`,
+        // the `&String`)
+        ("fn a<'a>(d: &&'a str) -> &'a str { d.to_owned() }\nfn b<'a>(d: &&'a String) -> &'a String { d.to_owned() }\nfn c<'a>(x: &[&'a str]) -> Option<&'a str> { x.iter().map(|s| s.to_owned()).find(|s| !s.is_empty()) }\nfn d(x: &[&str]) -> Vec<String> { x.iter().map(|s| (*s).to_owned()).collect() }\n", None, None),
+        ("fn f() -> usize {\n    let v: Vec<&str> = vec![\"a\"];\n    let w: Vec<String> = v.iter().map(|s| s.to_owned()).collect();\n    w.len()\n}\n", Some((3, "cannot be built from an iterator over elements of type `&str`")), Some((3, "cannot be built from an iterator over elements of type `&str`"))),
+    ]);
+}

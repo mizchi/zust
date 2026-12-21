@@ -7833,6 +7833,17 @@ impl Cx<'_> {
             // `s.clone()` copies the reference into the receiver); of a place read through one or of a copy, the
             // place's own type. Not a program's own method of the name (`fn clone(&self) -> &Self` returns a borrow
             // of what s points to))
+            // (`Clone::clone(s)`, `ToOwned::to_owned(s)` of a reference to the referent: the referent's copy, as `s.clone()`
+            // of a `&&str` is, when the call's type is the referent's. The path names the trait, so a method of the
+            // referent's own of the name does not count; a program's own trait of the name does not either)
+            Expr::Call(f, a) if a.len() == 1 && matches!(strip_paren(f), Expr::Path(None, p) if p.segs.len() == 2
+                && p.segs.iter().all(|s| s.args.is_empty())
+                && matches!((p.segs[0].name.as_str(), p.segs[1].name.as_str()), ("Clone", "clone") | ("ToOwned", "to_owned"))
+                && !self.prog.user_traits.contains(p.segs[0].name.as_str())) =>
+            {
+                matches!(strip_paren(&a[0]), Expr::Path(None, p) if ident_of(p).is_some_and(|n| refs.contains(&n)))
+                    && matches!(self.peek(&a[0]), Some(Ty::Ref(_, &i)) if self.peek(e) == Some(i))
+            }
             Expr::MethodCall(x, m, g, a, _) if g.is_empty() && a.is_empty() && matches!(m.as_str(), "clone" | "to_owned") => {
                 let (xt, et) = (self.peek(x), self.peek(e));
                 let pointee = match xt {
@@ -8319,7 +8330,11 @@ impl Cx<'_> {
                                 && args.first().is_some_and(|a| Self::clo_copies_out(a) || self.bk_clo_referent_call(a)))
                             || matches!(name.as_str(), "map" | "and_then")
                                 && args.first().zip(self.peek(recv)).is_some_and(|(a, t)| self.bk_clo_copies_referent(t, a))
-                            || name != "as_str" && self.bk_copies_items(recv);
+                            || name != "as_str" && self.bk_copies_items(recv)
+                            // (a callback that copies out of its items' referents, taken out of the chain by value:
+                            // `x.iter().map(|a| a.clone()).collect()` of a `Vec<&str>` returned, as at a `let`
+                            // (p2_call's items_of_iterated))
+                            || takes_items_out(name) && self.prog.user_trait_methods(name).is_empty() && self.bk_iter_copies_referent(recv);
                         if adapter || !copies && mapped.is_none() {
                             self.bk_direct(recv, out);
                         }
@@ -8640,4 +8655,11 @@ pub(crate) fn block_gives_no_type(b: &crate::parse::Block, t: Ty) -> bool {
         Some(crate::parse::Stmt::Expr(x, false)) => gives_no_type(x, t),
         _ => t == Ty::Never,
     }
+}
+
+/// A method of std's Iterator that takes its items out by value, so that what it makes holds what the items hold
+/// (`collect`, `last`, `max_by_key` ..; `next` and `find` of a temporary chain)
+pub(crate) fn takes_items_out(m: &str) -> bool {
+    matches!(m, "collect" | "sum" | "product" | "last" | "max" | "min" | "max_by" | "min_by" | "max_by_key" | "min_by_key"
+        | "reduce" | "count" | "partition" | "unzip" | "next" | "next_back" | "nth" | "nth_back" | "find")
 }
