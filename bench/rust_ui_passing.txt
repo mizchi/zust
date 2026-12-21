@@ -3659,6 +3659,7 @@ compile-fail	feature-gates/feature-gate-never_patterns.rs
 compile-fail	feature-gates/feature-gate-no_core.rs
 compile-fail	feature-gates/feature-gate-non_lifetime_binders.rs
 compile-fail	feature-gates/feature-gate-offset-of-enum.rs
+compile-fail	feature-gates/feature-gate-offset-of-slice.rs
 compile-fail	feature-gates/feature-gate-optimize_attribute.rs
 compile-fail	feature-gates/feature-gate-overlapping_marker_traits.rs
 compile-fail	feature-gates/feature-gate-patchable-function-entry.rs
@@ -3684,6 +3685,7 @@ compile-fail	feature-gates/feature-gate-shorter_tail_lifetimes.rs
 compile-fail	feature-gates/feature-gate-simd.rs
 compile-fail	feature-gates/feature-gate-splat.rs
 compile-fail	feature-gates/feature-gate-staged_api.rs
+compile-fail	feature-gates/feature-gate-static_align-thread_local.rs
 compile-fail	feature-gates/feature-gate-static_align.rs
 compile-fail	feature-gates/feature-gate-stmt_expr_attributes.rs
 check-pass	feature-gates/feature-gate-strict_provenance_lints.rs
@@ -5320,6 +5322,7 @@ check-pass	lint/dead-code/issue-85071.rs
 check-pass	lint/dead-code/issue-85255.rs
 run-pass	lint/dead-code/leading-underscore.rs
 compile-fail	lint/dead-code/lint-dead-code-1.rs
+compile-fail	lint/dead-code/lint-dead-code-3.rs
 compile-fail	lint/dead-code/lint-dead-code-4.rs
 compile-fail	lint/dead-code/lint-dead-code-5.rs
 compile-fail	lint/dead-code/lint-dead-code-6.rs
@@ -5330,8 +5333,10 @@ check-pass	lint/dead-code/no-dead-code-for-static-trait-impl.rs
 check-pass	lint/dead-code/not-lint-adt-appeared-in-pattern-issue-120770.rs
 check-pass	lint/dead-code/offset-of-correct-param-env.rs
 compile-fail	lint/dead-code/offset-of.rs
+compile-fail	lint/dead-code/pub-field-in-priv-mod.rs
 check-pass	lint/dead-code/self-assign.rs
 check-pass	lint/dead-code/struct-used-as-pattern-issue-56750.rs
+compile-fail	lint/dead-code/submodule_main_not_entry_under_test.rs
 check-pass	lint/dead-code/trait-impl.rs
 check-pass	lint/dead-code/trait-only-used-as-type-bound.rs
 compile-fail	lint/dead-code/tuple-struct-field.rs
@@ -5432,6 +5437,7 @@ compile-fail	lint/issue-79744.rs
 check-pass	lint/issue-81218.rs
 check-pass	lint/issue-87274-paren-parent.rs
 check-pass	lint/issue-90614-accept-allow-text-direction-codepoint-in-comment-lint.rs
+compile-fail	lint/let_underscore/issue-119696-err-on-fn.rs
 check-pass	lint/let_underscore/let_underscore_drop.rs
 build-pass	lint/linker-warning-bin.rs
 check-pass	lint/linker-warning.rs
@@ -8477,6 +8483,7 @@ compile-fail	resolve/explicit-self-lowercase-param.rs
 compile-fail	resolve/export-fully-qualified-2018.rs
 compile-fail	resolve/export-fully-qualified.rs
 check-pass	resolve/extern-crate-lint-issue-141785.rs
+compile-fail	resolve/false-self-in-macro-issue-143134.rs
 compile-fail	resolve/field-and-method-in-self-not-available-in-assoc-fn.rs
 compile-fail	resolve/filter-intrinsics.rs
 compile-fail	resolve/fn-item-cant-capture-dynamic-env.rs
@@ -8531,6 +8538,7 @@ compile-fail	resolve/issue-24968.rs
 compile-fail	resolve/issue-26545.rs
 compile-fail	resolve/issue-3099-a.rs
 compile-fail	resolve/issue-3099-b.rs
+compile-fail	resolve/issue-31845.rs
 compile-fail	resolve/issue-3214.rs
 compile-fail	resolve/issue-33876.rs
 compile-fail	resolve/issue-35675.rs
@@ -8580,6 +8588,7 @@ check-pass	resolve/non-macro-attrs-accepted.rs
 compile-fail	resolve/nonexistent-macro.rs
 compile-fail	resolve/outer-generic-in-trait-method.rs
 compile-fail	resolve/parse_error.rs
+compile-fail	resolve/path-attr-in-const-block.rs
 compile-fail	resolve/path-suggestion-duplicated-crate-keyword.rs
 compile-fail	resolve/point-at-type-parameter-shadowing-another-type.rs
 compile-fail	resolve/privacy-enum-ctor.rs
@@ -8602,6 +8611,7 @@ compile-fail	resolve/resolve-hint-macro.rs
 compile-fail	resolve/resolve-inconsistent-binding-mode.rs
 compile-fail	resolve/resolve-inconsistent-names.rs
 run-pass	resolve/resolve-issue-2428.rs
+compile-fail	resolve/resolve-label.rs
 compile-fail	resolve/resolve-primitive-fallback.rs
 run-pass	resolve/resolve-pseudo-shadowing.rs
 run-pass	resolve/resolve-same-name-struct.rs
@@ -8835,12 +8845,15 @@ compile-fail	rust-2018/edition-lint-inter-outlives/edition-lint-infer-outlives.r
 check-pass	rust-2018/edition-lint-inter-outlives/explicit-outlives-recursive-119228.rs
 compile-fail	rust-2018/edition-lint-nested-empty-paths.rs
 compile-fail	rust-2018/edition-lint-nested-paths.rs
+compile-fail	rust-2018/future-proofing-locals.rs
 check-pass	rust-2018/issue-51008-1.rs
 check-pass	rust-2018/issue-51008.rs
 compile-fail	rust-2018/issue-52202-use-suggestions.rs
 compile-fail	rust-2018/issue-54006.rs
 check-pass	rust-2018/try-ident.rs
 check-pass	rust-2018/try-macro.rs
+compile-fail	rust-2018/uniform-paths/ambiguity-macros-nested.rs
+compile-fail	rust-2018/uniform-paths/ambiguity-macros.rs
 check-pass	rust-2018/uniform-paths/ambiguity-nested.rs
 check-pass	rust-2018/uniform-paths/ambiguity.rs
 check-pass	rust-2018/uniform-paths/block-scoped-shadow-nested.rs
@@ -9086,6 +9099,7 @@ check-pass	span/multispan-import-lint.rs
 compile-fail	span/mut-arg-hint.rs
 compile-fail	span/mut-ptr-cant-outlive-ref.rs
 compile-fail	span/mutability-suggestion-fullwidth-ampersand.rs
+compile-fail	span/non-existing-module-import.rs
 compile-fail	span/pub-struct-field.rs
 compile-fail	span/range-2.rs
 compile-fail	span/regionck-unboxed-closure-lifetimes.rs
@@ -9633,6 +9647,7 @@ compile-fail	suggestions/struct-field-type-including-single-colon.rs
 compile-fail	suggestions/struct-initializer-comma.rs
 compile-fail	suggestions/struct-lit-placeholder-path.rs
 compile-fail	suggestions/sugg-else-for-closure.rs
+compile-fail	suggestions/sugg_with_positional_args_and_debug_fmt.rs
 compile-fail	suggestions/suggest-add-self-issue-128042.rs
 compile-fail	suggestions/suggest-add-self.rs
 compile-fail	suggestions/suggest-adding-reference-to-trait-assoc-item.rs
