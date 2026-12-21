@@ -957,6 +957,40 @@ fn callable_impl_inference_requires_the_future_bounds() {
 }
 
 #[test]
+fn callable_blankets_require_unique_applicable_impl() {
+    let source = include_str!("acg/callable_blanket_methods.rs")
+        .replace("Fut: Future", "Fut: ToString");
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0034")), "{diagnostics:?}");
+}
+
+#[test]
+fn each_mut_requires_exclusive_array_access() {
+    for source in [
+        "fn main() { let v = [0u8]; let refs = v.each_mut(); *refs[0] += 1; }",
+        "fn main() { let mut v = [0u8]; let refs = v.each_mut(); v[0] += 1; *refs[0] += 1; }",
+        "fn f(v: &[u8; 1]) { let refs = v.each_mut(); *refs[0] += 1; } fn main() { f(&[0]); }",
+    ] {
+        let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("mutable") || d.msg.contains("mutably")), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn bound_closure_must_still_produce_a_send_future() {
+    let src = include_str!("acg/async_handler_infer.rs");
+    for body in [
+        r#"let hi = || async { let v = std::rc::Rc::new("hi"); async {}.await; *v };"#,
+        r#"let v = std::rc::Rc::new("hi"); let hi = move || async move { *v };"#,
+    ] {
+        let invalid = src.replace(r#"let hi = || async { "hi" };"#, body);
+        let line = invalid.lines().position(|s| s.contains("get(hi)")).unwrap() + 1;
+        let ds = Session::new(Options { jobs: 1, ..Options::default() }).check(&invalid);
+        assert!(ds.iter().any(|d| d.line == line), "{ds:?}");
+    }
+}
+
+#[test]
 fn iterator_map_with_future_extension_in_scope() {
     let source = r#"
 use std::future::Future;
