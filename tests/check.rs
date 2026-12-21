@@ -14453,3 +14453,10 @@ fn forwarded_items_private_aliases_and_parametric_fields() {
         assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn inner_dyn_drop_deny_does_not_leak_to_preceding_functions() {
+    let src = "#![allow(dyn_drop)]\nfn allowed(_:Box<dyn Drop>) {}\nstruct S;\nimpl S { #![deny(dyn_drop)]\n fn denied(_:Box<dyn Drop>) {}\n}\nfn main() {}";
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 5 && d.msg.contains("drop glue")), "{ds:?}");
+}
