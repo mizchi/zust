@@ -982,6 +982,7 @@ compile-fail	binop/binop-typeck.rs
 run-pass	binop/binops-issue-22743.rs
 run-pass	binop/binops.rs
 compile-fail	binop/borrow-suggestion-109352-2.rs
+compile-fail	binop/borrow-suggestion-109352.rs
 compile-fail	binop/box-arithmetic-14915.rs
 check-pass	binop/can-have-side-effects-consider-operands.rs
 run-pass	binop/compound-assign-by-ref.rs
@@ -1031,6 +1032,7 @@ check-pass	borrowck/alias-liveness/rpitit-static.rs
 compile-fail	borrowck/already-borrowed-as-mutable-if-let-133941.rs
 compile-fail	borrowck/argument_number_mismatch_ice.rs
 check-pass	borrowck/array-disjoint-borrows-issue-135671.rs
+compile-fail	borrowck/array-slice-coercion-mismatch-15783.rs
 compile-fail	borrowck/assign-imm-local-twice.rs
 check-pass	borrowck/assign-never-type.rs
 compile-fail	borrowck/assign_mutable_fields.rs
@@ -3675,6 +3677,7 @@ compile-fail	feature-gates/feature-gate-needs-allocator.rs
 compile-fail	feature-gates/feature-gate-negate-unsigned.rs
 compile-fail	feature-gates/feature-gate-negative_bounds.rs
 compile-fail	feature-gates/feature-gate-never_patterns.rs
+compile-fail	feature-gates/feature-gate-new_range.rs
 compile-fail	feature-gates/feature-gate-no_core.rs
 compile-fail	feature-gates/feature-gate-non_lifetime_binders.rs
 compile-fail	feature-gates/feature-gate-offset-of-enum.rs
@@ -5269,7 +5272,9 @@ build-pass	limits/limit-huge-struct-derive-debug.rs
 compile-fail	link-native-libs/issue-109144.rs
 compile-fail	link-native-libs/issue-43925.rs
 compile-fail	link-native-libs/issue-43926.rs
+compile-fail	link-native-libs/kind-framework.rs
 compile-fail	link-native-libs/link-attr-validation-early.rs
+compile-fail	link-native-libs/modifiers-override-4.rs
 compile-fail	linkage-attr/linkage4.rs
 compile-fail	linkage-attr/raw-dylib/windows/link-ordinal-and-name.rs
 compile-fail	linkage-attr/raw-dylib/windows/link-ordinal-invalid-format.rs
@@ -6948,6 +6953,7 @@ run-pass	packed/packed-tuple-struct-layout.rs
 run-pass	packed/packed-tuple-struct-size.rs
 compile-fail	packed/packed-union-borrow-element.rs
 run-pass	packed/packed-with-inference-vars-issue-61402.rs
+compile-fail	panic-handler/panic-handler-std.rs
 compile-fail	panic-runtime/needs-gate.rs
 compile-fail	panics/panic-2021.rs
 run-pass	panics/panic-handler-chain.rs
@@ -9010,6 +9016,7 @@ run-pass	self/explicit-self-objects-uniq.rs
 run-pass	self/explicit-self.rs
 compile-fail	self/invalid-self-argument.rs
 compile-fail	self/issue-61882-2.rs
+compile-fail	self/issue-61882.rs
 compile-fail	self/lot-of-references-self.rs
 run-pass	self/move-self.rs
 run-pass	self/objects-owned-object-owned-method.rs
@@ -9743,6 +9750,7 @@ compile-fail	suggestions/suggest-remove-refs-4.rs
 compile-fail	suggestions/suggest-remove-refs-5.rs
 compile-fail	suggestions/suggest-remove-refs-6.rs
 compile-fail	suggestions/suggest-ret-on-async-w-late.rs
+compile-fail	suggestions/suggest-semicolon-for-fn-in-extern-block.rs
 compile-fail	suggestions/suggest-slice-swap.rs
 compile-fail	suggestions/suggest-split-at-mut.rs
 compile-fail	suggestions/suggest-std-when-using-type.rs
@@ -10407,6 +10415,7 @@ run-pass	try-trait/try-operator-various-contexts.rs
 compile-fail	tuple/add-tuple-within-arguments.rs
 compile-fail	tuple/array-diagnostics.rs
 check-pass	tuple/coercion-never.rs
+compile-fail	tuple/coercion-slice.rs
 check-pass	tuple/index-float.rs
 compile-fail	tuple/index-invalid.rs
 check-pass	tuple/indexing-in-macro.rs
@@ -10701,6 +10710,8 @@ compile-fail	typeck/question-mark-operator-suggestion-span.rs
 compile-fail	typeck/quiet-type-err-let-binding.rs
 compile-fail	typeck/remove-extra-argument.rs
 compile-fail	typeck/remove-semi-but-confused-char.rs
+compile-fail	typeck/return-dyn-type-mismatch-2.rs
+compile-fail	typeck/return-dyn-type-mismatch.rs
 compile-fail	typeck/return-expression-invalid-callee.rs
 compile-fail	typeck/return-unsized-coercion.rs
 compile-fail	typeck/return_type_containing_closure.rs
@@ -10840,12 +10851,14 @@ run-pass	uninhabited/uninhabited-unreachable-warning-149571.rs
 compile-fail	uninhabited/void-branch.rs
 compile-fail	union/access_union_field.rs
 compile-fail	union/field_checks.rs
+compile-fail	union/issue-41073.rs
 compile-fail	union/issue-81199.rs
 check-pass	union/issue-99375.rs
 compile-fail	union/projection-as-union-type-error.rs
 check-pass	union/projection-as-union-type.rs
 run-pass	union/union-align.rs
 compile-fail	union/union-assignop.rs
+run-pass	union/union-backcomp.rs
 compile-fail	union/union-borrow-move-parent-sibling.rs
 run-pass	union/union-const-codegen.rs
 run-pass	union/union-const-eval-field.rs
