@@ -3492,7 +3492,9 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
             }
             // (a call's arguments, `let d = dec_exp(bin_exp, true);` in a table's loop: the callee is the integer
             // evaluator's to run)
-            Expr::Call(f, args) if matches!(&**f, Expr::Path(None, _)) => Expr::Call(f.clone(), args.iter().map(|a| put(prog, a, env)).collect::<R<Vec<_>>>()?),
+            Expr::Call(f, args) if matches!(strip_parens(f), Expr::Path(None, _)) => {
+                Expr::Call(Box::new(strip_parens(f).clone()), args.iter().map(|a| put(prog, a, env)).collect::<R<Vec<_>>>()?)
+            }
             Expr::Lit(..) | Expr::Path(..) => e.clone(),
             _ => return Err("unsupported array constant".to_string()),
         })

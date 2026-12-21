@@ -14,7 +14,7 @@ required-features = ["backends"]
 # (Cranelift and wasm32, as the zustc binary has them. Without it the library builds native code with minclif and has
 #  no wasm32: what zust-analyzer uses, which does not link Cranelift)
 default = ["backends"]
-backends = ["dep:zustc", "dep:zust-wasm"]
+backends = ["dep:zustc", "dep:zust-wasm", "dep:mimalloc"]
 
 [dependencies]
 # (the compiler, in process)
@@ -24,3 +24,6 @@ zust-wasm = { path = "../wasm", features = ["static-archives"], optional = true 
 
 [dev-dependencies]
 serde_json = "1"
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+mimalloc = { version = "0.1", optional = true, default-features = false }

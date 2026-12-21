@@ -4504,3 +4504,43 @@ pub fn fallible() {}
     project.write(&[("Cargo.toml", "[workspace]\n[package]\nname='sample'\nversion='0.1.0'\nedition='2024'\n[lib]\ndoctest=false\n")]);
     assert_eq!(run(ZAGO, &[]).0, Some(0));
 }
+
+#[test]
+fn shared_derive_helpers_survive_until_the_last_derive() {
+    let sc = Scratch::new("shared-derive-helpers");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\npm = { path = \"pm\" }\n[workspace]\n"),
+        ("src/main.rs", r#"
+use pm::*;
+#[derive(First)]
+#[derive(Second)]
+#[route(test)]
+struct Item;
+fn main() { println!("{}", FIRST + SECOND); }
+"#),
+        ("pm/Cargo.toml", "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+        ("pm/build.rs", r#"fn main() { println!("cargo:rustc-cfg=host_mode"); }"#),
+        ("pm/src/lib.rs", r#"
+extern crate proc_macro;
+use proc_macro::TokenStream;
+#[cfg(host_mode)]
+#[proc_macro_derive(First, attributes(route))]
+pub fn first(input: TokenStream) -> TokenStream {
+    assert!(input.to_string().contains("route"));
+    "const FIRST: u32 = 20;".parse().unwrap()
+}
+#[cfg(host_mode)]
+#[proc_macro_derive(Second, attributes(route))]
+pub fn second(input: TokenStream) -> TokenStream {
+    assert!(input.to_string().contains("route"));
+    "const SECOND: u32 = 22;".parse().unwrap()
+}
+#[proc_macro_attribute]
+pub fn route(_: TokenStream, _: TokenStream) -> TokenStream { panic!("unexpected expansion") }
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, output, err) = zago(&["run", "--proc-macro-compiler", "rustc"], &manifest, &sc.0.join("target"));
+    assert!(ok, "{err}");
+    assert_eq!(output, "42\n");
+}

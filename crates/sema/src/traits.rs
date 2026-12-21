@@ -2820,6 +2820,27 @@ impl TraitDb {
         (!p.has_param(ty)).then_some(ty)
     }
 
+    /// Fill omitted trait arguments from a unique callable impl when
+    /// a known argument already fixes its callback signature.
+    pub fn infer_callable_head(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<Vec<Ty>> {
+        let mut choice = None;
+        for clause in self.clauses.get(tr)? {
+            let Some(head) = clause.args.as_deref() else { continue };
+            if head.len() != args.len() || clause.self_ty.is_some_and(|s| !matches!(s, Ty::Param(_))) { continue; }
+            let mut solved = vec![None; clause.n];
+            if !head.iter().zip(args).all(|(&pattern, &ty)| ty == Ty::Param(crate::program::HOLE) || p.match_ty_exact(pattern, ty, &mut solved)) {
+                continue;
+            }
+            if !clause.exact || !clause.where_ok || !self.callable_signatures.contains_key(&clause.item) || choice.is_some() {
+                return None;
+            }
+            let types = head.iter().map(|&ty| p.partial_subst(ty, &solved)).collect::<Vec<_>>();
+            if types.iter().any(|&ty| p.has_param(ty)) { return None; }
+            choice = Some(types);
+        }
+        choice
+    }
+
     /// A callable impl can fix the inputs while leaving the output to the closure body.
     pub fn closure_type_hint(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<(&'static [Ty], Option<Ty>)> {
         let signature = self.partial_closure_signature(p, tr, args)?;
@@ -6123,7 +6144,7 @@ pub fn mtch(p: &Program, pt: Ty, t: Ty, sol: &mut [Option<Ty>], lenient: bool, d
         }
         (Ty::Dyn(a), Ty::Dyn(b)) if a != b && p.has_param(pt) => {
             let mut inferred = sol.to_vec();
-            if !p.match_ty_exact(pt, t, &mut inferred) || p.partial_subst(pt, &inferred) != t {
+            if !p.match_ty_exact(pt, t, &mut inferred) || !p.same_dyn_alias_type(p.partial_subst(pt, &inferred), t) {
                 return false;
             }
             sol.copy_from_slice(&inferred);

@@ -4754,6 +4754,18 @@ fn crate_only_outer_attribute_lint() {
         let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
         s.check(src).first().map(|d| (d.line, d.msg.clone()))
     };
+    for (outer, name) in [("feature(rustc_attrs)", "feature"), ("no_core", "no_core"), ("compiler_builtins", "compiler_builtins")] {
+        let src = format!("#[deny(unused_attributes)]\n#[{outer}]\nfn f() {{}}\nfn main() {{ f(); }}");
+        assert_eq!(check(&src), Some((2, format!("crate-level attribute should be an inner attribute: add an exclamation mark: `#![{name}]`"))));
+        let allowed = src.replace("deny(", "allow(");
+        if name == "feature" {
+            assert_eq!(check(&allowed), None);
+        } else {
+            // Allowing the lint leaves the independent feature gate in force.
+            assert!(check(&allowed).is_some_and(|(_, msg)| msg.contains("E0658")));
+            assert_eq!(check(&format!("#![feature({name})]\n{allowed}")), None);
+        }
+    }
     let error = |line| Some((line, "crate-level attribute should be an inner attribute: add an exclamation mark: `#![crate_name]`".to_string()));
     assert_eq!(check("#![deny(unused)]\n#[crate_name = \"example\"]\nfn main() {}"), error(2));
     assert_eq!(check("#[deny(unused_attributes)]\n#[crate_name = \"example\"]\nfn main() {}"), error(2));
@@ -8352,7 +8364,7 @@ where
     let library = zustc::session::CrateSpec {
         name: "borrowed_keys".into(), root: source.clone(), display: "lib.rs".into(), lib: true,
         edition: None, exe: None, deps: vec![], aliases: vec![], features: vec![], cfgs: vec![],
-        env: vec![], native_archives: vec![], proc_macro: None, proc_macro_key: None, shared: false, cap_lints: false, test: false,
+        env: vec![], native_archives: vec![], proc_macro: None, proc_macro_key: None, derive_helpers: vec![], shared: false, cap_lints: false, test: false,
     };
     let check = |text: &str| {
         std::fs::write(&source, text).unwrap();
@@ -8434,7 +8446,7 @@ fn std_function_and_macro_reexports_in_check_and_build() {
     let source = dir.join("main.rs");
     let crates = [zustc::session::CrateSpec {
         name: "app".into(), root: source.clone(), display: "main.rs".into(), lib: false, edition: None, exe: Some("app".into()),
-        deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], native_archives: vec![], proc_macro: None, proc_macro_key: None, shared: false, cap_lints: false, test: false,
+        deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], native_archives: vec![], proc_macro: None, proc_macro_key: None, derive_helpers: vec![], shared: false, cap_lints: false, test: false,
     }];
     for (path, name, conflict) in [
         ("std::fmt::write", "write", false),
@@ -8465,7 +8477,7 @@ fn dependency_crate_import_can_shadow_the_std_crate() {
     std::fs::create_dir_all(&dir).unwrap();
     let spec = |name: &str, lib| zustc::session::CrateSpec {
         name: name.into(), root: dir.join(format!("{name}.rs")), display: format!("{name}.rs"), lib, edition: None,
-        exe: None, deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], native_archives: vec![], proc_macro: None, proc_macro_key: None, shared: false, cap_lints: false, test: false,
+        exe: None, deps: vec![], aliases: vec![], features: vec![], cfgs: vec![], env: vec![], native_archives: vec![], proc_macro: None, proc_macro_key: None, derive_helpers: vec![], shared: false, cap_lints: false, test: false,
     };
     let helper = spec("helper", true);
     std::fs::write(&helper.root, "pub fn write() {} pub mod platform { pub fn write() {} } pub use crate::platform as api;").unwrap();
@@ -12720,5 +12732,91 @@ fn scoped_threads_keep_borrows_until_scope_exit() {
         let src = format!("fn main() {{ {body} }}");
         let diagnostics = Session::new(Options::default()).check(&src);
         assert!(diagnostics.iter().any(|d| d.msg.contains(message)), "{src}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn allocation_lint_uses_its_own_scope_and_method_mutability() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let source = r#"
+struct S(i32);
+impl S {
+    fn get(&self) -> i32 { self.0 }
+    fn change(&mut self) -> i32 { self.0 }
+}
+#[deny(unused)]
+#[allow(unused_variables)]
+fn main() { let _ = Box::new(S(1)).change(); }
+"#;
+    for (method, borrow) in [("change", "&mut"), ("get", "&")] {
+        let src = source.replace(".change()", &format!(".{method}()"));
+        let diagnostics = session.check(&src);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(&format!("unnecessary allocation, use `{borrow}` instead"))), "{diagnostics:?}");
+        for lint in ["unused_allocation", "unused"] {
+            let errors = session.check(&src.replace("allow(unused_variables)", &format!("allow({lint})")));
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+    let array = "#![deny(warnings)]\n#![allow(unused_variables)]\nfn main() { let _ = Box::new([1, 2]).len(); }";
+    assert!(session.check(array).iter().any(|d| d.msg.contains("unnecessary allocation")));
+}
+
+#[test]
+fn never_const_reports_initializer_failure() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (name, text) in [("todo", "not yet implemented"), ("panic", "explicit panic"), ("unimplemented", "not implemented")] {
+        let src = format!("const C: ! = {name}!();\nfn main() {{ let _x = C; }}");
+        let errors = session.check(&src);
+        assert!(errors.iter().any(|d| d.msg.contains(&format!("evaluation panicked: {text}"))), "{errors:?}");
+    }
+}
+
+#[test]
+fn stricter_impl_negative_cases() {
+    for src in [
+        "trait Tr<'a> { fn f(); } impl<'a, T> Tr<'a> for Vec<T> { fn f() where Self: 'a {} }",
+        "trait Any {} trait Tr { fn f<T: Any>(); } impl Tr for () { fn f<T: Any + 'static>() {} }",
+    ] {
+        let errors = Session::new(Options { jobs: 1, ..Options::default() }).check(&format!("{src}\nfn main() {{}}"));
+        assert!(errors.iter().any(|d| d.msg.contains("stricter requirements")), "{errors:?}");
+    }
+}
+
+#[test]
+fn callable_blanket_impl_obligations() {
+    let cases = [
+        (r#"
+trait A: Clone + Send { fn a(self) -> u8 { 1 } }
+impl<F: FnOnce() -> u8 + Send + 'static> A for F {}
+fn main() { let f = || 3u8; println!("{}", f.a()); }
+"#, "F: Clone", "FnOnce()", "Clone + FnOnce()"),
+        (r#"
+use std::future::Future;
+use std::pin::Pin;
+trait Tr { fn f(self) -> Pin<Box<dyn Future<Output = u8> + Send>>; }
+impl<F: FnOnce() -> u8 + 'static> Tr for F {
+    fn f(self) -> Pin<Box<dyn Future<Output = u8> + Send>> { Box::pin(async move { self() }) }
+}
+fn main() { let g = || 1u8; let _ = g.f(); }
+"#, "future cannot be sent", "FnOnce()", "Send + FnOnce()"),
+        (r#"
+trait Handler<T, S> { fn call(self, state: S) -> u32; }
+impl<F, S> Handler<((),), S> for F where F: FnOnce() -> u32 + Clone + Send + 'static {
+    fn call(self, _state: S) -> u32 { self() }
+}
+fn get<H: Handler<T, ()>, T>(h: H) -> u32 { h.call(()) }
+fn main() {
+    let m = std::sync::Mutex::new(1u32);
+    let r = &m;
+    println!("{}", get(move || *r.lock().unwrap()));
+}
+"#, "does not live long enough", " + 'static", ""),
+    ];
+    for (src, msg, from, to) in cases {
+        let mut session = Session::new(Options { edition: 2024, jobs: 1, ..Options::default() });
+        let errors = session.check(src);
+        assert!(errors.iter().any(|d| d.msg.contains(msg)), "{errors:?}");
+        let ok = session.check(&src.replace(from, to));
+        assert!(ok.is_empty(), "{ok:?}");
     }
 }
