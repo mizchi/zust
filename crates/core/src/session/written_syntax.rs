@@ -412,7 +412,26 @@ pub(super) fn check(src: &str, edition: u16) -> Option<String> {
                 return error("the `main` function cannot be declared in an `extern` block");
             }
             if bodies.is_empty() && (prev == "extern" || before == "extern" && prev != "\"Rust\"") {
-                return error("`main` function has wrong type (E0580)");
+                // An explicitly exported symbol is an ordinary native function
+                // (see summarize_fn), even when it provides the C entry point.
+                let mut start = k - if prev == "extern" { 1 } else { 2 };
+                while start > 0 && matches!(word(start - 1), "unsafe" | "pub") { start -= 1; }
+                let mut exported = false;
+                if start > 0 && word(start - 1) == "]" {
+                    let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
+                    for j in (1..start).rev() {
+                        if word(j) != "[" || ends[j] != start.saturating_sub(1) || word(j - 1) != "#" { continue; }
+                        if word(j + 1) == "no_mangle" || word(j + 1) == "unsafe" && word(j + 3) == "no_mangle" {
+                            exported = true;
+                            break;
+                        }
+                        start = j - 1;
+                        if start == 0 || word(start - 1) != "]" { break; }
+                    }
+                }
+                if !exported {
+                    return error("`main` function has wrong type (E0580)");
+                }
             }
         }
         if name == "type" && matches!(bodies.last(), Some(&"extern" | &"foreign")) {
