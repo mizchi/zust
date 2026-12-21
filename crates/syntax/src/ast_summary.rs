@@ -184,6 +184,12 @@ pub fn const_int(e: &Expr) -> R<i64> {
             crate::parse::Stmt::Expr(x, false) => const_int(x),
             _ => err("only integer literals are supported as discriminants"),
         },
+        // (an array literal's length: a macro's count of its repetitions, bindgen's `[(Self, u64); [$($minor,)*].len()]`)
+        Expr::MethodCall(x, m, g, args, _) if m == "len" && g.is_empty() && args.is_empty() => match &**x {
+            Expr::Array(items) => Ok(items.len() as i64),
+            Expr::Repeat(_, n) => const_int(n),
+            _ => err("only integer literals are supported as discriminants"),
+        },
         Expr::Binary(op, a, b, _) => {
             let (a, b) = (const_int(a)?, const_int(b)?);
             Ok(match op.as_str() {

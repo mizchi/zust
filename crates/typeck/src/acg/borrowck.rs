@@ -243,8 +243,9 @@ pub struct Bk {
     shadow_ok: std::cell::RefCell<Vec<bool>>,
     /// Loans that are live for a call but do not reach its result, by call address.
     pub call_result_excluded_loans: HashMap<usize, Vec<u32>>,
-    /// Returned pinned calls use the sources produced by call lowering, including an empty result.
-    pub(crate) returned_pin_calls: HashMap<usize, Vec<Src>>,
+    /// Returned calls of a pinned receiver's method, or of a reference receiver's whose result names no region, use
+    /// the sources produced by call lowering, including an empty result.
+    pub(crate) returned_calls: HashMap<usize, Vec<Src>>,
     /// Closure captures evaluated by Result::map_err, which can flow only into Err.
     pub result_error_captures: HashMap<usize, Vec<u32>>,
     /// Confined callback loans of a standard FilterMap value, by the call that constructed it.
@@ -1167,6 +1168,52 @@ pub(super) fn holds_no_closure(prog: &Program, mut ty: Ty) -> bool {
         let Some(next) = pending.pop() else { return true };
         ty = next;
     }
+}
+
+/// Whether a value of type t owns all it holds, with no loan in it: numbers, boxes (of a trait object whose region is
+/// the box's default `'static`, `Box<dyn Error + Send + Sync>`), arrays, the prelude's owning collections, `Option`
+/// and `Result`, tuples of such types, and structs of the program with no type or lifetime parameter. Not a
+/// reference, a pointer, a type parameter, a closure, nor a struct with parameters (an iterator adapter)
+pub(super) fn owns_no_loan(prog: &Program, ty: Ty) -> bool {
+    let mut pending = vec![ty];
+    let mut seen = crate::fxhash::FxSet::default();
+    while let Some(ty) = pending.pop() {
+        match ty {
+            Ty::Box(inner) => match *inner {
+                Ty::Dyn(n) => {
+                    if n.contains('\'') && !static_dyn_text(n) {
+                        return false;
+                    }
+                }
+                inner => pending.push(inner),
+            },
+            Ty::Slice(inner) | Ty::Array(inner, _) => pending.push(*inner),
+            Ty::Struct(sid) if !prog.is_placeholder(sid) => {
+                if !seen.insert(sid) {
+                    continue;
+                }
+                let base = prog.base_of(sid);
+                if prog.closure_of_struct.contains_key(&base) {
+                    return false;
+                }
+                let st = &prog.structs[sid as usize];
+                let bs = &prog.structs[base as usize];
+                let prelude = prog.struct_item.get(base as usize).is_some_and(|&i| i >= prog.prelude_from);
+                let name = bs.name.strip_prefix("__p_").unwrap_or(&bs.name);
+                if crate::program::is_tuple_name(name)
+                    || prelude && matches!(name, "Vec" | "VecDeque" | "Option" | "Result" | "String" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet")
+                {
+                    pending.extend(st.args.iter().copied());
+                } else if prelude || !bs.generics.is_empty() || prog.adt_regions.get(&base).is_some_and(|r| !r.lts.is_empty()) {
+                    return false;
+                }
+            }
+            Ty::Str | Ty::Bool | Ty::Char | Ty::Unit | Ty::F32 | Ty::F64 => {}
+            ty if ty.is_int() => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Whether a trait object's text says it holds no reference: its principal trait is `Any` (`'static` by its
@@ -4604,6 +4651,30 @@ impl Cx<'_> {
         }
     }
 
+    /// t holds u values, through references too (ty_holds, which does not follow them): a reference to a place that
+    /// holds them, `Pin<&mut State>` of `State { error: Option<E> }`
+    fn ty_reaches(&self, t: Ty, u: Ty, depth: u32) -> bool {
+        if t == u {
+            return true;
+        }
+        if depth > 6 {
+            return false;
+        }
+        match t {
+            Ty::Ref(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => self.ty_reaches(*i, u, depth + 1),
+            Ty::Struct(sid) => {
+                let st = &self.prog.structs[sid as usize];
+                if st.args.iter().any(|&a| self.ty_reaches(a, u, depth + 1)) {
+                    return true;
+                }
+                let base = self.prog.base_of(sid);
+                let prelude = self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from);
+                !prelude && (st.fields.iter().any(|f| self.ty_reaches(f.1, u, depth + 1)) || st.variants.iter().any(|v| v.fields.iter().any(|f| self.ty_reaches(f.1, u, depth + 1))))
+            }
+            _ => false,
+        }
+    }
+
     /// `f().0`, `x.borrow().1`, `v.clone()[0]`: a place in a temporary a call makes, through fields, indexes and derefs
     /// of what the temporary owns (a `Box`, a guard's or an `Rc`'s `Deref`, which borrow it), not through a reference
     /// it holds (`v.iter().next().unwrap().0` is a place of `v`'s): the temporary's expression
@@ -8032,7 +8103,7 @@ impl Cx<'_> {
                 }
             }
             Expr::MethodCall(recv, name, _, args, _) => {
-                if let Some(sources) = self.bk.returned_pin_calls.get(&(e as *const Expr as usize)) {
+                if let Some(sources) = self.bk.returned_calls.get(&(e as *const Expr as usize)) {
                     out.extend_from_slice(sources);
                     return;
                 }
@@ -8307,7 +8378,10 @@ impl Cx<'_> {
                         t.and_then(|t| self.place_ty(t, &lo.place.proj)).is_some_and(|t| match kind {
                             // (not a loan of what the reference may point at, `n` of `s = &n` with n: Node and
                             // Node holding a `&Node` itself: the copy still borrows n)
-                            BorrowedContents::Dereference => self.ty_holds(t, u, 0) && !matches!(u, Ty::Ref(_, p) if *p == t),
+                            // (or one of a place that reaches U values through references, a reborrow of a pin's
+                            // pointee: `error.take()` of tower's projection `error: &mut Option<BoxError>`, made from
+                            // `state.as_mut().project()` with `state: Pin<&mut State>`, holds what state holds)
+                            BorrowedContents::Dereference => (self.ty_holds(t, u, 0) || self.ty_reaches(t, u, 0)) && !matches!(u, Ty::Ref(_, p) if *p == t),
                             BorrowedContents::Pin => lo.mutable && t == u,
                         })
                     }).collect();

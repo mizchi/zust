@@ -15852,6 +15852,36 @@ impl<T, const N: usize> From<[T; N]> for Arc<[T]> {
     }
 }
 
+// (std's `impl<T: ?Sized> From<Box<T>> for Rc<T>` and Arc's, `Arc<dyn Error + Send + Sync>` from a boxed error: the
+// value's bytes moved into a box with the counts, keeping a trait object's vtable or a slice's length, and the Box's
+// allocation freed without dropping the value. An empty value's Box holds no allocation: a `Box<str>` of "" points
+// nowhere)
+fn __rc_from_box<T: ?Sized>(b: Box<T>) -> *mut T {
+    let raw = Box::into_raw(b);
+    let n = unsafe { core::mem::size_of_val(&*raw) };
+    let a = unsafe { core::mem::align_of_val(&*raw) };
+    let d = __rc_new_box(n, a);
+    unsafe {
+        core::ptr::copy_nonoverlapping(raw as *const u8, d, n);
+        if n != 0 {
+            __exr_free(raw as *mut u8);
+        }
+    }
+    raw.with_addr(d as usize)
+}
+
+impl<T: ?Sized> From<Box<T>> for Rc<T> {
+    fn from(b: Box<T>) -> Rc<T> {
+        Rc { p: __rc_from_box(b) }
+    }
+}
+
+impl<T: ?Sized> From<Box<T>> for Arc<T> {
+    fn from(b: Box<T>) -> Arc<T> {
+        Arc { p: __rc_from_box(b) }
+    }
+}
+
 impl<T> __FromIter for Rc<[T]> {
     fn __from_iter<I: Iterator>(it: I) -> Rc<[T]> {
         let values = <Vec<T> as __FromIter>::__from_iter(it);
@@ -21481,6 +21511,9 @@ trait __WrapSat {
     fn __w_add(self, o: Self) -> Self;
     fn __w_sub(self, o: Self) -> Self;
     fn __w_mul(self, o: Self) -> Self;
+    // (`/` and `%`: by zero a panic, `MIN / -1` wrapping, as std's)
+    fn __w_div(self, o: Self) -> Self;
+    fn __w_rem(self, o: Self) -> Self;
     fn __s_add(self, o: Self) -> Self;
     fn __s_sub(self, o: Self) -> Self;
     fn __s_mul(self, o: Self) -> Self;
@@ -21498,6 +21531,8 @@ impl __WrapSat for u8 {
     fn __w_add(self, o: u8) -> u8 { self.wrapping_add(o) }
     fn __w_sub(self, o: u8) -> u8 { self.wrapping_sub(o) }
     fn __w_mul(self, o: u8) -> u8 { self.wrapping_mul(o) }
+    fn __w_div(self, o: u8) -> u8 { self.wrapping_div(o) }
+    fn __w_rem(self, o: u8) -> u8 { self.wrapping_rem(o) }
     fn __s_add(self, o: u8) -> u8 { self.saturating_add(o) }
     fn __s_sub(self, o: u8) -> u8 { self.saturating_sub(o) }
     fn __s_mul(self, o: u8) -> u8 { self.saturating_mul(o) }
@@ -21510,6 +21545,8 @@ impl __WrapSat for u16 {
     fn __w_add(self, o: u16) -> u16 { self.wrapping_add(o) }
     fn __w_sub(self, o: u16) -> u16 { self.wrapping_sub(o) }
     fn __w_mul(self, o: u16) -> u16 { self.wrapping_mul(o) }
+    fn __w_div(self, o: u16) -> u16 { self.wrapping_div(o) }
+    fn __w_rem(self, o: u16) -> u16 { self.wrapping_rem(o) }
     fn __s_add(self, o: u16) -> u16 { self.saturating_add(o) }
     fn __s_sub(self, o: u16) -> u16 { self.saturating_sub(o) }
     fn __s_mul(self, o: u16) -> u16 { self.saturating_mul(o) }
@@ -21522,6 +21559,8 @@ impl __WrapSat for u32 {
     fn __w_add(self, o: u32) -> u32 { self.wrapping_add(o) }
     fn __w_sub(self, o: u32) -> u32 { self.wrapping_sub(o) }
     fn __w_mul(self, o: u32) -> u32 { self.wrapping_mul(o) }
+    fn __w_div(self, o: u32) -> u32 { self.wrapping_div(o) }
+    fn __w_rem(self, o: u32) -> u32 { self.wrapping_rem(o) }
     fn __s_add(self, o: u32) -> u32 { self.saturating_add(o) }
     fn __s_sub(self, o: u32) -> u32 { self.saturating_sub(o) }
     fn __s_mul(self, o: u32) -> u32 { self.saturating_mul(o) }
@@ -21534,6 +21573,8 @@ impl __WrapSat for u64 {
     fn __w_add(self, o: u64) -> u64 { self.wrapping_add(o) }
     fn __w_sub(self, o: u64) -> u64 { self.wrapping_sub(o) }
     fn __w_mul(self, o: u64) -> u64 { self.wrapping_mul(o) }
+    fn __w_div(self, o: u64) -> u64 { self.wrapping_div(o) }
+    fn __w_rem(self, o: u64) -> u64 { self.wrapping_rem(o) }
     fn __s_add(self, o: u64) -> u64 { self.saturating_add(o) }
     fn __s_sub(self, o: u64) -> u64 { self.saturating_sub(o) }
     fn __s_mul(self, o: u64) -> u64 { self.saturating_mul(o) }
@@ -21546,6 +21587,8 @@ impl __WrapSat for u128 {
     fn __w_add(self, o: u128) -> u128 { self.wrapping_add(o) }
     fn __w_sub(self, o: u128) -> u128 { self.wrapping_sub(o) }
     fn __w_mul(self, o: u128) -> u128 { self.wrapping_mul(o) }
+    fn __w_div(self, o: u128) -> u128 { self.wrapping_div(o) }
+    fn __w_rem(self, o: u128) -> u128 { self.wrapping_rem(o) }
     fn __s_add(self, o: u128) -> u128 { self.saturating_add(o) }
     fn __s_sub(self, o: u128) -> u128 { self.saturating_sub(o) }
     fn __s_mul(self, o: u128) -> u128 { self.saturating_mul(o) }
@@ -21558,6 +21601,8 @@ impl __WrapSat for usize {
     fn __w_add(self, o: usize) -> usize { self.wrapping_add(o) }
     fn __w_sub(self, o: usize) -> usize { self.wrapping_sub(o) }
     fn __w_mul(self, o: usize) -> usize { self.wrapping_mul(o) }
+    fn __w_div(self, o: usize) -> usize { self.wrapping_div(o) }
+    fn __w_rem(self, o: usize) -> usize { self.wrapping_rem(o) }
     fn __s_add(self, o: usize) -> usize { self.saturating_add(o) }
     fn __s_sub(self, o: usize) -> usize { self.saturating_sub(o) }
     fn __s_mul(self, o: usize) -> usize { self.saturating_mul(o) }
@@ -21570,6 +21615,8 @@ impl __WrapSat for i8 {
     fn __w_add(self, o: i8) -> i8 { self.wrapping_add(o) }
     fn __w_sub(self, o: i8) -> i8 { self.wrapping_sub(o) }
     fn __w_mul(self, o: i8) -> i8 { self.wrapping_mul(o) }
+    fn __w_div(self, o: i8) -> i8 { self.wrapping_div(o) }
+    fn __w_rem(self, o: i8) -> i8 { self.wrapping_rem(o) }
     fn __s_add(self, o: i8) -> i8 { self.saturating_add(o) }
     fn __s_sub(self, o: i8) -> i8 { self.saturating_sub(o) }
     fn __s_mul(self, o: i8) -> i8 { self.saturating_mul(o) }
@@ -21582,6 +21629,8 @@ impl __WrapSat for i16 {
     fn __w_add(self, o: i16) -> i16 { self.wrapping_add(o) }
     fn __w_sub(self, o: i16) -> i16 { self.wrapping_sub(o) }
     fn __w_mul(self, o: i16) -> i16 { self.wrapping_mul(o) }
+    fn __w_div(self, o: i16) -> i16 { self.wrapping_div(o) }
+    fn __w_rem(self, o: i16) -> i16 { self.wrapping_rem(o) }
     fn __s_add(self, o: i16) -> i16 { self.saturating_add(o) }
     fn __s_sub(self, o: i16) -> i16 { self.saturating_sub(o) }
     fn __s_mul(self, o: i16) -> i16 { self.saturating_mul(o) }
@@ -21594,6 +21643,8 @@ impl __WrapSat for i32 {
     fn __w_add(self, o: i32) -> i32 { self.wrapping_add(o) }
     fn __w_sub(self, o: i32) -> i32 { self.wrapping_sub(o) }
     fn __w_mul(self, o: i32) -> i32 { self.wrapping_mul(o) }
+    fn __w_div(self, o: i32) -> i32 { self.wrapping_div(o) }
+    fn __w_rem(self, o: i32) -> i32 { self.wrapping_rem(o) }
     fn __s_add(self, o: i32) -> i32 { self.saturating_add(o) }
     fn __s_sub(self, o: i32) -> i32 { self.saturating_sub(o) }
     fn __s_mul(self, o: i32) -> i32 { self.saturating_mul(o) }
@@ -21606,6 +21657,8 @@ impl __WrapSat for i64 {
     fn __w_add(self, o: i64) -> i64 { self.wrapping_add(o) }
     fn __w_sub(self, o: i64) -> i64 { self.wrapping_sub(o) }
     fn __w_mul(self, o: i64) -> i64 { self.wrapping_mul(o) }
+    fn __w_div(self, o: i64) -> i64 { self.wrapping_div(o) }
+    fn __w_rem(self, o: i64) -> i64 { self.wrapping_rem(o) }
     fn __s_add(self, o: i64) -> i64 { self.saturating_add(o) }
     fn __s_sub(self, o: i64) -> i64 { self.saturating_sub(o) }
     fn __s_mul(self, o: i64) -> i64 { self.saturating_mul(o) }
@@ -21618,6 +21671,8 @@ impl __WrapSat for i128 {
     fn __w_add(self, o: i128) -> i128 { self.wrapping_add(o) }
     fn __w_sub(self, o: i128) -> i128 { self.wrapping_sub(o) }
     fn __w_mul(self, o: i128) -> i128 { self.wrapping_mul(o) }
+    fn __w_div(self, o: i128) -> i128 { self.wrapping_div(o) }
+    fn __w_rem(self, o: i128) -> i128 { self.wrapping_rem(o) }
     fn __s_add(self, o: i128) -> i128 { self.saturating_add(o) }
     fn __s_sub(self, o: i128) -> i128 { self.saturating_sub(o) }
     fn __s_mul(self, o: i128) -> i128 { self.saturating_mul(o) }
@@ -21630,6 +21685,8 @@ impl __WrapSat for isize {
     fn __w_add(self, o: isize) -> isize { self.wrapping_add(o) }
     fn __w_sub(self, o: isize) -> isize { self.wrapping_sub(o) }
     fn __w_mul(self, o: isize) -> isize { self.wrapping_mul(o) }
+    fn __w_div(self, o: isize) -> isize { self.wrapping_div(o) }
+    fn __w_rem(self, o: isize) -> isize { self.wrapping_rem(o) }
     fn __s_add(self, o: isize) -> isize { self.saturating_add(o) }
     fn __s_sub(self, o: isize) -> isize { self.saturating_sub(o) }
     fn __s_mul(self, o: isize) -> isize { self.saturating_mul(o) }
@@ -21775,6 +21832,33 @@ impl<T: __WrapSat + Copy> MulAssign for Wrapping<T> {
 }
 impl<T: __WrapSat + Copy> MulAssign<T> for Wrapping<T> {
     fn mul_assign(&mut self, o: T) { self.0 = self.0.__w_mul(o); }
+}
+// (`/` / `%` and the assigning operators std has for Wrapping: cexpr's `Int(a / b)` of `Wrapping<i64>`)
+impl<T: __WrapSat + Copy> Div for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn div(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_div(o.0)) }
+}
+impl<T: __WrapSat + Copy> Rem for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn rem(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_rem(o.0)) }
+}
+impl<T: __WrapSat + Copy> DivAssign for Wrapping<T> {
+    fn div_assign(&mut self, o: Wrapping<T>) { self.0 = self.0.__w_div(o.0); }
+}
+impl<T: __WrapSat + Copy> RemAssign for Wrapping<T> {
+    fn rem_assign(&mut self, o: Wrapping<T>) { self.0 = self.0.__w_rem(o.0); }
+}
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAndAssign for Wrapping<T> {
+    fn bitand_assign(&mut self, o: Wrapping<T>) { self.0 = self.0 & o.0; }
+}
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOrAssign for Wrapping<T> {
+    fn bitor_assign(&mut self, o: Wrapping<T>) { self.0 = self.0 | o.0; }
+}
+impl<T: __WrapSat + Copy> ShlAssign<usize> for Wrapping<T> {
+    fn shl_assign(&mut self, n: usize) { self.0 = self.0.__w_shl(n as u32); }
+}
+impl<T: __WrapSat + Copy> ShrAssign<usize> for Wrapping<T> {
+    fn shr_assign(&mut self, n: usize) { self.0 = self.0.__w_shr(n as u32); }
 }
 impl<T: __WrapSat + Copy> Add for Saturating<T> {
     type Output = Saturating<T>;

@@ -3969,7 +3969,7 @@ impl Cx<'_> {
             let (params, ret) = match subject {
                 Ty::Fn(actual) if actual.implements_call_traits() => (actual.params.as_slice(), actual.ret),
                 Ty::Fn(_) => return Ans::No,
-                Ty::Struct(id) if pred.tr == "FnOnce" && self.p.is_closure(self.p.base_of(id)) => {
+                Ty::Struct(id) if self.p.is_closure(self.p.base_of(id)) && self.closure_has_call_trait(id, &pred.tr) => {
                     let Some((params, ret)) = self.p.callable_sig(subject) else { return Ans::Overflow };
                     inferred = params;
                     (inferred.as_slice(), ret)
@@ -3979,8 +3979,15 @@ impl Cx<'_> {
             if formal.params.len() != params.len() {
                 return Ans::No;
             }
-            // Types with borrowed inputs may need a higher-ranked signature comparison.
-            if params.iter().any(|&ty| !self.p.types_without_lifetimes(ty, 0) && !self.layout_boxed_error(ty)) {
+            // Types with borrowed inputs may need a higher-ranked signature comparison. Not where each input is a
+            // parameter of the impl not yet known, `impl<I, O, F: FnMut(I) -> O> Parser<I, O> for F` of a closure
+            // `|i: &[u8]| ..`: any signature instantiates it (cexpr's `numeric(|i| self.literal(i))` through nom)
+            let open_inputs = {
+                let mut seen = Vec::new();
+                formal.params.iter().all(|&ty| matches!(ty, Ty::Param(g)
+                    if sol.get(g as usize).is_some_and(Option::is_none) && !seen.contains(&g) && { seen.push(g); true }))
+            };
+            if !open_inputs && params.iter().any(|&ty| !self.p.types_without_lifetimes(ty, 0) && !self.layout_boxed_error(ty)) {
                 return Ans::Overflow;
             }
             return self.infer_builtin_types(
@@ -4042,6 +4049,26 @@ impl Cx<'_> {
         }) && pred.raw.split('\'').skip(1).all(|part| {
             part.strip_prefix('_').is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
         })
+    }
+
+    /// Whether a closure's type is known to implement the call trait from its captures alone (inference does not
+    /// lower its body): FnOnce always; FnMut when each capture it holds by value is Copy, so that none is consumed;
+    /// Fn when, besides, none is assigned or borrowed mutably
+    fn closure_has_call_trait(&self, sid: u32, tr: &str) -> bool {
+        if tr == "FnOnce" {
+            return true;
+        }
+        let Some(closure) = self.p.closure_of_struct.get(&self.p.base_of(sid)) else { return false };
+        let Some(def) = self.p.closures.get(closure) else { return false };
+        let fields = &self.p.structs[sid as usize].fields;
+        let copies = def.moved.len() == def.captures.len() && def.moved.iter().enumerate().all(|(i, &moved)| {
+            !moved || fields.get(i).is_some_and(|field| self.p.evaluate(field.1, "Copy") == crate::program::Certainty::Yes)
+        });
+        match tr {
+            "FnMut" => copies,
+            "Fn" => copies && def.mutated.iter().all(|&mutated| !mutated),
+            _ => false,
+        }
     }
 
     fn infer_builtin_types(&self, mut pairs: impl Iterator<Item = (Ty, Ty)> + Clone, sol: &mut [Option<Ty>]) -> Ans {

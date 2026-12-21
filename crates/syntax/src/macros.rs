@@ -2210,6 +2210,9 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
                         arms.push(n);
                     }
                 } else {
+                    // (and one nested in it, `Err(Err::Error(e)) => { let err = $err.or(e); .. }` (nom's
+                    // `alt_trait_inner!`, whose caller passes its own arm's `e` for `$err`))
+                    nested_arm_names(inner, arms);
                     body_lets(inner, out, arms, kept, functions);
                 }
             }
@@ -2217,6 +2220,24 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
             _ => {}
         }
         i += 1;
+    }
+}
+
+/// The names an arm's pattern binds alone in a tuple struct's parentheses below its top, `Err::Error(e)` of
+/// `Err(Err::Error(e))`: the arm's own, as a top one
+fn nested_arm_names(pattern: &[Pt], arms: &mut Vec<String>) {
+    for (k, t) in pattern.iter().enumerate() {
+        let Pt::Group(Delimiter::Parenthesis, inner, _) = t else { continue };
+        let names: Vec<&Pt> = inner.iter().filter(|t| !matches!(t, Pt::Tok(TokenTree::Ident(k)) if k == "ref" || k == "mut")).collect();
+        match names[..] {
+            [Pt::Tok(TokenTree::Ident(n))] if k > 0 && matches!(&pattern[k - 1], Pt::Tok(TokenTree::Ident(_))) => {
+                let n = n.to_string();
+                if !matches!(n.as_str(), "_" | "true" | "false" | "self" | "super" | "crate") && n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && !arms.contains(&n) {
+                    arms.push(n);
+                }
+            }
+            _ => nested_arm_names(inner, arms),
+        }
     }
 }
 

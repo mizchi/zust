@@ -1482,6 +1482,11 @@ pub struct Program {
     /// The crate of each item, for resolving blanket and unit impls in dependency bodies.
     /// Uses dependency indices, u32::MAX - 1 for the current crate and u32::MAX for the prelude.
     pub item_crate: Vec<u32>,
+    /// The crate of each item as item_crate gives it, and the dependency crates each dependency crate sees (itself and
+    /// its transitive dependencies, by dep_ranges' index), for the blanket methods a dependency's body can call: made
+    /// wherever a program with dependencies has blanket impls (item_crate only where two traits give one name)
+    pub blanket_item_crate: Vec<u32>,
+    pub dep_visible: Vec<Vec<u32>>,
     /// A blanket impl's trait → the bounds of its self type's parameter, its where clauses' too
     /// (`impl<T: ?Sized> FutureExt for T where T: Future`: ?Sized, Future)
     pub blanket_bounds: FxMap<String, Vec<Vec<String>>>,
@@ -3581,6 +3586,7 @@ impl Program {
     pub fn scope_guard(&self, body: u32) -> Option<ScopeGuard> {
         if self.hoisted_traits.is_empty()
             && (self.blanket_all.is_empty() || (self.trait_scopes.is_empty() && self.item_crate.is_empty()))
+            && self.blanket_item_crate.is_empty()
             && self.own_src.is_empty()
             && self.field_priv.as_deref().is_none_or(|privacy| privacy.methods.is_empty() && privacy.fields.is_empty())
             && self.tuple_field_priv.is_none()
@@ -3628,6 +3634,29 @@ impl Program {
     /// The blanket impl's method of this name: where traits of two modules each give one, the one whose trait is in
     /// scope at the item being compiled (set_scope_item), else the first
     pub fn blanket_method(&self, name: &str) -> Option<u32> {
+        let found = self.blanket_method_any(name)?;
+        if !self.blanket_crate_hidden(found) {
+            return Some(found);
+        }
+        // (a trait of a crate the calling item's crate does not see: not in scope there, nor is its method, tower's
+        // `self.inner.get_mut().call(request)` beside tonic's `impl<T: Service<..>, ..> GrpcService<ReqBody> for T`)
+        self.blanket_all.get(name).into_iter().flatten().copied().find(|&id| !self.blanket_crate_hidden(id))
+    }
+
+    /// Whether the blanket method id is of a crate that the crate of the item being compiled does not depend on (a
+    /// dependency's body seen from the root crate's, which sees every crate)
+    fn blanket_crate_hidden(&self, id: u32) -> bool {
+        if self.blanket_item_crate.is_empty() {
+            return false;
+        }
+        let Some(ii) = SCOPE_ITEM.with(|c| c.get()) else { return false };
+        let crate_of = |item: u32| self.blanket_item_crate.get(item as usize).copied();
+        let Some(caller) = crate_of(ii).filter(|&c| c < u32::MAX - 1) else { return false };
+        let Some(owner) = self.item_of.get(id as usize).copied().flatten().and_then(crate_of) else { return false };
+        owner != u32::MAX && (owner == u32::MAX - 1 || self.dep_visible.get(caller as usize).is_some_and(|seen| !seen.contains(&owner)))
+    }
+
+    fn blanket_method_any(&self, name: &str) -> Option<u32> {
         let first = self.blanket.get(name).copied()?;
         if self.blanket_all.is_empty() {
             return Some(first);
@@ -4405,6 +4434,8 @@ impl Program {
             blanket: FxMap::default(),
             blanket_all: FxMap::default(),
             item_crate: vec![],
+            blanket_item_crate: vec![],
+            dep_visible: vec![],
             blanket_bounds: FxMap::default(),
             blanket_selfs: Default::default(),
             blanket_traits: Default::default(),

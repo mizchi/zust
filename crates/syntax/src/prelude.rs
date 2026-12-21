@@ -3849,7 +3849,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // program may never name)
     // (Wrapping / Saturating arithmetic: their impls' trait and the integers' methods they call)
     if need.contains("Wrapping") || need.contains("Saturating") {
-        need.extend(["__WrapSat", "__w_add", "__w_sub", "__w_mul", "__s_add", "__s_sub", "__s_mul", "wrapping_add", "wrapping_sub", "wrapping_mul", "saturating_add", "saturating_sub", "saturating_mul"]);
+        need.extend(["__WrapSat", "__w_add", "__w_sub", "__w_mul", "__w_div", "__w_rem", "wrapping_div", "wrapping_rem", "__s_add", "__s_sub", "__s_mul", "wrapping_add", "wrapping_sub", "wrapping_mul", "saturating_add", "saturating_sub", "saturating_mul"]);
     }
     if sc.has("RangeBounds") {
         need.extend(["Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
@@ -5479,6 +5479,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         op_impls.push("From");
         need.insert("__arc_from_value");
     }
+    // (std's `From<Box<T>>` of an Rc / Arc, a trait object's too: for a program that names Box beside them with a
+    // conversion, tonic's `Some(err.into())` of a `Box<dyn Error + Send + Sync>` for an `Arc<dyn Error + Send + Sync>`)
+    if (need.contains("Rc") || need.contains("Arc")) && need.contains("Box")
+        && ["From", "Into", "from", "into"].iter().any(|name| need.contains(name))
+    {
+        op_impls.push("From");
+        need.insert("__rc_from_boxed");
+    }
     // (only where the program writes an Rc / Arc of a str or a slice, the targets of these impls: `Rc<RefCell<T>>`
     // beside a `String::from` takes none of them)
     if (need.contains("Rc") || need.contains("Arc"))
@@ -5877,8 +5885,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if !wrap_bits && need.contains("Wrapping") {
             wrap_bits = true;
             changed = true;
-            op_impls.extend(["BitAnd", "BitOr", "Not"]);
-            need.extend(["bitand", "bitor", "not"]);
+            op_impls.extend(["BitAnd", "BitOr", "Not", "Div", "Rem", "DivAssign", "RemAssign", "BitAndAssign", "BitOrAssign", "ShlAssign", "ShrAssign"]);
+            need.extend(["bitand", "bitor", "not", "div", "rem", "div_assign", "rem_assign", "bitand_assign", "bitor_assign", "shl_assign", "shr_assign"]);
         }
         if !wrap_xor && need.contains("Wrapping") && (sc.has("^") || need.contains("BitXor") || need.contains("BitXorAssign")) {
             wrap_xor = true;

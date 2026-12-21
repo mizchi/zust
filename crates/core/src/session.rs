@@ -4636,9 +4636,9 @@ impl Session {
         }
         // (the crate of each item, where traits of two crates give a blanket method of one name: Program::blanket_method
         // takes the calling item's crate's (regex-automata's and aho-corasick's `IteratorIndexExt::with_pattern_ids`))
-        if !self.ctx.dep_ranges.is_empty() && (!prog.blanket_all.is_empty() || has_unit_impl) {
+        let item_crates = || {
             let dr = &self.ctx.dep_ranges;
-            prog.item_crate = items
+            items
                 .iter()
                 .enumerate()
                 .map(|(i, it)| match (i < user, ext_items[i]) {
@@ -4649,7 +4649,16 @@ impl Session {
                         dr.iter().position(|r| r.0 <= line && line < r.1).map_or(u32::MAX, |c| c as u32)
                     }
                 })
-                .collect();
+                .collect::<Vec<u32>>()
+        };
+        if !self.ctx.dep_ranges.is_empty() && (!prog.blanket_all.is_empty() || has_unit_impl) {
+            prog.item_crate = item_crates();
+        }
+        // (and, for any blanket method, the crates that see the trait it is of: a dependency's body does not call the
+        // method of a crate it does not depend on (Program::blanket_method))
+        if !self.ctx.dep_ranges.is_empty() && !prog.blanket.is_empty() {
+            prog.blanket_item_crate = if prog.item_crate.is_empty() { item_crates() } else { prog.item_crate.clone() };
+            prog.dep_visible = self.ctx.dep_ranges.iter().map(|r| r.2.iter().map(|&c| c as u32).collect()).collect();
         }
         // (the keys of the blanket imports, a check's (blanket_check_key) and a fn's (hash_lexical_imports), read the root
         // crate's scopes of them where one of its items names a method of theirs: kept by the scopes' skeleton

@@ -10772,8 +10772,10 @@ fn rename_module_collisions_pass(
                             // A named function's parameter list can include commas inside a type argument.
                             let declaration = (q >= 2 && matches!(tok(q - 2), b"fn" | b"struct" | b"union"))
                                 || (q >= 1 && variant_tok[q - 1]);
+                            // (nor a reference's lifetime, `&'pin (BytesMut)`: a parenthesized type)
+                            let lifetime = q >= 1 && toks[q - 1].1 >= 1 && s[toks[q - 1].1 - 1] == b'\'';
                             return q >= 1 && toks[q - 1].0 == 0 && s[toks[q - 1].1].is_ascii_lowercase()
-                                && !is_id(q - 1, b"fn") && !declaration;
+                                && !is_id(q - 1, b"fn") && !declaration && !lifetime;
                         }
                         d -= 1;
                     }
@@ -10890,6 +10892,8 @@ fn rename_module_collisions_pass(
                     }
                 }
                 if q == 0 || !is_sym(q, b'(') { return false; }
+                // (`&'pin (BytesMut)`, pin-project's projection fields: a reference's lifetime)
+                if toks[q - 1].0 == 0 && toks[q - 1].1 >= 1 && s[toks[q - 1].1 - 1] == b'\'' { return true; }
                 match tok(q - 1) {
                     b"mut" | b"fn" | b"dyn" | b"impl" | b"const" | b"unsafe" | b"as" => true,
                     // A loop outside a named function, such as in a const's

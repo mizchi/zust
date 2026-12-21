@@ -366,10 +366,19 @@ impl Cx<'_> {
             && self.prog.names[id as usize].path_tail() == Some(name.as_str())
         {
             let sig = &self.prog.sigs[id as usize];
-            if sig.has_self && sig.params.first().is_some_and(|&ty| self.prog.pinned_reference(ty).is_some())
+            // (also a `&self` / `&mut self` method whose result names no region and owns all it holds,
+            // `Option::take`'s `Option<Box<dyn Error + Send + Sync>>`: the result holds no loan at all, not that of the
+            // reference the receiver is (tower's `error.take().expect(..)` returned, with `error: &mut Option<BoxError>`
+            // of a pin projection; `x.get()` of `impl<T> Get<T> for dyn O<T> + '_` in an `impl Display` result). Not
+            // an iterator adapter's `next()` / `find(..)`, whose result holds what its closure or its borrow holds)
+            let owned = self.bk_ret_names_no_region(id) && !self.static_result(sig)
+                && r.as_ref().is_ok_and(|v| super::borrowck::owns_no_loan(self.prog, v.1));
+            if sig.has_self && owned {
+                self.bk.returned_calls.insert(e as *const Expr as usize, vec![]);
+            } else if sig.has_self && sig.params.first().is_some_and(|&ty| self.prog.pinned_reference(ty).is_some())
                 && let Some(sources) = self.bk.frames.last().and_then(|frame| frame.get(start..))
             {
-                self.bk.returned_pin_calls.insert(e as *const Expr as usize, sources.to_vec());
+                self.bk.returned_calls.insert(e as *const Expr as usize, sources.to_vec());
             }
         }
         // (a method whose result `impl Trait` captures the receiver's or an argument's borrows: the call made last is
@@ -3047,9 +3056,15 @@ impl Cx<'_> {
                 }
                 // A conversion from the original receiver is available at this
                 // probe step, before any method of the dereference target.
+                // (or, where no struct is expected, the U of a bound `T: Into<U>` on the receiver's type, which rustc
+                // converts to and then coerces: tonic's `str::from_utf8(&s.into())` of `s: impl Into<Bytes>` given a
+                // Bytes, deref-coerced to the `&[u8]`, not a method of the `[u8]` Bytes derefs to)
                 if method == "into" && gargs.is_empty() && margs.is_empty()
                     && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr == "Into")
-                    && let Some(target @ Ty::Struct(_)) = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
+                    && let Some(target @ Ty::Struct(_)) = match expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied()) {
+                        Some(wanted @ Ty::Struct(_)) => Some(wanted),
+                        _ => self.conversion_bound_target(recv, receiver_ty, "Into"),
+                    }
                 {
                     // (into its own type, std's `From<T> for T`: the value itself, not the target's `From<&str>` of
                     // its Deref (a `Cow<str>` into a `Cow<str>`, quick-xml's `raw.into()` of `impl Into<Cow<'a, str>>`
@@ -9947,8 +9962,12 @@ impl Cx<'_> {
                     continue;
                 }
                 seen.push(l);
-                let held = match self.bk.locals[l as usize].ty {
-                    Ty::Ref(_, u) => self.bk_copy_out_of(l, *u),
+                // (a local holding the receiver reference in a field, `p.item.take()` with `item: &mut Option<T>`:
+                // what the reference points to, the receiver's referent type copied out of it. Only a referent that
+                // owns all it holds: a `for` loop's `next()` on its iterator, `&mut Filter<..>`, keeps the iterator)
+                let held = match (self.bk.locals[l as usize].ty, recv_ty) {
+                    (Ty::Ref(_, u), _) => self.bk_copy_out_of(l, *u),
+                    (_, Ty::Ref(_, u)) if borrowck::owns_no_loan(self.prog, *u) => self.bk_copy_out_of(l, *u),
                     _ => l,
                 };
                 keep.push(borrowck::Src::Local(held));

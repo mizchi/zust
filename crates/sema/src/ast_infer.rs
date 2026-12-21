@@ -6367,6 +6367,43 @@ impl Inf<'_> {
                 return self.apply(callee, vec![vv], 0);
             }
         }
+        // (`Cow::from(x)` of a `&str`, a String, or a struct only the str's Cow's `from` takes (percent-encoding's
+        // `From<PercentEncode<'a>> for Cow<'a, str>` beside its `From<PercentDecode<'a>> for Cow<'a, [u8]>`): the str's
+        // Cow, as the code generator rewrites the path to it, so a method of the call's value is the str's (tonic's
+        // `Cow::from(percent_encode(..)).as_bytes()`). x's type read without recording, then x as any argument)
+        if let (Expr::Path(None, p), [x]) = (f, args)
+            && !p.global && p.segs.len() == 2 && p.segs[0].name == "Cow" && p.segs[1].name == "from"
+            && p.segs.iter().all(|s| s.args.is_empty())
+            && let (Some(&cow), Some(&str_cow)) = (self.prog.struct_index.get("Cow"), self.prog.struct_index.get("__CowStr"))
+            && [cow, str_cow].iter().all(|&b| self.prog.struct_item.get(b as usize).is_some_and(|&i| i >= self.prog.prelude_from))
+            && self.lookup("Cow").is_none()
+        {
+            self.no_record += 1;
+            let probe = self.expr(x);
+            self.no_record -= 1;
+            let named = |prog: &Program, sid: u32, name: &str| {
+                let b = prog.base_of(sid);
+                prog.structs[b as usize].name == name && prog.struct_item.get(b as usize).is_some_and(|&i| i >= prog.prelude_from)
+            };
+            let takes = |prog: &Program, owner: &str, source: Ty| {
+                let key = format!("{owner}::from");
+                let group = prog.overloads.get(&key).cloned().or_else(|| prog.index.get(&key).map(|&i| vec![i]));
+                group.is_some_and(|g| g.iter().any(|&c| {
+                    let sig = &prog.sigs[c as usize];
+                    sig.params.len() == 1 && prog.match_ty_exact(sig.params[0], source, &mut vec![None; sig.generics.len()])
+                }))
+            };
+            let to_str_cow = match self.resolve(probe) {
+                Some(Ty::Ref(false, Ty::Str)) => true,
+                Some(Ty::Struct(sid) | Ty::Ref(false, &Ty::Struct(sid))) if named(self.prog, sid, "String") => true,
+                Some(source @ Ty::Struct(_)) => !takes(self.prog, "Cow", source) && takes(self.prog, "__CowStr", source),
+                _ => false,
+            };
+            if to_str_cow {
+                self.expr(x);
+                return self.known(Ty::Struct(str_cow));
+            }
+        }
         // `Vec::from(x)`: a Vec of x's elements (an array's or a slice's, through references, or a Vec's), or of u8s
         // (a `&str` / a String), as the code generator rewrites it
         if let (Expr::Path(None, p), [x]) = (f, args) {

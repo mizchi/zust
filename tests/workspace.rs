@@ -854,6 +854,87 @@ fn main() {
 }
 
 #[test]
+fn blanket_trait_of_a_crate_the_body_does_not_see_is_not_its_method() {
+    // (tower's `self.inner.get_mut().call(request)` in BoxService, instantiated by tonic, whose `impl<T: Service<..>, ..>
+    //  GrpcService<ReqBody> for T` gives a `call` too: a dependency's body does not see the trait of a crate it does not
+    //  depend on, and calls the Box's `Service::call`)
+    let (actual, expected) = zustc_and_rustc(
+        "blanket_trait_of_an_unseen_crate",
+        &[
+            ("ws.txt", "lib svc svc.rs edition=2021\nlib boxed boxed.rs svc edition=2021\nbin app app.rs boxed svc edition=2021\n"),
+            ("svc.rs", r#"
+pub trait Service<R> {
+    type Response;
+    fn call(&mut self, req: R) -> Self::Response;
+}
+impl<S: Service<R> + ?Sized, R> Service<R> for Box<S> {
+    type Response = S::Response;
+    fn call(&mut self, req: R) -> S::Response {
+        (**self).call(req)
+    }
+}
+"#),
+            ("boxed.rs", r#"
+use svc::Service;
+pub struct Wrapper<T>(T);
+impl<T> Wrapper<T> {
+    pub fn get_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+pub struct BoxService<R, U> {
+    inner: Wrapper<Box<dyn Service<R, Response = U>>>,
+}
+impl<R, U> BoxService<R, U> {
+    pub fn new<S: Service<R, Response = U> + 'static>(s: S) -> Self {
+        BoxService { inner: Wrapper(Box::new(s)) }
+    }
+}
+impl<R, U> Service<R> for BoxService<R, U> {
+    type Response = U;
+    fn call(&mut self, req: R) -> U {
+        self.inner.get_mut().call(req)
+    }
+}
+"#),
+            ("app.rs", r#"
+use svc::Service;
+pub struct Resp<B>(B);
+trait Grpc<B> {
+    type Body;
+    fn call(&mut self, req: B) -> Self::Body;
+}
+impl<T, B, Body> Grpc<B> for T
+where
+    T: Service<B, Response = Resp<Body>>,
+{
+    type Body = Body;
+    fn call(&mut self, req: B) -> Body {
+        Service::call(self, req).0
+    }
+}
+struct Echo;
+impl Service<u32> for Echo {
+    type Response = Resp<u64>;
+    fn call(&mut self, req: u32) -> Resp<u64> {
+        Resp(req as u64 * 3)
+    }
+}
+fn main() {
+    let mut b = boxed::BoxService::new(Echo);
+    let r: Resp<u64> = Service::call(&mut b, 5);
+    println!("{}", r.0);
+    let via: u64 = Grpc::call(&mut b, 7);
+    println!("{via}");
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "15\n21\n");
+}
+
+#[test]
 fn same_length_edits_to_disabled_items_invalidate_workspace_validation() {
     let dir = std::env::temp_dir().join(format!("zustc_ws_disabled_items_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

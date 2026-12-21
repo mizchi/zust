@@ -6743,7 +6743,9 @@ impl Cx<'_> {
                 return Some(actual);
             }
             // Resolve a field on the instantiated receiver before a symbolic hint can hide its type arguments.
-            if matches!(e, Expr::Field(..)) && self.prog.has_param(t)
+            // (and a method's result: an instance's hint can keep a trait object of the generic body, tower's
+            // `self.inner.get_mut()` a `&mut Box<dyn Service<T, ..>>` whose T is not the instance's)
+            if matches!(e, Expr::Field(..) | Expr::MethodCall(..)) && self.prog.has_param(t) && (matches!(e, Expr::Field(..)) || !self.env.params.is_empty())
                 && let Some(actual) = self.peek_syn(e)
                 && !self.prog.has_param(actual)
             {

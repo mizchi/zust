@@ -10388,6 +10388,29 @@ impl Cx<'_> {
                             return self.expr(call, expected);
                         }
                     }
+                    // (and a struct only a `Cow<'a, str>`'s `from` takes: percent-encoding's `impl From<PercentEncode<'a>>
+                    // for Cow<'a, str>` beside its `From<PercentDecode<'a>> for Cow<'a, [u8]>`, tonic's
+                    // `Cow::from(percent_encode(..))`)
+                    if !p.global && ty.name == "Cow"
+                        && let Some(source @ Ty::Struct(_)) = xt
+                        && self.prog.struct_index.get("Cow").is_some_and(|&sid| self.std_struct_name(sid) == "Cow")
+                    {
+                        let takes = |owner: &str| {
+                            let key = format!("{owner}::from");
+                            let group = self.prog.overloads.get(&key).cloned().or_else(|| self.prog.index.get(&key).map(|&i| vec![i]));
+                            group.is_some_and(|g| g.iter().any(|&c| {
+                                let sig = &self.prog.sigs[c as usize];
+                                sig.params.len() == 1 && self.prog.match_ty_exact(sig.params[0], source, &mut vec![None; sig.generics.len()])
+                            }))
+                        };
+                        if !takes("Cow") && let Some(target) = ["__CowStr", "__CowOsStr"].into_iter().find(|&t| takes(t)) {
+                            let mut path = p.clone();
+                            path.segs[0].name = target.into();
+                            path.segs[0].text = target.into();
+                            let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path)), cargs.clone()));
+                            return self.expr(call, expected);
+                        }
+                    }
                 }
             }
         }
