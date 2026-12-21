@@ -128,6 +128,21 @@ fn imports_of_keywords_and_std_crates_resolve_as_rustc_does() {
     ] {
         assert!(check(edition, &source).is_empty(), "{edition} {source}: {:?}", check(edition, &source));
     }
+    // (unused_extern_crates, in the `unused` group: an `extern crate` of std's that nothing needs)
+    for (edition, source, msg) in [
+        (2018, "#![deny(unused)]\nextern crate core;\nuse core::mem;\nfn main() { mem::drop(1); }\n", "unused extern crate"),
+        (2015, "#![deny(unused_extern_crates)]\nextern crate alloc;\nfn main() {}\n", "unused extern crate"),
+        (2018, "#![deny(unused)]\nextern crate std;\nfn main() {}\n", "`extern crate` is not idiomatic in the new edition"),
+    ] {
+        assert_eq!(first(edition, source), Some((2, 1, msg.to_string())), "{source}");
+    }
+    for (edition, source) in [
+        (2018, "#![deny(unused)]\nextern crate alloc;\nmod m { pub use alloc::vec::Vec; }\nfn main() { let _ = m::Vec::<u8>::new(); }\n"),
+        (2015, "#![deny(unused)]\nextern crate core;\nuse core::mem;\nfn main() { mem::drop(1); }\n"),
+        (2018, "#![deny(warnings)]\nextern crate core;\nfn main() {}\n"),
+    ] {
+        assert!(check(edition, source).is_empty(), "{edition} {source}: {:?}", check(edition, source));
+    }
     // (on an item that is not one, still `unused_attributes`)
     let misplaced = "#![deny(unused)]\n#[macro_use]\nfn f() {}\nfn main() { f(); }\n";
     assert_eq!(first(2021, misplaced).map(|d| d.2), Some("the `macro_use` attribute cannot be used on functions".to_string()));

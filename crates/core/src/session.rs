@@ -41,6 +41,7 @@ mod written_syntax;
 mod global_paths;
 mod module_reexport;
 mod linked_crates;
+mod unused_extern_crates;
 mod unused_traits;
 mod expr_lints;
 mod ffi;
@@ -2136,6 +2137,13 @@ impl Session {
         if (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path) && self.ctx.own_lines == 0
             && global_paths::needed(src0)
             && let Some(e) = global_paths::check(src0)
+        {
+            return Err(e);
+        }
+        // (unused_extern_crates: of the `extern crate` items cfg blanked)
+        if (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path) && self.ctx.own_lines == 0
+            && unused_extern_crates::needed(src0, &externs)
+            && let Some(e) = unused_extern_crates::check(src0, &externs, self.edition())
         {
             return Err(e);
         }
