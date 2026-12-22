@@ -308,7 +308,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             "CommandEnvs" | "DebugList" | "DebugMap" | "DebugSet" | "DropGuard" | "EscapeAscii" | "FromFn" | "FromVecWithNulError"
             | "GetDisjointMutError" | "IntoInnerError" | "IntoStringError" | "JoinPathsError" | "LineWriter" | "NumBuffer"
             | "TrySendError" | "Vars" | "WriterPanicked" | "__FromBytesWithNulErrorKind" | "__FsTryLockError" | "__IoEmpty"
-            | "__IterOnceWith" => Some(w),
+            | "__IterOnceWith" | "__ProcOutput" | "c_void" | "Context" => Some(w),
             // (an async body's stack and its thread's coroutine state: only with async)
             "__CoroOwner" | "__CoroTls" => Some(w),
             // (std::num's NonZero types: their impls only with them)

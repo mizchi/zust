@@ -5373,6 +5373,31 @@ impl Inf<'_> {
                     }
                     self.pre_recv = Some((recv.as_ref() as *const Expr as usize, r));
                 }
+                // (Read's `take` of a reader, `file.take(5)` / `r.by_ref().take(5)`: the prelude's __IoTake of it, as the
+                // call's type check makes it (p2_call), so a buffer the Take reads into is typed through it)
+                if name == "take" && tf.is_empty() && self.named_trait.is_none()
+                    && let [limit] = args.as_slice()
+                    && self.prog.index.contains_key("__exr_read_take")
+                    && let Some(&base) = self.prog.struct_index.get("__IoTake")
+                {
+                    let receiver = self.expr(recv);
+                    let reader = self.resolve(receiver).is_some_and(|t| {
+                        let prog = self.prog;
+                        let mut own = t;
+                        while let Ty::Ref(_, inner) = own {
+                            own = *inner;
+                        }
+                        prog.implements(t, "Read") && !prog.implements(t, "Iterator")
+                            && !matches!(own, Ty::Struct(sid) if prog.self_method(sid, "take").is_some())
+                    });
+                    if reader {
+                        let l = self.expr(limit);
+                        let u = self.known(Ty::U64);
+                        self.unify(l, u);
+                        return self.adt(base, vec![receiver]);
+                    }
+                    self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
+                }
                 if let Some(push) = self.prog.os_string_push && self.named_trait.is_none() {
                     use crate::program::OsText;
                     if name == "push" && let [argument] = args.as_slice() {

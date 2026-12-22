@@ -1248,6 +1248,13 @@ fn std_debug_names(owner: &str) -> Option<(&'static [&'static str], &'static [&'
         "__SetHeapIter" => (&["btree_set", "binary_heap"], &["Iter"]),
         "DqIntoIter" => (&["vec_deque"], &["IntoIter"]),
         "__LinkedListIter" => (&["linked_list"], &["Iter"]),
+        "Entry" => (NO, &["Entry"]),
+        "MaybeUninit" => (NO, &["MaybeUninit"]),
+        "PanicHookInfo" => (NO, &["PanicHookInfo", "set_hook", "update_hook"]),
+        "ChunksMut" => (NO, &["ChunksMut"]),
+        "ChunksExactMut" => (NO, &["ChunksExactMut"]),
+        "RChunksMut" => (NO, &["RChunksMut"]),
+        "RChunksExactMut" => (NO, &["RChunksExactMut"]),
         _ => return None,
     })
 }
@@ -5345,7 +5352,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if (need.contains("BufReader") || need.contains("Cursor")) && need.contains("BufRead") {
         need.extend(["fill_buf", "consume"]);
     }
-    if need.contains("Read") && need.contains("by_ref") && need.contains("take") {
+    // (and Read's `take` of a reader itself, `file.take(5)`: a program that names Read and takes)
+    if need.contains("Read") && need.contains("take") {
         need.extend(["__IoTake", "__exr_read_take", "read"]);
     }
     if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
@@ -6625,7 +6633,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             }
             // (and those Debug impls' helpers, only with an impl that uses one)
             if let ItemKind::ImplMember(h) = it.kind
-                && let Some(o @ ("__DbgField" | "__DbgFill")) = impl_self_word(h as usize)
+                && let Some(o) = impl_self_word(h as usize).filter(|o| o.starts_with("__Dbg") && *o != "__DbgText")
                 && !need.contains(o)
             {
                 continue;

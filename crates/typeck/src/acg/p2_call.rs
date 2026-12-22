@@ -2606,14 +2606,28 @@ impl Cx<'_> {
         // Read::by_ref hands take a mutable reference. The adapter must
         // own that reference and leave the reader available after the call.
         // Keep the helper out of unrelated method sets (Buf::take, Iterator::take).
+        // (and Read::take of a reader itself, `file.take(5)`, `(&b"abc"[..]).take(2)`: by value, as std's `take(self)`,
+        // for a receiver that is a reader and no iterator, with no `take` of its own (Option's, a Cell's))
         if method == "take" && gargs.is_empty() && let [limit] = margs.as_slice()
-            && let Expr::MethodCall(reader, name, _, args, _) = strip_paren(recv)
-            && name == "by_ref" && args.is_empty()
             && let Some(&take) = self.prog.index.get("__exr_read_take")
-            && let Some(receiver) = self.peek(reader).map(|t| self.strip_refs(t))
-            && self.prog.implements(receiver, "Read") && !self.prog.implements(receiver, "Iterator")
         {
-            return self.call_fn(take, None, &[recv, limit], None, expected, msp.at);
+            let by_ref = if let Expr::MethodCall(reader, name, _, args, _) = strip_paren(recv)
+                && name == "by_ref" && args.is_empty()
+                && let Some(receiver) = self.peek(reader).map(|t| self.strip_refs(t))
+            {
+                Some(self.prog.implements(receiver, "Read") && !self.prog.implements(receiver, "Iterator"))
+            } else {
+                None
+            };
+            let reader = by_ref.unwrap_or_else(|| {
+                self.peek(recv).is_some_and(|t| {
+                    self.prog.implements(t, "Read") && !self.prog.implements(t, "Iterator")
+                        && !matches!(self.strip_refs(t), Ty::Struct(sid) if self.prog.self_method(sid, "take").is_some())
+                })
+            });
+            if reader {
+                return self.call_fn(take, None, &[recv, limit], None, expected, msp.at);
+            }
         }
         if matches!(method.as_str(), "map" | "flat_map") && let [callback] = margs.as_slice()
             && let Expr::Closure(_, params, _, _, _) = strip_paren(callback)

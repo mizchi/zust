@@ -8842,7 +8842,12 @@ fn __exr_dbg_end<G>(f: &mut Formatter, n: usize, kind: u8, tuple: bool) {
     };
     if f.alt {
         f.indent -= 1;
-        __exr_indent::<()>(f);
+        // (an empty list, set or map is `[]` / `{}` in `{:#?}` too, as std's: a slice's, a DebugList's)
+        if n == 0 && kind >= 2 {
+            f.buf.pop_byte();
+        } else {
+            __exr_indent::<()>(f);
+        }
     } else if tuple && n == 1 {
         // `(1,)`
         f.buf.push(',');
@@ -9023,6 +9028,8 @@ impl<'a> DerefMut for IoSliceMut<'a> {
 pub struct __IoTake<R> {
     inner: R,
     remaining: u64,
+    // (the limit as it was set, std's `len`, which its Debug shows)
+    __len: u64,
 }
 impl<R: Read> Read for __IoTake<R> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
@@ -9035,8 +9042,66 @@ impl<R: Read> Read for __IoTake<R> {
         Ok(read)
     }
 }
+// (std's: the inner reader's buffer, cut at the limit, and none of it at the limit, where the inner reader may block)
+impl<T: BufRead> BufRead for __IoTake<T> {
+    fn fill_buf(&mut self) -> Result<&[u8], IoError> {
+        if self.remaining == 0 {
+            return Ok(&[]);
+        }
+        let buf = self.inner.fill_buf()?;
+        let cap = if (buf.len() as u64) < self.remaining { buf.len() } else { self.remaining as usize };
+        Ok(&buf[..cap])
+    }
+    fn consume(&mut self, amt: usize) {
+        let amt = if (amt as u64) < self.remaining { amt } else { self.remaining as usize };
+        self.remaining -= amt as u64;
+        self.inner.consume(amt);
+    }
+}
+// (std's: a position within the limit as it was set, `len - limit`, which the inner reader moves to by the offset from
+// where it is; past the limit, or before the start, InvalidInput)
+fn __exr_take_pos(at: u64, off: i64) -> Option<u64> {
+    if off >= 0 { at.checked_add(off as u64) } else { at.checked_sub((off as u64).wrapping_neg()) }
+}
+impl<T: Seek> Seek for __IoTake<T> {
+    fn seek(&mut self, pos: SeekFrom) -> Result<u64, IoError> {
+        let to = match pos {
+            SeekFrom::Start(v) => Some(v),
+            SeekFrom::Current(v) => __exr_take_pos(self.__len - self.remaining, v),
+            SeekFrom::End(v) => __exr_take_pos(self.__len, v),
+        };
+        let to = match to {
+            Some(v) if v <= self.__len => v,
+            _ => return Err(IoError { code: 0, os: false, cx: (ErrorKind::InvalidInput as usize) << 1 | 1 }),
+        };
+        while to != self.__len - self.remaining {
+            let now = self.__len - self.remaining;
+            let off: i64 = if to > now {
+                if to - now <= i64::MAX as u64 { (to - now) as i64 } else { i64::MAX }
+            } else if now - to <= 1u64 << 63 {
+                (now - to).wrapping_neg() as i64
+            } else {
+                i64::MIN
+            };
+            self.inner.seek_relative(off)?;
+            self.remaining = self.remaining.wrapping_sub(off as u64);
+        }
+        Ok(to)
+    }
+    fn stream_position(&mut self) -> Result<u64, IoError> {
+        Ok(self.__len - self.remaining)
+    }
+    fn seek_relative(&mut self, offset: i64) -> Result<(), IoError> {
+        if !__exr_take_pos(self.__len - self.remaining, offset).is_some_and(|p| p <= self.__len) {
+            return Err(IoError { code: 0, os: false, cx: (ErrorKind::InvalidInput as usize) << 1 | 1 });
+        }
+        self.inner.seek_relative(offset)?;
+        self.remaining = self.remaining.wrapping_sub(offset as u64);
+        Ok(())
+    }
+}
 pub fn __exr_read_take<R: Read>(inner: R, limit: u64) -> __IoTake<R> {
-    __IoTake { inner, remaining: limit }
+    __IoTake { inner, remaining: limit, __len: limit }
 }
 pub trait Read {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError>;
@@ -13499,7 +13564,7 @@ impl Display for __ExitStatus {
 
 impl Debug for __ExitStatus {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        write!(f, "ExitStatus(unix_wait_status({}))", self.raw)
+        f.debug_tuple("\x45xitStatus").field(&__DbgTuple { name: "unix_wait_status", v: &self.raw }).finish()
     }
 }
 
@@ -28260,22 +28325,25 @@ impl<T> Iterator for DqIter<T> {
 }
 
 // (CVE-2019-1010299: std's Debug of vec_deque::Iter printed the whole buffer, uninitialized slots included. Only the
-// elements still to come)
-impl<T> Debug for DqIter<T> {
+// elements still to come, in the two runs of the ring as std's Iter holds them: the first to the allocation's end, the
+// second from its start. A run an iteration has emptied and gone on past is the second, as std's swap of the two
+// leaves it)
+fn __exr_dq_debug<T: Debug>(d: *const VecDeque<T>, i: usize, n: usize, name: &str, f: &mut Formatter) -> Result<(), __FmtError> {
+    let (a, b) = unsafe { (*d).as_slices() };
+    let first = a.len();
+    let empty: &[T] = &[];
+    let (x, y): (&[T], &[T]) = if i > first {
+        (&b[i - first..n - first], empty)
+    } else if n < first {
+        (empty, &a[i..n])
+    } else {
+        (&a[i..], &b[..n - first])
+    };
+    f.debug_tuple(name).field(&x).field(&y).finish()
+}
+impl<T: Debug> Debug for DqIter<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        f.buf.push_str("Iter([");
-        let mut i = self.i;
-        while i < self.n {
-            if i > self.i {
-                f.buf.push_str(", ");
-            }
-            unsafe {
-                __exr_debug(&*(*self.d).dq_at(i), f);
-            }
-            i += 1;
-        }
-        f.buf.push_str("])");
-        Ok(())
+        __exr_dq_debug(self.d, self.i, self.n, "\x49ter", f)
     }
 }
 
@@ -32211,6 +32279,9 @@ impl<T: Hash> Hash for ManuallyDrop<T> {
 }
 
 pub struct DefaultHasher {
+    // (the keys, which std's Debug shows)
+    k0: u64,
+    k1: u64,
     v0: u64,
     v1: u64,
     v2: u64,
@@ -32246,6 +32317,8 @@ impl DefaultHasher {
     }
     fn __new_with_keys(key0: u64, key1: u64) -> DefaultHasher {
         DefaultHasher {
+            k0: key0,
+            k1: key1,
             v0: key0 ^ 0x736f6d6570736575,
             v1: key1 ^ 0x646f72616e646f6d,
             v2: key0 ^ 0x6c7967656e657261,
@@ -39020,6 +39093,7 @@ impl<R> __IoTake<R> {
     }
     pub fn set_limit(&mut self, limit: u64) {
         self.remaining = limit;
+        self.__len = limit;
     }
     pub fn get_ref(&self) -> &R {
         &self.inner
@@ -39417,6 +39491,456 @@ impl Debug for Builder {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         let stack_size: Option<usize> = if self.__b_stack == 2097152 { None } else { Some(self.__b_stack) };
         f.debug_struct("\x42uilder").field("name", &self.__b_name).field("stack_size", &stack_size).field("no_hooks", &false).finish()
+    }
+}
+// (a tuple struct of std's whose Debug shows one field: the `unix_wait_status(0)` of an ExitStatus)
+struct __DbgTuple<'a, T> {
+    name: &'static str,
+    v: &'a T,
+}
+
+impl<'a, T> Debug for __DbgTuple<'a, T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple(self.name).field(self.v).finish()
+    }
+}
+// (a struct of std's whose Debug shows none of its fields: the `Receiver { .. }` of a TryIter)
+struct __DbgOpaque {
+    name: &'static str,
+}
+
+impl Debug for __DbgOpaque {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct(self.name).finish_non_exhaustive()
+    }
+}
+// (and of std::process's: unix's Command, as `{:?}` the shell line that would run it (`cd "/tmp" && env -u C A="1"
+// "ls" "-l"`), as `{:#?}` its settings, each only once it is set; the variables by name, as std's BTreeMap holds them)
+impl Command {
+    fn __dbg_vars(&self) -> Vec<(&str, Option<&str>)> {
+        let mut v: Vec<(&str, Option<&str>)> = Vec::new();
+        for p in self.env.iter() {
+            v.push((p.0.as_str(), Some(p.1.as_str())));
+        }
+        for r in self.__env_rm.iter() {
+            v.push((r.as_str(), None));
+        }
+        let mut i = 1;
+        while i < v.len() {
+            let mut j = i;
+            while j > 0 && v[j - 1].0 > v[j].0 {
+                v.swap(j - 1, j);
+                j -= 1;
+            }
+            i += 1;
+        }
+        v
+    }
+}
+// (a Command's child stream (k 0 to 2), its CommandEnv (3) and that one's variables (4))
+struct __DbgCmd<'a> {
+    c: &'a Command,
+    k: u8,
+}
+
+impl<'a> Debug for __DbgCmd<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let c = self.c;
+        if self.k < 3 {
+            let k = self.k as usize;
+            return match c.__io[k] {
+                1 => f.write_str("\x49nherit"),
+                2 => f.write_str("\x4eull"),
+                3 => f.write_str("\x4dakePipe"),
+                _ => f.debug_tuple("\x46d").field(&__DbgTuple { name: "\x46ileDesc", v: &__DbgField { name: "\x4fwnedFd", field: "fd", v: &c.__io_fd[k] } }).finish(),
+            };
+        }
+        if self.k == 3 {
+            return f.debug_struct("\x43ommandEnv").field("clear", &c.__env_clear).field("vars", &__DbgCmd { c: c, k: 4 }).finish();
+        }
+        f.debug_map().entries(c.__dbg_vars().into_iter()).finish()
+    }
+}
+impl Debug for Command {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let arg0: &str = match &self.__arg0 {
+            Some(a) => a.as_str(),
+            None => self.prog.as_str(),
+        };
+        if f.alternate() {
+            let mut args: Vec<&str> = Vec::new();
+            args.push(arg0);
+            for a in self.args.iter() {
+                args.push(a.as_str());
+            }
+            let mut d = f.debug_struct("\x43ommand");
+            d.field("program", &self.prog).field("args", &args);
+            if self.__env_clear || !self.env.is_empty() || !self.__env_rm.is_empty() {
+                d.field("env", &__DbgCmd { c: self, k: 3 });
+            }
+            if self.__cwd.is_some() {
+                d.field("cwd", &self.__cwd);
+            }
+            if self.__ids[0] >= 0 {
+                d.field("uid", &Some(self.__ids[0] as u32));
+            }
+            if self.__ids[1] >= 0 {
+                d.field("gid", &Some(self.__ids[1] as u32));
+            }
+            let names = ["stdin", "stdout", "stderr"];
+            let mut k = 0;
+            while k < 3 {
+                if self.__io[k] != 0 {
+                    d.field(names[k], &Some(__DbgCmd { c: self, k: k as u8 }));
+                }
+                k += 1;
+            }
+            if self.__ids[2] >= 0 {
+                d.field("pgroup", &Some(self.__ids[2] as i32));
+            }
+            d.field("create_pidfd", &false);
+            return d.finish();
+        }
+        if let Some(cwd) = &self.__cwd {
+            write!(f, "cd {:?} && ", cwd)?;
+        }
+        let vars = self.__dbg_vars();
+        if self.__env_clear {
+            f.write_str("env -i ")?;
+        } else {
+            let mut any = false;
+            for (k, v) in vars.iter() {
+                if v.is_none() {
+                    if !any {
+                        f.write_str("env ")?;
+                        any = true;
+                    }
+                    write!(f, "-u {} ", k)?;
+                }
+            }
+        }
+        for (k, v) in vars.iter() {
+            if let Some(v) = v {
+                write!(f, "{}={:?} ", k, v)?;
+            }
+        }
+        if self.prog.as_str() != arg0 {
+            write!(f, "[{:?}] ", self.prog)?;
+        }
+        write!(f, "{:?}", arg0)?;
+        for a in self.args.iter() {
+            write!(f, " {:?}", a)?;
+        }
+        Ok(())
+    }
+}
+impl<'a> Debug for CommandArgs<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x43ommandArgs").field("inner", &&self.args[self.i..]).finish()
+    }
+}
+// (an Output's streams as text when they are UTF-8, else as their bytes)
+impl Debug for __ProcOutput {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut d = f.debug_struct("\x4futput");
+        d.field("status", &self.status);
+        match __core_from_utf8::<()>(&self.stdout) {
+            Ok(s) => d.field("stdout", &s),
+            Err(_) => d.field("stdout", &self.stdout),
+        };
+        match __core_from_utf8::<()>(&self.stderr) {
+            Ok(s) => d.field("stderr", &s),
+            Err(_) => d.field("stderr", &self.stderr),
+        };
+        d.finish()
+    }
+}
+// (and of String's Drain: the text still to come)
+impl Debug for StrDrain {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("\x44rain").field(&self.as_str()).finish()
+    }
+}
+// (and of hash_map's entries: an occupied one's key and value, `..` for the map, a vacant one's key. By the slot
+// itself, as the kinds' methods come only with a program that names a kind)
+struct __DbgOccupied<'a, K, V> {
+    k: &'a K,
+    v: &'a V,
+}
+
+impl<'a, K, V> Debug for __DbgOccupied<'a, K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x4fccupiedEntry").field("key", self.k).field("value", self.v).finish_non_exhaustive()
+    }
+}
+impl<'a, K: Debug, V: Debug> Debug for Entry<'a, K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        match self {
+            Entry::Occupied(o) => f.debug_tuple("\x45ntry").field(&__DbgOccupied { k: unsafe { &*o.map.__ks().add(o.idx) }, v: unsafe { &*o.map.__vs().add(o.idx) } }).finish(),
+            Entry::Vacant(v) => f.debug_tuple("\x45ntry").field(&__DbgTuple { name: "\x56acantEntry", v: &v.key }).finish(),
+        }
+    }
+}
+impl<'a, K: Debug, V: Debug> Debug for OccupiedEntry<'a, K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_debug(&__DbgOccupied { k: unsafe { &*self.map.__ks().add(self.idx) }, v: unsafe { &*self.map.__vs().add(self.idx) } }, f);
+        Ok(())
+    }
+}
+impl<'a, K: Debug, V> Debug for VacantEntry<'a, K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("\x56acantEntry").field(&self.key).finish()
+    }
+}
+// (and of a heap's greatest, through a PeekMut)
+impl<T: Debug> Debug for PeekMut<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("\x50eekMut").field(unsafe { &*(*self.__h).data.ptr }).finish()
+    }
+}
+// (and of a MaybeUninit: its type's name, from `MaybeUninit` on)
+impl<T> Debug for MaybeUninit<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let full = core::any::type_name::<MaybeUninit<T>>();
+        let at = match full.find("\x4daybeUninit") {
+            Some(i) => i,
+            None => 0,
+        };
+        f.pad(&full[at..])
+    }
+}
+// (and of the handles std shows nothing of)
+impl<'scope, T> Debug for ScopedJoinHandle<'scope, T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x53copedJoinHandle").finish_non_exhaustive()
+    }
+}
+impl<T: 'static> Debug for LocalKey<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x4cocalKey").finish_non_exhaustive()
+    }
+}
+impl<T> Debug for __SyncSndr<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x53yncSender").finish_non_exhaustive()
+    }
+}
+impl<T> Debug for __RecvIter<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct(if self.wait { "\x49ter" } else { "\x54ryIter" }).field("rx", &__DbgOpaque { name: "\x52eceiver" }).finish()
+    }
+}
+impl Debug for c_void {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x63_void").finish()
+    }
+}
+impl<T> Debug for NumBuffer<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x4eumBuffer").finish()
+    }
+}
+// (a DropGuard's is its value's)
+impl<T: Debug, F: FnOnce(T)> Debug for DropGuard<T, F> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_debug(&*self.__dg_inner, f);
+        Ok(())
+    }
+}
+impl Debug for OnceState {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x4fnceState").field("poisoned", &self.__os_poisoned).finish()
+    }
+}
+impl<'a> Debug for PanicHookInfo<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x50anicHookInfo")
+            .field("payload", &__DbgOpaque { name: "\x41ny" })
+            .field("location", &self.location)
+            .field("can_unwind", &true)
+            .field("force_no_backtrace", &false)
+            .finish()
+    }
+}
+// (and of std::task's: a waker's two pointers)
+impl Debug for Waker {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x57aker").field("data", &self.data).field("vtable", &self.vtable).finish()
+    }
+}
+impl<'a> Debug for Context<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x43ontext").field("waker", self.waker).finish()
+    }
+}
+// (and of std::io's and fs's: a writer with what it holds back (nothing here), a Take's limits, a directory's path)
+impl<W: Debug> Debug for BufWriter<W> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x42ufWriter").field("writer", &self.w).field("buffer", &__DbgFill { used: 0, size: self.cap }).finish()
+    }
+}
+impl<R: Debug> Debug for __IoTake<R> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x54ake").field("inner", &self.inner).field("len", &self.__len).field("limit", &self.remaining).finish()
+    }
+}
+impl Debug for ReadDir {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("\x52eadDir").field(&self.__rd_root).finish()
+    }
+}
+impl<'a> Debug for Incoming<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x49ncoming").field("listener", self.listener).finish()
+    }
+}
+impl<'a> Debug for __UnixIncoming<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x49ncoming").field("listener", self.listener).finish()
+    }
+}
+// (and of Utf8Chunks: the bytes still to come, as a str's Debug writes the valid runs and `\xFF` the others)
+struct __DbgLossy<'a> {
+    b: &'a [u8],
+}
+
+impl<'a> Debug for __DbgLossy<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let hex = b"0123456789ABCDEF";
+        f.buf.push_str("\"");
+        let mut it = Utf8Chunks { source: self.b };
+        while let Some(chunk) = it.next() {
+            let s = format!("{:?}", chunk.valid);
+            f.buf.push_str(&s[1..s.len() - 1]);
+            for &c in chunk.invalid.iter() {
+                f.buf.push_str("\\x");
+                f.buf.push(hex[(c >> 4) as usize] as char);
+                f.buf.push(hex[(c & 15) as usize] as char);
+            }
+        }
+        f.buf.push_str("\"");
+        Ok(())
+    }
+}
+impl<'a> Debug for Utf8Chunks<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x55tf8Chunks").field("source", &__DbgLossy { b: self.source }).finish()
+    }
+}
+// (and of the slices' mutable chunks, std's derived ones: the part still to come as its raw pointer, `Pointer { addr,
+// metadata }`, and the PhantomData of the borrow)
+struct __DbgChunks<'a, T> {
+    name: &'static str,
+    ptr: *const T,
+    len: usize,
+    rem: Option<&'a [T]>,
+    size: usize,
+    marker: bool,
+}
+
+impl<'a, T: Debug> Debug for __DbgChunks<'a, T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let marker = format!("\x50hantomData<&mut {}>", core::any::type_name::<T>());
+        let mut d = f.debug_struct(self.name);
+        d.field("v", &__DbgPtr { addr: self.ptr as *const u8, metadata: self.len });
+        if let Some(r) = self.rem {
+            d.field("rem", &r);
+        }
+        d.field("chunk_size", &self.size);
+        if self.marker {
+            d.field("_marker", &__DbgRaw { t: marker.as_str() });
+        }
+        d.finish()
+    }
+}
+// (a slice's raw pointer with its length, as std's Debug of a `*mut [T]`)
+struct __DbgPtr {
+    addr: *const u8,
+    metadata: usize,
+}
+
+impl Debug for __DbgPtr {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x50ointer").field("addr", &self.addr).field("metadata", &self.metadata).finish()
+    }
+}
+// (a text a Debug writes as it is, made as it goes: the `PhantomData<&mut i32>` of a ChunksMut)
+struct __DbgRaw<'a> {
+    t: &'a str,
+}
+
+impl<'a> Debug for __DbgRaw<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.buf.push_str(self.t);
+        Ok(())
+    }
+}
+impl<T: Debug> Debug for ChunksMut<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_debug(&__DbgChunks { name: "\x43hunksMut", ptr: unsafe { self.ptr.add(self.i) } as *const T, len: self.len - self.i, rem: None, size: self.n, marker: true }, f);
+        Ok(())
+    }
+}
+impl<'a, T: Debug> Debug for ChunksExactMut<'a, T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let rem: &[T] = &*self.remainder;
+        __exr_debug(&__DbgChunks { name: "\x43hunksExactMut", ptr: self.chunks.as_ptr(), len: self.chunks.len(), rem: Some(rem), size: self.chunk_size, marker: true }, f);
+        Ok(())
+    }
+}
+impl<'a, T: Debug> Debug for RChunksMut<'a, T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_debug(&__DbgChunks { name: "\x52ChunksMut", ptr: self.slice.as_ptr(), len: self.slice.len(), rem: None, size: self.size, marker: true }, f);
+        Ok(())
+    }
+}
+impl<'a, T: Debug> Debug for RChunksExactMut<'a, T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let rem: &[T] = &*self.remainder;
+        __exr_debug(&__DbgChunks { name: "\x52ChunksExactMut", ptr: self.chunks.slice.as_ptr(), len: self.chunks.slice.len(), rem: Some(rem), size: self.chunks.size, marker: false }, f);
+        Ok(())
+    }
+}
+// (and of std::hash's SipHash hashers: the keys, the state (std's v0, v2, v1, v3), the bytes not yet taken in)
+struct __DbgSip<'a> {
+    h: &'a DefaultHasher,
+    k: u8,
+    r24: bool,
+}
+
+impl<'a> Debug for __DbgSip<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let h = self.h;
+        match self.k {
+            0 => f.debug_struct(if self.r24 { "\x53ipHasher24" } else { "\x53ipHasher13" }).field("hasher", &__DbgSip { h: h, k: 1, r24: self.r24 }).finish(),
+            1 => f
+                .debug_struct("\x48asher")
+                .field("k0", &h.k0)
+                .field("k1", &h.k1)
+                .field("length", &h.length)
+                .field("state", &__DbgSip { h: h, k: 2, r24: self.r24 })
+                .field("tail", &h.tail)
+                .field("ntail", &h.ntail)
+                .field("_marker", &__DbgRaw { t: if self.r24 { "\x50hantomData<core::hash::sip::\x53ip24Rounds>" } else { "\x50hantomData<core::hash::sip::\x53ip13Rounds>" } })
+                .finish(),
+            _ => f.debug_struct("\x53tate").field("v0", &h.v0).field("v2", &h.v2).field("v1", &h.v1).field("v3", &h.v3).finish(),
+        }
+    }
+}
+impl Debug for DefaultHasher {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("\x44efaultHasher").field(&__DbgSip { h: self, k: 0, r24: false }).finish()
+    }
+}
+impl Debug for SipHasher {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("\x53ipHasher").field(&__DbgSip { h: &self.0, k: 0, r24: true }).finish()
+    }
+}
+// (and of a VecDeque's mutable iterator: the two runs of the ring still to come, as `vec_deque::Iter`'s)
+impl<T: Debug> Debug for DqIterMut<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_dq_debug(self.d as *const VecDeque<T>, self.i, self.n, "\x49terMut", f)
     }
 }
 impl<T: Debug, F> Debug for LazyCell<T, F> {
