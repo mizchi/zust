@@ -10986,7 +10986,7 @@ impl Inf<'_> {
                 }
                 rv
             }
-            "rem_euclid" | "div_euclid" | "next_multiple_of" | "div_ceil" | "wrapping_div_euclid" | "wrapping_rem_euclid"
+            "rem_euclid" | "div_euclid" | "next_multiple_of" | "div_ceil" | "wrapping_div" | "wrapping_rem" | "wrapping_div_euclid" | "wrapping_rem_euclid"
             | "unchecked_add" | "unchecked_sub" | "unchecked_mul" => {
                 for a in avs {
                     self.unify(a, rv);
@@ -11030,7 +11030,8 @@ impl Inf<'_> {
                 }
                 if name.starts_with("checked_") { self.option_of(rv) } else { rv }
             }
-            "overflowing_add" | "overflowing_sub" | "overflowing_mul" | "overflowing_pow" | "overflowing_div_euclid" | "overflowing_rem_euclid" => {
+            "overflowing_add" | "overflowing_sub" | "overflowing_mul" | "overflowing_pow" | "overflowing_div" | "overflowing_rem"
+            | "overflowing_div_euclid" | "overflowing_rem_euclid" => {
                 for a in avs {
                     let k = if name == "overflowing_pow" { self.known(Ty::U32) } else { rv };
                     self.unify(a, k);
@@ -11128,7 +11129,9 @@ impl Inf<'_> {
                     let k = self.known(Ty::U32);
                     self.unify(a, k);
                 }
-                self.var()
+                let b = self.known(Ty::Bool);
+                let tb = self.prog.tuple_base(2);
+                self.adt(tb, vec![rv, b])
             }
             "pow" | "rotate_left" | "rotate_right" | "wrapping_pow" | "saturating_pow" => {
                 for a in avs {
@@ -11153,7 +11156,16 @@ impl Inf<'_> {
                 }
                 rv
             }
-            "abs_diff" => self.var(),
+            // (the unsigned type of the receiver's width)
+            "abs_diff" => match recv_ty {
+                Some(t) if t.is_int() => {
+                    for a in avs {
+                        self.unify(a, rv);
+                    }
+                    self.known(unsigned_of(t))
+                }
+                _ => self.var(),
+            },
             // A deref step can expose a slice after the early sequence
             // probe. Keep its element in the result of pointer arithmetic.
             "as_ptr" | "as_mut_ptr" => match self.shape[root as usize] {
