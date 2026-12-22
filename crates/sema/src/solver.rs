@@ -1386,8 +1386,68 @@ impl<'p> Solver<'p> {
             }
             _ => return None,
         };
-        let assoc = self.prog.unique_assoc_of_targs(receiver, tr, trait_args, name)?;
+        let Some(assoc) = self.prog.unique_assoc_of_targs(receiver, tr, trait_args, name) else {
+            return params.iter().any(Option::is_some).then(|| self.callable_impl_projection(receiver, tr, trait_args, name, &mut params)).flatten();
+        };
         Some(self.known_g(assoc, &mut params))
+    }
+
+    /// A projection of the one impl that fits a type left open by a callable it holds, whose where clause bounds that
+    /// callable: tower's `impl<F, S, Out> Layer<S> for LayerFn<F> where F: Fn(S) -> Out { type Service = Out; }`, of
+    /// a `LayerFn` of a closure whose body is not typed yet (tonic's `ServiceBuilder::new().layer_fn(|s| ..)`). The
+    /// bound's parameters are the callable's, and its result what the callable returns, as rustc's selection of that
+    /// impl makes them. params: the variables of the receiver's open parameters
+    #[cold]
+    #[inline(never)]
+    fn callable_impl_projection(&mut self, receiver: Ty, tr: &str, trait_args: &[Ty], name: &str, params: &mut Vec<Option<u32>>) -> Option<u32> {
+        let prog = self.prog;
+        if prog.assoc_param_fn_bounds.is_empty() {
+            return None;
+        }
+        let tr = tr.path_tail().unwrap_or(tr);
+        let mut found = None;
+        for a in &prog.assocs {
+            if a.name != name || a.trait_name != tr || a.ngat != 0 {
+                continue;
+            }
+            let Some(written) = &a.trait_args else { continue };
+            if written.len() != trait_args.len() {
+                continue;
+            }
+            let mut sol = vec![None; a.ngen];
+            if !crate::traits::mtch(prog, a.self_ty, receiver, &mut sol, false, 0)
+                || !written.iter().zip(trait_args).all(|(&pattern, &arg)| crate::traits::mtch(prog, pattern, arg, &mut sol, false, 0))
+            {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some((a, sol));
+        }
+        let (a, sol) = found?;
+        let bounds = prog.assoc_callable_bounds(a);
+        if !bounds.iter().any(|(k, inputs, _)| inputs.is_some() && sol.get(*k as usize).copied().flatten().is_some()) {
+            return None;
+        }
+        let mut pv: Vec<Option<u32>> = sol.iter().map(|ty| ty.map(|ty| self.known_g(ty, params))).collect();
+        for (k, inputs, result) in bounds {
+            let Some(inputs) = inputs else { continue };
+            let Some(Some(callback)) = pv.get(*k as usize).copied() else { continue };
+            let Some((actual_inputs, output)) = self.callable(callback, inputs.len()) else { continue };
+            for (actual, &input) in actual_inputs.into_iter().zip(inputs) {
+                let input = self.known_g(input, &mut pv);
+                self.unify(actual, input);
+            }
+            match *result {
+                Ty::Param(m) if pv.get(m as usize).is_some_and(Option::is_none) => pv[m as usize] = Some(output),
+                result => {
+                    let result = self.known_g(result, &mut pv);
+                    self.unify(output, result);
+                }
+            }
+        }
+        Some(self.known_g(a.value, &mut pv))
     }
 
     /// Preserve inference variables in the standard IntoIterator projection for an open ADT.
@@ -3542,7 +3602,11 @@ impl<'p> Solver<'p> {
                             && prog.trait_ngen.get(tr) == Some(&(args.len() + 1))
                         {
                             let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
-                            args.iter().map(|arg| prog.resolve_g(arg, &names).ok().map(|ty| self.known_g(ty, &mut pv))).collect()
+                            // (a projection of another parameter by the trait its bound names: tower's `impl<S, Inner,
+                            // Outer> Layer<S> for Stack<Inner, Outer> where Inner: Layer<S>, Outer: Layer<Inner::Service>`,
+                            // `<Inner as Layer<S>>::Service`, which the impl the outer layer picks then passes on to a
+                            // `layer_fn` closure's parameter, tonic's `ServiceBuilder::new().layer_fn(|s| ..)`)
+                            args.iter().map(|arg| prog.resolve_callable_bound_type(arg, &names, generics, None).ok().map(|ty| self.known_g(ty, &mut pv))).collect()
                         } else {
                             None
                         };

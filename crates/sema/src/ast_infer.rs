@@ -546,6 +546,9 @@ struct Inf<'p> {
     clo_depth: u32,
     /// the receiver ref_impl_method inferred, for the lookup that takes the call over (not inferred twice)
     pre_recv: Option<(usize, u32)>,
+    /// `x.into()` / `Into::into(x)` of an x whose type was not known yet, where a where clause bounds a type by Into:
+    /// x's variable and the result's, which the end of the body gives the where clause's target (pred_into_target)
+    pred_intos: Vec<(u32, u32)>,
     /// #360: prim_probe took the type's own method for the call method_call_rest is given next, so no impl of the
     /// program's traits (prim_method) takes it
     prim_own: bool,
@@ -843,6 +846,7 @@ fn infer_block(
         closure_param_bounds: Default::default(),
         clo_depth: 0,
         pre_recv: None,
+        pred_intos: vec![],
         prim_own: false,
         named_trait: None,
         user_seq_impls: None,
@@ -981,6 +985,17 @@ fn infer_block(
     let tail = s.block_expected(body, expected);
     let ret = s.ret;
     s.unify(tail, ret);
+    // (the where clauses' Into targets before the `?`s' defaults: an async block's error type is then the target,
+    // not the error of another `?` in it)
+    for (source, result) in std::mem::take(&mut s.pred_intos) {
+        let root = s.find(result) as usize;
+        if s.shape[root].is_none()
+            && let Some(target) = s.resolve(source).and_then(|t| s.pred_into_target(t))
+        {
+            let known = s.known(target);
+            s.unify(result, known);
+        }
+    }
     for (result_error, error) in std::mem::take(&mut s.try_ret_defaults) {
         let root = s.find(result_error) as usize;
         if s.shape[root].is_none() && !s.int_lit[root] && !s.float_lit[root] {
@@ -5941,6 +5956,54 @@ impl Inf<'_> {
         targets.next().is_none().then_some(target)
     }
 
+    /// Whether a where clause of the fn's (or of its impl's header) bounds a type other than a parameter by Into
+    fn pred_into_bounds(&self) -> bool {
+        !self.prog.fn_preds.is_empty()
+            && self.body_root().and_then(|root| self.prog.fn_preds.get(&root))
+                .is_some_and(|preds| preds.iter().any(|(_, _, bounds)| bounds.iter().any(|bound| crate::traits::trait_name(bound) == "Into")))
+    }
+
+    /// The fn whose body this is (clo_root's, which clo_ctx takes at the first closure)
+    fn body_root(&self) -> Option<u32> {
+        self.clo_root.map(|(root, _, _)| root).or_else(|| self.clo_ctx.as_ref().map(|(root, _)| *root))
+    }
+
+    /// The target of the one `Into<X>` bound a where clause of the fn's (or of its impl's header) puts on t, a type
+    /// other than a parameter (`where T::Error: Into<BoxError>`): X, which rustc's body takes for t's `into` before
+    /// std's `impl<T> Into<T> for T` and the program's From impls
+    fn pred_into_target(&self, t: Ty) -> Option<Ty> {
+        let prog = self.prog;
+        let root = self.body_root()?;
+        let preds = prog.fn_preds.get(&root)?;
+        let sig = prog.sigs.get(root as usize)?;
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        let args: Vec<Ty> = names.iter()
+            .map(|name| self.env.params.iter().find(|(parameter, _)| parameter == name).map(|(_, ty)| *ty))
+            .collect::<Option<_>>()?;
+        let mut found = None;
+        for (subject, qualifier, bounds) in preds {
+            let mut intos = bounds.iter().filter(|bound| crate::traits::trait_name(bound) == "Into");
+            let (Some(bound), None) = (intos.next(), intos.next()) else { continue };
+            // (or, in the body's own check, a projection of a placeholder: the placeholder's associated type,
+            // `<T as Service<Uri>>::Error#` of `T::Error`)
+            let subject = prog.pred_subject(subject, qualifier, sig, &names, &args).or_else(|| {
+                let crate::types::TySyn::Assoc(base, name) = subject else { return None };
+                let (name, _) = crate::ast_types::split_trait_assoc(name);
+                let Ty::Struct(sid) = prog.subst(prog.resolve_g(base, &names).ok()?, &args) else { return None };
+                prog.is_placeholder(sid).then(|| prog.assoc_placeholder(sid, name)).flatten().map(Ty::Struct)
+            });
+            if subject != Some(t) {
+                continue;
+            }
+            let target = into_bound_target(prog, std::slice::from_ref(bound), self.env, self.edition)?;
+            if found.is_some_and(|other| other != target) {
+                return None;
+            }
+            found = Some(target);
+        }
+        found
+    }
+
     fn into_target_for(&mut self, variable: u32, iterator_item: bool) -> Option<Ty> {
         let root = self.find(variable);
         let constraints = std::mem::take(&mut self.into_of);
@@ -6329,6 +6392,33 @@ impl Inf<'_> {
                 self.unify(a, s);
             }
             return self.ty_var(u);
+        }
+        // (`Into::into(x)`, also the closure a path value `Into::into` is made (`map_err(Into::into)`), of an x whose
+        // type a where clause bounds with one `Into<X>`: X, as for `x.into()`; for an x not known yet, at the end of the
+        // body (pred_intos): hyper-timeout's `connecting.await.map_err(Into::into)?` with `T::Error: Into<BoxError>`,
+        // in an async block whose error type its `?`s decide)
+        if let (Expr::Path(None, p), [x]) = (f, args)
+            && let [prefix @ .., tr, m] = p.segs.as_slice()
+            && crate::program::std_convert_prefix(prefix)
+            && tr.name == "Into" && m.name == "into" && tr.args.is_empty() && m.args.is_empty()
+            && !self.prog.user_traits.contains("Into") && !self.prog.user_traits.contains("From")
+            && self.pred_into_bounds()
+        {
+            let a = self.expr(x);
+            match self.resolve(a) {
+                Some(t) => {
+                    if let Some(target) = self.pred_into_target(t) {
+                        return self.known(target);
+                    }
+                    // (the call as it is: its argument inferred once)
+                    self.pre_recv = Some((x as *const Expr as usize, a));
+                }
+                None => {
+                    let result = self.var();
+                    self.pred_intos.push((a, result));
+                    return result;
+                }
+            }
         }
         // (`From::from(x)`: std's `From<T>::from(T) -> Self`, whose Self the uses decide, `let r = From::from(v); Ok(r)`
         // (untrusted's read_bytes, #316). The prelude's From declares `fn from(t: Self) -> Self`, which would make it
@@ -8209,6 +8299,24 @@ impl Inf<'_> {
             if let Some(target) = self.param_into_target(receiver) {
                 let _ = self.method_call_rest(recv, n, tf, args, expected, io_position, named.as_deref());
                 return self.known(target);
+            }
+            // (or of a type a where clause bounds with one `Into<X>`: X, the where clause before the other impls
+            // (`fut.await.map_err(|e| e.into())?` of `C::Error: Into<BoxError>`); for a receiver not known yet, at
+            // the end of the body (pred_intos)
+            if self.pred_into_bounds() {
+                match self.resolve(receiver) {
+                    Some(t) => {
+                        if let Some(target) = self.pred_into_target(t) {
+                            let _ = self.method_call_rest(recv, n, tf, args, expected, io_position, named.as_deref());
+                            return self.known(target);
+                        }
+                    }
+                    None => {
+                        let result = self.method_call_rest(recv, n, tf, args, expected, io_position, named.as_deref());
+                        self.pred_intos.push((receiver, result));
+                        return result;
+                    }
+                }
             }
             let root = self.find(receiver);
             if self.shape[root as usize].is_none() && self.int_lit[root as usize] && self.prog.impl_targs.contains_key("From") {

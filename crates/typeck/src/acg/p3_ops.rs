@@ -1910,7 +1910,10 @@ impl Cx<'_> {
         }
         let Some(preds) = self.prog.fn_preds.get(&self.root) else { return false };
         let names: Vec<&str> = self.prog.sigs[self.root as usize].generics.iter().map(|g| g.0.as_str()).collect();
-        preds.iter().any(|(syn, q, bs)| q.is_empty() && gives(bs) && self.prog.resolve_g(syn, &names).is_ok_and(|t| t == a))
+        // (a where clause's type of the fn's parameters, as the placeholder instance has it: tonic's `impl<'a, VE:
+        // ValueEncoding, T: ?Sized> PartialEq<&'a T> for MetadataValue<VE> where MetadataValue<VE>: PartialEq<T>`)
+        let is_a = |t: Ty| t == a || self.prog.has_param(t) && self.prog.match_ty(t, a, &mut vec![None; names.len()]);
+        preds.iter().any(|(syn, q, bs)| q.is_empty() && gives(bs) && self.prog.resolve_g(syn, &names).is_ok_and(is_a))
     }
 
     pub(crate) fn rhs_hint_from_impls(&self, cands: &[u32], lt: Ty, rhs: &Expr) -> Option<Ty> {

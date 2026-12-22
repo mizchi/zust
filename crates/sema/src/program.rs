@@ -2969,7 +2969,10 @@ impl Insts {
                 // (a binding that normalizes to another type: E0271, `<W<i32> as Tr>::Assoc` is u32, not ())
                 if own && tr.contains('=') && !prog.has_param(t) && !prog.names_placeholder(t, 0) {
                     if let Some((proj, got, want)) = prog.tdb.binding_mismatch(prog, t, tr, &gn, &args) {
-                        if !prog.names_placeholder(want, 0) {
+                        // (not when what the binding is was left a projection or names an impl's parameter: a ground t's
+                        // binding the solver could not normalize all the way (tonic's `<AddOrigin<..Reconnect<..>..> as
+                        // Service<Request<Body>>>::Response`, an impl's where clauses past what it proves), no other type)
+                        if !prog.names_placeholder(want, 0) && !prog.has_param(got) {
                             return Err(format!("type mismatch resolving `{proj} == {}`: it is `{}` {}", prog.tn(want), prog.tn(got), crate::traits::SOLVED_NO.replace("E0277", "E0271")));
                         }
                     }
@@ -21135,7 +21138,10 @@ impl Program {
                 owner = o;
                 self.normalize(t, o, name)
             });
-            let Some(got) = got else { continue };
+            // (nor one the solver left a projection naming an impl's parameters, `<(T0, T1)>::Response`: a binding
+            // normalized only part of the way, through impls whose where clauses it could not prove (tonic's
+            // `<AddOrigin<..Reconnect<MakeSendRequestService<C>, Uri>..> as Service<Request<Body>>>::Response`))
+            let Some(got) = got.filter(|&got| !self.has_param(got) || self.has_param(t)) else { continue };
             if got != want {
                 return Some((format!("<{} as {owner}>::{name}", self.tn(t)), want, got));
             }

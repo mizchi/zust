@@ -12664,3 +12664,206 @@ fn scoped_threads_keep_borrows_until_scope_exit() {
         assert!(diagnostics.iter().any(|d| d.msg.contains(message)), "{src}: {diagnostics:?}");
     }
 }
+
+#[test]
+fn where_clause_into_target_decides_an_async_blocks_error_type() {
+    // hyper-timeout's `connecting.await.map_err(Into::into)?` with `T::Error: Into<BoxError>`, in an async block bound
+    // by a let: the where clause gives Into's target, BoxError, as rustc's body takes it, so the block's error type is
+    // not the io::Error of the other `?` (whose `From<TryGetError>` impl made the target TryGetError)
+    let source = r#"use std::error::Error;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+type BoxError = Box<dyn Error + Send + Sync>;
+
+pub trait Service<Request> {
+    type Response;
+    type Error;
+    type Future: Future<Output = Result<Self::Response, Self::Error>>;
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>>;
+    fn call(&mut self, req: Request) -> Self::Future;
+}
+
+#[derive(Debug)]
+pub struct TryGetError {
+    requested: usize,
+}
+
+impl std::fmt::Display for TryGetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "requested {}", self.requested)
+    }
+}
+
+impl Error for TryGetError {}
+
+impl From<TryGetError> for std::io::Error {
+    fn from(e: TryGetError) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::Other, e)
+    }
+}
+
+pub struct Uri(u8);
+
+pub struct TimeoutStream<S> {
+    inner: S,
+    read_timeout: Option<u8>,
+}
+
+impl<S> TimeoutStream<S> {
+    fn new(inner: S) -> Self {
+        TimeoutStream { inner, read_timeout: None }
+    }
+    fn set_read_timeout(&mut self, t: Option<u8>) {
+        self.read_timeout = t;
+    }
+}
+
+#[derive(Debug)]
+pub struct Elapsed;
+impl std::fmt::Display for Elapsed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("elapsed")
+    }
+}
+impl Error for Elapsed {}
+
+async fn timeout<F: Future>(limit: u8, f: F) -> Result<F::Output, Elapsed> {
+    if limit == 0 {
+        Err(Elapsed)
+    } else {
+        Ok(f.await)
+    }
+}
+
+pub struct TimeoutConnector<T> {
+    connector: T,
+    connect_timeout: Option<u8>,
+    read_timeout: Option<u8>,
+}
+
+impl<T> Service<Uri> for TimeoutConnector<T>
+where
+    T: Service<Uri> + Send,
+    T::Response: Send + Unpin,
+    T::Future: Send + 'static,
+    T::Error: Into<BoxError>,
+{
+    type Response = Pin<Box<TimeoutStream<T::Response>>>;
+    type Error = BoxError;
+    #[allow(clippy::type_complexity)]
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.connector.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, dst: Uri) -> Self::Future {
+        let connect_timeout = self.connect_timeout;
+        let read_timeout = self.read_timeout;
+        let connecting = self.connector.call(dst);
+
+        let fut = async move {
+            let mut stream = match connect_timeout {
+                None => {
+                    let io = connecting.await.map_err(Into::into)?;
+                    TimeoutStream::new(io)
+                }
+                Some(connect_timeout) => {
+                    let timeout = timeout(connect_timeout, connecting);
+                    let connecting = timeout
+                        .await
+                        .map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e))?;
+                    let io = connecting.map_err(Into::into)?;
+                    TimeoutStream::new(io)
+                }
+            };
+            stream.set_read_timeout(read_timeout);
+            Ok(Box::pin(stream))
+        };
+
+        Box::pin(fut)
+    }
+}
+
+fn main() {
+    let e: std::io::Error = TryGetError { requested: 3 }.into();
+    println!("{}", e);
+}
+"#;
+    let check = |text: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // (without the where clause, `T::Error` has no Into impl to BoxError: an error)
+    let unbounded = source.replace("    T::Error: Into<BoxError>,\n", "");
+    let diagnostics = check(&unbounded);
+    assert!(!diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn async_fns_where_clause_on_an_associated_type_holds_in_its_body() {
+    // tonic's Grpc::server_streaming: `S::Stream: Send + 'static` written on an async fn holds in its body, where a call
+    // of `map_response::<S::Stream>` asks `B: 'static` of that associated type (E0310 when it is not written)
+    let source = r#"pub trait Codec { type Encode; type Decode; }
+pub trait Svc<R> {
+    type Response;
+    type Stream: Iterator<Item = Self::Response>;
+}
+pub struct Grpc<T> { codec: T }
+impl<T> Grpc<T> where T: Codec {
+    pub async fn server_streaming<S>(&mut self) -> usize
+    where
+        S: Svc<T::Decode, Response = T::Encode>,
+        S::Stream: Send + 'static,
+    {
+        let _ = &self.codec;
+        self.map_response::<S::Stream>(None)
+    }
+    fn map_response<B>(&mut self, response: Option<B>) -> usize
+    where B: Iterator<Item = T::Encode> + Send + 'static,
+    {
+        match response { Some(b) => b.count(), None => 0 }
+    }
+}
+
+fn main() {}
+"#;
+    let check = |text: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let unbounded = source.replace("S::Stream: Send + 'static,", "S::Stream: Send,");
+    let diagnostics = check(&unbounded);
+    assert!(diagnostics.iter().any(|d| format!("{d:?}").contains("E0310")), "{diagnostics:?}");
+}
+
+#[test]
+fn where_clause_of_a_generic_self_type_gives_its_comparison() {
+    // tonic's MetadataValue: `impl<'a, VE, T: ?Sized> PartialEq<&'a T> for MetadataValue<VE> where MetadataValue<VE>:
+    // PartialEq<T>`, checked with placeholders: `*self == **other` is the where clause's comparison (E0308 without it)
+    let source = r#"use std::marker::PhantomData;
+pub trait ValueEncoding {}
+pub struct MetadataValue<VE: ValueEncoding> {
+    inner: Vec<u8>,
+    phantom: PhantomData<VE>,
+}
+impl<'a, VE: ValueEncoding, T: ?Sized> PartialEq<&'a T> for MetadataValue<VE>
+where
+    MetadataValue<VE>: PartialEq<T>,
+{
+    fn eq(&self, other: &&'a T) -> bool {
+        let _ = (&self.inner, &self.phantom);
+        *self == **other
+    }
+}
+
+fn main() {}
+"#;
+    let check = |text: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let unbounded = source.replace("    MetadataValue<VE>: PartialEq<T>,\n", "");
+    let diagnostics = check(&unbounded);
+    assert!(!diagnostics.is_empty(), "{diagnostics:?}");
+}

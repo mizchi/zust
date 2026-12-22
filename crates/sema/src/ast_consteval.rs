@@ -1654,9 +1654,11 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                             p.segs.len() >= 2 || p.segs.last().is_some_and(|seg| seg.name == name || seg.name == "Self")
                         };
                         // (not a function of the program's whose arguments cannot be the fields: `W::splat_const::<9>()`
-                        // would leave them zero)
-                        let unwritten = || args.len() > sd.fields.len()
-                            || sd.fields[args.len()..].iter().any(|(_, field, _)| prog.size_align(*field).0 > 0);
+                        // would leave them zero. One without a turbofish is still taken so, its fields zero: heapless's
+                        // `Vec::new()` in embassy-time's `static DRIVER`, an empty vector)
+                        let turbofish = p.segs.last().is_some_and(|segment| !segment.args.is_empty());
+                        let unwritten = || turbofish && (args.len() > sd.fields.len()
+                            || sd.fields[args.len()..].iter().any(|(_, field, _)| prog.size_align(*field).0 > 0));
                         if !constructor || unwritten()
                             && prog.fn_by_p(&crate::program::PPath::of(p), Some(base))
                                 .is_some_and(|id| prog.item_of[id as usize].is_some_and(|item| item < prog.prelude_from))
