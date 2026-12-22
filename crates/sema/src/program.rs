@@ -12737,7 +12737,7 @@ impl Program {
                 }
                 let bt = r(self_ty)?;
                 let args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
-                if let Some(value) = self.unique_assoc_of_targs(bt, tr, &args, member) {
+                if let Some(value) = self.unique_assoc_of_targs(bt, tr, &args, member).or_else(|| self.own_impl_assoc(bt, tr, &args, member)) {
                     return Ok(value);
                 }
                 let tuple = r(base)?;
@@ -21216,6 +21216,18 @@ impl Program {
     }
 
     /// Resolve a projection used as an inference constraint only when one impl matches.
+    /// The associated type of the impl whose self type and trait arguments are these very types, in its own
+    /// parameters: `Self::Response` in the items of `impl<C> Service<u32> for Mk<C>`, which matching `Mk<C>` against
+    /// itself leaves C unbound for (tonic's `type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>`)
+    fn own_impl_assoc(&self, t: Ty, tr: &str, args: &[Ty], name: &str) -> Option<Ty> {
+        let tr = tr.path_tail().unwrap_or(tr);
+        let mut own = self.assocs.iter().filter(|a| {
+            a.name == name && a.trait_name == tr && a.ngat == 0 && a.self_ty == t && a.trait_args.as_deref() == Some(args)
+        });
+        let value = own.next()?.value;
+        own.all(|a| a.value == value).then_some(value)
+    }
+
     pub fn unique_assoc_of_targs(&self, t: Ty, tr: &str, args: &[Ty], name: &str) -> Option<Ty> {
         self.assoc_of_targs_matching(t, tr, args, name, true)
     }
@@ -23416,21 +23428,49 @@ impl Program {
                 Ty::Param(i) => Some(format!("{PMARK}{i}_{}", t.text)),
                 // An alias argument such as F::Output can still name a parameter.
                 // Preserve it until the object's enclosing type is instantiated.
-                Ty::Assoc(assoc) if !projection && matches!(assoc.base, Ty::Param(i) if i != HOLE) => {
-                    let (member, owner) = crate::ast_types::split_trait_assoc(&assoc.name);
-                    if member.contains([':', '#']) || owner.is_some_and(|name| name.contains([':', '#', '<'])) {
-                        return None;
-                    }
-                    let base = self.dyn_src(assoc.base, "")?;
-                    Some(match owner {
-                        Some(owner) => format!("<{base} as {owner}>::{member}"),
-                        None => format!("<{base}>::{member}"),
-                    })
-                }
+                Ty::Assoc(assoc) if !projection => self.dyn_projection_src(assoc),
                 ty @ Ty::Struct(sid) if projection && self.is_placeholder(sid) => Some(format!("<{}>", self.dyn_src(ty, &t.text)?)),
                 _ if projection => None,
-                ty => self.dyn_src(ty, &t.text),
+                // (and one inside an alias argument: `Result<Self::Response, Self::Error>` of tonic's
+                // `BoxFuture<'static, T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>`)
+                ty => self.dyn_src_in(ty, &t.text, true),
             }
+        })
+    }
+
+    /// The written source of a projection on a parameter of the enclosing item, kept as a projection until the
+    /// item is instantiated
+    fn dyn_projection_src(&self, assoc: &crate::types::AssocTy) -> Option<String> {
+        // (`<T as Service<R>>::Response`, as the tuple of the self type and the trait's arguments)
+        if let Some(rest) = assoc.name.strip_prefix(crate::ast_types::TARGS_PREFIX) {
+            let (tr, member) = rest.split_once('#')?;
+            let Ty::Struct(tuple) = assoc.base else { return None };
+            let tuple = &self.structs[tuple as usize];
+            if !tuple.base.is_some_and(|b| self.is_tuple(b)) || tr.contains(['<', '#']) || member.contains([':', '#'])
+                || !self.has_param(assoc.base)
+            {
+                return None;
+            }
+            let (self_ty, args) = tuple.args.split_first()?;
+            let r = |t: Ty| self.dyn_src_in(t, "", true);
+            let self_ty = r(*self_ty)?;
+            let args = args.iter().map(|&a| r(a)).collect::<Option<Vec<_>>>()?;
+            return Some(match args.is_empty() {
+                true => format!("<{self_ty} as {tr}>::{member}"),
+                false => format!("<{self_ty} as {tr}<{}>>::{member}", args.join(", ")),
+            });
+        }
+        if !matches!(assoc.base, Ty::Param(i) if i != HOLE) {
+            return None;
+        }
+        let (member, owner) = crate::ast_types::split_trait_assoc(&assoc.name);
+        if member.contains([':', '#']) || owner.is_some_and(|name| name.contains([':', '#', '<'])) {
+            return None;
+        }
+        let base = self.dyn_src(assoc.base, "")?;
+        Some(match owner {
+            Some(owner) => format!("<{base} as {owner}>::{member}"),
+            None => format!("<{base}>::{member}"),
         })
     }
 
@@ -23453,10 +23493,34 @@ impl Program {
                 continue;
             }
             let Some(receiver) = dyn_param_mark(&base.text).and_then(|(index, _)| args.get(index as usize)).copied() else { continue };
-            let (owner, closing) = match &tokens[position + 2..] {
+            let (owner, mut closing) = match &tokens[position + 2..] {
                 [keyword, owner, ..] if keyword.text == "as" && owner.kind == TokKind::Ident => (Some(owner.text.as_str()), position + 4),
                 _ => (None, position + 2),
             };
+            // (the trait's arguments, each a parameter's mark: `<⟪0_T as Service<⟪1_R>>::Response`, which
+            // dyn_projection_src writes for a projection in an alias argument)
+            let mut trait_args = None;
+            if owner.is_some() && tokens.get(closing).is_some_and(|open| open.text == "<") {
+                let mut marked = Vec::new();
+                let mut at = closing + 1;
+                while let Some(arg) = tokens.get(at) {
+                    let Some(ty) = dyn_param_mark(&arg.text).and_then(|(index, _)| args.get(index as usize)).copied() else { break };
+                    marked.push(ty);
+                    match tokens.get(at + 1).map(|next| next.text.as_str()) {
+                        Some(",") => at += 2,
+                        Some(">") => {
+                            at += 2;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                if at <= closing + 1 || tokens.get(at - 1).is_none_or(|close| close.text != ">") || marked.iter().any(|&ty| self.has_param(ty)) {
+                    continue;
+                }
+                trait_args = Some(marked);
+                closing = at;
+            }
             let Some([close, first, second, member]) = tokens.get(closing..closing + 4) else { continue };
             if close.text != ">" || first.text != ":" || !first.joint || second.text != ":"
                 || member.kind != TokKind::Ident || member.is_raw()
@@ -23465,11 +23529,12 @@ impl Program {
             {
                 continue;
             }
-            let ty = match owner {
-                Some("Future") if member.text == "Output" && !self.user_traits.contains("Future") =>
+            let ty = match (owner, trait_args) {
+                (Some(owner), Some(trait_args)) => self.unique_assoc_of_targs(receiver, owner, &trait_args, &member.text),
+                (Some("Future"), None) if member.text == "Output" && !self.user_traits.contains("Future") =>
                     self.builtin_future_output(receiver).or_else(|| self.assoc_of(receiver, "#tr:Future:Output")),
-                Some(owner) => self.assoc_of(receiver, &format!("{}{owner}:{}", crate::ast_types::TRAIT_ASSOC, member.text)),
-                None => self.assoc_of(receiver, &member.text),
+                (Some(owner), None) => self.assoc_of(receiver, &format!("{}{owner}:{}", crate::ast_types::TRAIT_ASSOC, member.text)),
+                (None, _) => self.assoc_of(receiver, &member.text),
             };
             let Some(ty) = ty.filter(|&ty| self.types_without_lifetimes(ty, 0)) else { continue };
             let Some(ty) = self.dyn_src(ty, "") else { continue };
@@ -23481,13 +23546,20 @@ impl Program {
             return None;
         }
         output.push_str(&text[copied..]);
-        Some(output)
+        // (spaced as the parser writes the object: `Result < u32 , ..` for `Result<<⟪0_T as Service<⟪1_R>>::Response, ..`)
+        let tokens = crate::parse::tokenize(&output).ok()?;
+        Some(crate::parse::join_tokens(&tokens, None))
     }
 
     /// A type spelling that resolves back to `t`, with internal names for placeholders and type parameters.
     /// An unresolved associated type has no such spelling.
     pub fn dyn_src(&self, t: Ty, name: &str) -> Option<String> {
-        let r = |t: Ty| self.dyn_src(t, "");
+        self.dyn_src_in(t, name, false)
+    }
+
+    /// `dyn_src`, with `projections`: a projection on a parameter written as one (see `dyn_projection_src`)
+    fn dyn_src_in(&self, t: Ty, name: &str, projections: bool) -> Option<String> {
+        let r = |t: Ty| self.dyn_src_in(t, "", projections);
         Some(match t {
             Ty::Param(HOLE) => "_".into(),
             Ty::Param(i) if name.is_empty() => format!("{PMARK}{i}_T{i}"),
@@ -23496,6 +23568,7 @@ impl Program {
             Ty::Ptr(m, i) => format!("*{} {}", if m { "mut" } else { "const" }, r(*i)?),
             Ty::Slice(i) => format!("[{}]", r(*i)?),
             Ty::Array(i, n) if n < CONST_LEN_BASE => format!("[{}; {n}]", r(*i)?),
+            Ty::Assoc(assoc) if projections => self.dyn_projection_src(assoc)?,
             Ty::Array(..) | Ty::Assoc(_) => return None,
             Ty::Str => "str".into(),
             Ty::Unit => "()".into(),

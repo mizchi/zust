@@ -11249,6 +11249,61 @@ fn main() {}
 }
 
 #[test]
+fn poll_of_a_pin_made_of_a_bindings_mut_ref_holds_what_the_future_holds() {
+    // `Pin::new(f).poll(cx)` with `Some(ref mut f)` of a local (tonic's Reconnect): the result holds what the future
+    // holds, not the binding's loan of it. A reference the future keeps still reaches the result (E0505 below)
+    let source = r#"use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+fn main() {
+    let mut cx = Context::from_waker(Waker::noop());
+    let s = String::from("x");
+    let mut st = Some(std::future::ready(&s));
+    let got = match st {
+        Some(ref mut f) => match Pin::new(f).poll(&mut cx) {
+            Poll::Ready(s) => Some(s),
+            Poll::Pending => None,
+        },
+        None => None,
+    };
+    drop(s);
+    println!("{:?}", got);
+}
+"#;
+    let check = |text: &str| Session::new(Options { edition: 2021, ..Options::default() }).check(text);
+    let errors = check(source);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].line == 15 && errors[0].msg.contains("cannot move out of `s` because it is borrowed"), "{errors:?}");
+    // (a boxed error out of a future kept in a field, stored in another field: the first field can be assigned)
+    let field = r#"use std::future::{Future, Ready};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub struct H { st: Option<Ready<Result<u32, BoxError>>>, error: Option<BoxError> }
+impl H {
+    fn run(&mut self, cx: &mut Context<'_>) -> u32 {
+        let state;
+        loop {
+            match self.st {
+                Some(ref mut f) => match Pin::new(f).poll(cx) {
+                    Poll::Ready(Ok(n)) => return n,
+                    Poll::Ready(Err(e)) => { state = None; self.error = Some(e); break; }
+                    Poll::Pending => return 0,
+                },
+                None => return 0,
+            }
+        }
+        self.st = state;
+        7
+    }
+}
+fn main() {}
+"#;
+    let errors = check(field);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn future_poll_callbacks_preserve_returned_borrows() {
     let common = r#"
 use std::{pin::Pin, task::{Context, Poll, Waker}};
@@ -12796,10 +12851,29 @@ fn main() {
     let check = |text: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(text);
     let diagnostics = check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    // (without the where clause, `T::Error` has no Into impl to BoxError: an error)
-    let unbounded = source.replace("    T::Error: Into<BoxError>,\n", "");
+    // (without the where clause, `T::Error` has no Into impl to BoxError: an error. rustc reports it in the generic
+    // body; zustc, which does not check `E: Error` of a placeholder, where a connector whose Error is u8 instantiates it)
+    let main = r#"fn main() {
+    let e: std::io::Error = TryGetError { requested: 3 }.into();
+    println!("{}", e);
+}"#;
+    let plain = r#"pub struct Plain;
+impl Service<Uri> for Plain {
+    type Response = u8;
+    type Error = u8;
+    type Future = std::future::Ready<Result<u8, u8>>;
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), u8>> { Poll::Ready(Ok(())) }
+    fn call(&mut self, dst: Uri) -> Self::Future { std::future::ready(Err(dst.0)) }
+}
+
+fn main() {
+    let mut c = TimeoutConnector { connector: Plain, connect_timeout: None, read_timeout: None };
+    let _ = c.call(Uri(1));
+}"#;
+    assert!(source.contains(main));
+    let unbounded = source.replace("    T::Error: Into<BoxError>,\n", "").replace(main, plain);
     let diagnostics = check(&unbounded);
-    assert!(!diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(diagnostics.iter().any(|d| d.msg.contains("`Error` is not implemented for `u8`")), "{diagnostics:?}");
 }
 
 #[test]

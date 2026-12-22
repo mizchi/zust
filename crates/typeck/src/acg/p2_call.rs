@@ -10175,7 +10175,12 @@ impl Cx<'_> {
                 };
                 // (not a temporary of the pin itself, which holds the loan: `unsafe { Pin::new_unchecked(&mut t) }`)
                 let pin_temp = self.bk.locals.get(l as usize).is_some_and(|x| x.name.starts_with('<') && (matches!(x.ty, Ty::Ref(..)) || x.ty == recv_ty));
-                if let Some(future) = pinned.filter(|_| !pin_temp && self.bk.locals.get(l as usize).is_some_and(|x| x.ty == recv_ty)) {
+                // (or the `&mut F` the pin was made of, `Pin::new(f).poll(cx)` with `Some(ref mut f)` of a field (tonic's
+                // Reconnect): its loan of the future is not what the result holds either)
+                let pinned_here = pinned.filter(|&future| !pin_temp && self.bk.locals.get(l as usize).is_some_and(|x| {
+                    x.ty == recv_ty || matches!(x.ty, Ty::Ref(true, u) if *u == future)
+                }));
+                if let Some(future) = pinned_here {
                     if !pins.contains(&l) {
                         pins.push(l);
                         let pointee = self.bk_pinned_contents(l, future);
