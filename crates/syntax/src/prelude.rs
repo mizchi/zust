@@ -3987,7 +3987,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.extend(["__exr_io_read_to_string", "Read", "read_to_string"]);
     }
     if sc.has("Successors") {
-        need.insert("__IterSuccessors");
+        need.extend(["__IterSuccessors", "Iterator"]);
     }
     // (`env::join_paths(v)` iterates what it is given: a Vec's IntoIterator)
     if need.contains("join_paths") {

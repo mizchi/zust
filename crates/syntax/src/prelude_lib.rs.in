@@ -33851,7 +33851,12 @@ impl<T> Cell<T> {
             unsafe { __core_ptr_swap(a, b) }
         }
     }
-    pub fn update<F: FnOnce(T) -> T>(&self, f: F) {
+    // (std bounds this by `T: Copy`: without it a nested update could free the
+    // value the outer one still holds)
+    pub fn update<F: FnOnce(T) -> T>(&self, f: F)
+    where
+        T: Copy,
+    {
         let old = unsafe { (&self.val as *const T).read() };
         unsafe { (&self.val as *const T as *mut T).write(f(old)) }
     }
