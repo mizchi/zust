@@ -5125,9 +5125,25 @@ impl Cx<'_> {
     #[cold]
     #[inline(never)]
     fn prim_module_path(&mut self, p: &crate::parse::Path, expected: Option<Ty>) -> R<V> {
+        // (a constant of std::f64::consts written without the `consts`, `std::f64::PI`: the module std::f64 has no value
+        // of that name (E0425), at the name)
+        let (module, name) = (p.segs[1].name.as_str(), p.segs[2].name.as_str());
+        let t = match module { "f32" => Some(Ty::F32), "f64" => Some(Ty::F64), _ => None };
+        if self.user_code && !p.global && let Some(t) = t
+            && Self::float_inherent_const(t, name).is_none() && Self::float_consts_const(name).is_some()
+            && p.segs.iter().all(|s| s.args.is_empty() && s.fn_args.is_none())
+        {
+            let root = p.segs[0].name.as_str();
+            let at = crate::parse::Pos { line: p.pos.line, col: p.pos.col + (root.len() + module.len() + 4) as u32 };
+            return Err(self.at(at, format!("cannot find value `{name}` in module `{root}::{module}` (E0425)")));
+        }
         let np = crate::parse::Path { call_origin: None, global: false, segs: p.segs[1..].to_vec(), pos: p.pos };
         let ne: &Expr = self.keep_expr(Expr::Path(None, np));
         self.expr(ne, expected)
+    }
+
+    fn float_consts_const(name: &str) -> Option<f64> {
+        zust_sema::ast_consteval::float_consts_const(name)
     }
 
     pub(super) fn float_inherent_const(t: Ty, name: &str) -> Option<f64> {
@@ -5642,31 +5658,16 @@ impl Cx<'_> {
         if let Some(i) = fl {
             let t = if segs[i] == "f32" { Ty::F32 } else { Ty::F64 };
             let name = segs.last().unwrap().as_str();
-            let x = Self::float_inherent_const(t, name).or_else(|| match name {
-                "PI" => Some(std::f64::consts::PI),
-                "E" => Some(std::f64::consts::E),
-                "TAU" => Some(std::f64::consts::TAU),
-                "SQRT_2" => Some(std::f64::consts::SQRT_2),
-                "LN_2" => Some(std::f64::consts::LN_2),
-                "LN_10" => Some(std::f64::consts::LN_10),
-                "FRAC_PI_2" => Some(std::f64::consts::FRAC_PI_2),
-                "FRAC_PI_4" => Some(std::f64::consts::FRAC_PI_4),
-                "FRAC_1_SQRT_2" => Some(std::f64::consts::FRAC_1_SQRT_2),
-                "FRAC_PI_3" => Some(std::f64::consts::FRAC_PI_3),
-                "FRAC_PI_6" => Some(std::f64::consts::FRAC_PI_6),
-                "FRAC_PI_8" => Some(std::f64::consts::FRAC_PI_8),
-                "FRAC_1_PI" => Some(std::f64::consts::FRAC_1_PI),
-                "FRAC_2_PI" => Some(std::f64::consts::FRAC_2_PI),
-                "FRAC_2_SQRT_PI" => Some(std::f64::consts::FRAC_2_SQRT_PI),
-                "LOG2_E" => Some(std::f64::consts::LOG2_E),
-                "LOG10_E" => Some(std::f64::consts::LOG10_E),
-                "LOG2_10" => Some(std::f64::consts::LOG2_10),
-                "LOG10_2" => Some(std::f64::consts::LOG10_2),
-                // (std::f64::consts's newer two)
-                "EULER_GAMMA" => Some(0.577215664901532860606512090082402431_f64),
-                "GOLDEN_RATIO" => Some(1.618033988749894848204586834365638118_f64),
-                _ => None,
-            });
+            let x = Self::float_inherent_const(t, name).or_else(|| Self::float_consts_const(name));
+            // (a constant of std::f64::consts, written without the `consts`: `std::f64::PI` names a value of the module
+            // std::f64, which has none of that name (E0425), and `f64::PI` an associated constant of the type (E0599))
+            if x.is_some() && self.user_code && q.is_none() && !p.global && i == 0 && segs.len() == 2
+                && Self::float_inherent_const(t, name).is_none() && p.segs[0].args.is_empty()
+            {
+                // (at the constant's name, as rustc)
+                let at = crate::parse::Pos { line: p.pos.line, col: p.pos.col + segs[0].len() as u32 + 2 };
+                return Err(self.at(at, format!("no associated function or constant named `{name}` found for type `{}` in the current scope (E0599)", segs[0])));
+            }
             // (the integer constants of a float type: `f64::MANTISSA_DIGITS` is a u32, `f64::MAX_EXP` an i32)
             if x.is_none() {
                 if let Some(r) = self.float_int_const(t, name) {

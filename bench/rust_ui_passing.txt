@@ -8600,6 +8600,7 @@ compile-fail	resolve/issue-100365.rs
 compile-fail	resolve/issue-101749-2.rs
 compile-fail	resolve/issue-101749.rs
 compile-fail	resolve/issue-10200.rs
+compile-fail	resolve/issue-102946.rs
 compile-fail	resolve/issue-103202.rs
 compile-fail	resolve/issue-103474.rs
 compile-fail	resolve/issue-104700-inner_scope.rs
