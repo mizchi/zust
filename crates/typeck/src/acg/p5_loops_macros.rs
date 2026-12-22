@@ -4098,6 +4098,14 @@ impl Cx<'_> {
         if matches!(&**func, Expr::Path(Some(_), _)) || (p.segs.len() >= 2 && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_some()) {
             return Ok(None);
         }
+        // (nor a trait's default of the name through a type, `Block::zeroed()` of zip's `unsafe trait Pod { fn
+        // zeroed() -> Self { .. } }`, which no `Block::zeroed` of the index names: the type's own path, not mem's)
+        if p.segs.len() >= 2 && {
+            let q = p.segs[p.segs.len() - 2].name.as_str();
+            q == "Self" || q != "MaybeUninit" && (self.prog.struct_index.contains_key(q) || self.prog.aliases.contains_key(q))
+        } {
+            return Ok(None);
+        }
         if matches!(name.as_str(), "size_of" | "align_of") {
             let Some(GArg::Ty(ty)) = last.args.first() else {
                 return err(SP, format!("`{name}` needs a type: `{name}::<T>()`"));

@@ -4654,6 +4654,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         ("escape_ascii", "__exr_u8_escape_ascii"),
         ("r#utf8_chunks", "__exr_slice_utf8_chunks"),
         ("r#escape_ascii", "__exr_u8_escape_ascii"),
+        ("escape_ascii", "__exr_slice_escape_ascii"),
+        ("r#escape_ascii", "__exr_slice_escape_ascii"),
     ] {
         if need.contains(m) {
             need.extend([f, "Iterator", "next"]);
@@ -4901,6 +4903,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if sc.has("copy") && sc.has("io") && sc.any("io_copy", &|src| crate::lexer::may_have_module_function(src, "io", "copy") && has_module_function(src, b"io", b"copy")) {
         need.extend(["__exr_io_copy", "Read", "Write", "read", "write_all", "IoError", "Result"]);
+    }
+    // (`io::repeat(byte)`: its reader, IoRepeat, not Iterator's `repeat`)
+    if sc.has("repeat") && sc.has("io") && sc.any("io_repeat", &|src| crate::lexer::may_have_module_function(src, "io", "repeat") && has_module_function(src, b"io", b"repeat")) {
+        need.extend(["__exr_io_repeat", "IoRepeat", "Read", "read", "IoError", "Result"]);
     }
     let env_path = sc.has("env::");
     if env_path {

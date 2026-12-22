@@ -8355,6 +8355,9 @@ fn renames_std(src: &str) -> bool {
             if words().any(|w| w == "Result" || w == "Error") && words().any(|w| matches!(w, "fmt" | "io" | "thread")) {
                 return true;
             }
+            if words().any(|w| matches!(w, "Take" | "copy" | "repeat")) && words().any(|w| w == "io") {
+                return true;
+            }
             if words().any(|w| w == "ptr") && src.contains("replace") {
                 return true;
             }
@@ -8516,6 +8519,10 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"std" | b"core", b"fmt") => NS_TYPE,
         (b"fmt", b"write") => NS_VALUE,
         (b"fmt" | b"io" | b"thread", b"Result") | (b"io", b"Error") => NS_TYPE,
+        // (`use std::io::Take;`: Read's `take` adapter, the prelude's IoTake by the path (its own `Take` is Iterator's))
+        (b"io", b"Take") => NS_TYPE,
+        // (`use std::io::{copy, repeat};`: io's functions, not ptr's `copy` nor Iterator's `repeat`)
+        (b"io", b"copy" | b"repeat") => NS_VALUE,
         (b"std", b"process") | (b"process", b"ExitStatus" | b"Output" | b"Stdio" | b"Child" | b"ChildStdin" | b"ChildStdout" | b"ChildStderr") => NS_TYPE,
         // (std::os::unix::net, whose `SocketAddr` is another type than std::net's: `net::SocketAddr` through it is
         // written from the root, where prelude::unix_socket_addr finds it)

@@ -9856,6 +9856,42 @@ impl From<NulError> for IoError {
 }
 
 // (std's: a failed reservation is an OutOfMemory error, lzma-rust2's `blocks.try_reserve(1)?` in an io::Result)
+// std's `io::IntoInnerError<W>`: the error of a BufWriter's into_inner, the writer back with the flush's error
+pub struct IntoInnerError<W>(W, IoError);
+
+impl<W> IntoInnerError<W> {
+    pub fn error(&self) -> &IoError {
+        &self.1
+    }
+    pub fn into_inner(self) -> W {
+        self.0
+    }
+    pub fn into_error(self) -> IoError {
+        self.1
+    }
+    pub fn into_parts(self) -> (IoError, W) {
+        (self.1, self.0)
+    }
+}
+
+impl<W> From<IntoInnerError<W>> for IoError {
+    fn from(e: IntoInnerError<W>) -> IoError {
+        e.1
+    }
+}
+
+impl<W> Debug for IntoInnerError<W> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Debug::fmt(&self.1, f)
+    }
+}
+
+impl<W> Display for IntoInnerError<W> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Display::fmt(&self.1, f)
+    }
+}
+
 impl From<TryReserveError> for IoError {
     fn from(_: TryReserveError) -> IoError {
         IoError { code: 0, os: false, cx: (ErrorKind::OutOfMemory as usize) << 1 | 1 }
@@ -14518,8 +14554,8 @@ impl<W: Write> BufWriter<W> {
     pub fn buffer(&self) -> &[u8] {
         &[]
     }
-    // (std's error is `IntoInnerError<BufWriter<W>>`, for a failed flush of the buffer; there is none here)
-    pub fn into_inner(self) -> Result<W, IoError> {
+    // (std's error, `IntoInnerError<BufWriter<W>>`, is for a failed flush of the buffer; there is none here)
+    pub fn into_inner(self) -> Result<W, IntoInnerError<BufWriter<W>>> {
         Ok(self.w)
     }
     // (`write!` into it: through the inner writer's io::Write, which a Vec<u8> or a File has and a str's write_str not)
@@ -32533,6 +32569,32 @@ fn __exr_io_copy<R: Read + ?Sized, W: Write + ?Sized>(r: &mut R, w: &mut W) -> R
     }
 }
 
+// std::io::repeat(byte): a reader of that byte without end (its `Repeat`; the prelude's own `repeat` is Iterator's)
+pub struct IoRepeat {
+    byte: u8,
+}
+
+fn __exr_io_repeat(byte: u8) -> IoRepeat {
+    IoRepeat { byte: byte }
+}
+
+impl Read for IoRepeat {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        let mut i = 0;
+        while i < buf.len() {
+            buf[i] = self.byte;
+            i += 1;
+        }
+        Ok(buf.len())
+    }
+}
+
+impl Debug for IoRepeat {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("Repeat { .. }")
+    }
+}
+
 // Read::read_to_end and Read::read_to_string
 fn __exr_read_to_end<R: Read + ?Sized>(r: &mut R, buf: &mut Vec<u8>) -> Result<usize, IoError> {
     let start = buf.len();
@@ -33614,4 +33676,62 @@ fn __exr_slice_utf8_chunks<'a, G>(s: &'a [u8]) -> Utf8Chunks<'a> {
 // `b.escape_ascii()` of a u8: `ascii::escape_default(b)` (std's `ascii::EscapeDefault`, jiff's escape.rs)
 fn __exr_u8_escape_ascii<G>(c: u8) -> AsciiEscape {
     escape_default(c)
+}
+
+// `bytes.escape_ascii()` of a [u8]: each byte as `ascii::escape_default` writes it, an iterator of u8 and a Display
+// of them (std's `slice::EscapeAscii`, zip's `name.escape_ascii().to_string()`)
+pub struct SliceEscapeAscii<'a> {
+    bytes: &'a [u8],
+    next: usize,
+    cur: AsciiEscape,
+}
+
+impl<'a> Iterator for SliceEscapeAscii<'a> {
+    type Item = u8;
+    fn next(&mut self) -> Option<u8> {
+        loop {
+            if self.cur.i < self.cur.n {
+                let b = self.cur.buf[self.cur.i];
+                self.cur.i += 1;
+                return Some(b);
+            }
+            if self.next >= self.bytes.len() {
+                return None;
+            }
+            self.cur = escape_default(self.bytes[self.next]);
+            self.next += 1;
+        }
+    }
+}
+
+impl<'a> Display for SliceEscapeAscii<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut s = String::new();
+        let mut k = self.cur.i;
+        while k < self.cur.n {
+            s.push(self.cur.buf[k] as char);
+            k += 1;
+        }
+        let mut j = self.next;
+        while j < self.bytes.len() {
+            let e = escape_default(self.bytes[j]);
+            let mut k = 0;
+            while k < e.n {
+                s.push(e.buf[k] as char);
+                k += 1;
+            }
+            j += 1;
+        }
+        f.write_str(s.as_str())
+    }
+}
+
+impl<'a> Debug for SliceEscapeAscii<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("EscapeAscii { .. }")
+    }
+}
+
+fn __exr_slice_escape_ascii<'a, G>(s: &'a [u8]) -> SliceEscapeAscii<'a> {
+    SliceEscapeAscii { bytes: s, next: 0, cur: AsciiEscape { buf: [0; 4], n: 0, i: 0 } }
 }

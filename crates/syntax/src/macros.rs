@@ -2164,10 +2164,12 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
                     }
                 }
             }
-            // (a match arm binding just a name, `_x => ..`)
+            // (a match arm binding just a name, `_x => ..`; not the end of a guard, `v if v == $variant as u16 => ..`
+            // (zip's `extra_field_match!`), `Some(_) if ready => ..`, whose name is an expression's)
             Pt::Tok(TokenTree::Ident(n))
                 if arrow_at(i + 1)
-                    && !(i > 0 && matches!(&body[i - 1], Pt::Tok(TokenTree::Punct(c)) if c.as_char() == ':' || c.as_char() == '\'')) =>
+                    && !(i > 0 && matches!(&body[i - 1], Pt::Tok(TokenTree::Punct(c)) if matches!(c.as_char(), ':' | '\'' | '=' | '<' | '>' | '!' | '+' | '-' | '*' | '/' | '%' | '^' | '.')))
+                    && !(i > 0 && matches!(&body[i - 1], Pt::Tok(TokenTree::Ident(k)) if k == "as" || k == "if")) =>
             {
                 let n = n.to_string();
                 // (nor a keyword: num-traits' `float_to_int_unchecked!(*self => $i)` in a body passes `self`, which no

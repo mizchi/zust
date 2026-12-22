@@ -28496,6 +28496,7 @@ impl Program {
                 ("fs", "write") => Some("__exr_fs_write"),
                 ("fs", "copy") if (n == 3 && name(0) == "std") || !self.index.contains_key("fs::copy") => Some("__exr_fs_copy"),
                 ("io", "copy") if (n == 3 && name(0) == "std") || (n == 2 && !self.index.contains_key("io::copy")) => Some("__exr_io_copy"),
+                ("io", "repeat") if (n == 3 && name(0) == "std") || (n == 2 && !self.index.contains_key("io::repeat")) => Some("__exr_io_repeat"),
                 ("env", "args") => Some("__exr_env_args"),
                 ("env", "var") => Some("__exr_env_var"),
                 ("env", "set_var") => Some("__exr_env_set_var"),
