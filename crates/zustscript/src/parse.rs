@@ -1108,13 +1108,13 @@ impl Parser {
                 let n = n.clone();
                 self.next()?;
                 let mut r = self.expr(false)?;
-                // (`a[i()] += e` evaluates the index once)
+                // (`a[i()] += e` evaluates the index once. `$` is in no source name, so `e` cannot mean this one)
                 let mut first = None;
                 if op != "="
                     && let Some(i) = &mut at
                     && !matches!(i.kind, EK::Var(_) | EK::Lit(_))
                 {
-                    let name = "__zs_i".to_string();
+                    let name = "$index".to_string();
                     let v = self.mk(i.pos, EK::Var(name.clone()));
                     first = Some(Stmt::Let(Pat::Bind(name, i.pos), None, std::mem::replace(&mut **i, v)));
                 }

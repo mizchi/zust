@@ -448,12 +448,12 @@ fn elements_same_in_js_and_wasm() {
         assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
         outs.push(node(
             &d,
-            "const m = await import('./elements_wasm.js'); const stops = (i) => { try { m.past(i); return false; } catch { return true; } }; \
-             console.log(JSON.stringify([m.sieve(1000), m.param([1, 2]), m.swap(3), m.calls(7), m.iterated(), m.order(), m.rows(4), m.points(5), m.words(5), [...m.typed(new Float64Array([1, 2]))], m.past(1), stops(2), stops(-1)]))",
+            "const m = await import('./elements_wasm.js'); const stops = (i) => { try { m.past(i); return false; } catch (e) { if (/index out of bounds|wasm layer exited with 101/.test(e.message)) return true; throw e; } }; \
+             console.log(JSON.stringify([m.sieve(1000), m.param([1, 2]), m.swap(3), m.calls(7), m.iterated(), m.order(), m.names(), m.rows(4), m.points(5), m.words(5), [...m.typed(new Float64Array([1, 2]))], m.past(1), stops(2), stops(-1)]))",
         ));
     }
     assert_eq!(outs[0], outs[1], "wasm and JS differ");
-    assert_eq!(outs[0], "[168,[9,3,1,2],[12,20,23,16,9],[0,1,3,3,4,6,6],[2,4,6,3],[4,5,0],162,6,\"cbba-baccb-bac\",[1.5,2],3,true,true]\n");
+    assert_eq!(outs[0], "[168,[9,3,1,2],[12,20,23,16,9],[0,1,3,3,4,6,6],[2,4,6,3],[4,5,0],[28,20,6],162,6,\"cbba-baccb-bac\",[1.5,2],3,true,true]\n");
 }
 
 /// examples/text.zsc: strings and `==` by content in @wasm. Lengths and order are JS's (UTF-16 code units: `"😀"` is

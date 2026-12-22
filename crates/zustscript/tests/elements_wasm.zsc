@@ -52,6 +52,15 @@ type P = { x: f64, y: f64 }
   a[{ a = [4, 4]; 1 }] = a[0] + 1;
   a.push(i)
 }
+// no name of the source is taken for the index that is evaluated once
+@wasm export fn names() -> Array<i32> {
+  let __zs_i = 5;
+  let __zs_index = 7;
+  let mut a = [10, 20];
+  let mut b = [1, 2];
+  a[0 + 0] += __zs_i + __zs_index + { b[1 - 1] += __zs_i; b[0] };
+  a.push(b[0])
+}
 // rows, records and strings: what an element holds is moved in
 @wasm export fn rows(n: i32) -> i32 {
   let mut g = range(0, n).map((y) => range(0, n).map((x) => x));
