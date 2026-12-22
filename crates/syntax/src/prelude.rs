@@ -4005,9 +4005,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // (std::str's / std::slice's / the collections' iterator types named by their paths, which ast_types reads as the
     // prelude's own: `std::str::Lines<'a>` is the Split that `lines()` gives, `binary_heap::Drain<'a, T>` an IntoIter)
     if sc.has("str::") || sc.has("slice::") || sc.has("_heap::") || sc.has("_set::") || sc.has("env::") {
+        // (and their Iterator impls, as for a Peekable: a value of the named type whose `next()` is called is reached
+        // through the type, not through the method that makes it)
         for &(path, names) in STD_ITER_TYPE_PATHS {
             if sc.has(path) {
                 need.extend(names.iter().copied());
+                need.insert("Iterator");
             }
         }
     }
@@ -6318,8 +6321,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     }
                     "get_mut" | "get_ref" | "into_inner" if header_words_are(h, &["impl", "A", "B", "Chain", "A", "B"]) => !need.contains("Chain"),
                     "into_raw" | "from_raw" => match owner(h) {
-                        Some("CString") => !*member_text[3].get_or_insert_with(|| sc.has("CString")),
-                        Some("__RcWeak" | "__ArcWeak") => !*member_text[4].get_or_insert_with(|| sc.has("Weak")),
+                        // (`CStr` takes in CString, and `c.to_owned().into_raw()` of a CStr; `Rc::downgrade(&rc)` gives
+                        // a Weak that the program need not name)
+                        Some("CString") => !*member_text[3].get_or_insert_with(|| sc.has("CStr")),
+                        Some("__RcWeak" | "__ArcWeak") => !*member_text[4].get_or_insert_with(|| sc.has("Weak") || sc.has("downgrade")),
                         _ => false,
                     },
                     "addr" if owner(h) == Some("NonNull") => !*member_text[6].get_or_insert_with(|| sc.has(".addr(") || sc.has("::addr(")),

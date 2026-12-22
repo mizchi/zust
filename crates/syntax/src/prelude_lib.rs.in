@@ -34003,7 +34003,9 @@ impl<T> Vec<T> {
         __core_forget(self);
         parts
     }
-    // (an unallocated Vec's pointer is null here: given out dangling and aligned, as std's, and taken back null)
+    // (an unallocated Vec's pointer is null here: given out dangling and aligned, as std's, and taken back null. A
+    // zero-sized T's dangling pointer, the address of its alignment, is taken back null too, whatever the capacity;
+    // the one-byte buffer that `reserve` allocates for zero-sized elements is kept, to be freed with the Vec)
     pub fn into_parts(self) -> (NonNull<T>, usize, usize) {
         let p = if self.ptr.is_null() { core::mem::align_of::<T>() as *mut T } else { self.ptr };
         let parts = (NonNull { p }, self.len, self.cap);
@@ -34011,7 +34013,8 @@ impl<T> Vec<T> {
         parts
     }
     pub unsafe fn from_parts(ptr: NonNull<T>, length: usize, capacity: usize) -> Vec<T> {
-        let p = if capacity == 0 || core::mem::size_of::<T>() == 0 { core::ptr::null_mut() } else { ptr.p };
+        let dangling = core::mem::size_of::<T>() == 0 && ptr.p as usize == core::mem::align_of::<T>();
+        let p = if capacity == 0 || dangling { core::ptr::null_mut() } else { ptr.p };
         Vec { ptr: p, cap: capacity, len: length }
     }
     pub fn from_fn<F: FnMut(usize) -> T>(length: usize, f: F) -> Vec<T> {
@@ -35070,7 +35073,8 @@ impl<'b> __StrTrimPattern for &'b String {
     }
 }
 
-// (the ranges `str::get_mut` takes)
+// (the ranges `str::get_mut` takes; an inclusive end of usize::MAX, past any str, as an empty range backwards, which
+// get_mut refuses)
 pub trait __StrRange {
     fn __str_bounds(&self, len: usize) -> (usize, usize);
 }
@@ -35081,7 +35085,7 @@ impl __StrRange for Range<usize> {
 }
 impl __StrRange for RangeInclusive<usize> {
     fn __str_bounds(&self, _len: usize) -> (usize, usize) {
-        (self.start, self.end + 1)
+        if self.end == usize::MAX { (1, 0) } else { (self.start, self.end + 1) }
     }
 }
 impl __StrRange for RangeFrom<usize> {
@@ -35096,7 +35100,7 @@ impl __StrRange for RangeTo<usize> {
 }
 impl __StrRange for RangeToInclusive<usize> {
     fn __str_bounds(&self, _len: usize) -> (usize, usize) {
-        (0, self.end + 1)
+        if self.end == usize::MAX { (1, 0) } else { (0, self.end + 1) }
     }
 }
 impl __StrRange for RangeFull {

@@ -112,6 +112,18 @@ fn edges() {
     let mut m: std::collections::HashMap<u8, u8> = std::collections::HashMap::new();
     let mut d: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
     println!("{} {} {}", m.try_reserve(usize::MAX).is_err(), d.try_reserve(usize::MAX).is_err(), d.try_reserve(2).is_ok());
+    let mut s = String::from("ab");
+    let (whole, from_one) = (s.as_mut_str().get_mut(..=usize::MAX).is_none(), s.as_mut_str().get_mut(1..=usize::MAX).is_none());
+    println!("{} {} {:?}", whole, from_one, s.as_mut_str().get_mut(..=0));
+    let mut ms: std::str::Matches<'_, char> = "a,b,c".matches(',');
+    let mut mi: std::str::MatchIndices<'_, char> = "a,b".match_indices(',');
+    println!("{:?} {:?} {:?}", ms.next(), ms.count(), mi.next());
+    // (an Rc's Weak and a CStr's CString, neither named: the raw conversions all the same)
+    let rc = std::rc::Rc::new(5);
+    let raw = std::rc::Rc::downgrade(&rc).into_raw();
+    let owned = std::ffi::CStr::from_bytes_with_nul(b"hi\0").unwrap().to_owned();
+    let craw = owned.into_raw();
+    println!("{} {}", unsafe { *raw }, unsafe { *craw } as u8 as char);
 }
 
 fn main() {
