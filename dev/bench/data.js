@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797958863621,
+  "lastUpdate": 1797958876052,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -581859,6 +581859,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/57d5d5f84ecb3ca3efce5bf27075f42002ca881e"
         },
         "date": 1797957135329,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 93.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2254,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 95.75,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1736,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 96.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7144,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e9df46f69c848d4c66ffeb620175348603a7c9a0",
+          "message": "Keep an array impl of one element type off another element type's inherent call (#2419)\n\n* Keep an array impl of one element type off another element type's inherent call\n\nA program's `unsafe impl<const N: usize> WriteBuf for [u8; N] { fn as_mut_ptr(..) }`\n(zstd-safe) was taken for every array's `as_mut_ptr`: prim_method returned the\nimpl of the name even when its self type did not fit the receiver, so a\n`[u64; 19]` in the prelude's runtime init (and `__exr_md_btime`'s statx\nbuffer, the `[i32; 2]` of its pipe fds) was passed where `&mut [u8; N]` was\nexpected, and the whole program failed to build.\n\nWhen every impl of the name is for an array or slice type that the receiver\ndoes not fit, and the name is a method arrays or slices have themselves, the\nlookup now finds none, so the call reaches the slice's inherent method as\nrustc's probe does. An element type that is the literals' default (i32, f64)\nkeeps the impl there, which is how type inference makes `[0; 4].as_mut_ptr()`\nand `[1, 2, 3].m()` take the one impl that fits; the lowering, which sees the\nfinal types, then keeps such an impl off an `[i32; 2]` that is one.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n* Look for a misfitting array impl among the program's own impls only\n\nThe prelude's impls for slices and arrays (`__SliceExt<T> for [T]` and the\nlike) are for the types they fit, so the check of #2419's lookup need not run\nstd_inherent and match_ty on every call of theirs: the program's own impls\ncome first in the condition. KPI \"patterns check\" was +0.95% over its ceiling\nwith the check on every call; with this, a local measurement of the patterns\nmix is within allocator noise of main's (218.57M vs 218.49M instructions).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-22T16:43:22Z",
+          "tree_id": "db665ef6c96da4439340df0b84e0c0f7ba2d1b91",
+          "url": "https://github.com/mizchi/zust/commit/e9df46f69c848d4c66ffeb620175348603a7c9a0"
+        },
+        "date": 1797958874553,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
