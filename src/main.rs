@@ -2,6 +2,7 @@
 //!   zustc <input.rs> [-o out] [...]   build (our own frontend + Cranelift; minclif with `--backend=minclif`)
 //!   zustc build <workspace> [-o dir]   build a workspace (several crates)
 //!   zustc check <input.rs> [-j N]     type check only (shows all diagnostics; with many fns, splits them across N child processes)
+//!   zustc check --workspace <workspace> [-o dir]   type check every crate of a workspace (no objects)
 
 use std::path::PathBuf;
 
@@ -12,7 +13,7 @@ mod check_cache;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: zustc <input.rs> [-o out] [-O] [--backend=cranelift|minclif] [--target=wasm32-unknown-unknown|aarch64-unknown-linux-gnu] [--linker=NAME] [--features=a,b] [--cfg spec] [--test] [-L dir] [--time] [-j N] [--no-cache] [--keep-obj] [--edition=2015|2018|2021|2024]\n       zustc build <workspace-file> [-o out-dir] [-O] [--backend=..] [--target=..] [-j N] [--time] [--no-cache]\n       zustc check <input.rs> [-j N] [--edition=..] [--no-cache]"
+        "usage: zustc <input.rs> [-o out] [-O] [--backend=cranelift|minclif] [--target=wasm32-unknown-unknown|aarch64-unknown-linux-gnu] [--linker=NAME] [--features=a,b] [--cfg spec] [--test] [-L dir] [--time] [-j N] [--no-cache] [--keep-obj] [--edition=2015|2018|2021|2024]\n       zustc build <workspace-file> [-o out-dir] [-O] [--backend=..] [--target=..] [-j N] [--time] [--no-cache]\n       zustc check <input.rs> [-j N] [--edition=..] [--no-cache]\n       zustc check --workspace <workspace-file> [-o dir] [-j N] [--no-cache]"
     );
     std::process::exit(2)
 }
@@ -81,6 +82,8 @@ fn main() {
     let mut input = PathBuf::new();
     let mut output = PathBuf::new();
     let mut mode = "build";
+    // (`check --workspace`: the input is a workspace file, as `zustc build` takes)
+    let mut workspace = false;
     // (Backend: Cranelift by default. minclif with ZUSTC_BACKEND=minclif / --backend=minclif)
     let mut backend = std::env::var("ZUSTC_BACKEND").unwrap_or_else(|_| "cranelift".to_string());
     let mut target = String::from(zustc::target::Target::X86_64Linux.triple());
@@ -123,6 +126,7 @@ fn main() {
             s if s.starts_with("--cfg=") => o.cfgs.push(cfg_arg(&s["--cfg=".len()..])),
             // `--test`: the crate's `#[test]` functions, with a harness for `main` (zust_syntax::test_harness)
             "--test" => o.test = true,
+            "--workspace" if mode == "check" => workspace = true,
             s if s.starts_with("--features=") => o.features.extend(s["--features=".len()..].split(',').filter(|f| !f.is_empty()).map(|f| f.to_string())),
             s if s.starts_with('-') => usage(),
             s => input = s.into(),
@@ -155,6 +159,29 @@ fn main() {
             eprintln!("error: unknown backend `{b}` (cranelift / minclif; wasm is chosen by --target wasm32-unknown-unknown)");
             std::process::exit(2);
         }
+    }
+    // (`zustc check --workspace ws`: each crate checked in dependency order, as `zago check` does (Session::check_workspace),
+    // its errors as `error: file:line:col: message`, the file as the workspace file writes its root. A crate's errors do
+    // not stop the check of the crates that use it)
+    if mode == "check" && workspace {
+        let crates = zustc::session::read_workspace(&input).unwrap_or_else(|e| die(e));
+        let out_dir = if output.as_os_str().is_empty() { input.parent().map(|d| d.join("target")).unwrap_or("target".into()) } else { output };
+        let mut s = Session::new(o);
+        let checks = s.check_workspace(&crates, &out_dir, vec![]);
+        s.finish();
+        let checks = checks.unwrap_or_else(|e| die(e));
+        let mut errors = 0;
+        for c in &checks {
+            for e in &c.errors {
+                eprintln!("error: {}", e.replace("__u_", ""));
+                errors += 1;
+            }
+            if let Some(dep) = &c.blocked_by {
+                eprintln!("error: crate `{}` not checked: its dependency `{dep}` could not be read", c.name);
+                errors += 1;
+            }
+        }
+        std::process::exit(if errors == 0 { 0 } else { 1 });
     }
     if mode == "workspace" {
         let crates = zustc::session::read_workspace(&input).unwrap_or_else(|e| die(e));

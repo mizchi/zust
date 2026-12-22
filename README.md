@@ -270,7 +270,8 @@ comparisons with rustc and others).
 ### Coverage of rustc's test suite
 
 zustc run against rustc's own UI tests (`tests/ui` of rust-lang/rust 1.100.0, `python3 bench/rust_ui.py`), counting
-only the tests it can be asked to handle (no nightly features, auxiliary crates or special flags):
+only the tests it can be asked to handle (no nightly features, auxiliary crates that are proc macros or have nightly
+features, or special flags):
 
 <!-- auto:ui -->
 | kind | applicable | pass |
