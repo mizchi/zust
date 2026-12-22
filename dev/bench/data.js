@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797928574070,
+  "lastUpdate": 1797928584621,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -356296,6 +356296,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 418.75,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "382aba50dbbdf446a834bb8e0c3ca46dd5953135",
+          "message": "Dashboard: std API coverage measured on 87d3fd8 (#2415)\n\nsite/dashboard/stdapi.json named 914c80a as the zust it measured. That\ncommit was on #2400's branch before the squash, and main does not have\nit. scripts/stdapi/recheck.py, run again with zustc built from main at\n87d3fd8 (the same code as 17b339f, #2413), gives the same answer for\nevery one of the 13,293 rows: 96.9% of the items without trait impls\npass, as before. Only the commit and the time of the measurement\nchange.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm",
+          "timestamp": "2026-12-22T08:18:43Z",
+          "tree_id": "9504c2bee7adfb618b3f46ad4f2493251cb596fb",
+          "url": "https://github.com/mizchi/zust/commit/382aba50dbbdf446a834bb8e0c3ca46dd5953135"
+        },
+        "date": 1797928582865,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.132,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.135,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.105,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 54.666,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.005,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.163,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 3.655,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 582.192,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 423.094,
             "unit": "MiB"
           }
         ]
