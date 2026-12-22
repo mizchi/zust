@@ -1,4 +1,5 @@
-//! `zsc lsp`: a language server on stdin / stdout. It shows the errors and warnings of the open files as they are typed.
+//! `zsc lsp`: a language server on stdin / stdout. It shows the errors and warnings of the open files as they are typed,
+//! and answers what a name is and where it is declared.
 //!
 //! The Rust of a file without other errors is checked by `zustc check` ([`crate::rustcheck`]), after zsc's own checks
 //! of all open files have been shown.
@@ -7,13 +8,16 @@
 //! - diagnostics are those of the text the editor holds: a check that a change overtook is thrown away, and any change
 //!   checks the other open files again, since they may import the changed one;
 //! - the server outlives the checker: checks run in a thread of their own, a panic there is caught and shown on the
-//!   file, and a check that does not end is given up ([`LIMIT`]) while the server goes on answering.
+//!   file, and a check that does not end is given up ([`LIMIT`]) while the server goes on answering;
+//! - the answer to a question about a name (hover, definition) is about that text too: it waits for the check of the
+//!   text, and a question that a change overtook is answered with `ContentModified`.
 //!
 //! Changes come as the whole text (`TextDocumentSyncKind.Full`): there is no edited copy that could drift from the
 //! editor's. Positions are UTF-16, LSP's default.
 
 use crate::analysis::{self, Diag, Sources, Target};
 use crate::ast::{self, Item, Pos};
+use crate::symbols::{Def, Index, Name};
 use crate::rustcheck::{self, Outcome};
 use crate::{emit, wasm};
 use serde_json::{Value, json};
@@ -98,7 +102,8 @@ enum Ev {
     NotJson,
     End,
     /// The worker's diagnostics of one file (None: the check panicked)
-    Checked { worker: u32, generation: u64, uri: String, found: Option<Vec<Value>> },
+    /// (`index`: with the first ones of a text)
+    Checked { worker: u32, generation: u64, uri: String, found: Option<Vec<Value>>, index: Option<Arc<Index>> },
     /// The worker is done with a job
     Done { worker: u32 },
 }
@@ -119,8 +124,16 @@ struct Job {
     sources: Sources,
 }
 
-/// The diagnostics zsc finds, and the Rust left to check
-type Check = fn(&Doc, &Sources) -> (Vec<Value>, Option<Rust>);
+type Check = fn(&Doc, &Sources) -> Found;
+
+#[derive(Default)]
+struct Found {
+    /// The diagnostics zsc finds
+    diagnostics: Vec<Value>,
+    /// The Rust left to check
+    rust: Option<Rust>,
+    index: Index,
+}
 
 struct Rust {
     text: String,
@@ -137,6 +150,17 @@ struct Open {
     version: Value,
     /// The generation in which its check did not end: not checked again until something changes
     stuck: Option<u64>,
+    /// The names of the text, and the generation they were found in
+    index: Option<(u64, Arc<Index>)>,
+}
+
+/// A question about the name at a place, which waits for its file's check
+struct Ask {
+    id: Value,
+    uri: String,
+    /// LSP's line and character
+    at: (u64, u64),
+    definition: bool,
 }
 
 struct Worker {
@@ -168,6 +192,9 @@ struct Server {
     shutdown: bool,
     /// The editor lets the server ask for news of changed files
     watch: bool,
+    /// The editor shows Markdown in a hover
+    markdown: bool,
+    asks: Vec<Ask>,
 }
 
 impl Server {
@@ -187,6 +214,8 @@ impl Server {
             initialized: false,
             shutdown: false,
             watch: false,
+            markdown: false,
+            asks: vec![],
         }
     }
 
@@ -208,24 +237,28 @@ impl Server {
 
     fn serve(&mut self, rx: &Receiver<Ev>, out: &mut impl Write) -> i32 {
         loop {
+            let mut replies = vec![];
             // (what has arrived is read before a check starts: of a burst of changes, the last one is checked)
             let ev = match rx.try_recv() {
                 Ok(e) => Ok(e),
                 Err(_) => {
                     self.start_checks();
+                    self.answer(&mut replies);
+                    if !send(out, std::mem::take(&mut replies)) {
+                        return 1;
+                    }
                     match self.worker.as_ref().and_then(|w| w.until) {
                         Some(t) => rx.recv_timeout(t.saturating_duration_since(Instant::now())),
                         None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
                     }
                 }
             };
-            let mut replies = vec![];
             match ev {
                 Ok(Ev::End) | Err(RecvTimeoutError::Disconnected) => return if self.shutdown { 0 } else { 1 },
                 Ok(Ev::Message(m)) if m["method"] == "exit" => return if self.shutdown { 0 } else { 1 },
                 Ok(Ev::Message(m)) => self.message(m, &mut replies),
                 Ok(Ev::NotJson) => replies.push(error(Value::Null, -32700, "the message is not JSON")),
-                Ok(Ev::Checked { worker, generation, uri, found }) => self.checked(worker, generation, uri, found, &mut replies),
+                Ok(Ev::Checked { worker, generation, uri, found, index }) => self.checked(worker, generation, uri, found, index, &mut replies),
                 Ok(Ev::Done { worker }) => {
                     if let Some(w) = self.worker.as_mut().filter(|_| worker == self.workers) {
                         w.until = None;
@@ -234,12 +267,8 @@ impl Server {
                 }
                 Err(RecvTimeoutError::Timeout) => self.give_up(&mut replies),
             }
-            for r in replies {
-                let body = r.to_string();
-                // (the editor is gone)
-                if write!(out, "Content-Length: {}\r\n\r\n{body}", body.len()).and_then(|()| out.flush()).is_err() {
-                    return 1;
-                }
+            if !send(out, replies) {
+                return 1;
             }
         }
     }
@@ -254,12 +283,13 @@ impl Server {
         };
         let p = &m["params"];
         if let Some(id) = m.get("id") {
-            out.push(match method {
+            let reply = match method {
                 "initialize" if !self.initialized => {
                     self.initialized = true;
                     self.watch = p["capabilities"]["workspace"]["didChangeWatchedFiles"]["dynamicRegistration"] == true;
+                    self.markdown = p["capabilities"]["textDocument"]["hover"]["contentFormat"].as_array().is_some_and(|f| f.iter().any(|x| x == "markdown"));
                     json!({"jsonrpc": "2.0", "id": id, "result": {
-                        "capabilities": {"positionEncoding": "utf-16", "textDocumentSync": {"openClose": true, "change": 1, "save": true}},
+                        "capabilities": {"positionEncoding": "utf-16", "textDocumentSync": {"openClose": true, "change": 1, "save": true}, "hoverProvider": true, "definitionProvider": true},
                         "serverInfo": {"name": "zsc", "version": env!("CARGO_PKG_VERSION")},
                     }})
                 }
@@ -268,10 +298,22 @@ impl Server {
                 _ if self.shutdown => error(id.clone(), -32600, "the server is shutting down"),
                 "shutdown" => {
                     self.shutdown = true;
+                    out.extend(self.asks.drain(..).map(|a| error(a.id, -32800, "the server is shutting down")));
                     json!({"jsonrpc": "2.0", "id": id, "result": null})
                 }
+                "textDocument/hover" | "textDocument/definition" => {
+                    let (uri, at) = (&p["textDocument"]["uri"], &p["position"]);
+                    let (Some(uri), Some(line), Some(col)) = (uri.as_str(), at["line"].as_u64(), at["character"].as_u64()) else {
+                        out.push(error(id.clone(), -32602, "expected a document and a position"));
+                        return;
+                    };
+                    // (answered once the messages that have arrived are read)
+                    self.asks.push(Ask { id: id.clone(), uri: uri.to_string(), at: (line, col), definition: method.ends_with("definition") });
+                    return;
+                }
                 _ => error(id.clone(), -32601, &format!("`{method}` is not supported")),
-            });
+            };
+            out.push(reply);
             return;
         }
         if !self.initialized || self.shutdown {
@@ -283,9 +325,14 @@ impl Server {
             "initialized" if self.watch => out.push(json!({"jsonrpc": "2.0", "id": "watch", "method": "client/registerCapability", "params": {"registrations": [
                 {"id": "watch", "method": "workspace/didChangeWatchedFiles", "registerOptions": {"watchers": [{"globPattern": "**/*.{zsc,ts,tsx,mts,cts}"}]}},
             ]}})),
+            "$/cancelRequest" => {
+                if let Some(k) = self.asks.iter().position(|a| a.id == p["id"]) {
+                    out.push(error(self.asks.remove(k).id, -32800, "canceled"));
+                }
+            }
             "textDocument/didOpen" => {
                 if let Some(t) = d["text"].as_str() {
-                    self.set(uri, t, d["version"].clone());
+                    self.set(uri, t, d["version"].clone(), out);
                 }
             }
             "textDocument/didChange" => {
@@ -293,7 +340,7 @@ impl Server {
                 // it was not applied to would be checked in place of the editor's)
                 let last = p["contentChanges"].as_array().and_then(|c| c.last());
                 match last.filter(|c| c.get("range").is_none()).and_then(|c| c["text"].as_str()) {
-                    Some(t) if self.docs.contains_key(uri) => self.set(uri, t, d["version"].clone()),
+                    Some(t) if self.docs.contains_key(uri) => self.set(uri, t, d["version"].clone(), out),
                     _ => eprintln!("zsc lsp: a change of {uri} that is not a whole text of an open file"),
                 }
             }
@@ -309,9 +356,13 @@ impl Server {
         }
     }
 
-    fn set(&mut self, uri: &str, text: &str, version: Value) {
+    fn set(&mut self, uri: &str, text: &str, version: Value, out: &mut Vec<Value>) {
+        // (their places are the old text's)
+        let (old, asks) = std::mem::take(&mut self.asks).into_iter().partition(|a: &Ask| a.uri == uri);
+        self.asks = asks;
+        out.extend(old.into_iter().map(|a| error(a.id, -32801, "the text has changed")));
         let doc = Doc { uri: uri.to_string(), path: uri_path(uri), text: text.into() };
-        self.docs.insert(uri.to_string(), Open { doc, version, stuck: None });
+        self.docs.insert(uri.to_string(), Open { doc, version, stuck: None, index: None });
         self.last = uri.to_string();
         self.changed();
     }
@@ -319,6 +370,60 @@ impl Server {
     fn changed(&mut self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.dirty = true;
+    }
+
+    /// Answers the questions whose file is checked, or will not be
+    fn answer(&mut self, out: &mut Vec<Value>) {
+        let now = self.generation.load(Ordering::Relaxed);
+        // (no check runs or can start)
+        let idle = self.worker.as_ref().is_none_or(|w| w.until.is_none());
+        for a in std::mem::take(&mut self.asks) {
+            let doc = self.docs.get(&a.uri);
+            match doc.and_then(|o| o.index.as_ref().filter(|i| i.0 == now)) {
+                Some((_, index)) => {
+                    let result = doc.map_or(Value::Null, |o| self.about(o, index, &a));
+                    out.push(json!({"jsonrpc": "2.0", "id": a.id, "result": result}));
+                }
+                None if doc.is_none_or(|o| o.stuck == Some(now)) || idle => out.push(json!({"jsonrpc": "2.0", "id": a.id, "result": null})),
+                None => self.asks.push(a),
+            }
+        }
+    }
+
+    fn about(&self, o: &Open, index: &Index, a: &Ask) -> Value {
+        let text = Lines::new(&o.doc.text);
+        let (from, to, names) = names_at(&text, index, a.at);
+        if names.is_empty() {
+            return Value::Null;
+        }
+        if a.definition {
+            let mut places: Vec<Value> = vec![];
+            for n in names {
+                let v = match &n.def {
+                    Some(Def::Here(p)) => json!({"uri": a.uri, "range": text.range(*p)}),
+                    Some(Def::There(path, src, p)) => {
+                        // (an open file by the name the editor gave it)
+                        let uri = self.docs.values().find(|d| Sources::default().key(&d.doc.path) == *path).map_or_else(|| path_uri(path), |d| d.doc.uri.clone());
+                        json!({"uri": uri, "range": Lines::new(src).range(*p)})
+                    }
+                    None => continue,
+                };
+                if !places.contains(&v) {
+                    places.push(v);
+                }
+            }
+            return if places.is_empty() { Value::Null } else { places.into() };
+        }
+        let s = names.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n");
+        let contents = if self.markdown {
+            // (a file's comments stay in the code block: as Markdown they could load pictures or make links)
+            let ticks = s.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+            let fence = "`".repeat(ticks.max(2) + 1);
+            json!({"kind": "markdown", "value": format!("{fence}zustscript\n{s}\n{fence}")})
+        } else {
+            json!({"kind": "plaintext", "value": s})
+        };
+        json!({"contents": contents, "range": {"start": text.position(from), "end": text.position(to)}})
     }
 
     /// Gives the worker the open files, if something changed and it is idle
@@ -357,7 +462,7 @@ impl Server {
         }
     }
 
-    fn checked(&mut self, worker: u32, generation: u64, uri: String, found: Option<Vec<Value>>, out: &mut Vec<Value>) {
+    fn checked(&mut self, worker: u32, generation: u64, uri: String, found: Option<Vec<Value>>, index: Option<Arc<Index>>, out: &mut Vec<Value>) {
         if worker != self.workers {
             return;
         }
@@ -369,7 +474,11 @@ impl Server {
         if generation != self.generation.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(o) = self.docs.get(&uri) {
+        if let Some(o) = self.docs.get_mut(&uri) {
+            // (a check that panicked knows no names)
+            if index.is_some() || found.is_none() {
+                o.index = Some((generation, index.unwrap_or_default()));
+            }
             let found = found.unwrap_or_else(|| vec![server_warning("zsc failed on this file (an internal error, not one of the file's): its errors are not shown. Please report it")]);
             out.push(publish(&uri, &o.version, found));
         }
@@ -425,7 +534,7 @@ struct Answer {
 fn run_job(job: &Job, id: u32, check: Check, zustc: &Path, current: &AtomicU64, events: &Sender<Ev>, answers: &mut HashMap<String, Answer>) -> Option<()> {
     // (a change makes the rest of this job stale)
     let stale = || current.load(Ordering::Relaxed) != job.generation;
-    let send = |d: &Doc, found: Option<Vec<Value>>| events.send(Ev::Checked { worker: id, generation: job.generation, uri: d.uri.clone(), found }).ok();
+    let send = |d: &Doc, found: Option<Vec<Value>>, index: Option<Arc<Index>>| events.send(Ev::Checked { worker: id, generation: job.generation, uri: d.uri.clone(), found, index }).ok();
     let built = std::fs::metadata(zustc).and_then(|m| m.modified()).ok();
     answers.retain(|u, _| job.open.contains(u));
     let mut left = vec![];
@@ -433,8 +542,8 @@ fn run_job(job: &Job, id: u32, check: Check, zustc: &Path, current: &AtomicU64, 
         if stale() {
             return Some(());
         }
-        let Ok((mut found, rust)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(d, &job.sources))) else {
-            send(d, None)?;
+        let Ok(Found { diagnostics: mut found, rust, index }) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(d, &job.sources))) else {
+            send(d, None, None)?;
             continue;
         };
         let known = rust.as_ref().and_then(|r| answers.get(&d.uri).filter(|a| a.rust == r.text && a.zustc == built));
@@ -444,7 +553,7 @@ fn run_job(job: &Job, id: u32, check: Check, zustc: &Path, current: &AtomicU64, 
             (Some(r), None) => left.push((d, r, found.clone())),
             (None, _) => {}
         }
-        send(d, Some(found))?;
+        send(d, Some(found), Some(Arc::new(index)))?;
     }
     for (d, r, mut found) in left {
         let outcome = rustcheck::run(zustc, &r.text, &stale);
@@ -452,7 +561,7 @@ fn run_job(job: &Job, id: u32, check: Check, zustc: &Path, current: &AtomicU64, 
             return Some(());
         }
         found.extend(rust_diagnostics(d, &r, &outcome));
-        send(d, Some(found))?;
+        send(d, Some(found), None)?;
         if let Outcome::Checked(_) = outcome {
             answers.insert(d.uri.clone(), Answer { rust: r.text, zustc: built, outcome });
         }
@@ -476,8 +585,9 @@ fn rust_diagnostics(d: &Doc, r: &Rust, o: &Outcome) -> Vec<Value> {
 }
 
 /// The diagnostics of a file, as LSP writes them
-fn check(d: &Doc, sources: &Sources) -> (Vec<Value>, Option<Rust>) {
-    let a = analysis::analyze(&d.text, &d.path, sources, Target::default());
+fn check(d: &Doc, sources: &Sources) -> Found {
+    let mut a = analysis::analyze(&d.text, &d.path, sources, Target { index: true, ..Target::default() });
+    let index = std::mem::take(&mut a.index);
     let text = Lines::new(&d.text);
     let here = |severity: u32, (pos, m): &Diag| diagnostic(text.range(*pos), severity, m);
     let mut out: Vec<Value> = a.errors.iter().map(|e| here(1, e)).chain(a.warnings.iter().map(|w| here(2, w))).collect();
@@ -493,7 +603,7 @@ fn check(d: &Doc, sources: &Sources) -> (Vec<Value>, Option<Rust>) {
         out.push(v);
     }
     if !a.ok() {
-        return (out, None);
+        return Found { diagnostics: out, rust: None, index };
     }
     let (mut items, mut info) = (a.items, a.info);
     ast::desugar_methods(&mut items, &mut info);
@@ -501,11 +611,11 @@ fn check(d: &Doc, sources: &Sources) -> (Vec<Value>, Option<Rust>) {
     match emit::module(&items, &info, &opts) {
         Ok(m) => {
             let rust = wasm::generate(&items, m.lowered, &m.raw, "x.wasm").map(|w| rust_of(&items, w));
-            (out, rust)
+            Found { diagnostics: out, rust, index }
         }
         Err(errors) => {
             out.extend(errors.iter().map(|e| here(1, e)));
-            (out, None)
+            Found { diagnostics: out, rust: None, index }
         }
     }
 }
@@ -530,6 +640,27 @@ fn rust_of(items: &[Item], w: wasm::Wasm) -> Rust {
         }
     }
     Rust { text: w.rust, pieces: w.pieces, fns, first: first.unwrap_or_default(), names_files }
+}
+
+fn send(out: &mut impl Write, messages: Vec<Value>) -> bool {
+    messages.iter().all(|m| {
+        let body = m.to_string();
+        // (an error: the editor is gone)
+        write!(out, "Content-Length: {}\r\n\r\n{body}", body.len()).and_then(|()| out.flush()).is_ok()
+    })
+}
+
+/// The names at a place, and where they start and end (a shorthand `{ x }` is a field and a local). At the border of
+/// two, the one that starts there; after a name's last character, that name
+fn names_at<'a>(text: &Lines, index: &'a Index, at: (u64, u64)) -> (usize, usize, Vec<&'a Name>) {
+    let Some(o) = text.offset_utf16(at) else { return (0, 0, vec![]) };
+    // (those on zsc's line: a name is on one)
+    let line = text.zsc.partition_point(|&s| s <= o) as u32;
+    let first = index.0.partition_point(|n| n.pos.line < line);
+    let names = index.0[first..].iter().take_while(|n| n.pos.line == line).map(|n| (text.offset(n.pos), text.offset(Pos { col: n.pos.col + n.len, ..n.pos }), n));
+    let names: Vec<_> = names.filter(|n| n.0 <= o && o <= n.1).collect();
+    let Some(&(from, to, _)) = names.iter().max_by_key(|n| n.0) else { return (0, 0, vec![]) };
+    (from, to, names.into_iter().filter(|n| n.0 == from).map(|n| n.2).collect())
 }
 
 fn diagnostic(range: Value, severity: u32, m: &str) -> Value {
@@ -576,6 +707,22 @@ impl<'a> Lines<'a> {
         let Some(l) = (p.line as usize).checked_sub(1) else { return 0 };
         let Some(&start) = self.zsc.get(l) else { return self.text.len() };
         self.text[start..].char_indices().nth(p.col as usize).map_or(self.text.len(), |(i, _)| start + i)
+    }
+
+    /// The offset of an LSP place (past a line's end: its end)
+    fn offset_utf16(&self, (line, col): (u64, u64)) -> Option<usize> {
+        let line = usize::try_from(line).ok()?;
+        let start = *self.lsp.get(line)?;
+        let end = self.lsp.get(line + 1).copied().unwrap_or(self.text.len());
+        let l = self.text[start..end].trim_end_matches(['\r', '\n']);
+        let mut n = 0;
+        for (i, c) in l.char_indices() {
+            n += c.len_utf16() as u64;
+            if n > col {
+                return Some(start + i);
+            }
+        }
+        Some(start + l.len())
     }
 
     fn position(&self, at: usize) -> Value {
@@ -685,7 +832,7 @@ mod tests {
     }
 
     fn check_text(p: &Path, text: &str) -> Vec<Value> {
-        check(&Doc { uri: String::new(), path: p.to_path_buf(), text: text.into() }, &Sources::default()).0
+        check(&Doc { uri: String::new(), path: p.to_path_buf(), text: text.into() }, &Sources::default()).diagnostics
     }
 
     /// The editor shows what the compiler prints
@@ -773,7 +920,7 @@ mod tests {
         (code, text())
     }
 
-    fn fake(d: &Doc, _: &Sources) -> (Vec<Value>, Option<Rust>) {
+    fn fake(d: &Doc, _: &Sources) -> Found {
         let found = match &*d.text {
             "hang" => loop {
                 std::thread::sleep(Duration::from_secs(1));
@@ -781,7 +928,7 @@ mod tests {
             "panic" => panic!("a test's panic"),
             t => vec![json!({"message": format!("saw {t}")})],
         };
-        (found, None)
+        Found { diagnostics: found, ..Default::default() }
     }
 
     #[test]
@@ -829,11 +976,40 @@ mod tests {
         assert!(!out.contains("saw"));
     }
 
+    /// Every question gets one answer, whatever becomes of its file
+    #[test]
+    fn questions_are_always_answered() {
+        let ask = |id: u32, uri: &str| Ev::Message(json!({"id": id, "method": "textDocument/hover", "params": {"textDocument": {"uri": uri}, "position": {"line": 0, "character": 0}}}));
+        let (code, out) = serve(fake, |tx, wait| {
+            // (canceled, then overtaken by a change, while a check hangs)
+            tx.send(open("file:///a", "hang")).unwrap();
+            tx.send(ask(11, "file:///a")).unwrap();
+            tx.send(Ev::Message(json!({"method": "$/cancelRequest", "params": {"id": 11}}))).unwrap();
+            wait("-32800");
+            tx.send(ask(12, "file:///a")).unwrap();
+            tx.send(open("file:///a", "hang")).unwrap();
+            wait("-32801");
+            // (a check that is given up, one that panics)
+            tx.send(ask(13, "file:///a")).unwrap();
+            wait("\"id\":13");
+            tx.send(open("file:///b", "panic")).unwrap();
+            tx.send(ask(14, "file:///b")).unwrap();
+            wait("\"id\":14");
+            tx.send(open("file:///a", "fine")).unwrap();
+            tx.send(ask(15, "file:///a")).unwrap();
+            wait("\"id\":15");
+        });
+        assert_eq!(code, 0);
+        for id in 11..=15 {
+            assert_eq!(out.matches(&format!("\"id\":{id},")).count(), 1, "{id}: {out}");
+        }
+    }
+
     #[test]
     fn a_check_that_a_change_overtook_is_dropped() {
-        fn slow(d: &Doc, _: &Sources) -> (Vec<Value>, Option<Rust>) {
+        fn slow(d: &Doc, _: &Sources) -> Found {
             std::thread::sleep(Duration::from_millis(if d.text.starts_with("old") { 100 } else { 0 }));
-            (vec![json!({"message": format!("saw {}", d.text)})], None)
+            Found { diagnostics: vec![json!({"message": format!("saw {}", d.text)})], ..Default::default() }
         }
         let (_, out) = serve(slow, |tx, wait| {
             tx.send(open("file:///a", "old")).unwrap();

@@ -29,6 +29,11 @@ pub struct Parser {
     col: u32,
     peeked: Option<Tok>,
     next_id: Id,
+    pub names: Names,
+    #[cfg(test)]
+    idents: Vec<(Pos, String)>,
+    /// the parameters of the last [`Parser::generics_bounds`]
+    params: Vec<Pos>,
     /// in an `impl Point<T> { .. }`: the type `Self` names (and its name, for `Self { .. }` / `Self::f()`)
     self_ty: Option<(String, TyS)>,
     /// the parser's own recursion, at most [`MAX_NEST`]
@@ -65,6 +70,9 @@ pub struct Segment {
     pub named: bool,
 }
 
+/// The parameters of a closure, and where their names are
+type ArrowParams = (Vec<(String, Option<TyS>)>, Vec<Pos>);
+
 pub type PResult<X> = Result<X, (Pos, String)>;
 
 // The sign is a separate token. Convert the magnitude after the grammar supplies its sign.
@@ -81,7 +89,7 @@ const PUNCTS: &[&str] = &[
 
 impl Parser {
     pub fn new(src: &str) -> Parser {
-        Parser { src: src.chars().collect(), i: 0, line: 1, col: 0, peeked: None, next_id: 0, self_ty: None, depth: 0, heights: vec![], too_deep: None, in_raw: false, in_body: false }
+        Parser { src: src.chars().collect(), i: 0, line: 1, col: 0, peeked: None, next_id: 0, names: Names::default(), #[cfg(test)] idents: vec![], params: vec![], self_ty: None, depth: 0, heights: vec![], too_deep: None, in_raw: false, in_body: false }
     }
 
     fn here(&self) -> Pos {
@@ -266,7 +274,12 @@ impl Parser {
 
     fn next(&mut self) -> PResult<Tok> {
         self.peek()?;
-        Ok(self.peeked.take().unwrap())
+        let t = self.peeked.take().unwrap();
+        #[cfg(test)]
+        if let T::Ident(w) = &t.t {
+            self.idents.push((t.pos, w.clone()));
+        }
+        Ok(t)
     }
 
     /// Drops the peeked token and rewinds to its start (to read characters from there)
@@ -309,6 +322,13 @@ impl Parser {
             T::Ident(s) => Ok((s, t.pos)),
             o => Err((t.pos, format!("expected a name, found {}", show(&o)))),
         }
+    }
+
+    /// Every identifier read (tests)
+    #[cfg(test)]
+    pub fn identifiers(mut self) -> Vec<(Pos, String)> {
+        self.file().unwrap();
+        self.idents
     }
 
     fn fresh_id(&mut self) -> Id {
@@ -446,6 +466,7 @@ impl Parser {
     fn impl_block(&mut self) -> PResult<Vec<Item>> {
         let ipos = self.next()?.pos;
         let (generics, bounds) = self.generics_bounds()?;
+        let iparams = std::mem::take(&mut self.params);
         let (name, npos) = self.ident()?;
         let mut args = vec![];
         if self.eat("<")? {
@@ -468,6 +489,9 @@ impl Parser {
                     return Err((pos, format!("`{m}` in an `impl` cannot be exported yet: export a function that calls it")));
                 }
                 Item::Fn { name: m, public, wasm, simd, relaxed, is_async, generics: g, bounds: b, args, ret, body, pos } => {
+                    if let Some(n) = self.names.item.get_mut(&pos) {
+                        n.params.splice(0..0, iparams.iter().copied());
+                    }
                     let mut gs = generics.clone();
                     gs.extend(g);
                     let mut bs = bounds.clone();
@@ -491,9 +515,11 @@ impl Parser {
     /// `<T, N: Num>`
     fn generics_bounds(&mut self) -> PResult<(Vec<String>, Vec<(String, String)>)> {
         let (mut g, mut b) = (vec![], vec![]);
+        self.params.clear();
         if self.eat("<")? {
             while !self.eat(">")? {
-                let n = self.ident()?.0;
+                let (n, npos) = self.ident()?;
+                self.params.push(npos);
                 if self.eat(":")? {
                     b.push((n.clone(), self.ident()?.0));
                 }
@@ -548,26 +574,31 @@ impl Parser {
         match kw.as_str() {
             _ if wasm_attr && kw != "fn" => Err((pos, "`@wasm` / `@simd` go on a `fn`".into())),
             "type" => {
-                let (name, _) = self.ident()?;
+                let (name, npos) = self.ident()?;
                 let params = self.generics()?;
+                let mut at = ItemNames { name: npos, params: std::mem::take(&mut self.params), members: vec![] };
                 self.expect("=")?;
                 self.expect("{")?;
                 let mut fields = vec![];
                 while !self.eat("}")? {
-                    let (f, _) = self.ident()?;
+                    let (f, fpos) = self.ident()?;
+                    at.members.push(fpos);
                     self.expect(":")?;
                     fields.push((f, self.ty()?));
                     self.eat(",")?;
                 }
+                self.names.item.insert(pos, at);
                 Ok(Item::Record { name, params, fields, pos, from: None })
             }
             "enum" => {
-                let (name, _) = self.ident()?;
+                let (name, npos) = self.ident()?;
                 let params = self.generics()?;
+                let mut at = ItemNames { name: npos, params: std::mem::take(&mut self.params), members: vec![] };
                 self.expect("{")?;
                 let mut variants = vec![];
                 while !self.eat("}")? {
-                    let (v, _) = self.ident()?;
+                    let (v, vpos) = self.ident()?;
+                    at.members.push(vpos);
                     let mut tys = vec![];
                     if self.eat("(")? {
                         while !self.eat(")")? {
@@ -579,15 +610,18 @@ impl Parser {
                     variants.push((v, tys, ret));
                     self.eat(",")?;
                 }
+                self.names.item.insert(pos, at);
                 Ok(Item::Enum { name, params, variants, pos, from: None })
             }
             "fn" => {
-                let (name, _) = self.ident()?;
+                let (name, npos) = self.ident()?;
                 let (generics, bounds) = self.generics_bounds()?;
+                let mut at = ItemNames { name: npos, params: std::mem::take(&mut self.params), members: vec![] };
                 self.expect("(")?;
                 let mut args = vec![];
                 while !self.eat(")")? {
                     let (a, apos) = self.ident()?;
+                    at.members.push(apos);
                     // (`self`: the impl's type, first)
                     if a == "self" && args.is_empty() && !self.is(":")? {
                         let Some((_, t)) = self.self_ty.clone() else {
@@ -602,6 +636,7 @@ impl Parser {
                     self.eat(",")?;
                 }
                 let ret = if self.eat("->")? { Some(self.ty()?) } else { None };
+                self.names.item.insert(pos, at);
                 self.in_body = true;
                 let body = self.block()?;
                 self.in_body = false;
@@ -631,6 +666,7 @@ impl Parser {
                     t => return Err((t.pos, "expected the file's path as a string".into())),
                 };
                 self.expect(";")?;
+                self.names.item.insert(pos, ItemNames { members: names.iter().map(|n: &(String, Pos)| n.1).collect(), ..Default::default() });
                 Ok(Item::ImportType { names, from, values, pos })
             }
             "extern" => {
@@ -649,8 +685,10 @@ impl Parser {
                 if f != "fn" {
                     return Err((fpos, "expected `fn` or `type` after `extern`".into()));
                 }
-                let (name, _) = self.ident()?;
+                let (name, npos) = self.ident()?;
                 let generics = self.generics()?;
+                let at = ItemNames { name: npos, params: std::mem::take(&mut self.params), members: vec![] };
+                self.names.item.insert(pos, at);
                 self.expect("(")?;
                 let mut args = vec![];
                 while !self.eat(")")? {
@@ -683,7 +721,8 @@ impl Parser {
                 if f != "fn" {
                     return Err((fpos, "expected `fn` or `{` after `wasm`".into()));
                 }
-                let (name, _) = self.ident()?;
+                let (name, npos) = self.ident()?;
+                self.names.item.insert(pos, ItemNames { name: npos, ..Default::default() });
                 self.expect("(")?;
                 let mut args = vec![];
                 while !self.is(")")? {
@@ -724,8 +763,10 @@ impl Parser {
 
     /// After `extern "m" type`: `Name<T> = "TsName" { members }` (the name in TS, and the members, may be left out)
     fn extern_type(&mut self, module: Option<String>, pos: Pos) -> PResult<Item> {
-        let (name, _) = self.ident()?;
+        let (name, npos) = self.ident()?;
         let params = self.generics()?;
+        let at = ItemNames { name: npos, params: std::mem::take(&mut self.params), members: vec![] };
+        self.names.item.insert(pos, at);
         let ts = if self.eat("=")? {
             match self.next()? {
                 Tok { t: T::Str(s), .. } => s,
@@ -961,7 +1002,10 @@ impl Parser {
         if n == "Self"
             && let Some((_, t)) = &self.self_ty
         {
-            return Ok(t.clone());
+            return Ok(match t.clone() {
+                TyS::Name(n, args, _) => TyS::Name(n, args, pos),
+                t => t,
+            });
         }
         let mut args = vec![];
         if self.eat("<")? {
@@ -978,6 +1022,7 @@ impl Parser {
     fn block(&mut self) -> PResult<Expr> {
         let pos = self.expect("{")?;
         let mut stmts = vec![];
+        let mut muts = vec![];
         let mut tail = None;
         loop {
             if self.eat("}")? {
@@ -987,7 +1032,8 @@ impl Parser {
                 self.next()?;
                 if self.is_kw("mut")? {
                     self.next()?;
-                    let (n, _) = self.ident()?;
+                    let (n, npos) = self.ident()?;
+                    muts.push(npos);
                     let t = if self.eat(":")? { Some(self.ty()?) } else { None };
                     self.expect("=")?;
                     let e = self.expr(false)?;
@@ -1023,7 +1069,9 @@ impl Parser {
                     };
                     r = self.mk(t.pos, EK::Bin(bop, Box::new(lhs), Box::new(r)));
                 }
+                let lpos = e.pos;
                 e = self.mk(t.pos, EK::Assign(n, Box::new(r)));
+                self.names.expr.insert(e.id, vec![lpos]);
             }
             if self.eat(";")? {
                 stmts.push(Stmt::Expr(e));
@@ -1038,7 +1086,11 @@ impl Parser {
                 return Err((t.pos, format!("expected `;` or `}}`, found {}", show(&t.t))));
             }
         }
-        Ok(self.mk(pos, EK::Block(stmts, tail)))
+        let e = self.mk(pos, EK::Block(stmts, tail));
+        if !muts.is_empty() {
+            self.names.expr.insert(e.id, muts);
+        }
+        Ok(e)
     }
 
     /// `Self` in an `impl`: the type's name (`Self { x }`, `Self::new()`, a `Self { .. }` pattern)
@@ -1089,28 +1141,37 @@ impl Parser {
             T::Ident(n) if n == "true" || n == "false" => Pat::Lit(Lit::Bool(n == "true"), self.fresh_id()),
             T::Ident(n) => {
                 let n = self.self_name(n);
-                let (en, vn) = if self.eat("::")? { (Some(n), self.ident()?.0) } else { (None, n) };
+                let (en, vn) = if self.eat("::")? {
+                    let (v, vpos) = self.ident()?;
+                    self.names.pat.insert(t.pos, vec![vpos]);
+                    (Some(n), v)
+                } else {
+                    (None, n)
+                };
                 let upper = vn.chars().next().is_some_and(|c| c.is_uppercase());
                 if !upper && en.is_none() {
-                    return Ok(Pat::Bind(vn));
+                    return Ok(Pat::Bind(vn, t.pos));
                 }
                 // `Point { x, y: py, .. }`: a record's fields
                 if en.is_none() && self.eat("{")? {
                     let (mut fs, mut rest) = (vec![], false);
+                    let mut at = vec![];
                     while !self.eat("}")? {
                         if self.eat("..")? {
                             rest = true;
                             self.expect("}")?;
                             break;
                         }
-                        let (f, _) = self.ident()?;
-                        let p = if self.eat(":")? { self.pat()? } else { Pat::Bind(f.clone()) };
+                        let (f, fpos) = self.ident()?;
+                        at.push(fpos);
+                        let p = if self.eat(":")? { self.pat()? } else { Pat::Bind(f.clone(), fpos) };
                         fs.push((f, p));
                         if !self.eat(",")? {
                             self.expect("}")?;
                             break;
                         }
                     }
+                    self.names.pat.insert(t.pos, at);
                     return Ok(Pat::Record(vn, fs, rest, t.pos));
                 }
                 let mut subs = vec![];
@@ -1300,9 +1361,11 @@ impl Parser {
             T::Float(f) => self.mk(pos, EK::Lit(Lit::Float(f))),
             T::Str(s) => self.mk(pos, EK::Lit(Lit::Str(s))),
             T::P("(") => {
-                if let Some(ps) = self.try_arrow_params()? {
+                if let Some((ps, at)) = self.try_arrow_params()? {
                     let body = self.expr(no_rec)?;
-                    return Ok(self.mk(pos, EK::Closure(ps, Box::new(body))));
+                    let e = self.mk(pos, EK::Closure(ps, Box::new(body)));
+                    self.names.expr.insert(e.id, at);
+                    return Ok(e);
                 }
                 if self.eat(")")? {
                     return Ok(self.mk(pos, EK::Lit(Lit::Unit)));
@@ -1381,14 +1444,16 @@ impl Parser {
                 self.mk(pos, EK::While(Box::new(c), Box::new(body)))
             }
             T::Ident(k) if k == "for" => {
-                let (x, _) = self.ident()?;
+                let (x, xpos) = self.ident()?;
                 let (kw, kpos) = self.ident()?;
                 if kw != "in" {
                     return Err((kpos, "expected `in`".into()));
                 }
                 let it = self.expr(true)?;
                 let body = self.block()?;
-                self.mk(pos, EK::For(x, Box::new(it), Box::new(body)))
+                let e = self.mk(pos, EK::For(x, Box::new(it), Box::new(body)));
+                self.names.expr.insert(e.id, vec![xpos]);
+                e
             }
             T::Ident(k) if k == "loop" && self.is("{")? => {
                 let body = self.block()?;
@@ -1404,14 +1469,17 @@ impl Parser {
             T::Ident(k) if k == "continue" => self.mk(pos, EK::Continue),
             T::Ident(k) if k == "perform" => {
                 let (n, npos) = self.ident()?;
-                let (en, v) = if self.eat("::")? { (Some(n), self.ident()?.0) } else { (None, n) };
+                let (en, (v, vpos)) = if self.eat("::")? { (Some(n), self.ident()?) } else { (None, (n, npos)) };
                 let args = if self.eat("(")? { self.args(")")? } else { vec![] };
-                self.mk(npos, EK::Perform(en, v, args))
+                let e = self.mk(npos, EK::Perform(en, v, args));
+                self.names.expr.insert(e.id, vec![vpos]);
+                e
             }
             T::Ident(k) if k == "handle" => {
                 let body = self.expr(true)?;
                 self.expect("{")?;
                 let mut arms = vec![];
+                let mut at = vec![];
                 while !self.eat("}")? {
                     let (v, apos) = self.ident()?;
                     let mut pats = vec![];
@@ -1422,7 +1490,8 @@ impl Parser {
                         }
                     }
                     self.expect(",")?;
-                    let (k, _) = self.ident()?;
+                    let (k, kpos) = self.ident()?;
+                    at.push(kpos);
                     self.expect("=>")?;
                     let b = self.expr(false)?;
                     arms.push(HArm { variant: v, pats, k, body: b, pos: apos });
@@ -1431,7 +1500,9 @@ impl Parser {
                         break;
                     }
                 }
-                self.mk(pos, EK::Handle(Box::new(body), arms))
+                let e = self.mk(pos, EK::Handle(Box::new(body), arms));
+                self.names.expr.insert(e.id, at);
+                e
             }
             T::Ident(k) if k == "match" => {
                 let s = self.expr(true)?;
@@ -1458,13 +1529,16 @@ impl Parser {
             T::Ident(n) => {
                 let n = self.self_name(n);
                 if self.eat("::")? {
-                    let (v, _) = self.ident()?;
-                    return Ok(self.mk(pos, EK::Path(n, v)));
+                    let (v, vpos) = self.ident()?;
+                    let e = self.mk(pos, EK::Path(n, v));
+                    self.names.expr.insert(e.id, vec![vpos]);
+                    return Ok(e);
                 }
                 let upper = n.chars().next().is_some_and(|c| c.is_uppercase());
                 if upper && !no_rec && self.is("{")? {
                     self.next()?;
                     let mut fields = vec![];
+                    let mut at = vec![];
                     let mut base = None;
                     while !self.eat("}")? {
                         if self.eat("..")? {
@@ -1473,6 +1547,7 @@ impl Parser {
                             continue;
                         }
                         let (f, fpos) = self.ident()?;
+                        at.push(fpos);
                         let v = if self.eat(":")? {
                             self.expr(false)?
                         } else {
@@ -1481,7 +1556,9 @@ impl Parser {
                         fields.push((f, v));
                         self.eat(",")?;
                     }
-                    return Ok(self.mk(pos, EK::Record(n, fields, base)));
+                    let e = self.mk(pos, EK::Record(n, fields, base));
+                    self.names.expr.insert(e.id, at);
+                    return Ok(e);
                 }
                 self.mk(pos, EK::Var(n))
             }
@@ -1525,19 +1602,21 @@ impl Parser {
 
     /// After `(`: the parameters of an arrow function `(a, b: i32) => ..`, up to and including `=>`; otherwise
     /// None, with the parser back where it was
-    fn try_arrow_params(&mut self) -> PResult<Option<Vec<(String, Option<TyS>)>>> {
+    fn try_arrow_params(&mut self) -> PResult<Option<ArrowParams>> {
         let save = (self.i, self.line, self.col, self.peeked.clone(), self.next_id);
-        let r = (|| -> PResult<Option<Vec<(String, Option<TyS>)>>> {
+        let r = (|| -> PResult<Option<ArrowParams>> {
             let mut ps = vec![];
+            let mut at = vec![];
             while !self.eat(")")? {
-                let T::Ident(n) = self.next()?.t else { return Ok(None) };
+                let Tok { t: T::Ident(n), pos, .. } = self.next()? else { return Ok(None) };
+                at.push(pos);
                 let t = if self.eat(":")? { Some(self.ty()?) } else { None };
                 ps.push((n, t));
                 if !self.eat(",")? && !self.is(")")? {
                     return Ok(None);
                 }
             }
-            Ok(if self.eat("=>")? { Some(ps) } else { None })
+            Ok(if self.eat("=>")? { Some((ps, at)) } else { None })
         })();
         match r {
             Ok(Some(ps)) => Ok(Some(ps)),
@@ -1553,10 +1632,11 @@ impl Parser {
     fn jsx(&mut self) -> PResult<Jsx> {
         let pos = self.expect("<")?;
         if self.eat(">")? {
-            let children = self.jsx_children("")?;
+            let children = self.jsx_children("", &mut vec![])?;
             return Ok(Jsx { tag: String::new(), attrs: vec![], children, pos });
         }
-        let (mut tag, _) = self.ident()?;
+        let (mut tag, tpos) = self.ident()?;
+        let mut at = vec![tpos];
         while self.eat(".")? {
             tag = format!("{tag}.{}", self.ident()?.0);
         }
@@ -1564,12 +1644,14 @@ impl Parser {
         loop {
             if self.eat("/")? {
                 self.expect(">")?;
+                self.names.pat.insert(pos, at);
                 return Ok(Jsx { tag, attrs, children: vec![], pos });
             }
             if self.eat(">")? {
                 break;
             }
             let (mut a, apos) = self.ident()?;
+            at.push(apos);
             // (data-x / aria-x)
             while self.is("-")? {
                 self.next()?;
@@ -1595,11 +1677,13 @@ impl Parser {
             };
             attrs.push((a, v));
         }
-        let children = self.jsx_children(&tag)?;
+        let children = self.jsx_children(&tag, &mut at)?;
+        self.names.pat.insert(pos, at);
         Ok(Jsx { tag, attrs, children, pos })
     }
 
-    fn jsx_children(&mut self, tag: &str) -> PResult<Vec<JsxChild>> {
+    /// (`at`: the closing tag's place is added to it)
+    fn jsx_children(&mut self, tag: &str, at: &mut Vec<Pos>) -> PResult<Vec<JsxChild>> {
         let mut out = vec![];
         loop {
             self.unpeek();
@@ -1635,7 +1719,9 @@ impl Parser {
             if self.eat("/")? {
                 let mut close = String::new();
                 if !self.is(">")? {
-                    close = self.ident()?.0;
+                    let cpos;
+                    (close, cpos) = self.ident()?;
+                    at.push(cpos);
                     while self.eat(".")? {
                         close = format!("{close}.{}", self.ident()?.0);
                     }

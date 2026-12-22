@@ -26,6 +26,7 @@ mod lower;
 mod lsp;
 mod own;
 mod simd;
+mod symbols;
 mod tsimport;
 mod zscimport;
 mod parse;
@@ -108,7 +109,7 @@ fn compile() {
     }
 
     let t0 = std::time::Instant::now();
-    let target = analysis::Target { rust: emit_rust, js_only: all_js };
+    let target = analysis::Target { rust: emit_rust, js_only: all_js, index: false };
     let a = analysis::analyze(&src, &input, &analysis::Sources::default(), target);
     if !a.ok() {
         if !a.errors.is_empty() {

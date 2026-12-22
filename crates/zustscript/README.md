@@ -24,7 +24,9 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
   - 未保存の内容で検査する。import 先を編集すると、それを使うファイルの診断も更新する
   - `wasm fn` の中の Rust は `zustc check` で検査し、`.zsc` の位置に表示する(zsc 自身のエラーがない時だけ)。`zustc` は `--zustc PATH`、環境変数 `ZUSTC`、zust の `target/release/zustc`、PATH の順に探す
   - コンパイル結果は書かず、`.zsc` のコードも実行しない。`zustc` に渡す Rust は一時ディレクトリに置き、終わったら消す
-  - `include_str!` や `mod x;` で他のファイルを読む Rust は検査せず、その旨を表示する。hover と定義へ移動はまだない
+  - `include_str!` や `mod x;` で他のファイルを読む Rust は検査せず、その旨を表示する
+  - hover: 変数・関数・型・フィールド・メソッドの型と宣言、宣言の直前のコメント。定義へ移動は import 先の `.zsc` と `.ts` にも飛ぶ(`.ts` のフィールドは、その型の宣言へ)
+  - 構文エラーのある宣言の中、`wasm fn` の中の Rust、`extern` と `wasm fn` の引数名、HTML のタグと属性には答えない
   - Neovim の例: `vim.lsp.config("zsc", { cmd = { "zsc", "lsp" }, filetypes = { "zustscript" } })` と `vim.lsp.enable("zsc")`(`vim.filetype.add({ extension = { zsc = "zustscript" } })` も要る)
 - テスト: `cargo test --release`
   - **Node 26** を使う(PATH 上の `node`。計測も Node 26.13.1。relaxed SIMD はフラグなしで動く)

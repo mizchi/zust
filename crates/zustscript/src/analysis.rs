@@ -8,8 +8,9 @@
 //!   that a broken declaration or a failed import was to declare is left out.
 
 use crate::ast::{self, Item, Pos};
-use crate::check::{Checker, Info};
+use crate::check::{Checker, Info, Notes};
 use crate::parse::{Parser, Segment};
+use crate::symbols;
 use crate::tsimport::TsError;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -96,6 +97,8 @@ pub struct Analysis {
     /// The imports' errors, each with its import: in the file the error names, or (`file: None`) in this one
     pub imports: Vec<(Pos, TsError)>,
     pub warnings: Vec<Diag>,
+    /// (empty unless the target asks for it)
+    pub index: symbols::Index,
 }
 
 impl Analysis {
@@ -111,12 +114,16 @@ pub struct Target {
     pub rust: bool,
     /// `--all-js`: an `@wasm fn` is an error
     pub js_only: bool,
+    /// an editor will ask about the names
+    pub index: bool,
 }
 
 /// Checks the module `src`. `path`: its file, which its imports are relative to and which they cannot import
 pub fn analyze(src: &str, path: &Path, sources: &Sources, target: Target) -> Analysis {
-    let (items, segs, mut errors) = Parser::new(src).file_recovering();
+    let mut parser = Parser::new(src);
+    let (items, segs, mut errors) = parser.file_recovering();
     let base = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let decls = target.index.then(|| symbols::decls(&items, &parser.names, src));
     let zsc = crate::zscimport::expand(items, &base, &mut vec![sources.key(path)], sources);
     let ts = crate::tsimport::expand(zsc.items, &base, sources);
     let mut imports = zsc.errors;
@@ -127,10 +134,15 @@ pub fn analyze(src: &str, path: &Path, sources: &Sources, target: Target) -> Ana
     let mut found = if target.js_only { crate::check::js_target_errors(&items) } else { vec![] };
     let mut warnings = vec![];
     let mut info = Info::default();
+    let mut index = symbols::Index::default();
     // (one target error is enough: the checker's answers are for a file the target takes)
     if found.is_empty() {
         let mut ck = Checker::new();
+        ck.notes = target.index.then(|| Notes::new(parser.names));
         ck.check_file(&items, target.rust);
+        if let Some(d) = &decls {
+            index = symbols::index(src, d, &items, &ck, &base, sources);
+        }
         found = ck.errors;
         warnings = ck.warnings;
         info = ck.info;
@@ -145,7 +157,7 @@ pub fn analyze(src: &str, path: &Path, sources: &Sources, target: Target) -> Ana
         }
     }
     errors.extend(found);
-    Analysis { items, info, errors: sorted(errors), imports, warnings: sorted(warnings) }
+    Analysis { items, info, errors: sorted(errors), imports, warnings: sorted(warnings), index }
 }
 
 /// Is a diagnostic at a position one of the repaired file too: is its declaration free of names whose declarations
@@ -332,7 +344,7 @@ mod tests {
                         let rest: String = src[(k + if ins.is_empty() { del } else { 0 }).min(src.len())..].iter().collect();
                         let text = format!("{cut}{ins}{rest}");
                         let syntax = Parser::new(&text).file_recovering().2.len();
-                        let a = analyze(&text, &f, &Sources::default(), Target::default());
+                        let a = analyze(&text, &f, &Sources::default(), Target { index: true, ..Target::default() });
                         if syntax > 0 {
                             broken += 1;
                             if a.errors.len() != syntax || syntax > 1 {

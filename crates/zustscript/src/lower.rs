@@ -1049,7 +1049,7 @@ impl<'a> Lower<'a> {
 
     fn stmt(&mut self, st: &Stmt) -> LResult<String> {
         match st {
-            Stmt::Let(Pat::Bind(n), _, x) => {
+            Stmt::Let(Pat::Bind(n, _), _, x) => {
                 let t = self.ty(x.id);
                 if self.copy(&t) {
                     // (the initializer still sees the binding this one shadows)
@@ -1208,7 +1208,7 @@ impl<'a> Lower<'a> {
     fn pat(&mut self, p: &Pat, t: &Ty, by_ref: bool, roots: &Option<BTreeSet<String>>, pre: &mut String, pos: Pos) -> LResult<String> {
         Ok(match p {
             Pat::Wild => "_".to_string(),
-            Pat::Bind(n) => {
+            Pat::Bind(n, _) => {
                 if self.copy(t) {
                     self.vars.remove(n);
                     local(n)
@@ -1536,7 +1536,7 @@ impl<'a> Lower<'a> {
                 let declared: HashSet<String> = stmts
                     .iter()
                     .filter_map(|st| match st {
-                        Stmt::Let(Pat::Bind(n), ..) | Stmt::LetMut(n, ..) => Some(format!("@{n}")),
+                        Stmt::Let(Pat::Bind(n, _), ..) | Stmt::LetMut(n, ..) => Some(format!("@{n}")),
                         _ => None,
                     })
                     .collect();

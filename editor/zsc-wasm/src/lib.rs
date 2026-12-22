@@ -26,6 +26,8 @@ mod parse;
 #[path = "../../../crates/zustscript/src/simd.rs"]
 #[allow(dead_code)]
 mod simd;
+#[path = "../../../crates/zustscript/src/symbols.rs"]
+mod symbols;
 #[path = "../../../crates/zustscript/src/tsimport.rs"]
 mod tsimport;
 #[path = "../../../crates/zustscript/src/zscimport.rs"]
@@ -77,7 +79,7 @@ use analysis::{Diag, sorted};
 
 /// The pipeline of `zsc --all-js --inline-runtime` (src/main.rs), without the files
 fn compile(src: &str) -> Result<(String, String, Vec<Diag>), Vec<Diag>> {
-    let target = analysis::Target { rust: false, js_only: true };
+    let target = analysis::Target { rust: false, js_only: true, index: false };
     let a = analysis::analyze(src, Path::new("main.zsc"), &analysis::Sources::default(), target);
     if !a.ok() {
         let imports = a.imports.into_iter().map(|(_, e)| (e.pos, if e.file.is_some() { e.msg } else { format!("{} (the playground has one file: no modules or TS files to import)", e.msg) }));

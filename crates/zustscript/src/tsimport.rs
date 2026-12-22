@@ -806,6 +806,13 @@ pub fn expand(items: Vec<Item>, base: &Path, sources: &Sources) -> Expanded {
     Expanded::new(out, errs, failed)
 }
 
+/// A TS file's text, and where it declares the type `name`
+pub fn declared_at(path: &Path, name: &str, sources: &Sources) -> Option<(String, Pos)> {
+    let f = TsFile::read(path, sources).ok()?;
+    let pos = f.decls.get(name)?.pos;
+    Some((f.src, pos))
+}
+
 /// The module specifier of TS file `ts` from directory `dir` (where the `.d.ts` is written), as TS resolves it from
 /// a `.d.ts` next to ES modules: `./model.ts` → `./model.js`
 pub fn specifier(dir: &Path, ts: &Path) -> String {

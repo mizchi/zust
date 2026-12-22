@@ -2,7 +2,9 @@
 //! types) in side tables keyed by it, and the JS emitter reads those tables. (A small stand-in for the typed IR the
 //! design calls for: zust's acg has no such layer, it type-checks and records low-level instructions in one pass.)
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Pos {
     pub line: u32,
     pub col: u32,
@@ -15,6 +17,28 @@ impl std::fmt::Display for Pos {
 }
 
 pub type Id = u32;
+
+/// Where the names are that the tree holds without a position. (An editor's questions need them, nothing else does)
+#[derive(Default)]
+pub struct Names {
+    /// an expression's: a record literal's fields, a closure's parameters, the name after `::`, a `for`'s variable, the
+    /// `let mut`s of a block, the continuations of a `handle`, an assigned local
+    pub expr: HashMap<Id, Vec<Pos>>,
+    /// by its start, a pattern's: the fields it names, or the variant after `Enum::`; and a JSX element's: its tag, its
+    /// attributes, its closing tag
+    pub pat: HashMap<Pos, Vec<Pos>>,
+    /// a declaration's, by its `pos`
+    pub item: HashMap<Pos, ItemNames>,
+}
+
+#[derive(Default)]
+pub struct ItemNames {
+    pub name: Pos,
+    /// the generic parameters (an `impl`'s first)
+    pub params: Vec<Pos>,
+    /// a record's fields, an enum's variants, a function's parameters, an import's names
+    pub members: Vec<Pos>,
+}
 
 /// A type as written
 #[derive(Clone, Debug)]
@@ -39,7 +63,7 @@ pub enum Lit {
 #[derive(Clone, Debug)]
 pub enum Pat {
     Wild,
-    Bind(String),
+    Bind(String, Pos),
     Lit(Lit, Id),
     Tuple(Vec<Pat>),
     /// (enum named by a path `Shape::Circle`, variant, sub-patterns)
@@ -486,6 +510,6 @@ pub fn has_or(p: &Pat) -> bool {
         Pat::Or(_) => true,
         Pat::Tuple(ps) | Pat::Variant(_, _, ps, _) => ps.iter().any(has_or),
         Pat::Record(_, fs, _, _) => fs.iter().any(|f| has_or(&f.1)),
-        Pat::Wild | Pat::Bind(_) | Pat::Lit(..) => false,
+        Pat::Wild | Pat::Bind(..) | Pat::Lit(..) => false,
     }
 }

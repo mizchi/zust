@@ -93,7 +93,7 @@ impl Client {
 }
 
 fn uri(f: &Path) -> String {
-    format!("file://{}", f.display())
+    format!("file://{}", f.display()).replace(' ', "%20")
 }
 
 fn dir(name: &str) -> PathBuf {
@@ -167,8 +167,10 @@ fn protocol_errors_are_answered() {
     assert_eq!(c.read()["method"], "client/registerCapability");
     c.send(json!({"id": "watch", "result": null}));
     c.send(json!({"method": "$/somethingNew"}));
-    c.send(json!({"id": 3, "method": "textDocument/hover", "params": {}}));
+    c.send(json!({"id": 3, "method": "textDocument/rename", "params": {}}));
     assert_eq!(c.read()["error"]["code"], -32601);
+    c.send(json!({"id": 4, "method": "textDocument/hover", "params": {}}));
+    assert_eq!(c.read()["error"]["code"], -32602);
     // (the end of the input without `exit`)
     let Client { mut p, i, .. } = c;
     drop(i);
@@ -263,6 +265,50 @@ fn the_end_stops_zustc() {
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
     let pid = std::fs::read_to_string(d.join("pid")).unwrap();
     assert!(!Command::new("kill").args(["-0", pid.trim()]).stderr(Stdio::null()).status().unwrap().success());
+}
+
+/// Hover and definition, across files: from the texts the editor holds, in UTF-16
+#[test]
+fn names_are_answered() {
+    let d = dir("lsp-names");
+    let (lib, main) = (d.join("lib.zsc"), d.join("main file.zsc"));
+    std::fs::write(&lib, "export fn area(r: f64) -> f64 { r }\n").unwrap();
+    let mut c = Client::raw();
+    c.send(json!({"id": 1, "method": "initialize", "params": {"capabilities": {"textDocument": {"hover": {"contentFormat": ["markdown", "plaintext"]}}}}}));
+    let caps = &c.read()["result"]["capabilities"];
+    assert!(caps["hoverProvider"] == true && caps["definitionProvider"] == true, "{caps}");
+    let ask = |c: &mut Client, id: i32, what: &str, line: u32, col: u32| {
+        c.send(json!({"id": id, "method": format!("textDocument/{what}"), "params": {"textDocument": {"uri": uri(&main)}, "position": {"line": line, "character": col}}}));
+    };
+    let answer = |c: &mut Client, id: i32| loop {
+        let m = c.read();
+        if m["id"] == id {
+            return m;
+        }
+    };
+    // (asked before the text is checked)
+    c.open(&main, "import { area } from \"./lib.zsc\";\r\nexport fn m() -> f64 { let s = \"😀\"; let k = 2.0; area(k) }\r\n");
+    ask(&mut c, 2, "hover", 1, 55);
+    let r = answer(&mut c, 2)["result"].clone();
+    assert_eq!(r["contents"], json!({"kind": "markdown", "value": "```zustscript\nlet k: f64\n```"}), "{r}");
+    assert_eq!(r["range"], json!({"start": {"line": 1, "character": 55}, "end": {"line": 1, "character": 56}}));
+    ask(&mut c, 3, "definition", 1, 55);
+    assert_eq!(answer(&mut c, 3)["result"][0]["range"], json!({"start": {"line": 1, "character": 41}, "end": {"line": 1, "character": 42}}));
+    ask(&mut c, 4, "definition", 1, 50);
+    let at = |col: u32| json!([{"uri": uri(&lib), "range": {"start": {"line": 0, "character": col}, "end": {"line": 0, "character": col + 4}}}]);
+    assert_eq!(answer(&mut c, 4)["result"], at(10));
+    // (the open text of the other file, as soon as it changes)
+    c.open(&lib, "/* */ export fn area(r: f64) -> f64 { r }\n");
+    ask(&mut c, 5, "definition", 1, 50);
+    assert_eq!(answer(&mut c, 5)["result"], at(16));
+    // (nothing there, a place past the end, a file that is not open)
+    for (id, line, col) in [(6, 0, 32), (7, 99, 0), (8, 1, 9999)] {
+        ask(&mut c, id, "hover", line, col);
+        assert_eq!(answer(&mut c, id)["result"], Value::Null);
+    }
+    c.send(json!({"id": 9, "method": "textDocument/hover", "params": {"textDocument": {"uri": "file:///no"}, "position": {"line": 0, "character": 0}}}));
+    assert_eq!(answer(&mut c, 9)["result"], Value::Null);
+    c.end();
 }
 
 /// Every prefix of an example, typed at once: the last text's diagnostics come, and the server lives
