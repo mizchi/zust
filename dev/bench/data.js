@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797959968360,
+  "lastUpdate": 1797959980824,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -582230,6 +582230,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/e9df46f69c848d4c66ffeb620175348603a7c9a0"
         },
         "date": 1797958874553,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 93.8,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2254,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 95.75,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1736,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 96.72,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7144,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a413d294e22a8ea39bf3a12a880eb6808c19f33e",
+          "message": "Survey fixes: callback reborrows through shared refs, std::sync::ONCE_INIT, deeper implied bounds (#2420)\n\n* Copy out through the shared reference a callback reborrows (`|v| &**v`)\n\nfancy-regex's `self.group_info_map.get(&g).map(|v| &**v)` (a map of `&'a Info`)\nkept the map borrowed while the result was used, so a later `self.visit(..)`\nwas \"cannot borrow `*self` as mutable because it is also borrowed as\nimmutable\". `&**v` of a `&&'a T` reborrows through the shared reference `*v`\nreads out, which lives as long as that one does, as `*v` copies it: the\ncallback's result holds what the receiver's references point to, not their\nloans (bk_copies_referent_value). `&*v` (a borrow of the entry itself) and a\nreborrow through a `&mut` still hold the loan.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n* Take `std::sync::ONCE_INIT` by its path in a static's initializer\n\nnum_cpus' `static ONCE: Once = ::std::sync::ONCE_INIT;` failed to build with\n\"unsupported struct / enum constant\": the constant evaluator follows a path of\ntwo or more segments to a std constant only for the names std_const lists, and\nONCE_INIT was not one (`use std::sync::ONCE_INIT;` then `ONCE_INIT` worked).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n* Read implied bounds from fields four structs down\n\npng's `impl<'a, W: Write> StreamWriter<'a, W>` methods were E0309 (\"the\nparameter type `W` may not live long enough (it must outlive `'a`)\") at each\n`Wrapper<'a, W>` value: `&mut self` implies W: 'a through\nStreamWriter -> Wrapper -> ChunkWriter -> ChunkOutput -> `&'a mut Writer<W>`,\nbut the implied bounds read the fields of three levels of structs only. rustc\ninfers each type's outlives requirements from its fields, at any depth; one\nlevel more covers png.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n* Read implied bounds from fields five structs down\n\ndashmap's `impl Iterator for set::Iter<'a, K, S, M>` was E0309 (\"the\nparameter type `K` may not live long enough\"): its `&mut self` implies K: 'a\nthrough set::Iter -> map::Iter -> Option<GuardIter> -> Arc<RwLockReadGuard<'a,\nHashMap<K, V>>> -> `&'a RwLock<..>`, one struct more than the walk read. A\nlocal measurement of the patterns mix is unchanged (218.39M instructions vs\nmain's 218.49M).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-22T16:43:52Z",
+          "tree_id": "3b7bba06e059fc8b57e92a75e9f2aff4e9d331a3",
+          "url": "https://github.com/mizchi/zust/commit/a413d294e22a8ea39bf3a12a880eb6808c19f33e"
+        },
+        "date": 1797959979436,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
