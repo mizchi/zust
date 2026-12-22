@@ -14921,3 +14921,49 @@ fn imports_of_the_prelude_a_cycle_and_a_relative_path_of_2018() {
         assert!(ds.is_empty(), "{source}: {ds:?}");
     }
 }
+
+#[test]
+fn renames_of_root_and_glob_items_2015_paths_from_the_root_and_std_deref_calls() {
+    let check = |edition: u16, source: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+    // (E0432: 2015's one-name import from a module, a path from the crate root that names no item of the root (the
+    // module's own S, a glob's), and 2018's of an item of the root; a rename of a root item used at the wrong type;
+    // `.deref()` without the trait in scope; the lints suspicious_double_ref_op and noop_method_call, denied;
+    // `deref_mut` of a binding not declared `mut`)
+    for (edition, source, line, col, msg) in [
+        (2015, "mod r { pub struct S; pub use S as Z; }\nfn main() { let _z = r::Z; }\n", 1, 31, "unresolved import `S` (E0432)"),
+        (2015, "mod r { mod m { pub struct S; } pub use m::*; pub use S as Z; }\nfn main() { let _z = r::Z; }\n", 1, 41, "unresolved import `m` (E0432)"),
+        (2015, "mod m { pub struct S; }\nmod user { use crate::m::*; use S as Z; pub fn go() { let _z = Z; } }\nfn main() { user::go(); }\n", 2, 33, "unresolved import `S` (E0432)"),
+        (2021, "pub struct Foo;\nuse Foo as Bar;\nfn f(_: Bar) {}\nfn main() { f(1); }\n", 4, 15, "mismatched types: expected `Foo`, found `i32`"),
+        (2021, "mod a { pub use std::ops::Deref as Shadow; }\nmod c {\n    pub fn f(x: &u8) -> &u8 { x.deref() }\n}\nfn main() { let _ = c::f(&1); }\n", 3, 33, "no method `deref` on type `u8`"),
+        (2021, "#![deny(suspicious_double_ref_op)]\nuse std::ops::Deref;\nfn main() {\n    let x = 3;\n    let rr = &&x;\n    let _y: &i32 = rr.deref();\n}\n", 6, 23, "using `.deref()` on a double reference, which returns `&i32` instead of dereferencing the inner type"),
+        (2021, "#![deny(noop_method_call)]\nuse std::ops::Deref;\nfn main() {\n    let x = 3;\n    let r = &x;\n    let _y: &i32 = r.deref();\n}\n", 6, 22, "call to `.deref()` on a reference in this situation does nothing"),
+        (2021, "use std::ops::DerefMut;\nfn main() {\n    let mut x = 1;\n    let r = &mut x;\n    *r.deref_mut() += 1;\n}\n", 5, 6, "cannot borrow `r` as mutable, as `r` is not declared as mutable"),
+        (2018, "pub struct S;\nmod r { use S as Z; pub fn f() { let _ = Z; } }\nfn main() { r::f(); }\n", 2, 13, "unresolved import `S` (E0432)"),
+        (2018, "pub fn g() {}\nmod r { use g; pub fn f() { g(); } }\nfn main() { r::f(); }\n", 2, 13, "unresolved import `g` (E0432)"),
+    ] {
+        let first = check(edition, source).first().map(|d| (d.line, d.col, d.msg.clone()));
+        assert_eq!(first, Some((line, col, msg.to_string())), "{source}");
+    }
+    // (what rustc accepts: a rename of a root item by its name, through `crate::` or `self::`, in a macro; of a name a
+    // glob brings; 2015's root item renamed in a module; the module's own item, or the root's through `super::*`, in
+    // 2018; std's `deref` / `deref_mut` of a Box, a String and a reference; the trait imported as `_` by a cycle; a
+    // method of the target of a program's Deref, through a `&&Bytes` and a Box)
+    for (edition, source) in [
+        (2021, "pub struct Foo;\nuse Foo as Bar;\nfn f(_: Bar) {}\nfn main() { f(Foo); }\n"),
+        (2018, "pub trait Shape { fn area(&self) -> u8; }\nuse crate::Shape as S;\nstruct Sq;\nimpl S for Sq { fn area(&self) -> u8 { 4 } }\nfn main() { let _ = Sq.area(); }\n"),
+        (2021, "fn helper() -> u8 { 1 }\nuse self::helper as h;\nfn main() { let _ = h(); }\n"),
+        (2021, "pub struct Foo;\nmacro_rules! reexport { () => { use Foo as Bar; } }\nreexport!();\nfn main() { fn f(_: Bar) {} f(Foo); }\n"),
+        (2021, "mod r { mod m { pub struct S {} } pub use m::*; pub use S as Z; }\nfn main() { r::Z {}; }\n"),
+        (2021, "mod m { pub fn f() -> u8 { 1 } }\nuse m::*;\nuse f as g;\nfn main() { let _ = g(); }\n"),
+        (2015, "pub struct S;\nmod r { pub use S as Z; }\nfn main() { let _z = r::Z; }\n"),
+        (2021, "use std::ops::{Deref, DerefMut};\nfn main() {\n    let b = Box::new(4);\n    let _x: &i32 = b.deref();\n    let s = String::from(\"ab\");\n    let _n = s.deref().len();\n    let mut v = Box::new(1);\n    *v.deref_mut() += 1;\n    let r = &5;\n    let _y: &i32 = r.deref();\n    let rr = &&5u8;\n    let _z: &u8 = rr.deref();\n}\n"),
+        (2021, "mod x { pub use crate::y::*; pub use std::ops::Deref as _; }\nmod y { pub use crate::x::*; pub use std::ops::Deref as _; }\nfn main() { use x::*; let _ = (&0).deref(); }\n"),
+        (2015, "pub struct S;\nmod r { pub use S; }\nfn main() { let _z = r::S; }\n"),
+        (2018, "pub struct S;\nmod r { pub struct S; pub use S as Z; }\nfn main() { let _ = r::Z; }\n"),
+        (2018, "pub struct S;\nmod r { use super::*; use S as Z; pub fn f() { let _ = Z; } }\nfn main() { r::f(); }\n"),
+        (2021, "use std::ops::Deref;\nstruct Bytes(Vec<u8>);\nimpl Deref for Bytes {\n    type Target = [u8];\n    fn deref(&self) -> &[u8] { &self.0 }\n}\nfn n(b: &&Bytes) -> usize { b.len() }\nfn k(b: &Box<Bytes>) -> usize { b.len() }\nfn j(b: Box<Bytes>) -> usize { b.len() + b.deref().len() }\nfn main() { let x = Bytes(vec![1]); let _ = (n(&&x), k(&Box::new(Bytes(vec![2]))), j(Box::new(Bytes(vec![4])))); }\n"),
+    ] {
+        let ds = check(edition, source);
+        assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
+}

@@ -3329,6 +3329,97 @@ impl Cx<'_> {
         Some((Expr::Unary("*".into(), Box::new(self.deref_call(e, sid, m)), crate::parse::Span::default()), target))
     }
 
+    /// `x.deref()` / `x.deref_mut()` (mutable) of std's impls the prelude has no method for, as rustc's method probe
+    /// takes them, where the trait is imported: of a `&X` / `&mut X`, X's own when X is a reference, a Box or a String
+    /// (`&**x`), else the reference's, a `&X` again (`&*x`); of a Box<T> or a String, theirs (`&*x`). None where another
+    /// method is the one the call takes (a struct's Deref impl or an inherent `deref`, a type parameter's bound, a
+    /// blanket impl's method of the name) and where the type of x is not known
+    /// With it, rustc's lint of the call when it is std's `<&T as Deref>::deref` (deref_lint): noop_method_call (1)
+    /// of a `&T` (the call gives what it is given), suspicious_double_ref_op (2) of a `&&T` (a `&T`)
+    pub(crate) fn std_deref_call(&mut self, recv: &Expr, mutable: bool) -> Option<(&'static Expr, u8)> {
+        let (tr, m) = if mutable { ("DerefMut", "deref_mut") } else { ("Deref", "deref") };
+        if self.prog.std_deref_hidden(tr) || self.prog.blanket_method(m).is_some() {
+            return None;
+        }
+        let t = self.peek(recv)?;
+        // (the one step of std's impl: Box<T>'s T, String's str, a reference's pointee; a `&T` has no DerefMut)
+        let step = |t: Ty| -> Option<Ty> {
+            match t {
+                Ty::Box(y) => Some(*y),
+                Ty::Ref(r, y) if r || !mutable => Some(*y),
+                t if self.builtin_string(t) => Some(Ty::Str),
+                _ => None,
+            }
+        };
+        // (an X whose own methods have no `deref`: not one with a Deref impl, nor one whose methods zustc does not know)
+        let plain = |x: Ty| match x {
+            Ty::Struct(sid) => {
+                !self.builtin_string(x) && self.prog.method(sid, "deref").is_none() && self.prog.method(sid, "deref_mut").is_none()
+                    && self.deref_target(sid).is_none() && self.prog.rc_receiver(x).is_none() && self.vec_fields(sid).is_none()
+                    && !self.prog.has_param(x) && self.prog.structs[self.prog.base_of(sid) as usize].name != "Pin"
+            }
+            Ty::Param(_) | Ty::Dyn(_) | Ty::Assoc(_) | Ty::Never | Ty::ConstArg(_) | Ty::Vec(_) => false,
+            _ => !self.prog.has_param(x),
+        };
+        let mut lint = 0;
+        let (steps, target) = match t {
+            Ty::Ref(r, x) if r || !mutable => match step(*x).filter(|_| !matches!(*x, Ty::Ref(false, _)) || !mutable) {
+                Some(y) => {
+                    lint = if matches!(*x, Ty::Ref(..)) && !mutable { 2 } else { 0 };
+                    (2, y)
+                }
+                None if plain(*x) => {
+                    lint = if mutable { 0 } else { 1 };
+                    (1, *x)
+                }
+                None => return None,
+            },
+            Ty::Ref(..) => return None,
+            t => (1, step(t)?),
+        };
+        if self.prog.has_param(target) {
+            return None;
+        }
+        // (nor what reaches a program's Deref through the references and Boxes: the lowering's own call of that impl,
+        // `b.deref()` of a `&&Bytes` or a `Box<Bytes>` for `b.len()`, which the method call derefs to it)
+        let mut inner = target;
+        while let Ty::Ref(_, y) | Ty::Box(y) = inner {
+            inner = *y;
+        }
+        if let Ty::Struct(sid) = inner
+            && !self.builtin_string(inner)
+            && (self.deref_target(sid).is_some() || self.prog.method(sid, "deref").is_some())
+        {
+            return None;
+        }
+        let target: &'static Ty = crate::types::intern(target);
+        let mut x = paren(recv);
+        // (`<&X as Deref>::deref(&r)` / `<&mut X as DerefMut>::deref_mut(&mut r)`: r itself borrowed, which the result
+        // lives no longer than (E0515 of a parameter's `x.deref()` returned) and which deref_mut needs `mut`, as `&**(&r)`)
+        let by_ref = steps == 1 && matches!(t, Ty::Ref(..));
+        if by_ref {
+            x = Expr::Paren(Box::new(Expr::Ref(mutable, Box::new(x))));
+        }
+        for _ in 0..steps + by_ref as usize {
+            x = Expr::Unary("*".into(), Box::new(x), crate::parse::Span::default());
+        }
+        let e = self.keep_expr(Expr::Ref(mutable, Box::new(x)));
+        self.lets.insert(e as *const Expr as usize, Ty::Ref(mutable, target));
+        let Expr::Ref(_, b) = e else { return Some((e, lint)) };
+        let mut x: &Expr = b;
+        self.lets.insert(x as *const Expr as usize, *target);
+        // (the `&r` written here has no record in the type inference: its type)
+        while let Expr::Unary(_, y, _) = x {
+            x = y;
+        }
+        if by_ref && let Expr::Paren(y) = x {
+            let rt = Ty::Ref(mutable, crate::types::intern(t));
+            self.lets.insert(x as *const Expr as usize, rt);
+            self.lets.insert(&**y as *const Expr as usize, rt);
+        }
+        Some((e, lint))
+    }
+
     /// The method m (`deref` / `deref_mut`) of sid's Deref / DerefMut impl, not an inherent method of that name, which
     /// a call `w.deref()` would take but rustc's overloaded deref (`w.f`, `*w`, `w[i]`) does not. The inherent one
     /// when there is no impl (the prelude's guards, whose `deref` is their own)
