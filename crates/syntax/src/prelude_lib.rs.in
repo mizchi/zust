@@ -10408,7 +10408,9 @@ impl<T: Display> Display for __CowSized<T> {
             Self::Borrowed(value) => *value,
             Self::Owned(value) => value,
         };
-        Display::fmt(value, f)
+        // (through what `{}` writes: a number has no fmt of its own to call here, `Cow<u8>`)
+        __exr_display(value, f);
+        Ok(())
     }
 }
 
@@ -10418,7 +10420,9 @@ impl<T: Debug> Debug for __CowSized<T> {
             Self::Borrowed(value) => *value,
             Self::Owned(value) => value,
         };
-        Debug::fmt(value, f)
+        // (through what `{:?}` writes: a number has no fmt of its own to call here, `Cow<u8>`)
+        __exr_debug(value, f);
+        Ok(())
     }
 }
 
