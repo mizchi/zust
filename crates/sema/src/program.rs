@@ -8288,6 +8288,133 @@ impl Program {
         self.dropck_overflows(root, &mut FxMap::default())
     }
 
+    /// A projection that the drop of a value of type t reaches and that t's instance could not normalize, as (its
+    /// self type, its trait, whether t's size depends on it): rustc's drop check normalizes each type a drop reaches
+    /// (`dropck_outlives`), and a projection fails there whose self type does not implement its trait, also where the
+    /// definition's own bounds give it (`<<B as Backend>::User as AuthUser>::Id` of `B = <U as Authz>::Backend`, whose
+    /// `User` is U, with no `U: AuthUser`: dropck-only-error). Where t's size depends on it (a struct's last field, a
+    /// tuple's last element), rustc's question of t's size meets it first, E0277 "in" t. The drop reaches std's types
+    /// that own what they hold (dropck_owning), boxes and arrays, a program's types' fields; not what is behind a
+    /// reference, a pointer, a fn pointer or a trait object. Only a projection of a placeholder (a type parameter of a
+    /// fn nothing calls, or its associated type), of a trait of the program's that no blanket impl gives and the
+    /// placeholder does not implement (written in the projection, or the one trait of the program's that declares an
+    /// associated type of the name)
+    pub fn dropck_unnormalized(&self, t: Ty) -> Option<(Ty, String, bool)> {
+        if !self.any_placeholder() || !self.names_placeholder(t, 0) {
+            return None;
+        }
+        self.dropck_unnormalized_in(t, true, &mut vec![], 0)
+    }
+
+    /// Whether a drop of std's type b reaches what its arguments are (rustc's drop check: its fields own them, or a
+    /// PhantomData does): not a Weak's, a NonNull's, a borrow guard's or ManuallyDrop's
+    fn dropck_owning(&self, b: u32) -> bool {
+        self.is_tuple(b)
+            || matches!(self.structs[b as usize].name.as_str(), "Option" | "Result" | "Vec" | "VecDeque" | "LinkedList" | "BinaryHeap" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet"
+                | "Rc" | "Arc" | "Cell" | "RefCell" | "UnsafeCell" | "Mutex" | "RwLock" | "OnceCell" | "OnceLock" | "PhantomData" | "Pin" | "Reverse" | "Wrapping" | "Saturating")
+    }
+
+    fn dropck_unnormalized_in(&self, t: Ty, tail: bool, seen: &mut Vec<u32>, depth: u32) -> Option<(Ty, String, bool)> {
+        if depth > 32 {
+            return None;
+        }
+        match t {
+            Ty::Array(_, 0) => None,
+            Ty::Box(i) | Ty::Array(i, _) => self.dropck_unnormalized_in(*i, false, seen, depth + 1),
+            Ty::Struct(sid) => {
+                let sd = &self.structs[sid as usize];
+                if sd.symbolic || sd.placeholder.is_some() || seen.contains(&sid) || !self.names_placeholder(t, 0) {
+                    return None;
+                }
+                seen.push(sid);
+                let b = self.base_of(sid);
+                let def = &self.structs[b as usize];
+                if self.struct_item.get(b as usize).is_none_or(|&i| i >= self.prelude_from) {
+                    if !self.dropck_owning(b) {
+                        return None;
+                    }
+                    let (n, tuple) = (sd.args.len(), self.is_tuple(b));
+                    return sd.args.iter().enumerate().find_map(|(k, &a)| self.dropck_unnormalized_in(a, tail && tuple && k + 1 == n, seen, depth + 1));
+                }
+                let fields = |d: &'_ StructDef| d.fields.iter().chain(d.variants.iter().flat_map(|v| v.fields.iter())).map(|f| f.1).collect::<Vec<_>>();
+                let (own, written) = (fields(sd), fields(def));
+                if own.len() != written.len() {
+                    return None;
+                }
+                let last = (tail && !def.is_enum).then(|| own.len().checked_sub(1)).flatten();
+                for (k, (&f, &w)) in own.iter().zip(&written).enumerate() {
+                    let r = if self.has_param(f) {
+                        self.unnormalized_written(w, &sd.args, Some(k) == last, depth + 1)
+                    } else {
+                        self.dropck_unnormalized_in(f, Some(k) == last, seen, depth + 1)
+                    };
+                    if r.is_some() {
+                        return r;
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// dropck_unnormalized's projection in w, a field type as its definition writes it, of an instance whose arguments
+    /// are args (tail: the size of what holds it depends on w's): where a drop reaches (dropck_owning's arguments, a
+    /// box's, an array's), not behind a program's other generic type (what that reaches of its arguments is not
+    /// followed)
+    fn unnormalized_written(&self, w: Ty, args: &[Ty], tail: bool, depth: u32) -> Option<(Ty, String, bool)> {
+        if depth > 32 || !self.has_param(w) {
+            return None;
+        }
+        match w {
+            Ty::Assoc(_) => self.unnormalized_projection(w, args, depth + 1).map(|(b, tr)| (b, tr, tail)),
+            Ty::Array(_, 0) => None,
+            Ty::Box(i) | Ty::Array(i, _) => self.unnormalized_written(*i, args, false, depth + 1),
+            Ty::Struct(sid) => {
+                let b = self.base_of(sid);
+                let std = self.struct_item.get(b as usize).is_none_or(|&i| i >= self.prelude_from);
+                if !std || !self.dropck_owning(b) {
+                    return None;
+                }
+                let a = &self.structs[sid as usize].args;
+                let tuple = self.is_tuple(b);
+                a.iter().enumerate().find_map(|(k, &x)| self.unnormalized_written(x, args, tail && tuple && k + 1 == a.len(), depth + 1))
+            }
+            _ => None,
+        }
+    }
+
+    /// The projection of w (written with the definition's parameters, args theirs) that does not normalize: w's own, or
+    /// that of its self type
+    fn unnormalized_projection(&self, w: Ty, args: &[Ty], depth: u32) -> Option<(Ty, String)> {
+        let Ty::Assoc(a) = w else { return None };
+        if depth > 32 {
+            return None;
+        }
+        let base = self.subst(a.base, args);
+        if self.has_param(base) {
+            return self.unnormalized_projection(a.base, args, depth + 1);
+        }
+        if self.assoc_of(base, &a.name).is_some() {
+            return None;
+        }
+        let Ty::Struct(sid) = base else { return None };
+        // (its trait: the qualified one's, else the one trait of the program's that declares an associated type of the
+        // name; the definitions' types keep no trait of a projection of a type parameter)
+        let (member, tr) = crate::ast_types::split_trait_assoc(&a.name);
+        let tr = match tr {
+            Some(tr) => tr.to_string(),
+            None => {
+                let mut of = self.assoc_bounds.keys().filter(|(t, n)| n == member && self.tdb.user.contains(t.as_str()));
+                let (Some(one), None) = (of.next(), of.next()) else { return None };
+                one.0.clone()
+            }
+        };
+        let rigid = self.is_placeholder(sid) || self.assoc_placeholder_of(sid).is_some();
+        (rigid && self.tdb.user.contains(&tr) && !self.blanket_traits.contains(&tr) && !self.blanket_bounds.contains_key(&tr)
+            && self.evaluate(base, &tr) == Certainty::No)
+            .then_some((base, tr))
+    }
     /// The types of a definition's fields and its variants' fields
     fn adt_field_tys(&self, b: u32) -> impl Iterator<Item = Ty> + '_ {
         let sd = &self.structs[b as usize];

@@ -14851,3 +14851,38 @@ fn fmt_of_a_type_whose_own_fmt_is_another_fmt_traits() {
         assert!(check(source).is_empty(), "{source}: {:?}", check(source));
     }
 }
+
+#[test]
+fn a_projection_the_drop_of_a_value_reaches_that_does_not_normalize() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    // (E0277 of rustc's drop check (dropck-only-error): `S<U::AuthnBackend>`'s field `<<B as AuthnBackend>::User as
+    // AuthUser>::Id` normalizes to `<U as AuthUser>::Id`, and U is no AuthUser. At the parameter's pattern, the result's
+    // type, the `let`'s pattern; "in" the type where its size depends on the projection, at the type)
+    for (source, line, col, msg) in [
+        ("pub trait AuthUser { type Id; }\npub trait AuthnBackend { type User: AuthUser; }\npub trait Authz: Sized { type AuthnBackend: AuthnBackend<User = Self>; }\npub struct S<B: AuthnBackend> { data: Option<<<B as AuthnBackend>::User as AuthUser>::Id> }\npub fn run<U: Authz>(auth: S<U::AuthnBackend>) {}\nfn main() {}\n", 5, 22, "the trait bound `U: AuthUser` is not satisfied (E0277)"),
+        ("pub trait AuthUser { type Id; }\npub trait AuthnBackend { type User: AuthUser; }\npub trait Authz: Sized { type AuthnBackend: AuthnBackend<User = Self>; }\npub struct S<B: AuthnBackend> { data: Option<<<B as AuthnBackend>::User as AuthUser>::Id> }\npub fn make<U: Authz>() -> S<U::AuthnBackend> { todo!() }\nfn main() {}\n", 5, 28, "the trait bound `U: AuthUser` is not satisfied (E0277)"),
+        ("pub trait AuthUser { type Id; }\npub trait AuthnBackend { type User: AuthUser; }\npub trait Authz: Sized { type AuthnBackend: AuthnBackend<User = Self>; }\npub struct S<B: AuthnBackend> { data: Option<<<B as AuthnBackend>::User as AuthUser>::Id> }\npub fn local<U: Authz>() {\n    let a: Option<S<U::AuthnBackend>> = None;\n}\nfn main() {}\n", 6, 9, "the trait bound `U: AuthUser` is not satisfied (E0277)"),
+        ("pub trait AuthUser { type Id; }\npub trait AuthnBackend { type User: AuthUser; }\npub trait Authz: Sized { type AuthnBackend: AuthnBackend<User = Self>; }\npub struct S<B: AuthnBackend> { data: Option<<<B as AuthnBackend>::User as AuthUser>::Id> }\npub fn many<U: Authz>(mut v: Vec<S<U::AuthnBackend>>) { v.clear(); }\nfn main() {}\n", 5, 23, "the trait bound `U: AuthUser` is not satisfied (E0277)"),
+        ("pub trait AuthUser { type Id; }\npub trait AuthnBackend { type User: AuthUser; }\npub trait Authz: Sized { type AuthnBackend: AuthnBackend<User = Self>; }\npub enum E<B: AuthnBackend> { Id(<<B as AuthnBackend>::User as AuthUser>::Id), None }\npub fn run<U: Authz>(e: E<U::AuthnBackend>) {}\nfn main() {}\n", 5, 22, "the trait bound `U: AuthUser` is not satisfied (E0277)"),
+        ("pub trait AuthUser { type Id; }\npub trait AuthnBackend { type User: AuthUser; }\npub trait Authz: Sized { type AuthnBackend: AuthnBackend<User = Self>; }\npub struct T<B: AuthnBackend> { id: <<B as AuthnBackend>::User as AuthUser>::Id }\npub fn run<U: Authz>(t: T<U::AuthnBackend>) {}\nfn main() {}\n", 5, 25, "the trait bound `U: AuthUser` is not satisfied in `T<<U as Authz>::AuthnBackend>` (E0277)"),
+    ] {
+        let first = check(source).first().map(|d| (d.line, d.col, d.msg.clone()));
+        assert_eq!(first, Some((line, col, msg.to_string())), "{source}");
+    }
+    // (what rustc accepts: the value behind a reference; U an AuthUser by its bounds, a supertrait, an impl's where
+    // clause, a blanket impl, a where clause of the projection; a drop that does not reach the field (a Weak, a
+    // ManuallyDrop, an empty array, a fn pointer, a raw pointer); the struct's own parameter, whose bound gives it)
+    for source in [
+        "pub trait AuthUser { type Id; }\npub trait AuthnBackend { type User: AuthUser; }\npub trait Authz: Sized { type AuthnBackend: AuthnBackend<User = Self>; }\npub struct S<B: AuthnBackend> { data: Option<<<B as AuthnBackend>::User as AuthUser>::Id> }\npub fn run<U: Authz>(auth: &S<U::AuthnBackend>) {}\nfn main() {}\n",
+        "pub trait AuthUser { type Id; }\npub trait AuthnBackend { type User: AuthUser; }\npub trait Authz: Sized { type AuthnBackend: AuthnBackend<User = Self>; }\npub struct S<B: AuthnBackend> { data: Option<<<B as AuthnBackend>::User as AuthUser>::Id> }\npub fn run<U: Authz + AuthUser>(auth: S<U::AuthnBackend>) {}\nfn main() {}\n",
+        "pub trait AuthUser { type Id; }\npub trait AuthnBackend { type User: AuthUser; }\npub trait Authz: Sized { type AuthnBackend: AuthnBackend<User = Self>; }\npub struct S<B: AuthnBackend> { data: Option<<<B as AuthnBackend>::User as AuthUser>::Id> }\npub trait Both: Authz + AuthUser {}\npub fn run<U: Both>(auth: S<U::AuthnBackend>) {}\nfn main() {}\n",
+        "pub trait AuthUser { type Id; }\npub trait AuthnBackend { type User: AuthUser; }\npub trait Authz: Sized { type AuthnBackend: AuthnBackend<User = Self>; }\npub struct S<B: AuthnBackend> { data: Option<<<B as AuthnBackend>::User as AuthUser>::Id> }\npub struct Q<U>(U);\nimpl<U: Authz> Q<U> where U: AuthUser { pub fn run(self, auth: S<U::AuthnBackend>) {} }\nfn main() {}\n",
+        "pub trait AuthUser { type Id; }\npub trait AuthnBackend { type User: AuthUser; }\npub trait Authz: Sized { type AuthnBackend: AuthnBackend<User = Self>; }\npub struct S<B: AuthnBackend> { data: Option<<<B as AuthnBackend>::User as AuthUser>::Id> }\nimpl<T> AuthUser for T { type Id = u8; }\npub fn run<U: Authz>(auth: S<U::AuthnBackend>) {}\nfn main() {}\n",
+        "pub trait AuthUser { type Id; }\npub trait AuthnBackend { type User: AuthUser; }\npub trait Authz: Sized { type AuthnBackend: AuthnBackend<User = Self>; }\npub struct S<B: AuthnBackend> { data: Option<<<B as AuthnBackend>::User as AuthUser>::Id> }\npub fn run<U: Authz>(auth: S<U::AuthnBackend>) where <U::AuthnBackend as AuthnBackend>::User: AuthUser {}\nfn main() {}\n",
+        "pub trait AuthUser { type Id; }\npub trait AuthnBackend { type User: AuthUser; }\npub trait Authz: Sized { type AuthnBackend: AuthnBackend<User = Self>; }\npub struct S<B: AuthnBackend> { data: Option<<<B as AuthnBackend>::User as AuthUser>::Id> }\npub fn run<U: Authz>(a: std::rc::Weak<S<U::AuthnBackend>>, b: std::mem::ManuallyDrop<S<U::AuthnBackend>>, c: [S<U::AuthnBackend>; 0], d: fn(S<U::AuthnBackend>), e: *const S<U::AuthnBackend>) {}\nfn main() {}\n",
+        "pub trait AuthUser { type Id; }\npub trait AuthnBackend { type User: AuthUser; }\npub trait Authz: Sized { type AuthnBackend: AuthnBackend<User = Self>; }\npub struct S<B: AuthnBackend> { data: Option<<<B as AuthnBackend>::User as AuthUser>::Id> }\npub fn run<B: AuthnBackend>(auth: S<B>) {}\nfn main() {}\n",
+    ] {
+        let ds = check(source);
+        assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
+}
