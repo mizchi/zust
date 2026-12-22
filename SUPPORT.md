@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-21, 494575d<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-22, e3487c1<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -484,17 +484,6 @@ at no annotated line. Each reason links to some of the tests.
 
 </details>
 
-<details><summary><code>self</code>: 5 failing (pass tests 52 / 55 · compile-fail 37 / 39)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| run | mismatched types: expected `…`, found `…` | 2 | [arbitrary_self_types_nested.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/self/arbitrary_self_types_nested.rs), [arbitrary_self_types_trait.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/self/arbitrary_self_types_trait.rs) |
-| fail | accepted: no error reported | 1 | [arbitrary_self_types_needing_box_or_arc_wrapping.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/self/arbitrary_self_types_needing_box_or_arc_wrapping.rs) |
-| fail, wrong line | unsupported expression in constant | 1 | [arbitrary-self-from-method-substs-ice.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/self/arbitrary-self-from-method-substs-ice.rs) |
-| run | unsupported cast `…` as `…` | 1 | [arbitrary_self_types_unsized_struct.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/self/arbitrary_self_types_unsized_struct.rs) |
-
-</details>
-
 <details><summary><code>associated-type-bounds</code>: 4 failing (pass tests 30 / 31 · compile-fail 19 / 22)</summary>
 
 | kind | reason | tests | examples |
@@ -593,6 +582,16 @@ at no annotated line. Each reason links to some of the tests.
 | fail | accepted: no error reported | 2 | [issue-23122-1.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/recursion/issue-23122-1.rs), [issue-26548-recursion-via-normalize.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/recursion/issue-26548-recursion-via-normalize.rs) |
 | fail, wrong line | cannot find attribute `…` in this scope | 1 | [recursion_limit/invalid-attribute-105700.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/recursion/recursion_limit/invalid-attribute-105700.rs) |
 | run | cannot infer the return type of this closure; annotate it (`…`) | 1 | [future-stream-buffer-unordered-40003.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/recursion/future-stream-buffer-unordered-40003.rs) |
+
+</details>
+
+<details><summary><code>self</code>: 4 failing (pass tests 52 / 55 · compile-fail 38 / 39)</summary>
+
+| kind | reason | tests | examples |
+|---|---|---:|---|
+| run | mismatched types: expected `…`, found `…` | 2 | [arbitrary_self_types_nested.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/self/arbitrary_self_types_nested.rs), [arbitrary_self_types_trait.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/self/arbitrary_self_types_trait.rs) |
+| fail, wrong line | unsupported expression in constant | 1 | [arbitrary-self-from-method-substs-ice.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/self/arbitrary-self-from-method-substs-ice.rs) |
+| run | unsupported cast `…` as `…` | 1 | [arbitrary_self_types_unsized_struct.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/self/arbitrary_self_types_unsized_struct.rs) |
 
 </details>
 
