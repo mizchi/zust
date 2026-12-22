@@ -8737,6 +8737,16 @@ impl Program {
                     return Some(true);
                 }
             }
+            // (and of a VecDeque by its position, and Index of a map by a borrowed key, `m[&k]`, which zustc indexes
+            // itself too)
+            let arg = || rest.split([',', '>']).next().unwrap_or("").trim().to_string();
+            let prelude = matches!(t, Ty::Struct(sid) if self.is_prelude_struct(sid));
+            if prelude && base_name(t) == Some("VecDeque") && arg() == "usize" {
+                return Some(true);
+            }
+            if prelude && !tr.starts_with("IndexMut") && matches!(base_name(t), Some("HashMap" | "BTreeMap")) && arg().starts_with('&') {
+                return Some(true);
+            }
         }
         match (t, tr) {
             // (std's `impl<T: Clone> ToOwned for T` and `impl<T: Clone> ToOwned for [T]`, and its `str`'s: `T: ToOwned`
@@ -10411,7 +10421,7 @@ impl Program {
             ) || NUM_OPS.contains(&tr) || matches!(tr, "FromStr" | "ToString") || self.prim_has(t, tr),
             // (the operators core implements for integers: `T: Add<Output = T>` with T = i32)
             t if t.is_int() && (NUM_OPS.contains(&tr) || INT_OPS.contains(&tr) || matches!(tr, "FromStr" | "ToString")) => true,
-            Ty::Bool | Ty::Char if matches!(tr, "FromStr" | "ToString") || (t == Ty::Bool && matches!(tr, "Not" | "BitAnd" | "BitOr" | "BitXor")) => true,
+            Ty::Bool | Ty::Char if matches!(tr, "FromStr" | "ToString") || (t == Ty::Bool && matches!(tr, "Not" | "BitAnd" | "BitOr" | "BitXor" | "BitAndAssign" | "BitOrAssign" | "BitXorAssign")) => true,
             // (`()` compares, orders, hashes, defaults and formats as core's impls for it do)
             Ty::Unit if matches!(tr, "Debug" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Default") => true,
             t if t.is_int() || matches!(t, Ty::Bool | Ty::Char) => {

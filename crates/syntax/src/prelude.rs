@@ -4294,8 +4294,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.extend(["read_dir", "ReadDir", "DirEntry", "Iterator", "next", "PathBuf", "FileType", "Metadata", "symlink_metadata", "__exr_fs_remove_file"]);
     }
     // (std::net's sockets: the addresses a `ToSocketAddrs` gives are a Vec's iterator, which the sockets' own code
-    // goes through; a program that only connects names none of these)
-    if ["TcpStream", "TcpListener", "UdpSocket", "ToSocketAddrs", "to_socket_addrs"].iter().any(|n| need.contains(*n)) {
+    // goes through; a program that only connects names none of these. Or one that bounds by the trait, `A:
+    // ToSocketAddrs`, a name `need` does not keep)
+    if ["TcpStream", "TcpListener", "UdpSocket", "ToSocketAddrs", "to_socket_addrs"].iter().any(|n| need.contains(*n))
+        || sc.has("ToSocketAddrs") && sc.any("ToSocketAddrs", &|src| names_word(src, "ToSocketAddrs"))
+    {
         need.extend([
             "ToSocketAddrs", "to_socket_addrs", "SocketAddr", "SocketAddrV4", "SocketAddrV6", "IpAddr", "Ipv4Addr", "Ipv6Addr", "Iterator", "next",
             "into_iter", "IntoIter", "IntoIterator", "Vec", "vec", "IoError", "Result", "Option", "Shutdown", "Duration",
@@ -6006,6 +6009,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let mut nonzero_ops = false;
     let mut wrap_bits = false;
     let mut wrap_bit_assign = false;
+    let mut ip_ops = false;
     let mut push_auto = false;
     let mut fmt_write = false;
     let mut any_trait = false;
@@ -6159,6 +6163,25 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 }
             }
         }
+        // (and io's traits, whose impls go by their methods' names too: a program that bounds by `std::io::Write` and
+        // writes through it by `write!` alone, or not at all)
+        for (path, methods) in [("io::Write", &["write", "flush"][..]), ("io::Read", &["read"][..]), ("io::BufRead", &["fill_buf", "consume"][..]), ("io::Seek", &["seek"][..])] {
+            if sc.has(path) {
+                for &m in methods {
+                    changed |= need.insert(m);
+                }
+            }
+        }
+        // (and std::os's extension traits', whose impls a bound alone (`F: FileExt`) names no method of)
+        for (tr, methods) in [("FileExt", &["read_at", "write_at"][..]), ("FileTypeExt", &["is_block_device", "is_char_device", "is_fifo", "is_socket"][..]),
+            ("ExitStatusExt", &["from_raw", "signal", "core_dumped", "stopped_signal", "continued", "into_raw"][..]), ("JoinHandleExt", &["as_pthread_t", "into_pthread_t"][..]),
+            ("OsStringExt", &["from_vec", "into_vec"][..]), ("SocketAddrExt", &["from_abstract_name", "as_abstract_name"][..])]
+        {
+            if !need.contains(methods[0]) && sc.has(tr) && sc.any(tr, &|src| names_word(src, tr)) {
+                need.extend(methods.iter().copied());
+                changed = true;
+            }
+        }
         for (tr, method) in [("AsRawFd", "as_raw_fd"), ("FromRawFd", "from_raw_fd"), ("IntoRawFd", "into_raw_fd"), ("AsFd", "as_fd"), ("ToSocketAddrs", "to_socket_addrs")] {
             if !need.contains(method) && (need.contains(tr) || sc.has(tr) && sc.any(tr, &|src| names_word(src, tr))) {
                 need.insert(method);
@@ -6283,6 +6306,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             op_impls.extend(["BitXor", "BitXorAssign"]);
             need.extend(["bitxor", "bitxor_assign"]);
         }
+        // (an IP address's `&`, `|`, `!` and `&=`, `|=` (a mask), for a program with one: the operands' types are not
+        // known from the text)
+        if !ip_ops && (need.contains("Ipv4Addr") || need.contains("Ipv6Addr")) && (sc.has("&") || sc.has("|") || sc.has("!")) {
+            ip_ops = true;
+            changed = true;
+            op_impls.extend(["BitAnd", "BitOr", "Not", "BitAndAssign", "BitOrAssign"]);
+            need.extend(["bitand", "bitor", "not", "bitand_assign", "bitor_assign"]);
+        }
         // (`w &= m` / `w |= m` of a wrapper, or the traits named)
         if !wrap_bit_assign && wrapper
             && (sc.has("&=") || sc.has("|=") || need.contains("BitAndAssign") || need.contains("BitOrAssign") || sc.has("BitAndAssign") || sc.has("BitOrAssign"))
@@ -6313,11 +6344,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             dur_ops = true;
             op_impls.extend(["Add", "Sub", "Mul", "Div", "AddAssign", "SubAssign"]);
             need.extend(["add", "sub", "mul", "div", "add_assign", "sub_assign"]);
-            if sc.has("*=") || need.contains("MulAssign") || need.contains("mul_assign") {
+            if sc.has("*=") || need.contains("MulAssign") || need.contains("mul_assign") || sc.has("MulAssign") {
                 op_impls.push("MulAssign");
                 need.insert("mul_assign");
             }
-            if sc.has("/=") || need.contains("DivAssign") || need.contains("div_assign") {
+            if sc.has("/=") || need.contains("DivAssign") || need.contains("div_assign") || sc.has("DivAssign") {
                 op_impls.push("DivAssign");
                 need.insert("div_assign");
             }
@@ -6543,9 +6574,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             }
             // The same for the methods of `impl Iterator for X` and the methods that make iterators
             if let ItemKind::ImplMember(h) = it.kind {
-                // (not a vec::IntoIter's Debug that its gate wants, `X: Debug` of a `vec::IntoIter<T>`)
+                // (not a vec::IntoIter's Debug that its gate wants, `X: Debug` of a `vec::IntoIter<T>`, nor its AsRef
+                // (`__std_asref`) or clone, asked of a vec::IntoIter as a bound's `X: AsRef<[T]>` / `X: Clone` is
+                // without iterating it)
                 if !iter_lib
-                    && (is_iterator_trait(h as usize) && !(gated_impl(h as usize) == Some("__intoiter_debug") && need.contains("__intoiter_debug"))
+                    && (is_iterator_trait(h as usize)
+                        && !(gated_impl(h as usize).is_some_and(|g| matches!(g, "__intoiter_debug" | "__std_asref")) && need.contains(gated_impl(h as usize).unwrap_or("")))
+                        && !(name.as_deref() == Some("clone") && owner(h as usize).is_none() && sc.has("Clone"))
                         || matches!(name.as_deref(), Some("iter" | "iter_mut" | "into_iter" | "chars" | "bytes")))
                 {
                     continue;

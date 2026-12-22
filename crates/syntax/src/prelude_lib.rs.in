@@ -9167,6 +9167,12 @@ impl Debug for Sink {
     }
 }
 
+impl Write for &Sink {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        Ok(buf.len())
+    }
+}
+
 impl Write for &mut [u8] {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
         let n = if buf.len() < self.len() { buf.len() } else { self.len() };
@@ -10941,6 +10947,321 @@ pub struct Ipv4Addr {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ipv6Addr {
     o: [u8; 16],
+}
+
+// (std's bit operators of an IP address, octet by octet: `&` and `|` by value and by reference on either side, `&=`
+// and `|=` by value and by reference, `!`)
+impl BitAnd for Ipv4Addr {
+    type Output = Ipv4Addr;
+    fn bitand(self, o: Ipv4Addr) -> Ipv4Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 4 {
+            x[i] = x[i] & o.o[i];
+            i += 1;
+        }
+        Ipv4Addr { o: x }
+    }
+}
+impl BitAnd<&Ipv4Addr> for Ipv4Addr {
+    type Output = Ipv4Addr;
+    fn bitand(self, o: &Ipv4Addr) -> Ipv4Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 4 {
+            x[i] = x[i] & o.o[i];
+            i += 1;
+        }
+        Ipv4Addr { o: x }
+    }
+}
+impl BitAnd<Ipv4Addr> for &Ipv4Addr {
+    type Output = Ipv4Addr;
+    fn bitand(self, o: Ipv4Addr) -> Ipv4Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 4 {
+            x[i] = x[i] & o.o[i];
+            i += 1;
+        }
+        Ipv4Addr { o: x }
+    }
+}
+impl BitAnd<&Ipv4Addr> for &Ipv4Addr {
+    type Output = Ipv4Addr;
+    fn bitand(self, o: &Ipv4Addr) -> Ipv4Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 4 {
+            x[i] = x[i] & o.o[i];
+            i += 1;
+        }
+        Ipv4Addr { o: x }
+    }
+}
+impl BitAndAssign for Ipv4Addr {
+    fn bitand_assign(&mut self, o: Ipv4Addr) {
+        let mut i = 0;
+        while i < 4 {
+            self.o[i] = self.o[i] & o.o[i];
+            i += 1;
+        }
+    }
+}
+impl BitAndAssign<&Ipv4Addr> for Ipv4Addr {
+    fn bitand_assign(&mut self, o: &Ipv4Addr) {
+        let mut i = 0;
+        while i < 4 {
+            self.o[i] = self.o[i] & o.o[i];
+            i += 1;
+        }
+    }
+}
+impl BitOr for Ipv4Addr {
+    type Output = Ipv4Addr;
+    fn bitor(self, o: Ipv4Addr) -> Ipv4Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 4 {
+            x[i] = x[i] | o.o[i];
+            i += 1;
+        }
+        Ipv4Addr { o: x }
+    }
+}
+impl BitOr<&Ipv4Addr> for Ipv4Addr {
+    type Output = Ipv4Addr;
+    fn bitor(self, o: &Ipv4Addr) -> Ipv4Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 4 {
+            x[i] = x[i] | o.o[i];
+            i += 1;
+        }
+        Ipv4Addr { o: x }
+    }
+}
+impl BitOr<Ipv4Addr> for &Ipv4Addr {
+    type Output = Ipv4Addr;
+    fn bitor(self, o: Ipv4Addr) -> Ipv4Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 4 {
+            x[i] = x[i] | o.o[i];
+            i += 1;
+        }
+        Ipv4Addr { o: x }
+    }
+}
+impl BitOr<&Ipv4Addr> for &Ipv4Addr {
+    type Output = Ipv4Addr;
+    fn bitor(self, o: &Ipv4Addr) -> Ipv4Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 4 {
+            x[i] = x[i] | o.o[i];
+            i += 1;
+        }
+        Ipv4Addr { o: x }
+    }
+}
+impl BitOrAssign for Ipv4Addr {
+    fn bitor_assign(&mut self, o: Ipv4Addr) {
+        let mut i = 0;
+        while i < 4 {
+            self.o[i] = self.o[i] | o.o[i];
+            i += 1;
+        }
+    }
+}
+impl BitOrAssign<&Ipv4Addr> for Ipv4Addr {
+    fn bitor_assign(&mut self, o: &Ipv4Addr) {
+        let mut i = 0;
+        while i < 4 {
+            self.o[i] = self.o[i] | o.o[i];
+            i += 1;
+        }
+    }
+}
+impl Not for Ipv4Addr {
+    type Output = Ipv4Addr;
+    fn not(self) -> Ipv4Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 4 {
+            x[i] = !x[i];
+            i += 1;
+        }
+        Ipv4Addr { o: x }
+    }
+}
+impl Not for &Ipv4Addr {
+    type Output = Ipv4Addr;
+    fn not(self) -> Ipv4Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 4 {
+            x[i] = !x[i];
+            i += 1;
+        }
+        Ipv4Addr { o: x }
+    }
+}
+impl BitAnd for Ipv6Addr {
+    type Output = Ipv6Addr;
+    fn bitand(self, o: Ipv6Addr) -> Ipv6Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 16 {
+            x[i] = x[i] & o.o[i];
+            i += 1;
+        }
+        Ipv6Addr { o: x }
+    }
+}
+impl BitAnd<&Ipv6Addr> for Ipv6Addr {
+    type Output = Ipv6Addr;
+    fn bitand(self, o: &Ipv6Addr) -> Ipv6Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 16 {
+            x[i] = x[i] & o.o[i];
+            i += 1;
+        }
+        Ipv6Addr { o: x }
+    }
+}
+impl BitAnd<Ipv6Addr> for &Ipv6Addr {
+    type Output = Ipv6Addr;
+    fn bitand(self, o: Ipv6Addr) -> Ipv6Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 16 {
+            x[i] = x[i] & o.o[i];
+            i += 1;
+        }
+        Ipv6Addr { o: x }
+    }
+}
+impl BitAnd<&Ipv6Addr> for &Ipv6Addr {
+    type Output = Ipv6Addr;
+    fn bitand(self, o: &Ipv6Addr) -> Ipv6Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 16 {
+            x[i] = x[i] & o.o[i];
+            i += 1;
+        }
+        Ipv6Addr { o: x }
+    }
+}
+impl BitAndAssign for Ipv6Addr {
+    fn bitand_assign(&mut self, o: Ipv6Addr) {
+        let mut i = 0;
+        while i < 16 {
+            self.o[i] = self.o[i] & o.o[i];
+            i += 1;
+        }
+    }
+}
+impl BitAndAssign<&Ipv6Addr> for Ipv6Addr {
+    fn bitand_assign(&mut self, o: &Ipv6Addr) {
+        let mut i = 0;
+        while i < 16 {
+            self.o[i] = self.o[i] & o.o[i];
+            i += 1;
+        }
+    }
+}
+impl BitOr for Ipv6Addr {
+    type Output = Ipv6Addr;
+    fn bitor(self, o: Ipv6Addr) -> Ipv6Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 16 {
+            x[i] = x[i] | o.o[i];
+            i += 1;
+        }
+        Ipv6Addr { o: x }
+    }
+}
+impl BitOr<&Ipv6Addr> for Ipv6Addr {
+    type Output = Ipv6Addr;
+    fn bitor(self, o: &Ipv6Addr) -> Ipv6Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 16 {
+            x[i] = x[i] | o.o[i];
+            i += 1;
+        }
+        Ipv6Addr { o: x }
+    }
+}
+impl BitOr<Ipv6Addr> for &Ipv6Addr {
+    type Output = Ipv6Addr;
+    fn bitor(self, o: Ipv6Addr) -> Ipv6Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 16 {
+            x[i] = x[i] | o.o[i];
+            i += 1;
+        }
+        Ipv6Addr { o: x }
+    }
+}
+impl BitOr<&Ipv6Addr> for &Ipv6Addr {
+    type Output = Ipv6Addr;
+    fn bitor(self, o: &Ipv6Addr) -> Ipv6Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 16 {
+            x[i] = x[i] | o.o[i];
+            i += 1;
+        }
+        Ipv6Addr { o: x }
+    }
+}
+impl BitOrAssign for Ipv6Addr {
+    fn bitor_assign(&mut self, o: Ipv6Addr) {
+        let mut i = 0;
+        while i < 16 {
+            self.o[i] = self.o[i] | o.o[i];
+            i += 1;
+        }
+    }
+}
+impl BitOrAssign<&Ipv6Addr> for Ipv6Addr {
+    fn bitor_assign(&mut self, o: &Ipv6Addr) {
+        let mut i = 0;
+        while i < 16 {
+            self.o[i] = self.o[i] | o.o[i];
+            i += 1;
+        }
+    }
+}
+impl Not for Ipv6Addr {
+    type Output = Ipv6Addr;
+    fn not(self) -> Ipv6Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 16 {
+            x[i] = !x[i];
+            i += 1;
+        }
+        Ipv6Addr { o: x }
+    }
+}
+impl Not for &Ipv6Addr {
+    type Output = Ipv6Addr;
+    fn not(self) -> Ipv6Addr {
+        let mut x = self.o;
+        let mut i = 0;
+        while i < 16 {
+            x[i] = !x[i];
+            i += 1;
+        }
+        Ipv6Addr { o: x }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -14292,6 +14613,19 @@ impl Read for StdinLock {
     }
 }
 
+// (and its `io::BufRead`: that buffer's bytes not read yet, filled when none are left)
+impl BufRead for StdinLock {
+    fn fill_buf(&mut self) -> Result<&[u8], IoError> {
+        let buffer = unsafe { &mut *__exr_stdin_buffer() };
+        buffer.fill()?;
+        Ok(&buffer.bytes[buffer.start..buffer.end])
+    }
+    fn consume(&mut self, amt: usize) {
+        let buffer = unsafe { &mut *__exr_stdin_buffer() };
+        buffer.start = core::cmp::min(buffer.start + amt, buffer.end);
+    }
+}
+
 pub struct StdinLines {
     _x: u8,
 }
@@ -14510,6 +14844,16 @@ impl Write for StdoutLock {
     }
 }
 
+// (std's `impl Write for &Stdout`, and &Stderr's, &Sink's and &Empty's: the same writes through a shared reference)
+impl Write for &Stdout {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        __exr_out_bytes::<()>(buf)
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        __exr_out_flush::<()>()
+    }
+}
+
 // std::io::Stderr: unbuffered, as eprint!'s writes (fd 2)
 pub struct Stderr {
     _x: u8,
@@ -14590,6 +14934,15 @@ impl Write for Stderr {
 }
 
 impl Write for StderrLock {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        __exr_err_bytes::<()>(buf)
+    }
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), IoError> {
+        __exr_err_all::<()>(buf)
+    }
+}
+
+impl Write for &Stderr {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
         __exr_err_bytes::<()>(buf)
     }
@@ -19160,6 +19513,19 @@ pub enum TryRecvError {
 pub enum RecvTimeoutError {
     Timeout,
     Disconnected,
+}
+
+// (std's: a RecvError is a channel disconnected)
+impl From<RecvError> for TryRecvError {
+    fn from(_err: RecvError) -> TryRecvError {
+        TryRecvError::Disconnected
+    }
+}
+
+impl From<RecvError> for RecvTimeoutError {
+    fn from(_err: RecvError) -> RecvTimeoutError {
+        RecvTimeoutError::Disconnected
+    }
 }
 
 impl Display for RecvTimeoutError {
@@ -39854,6 +40220,12 @@ impl BufRead for __IoEmpty {
 }
 
 impl Write for __IoEmpty {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        Ok(buf.len())
+    }
+}
+
+impl Write for &__IoEmpty {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
         Ok(buf.len())
     }
