@@ -2610,7 +2610,7 @@ fn builtin_body(name: &str, lay: &Layout, idx: &dyn Fn(&str) -> u32) -> (Vec<u8>
         // (one thread: a futex never waits for another, and no thread has a context of its own)
         "syscall" => {
             a.k(0);
-            (vec![T_I64, T_I64, T_I32, T_I32, T_I64, T_I64, T_I32], vec![T_I64], vec![])
+            (vec![T_I64; 7], vec![T_I64], vec![])
         }
         "pthread_getspecific" => {
             a.k(0);
