@@ -2,8 +2,10 @@
 """How much of crates.io's most used code does zustc build? A survey of the top crates, in temporary directories.
 
 usage (at the repository root, after `cargo build --release -p zustc -p zago`; needs the network for crates.io):
-  python3 cratebench/survey/survey.py list [--top N]     refresh crates.tsv: the top N crates by recent downloads
-  python3 cratebench/survey/survey.py lock               resolve Cargo.lock: one lock for every probe
+  python3 cratebench/survey/survey.py list [--top N] [--extend]
+                                                         refresh crates.tsv: the top N crates by recent downloads
+                                                         (--extend: keep the crates listed, add the next ones)
+  python3 cratebench/survey/survey.py lock [--no-fetch]  resolve Cargo.lock (and Cargo-2.lock…): the probes' locks
   python3 cratebench/survey/survey.py run [NAME ..] [-j P] [--tests] [--work DIR] [--commit SHA] [--history]
                                                          survey, then write results.json and CRATES_SUPPORT.md
   python3 cratebench/survey/survey.py report [--commit SHA] [--history]
@@ -37,6 +39,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import urllib.request
 from pathlib import Path
 
@@ -100,10 +103,22 @@ MACRO_COMPANIONS = {
     "zerovec-derive": {"zerovec": "alloc,derive"},
 }
 TIMEOUT = 900
+# (a step of a probe the ratchet does not protect, measured only: a crate zustc loops on costs less of the survey)
+MEASURE_TIMEOUT = 300
 UA = "zust-crate-survey (https://github.com/mizchi/zust)"
 # Platform-specific crates are skipped unless the survey has a probe for their target.
-OTHER_PLATFORM = re.compile(r"^(windows|winapi|core-foundation|security-framework|r-efi|wasi|wasip|redox_|wasm-bindgen|js-sys|"
+OTHER_PLATFORM = re.compile(r"^(windows|winapi|winreg|core-foundation|core-graphics|security-framework|system-configuration|"
+                            r"block2|dispatch2|kqueue|r-efi|wasi|wasip|redox_|wasm-bindgen|js-sys|"
                             r"web-sys|wit-bindgen|objc|android|ndk|hermit-abi|libredox|cocoa|io-kit)")
+# (a kind set by hand in crates.tsv, which `list` keeps: a crate rustc does not build on x86_64 Linux either, whatever
+#  its features, such as a release that is only a compile_error!)
+UNBUILDABLE = "unbuildable"
+
+
+def probed(r):
+    """whether the survey probes a row of crates.tsv: not one for another platform (unless the survey has a probe for
+    its target), nor one rustc does not build"""
+    return r["kind"] == "lib" or wasm_profile(r)
 STATUSES = ["builds", "build-fail", "runtime-fail", "blocked", "errors", "panic", "graph-fail", "timeout", "fetch-fail", "survey-error"]
 
 
@@ -170,6 +185,8 @@ CATEGORIES = {
     "i18n": "internationalization (ICU4X)",
     "time": "date and time",
     "embedded": "embedded and no_std",
+    "data-cloud": "databases, data frames and cloud SDKs",
+    "graphics": "images, graphics and GUI",
     "other": "other",
 }
 # (crates.io's category slugs, first match wins)
@@ -212,6 +229,12 @@ BY_NAME = [
     (r"^(futures.*|mio|parking_lot.*|lock_api|crossbeam.*|rayon.*|event-listener|atomic-waker|want|try-lock|"
      r"sync_wrapper|thread_local|spin|portable-atomic|tokio.*)$", "async"),
     (r"^(chrono|time|time-.*|iana-time-zone|deranged|powerfmt|num-conv)$", "time"),
+    (r"^(aws-.*|sqlx.*|rusqlite|libsqlite3-sys|redis|postgres-.*|tokio-postgres|deadpool.*|object_store|arrow.*|"
+     r"opentelemetry.*|prometheus|sketches-ddsketch)$", "data-cloud"),
+    (r"^(png|gif|tiff|image|zune-.*|fdeflate|weezl|color_quant|fax|moxcms|tiny-skia.*|kurbo|palette|plotters.*|x11rb.*|"
+     r"x11-dl|raw-window-handle|dpi|keyboard-types|calloop|arboard|core-graphics.*|aligned-vec)$", "graphics"),
+    # (a crate's derive or attribute macros, by the name they usually have)
+    (r"^.+[-_](derive|macros?|impl|attr2?|codegen)$", "build-macro"),
 ]
 
 
@@ -235,24 +258,51 @@ def api(path):
     return data
 
 
+def list_spans():
+    """the parts of crates.tsv's top N, each ranked on its own date: [(first rank, last rank, date)]"""
+    with open(LIST) as h:
+        head = h.readline()
+    spans = [(int(a), int(b), d) for a, b, d in re.findall(r"ranks (\d+)-(\d+) on (\d{4}-\d\d-\d\d)", head)]
+    if not spans:
+        m = re.search(r" on (\d{4}-\d\d-\d\d)", head)
+        spans = [(1, n_top(), m[1] if m else "?")]
+    return spans
+
+
 def cmd_list(a):
     # (the categories already in the list are kept: they may have been corrected by hand)
-    known = {r["name"]: r["category"] for r in read_list()} if os.path.exists(LIST) else {}
+    old = read_list() if os.path.exists(LIST) else []
+    known = {r["name"]: r["category"] for r in old}
+    unbuildable = {(r["name"], r["version"]) for r in old if r["kind"] == UNBUILDABLE}
+    # With --extend, the top rows already listed keep their rank, version and downloads (the profiles the ratchet
+    # protects are measured as before), and the list grows with the most downloaded crates it does not have yet.
+    old_top = n_top() if old else 0
+    kept = [r for r in old if r["rank"] <= old_top] if a.extend else []
+    if len(kept) > a.top:
+        sys.exit(f"--extend keeps the {len(kept)} crates listed: --top must be at least that")
+    # (the versions listed before, by profile: an extended list keeps them, for an extra.tsv row too)
+    before = {(r["name"], r["features"]): r for r in old} if a.extend else {}
+    listed = {r["name"] for r in kept}
     top, page = [], 1
-    while len(top) < a.top:
+    while len(kept) + len(top) < a.top:
         data = api(f"crates?sort=recent-downloads&per_page=100&page={page}")
         if not data["crates"]:
             break
-        top += [c for c in data["crates"]][:a.top - len(top)]
+        for c in data["crates"]:
+            if c["name"] not in listed and len(kept) + len(top) < a.top:
+                listed.add(c["name"])
+                top.append(c)
         page += 1
-    rows = []
+    rows = [[r["rank"], r["name"], r["version"], r["downloads"], r["kind"], r["category"], r["features"]] for r in kept]
     for c in top:
         name = c["name"]
         cat = known.get(name) or category_of(name, api(f"crates/{name}")["crate"].get("categories") or [])
         kind = "other-platform" if name not in LINUX_CONSUMERS and OTHER_PLATFORM.match(name) else "lib"
-        rows.append([len(rows) + 1, name, c.get("max_stable_version") or c["newest_version"], c["recent_downloads"] or 0,
-                     kind, cat, ""])
+        version = before[name, ""]["version"] if (name, "") in before else c.get("max_stable_version") or c["newest_version"]
+        kind = UNBUILDABLE if (name, version) in unbuildable else kind
+        rows.append([len(rows) + 1, name, version, c["recent_downloads"] or 0, kind, cat, ""])
     top_rows = {row[1]: row for row in rows}
+    n = len(rows)
     for line in open(os.path.join(HERE, "extra.tsv")):
         if line.startswith("#") or not line.strip():
             continue
@@ -261,18 +311,32 @@ def cmd_list(a):
         if mode == ["top"] and name in top_rows:
             top_rows[name][6] = features
             continue
+        if name in top_rows and top_rows[name][6] == features:
+            continue  # (the top N have this profile already)
+        if (name, features) in before:
+            r = before[name, features]
+            rows.append([len(rows) + 1, name, r["version"], r["downloads"], "lib", cat, features])
+            continue
         c = api(f"crates/{name}")["crate"]
         rows.append([len(rows) + 1, name, c.get("max_stable_version") or c["newest_version"], c["recent_downloads"] or 0,
                      "lib", cat, features])
+    today = str(datetime.date.today())
+    spans = [s for s in list_spans() if s[1] <= len(kept)] if a.extend and kept else []
+    if n > len(kept) or not spans:
+        spans.append((len(kept) + 1, n, today))
+    when = (f" on {today}" if len(spans) == 1 else
+            ": " + ", ".join(f"ranks {lo}-{hi} on {d}" for lo, hi, d in spans) +
+            " (each part the most downloaded crates the list did not have yet)")
     with open(LIST, "w") as h:
-        h.write(f"# The top {len(top)} crates of crates.io by recent downloads (the last 90 days) on {datetime.date.today()}, "
+        h.write(f"# The top {n} crates of crates.io by recent downloads (the last 90 days){when}, "
                 "then extra.tsv's. Columns: rank, name, version (the latest stable), recent downloads, kind (lib, or "
-                "other-platform: listed, not probed; the survey finds the proc-macro crates), category (from crates.io's, "
+                "other-platform: listed, not probed; unbuildable: rustc does not build it on x86_64 Linux either, set by hand, `list` "
+                "keeps it; the survey finds the proc-macro crates), category (from crates.io's, "
                 "see survey.py; may be corrected by hand: `list` keeps it), features (empty: the defaults). "
                 "Written by `survey.py list`\n")
         for r in rows:
             h.write("\t".join(map(str, r)) + "\n")
-    print(f"{LIST}: {len(rows)} crates")
+    print(f"{LIST}: {len(rows)} crates ({n} top)")
 
 
 # ---- lock: one Cargo.lock for every probe ----
@@ -313,31 +377,130 @@ def probe_manifest(r, member=False, cdylib=False, macro_defaults=None):
             f'{target}\n[dependencies]\n{dependencies}' + ("" if member else "\n[workspace]\n"))
 
 
+def read_lock(path):
+    """a Cargo.lock's packages: (name, version, source)"""
+    return {(p["name"], p["version"], p.get("source")) for p in tomllib.loads(Path(path).read_text()).get("package", [])}
+
+
+PROBE_IN_ERROR = re.compile(r"package `probe-([A-Za-z0-9_-]+) v0\.0\.0")
+
+
+def semver_line(v):
+    """the versions cargo takes as compatible with v: one per line in a graph"""
+    major, minor, patch = (v.split("+")[0].split("-")[0].split(".") + ["0", "0"])[:3]
+    return (major,) if major != "0" else ("0", minor) if minor != "0" else ("0", "0", patch)
+
+
+def lock_layers():
+    """the survey's locks: Cargo.lock, then Cargo-2.lock, Cargo-3.lock… for the probes resolved after"""
+    out, k = [LOCK], 2
+    while os.path.exists(os.path.join(HERE, f"Cargo-{k}.lock")):
+        out.append(os.path.join(HERE, f"Cargo-{k}.lock"))
+        k += 1
+    return out
+
+
+@functools.lru_cache(maxsize=None)
+def lock_probes(path):
+    return {k[0][len("probe-"):] for k in read_lock(path) if k[0].startswith("probe-") and not k[2]}
+
+
+def lock_of(r):
+    """the lock a probe was resolved in (Cargo.lock for a probe none of them has)"""
+    return next((path for path in lock_layers() if dir_of(r) in lock_probes(path)), LOCK)
+
+
 def cmd_lock(a):
+    """The probes' locks. The probes are resolved as one workspace while they can be, into Cargo.lock. When two pin
+    versions that cannot go together (a crate of the list needs a newer version of another than the list pins, or two
+    link one native library), the one the lock did not have before goes to a workspace resolved after it, whose lock
+    is Cargo-2.lock (and so on). Each probe takes the versions of the lock it is in: the layers are not merged, since
+    cargo holds a locked package to the versions of its locked dependencies"""
     work = a.work or os.path.join(tempfile.gettempdir(), "zust-crate-survey")
-    ws = os.path.join(work, "lock")
-    shutil.rmtree(ws, ignore_errors=True)
     catalog = read_list()
     defaults = {r["name"]: r for r in catalog if not r["features"]}
-    rows = [r for r in catalog if r["kind"] != "other-platform" or wasm_profile(r)]
-    members = []
-    for r in rows:
-        d = os.path.join(ws, dir_of(r))
-        os.makedirs(d)
-        is_macro = macro_source(r) is not None
-        Path(d, "Cargo.toml").write_text(probe_manifest(r, member=True, macro_defaults=defaults if is_macro else None))
-        Path(d, "main.rs" if is_macro else "lib.rs").write_text("fn main() {}\n" if is_macro else "")
-        members.append(dir_of(r))
-    open(os.path.join(ws, "Cargo.toml"), "w").write(
-        '[workspace]\nresolver = "2"\nmembers = [\n' + "".join(f'  "{m}",\n' for m in members) + "]\n")
-    if os.path.exists(LOCK) and not a.fresh:
-        shutil.copy(LOCK, os.path.join(ws, "Cargo.lock"))
-    code, _, err, _ = sh(["cargo", "generate-lockfile"] if a.fresh or not os.path.exists(LOCK) else ["cargo", "fetch"], cwd=ws)
-    if code != 0:
-        sys.exit(f"cargo could not resolve the probes:\n{err[-3000:]}")
-    shutil.copy(os.path.join(ws, "Cargo.lock"), LOCK)
-    n = open(LOCK).read().count("[[package]]")
-    print(f"{LOCK}: {n} packages for {len(members)} probes")
+    rows = {dir_of(r): r for r in catalog if probed(r)}
+    before = [path for path in lock_layers() if os.path.exists(path)] if not a.fresh else []
+    read_lock_before = read_lock(LOCK) if LOCK in before else set()
+    pending, unresolved, written = list(rows), [], []
+    if before:
+        # (a probe new to the lock that pins another version of a package the lock has, compatible with it, would move
+        #  that package for every probe that has it: resolved after, the probes locked before keep their versions)
+        held = collections.defaultdict(set)
+        for name, version, _ in read_lock(LOCK):
+            held[name].add(version)
+        known = lock_probes(LOCK)
+        deferred = [m for m in pending if m not in known and any(
+            v != rows[m]["version"] and semver_line(v) == semver_line(rows[m]["version"]) for v in held[rows[m]["name"]])]
+        if deferred:
+            print(f"lock 1: {', '.join(deferred)} pin other versions of packages locked before; resolved after")
+        pending = [m for m in pending if m not in deferred] + deferred
+        first = len(pending) - len(deferred)
+    else:
+        first = len(pending)
+    while pending:
+        layer = len(written) + 1
+        ws = os.path.join(work, f"lock-{layer}")
+        # (the versions locked before for this layer's probes: kept where they fit, only the members resolved again)
+        prefer = LOCK if layer == 1 else os.path.join(HERE, f"Cargo-{layer}.lock")
+        prefer = prefer if prefer in before else None
+        members, later = list(pending), []
+        if layer == 1:
+            members, later = pending[:first], pending[first:]
+        while members:
+            shutil.rmtree(ws, ignore_errors=True)
+            for m in members:
+                d = os.path.join(ws, m)
+                os.makedirs(d)
+                is_macro = macro_source(rows[m]) is not None
+                Path(d, "Cargo.toml").write_text(probe_manifest(rows[m], member=True,
+                                                                macro_defaults=defaults if is_macro else None))
+                Path(d, "main.rs" if is_macro else "lib.rs").write_text("fn main() {}\n" if is_macro else "")
+            Path(ws, "Cargo.toml").write_text('[workspace]\nresolver = "2"\nmembers = [\n' +
+                                              "".join(f'  "{m}",\n' for m in members) + "]\n")
+            if prefer:
+                shutil.copy(prefer, os.path.join(ws, "Cargo.lock"))
+            code, _, err, _ = sh(["cargo", "update", "--workspace"] if prefer else ["cargo", "generate-lockfile"], cwd=ws)
+            if code == 0:
+                break
+            named = list(dict.fromkeys(n for n in PROBE_IN_ERROR.findall(err) if n in members))
+            if not named:
+                sys.exit(f"cargo could not resolve the probes:\n{err[-3000:]}")
+            if len(named) == 1:
+                # (a probe that does not resolve even on its own: in no lock; the survey reports it as fetch-fail)
+                unresolved.append(named[0])
+                members.remove(named[0])
+                continue
+            # (the one this layer did not lock before goes, else the last named)
+            victim = next((n for n in named if n not in (lock_probes(prefer) if prefer else ())), named[-1])
+            print(f"lock {layer}: {victim} conflicts with {', '.join(n for n in named if n != victim)}; resolved after",
+                  flush=True)
+            members.remove(victim)
+            later.append(victim)
+        if members:
+            path = LOCK if layer == 1 else os.path.join(HERE, f"Cargo-{layer}.lock")
+            shutil.copy(os.path.join(ws, "Cargo.lock"), path)
+            written.append((path, len(members)))
+            if not a.no_fetch:
+                # (every source, once: the survey reads them from cargo's cache)
+                code, _, err, _ = sh(["cargo", "fetch"], cwd=ws)
+                if code != 0:
+                    print(f"cargo fetch failed in {ws}:\n{err[-2000:]}")
+        pending = later
+    if not written:
+        sys.exit("cargo could not resolve any probe")
+    if LOCK in before:
+        moved = {(n, v) for n, v, _ in read_lock_before if not n.startswith("probe-")} - {(n, v) for n, v, _ in read_lock(LOCK)}
+        if moved:
+            print("warning: versions locked before that Cargo.lock no longer has: " +
+                  ", ".join(f"{n} {v}" for n, v in sorted(moved)))
+    for path in lock_layers()[len(written):]:
+        os.remove(path)
+    lock_probes.cache_clear()
+    for path, n in written:
+        print(f"{path}: {open(path).read().count('[[package]]')} packages for {n} probes")
+    if unresolved:
+        print("not resolved: " + ", ".join(unresolved))
 
 
 # ---- run ----
@@ -485,7 +648,7 @@ def probe(r, work, jobs, tests):
         source.write_text('pub fn string_len(value: &js_sys::JsString) -> u32 { value.length() }\n')
     else:
         source.write_text(LINUX_CONSUMERS.get(name, ""))
-    shutil.copy(LOCK, d / "Cargo.lock")
+    shutil.copy(lock_of(r), d / "Cargo.lock")
     out = base(r, status=None, graph=0, lines=0, seconds=0)
     packages = {}
     try:
@@ -508,7 +671,8 @@ def probe_macro_consumer(r, d, jobs, out, worker):
     """Build and run a consumer, returning the full diagnostic if the compiler panics."""
     target_dir = d / "target"
     code, _, err, _ = sh([ZAGO, "build", "--offline", "--locked", "--time", "--proc-macro-compiler", "zustc",
-                          "-j", str(jobs)], cwd=d, env={"CARGO_TARGET_DIR": str(target_dir)})
+                          "-j", str(jobs)], cwd=d, env={"CARGO_TARGET_DIR": str(target_dir)},
+                         timeout=r.get("limit", TIMEOUT))
     (d / "build.log").write_text(err)
     if panic := panic_of(code, err):
         diagnostic = short(panic, [str(d)])
@@ -559,6 +723,10 @@ def probe_in(r, d, work, jobs, tests, out, packages):
     if worker:
         out.update(kind="proc-macro", status="skipped")
         return
+    if not any(k in ("lib", "rlib", "dylib") for t in top["targets"] for k in t["kind"]):
+        # (a program: cargo ignores a dependency without a library, so a probe of it would build nothing of it)
+        out.update(kind="bin", status="skipped", first_error="no library target")
+        return
     pkgs = graph(meta)
     out["graph"] = len(pkgs)
     by_lib = {lib_name(p): p["id"] for p in pkgs}
@@ -571,7 +739,7 @@ def probe_in(r, d, work, jobs, tests, out, packages):
     flags = ["-j", str(jobs)]
     if target == WASM_TARGET:
         flags += ["--offline", "--locked", "--target", target, "--proc-macro-compiler", "rustc"]
-    code, _, err, _ = sh([ZAGO, "check", *flags], cwd=d, env=env)
+    code, _, err, _ = sh([ZAGO, "check", *flags], cwd=d, env=env, timeout=r.get("limit", TIMEOUT))
     (Path(d) / "check.log").write_text(err)
     if code is None:
         out.update(status="timeout", first_error="zago check: " + err)
@@ -608,7 +776,7 @@ def probe_in(r, d, work, jobs, tests, out, packages):
             first = (err.strip().splitlines() or [f"zago check exited with {code}"])[-1]
         out.update(status="graph-fail", first_error=first[:300])
     else:
-        code, _, err, _ = sh([ZAGO, "build", *flags], cwd=d, env=env)
+        code, _, err, _ = sh([ZAGO, "build", *flags], cwd=d, env=env, timeout=r.get("limit", TIMEOUT))
         (Path(d) / "build.log").write_text(err)
         if code == 0:
             out["status"] = "builds"
@@ -664,11 +832,14 @@ def base(r, **kw):
 def run_probes(rows, work, parallel, tests):
     crates, packages = {}, {}
     todo = []
+    top, protected = ratchet.load(PASSING) if PASSING.exists() else (0, set())
     for r in rows:
-        if r["kind"] == "other-platform" and not wasm_profile(r):
+        if not probed(r):
             crates[r["id"]] = base(r)
-        else:
+        elif r["rank"] <= top or ratchet.profile(r) in protected:
             todo.append(r)
+        else:
+            todo.append(r | {"limit": MEASURE_TIMEOUT})
     jobs = max(1, (os.cpu_count() or 2) // parallel)
     t0 = time.time()
     # (the largest graphs first, as far as the last run knows them: the run ends sooner)
@@ -739,15 +910,23 @@ def verify_wasm_consumer(rows, work, name):
 
 
 def cmd_verify(a):
-    required = ratchet.read(PASSING)
+    top, required = ratchet.load(PASSING)
     if a.base is not None:
-        dropped = ratchet.read(a.base) - required
+        base_top, base = ratchet.load(a.base)
+        dropped = base - required
         if dropped:
             sys.exit("Previously protected profiles removed from passing.txt: " + ", ".join(sorted(dropped)))
+        if top < base_top:
+            sys.exit(f"The required tier of passing.txt went down from the top {base_top} to the top {top}")
     if not required:
         sys.exit("No crate profiles are protected by passing.txt")
+    if top and top > n_top():
+        sys.exit(f"passing.txt requires the top {top} crates; crates.tsv lists the top {n_top()}")
     catalog = read_list()
-    rows = [r for r in catalog if ratchet.profile(r) in required]
+    # (the protected profiles, and every profile of the required tier the survey would probe: one that turns out to be
+    #  a proc macro without a consumer probe is skipped, as in the survey)
+    rows = [r for r in catalog if ratchet.profile(r) in required or
+            (r["rank"] <= top and probed(r))]
     missing = required - {ratchet.profile(r) for r in rows}
     if missing:
         sys.exit("Protected profiles missing from crates.tsv: " + ", ".join(sorted(missing)))
@@ -757,7 +936,7 @@ def cmd_verify(a):
             sys.exit(f"Duplicate protected {label} in crates.tsv: " + ", ".join(duplicates))
     work = survey_work(a.work)
     crates, _, _ = run_probes(rows, work, a.parallel, False)
-    if not ratchet.report(required, crates):
+    if not ratchet.report(required, crates, top):
         raise SystemExit(1)
     verify_proc_macro_consumers(catalog, work)
     for name in WASM_CONSUMERS:
@@ -1019,6 +1198,149 @@ def fixes(res):
     return rows
 
 
+
+@functools.lru_cache(maxsize=None)
+def lock_graph():
+    """every locked package's dependencies, all the lock layers together: "name version" -> {"name version"}"""
+    deps = {}
+    for path in lock_layers():
+        if not os.path.exists(path):
+            continue
+        pk = tomllib.loads(Path(path).read_text()).get("package", [])
+        ver = {}
+        for p in pk:
+            ver.setdefault(p["name"], p["version"])
+        for p in pk:
+            ds = deps.setdefault(f'{p["name"]} {p["version"]}', set())
+            for d in p.get("dependencies", []):
+                n, *v = d.split(" ")
+                ds.add(f"{n} {v[0] if v else ver.get(n, '?')}")
+    return deps
+
+
+def needs(res):
+    """what each surveyed crate that does not build waits on: the packages with errors its graph has (its own
+    first), or, for a crate zago cannot plan, build or finish, the crate itself with why"""
+    s = summarize(res)
+    out = {}
+    for c in s["C"]:
+        if c["status"] == "builds":
+            continue
+        own = f'{c["name"]} {c["version"]}'
+        u = [p for p in [own, *(c.get("blocked_by") or [])] if p in s["with_err"]]
+        out[c["id"]] = u or [f'{c["id"]} ({c["status"]})']
+    return out
+
+
+def unit_info(res, u):
+    """a unit of work of needs(): its error count (None for a crate zago cannot plan or build) and first error"""
+    v = summarize(res)["with_err"].get(u)
+    if v:
+        return len(v["errors"]), v["errors"][0]
+    c = res["crates"].get(u.split(" (")[0], {})
+    return None, c.get("first_error", "")
+
+
+def under(res, nd=None):
+    """for each package with errors: the packages with errors under it, the ones it waits on. From the locks' graph
+    (every layer's), kept only when each surveyed crate that needs the package needs them too: a lock holds every
+    feature's dependencies, and an optional one of another graph is not under it"""
+    nd = needs(res) if nd is None else nd
+    deps = lock_graph()
+    E = set(summarize(res)["with_err"])
+    users = {}
+    for i, u in nd.items():
+        for p in u:
+            users.setdefault(p, []).append(i)
+
+    @functools.lru_cache(maxsize=None)
+    def closure(k):
+        out, todo = set(), list(deps.get(k, ()))
+        while todo:
+            d = todo.pop()
+            if d not in out:
+                out.add(d)
+                todo += deps.get(d, ())
+        return frozenset(out)
+    return {p: sorted(q for q in closure(p) & E if q != p and users.get(p) and all(q in nd[i] for i in users[p]))
+            for p in E}
+
+
+def dependencies(res):
+    """the packages with errors that hold back other surveyed crates than their own, the most first. *under*: the
+    packages with errors under it; *holds back*: the surveyed crates whose graph has it, other than itself; *builds
+    with what is under it*: the surveyed crates that build once it and the packages under it check, as far as zustc
+    shows"""
+    s = summarize(res)
+    nd = needs(res)
+    U = under(res, nd)
+    rank = {c["id"]: c["rank"] for c in s["C"]}
+    pkg = {c["id"]: f'{c["name"]} {c["version"]}' for c in s["C"]}
+    rows = []
+    for p, us in U.items():
+        held = sorted((i for i, u in nd.items() if p in u and pkg[i] != p), key=lambda i: rank[i])
+        if not held:
+            continue
+        stack = {p, *us}
+        built = sorted((i for i, u in nd.items() if set(u) <= stack), key=lambda i: rank[i])
+        rows.append(dict(package=p, errors=len(s["with_err"][p]["errors"]), first=s["with_err"][p]["errors"][0],
+                         under=us, holds_back=held, builds_with_under=built))
+    rows.sort(key=lambda r: (-len(r["holds_back"]), -len(r["builds_with_under"]), len(r["under"]), r["package"]))
+    return rows
+
+
+def next_tier(rt):
+    """the ranks of the next tier: (after the required one, its last)"""
+    lo = max(rt["top"], rt["next"])
+    return lo, tiers_after(rt)[0] if lo < rt["listed"] else lo
+
+
+def tiers_after(rt):
+    """the last ranks of the tiers after the required one, as rank_tiers() cuts them"""
+    out, hi = [], max(rt["top"], rt["next"])
+    while hi < rt["listed"]:
+        hi = min((hi // rt["step"] + 1) * rt["step"], rt["listed"])
+        out.append(hi)
+    return out
+
+
+def tier_plan(res, lo, hi):
+    """the measured crates of ranks lo+1 to hi that do not build, in an order to fix them: each step takes the crate
+    with the fewest packages left to fix (then the one whose packages the most of the others need, then the fewest
+    errors, then by rank) and fixes them; the crates whose packages are all fixed then build"""
+    nd = needs(res)
+    rank = {c["id"]: c["rank"] for c in summarize(res)["C"]}
+    left = {i: set(u) for i, u in nd.items() if lo < rank[i] <= hi}
+    info = {u: unit_info(res, u) for us in left.values() for u in us}
+    done, steps = set(), []
+    while left:
+        share = collections.Counter(u for us in left.values() for u in us - done)
+
+        def cost(i):
+            us = left[i] - done
+            return len(us), -sum(share[u] - 1 for u in us), sum(info[u][0] or 1 for u in us), rank[i]
+        i = min(left, key=cost)
+        new = sorted(left[i] - done, key=lambda u: (u != nd[i][0], u))
+        done |= set(new)
+        built = sorted((j for j, us in left.items() if us <= done), key=lambda j: rank[j])
+        for j in built:
+            del left[j]
+        steps.append(dict(crate=i, rank=rank[i], fix=[dict(package=u, errors=info[u][0], first=info[u][1]) for u in new],
+                          builds=built))
+    return steps
+
+
+def to_raise(res, rt):
+    """for each tier after the required one: the packages to fix (and crates to make build) to raise the tier to it"""
+    nd = needs(res)
+    rank = {c["id"]: c["rank"] for c in summarize(res)["C"]}
+    out = []
+    for hi in tiers_after(rt):
+        cs = [i for i in nd if rank[i] <= hi]
+        out.append(dict(top=hi, crates=len(cs), packages=len(set().union(*(set(nd[i]) for i in cs)))))
+    return out
+
+
 def cell(s, n=140):
     s = " ".join((s or "").split()).replace("|", "\\|")
     return (s[:n] + "…") if len(s) > n else s
@@ -1028,12 +1350,68 @@ def pct(a, b):
     return f"{100 * a / b:.1f}%" if b else "—"
 
 
+def ratchet_of(res):
+    """the required tier (passing.txt's `top N`) and what this survey raises it to (what tightening on main writes)"""
+    top, protected = ratchet.load(PASSING) if PASSING.exists() else (0, set())
+    n = res.get("top", n_top())
+    return dict(top=top, next=ratchet.advance(top, res["crates"], n), step=ratchet.STEP, protected=len(protected),
+                listed=n)
+
+
+def rank_tiers(res, rt):
+    """the measured crates by rank, STEP at a time (then extra.tsv's), with the ratchet's part in each"""
+    C = summarize(res)["C"]
+    n, top, nxt, step = rt["listed"], rt["top"], rt["next"], rt["step"]
+    rows, cum_m, cum_b, shown_next = [], 0, 0, False
+    for lo in range(0, n, step):
+        hi = min(lo + step, n)
+        cs = [c for c in C if lo < c["rank"] <= hi]
+        b = sum(c["status"] == "builds" for c in cs)
+        cum_m, cum_b = cum_m + len(cs), cum_b + b
+        if hi <= top:
+            part = "required"
+        elif hi <= nxt:
+            part = "required from this survey"
+        elif not shown_next:
+            part, shown_next = f"next: {len(cs) - b} of {len(cs)} to fix", True
+        else:
+            part = "measured only"
+        rows.append(dict(label=f"{lo + 1}–{hi}", lo=lo + 1, hi=hi, measured=len(cs), builds=b, part=part, ratchet=part,
+                         cum_label=f"top {hi}: {cum_b} / {cum_m} ({pct(cum_b, cum_m)})"))
+    cs = [c for c in C if c["rank"] > n]
+    if cs:
+        b = sum(c["status"] == "builds" for c in cs)
+        rows.append(dict(label="extra.tsv", lo=n + 1, hi=None, measured=len(cs), builds=b, ratchet="required once they build",
+                         part="extra", cum_label=""))
+    return rows
+
+
+def tier_sentence(res, rt):
+    C = summarize(res)["C"]
+    top, nxt, n = rt["top"], rt["next"], rt["listed"]
+    req = [c for c in C if c["rank"] <= max(top, nxt)]
+    out = (f"every measured crate of the top {max(top, nxt)} builds ({sum(c['status'] == 'builds' for c in req)} of "
+           f"{len(req)}), and must."
+           if all(c["status"] == "builds" for c in req) else
+           f"the top {top}: {sum(c['status'] != 'builds' for c in req)} of its {len(req)} measured crates do not build.")
+    if nxt > top:
+        out += f" This survey raises it from the top {top}."
+    if max(top, nxt) < n:
+        lo, hi = max(top, nxt), min((max(top, nxt) // rt["step"] + 1) * rt["step"], n)
+        cs = [c for c in C if lo < c["rank"] <= hi]
+        out += (f" Ranks {lo + 1} to {n} are measured only; the next tier, the top {hi}, needs "
+                f"{sum(c['status'] != 'builds' for c in cs)} more of its {len(cs)} measured crates to build.")
+    return out
+
+
 def write_report(res, history):
     s = summarize(res)
     C, count, dl = s["C"], s["count"], s["dl"]
     allc = list(res["crates"].values())
     n_pm = sum(c["kind"] == "proc-macro" and c["status"] == "skipped" for c in allc)
     n_os = sum(c["kind"] == "other-platform" for c in allc)
+    n_unb = sum(c["kind"] == UNBUILDABLE for c in allc)
+    n_bin = sum(c["kind"] == "bin" for c in allc)
     o = ["# Crate support", "",
          "<!-- Generated by cratebench/survey/survey.py from cratebench/survey/results.json: do not edit by hand -->", "",
          f"Which of crates.io's most used crates zustc builds today: the top {res.get('top', len(allc))} crates by recent "
@@ -1053,16 +1431,19 @@ def write_report(res, history):
                "errors": "zustc reports errors in its own code",
                "panic": "zago or zustc panicked (exit 101) with no error reported: a compiler bug, its message is the error",
                "graph-fail": "zago cannot plan its graph (two versions of a crate, mizchi/zust#28, and others)",
-               "timeout": f"over {TIMEOUT} s",
+               "timeout": f"a step over {TIMEOUT} s ({MEASURE_TIMEOUT} s for a crate measured only)",
                "fetch-fail": "cargo could not resolve or fetch it",
                "survey-error": "survey.py itself failed on it (a bug of the survey)"}
     for st in STATUSES:
         v = count[st]
         if v or st in ("builds", "errors", "blocked"):
             o.append(f"| {st} | {len(v)} / {len(C)} ({pct(len(v), len(C))}) | {pct(sum(c['downloads'] for c in v), dl)} | {meaning[st]} |")
+    rt = ratchet_of(res)
     o += ["",
-          f"- Outside the measured profiles: {n_pm} proc-macro crates without a consumer probe and "
-          f"{n_os} crates for other targets.",
+          f"- The required tier: {tier_sentence(res, rt)} See [By rank](#by-rank).",
+          f"- Outside the measured profiles: {n_pm} proc-macro crates without a consumer probe, "
+          f"{n_os} crates for other targets" + (f", {n_bin} programs (no library target)" if n_bin else "") +
+          (f", {n_unb} that rustc does not build on x86_64 Linux either" if n_unb else "") + ".",
           f"- Errors zustc reports in the probes' graphs: **{s['n_err']}** in {len(s['with_err'])} of "
           f"{len(s['P'])} packages. A lower bound: zustc stops reading a crate at a syntax or macro error, and checks "
           "each function only up to its first error, so fixing one can show more."]
@@ -1071,6 +1452,40 @@ def write_report(res, history):
         m = [c for c in t if c["tests"] == "match"]
         o.append(f"- Own tests (`--tests`, the crates that build): {len(m)} of {len(t)} give the same result as "
                  "`cargo test`, test by test.")
+    o += ["", "## By rank", "",
+          f"Every measured crate of the required tier must build: the *Crate support ratchet* check of a pull request "
+          f"and the survey on main fail otherwise ([passing.txt](cratebench/survey/passing.txt), `top N`). The ranks after "
+          f"it are measured only. The survey on main raises the tier by {ratchet.STEP} ranks when every measured crate of "
+          f"the next {ratchet.STEP} builds, so support grows a step at a time. *Measured*: the crates with a probe "
+          "(not the proc macros without a consumer probe, the crates for other targets, nor the few that rustc does not "
+          "build on x86_64 Linux either).", "",
+          "*To raise the tier here*: the measured crates of the top N that do not build, and the packages with errors "
+          "of their graphs (or the crates zago cannot plan or build): what it takes to make the top N required.", "",
+          "| ranks | measured | build | share | the top N together | ratchet | to raise the tier here |",
+          "|---|---:|---:|---:|---:|---|---|"]
+    raise_ = {t["top"]: t for t in to_raise(res, rt)}
+    for t in rank_tiers(res, rt):
+        up = raise_.get(t["hi"])
+        up = f"{up['crates']} crates, {up['packages']} packages" if up else ""
+        o.append(f"| {t['label']} | {t['measured']} | {t['builds']} | {pct(t['builds'], t['measured'])} | "
+                 f"{t['cum_label']} | {t['ratchet']} | {up} |")
+    lo, hi = next_tier(rt)
+    plan = tier_plan(res, lo, hi) if hi > lo else []
+    if plan:
+        o += ["", f"### The next tier, the top {hi}, in the order to fix it", "",
+              f"Its {sum(len(st['builds']) for st in plan)} measured crates that do not build, a crate at a time: the one "
+              f"with the fewest packages left to fix first (then the one whose packages the most of the others need). "
+              f"*Fix*: the packages with errors its graph has that the steps before have not fixed, with their errors and "
+              f"the first one; *builds then*: the crates of the tier that build after this step, as far as zustc shows "
+              f"(it stops a crate at its first item error, so another can come next).", "",
+              "| step | crate | rank | fix (errors) | first error | builds then |", "|---:|---|---:|---|---|---|"]
+        n = 0
+        for k, st in enumerate(plan, 1):
+            n += len(st["builds"])
+            fx_ = ", ".join(f["package"] + (f" ({f['errors']})" if f["errors"] else "") for f in st["fix"])
+            more = [b for b in st["builds"] if b != st["crate"]]
+            o.append(f"| {k} | {st['crate']} | {st['rank']} | {cell(fx_, 110)} | {cell(st['fix'][0]['first'], 100)} | "
+                     f"{n} / {sum(len(x['builds']) for x in plan)}{' (and ' + ', '.join(more) + ')' if more else ''} |")
     o += ["", "## By category", "",
           "Crates of one kind tend to stop zustc in the same places. *Own errors*: the errors in the category's crates' "
           "own code; the kinds are the most common among them.", "",
@@ -1118,6 +1533,30 @@ def write_report(res, history):
         al = ", ".join(c["name"] for c in sorted(r["alone"], key=lambda c: c["rank"])[:6]) + (" …" if len(r["alone"]) > 6 else "")
         o.append(f"| {r['package']} | {r['errors']} | {r['lines']} | {len(r['alone'])}{': ' + al if al else ''} | "
                  f"{len(r['need'])} | {cell(r['first'], 110)} |")
+    nd = needs(res)
+    pkg = {c["id"]: f'{c["name"]} {c["version"]}' for c in C}
+    own = sum(u == [pkg[i]] for i, u in nd.items())
+    dep = sum(pkg[i] not in u and u[0] in s["with_err"] for i, u in nd.items())
+    other = sum(u[0] not in s["with_err"] for u in nd.values())
+    deps_ = dependencies(res)
+    o += ["", "## Dependencies", "",
+          f"Of the {len(nd)} surveyed crates that do not build: {own} with errors in their own code only, {dep} in "
+          f"their dependencies only, {len(nd) - own - dep - other} in both"
+          + (f", and {other} that zago cannot plan, build or finish" if other else "")
+          + ". The packages with errors that hold back other surveyed crates than their own, the most first: fixing "
+          "one far down a graph helps every crate above it, but only the crates with nothing else to fix build. "
+          "*Under it*: the packages with errors that its graph always has (from the locks' graph, every crate that "
+          "needs it needs them too); fix them first. *Holds back*: the surveyed crates whose graph has it, other than "
+          "itself. *Builds with what is under it*: the surveyed crates that build once it and the packages under it "
+          "check, as far as zustc shows.", "",
+          "| package | errors | holds back | builds with what is under it | under it | first error |",
+          "|---|---:|---|---|---|---|"]
+    for r in deps_[:40]:
+        held = ", ".join(r["holds_back"][:5]) + (" …" if len(r["holds_back"]) > 5 else "")
+        built = ", ".join(r["builds_with_under"][:5]) + (" …" if len(r["builds_with_under"]) > 5 else "")
+        o.append(f"| {r['package']} | {r['errors']} | {len(r['holds_back'])}: {held} | "
+                 f"{len(r['builds_with_under'])}{': ' + built if built else ''} | "
+                 f"{cell(', '.join(q.split(' ')[0] for q in r['under']), 80) or '—'} | {cell(r['first'], 90)} |")
     gr = graph_reasons(res)
     if gr:
         o += ["", "## Graphs zago cannot plan", "",
@@ -1159,7 +1598,7 @@ def write_report(res, history):
             o.append(f"| {c['rank']} | {c['name']} {c['version']}{feats} | {st} | {c['errors'] or ''} | {cell(bb, 60)} | "
                      f"{cell(c['first_error'], 100)} |")
     open(DOC, "w").write("\n".join(o) + "\n")
-    write_todo(res, s, fx)
+    write_todo(res, s, fx, rt, plan)
     print(f"{DOC}: {s['builds']} / {len(C)} build; {s['n_err']} errors in {len(s['with_err'])} packages")
     derived = dict(
         priorities=[dict(package=r["package"], errors=r["errors"], lines=r["lines"], first=r["first"],
@@ -1168,17 +1607,28 @@ def write_report(res, history):
                     for r in priorities(res)[:100]],
         kinds=[dict(kind=k, packages=sorted(g["packages"]), errors=g["errors"], example=g["example"]) for k, g in kinds(res)[:100]],
         fixes=fx[:150],
+        # (all of them: `fixes` keeps the first 150)
+        fix_count=len(fx), fixes_without_issue=sum(not g["issue"] for g in fx),
         missing=missing(res)[:100],
-        graph_reasons=[dict(reason=k, crates=[c["id"] for c in sorted(cs, key=lambda c: c["rank"])]) for k, cs in graph_reasons(res)])
+        graph_reasons=[dict(reason=k, crates=[c["id"] for c in sorted(cs, key=lambda c: c["rank"])]) for k, cs in graph_reasons(res)],
+        ratchet=rt,
+        # (the steps a list of their own: one line each in results.json)
+        next_tier=dict(lo=lo, hi=hi),
+        next_tier_steps=plan,
+        to_raise=to_raise(res, rt),
+        dependencies=deps_[:60])
     if history:
-        new = not os.path.exists(HISTORY)
-        with open(HISTORY, "a") as h:
-            if new:
-                h.write("# date\tcommit\tsurveyed\tbuilds\tbuild_fail\tblocked\terrors\tgraph_fail\tbuilds_downloads_pct\t"
-                        "error_count\tpackages_with_errors\n")
-            h.write("\t".join(map(str, [res["date"], res["commit"], len(C), s["builds"], len(count["build-fail"]),
-                                         len(count["blocked"]), len(count["errors"]), len(count["graph-fail"]),
-                                         f"{100 * s['builds_dl'] / dl:.2f}", s["n_err"], len(s["with_err"])])) + "\n")
+        head = ("# date\tcommit\tsurveyed\tbuilds\tbuild_fail\tblocked\terrors\tgraph_fail\tbuilds_downloads_pct\t"
+                "error_count\tpackages_with_errors\trequired_top\n")
+        lines = open(HISTORY).readlines() if os.path.exists(HISTORY) else []
+        # (a column added since the file began: the header names it, the rows before it have no value there)
+        if not lines or lines[0] != head:
+            lines[:1 if lines and lines[0].startswith("#") else 0] = [head]
+        lines.append("\t".join(map(str, [res["date"], res["commit"], len(C), s["builds"], len(count["build-fail"]),
+                                          len(count["blocked"]), len(count["errors"]), len(count["graph-fail"]),
+                                          f"{100 * s['builds_dl'] / dl:.2f}", s["n_err"], len(s["with_err"]),
+                                          rt["next"]])) + "\n")
+        open(HISTORY, "w").write("".join(lines))
     return derived
 
 
@@ -1207,7 +1657,7 @@ def tier_of(share):
     return "T0" if share >= 2 else "T1" if share >= 1 else "T2"
 
 
-def write_todo(res, s, fx):
+def write_todo(res, s, fx, rt=None, plan=()):
     """TODO.md's "Crate coverage: what to fix next": the top fixes, between its markers (nothing when they are not there)"""
     if not os.path.exists(TODO):
         return
@@ -1239,6 +1689,13 @@ def write_todo(res, s, fx):
     for num, t in sorted(tot.items(), key=lambda kv: -kv[1]["share"]):
         o.append(f"| {tier_of(t['share'])} | [#{num}]({url}{num}) | {t['share']:.1f}% | {len(t['fixes'])} | "
                  f"{cell(t['fixes'][0], 70)} |")
+    if plan:
+        lo, hi = next_tier(rt)
+        o += ["", f"The next tier of the ratchet, the top {hi}: {sum(len(st['builds']) for st in plan)} crates to make "
+                  f"build, {sum(len(st['fix']) for st in plan)} packages to fix. In order (the crates with the fewest "
+                  f"packages left first; [CRATES_SUPPORT.md](CRATES_SUPPORT.md#by-rank) has the steps): "
+                  + ", ".join(st["crate"] + (f" (+{len(st['fix']) - 1})" if len(st["fix"]) > 1 else "") for st in plan)
+                  + "."]
     nxt = [g for g in fx if not g["issue"]][:5]
     if nxt:
         o += ["", "No issue yet, the next to file: " + "; ".join(
@@ -1262,10 +1719,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("list")
-    p.add_argument("--top", type=int, default=300)
+    p.add_argument("--top", type=int, default=1000)
+    p.add_argument("--extend", action="store_true",
+                   help="keep the top crates listed (rank, version, downloads) and add the next most downloaded ones")
     p = sub.add_parser("lock")
     p.add_argument("--work")
     p.add_argument("--fresh", action="store_true", help="resolve every version again (the latest that fit)")
+    p.add_argument("--no-fetch", action="store_true", help="resolve only: do not download the sources")
     p = sub.add_parser("run")
     p.add_argument("names", nargs="*")
     p.add_argument("-j", "--parallel", type=int, default=max(1, (os.cpu_count() or 2) // 2))

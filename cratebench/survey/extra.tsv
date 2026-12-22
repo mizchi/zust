@@ -3,6 +3,8 @@
 # with their latest stable version, after the top N. With `top`, it sets the features of an existing top-N row instead.
 # Every row must build with rustc on x86_64 Linux.
 derive_more	from	helpers	the crate requires at least one derive feature; probe its From derive	top
+tiny-keccak	keccak	crypto-hash	the crate requires at least one hash function feature; probe Keccak	top
+moka	sync	data-structures	the crate requires its sync or future cache; probe the sync one	top
 tokio	full	async	the async runtime as applications use it (the top-N row has tokio's default features: none)
 serde	derive	serialization	serde as most crates depend on it (its derive macros re-exported)
 clap	derive	cli-log-errors	clap as most programs depend on it

@@ -1,4 +1,7 @@
-# Crate profiles that have built on their surveyed targets. Maintained by the crate survey.
+# Crate profiles that must build on their surveyed targets, kept by the crate survey on main (ratchet.py).
+# `top N`: every profile the survey measures among the top N crates of crates.tsv must build too. The survey
+# raises N by 100 when every measured profile of the next 100 ranks builds. Neither N nor the list goes down.
+top 300
 adler2
 ahash
 aho-corasick
