@@ -2472,6 +2472,50 @@ fn loop_loans_end_at_break_and_ref_patterns_copy_out_referents() {
 }
 
 #[test]
+fn a_callback_reborrowing_through_a_shared_reference_copies_it_out() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let program = |body: &str| format!("use std::collections::HashMap; struct E(u32); struct A<'a> {{ m: HashMap<u8, &'a E>, n: u32 }}
+         impl<'a> A<'a> {{ fn v(&mut self, e: &E) -> u32 {{ self.n += 1; e.0 }}
+             fn g(&mut self) -> u32 {{ match self.m.get(&1).map({body}) {{ Some(e) => {{ let n = self.v(e); n + e.0 }} None => 0 }} }} }} fn main() {{}}");
+    // (`&**e` of a `&&'a E`: the `&'a E` the map holds, not a loan of the map)
+    let ds = check(&program("|e| &**e"));
+    assert!(ds.is_empty(), "{ds:?}");
+    // (`&*e`: a borrow of the map's own entry; nor through a `&mut` the shared reference points to)
+    let ds = check(&program("|e| &*e"));
+    assert!(ds.iter().any(|d| d.msg.contains("also borrowed as immutable")), "{ds:?}");
+    let src = "fn main() { let mut x = 1; let mut v: Vec<&mut i32> = vec![&mut x]; let r = v.first().map(|e| &**e); v.clear(); println!(\"{:?}\", r); }";
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.msg.contains("also borrowed as immutable")), "{ds:?}");
+}
+
+#[test]
+fn a_reference_five_structs_down_implies_its_outlives_bound() {
+    // (png's `&mut StreamWriter<'a, W>`: a `Wrapper<'a, W>` of a `ChunkWriter<'a, W>` of a `ChunkOutput<'a, W>` of a
+    // `&'a mut Writer<W>` implies W: 'a, so the method's `Wrapper<'a, W>` values are well formed)
+    let src = "pub struct Writer<W> { w: W }
+pub enum ChunkOutput<'a, W> { Borrowed(&'a mut Writer<W>) }
+pub struct ChunkWriter<'a, W> { writer: ChunkOutput<'a, W>, index: usize }
+pub enum Wrapper<'a, W> { Chunk(ChunkWriter<'a, W>), None }
+impl<'a, W> Wrapper<'a, W> {
+    fn take(&mut self) -> Wrapper<'a, W> { std::mem::replace(self, Wrapper::None) }
+}
+pub struct StreamWriter<'a, W> { writer: Wrapper<'a, W> }
+impl<'a, W> StreamWriter<'a, W> {
+    pub fn finish(&mut self) -> usize { match self.writer.take() { Wrapper::Chunk(c) => c.index, Wrapper::None => 0 } }
+    pub fn reset(&mut self, w: Wrapper<'a, W>) { let old = self.writer.take(); self.writer = w; drop(old); }
+}
+// (and one struct more, as dashmap's set::Iter around its map::Iter)
+pub struct Outer<'a, W> { inner: StreamWriter<'a, W> }
+impl<'a, W> Outer<'a, W> {
+    pub fn finish(&mut self) -> usize { match self.inner.writer.take() { Wrapper::Chunk(c) => c.index, Wrapper::None => 0 } }
+}
+fn main() {}
+";
+    let ds = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
 fn borrowing_an_unsized_deref_target_mutably_requires_deref_mut() {
     let src = r#"
 use std::ops::Deref;

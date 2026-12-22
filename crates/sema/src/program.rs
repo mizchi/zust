@@ -12046,6 +12046,8 @@ impl Program {
         // Match the standard-library path before checking for written arguments.
         let name = match (root.name.as_str(), module.name.as_str(), rest) {
             (_, "sync", [parent, item]) if parent.name == "atomic" && item.name == "ATOMIC_USIZE_INIT" => item.name.as_str(),
+            // (num_cpus' `static ONCE: Once = ::std::sync::ONCE_INIT;`)
+            ("std", "sync", [item]) if item.name == "ONCE_INIT" => item.name.as_str(),
             ("std", "env", [parent, item]) if parent.name == "consts" && matches!(item.name.as_str(),
                 "ARCH" | "OS" | "FAMILY" | "DLL_PREFIX" | "DLL_SUFFIX" | "EXE_SUFFIX" | "DLL_EXTENSION" | "EXE_EXTENSION") => item.name.as_str(),
             (_, "path", [item]) if matches!(item.name.as_str(), "MAIN_SEPARATOR" | "MAIN_SEPARATOR_STR") => item.name.as_str(),
@@ -12333,10 +12335,24 @@ impl Program {
                 }
                 None => false,
             };
-            if let Some(ids) = self.overloads.get(&self.names[id as usize])
-                && let Some(&i) = ids.iter().find(|&&i| fit(i))
-            {
+            let ids = self.overloads.get(&self.names[id as usize]);
+            if let Some(&i) = ids.and_then(|ids| ids.iter().find(|&&i| fit(i))) {
                 return Some(i);
+            }
+            // (`impl<const N: usize> WriteBuf for [u8; N]` alone: not the method of a `[u64; 19]`, whose own (the
+            // slice's inherent `as_mut_ptr`) the probe reaches. Only for the name of such a method, when every impl of
+            // the name has a self type that fails, and not for the literals' default element type, which the impl
+            // may yet type (`[0; 4].as_mut_ptr()` is the impl's, as `[1, 2, 3].m()` of `impl M for [u8; 3]` is))
+            // (the program's own impls only: the prelude's are for the types they fit)
+            let all = ids.map_or(std::slice::from_ref(&id), |v| v.as_slice());
+            let own = |i: u32| self.item_of[i as usize].is_some_and(|item| item < self.prelude_from);
+            if let Ty::Array(e, _) | Ty::Slice(e) = t
+                && own(id)
+                && !matches!(e, Ty::I32 | Ty::F64)
+                && (Self::std_inherent(t, name) || Self::std_inherent(Ty::Slice(e), name))
+                && all.iter().all(|&i| own(i) && self.sigs[i as usize].self_ty.is_some_and(|st| matches!(st, Ty::Array(..) | Ty::Slice(_))) && !fit(i))
+            {
+                return None;
             }
             // `Box<B>` may override a method while `Box<A>` uses the trait's default.
             if matches!(t, Ty::Box(_))
