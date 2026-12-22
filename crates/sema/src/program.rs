@@ -3750,12 +3750,16 @@ impl Program {
             .or(Some(first))
     }
 
-    /// fmt_imports at a position: Display, Debug and Pointer by the scope's imports (lexer::fmt_trait_scopes: 1, 2
-    /// and 4 there), the others the program's
+    /// fmt_imports at a position, by the imports of the module or block scope (lexer::fmt_trait_scopes: 1 Display, 2
+    /// Debug, 4 Pointer, 8 LowerHex, 16 UpperHex, 32 Binary, 64 Octal there, 128 LowerExp or UpperExp, which the
+    /// program's own tell apart). Not the program's: a dependency's `use core::fmt::LowerHex;` in its own module does
+    /// not bring LowerHex into the scope of another crate's `self.0.fmt(f)`
     pub fn fmt_imports_at(&self, position: (u32, u32)) -> u16 {
         self.fmt_scopes.iter().rev().find_map(|&(lo, hi, bits)| {
-            let bits = (bits & 3) as u16 | if bits & 4 != 0 { 256 } else { 0 };
-            (lo <= position && position <= hi).then_some(self.fmt_imports & !(3 | 256) | bits)
+            let exp = if bits & 128 != 0 { self.fmt_imports & (64 | 128) } else { 0 };
+            let pointer = if bits & 4 != 0 { 256 } else { 0 };
+            let bits = (bits & 3) as u16 | pointer | ((bits & 0x78) as u16 >> 1) | exp;
+            (lo <= position && position <= hi).then_some(bits)
         }).unwrap_or(self.fmt_imports)
     }
 

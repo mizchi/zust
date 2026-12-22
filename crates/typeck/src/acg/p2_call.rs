@@ -1619,6 +1619,11 @@ impl Cx<'_> {
                 None if scope.iter().any(|&k| k >= 2) => return Ok(None),
                 None => None,
             };
+            // (Display's or Debug's in scope, the impl's: not the plain `u8::fmt` of the prelude's `impl LowerHex for
+            // u8`, there where the program names LowerHex, in another module's `use std::fmt::LowerHex;` too)
+            if pick.is_some_and(|k| k < 2) {
+                own_unscoped = true;
+            }
             if let Some(k) = pick.filter(|&k| k >= 2) {
                 // (as the trait's path writes it, the prelude's impl for the number: `LowerHex::fmt(&x, f)`, through x's
                 // references; the prelude's trait under its own name where the program has one of that name)

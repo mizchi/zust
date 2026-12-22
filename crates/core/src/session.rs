@@ -5186,7 +5186,7 @@ impl Session {
         let has_user_text = |needle: &[u8]| memchr::memmem::find(&src.as_bytes()[..user_end], needle).is_some();
         if has_user_text(b".fmt") {
             prog.fmt_imports = fmt_imports(&src, decls());
-            if prog.fmt_imports & (3 | 256) != 0 {
+            if prog.fmt_imports != 0 {
                 prog.fmt_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "fmt trait scopes", lexer::fmt_trait_scopes);
             }
         }
