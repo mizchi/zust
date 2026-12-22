@@ -4,7 +4,7 @@ The percentages are rustc's own UI tests that pass in that area: run-pass + chec
 directories named in the comment next to the number (`ui:`), or compile-fail (`cf:`). They count only the tests
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates, special flags or targets other than
 Linux x86-64), so 100% does not mean every test of a directory passes. They were measured
-<!-- measured -->2026-12-22, a1dee15<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-22, cba3961<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -491,14 +491,6 @@ at no annotated line. Each reason links to some of the tests.
 | fail | accepted: no error reported | 2 | [do-not-look-at-parent-item-in-suggestion-for-type-param-of-current-assoc-item.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-type-bounds/do-not-look-at-parent-item-in-suggestion-for-type-param-of-current-assoc-item.rs), [nested-associated-type-bound-incompleteness.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-type-bounds/nested-associated-type-bound-incompleteness.rs) |
 | check | `…` takes N type arguments, but N were given | 1 | [bad-bounds-on-assoc-in-trait.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-type-bounds/bad-bounds-on-assoc-in-trait.rs) |
 | fail, wrong line | parameter `…` is never used | 1 | [overlaping-bound-suggestion.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/associated-type-bounds/overlaping-bound-suggestion.rs) |
-
-</details>
-
-<details><summary><code>dropck</code>: 4 failing (pass tests 18 / 18 · compile-fail 17 / 21)</summary>
-
-| kind | reason | tests | examples |
-|---|---|---:|---|
-| fail | accepted: no error reported | 4 | [dropck-only-error-ambiguity.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/dropck/dropck-only-error-ambiguity.rs), [dropck-only-error-async.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/dropck/dropck-only-error-async.rs), [dropck-only-error-gat.rs](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/dropck/dropck-only-error-gat.rs) |
 
 </details>
 
