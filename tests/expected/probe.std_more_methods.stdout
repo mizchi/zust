@@ -1,0 +1,44 @@
+3 3 12 30
+[40, 30, 30, 10] true
+8
+20 1
+5 6
+None
+Some(8)
+None 3
+None
+5
+Some(5) None
+6 0
+(Some(1), Some('a')) (None, None)
+[9] []
+Ok(1) 8 0
+None Some(3)
+[4, 1, 2, 10]
+[1, 2, 3, 4] [0, 1, 4, 9]
+[6, 8]
+120s 3600s 1.5s
+18446744073709551615.999999999s 6s
+1.5s 1.5s
+2 true
+7
+[1, 20, 30]
+true
+false
+4 2 [97]
+[55357, 56832]
+true true 3
+true true 2
+3.5 1.5
+[2, 4, 6] Some(4) 2
+[2, 6] true
+3 3
+Some(1) None
+[-1, 8, 2, 3, 5]
+true false true 32
+true true
+true false true
+Some(192.168.1.1) 192.168.1.1
+::c0a8:101
+[::1]:80
+443 5 6

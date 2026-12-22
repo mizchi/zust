@@ -5659,6 +5659,9 @@ impl Cx<'_> {
                 "LOG10_E" => Some(std::f64::consts::LOG10_E),
                 "LOG2_10" => Some(std::f64::consts::LOG2_10),
                 "LOG10_2" => Some(std::f64::consts::LOG10_2),
+                // (std::f64::consts's newer two)
+                "EULER_GAMMA" => Some(0.577215664901532860606512090082402431_f64),
+                "GOLDEN_RATIO" => Some(1.618033988749894848204586834365638118_f64),
                 _ => None,
             });
             // (the integer constants of a float type: `f64::MANTISSA_DIGITS` is a u32, `f64::MAX_EXP` an i32)

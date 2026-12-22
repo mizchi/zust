@@ -52,6 +52,7 @@ const STRING_PARSE: &str = "#String::parse";
 
 fn main() {
     println!("cargo:rerun-if-changed=src/prelude_lib.rs.in");
+    println!("cargo:rerun-if-changed=src/prelude_int.rs.in");
     println!("cargo:rerun-if-changed=src/lexer.rs");
     println!("cargo:rerun-if-changed=src/prelude_names.rs");
     println!("cargo:rerun-if-changed=src/macro_spans.rs");
@@ -59,6 +60,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../base/src/key.rs");
     let mut src = std::fs::read_to_string("src/prelude_lib.rs.in").unwrap();
     append_unicode_tables(&mut src);
+    append_integer_methods(&mut src, &std::fs::read_to_string("src/prelude_int.rs.in").unwrap());
     let mut out = String::new();
     // A function item needs an address even though a direct call folds to MIN or MAX.
     let integers = ["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize"];
@@ -233,6 +235,8 @@ fn write_lookup_names(out: &mut String, mut names: Vec<&str>) {
             "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
             // (std::os::unix::process's trait, whose impl for Command comes only with its name in the program)
             "CommandExt",
+            // (and std::os::unix's other extension traits, likewise)
+            "FileTypeExt", "FileExt", "OsStrExt", "OsStringExt", "DirEntryExt", "ExitStatusExt",
             // (core's `<[u8]>::utf8_chunks` and `u8::escape_ascii`, which only prelude helpers implement)
             "utf8_chunks", "escape_ascii", "r#utf8_chunks", "r#escape_ascii",
         ]);
@@ -297,8 +301,14 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "File" | "OpenOptions" | "DirBuilder" | "Metadata" | "FileType" | "FileTimes" | "Permissions" | "FpCategory" | "ReadDir" | "DirEntry" | "DecodeUtf16" | "DecodeUtf16Error"
             | "OwnedFd" | "BorrowedFd" | "TcpStream" | "TcpListener" | "UdpSocket" | "Incoming"
             | "UnixStream" | "UnixListener" | "UnixDatagram" | "__UnixAddr" | "__UnixIncoming"
-            | "Instant" | "TryLockError" | "__IterFromFn" | "__VecSplice" | "StrDrain" | "__VecDrain" | "__ArrayIntoIter" | "BoxedArrayIntoIter" => Some(w),
+            | "Instant" | "TryLockError" | "TryFromFloatSecsError" | "__IterFromFn" | "__VecSplice" | "StrDrain" | "__VecDrain" | "__ArrayIntoIter" | "BoxedArrayIntoIter" => Some(w),
             "__LinkedListIter" | "__ResultIter" | "__ExrResultValues" | "RepeatN" => Some(w),
+            // (std's types the prelude has for one method or module each: their impls (a Debug's `fmt`, a `new`)
+            // only with them, not with every program that writes `fmt` or `new`)
+            "CommandEnvs" | "DebugList" | "DebugMap" | "DebugSet" | "DropGuard" | "EscapeAscii" | "FromFn" | "FromVecWithNulError"
+            | "GetDisjointMutError" | "IntoInnerError" | "IntoStringError" | "JoinPathsError" | "LineWriter" | "NumBuffer"
+            | "TrySendError" | "Vars" | "WriterPanicked" | "__FromBytesWithNulErrorKind" | "__FsTryLockError" | "__IoEmpty"
+            | "__IterOnceWith" => Some(w),
             // (an async body's stack and its thread's coroutine state: only with async)
             "__CoroOwner" | "__CoroTls" => Some(w),
             // (std::num's NonZero types: their impls only with them)
@@ -317,6 +327,7 @@ fn prelude_trait_gate<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
         matches!(*w, "Hasher" | "Hash" | "__BoolThen" | "__AsBytes" | "__PathExt" | "__PathComponents" | "__PathStripPrefix" | "__AsPathStr" | "BufRead" | "Read" | "Seek" | "Write" | "__FWr" | "ExactSizeIterator" | "BuildHasher" | "GlobalAlloc" | "__ZeroablePrimitive"
             // (std::os::unix's: `size()` / `mode()` / `as_raw_fd()` of a program's own are no reason for them)
             | "DirBuilderExt" | "MetadataExt" | "OpenOptionsExt" | "PermissionsExt" | "AsRawFd" | "FromRawFd" | "IntoRawFd" | "JoinHandleExt"
+            | "FileTypeExt" | "FileExt" | "OsStrExt" | "OsStringExt" | "DirEntryExt" | "ExitStatusExt"
             // (std::os::fd's and std::net's: `as_fd()` / `to_socket_addrs()` of a program's own are none either)
             | "AsFd" | "ToSocketAddrs" | "SocketAddrExt"
             // (std::os::unix::process's: `exec()` / `uid()` of a Command without the trait's name is no method)
@@ -366,6 +377,17 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // (std::os::unix::process's methods of a Command: with the trait's name only, so that `cmd.exec()` without
         // it is no method, as rustc says)
         ["impl", "CommandExt", "for", "Command"] => Some("CommandExt"),
+        // (and the other std::os::unix extension traits' impls)
+        ["impl", t, "for", ..] if matches!(*t, "FileTypeExt" | "FileExt" | "DirEntryExt" | "ExitStatusExt") => Some(*t),
+        // (an OsString's into_vec / from_vec are the String's methods zustc reads them as by the receiver's declared
+        // type: the impl only for a program that names the trait in a bound or a qualified path, so that a String's
+        // `into_vec` stays no method where `OsStringExt as _` is imported)
+        ["impl", "OsStringExt", "for", "String"] => Some("__os_string_ext_impl"),
+        // (and OsStr's: a str's `as_bytes` is its own, the trait's only for a program that names it)
+        ["impl", "OsStrExt", "for", "str"] => Some("OsStrExt"),
+        // (a vec::IntoIter's Debug: only for a program that names the type, not for every one with a `fmt` and an
+        // `into_iter()`)
+        ["impl", "T", "Debug", "Debug", "for", "IntoIter", "T"] => Some("__intoiter_debug"),
         // (a descriptor's conversions to and from its holders: only for a program that names OwnedFd, not for
         // every one that opens a file or a socket and converts something else)
         ["impl", "From", a, "for", b] if *a == "OwnedFd" || *b == "OwnedFd" => Some("OwnedFd"),
@@ -454,6 +476,43 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // (std's ExactSizeIterator of Copied and Range: their `len` only with the trait, not with every `len`)
         _ if words.windows(2).any(|w| w == ["ExactSizeIterator", "for"]) => Some("ExactSizeIterator"),
         _ => None,
+    }
+}
+
+/// The copies of prelude_int.rs.in's sections, one for each integer type a section is for (its header says how
+/// `$T`, `$U`, `$S` and `$W` are written)
+fn append_integer_methods(src: &mut String, template: &str) {
+    // (type, its unsigned and signed types of the same width, the unsigned type of twice its width)
+    const TYPES: [(&str, &str, &str, &str); 12] = [
+        ("i8", "u8", "i8", "u16"), ("i16", "u16", "i16", "u32"), ("i32", "u32", "i32", "u64"), ("i64", "u64", "i64", "u128"),
+        ("i128", "u128", "i128", ""), ("isize", "usize", "isize", "u128"),
+        ("u8", "u8", "i8", "u16"), ("u16", "u16", "i16", "u32"), ("u32", "u32", "i32", "u64"), ("u64", "u64", "i64", "u128"),
+        ("u128", "u128", "i128", ""), ("usize", "usize", "isize", "u128"),
+    ];
+    let mut sections: Vec<(&str, String)> = Vec::new();
+    for line in template.lines() {
+        if let Some(head) = line.strip_prefix("//@ ") {
+            sections.push((head.trim(), String::new()));
+        } else if let Some((_, text)) = sections.last_mut() {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    for (head, text) in &sections {
+        for &(ty, unsigned, signed, wide) in &TYPES {
+            let is_signed = ty.starts_with('i');
+            let wanted = match *head {
+                "all" => true,
+                "signed" => is_signed,
+                "unsigned" => !is_signed,
+                "unsigned-narrow" => !is_signed && !wide.is_empty(),
+                other => other == ty,
+            };
+            if wanted {
+                src.push('\n');
+                src.push_str(&text.replace("$T", ty).replace("$U", unsigned).replace("$S", signed).replace("$W", wide));
+            }
+        }
     }
 }
 
