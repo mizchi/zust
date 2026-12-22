@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797926292346,
+  "lastUpdate": 1797926302153,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -356068,6 +356068,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 436.82,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "17b339fadd7fe0d74b48c7c36f4451a6909482e5",
+          "message": "Prelude: std::path::absolute brings its callees, also through a glob import (#2413)\n\nstd::path::absolute, added in #2400, did not compile in a program that\nnames nothing else of std::env or io::Error: its body's callees,\nio::Error's `new` and env's `current_dir`, were each gated to the\nprogram's own text. Its gate, now `user_absolute`, also brings those\ntwo. It also takes a glob import (`use std::path::*;`,\n`use std::{path::*};`), which before this failed with \"cannot find value\n`absolute`\", on main too. A program's own `fn absolute` still brings\nneither.\n\nTests: a crates/syntax unit test (both callees for each form of\nimport, `IoError::new` by its own signature, none for a program's own\n`fn absolute`), and the run_examples cases path_absolute_alone and\npath_absolute_glob, with rustc 1.100.1's output.\n\nThe KPI ceiling of rw derive edit-type goes to 1893.345. The workflow\ncounts this KPI at one of two levels, about 1879 or about 1893, and\ncounted this PR's heads at both (+0.80%, +0.83%, -0.00%). Locally, main\nand this branch count the same (+0.004%).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm",
+          "timestamp": "2026-12-22T07:45:58Z",
+          "tree_id": "9bfca484ae9cc8fa97b2c60d2f6716d14379f21c",
+          "url": "https://github.com/mizchi/zust/commit/17b339fadd7fe0d74b48c7c36f4451a6909482e5"
+        },
+        "date": 1797926301149,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 0.94,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.827,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 1.545,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 40.652,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.357,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 0.897,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 2.854,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 453.485,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 418.75,
             "unit": "MiB"
           }
         ]
