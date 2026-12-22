@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797928605148,
+  "lastUpdate": 1797933874744,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -248516,6 +248516,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 55.58,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "faf17d420b763963c356ad05fe556db24816f641",
+          "message": "Borrowck: end a for loop's iterated loan at break, copy references out under & patterns (#2389)\n\nTwo borrowck false positives from the crate survey (#2315):\n\n- bidi.rs: `for (i, e) in v.iter().enumerate() { .. v.truncate(i); break; }`\n  was rejected because the hidden temp holding the iterated loan was read\n  at the loop's exit. It is now read at the loop's head, each time the\n  loop asks for an item, so a `break` (or `continue 'outer`) after a\n  mutation leaves the loan behind, as in rustc.\n- fancy.rs: a binding under a `&` pattern (`Some(&r) = refs.first()`)\n  copies the reference out of the referent instead of keeping the outer\n  loan alive, so the container can be mutated afterwards.\n\nThe soundness cases (a mutation while the element is still used, or\nbefore the loop asks again) still error.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-22T09:45:53Z",
+          "tree_id": "fdc95d5fa86a956f438f42453bb673a234a84366",
+          "url": "https://github.com/mizchi/zust/commit/faf17d420b763963c356ad05fe556db24816f641"
+        },
+        "date": 1797933871194,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 125.239,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.026,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 17.694,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 15.048,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 40.906,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.359,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.5,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.544,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 967.248,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 782.973,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 471.387,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.969,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 55.893,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 64.369,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 79.887,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.703,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2014.969,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.544,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 578.205,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3876.494,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 69.658,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 112.812,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 40.667,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 67.792,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 77.652,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 190.35,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 57.805,
             "unit": "ms"
           }
         ]
