@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797928584621,
+  "lastUpdate": 1797928595336,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -479765,6 +479765,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 87.9,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "382aba50dbbdf446a834bb8e0c3ca46dd5953135",
+          "message": "Dashboard: std API coverage measured on 87d3fd8 (#2415)\n\nsite/dashboard/stdapi.json named 914c80a as the zust it measured. That\ncommit was on #2400's branch before the squash, and main does not have\nit. scripts/stdapi/recheck.py, run again with zustc built from main at\n87d3fd8 (the same code as 17b339f, #2413), gives the same answer for\nevery one of the 13,293 rows: 96.9% of the items without trait impls\npass, as before. Only the commit and the time of the measurement\nchange.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm",
+          "timestamp": "2026-12-22T08:18:43Z",
+          "tree_id": "9504c2bee7adfb618b3f46ad4f2493251cb596fb",
+          "url": "https://github.com/mizchi/zust/commit/382aba50dbbdf446a834bb8e0c3ca46dd5953135"
+        },
+        "date": 1797928593613,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.918,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 84.375,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 63.636,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 77.143,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 85.714,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 86.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 87.745,
             "unit": "%"
           }
         ]
