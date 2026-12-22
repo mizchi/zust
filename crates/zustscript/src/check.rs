@@ -850,7 +850,7 @@ impl Checker {
                     x.props = props;
                     x.methods = methods;
                 }
-                Item::WasmRaw(_) | Item::ImportType { .. } => {}
+                Item::WasmRaw(..) | Item::ImportType { .. } => {}
             }
         }
         let mut errs = vec![];

@@ -2,7 +2,7 @@
 //!
 //!   zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--inline-runtime] [--check-externs]
 //!
-//!   zsc lsp    (a language server on stdin / stdout: src/lsp.rs)
+//!   zsc lsp [--zustc PATH]    (a language server on stdin / stdout: src/lsp.rs)
 //!
 //! (`--no-simd` compiles `@simd fn`s through zustc like `@wasm` ones (no vectors).
 //! `--emit-rust` writes a Rust module instead of a JS/Wasm package.
@@ -29,6 +29,7 @@ mod simd;
 mod tsimport;
 mod zscimport;
 mod parse;
+mod rustcheck;
 mod wasm;
 
 use std::path::PathBuf;
@@ -36,7 +37,17 @@ use std::process::Command;
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("lsp") {
-        std::process::exit(lsp::main());
+        let mut zustc = std::env::var("ZUSTC").ok().map(PathBuf::from);
+        let mut it = std::env::args().skip(2);
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--zustc" => zustc = Some(it.next().unwrap_or_else(|| die("--zustc needs a path")).into()),
+                // (what several editors add)
+                "--stdio" => {}
+                _ => die("usage: zsc lsp [--zustc PATH]"),
+            }
+        }
+        std::process::exit(lsp::main(zustc.unwrap_or_else(default_zustc)));
     }
     // (the passes are recursive: a deep source needs more stack than the main thread has)
     let run = std::thread::Builder::new().stack_size(analysis::STACK).spawn(compile).unwrap_or_else(|e| die(&format!("starting the compiler's thread: {e}")));
@@ -274,7 +285,7 @@ fn report_warnings(file: &str, src: &str, ws: &[(ast::Pos, String)]) {
 }
 
 fn usage() -> ! {
-    die("usage: zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--inline-runtime] [--check-externs]\n       zsc lsp")
+    die("usage: zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--inline-runtime] [--check-externs]\n       zsc lsp [--zustc PATH]")
 }
 
 fn die(m: &str) -> ! {

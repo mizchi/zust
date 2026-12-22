@@ -22,9 +22,19 @@ impl Client {
     }
 
     fn raw() -> Client {
-        let mut p = Command::new(env!("CARGO_BIN_EXE_zsc")).arg("lsp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        Client::with(&[], &[])
+    }
+
+    fn with(args: &[&str], env: &[(&str, &Path)]) -> Client {
+        let mut p = Command::new(env!("CARGO_BIN_EXE_zsc")).arg("lsp").args(args).envs(env.iter().copied()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         let (i, o) = (p.stdin.take().unwrap(), BufReader::new(p.stdout.take().unwrap()));
         Client { p, i, o }
+    }
+
+    fn initialize(&mut self) {
+        self.send(json!({"id": 1, "method": "initialize", "params": {"capabilities": {}}}));
+        self.read();
+        self.send(json!({"method": "initialized", "params": {}}));
     }
 
     fn bytes(&mut self, body: &str) {
@@ -107,9 +117,7 @@ fn diagnostics_follow_the_text() {
     c.change(&f, 3, "extern fn js(x: i32) -> i32 = \"f\";\n@wasm export fn a(x: i32) -> i32 { js(x) }\n");
     let got = c.diagnostics(&f).1;
     assert_eq!(got.len(), 1, "{got:?}");
-    // (a file with a `wasm fn` is checked without running zustc, and nothing is written)
-    c.change(&f, 4, "export wasm fn a(x: i32) -> i32 { x }\n");
-    assert_eq!(c.diagnostics(&f).1, Vec::<String>::new());
+    // (nothing is written next to the file)
     assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
     c.send(json!({"method": "textDocument/didClose", "params": {"textDocument": {"uri": uri(&f)}}}));
     assert_eq!(c.diagnostics(&f).1, Vec::<String>::new());
@@ -165,6 +173,96 @@ fn protocol_errors_are_answered() {
     let Client { mut p, i, .. } = c;
     drop(i);
     assert_eq!(p.wait().unwrap().code(), Some(1));
+}
+
+/// The Rust in a file: its errors come after zsc's own answer, at their places
+#[test]
+fn the_rust_is_checked() {
+    let d = dir("lsp-rust");
+    let tmp = d.join("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let none = Vec::<String>::new();
+    let f = d.join("a.zsc");
+    let mut c = Client::with(&[], &[("TMPDIR", &tmp)]);
+    c.initialize();
+    let good = "wasm {\n    fn twice(x: i32) -> i32 { x * 2 }\n}\nexport wasm fn a(x: i32) -> i32 {\n    twice(x)\n}\n";
+    c.open(&f, good);
+    assert_eq!((c.diagnostics(&f).1, c.diagnostics(&f).1), (none.clone(), none.clone()));
+    // (an edit outside of the Rust: one answer, with what zustc said before)
+    c.change(&f, 2, &format!("{good}export fn b() -> i32 {{ nope }}\n"));
+    assert_eq!(c.diagnostics(&f).1, ["6:23-27 unknown name `nope`"]);
+    c.change(&f, 3, &format!("\n{good}"));
+    assert_eq!(c.diagnostics(&f).1, none);
+    let bad = "/* 😀 */ wasm { fn t(x: i32) -> i32 { \"x\" } }\nexport wasm fn a(n: &[i32]) -> i32 { let v = n.to_vec(); let w = v;\n    let s = \"😀\"; v.len() as i32 }\n";
+    c.change(&f, 4, bad);
+    assert_eq!(c.diagnostics(&f).1, none);
+    assert_eq!(c.diagnostics(&f).1, ["0:38-41 mismatched types: expected `i32`, found `&str`", "2:18-19 use of moved value: `v` (moved at 2:66)"]);
+    // (the same Rust: at once, and at its new place)
+    c.change(&f, 5, &format!("\n{bad}"));
+    assert_eq!(c.diagnostics(&f).1, ["1:38-41 mismatched types: expected `i32`, found `&str`", "3:18-19 use of moved value: `v` (moved at 3:66)"]);
+    // (files next to the build's output, which the server does not know)
+    c.change(&f, 6, "export wasm fn a() -> i32 { include_str!(\"x\").len() as i32 }\n");
+    let (_, got, raw) = c.diagnostics(&f);
+    assert!(got.len() == 1 && got[0].contains("not checked: it names other files") && raw[0]["severity"] == 3, "{got:?}");
+    c.end();
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+}
+
+/// The Rust of the examples, and that made from their `@wasm fn`s, has no errors
+#[test]
+fn the_rust_of_the_examples() {
+    let mut c = Client::start();
+    for dir in ["examples", "tests"] {
+        for f in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(dir)).unwrap().map(|f| f.unwrap().path()) {
+            let Ok(src) = std::fs::read_to_string(&f) else { continue };
+            if f.extension().is_none_or(|e| e != "zsc") || !(src.contains("@wasm") || src.contains("wasm fn")) {
+                continue;
+            }
+            c.open(&f, &src);
+            let first = c.diagnostics(&f).2;
+            assert!(first.as_array().unwrap().iter().all(|d| d["severity"] == 2), "{}: {first}", f.display());
+            assert_eq!(c.diagnostics(&f).2, first, "{}", f.display());
+            c.send(json!({"method": "textDocument/didClose", "params": {"textDocument": {"uri": uri(&f)}}}));
+            c.diagnostics(&f);
+        }
+    }
+    c.end();
+}
+
+#[test]
+fn without_zustc_the_file_says_so() {
+    let f = dir("lsp-nozustc").join("a.zsc");
+    let mut c = Client::with(&["--stdio", "--zustc", "/nonexistent/zustc"], &[]);
+    c.initialize();
+    c.open(&f, "export wasm fn a() -> i32 { \"x\" }\n");
+    c.diagnostics(&f);
+    let (_, got, raw) = c.diagnostics(&f);
+    assert!(got.len() == 1 && got[0].contains("not checked") && raw[0]["severity"] == 3, "{got:?}");
+    c.end();
+}
+
+/// The server's end stops a zustc that runs, and leaves no files
+#[test]
+#[cfg(unix)]
+fn the_end_stops_zustc() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dir("lsp-end");
+    let (tmp, z, f) = (d.join("tmp"), d.join("zustc"), d.join("a.zsc"));
+    std::fs::create_dir(&tmp).unwrap();
+    std::fs::write(&z, "#!/bin/sh\necho $$ > ../../pid.tmp\nmv ../../pid.tmp ../../pid\nexec sleep 60\n").unwrap();
+    std::fs::set_permissions(&z, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut c = Client::with(&["--zustc", z.to_str().unwrap()], &[("TMPDIR", &tmp)]);
+    c.initialize();
+    c.open(&f, "export wasm fn a() -> i32 { 1 }\n");
+    let start = std::time::Instant::now();
+    while !d.join("pid").exists() {
+        assert!(start.elapsed().as_secs() < 20);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    c.end();
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    let pid = std::fs::read_to_string(d.join("pid")).unwrap();
+    assert!(!Command::new("kill").args(["-0", pid.trim()]).stderr(Stdio::null()).status().unwrap().success());
 }
 
 /// Every prefix of an example, typed at once: the last text's diagnostics come, and the server lives

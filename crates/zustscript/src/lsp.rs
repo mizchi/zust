@@ -1,6 +1,9 @@
 //! `zsc lsp`: a language server on stdin / stdout. It shows the errors and warnings of the open files as they are typed.
 //!
-//! What it promises, beyond what [`crate::analysis`] does (nothing written, nothing run, no error that is not real):
+//! The Rust of a file without other errors is checked by `zustc check` ([`crate::rustcheck`]), after zsc's own checks
+//! of all open files have been shown.
+//!
+//! What it promises, beyond what [`crate::analysis`] does (none of the file's code run, no error that is not real):
 //! - diagnostics are those of the text the editor holds: a check that a change overtook is thrown away, and any change
 //!   checks the other open files again, since they may import the changed one;
 //! - the server outlives the checker: checks run in a thread of their own, a panic there is caught and shown on the
@@ -10,8 +13,9 @@
 //! editor's. Positions are UTF-16, LSP's default.
 
 use crate::analysis::{self, Diag, Sources, Target};
-use crate::ast::{self, Pos};
-use crate::emit;
+use crate::ast::{self, Item, Pos};
+use crate::rustcheck::{self, Outcome};
+use crate::{emit, wasm};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
@@ -19,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// A check of one file that takes longer is given up. (A usual one takes about a millisecond)
 const LIMIT: Duration = Duration::from_secs(10);
@@ -28,7 +32,10 @@ const MAX_STUCK: u32 = 3;
 /// The largest message read
 const MAX_MESSAGE: usize = 64 << 20;
 
-pub fn main() -> i32 {
+/// `zustc`: the command that checks the Rust
+pub fn main(zustc: PathBuf) -> i32 {
+    // (it runs in another directory; a name alone is looked for in PATH)
+    let zustc = if zustc.components().count() > 1 { std::path::absolute(&zustc).unwrap_or(zustc) } else { zustc };
     let (tx, rx) = channel();
     let input = tx.clone();
     // (stdin blocks, so it has a thread; the server ends without waiting for it)
@@ -49,7 +56,7 @@ pub fn main() -> i32 {
             }
         }
     });
-    Server::new(tx, check, LIMIT).run(rx, &mut io::stdout().lock())
+    Server::new(tx, check, zustc, LIMIT).run(rx, &mut io::stdout().lock())
 }
 
 /// One message's body, or None at the end of the input
@@ -107,10 +114,23 @@ struct Doc {
 struct Job {
     generation: u64,
     docs: Vec<Doc>,
+    /// the URIs of all open files
+    open: Vec<String>,
     sources: Sources,
 }
 
-type Check = fn(&Doc, &Sources) -> Vec<Value>;
+/// The diagnostics zsc finds, and the Rust left to check
+type Check = fn(&Doc, &Sources) -> (Vec<Value>, Option<Rust>);
+
+struct Rust {
+    text: String,
+    pieces: Vec<wasm::Piece>,
+    /// the functions, and where they are
+    fns: Vec<(String, Pos)>,
+    /// the first of them, or of the `wasm { }` blocks, whose Rust this is
+    first: Pos,
+    names_files: bool,
+}
 
 struct Open {
     doc: Doc,
@@ -142,6 +162,7 @@ struct Server {
     stuck: u32,
     events: Sender<Ev>,
     check: Check,
+    zustc: PathBuf,
     limit: Duration,
     initialized: bool,
     shutdown: bool,
@@ -150,7 +171,7 @@ struct Server {
 }
 
 impl Server {
-    fn new(events: Sender<Ev>, check: Check, limit: Duration) -> Server {
+    fn new(events: Sender<Ev>, check: Check, zustc: PathBuf, limit: Duration) -> Server {
         Server {
             docs: HashMap::new(),
             generation: Arc::default(),
@@ -161,6 +182,7 @@ impl Server {
             stuck: 0,
             events,
             check,
+            zustc,
             limit,
             initialized: false,
             shutdown: false,
@@ -170,6 +192,21 @@ impl Server {
 
     /// Serves until `exit` or the end of the input: the process's exit code
     fn run(mut self, rx: Receiver<Ev>, out: &mut impl Write) -> i32 {
+        let code = self.serve(&rx, out);
+        // (a running zustc is stopped, and its directory removed)
+        self.changed();
+        let end = Instant::now() + Duration::from_secs(1);
+        while self.worker.as_ref().is_some_and(|w| w.until.is_some()) {
+            match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok(Ev::Done { worker }) if worker == self.workers => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        code
+    }
+
+    fn serve(&mut self, rx: &Receiver<Ev>, out: &mut impl Write) -> i32 {
         loop {
             // (what has arrived is read before a check starts: of a burst of changes, the last one is checked)
             let ev = match rx.try_recv() {
@@ -302,10 +339,10 @@ impl Server {
         }
         let waiting = docs.iter().map(|d| d.uri.clone()).collect();
         let until = Some(Instant::now() + self.limit);
-        let job = Job { generation, docs, sources };
+        let job = Job { generation, docs, open: self.docs.keys().cloned().collect(), sources };
         if self.worker.is_none() {
             self.workers += 1;
-            match spawn_worker(self.workers, self.check, self.generation.clone(), self.events.clone()) {
+            match spawn_worker(self.workers, self.check, self.zustc.clone(), self.generation.clone(), self.events.clone()) {
                 Ok(jobs) => self.worker = Some(Worker { jobs, generation, waiting: vec![], until: None }),
                 Err(e) => return eprintln!("zsc lsp: starting the checker's thread: {e}"),
             }
@@ -363,21 +400,13 @@ impl Server {
     }
 }
 
-fn spawn_worker(id: u32, check: Check, current: Arc<AtomicU64>, events: Sender<Ev>) -> io::Result<Sender<Job>> {
+fn spawn_worker(id: u32, check: Check, zustc: PathBuf, current: Arc<AtomicU64>, events: Sender<Ev>) -> io::Result<Sender<Job>> {
     let (tx, rx) = channel::<Job>();
     std::thread::Builder::new().name("check".into()).stack_size(analysis::STACK).spawn(move || {
+        // each file's last Rust and zustc's answer: most edits are outside of it
+        let mut answers: HashMap<String, Answer> = HashMap::new();
         for job in rx {
-            for d in &job.docs {
-                // (a change has made the rest of this job stale)
-                if current.load(Ordering::Relaxed) != job.generation {
-                    break;
-                }
-                let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(d, &job.sources))).ok();
-                if events.send(Ev::Checked { worker: id, generation: job.generation, uri: d.uri.clone(), found }).is_err() {
-                    return;
-                }
-            }
-            if events.send(Ev::Done { worker: id }).is_err() {
+            if run_job(&job, id, check, &zustc, &current, &events, &mut answers).and_then(|()| events.send(Ev::Done { worker: id }).ok()).is_none() {
                 return;
             }
         }
@@ -385,8 +414,69 @@ fn spawn_worker(id: u32, check: Check, current: Arc<AtomicU64>, events: Sender<E
     Ok(tx)
 }
 
+struct Answer {
+    rust: String,
+    /// when zustc was built: a new one answers anew
+    zustc: Option<SystemTime>,
+    outcome: Outcome,
+}
+
+/// None: the server has ended
+fn run_job(job: &Job, id: u32, check: Check, zustc: &Path, current: &AtomicU64, events: &Sender<Ev>, answers: &mut HashMap<String, Answer>) -> Option<()> {
+    // (a change makes the rest of this job stale)
+    let stale = || current.load(Ordering::Relaxed) != job.generation;
+    let send = |d: &Doc, found: Option<Vec<Value>>| events.send(Ev::Checked { worker: id, generation: job.generation, uri: d.uri.clone(), found }).ok();
+    let built = std::fs::metadata(zustc).and_then(|m| m.modified()).ok();
+    answers.retain(|u, _| job.open.contains(u));
+    let mut left = vec![];
+    for d in &job.docs {
+        if stale() {
+            return Some(());
+        }
+        let Ok((mut found, rust)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(d, &job.sources))) else {
+            send(d, None)?;
+            continue;
+        };
+        let known = rust.as_ref().and_then(|r| answers.get(&d.uri).filter(|a| a.rust == r.text && a.zustc == built));
+        match (rust, known.map(|a| a.outcome.clone())) {
+            (Some(r), Some(o)) => found.extend(rust_diagnostics(d, &r, &o)),
+            (Some(r), None) if r.names_files => found.extend(rust_diagnostics(d, &r, &Outcome::Failed("it names other files, which are looked for where the build writes it".into()))),
+            (Some(r), None) => left.push((d, r, found.clone())),
+            (None, _) => {}
+        }
+        send(d, Some(found))?;
+    }
+    for (d, r, mut found) in left {
+        let outcome = rustcheck::run(zustc, &r.text, &stale);
+        if outcome == Outcome::Canceled {
+            return Some(());
+        }
+        found.extend(rust_diagnostics(d, &r, &outcome));
+        send(d, Some(found))?;
+        if let Outcome::Checked(_) = outcome {
+            answers.insert(d.uri.clone(), Answer { rust: r.text, zustc: built, outcome });
+        }
+    }
+    Some(())
+}
+
+fn rust_diagnostics(d: &Doc, r: &Rust, o: &Outcome) -> Vec<Value> {
+    let text = Lines::new(&d.text);
+    match o {
+        Outcome::Checked(errs) => {
+            // (an instance's name is its function's, `$` and its types)
+            let fn_pos = |js: &str| r.fns.iter().filter(|(n, _)| js.strip_prefix(n.as_str()).is_some_and(|t| t.is_empty() || t.starts_with('$'))).max_by_key(|f| f.0.len()).map(|f| f.1);
+            let place = |(pos, m): &Diag| diagnostic(text.range(if *pos == Pos::default() { r.first } else { *pos }), 1, m);
+            rustcheck::place_errors(errs, &r.pieces, &fn_pos).iter().map(place).collect()
+        }
+        // (not the file's error: a note)
+        Outcome::Failed(why) => vec![diagnostic(text.range(r.first), 3, &format!("the Rust of this file is not checked: {why}"))],
+        Outcome::Canceled => vec![],
+    }
+}
+
 /// The diagnostics of a file, as LSP writes them
-fn check(d: &Doc, sources: &Sources) -> Vec<Value> {
+fn check(d: &Doc, sources: &Sources) -> (Vec<Value>, Option<Rust>) {
     let a = analysis::analyze(&d.text, &d.path, sources, Target::default());
     let text = Lines::new(&d.text);
     let here = |severity: u32, (pos, m): &Diag| diagnostic(text.range(*pos), severity, m);
@@ -402,15 +492,44 @@ fn check(d: &Doc, sources: &Sources) -> Vec<Value> {
         v["relatedInformation"] = json!([{"location": {"uri": path_uri(&sources.key(Path::new(file))), "range": Lines::new(src).range(e.pos)}, "message": e.msg}]);
         out.push(v);
     }
-    if a.ok() {
-        let (mut items, mut info) = (a.items, a.info);
-        ast::desugar_methods(&mut items, &mut info);
-        let opts = emit::Options { jsx_runtime: "react/jsx-runtime", shared_runtime: true, all_js: false, no_simd: false };
-        if let Err(errors) = emit::module(&items, &info, &opts) {
+    if !a.ok() {
+        return (out, None);
+    }
+    let (mut items, mut info) = (a.items, a.info);
+    ast::desugar_methods(&mut items, &mut info);
+    let opts = emit::Options { jsx_runtime: "react/jsx-runtime", shared_runtime: true, all_js: false, no_simd: false };
+    match emit::module(&items, &info, &opts) {
+        Ok(m) => {
+            let rust = wasm::generate(&items, m.lowered, &m.raw, "x.wasm").map(|w| rust_of(&items, w));
+            (out, rust)
+        }
+        Err(errors) => {
             out.extend(errors.iter().map(|e| here(1, e)));
+            (out, None)
         }
     }
-    out
+}
+
+fn rust_of(items: &[Item], w: wasm::Wasm) -> Rust {
+    let mut fns = vec![];
+    let mut first = None;
+    let mut names_files = false;
+    for it in items {
+        match it {
+            Item::Fn { name, pos, wasm, simd, .. } => {
+                fns.push((name.clone(), *pos));
+                if *wasm || *simd {
+                    first = first.or(Some(*pos));
+                }
+            }
+            Item::WasmFn { text, pos: at, .. } | Item::WasmRaw(text, at) => {
+                first = first.or(Some(*at));
+                names_files |= rustcheck::names_files(text);
+            }
+            _ => {}
+        }
+    }
+    Rust { text: w.rust, pieces: w.pieces, fns, first: first.unwrap_or_default(), names_files }
 }
 
 fn diagnostic(range: Value, severity: u32, m: &str) -> Value {
@@ -566,7 +685,7 @@ mod tests {
     }
 
     fn check_text(p: &Path, text: &str) -> Vec<Value> {
-        check(&Doc { uri: String::new(), path: p.to_path_buf(), text: text.into() }, &Sources::default())
+        check(&Doc { uri: String::new(), path: p.to_path_buf(), text: text.into() }, &Sources::default()).0
     }
 
     /// The editor shows what the compiler prints
@@ -637,7 +756,7 @@ mod tests {
         let (out, mut w) = (Out::default(), Out::default());
         w.0 = out.0.clone();
         let text = move || String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
-        let server = Server::new(tx.clone(), check, Duration::from_millis(200));
+        let server = Server::new(tx.clone(), check, PathBuf::from("no-zustc"), Duration::from_millis(200));
         let t = std::thread::spawn(move || server.run(rx, &mut w));
         tx.send(Ev::Message(json!({"id": 1, "method": "initialize", "params": {}}))).unwrap();
         let wait = |s: &str| {
@@ -654,14 +773,15 @@ mod tests {
         (code, text())
     }
 
-    fn fake(d: &Doc, _: &Sources) -> Vec<Value> {
-        match &*d.text {
+    fn fake(d: &Doc, _: &Sources) -> (Vec<Value>, Option<Rust>) {
+        let found = match &*d.text {
             "hang" => loop {
                 std::thread::sleep(Duration::from_secs(1));
             },
             "panic" => panic!("a test's panic"),
             t => vec![json!({"message": format!("saw {t}")})],
-        }
+        };
+        (found, None)
     }
 
     #[test]
@@ -711,9 +831,9 @@ mod tests {
 
     #[test]
     fn a_check_that_a_change_overtook_is_dropped() {
-        fn slow(d: &Doc, _: &Sources) -> Vec<Value> {
+        fn slow(d: &Doc, _: &Sources) -> (Vec<Value>, Option<Rust>) {
             std::thread::sleep(Duration::from_millis(if d.text.starts_with("old") { 100 } else { 0 }));
-            vec![json!({"message": format!("saw {}", d.text)})]
+            (vec![json!({"message": format!("saw {}", d.text)})], None)
         }
         let (_, out) = serve(slow, |tx, wait| {
             tx.send(open("file:///a", "old")).unwrap();

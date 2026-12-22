@@ -1,0 +1,2 @@
+// expect: `()` is for results only
+wasm fn f(v: ()) -> i32 { 0 }

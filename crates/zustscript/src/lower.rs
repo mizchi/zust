@@ -343,7 +343,7 @@ pub fn rust_module(items: &[Item], info: &Info) -> Result<String, Vec<(Pos, Stri
                 }
                 rust.push_str(text);
             }
-            Item::WasmRaw(text) => rust.push_str(text),
+            Item::WasmRaw(text, _) => rust.push_str(text),
             _ => continue,
         }
         rust.push_str("\n\n");
@@ -464,7 +464,7 @@ impl Lower<'_> {
                                 // (the glue passes arrays as slices and takes an owned result: an instance whose
                                 // inferred signature differs gets an adapter)
                                 let (text, entry) = self.adapter(rs, text, &args, &ret)?;
-                                out.push(WFn { js: inst_name(&name, &targs), rs: entry, args: wargs, ret: wret, text, public: *public })
+                                out.push(WFn { js: inst_name(&name, &targs), rs: entry, args: wargs, ret: wret, text, public: *public, at: None })
                             }
                             Err(e) => errors.push(e),
                         }

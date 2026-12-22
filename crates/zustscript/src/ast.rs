@@ -323,10 +323,10 @@ pub enum Item {
     /// (`origin`: the .zsc file that declares it, when it came from another module: one declaration reached through
     /// two imports is the same type)
     ExternType { name: String, module: Option<String>, params: Vec<String>, ts: String, members: Vec<Member>, pos: Pos, origin: Option<std::path::PathBuf> },
-    /// `wasm fn` (the text is the whole Rust function, handed to zustc)
-    WasmFn { name: String, public: bool, args: Vec<(String, WTy)>, ret: WTy, text: String, pos: Pos },
-    /// `wasm { .. }`: Rust items for the wasm side only (helpers, structs)
-    WasmRaw(String),
+    /// `wasm fn` (the text is the whole Rust function, handed to zustc; it starts at `at`)
+    WasmFn { name: String, public: bool, args: Vec<(String, WTy)>, ret: WTy, text: String, pos: Pos, at: Pos },
+    /// `wasm { .. }`: Rust items for the wasm side only (helpers, structs), and where the text starts
+    WasmRaw(String, Pos),
 }
 
 /// The prelude's types, which a file uses without declaring them: `enum Option<T> { None, Some(T) }` and

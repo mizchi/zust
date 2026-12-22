@@ -22,7 +22,9 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
   - ブラウザでは通常の関数を JS で実行する。`@wasm` は Rust バックエンドを必要とするため、対象の宣言位置でエラーになる。
 - エディタ: `zsc lsp`(標準入出力の LSP サーバー)。開いている `.zsc` のエラーと警告を、入力のたびに表示する
   - 未保存の内容で検査する。import 先を編集すると、それを使うファイルの診断も更新する
-  - ファイルを書かず、`zustc` も実行しない。`wasm fn` の中の Rust はまだ検査しない。hover と定義へ移動もまだない
+  - `wasm fn` の中の Rust は `zustc check` で検査し、`.zsc` の位置に表示する(zsc 自身のエラーがない時だけ)。`zustc` は `--zustc PATH`、環境変数 `ZUSTC`、zust の `target/release/zustc`、PATH の順に探す
+  - コンパイル結果は書かず、`.zsc` のコードも実行しない。`zustc` に渡す Rust は一時ディレクトリに置き、終わったら消す
+  - `include_str!` や `mod x;` で他のファイルを読む Rust は検査せず、その旨を表示する。hover と定義へ移動はまだない
   - Neovim の例: `vim.lsp.config("zsc", { cmd = { "zsc", "lsp" }, filetypes = { "zustscript" } })` と `vim.lsp.enable("zsc")`(`vim.filetype.add({ extension = { zsc = "zustscript" } })` も要る)
 - テスト: `cargo test --release`
   - **Node 26** を使う(PATH 上の `node`。計測も Node 26.13.1。relaxed SIMD はフラグなしで動く)

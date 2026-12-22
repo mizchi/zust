@@ -673,8 +673,9 @@ impl Parser {
             }
             "wasm" => {
                 if self.is("{")? {
+                    let brace = self.peek()?.pos;
                     let text = self.raw_braces()?;
-                    return Ok(Item::WasmRaw(text[1..text.len() - 1].to_string()));
+                    return Ok(Item::WasmRaw(text[1..text.len() - 1].to_string(), Pos { line: brace.line, col: brace.col + 1 }));
                 }
                 // the Rust text starts at `fn`
                 let fstart = self.peek()?.start;
@@ -688,14 +689,34 @@ impl Parser {
                 while !self.is(")")? {
                     let (a, _) = self.ident()?;
                     self.expect(":")?;
-                    args.push((a, self.wty(&[",", ")"])?));
+                    let tpos = self.peek()?.pos;
+                    let t = self.wty(&[",", ")"])?;
+                    let result_only = match t {
+                        WTy::Unit => Some("`()` is"),
+                        WTy::String => Some("a `String` is (take a `&str`)"),
+                        WTy::Vec(_) => Some("a `Vec<T>` is (take a `&[T]`)"),
+                        _ => None,
+                    };
+                    if let Some(what) = result_only {
+                        return Err((tpos, format!("an argument of a `wasm fn` cannot be this: {what} for results only")));
+                    }
+                    args.push((a, t));
                     self.eat(",")?;
                 }
                 self.expect(")")?;
-                let ret = if self.eat("->")? { self.wty(&["{"])? } else { WTy::Unit };
+                let ret = if self.eat("->")? {
+                    let rpos = self.peek()?.pos;
+                    let t = self.wty(&["{"])?;
+                    if matches!(t, WTy::Slice(_) | WTy::Str | WTy::Callback(..)) {
+                        return Err((rpos, "a `wasm fn` cannot return this: slices, `&str` and callbacks are for arguments only (return a `Vec<T>` or a `String`)".into()));
+                    }
+                    t
+                } else {
+                    WTy::Unit
+                };
                 let body = self.raw_braces()?;
                 let head: String = self.src[fstart..self.i - body.chars().count()].iter().collect();
-                Ok(Item::WasmFn { name, public, args, ret, text: format!("{head}{body}"), pos })
+                Ok(Item::WasmFn { name, public, args, ret, text: format!("{head}{body}"), pos, at: fpos })
             }
             _ => Err((pos, format!("expected an item (`type`, `enum`, `fn`, `extern`, `wasm`), found `{kw}`"))),
         }
@@ -1642,7 +1663,7 @@ fn declared(it: &Item) -> Vec<String> {
         Item::Fn { name, .. } => vec![name.rsplit('$').next().unwrap().to_string()],
         Item::Enum { name, variants, .. } => std::iter::once(name).chain(variants.iter().map(|v| &v.0)).cloned().collect(),
         Item::ImportType { names, .. } => names.iter().map(|n| n.0.clone()).collect(),
-        Item::WasmRaw(_) => vec![],
+        Item::WasmRaw(..) => vec![],
     }
 }
 
