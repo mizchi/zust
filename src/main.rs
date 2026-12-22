@@ -160,6 +160,9 @@ fn main() {
             std::process::exit(2);
         }
     }
+    // (one call of one session, whatever the mode: what it holds at the end is left to the exit. Freed on a thread
+    // beside the exit, how much of it was freed, and so the instructions a run counts, changed from run to run)
+    o.exits_after = true;
     // (`zustc check --workspace ws`: each crate checked in dependency order, as `zago check` does (Session::check_workspace),
     // its errors as `error: file:line:col: message`, the file as the workspace file writes its root. A crate's errors do
     // not stop the check of the crates that use it)
@@ -287,6 +290,7 @@ fn main() {
             if let Some(m) = s.last_map.as_ref().filter(|m| !m.volatile && !no_cache) {
                 stamp::save(&sp, &key, &m.inputs, &m.probes, &output);
             }
+            s.finish();
         }
         Err(e) => die(format!("{}: {e}", input.display())),
     }
