@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797957136674,
+  "lastUpdate": 1797958842842,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -249470,6 +249470,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 35.769,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e9df46f69c848d4c66ffeb620175348603a7c9a0",
+          "message": "Keep an array impl of one element type off another element type's inherent call (#2419)\n\n* Keep an array impl of one element type off another element type's inherent call\n\nA program's `unsafe impl<const N: usize> WriteBuf for [u8; N] { fn as_mut_ptr(..) }`\n(zstd-safe) was taken for every array's `as_mut_ptr`: prim_method returned the\nimpl of the name even when its self type did not fit the receiver, so a\n`[u64; 19]` in the prelude's runtime init (and `__exr_md_btime`'s statx\nbuffer, the `[i32; 2]` of its pipe fds) was passed where `&mut [u8; N]` was\nexpected, and the whole program failed to build.\n\nWhen every impl of the name is for an array or slice type that the receiver\ndoes not fit, and the name is a method arrays or slices have themselves, the\nlookup now finds none, so the call reaches the slice's inherent method as\nrustc's probe does. An element type that is the literals' default (i32, f64)\nkeeps the impl there, which is how type inference makes `[0; 4].as_mut_ptr()`\nand `[1, 2, 3].m()` take the one impl that fits; the lowering, which sees the\nfinal types, then keeps such an impl off an `[i32; 2]` that is one.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n* Look for a misfitting array impl among the program's own impls only\n\nThe prelude's impls for slices and arrays (`__SliceExt<T> for [T]` and the\nlike) are for the types they fit, so the check of #2419's lookup need not run\nstd_inherent and match_ty on every call of theirs: the program's own impls\ncome first in the condition. KPI \"patterns check\" was +0.95% over its ceiling\nwith the check on every call; with this, a local measurement of the patterns\nmix is within allocator noise of main's (218.57M vs 218.49M instructions).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-22T16:43:22Z",
+          "tree_id": "db665ef6c96da4439340df0b84e0c0f7ba2d1b91",
+          "url": "https://github.com/mizchi/zust/commit/e9df46f69c848d4c66ffeb620175348603a7c9a0"
+        },
+        "date": 1797958840416,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 104.324,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.825,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 14.821,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 13.243,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 42.34,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.359,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.5,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.542,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 967.345,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 785.912,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 367.418,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.728,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 48.99,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 58.54,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 81.312,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.703,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2014.969,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.542,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 578.08,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3873.371,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 52.561,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 92.275,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 40.065,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 50.479,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.857,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 145.617,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 35.815,
             "unit": "ms"
           }
         ]
