@@ -105,8 +105,8 @@ enum Ev {
     NotJson,
     End,
     /// The worker's diagnostics of one file (None: the check panicked)
-    /// (`index`: with the first ones of a text)
-    Checked { worker: u32, generation: u64, uri: String, found: Option<Vec<Value>>, index: Option<Arc<Index>> },
+    /// (`names`: with the first ones of a text)
+    Checked { worker: u32, generation: u64, uri: String, found: Option<Vec<Value>>, names: Option<Arc<Names>> },
     /// The worker is done with a job
     Done { worker: u32 },
     /// The names for the question `serial` (null: the search for them panicked)
@@ -124,8 +124,8 @@ struct Doc {
 struct Job {
     generation: u64,
     docs: Vec<Doc>,
-    /// the URIs of all open files
-    open: Vec<String>,
+    /// all open files, as in `sources`
+    open: Vec<(String, PathBuf)>,
     sources: Sources,
 }
 
@@ -167,13 +167,21 @@ struct Rust {
     names_files: bool,
 }
 
+/// The names of a text
+#[derive(Default)]
+struct Names {
+    index: Index,
+    /// The open files' URIs, by [`Sources::key`]
+    uris: Arc<HashMap<PathBuf, String>>,
+}
+
 struct Open {
     doc: Doc,
     version: Value,
     /// The generation in which its check did not end: not checked again until something changes
     stuck: Option<u64>,
     /// The names of the text, and the generation they were found in
-    index: Option<(u64, Arc<Index>)>,
+    names: Option<(u64, Arc<Names>)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -297,7 +305,7 @@ impl Server {
                 Ok(Ev::Message(m)) if m["method"] == "exit" => return if self.shutdown { 0 } else { 1 },
                 Ok(Ev::Message(m)) => self.message(m, &mut replies),
                 Ok(Ev::NotJson) => replies.push(error(Value::Null, -32700, "the message is not JSON")),
-                Ok(Ev::Checked { worker, generation, uri, found, index }) => self.checked(worker, generation, uri, found, index, &mut replies),
+                Ok(Ev::Checked { worker, generation, uri, found, names }) => self.checked(worker, generation, uri, found, names, &mut replies),
                 Ok(Ev::Done { worker }) => {
                     if let Some(w) = self.worker.as_mut().filter(|_| worker == self.workers) {
                         w.checking = false;
@@ -418,7 +426,7 @@ impl Server {
         self.asks = asks;
         out.extend(old.into_iter().map(|a| error(a.id, -32801, "the text has changed")));
         let doc = Doc { uri: uri.to_string(), path: uri_path(uri), text: text.into() };
-        self.docs.insert(uri.to_string(), Open { doc, version, stuck: None, index: None });
+        self.docs.insert(uri.to_string(), Open { doc, version, stuck: None, names: None });
         self.last = uri.to_string();
         self.changed();
     }
@@ -439,9 +447,9 @@ impl Server {
                 continue;
             }
             let doc = self.docs.get(&a.uri);
-            match doc.and_then(|o| o.index.as_ref().filter(|i| i.0 == now)) {
-                Some((_, index)) => {
-                    let result = doc.map_or(Value::Null, |o| self.about(o, index, &a));
+            match doc.and_then(|o| o.names.as_ref().filter(|i| i.0 == now)) {
+                Some((_, names)) => {
+                    let result = doc.map_or(Value::Null, |o| self.about(o, names, &a));
                     out.push(json!({"jsonrpc": "2.0", "id": a.id, "result": result}));
                 }
                 None if doc.is_none_or(|o| o.stuck == Some(now)) || idle => out.push(json!({"jsonrpc": "2.0", "id": a.id, "result": null})),
@@ -450,9 +458,9 @@ impl Server {
         }
     }
 
-    fn about(&self, o: &Open, index: &Index, a: &Ask) -> Value {
+    fn about(&self, o: &Open, known: &Names, a: &Ask) -> Value {
         let text = Lines::new(&o.doc.text);
-        let (from, to, names) = names_at(&text, index, a.at);
+        let (from, to, names) = names_at(&text, &known.index, a.at);
         if names.is_empty() {
             return Value::Null;
         }
@@ -463,7 +471,7 @@ impl Server {
                     Some(Def::Here(p)) => json!({"uri": a.uri, "range": text.range(*p)}),
                     Some(Def::There(path, src, p)) => {
                         // (an open file by the name the editor gave it)
-                        let uri = self.docs.values().find(|d| Sources::default().key(&d.doc.path) == *path).map_or_else(|| path_uri(path), |d| d.doc.uri.clone());
+                        let uri = known.uris.get(path).cloned().unwrap_or_else(|| path_uri(path));
                         json!({"uri": uri, "range": Lines::new(src).range(*p)})
                     }
                     None => continue,
@@ -507,10 +515,17 @@ impl Server {
         }
     }
 
+    /// The open files, the last changed one last: of two names of one file, that one counts
+    fn open_docs(&self) -> Vec<&Open> {
+        let mut docs: Vec<&Open> = self.docs.values().collect();
+        docs.sort_by_key(|o| (o.doc.uri == self.last, &o.doc.uri));
+        docs
+    }
+
     /// The texts of the open files
     fn sources(&self) -> Sources {
         let mut sources = Sources::default();
-        for o in self.docs.values() {
+        for o in self.open_docs() {
             sources.open(&o.doc.path, o.doc.text.clone());
         }
         sources
@@ -552,7 +567,7 @@ impl Server {
         }
         docs.sort_by(|a, b| (a.uri != self.last, &a.uri).cmp(&(b.uri != self.last, &b.uri)));
         let waiting = docs.iter().map(|d| d.uri.clone()).collect();
-        let job = Job { generation, docs, open: self.docs.keys().cloned().collect(), sources: self.sources() };
+        let job = Job { generation, docs, open: self.open_docs().iter().map(|o| (o.doc.uri.clone(), o.doc.path.clone())).collect(), sources: self.sources() };
         let had = self.worker.is_some();
         if !self.give(Task::Check(job)) {
             // (a worker that has ended: the next one gets it)
@@ -562,7 +577,7 @@ impl Server {
         }
     }
 
-    fn checked(&mut self, worker: u32, generation: u64, uri: String, found: Option<Vec<Value>>, index: Option<Arc<Index>>, out: &mut Vec<Value>) {
+    fn checked(&mut self, worker: u32, generation: u64, uri: String, found: Option<Vec<Value>>, names: Option<Arc<Names>>, out: &mut Vec<Value>) {
         if worker != self.workers {
             return;
         }
@@ -576,8 +591,8 @@ impl Server {
         }
         if let Some(o) = self.docs.get_mut(&uri) {
             // (a check that panicked knows no names)
-            if index.is_some() || found.is_none() {
-                o.index = Some((generation, index.unwrap_or_default()));
+            if names.is_some() || found.is_none() {
+                o.names = Some((generation, names.unwrap_or_default()));
             }
             let found = found.unwrap_or_else(|| vec![server_warning("zsc failed on this file (an internal error, not one of the file's): its errors are not shown. Please report it")]);
             out.push(publish(&uri, &o.version, found));
@@ -642,8 +657,8 @@ fn spawn_worker(id: u32, engine: Engine, zustc: PathBuf, current: Arc<AtomicU64>
 
 struct Answer {
     rust: String,
-    /// when zustc was built: a new one answers anew
-    zustc: Option<SystemTime>,
+    /// which zustc, and when it was built: a new one answers anew
+    zustc: (PathBuf, SystemTime),
     outcome: Outcome,
 }
 
@@ -655,9 +670,13 @@ fn run_job(job: &Job, id: u32, check: fn(&Doc, &Sources) -> Found, zustc: &Path,
         questions();
         current.load(Ordering::Relaxed) != job.generation
     };
-    let send = |d: &Doc, found: Option<Vec<Value>>, index: Option<Arc<Index>>| events.send(Ev::Checked { worker: id, generation: job.generation, uri: d.uri.clone(), found, index }).ok();
-    let built = std::fs::metadata(zustc).and_then(|m| m.modified()).ok();
-    answers.retain(|u, _| job.open.contains(u));
+    let send = |d: &Doc, found: Option<Vec<Value>>, names: Option<Arc<Names>>| events.send(Ev::Checked { worker: id, generation: job.generation, uri: d.uri.clone(), found, names }).ok();
+    // (what is known runs; without it, or its date, no answer is kept)
+    let found = rustcheck::find(zustc);
+    let zustc = found.as_deref().unwrap_or(zustc);
+    let built = found.as_ref().and_then(|p| Some((p.clone(), std::fs::metadata(p).and_then(|m| m.modified()).ok()?)));
+    answers.retain(|u, _| job.open.iter().any(|o| o.0 == *u));
+    let uris: Arc<HashMap<PathBuf, String>> = Arc::new(job.open.iter().map(|(u, p)| (job.sources.key(p), u.clone())).collect());
     let mut left = vec![];
     for d in &job.docs {
         if stale() {
@@ -667,14 +686,14 @@ fn run_job(job: &Job, id: u32, check: fn(&Doc, &Sources) -> Found, zustc: &Path,
             send(d, None, None)?;
             continue;
         };
-        let known = rust.as_ref().and_then(|r| answers.get(&d.uri).filter(|a| a.rust == r.text && a.zustc == built));
+        let known = rust.as_ref().and_then(|r| answers.get(&d.uri).filter(|a| a.rust == r.text && Some(&a.zustc) == built.as_ref()));
         match (rust, known.map(|a| a.outcome.clone())) {
             (Some(r), Some(o)) => found.extend(rust_diagnostics(d, &r, &o)),
             (Some(r), None) if r.names_files => found.extend(rust_diagnostics(d, &r, &Outcome::Failed("it names other files, which are looked for where the build writes it".into()))),
             (Some(r), None) => left.push((d, r, found.clone())),
             (None, _) => {}
         }
-        send(d, Some(found), Some(Arc::new(index)))?;
+        send(d, Some(found), Some(Arc::new(Names { index, uris: uris.clone() })))?;
     }
     for (d, r, mut found) in left {
         let outcome = rustcheck::run(zustc, &r.text, &stale);
@@ -683,8 +702,8 @@ fn run_job(job: &Job, id: u32, check: fn(&Doc, &Sources) -> Found, zustc: &Path,
         }
         found.extend(rust_diagnostics(d, &r, &outcome));
         send(d, Some(found), None)?;
-        if let Outcome::Checked(_) = outcome {
-            answers.insert(d.uri.clone(), Answer { rust: r.text, zustc: built, outcome });
+        if let (Outcome::Checked(_), Some(zustc)) = (&outcome, built.clone()) {
+            answers.insert(d.uri.clone(), Answer { rust: r.text, zustc, outcome });
         }
     }
     Some(())

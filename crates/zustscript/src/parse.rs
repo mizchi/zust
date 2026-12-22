@@ -484,6 +484,11 @@ impl Parser {
                 if self.skip_ws().is_err() {
                     self.in_raw = false;
                 }
+            } else if self.at(0) == '/' && self.at(1) == '/' {
+                // (a `/*` in it opens nothing)
+                while self.i < self.src.len() && self.at(0) != '\n' {
+                    self.bump();
+                }
             } else {
                 self.bump();
             }

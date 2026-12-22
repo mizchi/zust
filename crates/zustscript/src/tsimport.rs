@@ -428,6 +428,9 @@ impl TsFile {
         let mut uses = vec![];
         // (an interface, or `type X = { .. }` that is only the object: a record)
         let k = d.body;
+        if d.interface && self.toks[k].t != T::P('{') {
+            return Err(self.err(d.pos, format!("`{name}` has no `{{ .. }}`")));
+        }
         let object = d.interface || (self.toks[k].t == T::P('{') && !matches!(self.toks[self.close(k)? + 1].t, T::P('|')));
         if object {
             let (members, close) = self.object(if d.interface { k } else { k }, name, &mut uses)?;

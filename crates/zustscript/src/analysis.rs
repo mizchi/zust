@@ -13,9 +13,9 @@ use crate::parse::{Parser, Segment};
 use crate::symbols;
 use crate::tsimport::TsError;
 use std::collections::{HashMap, HashSet};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The stack the front end and the emitters need for the deepest source the parser accepts: run them in a thread
 /// of this size (the memory is only reserved)
@@ -27,14 +27,17 @@ const MAX_FILE: u64 = 16 << 20;
 /// Where the text of an imported file comes from: the unsaved text an editor holds, else the disk
 #[derive(Default, Clone)]
 pub struct Sources {
-    open: HashMap<PathBuf, Arc<str>>,
+    given: Vec<(PathBuf, Arc<str>)>,
+    /// `given` by [`Sources::key`]: made when first read, as the disk it asks may be slow
+    open: OnceLock<HashMap<PathBuf, Arc<str>>>,
 }
 
 impl Sources {
     /// The text of `path` from here on, whatever the disk holds (`path` may not exist there yet)
     #[allow(dead_code)]
     pub fn open(&mut self, path: &Path, text: Arc<str>) {
-        self.open.insert(self.key(path), text);
+        self.given.push((path.to_path_buf(), text));
+        self.open = OnceLock::new();
     }
 
     /// One name per file: its canonical path (of the directory it would be in, for one not on the disk)
@@ -51,17 +54,20 @@ impl Sources {
 
     /// (a device or a pipe is refused: reading one may never end)
     pub fn read(&self, path: &Path) -> io::Result<String> {
-        if let Some(t) = self.open.get(&self.key(path)) {
+        if let Some(t) = self.open.get_or_init(|| self.given.iter().map(|(p, t)| (self.key(p), t.clone())).collect()).get(&self.key(path)) {
             return Ok(t.to_string());
         }
-        let md = std::fs::metadata(path)?;
-        if !md.is_file() {
-            return Err(io::Error::other("not a regular file"));
-        }
-        if md.len() > MAX_FILE {
+        // (before it is opened, as opening a pipe may not end; and the opened one, which may be another by then)
+        let regular = |m: std::fs::Metadata| if m.is_file() { Ok(()) } else { Err(io::Error::other("not a regular file")) };
+        regular(std::fs::metadata(path)?)?;
+        let f = std::fs::File::open(path)?;
+        regular(f.metadata()?)?;
+        let mut b = vec![];
+        f.take(MAX_FILE + 1).read_to_end(&mut b)?;
+        if b.len() as u64 > MAX_FILE {
             return Err(io::Error::other(format!("larger than {} MB", MAX_FILE >> 20)));
         }
-        std::fs::read_to_string(path)
+        String::from_utf8(b).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8"))
     }
 }
 
@@ -271,6 +277,49 @@ mod tests {
         s.open(Path::new("/nonexistent/lib.zsc"), "export fn area(r: f64) -> f64 { \"x\" }".into());
         let got = with_sources(src, &s);
         assert!(got.len() == 1 && got[0].contains("lib.zsc: type mismatch"), "{got:?}");
+    }
+
+    #[test]
+    fn a_failed_import_may_have_brought_a_patterns_record() {
+        let lib = "type Hidden = { x: i32 }\nexport fn make() -> Option<Hidden> { None }\n";
+        let src = "import { make } from \"./lib.zsc\";\nfn f() -> i32 { match None { Some(Hidden { .. }) => 1, None => 0 } }\n";
+        let mut s = Sources::default();
+        s.open(Path::new("/nonexistent/lib.zsc"), lib.into());
+        assert_eq!(with_sources(src, &s), Vec::<String>::new());
+        let got = messages(src);
+        assert!(got.len() == 1 && got[0].contains("lib.zsc"), "{got:?}");
+        assert!(messages(src.split_once('\n').unwrap().1).contains(&"1: `Hidden` is not a record type".to_string()));
+    }
+
+    #[test]
+    fn a_line_comment_opens_no_block_comment() {
+        let got = messages("fn bad() -> i32 { let }\n// /*\nfn good() -> i32 { \"x\" }\n");
+        assert!(got.len() == 2 && got[1].starts_with("3: type mismatch"), "{got:?}");
+    }
+
+    /// A .ts file being typed: every prefix of the ones the tests have
+    #[test]
+    fn an_unfinished_ts_file_does_not_panic() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ts");
+        let mut files: Vec<String> = std::fs::read_dir(dir).unwrap().map(|p| std::fs::read_to_string(p.unwrap().path()).unwrap()).collect();
+        files.push("export interface A { x: number }\nexport interface A<T> extends B<T> { readonly x: T[] }".into());
+        for text in files {
+            let w: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+            let mut names: Vec<&str> = w.windows(2).filter(|w| w[0] == "interface" || w[0] == "type").map(|w| w[1]).collect();
+            names.sort();
+            names.dedup();
+            for (i, _) in text.char_indices() {
+                for n in names.iter().filter(|n| text[..i].contains(**n)) {
+                    let mut s = Sources::default();
+                    s.open(Path::new("/nonexistent/m.ts"), text[..i].into());
+                    with_sources(&format!("import type {{ {n} }} from \"./m.ts\";\n"), &s);
+                }
+            }
+        }
+        let mut s = Sources::default();
+        s.open(Path::new("/nonexistent/m.ts"), "export interface A".into());
+        let got = with_sources("import type { A } from \"./m.ts\";\n", &s);
+        assert!(got.len() == 1 && got[0].contains("`A` has no `{ .. }`"), "{got:?}");
     }
 
     #[test]

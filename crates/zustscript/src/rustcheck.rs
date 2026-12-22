@@ -105,8 +105,9 @@ pub fn run(zustc: &Path, rust: &str, cancel: &dyn Fn() -> bool) -> Outcome {
 /// Rust, which only its command line knows: such a file is not checked, rather than told that `x` is missing
 pub fn names_files(rust: &str) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_';
+    let code = code(rust);
     let mut prev = "";
-    let mut rest = rust;
+    let mut rest = code.as_str();
     while let Some(i) = rest.find(word) {
         let s = &rest[i..];
         let (w, after) = s.split_at(s.find(|c| !word(c)).unwrap_or(s.len()));
@@ -117,6 +118,91 @@ pub fn names_files(rust: &str) -> bool {
         (prev, rest) = (w, after);
     }
     false
+}
+
+/// The Rust with each comment as a space and each string empty
+fn code(rust: &str) -> String {
+    let c: Vec<char> = rust.chars().collect();
+    let at = |i: usize| c.get(i).copied().unwrap_or('\0');
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::new();
+    let mut i = 0;
+    while i < c.len() {
+        if word(c[i]) {
+            let from = i;
+            while word(at(i)) {
+                i += 1;
+            }
+            let w: String = c[from..i].iter().collect();
+            let hashes = c[i..].iter().take_while(|c| **c == '#').count();
+            if matches!(w.as_str(), "r" | "br" | "cr") && at(i + hashes) == '"' {
+                i += hashes + 1;
+                while i < c.len() && !(c[i] == '"' && (1..=hashes).all(|k| at(i + k) == '#')) {
+                    i += 1;
+                }
+                i += hashes + 1;
+                out.push_str("\"\"");
+            } else {
+                out.push_str(&w);
+            }
+        } else if c[i] == '"' {
+            i += 1;
+            while i < c.len() && c[i] != '"' {
+                i += if c[i] == '\\' { 2 } else { 1 };
+            }
+            i += 1;
+            out.push_str("\"\"");
+        } else if c[i] == '\'' && (at(i + 1) == '\\' || at(i + 2) == '\'') {
+            // (a character, not a lifetime: it may be a quote)
+            i += if at(i + 1) == '\\' { 3 } else { 2 };
+            while i < c.len() && c[i] != '\'' {
+                i += 1;
+            }
+            i += 1;
+        } else if c[i] == '/' && at(i + 1) == '/' {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+        } else if c[i] == '/' && at(i + 1) == '*' {
+            let mut depth = 0;
+            loop {
+                match (at(i), at(i + 1)) {
+                    ('/', '*') => (depth, i) = (depth + 1, i + 2),
+                    ('*', '/') => (depth, i) = (depth - 1, i + 2),
+                    _ => i += 1,
+                }
+                if depth == 0 || i >= c.len() {
+                    break;
+                }
+            }
+            out.push(' ');
+        } else {
+            out.push(c[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The file that runs as `zustc`: a name alone is looked for in PATH (in its absolute directories: the server's own
+/// is a project's). None: nothing is there
+pub fn find(zustc: &Path) -> Option<PathBuf> {
+    if zustc.components().count() > 1 {
+        return zustc.is_file().then(|| zustc.to_path_buf());
+    }
+    find_in(zustc, &std::env::var_os("PATH")?)
+}
+
+fn find_in(name: &Path, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    let runs = |p: &PathBuf| {
+        let Ok(m) = std::fs::metadata(p) else { return false };
+        #[cfg(unix)]
+        let x = std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0;
+        #[cfg(not(unix))]
+        let x = true;
+        m.is_file() && x
+    };
+    std::env::split_paths(path).filter(|d| d.is_absolute()).map(|d| d.join(name).with_extension(std::env::consts::EXE_EXTENSION)).find(runs)
 }
 
 fn first_line(s: &str) -> String {
@@ -253,6 +339,29 @@ mod tests {
     fn other_files() {
         assert!(names_files("fn a() { include_str ! (\"x\") }") && names_files("pub mod x ;"));
         assert!(!names_files("mod x { fn include() {} } let modx; include(1)"));
+        // (not in a string or a comment)
+        for s in ["\"include_str!\"", "\"\\\"include_str!\"", "r#\"\"include_str!\"#", "// include_str!(", "/* /* */ mod x; */", "'\"'; \"mod x;\"", "'\\''; \"mod x;\""] {
+            assert!(!names_files(s), "{s}");
+            assert!(names_files(&format!("{s}\n; mod /* */ x;")), "{s}");
+        }
+        assert!(names_files("fn f<'a>(x: &'a str) { include!(\"y\") }"));
+        for s in ["\"", "r#\"", "'\\", "/*", "/* /"] {
+            assert!(!names_files(s), "{s}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_name_alone_is_the_first_program_in_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let (a, _) = script("other", "");
+        let (b, p) = script("zustc", "");
+        std::fs::write(a.0.join("zustc"), "not a program").unwrap();
+        let path = std::env::join_paths([Path::new(""), Path::new("."), &a.0, &b.0]).unwrap();
+        assert_eq!(find_in(Path::new("zustc"), &path), Some(p));
+        std::fs::set_permissions(a.0.join("zustc"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find_in(Path::new("zustc"), &path), Some(a.0.join("zustc")));
+        assert_eq!(find_in(Path::new("gone"), &path), None);
     }
 
     #[test]

@@ -172,7 +172,8 @@ pub enum From {
 
 /// Appends a text to the Rust, and records where it comes from
 fn push_piece(rs: &mut String, pieces: &mut Vec<Piece>, text: &str, from: From) {
-    let line = rs.matches('\n').count() as u32 + 1;
+    // (the pieces follow each other, an empty line between them: only the text before the first is counted)
+    let line = pieces.last().map_or_else(|| rs.matches('\n').count() as u32 + 1, |p| p.line + p.lines + 1);
     pieces.push(Piece { line, lines: text.matches('\n').count() as u32 + 1, from });
     rs.push_str(text);
     rs.push_str("\n\n");

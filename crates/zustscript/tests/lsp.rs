@@ -93,7 +93,7 @@ impl Client {
 }
 
 fn uri(f: &Path) -> String {
-    format!("file://{}", f.display()).replace(' ', "%20")
+    format!("file://{}", f.display()).replace('%', "%25").replace(' ', "%20")
 }
 
 fn dir(name: &str) -> PathBuf {
@@ -240,6 +240,68 @@ fn without_zustc_the_file_says_so() {
     c.diagnostics(&f);
     let (_, got, raw) = c.diagnostics(&f);
     assert!(got.len() == 1 && got[0].contains("not checked") && raw[0]["severity"] == 3, "{got:?}");
+    c.end();
+}
+
+/// A `zustc` found in PATH that is replaced answers anew, for the same Rust
+#[test]
+#[cfg(unix)]
+fn a_new_zustc_in_path_is_asked_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dir("lsp-path");
+    let (bin, f) = (d.join("bin"), d.join("a.zsc"));
+    std::fs::create_dir(&bin).unwrap();
+    // (moved into place, as an installer does: one being written cannot run)
+    let install = |m: &str, age: u64| {
+        let z = d.join("new");
+        std::fs::write(&z, format!("#!/bin/sh\necho 'error: wasm.rs:4:1: {m}' >&2\nexit 1\n")).unwrap();
+        std::fs::set_permissions(&z, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::File::options().write(true).open(&z).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age)).unwrap();
+        std::fs::rename(&z, bin.join("zustc")).unwrap();
+    };
+    install("old", 60);
+    let mut c = Client::with(&["--zustc", "zustc"], &[("PATH", &bin)]);
+    c.initialize();
+    let src = "export wasm fn a() -> i32 { 1 }\n";
+    c.open(&f, src);
+    c.diagnostics(&f);
+    assert!(c.diagnostics(&f).1[0].ends_with("old"));
+    // (kept: one answer)
+    c.change(&f, 2, &format!("{src}\n"));
+    assert!(c.diagnostics(&f).1[0].ends_with("old"));
+    install("new", 0);
+    c.change(&f, 3, src);
+    assert_eq!(c.diagnostics(&f).1, Vec::<String>::new());
+    assert!(c.diagnostics(&f).1[0].ends_with("new"));
+    c.end();
+}
+
+/// One file open under two names: the text changed last is the one an import reads and a definition leads to
+#[test]
+#[cfg(unix)]
+fn a_file_open_under_two_names() {
+    let d = dir("lsp-alias");
+    let (lib, link, main) = (d.join("lib.zsc"), d.join("link.zsc"), d.join("main.zsc"));
+    std::fs::write(&lib, "").unwrap();
+    std::os::unix::fs::symlink(&lib, &link).unwrap();
+    let mut c = Client::start();
+    c.open(&lib, "");
+    c.open(&link, "");
+    let src = "import { area } from \"./lib.zsc\";\nexport fn m() -> f64 { area(1.0) }\n";
+    c.open(&main, src);
+    for v in 2..12 {
+        let (last, other) = if v % 2 == 0 { (&lib, &link) } else { (&link, &lib) };
+        c.change(other, v, "export fn area(r: String) -> f64 { 1.0 }\n");
+        c.change(last, v, &format!("{}export fn area(r: f64) -> f64 {{ r }}\n", "\n".repeat(v as usize)));
+        c.send(json!({"id": 100 + v, "method": "textDocument/definition", "params": {"textDocument": {"uri": uri(&main)}, "position": {"line": 1, "character": 24}}}));
+        let r = loop {
+            let m = c.read();
+            if m["id"] == 100 + v {
+                break m["result"].clone();
+            }
+        };
+        assert_eq!((&r[0]["uri"], &r[0]["range"]["start"]["line"]), (&json!(uri(last)), &json!(v)), "{r}");
+    }
     c.end();
 }
 

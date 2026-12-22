@@ -1612,7 +1612,7 @@ impl Checker {
             }
             Pat::Record(n, fs, rest, rpos) => {
                 let Some(r) = self.info.records.get(n) else {
-                    return self.err(*rpos, format!("`{n}` is not a record type"));
+                    return self.unknown(*rpos, n, format!("`{n}` is not a record type"));
                 };
                 let params = r.params.clone();
                 let fields = r.fields.clone();
