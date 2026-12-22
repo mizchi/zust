@@ -6184,6 +6184,12 @@ impl Cx<'_> {
                             _ => None,
                         };
                         self.gen_pending = g.map(|g| (name.clone(), self.scopes.len(), g));
+                    } else if !self.env.params.is_empty() && !self.prog.multi_trait_methods.is_empty() && ann_ty.is_none()
+                        && let Some(t) = init.as_ref().and_then(|i| self.concrete_struct_literal(i))
+                    {
+                        // (where the generic body's types are not followed, a closure's: a struct's value of no type
+                        // parameter, `let s = S;`, for bound_method_call's by_type, which the instance's S is not a T's)
+                        self.gen_pending = Some((name.clone(), self.scopes.len(), t));
                     }
                     // (the annotation as written, where it has holes: Bk::hint_ann_next)
                     let mut holed = None;

@@ -17100,12 +17100,27 @@ impl Cx<'_> {
         Some((Ty::Assoc(crate::types::intern_assoc(crate::types::AssocTy { base: Ty::Param(k), name: "Item".into() })), false))
     }
 
+    /// The type of a value that names no type parameter, a struct's literal or a name that no local binds (a unit
+    /// struct, a constant), where it is a struct with no type parameters: the generic body's type of it too
+    pub(crate) fn concrete_struct_literal(&self, e: &Expr) -> Option<Ty> {
+        match strip_paren(e) {
+            Expr::Struct(..) => {}
+            Expr::Path(None, p) if ident_of(p).is_some_and(|n| !self.scopes.iter().any(|s| s.iter().any(|b| b.0 == n))) => {}
+            _ => return None,
+        }
+        let t @ Ty::Struct(sid) = self.peek(e)? else { return None };
+        let base = self.prog.base_of(sid);
+        (self.prog.structs[base as usize].generics.is_empty() && !self.prog.is_placeholder(sid)).then_some(t)
+    }
+
     pub(crate) fn gen_ty(&self, e: &Expr, depth: u32) -> Option<Ty> {
         if depth > 8 || (self.gen_params.is_empty() && self.gen_lets.is_empty() && !self.prog.gen_tracked()) {
             return None;
         }
         match e {
             Expr::Paren(i) => self.gen_ty(i, depth + 1),
+            // (a struct's literal, `S { .. }`, of a struct with no type parameters: that struct)
+            Expr::Struct(..) => self.concrete_struct_literal(e),
             // (`T::ZERO`, a constant of a type parameter's bound: a value of T, as the bound's `const ZERO: Self`)
             Expr::Path(None, p) if p.segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty()) && p.segs[1].name.starts_with(|c: char| c.is_ascii_uppercase()) => {
                 let gens = &self.prog.sigs.get(self.root as usize)?.generics;
@@ -17118,7 +17133,11 @@ impl Cx<'_> {
                 let n = ident_of(p)?;
                 // (the innermost binding of the name: a `let` gen_lets has, or the parameter itself, the first binding of
                 // the fn's outermost scope)
-                let (si, loc) = self.scopes.iter().enumerate().rev().find_map(|(si, s)| s.iter().rev().find(|b| b.0 == n).map(|b| (si, b.1)))?;
+                // (no binding: a unit struct, a constant, of a type with no parameters, which is that type in the generic
+                // body too, as by_type asks of `let s = S; s.go()`)
+                let Some((si, loc)) = self.scopes.iter().enumerate().rev().find_map(|(si, s)| s.iter().rev().find(|b| b.0 == n).map(|b| (si, b.1))) else {
+                    return self.concrete_struct_literal(e);
+                };
                 if let Some(g) = self.gen_lets.iter().rev().find(|g| g.0 == loc) {
                     return Some(g.1);
                 }
@@ -18348,8 +18367,14 @@ impl Cx<'_> {
         // for a name two traits declare, of which the instance's lookup would take the first trait's)
         // (not a type with an inherent method of the name, nor a primitive, whose own method a receiver typed as the
         // type itself takes: `n.checked_mul(2)` of `let n = T::N` with `const N: u32`, T = u32, is u32's)
+        // (not a receiver whose type in the generic body names no type parameter: `S.go()`, or `s.go()` of `let s = S;`,
+        // whose S is not the T whose instance it is)
         let by_type = || -> Option<String> {
-            if !self.prog.multi_trait_methods.contains(method) { return None; }
+            if !self.prog.multi_trait_methods.contains(method) || self.concrete_struct_literal(recv).is_some()
+                || self.gen_ty(recv, 0).is_some_and(|g| !self.prog.has_param(g) && !self.prog.mentions_assoc(g))
+            {
+                return None;
+            }
             let actual = self.strip_refs(self.peek(recv)?);
             let Ty::Struct(s) = actual else { return None };
             let key = format!("{}::{method}", self.prog.structs[self.prog.base_of(s) as usize].name);
