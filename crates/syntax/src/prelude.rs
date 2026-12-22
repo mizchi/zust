@@ -4070,6 +4070,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     {
         need.insert("CommandExt");
     }
+    // (`{:?}` of a Command, cmake's `format!("{:?}", cmd)`: only where the program's text names Command. Its paths
+    // bring a Command to every program that names a path, and the impl's formatting of the environment to it)
+    if need.contains("Command") && sc.has("Command") {
+        need.insert("__command_debug");
+    }
 
     if process_name {
         if sc.has("ExitStatus") {

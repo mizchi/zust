@@ -365,6 +365,9 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // (std::os::unix::process's methods of a Command: with the trait's name only, so that `cmd.exec()` without
         // it is no method, as rustc says)
         ["impl", "CommandExt", "for", "Command"] => Some("CommandExt"),
+        // (`{:?}` of a Command: only for a program that names Command, not for every one that its paths bring a
+        // Command to (select_with_in))
+        ["impl", "Debug", "for", "Command"] => Some("__command_debug"),
         // (a descriptor's conversions to and from its holders: only for a program that names OwnedFd, not for
         // every one that opens a file or a socket and converts something else)
         ["impl", "From", a, "for", b] if *a == "OwnedFd" || *b == "OwnedFd" => Some("OwnedFd"),
