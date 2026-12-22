@@ -2,6 +2,7 @@
 //! text or a raw Rust body (`wasm fn`) at any point: it rewinds to the start of the peeked token and reads characters.
 
 use crate::ast::*;
+use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum T {
@@ -30,6 +31,38 @@ pub struct Parser {
     next_id: Id,
     /// in an `impl Point<T> { .. }`: the type `Self` names (and its name, for `Self { .. }` / `Self::f()`)
     self_ty: Option<(String, TyS)>,
+    /// the parser's own recursion, at most [`MAX_NEST`]
+    depth: u32,
+    /// the height of each expression's tree, by id (a chain, `a + b + c`, is a tall tree without recursion here)
+    heights: Vec<u32>,
+    /// a limit was passed here: every token from there on is this error (so a speculative parse cannot swallow it)
+    too_deep: Option<Pos>,
+    /// inside text only its own end closes (a block comment, a Rust body): when that is missing, what follows cannot be
+    /// told from it
+    in_raw: bool,
+    /// in the body of the function being read: its name and signature were read
+    in_body: bool,
+}
+
+/// How deep types, patterns, JSX and expressions nest, and how tall an expression's tree is. Every pass after the parser
+/// is recursive, and a stack overflow cannot be caught: it ends the process, an editor's server included.
+/// [`crate::analysis::STACK`] holds a tree of this size.
+const MAX_NEST: u32 = 512;
+const MAX_HEIGHT: u32 = 2000;
+
+/// A top-level declaration's place in the file, as [`Parser::file_recovering`] read it
+pub struct Segment {
+    pub start: Pos,
+    /// where the next one starts
+    pub end: Pos,
+    /// the names it declares (a broken one: those it may)
+    pub names: Vec<String>,
+    /// the identifiers in its text (also those in its strings and comments)
+    pub idents: HashSet<String>,
+    /// it has a syntax error, and gave no item (or what follows it is a piece of it)
+    pub broken: bool,
+    /// `names` are all it declares, although it is broken: a function whose error is in its body
+    pub named: bool,
 }
 
 pub type PResult<X> = Result<X, (Pos, String)>;
@@ -48,7 +81,7 @@ const PUNCTS: &[&str] = &[
 
 impl Parser {
     pub fn new(src: &str) -> Parser {
-        Parser { src: src.chars().collect(), i: 0, line: 1, col: 0, peeked: None, next_id: 0, self_ty: None }
+        Parser { src: src.chars().collect(), i: 0, line: 1, col: 0, peeked: None, next_id: 0, self_ty: None, depth: 0, heights: vec![], too_deep: None, in_raw: false, in_body: false }
     }
 
     fn here(&self) -> Pos {
@@ -115,6 +148,7 @@ impl Parser {
                 }
             } else if c == '/' && self.at(1) == '*' {
                 let start = self.here();
+                let was_raw = std::mem::replace(&mut self.in_raw, true);
                 self.bump();
                 self.bump();
                 let mut depth = 1;
@@ -128,6 +162,7 @@ impl Parser {
                         _ => {}
                     }
                 }
+                self.in_raw = was_raw;
             } else {
                 return Ok(());
             }
@@ -220,6 +255,9 @@ impl Parser {
     }
 
     fn peek(&mut self) -> PResult<&Tok> {
+        if let Some(pos) = self.too_deep {
+            return Err((pos, "this is nested too deeply: split it up".into()));
+        }
         if self.peeked.is_none() {
             self.peeked = Some(self.lex(true)?);
         }
@@ -279,7 +317,27 @@ impl Parser {
     }
 
     fn mk(&mut self, pos: Pos, kind: EK) -> Expr {
-        Expr { id: self.fresh_id(), pos, kind }
+        let e = Expr { id: self.fresh_id(), pos, kind };
+        let h = 1 + crate::check::subexprs(&e).iter().map(|x| self.heights[x.id as usize]).max().unwrap_or(0);
+        // (an id is given again after a speculative parse)
+        self.heights.resize(e.id as usize + 1, 0);
+        self.heights[e.id as usize] = h;
+        if h > MAX_HEIGHT && self.too_deep.is_none() {
+            self.too_deep = Some(pos);
+        }
+        e
+    }
+
+    /// Runs a recursive part of the grammar one level deeper
+    fn nested<X>(&mut self, f: impl FnOnce(&mut Self) -> PResult<X>) -> PResult<X> {
+        if self.depth >= MAX_NEST && self.too_deep.is_none() {
+            self.too_deep = Some(self.peek()?.pos);
+        }
+        self.peek()?;
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
+        r
     }
 
     // ------------------------------------------------------------ items
@@ -287,13 +345,99 @@ impl Parser {
     pub fn file(&mut self) -> PResult<Vec<Item>> {
         let mut items = vec![];
         while self.peek()?.t != T::Eof {
-            if self.is_kw("impl")? {
-                items.extend(self.impl_block()?);
-            } else {
-                items.push(self.item()?);
-            }
+            items.extend(self.top()?);
         }
         Ok(items)
+    }
+
+    /// One top-level declaration (an `impl` gives an item per function)
+    fn top(&mut self) -> PResult<Vec<Item>> {
+        if self.is_kw("impl")? { self.impl_block() } else { Ok(vec![self.item()?]) }
+    }
+
+    /// The whole file, past its syntax errors: a declaration that has one is left out (its segment is `broken`), and
+    /// reading goes on at the next line that starts as a declaration does, in the first column. The items of a file
+    /// without errors are those of [`Parser::file`].
+    pub fn file_recovering(&mut self) -> (Vec<Item>, Vec<Segment>, Vec<(Pos, String)>) {
+        let (mut items, mut segs, mut errs) = (vec![], vec![], vec![]);
+        // (where the last error was found: a declaration that starts before it may be text of the one in error, whose
+        // `}` is missing, so its own errors are not reported)
+        let mut seen = Pos::default();
+        loop {
+            // (a comment before a declaration is not part of it, but one that does not end is an error)
+            let (mut start, mut at) = (self.i, self.here());
+            let named;
+            let r = match self.peek() {
+                Ok(t) if t.t == T::Eof => return (items, segs, errs),
+                Ok(t) => {
+                    (start, at) = (t.start, t.pos);
+                    self.top()
+                }
+                Err(e) => Err(e),
+            };
+            let (names, broken) = match r {
+                Ok(its) => {
+                    named = true;
+                    let names = its.iter().flat_map(declared).collect();
+                    items.extend(its);
+                    self.unpeek();
+                    (names, false)
+                }
+                Err((pos, m)) => {
+                    named = std::mem::take(&mut self.in_body);
+                    // (a piece that starts nothing, after a stray `}` say, was the end of the declaration before it)
+                    (self.i, self.peeked) = (start, None);
+                    if let Some(s) = segs.last_mut().filter(|_| at.col != 0 || !self.starts_item()) {
+                        let s: &mut Segment = s;
+                        s.broken = true;
+                    }
+                    if (at.line, at.col) >= (seen.line, seen.col) {
+                        errs.push((pos, m));
+                    }
+                    if (pos.line, pos.col) > (seen.line, seen.col) {
+                        seen = pos;
+                    }
+                    self.resync(start, at);
+                    (may_declare(&self.src[start..self.i]), true)
+                }
+            };
+            segs.push(Segment { start: at, end: self.here(), names, idents: words(&self.src[start..self.i]).into_iter().collect(), broken, named });
+        }
+    }
+
+    /// Moves to the first line after `start` that begins a declaration (not in a comment), or to the end of the file
+    fn resync(&mut self, start: usize, at: Pos) {
+        self.peeked = None;
+        self.depth = 0;
+        self.too_deep = None;
+        self.self_ty = None;
+        if std::mem::take(&mut self.in_raw) {
+            while self.i < self.src.len() {
+                self.bump();
+            }
+            return;
+        }
+        (self.i, self.line, self.col) = (start, at.line, at.col);
+        while self.i < self.src.len() {
+            if self.col == 0 && self.i > start && self.starts_item() {
+                return;
+            }
+            if self.at(0) == '/' && self.at(1) == '*' {
+                if self.skip_ws().is_err() {
+                    self.in_raw = false;
+                }
+            } else {
+                self.bump();
+            }
+        }
+    }
+
+    fn starts_item(&self) -> bool {
+        if self.at(0) == '@' {
+            return true;
+        }
+        let w: String = self.src[self.i..].iter().take(8).take_while(|c| c.is_alphanumeric() || **c == '_').collect();
+        matches!(w.as_str(), "export" | "pub" | "fn" | "type" | "enum" | "extern" | "import" | "impl" | "async" | "wasm")
     }
 
     /// `impl<T> Stack<T> { fn push(self, x: T) -> Stack<T> { .. } fn new() -> Self { .. } }`: each function is the
@@ -458,7 +602,9 @@ impl Parser {
                     self.eat(",")?;
                 }
                 let ret = if self.eat("->")? { Some(self.ty()?) } else { None };
+                self.in_body = true;
                 let body = self.block()?;
+                self.in_body = false;
                 Ok(Item::Fn { name, public, wasm, simd, relaxed, is_async, generics, bounds, args, ret, body, pos })
             }
             // `import type { User, Post } from "./model.ts";` / `import { greet, Shape } from "./lib.zsc";`
@@ -675,6 +821,7 @@ impl Parser {
         if self.at(0) != '{' {
             return Err((pos, "expected `{`".into()));
         }
+        self.in_raw = true;
         let mut depth = 0;
         loop {
             if self.i >= self.src.len() {
@@ -759,12 +906,17 @@ impl Parser {
                 }
             }
         }
+        self.in_raw = false;
         Ok(self.src[start..self.i].iter().collect())
     }
 
     // ------------------------------------------------------------ types
 
     fn ty(&mut self) -> PResult<TyS> {
+        self.nested(|p| p.ty_inner())
+    }
+
+    fn ty_inner(&mut self) -> PResult<TyS> {
         if self.eat("(")? {
             let mut ts = vec![];
             while !self.eat(")")? {
@@ -890,6 +1042,10 @@ impl Parser {
     }
 
     fn pat_one(&mut self) -> PResult<Pat> {
+        self.nested(|p| p.pat_one_inner())
+    }
+
+    fn pat_one_inner(&mut self) -> PResult<Pat> {
         let t = self.next()?;
         Ok(match t.t {
             T::P("(") => {
@@ -1021,6 +1177,10 @@ impl Parser {
     }
 
     fn unary(&mut self, no_rec: bool) -> PResult<Expr> {
+        self.nested(|p| p.unary_inner(no_rec))
+    }
+
+    fn unary_inner(&mut self, no_rec: bool) -> PResult<Expr> {
         let t = self.peek()?.clone();
         // `await e` binds as the prefix operators do: `await f() + 1` is `(await f()) + 1`
         if matches!(&t.t, T::Ident(k) if k == "await") {
@@ -1108,6 +1268,10 @@ impl Parser {
     }
 
     fn primary(&mut self, no_rec: bool) -> PResult<Expr> {
+        self.nested(|p| p.primary_inner(no_rec))
+    }
+
+    fn primary_inner(&mut self, no_rec: bool) -> PResult<Expr> {
         let t = self.next()?;
         let pos = t.pos;
         Ok(match t.t {
@@ -1464,11 +1628,62 @@ impl Parser {
             self.peeked = None;
             (self.i, self.line, self.col) = save;
             let pos = self.here();
-            let j = self.jsx()?;
+            let j = self.nested(|p| p.jsx())?;
             let e = self.mk(pos, EK::Jsx(Box::new(j)));
             out.push(JsxChild::Expr(e));
         }
     }
+}
+
+/// The names an item declares for the rest of the file (a method's is its name after the type's)
+fn declared(it: &Item) -> Vec<String> {
+    match it {
+        Item::Record { name, .. } | Item::Extern { name, .. } | Item::ExternType { name, .. } | Item::WasmFn { name, .. } => vec![name.clone()],
+        Item::Fn { name, .. } => vec![name.rsplit('$').next().unwrap().to_string()],
+        Item::Enum { name, variants, .. } => std::iter::once(name).chain(variants.iter().map(|v| &v.0)).cloned().collect(),
+        Item::ImportType { names, .. } => names.iter().map(|n| n.0.clone()).collect(),
+        Item::WasmRaw(_) => vec![],
+    }
+}
+
+/// The identifiers in a text, in order
+fn words(text: &[char]) -> Vec<String> {
+    let is = |c: &char| c.is_alphanumeric() || *c == '_';
+    text.split(|c| !is(c)).filter(|w| w.first().is_some_and(|c| !c.is_ascii_digit())).map(|w| w.iter().collect()).collect()
+}
+
+/// The names a declaration that does not parse may declare: a function's, or, when it is (or may hold) a type or an
+/// import, any name in it but those every file has and those of fields and parameters (`x: T`)
+fn may_declare(text: &[char]) -> Vec<String> {
+    let ws = words(text);
+    let fns = ws.iter().zip(ws.iter().skip(1)).filter(|(k, _)| *k == "fn").map(|(_, n)| n.clone()).collect::<Vec<_>>();
+    if !fns.is_empty() && !ws.iter().any(|w| matches!(w.as_str(), "type" | "enum" | "import" | "extern")) {
+        return fns;
+    }
+    let has_enum = ws.iter().any(|w| w == "enum");
+    let t: String = text.iter().collect();
+    let labels: HashSet<String> = t
+        .split_inclusive(':')
+        .zip(t.split(':').skip(1))
+        .filter(|(_, after)| !after.is_empty())
+        .filter_map(|(before, _)| words(&before.trim_end_matches(':').trim_end().chars().collect::<Vec<_>>()).pop())
+        .collect();
+    let paths: HashSet<&str> = t.split("::").map(|x| x.trim_end().rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("")).collect();
+    let typed = |w: &str| labels.contains(w) && !paths.contains(w) && !w.starts_with(char::is_uppercase);
+    ws.into_iter()
+        .filter(|w| !typed(w))
+        .filter(|w| {
+            let builtin = matches!(
+                w.as_str(),
+                "export" | "pub" | "fn" | "type" | "enum" | "extern" | "import" | "from" | "impl" | "async" | "wasm" | "simd" | "let" | "mut" | "if" | "else" | "match" | "for" | "in" | "while"
+                    | "loop" | "return" | "break" | "continue" | "true" | "false" | "as" | "await" | "self" | "Self" | "perform" | "handle" | "i32" | "u32" | "i64" | "f32" | "f64" | "bool" | "String"
+                    | "Array" | "F64Array" | "F32Array" | "I32Array" | "Jsx" | "Promise" | "Map" | "Set"
+            );
+            // (an enum may take the prelude's variants' names for its own)
+            let prelude = PRELUDE.iter().any(|(n, _, vs)| n == w || vs.iter().any(|v| v.0 == w));
+            !builtin && (has_enum || !prelude)
+        })
+        .collect()
 }
 
 pub fn show(t: &T) -> String {

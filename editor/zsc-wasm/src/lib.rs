@@ -8,6 +8,8 @@
 
 #![allow(dead_code)]
 
+#[path = "../../../crates/zustscript/src/analysis.rs"]
+mod analysis;
 #[path = "../../../crates/zustscript/src/ast.rs"]
 mod ast;
 #[path = "../../../crates/zustscript/src/check.rs"]
@@ -71,31 +73,18 @@ pub extern "C" fn zsc_compile(p: *const u8, n: usize) -> usize {
     })
 }
 
-type Diag = (ast::Pos, String);
-
-fn sorted(mut v: Vec<Diag>) -> Vec<Diag> {
-    v.sort_by_key(|e| (e.0.line, e.0.col));
-    v.dedup();
-    v
-}
+use analysis::{Diag, sorted};
 
 /// The pipeline of `zsc --all-js --inline-runtime` (src/main.rs), without the files
 fn compile(src: &str) -> Result<(String, String, Vec<Diag>), Vec<Diag>> {
-    let items = parse::Parser::new(src).file().map_err(|e| vec![e])?;
-    let items = zscimport::expand(items, Path::new("."), &mut vec![]).and_then(|items| tsimport::expand(items, Path::new("."))).map_err(|errs| {
-        errs.into_iter()
-            .map(|e| (e.pos, if e.file.is_some() { e.msg } else { format!("{} (the playground has one file: no modules or TS files to import)", e.msg) }))
-            .collect::<Vec<_>>()
-    })?;
-    let mut items = ast::with_prelude(items);
-    let errors = check::js_target_errors(&items);
-    if !errors.is_empty() { return Err(errors); }
-    let mut ck = check::Checker::new();
-    ck.check_file(&items, false);
-    if !ck.errors.is_empty() {
-        return Err(sorted(ck.errors.clone()));
+    let target = analysis::Target { rust: false, js_only: true };
+    let a = analysis::analyze(src, Path::new("main.zsc"), &analysis::Sources::default(), target);
+    if !a.ok() {
+        let imports = a.imports.into_iter().map(|e| (e.pos, if e.file.is_some() { e.msg } else { format!("{} (the playground has one file: no modules or TS files to import)", e.msg) }));
+        return Err(sorted(a.errors.into_iter().chain(imports).collect()));
     }
-    let mut warns = ck.warnings.clone();
+    let mut items = a.items;
+    let mut warns = a.warnings;
     // `wasm fn`s / `wasm { .. }` are Rust for zustc, which does not run here: calling one throws
     let mut stubs = String::new();
     for it in &items {
@@ -106,7 +95,7 @@ fn compile(src: &str) -> Result<(String, String, Vec<Diag>), Vec<Diag>> {
         }
     }
     let warns = sorted(warns);
-    let mut info = ck.info;
+    let mut info = a.info;
     // (a method call is a call of its `impl`'s function from here on)
     ast::desugar_methods(&mut items, &mut info);
     let mut j = js::Js::new(&info, "react/jsx-runtime");

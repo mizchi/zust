@@ -15,6 +15,7 @@
 //!
 //! zustc is used only as an external command: this prototype adds nothing to zust's crates.
 
+mod analysis;
 mod ast;
 mod check;
 mod js;
@@ -30,6 +31,14 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    // (the passes are recursive: a deep source needs more stack than the main thread has)
+    let run = std::thread::Builder::new().stack_size(analysis::STACK).spawn(compile).unwrap_or_else(|e| die(&format!("starting the compiler's thread: {e}")));
+    if run.join().is_err() {
+        std::process::exit(101);
+    }
+}
+
+fn compile() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut input = None;
     let mut out_dir = PathBuf::from(".");
@@ -81,48 +90,22 @@ fn main() {
     }
 
     let t0 = std::time::Instant::now();
-    let items = match parse::Parser::new(&src).file() {
-        Ok(i) => i,
-        Err((pos, m)) => {
-            report(&file, &src, &[(pos, m)]);
-            std::process::exit(1);
+    let target = analysis::Target { rust: emit_rust, js_only: all_js };
+    let a = analysis::analyze(&src, &input, &analysis::Sources::default(), target);
+    if !a.ok() {
+        if !a.errors.is_empty() {
+            report(&file, &src, &a.errors);
         }
-    };
-    // `import { .. } from "./lib.zsc"`: the types and functions of other modules; `import type`: the records of TS files
-    let base = input.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    let key = std::fs::canonicalize(&input).unwrap_or(input.clone());
-    let mut items = match zscimport::expand(items, &base, &mut vec![key]).and_then(|items| tsimport::expand(items, &base)) {
-        Ok(i) => ast::with_prelude(i),
-        Err(errs) => {
-            for e in &errs {
-                match &e.file {
-                    Some((f, s)) => report(f, s, &[(e.pos, e.msg.clone())]),
-                    None => report(&file, &src, &[(e.pos, e.msg.clone())]),
-                }
+        for e in &a.imports {
+            match &e.file {
+                Some((f, s)) => report(f, s, &[(e.pos, e.msg.clone())]),
+                None => report(&file, &src, &[(e.pos, e.msg.clone())]),
             }
-            std::process::exit(1);
         }
-    };
-    if all_js {
-        let errors = check::js_target_errors(&items);
-        if !errors.is_empty() {
-            report(&file, &src, &errors);
-            std::process::exit(1);
-        }
-    }
-    let mut ck = check::Checker::new();
-    ck.check_file(&items, emit_rust);
-    if !ck.errors.is_empty() {
-        let mut errs = ck.errors.clone();
-        errs.sort_by_key(|e| (e.0.line, e.0.col));
-        errs.dedup();
-        report(&file, &src, &errs);
         std::process::exit(1);
     }
-    let mut warns = ck.warnings.clone();
-    warns.sort_by_key(|e| (e.0.line, e.0.col));
-    report_warnings(&file, &src, &warns);
-    let mut info = ck.info;
+    report_warnings(&file, &src, &a.warnings);
+    let (mut items, mut info) = (a.items, a.info);
     // (a method call is a call of its `impl`'s function from here on)
     ast::desugar_methods(&mut items, &mut info);
     if emit_rust {

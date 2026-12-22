@@ -9,6 +9,7 @@
 //! The JS output needs nothing (a record is a plain object); the `.d.ts` imports the TS type instead of declaring
 //! its own, so TS sees one type.
 
+use crate::analysis::{Expanded, Sources};
 use crate::ast::{Item, Pos, TsEnum, TsFrom, TyS};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -285,6 +286,9 @@ enum Read {
     Enum(Vec<(String, Vec<TyS>)>, TsEnum, String),
 }
 
+/// How deep a field's type nests (arrays of arrays, parentheses)
+const MAX_NEST: usize = 50;
+
 struct TsFile {
     path: String,
     src: String,
@@ -294,8 +298,8 @@ struct TsFile {
 }
 
 impl TsFile {
-    fn read(path: &Path) -> Result<TsFile, String> {
-        let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    fn read(path: &Path, sources: &Sources) -> Result<TsFile, String> {
+        let src = sources.read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let toks = lex(&src);
         // (the top-level declarations: `interface X` and `type X =` outside any braces, brackets or parentheses)
         let mut decls = HashMap::new();
@@ -645,7 +649,14 @@ impl TsFile {
     }
 
     /// A field's type from token `k`: the type and the token after it
-    fn ty(&self, mut k: usize, uses: &mut Vec<(String, Pos)>, rec: &str, f: &str) -> Result<(TyS, usize), TsError> {
+    fn ty(&self, k: usize, uses: &mut Vec<(String, Pos)>, rec: &str, f: &str) -> Result<(TyS, usize), TsError> {
+        self.ty_at(k, uses, rec, f, 0)
+    }
+
+    fn ty_at(&self, mut k: usize, uses: &mut Vec<(String, Pos)>, rec: &str, f: &str, depth: usize) -> Result<(TyS, usize), TsError> {
+        if depth > MAX_NEST {
+            return Err(self.err(self.toks[k].pos, format!("the type of `{rec}.{f}` is nested too deeply")));
+        }
         let bad = |t: &Tok| self.err(t.pos, format!("the type of `{rec}.{f}` is not one zsc reads: {PLAIN} ({TYPES})"));
         let t = &self.toks[k];
         let readonly = matches!(&t.t, T::Ident(r) if r == "readonly");
@@ -666,7 +677,7 @@ impl TsFile {
                         if self.toks[k].t != T::P('<') {
                             return Err(bad(&self.toks[k]));
                         }
-                        let (e, next) = self.ty(k + 1, uses, rec, f)?;
+                        let (e, next) = self.ty_at(k + 1, uses, rec, f, depth + 1)?;
                         if self.toks[next].t != T::P('>') {
                             return Err(bad(&self.toks[next]));
                         }
@@ -682,7 +693,7 @@ impl TsFile {
                 }
             }
             T::P('(') => {
-                let (inner, next) = self.ty(k + 1, uses, rec, f)?;
+                let (inner, next) = self.ty_at(k + 1, uses, rec, f, depth + 1)?;
                 if self.toks[next].t != T::P(')') {
                     return Err(bad(&self.toks[next]));
                 }
@@ -696,6 +707,9 @@ impl TsFile {
             ty = TyS::Name("Array".into(), vec![ty], pos);
             arrays += 1;
             k += 2;
+            if arrays > MAX_NEST {
+                return Err(self.err(pos, format!("the type of `{rec}.{f}` is nested too deeply")));
+            }
         }
         // (`readonly` goes on an array type only)
         if readonly && arrays == 0 {
@@ -709,10 +723,11 @@ impl TsFile {
 }
 
 /// Replaces each `import type` with the records it names (and the records they use), read from the TS files.
-/// `base`: the zsc file's directory (an import's path is relative to it)
-pub fn expand(items: Vec<Item>, base: &Path) -> Result<Vec<Item>, Vec<TsError>> {
+/// `base`: the zsc file's directory (an import's path is relative to it). An import with an error brings what it can.
+pub fn expand(items: Vec<Item>, base: &Path, sources: &Sources) -> Expanded {
     let mut out = vec![];
-    let mut errs = vec![];
+    let mut errs: Vec<TsError> = vec![];
+    let mut failed = vec![];
     let mut files: HashMap<PathBuf, TsFile> = HashMap::new();
     // (a type read once even when two imports, or two records, need it)
     let mut done: HashSet<(PathBuf, String)> = HashSet::new();
@@ -729,6 +744,7 @@ pub fn expand(items: Vec<Item>, base: &Path) -> Result<Vec<Item>, Vec<TsError>> 
             out.push(it);
             continue;
         };
+        failed.push((pos, errs.len()));
         if values {
             errs.push(TsError { file: None, pos, msg: format!("`{from}`: a TS file gives types only: `import type {{ .. }} from \"{from}\";` (functions from JS come in as `extern fn`)") });
             continue;
@@ -739,7 +755,7 @@ pub fn expand(items: Vec<Item>, base: &Path) -> Result<Vec<Item>, Vec<TsError>> 
             continue;
         }
         if !files.contains_key(&path) {
-            match TsFile::read(&path) {
+            match TsFile::read(&path, sources) {
                 Ok(f) => {
                     files.insert(path.clone(), f);
                 }
@@ -750,7 +766,7 @@ pub fn expand(items: Vec<Item>, base: &Path) -> Result<Vec<Item>, Vec<TsError>> 
             }
         }
         let f = &files[&path];
-        let abs = std::fs::canonicalize(&path).unwrap_or(path.clone());
+        let abs = sources.key(&path);
         let mut todo: Vec<(String, Pos, bool)> = names.into_iter().map(|(n, p)| (n, p, true)).collect();
         let mut recs = vec![];
         while let Some((n, p, named)) = todo.pop() {
@@ -787,7 +803,7 @@ pub fn expand(items: Vec<Item>, base: &Path) -> Result<Vec<Item>, Vec<TsError>> 
         }
         out.extend(recs);
     }
-    if errs.is_empty() { Ok(out) } else { Err(errs) }
+    Expanded::new(out, errs, failed)
 }
 
 /// The module specifier of TS file `ts` from directory `dir` (where the `.d.ts` is written), as TS resolves it from

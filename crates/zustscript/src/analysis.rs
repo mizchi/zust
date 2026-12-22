@@ -1,0 +1,349 @@
+//! The front end as one call: parse, imports, check. The compiler (main.rs), the playground and an editor share it.
+//!
+//! It is safe to run on a file being edited:
+//! - it writes nothing and runs nothing (it reads the file's imports, through [`Sources`]);
+//! - nesting is bounded in the parser, so a source cannot overflow the stack ([`STACK`]);
+//! - a syntax error costs its own declaration only. The others are checked, and an error is reported only when it
+//!   would be there in the repaired file as well: one in a declaration that uses, directly or through others, a name
+//!   that a broken declaration or a failed import was to declare is left out.
+
+use crate::ast::{self, Item, Pos};
+use crate::check::{Checker, Info};
+use crate::parse::{Parser, Segment};
+use crate::tsimport::TsError;
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// The stack the front end and the emitters need for the deepest source the parser accepts: run them in a thread
+/// of this size (the memory is only reserved)
+pub const STACK: usize = 512 << 20;
+
+/// The largest file an import reads
+const MAX_FILE: u64 = 16 << 20;
+
+/// Where the text of an imported file comes from: the unsaved text an editor holds, else the disk
+#[derive(Default)]
+pub struct Sources {
+    open: HashMap<PathBuf, String>,
+}
+
+impl Sources {
+    /// The text of `path` from here on, whatever the disk holds (`path` may not exist there yet)
+    #[allow(dead_code)]
+    pub fn open(&mut self, path: &Path, text: String) {
+        self.open.insert(self.key(path), text);
+    }
+
+    /// One name per file: its canonical path (of the directory it would be in, for one not on the disk)
+    pub fn key(&self, path: &Path) -> PathBuf {
+        if let Ok(p) = std::fs::canonicalize(path) {
+            return p;
+        }
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        match (std::fs::canonicalize(dir), path.file_name()) {
+            (Ok(d), Some(f)) => d.join(f),
+            _ => path.to_path_buf(),
+        }
+    }
+
+    /// (a device or a pipe is refused: reading one may never end)
+    pub fn read(&self, path: &Path) -> io::Result<String> {
+        if let Some(t) = self.open.get(&self.key(path)) {
+            return Ok(t.clone());
+        }
+        let md = std::fs::metadata(path)?;
+        if !md.is_file() {
+            return Err(io::Error::other("not a regular file"));
+        }
+        if md.len() > MAX_FILE {
+            return Err(io::Error::other(format!("larger than {} MB", MAX_FILE >> 20)));
+        }
+        std::fs::read_to_string(path)
+    }
+}
+
+/// What a pass over the imports gives: the items with what the imports bring, and the errors
+pub struct Expanded {
+    pub items: Vec<Item>,
+    pub errors: Vec<TsError>,
+    /// the imports that have an error: what they name may be missing from `items`
+    pub failed: Vec<Pos>,
+}
+
+impl Expanded {
+    /// `starts`: each import, and how many errors there were before it
+    pub fn new(items: Vec<Item>, errors: Vec<TsError>, starts: Vec<(Pos, usize)>) -> Expanded {
+        let ends = starts.iter().skip(1).map(|s| s.1).chain([errors.len()]);
+        let failed = starts.iter().zip(ends).filter(|(s, end)| s.1 < *end).map(|(s, _)| s.0).collect();
+        Expanded { items, errors, failed }
+    }
+
+    /// The items, if every import worked
+    pub fn all(self) -> Result<Vec<Item>, Vec<TsError>> {
+        if self.errors.is_empty() { Ok(self.items) } else { Err(self.errors) }
+    }
+}
+
+pub type Diag = (Pos, String);
+
+pub struct Analysis {
+    /// The file's items, its imports' and the prelude's; complete when `ok()`
+    pub items: Vec<Item>,
+    pub info: Info,
+    /// Syntax and type errors, in the order of the file
+    pub errors: Vec<Diag>,
+    /// The imports' errors: each in the file it names, or (`file: None`) at the import
+    pub imports: Vec<TsError>,
+    pub warnings: Vec<Diag>,
+}
+
+impl Analysis {
+    pub fn ok(&self) -> bool {
+        self.errors.is_empty() && self.imports.is_empty()
+    }
+}
+
+/// Which outputs the file is checked for
+#[derive(Clone, Copy, Default)]
+pub struct Target {
+    /// `--emit-rust`: every function becomes Rust
+    pub rust: bool,
+    /// `--all-js`: an `@wasm fn` is an error
+    pub js_only: bool,
+}
+
+/// Checks the module `src`. `path`: its file, which its imports are relative to and which they cannot import
+pub fn analyze(src: &str, path: &Path, sources: &Sources, target: Target) -> Analysis {
+    let (items, segs, mut errors) = Parser::new(src).file_recovering();
+    let base = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let zsc = crate::zscimport::expand(items, &base, &mut vec![sources.key(path)], sources);
+    let ts = crate::tsimport::expand(zsc.items, &base, sources);
+    let failed: Vec<Pos> = zsc.failed.into_iter().chain(ts.failed).collect();
+    let mut imports = zsc.errors;
+    imports.extend(ts.errors);
+    let items = ast::with_prelude(ts.items);
+
+    let mut found = if target.js_only { crate::check::js_target_errors(&items) } else { vec![] };
+    let mut warnings = vec![];
+    let mut info = Info::default();
+    // (one target error is enough: the checker's answers are for a file the target takes)
+    if found.is_empty() {
+        let mut ck = Checker::new();
+        ck.check_file(&items, target.rust);
+        found = ck.errors;
+        warnings = ck.warnings;
+        info = ck.info;
+        if !errors.is_empty() || !failed.is_empty() {
+            // (a declaration broken in its head may have had any name, and an import brings the types its types use
+            // without naming them: a name nothing declares may be one of those)
+            let known = failed.is_empty() && segs.iter().all(|s| s.named);
+            let missing = if known { vec![] } else { ck.unknown };
+            let trusted = trusted(&segs, &failed, missing);
+            found.retain(|(p, _)| trusted(*p));
+            warnings.retain(|(p, _)| trusted(*p));
+        }
+    }
+    errors.extend(found);
+    Analysis { items, info, errors: sorted(errors), imports, warnings: sorted(warnings) }
+}
+
+/// Is a diagnostic at a position one of the repaired file too: is its declaration free of names whose declarations
+/// are missing
+fn trusted(segs: &[Segment], failed: &[Pos], missing: Vec<String>) -> impl Fn(Pos) -> bool {
+    let at = |p: Pos| (p.line, p.col);
+    let inside = |s: &Segment, p: Pos| at(s.start) <= at(p) && at(p) < at(s.end);
+    let mut names: HashSet<String> = missing.into_iter().collect();
+    let mut bad: Vec<bool> = segs.iter().map(|s| s.broken || failed.iter().any(|p| inside(s, *p))).collect();
+    for (s, _) in segs.iter().zip(&bad).filter(|x| *x.1) {
+        names.extend(s.names.iter().cloned());
+    }
+    loop {
+        let more: Vec<usize> = (0..segs.len()).filter(|&k| !bad[k] && segs[k].idents.iter().any(|w| names.contains(w))).collect();
+        if more.is_empty() {
+            break;
+        }
+        for k in more {
+            bad[k] = true;
+            names.extend(segs[k].names.iter().cloned());
+        }
+    }
+    let good: Vec<(Pos, Pos)> = segs.iter().zip(&bad).filter(|x| !*x.1).map(|(s, _)| (s.start, s.end)).collect();
+    move |p| good.iter().any(|(a, b)| at(*a) <= at(p) && at(p) < at(*b))
+}
+
+/// Diagnostics in the order of the file, each once
+pub fn sorted(mut v: Vec<Diag>) -> Vec<Diag> {
+    v.sort_by_key(|e| (e.0.line, e.0.col));
+    v.dedup();
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn messages(src: &str) -> Vec<String> {
+        with_sources(src, &Sources::default())
+    }
+
+    fn with_sources(src: &str, sources: &Sources) -> Vec<String> {
+        let a = analyze(src, Path::new("/nonexistent/main.zsc"), sources, Target::default());
+        let imports = a.imports.iter().map(|e| format!("{}: {}", e.file.as_ref().map_or("import", |f| &f.0), e.msg));
+        a.errors.iter().map(|(p, m)| format!("{}: {m}", p.line)).chain(imports).collect()
+    }
+
+    /// Runs with the stack the compiler has (a test thread's is 2 MB)
+    fn deep<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+        std::thread::scope(|s| std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, f).unwrap().join().unwrap())
+    }
+
+    #[test]
+    fn a_syntax_error_does_not_hide_the_other_declarations() {
+        let got = messages("fn a() -> i32 { let }\n\nfn b() -> i32 { \"x\" }\nfn c() -> i32 { 1 + }\nfn d() -> i32 { nope }\n");
+        assert_eq!(got, ["1: expected a pattern, found `}`", "3: type mismatch: expected i32, found String", "4: expected an expression, found `}`", "5: unknown name `nope`"]);
+    }
+
+    #[test]
+    fn users_of_a_broken_declaration_are_not_reported() {
+        // (`c` is wrong too, but whether through `a` cannot be known)
+        let got = messages("fn a() -> i32 { let }\nfn b() -> i32 { a() }\nfn c() -> i32 { b(1) }\nfn d() -> i32 { \"x\" }\n");
+        assert_eq!(got, ["1: expected a pattern, found `}`", "4: type mismatch: expected i32, found String"]);
+        let got = messages("enum Shape { Circle(f64), Square(f64 }\nfn area(s: Shape) -> f64 { match s { Circle(r) => r, Square(w) => w } }\nfn unit() -> f64 { area(Circle(1.0)) }\nfn e() -> i32 { \"x\" }\n");
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got[1].starts_with("4: type mismatch"), "{got:?}");
+        // (`cou` was `count`)
+        let got = messages("fn cou(-> i32 { 1 }\nfn b() -> i32 { count() }\nfn d() -> i32 { \"x\" }\n");
+        assert_eq!(got.len(), 2, "{got:?}");
+        let got = messages("type P = { x: i32 }\nimpl P {\n  fn twice(self) -> i32 { self.x * }\n}\nfn f(p: P) -> i32 { p.twice() }\n");
+        assert_eq!(got.len(), 1, "{got:?}");
+    }
+
+    #[test]
+    fn an_unclosed_brace_is_one_error() {
+        let got = messages("fn a() -> i32 {\n  if true { 1\n\nfn b() -> i32 { 2 }\n\nexport fn c() -> i32 { \"x\" }\n");
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got[1].starts_with("6: type mismatch"), "{got:?}");
+    }
+
+    #[test]
+    fn text_without_an_end_is_not_read_as_declarations() {
+        for src in ["wasm {\nfn helper(v: Vec<i32>) -> usize { v.len()\nfn other() {}\n", "/* old:\nfn a() -> i32 { \"x\" }\n", "fn f() -> i32 { 1 /* \n}\nfn a() -> i32 { \"x\" }\n"] {
+            let got = messages(src);
+            assert_eq!(got.len(), 1, "{src}: {got:?}");
+        }
+        // (nor is a comment that ends)
+        let got = messages("fn a() -> i32 { let }\n/*\nfn b() -> i32 { \"x\" }\n*/\nfn c() -> i32 { 1 }\n");
+        assert_eq!(got.len(), 1, "{got:?}");
+        // (a Rust signature that does not cross the boundary leaves the rest of the file)
+        let got = messages("wasm fn f(x: Rc<i32>) -> i32 { 1 }\nfn c() -> i32 { \"x\" }\n");
+        assert_eq!(got.len(), 2, "{got:?}");
+    }
+
+    #[test]
+    fn a_failed_import_does_not_make_errors_elsewhere() {
+        let src = "import { area } from \"./gone.zsc\";\nfn a() -> f64 { area(1.0) }\nfn p(u: Implied) -> i32 { u.x }\nfn b() -> i32 { \"x\" }\n";
+        let got = messages(src);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got[0].starts_with("4: type mismatch") && got[1].contains("gone.zsc"), "{got:?}");
+    }
+
+    #[test]
+    fn imports_read_the_open_text() {
+        let mut s = Sources::default();
+        let src = "import { area } from \"./lib.zsc\";\nexport fn a() -> f64 { area(1.0) }\n";
+        s.open(Path::new("/nonexistent/lib.zsc"), "export fn area(r: f64) -> f64 { r }".into());
+        assert_eq!(with_sources(src, &s), Vec::<String>::new());
+        s.open(Path::new("/nonexistent/lib.zsc"), "export fn area(r: String) -> f64 { 1.0 }".into());
+        assert_eq!(with_sources(src, &s), ["2: type mismatch: expected String, found {float}"]);
+        s.open(Path::new("/nonexistent/lib.zsc"), "export fn area(r: f64) -> f64 { \"x\" }".into());
+        let got = with_sources(src, &s);
+        assert!(got.len() == 1 && got[0].contains("lib.zsc: type mismatch"), "{got:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_import_of_a_device_is_refused() {
+        let got = messages("import type { A } from \"./../dev/zero\";\n");
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(Sources::default().read(Path::new("/dev/zero")).is_err());
+    }
+
+    /// Every way to make a deep tree is an error, and the deepest tree accepted goes through the checker
+    #[test]
+    fn nesting_is_bounded() {
+        deep(|| {
+            let n = 100_000;
+            let body = |s: String| format!("fn f() -> i32 {{ {s} }}\nfn g() -> i32 {{ \"x\" }}\n");
+            let nest = |a: &str, x: &str, b: &str, n: usize| format!("{}{x}{}", a.repeat(n), b.repeat(n));
+            let cases = [
+                body(nest("(", "1", ")", n)),
+                body(nest("[", "1", "]", n)),
+                body(nest("{ ", "1", " }", n)),
+                body(nest("-", "1", "", n)),
+                body(nest("1 + ", "1", "", n)),
+                body(nest("", "x", ".y", n)),
+                body(nest("", "x", "()", n)),
+                body(nest("", "x", "()?", n)),
+                body(nest("", "x", " |> f", n)),
+                body(nest("", "1", " as i32", n)),
+                body(nest("(x) => ", "1", "", n)),
+                body(nest("if a { 1 } else ", "{ 2 }", "", n)),
+                body(nest("<a>", "", "</a>", n)),
+                body(nest("<a b={", "1", "}/>", n)),
+                body(nest("`${", "1", "}`", n)),
+                body(format!("let {} = 1; 2", nest("(", "a", ",)", n))),
+                format!("type T = {{ x: {} }}\nfn g() -> i32 {{ \"x\" }}\n", nest("Array<", "i32", ">", n)),
+            ];
+            for src in &cases {
+                let got = messages(src);
+                assert!(got.len() == 2 && got[0].contains("nested too deeply") && got[1].starts_with("2: type mismatch"), "{}..: {got:?}", &src[..60]);
+            }
+            for src in [body(nest("1 + ", "1", "", 1900)), body(nest("(", "1", ")", 200)), body(nest("if true { 1 } else ", "{ 2 }", "", 400))] {
+                assert_eq!(messages(&src).len(), 1, "{}", &src[..60]);
+            }
+        })
+    }
+
+    /// The examples have no errors, so after one edit that breaks the syntax, any error but the syntax's is a false
+    /// one. (And no edit makes the checker panic)
+    #[test]
+    fn one_broken_place_gives_no_false_errors() {
+        deep(|| {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+            // (another set of edits: ZSC_EDITS=1, 2, ..)
+            let offset: usize = std::env::var("ZSC_EDITS").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+            let (mut broken, mut wrong) = (0, vec![]);
+            for dir in ["examples", "tests", "tests/modules"] {
+                for f in std::fs::read_dir(root.join(dir)).unwrap() {
+                    let f = f.unwrap().path();
+                    if f.extension().is_none_or(|e| e != "zsc") {
+                        continue;
+                    }
+                    let src = std::fs::read_to_string(&f).unwrap();
+                    if !analyze(&src, &f, &Sources::default(), Target::default()).ok() {
+                        continue;
+                    }
+                    let src: Vec<char> = src.chars().collect();
+                    for (n, k) in (offset..src.len()).step_by(41).enumerate() {
+                        let cut: String = src[..k].iter().collect();
+                        let del = [1, 2, 5, 9][n % 4];
+                        let ins = ["", "{", "}", "(", ")", ".", "\"", "`", "<", "let ", "/*", "é😀", "= "][n % 13];
+                        let rest: String = src[(k + if ins.is_empty() { del } else { 0 }).min(src.len())..].iter().collect();
+                        let text = format!("{cut}{ins}{rest}");
+                        let syntax = Parser::new(&text).file_recovering().2.len();
+                        let a = analyze(&text, &f, &Sources::default(), Target::default());
+                        if syntax > 0 {
+                            broken += 1;
+                            if a.errors.len() != syntax || syntax > 1 {
+                                wrong.push(format!("{} at {k} ({ins:?}, {del}): {:?}", f.display(), a.errors));
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(broken > 500, "{broken}");
+            assert!(wrong.is_empty(), "{} of {broken}:\n{}", wrong.len(), wrong.join("\n"));
+        })
+    }
+}

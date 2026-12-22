@@ -228,6 +228,8 @@ pub struct Checker {
     /// type variables that only float types may fill (from float literals)
     floatv: HashSet<u32>,
     typed_lits: Vec<(Id, Ty)>,
+    /// the names the file uses that nothing declares (types, functions, variants, methods, ..)
+    pub unknown: Vec<String>,
     /// (id, type) of the expressions of a `@wasm` function, resolved into `Info::ty` when the function is done
     tys: Vec<(Id, Ty)>,
     /// [`Checker::eqable`]'s finished answers
@@ -422,6 +424,7 @@ impl Checker {
             insts: vec![],
             floatv: HashSet::new(),
             typed_lits: vec![],
+            unknown: vec![],
             tys: vec![],
             eq_memo: Default::default(),
             cover_memo: Default::default(),
@@ -438,6 +441,12 @@ impl Checker {
             try_ban: None,
             closure_try: false,
         }
+    }
+
+    /// The error of a name that nothing declares
+    fn unknown(&mut self, pos: Pos, name: &str, m: String) {
+        self.unknown.push(name.to_string());
+        self.err(pos, m);
     }
 
     fn err(&mut self, pos: Pos, m: impl Into<String>) {
@@ -654,7 +663,7 @@ impl Checker {
                             self.err(*pos, format!("unknown type `{n}`: the prelude's `{n}` is left out of this file, because another enum has a variant named like one of its own ({}). Rename that variant", vs.join(", ")));
                             return Ty::Unit;
                         } else {
-                            self.err(*pos, format!("unknown type `{n}`"));
+                            self.unknown(*pos, n, format!("unknown type `{n}`"));
                             return Ty::Unit;
                         };
                         arity(self, want);
@@ -1229,7 +1238,7 @@ impl Checker {
             }
             Pat::Variant(en, v, subs, vpos) => {
                 let Some(e) = self.info.variant_of.get(v).cloned() else {
-                    return self.err(*vpos, format!("unknown variant `{v}`"));
+                    return self.unknown(*vpos, v, format!("unknown variant `{v}`"));
                 };
                 if let Some(en) = en
                     && *en != e
@@ -1478,7 +1487,7 @@ impl Checker {
                     self.info.callee.insert(e.id, Callee::Range);
                     return Ty::Fn(vec![Ty::I32, Ty::I32], Box::new(Ty::Array(Box::new(Ty::I32))));
                 }
-                self.err(pos, format!("unknown name `{n}`"));
+                self.unknown(pos, n, format!("unknown name `{n}`"));
                 self.fresh()
             }
             // `Point::origin()`: a function of an `impl` (one without `self`, or one with it, called as a function)
@@ -1646,7 +1655,7 @@ impl Checker {
                         self.err(pos, format!("cannot infer the type of the receiver of `.{name}()`; add an annotation"));
                     } else {
                         let s = self.show(&rt);
-                        self.err(pos, format!("no method `{name}` on {s}"));
+                        self.unknown(pos, name, format!("no method `{name}` on {s}"));
                     }
                     for a in args {
                         self.infer(a, None);
@@ -1795,7 +1804,7 @@ impl Checker {
             }
             EK::Assign(n, x) => {
                 let Some((idx, t)) = self.lookup_idx(n) else {
-                    self.err(pos, format!("unknown name `{n}`"));
+                    self.unknown(pos, n, format!("unknown name `{n}`"));
                     return Ty::Unit;
                 };
                 if !self.muts.contains(&(idx, n.clone())) {
@@ -1899,7 +1908,7 @@ impl Checker {
             }
             EK::Perform(en, v, args) => {
                 let Some(e) = self.info.variant_of.get(v).cloned() else {
-                    self.err(pos, format!("unknown effect operation `{v}`"));
+                    self.unknown(pos, v, format!("unknown effect operation `{v}`"));
                     return self.fresh();
                 };
                 if let Some(en) = en
@@ -1935,7 +1944,7 @@ impl Checker {
                 let mut covered: HashMap<String, Vec<String>> = HashMap::new();
                 for a in arms {
                     let Some(en) = self.info.variant_of.get(&a.variant).cloned() else {
-                        self.err(a.pos, format!("unknown effect operation `{}`", a.variant));
+                        self.unknown(a.pos, &a.variant, format!("unknown effect operation `{}`", a.variant));
                         continue;
                     };
                     let def = &self.info.enums[&en];
@@ -2155,7 +2164,7 @@ impl Checker {
             }
             EK::Record(n, fields, base) => {
                 let Some(r) = self.info.records.get(n) else {
-                    self.err(pos, format!("unknown record type `{n}`"));
+                    self.unknown(pos, n, format!("unknown record type `{n}`"));
                     return self.fresh();
                 };
                 let params = r.params.clone();
@@ -2341,7 +2350,7 @@ impl Checker {
 
     fn variant(&mut self, id: Id, pos: Pos, en: Option<&String>, v: &str) -> Ty {
         let Some(e) = self.info.variant_of.get(v).cloned() else {
-            self.err(pos, format!("unknown variant `{v}`"));
+            self.unknown(pos, v, format!("unknown variant `{v}`"));
             return self.fresh();
         };
         if let Some(en) = en
@@ -2407,7 +2416,7 @@ impl Checker {
                     }
                 }
                 Some(_) => self.err(j.pos, format!("`{}` is not a component: a component is `fn {}(props: Record) -> Jsx`", j.tag, j.tag)),
-                None => self.err(j.pos, format!("unknown component `{}`", j.tag)),
+                None => self.unknown(j.pos, &j.tag, format!("unknown component `{}`", j.tag)),
             }
         } else {
             for (_, x) in &j.attrs {
