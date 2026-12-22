@@ -8012,15 +8012,16 @@ impl Inf<'_> {
                 && me.prog.method(base, "deref").is_none() && me.prog.structs[base as usize].name != "Pin"
                 && !matches!(me.prog.structs[base as usize].name.as_str(), "Vec" | "Rc" | "Arc" | "Cow" | "Ref" | "RefMut")
         };
+        // (not a placeholder of a library's generic fn: its bound's impl, `T: DerefMut`, is the one the call takes)
         let plain = |me: &mut Self, x: u32| -> bool {
             let r = me.find(x);
             match me.shape[r as usize] {
                 Some(Shape::Known(t)) => match t {
-                    Ty::Struct(sid) => no_deref(me, sid),
+                    Ty::Struct(sid) => no_deref(me, sid) && !me.prog.names_placeholder(t, 0),
                     Ty::Param(_) | Ty::Dyn(_) | Ty::Assoc(_) | Ty::Never | Ty::ConstArg(_) | Ty::Vec(_) | Ty::Box(_) | Ty::Ref(..) => false,
                     t => !me.prog.has_param(t),
                 },
-                Some(Shape::Adt(base, ..)) => no_deref(me, base),
+                Some(Shape::Adt(base, ..)) => no_deref(me, base) && !me.prog.is_placeholder(base),
                 Some(Shape::Arr(..) | Shape::Slc(_) | Shape::Ptr(..) | Shape::Fnp(..)) => true,
                 _ => false,
             }
@@ -8064,7 +8065,9 @@ impl Inf<'_> {
                 _ => break,
             };
             let base = self.prog.base_of(sid);
-            if Some(base) != string && (self.prog.method(sid, "deref").is_some() || self.prog.method(base, "deref").is_some()) {
+            if Some(base) != string && (self.prog.method(sid, "deref").is_some() || self.prog.method(base, "deref").is_some())
+                || self.prog.is_placeholder(sid)
+            {
                 return None;
             }
             break;

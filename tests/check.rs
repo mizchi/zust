@@ -8531,6 +8531,41 @@ fn a_macro_export_beside_a_reexport_of_std_s_macro() {
 }
 
 #[test]
+fn std_deref_calls_of_bounded_parameters_in_library_bodies() {
+    // (`v.deref_mut()` of a `&mut T` with `T: DerefMut`, `b.deref()` of a `&B` with `B: ByteSlice` (Deref its
+    // supertrait): the bound's impl, T's / B's own, not std's of the reference (wasm-bindgen's Nullable, zerocopy's
+    // Ref::bytes))
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("std_deref_bounded_parameters");
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("lib.rs");
+    let library = zustc::session::CrateSpec {
+        name: "bounded_deref".into(), root: source.clone(), display: "lib.rs".into(), lib: true,
+        edition: None, exe: None, deps: vec![], aliases: vec![], features: vec![], cfgs: vec![],
+        env: vec![], native_archives: vec![], proc_macro: None, proc_macro_key: None, derive_helpers: vec![], shared: false, cap_lints: false, test: false,
+    };
+    std::fs::write(&source, r#"
+use std::ops::{Deref, DerefMut};
+pub struct Nullable<T>(Option<T>);
+impl<T: Deref> Nullable<T> {
+    pub fn as_deref(&self) -> Option<&T::Target> { self.0.as_ref().map(|v| v.deref()) }
+}
+impl<T: DerefMut> Nullable<T> {
+    pub fn as_deref_mut(&mut self) -> Option<&mut T::Target> { self.0.as_mut().map(|v| v.deref_mut()) }
+}
+pub trait ByteSlice: Deref<Target = [u8]> + Sized {}
+impl<'a> ByteSlice for &'a [u8] {}
+pub struct Ref<B>(B);
+impl<B: ByteSlice> Ref<B> {
+    fn as_byte_slice(&self) -> &B { &self.0 }
+    pub fn bytes(r: &Self) -> &[u8] { r.as_byte_slice().deref() }
+}
+"#).unwrap();
+    let mut session = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
+    let checked = session.check_workspace(std::slice::from_ref(&library), &dir.join("target"), vec![]).unwrap();
+    assert!(checked[0].errors.is_empty(), "{:?}", checked[0].errors);
+}
+
+#[test]
 fn btreemap_lookup_uses_borrow_bounds_in_library_bodies() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("btreemap_borrow_bounds");
     std::fs::create_dir_all(&dir).unwrap();

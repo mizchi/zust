@@ -3377,7 +3377,10 @@ impl Cx<'_> {
             Ty::Ref(..) => return None,
             t => (1, step(t)?),
         };
-        if self.prog.has_param(target) {
+        // (nor a type a placeholder of a library's generic fn is in: `v.deref_mut()` of a `&mut T` with `T: DerefMut`,
+        // `b.deref()` of a `&B` with `B: ByteSlice` (whose supertrait is Deref) are the bound's impl, T's / B's own
+        // (wasm-bindgen's Nullable::as_deref_mut, zerocopy's Ref::bytes))
+        if self.prog.has_param(target) || self.prog.names_placeholder(t, 0) {
             return None;
         }
         // (nor what reaches a program's Deref through the references and Boxes: the lowering's own call of that impl,
