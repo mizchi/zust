@@ -33,6 +33,7 @@ mod p7_fmt_hash_cmp;
 mod p8_misc;
 mod p9_inline;
 mod exhaust;
+mod held;
 mod simd;
 pub use p9_inline::{inline_candidate, Inline, MAX_TOKENS};
 #[allow(unused_imports)]
@@ -929,6 +930,7 @@ impl<'p> Cx<'p> {
             sret: None,
             wasm_scalar_return: None,
             fresh: Default::default(),
+            held: vec![],
             env_rigid: false,
             projections_rigid: false,
             const_depth: 0,
@@ -2590,6 +2592,8 @@ pub struct Cx<'p> {
     wasm_scalar_return: Option<Type>,
     /// 呼び出しの戻り値を書かせた一時領域 (まだ誰も使っていない): 値渡し・let ではコピーせずにそのまま使う
     pub fresh: crate::fxhash::FxMap<u32, StackSlot>,
+    /// The operands (by address) whose values are copied as they are read (held.rs)
+    pub(crate) held: Vec<usize>,
     /// The type parameters' placeholders have only the bounds written on them: the fn has no where clause but on its
     /// type parameters (which their placeholders' bounds hold), it is no method (whose impl's where clauses may bound
     /// them) where either writes one, and it is no closure's body. Then a goal of a trait of the program's on them is proved by those bounds alone
