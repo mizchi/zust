@@ -18,7 +18,7 @@ patterns check	217.143	0.5	dee769d0
 patterns edit	216.49	0.5	37b36a18
 rw errors no-op	5.057	2	01f4c140
 rw errors edit-app	211.962	0.5	b9ae2f3e
-rw errors edit-type	254.489	0.5	b9ae2f3e
+rw errors edit-type	256.08	0.5	74512045
 rw derive no-op	7.274	2	01f4c140
 rw derive edit-app	6966.349	0.5	01f4c140
 rw derive edit-type	1895.019	0.5	8240c6d8
