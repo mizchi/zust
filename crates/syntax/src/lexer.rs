@@ -1444,6 +1444,16 @@ mod tests {
         assert!(out.contains("    use crate::io::Error;\n}"), "{out}");
     }
 
+    /// `use crate::io;` of a crate whose root has `use std::{error, io};` (flate2's zio.rs, whose `io::Error::new` names
+    /// it), beside another crate's `mod io` (zopfli's, in zip's graph): std's io, as the module itself
+    #[test]
+    fn crate_std_alias_imported_as_the_module_itself() {
+        let src = "mod flate2 {\n    use std::{error, io};\n    mod zio {\n        use crate::io;\n        use crate::io as sio;\n        pub fn bad() -> io::Error { io::Error::new(sio::ErrorKind::InvalidInput, \"x\") }\n    }\n}\nmod zopfli {\n    mod io {\n        pub struct Error;\n    }\n    use crate::io;\n}\nfn main() {}\n";
+        let out = qualify_crate_std_aliases(src, &["flate2".to_string(), "zopfli".to_string()], &mut vec![]).unwrap();
+        assert!(out.contains("        use std::io;\n        use std::io as sio;\n"), "{out}");
+        assert!(out.contains("    use crate::io;\n}"), "{out}");
+    }
+
     /// A bare name a module's globs pass on from several levels down: libc's unix uses `time_t`, which
     /// `linux_like/linux/gnu/b64` defines, through `pub use self::linux_like::*;` and the globs below it
     #[test]
@@ -2938,7 +2948,8 @@ fn qualify_crate_std_aliases_with_spans(
         && src.match_indices("crate::").any(|(i, m)| {
             let r = &src[i + m.len()..];
             let n = r.bytes().take_while(|&c| word(c)).count();
-            r[n..].starts_with("::") && names.contains(&&r[..n])
+            let after = r[n..].trim_start();
+            (after.starts_with("::") || after.starts_with([';', ',', '}']) || after.starts_with("as ")) && names.contains(&&r[..n])
         });
     if !used {
         return None;
@@ -3050,10 +3061,13 @@ fn qualify_crate_std_aliases_with_spans(
     if alias.is_empty() {
         return None;
     }
-    // (`crate :: a ::`, not after `::` (a longer path's `crate`)): the span from `crate` to a, and its replacement
+    // (`crate :: a ::`, not after `::` (a longer path's `crate`)): the span from `crate` to a, and its replacement.
+    // Also the module itself at a `use` path's end, `use crate::io;` (flate2's zio.rs, whose `io::Error::new` then
+    // names it), `use crate::io as x;` and `use crate::{io, ..}`'s plain `crate::io,` / `}`)
     let mut reps: Vec<(usize, usize, &[u8])> = vec![];
     for k in 0..toks.len() {
-        if is_id(k, b"crate") && colons(k + 1) && ident(k + 3) && colons(k + 4) && !(k >= 2 && colons(k - 2)) {
+        let path_end = |j: usize| colons(j) || is_sym(j, b';') || is_sym(j, b',') || is_sym(j, b'}') || is_id(j, b"as");
+        if is_id(k, b"crate") && colons(k + 1) && ident(k + 3) && path_end(k + 4) && !(k >= 2 && colons(k - 2)) {
             if let Some((_, _, p)) = alias.iter().find(|(c, a, _)| *c == scope[k] && a.as_slice() == tok(k + 3)) {
                 reps.push((toks[k].1, toks[k + 3].2, p.as_slice()));
             }

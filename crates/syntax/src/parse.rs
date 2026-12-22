@@ -992,6 +992,23 @@ pub fn pat_pos(p: &Pat) -> Pos {
     }
 }
 
+/// `while c { b }`. One whose condition chains a `let` with `&&` (edition 2024's `while let [d, b':', ..] = r && d
+/// .is_ascii_alphabetic() { .. }`, zip's path.rs) is `loop { if c { b } else { break } }`, whose `if` reads the chain
+fn while_expr(label: Option<String>, c: Expr, b: Block) -> Expr {
+    fn let_chain(e: &Expr) -> bool {
+        matches!(e, Expr::Binary(op, l, r, _) if op == "&&"
+            && [l, r].iter().any(|x| matches!(&***x, Expr::Let(..)) || let_chain(x)))
+    }
+    if !let_chain(&c) {
+        return Expr::While(label, Box::new(c), b);
+    }
+    let at = expr_pos(&c);
+    let edition = b.spos.edition();
+    let stop = Block { stmts: vec![Stmt::Expr(Expr::Break(None, None, at), true)], spos: Spos::with_edition(vec![], edition) };
+    let test = Expr::If(Box::new(c), b, Some(Box::new(Expr::Block(None, false, stop))));
+    Expr::Loop(label, Block { stmts: vec![Stmt::Expr(test, false)], spos: Spos::while_chain(edition) })
+}
+
 #[derive(Clone, Debug)]
 pub struct Block {
     pub stmts: Vec<Stmt>,
@@ -1008,6 +1025,8 @@ pub struct Spos(Option<Box<BlockSource>>);
 enum BlockSource {
     Positions { entries: Vec<(u32, Pos)>, edition: Option<u16> },
     Assignment(usize),
+    /// The `loop` of a `while` whose condition chains a `let` (while_expr), and its edition
+    WhileChain(Option<u16>),
 }
 
 impl Spos {
@@ -1019,9 +1038,16 @@ impl Spos {
     }
     pub fn edition(&self) -> Option<u16> {
         match self.0.as_deref() {
-            Some(BlockSource::Positions { edition, .. }) => *edition,
+            Some(BlockSource::Positions { edition, .. } | BlockSource::WhileChain(edition)) => *edition,
             _ => None,
         }
+    }
+    /// The body of while_expr's `loop` for a `while` whose condition chains a `let`
+    pub fn while_chain(edition: Option<u16>) -> Spos {
+        Spos(Some(Box::new(BlockSource::WhileChain(edition))))
+    }
+    pub fn is_while_chain(&self) -> bool {
+        matches!(self.0.as_deref(), Some(BlockSource::WhileChain(_)))
     }
     pub fn assignment(index: usize) -> Spos {
         Spos(Some(Box::new(BlockSource::Assignment(index))))
@@ -1047,8 +1073,12 @@ impl Spos {
     }
     /// The same starts for the statements moved by `by` (`from` and on: the ones before are dropped)
     pub fn shifted(&self, from: usize, by: isize) -> Spos {
-        if let Some(BlockSource::Assignment(i)) = self.0.as_deref() {
-            return i.checked_add_signed(by).filter(|_| *i >= from).map_or_else(Spos::default, Spos::assignment);
+        match self.0.as_deref() {
+            Some(BlockSource::Assignment(i)) => {
+                return i.checked_add_signed(by).filter(|_| *i >= from).map_or_else(Spos::default, Spos::assignment);
+            }
+            Some(BlockSource::WhileChain(edition)) => return Spos::with_edition(vec![], *edition),
+            _ => {}
         }
         let entries = self.entries().iter().filter(|e| e.0 as usize >= from).map(|&(i, p)| ((i as isize + by) as u32, p)).collect();
         Spos::with_edition(entries, self.edition())
@@ -3759,7 +3789,7 @@ impl Parser<'_> {
                     let c = self.cond()?;
                     let b = self.block()?;
                     self.loop_else("while")?;
-                    return Ok(Expr::While(l, Box::new(c), b));
+                    return Ok(while_expr(l, c, b));
                 }
                 if self.eat_ident("for") {
                     return self.for_rest(l);
@@ -3948,7 +3978,7 @@ impl Parser<'_> {
                 let c = self.cond()?;
                 let b = self.block()?;
                 self.loop_else("while")?;
-                return Ok(Expr::While(None, Box::new(c), b));
+                return Ok(while_expr(None, c, b));
             }
             "loop" => {
                 self.i += 1;
@@ -6050,6 +6080,12 @@ impl Counts {
                 self.loops += 1;
                 self.expr(c);
                 self.block(b);
+            }
+            // (a `while` whose condition chains a `let`, as while_expr wrote it: the `while` syn reads, not its `if`)
+            Expr::Loop(_, b) if b.spos.is_while_chain() && let [Stmt::Expr(Expr::If(c, t, _), _)] = b.stmts.as_slice() => {
+                self.loops += 1;
+                self.expr(c);
+                self.block(t);
             }
             Expr::Loop(_, b) => {
                 self.loops += 1;

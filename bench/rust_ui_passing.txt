@@ -862,6 +862,7 @@ run-pass	binding/inconsistent-lifetime-mismatch.rs
 run-pass	binding/inferred-suffix-in-pattern-range.rs
 compile-fail	binding/invalid-assignment-in-while-77218.rs
 compile-fail	binding/irrefutable-if-let-without-else.rs
+check-pass	binding/irrefutable-in-let-chains.rs
 run-pass	binding/irrefutable-slice-patterns.rs
 compile-fail	binding/issue-40402-1.rs
 compile-fail	binding/issue-40402-2.rs
@@ -8417,11 +8418,13 @@ check-pass	rfcs/rfc-2497-if-let-chains/chains-without-let.rs
 compile-fail	rfcs/rfc-2497-if-let-chains/edition-gate.rs
 compile-fail	rfcs/rfc-2497-if-let-chains/ensure-that-let-else-does-not-interact-with-let-chains.rs
 run-pass	rfcs/rfc-2497-if-let-chains/if_let_guard_indirect_let_chains.rs
+check-pass	rfcs/rfc-2497-if-let-chains/irrefutable-lets.rs
 check-pass	rfcs/rfc-2497-if-let-chains/issue-88498.rs
 check-pass	rfcs/rfc-2497-if-let-chains/issue-90722.rs
 check-pass	rfcs/rfc-2497-if-let-chains/issue-92145.rs
 check-pass	rfcs/rfc-2497-if-let-chains/no-double-assigments.rs
 run-pass	rfcs/rfc-2497-if-let-chains/protect-precedences.rs
+run-pass	rfcs/rfc-2497-if-let-chains/then-else-blocks.rs
 compile-fail	rfcs/rfc-2528-type-changing-struct-update/issue-92010-trait-bound-not-satisfied.rs
 compile-fail	rfcs/rfc-2565-param-attrs/attr-without-param.rs
 compile-fail	rfcs/rfc-2565-param-attrs/param-attrs-builtin-attrs.rs

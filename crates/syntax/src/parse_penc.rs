@@ -39,12 +39,17 @@ impl PEnc for BlockSource {
                 w.push(1);
                 PEnc::penc(f0, w);
             }
+            BlockSource::WhileChain(f0) => {
+                w.push(2);
+                PEnc::penc(f0, w);
+            }
         }
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
         Some(match r.u8()? {
             0 => BlockSource::Positions { entries: PEnc::pdec(r)?, edition: PEnc::pdec(r)? },
             1 => BlockSource::Assignment(PEnc::pdec(r)?),
+            2 => BlockSource::WhileChain(PEnc::pdec(r)?),
             _ => return None,
         })
     }

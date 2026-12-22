@@ -7546,6 +7546,32 @@ impl Inf<'_> {
     /// Of the inherent methods with `self` overloading `id` (Program's overloads: impls for other instances of the
     /// type), the one whose self type the receiver `rv` fits; `id` when it has none, None when the receiver does not
     /// tell them apart yet
+    /// Program::trait_scopes at the fn being inferred (a closure's at its fn's): the traits of a colliding name in scope
+    /// there, as the lowering's traits_in_scope. None in the prelude, or when no trait name collides
+    fn traits_in_scope(&self) -> Option<&[String]> {
+        if self.prog.trait_scopes.is_empty() || !self.user {
+            return None;
+        }
+        let (root, _, _) = self.clo_root?;
+        let ii = self.prog.item_of.get(root as usize).copied().flatten()?;
+        self.prog.traits_at_item(ii)
+    }
+
+    /// Of impls of several traits that the receiver fits, the one whose trait is the one of its name in scope where the
+    /// call is: two traits of one name for the type, each private to its module (ppmd-rust's ppmd7 and ppmd8 `trait
+    /// Records` for `Memory<B>`, whose `stamp` gives a u16 and a u32), as the lowering's pick_overload takes it
+    fn scoped_trait_impl(&self, fit: &[u32]) -> Option<u32> {
+        if fit.len() < 2 {
+            return None;
+        }
+        let visible = self.traits_in_scope()?;
+        let p = self.prog;
+        let named = |c: u32| p.sigs[c as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
+        let mut seen = fit.iter().copied().filter(|&c| named(c).is_some_and(|t| visible.iter().any(|v| v == t)));
+        let c = seen.next()?;
+        seen.next().is_none().then_some(c)
+    }
+
     fn pick_inherent_overload(&mut self, id: u32, rv: u32) -> Option<u32> {
         let p = self.prog;
         // (by the group's name: self_method may give an overload, `W::f#1`)
@@ -7570,6 +7596,9 @@ impl Inf<'_> {
                     if let [c] = fit.as_slice() {
                         return Some(*c);
                     }
+                    if let Some(c) = self.scoped_trait_impl(&fit) {
+                        return Some(c);
+                    }
                     // (impls of a trait of the program's for two instances the receiver may yet be, `v.m()` of `let v =
                     // vec![1]` with `impl M for Vec<u8>` and `.. for Vec<u16>` (resolve gives the literal's i32): not the
                     // first, which would make the literal a u8. A later use may still tell, as rustc's; else no impl is for
@@ -7584,6 +7613,9 @@ impl Inf<'_> {
                     let fit: Vec<u32> = of_trait.iter().copied().filter(|&c| p.sigs[c as usize].self_ty.is_some_and(|st| self.fits(rv, st, 0))).collect();
                     if let [c] = fit.as_slice() {
                         return Some(*c);
+                    }
+                    if let Some(c) = self.scoped_trait_impl(&fit) {
+                        return Some(c);
                     }
                     if self.user_impls_open(&of_trait, rv) {
                         return None;

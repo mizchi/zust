@@ -10405,6 +10405,13 @@ impl<T> Deref for __CowSized<T> {
     }
 }
 
+// (std's `impl<T: ?Sized + ToOwned> AsRef<T> for Cow<'_, T>`: zip's `self.data.as_ref()` of a `Cow<'a, ZipFileData>`)
+impl<T> AsRef<T> for __CowSized<T> {
+    fn as_ref(&self) -> &T {
+        &**self
+    }
+}
+
 impl<T: Clone> __CowSized<T> {
     pub fn to_mut(&mut self) -> &mut T {
         if let Self::Borrowed(value) = self {
@@ -10555,6 +10562,26 @@ impl From<String> for __CowOsStr {
 impl Debug for __CowOsStr {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         write!(f, "{:?}", &**self)
+    }
+}
+
+// (std's `impl PartialEq<&OsStr> for Cow<'_, OsStr>` and the like: `component == OsStr::new(".")`, an OsStr being a
+// str here)
+impl PartialEq<&str> for __CowOsStr {
+    fn eq(&self, other: &&str) -> bool {
+        &**self == *other
+    }
+}
+
+impl PartialEq<str> for __CowOsStr {
+    fn eq(&self, other: &str) -> bool {
+        &**self == other
+    }
+}
+
+impl PartialEq for __CowOsStr {
+    fn eq(&self, other: &__CowOsStr) -> bool {
+        &**self == &**other
     }
 }
 
@@ -12706,9 +12733,13 @@ pub fn __exr_fs_rename<P, Q>(from: P, to: Q) -> Result<(), IoError> {
     Ok(())
 }
 
+// (one fn per block: a block is selected by its first fn's name, and soft_link / symlink name only symlink)
 unsafe extern "C" {
     #[link_name = "link"]
     fn __exr_link(from: *const u8, to: *const u8) -> i32;
+}
+
+unsafe extern "C" {
     #[link_name = "symlink"]
     fn __exr_symlink(from: *const u8, to: *const u8) -> i32;
 }
@@ -12730,6 +12761,16 @@ pub fn __core_hard_link<P, Q>(from: P, to: Q) -> Result<(), IoError> {
 pub fn __core_soft_link<P, Q>(from: P, to: Q) -> Result<(), IoError> {
     let from = __exr_checked_fs_path(from.__as_bytes())?;
     let to = __exr_checked_fs_path(to.__as_bytes())?;
+    if unsafe { __exr_symlink(from.as_ptr(), to.as_ptr()) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(())
+}
+
+// std::os::unix::fs::symlink(original, link): fs::soft_link's
+pub fn __core_symlink<P, Q>(original: P, link: Q) -> Result<(), IoError> {
+    let from = __exr_checked_fs_path(original.__as_bytes())?;
+    let to = __exr_checked_fs_path(link.__as_bytes())?;
     if unsafe { __exr_symlink(from.as_ptr(), to.as_ptr()) } != 0 {
         return Err(IoError::last_os_error());
     }

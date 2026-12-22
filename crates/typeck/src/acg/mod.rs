@@ -4049,6 +4049,42 @@ impl Cx<'_> {
         unsafe { &*(&**self.keep.last().unwrap() as *const Expr) }
     }
 
+    /// Inference's records of `from`'s expressions, on those of `to`, its copy: a rewrite lowers a clone of a
+    /// part, `[].as_slice().try_into()` as `(&[][..]).try_into()` (hybrid-array), whose empty array has the type
+    /// inference gave the original (blocks and closures keep theirs)
+    pub fn copy_lets(&mut self, from: &Expr, to: &Expr) {
+        if let Some(&t) = self.lets.get(&(from as *const Expr as usize)) {
+            self.lets.entry(to as *const Expr as usize).or_insert(t);
+        }
+        match (from, to) {
+            (Expr::Unary(_, a, _), Expr::Unary(_, b, _))
+            | (Expr::Ref(_, a), Expr::Ref(_, b))
+            | (Expr::RawRef(_, a), Expr::RawRef(_, b))
+            | (Expr::Cast(a, _), Expr::Cast(b, _))
+            | (Expr::Field(a, ..), Expr::Field(b, ..))
+            | (Expr::Try(a), Expr::Try(b))
+            | (Expr::Paren(a), Expr::Paren(b)) => self.copy_lets(a, b),
+            (Expr::Binary(_, a, c, _), Expr::Binary(_, b, d, _))
+            | (Expr::Index(a, c, _), Expr::Index(b, d, _))
+            | (Expr::Repeat(a, c), Expr::Repeat(b, d)) => {
+                self.copy_lets(a, b);
+                self.copy_lets(c, d);
+            }
+            (Expr::Call(a, xs), Expr::Call(b, ys)) | (Expr::MethodCall(a, _, _, xs, _), Expr::MethodCall(b, _, _, ys, _)) => {
+                self.copy_lets(a, b);
+                for (x, y) in xs.iter().zip(ys) {
+                    self.copy_lets(x, y);
+                }
+            }
+            (Expr::Tuple(xs), Expr::Tuple(ys)) | (Expr::Array(xs), Expr::Array(ys)) => {
+                for (x, y) in xs.iter().zip(ys) {
+                    self.copy_lets(x, y);
+                }
+            }
+            _ => {}
+        }
+    }
+
     // --- メモリ操作 ------------------------------------------------------
 
     pub fn slot(&mut self, t: Ty) -> StackSlot {
@@ -7318,6 +7354,15 @@ impl Cx<'_> {
                     }
                 } else if let Some(st) = sig.self_ty {
                     self.prog.match_ty(st, Ty::Struct(sid), &mut sol);
+                }
+                // (and the turbofish's arguments: ppmd-rust's `self.record_mut::<{ STATE_SIZE as usize }>(s)[2..]`,
+                // a `&mut [u8; N]` whose N the turbofish gives)
+                if !tf.is_empty() && let Ok(written) = self.turbofish_sol(sig, Some(tf)) {
+                    for (slot, w) in sol.iter_mut().zip(written) {
+                        if slot.is_none() {
+                            *slot = w;
+                        }
+                    }
                 }
                 Some(self.prog.partial_subst(sig.ret, &sol)).filter(|&t| !self.prog.has_param(t))
             }

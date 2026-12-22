@@ -654,6 +654,95 @@ pub fn run() -> (u8, u16, u16) {
     assert_eq!(actual, "(1, 2, 2)\n");
 }
 
+// (lzma-rust2's ppmd7 / ppmd8: each module's private `Records`, implemented for the same generic type with methods
+// of the same names; a dependent's program holds the library after its own lines, where each call still takes the
+// trait in its module's scope (`m.stamp(4) != EMPTY` a u32, not ppmd7's u16))
+#[test]
+fn same_named_private_traits_resolve_in_a_dependency_part() {
+    let (actual, expected) = zustc_and_rustc(
+        "private_trait_scope_dep",
+        &[
+            ("ws.txt", "lib ppmd ppmd.rs edition=2021\nbin app app.rs ppmd edition=2021\n"),
+            ("ppmd.rs", r#"
+pub struct Memory<B> {
+    bytes: B,
+}
+
+pub fn memory(n: usize) -> Memory<Vec<u8>> {
+    Memory { bytes: vec![0; n] }
+}
+
+pub fn bytes(m: &Memory<Vec<u8>>) -> &[u8] {
+    &m.bytes
+}
+
+pub mod ppmd7 {
+    use super::Memory;
+
+    trait Records {
+        fn stamp(&self, at: usize) -> u16;
+        fn set_stamp(&mut self, at: usize, v: u16);
+    }
+
+    impl<B: AsRef<[u8]> + AsMut<[u8]>> Records for Memory<B> {
+        fn stamp(&self, at: usize) -> u16 {
+            let b = self.bytes.as_ref();
+            u16::from_le_bytes([b[at], b[at + 1]])
+        }
+        fn set_stamp(&mut self, at: usize, v: u16) {
+            self.bytes.as_mut()[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    pub fn run<B: AsRef<[u8]> + AsMut<[u8]>>(m: &mut Memory<B>) -> u16 {
+        m.set_stamp(0, 0xfffe);
+        if m.stamp(0) != 0xffff { m.stamp(0) + 1 } else { 0 }
+    }
+}
+
+pub mod ppmd8 {
+    use super::Memory;
+
+    trait Records {
+        fn stamp(&self, at: usize) -> u32;
+        fn set_stamp(&mut self, at: usize, v: u32);
+    }
+
+    impl<B: AsRef<[u8]> + AsMut<[u8]>> Records for Memory<B> {
+        fn stamp(&self, at: usize) -> u32 {
+            let b = self.bytes.as_ref();
+            u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+        }
+        fn set_stamp(&mut self, at: usize, v: u32) {
+            self.bytes.as_mut()[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    const EMPTY: u32 = 0xffff_ffff;
+
+    pub fn run<B: AsRef<[u8]> + AsMut<[u8]>>(m: &mut Memory<B>) -> u32 {
+        m.set_stamp(4, 70000);
+        let mut n = 0;
+        while m.stamp(4) != EMPTY && n < 3 {
+            n += 1;
+        }
+        m.stamp(4) + n
+    }
+}
+"#),
+            ("app.rs", r#"
+fn main() {
+    let mut m = ppmd::memory(8);
+    println!("{} {}", ppmd::ppmd7::run(&mut m), ppmd::ppmd8::run(&mut m));
+    println!("{:?}", ppmd::bytes(&m));
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "65535 70003\n[254, 255, 0, 0, 112, 17, 1, 0]\n");
+}
+
 // (clap's `impl From<OsStr> for std::ffi::OsString` beside the prelude's `String::from(&str)`, OsString being String
 // here: the overload group's numbering is a crate's, so `String::from` is the prelude's in `first` and the library's
 // impl in `names`. `__CowStr::into_owned` compiled in `first` and read from the cache by `names` and `app` called the

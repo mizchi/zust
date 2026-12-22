@@ -5523,6 +5523,16 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         op_impls.push("AsRef");
         need.extend(["__string_asref", "as_str"]);
     }
+    if need.contains("__CowSized") && need.contains("as_ref") && !need.contains("__cow_sized_asref") {
+        op_impls.push("AsRef");
+        need.insert("__cow_sized_asref");
+    }
+    if need.contains("__CowOsStr") && !need.contains("__cow_os_str_eq")
+        && (sc.has("==") || sc.has("!=") || sc.has("assert_eq!") || sc.has("assert_ne!"))
+    {
+        op_impls.push("PartialEq");
+        need.insert("__cow_os_str_eq");
+    }
     if (need.contains("Rc") || need.contains("Arc")) && need.contains("as_deref") {
         need.insert("__rc_as_deref");
     }

@@ -9574,7 +9574,11 @@ impl Cx<'_> {
             if let (Expr::Path(Some(q), p), [x]) = (&**f, &args[..]) {
                 let array = |t: &crate::parse::Ty| matches!(t, crate::parse::Ty::Array(..));
                 if (array(q) || matches!(&**q, crate::parse::Ty::Ref(_, false, a) if array(a))) && p.segs.len() == 1 && p.segs[0].name == "try_from" {
-                    let rt = expected.or_else(|| self.lets.get(&(c as *const Expr as usize)).copied());
+                    // (else the Result of the written array, `<&[u16; 2]>::try_from(s)` into a `Result<_, _>`)
+                    let written = self.parse_ty(q).ok().filter(|&t| !has_hole(self.prog, t));
+                    let rt = expected.filter(|&t| !has_hole(self.prog, t))
+                        .or_else(|| self.lets.get(&(c as *const Expr as usize)).copied())
+                        .or_else(|| written.and_then(|t| self.result_of(t, "TryFromSliceError")));
                     // (the argument itself, which inference recorded (a `vec![..]`'s elements))
                     if let (Some(Ty::Struct(rs)), Some(Ty::Struct(vs))) = (rt, self.peek(x)) {
                         if let (Some(&Ty::Array(_, n)), true) = (self.prog.structs[rs as usize].args.first(), self.vec_fields(vs).is_some()) {
@@ -9584,6 +9588,29 @@ impl Cx<'_> {
                     let ne: &Expr = self.keep_expr(mcall(x.clone(), "try_into", vec![]));
                     if let Some(t) = rt {
                         self.lets.insert(ne as *const Expr as usize, t);
+                    }
+                    // (an empty array's elements are the written array's, `<&[T; 1]>::try_from([].as_slice())`
+                    // (hybrid-array's way to make a TryFromSliceError): its `[T; 0]`, in the copy lowered)
+                    if let Expr::MethodCall(receiver, ..) = ne {
+                        let mut source = strip_paren(receiver);
+                        while let Expr::MethodCall(r, m, g, a, _) = source
+                            && matches!(m.as_str(), "as_slice" | "as_ref") && g.is_empty() && a.is_empty()
+                        {
+                            source = strip_paren(r);
+                        }
+                        if let Expr::Ref(_, r) = source {
+                            source = strip_paren(r);
+                        }
+                        if let Expr::Array(elems) = source
+                            && elems.is_empty()
+                            && let Some(el) = written.and_then(|t| match t {
+                                Ty::Array(el, _) => Some(*el),
+                                Ty::Ref(_, Ty::Array(el, _)) => Some(**el),
+                                _ => None,
+                            })
+                        {
+                            self.lets.insert(source as *const Expr as usize, Ty::Array(intern(el), 0));
+                        }
                     }
                     return self.expr(ne, rt);
                 }

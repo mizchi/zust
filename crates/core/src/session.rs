@@ -4255,6 +4255,18 @@ impl Session {
         // Reuse the tokens from the module scan when available.
         let own_tokens = src0_toks.as_deref().map(|tokens| &tokens[..tokens.partition_point(|tok| tok.2 <= own.len())]);
         prog.trait_scopes = lexer::trait_scopes_for_crate(own, has_mod_word, own_tokens, self.ctx.lib.as_deref());
+        // (and the dependencies' part, each crate a `pub mod` of its name: their generic bodies are compiled here too,
+        // ppmd-rust's `self.mem.stamp(n)` of its ppmd7's and ppmd8's private `trait Records` in zip's program)
+        if let Some(dep) = dep_part_of() {
+            let mut deps = lexer::trait_scopes_for_crate(&src0[dep.at..], true, None, None);
+            if !deps.is_empty() {
+                for (lo, hi, _) in &mut deps {
+                    *lo += dep.lines;
+                    *hi = hi.saturating_add(dep.lines);
+                }
+                prog.trait_scopes.extend(deps);
+            }
+        }
         prog.set_hoisted_trait_scopes(if marks.is_empty() { "" } else { &src }, &items);
         if prog.os_string_into_vec.is_some() {
             let scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "os_string_ext scopes", lexer::os_string_ext_scopes);

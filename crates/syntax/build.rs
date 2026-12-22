@@ -405,6 +405,9 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "__PathComponents", "for", "str"] => Some("__PathComponents"),
         ["impl", "__CowPath"] | ["impl", "Deref" | "__AsPathStr", "for", "__CowPath"] => Some("__CowPath"),
         ["impl", "__CowOsStr"] | ["impl", "Deref" | "__AsPathStr" | "Debug" | "AsRef" | "From", .., "for", "__CowOsStr"] => Some("__CowOsStr"),
+        // (a `Cow<OsStr>`'s comparisons and a `Cow<T>`'s AsRef<T>: only for a program that compares one / names as_ref)
+        ["impl", "PartialEq", .., "for", "__CowOsStr"] => Some("__cow_os_str_eq"),
+        ["impl", "T", "AsRef", "T", "for", "__CowSized", "T"] => Some("__cow_sized_asref"),
         // (std's `+` and `+=` of a `Cow<str>` with a `&str` or another Cow: only for a program that adds to a Cow)
         ["impl", "Add" | "AddAssign", .., "for", "__CowStr"] => Some("__cow_str_add"),
         // (std's `&a & &b`, `|`, `-` and `^` of two HashSets or BTreeSets: only for a program that writes one. With

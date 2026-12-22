@@ -3800,8 +3800,16 @@ impl Cx<'_> {
             if iargs.is_empty() && iname == "as_mut" {
                 if let Some(nr) = self.as_mut_of_text(ir) {
                     // (the call's span: an unsafe method's check needs it)
-                    let m2 = Expr::MethodCall(Box::new(paren(nr)), method.to_string(), gargs.clone(), margs.clone(), msp);
-                    return self.method_call(&m2, expected);
+                    let m2 = self.keep_expr(Expr::MethodCall(Box::new(paren(nr)), method.to_string(), gargs.clone(), margs.clone(), msp));
+                    if let Expr::MethodCall(_, _, _, args2, _) = m2 {
+                        for (x, y) in margs.iter().zip(args2) {
+                            self.copy_lets(x, y);
+                        }
+                    }
+                    if let Some(&t) = self.lets.get(&(e as *const Expr as usize)) {
+                        self.lets.insert(m2 as *const Expr as usize, t);
+                    }
+                    return self.method_call(m2, expected);
                 }
             }
             if iargs.is_empty() && matches!(iname.as_str(), "as_slice" | "as_mut_slice" | "as_mut") {
@@ -3809,8 +3817,25 @@ impl Cx<'_> {
                     let r = (**ir).clone();
                     let ix = Expr::Index(Box::new(paren(r)), Box::new(full_range()), crate::parse::Span::default());
                     let nr = paren(Expr::Ref(iname != "as_slice", Box::new(ix)));
-                    let m2 = Expr::MethodCall(Box::new(nr), method.to_string(), gargs.clone(), margs.clone(), crate::parse::Span::default());
-                    return self.method_call(&m2, expected);
+                    let m2 = self.keep_expr(Expr::MethodCall(Box::new(nr), method.to_string(), gargs.clone(), margs.clone(), crate::parse::Span::default()));
+                    // (with what inference recorded of the call, the array (`[].as_slice()`'s `[T; 0]`) and the
+                    // arguments: `[].as_slice().try_into()` (hybrid-array))
+                    if let Expr::MethodCall(nr, _, _, args2, _) = m2 {
+                        if let Expr::Paren(nr) = &**nr
+                            && let Expr::Ref(_, ix) = &**nr
+                            && let Expr::Index(r, _, _) = &**ix
+                            && let Expr::Paren(r) = &**r
+                        {
+                            self.copy_lets(ir, r);
+                        }
+                        for (x, y) in margs.iter().zip(args2) {
+                            self.copy_lets(x, y);
+                        }
+                    }
+                    if let Some(&t) = self.lets.get(&(e as *const Expr as usize)) {
+                        self.lets.insert(m2 as *const Expr as usize, t);
+                    }
+                    return self.method_call(m2, expected);
                 }
             }
         }
