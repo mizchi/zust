@@ -10164,6 +10164,20 @@ impl Cx<'_> {
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
+        // (`X::from(a)` with `X: From<[T; N]>` and X one of std's collections, a VecDeque<T>: the prelude's `from(Vec<T>)`
+        // of the array moved into a Vec, as `VecDeque::from([..])` is)
+        if let Expr::Path(None, path) = strip_paren(func)
+            && let [owner, method] = path.segs.as_slice()
+            && method.name == "from"
+            && let [argument] = cargs.as_slice()
+            && let Some(&(_, Ty::Struct(sid))) = self.env.params.iter().rev().find(|(name, _)| name == &owner.name)
+            && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&i| i >= self.prog.prelude_from)
+            && matches!(self.prog.structs[self.prog.base_of(sid) as usize].name.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap" | "LinkedList")
+            && matches!(self.peek(argument), Some(Ty::Array(..)))
+        {
+            let call = self.keep_expr(Expr::Call(func.clone(), vec![crate::acg::vec_from(argument.clone())]));
+            return self.call_inner(call, expected);
+        }
         // Pin::new requires the dereference target to implement Unpin.
         // A reference itself is Unpin even when its referent is not.
         if self.user_code && let [Expr::Ref(_, place)] = cargs.as_slice()
@@ -11749,6 +11763,18 @@ impl Cx<'_> {
                 chosen = one;
                 self.keep_overload.set(Some(one));
                 kept = true;
+            } else if let Some(g) = group
+                && !self.prog.has_param(st)
+                && self.prog.sigs[id as usize].self_ty.is_some_and(|t| !self.prog.match_ty(t, st, &mut vec![None; self.prog.sigs[id as usize].generics.len().max(1)]))
+                && let Some(first) = g.iter().copied().find(|&c| {
+                    self.prog.sigs[c as usize].self_ty.is_some_and(|t| self.prog.match_ty(t, st, &mut vec![None; self.prog.sigs[c as usize].generics.len().max(1)]))
+                        && self.prog.impl_bounds_hold(c, st)
+                })
+            {
+                // (two or more impls for the instance, `T::try_from(v)` of a `T = NonZero<u64>` among its TryFrom impls
+                // for each source type, where the path took one for another instance (`TryFrom<NonZero<u8>> for
+                // NonZero<i8>`): one of the instance's, among which pick_overload chooses by the arguments)
+                chosen = first;
             }
         }
         if let Expr::Path(Some(q), _) = &**func {

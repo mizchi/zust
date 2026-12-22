@@ -1153,6 +1153,105 @@ fn owner(h: usize) -> Option<&'static str> {
     items()[h].0.owner
 }
 
+/// The word after `for` in header h: the self type's name of a trait impl (`Map` of `impl<I, F, B> Debug for Map<I, F, B>`)
+fn impl_self_word(h: usize) -> Option<&'static str> {
+    let idents = items()[h].0.idents;
+    let at = idents.iter().position(|&(a, b)| &PRELUDE[a as usize..b as usize] == "for")?;
+    idents.get(at + 1).map(|&(a, b)| &PRELUDE[a as usize..b as usize])
+}
+
+/// Whether one of the words of header h is this one (`Debug` of `impl<I: Debug> Debug for Map<I, F, B>`)
+fn header_words_have(h: usize, word: &str) -> bool {
+    items()[h].0.idents.iter().any(|&(a, b)| &PRELUDE[a as usize..b as usize] == word)
+}
+
+/// Whether src has w as a whole word (`Map`, not HashMap's)
+fn names_word(src: &str, w: &str) -> bool {
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let b = src.as_bytes();
+    memchr::memmem::find_iter(b, w.as_bytes()).any(|i| (i == 0 || !word(b[i - 1])) && b.get(i + w.len()).is_none_or(|&c| !word(c)))
+}
+
+/// The std names of the prelude's types whose Debug impls print as std's do (debugs of the iterators and handles), with
+/// the modules that tell apart the collections' ones (`hash_map::Iter` from a slice's `Iter`): their Debug only for a
+/// program that writes such a name
+fn std_debug_names(owner: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    const NO: &[&str] = &[];
+    Some(match owner {
+        "Map" => (NO, &["Map"]),
+        "Filter" => (NO, &["Filter"]),
+        "FilterMap" => (NO, &["FilterMap"]),
+        "MapWhile" => (NO, &["MapWhile"]),
+        "Inspect" => (NO, &["Inspect"]),
+        "Rev" => (NO, &["Rev"]),
+        "Enumerate" => (NO, &["Enumerate"]),
+        "Take" => (NO, &["Take"]),
+        "Skip" => (NO, &["Skip"]),
+        "TakeWhile" => (NO, &["TakeWhile"]),
+        "SkipWhile" => (NO, &["SkipWhile"]),
+        "Scan" => (NO, &["Scan"]),
+        "Chain" => (NO, &["Chain"]),
+        "Fuse" => (NO, &["Fuse"]),
+        "Cycle" => (NO, &["Cycle"]),
+        "StepBy" => (NO, &["StepBy"]),
+        "Copied" => (NO, &["Copied"]),
+        "Cloned" => (NO, &["Cloned"]),
+        "Iter" | "__ResultIter" => (NO, &["Iter"]),
+        "IterMut" => (NO, &["IterMut"]),
+        "Chars" => (NO, &["Chars"]),
+        "CharIndices" => (NO, &["CharIndices"]),
+        "Bytes" => (NO, &["Bytes"]),
+        "Chunks" => (NO, &["Chunks"]),
+        "Windows" => (NO, &["Windows"]),
+        "ChunksExact" => (NO, &["ChunksExact"]),
+        "RChunks" => (NO, &["RChunks"]),
+        "RChunksExact" => (NO, &["RChunksExact"]),
+        "__SliceSplit" => (NO, &["Split"]),
+        "__SliceRSplit" => (NO, &["RSplit"]),
+        "__SliceSplitInclusive" => (NO, &["SplitInclusive"]),
+        "__VecDrain" => (NO, &["Drain"]),
+        "__IterOnce" => (NO, &["Once"]),
+        "__IterRepeat" => (NO, &["Repeat"]),
+        "RepeatN" => (NO, &["RepeatN"]),
+        "__IterSuccessors" => (NO, &["Successors"]),
+        "__IterEmpty" => (NO, &["Empty"]),
+        "__FutReady" => (NO, &["Ready"]),
+        "__FutPending" => (NO, &["Pending"]),
+        "Stdin" => (NO, &["Stdin"]),
+        "Stdout" => (NO, &["Stdout"]),
+        "Stderr" => (NO, &["Stderr"]),
+        "StdinLock" => (NO, &["StdinLock"]),
+        "StdoutLock" => (NO, &["StdoutLock"]),
+        "StderrLock" => (NO, &["StderrLock"]),
+        "Cursor" => (NO, &["Cursor"]),
+        "IoSlice" => (NO, &["IoSlice"]),
+        "IoSliceMut" => (NO, &["IoSliceMut"]),
+        "BufReader" => (NO, &["BufReader"]),
+        "Builder" => (NO, &["Builder"]),
+        "LazyCell" => (NO, &["LazyCell"]),
+        "LazyLock" => (NO, &["LazyLock"]),
+        "Args" => (NO, &["Args", "ArgsOs"]),
+        "HmIter" => (&["hash_map"], &["Iter"]),
+        "HmIterMut" => (&["hash_map"], &["IterMut"]),
+        "HmKeys" => (&["hash_map"], &["Keys"]),
+        "HmValues" => (&["hash_map"], &["Values"]),
+        "HmValuesMut" => (&["hash_map"], &["ValuesMut"]),
+        "HmIntoIter" => (&["hash_map"], &["IntoIter"]),
+        "HmIntoKeys" => (&["hash_map"], &["IntoKeys"]),
+        "HmIntoValues" => (&["hash_map"], &["IntoValues"]),
+        "HmSetIter" => (&["hash_set"], &["Iter"]),
+        "SetIntoIter" => (&["hash_set"], &["IntoIter"]),
+        "BtIter" => (&["btree_map"], &["Iter", "Range"]),
+        "BtIterMut" => (&["btree_map"], &["IterMut"]),
+        "BtIntoIter" => (&["btree_map"], &["IntoIter"]),
+        "__BtProjection" => (&["btree_map"], &["Keys", "Values"]),
+        "__SetHeapIter" => (&["btree_set", "binary_heap"], &["Iter"]),
+        "DqIntoIter" => (&["vec_deque"], &["IntoIter"]),
+        "__LinkedListIter" => (&["linked_list"], &["Iter"]),
+        _ => return None,
+    })
+}
+
 /// Whether the words of header h are these (`impl<T> Option<T> {`: impl, T, Option, T)
 fn header_words_are(h: usize, words: &[&str]) -> bool {
     let idents = items()[h].0.idents;
@@ -3953,6 +4052,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // (Wrapping / Saturating arithmetic: their impls' trait and the integers' methods they call)
     if need.contains("Wrapping") || need.contains("Saturating") {
         need.extend(["__WrapSat", "__w_add", "__w_sub", "__w_mul", "__s_add", "__s_sub", "__s_mul", "wrapping_add", "wrapping_sub", "wrapping_mul", "saturating_add", "saturating_sub", "saturating_mul"]);
+        // (and / and %: wrapping_div / wrapping_rem, saturating_div and the integer's own `%`, and a signed Saturating's
+        // saturating_neg)
+        need.extend(["__w_div", "__w_rem", "__s_div", "__s_rem", "wrapping_div", "wrapping_rem", "saturating_div", "__SatNeg", "__s_neg", "saturating_neg"]);
     }
     if sc.has("RangeBounds") {
         need.extend(["Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
@@ -4708,6 +4810,22 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if sc.has("from_utf8_unchecked") && sc.has("String") {
         need.insert("__exr_string_from_utf8_unchecked");
+    }
+    // (a bound of the program's on a conversion trait, `X: TryFrom<u64>` / `T: FromStr`: the trait's fn, which the
+    // prelude's impls are taken by (`impl TryFrom<u64> for NonZero<u64>`), as a generic body calls it without its name
+    // (`s.parse()`, `x.try_into()`) or a caller only needs the bound to hold)
+    // (and on an iterator trait, `I: ExactSizeIterator`: the methods by which the prelude's iterators are ones, `next`,
+    // `len` and `next_back`, for the program's generic body to call or a caller only to need the bound to hold)
+    for (tr, methods) in [
+        ("TryFrom", &["try_from"][..]), ("FromStr", &["from_str"]), ("From", &["from"]), ("FusedIterator", &["next"]),
+        ("ExactSizeIterator", &["next", "len"]), ("DoubleEndedIterator", &["next", "next_back"]),
+    ] {
+        if methods.iter().any(|m| !need.contains(m)) && sc.has(tr)
+            && sc.items_any_by_part(&format!("prelude: a bound names {tr}"), user_items, &|items| names_operator_bound(user_src, items, tr))
+        {
+            need.insert(tr);
+            need.extend(methods.iter().copied());
+        }
     }
     if need.contains("parse") {
         need.extend(["from_str", "FromStr"]);
@@ -5680,6 +5798,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         op_impls.push("From");
         need.insert("__arc_from_value");
     }
+    // (the array and tuple conversions, `<[u8; 2]>::from((1, 2))` / a bound `X: From<(T, T)>`: only for a program
+    // that names one in a bound or a qualified call)
+    if ["From", "Into", "from", "into"].iter().any(|name| need.contains(name))
+        && ["From<(", "From<[", "Into<(", "Into<[", "]>::from(", ")>::from("].iter().any(|text| sc.has(text))
+    {
+        op_impls.push("From");
+        need.insert("__tuple_array_from");
+    }
     // (and Rc's: `Rc::from(String::from("q"))` as an `Rc<String>`)
     if need.contains("Rc") && ["From", "Into", "from", "into"].iter().any(|name| need.contains(name)) {
         op_impls.push("From");
@@ -5864,6 +5990,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let mut cow_add = false;
     let mut set_ops = false;
     let mut wrap_xor = false;
+    let mut nonzero_ops = false;
     let mut wrap_bits = false;
     let mut wrap_bit_assign = false;
     let mut push_auto = false;
@@ -5893,6 +6020,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // that uses a map entry. The source index handles common spellings before scanning for unusual whitespace.
     let mut entry_text: [Option<bool>; 2] = [None; 2];
     let mut fmt_text: [Option<bool>; 7] = [None; 7];
+    let mut std_debug_text: Vec<(&'static str, bool)> = vec![];
     let mut dyn_write: Option<bool> = None;
     let mut string_from_text: Option<bool> = None;
     let mut cow_text: Option<bool> = None;
@@ -6059,12 +6187,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         }
         // (the prelude's Duration impls + - * / and += -=; Duration is also chosen as the argument of `thread::sleep`,
         // so this is checked inside the loop)
-        // (Wrapping / Saturating's + - * and += -= *=, with a wrapper or an integer on the right)
+        // (Wrapping / Saturating's + - * / % and their assignments, with a wrapper, an integer or a reference to one on
+        // the right, and Wrapping's shifts and their assignments)
         if !wrap_ops && (need.contains("Wrapping") || need.contains("Saturating")) {
             wrap_ops = true;
             changed = true;
-            op_impls.extend(["Add", "Sub", "Mul", "Neg", "Shl", "Shr", "AddAssign", "SubAssign", "MulAssign"]);
-            need.extend(["add", "sub", "mul", "neg", "shl", "shr", "add_assign", "sub_assign", "mul_assign"]);
+            op_impls.extend(["Add", "Sub", "Mul", "Div", "Rem", "Neg", "Shl", "Shr", "AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign", "ShlAssign", "ShrAssign"]);
+            need.extend(["add", "sub", "mul", "div", "rem", "neg", "shl", "shr", "add_assign", "sub_assign", "mul_assign", "div_assign", "rem_assign", "shl_assign", "shr_assign"]);
         }
         // (std's `+` / `+=` of a `Cow<str>`, `cow + "x"`, `cow + suffix`, `left + right` of two Cows: Add and AddAssign,
         // for a program whose own text names Cow (or makes one by a `_lossy` conversion) and has a `+`, as the operands'
@@ -6102,6 +6231,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             op_impls.extend(["BitAnd", "BitOr", "Sub", "BitXor"]);
             // (with std's bounds on the keys: Eq and Hash of a HashSet's, Ord of a BTreeSet's)
             need.extend(["__set_ops", "bitand", "bitor", "sub", "bitxor", "Eq", "Hash", "Ord"]);
+        }
+        // (NonZero's `-` of a signed one and `|` / `|=` with another or an integer)
+        if !nonzero_ops && need.contains("NonZero") {
+            nonzero_ops = true;
+            changed = true;
+            op_impls.extend(["Neg", "BitOr", "BitOrAssign"]);
+            need.extend(["neg", "bitor", "bitor_assign"]);
         }
         let wrapper = need.contains("Wrapping") || need.contains("Saturating");
         if !wrap_bits && wrapper {
@@ -6376,8 +6512,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             }
             // The same for the methods of `impl Iterator for X` and the methods that make iterators
             if let ItemKind::ImplMember(h) = it.kind {
+                // (not a vec::IntoIter's Debug that its gate wants, `X: Debug` of a `vec::IntoIter<T>`)
                 if !iter_lib
-                    && (is_iterator_trait(h as usize)
+                    && (is_iterator_trait(h as usize) && !(gated_impl(h as usize) == Some("__intoiter_debug") && need.contains("__intoiter_debug"))
                         || matches!(name.as_deref(), Some("iter" | "iter_mut" | "into_iter" | "chars" | "bytes")))
                 {
                     continue;
@@ -6397,6 +6534,35 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     }
                     continue;
                 }
+            }
+            // (the Debug impls of std's iterators, std::io's handles and the like, by std's formats: only for a program
+            // that writes the type's std name (std_debug_names), as a bound's `X: Debug` of a `std::iter::Map<I, F>`
+            // does, not for every program that maps and formats)
+            if let ItemKind::ImplMember(h) = it.kind
+                && name.as_deref() == Some("fmt")
+                && let Some(o) = impl_self_word(h as usize)
+                && let Some((modules, words)) = std_debug_names(o)
+                && header_words_have(h as usize, "Debug")
+            {
+                let named = match std_debug_text.iter().find(|(owner, _)| *owner == o) {
+                    Some(&(_, named)) => named,
+                    None => {
+                        let named = (modules.is_empty() || modules.iter().any(|m| sc.has(m)))
+                            && words.iter().any(|w| sc.has(w) && sc.any(w, &|src| names_word(src, w)));
+                        std_debug_text.push((o, named));
+                        named
+                    }
+                };
+                if !named {
+                    continue;
+                }
+            }
+            // (and those Debug impls' helpers, only with an impl that uses one)
+            if let ItemKind::ImplMember(h) = it.kind
+                && let Some(o @ ("__DbgField" | "__DbgFill")) = impl_self_word(h as usize)
+                && !need.contains(o)
+            {
+                continue;
             }
             // Vec / String methods only when the type's name is needed (`push` alone does not look them up).
             // The drop of `impl Drop for Vec<T>` is needed whenever Vec is, even though its name does not appear

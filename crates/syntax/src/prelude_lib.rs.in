@@ -6727,7 +6727,18 @@ impl DebugStruct {
         self
     }
     pub fn finish(&mut self) -> Result<(), __FmtError> {
-        __exr_dbg_end::<()>(unsafe { &mut *self.f }, self.n, self.kind, false);
+        let f = unsafe { &mut *self.f };
+        // (std's: the name alone with no fields, `Empty`, in `{:#?}` too: the ` { ` / ` {\n` written for them taken back)
+        if self.n == 0 && self.kind == 0 {
+            if f.alt {
+                f.indent -= 1;
+            }
+            f.buf.pop_byte();
+            f.buf.pop_byte();
+            f.buf.pop_byte();
+            return Ok(());
+        }
+        __exr_dbg_end::<()>(f, self.n, self.kind, false);
         Ok(())
     }
     pub fn finish_non_exhaustive(&mut self) -> Result<(), __FmtError> {
@@ -6791,7 +6802,17 @@ impl DebugTuple {
         self
     }
     pub fn finish(&mut self) -> Result<(), __FmtError> {
-        __exr_dbg_end::<()>(unsafe { &mut *self.f }, self.n, self.kind, false);
+        let f = unsafe { &mut *self.f };
+        // (std's: a tuple's name alone with no fields, `Pending`, in `{:#?}` too)
+        if self.n == 0 && self.kind == 1 {
+            if f.alt {
+                f.indent -= 1;
+                f.buf.pop_byte();
+            }
+            f.buf.pop_byte();
+            return Ok(());
+        }
+        __exr_dbg_end::<()>(f, self.n, self.kind, false);
         Ok(())
     }
     pub fn finish_non_exhaustive(&mut self) -> Result<(), __FmtError> {
@@ -15930,6 +15951,246 @@ impl<T> From<T> for Rc<T> {
     }
 }
 
+// (std's From of a value for the cells and the locks: the one holding it, a OnceCell / OnceLock set to it)
+impl<T> From<T> for Cell<T> {
+    fn from(value: T) -> Cell<T> {
+        Cell::new(value)
+    }
+}
+impl<T> From<T> for RefCell<T> {
+    fn from(value: T) -> RefCell<T> {
+        RefCell::new(value)
+    }
+}
+impl<T> From<T> for UnsafeCell<T> {
+    fn from(value: T) -> UnsafeCell<T> {
+        UnsafeCell::new(value)
+    }
+}
+impl<T> From<T> for Mutex<T> {
+    fn from(value: T) -> Mutex<T> {
+        Mutex::new(value)
+    }
+}
+impl<T> From<T> for RwLock<T> {
+    fn from(value: T) -> RwLock<T> {
+        RwLock::new(value)
+    }
+}
+impl<T> From<T> for AssertUnwindSafe<T> {
+    fn from(value: T) -> AssertUnwindSafe<T> {
+        AssertUnwindSafe(value)
+    }
+}
+impl<T> From<T> for OnceCell<T> {
+    fn from(value: T) -> OnceCell<T> {
+        let cell = OnceCell::new();
+        let _ = cell.set(value);
+        cell
+    }
+}
+impl<T> From<T> for OnceLock<T> {
+    fn from(value: T) -> OnceLock<T> {
+        let cell = OnceLock::new();
+        let _ = cell.set(value);
+        cell
+    }
+}
+// (and of an atomic from its value)
+impl From<usize> for AtomicUsize {
+    fn from(value: usize) -> AtomicUsize {
+        AtomicUsize::new(value)
+    }
+}
+impl From<isize> for AtomicIsize {
+    fn from(value: isize) -> AtomicIsize {
+        AtomicIsize::new(value)
+    }
+}
+impl From<u8> for AtomicU8 {
+    fn from(value: u8) -> AtomicU8 {
+        AtomicU8::new(value)
+    }
+}
+impl From<u16> for AtomicU16 {
+    fn from(value: u16) -> AtomicU16 {
+        AtomicU16::new(value)
+    }
+}
+impl From<u32> for AtomicU32 {
+    fn from(value: u32) -> AtomicU32 {
+        AtomicU32::new(value)
+    }
+}
+impl From<u64> for AtomicU64 {
+    fn from(value: u64) -> AtomicU64 {
+        AtomicU64::new(value)
+    }
+}
+impl From<i8> for AtomicI8 {
+    fn from(value: i8) -> AtomicI8 {
+        AtomicI8::new(value)
+    }
+}
+impl From<i16> for AtomicI16 {
+    fn from(value: i16) -> AtomicI16 {
+        AtomicI16::new(value)
+    }
+}
+impl From<i32> for AtomicI32 {
+    fn from(value: i32) -> AtomicI32 {
+        AtomicI32::new(value)
+    }
+}
+impl From<i64> for AtomicI64 {
+    fn from(value: i64) -> AtomicI64 {
+        AtomicI64::new(value)
+    }
+}
+impl From<bool> for AtomicBool {
+    fn from(value: bool) -> AtomicBool {
+        AtomicBool::new(value)
+    }
+}
+impl<T> From<*mut T> for AtomicPtr<T> {
+    fn from(value: *mut T) -> AtomicPtr<T> {
+        AtomicPtr::new(value)
+    }
+}
+// (std's From between an array and a tuple of its length, 1 to 12, of one element type)
+impl<T> From<(T,)> for [T; 1] {
+    fn from(t: (T,)) -> [T; 1] {
+        [t.0]
+    }
+}
+impl<T> From<[T; 1]> for (T,) {
+    fn from(a: [T; 1]) -> (T,) {
+        let [a0] = a;
+        (a0,)
+    }
+}
+impl<T> From<(T, T)> for [T; 2] {
+    fn from(t: (T, T)) -> [T; 2] {
+        [t.0, t.1]
+    }
+}
+impl<T> From<[T; 2]> for (T, T) {
+    fn from(a: [T; 2]) -> (T, T) {
+        let [a0, a1] = a;
+        (a0, a1)
+    }
+}
+impl<T> From<(T, T, T)> for [T; 3] {
+    fn from(t: (T, T, T)) -> [T; 3] {
+        [t.0, t.1, t.2]
+    }
+}
+impl<T> From<[T; 3]> for (T, T, T) {
+    fn from(a: [T; 3]) -> (T, T, T) {
+        let [a0, a1, a2] = a;
+        (a0, a1, a2)
+    }
+}
+impl<T> From<(T, T, T, T)> for [T; 4] {
+    fn from(t: (T, T, T, T)) -> [T; 4] {
+        [t.0, t.1, t.2, t.3]
+    }
+}
+impl<T> From<[T; 4]> for (T, T, T, T) {
+    fn from(a: [T; 4]) -> (T, T, T, T) {
+        let [a0, a1, a2, a3] = a;
+        (a0, a1, a2, a3)
+    }
+}
+impl<T> From<(T, T, T, T, T)> for [T; 5] {
+    fn from(t: (T, T, T, T, T)) -> [T; 5] {
+        [t.0, t.1, t.2, t.3, t.4]
+    }
+}
+impl<T> From<[T; 5]> for (T, T, T, T, T) {
+    fn from(a: [T; 5]) -> (T, T, T, T, T) {
+        let [a0, a1, a2, a3, a4] = a;
+        (a0, a1, a2, a3, a4)
+    }
+}
+impl<T> From<(T, T, T, T, T, T)> for [T; 6] {
+    fn from(t: (T, T, T, T, T, T)) -> [T; 6] {
+        [t.0, t.1, t.2, t.3, t.4, t.5]
+    }
+}
+impl<T> From<[T; 6]> for (T, T, T, T, T, T) {
+    fn from(a: [T; 6]) -> (T, T, T, T, T, T) {
+        let [a0, a1, a2, a3, a4, a5] = a;
+        (a0, a1, a2, a3, a4, a5)
+    }
+}
+impl<T> From<(T, T, T, T, T, T, T)> for [T; 7] {
+    fn from(t: (T, T, T, T, T, T, T)) -> [T; 7] {
+        [t.0, t.1, t.2, t.3, t.4, t.5, t.6]
+    }
+}
+impl<T> From<[T; 7]> for (T, T, T, T, T, T, T) {
+    fn from(a: [T; 7]) -> (T, T, T, T, T, T, T) {
+        let [a0, a1, a2, a3, a4, a5, a6] = a;
+        (a0, a1, a2, a3, a4, a5, a6)
+    }
+}
+impl<T> From<(T, T, T, T, T, T, T, T)> for [T; 8] {
+    fn from(t: (T, T, T, T, T, T, T, T)) -> [T; 8] {
+        [t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7]
+    }
+}
+impl<T> From<[T; 8]> for (T, T, T, T, T, T, T, T) {
+    fn from(a: [T; 8]) -> (T, T, T, T, T, T, T, T) {
+        let [a0, a1, a2, a3, a4, a5, a6, a7] = a;
+        (a0, a1, a2, a3, a4, a5, a6, a7)
+    }
+}
+impl<T> From<(T, T, T, T, T, T, T, T, T)> for [T; 9] {
+    fn from(t: (T, T, T, T, T, T, T, T, T)) -> [T; 9] {
+        [t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7, t.8]
+    }
+}
+impl<T> From<[T; 9]> for (T, T, T, T, T, T, T, T, T) {
+    fn from(a: [T; 9]) -> (T, T, T, T, T, T, T, T, T) {
+        let [a0, a1, a2, a3, a4, a5, a6, a7, a8] = a;
+        (a0, a1, a2, a3, a4, a5, a6, a7, a8)
+    }
+}
+impl<T> From<(T, T, T, T, T, T, T, T, T, T)> for [T; 10] {
+    fn from(t: (T, T, T, T, T, T, T, T, T, T)) -> [T; 10] {
+        [t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7, t.8, t.9]
+    }
+}
+impl<T> From<[T; 10]> for (T, T, T, T, T, T, T, T, T, T) {
+    fn from(a: [T; 10]) -> (T, T, T, T, T, T, T, T, T, T) {
+        let [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9] = a;
+        (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9)
+    }
+}
+impl<T> From<(T, T, T, T, T, T, T, T, T, T, T)> for [T; 11] {
+    fn from(t: (T, T, T, T, T, T, T, T, T, T, T)) -> [T; 11] {
+        [t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7, t.8, t.9, t.10]
+    }
+}
+impl<T> From<[T; 11]> for (T, T, T, T, T, T, T, T, T, T, T) {
+    fn from(a: [T; 11]) -> (T, T, T, T, T, T, T, T, T, T, T) {
+        let [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10] = a;
+        (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10)
+    }
+}
+impl<T> From<(T, T, T, T, T, T, T, T, T, T, T, T)> for [T; 12] {
+    fn from(t: (T, T, T, T, T, T, T, T, T, T, T, T)) -> [T; 12] {
+        [t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7, t.8, t.9, t.10, t.11]
+    }
+}
+impl<T> From<[T; 12]> for (T, T, T, T, T, T, T, T, T, T, T, T) {
+    fn from(a: [T; 12]) -> (T, T, T, T, T, T, T, T, T, T, T, T) {
+        let [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11] = a;
+        (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11)
+    }
+}
+
 impl<T> __FromIter for Arc<[T]> {
     fn __from_iter<I: Iterator>(it: I) -> Arc<[T]> {
         let values = <Vec<T> as __FromIter>::__from_iter(it);
@@ -21630,6 +21891,10 @@ trait __WrapSat {
     fn __s_add(self, o: Self) -> Self;
     fn __s_sub(self, o: Self) -> Self;
     fn __s_mul(self, o: Self) -> Self;
+    fn __w_div(self, o: Self) -> Self;
+    fn __w_rem(self, o: Self) -> Self;
+    fn __s_div(self, o: Self) -> Self;
+    fn __s_rem(self, o: Self) -> Self;
     fn __w_shl(self, n: u32) -> Self;
     fn __w_shr(self, n: u32) -> Self;
     // (the start of a sum and of a product, std's `impl Sum for Wrapping<T>`'s 0 and Product's 1)
@@ -21639,6 +21904,10 @@ trait __WrapSat {
 impl __WrapSat for u8 {
     fn __w_zero() -> u8 { 0 }
     fn __w_one() -> u8 { 1 }
+    fn __w_div(self, o: u8) -> u8 { self.wrapping_div(o) }
+    fn __w_rem(self, o: u8) -> u8 { self.wrapping_rem(o) }
+    fn __s_div(self, o: u8) -> u8 { self.saturating_div(o) }
+    fn __s_rem(self, o: u8) -> u8 { self % o }
     fn __w_shl(self, n: u32) -> u8 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> u8 { self.wrapping_shr(n) }
     fn __w_add(self, o: u8) -> u8 { self.wrapping_add(o) }
@@ -21651,6 +21920,10 @@ impl __WrapSat for u8 {
 impl __WrapSat for u16 {
     fn __w_zero() -> u16 { 0 }
     fn __w_one() -> u16 { 1 }
+    fn __w_div(self, o: u16) -> u16 { self.wrapping_div(o) }
+    fn __w_rem(self, o: u16) -> u16 { self.wrapping_rem(o) }
+    fn __s_div(self, o: u16) -> u16 { self.saturating_div(o) }
+    fn __s_rem(self, o: u16) -> u16 { self % o }
     fn __w_shl(self, n: u32) -> u16 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> u16 { self.wrapping_shr(n) }
     fn __w_add(self, o: u16) -> u16 { self.wrapping_add(o) }
@@ -21663,6 +21936,10 @@ impl __WrapSat for u16 {
 impl __WrapSat for u32 {
     fn __w_zero() -> u32 { 0 }
     fn __w_one() -> u32 { 1 }
+    fn __w_div(self, o: u32) -> u32 { self.wrapping_div(o) }
+    fn __w_rem(self, o: u32) -> u32 { self.wrapping_rem(o) }
+    fn __s_div(self, o: u32) -> u32 { self.saturating_div(o) }
+    fn __s_rem(self, o: u32) -> u32 { self % o }
     fn __w_shl(self, n: u32) -> u32 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> u32 { self.wrapping_shr(n) }
     fn __w_add(self, o: u32) -> u32 { self.wrapping_add(o) }
@@ -21675,6 +21952,10 @@ impl __WrapSat for u32 {
 impl __WrapSat for u64 {
     fn __w_zero() -> u64 { 0 }
     fn __w_one() -> u64 { 1 }
+    fn __w_div(self, o: u64) -> u64 { self.wrapping_div(o) }
+    fn __w_rem(self, o: u64) -> u64 { self.wrapping_rem(o) }
+    fn __s_div(self, o: u64) -> u64 { self.saturating_div(o) }
+    fn __s_rem(self, o: u64) -> u64 { self % o }
     fn __w_shl(self, n: u32) -> u64 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> u64 { self.wrapping_shr(n) }
     fn __w_add(self, o: u64) -> u64 { self.wrapping_add(o) }
@@ -21687,6 +21968,10 @@ impl __WrapSat for u64 {
 impl __WrapSat for u128 {
     fn __w_zero() -> u128 { 0 }
     fn __w_one() -> u128 { 1 }
+    fn __w_div(self, o: u128) -> u128 { self.wrapping_div(o) }
+    fn __w_rem(self, o: u128) -> u128 { self.wrapping_rem(o) }
+    fn __s_div(self, o: u128) -> u128 { self.saturating_div(o) }
+    fn __s_rem(self, o: u128) -> u128 { self % o }
     fn __w_shl(self, n: u32) -> u128 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> u128 { self.wrapping_shr(n) }
     fn __w_add(self, o: u128) -> u128 { self.wrapping_add(o) }
@@ -21699,6 +21984,10 @@ impl __WrapSat for u128 {
 impl __WrapSat for usize {
     fn __w_zero() -> usize { 0 }
     fn __w_one() -> usize { 1 }
+    fn __w_div(self, o: usize) -> usize { self.wrapping_div(o) }
+    fn __w_rem(self, o: usize) -> usize { self.wrapping_rem(o) }
+    fn __s_div(self, o: usize) -> usize { self.saturating_div(o) }
+    fn __s_rem(self, o: usize) -> usize { self % o }
     fn __w_shl(self, n: u32) -> usize { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> usize { self.wrapping_shr(n) }
     fn __w_add(self, o: usize) -> usize { self.wrapping_add(o) }
@@ -21711,6 +22000,10 @@ impl __WrapSat for usize {
 impl __WrapSat for i8 {
     fn __w_zero() -> i8 { 0 }
     fn __w_one() -> i8 { 1 }
+    fn __w_div(self, o: i8) -> i8 { self.wrapping_div(o) }
+    fn __w_rem(self, o: i8) -> i8 { self.wrapping_rem(o) }
+    fn __s_div(self, o: i8) -> i8 { self.saturating_div(o) }
+    fn __s_rem(self, o: i8) -> i8 { self % o }
     fn __w_shl(self, n: u32) -> i8 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> i8 { self.wrapping_shr(n) }
     fn __w_add(self, o: i8) -> i8 { self.wrapping_add(o) }
@@ -21723,6 +22016,10 @@ impl __WrapSat for i8 {
 impl __WrapSat for i16 {
     fn __w_zero() -> i16 { 0 }
     fn __w_one() -> i16 { 1 }
+    fn __w_div(self, o: i16) -> i16 { self.wrapping_div(o) }
+    fn __w_rem(self, o: i16) -> i16 { self.wrapping_rem(o) }
+    fn __s_div(self, o: i16) -> i16 { self.saturating_div(o) }
+    fn __s_rem(self, o: i16) -> i16 { self % o }
     fn __w_shl(self, n: u32) -> i16 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> i16 { self.wrapping_shr(n) }
     fn __w_add(self, o: i16) -> i16 { self.wrapping_add(o) }
@@ -21735,6 +22032,10 @@ impl __WrapSat for i16 {
 impl __WrapSat for i32 {
     fn __w_zero() -> i32 { 0 }
     fn __w_one() -> i32 { 1 }
+    fn __w_div(self, o: i32) -> i32 { self.wrapping_div(o) }
+    fn __w_rem(self, o: i32) -> i32 { self.wrapping_rem(o) }
+    fn __s_div(self, o: i32) -> i32 { self.saturating_div(o) }
+    fn __s_rem(self, o: i32) -> i32 { self % o }
     fn __w_shl(self, n: u32) -> i32 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> i32 { self.wrapping_shr(n) }
     fn __w_add(self, o: i32) -> i32 { self.wrapping_add(o) }
@@ -21747,6 +22048,10 @@ impl __WrapSat for i32 {
 impl __WrapSat for i64 {
     fn __w_zero() -> i64 { 0 }
     fn __w_one() -> i64 { 1 }
+    fn __w_div(self, o: i64) -> i64 { self.wrapping_div(o) }
+    fn __w_rem(self, o: i64) -> i64 { self.wrapping_rem(o) }
+    fn __s_div(self, o: i64) -> i64 { self.saturating_div(o) }
+    fn __s_rem(self, o: i64) -> i64 { self % o }
     fn __w_shl(self, n: u32) -> i64 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> i64 { self.wrapping_shr(n) }
     fn __w_add(self, o: i64) -> i64 { self.wrapping_add(o) }
@@ -21759,6 +22064,10 @@ impl __WrapSat for i64 {
 impl __WrapSat for i128 {
     fn __w_zero() -> i128 { 0 }
     fn __w_one() -> i128 { 1 }
+    fn __w_div(self, o: i128) -> i128 { self.wrapping_div(o) }
+    fn __w_rem(self, o: i128) -> i128 { self.wrapping_rem(o) }
+    fn __s_div(self, o: i128) -> i128 { self.saturating_div(o) }
+    fn __s_rem(self, o: i128) -> i128 { self % o }
     fn __w_shl(self, n: u32) -> i128 { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> i128 { self.wrapping_shr(n) }
     fn __w_add(self, o: i128) -> i128 { self.wrapping_add(o) }
@@ -21771,6 +22080,10 @@ impl __WrapSat for i128 {
 impl __WrapSat for isize {
     fn __w_zero() -> isize { 0 }
     fn __w_one() -> isize { 1 }
+    fn __w_div(self, o: isize) -> isize { self.wrapping_div(o) }
+    fn __w_rem(self, o: isize) -> isize { self.wrapping_rem(o) }
+    fn __s_div(self, o: isize) -> isize { self.saturating_div(o) }
+    fn __s_rem(self, o: isize) -> isize { self % o }
     fn __w_shl(self, n: u32) -> isize { self.wrapping_shl(n) }
     fn __w_shr(self, n: u32) -> isize { self.wrapping_shr(n) }
     fn __w_add(self, o: isize) -> isize { self.wrapping_add(o) }
@@ -21779,6 +22092,28 @@ impl __WrapSat for isize {
     fn __s_add(self, o: isize) -> isize { self.saturating_add(o) }
     fn __s_sub(self, o: isize) -> isize { self.saturating_sub(o) }
     fn __s_mul(self, o: isize) -> isize { self.saturating_mul(o) }
+}
+// (Saturating's negation, of the signed integers: std has `Neg` for their Saturating only)
+trait __SatNeg {
+    fn __s_neg(self) -> Self;
+}
+impl __SatNeg for i8 {
+    fn __s_neg(self) -> i8 { self.saturating_neg() }
+}
+impl __SatNeg for i16 {
+    fn __s_neg(self) -> i16 { self.saturating_neg() }
+}
+impl __SatNeg for i32 {
+    fn __s_neg(self) -> i32 { self.saturating_neg() }
+}
+impl __SatNeg for i64 {
+    fn __s_neg(self) -> i64 { self.saturating_neg() }
+}
+impl __SatNeg for i128 {
+    fn __s_neg(self) -> i128 { self.saturating_neg() }
+}
+impl __SatNeg for isize {
+    fn __s_neg(self) -> isize { self.saturating_neg() }
 }
 // (std's `impl Sum for Wrapping<T>` and `impl<'a> Sum<&'a Wrapping<T>> for Wrapping<T>`, Product's and
 // Saturating's, which the Iterator's numeric sum is not: acg's lowering of `ws.iter().sum::<Wrapping<u8>>()`, as the
@@ -21847,6 +22182,8 @@ fn __exr_product_saturating_ref<'a, T: __WrapSat + Copy + 'a, I: Iterator<Item =
     }
     Saturating(acc)
 }
+// (Wrapping's operators, as std's: wrapping; each by value and by reference on either side, and each assignment by
+// a Wrapping or a T, by value or by reference)
 impl<T: __WrapSat + Copy> Add for Wrapping<T> {
     type Output = Wrapping<T>;
     fn add(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_add(o.0)) }
@@ -21866,123 +22203,515 @@ impl<T: __WrapSat + Copy> Add<&Wrapping<T>> for &Wrapping<T> {
 impl<T: __WrapSat + Copy> AddAssign for Wrapping<T> {
     fn add_assign(&mut self, o: Wrapping<T>) { self.0 = self.0.__w_add(o.0); }
 }
+impl<T: __WrapSat + Copy> AddAssign<&Wrapping<T>> for Wrapping<T> {
+    fn add_assign(&mut self, o: &Wrapping<T>) { self.0 = self.0.__w_add(o.0); }
+}
 impl<T: __WrapSat + Copy> AddAssign<T> for Wrapping<T> {
     fn add_assign(&mut self, o: T) { self.0 = self.0.__w_add(o); }
+}
+impl<T: __WrapSat + Copy> AddAssign<&T> for Wrapping<T> {
+    fn add_assign(&mut self, o: &T) { self.0 = self.0.__w_add(*o); }
 }
 impl<T: __WrapSat + Copy> Sub for Wrapping<T> {
     type Output = Wrapping<T>;
     fn sub(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_sub(o.0)) }
+}
+impl<T: __WrapSat + Copy> Sub<&Wrapping<T>> for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn sub(self, o: &Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_sub(o.0)) }
+}
+impl<T: __WrapSat + Copy> Sub<Wrapping<T>> for &Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn sub(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_sub(o.0)) }
+}
+impl<T: __WrapSat + Copy> Sub<&Wrapping<T>> for &Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn sub(self, o: &Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_sub(o.0)) }
+}
+impl<T: __WrapSat + Copy> SubAssign for Wrapping<T> {
+    fn sub_assign(&mut self, o: Wrapping<T>) { self.0 = self.0.__w_sub(o.0); }
+}
+impl<T: __WrapSat + Copy> SubAssign<&Wrapping<T>> for Wrapping<T> {
+    fn sub_assign(&mut self, o: &Wrapping<T>) { self.0 = self.0.__w_sub(o.0); }
+}
+impl<T: __WrapSat + Copy> SubAssign<T> for Wrapping<T> {
+    fn sub_assign(&mut self, o: T) { self.0 = self.0.__w_sub(o); }
+}
+impl<T: __WrapSat + Copy> SubAssign<&T> for Wrapping<T> {
+    fn sub_assign(&mut self, o: &T) { self.0 = self.0.__w_sub(*o); }
+}
+impl<T: __WrapSat + Copy> Mul for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn mul(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_mul(o.0)) }
+}
+impl<T: __WrapSat + Copy> Mul<&Wrapping<T>> for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn mul(self, o: &Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_mul(o.0)) }
+}
+impl<T: __WrapSat + Copy> Mul<Wrapping<T>> for &Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn mul(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_mul(o.0)) }
+}
+impl<T: __WrapSat + Copy> Mul<&Wrapping<T>> for &Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn mul(self, o: &Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_mul(o.0)) }
+}
+impl<T: __WrapSat + Copy> MulAssign for Wrapping<T> {
+    fn mul_assign(&mut self, o: Wrapping<T>) { self.0 = self.0.__w_mul(o.0); }
+}
+impl<T: __WrapSat + Copy> MulAssign<&Wrapping<T>> for Wrapping<T> {
+    fn mul_assign(&mut self, o: &Wrapping<T>) { self.0 = self.0.__w_mul(o.0); }
+}
+impl<T: __WrapSat + Copy> MulAssign<T> for Wrapping<T> {
+    fn mul_assign(&mut self, o: T) { self.0 = self.0.__w_mul(o); }
+}
+impl<T: __WrapSat + Copy> MulAssign<&T> for Wrapping<T> {
+    fn mul_assign(&mut self, o: &T) { self.0 = self.0.__w_mul(*o); }
+}
+impl<T: __WrapSat + Copy> Div for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn div(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_div(o.0)) }
+}
+impl<T: __WrapSat + Copy> Div<&Wrapping<T>> for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn div(self, o: &Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_div(o.0)) }
+}
+impl<T: __WrapSat + Copy> Div<Wrapping<T>> for &Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn div(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_div(o.0)) }
+}
+impl<T: __WrapSat + Copy> Div<&Wrapping<T>> for &Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn div(self, o: &Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_div(o.0)) }
+}
+impl<T: __WrapSat + Copy> DivAssign for Wrapping<T> {
+    fn div_assign(&mut self, o: Wrapping<T>) { self.0 = self.0.__w_div(o.0); }
+}
+impl<T: __WrapSat + Copy> DivAssign<&Wrapping<T>> for Wrapping<T> {
+    fn div_assign(&mut self, o: &Wrapping<T>) { self.0 = self.0.__w_div(o.0); }
+}
+impl<T: __WrapSat + Copy> DivAssign<T> for Wrapping<T> {
+    fn div_assign(&mut self, o: T) { self.0 = self.0.__w_div(o); }
+}
+impl<T: __WrapSat + Copy> DivAssign<&T> for Wrapping<T> {
+    fn div_assign(&mut self, o: &T) { self.0 = self.0.__w_div(*o); }
+}
+impl<T: __WrapSat + Copy> Rem for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn rem(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_rem(o.0)) }
+}
+impl<T: __WrapSat + Copy> Rem<&Wrapping<T>> for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn rem(self, o: &Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_rem(o.0)) }
+}
+impl<T: __WrapSat + Copy> Rem<Wrapping<T>> for &Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn rem(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_rem(o.0)) }
+}
+impl<T: __WrapSat + Copy> Rem<&Wrapping<T>> for &Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn rem(self, o: &Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_rem(o.0)) }
+}
+impl<T: __WrapSat + Copy> RemAssign for Wrapping<T> {
+    fn rem_assign(&mut self, o: Wrapping<T>) { self.0 = self.0.__w_rem(o.0); }
+}
+impl<T: __WrapSat + Copy> RemAssign<&Wrapping<T>> for Wrapping<T> {
+    fn rem_assign(&mut self, o: &Wrapping<T>) { self.0 = self.0.__w_rem(o.0); }
+}
+impl<T: __WrapSat + Copy> RemAssign<T> for Wrapping<T> {
+    fn rem_assign(&mut self, o: T) { self.0 = self.0.__w_rem(o); }
+}
+impl<T: __WrapSat + Copy> RemAssign<&T> for Wrapping<T> {
+    fn rem_assign(&mut self, o: &T) { self.0 = self.0.__w_rem(*o); }
+}
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAnd for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn bitand(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 & o.0) }
+}
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAnd<&Wrapping<T>> for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn bitand(self, o: &Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 & o.0) }
+}
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAnd<Wrapping<T>> for &Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn bitand(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 & o.0) }
+}
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAnd<&Wrapping<T>> for &Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn bitand(self, o: &Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 & o.0) }
+}
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAndAssign for Wrapping<T> {
+    fn bitand_assign(&mut self, o: Wrapping<T>) { self.0 = self.0 & o.0; }
+}
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAndAssign<&Wrapping<T>> for Wrapping<T> {
+    fn bitand_assign(&mut self, o: &Wrapping<T>) { self.0 = self.0 & o.0; }
+}
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAndAssign<T> for Wrapping<T> {
+    fn bitand_assign(&mut self, o: T) { self.0 = self.0 & o; }
+}
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAndAssign<&T> for Wrapping<T> {
+    fn bitand_assign(&mut self, o: &T) { self.0 = self.0 & *o; }
+}
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOr for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn bitor(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 | o.0) }
+}
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOr<&Wrapping<T>> for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn bitor(self, o: &Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 | o.0) }
+}
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOr<Wrapping<T>> for &Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn bitor(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 | o.0) }
+}
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOr<&Wrapping<T>> for &Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn bitor(self, o: &Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 | o.0) }
+}
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOrAssign for Wrapping<T> {
+    fn bitor_assign(&mut self, o: Wrapping<T>) { self.0 = self.0 | o.0; }
+}
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOrAssign<&Wrapping<T>> for Wrapping<T> {
+    fn bitor_assign(&mut self, o: &Wrapping<T>) { self.0 = self.0 | o.0; }
+}
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOrAssign<T> for Wrapping<T> {
+    fn bitor_assign(&mut self, o: T) { self.0 = self.0 | o; }
+}
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOrAssign<&T> for Wrapping<T> {
+    fn bitor_assign(&mut self, o: &T) { self.0 = self.0 | *o; }
+}
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXor for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn bitxor(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 ^ o.0) }
+}
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXor<&Wrapping<T>> for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn bitxor(self, o: &Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 ^ o.0) }
+}
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXor<Wrapping<T>> for &Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn bitxor(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 ^ o.0) }
+}
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXor<&Wrapping<T>> for &Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn bitxor(self, o: &Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 ^ o.0) }
+}
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXorAssign for Wrapping<T> {
+    fn bitxor_assign(&mut self, o: Wrapping<T>) { self.0 = self.0 ^ o.0; }
+}
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXorAssign<&Wrapping<T>> for Wrapping<T> {
+    fn bitxor_assign(&mut self, o: &Wrapping<T>) { self.0 = self.0 ^ o.0; }
+}
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXorAssign<T> for Wrapping<T> {
+    fn bitxor_assign(&mut self, o: T) { self.0 = self.0 ^ o; }
+}
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXorAssign<&T> for Wrapping<T> {
+    fn bitxor_assign(&mut self, o: &T) { self.0 = self.0 ^ *o; }
 }
 // (`Wrapping(x) << n` / `>> n`: by n modulo the bits, as std's)
 impl<T: __WrapSat + Copy> Shl<usize> for Wrapping<T> {
     type Output = Wrapping<T>;
     fn shl(self, n: usize) -> Wrapping<T> { Wrapping(self.0.__w_shl(n as u32)) }
 }
+impl<T: __WrapSat + Copy> Shl<&usize> for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn shl(self, n: &usize) -> Wrapping<T> { Wrapping(self.0.__w_shl(*n as u32)) }
+}
+impl<T: __WrapSat + Copy> Shl<usize> for &Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn shl(self, n: usize) -> Wrapping<T> { Wrapping(self.0.__w_shl(n as u32)) }
+}
+impl<T: __WrapSat + Copy> Shl<&usize> for &Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn shl(self, n: &usize) -> Wrapping<T> { Wrapping(self.0.__w_shl(*n as u32)) }
+}
+impl<T: __WrapSat + Copy> ShlAssign<usize> for Wrapping<T> {
+    fn shl_assign(&mut self, n: usize) { self.0 = self.0.__w_shl(n as u32); }
+}
+impl<T: __WrapSat + Copy> ShlAssign<&usize> for Wrapping<T> {
+    fn shl_assign(&mut self, n: &usize) { self.0 = self.0.__w_shl(*n as u32); }
+}
 impl<T: __WrapSat + Copy> Shr<usize> for Wrapping<T> {
     type Output = Wrapping<T>;
     fn shr(self, n: usize) -> Wrapping<T> { Wrapping(self.0.__w_shr(n as u32)) }
 }
-impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAnd for Wrapping<T> {
+impl<T: __WrapSat + Copy> Shr<&usize> for Wrapping<T> {
     type Output = Wrapping<T>;
-    fn bitand(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 & o.0) }
+    fn shr(self, n: &usize) -> Wrapping<T> { Wrapping(self.0.__w_shr(*n as u32)) }
 }
-impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOr for Wrapping<T> {
+impl<T: __WrapSat + Copy> Shr<usize> for &Wrapping<T> {
     type Output = Wrapping<T>;
-    fn bitor(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 | o.0) }
+    fn shr(self, n: usize) -> Wrapping<T> { Wrapping(self.0.__w_shr(n as u32)) }
 }
-impl<T: __WrapSat + Copy + Not<Output = T>> Not for Wrapping<T> {
+impl<T: __WrapSat + Copy> Shr<&usize> for &Wrapping<T> {
     type Output = Wrapping<T>;
-    fn not(self) -> Wrapping<T> { Wrapping(!self.0) }
+    fn shr(self, n: &usize) -> Wrapping<T> { Wrapping(self.0.__w_shr(*n as u32)) }
 }
-impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXor for Wrapping<T> {
-    type Output = Wrapping<T>;
-    fn bitxor(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0 ^ o.0) }
+impl<T: __WrapSat + Copy> ShrAssign<usize> for Wrapping<T> {
+    fn shr_assign(&mut self, n: usize) { self.0 = self.0.__w_shr(n as u32); }
 }
-impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXorAssign for Wrapping<T> {
-    fn bitxor_assign(&mut self, o: Wrapping<T>) { self.0 = self.0 ^ o.0; }
+impl<T: __WrapSat + Copy> ShrAssign<&usize> for Wrapping<T> {
+    fn shr_assign(&mut self, n: &usize) { self.0 = self.0.__w_shr(*n as u32); }
 }
 // (`-Wrapping(x)`: 0 - x, wrapping; the zero is x - x)
 impl<T: __WrapSat + Copy> Neg for Wrapping<T> {
     type Output = Wrapping<T>;
     fn neg(self) -> Wrapping<T> { Wrapping(self.0.__w_sub(self.0).__w_sub(self.0)) }
 }
-impl<T: __WrapSat + Copy> SubAssign for Wrapping<T> {
-    fn sub_assign(&mut self, o: Wrapping<T>) { self.0 = self.0.__w_sub(o.0); }
-}
-impl<T: __WrapSat + Copy> SubAssign<T> for Wrapping<T> {
-    fn sub_assign(&mut self, o: T) { self.0 = self.0.__w_sub(o); }
-}
-impl<T: __WrapSat + Copy> Mul for Wrapping<T> {
+impl<T: __WrapSat + Copy> Neg for &Wrapping<T> {
     type Output = Wrapping<T>;
-    fn mul(self, o: Wrapping<T>) -> Wrapping<T> { Wrapping(self.0.__w_mul(o.0)) }
+    fn neg(self) -> Wrapping<T> { Wrapping(self.0.__w_sub(self.0).__w_sub(self.0)) }
 }
-impl<T: __WrapSat + Copy> MulAssign for Wrapping<T> {
-    fn mul_assign(&mut self, o: Wrapping<T>) { self.0 = self.0.__w_mul(o.0); }
+impl<T: __WrapSat + Copy + Not<Output = T>> Not for Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn not(self) -> Wrapping<T> { Wrapping(!self.0) }
 }
-impl<T: __WrapSat + Copy> MulAssign<T> for Wrapping<T> {
-    fn mul_assign(&mut self, o: T) { self.0 = self.0.__w_mul(o); }
+impl<T: __WrapSat + Copy + Not<Output = T>> Not for &Wrapping<T> {
+    type Output = Wrapping<T>;
+    fn not(self) -> Wrapping<T> { Wrapping(!self.0) }
 }
+// (Saturating's operators, as std's: saturating; each by value and by reference on either side, and each assignment by
+// a Saturating or a T, by value or by reference)
 impl<T: __WrapSat + Copy> Add for Saturating<T> {
     type Output = Saturating<T>;
     fn add(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_add(o.0)) }
 }
+impl<T: __WrapSat + Copy> Add<&Saturating<T>> for Saturating<T> {
+    type Output = Saturating<T>;
+    fn add(self, o: &Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_add(o.0)) }
+}
+impl<T: __WrapSat + Copy> Add<Saturating<T>> for &Saturating<T> {
+    type Output = Saturating<T>;
+    fn add(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_add(o.0)) }
+}
+impl<T: __WrapSat + Copy> Add<&Saturating<T>> for &Saturating<T> {
+    type Output = Saturating<T>;
+    fn add(self, o: &Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_add(o.0)) }
+}
 impl<T: __WrapSat + Copy> AddAssign for Saturating<T> {
     fn add_assign(&mut self, o: Saturating<T>) { self.0 = self.0.__s_add(o.0); }
 }
+impl<T: __WrapSat + Copy> AddAssign<&Saturating<T>> for Saturating<T> {
+    fn add_assign(&mut self, o: &Saturating<T>) { self.0 = self.0.__s_add(o.0); }
+}
 impl<T: __WrapSat + Copy> AddAssign<T> for Saturating<T> {
     fn add_assign(&mut self, o: T) { self.0 = self.0.__s_add(o); }
+}
+impl<T: __WrapSat + Copy> AddAssign<&T> for Saturating<T> {
+    fn add_assign(&mut self, o: &T) { self.0 = self.0.__s_add(*o); }
 }
 impl<T: __WrapSat + Copy> Sub for Saturating<T> {
     type Output = Saturating<T>;
     fn sub(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_sub(o.0)) }
 }
+impl<T: __WrapSat + Copy> Sub<&Saturating<T>> for Saturating<T> {
+    type Output = Saturating<T>;
+    fn sub(self, o: &Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_sub(o.0)) }
+}
+impl<T: __WrapSat + Copy> Sub<Saturating<T>> for &Saturating<T> {
+    type Output = Saturating<T>;
+    fn sub(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_sub(o.0)) }
+}
+impl<T: __WrapSat + Copy> Sub<&Saturating<T>> for &Saturating<T> {
+    type Output = Saturating<T>;
+    fn sub(self, o: &Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_sub(o.0)) }
+}
 impl<T: __WrapSat + Copy> SubAssign for Saturating<T> {
     fn sub_assign(&mut self, o: Saturating<T>) { self.0 = self.0.__s_sub(o.0); }
 }
+impl<T: __WrapSat + Copy> SubAssign<&Saturating<T>> for Saturating<T> {
+    fn sub_assign(&mut self, o: &Saturating<T>) { self.0 = self.0.__s_sub(o.0); }
+}
 impl<T: __WrapSat + Copy> SubAssign<T> for Saturating<T> {
     fn sub_assign(&mut self, o: T) { self.0 = self.0.__s_sub(o); }
+}
+impl<T: __WrapSat + Copy> SubAssign<&T> for Saturating<T> {
+    fn sub_assign(&mut self, o: &T) { self.0 = self.0.__s_sub(*o); }
 }
 impl<T: __WrapSat + Copy> Mul for Saturating<T> {
     type Output = Saturating<T>;
     fn mul(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_mul(o.0)) }
 }
+impl<T: __WrapSat + Copy> Mul<&Saturating<T>> for Saturating<T> {
+    type Output = Saturating<T>;
+    fn mul(self, o: &Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_mul(o.0)) }
+}
+impl<T: __WrapSat + Copy> Mul<Saturating<T>> for &Saturating<T> {
+    type Output = Saturating<T>;
+    fn mul(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_mul(o.0)) }
+}
+impl<T: __WrapSat + Copy> Mul<&Saturating<T>> for &Saturating<T> {
+    type Output = Saturating<T>;
+    fn mul(self, o: &Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_mul(o.0)) }
+}
 impl<T: __WrapSat + Copy> MulAssign for Saturating<T> {
     fn mul_assign(&mut self, o: Saturating<T>) { self.0 = self.0.__s_mul(o.0); }
+}
+impl<T: __WrapSat + Copy> MulAssign<&Saturating<T>> for Saturating<T> {
+    fn mul_assign(&mut self, o: &Saturating<T>) { self.0 = self.0.__s_mul(o.0); }
 }
 impl<T: __WrapSat + Copy> MulAssign<T> for Saturating<T> {
     fn mul_assign(&mut self, o: T) { self.0 = self.0.__s_mul(o); }
 }
-// (the bitwise operators of a Saturating, and their assignments of both wrappers: on the value, as std's)
+impl<T: __WrapSat + Copy> MulAssign<&T> for Saturating<T> {
+    fn mul_assign(&mut self, o: &T) { self.0 = self.0.__s_mul(*o); }
+}
+impl<T: __WrapSat + Copy> Div for Saturating<T> {
+    type Output = Saturating<T>;
+    fn div(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_div(o.0)) }
+}
+impl<T: __WrapSat + Copy> Div<&Saturating<T>> for Saturating<T> {
+    type Output = Saturating<T>;
+    fn div(self, o: &Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_div(o.0)) }
+}
+impl<T: __WrapSat + Copy> Div<Saturating<T>> for &Saturating<T> {
+    type Output = Saturating<T>;
+    fn div(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_div(o.0)) }
+}
+impl<T: __WrapSat + Copy> Div<&Saturating<T>> for &Saturating<T> {
+    type Output = Saturating<T>;
+    fn div(self, o: &Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_div(o.0)) }
+}
+impl<T: __WrapSat + Copy> DivAssign for Saturating<T> {
+    fn div_assign(&mut self, o: Saturating<T>) { self.0 = self.0.__s_div(o.0); }
+}
+impl<T: __WrapSat + Copy> DivAssign<&Saturating<T>> for Saturating<T> {
+    fn div_assign(&mut self, o: &Saturating<T>) { self.0 = self.0.__s_div(o.0); }
+}
+impl<T: __WrapSat + Copy> DivAssign<T> for Saturating<T> {
+    fn div_assign(&mut self, o: T) { self.0 = self.0.__s_div(o); }
+}
+impl<T: __WrapSat + Copy> DivAssign<&T> for Saturating<T> {
+    fn div_assign(&mut self, o: &T) { self.0 = self.0.__s_div(*o); }
+}
+impl<T: __WrapSat + Copy> Rem for Saturating<T> {
+    type Output = Saturating<T>;
+    fn rem(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_rem(o.0)) }
+}
+impl<T: __WrapSat + Copy> Rem<&Saturating<T>> for Saturating<T> {
+    type Output = Saturating<T>;
+    fn rem(self, o: &Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_rem(o.0)) }
+}
+impl<T: __WrapSat + Copy> Rem<Saturating<T>> for &Saturating<T> {
+    type Output = Saturating<T>;
+    fn rem(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_rem(o.0)) }
+}
+impl<T: __WrapSat + Copy> Rem<&Saturating<T>> for &Saturating<T> {
+    type Output = Saturating<T>;
+    fn rem(self, o: &Saturating<T>) -> Saturating<T> { Saturating(self.0.__s_rem(o.0)) }
+}
+impl<T: __WrapSat + Copy> RemAssign for Saturating<T> {
+    fn rem_assign(&mut self, o: Saturating<T>) { self.0 = self.0.__s_rem(o.0); }
+}
+impl<T: __WrapSat + Copy> RemAssign<&Saturating<T>> for Saturating<T> {
+    fn rem_assign(&mut self, o: &Saturating<T>) { self.0 = self.0.__s_rem(o.0); }
+}
+impl<T: __WrapSat + Copy> RemAssign<T> for Saturating<T> {
+    fn rem_assign(&mut self, o: T) { self.0 = self.0.__s_rem(o); }
+}
+impl<T: __WrapSat + Copy> RemAssign<&T> for Saturating<T> {
+    fn rem_assign(&mut self, o: &T) { self.0 = self.0.__s_rem(*o); }
+}
 impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAnd for Saturating<T> {
     type Output = Saturating<T>;
     fn bitand(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0 & o.0) }
+}
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAnd<&Saturating<T>> for Saturating<T> {
+    type Output = Saturating<T>;
+    fn bitand(self, o: &Saturating<T>) -> Saturating<T> { Saturating(self.0 & o.0) }
+}
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAnd<Saturating<T>> for &Saturating<T> {
+    type Output = Saturating<T>;
+    fn bitand(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0 & o.0) }
+}
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAnd<&Saturating<T>> for &Saturating<T> {
+    type Output = Saturating<T>;
+    fn bitand(self, o: &Saturating<T>) -> Saturating<T> { Saturating(self.0 & o.0) }
+}
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAndAssign for Saturating<T> {
+    fn bitand_assign(&mut self, o: Saturating<T>) { self.0 = self.0 & o.0; }
+}
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAndAssign<&Saturating<T>> for Saturating<T> {
+    fn bitand_assign(&mut self, o: &Saturating<T>) { self.0 = self.0 & o.0; }
+}
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAndAssign<T> for Saturating<T> {
+    fn bitand_assign(&mut self, o: T) { self.0 = self.0 & o; }
+}
+impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAndAssign<&T> for Saturating<T> {
+    fn bitand_assign(&mut self, o: &T) { self.0 = self.0 & *o; }
 }
 impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOr for Saturating<T> {
     type Output = Saturating<T>;
     fn bitor(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0 | o.0) }
 }
-impl<T: __WrapSat + Copy + Not<Output = T>> Not for Saturating<T> {
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOr<&Saturating<T>> for Saturating<T> {
     type Output = Saturating<T>;
-    fn not(self) -> Saturating<T> { Saturating(!self.0) }
+    fn bitor(self, o: &Saturating<T>) -> Saturating<T> { Saturating(self.0 | o.0) }
+}
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOr<Saturating<T>> for &Saturating<T> {
+    type Output = Saturating<T>;
+    fn bitor(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0 | o.0) }
+}
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOr<&Saturating<T>> for &Saturating<T> {
+    type Output = Saturating<T>;
+    fn bitor(self, o: &Saturating<T>) -> Saturating<T> { Saturating(self.0 | o.0) }
+}
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOrAssign for Saturating<T> {
+    fn bitor_assign(&mut self, o: Saturating<T>) { self.0 = self.0 | o.0; }
+}
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOrAssign<&Saturating<T>> for Saturating<T> {
+    fn bitor_assign(&mut self, o: &Saturating<T>) { self.0 = self.0 | o.0; }
+}
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOrAssign<T> for Saturating<T> {
+    fn bitor_assign(&mut self, o: T) { self.0 = self.0 | o; }
+}
+impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOrAssign<&T> for Saturating<T> {
+    fn bitor_assign(&mut self, o: &T) { self.0 = self.0 | *o; }
 }
 impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXor for Saturating<T> {
     type Output = Saturating<T>;
     fn bitxor(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0 ^ o.0) }
 }
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXor<&Saturating<T>> for Saturating<T> {
+    type Output = Saturating<T>;
+    fn bitxor(self, o: &Saturating<T>) -> Saturating<T> { Saturating(self.0 ^ o.0) }
+}
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXor<Saturating<T>> for &Saturating<T> {
+    type Output = Saturating<T>;
+    fn bitxor(self, o: Saturating<T>) -> Saturating<T> { Saturating(self.0 ^ o.0) }
+}
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXor<&Saturating<T>> for &Saturating<T> {
+    type Output = Saturating<T>;
+    fn bitxor(self, o: &Saturating<T>) -> Saturating<T> { Saturating(self.0 ^ o.0) }
+}
 impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXorAssign for Saturating<T> {
     fn bitxor_assign(&mut self, o: Saturating<T>) { self.0 = self.0 ^ o.0; }
 }
-impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAndAssign for Saturating<T> {
-    fn bitand_assign(&mut self, o: Saturating<T>) { self.0 = self.0 & o.0; }
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXorAssign<&Saturating<T>> for Saturating<T> {
+    fn bitxor_assign(&mut self, o: &Saturating<T>) { self.0 = self.0 ^ o.0; }
 }
-impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOrAssign for Saturating<T> {
-    fn bitor_assign(&mut self, o: Saturating<T>) { self.0 = self.0 | o.0; }
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXorAssign<T> for Saturating<T> {
+    fn bitxor_assign(&mut self, o: T) { self.0 = self.0 ^ o; }
 }
-impl<T: __WrapSat + Copy + BitAnd<Output = T>> BitAndAssign for Wrapping<T> {
-    fn bitand_assign(&mut self, o: Wrapping<T>) { self.0 = self.0 & o.0; }
+impl<T: __WrapSat + Copy + BitXor<Output = T>> BitXorAssign<&T> for Saturating<T> {
+    fn bitxor_assign(&mut self, o: &T) { self.0 = self.0 ^ *o; }
 }
-impl<T: __WrapSat + Copy + BitOr<Output = T>> BitOrAssign for Wrapping<T> {
-    fn bitor_assign(&mut self, o: Wrapping<T>) { self.0 = self.0 | o.0; }
+// (`-Saturating(x)`, of a signed integer only: MIN's is MAX)
+impl<T: __WrapSat + Copy + __SatNeg> Neg for Saturating<T> {
+    type Output = Saturating<T>;
+    fn neg(self) -> Saturating<T> { Saturating(self.0.__s_neg()) }
+}
+impl<T: __WrapSat + Copy + __SatNeg> Neg for &Saturating<T> {
+    type Output = Saturating<T>;
+    fn neg(self) -> Saturating<T> { Saturating(self.0.__s_neg()) }
+}
+impl<T: __WrapSat + Copy + Not<Output = T>> Not for Saturating<T> {
+    type Output = Saturating<T>;
+    fn not(self) -> Saturating<T> { Saturating(!self.0) }
+}
+impl<T: __WrapSat + Copy + Not<Output = T>> Not for &Saturating<T> {
+    type Output = Saturating<T>;
+    fn not(self) -> Saturating<T> { Saturating(!self.0) }
 }
 
 trait __ZeroablePrimitive: Copy {}
@@ -22326,18 +23055,6 @@ impl NonZero<u128> {
 
 pub type NonZeroUsize = NonZero<usize>;
 
-impl From<NonZero<u8>> for NonZero<usize> {
-    fn from(n: NonZero<u8>) -> Self {
-        NonZero(n.0 as usize)
-    }
-}
-
-impl From<NonZero<u16>> for NonZero<usize> {
-    fn from(n: NonZero<u16>) -> Self {
-        NonZero(n.0 as usize)
-    }
-}
-
 impl NonZero<usize> {
     pub const fn cast_signed(self) -> NonZero<isize> {
         NonZero(self.0 as isize)
@@ -22488,22 +23205,1331 @@ impl NonZero<isize> {
     }
 }
 
-impl TryFrom<NonZeroUsize> for NonZeroU32 {
+// (std's conversions of the NonZero types: From where the integers' is lossless, TryFrom between the others, and
+// TryFrom of the integer itself, which a zero fails)
+impl From<NonZero<u8>> for NonZero<u16> {
+    fn from(n: NonZero<u8>) -> Self {
+        NonZero(n.0 as u16)
+    }
+}
+impl From<NonZero<u8>> for NonZero<u32> {
+    fn from(n: NonZero<u8>) -> Self {
+        NonZero(n.0 as u32)
+    }
+}
+impl From<NonZero<u8>> for NonZero<u64> {
+    fn from(n: NonZero<u8>) -> Self {
+        NonZero(n.0 as u64)
+    }
+}
+impl From<NonZero<u8>> for NonZero<u128> {
+    fn from(n: NonZero<u8>) -> Self {
+        NonZero(n.0 as u128)
+    }
+}
+impl From<NonZero<u8>> for NonZero<usize> {
+    fn from(n: NonZero<u8>) -> Self {
+        NonZero(n.0 as usize)
+    }
+}
+impl TryFrom<NonZero<u8>> for NonZero<i8> {
     type Error = TryFromIntError;
 
-    fn try_from(value: NonZeroUsize) -> Result<Self, Self::Error> {
-        match u32::try_from(value.get()) {
+    fn try_from(value: NonZero<u8>) -> Result<Self, Self::Error> {
+        match i8::try_from(value.0) {
             Ok(narrowed) => Ok(NonZero(narrowed)),
             Err(error) => Err(error),
         }
     }
 }
+impl From<NonZero<u8>> for NonZero<i16> {
+    fn from(n: NonZero<u8>) -> Self {
+        NonZero(n.0 as i16)
+    }
+}
+impl From<NonZero<u8>> for NonZero<i32> {
+    fn from(n: NonZero<u8>) -> Self {
+        NonZero(n.0 as i32)
+    }
+}
+impl From<NonZero<u8>> for NonZero<i64> {
+    fn from(n: NonZero<u8>) -> Self {
+        NonZero(n.0 as i64)
+    }
+}
+impl From<NonZero<u8>> for NonZero<i128> {
+    fn from(n: NonZero<u8>) -> Self {
+        NonZero(n.0 as i128)
+    }
+}
+impl From<NonZero<u8>> for NonZero<isize> {
+    fn from(n: NonZero<u8>) -> Self {
+        NonZero(n.0 as isize)
+    }
+}
+impl TryFrom<NonZero<u16>> for NonZero<u8> {
+    type Error = TryFromIntError;
 
-impl TryFrom<u64> for NonZeroU64 {
+    fn try_from(value: NonZero<u16>) -> Result<Self, Self::Error> {
+        match u8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl From<NonZero<u16>> for NonZero<u32> {
+    fn from(n: NonZero<u16>) -> Self {
+        NonZero(n.0 as u32)
+    }
+}
+impl From<NonZero<u16>> for NonZero<u64> {
+    fn from(n: NonZero<u16>) -> Self {
+        NonZero(n.0 as u64)
+    }
+}
+impl From<NonZero<u16>> for NonZero<u128> {
+    fn from(n: NonZero<u16>) -> Self {
+        NonZero(n.0 as u128)
+    }
+}
+impl From<NonZero<u16>> for NonZero<usize> {
+    fn from(n: NonZero<u16>) -> Self {
+        NonZero(n.0 as usize)
+    }
+}
+impl TryFrom<NonZero<u16>> for NonZero<i8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u16>) -> Result<Self, Self::Error> {
+        match i8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u16>> for NonZero<i16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u16>) -> Result<Self, Self::Error> {
+        match i16::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl From<NonZero<u16>> for NonZero<i32> {
+    fn from(n: NonZero<u16>) -> Self {
+        NonZero(n.0 as i32)
+    }
+}
+impl From<NonZero<u16>> for NonZero<i64> {
+    fn from(n: NonZero<u16>) -> Self {
+        NonZero(n.0 as i64)
+    }
+}
+impl From<NonZero<u16>> for NonZero<i128> {
+    fn from(n: NonZero<u16>) -> Self {
+        NonZero(n.0 as i128)
+    }
+}
+impl TryFrom<NonZero<u16>> for NonZero<isize> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u16>) -> Result<Self, Self::Error> {
+        match isize::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u32>> for NonZero<u8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u32>) -> Result<Self, Self::Error> {
+        match u8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u32>> for NonZero<u16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u32>) -> Result<Self, Self::Error> {
+        match u16::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl From<NonZero<u32>> for NonZero<u64> {
+    fn from(n: NonZero<u32>) -> Self {
+        NonZero(n.0 as u64)
+    }
+}
+impl From<NonZero<u32>> for NonZero<u128> {
+    fn from(n: NonZero<u32>) -> Self {
+        NonZero(n.0 as u128)
+    }
+}
+impl TryFrom<NonZero<u32>> for NonZero<usize> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u32>) -> Result<Self, Self::Error> {
+        match usize::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u32>> for NonZero<i8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u32>) -> Result<Self, Self::Error> {
+        match i8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u32>> for NonZero<i16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u32>) -> Result<Self, Self::Error> {
+        match i16::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u32>> for NonZero<i32> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u32>) -> Result<Self, Self::Error> {
+        match i32::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl From<NonZero<u32>> for NonZero<i64> {
+    fn from(n: NonZero<u32>) -> Self {
+        NonZero(n.0 as i64)
+    }
+}
+impl From<NonZero<u32>> for NonZero<i128> {
+    fn from(n: NonZero<u32>) -> Self {
+        NonZero(n.0 as i128)
+    }
+}
+impl TryFrom<NonZero<u32>> for NonZero<isize> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u32>) -> Result<Self, Self::Error> {
+        match isize::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u64>> for NonZero<u8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u64>) -> Result<Self, Self::Error> {
+        match u8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u64>> for NonZero<u16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u64>) -> Result<Self, Self::Error> {
+        match u16::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u64>> for NonZero<u32> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u64>) -> Result<Self, Self::Error> {
+        match u32::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl From<NonZero<u64>> for NonZero<u128> {
+    fn from(n: NonZero<u64>) -> Self {
+        NonZero(n.0 as u128)
+    }
+}
+impl TryFrom<NonZero<u64>> for NonZero<usize> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u64>) -> Result<Self, Self::Error> {
+        match usize::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u64>> for NonZero<i8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u64>) -> Result<Self, Self::Error> {
+        match i8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u64>> for NonZero<i16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u64>) -> Result<Self, Self::Error> {
+        match i16::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u64>> for NonZero<i32> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u64>) -> Result<Self, Self::Error> {
+        match i32::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u64>> for NonZero<i64> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u64>) -> Result<Self, Self::Error> {
+        match i64::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl From<NonZero<u64>> for NonZero<i128> {
+    fn from(n: NonZero<u64>) -> Self {
+        NonZero(n.0 as i128)
+    }
+}
+impl TryFrom<NonZero<u64>> for NonZero<isize> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u64>) -> Result<Self, Self::Error> {
+        match isize::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u128>> for NonZero<u8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u128>) -> Result<Self, Self::Error> {
+        match u8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u128>> for NonZero<u16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u128>) -> Result<Self, Self::Error> {
+        match u16::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u128>> for NonZero<u32> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u128>) -> Result<Self, Self::Error> {
+        match u32::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u128>> for NonZero<u64> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u128>) -> Result<Self, Self::Error> {
+        match u64::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u128>> for NonZero<usize> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u128>) -> Result<Self, Self::Error> {
+        match usize::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u128>> for NonZero<i8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u128>) -> Result<Self, Self::Error> {
+        match i8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u128>> for NonZero<i16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u128>) -> Result<Self, Self::Error> {
+        match i16::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u128>> for NonZero<i32> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u128>) -> Result<Self, Self::Error> {
+        match i32::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u128>> for NonZero<i64> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u128>) -> Result<Self, Self::Error> {
+        match i64::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u128>> for NonZero<i128> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u128>) -> Result<Self, Self::Error> {
+        match i128::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<u128>> for NonZero<isize> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<u128>) -> Result<Self, Self::Error> {
+        match isize::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<usize>> for NonZero<u8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<usize>) -> Result<Self, Self::Error> {
+        match u8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<usize>> for NonZero<u16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<usize>) -> Result<Self, Self::Error> {
+        match u16::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<usize>> for NonZero<u32> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<usize>) -> Result<Self, Self::Error> {
+        match u32::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<usize>> for NonZero<u64> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<usize>) -> Result<Self, Self::Error> {
+        match u64::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<usize>> for NonZero<u128> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<usize>) -> Result<Self, Self::Error> {
+        match u128::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<usize>> for NonZero<i8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<usize>) -> Result<Self, Self::Error> {
+        match i8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<usize>> for NonZero<i16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<usize>) -> Result<Self, Self::Error> {
+        match i16::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<usize>> for NonZero<i32> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<usize>) -> Result<Self, Self::Error> {
+        match i32::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<usize>> for NonZero<i64> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<usize>) -> Result<Self, Self::Error> {
+        match i64::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<usize>> for NonZero<i128> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<usize>) -> Result<Self, Self::Error> {
+        match i128::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<usize>> for NonZero<isize> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<usize>) -> Result<Self, Self::Error> {
+        match isize::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i8>> for NonZero<u8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i8>) -> Result<Self, Self::Error> {
+        match u8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i8>> for NonZero<u16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i8>) -> Result<Self, Self::Error> {
+        match u16::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i8>> for NonZero<u32> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i8>) -> Result<Self, Self::Error> {
+        match u32::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i8>> for NonZero<u64> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i8>) -> Result<Self, Self::Error> {
+        match u64::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i8>> for NonZero<u128> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i8>) -> Result<Self, Self::Error> {
+        match u128::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i8>> for NonZero<usize> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i8>) -> Result<Self, Self::Error> {
+        match usize::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl From<NonZero<i8>> for NonZero<i16> {
+    fn from(n: NonZero<i8>) -> Self {
+        NonZero(n.0 as i16)
+    }
+}
+impl From<NonZero<i8>> for NonZero<i32> {
+    fn from(n: NonZero<i8>) -> Self {
+        NonZero(n.0 as i32)
+    }
+}
+impl From<NonZero<i8>> for NonZero<i64> {
+    fn from(n: NonZero<i8>) -> Self {
+        NonZero(n.0 as i64)
+    }
+}
+impl From<NonZero<i8>> for NonZero<i128> {
+    fn from(n: NonZero<i8>) -> Self {
+        NonZero(n.0 as i128)
+    }
+}
+impl From<NonZero<i8>> for NonZero<isize> {
+    fn from(n: NonZero<i8>) -> Self {
+        NonZero(n.0 as isize)
+    }
+}
+impl TryFrom<NonZero<i16>> for NonZero<u8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i16>) -> Result<Self, Self::Error> {
+        match u8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i16>> for NonZero<u16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i16>) -> Result<Self, Self::Error> {
+        match u16::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i16>> for NonZero<u32> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i16>) -> Result<Self, Self::Error> {
+        match u32::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i16>> for NonZero<u64> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i16>) -> Result<Self, Self::Error> {
+        match u64::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i16>> for NonZero<u128> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i16>) -> Result<Self, Self::Error> {
+        match u128::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i16>> for NonZero<usize> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i16>) -> Result<Self, Self::Error> {
+        match usize::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i16>> for NonZero<i8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i16>) -> Result<Self, Self::Error> {
+        match i8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl From<NonZero<i16>> for NonZero<i32> {
+    fn from(n: NonZero<i16>) -> Self {
+        NonZero(n.0 as i32)
+    }
+}
+impl From<NonZero<i16>> for NonZero<i64> {
+    fn from(n: NonZero<i16>) -> Self {
+        NonZero(n.0 as i64)
+    }
+}
+impl From<NonZero<i16>> for NonZero<i128> {
+    fn from(n: NonZero<i16>) -> Self {
+        NonZero(n.0 as i128)
+    }
+}
+impl From<NonZero<i16>> for NonZero<isize> {
+    fn from(n: NonZero<i16>) -> Self {
+        NonZero(n.0 as isize)
+    }
+}
+impl TryFrom<NonZero<i32>> for NonZero<u8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i32>) -> Result<Self, Self::Error> {
+        match u8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i32>> for NonZero<u16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i32>) -> Result<Self, Self::Error> {
+        match u16::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i32>> for NonZero<u32> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i32>) -> Result<Self, Self::Error> {
+        match u32::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i32>> for NonZero<u64> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i32>) -> Result<Self, Self::Error> {
+        match u64::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i32>> for NonZero<u128> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i32>) -> Result<Self, Self::Error> {
+        match u128::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i32>> for NonZero<usize> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i32>) -> Result<Self, Self::Error> {
+        match usize::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i32>> for NonZero<i8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i32>) -> Result<Self, Self::Error> {
+        match i8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i32>> for NonZero<i16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i32>) -> Result<Self, Self::Error> {
+        match i16::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl From<NonZero<i32>> for NonZero<i64> {
+    fn from(n: NonZero<i32>) -> Self {
+        NonZero(n.0 as i64)
+    }
+}
+impl From<NonZero<i32>> for NonZero<i128> {
+    fn from(n: NonZero<i32>) -> Self {
+        NonZero(n.0 as i128)
+    }
+}
+impl TryFrom<NonZero<i32>> for NonZero<isize> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i32>) -> Result<Self, Self::Error> {
+        match isize::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i64>> for NonZero<u8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i64>) -> Result<Self, Self::Error> {
+        match u8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i64>> for NonZero<u16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i64>) -> Result<Self, Self::Error> {
+        match u16::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i64>> for NonZero<u32> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i64>) -> Result<Self, Self::Error> {
+        match u32::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i64>> for NonZero<u64> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i64>) -> Result<Self, Self::Error> {
+        match u64::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i64>> for NonZero<u128> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i64>) -> Result<Self, Self::Error> {
+        match u128::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i64>> for NonZero<usize> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i64>) -> Result<Self, Self::Error> {
+        match usize::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i64>> for NonZero<i8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i64>) -> Result<Self, Self::Error> {
+        match i8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i64>> for NonZero<i16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i64>) -> Result<Self, Self::Error> {
+        match i16::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i64>> for NonZero<i32> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i64>) -> Result<Self, Self::Error> {
+        match i32::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl From<NonZero<i64>> for NonZero<i128> {
+    fn from(n: NonZero<i64>) -> Self {
+        NonZero(n.0 as i128)
+    }
+}
+impl TryFrom<NonZero<i64>> for NonZero<isize> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i64>) -> Result<Self, Self::Error> {
+        match isize::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i128>> for NonZero<u8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i128>) -> Result<Self, Self::Error> {
+        match u8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i128>> for NonZero<u16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i128>) -> Result<Self, Self::Error> {
+        match u16::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i128>> for NonZero<u32> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i128>) -> Result<Self, Self::Error> {
+        match u32::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i128>> for NonZero<u64> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i128>) -> Result<Self, Self::Error> {
+        match u64::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i128>> for NonZero<u128> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i128>) -> Result<Self, Self::Error> {
+        match u128::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i128>> for NonZero<usize> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i128>) -> Result<Self, Self::Error> {
+        match usize::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i128>> for NonZero<i8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i128>) -> Result<Self, Self::Error> {
+        match i8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i128>> for NonZero<i16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i128>) -> Result<Self, Self::Error> {
+        match i16::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i128>> for NonZero<i32> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i128>) -> Result<Self, Self::Error> {
+        match i32::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i128>> for NonZero<i64> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i128>) -> Result<Self, Self::Error> {
+        match i64::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<i128>> for NonZero<isize> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<i128>) -> Result<Self, Self::Error> {
+        match isize::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<isize>> for NonZero<u8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<isize>) -> Result<Self, Self::Error> {
+        match u8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<isize>> for NonZero<u16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<isize>) -> Result<Self, Self::Error> {
+        match u16::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<isize>> for NonZero<u32> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<isize>) -> Result<Self, Self::Error> {
+        match u32::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<isize>> for NonZero<u64> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<isize>) -> Result<Self, Self::Error> {
+        match u64::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<isize>> for NonZero<u128> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<isize>) -> Result<Self, Self::Error> {
+        match u128::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<isize>> for NonZero<usize> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<isize>) -> Result<Self, Self::Error> {
+        match usize::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<isize>> for NonZero<i8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<isize>) -> Result<Self, Self::Error> {
+        match i8::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<isize>> for NonZero<i16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<isize>) -> Result<Self, Self::Error> {
+        match i16::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<isize>> for NonZero<i32> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<isize>) -> Result<Self, Self::Error> {
+        match i32::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<isize>> for NonZero<i64> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<isize>) -> Result<Self, Self::Error> {
+        match i64::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<NonZero<isize>> for NonZero<i128> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: NonZero<isize>) -> Result<Self, Self::Error> {
+        match i128::try_from(value.0) {
+            Ok(narrowed) => Ok(NonZero(narrowed)),
+            Err(error) => Err(error),
+        }
+    }
+}
+impl TryFrom<u8> for NonZero<u8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        NonZero::<u8>::new(value).ok_or(TryFromIntError(()))
+    }
+}
+impl TryFrom<u16> for NonZero<u16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        NonZero::<u16>::new(value).ok_or(TryFromIntError(()))
+    }
+}
+impl TryFrom<u32> for NonZero<u32> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        NonZero::<u32>::new(value).ok_or(TryFromIntError(()))
+    }
+}
+impl TryFrom<u64> for NonZero<u64> {
     type Error = TryFromIntError;
 
     fn try_from(value: u64) -> Result<Self, Self::Error> {
-        NonZeroU64::new(value).ok_or(TryFromIntError(()))
+        NonZero::<u64>::new(value).ok_or(TryFromIntError(()))
+    }
+}
+impl TryFrom<u128> for NonZero<u128> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: u128) -> Result<Self, Self::Error> {
+        NonZero::<u128>::new(value).ok_or(TryFromIntError(()))
+    }
+}
+impl TryFrom<usize> for NonZero<usize> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: usize) -> Result<Self, Self::Error> {
+        NonZero::<usize>::new(value).ok_or(TryFromIntError(()))
+    }
+}
+impl TryFrom<i8> for NonZero<i8> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: i8) -> Result<Self, Self::Error> {
+        NonZero::<i8>::new(value).ok_or(TryFromIntError(()))
+    }
+}
+impl TryFrom<i16> for NonZero<i16> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: i16) -> Result<Self, Self::Error> {
+        NonZero::<i16>::new(value).ok_or(TryFromIntError(()))
+    }
+}
+impl TryFrom<i32> for NonZero<i32> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        NonZero::<i32>::new(value).ok_or(TryFromIntError(()))
+    }
+}
+impl TryFrom<i64> for NonZero<i64> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: i64) -> Result<Self, Self::Error> {
+        NonZero::<i64>::new(value).ok_or(TryFromIntError(()))
+    }
+}
+impl TryFrom<i128> for NonZero<i128> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: i128) -> Result<Self, Self::Error> {
+        NonZero::<i128>::new(value).ok_or(TryFromIntError(()))
+    }
+}
+impl TryFrom<isize> for NonZero<isize> {
+    type Error = TryFromIntError;
+
+    fn try_from(value: isize) -> Result<Self, Self::Error> {
+        NonZero::<isize>::new(value).ok_or(TryFromIntError(()))
+    }
+}
+// (std's Neg of a signed NonZero and of a reference to one: the negation, which overflows as the integer's does)
+impl Neg for NonZero<i8> {
+    type Output = NonZero<i8>;
+    fn neg(self) -> NonZero<i8> {
+        NonZero(-self.0)
+    }
+}
+impl Neg for &NonZero<i8> {
+    type Output = NonZero<i8>;
+    fn neg(self) -> NonZero<i8> {
+        NonZero(-self.0)
+    }
+}
+impl Neg for NonZero<i16> {
+    type Output = NonZero<i16>;
+    fn neg(self) -> NonZero<i16> {
+        NonZero(-self.0)
+    }
+}
+impl Neg for &NonZero<i16> {
+    type Output = NonZero<i16>;
+    fn neg(self) -> NonZero<i16> {
+        NonZero(-self.0)
+    }
+}
+impl Neg for NonZero<i32> {
+    type Output = NonZero<i32>;
+    fn neg(self) -> NonZero<i32> {
+        NonZero(-self.0)
+    }
+}
+impl Neg for &NonZero<i32> {
+    type Output = NonZero<i32>;
+    fn neg(self) -> NonZero<i32> {
+        NonZero(-self.0)
+    }
+}
+impl Neg for NonZero<i64> {
+    type Output = NonZero<i64>;
+    fn neg(self) -> NonZero<i64> {
+        NonZero(-self.0)
+    }
+}
+impl Neg for &NonZero<i64> {
+    type Output = NonZero<i64>;
+    fn neg(self) -> NonZero<i64> {
+        NonZero(-self.0)
+    }
+}
+impl Neg for NonZero<i128> {
+    type Output = NonZero<i128>;
+    fn neg(self) -> NonZero<i128> {
+        NonZero(-self.0)
+    }
+}
+impl Neg for &NonZero<i128> {
+    type Output = NonZero<i128>;
+    fn neg(self) -> NonZero<i128> {
+        NonZero(-self.0)
+    }
+}
+impl Neg for NonZero<isize> {
+    type Output = NonZero<isize>;
+    fn neg(self) -> NonZero<isize> {
+        NonZero(-self.0)
+    }
+}
+impl Neg for &NonZero<isize> {
+    type Output = NonZero<isize>;
+    fn neg(self) -> NonZero<isize> {
+        NonZero(-self.0)
+    }
+}
+// (std's BitOr of a NonZero with another or with an integer, never zero, and its assignments)
+impl<T: __ZeroablePrimitive + BitOr<Output = T>> BitOr for NonZero<T> {
+    type Output = NonZero<T>;
+    fn bitor(self, rhs: NonZero<T>) -> NonZero<T> {
+        NonZero(self.0 | rhs.0)
+    }
+}
+impl<T: __ZeroablePrimitive + BitOr<Output = T>> BitOr<T> for NonZero<T> {
+    type Output = NonZero<T>;
+    fn bitor(self, rhs: T) -> NonZero<T> {
+        NonZero(self.0 | rhs)
+    }
+}
+impl<T: __ZeroablePrimitive + BitOr<Output = T>> BitOrAssign for NonZero<T> {
+    fn bitor_assign(&mut self, rhs: NonZero<T>) {
+        self.0 = self.0 | rhs.0;
+    }
+}
+impl<T: __ZeroablePrimitive + BitOr<Output = T>> BitOrAssign<T> for NonZero<T> {
+    fn bitor_assign(&mut self, rhs: T) {
+        self.0 = self.0 | rhs;
     }
 }
 
@@ -36328,6 +38354,515 @@ impl<I: Debug, T: Debug> Debug for Peekable<I, T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         let peeked: Option<Option<&T>> = if self.has { Some(self.peeked.as_ref()) } else { None };
         f.debug_struct("\x50eekable").field("iter", &self.iter).field("peeked", &peeked).finish()
+    }
+}
+
+// (std's Debug of the iterator adapters: the adapted iterator and the adapter's state, by std's field names;
+// a closure is not shown)
+impl<I: Debug, F, B> Debug for Map<I, F, B> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x4dap").field("iter", &self.iter).finish()
+    }
+}
+impl<I: Debug, P> Debug for Filter<I, P> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x46ilter").field("iter", &self.iter).finish()
+    }
+}
+impl<I: Debug, F, B> Debug for FilterMap<I, F, B> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x46ilterMap").field("iter", &self.iter).finish()
+    }
+}
+impl<I: Debug, P, B> Debug for MapWhile<I, P, B> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x4dapWhile").field("iter", &self.iter).finish()
+    }
+}
+impl<I: Debug, F> Debug for Inspect<I, F> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x49nspect").field("iter", &self.iter).finish()
+    }
+}
+impl<I: Debug> Debug for Rev<I> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x52ev").field("iter", &self.iter).finish()
+    }
+}
+impl<I: Debug> Debug for Enumerate<I> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x45numerate").field("iter", &self.iter).field("count", &self.n).finish()
+    }
+}
+impl<I: Debug> Debug for Take<I> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x54ake").field("iter", &self.iter).field("n", &self.n).finish()
+    }
+}
+impl<I: Debug> Debug for Skip<I> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x53kip").field("iter", &self.iter).field("n", &self.n).finish()
+    }
+}
+impl<I: Debug, P> Debug for TakeWhile<I, P> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x54akeWhile").field("iter", &self.iter).field("flag", &self.done).finish()
+    }
+}
+impl<I: Debug, P> Debug for SkipWhile<I, P> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x53kipWhile").field("iter", &self.iter).field("flag", &self.done).finish()
+    }
+}
+impl<I: Debug, St: Debug, F, B> Debug for Scan<I, St, F, B> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x53can").field("iter", &self.iter).field("state", &self.st).finish()
+    }
+}
+impl<A: Debug, B: Debug> Debug for Chain<A, B> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let a: Option<&A> = if self.first { Some(&self.a) } else { None };
+        f.debug_struct("\x43hain").field("a", &a).field("b", &Some(&self.b)).finish()
+    }
+}
+impl<I: Debug> Debug for Fuse<I> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x46use").field("iter", &self.iter).finish()
+    }
+}
+impl<I: Debug> Debug for Cycle<I> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x43ycle").field("orig", &self.orig).field("iter", &self.cur).finish()
+    }
+}
+impl<I: Debug> Debug for StepBy<I> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x53tepBy").field("iter", &self.iter).field("step_minus_one", &(self.step - 1)).field("first_take", &self.first).finish()
+    }
+}
+impl<I: Debug, T> Debug for Copied<I, T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x43opied").field("it", &self.iter).finish()
+    }
+}
+impl<I: Debug, T> Debug for Cloned<I, T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x43loned").field("it", &self.iter).finish()
+    }
+}
+// (a struct of std's whose Debug shows one field, by name: the `Item { opt: Some(4) }` of an Once)
+struct __DbgField<'a, T> {
+    name: &'static str,
+    field: &'static str,
+    v: &'a T,
+}
+
+impl<'a, T> Debug for __DbgField<'a, T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct(self.name).field(self.field, self.v).finish()
+    }
+}
+// (and of the slices' and strs' iterators: what is left of the slice, the chunks' and windows' sizes)
+impl<T: Debug> Debug for Iter<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("\x49ter").field(&self.as_slice()).finish()
+    }
+}
+impl<T: Debug> Debug for IterMut<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let rest: &[T] = unsafe { core::slice::from_raw_parts(self.ptr.add(self.i) as *const T, self.len - self.i) };
+        f.debug_tuple("\x49terMut").field(&rest).finish()
+    }
+}
+impl Debug for Chars {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("\x43hars(")?;
+        f.debug_list().entries(self.as_str().chars()).finish()?;
+        f.write_str(")")
+    }
+}
+impl Debug for CharIndices {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x43harIndices").field("front_offset", &self.i).field("iter", &self.as_str().chars()).finish()
+    }
+}
+impl Debug for Bytes {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let rest: &[u8] = unsafe { core::slice::from_raw_parts(self.ptr.add(self.i), self.len - self.i) };
+        f.debug_tuple("\x42ytes").field(&__DbgField { name: "\x43opied", field: "it", v: &rest.iter() }).finish()
+    }
+}
+impl<T: Debug> Debug for Chunks<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let rest: &[T] = unsafe { core::slice::from_raw_parts(self.ptr.add(self.i), self.len - self.i) };
+        f.debug_struct("\x43hunks").field("v", &rest).field("chunk_size", &self.n).finish()
+    }
+}
+impl<T: Debug> Debug for Windows<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let rest: &[T] = unsafe { core::slice::from_raw_parts(self.ptr.add(self.i), self.len - self.i) };
+        f.debug_struct("\x57indows").field("v", &rest).field("size", &self.n).finish()
+    }
+}
+impl<T: Debug> Debug for ChunksExact<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let end = self.len - self.len % self.n;
+        let v: &[T] = unsafe { core::slice::from_raw_parts(self.ptr.add(self.i), end - self.i) };
+        let rem: &[T] = unsafe { core::slice::from_raw_parts(self.ptr.add(end), self.len - end) };
+        f.debug_struct("\x43hunksExact").field("v", &v).field("rem", &rem).field("chunk_size", &self.n).finish()
+    }
+}
+impl<'a, T: Debug> Debug for RChunks<'a, T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x52Chunks").field("v", &self.slice).field("chunk_size", &self.size).finish()
+    }
+}
+impl<'a, T: Debug> Debug for RChunksExact<'a, T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x52ChunksExact").field("v", &self.chunks.slice).field("rem", &self.remainder).field("chunk_size", &self.chunks.size).finish()
+    }
+}
+impl<'a, T: Debug, F> Debug for __SliceSplit<'a, T, F> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x53plit").field("v", &self.rest).field("finished", &self.done).finish()
+    }
+}
+impl<'a, T: Debug, F> Debug for __SliceRSplit<'a, T, F> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x52Split").field("v", &self.split.rest).field("finished", &self.split.done).finish()
+    }
+}
+impl<'a, T: Debug, F> Debug for __SliceSplitInclusive<'a, T, F> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x53plitInclusive").field("v", &self.rest).field("finished", &self.done).finish()
+    }
+}
+impl<'a, T: Debug> Debug for __VecDrain<'a, T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("\x44rain").field(&self.as_slice()).finish()
+    }
+}
+// (and of std::iter's sources)
+impl<T: Debug> Debug for __IterOnce<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x4fnce").field("inner", &__DbgField { name: "\x49ntoIter", field: "inner", v: &__DbgField { name: "\x49tem", field: "opt", v: &self.v } }).finish()
+    }
+}
+impl<T: Debug> Debug for __IterRepeat<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x52epeat").field("element", &self.v).finish()
+    }
+}
+impl<T: Debug> Debug for RepeatN<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let element: Option<&T> = if self.count == 0 { None } else { self.element.as_ref() };
+        f.debug_struct("\x52epeatN").field("count", &self.count).field("element", &element).finish()
+    }
+}
+impl<T: Debug, F> Debug for __IterSuccessors<T, F> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x53uccessors").field("next", &self.next).finish()
+    }
+}
+impl<T> Debug for __IterEmpty<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x45mpty").finish()
+    }
+}
+impl<'a, T: Debug> Debug for __ResultIter<'a, T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x49ter").field("inner", &self.inner.v).finish()
+    }
+}
+impl<T: Debug> Debug for __FutReady<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("\x52eady").field(&self.v).finish()
+    }
+}
+impl<T> Debug for __FutPending<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x50ending").finish()
+    }
+}
+// (and of std::io's handles and readers: no contents for the standard streams, a buffer's fill and size)
+impl Debug for Stdin {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x53tdin").finish_non_exhaustive()
+    }
+}
+impl Debug for Stdout {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x53tdout").finish_non_exhaustive()
+    }
+}
+impl Debug for Stderr {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x53tderr").finish_non_exhaustive()
+    }
+}
+impl Debug for StdinLock {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x53tdinLock").finish_non_exhaustive()
+    }
+}
+impl Debug for StdoutLock {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x53tdoutLock").finish_non_exhaustive()
+    }
+}
+impl Debug for StderrLock {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x53tderrLock").finish_non_exhaustive()
+    }
+}
+impl<T: Debug> Debug for Cursor<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x43ursor").field("inner", &self.inner).field("pos", &self.pos).finish()
+    }
+}
+impl<'a> Debug for IoSlice<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_debug(&self.buf, f);
+        Ok(())
+    }
+}
+impl<'a> Debug for IoSliceMut<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let buf: &[u8] = &*self.buf;
+        __exr_debug(&buf, f);
+        Ok(())
+    }
+}
+// (a buffer's fill and size, `0/8192`)
+struct __DbgFill {
+    used: usize,
+    size: usize,
+}
+
+impl Debug for __DbgFill {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        __exr_debug(&self.used, f);
+        f.buf.push_str("/");
+        __exr_debug(&self.size, f);
+        Ok(())
+    }
+}
+impl<R: Debug> Debug for BufReader<R> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x42ufReader").field("reader", &self.inner).field("buffer", &__DbgFill { used: self.filled - self.pos, size: self.buf.len() }).finish()
+    }
+}
+impl Debug for Builder {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let stack_size: Option<usize> = if self.__b_stack == 2097152 { None } else { Some(self.__b_stack) };
+        f.debug_struct("\x42uilder").field("name", &self.__b_name).field("stack_size", &stack_size).field("no_hooks", &false).finish()
+    }
+}
+impl<T: Debug, F> Debug for LazyCell<T, F> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut d = f.debug_tuple("\x4cazyCell");
+        match self.__lz_val.as_ref() {
+            Some(v) => d.field(v),
+            None => d.field(&__DbgText { t: "<uninit>" }),
+        };
+        d.finish()
+    }
+}
+impl<T: Debug, F> Debug for LazyLock<T, F> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut d = f.debug_tuple("\x4cazyLock");
+        match self.__ll_once.get() {
+            Some(v) => d.field(v),
+            None => d.field(&__DbgText { t: "<uninit>" }),
+        };
+        d.finish()
+    }
+}
+impl Debug for Args {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let rest: &[String] = &self.v[self.i..];
+        f.debug_struct("\x41rgs").field("inner", &rest).finish()
+    }
+}
+// (and of the hash maps' and sets' iterators: the entries left, as a list)
+impl<K: Debug, V: Debug> Debug for HmIter<K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut it = HmIter { st: self.st, ks: self.ks, vs: self.vs as *const V, cap: self.cap, i: self.i };
+        let mut l = f.debug_list();
+        while let Some((k, v)) = it.next() {
+            l.entry(&(k, v));
+        }
+        l.finish()
+    }
+}
+impl<K: Debug, V: Debug> Debug for HmIterMut<K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut it = HmIter { st: self.st, ks: self.ks, vs: self.vs as *const V, cap: self.cap, i: self.i };
+        let mut l = f.debug_list();
+        while let Some((k, v)) = it.next() {
+            l.entry(&(k, v));
+        }
+        l.finish()
+    }
+}
+impl<K: Debug, V> Debug for HmKeys<K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut it = HmIter { st: self.it.st, ks: self.it.ks, vs: self.it.vs as *const V, cap: self.it.cap, i: self.it.i };
+        let mut l = f.debug_list();
+        while let Some((k, v)) = it.next() {
+            l.entry(k);
+        }
+        l.finish()
+    }
+}
+impl<K, V: Debug> Debug for HmValues<K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut it = HmIter { st: self.it.st, ks: self.it.ks, vs: self.it.vs as *const V, cap: self.it.cap, i: self.it.i };
+        let mut l = f.debug_list();
+        while let Some((k, v)) = it.next() {
+            l.entry(v);
+        }
+        l.finish()
+    }
+}
+impl<K, V: Debug> Debug for HmValuesMut<K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut it = HmIter { st: self.it.st, ks: self.it.ks, vs: self.it.vs as *const V, cap: self.it.cap, i: self.it.i };
+        let mut l = f.debug_list();
+        while let Some((k, v)) = it.next() {
+            l.entry(v);
+        }
+        l.finish()
+    }
+}
+impl<K: Debug, V: Debug> Debug for HmIntoIter<K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut l = f.debug_list();
+        let mut j = self.i;
+        while j < self.m.cap {
+            if unsafe { *self.m.st.add(j) } == 1 {
+                let (k, v) = unsafe { (&*self.m.__ks().add(j), &*self.m.__vs().add(j)) };
+                l.entry(&(k, v));
+            }
+            j += 1;
+        }
+        l.finish()
+    }
+}
+impl<K: Debug, V> Debug for HmIntoKeys<K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut l = f.debug_list();
+        let mut j = self.it.i;
+        while j < self.it.m.cap {
+            if unsafe { *self.it.m.st.add(j) } == 1 {
+                let (k, v) = unsafe { (&*self.it.m.__ks().add(j), &*self.it.m.__vs().add(j)) };
+                l.entry(k);
+            }
+            j += 1;
+        }
+        l.finish()
+    }
+}
+impl<K, V: Debug> Debug for HmIntoValues<K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut l = f.debug_list();
+        let mut j = self.it.i;
+        while j < self.it.m.cap {
+            if unsafe { *self.it.m.st.add(j) } == 1 {
+                let (k, v) = unsafe { (&*self.it.m.__ks().add(j), &*self.it.m.__vs().add(j)) };
+                l.entry(v);
+            }
+            j += 1;
+        }
+        l.finish()
+    }
+}
+impl<T: Debug> Debug for HmSetIter<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut it = HmIter { st: self.keys.it.st, ks: self.keys.it.ks, vs: self.keys.it.vs, cap: self.keys.it.cap, i: self.keys.it.i };
+        let mut l = f.debug_list();
+        while let Some((k, _)) = it.next() {
+            l.entry(k);
+        }
+        l.finish()
+    }
+}
+impl<T: Debug> Debug for SetIntoIter<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut l = f.debug_list();
+        let mut j = self.it.i;
+        while j < self.it.m.cap {
+            if unsafe { *self.it.m.st.add(j) } == 1 {
+                l.entry(unsafe { &*self.it.m.__ks().add(j) });
+            }
+            j += 1;
+        }
+        l.finish()
+    }
+}
+// (and of the B-trees' iterators: the entries left, as a list)
+impl<K: Debug, V: Debug> Debug for BtIter<K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut l = f.debug_list();
+        let mut j = self.i;
+        while j < self.len {
+            l.entry(&unsafe { (&*self.ks.add(j), &*self.vs.add(j)) });
+            j += 1;
+        }
+        l.finish()
+    }
+}
+impl<K: Debug, V: Debug> Debug for BtIterMut<K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut l = f.debug_list();
+        let mut j = self.i;
+        while j < self.len {
+            l.entry(&unsafe { (&*self.ks.add(j), &*self.vs.add(j)) });
+            j += 1;
+        }
+        l.finish()
+    }
+}
+impl<K: Debug, V: Debug> Debug for BtIntoIter<K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let (ks, vs) = (self.k.as_slice(), self.v.as_slice());
+        let mut l = f.debug_list();
+        let mut j = 0;
+        while j < ks.len() {
+            l.entry(&(&ks[j], &vs[j]));
+            j += 1;
+        }
+        l.finish()
+    }
+}
+impl<'a, K, V, T: Debug, const KEY: bool> Debug for __BtProjection<'a, K, V, T, KEY> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_list().entries(self.inner.as_slice().iter()).finish()
+    }
+}
+impl<'a, T: Debug, const HEAP: bool> Debug for __SetHeapIter<'a, T, HEAP> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("\x49ter").field(&self.inner.as_slice()).finish()
+    }
+}
+impl<T: Debug> Debug for DqIntoIter<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("\x49ntoIter").field(&self.d).finish()
+    }
+}
+impl<'a, T: Debug> Debug for __LinkedListIter<'a, T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("\x49ter(")?;
+        let mut rest = f.debug_list();
+        let mut i = self.inner.i;
+        while i < self.inner.n {
+            rest.entry(unsafe { &*(*self.inner.d).dq_at(i) });
+            i += 1;
+        }
+        rest.finish()?;
+        f.write_str(", ")?;
+        __exr_debug(&(self.inner.n - self.inner.i), f);
+        f.write_str(")")
     }
 }
 

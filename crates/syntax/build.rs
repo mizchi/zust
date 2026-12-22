@@ -396,6 +396,9 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "I", "Iterator", "Sized", "Iterator", "for", "Box", "I"] => Some("__boxed_iterator"),
         ["impl", "W", "Write", "Sized", "Write", "for", "Box", "W"] => Some("__boxed_write"),
         ["impl", "T", "From", "T", "for", "Option", "T"] => Some("__option_from"),
+        // (std's From between an array and a tuple of its length, `From<(T, T)> for [T; 2]` and back: only for a
+        // program that names such a conversion, not for every one with a `from` (all of their types are built in))
+        ["impl", "T", "From", rest @ ..] if rest.len() >= 3 && rest.contains(&"for") && rest.iter().all(|w| matches!(*w, "T" | "for")) => Some("__tuple_array_from"),
         // (a pair of bounds as a range: only for a program that writes `Bound`, not for every one with a range)
         ["impl", "T", "RangeBounds", "T", "for", "Bound", "T", "Bound", "T"] => Some("__bound_pair_range"),
         ["impl", "T", trait_name @ ("Deref" | "DerefMut"), "for", "Vec", "T"] => Some(*trait_name),

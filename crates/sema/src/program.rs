@@ -4215,6 +4215,20 @@ pub fn written_lifetimes(bound: &str) -> Vec<&str> {
 /// bit operator traits of integers
 const INT_OPS: &[&str] = &["BitAnd", "BitOr", "BitXor", "Shl", "Shr", "Not", "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign"];
 
+/// The operator traits core gives a shared reference to a scalar of this type (its forward_ref_binop and
+/// forward_ref_unop impls): the arithmetic ones of a number, the bit ones of an integer and of a bool, Neg of a signed
+/// integer and of a float
+fn scalar_ref_operator(scalar: Ty, tr: &str) -> bool {
+    let arithmetic = matches!(tr, "Add" | "Sub" | "Mul" | "Div" | "Rem");
+    if scalar.is_int() {
+        arithmetic || matches!(tr, "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr" | "Not") || (tr == "Neg" && scalar.signed())
+    } else if scalar.is_float() {
+        arithmetic || tr == "Neg"
+    } else {
+        scalar == Ty::Bool && matches!(tr, "BitAnd" | "BitOr" | "BitXor" | "Not")
+    }
+}
+
 /// The prelude's types that std gives Clone and the prelude leaves to the code generator's field-by-field clone
 /// (implements_std): collections over a Vec or a HashMap, ranges, cells and the iterators that hold only their source
 fn fieldwise_clone(name: &str) -> bool {
@@ -8747,6 +8761,28 @@ impl Program {
                 Some(parse_fn_bound(tr).is_some_and(|(k, ps, _)| k == "FnOnce" && ps.is_empty()) && self.implements(self.unwind_safe_inner(t)?, tr))
             }
             (Ty::Box(_), "Deref" | "DerefMut") => Some(true),
+            // (std's `impl FromIterator<..> for Box<str>` (of chars, strs, Strings, Cows and boxed strs) and `for Box<[T]>`,
+            // which a collect makes itself; its AsMut, and an Rc's and an Arc's AsRef, of the value; and the iterator traits
+            // of a box of an iterator that has them)
+            (Ty::Box(Ty::Str | Ty::Slice(_)), "FromIterator") | (Ty::Box(_), "AsMut") => Some(true),
+            (Ty::Struct(sid), "AsRef") if self.is_prelude_rc(self.base_of(sid)) => Some(true),
+            (Ty::Box(i), "FusedIterator" | "ExactSizeIterator" | "DoubleEndedIterator") if !matches!(i, Ty::Dyn(_)) => Some(self.implements(*i, tr)),
+            // (std's Sum and Product of its numeric wrappers, of Duration and of Option and Result, whose sums acg lowers
+            // itself (`__exr_sum_wrapping` and the others), so the prelude's Sum and Product have no impls for them: of
+            // every Wrapping, of a Saturating of an unsigned integer (std's saturating_integer_sum_product), Duration's
+            // Sum, and Option's and Result's of a type that has the trait)
+            (Ty::Struct(sid), "Sum" | "Product")
+                if !self.user_traits.contains(tr) && self.is_prelude_struct(self.base_of(sid))
+                    && matches!(base_name(t), Some("Wrapping" | "Saturating" | "Duration" | "Option" | "Result")) =>
+            {
+                let arg = self.structs[sid as usize].args.first().copied();
+                Some(match base_name(t) {
+                    Some("Wrapping") => arg.is_some_and(|a| a.is_int()),
+                    Some("Saturating") => arg.is_some_and(|a| a.is_int() && !a.signed()),
+                    Some("Duration") => tr == "Sum",
+                    _ => arg.is_some_and(|a| self.implements(a, tr)),
+                })
+            }
             // (std's ExactSizeIterator of Copied: of one over an iterator that is one, as its impl's `I:
             // ExactSizeIterator` says, a bound of std's trait that impl_applies does not check. `iter().filter(p).copied()`
             // is none)
@@ -8786,25 +8822,38 @@ impl Program {
             // (std's FusedIterator of the prelude's iterators that std makes one, which the prelude does not write out:
             // the collections' and strings' own iterators, ranges, Empty / Once; Fuse always; and the adapters std makes
             // one over an iterator that is one (their first argument). `vec.into_iter()` for a `T: FusedIterator`)
+            // (the prelude's own names of std's iterators count too: HashMap's HmIter, VecDeque's DqIter, a str's
+            // Split; and an iterator whose `next` is not taken, of a program that only bounds it, is one by its Iterator)
             (Ty::Struct(sid), "FusedIterator")
                 if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
                     && !self.impls.contains(&(self.base_of(sid), tr.to_string()))
-                    && self.method(sid, "next").is_some() =>
+                    && (self.method(sid, "next").is_some() || self.implements(t, "Iterator")) =>
             {
                 const LEAVES: &[&str] = &[
                     "IntoIter", "Iter", "IterMut", "Drain", "Chars", "CharIndices", "Bytes", "Keys", "Values", "ValuesMut",
                     "IntoKeys", "IntoValues", "Range", "RangeInclusive", "RangeFrom", "Empty", "Once", "OptIter", "Lines",
                     "SplitWhitespace", "Windows", "Chunks", "Fuse",
+                    "DqIntoIter", "DqIter", "DqIterMut", "BtIter", "BtIterMut", "HmIter", "HmIterMut", "HmKeys", "HmValues",
+                    "HmValuesMut", "HmIntoIter", "HmIntoKeys", "HmIntoValues", "HmSetIter", "SetIntoIter", "__SetHeapIter",
+                    "__LinkedListIter", "__VecDrain", "StrDrain", "Split", "SplitTerminator", "SplitNStr", "RSplitStr",
+                    "__RSplitNStr", "__SplitInclusiveStr", "__SliceSplit", "__SliceSplitMut", "__SliceSplitInclusive",
+                    "__SliceRSplit", "SliceSplitN", "Matches", "MatchIndices", "ChunksMut", "ChunksExact", "ChunksExactMut",
+                    "RChunks", "RChunksMut", "RChunksExact", "RChunksExactMut", "EscapeDefault", "EscapeDebug",
+                    "EncodeUtf16", "Utf8Chunks", "__IterEmpty", "__IterOnce", "__IterRepeat", "__IterSuccessors",
+                    "RepeatN", "__ResultIter", "__PathIter", "Components", "Ancestors", "BoxedArrayIntoIter",
                 ];
                 const ADAPTERS: &[&str] = &[
                     "Map", "Filter", "FilterMap", "Enumerate", "Rev", "Skip", "Take", "Peekable", "Copied", "Cloned",
-                    "Inspect", "SkipWhile", "TakeWhile",
+                    "Inspect", "SkipWhile", "TakeWhile", "StepBy", "FlatMap", "Cycle",
                 ];
                 let name = base_name(t)?;
                 if LEAVES.contains(&name) {
                     Some(true)
                 } else if ADAPTERS.contains(&name) {
                     self.structs[sid as usize].args.first().map(|&inner| self.implements(inner, tr))
+                } else if matches!(name, "Zip" | "Chain") {
+                    // (of two iterators that are both one)
+                    Some(matches!(self.structs[sid as usize].args.as_slice(), [a, b, ..] if self.implements(*a, tr) && self.implements(*b, tr)))
                 } else {
                     None
                 }
@@ -9659,6 +9708,15 @@ impl Program {
                 }
             }
         }
+        // (std's From impls for a Box, which code generation makes itself (`Box::from(v)`, `v.into()`), told apart by the
+        // argument: see std_box_from)
+        if let Ty::Box(inner) = t && tr.starts_with("From")
+            && let Some((name, args)) = crate::ast_summary::bound_args(tr) && name == "From" && let [arg] = args.as_slice()
+            && let Ok(src) = self.resolve(arg)
+            && self.std_box_from(*inner, src)
+        {
+            return true;
+        }
         if let Some(r) = self.implements_std(t, tr) {
             return r;
         }
@@ -9905,6 +9963,28 @@ impl Program {
                         return true;
                     }
                 }
+            }
+        }
+        // (and std's `From<[T; N]>` of the other collections, which code generation builds by the array's type too
+        // (`VecDeque::from([1, 2])`, `HashMap::from([(1, 2)])`), with their bounds on the elements / keys)
+        if let (Ty::Struct(sid), Some(x)) = (t, tr.strip_prefix("From").and_then(|r| r.trim().strip_prefix('<')).and_then(|r| r.strip_suffix('>')))
+            && self.is_prelude_struct(sid)
+            && let Some((_, inputs)) = crate::ast_summary::bound_args(&format!("From<{x}>"))
+            && let [input] = inputs.as_slice()
+            && let Ok(Ty::Array(e, _)) = self.resolve(input)
+        {
+            let args = &self.structs[sid as usize].args;
+            let pair = |k: Ty, v: Ty| matches!(e, Ty::Struct(s) if self.is_tuple(*s) && self.structs[*s as usize].args == [k, v]);
+            let fits = match (self.structs[self.base_of(sid) as usize].name.as_str(), args.as_slice()) {
+                ("VecDeque" | "LinkedList", [a]) => a == e,
+                ("BTreeSet" | "BinaryHeap", [a]) => a == e && self.implements(*a, "Ord"),
+                ("HashSet", [a, ..]) => a == e && self.implements(*a, "Eq") && self.implements(*a, "Hash"),
+                ("BTreeMap", [k, v]) => pair(*k, *v) && self.implements(*k, "Ord"),
+                ("HashMap", [k, v, ..]) => pair(*k, *v) && self.implements(*k, "Eq") && self.implements(*k, "Hash"),
+                _ => false,
+            };
+            if fits {
+                return true;
             }
         }
         // (`t: Into<X>` for a type X of the program's: std's `impl<T, U: From<T>> Into<U> for T`, so X's `From<t>`, X
@@ -10217,6 +10297,10 @@ impl Program {
             // (`&T` / `&mut T` write a number in a radix or as an exponent as T does: core's `impl<T: ?Sized + LowerHex>
             // LowerHex for &T` and the five others, `__p_LowerHex` where the program has a LowerHex of its own)
             Ty::Ref(_, i) if self.std_radix_trait(tr) => self.implements(*i, tr),
+            // (core's forward_ref impls: a shared reference to a number or a bool has the value's operators, with the
+            // value or a reference to it on the right, `&i32: Add<i32>` and `Add<&i32>`, `&f64: Neg`, `&bool: Not`. Not
+            // the assignment operators, nor `&mut`)
+            Ty::Ref(false, i) if scalar_ref_operator(*i, tr) => true,
             // Built-in types: marker traits, comparison, defaults and so on (what core implements)
             Ty::Ref(true, _) => tr == "Sized",
             Ty::Box(_) => matches!(tr, "Sized" | "Drop") || self.prim_has(t, tr),
@@ -25101,6 +25185,35 @@ impl Program {
     /// Whether the struct (an instance of one) is the prelude's, not a program's own of the name
     pub fn is_prelude_struct(&self, sid: u32) -> bool {
         self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
+    }
+
+    /// Whether std has `impl From<src> for Box<inner>`, of the ones code generation makes itself: `From<T> for Box<T>`;
+    /// a str's from a `&str` / `&mut str`, a String or a `Cow<str>`; a slice's from a reference to one (of a Clone
+    /// element), a Vec or an array; and a `dyn Error`'s (with or without both of Send and Sync) from a str, a String, a
+    /// `Cow<str>` or a sized error (that is Send and Sync for one that is). Not `Cow<[T]>`'s, nor `Box<str>` to
+    /// `Box<[u8]>`, which code generation does not make
+    pub fn std_box_from(&self, inner: Ty, src: Ty) -> bool {
+        let named = |t: Ty, n: &str| matches!(t, Ty::Struct(s) if self.structs[self.base_of(s) as usize].name == n && self.is_prelude_struct(s));
+        let cow_str = |t: Ty| named(t, "__CowStr") || matches!(t, Ty::Struct(s) if named(t, "Cow") && self.structs[s as usize].args.first() == Some(&Ty::Str));
+        let text = |t: Ty| matches!(t, Ty::Ref(_, Ty::Str)) || named(t, "String") || cow_str(t);
+        match inner {
+            _ if src == inner && !self.maybe_unsized(inner) => true,
+            Ty::Str => text(src),
+            Ty::Slice(e) => match src {
+                Ty::Ref(_, Ty::Slice(x)) => *x == e && self.implements(*e, "Clone"),
+                Ty::Array(x, _) => x == e,
+                Ty::Struct(s) if named(src, "Vec") => self.structs[s as usize].args.first() == Some(e),
+                _ => false,
+            },
+            Ty::Dyn(object) => {
+                let (principal, send, sync) = crate::types::dyn_autos(object);
+                principal == "Error" && send == sync
+                    && (matches!(src, Ty::Ref(false, Ty::Str)) || named(src, "String") || cow_str(src)
+                        || (!self.maybe_unsized(src) && !matches!(src, Ty::Ref(..) | Ty::Box(_)) && self.implements(src, "Error")
+                            && (!send || self.implements(src, "Send") && self.implements(src, "Sync"))))
+            }
+            _ => false,
+        }
     }
 
     /// Whether the struct base is the prelude's `Rc` / `Arc` (not a program's own of the name)
