@@ -1,6 +1,9 @@
 name: Crate survey
 
-# The survey reports current support and adds newly passing profiles to passing.txt on main.
+# The survey measures the top 1000 crates of cratebench/survey/crates.tsv and reports their support. On main it also
+# tightens the ratchet (cratebench/survey/passing.txt): it adds the newly passing profiles of the required tier (the
+# top N, all of which must build) and of extra.tsv, and raises N by 100 when every measured crate of the next 100 ranks
+# builds. The ranks after N are measured only: a crate there that does not build fails nothing.
 # Build scripts run in jobs with a read-only token and no checkout credentials.
 on:
   push:
@@ -32,7 +35,8 @@ env:
 jobs:
   survey:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # (the top 1000: about an hour on a 4-core runner; a measured-only step stops after 300 s)
+    timeout-minutes: 180
     permissions:
       contents: read
     steps:
@@ -76,7 +80,7 @@ jobs:
         with:
           name: crate-survey
           path: ${{ runner.temp }}/crate-survey
-      - name: Check the full survey against the ratchet
+      - name: Check the full survey against the ratchet (the required tier and the protected profiles)
         shell: bash
         run: |
           python3 cratebench/survey/ratchet.py check cratebench/survey/passing.txt \

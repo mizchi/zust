@@ -4814,6 +4814,13 @@ impl Session {
                 prog.consts[ci as usize].expr = "true".to_string();
             }
         }
+        // (a program that names `created` (`metadata.created()`): its Metadata also reads the birth time, by statx. The
+        // const is there only with Metadata, so the source is searched only then)
+        if let Some(&ci) = prog.const_index.get("__EXR_BTIME")
+            && src0.contains("created")
+        {
+            prog.consts[ci as usize].expr = "true".to_string();
+        }
         prog.path_lts = crate::regions::src_path_lts(src0);
         // An owned field may need drop glue even if its type was a
         // simple user-defined name when the union was first parsed.

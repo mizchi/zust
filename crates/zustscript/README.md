@@ -11,7 +11,7 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
 - `zsc x.zsc --emit-rust -o out/` はモジュール全体を `out/x.rs` に変換する。属性のない関数も対象で、`export fn f` は `pub fn zs_f` になる。標準の Rust で使う例は [Rust プログラマー向けガイド](docs/for-rust-programmers.md) にある。
 - **zust の改善を妨げないように、独立させている**
   - `crates/zustscript` に置いているが、zust のワークスペースには入れない(`[workspace]` を自前で持つ)。zust の `cargo build/test --workspace` には含まれない
-  - CI も独立した workflow(`.github/workflows/zustscript.yml`)。`crates/zustscript/**` が変わったときだけ動き、zust の CI と KPI には関わらない
+  - CI も独立した workflow(`.github/workflows/zustscript.yml`)。`crates/zustscript/**` が変わったときと、1 日 1 回 main で動く(zustc の変更で zsc が壊れたのに気付くため)。zust の CI と KPI には関わらない
   - zustc は外部コマンドとして呼ぶだけ。zust の crate には依存しない
   - 計画メモ: [docs/plan.md](docs/plan.md)
   - `--check-externs`: 各 `extern` の宣言が、実際の TS の .d.ts の型に合うかを tsrs(`npm i tsrs`、または `TSRS`)で確かめる。合わなければ、その `extern` の位置でエラーになる
@@ -20,6 +20,55 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
 - ブラウザで試すプレイグラウンド: [editor/](../../editor/README.md)
   - tree-sitter でハイライトし、wasm にした zsc で編集のたびにトランスパイルして、iframe で `main` を実行する(JSX を返せば React で描画)
   - ブラウザでは通常の関数を JS で実行する。`@wasm` は Rust バックエンドを必要とするため、対象の宣言位置でエラーになる。
+- エディタ: `zsc lsp`(標準入出力の LSP サーバー)。開いている `.zsc` のエラーと警告を、入力のたびに表示する
+  - 未保存の内容で検査する。import 先を編集すると、それを使うファイルの診断も更新する
+  - `wasm fn` の中の Rust は `zustc check` で検査し、`.zsc` の位置に表示する(zsc 自身のエラーがない時だけ)。`zustc` は `--zustc PATH`、環境変数 `ZUSTC`、zust の `target/release/zustc`、PATH の順に探す
+  - コンパイル結果は書かず、`.zsc` のコードも実行しない。`zustc` に渡す Rust は一時ディレクトリに置き、終わったら消す
+  - `include_str!` や `mod x;` で他のファイルを読む Rust は検査せず、その旨を表示する
+  - hover: 変数・関数・型・フィールド・メソッドの型と宣言、宣言の直前のコメント。定義へ移動は import 先の `.zsc` と `.ts` にも飛ぶ(`.ts` のフィールドは、その型の宣言へ)
+    構文エラーのある宣言の中、`extern` と `wasm fn` の引数名には答えない
+  - 補完: `x.` の後のフィールドとメソッド、`Shape::` の後、変数・関数・型・型引数、パターン、レコードと部品のフィールド、エフェクトの操作、import する名前。
+    書きかけで構文が壊れている所でも、型検査器がその場所で受け付ける名前を出す。`.` の前の型が分からない時は何も出さない
+  - hover も補完も、`wasm fn` の中の Rust と、HTML のタグと属性には答えない。補完はキーワードと、まだ import していない名前も出さない
+  - 用意: zust の直下で `cargo install --path crates/zustscript`(`zsc`)と `cargo install --path .`(`zustc`。`wasm fn` の中を検査する時だけ要る)
+  - VS Code: 拡張は [vscode/](vscode/README.md)(未公開。`npm ci && npm run package` で作った `.vsix` を入れる)
+  - Neovim(0.11 以降。`init.lua`):
+
+    ```lua
+    vim.filetype.add({ extension = { zsc = "zustscript" } })
+    vim.lsp.config("zsc", {
+      cmd = { "zsc", "lsp" },
+      filetypes = { "zustscript" },
+      root_markers = { "package.json", ".git" },
+    })
+    vim.lsp.enable("zsc")
+    vim.diagnostic.config({ virtual_text = true })
+    vim.opt.completeopt = { "menuone", "noselect", "popup" }
+    vim.api.nvim_create_autocmd("LspAttach", {
+      callback = function(ev)
+        local client = assert(vim.lsp.get_client_by_id(ev.data.client_id))
+        if client.name == "zsc" then
+          vim.lsp.completion.enable(true, client.id, ev.buf, { autotrigger = true })
+          vim.keymap.set("n", "gd", vim.lsp.buf.definition, { buffer = ev.buf })
+        end
+      end,
+    })
+    ```
+  - Helix(`languages.toml`):
+
+    ```toml
+    [language-server.zsc]
+    command = "zsc"
+    args = ["lsp"]
+
+    [[language]]
+    name = "zustscript"
+    scope = "source.zustscript"
+    file-types = ["zsc"]
+    comment-token = "//"
+    indent = { tab-width = 2, unit = "  " }
+    language-servers = ["zsc"]
+    ```
 - テスト: `cargo test --release`
   - **Node 26** を使う(PATH 上の `node`。計測も Node 26.13.1。relaxed SIMD はフラグなしで動く)
   - app の例は zust 側の `target/release/zustc` を使う

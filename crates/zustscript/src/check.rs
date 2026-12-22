@@ -195,7 +195,112 @@ pub fn js_target_errors(items: &[Item]) -> Vec<(Pos, String)> {
     }).collect()
 }
 
+/// A name in the file and what it refers to, for an editor
+pub struct Mention {
+    pub pos: Pos,
+    pub name: String,
+    pub what: What,
+}
+
+pub enum What {
+    /// a local, declared at `def` with `head` (`let `, `let mut `, nothing for a parameter)
+    Local { def: Pos, head: &'static str, ty: Ty },
+    /// a function (`Point$len` for an `impl`'s), and its type at this use
+    Fn(String, Ty),
+    Type(String),
+    /// a generic parameter
+    Param(Option<Pos>),
+    Variant(String, String),
+    /// a field, property or method: the type that has it, and its own type
+    Member(Ty, Ty),
+    /// a method or function of the language: the receiver, and its type
+    Builtin(Option<Ty>, Ty),
+}
+
+/// What the checker notes when an editor will ask about names
+#[derive(Default)]
+pub struct Notes {
+    pub names: Names,
+    pub mentions: Vec<Mention>,
+    /// (those before it have their final types)
+    done: usize,
+    /// where each local in scope is declared, by its scope
+    locals: HashMap<(usize, String), (Pos, &'static str)>,
+    /// the names of the pattern being checked
+    bound: HashMap<String, Pos>,
+    /// the generic parameters of the item being checked
+    params: HashMap<String, Pos>,
+    /// (an item of another file: its positions are not this file's)
+    foreign: bool,
+}
+
+impl Notes {
+    pub fn new(names: Names) -> Notes {
+        Notes { names, ..Default::default() }
+    }
+}
+
+/// The name put at the place an editor asks completions for ([`crate::complete`])
+pub const MARK: &str = "zsc①here";
+
+/// What can stand where [`MARK`] does
+pub enum Place {
+    /// after `x.`: x's type
+    Member(Ty),
+    /// an expression's name: the locals in scope, the innermost first
+    Name(Vec<(String, Ty)>),
+    /// what an `=` assigns to: the mutable locals
+    Assigned(Vec<(String, Ty)>),
+    /// a type's name: the generic parameters in scope
+    Type(Vec<String>),
+    /// a generic parameter's bound
+    Bound,
+    /// after `X::`
+    Path(String),
+    /// a record's field, in a literal, a pattern or a component's attributes (`true`): the record, and those written
+    Field(Option<Ty>, Vec<String>, bool),
+    /// a pattern of a value of this type (`true`: one that always matches)
+    Pattern(Ty, bool),
+    /// an effect's operation, after `perform` / `perform X::` or in a handler
+    Operation(Option<String>),
+    /// a component's name, after `<`
+    Component,
+}
+
+#[derive(Default)]
+pub struct Want {
+    pub place: Option<Place>,
+    /// the bounds of the generic parameters there
+    bounds: HashMap<String, String>,
+    /// in a `let`'s pattern, or a handler's
+    always: bool,
+    /// the type whose `impl` it is in: `Self`
+    pub within: Option<String>,
+}
+
+/// Every built-in method's name (`method_sig` and `std_sig` say which a type has)
+const METHODS: &[&str] = &[
+    "len", "map", "filter", "any", "all", "fold", "to_array", "push", "concat", "join", "to_upper", "trim", "contains", "split", "to_string", "floor", "round", "sqrt", "abs", "max", "min",
+    "and_then", "unwrap_or", "unwrap_or_else", "ok_or", "ok_or_else", "is_some", "is_none", "map_err", "ok", "is_ok", "is_err", "try_map", "get", "first", "last", "is_empty", "slice", "reverse",
+    "includes", "index_of", "find", "find_index", "flat_map", "sort", "sort_by", "to_lower", "starts_with", "ends_with", "replace", "repeat", "trim_start", "trim_end", "chars", "to_i32", "to_f64",
+    "ceil", "trunc", "pow", "exp", "ln", "log10", "log2", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "is_nan", "contains_key", "insert", "remove", "keys", "values", "entries",
+];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum MemberOf {
+    Field,
+    /// of an extern type
+    Extern,
+    /// of an `impl`
+    Impl,
+    Builtin,
+}
+
 pub struct Checker {
+    /// (None: no completions are asked for)
+    pub want: Option<Want>,
+    /// (None: nothing is noted)
+    pub notes: Option<Notes>,
     pub info: Info,
     subst: Vec<Option<Ty>>,
     scopes: Vec<HashMap<String, Ty>>,
@@ -228,6 +333,8 @@ pub struct Checker {
     /// type variables that only float types may fill (from float literals)
     floatv: HashSet<u32>,
     typed_lits: Vec<(Id, Ty)>,
+    /// the names the file uses that nothing declares (types, functions, variants, methods, ..)
+    pub unknown: Vec<String>,
     /// (id, type) of the expressions of a `@wasm` function, resolved into `Info::ty` when the function is done
     tys: Vec<(Id, Ty)>,
     /// [`Checker::eqable`]'s finished answers
@@ -422,6 +529,7 @@ impl Checker {
             insts: vec![],
             floatv: HashSet::new(),
             typed_lits: vec![],
+            unknown: vec![],
             tys: vec![],
             eq_memo: Default::default(),
             cover_memo: Default::default(),
@@ -437,7 +545,186 @@ impl Checker {
             in_handle: false,
             try_ban: None,
             closure_try: false,
+            notes: None,
+            want: None,
         }
+    }
+
+    // ------------------------------------------------------------ notes for an editor
+
+    fn note(&mut self, pos: Option<Pos>, name: &str, what: impl FnOnce() -> What) {
+        if let (Some(n), Some(pos)) = (&mut self.notes, pos)
+            && !n.foreign
+        {
+            n.mentions.push(Mention { pos, name: name.to_string(), what: what() });
+        }
+    }
+
+    /// Is `name` the place asked about, not yet known
+    fn wanted(&self, name: &str) -> bool {
+        self.want.as_ref().is_some_and(|w| w.place.is_none()) && name == MARK
+    }
+
+    fn always(&mut self, on: bool) {
+        if let Some(w) = &mut self.want {
+            w.always = on;
+        }
+    }
+
+    fn found(&mut self, place: Place) {
+        let bounds = self.bounds.clone();
+        if let Some(w) = &mut self.want {
+            (w.place, w.bounds) = (Some(place), bounds);
+        }
+    }
+
+    /// The locals in scope, the innermost first; not those a closure here cannot capture
+    fn in_scope(&self) -> Vec<(String, Ty)> {
+        let base = self.closure_bases.last().copied().unwrap_or(0);
+        let mut out: Vec<(String, Ty)> = vec![];
+        let mut seen = HashSet::new();
+        for (k, s) in self.scopes.iter().enumerate().rev() {
+            let mut names: Vec<_> = s.iter().filter(|x| seen.insert(x.0.clone())).collect();
+            names.sort_by_key(|x| x.0);
+            out.extend(names.into_iter().filter(|x| k >= base || !self.muts.contains(&(k, x.0.clone()))).map(|(n, t)| (n.clone(), t.clone())));
+        }
+        out
+    }
+
+    /// The place asked about; the checker is then ready for questions on it
+    pub fn take_place(&mut self) -> Option<(Place, Option<String>)> {
+        let w = self.want.take()?;
+        self.bounds = w.bounds;
+        Some((w.place?, w.within))
+    }
+
+    /// The generic parameters there with a numeric bound (`T::zero()`)
+    pub fn numeric_params(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.bounds.iter().filter(|b| num_bound(b.1)).map(|b| b.0.clone()).collect();
+        v.sort();
+        v
+    }
+
+    /// What can be written after a `.` on a value of the type `t`, with its type (a method's without the receiver)
+    pub fn members(&mut self, t: &Ty) -> Vec<(String, Ty, MemberOf)> {
+        let mut out = vec![];
+        match t {
+            Ty::Tuple(ts) => return ts.iter().enumerate().map(|(k, t)| (k.to_string(), t.clone(), MemberOf::Field)).collect(),
+            Ty::Named(n, targs) => {
+                if let Some(x) = self.info.ext_types.get(n) {
+                    let m: HashMap<String, Ty> = x.params.iter().cloned().zip(targs.iter().cloned()).collect();
+                    out.extend(x.props.iter().map(|p| (p.0.clone(), Self::subst_params(&p.1, &m), MemberOf::Field)));
+                    out.extend(x.methods.iter().map(|(f, a, r, _)| (f.clone(), Self::subst_params(&Ty::Fn(a.clone(), Box::new(r.clone())), &m), MemberOf::Extern)));
+                    return out;
+                }
+                if let Some(r) = self.info.records.get(n) {
+                    let m: HashMap<String, Ty> = r.params.iter().cloned().zip(targs.iter().cloned()).collect();
+                    out.extend(r.fields.iter().map(|(f, t)| (f.clone(), Self::subst_params(t, &m), MemberOf::Field)));
+                }
+                let mut own: Vec<String> = self.info.self_methods.iter().filter(|f| f.strip_prefix(n.as_str()).is_some_and(|m| m.starts_with('$'))).cloned().collect();
+                own.retain(|f| self.info.effects.get(f).is_none_or(|e| e.is_empty()));
+                own.sort();
+                for f in own {
+                    let s = &self.info.fns[&f];
+                    let (g, mut ts) = (s.generics.clone(), s.args.clone());
+                    ts.push(s.ret.clone());
+                    let mut ts = self.instantiate(&g, &ts);
+                    // (an `impl` of the type at other arguments)
+                    if !self.unify_inner(&ts[0], t) {
+                        continue;
+                    }
+                    let r = ts.pop().unwrap();
+                    out.push((f[n.len() + 1..].to_string(), self.resolve(&Ty::Fn(ts.split_off(1), Box::new(r))), MemberOf::Impl));
+                }
+            }
+            _ => {}
+        }
+        for m in METHODS {
+            if out.iter().all(|x| x.0 != *m)
+                && let Some((a, r, _)) = self.method_sig(t, m)
+            {
+                out.push((m.to_string(), Ty::Fn(a, Box::new(r)), MemberOf::Builtin));
+            }
+        }
+        out
+    }
+
+    /// The functions of the language after `X::`
+    pub fn path_builtins(&self, tn: &str) -> &'static [&'static str] {
+        match tn {
+            "i32" | "u32" | "i64" | "f32" | "f64" => &["zero", "one"],
+            _ if self.bounds.get(tn).is_some_and(|b| num_bound(b)) => &["zero", "one"],
+            _ if TYPED.iter().any(|t| t.0 == tn) => &["zeros", "from"],
+            "Map" | "Set" if self.builtin_coll(tn) => &["new", "from"],
+            _ => &[],
+        }
+    }
+
+    /// Is `name` a component: one function of at most one argument that gives `Jsx`
+    pub fn is_component(&self, name: &str) -> bool {
+        let sig = self.info.fns.get(name).or_else(|| self.info.externs.get(name).map(|e| &e.0));
+        name.starts_with(char::is_uppercase) && sig.is_some_and(|s| s.generics.is_empty() && s.args.len() <= 1 && s.ret == Ty::Jsx)
+    }
+
+    /// The `k`th name in the expression `id` / in what starts at `pos`
+    fn at(&self, id: Id, k: usize) -> Option<Pos> {
+        self.notes.as_ref()?.names.expr.get(&id)?.get(k).copied()
+    }
+
+    fn pat_at(&self, pos: Pos, k: usize) -> Option<Pos> {
+        self.notes.as_ref()?.names.pat.get(&pos)?.get(k).copied()
+    }
+
+    /// Puts a local in the scope `k`: declared at `pos`
+    fn note_local(&mut self, k: usize, name: &str, pos: Option<Pos>, head: &'static str, ty: &Ty) {
+        if let (Some(n), Some(def)) = (&mut self.notes, pos) {
+            n.locals.insert((k, name.to_string()), (def, head));
+            self.note(pos, name, || What::Local { def, head, ty: ty.clone() });
+        }
+    }
+
+    /// Puts the names of the pattern just checked in the scope `k`
+    fn note_bound(&mut self, k: usize) {
+        if let Some(n) = &mut self.notes {
+            for (name, pos) in std::mem::take(&mut n.bound) {
+                n.locals.insert((k, name), (pos, "let "));
+            }
+        }
+    }
+
+    /// The use of a local found in the scope `k`
+    fn note_use(&mut self, pos: Option<Pos>, name: &str, k: usize, ty: &Ty) {
+        if let Some((def, head)) = self.notes.as_ref().and_then(|n| n.locals.get(&(k, name.to_string())).copied()) {
+            self.note(pos, name, || What::Local { def, head, ty: ty.clone() });
+        }
+    }
+
+    fn note_item(&mut self, it: &Item) {
+        if let Some(w) = self.want.as_mut().filter(|w| w.place.is_none()) {
+            w.within = match it {
+                Item::Fn { name, .. } => name.split_once('$').map(|n| n.0.to_string()),
+                _ => None,
+            };
+        }
+        let Some(n) = &mut self.notes else { return };
+        let (pos, params, foreign) = match it {
+            Item::Record { params, pos, from, .. } | Item::Enum { params, pos, from, .. } => (pos, params, from.is_some() || is_prelude(*pos)),
+            Item::Fn { generics, pos, .. } => (pos, generics, false),
+            Item::Extern { generics, pos, zsc, .. } => (pos, generics, *zsc),
+            Item::ExternType { params, pos, origin, .. } => (pos, params, origin.is_some()),
+            _ => return,
+        };
+        n.foreign = foreign;
+        n.params.clear();
+        if let Some(at) = n.names.item.get(pos).filter(|_| !foreign) {
+            n.params.extend(params.iter().cloned().zip(at.params.iter().copied()));
+        }
+    }
+
+    /// The error of a name that nothing declares
+    fn unknown(&mut self, pos: Pos, name: &str, m: String) {
+        self.unknown.push(name.to_string());
+        self.err(pos, m);
     }
 
     fn err(&mut self, pos: Pos, m: impl Into<String>) {
@@ -606,6 +893,14 @@ impl Checker {
             TyS::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.ty_of(t, params)).collect()),
             TyS::Fn(a, r) => Ty::Fn(a.iter().map(|t| self.ty_of(t, params)).collect(), Box::new(self.ty_of(r, params))),
             TyS::Name(n, args, pos) => {
+                if self.notes.is_some() {
+                    let param = params.contains(n);
+                    let def = self.notes.as_ref().and_then(|x| x.params.get(n).copied());
+                    self.note(Some(*pos), n, || if param { What::Param(def) } else { What::Type(n.clone()) });
+                }
+                if self.wanted(n) {
+                    self.found(Place::Type(params.to_vec()));
+                }
                 let args: Vec<Ty> = args.iter().map(|t| self.ty_of(t, params)).collect();
                 let arity = |c: &mut Checker, want: usize| {
                     if args.len() != want {
@@ -654,7 +949,7 @@ impl Checker {
                             self.err(*pos, format!("unknown type `{n}`: the prelude's `{n}` is left out of this file, because another enum has a variant named like one of its own ({}). Rename that variant", vs.join(", ")));
                             return Ty::Unit;
                         } else {
-                            self.err(*pos, format!("unknown type `{n}`"));
+                            self.unknown(*pos, n, format!("unknown type `{n}`"));
                             return Ty::Unit;
                         };
                         arity(self, want);
@@ -742,6 +1037,7 @@ impl Checker {
             return;
         }
         for it in items {
+            self.note_item(it);
             match it {
                 Item::Record { name, params, fields, .. } => {
                     let fs = fields.iter().map(|(f, t)| (f.clone(), self.ty_of(t, params))).collect();
@@ -782,6 +1078,9 @@ impl Checker {
                     }
                     self.prelude_name(name, *pos);
                     for (_, b) in bounds {
+                        if self.wanted(b) {
+                            self.found(Place::Bound);
+                        }
                         if !BOUNDS.contains(&b.as_str()) {
                             self.err(*pos, format!("unknown bound `{b}` (the bounds are Num, Integer, Float, Eq, Ord, Hash)"));
                         }
@@ -841,7 +1140,7 @@ impl Checker {
                     x.props = props;
                     x.methods = methods;
                 }
-                Item::WasmRaw(_) | Item::ImportType { .. } => {}
+                Item::WasmRaw(..) | Item::ImportType { .. } => {}
             }
         }
         let mut errs = vec![];
@@ -861,6 +1160,7 @@ impl Checker {
                 self.in_wasm = rust_output || *wasm || *simd;
                 self.in_async = *is_async;
                 self.generics = generics.clone();
+                self.note_item(it);
                 self.scopes = vec![HashMap::new()];
                 self.muts.clear();
                 let sig = &self.info.fns[name];
@@ -868,7 +1168,9 @@ impl Checker {
                 let (at, ret) = (sig.args.clone(), sig.ret.clone());
                 // (the body of an `async fn` gives the Promise's value)
                 let ret = if *is_async { promised(&ret).unwrap_or(ret) } else { ret };
-                for ((a, _), t) in args.iter().zip(at) {
+                for (k, ((a, _), t)) in args.iter().zip(at).enumerate() {
+                    let apos = self.notes.as_ref().and_then(|n| n.names.item.get(pos)?.members.get(k).copied());
+                    self.note_local(0, a, apos, "", &t);
                     self.scopes[0].insert(a.clone(), t);
                 }
                 self.rets = vec![(ret.clone(), None)];
@@ -1022,6 +1324,18 @@ impl Checker {
         for (id, t) in std::mem::take(&mut self.tys) {
             let r = self.resolve(&t);
             self.info.ty.insert(id, r);
+        }
+        if let Some(mut n) = self.notes.take() {
+            for m in &mut n.mentions[n.done..] {
+                match &mut m.what {
+                    What::Local { ty, .. } | What::Fn(_, ty) | What::Builtin(None, ty) => *ty = self.resolve(ty),
+                    What::Member(a, b) | What::Builtin(Some(a), b) => (*a, *b) = (self.resolve(a), self.resolve(b)),
+                    What::Type(_) | What::Param(_) | What::Variant(..) => {}
+                }
+            }
+            n.done = n.mentions.len();
+            n.locals.clear();
+            self.notes = Some(n);
         }
         for (id, ts) in std::mem::take(&mut self.insts) {
             let r = ts.iter().map(|t| self.resolve(t)).collect();
@@ -1215,7 +1529,17 @@ impl Checker {
     fn check_pat(&mut self, p: &Pat, t: &Ty, pos: Pos, binds: &mut Vec<(String, Ty)>) {
         match p {
             Pat::Wild => {}
-            Pat::Bind(n) => binds.push((n.clone(), t.clone())),
+            Pat::Bind(n, bpos) => {
+                if self.wanted(n) {
+                    self.found(Place::Pattern(t.clone(), self.want.as_ref().is_some_and(|w| w.always)));
+                }
+                if let Some(x) = &mut self.notes {
+                    // (each alternative of an `|` binds the first one's names)
+                    let def = *x.bound.entry(n.clone()).or_insert(*bpos);
+                    self.note(Some(*bpos), n, || What::Local { def, head: "let ", ty: t.clone() });
+                }
+                binds.push((n.clone(), t.clone()))
+            }
             Pat::Lit(l, id) => {
                 let lt = self.lit_ty(l, *id);
                 self.unify(pos, &lt, t);
@@ -1228,13 +1552,23 @@ impl Checker {
                 }
             }
             Pat::Variant(en, v, subs, vpos) => {
+                if self.wanted(v)
+                    && let Some(en) = en
+                {
+                    self.found(Place::Path(en.clone()));
+                }
                 let Some(e) = self.info.variant_of.get(v).cloned() else {
-                    return self.err(*vpos, format!("unknown variant `{v}`"));
+                    return self.unknown(*vpos, v, format!("unknown variant `{v}`"));
                 };
                 if let Some(en) = en
                     && *en != e
                 {
                     return self.err(*vpos, format!("`{v}` is a variant of `{e}`, not `{en}`"));
+                }
+                let vat = if en.is_some() { self.pat_at(*vpos, 0) } else { Some(*vpos) };
+                self.note(vat, v, || What::Variant(e.clone(), v.clone()));
+                if let Some(en) = en {
+                    self.note(Some(*vpos), en, || What::Type(en.clone()));
                 }
                 let def = &self.info.enums[&e];
                 let params = def.params.clone();
@@ -1278,7 +1612,7 @@ impl Checker {
             }
             Pat::Record(n, fs, rest, rpos) => {
                 let Some(r) = self.info.records.get(n) else {
-                    return self.err(*rpos, format!("`{n}` is not a record type"));
+                    return self.unknown(*rpos, n, format!("`{n}` is not a record type"));
                 };
                 let params = r.params.clone();
                 let fields = r.fields.clone();
@@ -1286,14 +1620,20 @@ impl Checker {
                 all.extend(params.iter().map(|p| Ty::Param(p.clone())));
                 let inst = self.instantiate(&params, &all);
                 let (ftys, targs) = inst.split_at(fields.len());
-                self.unify(*rpos, t, &Ty::Named(n.clone(), targs.to_vec()));
-                for (k, (f, p)) in fs.iter().enumerate() {
-                    if fs[..k].iter().any(|x| x.0 == *f) {
+                let owner = Ty::Named(n.clone(), targs.to_vec());
+                self.note(Some(*rpos), n, || What::Type(n.clone()));
+                self.unify(*rpos, t, &owner);
+                for (nth, (f, p)) in fs.iter().enumerate() {
+                    if self.wanted(f) {
+                        self.found(Place::Field(Some(owner.clone()), fs.iter().map(|f| f.0.clone()).collect(), false));
+                    }
+                    if fs[..nth].iter().any(|x| x.0 == *f) {
                         self.err(*rpos, format!("the field `{f}` is named twice in the pattern"));
                     }
                     match fields.iter().position(|x| x.0 == *f) {
                         Some(k) => {
                             let ft = ftys[k].clone();
+                            self.note(self.pat_at(*rpos, nth), f, || What::Member(owner.clone(), ft.clone()));
                             self.check_pat(p, &ft, *rpos, binds);
                         }
                         None => self.err(*rpos, format!("`{n}` has no field `{f}`")),
@@ -1308,7 +1648,7 @@ impl Checker {
     }
 
     fn exhaustive(&mut self, pos: Pos, t: &Ty, pats: &[&Pat]) {
-        let irrefutable = |p: &Pat| matches!(p, Pat::Wild | Pat::Bind(_));
+        let irrefutable = |p: &Pat| matches!(p, Pat::Wild | Pat::Bind(..));
         if pats.iter().any(|p| irrefutable(p)) {
             return;
         }
@@ -1372,7 +1712,7 @@ impl Checker {
             }
             return self.uncovered(tys, &out);
         }
-        let wild = |p: &Pat| matches!(p, Pat::Wild | Pat::Bind(_));
+        let wild = |p: &Pat| matches!(p, Pat::Wild | Pat::Bind(..));
         // (a record's fields, in their order: a record pattern is a tuple of them)
         let rec_fields: Vec<String> = match self.resolve(t) {
             Ty::Named(n, _) => self.info.records.get(&n).map(|r| r.fields.iter().map(|f| f.0.clone()).collect()).unwrap_or_default(),
@@ -1435,13 +1775,19 @@ impl Checker {
         match &e.kind {
             EK::Lit(l) => self.lit_ty(l, e.id),
             EK::Var(n) => {
+                if self.wanted(n) {
+                    self.found(Place::Name(self.in_scope()));
+                }
                 if let Some((idx, t)) = self.lookup_idx(n) {
                     self.check_capture(pos, idx, n);
+                    self.note_use(Some(pos), n, idx, &t);
                     self.info.callee.insert(e.id, Callee::Local);
                     return t;
                 }
                 if self.info.fns.contains_key(n) {
-                    return self.fn_value(e.id, pos, n);
+                    let t = self.fn_value(e.id, pos, n);
+                    self.note(Some(pos), n, || What::Fn(n.clone(), t.clone()));
+                    return t;
                 }
                 if let Some((s, _, js)) = self.info.externs.get(n) {
                     let (g, mut ts, js) = (s.generics.clone(), s.args.clone(), js.clone());
@@ -1449,14 +1795,18 @@ impl Checker {
                     let mut inst = self.instantiate(&g, &ts);
                     let r = inst.pop().unwrap();
                     self.info.callee.insert(e.id, Callee::Extern(js));
-                    return Ty::Fn(inst, Box::new(r));
+                    let t = Ty::Fn(inst, Box::new(r));
+                    self.note(Some(pos), n, || What::Fn(n.clone(), t.clone()));
+                    return t;
                 }
                 if let Some((args, ret)) = self.info.wasm.get(n) {
                     let t = Ty::Fn(args.iter().map(|a| wty_to_ty(&a.1)).collect(), Box::new(wty_to_ty(ret)));
                     self.info.callee.insert(e.id, Callee::Wasm);
+                    self.note(Some(pos), n, || What::Fn(n.clone(), t.clone()));
                     return t;
                 }
-                if self.info.variant_of.contains_key(n) {
+                if let Some(en) = self.info.variant_of.get(n).cloned() {
+                    self.note(Some(pos), n, || What::Variant(en, n.clone()));
                     return self.variant(e.id, pos, None, n);
                 }
                 if (n == "json_encode" || n == "json_decode" || n == "range") && self.callee_id != Some(e.id) {
@@ -1468,21 +1818,35 @@ impl Checker {
                     self.info.callee.insert(e.id, Callee::Json(dec));
                     self.jsons.push((e.id, t.clone()));
                     self.deferred.push((pos, e.id, "json", t.clone()));
-                    return if dec {
+                    let t = if dec {
                         Ty::Fn(vec![Ty::Str], Box::new(Ty::Named("Result".into(), vec![t, Ty::Str])))
                     } else {
                         Ty::Fn(vec![t], Box::new(Ty::Str))
                     };
+                    self.note(Some(pos), n, || What::Builtin(None, t.clone()));
+                    return t;
                 }
                 if n == "range" {
                     self.info.callee.insert(e.id, Callee::Range);
-                    return Ty::Fn(vec![Ty::I32, Ty::I32], Box::new(Ty::Array(Box::new(Ty::I32))));
+                    let t = Ty::Fn(vec![Ty::I32, Ty::I32], Box::new(Ty::Array(Box::new(Ty::I32))));
+                    self.note(Some(pos), n, || What::Builtin(None, t.clone()));
+                    return t;
                 }
-                self.err(pos, format!("unknown name `{n}`"));
+                self.unknown(pos, n, format!("unknown name `{n}`"));
                 self.fresh()
             }
             // `Point::origin()`: a function of an `impl` (one without `self`, or one with it, called as a function)
-            EK::Path(tn, c) if self.info.fns.contains_key(&format!("{tn}${c}")) => self.fn_value(e.id, pos, &format!("{tn}${c}")),
+            EK::Path(tn, c) if self.info.fns.contains_key(&format!("{tn}${c}")) => {
+                let f = format!("{tn}${c}");
+                let t = self.fn_value(e.id, pos, &f);
+                self.note(Some(pos), tn, || What::Type(tn.clone()));
+                self.note(self.at(e.id, 0), c, || What::Fn(f, t.clone()));
+                t
+            }
+            EK::Path(tn, c) if self.wanted(c) => {
+                self.found(Place::Path(tn.clone()));
+                self.fresh()
+            }
             EK::Path(tn, c) if c == "zero" || c == "one" => {
                 // `T::zero()` / `i64::one()` (num-traits' constants)
                 let t = match tn.as_str() {
@@ -1498,20 +1862,28 @@ impl Checker {
                     }
                 };
                 self.nums.push((e.id, t.clone()));
-                Ty::Fn(vec![], Box::new(t))
+                if let Ty::Param(p) = &t {
+                    let def = self.notes.as_ref().and_then(|x| x.params.get(p).copied());
+                    self.note(Some(pos), tn, || What::Param(def));
+                }
+                let t = Ty::Fn(vec![], Box::new(t));
+                self.note(self.at(e.id, 0), c, || What::Builtin(None, t.clone()));
+                t
             }
             EK::Path(tn, c) if TYPED.iter().any(|t| t.0 == tn) => {
                 let el = TYPED.iter().find(|t| t.0 == tn).unwrap().1.clone();
                 let typed = Ty::Typed(Box::new(el.clone()));
                 self.info.callee.insert(e.id, Callee::TypedCtor(el.clone(), c.clone()));
-                match c.as_str() {
+                let t = match c.as_str() {
                     "zeros" => Ty::Fn(vec![Ty::I32], Box::new(typed)),
                     "from" => Ty::Fn(vec![Ty::Array(Box::new(el))], Box::new(typed)),
                     _ => {
                         self.err(pos, format!("`{tn}` has `{tn}::zeros(n)` and `{tn}::from(xs)` (or write a literal where the type says {tn})"));
                         self.fresh()
                     }
-                }
+                };
+                self.note(self.at(e.id, 0), c, || What::Builtin(None, t.clone()));
+                t
             }
             EK::Path(tn, c) if (tn == "Map" || tn == "Set") && self.builtin_coll(tn) => {
                 if self.callee_id != Some(e.id) {
@@ -1522,7 +1894,7 @@ impl Checker {
                 let t = if set { Ty::Named("Set".into(), vec![k.clone()]) } else { Ty::Named("Map".into(), vec![k.clone(), self.fresh()]) };
                 self.deferred.push((pos, e.id, "key", k.clone()));
                 self.info.callee.insert(e.id, Callee::Coll(set, c.clone()));
-                match c.as_str() {
+                let t = match c.as_str() {
                     "new" => Ty::Fn(vec![], Box::new(t)),
                     "from" => {
                         let Ty::Named(_, a) = &t else { unreachable!() };
@@ -1533,9 +1905,17 @@ impl Checker {
                         self.err(pos, format!("`{tn}` has `{tn}::new()` and `{tn}::from({})`", if set { "xs" } else { "pairs" }));
                         self.fresh()
                     }
-                }
+                };
+                self.note(self.at(e.id, 0), c, || What::Builtin(None, t.clone()));
+                t
             }
-            EK::Path(en, v) => self.variant(e.id, pos, Some(en), v),
+            EK::Path(en, v) => {
+                self.note(Some(pos), en, || What::Type(en.clone()));
+                if let Some(of) = self.info.variant_of.get(v).cloned() {
+                    self.note(self.at(e.id, 0), v, || What::Variant(of, v.clone()));
+                }
+                self.variant(e.id, pos, Some(en), v)
+            }
             EK::Call(f, args) => {
                 self.callee_id = Some(f.id);
                 let ft = self.infer(f, None);
@@ -1568,6 +1948,9 @@ impl Checker {
             EK::Method(recv, name, args) => {
                 let rt = self.infer(recv, None);
                 let mut rt = self.resolve(&rt);
+                if self.wanted(name) {
+                    self.found(Place::Member(rt.clone()));
+                }
                 // (a float literal's other methods: f64, the default, unless something decided)
                 if let Ty::Var(v) = rt
                     && self.floatv.contains(&v)
@@ -1591,6 +1974,7 @@ impl Checker {
                     };
                     let (params, ret): (Vec<Ty>, Ty) = (params.iter().map(|t| Self::subst_params(t, &m)).collect(), Self::subst_params(ret, &m));
                     self.info.member.insert(e.id, (n.clone(), name.clone()));
+                    self.note(Some(pos), name, || What::Member(rt.clone(), Ty::Fn(params.clone(), Box::new(ret.clone()))));
                     if params.len() != args.len() {
                         self.err(pos, format!("`.{name}()` takes {} argument(s), found {}", params.len(), args.len()));
                     }
@@ -1610,6 +1994,7 @@ impl Checker {
                         self.err(pos, format!("`{name}` performs effects: a method cannot yet (call it as `{n}::{name}(x, ..)`)"));
                     }
                     let ft = self.fn_value(e.id, pos, &fname);
+                    self.note(Some(pos), name, || What::Fn(fname.clone(), ft.clone()));
                     let Ty::Fn(params, ret) = ft.clone() else { unreachable!() };
                     if let Some(p0) = params.first() {
                         self.unify(recv.pos, &rt, p0);
@@ -1631,6 +2016,7 @@ impl Checker {
                 {
                     let m = r.params.iter().cloned().zip(targs.iter().cloned()).collect();
                     if let Ty::Fn(params, ret) = Self::subst_params(ft, &m) {
+                        self.note(Some(pos), name, || What::Member(rt.clone(), Ty::Fn(params.clone(), ret.clone())));
                         if params.len() != args.len() {
                             self.err(pos, format!("`{name}` takes {} argument(s), found {}", params.len(), args.len()));
                         }
@@ -1646,7 +2032,7 @@ impl Checker {
                         self.err(pos, format!("cannot infer the type of the receiver of `.{name}()`; add an annotation"));
                     } else {
                         let s = self.show(&rt);
-                        self.err(pos, format!("no method `{name}` on {s}"));
+                        self.unknown(pos, name, format!("no method `{name}` on {s}"));
                     }
                     for a in args {
                         self.infer(a, None);
@@ -1686,6 +2072,7 @@ impl Checker {
                     self.typed_lits.push((e.id, (*el).clone()));
                     ret = Ty::Typed(el);
                 }
+                self.note(Some(pos), name, || What::Builtin(Some(rt.clone()), Ty::Fn(params.clone(), Box::new(ret.clone()))));
                 // (the expected type decides type arguments the arguments do not: `ok_or(NotFound { .. })?` in a
                 // function that returns `Result<_, FormError>`)
                 if let (Builtin::Opt(_), Some(x)) = (b, expect) {
@@ -1717,7 +2104,11 @@ impl Checker {
             }
             EK::Field(x, f) => {
                 let t = self.infer(x, None);
-                match self.resolve(&t) {
+                let owner = self.resolve(&t);
+                if self.wanted(f) {
+                    self.found(Place::Member(owner.clone()));
+                }
+                match owner.clone() {
                     Ty::Named(n, targs) if self.info.records.contains_key(&n) => {
                         let r = &self.info.records[&n];
                         let Some((_, ft)) = r.fields.iter().find(|x| x.0 == *f) else {
@@ -1725,7 +2116,9 @@ impl Checker {
                             return self.fresh();
                         };
                         let m = r.params.iter().cloned().zip(targs).collect();
-                        Self::subst_params(ft, &m)
+                        let ft = Self::subst_params(ft, &m);
+                        self.note(Some(pos), f, || What::Member(owner, ft.clone()));
+                        ft
                     }
                     Ty::Named(n, targs) if self.info.ext_types.contains_key(&n) => {
                         let x = &self.info.ext_types[&n];
@@ -1737,9 +2130,14 @@ impl Checker {
                         let m: HashMap<String, Ty> = x.params.iter().cloned().zip(targs).collect();
                         let t = Self::subst_params(t, &m);
                         self.info.member.insert(e.id, (n.clone(), f.clone()));
+                        self.note(Some(pos), f, || What::Member(owner, t.clone()));
                         t
                     }
-                    Ty::Tuple(ts) if f.parse::<usize>().is_ok_and(|k| k < ts.len()) => ts[f.parse::<usize>().unwrap()].clone(),
+                    Ty::Tuple(ts) if f.parse::<usize>().is_ok_and(|k| k < ts.len()) => {
+                        let t = ts[f.parse::<usize>().unwrap()].clone();
+                        self.note(Some(pos), f, || What::Member(owner, t.clone()));
+                        t
+                    }
                     Ty::Var(_) => {
                         self.err(pos, format!("cannot infer the type of the value of `.{f}`; add an annotation"));
                         self.fresh()
@@ -1794,14 +2192,20 @@ impl Checker {
                 t
             }
             EK::Assign(n, x) => {
+                if self.wanted(n) {
+                    let mut v = self.in_scope();
+                    v.retain(|(n, _)| self.lookup_idx(n).is_some_and(|(k, _)| self.muts.contains(&(k, n.clone()))));
+                    self.found(Place::Assigned(v));
+                }
                 let Some((idx, t)) = self.lookup_idx(n) else {
-                    self.err(pos, format!("unknown name `{n}`"));
+                    self.unknown(pos, n, format!("unknown name `{n}`"));
                     return Ty::Unit;
                 };
                 if !self.muts.contains(&(idx, n.clone())) {
                     self.err(pos, format!("`{n}` is not mutable (declare it `let mut {n} = ..`)"));
                 }
                 self.check_capture(pos, idx, n);
+                self.note_use(self.at(e.id, 0), n, idx, &t);
                 let xt = self.infer(x, Some(&t));
                 self.unify(x.pos, &xt, &t);
                 Ty::Unit
@@ -1826,6 +2230,7 @@ impl Checker {
                 } else {
                     self.unify(it.pos, &itt, &Ty::Array(Box::new(el.clone())));
                 }
+                self.note_local(self.scopes.len(), x, self.at(e.id, 0), "let ", &el);
                 self.scopes.push([(x.clone(), el)].into_iter().collect());
                 self.loops += 1;
                 let bt = self.infer(body, Some(&Ty::Unit));
@@ -1898,8 +2303,12 @@ impl Checker {
                 to
             }
             EK::Perform(en, v, args) => {
+                let id = e.id;
+                if self.wanted(v) {
+                    self.found(Place::Operation(en.clone()));
+                }
                 let Some(e) = self.info.variant_of.get(v).cloned() else {
-                    self.err(pos, format!("unknown effect operation `{v}`"));
+                    self.unknown(pos, v, format!("unknown effect operation `{v}`"));
                     return self.fresh();
                 };
                 if let Some(en) = en
@@ -1907,6 +2316,10 @@ impl Checker {
                 {
                     self.err(pos, format!("`{v}` is an operation of `{e}`, not `{en}`"));
                 }
+                if let Some(en) = en {
+                    self.note(Some(pos), en, || What::Type(en.clone()));
+                }
+                self.note(self.at(id, 0), v, || What::Variant(e.clone(), v.clone()));
                 let def = &self.info.enums[&e];
                 let Some(ret) = def.ops.get(v).cloned() else {
                     self.err(pos, format!("`{v}` is a variant of `{e}`, which is not an effect (declare its variants as `{v}(..) -> R`)"));
@@ -1933,11 +2346,15 @@ impl Checker {
                 let bt = self.infer(body, Some(&out));
                 self.unify(body.pos, &bt, &out);
                 let mut covered: HashMap<String, Vec<String>> = HashMap::new();
-                for a in arms {
+                for (nth, a) in arms.iter().enumerate() {
+                    if self.wanted(&a.variant) {
+                        self.found(Place::Operation(None));
+                    }
                     let Some(en) = self.info.variant_of.get(&a.variant).cloned() else {
-                        self.err(a.pos, format!("unknown effect operation `{}`", a.variant));
+                        self.unknown(a.pos, &a.variant, format!("unknown effect operation `{}`", a.variant));
                         continue;
                     };
+                    self.note(Some(a.pos), &a.variant, || What::Variant(en.clone(), a.variant.clone()));
                     let def = &self.info.enums[&en];
                     let Some(ret) = def.ops.get(&a.variant).cloned() else {
                         self.err(a.pos, format!("`{}` is not an effect operation", a.variant));
@@ -1953,9 +2370,14 @@ impl Checker {
                         if !irrefutable(p) {
                             self.err(a.pos, "a handler's arm binds the operation's arguments (names or `_`): match on them in the arm's body");
                         }
+                        self.always(true);
                         self.check_pat(p, t, a.pos, &mut binds);
+                        self.always(false);
                     }
-                    binds.push((a.k.clone(), Ty::Fn(vec![ret], Box::new(out.clone()))));
+                    let kt = Ty::Fn(vec![ret], Box::new(out.clone()));
+                    self.note_bound(self.scopes.len());
+                    self.note_local(self.scopes.len(), &a.k, self.at(e.id, nth), "", &kt);
+                    binds.push((a.k.clone(), kt));
                     self.scopes.push(binds.into_iter().collect());
                     let t = self.infer(&a.body, Some(&out));
                     self.unify(a.body.pos, &t, &out);
@@ -1996,6 +2418,7 @@ impl Checker {
                 for a in arms {
                     let mut binds = vec![];
                     self.check_pat(&a.pat, &st, a.body.pos, &mut binds);
+                    self.note_bound(self.scopes.len());
                     self.scopes.push(binds.into_iter().collect());
                     if let Some(g) = &a.guard {
                         // (JS takes the names from the first alternative that matches; Rust tries the next one when
@@ -2017,6 +2440,7 @@ impl Checker {
             }
             EK::Block(stmts, tail) => {
                 self.scopes.push(HashMap::new());
+                let mut nth_mut = 0;
                 for s in stmts {
                     match s {
                         Stmt::Let(p, ann, x) => {
@@ -2034,8 +2458,11 @@ impl Checker {
                                 self.err(x.pos, "an `|` pattern in a `let`: use `match`");
                             }
                             let mut binds = vec![];
+                            self.always(true);
                             self.check_pat(p, &t, x.pos, &mut binds);
+                            self.always(false);
                             let k = self.scopes.len() - 1;
+                            self.note_bound(k);
                             for (n, t) in binds {
                                 self.muts.remove(&(k, n.clone()));
                                 self.scopes[k].insert(n, t);
@@ -2052,6 +2479,8 @@ impl Checker {
                             }
                             let k = self.scopes.len() - 1;
                             self.muts.insert((k, n.clone()));
+                            self.note_local(k, n, self.at(e.id, nth_mut), "let mut ", &t);
+                            nth_mut += 1;
                             self.scopes[k].insert(n.clone(), t);
                         }
                         Stmt::Expr(x) => {
@@ -2083,6 +2512,7 @@ impl Checker {
                             _ => self.fresh(),
                         },
                     };
+                    self.note_local(self.scopes.len(), n, self.at(e.id, k), "", &t);
                     sc.insert(n.clone(), t.clone());
                     pts.push(t);
                 }
@@ -2155,7 +2585,7 @@ impl Checker {
             }
             EK::Record(n, fields, base) => {
                 let Some(r) = self.info.records.get(n) else {
-                    self.err(pos, format!("unknown record type `{n}`"));
+                    self.unknown(pos, n, format!("unknown record type `{n}`"));
                     return self.fresh();
                 };
                 let params = r.params.clone();
@@ -2165,11 +2595,16 @@ impl Checker {
                 let inst = self.instantiate(&params, &all);
                 let (ftys, targs) = inst.split_at(names.len());
                 let rt = Ty::Named(n.clone(), targs.to_vec());
-                for (f, x) in fields {
+                self.note(Some(pos), n, || What::Type(n.clone()));
+                for (nth, (f, x)) in fields.iter().enumerate() {
+                    if self.wanted(f) {
+                        self.found(Place::Field(Some(rt.clone()), fields.iter().map(|f| f.0.clone()).collect(), false));
+                    }
                     let Some(k) = names.iter().position(|m| m == f) else {
                         self.err(x.pos, format!("`{n}` has no field `{f}`"));
                         continue;
                     };
+                    self.note(self.at(e.id, nth), f, || What::Member(rt.clone(), ftys[k].clone()));
                     let t = self.infer(x, Some(&ftys[k]));
                     self.unify(x.pos, &t, &ftys[k]);
                 }
@@ -2341,7 +2776,7 @@ impl Checker {
 
     fn variant(&mut self, id: Id, pos: Pos, en: Option<&String>, v: &str) -> Ty {
         let Some(e) = self.info.variant_of.get(v).cloned() else {
-            self.err(pos, format!("unknown variant `{v}`"));
+            self.unknown(pos, v, format!("unknown variant `{v}`"));
             return self.fresh();
         };
         if let Some(en) = en
@@ -2361,12 +2796,19 @@ impl Checker {
     }
 
     fn jsx(&mut self, j: &Jsx) {
+        if self.wanted(&j.tag) {
+            self.found(Place::Component);
+        }
         let component = j.tag.chars().next().is_some_and(|c| c.is_uppercase());
         if component {
             // (a component may be imported from another module: an `extern` of its JS)
             let sig = self.info.fns.get(&j.tag).or_else(|| self.info.externs.get(&j.tag).map(|e| &e.0));
             match sig.map(|s| (s.args.clone(), s.ret.clone(), s.generics.is_empty())) {
                 Some((args, ret, true)) if args.len() <= 1 && ret == Ty::Jsx => {
+                    let ft = Ty::Fn(args.clone(), Box::new(ret));
+                    for k in [0, j.attrs.len() + 1] {
+                        self.note(self.pat_at(j.pos, k), &j.tag, || What::Fn(j.tag.clone(), ft.clone()));
+                    }
                     let fields = match args.first() {
                         // (a generic record of props: its fields at the component's type arguments)
                         Some(Ty::Named(n, targs)) if self.info.records.contains_key(n) => {
@@ -2380,7 +2822,10 @@ impl Checker {
                             vec![]
                         }
                     };
-                    for (a, x) in &j.attrs {
+                    for (nth, (a, x)) in j.attrs.iter().enumerate() {
+                        if self.wanted(a) {
+                            self.found(Place::Field(args.first().cloned(), j.attrs.iter().map(|a| a.0.clone()).collect(), true));
+                        }
                         if a == "key" {
                             let t = self.infer(x, None);
                             self.deferred.push((x.pos, x.id, "ord", t));
@@ -2388,6 +2833,9 @@ impl Checker {
                         }
                         match fields.iter().find(|f| f.0 == *a) {
                             Some((_, ft)) => {
+                                if let Some(owner) = args.first() {
+                                    self.note(self.pat_at(j.pos, nth + 1), a, || What::Member(owner.clone(), ft.clone()));
+                                }
                                 let t = self.infer(x, Some(ft));
                                 self.unify(x.pos, &t, ft);
                             }
@@ -2407,7 +2855,7 @@ impl Checker {
                     }
                 }
                 Some(_) => self.err(j.pos, format!("`{}` is not a component: a component is `fn {}(props: Record) -> Jsx`", j.tag, j.tag)),
-                None => self.err(j.pos, format!("unknown component `{}`", j.tag)),
+                None => self.unknown(j.pos, &j.tag, format!("unknown component `{}`", j.tag)),
             }
         } else {
             for (_, x) in &j.attrs {
@@ -2625,7 +3073,7 @@ impl Checker {
 
 fn irrefutable(p: &Pat) -> bool {
     match p {
-        Pat::Wild | Pat::Bind(_) => true,
+        Pat::Wild | Pat::Bind(..) => true,
         Pat::Tuple(ps) => ps.iter().all(irrefutable),
         Pat::Record(_, fs, _, _) => fs.iter().all(|f| irrefutable(&f.1)),
         Pat::Or(alts) => alts.iter().any(irrefutable),

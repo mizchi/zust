@@ -254,7 +254,7 @@ pub fn pat_names(p: &Pat) -> Vec<String> {
     let mut out = vec![];
     fn go(p: &Pat, out: &mut Vec<String>) {
         match p {
-            Pat::Bind(n) => out.push(n.clone()),
+            Pat::Bind(n, _) => out.push(n.clone()),
             Pat::Tuple(ps) | Pat::Variant(_, _, ps, _) => ps.iter().for_each(|p| go(p, out)),
             Pat::Record(_, fs, _, _) => fs.iter().for_each(|f| go(&f.1, out)),
             // (each alternative binds the same names)

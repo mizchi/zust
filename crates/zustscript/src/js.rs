@@ -867,12 +867,12 @@ impl<'a> Js<'a> {
         if Self::complex(x) {
             // (the initializer sees the names before this `let`: the new name is in scope after it)
             let t = match p {
-                Pat::Bind(n) => self.reserve(n),
+                Pat::Bind(n, _) => self.reserve(n),
                 _ => self.fresh(),
             };
             self.line(&format!("let {t};"));
             self.stmt_expr(x, &Dest::Assign(t.clone()));
-            if let Pat::Bind(n) = p {
+            if let Pat::Bind(n, _) = p {
                 self.push_local(n, &t);
             } else {
                 let lhs = self.pat_lhs(p);
@@ -893,7 +893,7 @@ impl<'a> Js<'a> {
     /// An irrefutable pattern as a JS binding target (`[a, b]`)
     fn pat_lhs(&mut self, p: &Pat) -> String {
         match p {
-            Pat::Bind(n) => self.bind(n),
+            Pat::Bind(n, _) => self.bind(n),
             Pat::Tuple(ps) => format!("[{}]", ps.iter().map(|p| if matches!(p, Pat::Wild) { String::new() } else { self.pat_lhs(p) }).collect::<Vec<_>>().join(", ")),
             Pat::Record(_, fs, _, _) => {
                 let plain = |f: &str| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') && !f.starts_with(|c: char| c.is_ascii_digit());
@@ -914,7 +914,7 @@ impl<'a> Js<'a> {
 
     fn pat_cond(&self, p: &Pat, s: &str) -> Vec<String> {
         match p {
-            Pat::Wild | Pat::Bind(_) => vec![],
+            Pat::Wild | Pat::Bind(..) => vec![],
             Pat::Lit(l, id) => vec![format!("{s} === {}", lit(l, self.num(*id)))],
             Pat::Tuple(ps) => ps.iter().enumerate().flat_map(|(k, p)| self.pat_cond(p, &format!("{s}[{k}]"))).collect(),
             Pat::Variant(_, v, subs, _) => {
@@ -941,7 +941,7 @@ impl<'a> Js<'a> {
 
     fn pat_binds(&self, p: &Pat, s: &str, out: &mut Vec<(String, String)>) {
         match p {
-            Pat::Bind(n) => out.push((n.clone(), s.to_string())),
+            Pat::Bind(n, _) => out.push((n.clone(), s.to_string())),
             Pat::Tuple(ps) => {
                 for (k, p) in ps.iter().enumerate() {
                     self.pat_binds(p, &format!("{s}[{k}]"), out);

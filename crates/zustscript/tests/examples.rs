@@ -123,6 +123,22 @@ fn wasm_wrapper_bindings() {
     assert_eq!(got.trim(), "[[2,3],[5,7]]");
 }
 
+/// The Rust file is `my.app.wasm.rs`, no crate name of its own; and an empty result owns no memory to free (its
+/// pointer dangles), so the allocator still works after it
+#[test]
+fn wasm_dotted_file_name_and_empty_results() {
+    let d = out_dir("wasm-dotted-name");
+    let src = d.join("my.app.zsc");
+    std::fs::write(&src, r#"
+        export wasm fn none(n: i32) -> Vec<f64> { Vec::new() }
+        @wasm export fn doubled(xs: Array<i32>) -> Array<i32> { xs.map((x) => x * 2) }
+    "#).unwrap();
+    let o = zsc(&src, &d, &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let got = node(&d, "const m = await import('./my.app.js'); const r = []; for (let i = 0; i < 3; i++) r.push(m.none(i), m.doubled([]), m.doubled([i, 7])); console.log(JSON.stringify(r));");
+    assert_eq!(got.trim(), "[[],[],[0,14],[],[],[2,14],[],[],[4,14]]");
+}
+
 #[test]
 fn wasm_specialization_symbols() {
     let d = out_dir("wasm-specialization-symbols");

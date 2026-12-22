@@ -2,8 +2,11 @@ name: zustscript
 
 # The zustscript prototype (crates/zustscript): a standalone crate, outside zust's workspace, so that it does not
 # get in the way of zust's own CI and KPIs. It runs only when the prototype (or this file) changes, and uses zustc as
-# an external command (built here from the checkout).
+# an external command (built here from the checkout). Once a day it runs on main as well: a change to zustc's wasm
+# output or command line can break zsc without touching the prototype, and does not start this workflow by itself.
 on:
+  schedule:
+    - cron: "11 18 * * *"
   push:
     branches: [main]
     paths:
@@ -56,3 +59,26 @@ jobs:
       - name: Test zustscript_helper
         working-directory: crates/zustscript/helper/rust
         run: cargo test --release
+
+  # The VS Code extension, in a VS Code
+  vscode:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/zustscript -> target
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: Build zsc
+        working-directory: crates/zustscript
+        run: cargo build --release
+      - name: Test and package
+        working-directory: crates/zustscript/vscode
+        run: |
+          npm ci --no-audit --no-fund
+          xvfb-run -a npm test
+          npm run package

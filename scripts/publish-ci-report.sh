@@ -24,7 +24,7 @@ publish_ci_report() (
     verified=$?
     rm -f "$baseline"
     if (( verified != 0 )); then
-      echo "::error::The generated baseline must retain its entries and add only passing profiles."
+      echo "::error::The generated baseline must retain its entries and its tier, and add only what the results let tightening add."
       return 1
     fi
   fi
