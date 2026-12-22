@@ -7987,6 +7987,94 @@ impl Inf<'_> {
         Some(self.apply_with(Some(id), args, 1, types.first().copied(), variables))
     }
 
+    /// The target of std's `deref` / `deref_mut` (mutable) that a call on receiver v takes, typeck's std_deref_call: of a
+    /// `&X` / `&mut X`, X's own when X is a reference, a Box or a String, else the reference's (X); of a Box<T> or a
+    /// String, theirs. None where the receiver is not known that far, or another method is the one taken (a type with a
+    /// `deref` of its own)
+    fn std_deref_target(&mut self, v: u32, mutable: bool) -> Option<u32> {
+        let string = self.prog.struct_index.get("String").copied();
+        // (one step of std's impl: Box<T>'s T, String's str, a reference's pointee; a `&T` has no DerefMut)
+        let step = |me: &mut Self, v: u32| -> Option<u32> {
+            let r = me.find(v);
+            match me.shape[r as usize]? {
+                Shape::Bx(i) => Some(i),
+                Shape::Ref(m, i) if m || !mutable => Some(i),
+                Shape::Known(Ty::Box(y)) => Some(me.known(*y)),
+                Shape::Known(Ty::Ref(m, y)) if m || !mutable => Some(me.known(*y)),
+                Shape::Known(Ty::Struct(sid)) if Some(sid) == string => Some(me.known(Ty::Str)),
+                _ => None,
+            }
+        };
+        // (an X whose own methods have no `deref`)
+        let no_deref = |me: &Self, sid: u32| {
+            let base = me.prog.base_of(sid);
+            Some(base) != string && me.prog.method(sid, "deref").is_none() && me.prog.method(sid, "deref_mut").is_none()
+                && me.prog.method(base, "deref").is_none() && me.prog.structs[base as usize].name != "Pin"
+                && !matches!(me.prog.structs[base as usize].name.as_str(), "Vec" | "Rc" | "Arc" | "Cow" | "Ref" | "RefMut")
+        };
+        // (not a placeholder of a library's generic fn: its bound's impl, `T: DerefMut`, is the one the call takes)
+        let plain = |me: &mut Self, x: u32| -> bool {
+            let r = me.find(x);
+            match me.shape[r as usize] {
+                Some(Shape::Known(t)) => match t {
+                    Ty::Struct(sid) => no_deref(me, sid) && !me.prog.names_placeholder(t, 0),
+                    Ty::Param(_) | Ty::Dyn(_) | Ty::Assoc(_) | Ty::Never | Ty::ConstArg(_) | Ty::Vec(_) | Ty::Box(_) | Ty::Ref(..) => false,
+                    t => !me.prog.has_param(t),
+                },
+                Some(Shape::Adt(base, ..)) => no_deref(me, base) && !me.prog.is_placeholder(base),
+                Some(Shape::Arr(..) | Shape::Slc(_) | Shape::Ptr(..) | Shape::Fnp(..)) => true,
+                _ => false,
+            }
+        };
+        let r = self.find(v);
+        let (pointee, by_ref) = match self.shape[r as usize]? {
+            Shape::Ref(m, x) => (Some(x), m || !mutable),
+            Shape::Known(Ty::Ref(m, x)) => (Some(self.known(*x)), m || !mutable),
+            _ => (None, false),
+        };
+        let target = match pointee {
+            Some(_) if !by_ref => None,
+            Some(x) => {
+                let xr = self.find(x);
+                let shared = matches!(self.shape[xr as usize], Some(Shape::Ref(false, _) | Shape::Known(Ty::Ref(false, _))));
+                match step(self, x) {
+                    Some(y) if !(mutable && shared) => Some(y),
+                    Some(_) => None,
+                    None if plain(self, x) => Some(x),
+                    None => None,
+                }
+            }
+            None => step(self, v),
+        }?;
+        // (not what reaches a program's Deref through the references and Boxes, which the lowering leaves to the
+        // method call's autoderef too)
+        let mut cur = target;
+        loop {
+            let r = self.find(cur);
+            let sid = match self.shape[r as usize] {
+                Some(Shape::Bx(i) | Shape::Ref(_, i)) => {
+                    cur = i;
+                    continue;
+                }
+                Some(Shape::Known(Ty::Box(y) | Ty::Ref(_, y))) => {
+                    cur = self.known(*y);
+                    continue;
+                }
+                Some(Shape::Known(Ty::Struct(sid))) => sid,
+                Some(Shape::Adt(base, ..)) => base,
+                _ => break,
+            };
+            let base = self.prog.base_of(sid);
+            if Some(base) != string && (self.prog.method(sid, "deref").is_some() || self.prog.method(base, "deref").is_some())
+                || self.prog.is_placeholder(sid)
+            {
+                return None;
+            }
+            break;
+        }
+        Some(target)
+    }
+
     fn method_call(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], at: crate::parse::Pos) -> u32 {
         // (`Cell::from_mut(s).as_slice_of_cells()` of a slice: a `&[Cell<T>]` over its elements, the lowering's
         // `__exr_cell_slice_of(s)`)
@@ -8009,6 +8097,20 @@ impl Inf<'_> {
         {
             self.expr(recv);
             return self.known(result);
+        }
+        // (`b.deref()` of a Box, `r.deref()` of a `&i32`, `s.deref()` of a String: std's impls, a reference to the target,
+        // as typeck's std_deref_call lowers them)
+        let deref_trait = match n { "deref" => "Deref", "deref_mut" => "DerefMut", _ => "" };
+        if !deref_trait.is_empty() && tf.is_empty() && args.is_empty()
+            && named.as_deref().is_none_or(|name| name == deref_trait)
+            && !self.prog.std_deref_hidden(deref_trait) && self.prog.blanket_method(n).is_none()
+        {
+            let mutable = n == "deref_mut";
+            let receiver = self.expr(recv);
+            if let Some(target) = self.std_deref_target(receiver, mutable) {
+                return self.with(Shape::Ref(mutable, target));
+            }
+            self.pre_recv = Some((recv as *const Expr as usize, receiver));
         }
         let io_position = if self.user && named.is_none() && at.line != 0 && self.prog.has_scoped_io_method(n) {
             self.source_origin.map(|(line_base, first_col)| {

@@ -4634,7 +4634,8 @@ impl Session {
         {
             return Err(err);
         }
-        if scoped_io_methods || (has_mod_word || own_lines != 0) && src0.contains("trait") {
+        // (and where a module may import std's Deref that another does not, for std_deref_hidden)
+        if scoped_io_methods || (has_mod_word || own_lines != 0) && (src0.contains("trait") || own.contains("Deref")) {
             prog.own_src = own.to_string();
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
         }
@@ -4847,7 +4848,10 @@ impl Session {
         if attrs_deny && own_src0.contains("let_underscore") {
             prog.unused_drop_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "let_underscore_drop", "let_underscore");
         }
-        if attrs_deny && (own_src0.contains("named_arguments_used_positionally") || own_src0.contains("warnings")) {
+        // (whether the source has the word `warnings`, which a lint check below may ask again: one search)
+        let warnings_word = std::cell::OnceCell::new();
+        let warnings_word = || *warnings_word.get_or_init(|| own_src0.contains("warnings"));
+        if attrs_deny && (own_src0.contains("named_arguments_used_positionally") || warnings_word()) {
             prog.positional_format_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "named_arguments_used_positionally", "");
         }
         if attrs_deny && own_src0.contains("range_endpoints") {
@@ -5126,14 +5130,28 @@ impl Session {
         // (the SIMD `contains` first: a source with no "use" at all costs one fast scan, not a byte-by-byte search)
         // (and, for `f32::consts::PI` (E0223 without `use std::f32;`), whether a `use` names a float module: in every
         // mode, only where the source has the word (a macro's expansion spaces the path: `f64 :: consts :: PI`))
-        let float_paths = memchr::memmem::find(sb, b"consts").is_some();
+        // (one search for the word `use` first: without it, none of the searches below)
+        let has_use = memchr::memmem::find(sb, b"use").is_some();
+        let float_paths = has_use && memchr::memmem::find(sb, b"consts").is_some();
         let legacy_edition = edition < 2021 || source_editions.iter().any(|&(_, _, edition)| edition < 2021);
         if legacy_edition {
             prog.use_names.remove("TryInto");
         }
         let legacy_try_into = legacy_edition && src.contains("TryInto");
-        let any_use = (self.checking || float_paths || legacy_try_into) && src.contains("use") && src.match_indices("use").any(|(i, _)| sb.get(i + 3).is_some_and(|c| c.is_ascii_whitespace()));
-        for it in items[..user].iter().filter(|_| any_use) {
+        // (and Deref / DerefMut, whose import std's `b.deref()` of a Box or a `&T` needs: std_deref_call. In check mode
+        // every word of the imports is one of use_names; else the items with the word are read, not all)
+        let deref_at: Vec<usize> = if has_use && !self.checking {
+            let user_end = items[..user].iter().map(|it| it.end).max().unwrap_or(0).min(sb.len());
+            memchr::memmem::find_iter(&sb[..user_end], b"Deref").collect()
+        } else {
+            Vec::new()
+        };
+        let deref_item = |start: usize, end: usize| {
+            let i = deref_at.partition_point(|&p| p < start);
+            i < deref_at.len() && deref_at[i] < end
+        };
+        let any_use = has_use && (self.checking || float_paths || legacy_try_into) && src.match_indices("use").any(|(i, _)| sb.get(i + 3).is_some_and(|c| c.is_ascii_whitespace()));
+        for it in items[..user].iter().filter(|it| any_use || !deref_at.is_empty() && deref_item(it.start, it.end)) {
             for &(a, b) in &it.idents {
                 let (a, b) = (a as usize, b as usize);
                 if b - a != 3 || sb.get(a..b) != Some(b"use") {
@@ -5144,14 +5162,28 @@ impl Session {
                 let words = it.idents.iter().map(|&(x, y)| (x as usize, y as usize)).filter(|&(x, y)| x > b && y <= end).filter_map(|(x, y)| src.get(x..y));
                 if self.checking {
                     prog.use_names.extend(words.clone().map(str::to_string));
-                } else if legacy_try_into && !prog.use_names.contains("TryInto") && words.clone().any(|word| word == "TryInto") {
-                    prog.use_names.insert("TryInto".to_string());
+                } else {
+                    if legacy_try_into && !prog.use_names.contains("TryInto") && words.clone().any(|word| word == "TryInto") {
+                        prog.use_names.insert("TryInto".to_string());
+                    }
+                    if !deref_at.is_empty() {
+                        prog.use_names.extend(words.clone().filter(|&w| w == "Deref" || w == "DerefMut").map(str::to_string));
+                    }
                 }
                 if float_paths {
                     for w in words {
                         prog.float_mod_uses |= match w { "f32" => 1, "f64" => 2, _ => 0 };
                     }
                 }
+            }
+        }
+        // (the lints of std's `.deref()` of a reference, std_deref_call's: only where the program imports Deref)
+        if attrs_deny && prog.use_names.contains("Deref") {
+            if warnings_word() || own_src0.contains("suspicious_double_ref_op") {
+                prog.double_ref_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "suspicious_double_ref_op", "");
+            }
+            if warnings_word() || own_src0.contains("noop_method_call") {
+                prog.noop_method_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "noop_method_call", "");
             }
         }
         // (the fmt traits the program's `use` declarations import, for `x.fmt(f)` of a type with both (#256): only when
@@ -17297,7 +17329,14 @@ fn private_path(
                 return Some(unresolved(segs, 0));
             }
         }
-        if s >= segs.len() || s == 0 && (bound.contains(first) || mod_names.get(first).is_some_and(|&c| c > 1)) {
+        // (2015: one name a module imports, `use S;` / `use S as Z;` / `use m::*;` in `mod r`, is the crate root's: the
+        // import itself, which binds S where it is (or Z), does not bring it there, nor any other module's import of
+        // the name; the root's imports do, and a macro the crate exports)
+        let root_name = from_root && in_use && s == 0 && segs.len() == 1 && glob != 1 && m != 0 && standalone
+            && !matches!(first, b"std" | b"core" | b"alloc" | b"proc_macro" | b"test")
+            && closed(0, first) && !opaque[0]
+            && !(0..n).any(|k| t(k) == b"macro_rules" && t(k + 1) == b"!" && t(k + 2) == first);
+        if s >= segs.len() || s == 0 && (bound.contains(first) && !root_name || mod_names.get(first).is_some_and(|&c| c > 1)) {
             return None;
         }
         for i in s..segs.len() {
@@ -17897,15 +17936,22 @@ fn private_path(
                         keep(super_depth(m, l));
                         // (2018: `use options::P;` in a module of its own names only, where `options` is a module of
                         // the crate root but no crate of the build, as the build has none: E0432, as rustc; 2015 took
-                        // it from the crate root)
+                        // it from the crate root. An item of the root too, `use S as Z;`)
                         if !injected && !lead && standalone && m != 0 && imp_at.contains_key(&k)
                             && let Some(&f) = l.first()
                             && !matches!(t(f), b"crate" | b"self" | b"super" | b"std" | b"core" | b"alloc" | b"proc_macro" | b"test")
-                            && !unknown_mods && !opaque[m] && !binds[m].contains(t(f))
+                            && !unknown_mods && !opaque[m]
+                            // (a one-name import binds its own name: only another import's binding hides the root's)
+                            && if l.len() == 1 {
+                                !imps[m].iter().any(|x| x.name == t(f) && x.segs != *l)
+                            } else {
+                                !binds[m].contains(t(f))
+                            }
                             // (a glob of the module may bring the name, but not one of a path that starts at it)
                             && imps[m].iter().filter(|x| x.glob == 2).all(|x| x.segs.first().is_some_and(|&y| t(y) == t(f)))
                             && !items[m].iter().any(|x| x.name == t(f))
-                            && items[0].iter().any(|x| x.name == t(f) && x.child != usize::MAX)
+                            && items[0].iter().any(|x| x.name == t(f))
+                            && !(0..n).any(|k| t(k) == b"macro_rules" && t(k + 1) == b"!" && t(k + 2) == t(f))
                             && !extern_names(externs).any(|name| name.as_bytes() == t(f))
                         {
                             keep(Some(unresolved(l, 0)));
@@ -22463,8 +22509,11 @@ impl Session {
                 false
             };
             if ii < pf && (!a.prog.range_gap_lints.is_empty() || !a.prog.range_overlap_lints.is_empty()
-                || !a.prog.unused_drop_lints.is_empty() || !a.prog.positional_format_lints.is_empty()) {
+                || !a.prog.unused_drop_lints.is_empty() || !a.prog.positional_format_lints.is_empty()
+                || !a.prog.double_ref_lints.is_empty() || !a.prog.noop_method_lints.is_empty()) {
                 h.add(&a.prog.unused_drop_lints);
+                h.add(&a.prog.double_ref_lints);
+                h.add(&a.prog.noop_method_lints);
                 h.add(&a.prog.positional_format_lints);
                 h.add(&a.prog.range_gap_lints);
                 h.add(&a.prog.range_overlap_lints);
@@ -28179,6 +28228,7 @@ impl Session {
         // 要求していたインスタンスは名前で辿り、本体が変わったものだけを要求し直す
         let memo_fp = if a.prog.deny_unused_alloc.is_empty() && a.prog.capture_migration_lints.is_empty() && a.prog.range_gap_lints.is_empty() && a.prog.range_overlap_lints.is_empty()
             && a.prog.unused_drop_lints.is_empty() && a.prog.positional_format_lints.is_empty() && a.prog.const_transmute_lints.is_empty()
+            && a.prog.double_ref_lints.is_empty() && a.prog.noop_method_lints.is_empty()
             && a.prog.unsafe_op_lints.is_empty() && a.prog.unnecessary_transmute_lints.is_empty() && a.trait_import_scope_key.is_none()
             && a.os_string_ext_scope_key.is_none() && a.must_use_key.is_none() && a.prog.fmt_write_scopes.is_empty()
         {
@@ -28193,6 +28243,8 @@ impl Session {
             h.add(&a.prog.range_gap_lints);
             h.add(&a.prog.range_overlap_lints);
             h.add(&a.prog.unused_drop_lints);
+            h.add(&a.prog.double_ref_lints);
+            h.add(&a.prog.noop_method_lints);
             h.add(&a.prog.positional_format_lints);
             h.add(&a.prog.capture_migration_lints);
             h.add(&a.trait_import_scope_key);

@@ -1478,6 +1478,10 @@ pub struct Program {
     pub unnecessary_transmute_lints: Vec<LintScope>,
     pub unsafe_op_lints: Vec<LintScope>,
     pub unused_drop_lints: Vec<LintScope>,
+    /// Source scopes where suspicious_double_ref_op / noop_method_call are denied: `rr.deref()` of a `&&T`, `r.deref()`
+    /// of a `&T` whose T has no Deref, std's `<&T as Deref>::deref` (std_deref_call)
+    pub double_ref_lints: Vec<LintScope>,
+    pub noop_method_lints: Vec<LintScope>,
     pub positional_format_lints: Vec<LintScope>,
     pub range_gap_lints: Vec<LintScope>,
     pub range_overlap_lints: Vec<LintScope>,
@@ -1639,6 +1643,9 @@ pub struct Program {
     /// The same of the program's traits implemented for a reference type (ref_impls / ref_impl_pats), whose default
     /// methods take the reference by value (ref_trait_hidden)
     pub ref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    /// The same of std's Deref and DerefMut, whose impls for Box, String and references give `b.deref()` where the
+    /// trait is in scope (std_deref_hidden)
+    pub deref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// Aggregate trait scopes in groups of 63 names, built when queried.
     struct_trait_scopes: OnceLock<(Vec<String>, Vec<OnceLock<Vec<crate::lexer::TraitNameScope>>>)>,
     pub expanded_struct_trait_source: Option<String>,
@@ -3871,6 +3878,13 @@ impl Program {
         out
     }
 
+    /// Whether std's trait tr (Deref / DerefMut) is surely not in scope at the item being compiled, for std's impls of
+    /// it (`b.deref()` of a Box): never imported by the program, or not named in the module of the item
+    pub fn std_deref_hidden(&self, tr: &str) -> bool {
+        !self.use_names.contains(tr)
+            || self.hidden_traits(&self.deref_trait_scopes, || vec!["Deref".to_string(), "DerefMut".to_string()], std::iter::once(tr)) != 0
+    }
+
     /// Whether the program's trait tr, implemented for a reference type, is surely not in scope at the item being
     /// compiled: rustc's probe passes over its method there (`r.read(&mut buf)` in a module that imports `io::Read` but
     /// not the crate's `ReadRef`, object's)
@@ -4504,6 +4518,8 @@ impl Program {
             unnecessary_transmute_lints: vec![],
             unsafe_op_lints: vec![],
             unused_drop_lints: vec![],
+            double_ref_lints: vec![],
+            noop_method_lints: vec![],
             positional_format_lints: vec![],
             range_gap_lints: vec![],
             range_overlap_lints: vec![],
@@ -4583,6 +4599,7 @@ impl Program {
             method_trait_scopes: Default::default(),
             pin_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
+            deref_trait_scopes: Default::default(),
             struct_trait_scopes: Default::default(),
             expanded_struct_trait_source: None,
             struct_trait_item_positions: vec![],

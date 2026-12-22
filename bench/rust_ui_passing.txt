@@ -4638,6 +4638,7 @@ check-pass	imports/ambiguous-import-visibility-globglob-priv-pass.rs
 compile-fail	imports/ambiguous-import-visibility-globglob-priv.rs
 check-pass	imports/ambiguous-import-visibility-globglob-reexport.rs
 check-pass	imports/ambiguous-import-visibility-globglob.rs
+check-pass	imports/ambiguous-import-visibility-module.rs
 compile-fail	imports/ambiguous-panic-glob-vs-multiouter.rs
 compile-fail	imports/ambiguous-panic-globvsglob.rs
 compile-fail	imports/ambiguous-panic-no-implicit-prelude.rs
@@ -4781,6 +4782,7 @@ compile-fail	imports/local-modularized-tricky-fail-2.rs
 check-pass	imports/local-modularized-tricky-pass-1.rs
 check-pass	imports/local-modularized.rs
 compile-fail	imports/macro-export-nested-import-visibility-issue-141134.rs
+run-pass	imports/macro-use-as.rs
 compile-fail	imports/multiple-extern-by-macro-for-buitlin.rs
 compile-fail	imports/multiple-extern-by-macro-for-inexist.rs
 compile-fail	imports/nested-import-root-symbol-150103.rs
@@ -4813,6 +4815,7 @@ compile-fail	imports/shadow-glob-module-resolution-4.rs
 compile-fail	imports/show-private-items-issue-138626.rs
 compile-fail	imports/suggest-remove-issue-121315.rs
 compile-fail	imports/tool-mod-child.rs
+check-pass	imports/underscore-imports/cycle.rs
 compile-fail	imports/underscore-imports/shadow.rs
 compile-fail	imports/underscore-imports/unused-2018.rs
 compile-fail	imports/unresolved-seg-after-ambiguous.rs

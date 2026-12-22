@@ -377,6 +377,25 @@ impl Cx<'_> {
         {
             return Err(self.at(sp.at, m));
         }
+        // (`b.deref()` of a Box, `r.deref()` of a `&i32`, `s.deref()` of a String: std's impls, as `&*b`, `&*r`, `&*s`)
+        if let Expr::MethodCall(recv, name, targs, args, sp) = e
+            && targs.is_empty() && args.is_empty() && matches!(name.as_str(), "deref" | "deref_mut")
+            && let Some((ne, lint)) = self.std_deref_call(recv, name == "deref_mut")
+        {
+            if lint != 0 && self.user_code {
+                let (line, col) = self.origin.diagnostic_pos(sp.at);
+                let lints = if lint == 1 { &self.prog.noop_method_lints } else { &self.prog.double_ref_lints };
+                if crate::program::Program::denied_at(lints, (line, col.saturating_sub(1))) {
+                    return Err(self.at(sp.at, if lint == 1 {
+                        "call to `.deref()` on a reference in this situation does nothing".to_string()
+                    } else {
+                        let t = self.lets.get(&(ne as *const Expr as usize)).copied().map_or_else(String::new, |t| self.prog.tn(t));
+                        format!("using `.deref()` on a double reference, which returns `{t}` instead of dereferencing the inner type")
+                    }));
+                }
+            }
+            return self.expr(ne, expected);
+        }
         // (`[1, 2, 3].iter()` of a constant array: rustc promotes the autoref'd array to a static, as `(&[1, 2,
         // 3]).iter()`, so the borrow the call returns outlives the fn, `-> impl Iterator<Item = &'static i32> { [1, 2,
         // 3].iter() }` and `-> impl Iterator<Item = i64> { [1, 2].iter().map(|&x| x * 2) }`; not a temporary of its frame)
