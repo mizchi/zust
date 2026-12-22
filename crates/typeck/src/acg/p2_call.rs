@@ -17113,6 +17113,74 @@ impl Cx<'_> {
         (self.prog.structs[base as usize].generics.is_empty() && !self.prog.is_placeholder(sid)).then_some(t)
     }
 
+    /// e's value is no type parameter's in the generic body, whatever its type in the instance (by_type): a struct's
+    /// literal, `S { .. }`; a call of a tuple struct or a variant, `W(x)`, `E::V(x)`, `Some(x)`; a literal, a tuple or an
+    /// array; a constant, a static or a unit struct; a reference to one of them; a local that `let` binds to one of
+    /// them (Cx::not_param_lets); and, as a receiver (not as a `let`'s value, whose type the uses after it can infer,
+    /// `let d = Default::default();` of a T), a value that names no local and no type parameter, `mk().get()`
+    /// (closed_expr)
+    pub(crate) fn never_param(&self, e: &Expr, receiver: bool) -> bool {
+        match strip_paren(e) {
+            Expr::Struct(..) | Expr::Lit(..) | Expr::Tuple(..) | Expr::Array(..) | Expr::Repeat(..) => true,
+            Expr::Ref(_, i) => self.never_param(i, receiver),
+            e @ Expr::Call(f, _) if self.constructor_call(e, f) => true,
+            // (a local, by its `let`; or a constant, a static, a unit struct or variant, whose type is declared)
+            Expr::Path(None, p) => match ident_of(p).and_then(|n| self.scopes.iter().rev().find_map(|s| s.iter().rev().find(|b| b.0 == n).map(|b| b.1))) {
+                Some(loc) => self.not_param_lets.contains(&loc),
+                None => self.closed_path(p),
+            },
+            e => receiver && self.closed_expr(e, 0),
+        }
+    }
+
+    /// `W(x)` of a tuple struct `W`, `E::V(x)` or `Some(x)` of a variant: the path's last segment names the struct or a
+    /// variant of the enum whose value the call makes
+    fn constructor_call(&self, e: &Expr, f: &Expr) -> bool {
+        let Expr::Path(None, p) = strip_paren(f) else { return false };
+        let Some(last) = p.segs.last() else { return false };
+        let Some(Ty::Struct(sid)) = self.peek(e) else { return false };
+        let b = &self.prog.structs[self.prog.base_of(sid) as usize];
+        if b.is_enum { b.variants.iter().any(|v| v.name == last.name) } else { b.name == last.name || b.name.rsplit("::").next() == Some(last.name.as_str()) }
+    }
+
+    /// e names no local binding, no type parameter of the fn and no `Self`: it is made of literals, constants, unit
+    /// structs, and calls of items and of their methods
+    fn closed_expr(&self, e: &Expr, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let all = |xs: &[Expr]| xs.iter().all(|x| self.closed_expr(x, depth + 1));
+        match e {
+            Expr::Lit(..) => true,
+            Expr::Path(None, p) => self.closed_path(p),
+            Expr::Unary(_, i, _) | Expr::Ref(_, i) | Expr::Paren(i) | Expr::Field(i, ..) | Expr::Try(i) | Expr::Repeat(i, _) => self.closed_expr(i, depth + 1),
+            Expr::Binary(_, a, b, _) | Expr::Index(a, b, _) => self.closed_expr(a, depth + 1) && self.closed_expr(b, depth + 1),
+            Expr::Call(f, args) => self.closed_expr(f, depth + 1) && all(args),
+            Expr::MethodCall(r, _, gargs, args, _) => gargs.is_empty() && self.closed_expr(r, depth + 1) && all(args),
+            Expr::Tuple(xs) | Expr::Array(xs) => all(xs),
+            Expr::Struct(p, fields, rest) => {
+                self.closed_path(p) && fields.iter().all(|f| self.closed_expr(&f.1, depth + 1)) && rest.as_ref().is_none_or(|r| self.closed_expr(r, depth + 1))
+            }
+            Expr::Cast(i, t) => matches!(&**t, crate::parse::Ty::Path(None, p) if self.closed_path(p)) && self.closed_expr(i, depth + 1),
+            _ => false,
+        }
+    }
+
+    /// A path that is no local's name and whose segments and arguments name no type parameter of the fn, nor `Self`
+    fn closed_path(&self, p: &crate::parse::Path) -> bool {
+        if let [one] = p.segs.as_slice()
+            && one.args.is_empty()
+            && self.scopes.iter().any(|s| s.iter().any(|b| b.0 == one.name))
+        {
+            return false;
+        }
+        let gens = self.prog.sigs.get(self.root as usize).map(|s| &s.generics[..]).unwrap_or(&[]);
+        p.segs.iter().all(|seg| {
+            let text = if seg.text.is_empty() { &seg.name } else { &seg.text };
+            text.split(|c: char| !(c.is_alphanumeric() || c == '_')).all(|w| w != "Self" && w != "self" && !gens.iter().any(|g| g.0 == w))
+        })
+    }
+
     pub(crate) fn gen_ty(&self, e: &Expr, depth: u32) -> Option<Ty> {
         if depth > 8 || (self.gen_params.is_empty() && self.gen_lets.is_empty() && !self.prog.gen_tracked()) {
             return None;
@@ -18368,9 +18436,9 @@ impl Cx<'_> {
         // (not a type with an inherent method of the name, nor a primitive, whose own method a receiver typed as the
         // type itself takes: `n.checked_mul(2)` of `let n = T::N` with `const N: u32`, T = u32, is u32's)
         // (not a receiver whose type in the generic body names no type parameter: `S.go()`, or `s.go()` of `let s = S;`,
-        // whose S is not the T whose instance it is)
+        // whose S is not the T whose instance it is; nor one that is no T's value whatever its type: never_param)
         let by_type = || -> Option<String> {
-            if !self.prog.multi_trait_methods.contains(method) || self.concrete_struct_literal(recv).is_some()
+            if !self.prog.multi_trait_methods.contains(method) || self.concrete_struct_literal(recv).is_some() || self.never_param(recv, true)
                 || self.gen_ty(recv, 0).is_some_and(|g| !self.prog.has_param(g) && !self.prog.mentions_assoc(g))
             {
                 return None;

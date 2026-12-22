@@ -939,6 +939,8 @@ impl<'p> Cx<'p> {
             borrowing_closure: None,
             gen_lets: vec![],
             gen_pending: None,
+            not_param_lets: vec![],
+            not_param_pending: None,
             gen_iter_lets: vec![],
             gen_iter_pending: None,
             closure_ix: Default::default(),
@@ -2654,6 +2656,11 @@ pub struct Cx<'p> {
     pub gen_lets: Vec<(Loc, Ty)>,
     /// The `let` being lowered and the scope it binds in, with that type: bind takes it
     pub gen_pending: Option<(String, usize, Ty)>,
+    /// The `let` bindings, by place, of values that are no type parameter's in the generic body (`let s = W(x);`):
+    /// bound_method_call's by_type does not take a bound's method for them (never_param)
+    pub not_param_lets: Vec<Loc>,
+    /// The `let` being lowered and the scope it binds in, whose value is such: bind takes it
+    pub not_param_pending: Option<(String, usize)>,
     /// The `let` bindings of iterators whose items the generic body writes (`let mut it = i.peekable();` of `i: I` with
     /// `I: Iterator`: `I::Item`), by place: gen_iter_item
     pub gen_iter_lets: Vec<(Loc, (Ty, bool))>,
@@ -4402,6 +4409,10 @@ impl Cx<'_> {
                 self.gen_iter_lets.push((loc, item));
             }
         }
+        if self.not_param_pending.as_ref().is_some_and(|p| p.0 == name && p.1 == self.scopes.len()) {
+            self.not_param_pending = None;
+            self.not_param_lets.push(loc);
+        }
         self.scopes.last_mut().unwrap().push((name, loc, ty));
         if self.needs_drop(ty) {
             self.owned_binds += 1;
@@ -5704,6 +5715,9 @@ impl Cx<'_> {
             if self.gen_pending.as_ref().is_some_and(|p| p.1 >= self.scopes.len()) {
                 self.gen_pending = None;
             }
+            if self.not_param_pending.as_ref().is_some_and(|p| p.1 >= self.scopes.len()) {
+                self.not_param_pending = None;
+            }
             if self.gen_iter_pending.as_ref().is_some_and(|p| p.1 >= self.scopes.len()) {
                 self.gen_iter_pending = None;
             }
@@ -6191,6 +6205,10 @@ impl Cx<'_> {
                         // parameter, `let s = S;`, for bound_method_call's by_type, which the instance's S is not a T's)
                         self.gen_pending = Some((name.clone(), self.scopes.len(), t));
                     }
+                    // (a value that is no type parameter's, `let s = W(x);`, for by_type: never_param)
+                    self.not_param_pending = (!self.env.params.is_empty() && !self.prog.multi_trait_methods.is_empty() && ann_ty.is_none()
+                        && init.as_ref().is_some_and(|i| self.never_param(i, false)))
+                        .then(|| (name.clone(), self.scopes.len()));
                     // (the annotation as written, where it has holes: Bk::hint_ann_next)
                     let mut holed = None;
                     let ann = match ann_ty {
