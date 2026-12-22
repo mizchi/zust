@@ -9792,6 +9792,58 @@ impl Cx<'_> {
         Some(Expr::Call(Box::new(callee), cargs.to_vec()))
     }
 
+    /// The argument x of `u32::try_into(x)`, `TryInto::try_into(x)` or `std::convert::TryInto::try_into(x)`: std's
+    /// TryInto's method of an integer x, with no target written (`TryInto::<i64>::try_into` is lowered as written) and
+    /// the owner, where it is an integer type, x's type. None for a program's `try_into` of that path or trait, or of
+    /// its own impl of TryInto for x's type
+    pub(crate) fn path_try_into_arg<'e>(&self, c: &'e Expr) -> Option<&'e Expr> {
+        let Expr::Call(func, args) = strip_paren(c) else { return None };
+        let (Expr::Path(None, p), [x]) = (&**func, args.as_slice()) else { return None };
+        if p.global || !p.segs.iter().all(|s| s.args.is_empty()) || self.prog.tdb.user.contains("TryInto") {
+            return None;
+        }
+        let [prefix @ .., owner, m] = p.segs.as_slice() else { return None };
+        if m.name != "try_into" || self.callee(func).is_some_and(|(id, _)| self.prog.is_user_fn(id)) {
+            return None;
+        }
+        let source = match Ty::from_suffix(&owner.name) {
+            Some(t) if prefix.is_empty() && t.is_int() && self.path_try_into_lit(t, x) => t,
+            _ => self.peek(x).filter(|t| t.is_int())?,
+        };
+        let by_trait = owner.name == "TryInto"
+            && match prefix {
+                [] => self.edition() >= 2021 || self.prog.use_names.contains("TryInto"),
+                [root, module] => matches!(root.name.as_str(), "core" | "std") && module.name == "convert",
+                _ => false,
+            };
+        let by_type = prefix.is_empty() && Ty::from_suffix(&owner.name) == Some(source) && self.lookup(&owner.name).is_none()
+            && (self.edition() >= 2021 || self.prog.use_names.contains("TryInto"));
+        // (not with the program's own `impl TryInto<W> for u16`, which is called as written)
+        let own = || self.trait_candidate_where(&format!("{}::try_into", self.prog.tn(source)), "TryInto", |i| self.prog.is_user_fn(i)).is_some();
+        ((by_trait || by_type) && !own()).then_some(x)
+    }
+
+    /// `u32::try_into(5)`'s argument, an unsuffixed integer literal of the written integer type t (one in t's range;
+    /// rustc's overflowing_literals denies the others)
+    fn path_try_into_lit(&self, t: Ty, x: &Expr) -> bool {
+        let value = |e: &Expr| match strip_paren(e) {
+            Expr::Lit(l, _) => match super::lit::lit(l) {
+                Some(Lit::Int(i)) => i.value().filter(|&v| v <= i128::MAX as u128).map(|v| v as i128),
+                _ => None,
+            },
+            _ => None,
+        };
+        let v = match strip_paren(x) {
+            Expr::Unary(op, y, _) if op == "-" => value(y).map(|v| -v),
+            y => value(y),
+        };
+        is_unsuffixed_int_lit(x) && v.is_some_and(|v| {
+            let lo = crate::program::prim_assoc_const(t, "MIN").unwrap_or(0);
+            let hi = crate::program::prim_assoc_const(t, "MAX").unwrap_or(0);
+            (t == Ty::U128 && v >= 0) || (lo <= v && v <= hi)
+        })
+    }
+
     /// The `&mut` place `Tr::m(v, ..)` passes for a `self` the trait's declaration takes by value (`Tr::h(v)` of an
     /// `impl Tr for &mut u8`, `IntoIterator::into_iter(v)`): its type is the unknown `Self`, no coercion site, so v is
     /// moved, not reborrowed as the receiver of `v.h()` is (E0382 when it is used after). Whatever the call is lowered
@@ -10853,6 +10905,33 @@ impl Cx<'_> {
                     }
                 }
             }
+        }
+        // `u32::try_into(x)` / `TryInto::try_into(x)` of an integer, std's TryInto with no target written: the method
+        // call `x.try_into()`, to the integer the call's use gives, as for the method call: the expected `Result<T, _>`,
+        // the type inference's record of the call, or the unwrap's (try_into_hint, which the unwrap's method_call sets
+        // for this call as for `x.try_into()`)
+        if let [x] = cargs.as_slice()
+            && let Some(arg) = self.path_try_into_arg(c)
+            && std::ptr::eq(arg, x)
+        {
+            // (`u32::try_into(5)`: the literal is a u32)
+            let recv = match strip_paren(func) {
+                Expr::Path(None, p) if let [owner, _] = p.segs.as_slice()
+                    && let Some(t) = Ty::from_suffix(&owner.name).filter(|&t| t.is_int() && self.path_try_into_lit(t, x)) =>
+                {
+                    Expr::Cast(Box::new(x.clone()), Box::new(crate::parse::Ty::Path(None, path_of(&self.prog.tn(t)))))
+                }
+                _ => x.clone(),
+            };
+            let e = self.keep_expr(mcall(recv, "try_into", vec![]));
+            if let Some(rt @ Ty::Struct(rs)) = expected.or_else(|| self.peek(c))
+                && self.std_struct_name(rs) == "Result"
+                && self.prog.structs[rs as usize].args.first().is_some_and(|t| t.is_int())
+            {
+                self.lets.insert(e as *const Expr as usize, rt);
+            }
+            self.explicit_traits.insert(e as *const Expr as usize, "TryInto".to_string());
+            return self.expr(e, expected);
         }
         // `i32::try_from(x)` (an integer type): `x.try_into()` to that type; not of a value of another type with the
         // program's `impl TryFrom<J> for u32`, which is called as written

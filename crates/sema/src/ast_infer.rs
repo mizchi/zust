@@ -6447,6 +6447,37 @@ impl Inf<'_> {
                 }
             }
         }
+        // (`u32::try_into(x)` / `TryInto::try_into(x)` / `std::convert::TryInto::try_into(x)`, std's TryInto with no
+        // target written: `x.try_into()`, whose target the uses decide, as the lowering makes it)
+        if let (Expr::Path(None, p), [x]) = (f, args)
+            && !p.global
+            && let [prefix @ .., owner, m] = p.segs.as_slice()
+            && m.name == "try_into"
+            && p.segs.iter().all(|s| s.args.is_empty())
+            && !self.prog.user_traits.contains("TryInto")
+            && self.prog.struct_index.contains_key("Result")
+            && match prefix {
+                [] => (self.edition >= 2021 || self.prog.use_names.contains("TryInto"))
+                    && (owner.name == "TryInto" || Ty::from_suffix(&owner.name).is_some_and(|t| t.is_int())
+                        && !self.prog.index.contains_key(&format!("{}::try_into", owner.name))),
+                [root, module] => matches!(root.name.as_str(), "core" | "std") && module.name == "convert" && owner.name == "TryInto",
+                _ => false,
+            }
+            // (not where the program implements TryInto itself, `impl TryInto<W> for u16`: x's type is not known here)
+            && (owner.name != "TryInto"
+                || !self.prog.index.iter().any(|(k, &i)| k.ends_with("::try_into") && self.prog.is_user_fn(i)))
+        {
+            // (`u32::try_into(5)`: Self is the written integer type, the literal's)
+            let a = self.expr(x);
+            if let Some(t) = Ty::from_suffix(&owner.name).filter(|t| t.is_int() && prefix.is_empty()) {
+                let k = self.known(t);
+                self.unify(a, k);
+            }
+            self.pre_recv = Some((x as *const Expr as usize, a));
+            let r = self.method_call(x, "try_into", &vec![], &[], Default::default());
+            self.pre_recv = None;
+            return r;
+        }
         // (`Into::<U>::into(x)` / `<S as Into<U>>::into(x)`: U, the target the trait's argument names (ruzstd's
         // `<NonZeroUsize as Into<usize>>::into(x) - 1`))
         if let (Expr::Path(q, p), [x]) = (f, args)
