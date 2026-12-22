@@ -11082,6 +11082,15 @@ impl Inf<'_> {
                 self.char_try_into.push((dst, error));
                 self.adt(rb, vec![dst, error])
             }
+            // (a bool's, into a number: std's blanket TryInto of a lossless From, whose error is Infallible)
+            "try_into" if recv_ty == Some(Ty::Bool) => match (self.prog.struct_index.get("Result").copied(), self.prog.struct_index.get("Infallible").copied()) {
+                (Some(rb), Some(eb)) => {
+                    let t = self.var();
+                    let e = self.known(Ty::Struct(eb));
+                    self.adt(rb, vec![t, e])
+                }
+                _ => self.var(),
+            },
             "try_into" => match (self.prog.struct_index.get("Result").copied(), self.prog.struct_index.get("TryFromIntError").copied()) {
                 (Some(rb), Some(eb)) => {
                     let t = self.var();

@@ -3818,7 +3818,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let btree_map = sc.has("btree_map");
     if btree_map {
         need.extend(["BTreeMap", "BtIter", "BtIterMut", "BtIntoIter"]);
-        if need.contains("Keys") || need.contains("Values") {
+        // (the type's name as written, `btree_map::Keys<K, V>`, which is not one of the prelude's own names)
+        if need.contains("Keys") || need.contains("Values") || sc.has("Keys") || sc.has("Values") {
             need.extend(["__BtProjection", "Iterator", "next"]);
         }
     }
@@ -5352,6 +5353,25 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if (need.contains("BufReader") || need.contains("Cursor")) && need.contains("BufRead") {
         need.extend(["fill_buf", "consume"]);
     }
+    // (std's FromIterator / Extend of a tuple of collections and of `()`, `let (a, b): (Vec<_>, Vec<_>) = it.collect()`:
+    // only for a program that writes a tuple of collections, or the traits' names)
+    // (a tuple type of them written as a let's or a fn's type or a turbofish's, `: (Vec<`, `-> (String,`, `::<(Vec<` (not `Vec<(String, usize)>`);
+    // or a tuple of new ones to extend, `= (Vec::new(), ..)`: not every `(String::from(..))` or `(Vec::new)` call)
+    if (need.contains("collect") || need.contains("extend") || need.contains("FromIterator") || need.contains("Extend"))
+        && (sc.has("FromIterator") || sc.has("Extend") || sc.has(": () =") || {
+            const OF: [&str; 10] = ["Vec", "String", "HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque", "LinkedList", "BinaryHeap", "Cow"];
+            OF.iter().any(|c| {
+                [": (", "-> (", "::<("].iter().any(|at| sc.has(&format!("{at}{c}")))
+                    || need.contains("extend") && sc.has(&format!("= ({c}::"))
+            })
+        })
+    {
+        need.extend(["__tuple_collect", "Extend"]);
+    }
+    // (std's `bool: TryFrom<integer>`, `bool::try_from(1u8)`: a program that converts and names bool)
+    if (need.contains("try_from") || need.contains("try_into") || need.contains("TryFrom")) && sc.has("bool") {
+        need.extend(["__bool_try_from", "TryFromIntError"]);
+    }
     // (and Read's `take` of a reader itself, `file.take(5)`: a program that names Read and takes)
     if need.contains("Read") && need.contains("take") {
         need.extend(["__IoTake", "__exr_read_take", "read"]);
@@ -5749,6 +5769,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if need.contains("reduce") {
         need.insert("fold");
+    }
+    // (the tuples' Extend impls (`__tuple_collect`) with the trait's declaration)
+    if need.contains("__tuple_collect") && !op_impls.contains(&"Extend") {
+        op_impls.push("Extend");
     }
     if need.contains("__CowOsStr") || need.contains("__BoxPath") {
         op_impls.push("AsRef");

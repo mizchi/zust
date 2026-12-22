@@ -10560,7 +10560,7 @@ impl Cx<'_> {
             } else {
                 Expr::Paren(Box::new(Expr::Cast(Box::new(Expr::Paren(Box::new(x.clone()))), ty_named(&self.prog.tn(from)))))
             };
-            let cast = self.keep_expr(Expr::Cast(Box::new(inner), ty_named(&self.prog.tn(target))));
+            let cast = self.keep_expr(super::p2_call::from_cast(inner, Some(from), target, &self.prog.tn(target)));
             return self.expr(cast, Some(target));
         }
         // The standard reflexive conversion is available even when the type has
@@ -10731,7 +10731,11 @@ impl Cx<'_> {
                 }
             } else if crate::program::prim_from(source, target) {
                 if let Some(result) = self.result_of(target, "Infallible") {
-                    let cast = Expr::Cast(Box::new(arg.clone()), Box::new(written_target.clone()));
+                    let cast = if source == Ty::Bool && target.is_float() {
+                        super::p2_call::from_cast(arg.clone(), Some(source), target, &self.prog.tn(target))
+                    } else {
+                        Expr::Cast(Box::new(arg.clone()), Box::new(written_target.clone()))
+                    };
                     let call = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![cast]));
                     return self.expr(call, Some(result));
                 }
@@ -10816,7 +10820,7 @@ impl Cx<'_> {
                                 if !crate::program::prim_from(a, t) {
                                     return err(SP, format!("the trait `From<{}>` is not implemented for `{}` (E0277)", self.prog.tn(a), self.prog.tn(t)));
                                 }
-                                let cast = self.keep_expr(Expr::Cast(Box::new(x.clone()), ty_named(&self.prog.tn(t))));
+                                let cast = self.keep_expr(super::p2_call::from_cast(x.clone(), Some(a), t, &self.prog.tn(t)));
                                 return self.expr(cast, expected);
                             } else if self.no_trait_method(&n) {
                                 Some(format!("{}::from", self.prog.tn(t)))
@@ -10990,13 +10994,23 @@ impl Cx<'_> {
                     self.trait_candidate(&format!("{}::try_from", self.prog.tn(t)), "TryFrom").is_some()
                         && !self.peek(x).is_some_and(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char))
                 };
+                // (`f64::try_from(3u8)` / `f32::try_from(true)`: std's blanket TryFrom of a lossless From, never an error)
+                let float = t.or_else(|| if n == 2 { Ty::prim(&p.segs[0].name) } else { None });
+                if let Some(t) = float.filter(|&t| t.is_float() && !own(t))
+                    && let Some(source) = self.peek(x).filter(|&source| source != t && crate::program::prim_from(source, t))
+                    && let Some(rt) = self.result_of(t, "Infallible")
+                {
+                    let cast = super::p2_call::from_cast(x.clone(), Some(source), t, &self.prog.tn(t));
+                    let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![cast]));
+                    return self.expr(ok, Some(rt));
+                }
                 if let Some(t) = t.filter(|&t| t.is_int() && !own(t)) {
-                    if n == 2 && (p.segs[0].name == "Self" || instance_param)
-                        && self.peek(x).is_some_and(|source| crate::program::prim_from(source, t))
+                    // (and `i64::try_from(true)`, of a bool, which has no `try_into` of its own)
+                    if (n == 2 && (p.segs[0].name == "Self" || instance_param) || self.peek(x) == Some(Ty::Bool))
+                        && let Some(source) = self.peek(x).filter(|&source| crate::program::prim_from(source, t))
                         && let Some(rt) = self.result_of(t, "Infallible")
                     {
-                        let target = crate::parse::Ty::Path(None, path_of(&self.prog.tn(t)));
-                        let cast = Expr::Cast(Box::new(x.clone()), Box::new(target));
+                        let cast = super::p2_call::from_cast(x.clone(), Some(source), t, &self.prog.tn(t));
                         let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![cast]));
                         return self.expr(ok, Some(rt));
                     }

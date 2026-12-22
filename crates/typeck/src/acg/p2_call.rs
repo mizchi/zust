@@ -101,6 +101,13 @@ pub(crate) fn ty_named(n: &str) -> Box<crate::parse::Ty> {
     Box::new(crate::parse::Ty::Path(None, path_of(n)))
 }
 
+/// `x as T` for std's lossless `T::from(x)`: a bool to a float through u8 (`(x as u8) as f64`), which `as` alone
+/// does not convert
+pub(crate) fn from_cast(x: Expr, source: Option<Ty>, target: Ty, tn: &str) -> Expr {
+    let x = if source == Some(Ty::Bool) && target.is_float() { paren(Expr::Cast(Box::new(paren(x)), ty_named("u8"))) } else { x };
+    Expr::Cast(Box::new(x), ty_named(tn))
+}
+
 /// 名前とリテラルなどだけからなる式のソースのテキスト (`vec![..]` のトークン列を作るのに使う)
 /// 式の列を `, ` でつないだテキスト (どれかが書けなければ None)
 fn simple_texts(xs: &[Expr]) -> Option<String> {
@@ -4905,7 +4912,7 @@ impl Cx<'_> {
                             fp.segs.push(crate::parse::Seg { name: "from".into(), args: vec![], fn_args: None, text: "from".into() });
                             Expr::Call(Box::new(Expr::Path(None, fp)), vec![recv.clone()])
                         } else {
-                            Expr::Cast(Box::new(paren(recv.clone())), ty_named(&tn))
+                            from_cast(paren(recv.clone()), rt, t, &tn)
                         };
                         return self.expr(&e, Some(t));
                     }
@@ -4951,6 +4958,16 @@ impl Cx<'_> {
                         self.try_into_hint = None;
                     }
                     let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![recv.clone()]));
+                    return self.expr(ok, Some(result));
+                }
+                // (a bool into a number, a number into a float: std's blanket TryInto of a lossless From, never an error)
+                if let Some(d) = destination
+                    && (source == Ty::Bool && d.is_int() || d.is_float())
+                    && crate::program::prim_from(source, d)
+                    && let Some(result) = self.result_of(d, "Infallible")
+                {
+                    let cast = from_cast(paren(recv.clone()), Some(source), d, &self.prog.tn(d));
+                    let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![cast]));
                     return self.expr(ok, Some(result));
                 }
                 if let Some(destination) = destination
@@ -19597,8 +19614,8 @@ impl Cx<'_> {
             let bounds = self.prog.sigs.get(self.root as usize).and_then(|s| s.generics.iter().find(|g| g.0 == ty));
             let other_from = bounds.map(|g| &g.1).is_some_and(|bs| !bs.is_empty() && !bs.iter().any(|b| self.prog.bound_implies(b, &["From"], false, 0)));
             if let Some(&(_, t)) = self.env.params.iter().rev().find(|(n, _)| n == ty).filter(|_| !other_from) {
-                if (t.is_int() || t.is_float()) && self.peek(&cargs[0]).is_some_and(|a| crate::program::prim_from(a, t)) {
-                    return Some(paren(Expr::Cast(Box::new(paren(cargs[0].clone())), ty_named(&self.prog.tn(t)))));
+                if (t.is_int() || t.is_float()) && let Some(a) = self.peek(&cargs[0]).filter(|&a| crate::program::prim_from(a, t)) {
+                    return Some(paren(from_cast(paren(cargs[0].clone()), Some(a), t, &self.prog.tn(t))));
                 }
             }
         }
@@ -19630,7 +19647,7 @@ impl Cx<'_> {
         };
         if ms == "from" && cargs.len() == 1 && if self_prim { num_arg() } else { self.prog.fn_by_p(&pp, self.self_sid).is_none() || num_arg() || self.prog.prim_from_is_std(ty) } {
             let a0 = &cargs[0];
-            return Some(paren(Expr::Cast(Box::new(paren(a0.clone())), ty_named(&self.prog.tn(t)))));
+            return Some(paren(from_cast(paren(a0.clone()), self.peek(a0), t, &self.prog.tn(t))));
         }
         if self_prim && ms == "from" {
             return None;

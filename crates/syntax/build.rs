@@ -366,6 +366,12 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "NonZero", "i128"] => Some("NonZeroI128"),
         ["impl", "NonZero", "isize"] => Some("NonZeroIsize"),
         ["impl", "Write" | "Debug", "for", "Sink"] => Some("Sink"),
+        // (the FromIterator / Extend of `()` and of the tuples, whose parameters are __TA and on: only for a program
+        // that may collect into one)
+        ["impl", "__FromIter", "for"] => Some("__tuple_collect"),
+        // (std's `bool: TryFrom<integer>`: only for a program that names bool)
+        ["impl", "TryFrom", _, "for", "bool"] => Some("__bool_try_from"),
+        w @ ["impl", "__TA", ..] => w.contains(&"__FromIter").then_some("__tuple_collect").or(w.contains(&"Extend").then_some("__tuple_collect")),
         // (std's AsRef of the iterators over a slice and a Vec, a String's Drain, the C strings and a path's
         // components: only for a program that names AsRef, not for every one that calls `as_ref()` on something else)
         w @ ["impl", ..]

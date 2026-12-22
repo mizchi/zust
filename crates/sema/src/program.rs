@@ -10026,6 +10026,29 @@ impl Program {
                 return true;
             }
         }
+        // (std's FromIterator / Extend of `()`, from units, and of a tuple of collections from tuples of their items,
+        // each a Default that extends by its item: `(Vec<A>, String): FromIterator<(A, char)>`)
+        if (matches!(t, Ty::Unit) || matches!(t, Ty::Struct(s) if self.is_tuple(s)))
+            && let Some((n, x)) = ["FromIterator", "Extend"].into_iter().find_map(|n| {
+                tr.strip_prefix(n).map(str::trim).and_then(|r| r.strip_prefix('<')).and_then(|r| r.strip_suffix('>')).map(|x| (n, x))
+            })
+            && let Some((_, inputs)) = crate::ast_summary::bound_args(&format!("{n}<{x}>"))
+            && let [input] = inputs.as_slice()
+            && let Ok(item) = self.resolve(input)
+        {
+            match (t, item) {
+                (Ty::Unit, Ty::Unit) => return true,
+                (Ty::Struct(s), Ty::Struct(i)) if self.is_tuple(s) && self.is_tuple(i) => {
+                    let (es, is) = (&self.structs[s as usize].args, &self.structs[i as usize].args);
+                    if es.len() == is.len()
+                        && es.iter().zip(is).all(|(&e, &a)| self.implements(e, "Default") && self.implements(e, &format!("Extend<{}>", self.tn(a))))
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
         // The targets of collect (built-in): String / Vec / HashMap and so on
         if tr.starts_with("FromIterator") {
             if let Ty::Struct(sid) = t {
@@ -29610,7 +29633,7 @@ pub fn prim_from(a: Ty, b: Ty) -> bool {
         return true;
     }
     match a {
-        Bool => b.is_int(),
+        Bool => b.is_int() || b.is_float(),
         Char => matches!(b, U32 | U64 | U128),
         U8 => matches!(b, U16 | U32 | U64 | U128 | Usize | I16 | I32 | I64 | I128 | Isize | F32 | F64 | Char),
         U16 => matches!(b, U32 | U64 | U128 | Usize | I32 | I64 | I128 | F32 | F64),

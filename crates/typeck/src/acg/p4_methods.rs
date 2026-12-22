@@ -2847,6 +2847,29 @@ impl Cx<'_> {
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(no);
                 self.store_tag(out, rs, errv);
+                // (std's TryFromIntError holds its IntErrorKind: NegOverflow below the range, else PosOverflow)
+                let kind = vs[errv].fields.first().and_then(|&(_, et, eoff)| match et {
+                    Ty::Struct(es) => match self.prog.structs[es as usize].fields.first() {
+                        Some(&(_, Ty::Struct(ks), koff)) => {
+                            let kv = &self.prog.structs[ks as usize].variants;
+                            let at = |n: &str| kv.iter().position(|v| v.name == n);
+                            Some((ks, eoff + koff, at("PosOverflow")?, at("NegOverflow")?))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                if let Some((ks, koff, pos, neg)) = kind {
+                    let at = self.b.ins().iadd_imm(out, koff as i64);
+                    let above = self.b.create_block();
+                    let below = self.b.create_block();
+                    self.b.ins().brif(lo_ok, above, &[], below, &[]);
+                    self.b.switch_to_block(above);
+                    self.store_tag(at, ks, pos);
+                    self.b.ins().jump(done, &[]);
+                    self.b.switch_to_block(below);
+                    self.store_tag(at, ks, neg);
+                }
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(done);
                 (Some(out), Ty::Struct(rs))

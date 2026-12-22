@@ -4939,6 +4939,574 @@ impl __FromIter for __CowStr {
         __CowStr::Owned(text)
     }
 }
+// (std's FromIterator and Extend of `()`, which take the units, and of a tuple of collections, `let (a, b): (Vec<_>,
+// String) = pairs.collect()`, each one of its items (std's Default + Extend, here each one's __FromIter / extend of
+// them all). The impls' parameters are named __TA and on: only for a program that may collect into a tuple
+// (prelude's select_with)
+impl __FromIter for () {
+    fn __from_iter<I: Iterator>(it: I) -> () {
+        let mut it = it;
+        while let Some(_) = it.next() {}
+    }
+}
+impl<__TA: __FromIter> __FromIter for (__TA,) {
+    fn __from_iter<I: Iterator>(it: I) -> (__TA,) {
+        let mut it = it;
+        let mut v0 = Vec::new();
+        while let Some((x0,)) = it.next() {
+            v0.push(x0);
+        }
+        (<__TA as __FromIter>::__from_iter(v0.into_iter()),)
+    }
+}
+impl<__TA> Extend for (__TA,) {
+    fn extend<I>(&mut self, iter: I) {
+        let mut v0 = Vec::new();
+        for (x0,) in iter {
+            v0.push(x0);
+        }
+        self.0.extend(v0.into_iter());
+    }
+}
+impl<__TA: __FromIter, __TB: __FromIter> __FromIter for (__TA, __TB) {
+    fn __from_iter<I: Iterator>(it: I) -> (__TA, __TB) {
+        let mut it = it;
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        while let Some((x0, x1)) = it.next() {
+            v0.push(x0);
+            v1.push(x1);
+        }
+        (<__TA as __FromIter>::__from_iter(v0.into_iter()), <__TB as __FromIter>::__from_iter(v1.into_iter()))
+    }
+}
+impl<__TA, __TB> Extend for (__TA, __TB) {
+    fn extend<I>(&mut self, iter: I) {
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        for (x0, x1) in iter {
+            v0.push(x0);
+            v1.push(x1);
+        }
+        self.0.extend(v0.into_iter());
+        self.1.extend(v1.into_iter());
+    }
+}
+impl<__TA: __FromIter, __TB: __FromIter, __TC: __FromIter> __FromIter for (__TA, __TB, __TC) {
+    fn __from_iter<I: Iterator>(it: I) -> (__TA, __TB, __TC) {
+        let mut it = it;
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        while let Some((x0, x1, x2)) = it.next() {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+        }
+        (<__TA as __FromIter>::__from_iter(v0.into_iter()), <__TB as __FromIter>::__from_iter(v1.into_iter()), <__TC as __FromIter>::__from_iter(v2.into_iter()))
+    }
+}
+impl<__TA, __TB, __TC> Extend for (__TA, __TB, __TC) {
+    fn extend<I>(&mut self, iter: I) {
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        for (x0, x1, x2) in iter {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+        }
+        self.0.extend(v0.into_iter());
+        self.1.extend(v1.into_iter());
+        self.2.extend(v2.into_iter());
+    }
+}
+impl<__TA: __FromIter, __TB: __FromIter, __TC: __FromIter, __TD: __FromIter> __FromIter for (__TA, __TB, __TC, __TD) {
+    fn __from_iter<I: Iterator>(it: I) -> (__TA, __TB, __TC, __TD) {
+        let mut it = it;
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        let mut v3 = Vec::new();
+        while let Some((x0, x1, x2, x3)) = it.next() {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+            v3.push(x3);
+        }
+        (<__TA as __FromIter>::__from_iter(v0.into_iter()), <__TB as __FromIter>::__from_iter(v1.into_iter()), <__TC as __FromIter>::__from_iter(v2.into_iter()), <__TD as __FromIter>::__from_iter(v3.into_iter()))
+    }
+}
+impl<__TA, __TB, __TC, __TD> Extend for (__TA, __TB, __TC, __TD) {
+    fn extend<I>(&mut self, iter: I) {
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        let mut v3 = Vec::new();
+        for (x0, x1, x2, x3) in iter {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+            v3.push(x3);
+        }
+        self.0.extend(v0.into_iter());
+        self.1.extend(v1.into_iter());
+        self.2.extend(v2.into_iter());
+        self.3.extend(v3.into_iter());
+    }
+}
+impl<__TA: __FromIter, __TB: __FromIter, __TC: __FromIter, __TD: __FromIter, __TE: __FromIter> __FromIter for (__TA, __TB, __TC, __TD, __TE) {
+    fn __from_iter<I: Iterator>(it: I) -> (__TA, __TB, __TC, __TD, __TE) {
+        let mut it = it;
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        let mut v3 = Vec::new();
+        let mut v4 = Vec::new();
+        while let Some((x0, x1, x2, x3, x4)) = it.next() {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+            v3.push(x3);
+            v4.push(x4);
+        }
+        (<__TA as __FromIter>::__from_iter(v0.into_iter()), <__TB as __FromIter>::__from_iter(v1.into_iter()), <__TC as __FromIter>::__from_iter(v2.into_iter()), <__TD as __FromIter>::__from_iter(v3.into_iter()), <__TE as __FromIter>::__from_iter(v4.into_iter()))
+    }
+}
+impl<__TA, __TB, __TC, __TD, __TE> Extend for (__TA, __TB, __TC, __TD, __TE) {
+    fn extend<I>(&mut self, iter: I) {
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        let mut v3 = Vec::new();
+        let mut v4 = Vec::new();
+        for (x0, x1, x2, x3, x4) in iter {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+            v3.push(x3);
+            v4.push(x4);
+        }
+        self.0.extend(v0.into_iter());
+        self.1.extend(v1.into_iter());
+        self.2.extend(v2.into_iter());
+        self.3.extend(v3.into_iter());
+        self.4.extend(v4.into_iter());
+    }
+}
+impl<__TA: __FromIter, __TB: __FromIter, __TC: __FromIter, __TD: __FromIter, __TE: __FromIter, __TF: __FromIter> __FromIter for (__TA, __TB, __TC, __TD, __TE, __TF) {
+    fn __from_iter<I: Iterator>(it: I) -> (__TA, __TB, __TC, __TD, __TE, __TF) {
+        let mut it = it;
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        let mut v3 = Vec::new();
+        let mut v4 = Vec::new();
+        let mut v5 = Vec::new();
+        while let Some((x0, x1, x2, x3, x4, x5)) = it.next() {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+            v3.push(x3);
+            v4.push(x4);
+            v5.push(x5);
+        }
+        (<__TA as __FromIter>::__from_iter(v0.into_iter()), <__TB as __FromIter>::__from_iter(v1.into_iter()), <__TC as __FromIter>::__from_iter(v2.into_iter()), <__TD as __FromIter>::__from_iter(v3.into_iter()), <__TE as __FromIter>::__from_iter(v4.into_iter()), <__TF as __FromIter>::__from_iter(v5.into_iter()))
+    }
+}
+impl<__TA, __TB, __TC, __TD, __TE, __TF> Extend for (__TA, __TB, __TC, __TD, __TE, __TF) {
+    fn extend<I>(&mut self, iter: I) {
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        let mut v3 = Vec::new();
+        let mut v4 = Vec::new();
+        let mut v5 = Vec::new();
+        for (x0, x1, x2, x3, x4, x5) in iter {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+            v3.push(x3);
+            v4.push(x4);
+            v5.push(x5);
+        }
+        self.0.extend(v0.into_iter());
+        self.1.extend(v1.into_iter());
+        self.2.extend(v2.into_iter());
+        self.3.extend(v3.into_iter());
+        self.4.extend(v4.into_iter());
+        self.5.extend(v5.into_iter());
+    }
+}
+impl<__TA: __FromIter, __TB: __FromIter, __TC: __FromIter, __TD: __FromIter, __TE: __FromIter, __TF: __FromIter, __TG: __FromIter> __FromIter for (__TA, __TB, __TC, __TD, __TE, __TF, __TG) {
+    fn __from_iter<I: Iterator>(it: I) -> (__TA, __TB, __TC, __TD, __TE, __TF, __TG) {
+        let mut it = it;
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        let mut v3 = Vec::new();
+        let mut v4 = Vec::new();
+        let mut v5 = Vec::new();
+        let mut v6 = Vec::new();
+        while let Some((x0, x1, x2, x3, x4, x5, x6)) = it.next() {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+            v3.push(x3);
+            v4.push(x4);
+            v5.push(x5);
+            v6.push(x6);
+        }
+        (<__TA as __FromIter>::__from_iter(v0.into_iter()), <__TB as __FromIter>::__from_iter(v1.into_iter()), <__TC as __FromIter>::__from_iter(v2.into_iter()), <__TD as __FromIter>::__from_iter(v3.into_iter()), <__TE as __FromIter>::__from_iter(v4.into_iter()), <__TF as __FromIter>::__from_iter(v5.into_iter()), <__TG as __FromIter>::__from_iter(v6.into_iter()))
+    }
+}
+impl<__TA, __TB, __TC, __TD, __TE, __TF, __TG> Extend for (__TA, __TB, __TC, __TD, __TE, __TF, __TG) {
+    fn extend<I>(&mut self, iter: I) {
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        let mut v3 = Vec::new();
+        let mut v4 = Vec::new();
+        let mut v5 = Vec::new();
+        let mut v6 = Vec::new();
+        for (x0, x1, x2, x3, x4, x5, x6) in iter {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+            v3.push(x3);
+            v4.push(x4);
+            v5.push(x5);
+            v6.push(x6);
+        }
+        self.0.extend(v0.into_iter());
+        self.1.extend(v1.into_iter());
+        self.2.extend(v2.into_iter());
+        self.3.extend(v3.into_iter());
+        self.4.extend(v4.into_iter());
+        self.5.extend(v5.into_iter());
+        self.6.extend(v6.into_iter());
+    }
+}
+impl<__TA: __FromIter, __TB: __FromIter, __TC: __FromIter, __TD: __FromIter, __TE: __FromIter, __TF: __FromIter, __TG: __FromIter, __TH: __FromIter> __FromIter for (__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH) {
+    fn __from_iter<I: Iterator>(it: I) -> (__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH) {
+        let mut it = it;
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        let mut v3 = Vec::new();
+        let mut v4 = Vec::new();
+        let mut v5 = Vec::new();
+        let mut v6 = Vec::new();
+        let mut v7 = Vec::new();
+        while let Some((x0, x1, x2, x3, x4, x5, x6, x7)) = it.next() {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+            v3.push(x3);
+            v4.push(x4);
+            v5.push(x5);
+            v6.push(x6);
+            v7.push(x7);
+        }
+        (<__TA as __FromIter>::__from_iter(v0.into_iter()), <__TB as __FromIter>::__from_iter(v1.into_iter()), <__TC as __FromIter>::__from_iter(v2.into_iter()), <__TD as __FromIter>::__from_iter(v3.into_iter()), <__TE as __FromIter>::__from_iter(v4.into_iter()), <__TF as __FromIter>::__from_iter(v5.into_iter()), <__TG as __FromIter>::__from_iter(v6.into_iter()), <__TH as __FromIter>::__from_iter(v7.into_iter()))
+    }
+}
+impl<__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH> Extend for (__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH) {
+    fn extend<I>(&mut self, iter: I) {
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        let mut v3 = Vec::new();
+        let mut v4 = Vec::new();
+        let mut v5 = Vec::new();
+        let mut v6 = Vec::new();
+        let mut v7 = Vec::new();
+        for (x0, x1, x2, x3, x4, x5, x6, x7) in iter {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+            v3.push(x3);
+            v4.push(x4);
+            v5.push(x5);
+            v6.push(x6);
+            v7.push(x7);
+        }
+        self.0.extend(v0.into_iter());
+        self.1.extend(v1.into_iter());
+        self.2.extend(v2.into_iter());
+        self.3.extend(v3.into_iter());
+        self.4.extend(v4.into_iter());
+        self.5.extend(v5.into_iter());
+        self.6.extend(v6.into_iter());
+        self.7.extend(v7.into_iter());
+    }
+}
+impl<__TA: __FromIter, __TB: __FromIter, __TC: __FromIter, __TD: __FromIter, __TE: __FromIter, __TF: __FromIter, __TG: __FromIter, __TH: __FromIter, __TI: __FromIter> __FromIter for (__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH, __TI) {
+    fn __from_iter<I: Iterator>(it: I) -> (__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH, __TI) {
+        let mut it = it;
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        let mut v3 = Vec::new();
+        let mut v4 = Vec::new();
+        let mut v5 = Vec::new();
+        let mut v6 = Vec::new();
+        let mut v7 = Vec::new();
+        let mut v8 = Vec::new();
+        while let Some((x0, x1, x2, x3, x4, x5, x6, x7, x8)) = it.next() {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+            v3.push(x3);
+            v4.push(x4);
+            v5.push(x5);
+            v6.push(x6);
+            v7.push(x7);
+            v8.push(x8);
+        }
+        (<__TA as __FromIter>::__from_iter(v0.into_iter()), <__TB as __FromIter>::__from_iter(v1.into_iter()), <__TC as __FromIter>::__from_iter(v2.into_iter()), <__TD as __FromIter>::__from_iter(v3.into_iter()), <__TE as __FromIter>::__from_iter(v4.into_iter()), <__TF as __FromIter>::__from_iter(v5.into_iter()), <__TG as __FromIter>::__from_iter(v6.into_iter()), <__TH as __FromIter>::__from_iter(v7.into_iter()), <__TI as __FromIter>::__from_iter(v8.into_iter()))
+    }
+}
+impl<__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH, __TI> Extend for (__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH, __TI) {
+    fn extend<I>(&mut self, iter: I) {
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        let mut v3 = Vec::new();
+        let mut v4 = Vec::new();
+        let mut v5 = Vec::new();
+        let mut v6 = Vec::new();
+        let mut v7 = Vec::new();
+        let mut v8 = Vec::new();
+        for (x0, x1, x2, x3, x4, x5, x6, x7, x8) in iter {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+            v3.push(x3);
+            v4.push(x4);
+            v5.push(x5);
+            v6.push(x6);
+            v7.push(x7);
+            v8.push(x8);
+        }
+        self.0.extend(v0.into_iter());
+        self.1.extend(v1.into_iter());
+        self.2.extend(v2.into_iter());
+        self.3.extend(v3.into_iter());
+        self.4.extend(v4.into_iter());
+        self.5.extend(v5.into_iter());
+        self.6.extend(v6.into_iter());
+        self.7.extend(v7.into_iter());
+        self.8.extend(v8.into_iter());
+    }
+}
+impl<__TA: __FromIter, __TB: __FromIter, __TC: __FromIter, __TD: __FromIter, __TE: __FromIter, __TF: __FromIter, __TG: __FromIter, __TH: __FromIter, __TI: __FromIter, __TJ: __FromIter> __FromIter for (__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH, __TI, __TJ) {
+    fn __from_iter<I: Iterator>(it: I) -> (__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH, __TI, __TJ) {
+        let mut it = it;
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        let mut v3 = Vec::new();
+        let mut v4 = Vec::new();
+        let mut v5 = Vec::new();
+        let mut v6 = Vec::new();
+        let mut v7 = Vec::new();
+        let mut v8 = Vec::new();
+        let mut v9 = Vec::new();
+        while let Some((x0, x1, x2, x3, x4, x5, x6, x7, x8, x9)) = it.next() {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+            v3.push(x3);
+            v4.push(x4);
+            v5.push(x5);
+            v6.push(x6);
+            v7.push(x7);
+            v8.push(x8);
+            v9.push(x9);
+        }
+        (<__TA as __FromIter>::__from_iter(v0.into_iter()), <__TB as __FromIter>::__from_iter(v1.into_iter()), <__TC as __FromIter>::__from_iter(v2.into_iter()), <__TD as __FromIter>::__from_iter(v3.into_iter()), <__TE as __FromIter>::__from_iter(v4.into_iter()), <__TF as __FromIter>::__from_iter(v5.into_iter()), <__TG as __FromIter>::__from_iter(v6.into_iter()), <__TH as __FromIter>::__from_iter(v7.into_iter()), <__TI as __FromIter>::__from_iter(v8.into_iter()), <__TJ as __FromIter>::__from_iter(v9.into_iter()))
+    }
+}
+impl<__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH, __TI, __TJ> Extend for (__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH, __TI, __TJ) {
+    fn extend<I>(&mut self, iter: I) {
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        let mut v3 = Vec::new();
+        let mut v4 = Vec::new();
+        let mut v5 = Vec::new();
+        let mut v6 = Vec::new();
+        let mut v7 = Vec::new();
+        let mut v8 = Vec::new();
+        let mut v9 = Vec::new();
+        for (x0, x1, x2, x3, x4, x5, x6, x7, x8, x9) in iter {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+            v3.push(x3);
+            v4.push(x4);
+            v5.push(x5);
+            v6.push(x6);
+            v7.push(x7);
+            v8.push(x8);
+            v9.push(x9);
+        }
+        self.0.extend(v0.into_iter());
+        self.1.extend(v1.into_iter());
+        self.2.extend(v2.into_iter());
+        self.3.extend(v3.into_iter());
+        self.4.extend(v4.into_iter());
+        self.5.extend(v5.into_iter());
+        self.6.extend(v6.into_iter());
+        self.7.extend(v7.into_iter());
+        self.8.extend(v8.into_iter());
+        self.9.extend(v9.into_iter());
+    }
+}
+impl<__TA: __FromIter, __TB: __FromIter, __TC: __FromIter, __TD: __FromIter, __TE: __FromIter, __TF: __FromIter, __TG: __FromIter, __TH: __FromIter, __TI: __FromIter, __TJ: __FromIter, __TK: __FromIter> __FromIter for (__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH, __TI, __TJ, __TK) {
+    fn __from_iter<I: Iterator>(it: I) -> (__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH, __TI, __TJ, __TK) {
+        let mut it = it;
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        let mut v3 = Vec::new();
+        let mut v4 = Vec::new();
+        let mut v5 = Vec::new();
+        let mut v6 = Vec::new();
+        let mut v7 = Vec::new();
+        let mut v8 = Vec::new();
+        let mut v9 = Vec::new();
+        let mut v10 = Vec::new();
+        while let Some((x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10)) = it.next() {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+            v3.push(x3);
+            v4.push(x4);
+            v5.push(x5);
+            v6.push(x6);
+            v7.push(x7);
+            v8.push(x8);
+            v9.push(x9);
+            v10.push(x10);
+        }
+        (<__TA as __FromIter>::__from_iter(v0.into_iter()), <__TB as __FromIter>::__from_iter(v1.into_iter()), <__TC as __FromIter>::__from_iter(v2.into_iter()), <__TD as __FromIter>::__from_iter(v3.into_iter()), <__TE as __FromIter>::__from_iter(v4.into_iter()), <__TF as __FromIter>::__from_iter(v5.into_iter()), <__TG as __FromIter>::__from_iter(v6.into_iter()), <__TH as __FromIter>::__from_iter(v7.into_iter()), <__TI as __FromIter>::__from_iter(v8.into_iter()), <__TJ as __FromIter>::__from_iter(v9.into_iter()), <__TK as __FromIter>::__from_iter(v10.into_iter()))
+    }
+}
+impl<__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH, __TI, __TJ, __TK> Extend for (__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH, __TI, __TJ, __TK) {
+    fn extend<I>(&mut self, iter: I) {
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        let mut v3 = Vec::new();
+        let mut v4 = Vec::new();
+        let mut v5 = Vec::new();
+        let mut v6 = Vec::new();
+        let mut v7 = Vec::new();
+        let mut v8 = Vec::new();
+        let mut v9 = Vec::new();
+        let mut v10 = Vec::new();
+        for (x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10) in iter {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+            v3.push(x3);
+            v4.push(x4);
+            v5.push(x5);
+            v6.push(x6);
+            v7.push(x7);
+            v8.push(x8);
+            v9.push(x9);
+            v10.push(x10);
+        }
+        self.0.extend(v0.into_iter());
+        self.1.extend(v1.into_iter());
+        self.2.extend(v2.into_iter());
+        self.3.extend(v3.into_iter());
+        self.4.extend(v4.into_iter());
+        self.5.extend(v5.into_iter());
+        self.6.extend(v6.into_iter());
+        self.7.extend(v7.into_iter());
+        self.8.extend(v8.into_iter());
+        self.9.extend(v9.into_iter());
+        self.10.extend(v10.into_iter());
+    }
+}
+impl<__TA: __FromIter, __TB: __FromIter, __TC: __FromIter, __TD: __FromIter, __TE: __FromIter, __TF: __FromIter, __TG: __FromIter, __TH: __FromIter, __TI: __FromIter, __TJ: __FromIter, __TK: __FromIter, __TL: __FromIter> __FromIter for (__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH, __TI, __TJ, __TK, __TL) {
+    fn __from_iter<I: Iterator>(it: I) -> (__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH, __TI, __TJ, __TK, __TL) {
+        let mut it = it;
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        let mut v3 = Vec::new();
+        let mut v4 = Vec::new();
+        let mut v5 = Vec::new();
+        let mut v6 = Vec::new();
+        let mut v7 = Vec::new();
+        let mut v8 = Vec::new();
+        let mut v9 = Vec::new();
+        let mut v10 = Vec::new();
+        let mut v11 = Vec::new();
+        while let Some((x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11)) = it.next() {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+            v3.push(x3);
+            v4.push(x4);
+            v5.push(x5);
+            v6.push(x6);
+            v7.push(x7);
+            v8.push(x8);
+            v9.push(x9);
+            v10.push(x10);
+            v11.push(x11);
+        }
+        (<__TA as __FromIter>::__from_iter(v0.into_iter()), <__TB as __FromIter>::__from_iter(v1.into_iter()), <__TC as __FromIter>::__from_iter(v2.into_iter()), <__TD as __FromIter>::__from_iter(v3.into_iter()), <__TE as __FromIter>::__from_iter(v4.into_iter()), <__TF as __FromIter>::__from_iter(v5.into_iter()), <__TG as __FromIter>::__from_iter(v6.into_iter()), <__TH as __FromIter>::__from_iter(v7.into_iter()), <__TI as __FromIter>::__from_iter(v8.into_iter()), <__TJ as __FromIter>::__from_iter(v9.into_iter()), <__TK as __FromIter>::__from_iter(v10.into_iter()), <__TL as __FromIter>::__from_iter(v11.into_iter()))
+    }
+}
+impl<__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH, __TI, __TJ, __TK, __TL> Extend for (__TA, __TB, __TC, __TD, __TE, __TF, __TG, __TH, __TI, __TJ, __TK, __TL) {
+    fn extend<I>(&mut self, iter: I) {
+        let mut v0 = Vec::new();
+        let mut v1 = Vec::new();
+        let mut v2 = Vec::new();
+        let mut v3 = Vec::new();
+        let mut v4 = Vec::new();
+        let mut v5 = Vec::new();
+        let mut v6 = Vec::new();
+        let mut v7 = Vec::new();
+        let mut v8 = Vec::new();
+        let mut v9 = Vec::new();
+        let mut v10 = Vec::new();
+        let mut v11 = Vec::new();
+        for (x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11) in iter {
+            v0.push(x0);
+            v1.push(x1);
+            v2.push(x2);
+            v3.push(x3);
+            v4.push(x4);
+            v5.push(x5);
+            v6.push(x6);
+            v7.push(x7);
+            v8.push(x8);
+            v9.push(x9);
+            v10.push(x10);
+            v11.push(x11);
+        }
+        self.0.extend(v0.into_iter());
+        self.1.extend(v1.into_iter());
+        self.2.extend(v2.into_iter());
+        self.3.extend(v3.into_iter());
+        self.4.extend(v4.into_iter());
+        self.5.extend(v5.into_iter());
+        self.6.extend(v6.into_iter());
+        self.7.extend(v7.into_iter());
+        self.8.extend(v8.into_iter());
+        self.9.extend(v9.into_iter());
+        self.10.extend(v10.into_iter());
+        self.11.extend(v11.into_iter());
+    }
+}
 
 
 pub struct Map<I, F, B> {
@@ -25032,84 +25600,84 @@ impl TryFrom<u8> for NonZero<u8> {
     type Error = TryFromIntError;
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
-        NonZero::<u8>::new(value).ok_or(TryFromIntError(()))
+        NonZero::<u8>::new(value).ok_or(TryFromIntError(IntErrorKind::Zero))
     }
 }
 impl TryFrom<u16> for NonZero<u16> {
     type Error = TryFromIntError;
 
     fn try_from(value: u16) -> Result<Self, Self::Error> {
-        NonZero::<u16>::new(value).ok_or(TryFromIntError(()))
+        NonZero::<u16>::new(value).ok_or(TryFromIntError(IntErrorKind::Zero))
     }
 }
 impl TryFrom<u32> for NonZero<u32> {
     type Error = TryFromIntError;
 
     fn try_from(value: u32) -> Result<Self, Self::Error> {
-        NonZero::<u32>::new(value).ok_or(TryFromIntError(()))
+        NonZero::<u32>::new(value).ok_or(TryFromIntError(IntErrorKind::Zero))
     }
 }
 impl TryFrom<u64> for NonZero<u64> {
     type Error = TryFromIntError;
 
     fn try_from(value: u64) -> Result<Self, Self::Error> {
-        NonZero::<u64>::new(value).ok_or(TryFromIntError(()))
+        NonZero::<u64>::new(value).ok_or(TryFromIntError(IntErrorKind::Zero))
     }
 }
 impl TryFrom<u128> for NonZero<u128> {
     type Error = TryFromIntError;
 
     fn try_from(value: u128) -> Result<Self, Self::Error> {
-        NonZero::<u128>::new(value).ok_or(TryFromIntError(()))
+        NonZero::<u128>::new(value).ok_or(TryFromIntError(IntErrorKind::Zero))
     }
 }
 impl TryFrom<usize> for NonZero<usize> {
     type Error = TryFromIntError;
 
     fn try_from(value: usize) -> Result<Self, Self::Error> {
-        NonZero::<usize>::new(value).ok_or(TryFromIntError(()))
+        NonZero::<usize>::new(value).ok_or(TryFromIntError(IntErrorKind::Zero))
     }
 }
 impl TryFrom<i8> for NonZero<i8> {
     type Error = TryFromIntError;
 
     fn try_from(value: i8) -> Result<Self, Self::Error> {
-        NonZero::<i8>::new(value).ok_or(TryFromIntError(()))
+        NonZero::<i8>::new(value).ok_or(TryFromIntError(IntErrorKind::Zero))
     }
 }
 impl TryFrom<i16> for NonZero<i16> {
     type Error = TryFromIntError;
 
     fn try_from(value: i16) -> Result<Self, Self::Error> {
-        NonZero::<i16>::new(value).ok_or(TryFromIntError(()))
+        NonZero::<i16>::new(value).ok_or(TryFromIntError(IntErrorKind::Zero))
     }
 }
 impl TryFrom<i32> for NonZero<i32> {
     type Error = TryFromIntError;
 
     fn try_from(value: i32) -> Result<Self, Self::Error> {
-        NonZero::<i32>::new(value).ok_or(TryFromIntError(()))
+        NonZero::<i32>::new(value).ok_or(TryFromIntError(IntErrorKind::Zero))
     }
 }
 impl TryFrom<i64> for NonZero<i64> {
     type Error = TryFromIntError;
 
     fn try_from(value: i64) -> Result<Self, Self::Error> {
-        NonZero::<i64>::new(value).ok_or(TryFromIntError(()))
+        NonZero::<i64>::new(value).ok_or(TryFromIntError(IntErrorKind::Zero))
     }
 }
 impl TryFrom<i128> for NonZero<i128> {
     type Error = TryFromIntError;
 
     fn try_from(value: i128) -> Result<Self, Self::Error> {
-        NonZero::<i128>::new(value).ok_or(TryFromIntError(()))
+        NonZero::<i128>::new(value).ok_or(TryFromIntError(IntErrorKind::Zero))
     }
 }
 impl TryFrom<isize> for NonZero<isize> {
     type Error = TryFromIntError;
 
     fn try_from(value: isize) -> Result<Self, Self::Error> {
-        NonZero::<isize>::new(value).ok_or(TryFromIntError(()))
+        NonZero::<isize>::new(value).ok_or(TryFromIntError(IntErrorKind::Zero))
     }
 }
 // (std's Neg of a signed NonZero and of a reference to one: the negation, which overflows as the integer's does)
@@ -30486,12 +31054,138 @@ impl FromStr for u128 {
 
 // `300u32.try_into()` などの失敗
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TryFromIntError(());
+pub struct TryFromIntError(IntErrorKind);
 
 impl Display for TryFromIntError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        __exr_fmt_str::<()>(f, "out of range integral type conversion attempted");
-        Ok(())
+        f.pad(match self.0 {
+            IntErrorKind::PosOverflow => "number too large to fit in target type",
+            IntErrorKind::NegOverflow => "number too small to fit in target type",
+            IntErrorKind::Zero => "number would be zero for non-zero type",
+            _ => "out of range integral type conversion attempted",
+        })
+    }
+}
+
+// std's `bool: TryFrom<integer>`: 0 is false, 1 true, anything else an error
+impl TryFrom<u8> for bool {
+    type Error = TryFromIntError;
+    fn try_from(v: u8) -> Result<bool, TryFromIntError> {
+        match v {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(TryFromIntError(IntErrorKind::PosOverflow)),
+        }
+    }
+}
+impl TryFrom<u16> for bool {
+    type Error = TryFromIntError;
+    fn try_from(v: u16) -> Result<bool, TryFromIntError> {
+        match v {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(TryFromIntError(IntErrorKind::PosOverflow)),
+        }
+    }
+}
+impl TryFrom<u32> for bool {
+    type Error = TryFromIntError;
+    fn try_from(v: u32) -> Result<bool, TryFromIntError> {
+        match v {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(TryFromIntError(IntErrorKind::PosOverflow)),
+        }
+    }
+}
+impl TryFrom<u64> for bool {
+    type Error = TryFromIntError;
+    fn try_from(v: u64) -> Result<bool, TryFromIntError> {
+        match v {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(TryFromIntError(IntErrorKind::PosOverflow)),
+        }
+    }
+}
+impl TryFrom<u128> for bool {
+    type Error = TryFromIntError;
+    fn try_from(v: u128) -> Result<bool, TryFromIntError> {
+        match v {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(TryFromIntError(IntErrorKind::PosOverflow)),
+        }
+    }
+}
+impl TryFrom<usize> for bool {
+    type Error = TryFromIntError;
+    fn try_from(v: usize) -> Result<bool, TryFromIntError> {
+        match v {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(TryFromIntError(IntErrorKind::PosOverflow)),
+        }
+    }
+}
+impl TryFrom<i8> for bool {
+    type Error = TryFromIntError;
+    fn try_from(v: i8) -> Result<bool, TryFromIntError> {
+        match v {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(TryFromIntError(if v < 0 { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow })),
+        }
+    }
+}
+impl TryFrom<i16> for bool {
+    type Error = TryFromIntError;
+    fn try_from(v: i16) -> Result<bool, TryFromIntError> {
+        match v {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(TryFromIntError(if v < 0 { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow })),
+        }
+    }
+}
+impl TryFrom<i32> for bool {
+    type Error = TryFromIntError;
+    fn try_from(v: i32) -> Result<bool, TryFromIntError> {
+        match v {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(TryFromIntError(if v < 0 { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow })),
+        }
+    }
+}
+impl TryFrom<i64> for bool {
+    type Error = TryFromIntError;
+    fn try_from(v: i64) -> Result<bool, TryFromIntError> {
+        match v {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(TryFromIntError(if v < 0 { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow })),
+        }
+    }
+}
+impl TryFrom<i128> for bool {
+    type Error = TryFromIntError;
+    fn try_from(v: i128) -> Result<bool, TryFromIntError> {
+        match v {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(TryFromIntError(if v < 0 { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow })),
+        }
+    }
+}
+impl TryFrom<isize> for bool {
+    type Error = TryFromIntError;
+    fn try_from(v: isize) -> Result<bool, TryFromIntError> {
+        match v {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(TryFromIntError(if v < 0 { IntErrorKind::NegOverflow } else { IntErrorKind::PosOverflow })),
+        }
     }
 }
 
