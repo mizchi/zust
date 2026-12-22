@@ -1251,6 +1251,15 @@ impl Cx<'_> {
             && let Expr::Call(f, _) = strip_paren(&e)
             && let Expr::Path(None, p) = strip_paren(f)
             && let Some(last) = p.segs.last()
+            // (the enum's constructor: `Some(..)`, `Option::Some(..)`, not `Factory::Some()`, a fn of another type)
+            && match p.segs.as_slice() {
+                [_] => !self.prog.const_fns.contains_key(&last.name),
+                [.., owner, _] => {
+                    let name = &self.prog.structs[self.prog.base_of(sid) as usize].name;
+                    name.split('<').next().and_then(|n| n.rsplit("::").next()) == Some(owner.name.as_str())
+                }
+                [] => false,
+            }
             && let Some(v) = self.prog.structs[sid as usize].variants.iter().find(|v| v.name == last.name)
             && let Some(bad) = v.fields.iter().find_map(|f| self.non_structural(f.1, 1))
         {
