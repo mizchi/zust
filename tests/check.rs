@@ -2489,6 +2489,28 @@ fn a_callback_reborrowing_through_a_shared_reference_copies_it_out() {
 }
 
 #[test]
+fn a_reference_four_structs_down_implies_its_outlives_bound() {
+    // (png's `&mut StreamWriter<'a, W>`: a `Wrapper<'a, W>` of a `ChunkWriter<'a, W>` of a `ChunkOutput<'a, W>` of a
+    // `&'a mut Writer<W>` implies W: 'a, so the method's `Wrapper<'a, W>` values are well formed)
+    let src = "pub struct Writer<W> { w: W }
+pub enum ChunkOutput<'a, W> { Borrowed(&'a mut Writer<W>) }
+pub struct ChunkWriter<'a, W> { writer: ChunkOutput<'a, W>, index: usize }
+pub enum Wrapper<'a, W> { Chunk(ChunkWriter<'a, W>), None }
+impl<'a, W> Wrapper<'a, W> {
+    fn take(&mut self) -> Wrapper<'a, W> { std::mem::replace(self, Wrapper::None) }
+}
+pub struct StreamWriter<'a, W> { writer: Wrapper<'a, W> }
+impl<'a, W> StreamWriter<'a, W> {
+    pub fn finish(&mut self) -> usize { match self.writer.take() { Wrapper::Chunk(c) => c.index, Wrapper::None => 0 } }
+    pub fn reset(&mut self, w: Wrapper<'a, W>) { let old = self.writer.take(); self.writer = w; drop(old); }
+}
+fn main() {}
+";
+    let ds = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
 fn borrowing_an_unsized_deref_target_mutably_requires_deref_mut() {
     let src = r#"
 use std::ops::Deref;

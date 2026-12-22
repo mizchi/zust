@@ -2683,7 +2683,9 @@ impl RgSt {
                 let base = prog.base_of(sid);
                 if let Some(ar) = prog.adt_regions.get(&base) {
                     let bd = &prog.structs[base as usize];
-                    if depth < 3 && !self.wf_no_fields {
+                    // (four structs down: png's `&mut StreamWriter<'a, W>`, whose `Wrapper<'a, W>` holds a
+                    // `ChunkWriter<'a, W>` that holds a `ChunkOutput<'a, W>` of a `&'a mut Writer<W>`, implies W: 'a)
+                    if depth < 4 && !self.wf_no_fields {
                         let nf = bd.fields.len() + bd.variants.iter().map(|v| v.fields.len()).sum::<usize>();
                         let fts: Vec<Ty> = prog.structs[sid as usize].fields.iter().map(|f| f.1).chain(prog.structs[sid as usize].variants.iter().flat_map(|v| v.fields.iter().map(|f| f.1))).collect();
                         for i in 0..nf {
