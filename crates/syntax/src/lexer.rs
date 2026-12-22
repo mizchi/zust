@@ -7784,11 +7784,12 @@ pub fn fmt_write_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec
 }
 
 pub fn fmt_trait_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
+    // (1 Display, 2 Debug, 4 Pointer: Program::fmt_imports_at)
     trait_import_scopes(src, tokens, |path, binding| {
         if binding == b"*" && path.last().is_some_and(|last| last == b"fmt") {
-            3
+            7
         } else if let [.., module, name] = path && module == b"fmt" {
-            match name.as_slice() { b"Display" => 1, b"Debug" => 2, _ => 0 }
+            match name.as_slice() { b"Display" => 1, b"Debug" => 2, b"Pointer" => 4, _ => 0 }
         } else {
             0
         }

@@ -1566,7 +1566,9 @@ impl Cx<'_> {
         }
         // (a value whose type in the generic body is a type parameter with a Display or Debug bound, `self.0` of
         // `W<D>` with `D: Debug`, in its instance: the bound's, whatever else the instance's type implements (#1339))
-        let bound = if self.explicit_trait.is_none() { self.generic_fmt_bound(recv) } else { None };
+        let bound = if self.explicit_trait.is_none() { self.generic_fmt_bound(recv).or_else(|| self.rc_param_fmt_bound(recv, pos)) } else { None };
+        // (each `fmt` of the type's own of a std fmt trait out of scope: not the answer below either)
+        let mut own_unscoped = false;
         if let Ty::Struct(sid) = base {
             if let Some(tr) = bound.filter(|_| self.prog.structs[sid as usize].placeholder.is_none()) {
                 let own = |s: u32| format!("{}::<{tr}>::fmt", self.prog.structs[s as usize].name);
@@ -1576,8 +1578,28 @@ impl Cx<'_> {
                 }
             }
             // (a default `fmt` of a trait the type has an impl of; a blanket impl's is judged below, by its bounds)
+            // (not one of a std fmt trait out of scope, an Rc's of `impl Pointer`. With one in scope, `use
+            // std::fmt::Pointer;`: beside Display or Debug in scope, rustc's E0034; else that one's, LowerHex's in an
+            // `impl LowerHex` of a type with a Pointer impl too. Not an `Rc<T>` of the generic body, whose T may
+            // implement less than the instance's type)
+            let own_std = if bound.is_none() && self.prog.structs[sid as usize].placeholder.is_none() && self.explicit_trait.is_none() {
+                self.own_std_fmts_in_scope(sid, pos)
+            } else {
+                None
+            };
+            own_unscoped = own_std.as_ref().is_some_and(|v| v.is_empty());
+            if let Some(scoped) = own_std.as_ref().filter(|v| !v.is_empty()) {
+                if self.rc_payload_param(recv).is_none() && self.fmt_trait_for_type(base, pos, true)?.is_some() {
+                    return err(pos, "multiple applicable items in scope (E0034)");
+                }
+                if let [tr] = scoped.as_slice() {
+                    self.explicit_trait = Some(("fmt".to_string(), tr.to_string()));
+                }
+                return Ok(None);
+            }
             if self.prog.structs[sid as usize].placeholder.is_some()
-                || bound.is_none() && (self.prog.self_method(sid, "fmt").is_some() || self.prog.impl_default_method(sid, "fmt").is_some())
+                || bound.is_none()
+                    && (self.prog.self_method(sid, "fmt").is_some() && own_std.is_none() || self.prog.impl_default_method(sid, "fmt").is_some())
             {
                 return Ok(None);
             }
@@ -1643,7 +1665,7 @@ impl Cx<'_> {
         };
         // (prim_method ends at the blanket impls' methods, whatever their bounds: not that answer)
         let is_blanket = |id: &u32| self.prog.blanket.get("fmt") == Some(id) || self.prog.blanket_all.get("fmt").is_some_and(|v| v.contains(id));
-        let prim_fmt = self.prog.prim_method(base, "fmt").filter(|id| !is_blanket(id)).is_some();
+        let prim_fmt = !own_unscoped && self.prog.prim_method(base, "fmt").filter(|id| !is_blanket(id)).is_some();
         if !named_std && bound.is_none() && (prim_fmt || blanket_fmt() || self.prog.user_traits.iter().any(user_fmt)) {
             return Ok(None);
         }
@@ -1691,7 +1713,99 @@ impl Cx<'_> {
         self.expr(call, expected).map(Some)
     }
 
-    fn fmt_imports_at(&self, pos: Sp) -> u8 {
+    /// Where each `fmt` of a struct's own (`Rc::fmt`, of the prelude's `impl Pointer for Rc<T>`; `S::fmt` of a
+    /// program's `impl fmt::LowerHex for S`: the impls of Display and Debug are `S::<Display>::fmt`) is of a std fmt
+    /// trait, those of them in scope at the call: imported, or the trait of the impl the call is in. rustc's probe does
+    /// not see the others, and `self.0.fmt(f)` of an `Rc<S>` in an `impl Display` is Display's, not the pointer's
+    /// address. None where the type has no such `fmt`, or one of another trait's or its own
+    fn own_std_fmts_in_scope(&self, sid: u32, pos: Sp) -> Option<Vec<&'static str>> {
+        const TRS: [(&str, u16); 7] = [("LowerHex", 4), ("UpperHex", 8), ("Binary", 16), ("Octal", 32), ("LowerExp", 64), ("UpperExp", 128), ("Pointer", 256)];
+        fn last(t: &str) -> &str {
+            t.split('<').next().unwrap_or(t).trim().rsplit("::").next().unwrap_or(t)
+        }
+        let key = format!("{}::fmt", self.prog.structs[self.prog.base_of(sid) as usize].name);
+        let inside = self.prog.sigs.get(self.root as usize).and_then(|s| s.impl_trait.as_deref()).map(last);
+        let imports = self.fmt_imports_at(pos);
+        let mut scoped = None;
+        for id in self.prog.index.get(&key).into_iter().copied().chain(self.prog.overloads.get(&key).into_iter().flatten().copied()) {
+            if !self.prog.sigs[id as usize].has_self {
+                continue;
+            }
+            let tr = self.prog.sigs[id as usize].impl_trait.as_deref().map(last).filter(|tr| !self.prog.user_traits.contains(*tr))?;
+            let &(n, bit) = TRS.iter().find(|&&(n, _)| n == tr)?;
+            let v = scoped.get_or_insert_with(Vec::new);
+            if (imports & bit != 0 || inside == Some(n)) && !v.contains(&n) {
+                v.push(n);
+            }
+        }
+        scoped
+    }
+
+    /// `self.0.fmt(f)` of an `Rc<T>` or `Arc<T>` whose T is a type parameter with a Display or Debug bound, in the
+    /// instance: as rustc's probe takes it, at the step of `Rc<T>` the fmt trait in scope that `Rc<T>` implements by
+    /// T's bounds, else at the step of T the bound's (`impl<T: Debug> Display for D<T>` is Debug's). None where Pointer
+    /// is in scope (each `Rc<T>` has it), or where the bounds give both
+    fn rc_param_fmt_bound(&self, recv: &Expr, pos: Sp) -> Option<&'static str> {
+        let i = self.rc_payload_param(recv)?;
+        let bounds = &self.prog.sigs.get(self.root as usize)?.generics.get(i as usize)?.1;
+        let has = |n: &str| bounds.iter().any(|b| {
+            b.split('<').next().unwrap_or(b).rsplit("::").next().map(str::trim) == Some(n) || self.prog.bound_implies(b, &[n], false, 0)
+        });
+        let (display, debug) = (has("Display"), has("Debug"));
+        let inside = self.prog.sigs.get(self.root as usize).and_then(|s| s.impl_trait.as_deref())
+            .map(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next().unwrap_or(t));
+        let imports = self.fmt_imports_at(pos);
+        if imports & 256 != 0 || inside == Some("Pointer") {
+            return None;
+        }
+        let one = |d: bool, g: bool| match (d, g) {
+            (true, false) => Some("Display"),
+            (false, true) => Some("Debug"),
+            _ => None,
+        };
+        let scoped = (display && (imports & 1 != 0 || inside == Some("Display")), debug && (imports & 2 != 0 || inside == Some("Debug")));
+        match scoped {
+            (false, false) => one(display, debug),
+            (d, g) => one(d, g),
+        }
+    }
+
+    /// The type parameter T of a receiver whose type in the generic body is `Rc<T>` or `Arc<T>` (under references)
+    fn rc_payload_param(&self, recv: &Expr) -> Option<u8> {
+        if self.env.params.is_empty() {
+            return None;
+        }
+        let mut g = match self.gen_ty(recv, 0) {
+            Some(g) => g,
+            // (a field, `self.0` of `D<T>(Rc<T>)`, which gen_ty does not give: the definition's, with the instance's
+            // arguments)
+            None => {
+                let Expr::Field(b, f, _) = strip_paren(recv) else { return None };
+                let mut t = self.gen_ty(b, 0)?;
+                while let Ty::Ref(_, i) = t {
+                    t = *i;
+                }
+                let Ty::Struct(sid) = t else { return None };
+                let sd = &self.prog.structs[sid as usize];
+                let base = &self.prog.structs[sd.base? as usize];
+                let ft = base.fields.iter().find(|x| x.0 == *f)?.1;
+                (sd.args.len() == base.generics.len()).then(|| self.prog.subst(ft, &sd.args))?
+            }
+        };
+        while let Ty::Ref(_, i) = g {
+            g = *i;
+        }
+        let (_, mut inner) = self.prog.rc_receiver(g)?;
+        while let Ty::Ref(_, i) = inner {
+            inner = *i;
+        }
+        match inner {
+            Ty::Param(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    fn fmt_imports_at(&self, pos: Sp) -> u16 {
         let (line, column) = self.origin.diagnostic_pos(pos);
         self.prog.fmt_imports_at((line, column - 1))
     }

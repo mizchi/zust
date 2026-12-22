@@ -1395,8 +1395,9 @@ pub struct Program {
     pub std_fn_imports: Vec<(String, String, String)>,
     /// the fmt traits the program's `use` declarations import (fn bodies' too; of the whole program, not each
     /// scope's): 1 Display, 2 Debug (`use std::fmt::Debug;`, `use core::fmt::{self, Display as _}`; a glob `fmt::*`
-    /// both). Which one `x.fmt(f)` calls where x's type has both (#256)
-    pub fmt_imports: u8,
+    /// both). Which one `x.fmt(f)` calls where x's type has both (#256). Then 4 LowerHex .. 128 UpperExp, and 256
+    /// Pointer: an Rc's `x.fmt(f)` is Pointer's only where Pointer is in scope
+    pub fmt_imports: u16,
     pub fmt_write_scopes: Vec<crate::lexer::UseScope>,
     pub fmt_scopes: Vec<crate::lexer::UseScope>,
     /// Standard compound assignment traits imported by the program.
@@ -3749,9 +3750,12 @@ impl Program {
             .or(Some(first))
     }
 
-    pub fn fmt_imports_at(&self, position: (u32, u32)) -> u8 {
+    /// fmt_imports at a position: Display, Debug and Pointer by the scope's imports (lexer::fmt_trait_scopes: 1, 2
+    /// and 4 there), the others the program's
+    pub fn fmt_imports_at(&self, position: (u32, u32)) -> u16 {
         self.fmt_scopes.iter().rev().find_map(|&(lo, hi, bits)| {
-            (lo <= position && position <= hi).then_some(self.fmt_imports & !3 | bits)
+            let bits = (bits & 3) as u16 | if bits & 4 != 0 { 256 } else { 0 };
+            (lo <= position && position <= hi).then_some(self.fmt_imports & !(3 | 256) | bits)
         }).unwrap_or(self.fmt_imports)
     }
 

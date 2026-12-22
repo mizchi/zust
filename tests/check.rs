@@ -14819,3 +14819,30 @@ fn method_self_bounds_refine_only_the_blanket_impl_receiver() {
     let ds = check("struct S<T:?Sized>(Box<T>); impl<T:?Sized>S<T>{fn f(x:&T)->&i32 where Self:Sized{unsafe{std::mem::transmute(x)}}} fn main(){}");
     assert!(ds.iter().any(|d| d.msg.contains("E0512")), "{ds:?}");
 }
+
+#[test]
+fn fmt_of_a_type_whose_own_fmt_is_another_fmt_traits() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    // (E0034: Pointer (or LowerHex) in scope beside Display or Debug, imported or the trait of the impl the call is in:
+    // an Rc's, an Arc's and a program's type's `fmt` of the one and the other)
+    for (source, line, col) in [
+        ("use std::fmt::{self, Display, Pointer};\nuse std::rc::Rc;\nstruct S;\nimpl fmt::Display for S { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"s\") } }\nstruct D(Rc<S>);\nimpl fmt::Debug for D {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n        self.0.fmt(f)\n    }\n}\nfn main() {}\n", 8, 16),
+        ("use std::fmt::{self, Pointer};\nuse std::sync::Arc;\nstruct S;\nimpl fmt::Display for S { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"s\") } }\nstruct D(Arc<S>);\nimpl fmt::Display for D {\n    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {\n        let r = &self.0;\n        r.fmt(f)\n    }\n}\nfn main() {}\n", 9, 11),
+        ("use std::fmt::{self, Display, LowerHex};\nstruct S;\nimpl fmt::Display for S { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"s\") } }\nimpl fmt::LowerHex for S { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"h\") } }\nfn show(s: &S, f: &mut fmt::Formatter) -> fmt::Result {\n    s.fmt(f)\n}\nfn main() {}\n", 6, 7),
+    ] {
+        let first = check(source).first().map(|d| (d.line, d.col, d.msg.clone()));
+        assert_eq!(first, Some((line, col, "multiple applicable items in scope (E0034)".to_string())), "{source}");
+    }
+    // (without them in scope, the Rc's `fmt` of `impl Pointer` and a type's of `impl LowerHex` / `impl Pointer` are not
+    // the call's: Display's or Debug's, by the bound of the Rc's T in a generic impl; a fmt trait of the type's own
+    // impl in scope beside one out of scope, that one)
+    for source in [
+        "use std::fmt;\nuse std::rc::Rc;\nstruct S;\nimpl fmt::Display for S { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"s\") } }\nstruct D(Rc<S>);\nimpl fmt::Display for D { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { self.0.fmt(f) } }\nfn main() {}\n",
+        "use std::fmt::{self, Pointer};\nuse std::rc::Rc;\nstruct S;\nfn show(r: &Rc<S>, f: &mut fmt::Formatter) -> fmt::Result { r.fmt(f) }\nfn main() {}\n",
+        "use std::fmt;\nuse std::rc::Rc;\nstruct H<T>(Rc<T>);\nimpl<T: fmt::Debug> fmt::Display for H<T> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { self.0.fmt(f) } }\nfn main() {}\n",
+        "use std::fmt::{self, Display};\nstruct S;\nimpl fmt::Display for S { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"s\") } }\nimpl fmt::LowerHex for S { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"h\") } }\nimpl fmt::Pointer for S { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"p\") } }\nfn show(s: &S, f: &mut fmt::Formatter) -> fmt::Result { s.fmt(f) }\nfn main() {}\n",
+        "use std::fmt;\nstruct S;\nimpl fmt::Display for S { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"s\") } }\nimpl fmt::LowerHex for S { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"h\") } }\nimpl fmt::Pointer for S { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"p\") } }\nstruct X(S);\nimpl fmt::LowerHex for X { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { self.0.fmt(f) } }\nfn main() {}\n",
+    ] {
+        assert!(check(source).is_empty(), "{source}: {:?}", check(source));
+    }
+}

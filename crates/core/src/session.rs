@@ -460,9 +460,9 @@ fn use_end(sb: &[u8], b: usize, stop: usize) -> usize {
 
 /// The fmt traits the items' `use` declarations import (fn bodies' too), by each declaration's use tree, its comments
 /// left out (use_tree_bits): 1 Display, 2 Debug, then 4 LowerHex, 8 UpperHex, 16 Binary, 32 Octal, 64 LowerExp, 128
-/// UpperExp; a glob of a `fmt` path all. Only a name under a `fmt` path: a trait
+/// UpperExp, 256 Pointer; a glob of a `fmt` path all. Only a name under a `fmt` path: a trait
 /// of the program's named Debug is not std's (Program::fmt_imports)
-fn fmt_imports(src: &str, decls: &[(usize, usize)]) -> u8 {
+fn fmt_imports(src: &str, decls: &[(usize, usize)]) -> u16 {
     use_imports(src, decls, "fmt", |name| match name {
         "Display" => 1,
         "Debug" => 2,
@@ -472,8 +472,9 @@ fn fmt_imports(src: &str, decls: &[(usize, usize)]) -> u8 {
         "Octal" => 32,
         "LowerExp" => 64,
         "UpperExp" => 128,
+        "Pointer" => 256,
         _ => 0,
-    }) as u8
+    })
 }
 
 /// Whether the items' `use` declarations (fn bodies' too) bring std's Borrow into scope: `use std::borrow::Borrow;`,
@@ -5185,7 +5186,7 @@ impl Session {
         let has_user_text = |needle: &[u8]| memchr::memmem::find(&src.as_bytes()[..user_end], needle).is_some();
         if has_user_text(b".fmt") {
             prog.fmt_imports = fmt_imports(&src, decls());
-            if prog.fmt_imports & 3 != 0 {
+            if prog.fmt_imports & (3 | 256) != 0 {
                 prog.fmt_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "fmt trait scopes", lexer::fmt_trait_scopes);
             }
         }
