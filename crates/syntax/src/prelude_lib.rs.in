@@ -34809,18 +34809,32 @@ impl String {
         String::__from_utf8_lossy_owned(&v)
     }
     pub fn extend_from_within<R: RangeBounds<usize>>(&mut self, src: R) {
+        // (the range checks of Vec::extend_from_within: one past usize::MAX does not wrap to 0)
+        let n = self.len();
         let start = match src.start_bound() {
             Bound::Included(&s) => s,
+            Bound::Excluded(&s) if s == usize::MAX => panic!("range start index {} out of range for slice of length {}", s, n),
             Bound::Excluded(&s) => s + 1,
             Bound::Unbounded => 0,
         };
         let end = match src.end_bound() {
+            Bound::Included(&e) if e == usize::MAX => panic!("range end index {} out of range for slice of length {}", e, n),
             Bound::Included(&e) => e + 1,
             Bound::Excluded(&e) => e,
-            Bound::Unbounded => self.len(),
+            Bound::Unbounded => n,
         };
-        assert!(__exr_str_boundary(self.as_str(), start));
-        assert!(__exr_str_boundary(self.as_str(), end));
+        if start > end {
+            panic!("slice index starts at {} but ends at {}", start, end);
+        }
+        if end > n {
+            panic!("range end index {} out of range for slice of length {}", end, n);
+        }
+        if !__exr_str_boundary(self.as_str(), start) {
+            panic!("assertion failed: self.is_char_boundary(start)");
+        }
+        if !__exr_str_boundary(self.as_str(), end) {
+            panic!("assertion failed: self.is_char_boundary(end)");
+        }
         let part = String::from(&self[start..end]);
         self.push_str(&part);
     }
