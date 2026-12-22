@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797966090194,
+  "lastUpdate": 1797966100216,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -482835,6 +482835,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 88.511,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bc77b3b14a49bc006e187fd6f3a82dd943fef03c",
+          "message": "zustc and zago leave what they hold to the exit: the same run counts the same instructions (#2423)\n\n* zustc leaves what its one call holds to the exit: the same check counts the same instructions in every run\n\nA check freed its analysis on a thread beside the end of the process, so how much of it was freed before the exit\nchanged from run to run: `patterns check` counted 218.4 or 220.4 M, `traits check` 284 to 288 M, with one binary.\nzustc now sets Options::exits_after, as zago's build and check do, and a build ends its session with\nSession::finish.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* Every drop of a session's parts goes through drop_later: a workspace build too counts the same in every run\n\nbuild_one freed the crate's analysis, and the front the kept program it did not take, on threads of their own\nwhatever Options::exits_after said. mimalloc frees a block slower once the thread that made it has ended, so the count of\none zago build moved by 12 to 15 M with which thread came first. In a process that exits after the session they\nnow wait for the next analysis or the exit, as the summaries and a check's analysis did.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T03:15:15+09:00",
+          "tree_id": "af329e87277a2b6b1d0608799e3e3b8957becd03",
+          "url": "https://github.com/mizchi/zust/commit/bc77b3b14a49bc006e187fd6f3a82dd943fef03c"
+        },
+        "date": 1797966098833,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.918,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 81.481,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 80.645,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 94.118,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 94.118,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 89.528,
             "unit": "%"
           }
         ]
