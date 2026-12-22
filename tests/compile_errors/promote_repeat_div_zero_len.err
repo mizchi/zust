@@ -1,1 +1,1 @@
-1:33: unsupported operator in constant
+1:33: attempt to divide `1_usize` by zero (E0080)

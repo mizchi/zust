@@ -3865,6 +3865,15 @@ impl Cx<'_> {
         // `TypeId::of::<T>()` (a hash of T's name) / `type_name::<T>()` (T's name)
         if (name == "of" && n >= 2 && p.segs[n - 2].name == "TypeId" && self.prog.struct_index.contains_key("TypeId")) || name == "type_name" {
             if let (Some(GArg::Ty(t)), true) = (p.segs[n - 1].args.first(), cargs.is_empty()) {
+                // (`TypeId::of` requires `T: 'static` (E0310, and of the lifetimes in T): the prelude's
+                // `__type_id_static::<T>()`, called where the program calls it)
+                if name == "of" && self.user_code && self.prog.index.contains_key("__type_id_static") {
+                    let mut f = path_of("__type_id_static");
+                    f.pos = p.pos;
+                    f.segs[0].args = p.segs[n - 1].args.clone();
+                    let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, f)), vec![]));
+                    self.expr(call, None)?;
+                }
                 let t = self.parse_ty(t)?;
                 let tn = self.prog.tn(t);
                 let e = if name == "type_name" {

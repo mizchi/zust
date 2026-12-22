@@ -3030,6 +3030,18 @@ impl Insts {
                 {
                     return Err(format!("the trait bound `{}: {}` is not satisfied (for `{pn}`) {}", crate::traits::display_ty(prog, t), n.replace("__u_", ""), crate::traits::SOLVED_NO));
                 }
+                // (one with arguments, `Bar<N>` / `Baz<U>`, of a placeholder that none of its bounds (through their
+                // supertraits) gives the trait of, whatever the arguments, nor an impl for a type parameter: it lacks it
+                // with these arguments too, whatever the caller's parameters are)
+                if own && crate::traits::bindings_only_trait(tr).is_none()
+                    && !tr.contains(['(', '\'', '=']) && !tr.trim_start().starts_with("for")
+                    && let Some(n) = tr.split('<').next().map(str::trim).map(|n| n.path_tail().unwrap_or(n))
+                    && prog.is_placeholder_ty(t)
+                    && prog.tdb.placeholder_lacks_own(prog, t, n)
+                    && !crate::traits::where_clause_meets_impl(prog, t, base, &args, param)
+                {
+                    return Err(format!("the trait bound `{}: {}` is not satisfied (for `{pn}`) {}", crate::traits::display_ty(prog, t), crate::traits::display_name(&crate::traits::bound_text(tr)), crate::traits::SOLVED_NO));
+                }
                 if self.lenient && tr.starts_with("Fn") && !own && prog.is_placeholder_ty(t)
                     && prog.item_of[base as usize].is_some_and(|item| item < prog.prelude_from)
                     && prog.tdb.placeholder_callable_lacks(prog, t, tr, &gn, &args)
@@ -13658,7 +13670,8 @@ impl Program {
                 return Err(format!("no associated function or constant named `{member}` found for type `{owner}` in the current scope (E0599)"));
             }
             let e = crate::parse::parse_expr(name)?;
-            let (value, ty) = self.eval_t(&e, 1, None).map_err(unplaced)?;
+            // (its literals usizes, as the length's: `(1 << 47) - 1`, and `1 << 70` overflows)
+            let (value, ty) = self.eval_t(&e, 1, It::of_ty(Ty::Usize)).map_err(unplaced)?;
             if associated_alias && let Some(ty) = ty && ty.name() != "usize" {
                 return Err(format!("mismatched types: expected `usize`, found `{}`", ty.name()));
             }
@@ -24260,7 +24273,13 @@ impl Program {
                     } else {
                         // A same-enum dependency already has a value in env.
                         let e = crate::parse::parse_expr(&v.discr_src).map_err(|e| format!("{line}:1: {e}"))?;
-                        let x = match self.eval_enum_discriminant(&subst_consts(&e, &env), dt) {
+                        let e = subst_consts(&e, &env);
+                        let x = match self.eval_enum_discriminant(&e, dt) {
+                            // (a value of another integer type, `A = F::V` of a `const V: i32` in an enum without a
+                            // repr: E0308 at the discriminant, before the discriminants are compared (E0081))
+                            Ok(_) if let (Some(want), Ok((_, Some(actual)))) = (dit, self.eval_t(&e, 0, dit)) && actual != want => {
+                                return Err(format!("{line}:1: \u{6}discriminant {}\u{6}mismatched types: expected `{}`, found `{}` (E0308)", v.name, want.name(), actual.name()));
+                            }
                             Ok(x) => x,
                             // (a literal past the repr type is overflowing_literals, a lint: the discriminants
                             // are compared first, as values of that type, `0x8000_0000_0000_0000` as `i32` is 0, E0081)

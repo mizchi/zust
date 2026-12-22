@@ -1241,6 +1241,21 @@ impl Cx<'_> {
         if let Some(bad) = self.non_structural(ty, 0) {
             return err(SP, format!("constant of non-structural type `{}` in a pattern", self.prog.tn(bad)));
         }
+        // (an enum's constant of more than one variant: the variant its value is made of, whose fields must be
+        // structural too: `Some(CustomEq)`, not `None`, of an `Option<CustomEq>` with a PartialEq of its own)
+        if let Ty::Struct(sid) = self.strip_refs(ty)
+            && self.prog.structs[sid as usize].is_enum
+            && self.prog.structs[sid as usize].variants.len() > 1
+            && let Some(init) = initializer.filter(|text| text.contains('('))
+            && let Ok(e) = crate::parse::parse_expr(init)
+            && let Expr::Call(f, _) = strip_paren(&e)
+            && let Expr::Path(None, p) = strip_paren(f)
+            && let Some(last) = p.segs.last()
+            && let Some(v) = self.prog.structs[sid as usize].variants.iter().find(|v| v.name == last.name)
+            && let Some(bad) = v.fields.iter().find_map(|f| self.non_structural(f.1, 1))
+        {
+            return err(SP, format!("constant of non-structural type `{}` in a pattern", self.prog.tn(bad)));
+        }
         if let Ty::Dyn(_) = self.strip_refs(ty) {
             return err(SP, format!("`{}` cannot be used in patterns", self.prog.tn(self.strip_refs(ty))));
         }
@@ -2158,7 +2173,17 @@ impl Cx<'_> {
                                 return err(SP, "literal patterns need an integer, float, char, bool or string");
                             }
                             let name = match &**l { Expr::Path(_, path) => path.segs.last().map(|s| s.name.clone()).unwrap_or_default(), _ => String::new() };
-                            let initializer = self.const_of(l).map(|ci| self.prog.consts[ci as usize].expr.as_str());
+                            // (`<Defaulted as AssocConst>::SOME` of an impl that leaves it to the trait: the trait's
+                            // default, when no impl of the trait gives the const)
+                            let default = || match &**l {
+                                Expr::Path(Some(_), path) if let [.., tr, member] = path.segs.as_slice() => {
+                                    let own = format!(" as {}::{}", tr.name, member.name);
+                                    self.prog.const_index.get(&format!("{}::{}", tr.name, member.name)).copied()
+                                        .filter(|_| !self.prog.const_index.keys().any(|k| k.ends_with(&own)))
+                                }
+                                _ => None,
+                            };
+                            let initializer = self.const_of(l).or_else(default).map(|ci| self.prog.consts[ci as usize].expr.as_str());
                             self.validate_const_pattern(ct, &name, initializer)?;
                         }
                         let cond = self.eq_at(v.unwrap(), c.unwrap(), t, SP)?;
