@@ -17895,6 +17895,21 @@ fn private_path(
                         }
                         keep(check(m, l, injected, true, *g));
                         keep(super_depth(m, l));
+                        // (2018: `use options::P;` in a module of its own names only, where `options` is a module of
+                        // the crate root but no crate of the build, as the build has none: E0432, as rustc; 2015 took
+                        // it from the crate root)
+                        if !injected && !lead && standalone && m != 0 && imp_at.contains_key(&k)
+                            && let Some(&f) = l.first()
+                            && !matches!(t(f), b"crate" | b"self" | b"super" | b"std" | b"core" | b"alloc" | b"proc_macro" | b"test")
+                            && !unknown_mods && !opaque[m] && !binds[m].contains(t(f))
+                            // (a glob of the module may bring the name, but not one of a path that starts at it)
+                            && imps[m].iter().filter(|x| x.glob == 2).all(|x| x.segs.first().is_some_and(|&y| t(y) == t(f)))
+                            && !items[m].iter().any(|x| x.name == t(f))
+                            && items[0].iter().any(|x| x.name == t(f) && x.child != usize::MAX)
+                            && !extern_names(externs).any(|name| name.as_bytes() == t(f))
+                        {
+                            keep(Some(unresolved(l, 0)));
+                        }
                     }
                 }
                 // Block-scoped imports have no entry in the module table,
@@ -19145,7 +19160,14 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
                 {
                     return Some((segs[i], format!("module import `{}` is private (E0603)", String::from_utf8_lossy(name))));
                 }
-                let defs = self.resolve_import(cur, j)?;
+                self.cycles.clear();
+                let mut defs = self.resolve_import(cur, j)?;
+                // (`use ParseOptions;` in a module whose glob `pub use options::*` brings the name too, where the import
+                // names it through the import being checked, `pub use parser::ParseOptions;` (2015's crate root): the
+                // private import shadows the glob all the same, and what it names is what the glob brings)
+                if defs.is_empty() && !self.cycles.is_empty() {
+                    defs = self.lookup(cur, name, cur, 3)?;
+                }
                 let d = defs.iter().find(|x| x.0 & 1 != 0).or(defs.first())?.1;
                 let word = import_word(self.items[d.m as usize][d.i as usize].kind, d.v != u32::MAX, value && i + 1 == segs.len());
                 return Some((segs[i], format!("{word} import `{}` is private (E0603)", String::from_utf8_lossy(name))));

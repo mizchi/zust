@@ -14886,3 +14886,37 @@ fn a_projection_the_drop_of_a_value_reaches_that_does_not_normalize() {
         assert!(ds.is_empty(), "{source}: {ds:?}");
     }
 }
+
+#[test]
+fn imports_of_the_prelude_a_cycle_and_a_relative_path_of_2018() {
+    let check = |edition: u16, source: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+    // (redundant_imports, denied: an import of a trait of the edition's prelude that the program uses, by its name or
+    // its method's; E0603: a private single import that shadows a glob, named through the import being checked
+    // (issue-55884-2); E0432: a 2018 relative path from a module that has no such name, of a module of the crate root)
+    for (edition, source, line, col, msg) in [
+        (2021, "#![deny(redundant_imports)]\nuse std::convert::TryFrom;\nfn main() { let _ = u8::try_from(3u32); }\n", 2, 5, "the item `TryFrom` is imported redundantly"),
+        (2018, "#![deny(redundant_imports)]\nfn main() {\n    use std::convert::{AsMut, Into};\n    let _a: u32 = (5u8).into();\n}\n", 3, 31, "the item `Into` is imported redundantly"),
+        (2015, "mod options {\n    pub struct ParseOptions {}\n}\nmod parser {\n    pub use options::*;\n    #[allow(hidden_glob_reexports)]\n    use ParseOptions;\n}\npub use parser::ParseOptions;\nfn main() {}\n", 9, 17, "struct import `ParseOptions` is private (E0603)"),
+        (2018, "mod options { pub struct P; }\nmod parser { use options::P; pub fn f() -> P { P } }\nfn main() { parser::f(); }\n", 2, 18, "unresolved import `options` (E0432)"),
+        (2021, "mod options { pub struct P; }\nmod parser { pub use options::*; }\nfn main() {}\n", 2, 22, "unresolved import `options` (E0432)"),
+    ] {
+        let first = check(edition, source).first().map(|d| (d.line, d.col, d.msg.clone()));
+        assert_eq!(first, Some((line, col, msg.to_string())), "{source}");
+    }
+    // (what rustc accepts: TryFrom outside 2015's prelude, an unused or renamed import (unused_imports's), the lint
+    // not denied; the name through a glob of super or of the crate, an import of it, a module of its own, a macro's)
+    for (edition, source) in [
+        (2018, "#![deny(redundant_imports)]\nuse std::convert::TryFrom;\nfn main() { let _ = u8::try_from(3u32); }\n"),
+        (2021, "#![deny(redundant_imports)]\nuse std::convert::From;\nfn main() {}\n"),
+        (2021, "use std::convert::TryFrom;\nfn main() { let _ = u8::try_from(3u32); }\n"),
+        (2018, "mod options { pub struct P; }\nmod parser { use super::*; use options::P; pub fn f() -> P { P } }\nfn main() { parser::f(); }\n"),
+        (2018, "mod options { pub struct P; }\nmod parser { use crate::*; use options::P; pub fn f() -> P { P } }\nfn main() { parser::f(); }\n"),
+        (2018, "mod options { pub struct P; }\nmod parser { use crate::options; use options::P; pub fn f() -> P { P } }\nfn main() { parser::f(); }\n"),
+        (2018, "mod options { pub struct P; }\nmod parser { mod options { pub struct P; } use options::P; pub fn f() -> P { P } }\nfn main() { parser::f(); }\n"),
+        (2018, "mod options { pub struct P; }\nmod parser {\n    macro_rules! m { () => { mod options { pub struct P; } } }\n    m!();\n    use options::P;\n    pub fn f() -> P { P }\n}\nfn main() { parser::f(); }\n"),
+        (2015, "mod options { pub struct P; }\nmod parser { use options::P; pub fn f() -> P { P } }\nfn main() { parser::f(); }\n"),
+    ] {
+        let ds = check(edition, source);
+        assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
+}
