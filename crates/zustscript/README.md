@@ -30,7 +30,44 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
   - 補完: `x.` の後のフィールドとメソッド、`Shape::` の後、変数・関数・型・型引数、パターン、レコードと部品のフィールド、エフェクトの操作、import する名前。
     書きかけで構文が壊れている所でも、型検査器がその場所で受け付ける名前を出す。`.` の前の型が分からない時は何も出さない
   - hover も補完も、`wasm fn` の中の Rust と、HTML のタグと属性には答えない。補完はキーワードと、まだ import していない名前も出さない
-  - Neovim の例: `vim.lsp.config("zsc", { cmd = { "zsc", "lsp" }, filetypes = { "zustscript" } })` と `vim.lsp.enable("zsc")`(`vim.filetype.add({ extension = { zsc = "zustscript" } })` も要る)
+  - 用意: zust の直下で `cargo install --path crates/zustscript`(`zsc`)と `cargo install --path .`(`zustc`。`wasm fn` の中を検査する時だけ要る)
+  - Neovim(0.11 以降。`init.lua`):
+
+    ```lua
+    vim.filetype.add({ extension = { zsc = "zustscript" } })
+    vim.lsp.config("zsc", {
+      cmd = { "zsc", "lsp" },
+      filetypes = { "zustscript" },
+      root_markers = { "package.json", ".git" },
+    })
+    vim.lsp.enable("zsc")
+    vim.diagnostic.config({ virtual_text = true })
+    vim.opt.completeopt = { "menuone", "noselect", "popup" }
+    vim.api.nvim_create_autocmd("LspAttach", {
+      callback = function(ev)
+        local client = assert(vim.lsp.get_client_by_id(ev.data.client_id))
+        if client.name == "zsc" then
+          vim.lsp.completion.enable(true, client.id, ev.buf, { autotrigger = true })
+          vim.keymap.set("n", "gd", vim.lsp.buf.definition, { buffer = ev.buf })
+        end
+      end,
+    })
+    ```
+  - Helix(`languages.toml`):
+
+    ```toml
+    [language-server.zsc]
+    command = "zsc"
+    args = ["lsp"]
+
+    [[language]]
+    name = "zustscript"
+    scope = "source.zustscript"
+    file-types = ["zsc"]
+    comment-token = "//"
+    indent = { tab-width = 2, unit = "  " }
+    language-servers = ["zsc"]
+    ```
 - テスト: `cargo test --release`
   - **Node 26** を使う(PATH 上の `node`。計測も Node 26.13.1。relaxed SIMD はフラグなしで動く)
   - app の例は zust 側の `target/release/zustc` を使う
