@@ -12330,11 +12330,14 @@ impl Program {
             // slice's inherent `as_mut_ptr`) the probe reaches. Only for the name of such a method, when every impl of
             // the name has a self type that fails, and not for the literals' default element type, which the impl
             // may yet type (`[0; 4].as_mut_ptr()` is the impl's, as `[1, 2, 3].m()` of `impl M for [u8; 3]` is))
+            // (the program's own impls only: the prelude's are for the types they fit)
             let all = ids.map_or(std::slice::from_ref(&id), |v| v.as_slice());
+            let own = |i: u32| self.item_of[i as usize].is_some_and(|item| item < self.prelude_from);
             if let Ty::Array(e, _) | Ty::Slice(e) = t
+                && own(id)
                 && !matches!(e, Ty::I32 | Ty::F64)
                 && (Self::std_inherent(t, name) || Self::std_inherent(Ty::Slice(e), name))
-                && all.iter().all(|&i| self.sigs[i as usize].self_ty.is_some_and(|st| matches!(st, Ty::Array(..) | Ty::Slice(_))) && !fit(i))
+                && all.iter().all(|&i| own(i) && self.sigs[i as usize].self_ty.is_some_and(|st| matches!(st, Ty::Array(..) | Ty::Slice(_))) && !fit(i))
             {
                 return None;
             }

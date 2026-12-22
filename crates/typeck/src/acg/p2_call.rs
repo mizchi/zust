@@ -9910,6 +9910,7 @@ impl Cx<'_> {
             // own (the slice's `as_mut_ptr`) the probe reaches, as the prelude's pipe fds beside zstd-safe's
             // `impl<const N: usize> WriteBuf for [u8; N]`)
             if let Some(st @ (Ty::Array(..) | Ty::Slice(_))) = self.prog.sigs[id as usize].self_ty
+                && self.prog.item_of[id as usize].is_some_and(|item| item < self.prog.prelude_from)
                 && (Program::std_inherent(t, &name) || matches!(t, Ty::Array(e, _) if Program::std_inherent(Ty::Slice(e), &name)))
                 && !self.prog.match_ty(st, unsize.map_or(t, |(s, _)| s), &mut vec![None; self.prog.sigs[id as usize].generics.len()])
             {
