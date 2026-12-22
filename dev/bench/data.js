@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797915168101,
+  "lastUpdate": 1797915176737,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -478844,6 +478844,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 83.749,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fdee17ef9ca9d0855904a27c64521db00cd9305c",
+          "message": "Prelude: std API coverage from 69.8% to 96.9% (#2400)\n\nRaises the std API coverage on the dashboard (site/dashboard/stdapi.json,\nitems without trait impls) from 69.8% to 96.9%; 161 of 5160 rows are still\nmissing. The prelude gains about 3,700 lines: some 680 functions in 180\nimpls.\n\n- Prelude additions: integer methods, Saturating<T>, Wrapping bit ops; cell,\n  collection, net and iterator-adapter accessors; iter::successors,\n  once_with and fmt::from_fn; io::empty, io::read_to_string, Take,\n  LineWriter, IntoInnerError, WriterPanicked; str and slice split\n  iterators; Path methods, path::absolute, env::join_paths; CString and\n  OsString conversions and ext traits; DebugMap, DebugSet and DebugList\n  builders; mpsc try_send, fs::TryLockError, Once::wait, scoped threads.\n- Selection gating keeps programs that use none of this as they were: the\n  new types are impl owners, and members with common names (as_slice,\n  get_mut, into_raw, addr, ...) are taken only for a program that writes\n  the type or the name.\n- Review fixes: empty-pattern rmatches and rsplit_terminator, offset\n  swap_with_slice, try_reserve and seek_relative overflow, positional I/O\n  retrying on Interrupted, str::get_mut(..=usize::MAX), Vec::into_parts /\n  from_parts pointers, str iterators named by path, Cell::update bounded by\n  T: Copy, Successors selecting Iterator, String's and Vec's\n  extend_from_within checking their range as std's slice::range does.\n- KPI ceilings raised for patterns check and edit, rw errors edit-app and\n  edit-type, and rw derive edit-type (+0.3% to +1.1%): the prelude is\n  larger and every program's selection reads it. rw derive edit-type was\n  over its ceiling on main already, and main's rw errors edit-type rose\n  while this PR was open. The PR description gives the numbers\n  and why.\n- Known limits are listed in the PR description: BufWriter and LineWriter\n  do not buffer, chunk_by and similar adapters are eager, file_as_c_str\n  leaks per call, a zero-sized T's Vec round trip leaks one byte, and\n  others.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm",
+          "timestamp": "2026-12-22T04:36:27Z",
+          "tree_id": "6d8557a44e2d6b8060733d66558621a49ce657e9",
+          "url": "https://github.com/mizchi/zust/commit/fdee17ef9ca9d0855904a27c64521db00cd9305c"
+        },
+        "date": 1797915175386,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.918,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 50,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 69.697,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 76.471,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 89.474,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 83.556,
             "unit": "%"
           }
         ]
