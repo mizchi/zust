@@ -28352,7 +28352,7 @@ impl Session {
             self.type_table = rec.table(&a);
         }
         self.chk_took = n_memo > 0;
-        collect_const_errors(&a, src, &mut errs);
+        collect_const_errors(&a, src, &mut errs, self.ctx.map.inputs.len() <= 1 && self.ctx.deps.is_empty());
         merge_const_call_errors(&a, src, &mut errs);
         self.const_lines.clear();
         if errs.is_empty() {
@@ -28724,10 +28724,18 @@ struct CheckedBodies {
 
 /// Check concrete constant initializers even if no function refers to them. An associated
 /// constant is evaluated when a non-generic use needs its value.
-fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
+fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>, standalone: bool) {
     let named = a.prog.consts.iter().take_while(|c| c.item < a.prog.prelude_from);
-    for c in named.chain(&a.prog.anonymous_consts) {
+    let n_named = a.prog.consts.iter().take_while(|c| c.item < a.prog.prelude_from).count();
+    for (ci, c) in named.chain(&a.prog.anonymous_consts).enumerate() {
         if a.ext_items.get(c.item as usize) == Some(&true) { continue; }
+        // (a name its value writes that resolves to nothing: E0425 / E0433, in place of a use's error without one)
+        if standalone && ci < n_named && let Some(error) = unresolved_const_error(a, src, c) {
+            let used = format!("in constant `{}`: ", c.name);
+            errors.retain(|e| !(e.contains(&used) && e.contains("cannot find ")));
+            if !errors.contains(&error) { errors.push(error); }
+            continue;
+        }
         // (an associated constant's value too, `impl S { const N: u32 = u32::NOPE; }`: rustc checks each body. Not one
         // a fn's use reported already (`in constant `X`: ..`), which rustc reports once)
         if c.expr.contains("::")
@@ -28828,6 +28836,222 @@ fn missing_prim_const(prog: &Program, expr: &crate::parse::Expr) -> Option<Strin
         }
     });
     found
+}
+
+/// `const X: u32 = nope;` (E0425 at `nope`), `things::nope` of a module without it (E0425), `Nope::A` (E0433 at
+/// `Nope`): a name a constant's or a static's value writes that resolves to nothing, used or not (a fn's use of one
+/// reports it without its place, `in constant `X`: ..`). Only what is sure: a name a pattern of the value binds, any
+/// item, any import, a glob import, a parameter of the item around it, std's prelude, all count as resolving it
+#[cold]
+fn unresolved_const_name(prog: &Program, src: &str, whole: &crate::parse::Block, expr: &crate::parse::Expr) -> Option<String> {
+    use crate::parse::Expr;
+    match expr {
+        Expr::Path(None, p) => unresolved_const_path(prog, src, whole, p, false),
+        Expr::Call(callee, args) => {
+            let callee_error = match &**callee {
+                Expr::Path(None, p) => unresolved_const_path(prog, src, whole, p, true),
+                callee => unresolved_const_name(prog, src, whole, callee),
+            };
+            callee_error.or_else(|| args.iter().find_map(|x| unresolved_const_name(prog, src, whole, x)))
+        }
+        Expr::Macro(..) => None,
+        _ => {
+            let mut found = None;
+            crate::ast_closure::each_child_pub(expr, &mut |x| {
+                if found.is_none() {
+                    found = unresolved_const_name(prog, src, whole, x);
+                }
+            });
+            found
+        }
+    }
+}
+
+/// unresolved_const_name's error of the constant or static c (of the program's own, named), placed
+pub(crate) fn unresolved_const_error(a: &Analysis, src: &str, c: &crate::program::ConstDef) -> Option<String> {
+    // (each error is of a word no item of the program's, of std's prelude or of the language has: a value that writes
+    // only such words, `Perms(1 << 0)` of a `struct Perms`, `["alpha", "beta"]`, is not parsed)
+    let prog = &a.prog;
+    let known = |n: &str| {
+        prog.const_index.contains_key(n) || prog.index.contains_key(n) || prog.struct_index.contains_key(n)
+            || prog.aliases.contains_key(n) || prog.traits.contains_key(n) || std_prelude_name(n) || Ty::prim(n).is_some()
+            || matches!(n, "None" | "Some" | "Ok" | "Err" | "as" | "self" | "Self" | "crate" | "super")
+    };
+    if !names_outside_literals(&c.expr, known) || c.expr.starts_with(crate::parse::EXTERN_STATIC_SYM) {
+        return None;
+    }
+    let error = const_initializer_diagnostic(a, src, c, |expr| {
+        let whole = crate::parse::Block { stmts: vec![crate::parse::Stmt::Expr(expr.clone(), false)], spos: Default::default() };
+        unresolved_const_name(&a.prog, src, &whole, expr)
+    })?;
+    Some(at_macro_call(src, error))
+}
+
+/// Whether an expression's text may write a name that is not known: a word outside its string, byte and char literals
+/// other than a number's suffix, `true` or `false` (`["alpha", "beta"]`, `8080`, `b'a'` write none). A raw string or a
+/// lifetime is taken as one, to be parsed
+fn names_outside_literals(s: &str, known: impl Fn(&str) -> bool) -> bool {
+    let b = s.as_bytes();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            // (a char literal, `'a'` or `'\n'`; a lifetime has no closing quote after its first character)
+            b'\'' if b.get(i + 1) == Some(&b'\\') || b.get(i + 2) == Some(&b'\'') => {
+                // (past an escape's backslash and the character after it, `'\''`)
+                i += if b.get(i + 1) == Some(&b'\\') { 3 } else { 1 };
+                while i < b.len() && b[i] != b'\'' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'\'' => return true,
+            c if c.is_ascii_digit() => {
+                while i < b.len() && (id(b[i]) || b[i] == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+                    i += 1;
+                }
+            }
+            c if id(c) => {
+                let start = i;
+                while i < b.len() && id(b[i]) {
+                    i += 1;
+                }
+                match &s[start..i] {
+                    "true" | "false" => {}
+                    // (a byte string's or a byte's prefix, `b"ab"`, `b'a'`)
+                    "b" if matches!(b.get(i), Some(b'"' | b'\'')) => {}
+                    w if known(w) => {}
+                    _ => return true,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// unresolved_const_name's check of one path (`call`: the callee of a call)
+fn unresolved_const_path(prog: &Program, src: &str, whole: &crate::parse::Block, p: &crate::parse::Path, call: bool) -> Option<String> {
+    if p.global || p.pos.line == 0 || p.segs.iter().any(|s| !s.args.is_empty() || s.fn_args.is_some()) {
+        return None;
+    }
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    // (anything of that name the program has: an item, flattened from a module (`m__n`) or of an impl (`S::n`), an import)
+    let named = |n: &str| {
+        prog.const_index.contains_key(n) || prog.index.contains_key(n) || prog.struct_index.contains_key(n)
+            || prog.aliases.contains_key(n) || prog.traits.contains_key(n) || prog.use_names.contains(n)
+            || matches!(n, "None" | "Some" | "Ok" | "Err" | "self" | "Self" | "crate" | "super" | "std" | "core" | "alloc" | "drop")
+            || std_prelude_name(n)
+            || n.starts_with("__") || !n.bytes().all(id) || Ty::prim(n).is_some()
+            || written_use_of(src, n) || written_generic_param(src, n)
+            || [prog.const_index.keys(), prog.index.keys(), prog.struct_index.keys()].into_iter().flatten()
+                .any(|k| k.len() > n.len() + 1 && k.ends_with(n) && matches!(&k[..k.len() - n.len()], m if m.ends_with("__") || m.ends_with("::")))
+    };
+    let what = |n: &str| match (call, n.starts_with(|c: char| c.is_uppercase())) {
+        (false, _) => "value",
+        (true, false) => "function",
+        (true, true) => "function, tuple struct or tuple variant",
+    };
+    let (line, col) = (p.pos.line, p.pos.col as usize + 1);
+    match p.segs.as_slice() {
+        [seg] => {
+            let n = seg.name.as_str();
+            if named(n) || prog.variant_by_p(&crate::program::PPath::of(p), None).is_some()
+                || crate::ast_closure::block_binds_name(whole, n) || written_glob_use(src)
+            {
+                return None;
+            }
+            Some(format!("{line}:{col}: cannot find {} `{n}` in this scope (E0425)", what(n)))
+        }
+        [module, seg] if declares_mod(src, &module.name) => {
+            let n = seg.name.as_str();
+            if named(n) || prog.module_const(p).is_some() || written_glob_use(src) {
+                return None;
+            }
+            Some(format!("{line}:{}: cannot find {} `{n}` in module `{}` (E0425)", col + module.name.len() + 2, what(n), module.name))
+        }
+        [first, ..] => {
+            let n = first.name.as_str();
+            if named(n) || declares_mod(src, n) || written_glob_use(src) || memchr::memmem::find(src.as_bytes(), b"extern crate").is_some() {
+                return None;
+            }
+            let what = if n.starts_with(|c: char| c.is_uppercase()) { "type" } else { "module or crate" };
+            Some(format!("{line}:{col}: cannot find {what} `{n}` in this scope (E0433)"))
+        }
+        [] => None,
+    }
+}
+
+/// Whether n is a name std's prelude (of any edition) brings in, a path can start with: its traits and types
+/// (`Default::default`, `From::from`, `Iterator::next`, `Vec::new`)
+fn std_prelude_name(n: &str) -> bool {
+    matches!(n, "Copy" | "Send" | "Sized" | "Sync" | "Unpin" | "Drop" | "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut"
+        | "AsyncFnOnce" | "Box" | "ToOwned" | "Clone" | "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "AsRef" | "AsMut" | "Into"
+        | "From" | "Default" | "Iterator" | "Extend" | "IntoIterator" | "DoubleEndedIterator" | "ExactSizeIterator"
+        | "Option" | "Result" | "String" | "ToString" | "Vec" | "TryFrom" | "TryInto" | "FromIterator" | "Future" | "IntoFuture")
+}
+
+/// Whether the source may declare a generic parameter of the name n: `const n:`, or an n after `<` or `,` and before
+/// `:`, `,`, `>` or `=` (a parameter of an impl around an associated constant, `impl<const N: usize>`, `impl<T: Tr>`)
+fn written_generic_param(src: &str, n: &str) -> bool {
+    let b = src.as_bytes();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    memchr::memmem::find_iter(b, n.as_bytes()).any(|k| {
+        if k > 0 && id(b[k - 1]) || b.get(k + n.len()).is_some_and(|&c| id(c)) {
+            return false;
+        }
+        let before = src[..k].trim_end();
+        let after = src[k + n.len()..].trim_start();
+        before.ends_with('<') || before.ends_with(',') && matches!(after.bytes().next(), Some(b':' | b',' | b'>' | b'='))
+            || before.strip_suffix("const").is_some_and(|x| !x.bytes().next_back().is_some_and(id)) && after.starts_with(':')
+    })
+}
+
+/// An error unresolved_const_name found in a constant a macro call in a fn body wrote (moved out of the body, to the
+/// call's line), when the name is not where the error is: at the call's argument that wrote the name (macro_arg_at),
+/// as rustc
+fn at_macro_call(src: &str, error: String) -> String {
+    fn parse(e: &str) -> Option<(usize, usize, &str)> {
+        let (line, rest) = e.split_once(':')?;
+        let (col, msg) = rest.split_once(": ")?;
+        Some((line.parse::<usize>().ok()?, col.parse::<usize>().ok()?, msg))
+    }
+    let Some((line, col, msg)) = parse(&error) else { return error };
+    let Some(name) = msg.split('`').nth(1) else { return error };
+    let Some(row) = src.split('\n').nth(line.wrapping_sub(1)) else { return error };
+    if row.get(col.saturating_sub(1)..).is_some_and(|r| r.starts_with(name)) {
+        return error;
+    }
+    let b = row.as_bytes();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let call = memchr::memchr_iter(b'!', b).find_map(|k| {
+        let start = b[..k].iter().rposition(|&c| !id(c)).map_or(0, |i| i + 1);
+        (start < k && !b[start].is_ascii_digit()).then_some(start)
+    });
+    match call.and_then(|start| macro_arg_at(src, line, start + 1, name)) {
+        Some((line, col)) => format!("{line}:{col}: {msg}"),
+        None => error,
+    }
+}
+
+/// Whether the source declares a module of the name, `mod m {` / `mod m;`
+fn declares_mod(src: &str, m: &str) -> bool {
+    let b = src.as_bytes();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    memchr::memmem::find_iter(b, b"mod").any(|k| {
+        if k > 0 && id(b[k - 1]) || !b.get(k + 3).is_some_and(u8::is_ascii_whitespace) {
+            return false;
+        }
+        let rest = src[k + 3..].trim_start();
+        rest.strip_prefix(m).is_some_and(|tail| !tail.bytes().next().is_some_and(id))
+    })
 }
 
 fn const_path_def<'a>(prog: &'a Program, path: &crate::parse::Path) -> Option<&'a crate::program::ConstDef> {

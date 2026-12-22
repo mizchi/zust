@@ -15091,3 +15091,53 @@ fn std_traits_out_of_scope_and_std_f64_constants_without_consts() {
         assert!(ds.is_empty(), "{source}: {ds:?}");
     }
 }
+
+#[test]
+fn unresolved_names_in_constants_and_statics_and_constants_beside_variants() {
+    let check = |edition: u16, source: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+    // (E0425 / E0433: a name a constant's or a static's value writes that resolves to nothing, used or not, at rustc's
+    // place: a value, a fn called, a module's item, a type or a module the path starts with; in an associated
+    // constant, a fn body's constant, a macro's in a fn body at the argument that wrote it (imports/point_macro_input))
+    for (edition, source, line, col, msg) in [
+        (2021, "const X: u32 = nope;\nfn main() {}\n", 1, 16, "cannot find value `nope` in this scope (E0425)"),
+        (2021, "const X: u32 = nope;\nfn main() { let _ = X; }\n", 1, 16, "cannot find value `nope` in this scope (E0425)"),
+        (2021, "static X: u32 = nope;\nfn main() { let _ = X; }\n", 1, 17, "cannot find value `nope` in this scope (E0425)"),
+        (2021, "const X: u32 = foo() + 1;\nfn main() {}\n", 1, 16, "cannot find function `foo` in this scope (E0425)"),
+        (2021, "const X: Option<u32> = Som(1);\nfn main() {}\n", 1, 24, "cannot find function, tuple struct or tuple variant `Som` in this scope (E0425)"),
+        (2021, "mod things { pub const A: u32 = 1; }\nconst X: u32 = things::B;\nfn main() {}\n", 2, 24, "cannot find value `B` in module `things` (E0425)"),
+        (2021, "mod things {}\nconst X: u32 = things::nope(1);\nfn main() {}\n", 2, 24, "cannot find function `nope` in module `things` (E0425)"),
+        (2021, "const X: u32 = Nope::A;\nfn main() {}\n", 1, 16, "cannot find type `Nope` in this scope (E0433)"),
+        (2015, "const X: u32 = nope::A;\nfn main() {}\n", 1, 16, "cannot find module or crate `nope` in this scope (E0433)"),
+        (2021, "const X: u32 = { let a = 1; a + b };\nfn main() {}\n", 1, 33, "cannot find value `b` in this scope (E0425)"),
+        (2021, "const X: [u32; 2] = [1, Y];\nfn main() {}\n", 1, 25, "cannot find value `Y` in this scope (E0425)"),
+        (2021, "struct S;\nimpl S { const X: u32 = nope; }\nfn main() { let _ = S::X; }\n", 2, 25, "cannot find value `nope` in this scope (E0425)"),
+        (2021, "mod things {}\nfn foo() {\n    const _X: u32 = things::what1;\n}\nfn main() {}\n", 3, 29, "cannot find value `what1` in module `things` (E0425)"),
+        (2021, "macro_rules! mac { ($t:ident) => {{ const _X: u32 = $t; }} }\nfn foo() {\n    mac!(\n\n        what1\n    );\n}\nfn main() {}\n", 5, 9, "cannot find value `what1` in this scope (E0425)"),
+        (2021, "macro_rules! mac { ($t:ident) => { const _X: u32 = $t; } }\nmac!(\n    what1\n);\nfn main() {}\n", 3, 5, "cannot find value `what1` in this scope (E0425)"),
+    ] {
+        let first = check(edition, source).first().map(|d| (d.line, d.col, d.msg.clone()));
+        assert_eq!(first, Some((line, col, msg.to_string())), "{source}");
+    }
+    // (what rustc accepts: names a pattern of the value binds, items of the program's (of a module, of an impl, in a fn
+    // body, a macro's), imports (renamed, of a std module, a glob), std's prelude and its types' constants, a const
+    // parameter of the impl, `Self`; a module's constant of the name of another enum's variant, which no `use` brings
+    // in (it was the variant); a loop's `break` value of the constant's type (it was `i32`))
+    for (edition, source) in [
+        (2021, "use std::f64::consts::PI;\nuse std::u32::MAX as M;\nconst A: f64 = PI * 2.0;\nconst B: u32 = M - 1;\nconst C: Option<u32> = None;\nconst D: Result<u8, ()> = Ok(1);\nfn main() { let _ = (A, B, C, D); }\n"),
+        (2021, "const H: u32 = { let a = 1; let (b, c) = (2, 3); a + b + c };\nconst I: u32 = match 3 { n @ 1..=5 => n, _ => 0 };\nconst J: u32 = if let Some(x) = Some(5) { x } else { 0 };\nfn main() { let _ = (H, I, J); }\n"),
+        (2021, "const fn helper() -> u32 { 7 }\nconst K: fn() -> u32 = helper;\nconst L: u32 = helper() + u32::MAX / 2;\nstruct T(u32);\nenum En { X, Y(u32) }\nuse En::*;\nconst M2: T = T(3);\nconst M3: En = X;\nconst M4: En = Y(2);\nfn main() { let _ = (K, L, M2, M3, M4); }\n"),
+        (2021, "mod inner { pub const Q: u32 = 4; pub const fn f() -> u32 { 1 } pub mod n { pub const D: u32 = super::Q + 3; } pub use self::n::D as DD; }\nuse inner::n;\nconst N1: u32 = inner::Q + inner::f() + n::D + inner::DD + self::inner::Q + crate::inner::Q;\nfn main() { let _ = N1; }\n"),
+        (2021, "struct S;\nimpl S { const Z: u32 = 1; const ZZ: u32 = Self::Z + S::Z; }\nstruct G2<const N: usize>;\nimpl<const N: usize> G2<N> { const LEN: usize = N * 2; }\ntrait Tr { const V: u32; const W: u32 = Self::V + 1; }\nimpl Tr for S { const V: u32 = 3; }\nstruct Gen<T>(T);\nimpl<T: Tr> Gen<T> { const VV: u32 = T::V; }\nconst P: u32 = <S as Tr>::V;\nfn main() { let _ = (S::ZZ, G2::<3>::LEN, P); }\n"),
+        (2021, "macro_rules! mk { ($n:ident, $v:expr) => { const $n: u32 = $v; }; }\nmk!(MA, 3);\nmk!(MB, MA + 1);\nfn main() {\n    const LOCAL: u32 = 3;\n    const LOCAL2: u32 = LOCAL + MB;\n    fn h() -> u32 { 1 }\n    const LF: fn() -> u32 = h;\n    let _ = (LOCAL2, LF);\n}\n"),
+        (2021, "use std::cell::Cell;\nuse std::sync::{Mutex, OnceLock};\nuse std::f32::consts as c;\nthread_local! { static T: Cell<u32> = Cell::new(0); }\nstatic M: Mutex<Vec<u32>> = Mutex::new(Vec::new());\nstatic ONCE: OnceLock<String> = OnceLock::new();\nconst PI1: f32 = c::PI;\nfn main() { T.with(|t| t.set(1)); let _ = (&M, &ONCE, PI1); }\n"),
+        (2021, "mod m { pub const A: u32 = 1; }\nuse m::*;\nconst X: u32 = A;\nfn main() { let _ = X; }\n"),
+        (2021, "mod m {\n    pub const B: u32 = 2;\n    pub fn f() -> u32 { B }\n    pub mod n { pub const E: u32 = crate::m::B; }\n}\nenum E2 { A, B }\nconst E: u32 = m::B;\nfn main() { let x: u32 = m::B + m::f() + m::n::E + E; let _ = (x, E2::A, E2::B); }\n"),
+        (2021, "enum E2 { A, B }\nconst B: u32 = 2;\nfn main() { let x: u32 = B; let _ = (x, E2::A, E2::B); }\n"),
+        (2021, "struct S<T, F: FnOnce() -> T = fn() -> T> { f: F, x: Option<T> }\nimpl<T, F: FnOnce() -> T> S<T, F> { const fn new(f: F) -> Self { S { f, x: None } } }\n#[derive(Default)]\nstruct Foo;\nstatic L: S<Foo> = S::new(Default::default);\nconst B: fn(u8) -> u32 = From::from;\nfn main() { let _ = (&L, B); }\n"),
+        // (a literal a `break` takes out of a loop is the constant's type)
+        (2021, "const L1: u32 = loop { break 5; };\nconst L2: u32 = 'outer: loop { break 'outer 5; };\nconst L3: u64 = { let mut i = 0; loop { if i == 3 { break i * 2; } i += 1; } };\nfn main() { let _ = (L1, L2, L3); }\n"),
+    ] {
+        let ds = check(edition, source);
+        assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
+}
