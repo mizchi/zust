@@ -4,8 +4,8 @@ usage: python3 bench/blaze_ui.py [--per-kind N] [--seed S]
   (run from the repository root after `python3 bench/rust_ui.py` has written out/rust_ui_results.txt; blaze from the
    PATH or $BLAZE)
 
-The tests are the ones bench/rust_ui.py counts as applicable (the same filter), N of each of run-pass, check-pass and
-build-pass, picked with a fixed seed. Each is put as src/main.rs of one cargo package (the edition from its
+The tests are the ones bench/rust_ui.py counts as applicable (the same filter) without auxiliary crates (this harness
+builds each test alone), N of each of run-pass, check-pass and build-pass, picked with a fixed seed. Each is put as src/main.rs of one cargo package (the edition from its
 `//@ edition:` line, else 2015 as compiletest's default) and built with `blaze build`, the daemon kept up between the
 tests (a fresh package after a failed build: blaze's incremental link state breaks with it). A test that uses the C
 helpers compiletest links into every test (tests/auxiliary/rust_test_helpers.c) gets them through a build script, as
@@ -98,8 +98,12 @@ def main():
     rng = random.Random(a.seed)
     edition = None
     rows = []
+    def alone(rel):
+        ds = rust_ui.directives(open(os.path.join(ui, rel), errors="replace").read())
+        return "aux-build" not in ds and "aux-crate" not in ds
+
     for kind in KINDS:
-        pool = sorted(rel for (k, rel) in zres if k == kind)
+        pool = sorted(rel for (k, rel) in zres if k == kind and alone(rel))
         sample = rng.sample(pool, min(a.per_kind, len(pool)))
         nb = nz = 0
         for rel in sample:
