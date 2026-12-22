@@ -8643,6 +8643,7 @@ compile-fail	resolve/issue-42944.rs
 compile-fail	resolve/issue-49074.rs
 compile-fail	resolve/issue-5035-2.rs
 compile-fail	resolve/issue-5035.rs
+compile-fail	resolve/issue-50599.rs
 compile-fail	resolve/issue-5099.rs
 compile-fail	resolve/issue-54379.rs
 compile-fail	resolve/issue-55673.rs
@@ -8685,6 +8686,7 @@ compile-fail	resolve/parse_error.rs
 compile-fail	resolve/path-attr-in-const-block.rs
 compile-fail	resolve/path-suggestion-duplicated-crate-keyword.rs
 compile-fail	resolve/point-at-type-parameter-shadowing-another-type.rs
+check-pass	resolve/pointer-type-impls-14254.rs
 compile-fail	resolve/privacy-enum-ctor.rs
 compile-fail	resolve/private-constructor-self-issue-147343.rs
 compile-fail	resolve/pub-in-path-153848.rs

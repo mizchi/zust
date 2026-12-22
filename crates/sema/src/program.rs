@@ -8009,6 +8009,17 @@ impl Program {
                 }
             }
         }
+        // (and a trait of the program's for a reference or a number whose impl writes no `&mut self` method, `impl<'a>
+        // Foo for &'a S {}` / `impl Foo for u32 { fn get(&self) .. }`: its default `fn bump(&mut self)` takes `&mut a`
+        // of a local `a: &S` too)
+        for (t, tr) in p.ref_impls.iter().chain(&p.prim_impls) {
+            let tr = tr.split('<').next().unwrap_or(tr).trim();
+            if (matches!(t, Ty::Ref(..) | Ty::Bool | Ty::Char) || t.is_int() || t.is_float())
+                && p.user_traits.contains(tr) && !scalar_traits.contains(&tr)
+            {
+                scalar_traits.push(tr);
+            }
+        }
         // (`f.flush()` / `f.write_all(b)` of a local `f: &File`: Write's defaults for `impl Write for &File`, which
         // take `&mut f` as its `write` does (mio's pipe))
         if !scalar_traits.is_empty() {

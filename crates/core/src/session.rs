@@ -28977,6 +28977,16 @@ fn unresolved_const_path(prog: &Program, src: &str, whole: &crate::parse::Block,
             }
             Some(format!("{line}:{}: cannot find {} `{n}` in module `{}` (E0425)", col + module.name.len() + 2, what(n), module.name))
         }
+        // (a constant of std::f64::consts written without the `consts`, `std::f64::LOG10_2`: the module std::f64 has no
+        // value of that name (E0425), at the name, as acg's prim_module_path in a fn body (resolve/issue-50599))
+        [root, module, seg] if matches!(root.name.as_str(), "std" | "core") && matches!(module.name.as_str(), "f32" | "f64")
+            && !call && !declares_mod(src, &root.name) && memchr::memmem::find(src.as_bytes(), b"extern crate").is_none()
+            && crate::ast_consteval::float_consts_const(&seg.name).is_some()
+            && crate::ast_consteval::float_inherent_const(Ty::F64, &seg.name).is_none() =>
+        {
+            let at = col + root.name.len() + module.name.len() + 4;
+            Some(format!("{line}:{at}: cannot find value `{}` in module `{}::{}` (E0425)", seg.name, root.name, module.name))
+        }
         [first, ..] => {
             let n = first.name.as_str();
             if named(n) || declares_mod(src, n) || written_glob_use(src) || memchr::memmem::find(src.as_bytes(), b"extern crate").is_some() {

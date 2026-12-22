@@ -15141,3 +15141,35 @@ fn unresolved_names_in_constants_and_statics_and_constants_beside_variants() {
         assert!(ds.is_empty(), "{source}: {ds:?}");
     }
 }
+
+#[test]
+fn methods_of_impls_for_both_references_and_std_f64_constants_in_constants() {
+    let check = |edition: u16, source: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+    // (a method of `impl Foo for &X` / `impl Foo for &mut X` called on `self` in the other's body, or in a default
+    // method's: the impl whose self is the receiver as it is (resolve/pointer-type-impls-14254); a default one impl
+    // overrides is the other's default; a default `&mut self` method of an impl for `&S` or `u32` that writes no
+    // `&mut self` one takes the local's address)
+    for (edition, source) in [
+        (2021, "trait Named: Sized {\n    fn name(self) -> &'static str { \"default\" }\n}\nstruct S;\nimpl<'a> Named for &'a S {}\nimpl<'a> Named for &'a mut S { fn name(self) -> &'static str { \"mut\" } }\nfn main() { let mut s = S; let a = &s; let _ = (a.name(), <&S as Named>::name(a)); let b = &mut s; let _ = b.name(); }\n"),
+        (2021, "mod a { pub trait Foo: Sized { fn baz(&self) -> u32 { 1 } } }\nmod b { pub trait Foo: Sized { fn baz(&self) -> u32 { 2 } } }\nmod c { pub trait Named: Sized { fn name(self) -> &'static str { \"c\" } } }\nstruct X;\nimpl<'a> a::Foo for &'a X {}\nimpl<'a> b::Foo for &'a X {}\nimpl<'a> c::Named for &'a X {}\nimpl<'a> c::Named for &'a mut X { fn name(self) -> &'static str { \"mut\" } }\nuse c::Named;\nfn main() { use b::Foo; let mut x = X; let _ = ((&x).baz(), (&x).name(), (&mut x).name()); }\n"),
+        (2021, "trait Bump: Sized {\n    fn bump(&mut self) -> u32 { self.get() + 1 }\n    fn get(&self) -> u32;\n}\nstruct S(u32);\nimpl<'a> Bump for &'a S { fn get(&self) -> u32 { self.0 } }\nimpl Bump for u32 { fn get(&self) -> u32 { *self } }\nfn main() { let s = S(5); let mut a = &s; let mut x = 5u32; let _ = (a.bump(), x.bump()); }\n"),
+        (2021, "trait Bump: Sized {\n    fn bump(&mut self) -> u32 { self.get() + 1 }\n    fn get(&self) -> u32;\n}\nstruct S(u32);\nimpl<'a> Bump for &'a S { fn get(&self) -> u32 { self.0 } }\nimpl<'a> Bump for &'a mut S { fn get(&self) -> u32 { self.0 * 2 } }\nfn main() { let mut s = S(5); let mut a = &s; let _ = a.bump(); let mut b = &mut s; let _ = b.bump(); }\n"),
+        (2021, "trait Foo {\n    fn bar(&self) -> u32;\n    fn req(&self) -> u32;\n}\nstruct BarTy;\nimpl<'a> Foo for &'a BarTy { fn bar(&self) -> u32 { self.req() } fn req(&self) -> u32 { 1 } }\nimpl<'a> Foo for &'a mut BarTy { fn bar(&self) -> u32 { self.req() } fn req(&self) -> u32 { 2 } }\nfn main() { let mut b = BarTy; let _ = ((&b).bar(), (&mut b).bar()); }\n"),
+        (2021, "trait Foo {\n    fn bar(&self) -> u32;\n    fn req(&self) -> u32;\n}\nstruct BarTy;\nimpl<'a> Foo for &'a mut BarTy { fn bar(&self) -> u32 { self.req() } fn req(&self) -> u32 { 2 } }\nimpl<'a> Foo for &'a BarTy { fn bar(&self) -> u32 { self.req() } fn req(&self) -> u32 { 1 } }\nfn main() { let mut b = BarTy; let _ = ((&b).bar(), (&mut b).bar()); }\n"),
+        (2021, "trait Foo {\n    fn bar(&mut self) -> u32;\n    fn req(&mut self) -> u32;\n}\nstruct BarTy;\nimpl<'a> Foo for &'a BarTy { fn bar(&mut self) -> u32 { self.req() } fn req(&mut self) -> u32 { 1 } }\nimpl<'a> Foo for &'a mut BarTy { fn bar(&mut self) -> u32 { self.req() } fn req(&mut self) -> u32 { 2 } }\nfn main() { let mut b = BarTy; let _ = ((&b).bar(), (&mut b).bar()); }\n"),
+        (2021, "trait Foo: Sized {\n    fn bar(&self);\n    fn baz(&self) {}\n}\nstruct BarTy { x: isize }\nimpl<'a> Foo for &'a BarTy {\n    fn bar(&self) { self.baz(); let _ = self.x; }\n}\nimpl<'a> Foo for &'a mut BarTy {\n    fn bar(&self) { self.baz(); let _ = self.x; }\n}\nfn main() {}\n"),
+        (2021, "trait Foo {\n    fn baz(&self) -> u32 { self.req() + 1 }\n    fn req(&self) -> u32;\n}\nstruct BarTy;\nimpl<'a> Foo for &'a BarTy { fn req(&self) -> u32 { 10 } }\nimpl<'a> Foo for &'a mut BarTy { fn req(&self) -> u32 { 20 } }\nfn main() { let mut b = BarTy; let _ = ((&b).baz(), (&mut b).baz()); }\n"),
+    ] {
+        let ds = check(edition, source);
+        assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
+    // (E0425: a constant of std::f64::consts written without the `consts` in a constant's value, as in a fn body's
+    // (resolve/issue-50599))
+    for (edition, source, line, col, msg) in [
+        (2015, "fn main() {\n    const N: u32 = 1_000;\n    const M: usize = (f64::from(N) * std::f64::LOG10_2) as usize;\n    let mut digits = [0u32; M];\n}\n", 3, 48, "cannot find value `LOG10_2` in module `std::f64` (E0425)"),
+        (2021, "const X: f32 = core::f32::PI;\nfn main() {}\n", 1, 27, "cannot find value `PI` in module `core::f32` (E0425)"),
+    ] {
+        let first = check(edition, source).first().map(|d| (d.line, d.col, d.msg.clone()));
+        assert_eq!(first, Some((line, col, msg.to_string())), "{source}");
+    }
+}
