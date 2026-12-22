@@ -1175,7 +1175,7 @@ pub struct Options {
     pub cfgs: Vec<(String, Option<String>)>,
     /// `--test`: build the crate's `#[test]` functions with a harness for its `main` (crate::test_harness)
     pub test: bool,
-    /// The process exits after the session's one call (zago's check): what the call holds at its end, and the session
+    /// The process exits after the session's one call (zustc, zago's build and check): what the call holds at its end, and the session
     /// at Session::finish, is not freed (a large workspace's texts and items: a few ms), the exit frees it
     pub exits_after: bool,
 }
@@ -1821,7 +1821,7 @@ impl Session {
     /// preparation, spec_path's) on threads, for it (analyze) to find it read: the analysis's caches are open
     pub(crate) fn prefetch_for_analysis(&mut self, path: std::path::PathBuf) {
         if let Some(old) = self.spec_prefetch.take() {
-            old.join();
+            old.join(self);
         }
         let record = std::env::var_os("ZUSTC_NO_PREP_SPEC").is_none().then(|| spawn_record_read(path.clone()));
         let prog = (!self.opts.no_cache && std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none() && std::env::var_os("ZUSTC_NO_PROG_PREFETCH").is_none())
@@ -1860,7 +1860,7 @@ impl Session {
         // (what was read beside what came before, if it is this one's)
         let mut pre = self.spec_prefetch.take();
         if let Some(p) = pre.take_if(|p| p.path != path) {
-            p.join();
+            p.join(self);
         }
         let Prefetch { record: pre_record, prog: mut pre_prog, sums: mut pre_sums, .. } =
             pre.unwrap_or(Prefetch { path: path.clone(), record: None, prog: None, sums: None });
@@ -1880,7 +1880,7 @@ impl Session {
             self.sum_keys_path = Some(keys_path);
         }
         // (what was read and is not taken)
-        (Prefetch { path: path.clone(), record: None, prog: pre_prog, sums: pre_sums }).join();
+        (Prefetch { path: path.clone(), record: None, prog: pre_prog, sums: pre_sums }).join(self);
         // (what the front keeps of the dependencies' part: `<name>.front-deps`, read once)
         let deps_path = path.with_extension("front-deps");
         self.sel.deps.on = true;
@@ -1941,7 +1941,7 @@ impl Session {
         if let Some(h) = self.sel.prep.spec_record_load.take()
             && let Ok(x) = h.join()
         {
-            drop_aside(x);
+            self.drop_later(x);
         }
         if let Some(rec) = self.sel.prep.spec_new.take() {
             self.write_aside(path, move || rec.to_bytes());
@@ -1951,7 +1951,7 @@ impl Session {
         if let Some(h) = self.prog_prefetch.take()
             && let Ok(x) = h.join()
         {
-            drop_aside(x);
+            self.drop_later(x);
         }
         if let Some((path, key, prog)) = self.prog_write.take() {
             // (the program it replaces is kept beside it (prog2_path) when it is of another key: a build and a check,
@@ -1982,7 +1982,7 @@ impl Session {
         // (one an analysis stopped before taking: its threads are waited for, as the fork of a later one counts them)
         if let Some(h) = self.sum_prefetch.take() {
             if let Ok(x) = h.join() {
-                drop_aside(x);
+                self.drop_later(x);
             }
         }
         self.sum_keys_path = None;
@@ -2050,6 +2050,16 @@ impl Session {
             self.deferred.push(Box::new(v));
         } else {
             drop_aside(v);
+        }
+    }
+
+    /// Drops the crate's context: later (drop_later), or where it is when it holds little (CrateCtx::holds_little)
+    pub(crate) fn drop_ctx(&mut self) {
+        let ctx = std::mem::take(&mut self.ctx);
+        if ctx.holds_little() {
+            drop(ctx);
+        } else {
+            self.drop_later(ctx);
         }
     }
 
@@ -2761,7 +2771,7 @@ impl Session {
             self.write_aside(p, move || item_keys.iter().flat_map(|k| k.to_le_bytes()).collect());
         }
         if !pre.keys.is_empty() {
-            drop_aside(pre);
+            self.drop_later(pre);
         }
         if !item_editions.is_empty() {
             crate::ast_closure::WILD_FAKE_READS.with(|c| c.set(edition >= 2021));
@@ -4219,12 +4229,12 @@ impl Session {
             (x, _) => (None, x),
         };
         if let Some(x) = other {
-            drop_aside(x);
+            self.drop_later(x);
         }
         let kept = match (kept, &self.prog_path, disk_key) {
             (Some(k), _, _) => {
                 if let Some(p) = pre {
-                    drop_aside(p);
+                    self.drop_later(p);
                 }
                 Some(k)
             }
@@ -39486,21 +39496,21 @@ fn spawn_program_read(path: std::path::PathBuf) -> Option<std::thread::JoinHandl
 
 impl Prefetch {
     /// Waits for what it reads, which is not taken (the fork of a later analysis counts the threads)
-    fn join(self) {
+    fn join(self, s: &mut Session) {
         if let Some(h) = self.record
             && let Ok(x) = h.join()
         {
-            drop_aside(x);
+            s.drop_later(x);
         }
         if let Some(h) = self.prog
             && let Ok(x) = h.join()
         {
-            drop_aside(x);
+            s.drop_later(x);
         }
         if let Some(h) = self.sums
             && let Ok(x) = h.join()
         {
-            drop_aside(x);
+            s.drop_later(x);
         }
     }
 }
@@ -39523,14 +39533,5 @@ impl CrateCtx {
     pub(crate) fn holds_little(&self) -> bool {
         self.map.segs.is_empty() && self.map.files.is_empty() && self.map.macro_spans.is_none() && self.deps.is_empty()
             && self.dep_ranges.is_empty() && self.dep_fns.is_empty() && self.body_record.is_none()
-    }
-}
-
-/// drop_aside of a crate's context, or a drop where it is of one that holds little (CrateCtx::holds_little)
-pub(crate) fn drop_ctx_aside(ctx: CrateCtx) {
-    if ctx.holds_little() {
-        drop(ctx);
-    } else {
-        drop_aside(ctx);
     }
 }
