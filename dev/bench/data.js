@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797941579247,
+  "lastUpdate": 1797942674642,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -248993,6 +248993,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 35.483,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "21b9faf267ad52208b0a2a42381016f7c797f86c",
+          "message": "Type a closure's parameter that only its calls type through a Cow constructor (#2391)\n\ntarget-lexicon's `|name, t| .. Cow::Borrowed(name)` (#2315) was rejected with\n\"cannot infer the type of this closure parameter\": the standard Cow picks its\nrepresentation (str, slice, sized, path) from the constructor's argument\nwhen it meets it, and a closure's parameter has no type yet there, so it\nwas taken for the slice form and the later `v(\"macos\")` call conflicted.\n\nA Cow constructor whose argument is a local nothing has typed yet now\nwaits: its representation is chosen right after the next call that types\nthe local (so `v(\"b\").into_owned() + \"!\"` sees the Cow's methods), or at\nthe end of the body's inference, by what the Cow's uses fixed or what the\nargument became.\n\nAlso format `__CowSized`'s value (`Cow<u8>`) through what `{}` / `{:?}`\nwrite, as the prelude's other wrappers do: `Display::fmt` of a number had\nno method to call there.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-22T12:11:34Z",
+          "tree_id": "9d7ac1e5e9500557af4f7de1d3adb09ffd325496",
+          "url": "https://github.com/mizchi/zust/commit/21b9faf267ad52208b0a2a42381016f7c797f86c"
+        },
+        "date": 1797942669882,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 95.405,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.733,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 14.182,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 13.538,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 41.242,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.359,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.5,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.544,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 967.272,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 780.797,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 358.088,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.74,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 55.742,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 60.035,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 80.004,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.703,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2014.969,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.544,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 577.943,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3873.74,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 56.93,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 105.567,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 43.304,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 54.626,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 93.928,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 163.923,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 33.284,
             "unit": "ms"
           }
         ]
