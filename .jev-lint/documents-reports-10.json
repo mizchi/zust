@@ -1,0 +1,26 @@
+{
+  "schema": "jev-lint-documents-manifest-1",
+  "files": {
+    "docs_reports_2026-12-22-02-trait-check-257.en": {
+      "path": "docs/reports/2026-12-22-02-trait-check-257.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-22-02-trait-check-257.ja": {
+      "path": "docs/ja/reports/2026-12-22-02-trait-check-257.md",
+      "role": "historical"
+    }
+  },
+  "comparisons": [
+    {
+      "id": "docs_reports_2026-12-22-02-trait-check-257",
+      "topic": "The Japanese file docs/ja/reports/2026-12-22-02-trait-check-257.md is a faithful translation of docs/reports/2026-12-22-02-trait-check-257.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-22-02-trait-check-257.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-22-02-trait-check-257.ja"
+      }
+    }
+  ]
+}
