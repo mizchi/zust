@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797941552744,
+  "lastUpdate": 1797941561757,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -356980,6 +356980,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 453.895,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "91f286c72606b0ed19ab9f049fa48cec6d68664d",
+          "message": "zustscript: build @wasm again, and add a language server (zsc lsp) (#2414)\n\n* zustscript: build @wasm again with the current zustc\n\nzustc now checks the crate name it takes from the file's name, and rejects\nthe `x.wasm.rs` zsc writes: name the crate in the file. Its wasm32 `usize`\nand pointers became 32-bit, so the glue passes numbers, not BigInts, and\nreads a result's (ptr, len, cap) as three u32s.\n\nNeither change touched crates/zustscript, so its CI did not run: run it\nonce a day on main too.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: check a file that is being edited\n\nThe first step to an LSP server in zsc. `analysis::analyze` is the front\nend as one call, which the CLI and the playground now share:\n\n- a syntax error leaves out its own declaration, and the rest of the file\n  is still checked. Errors in what depends on a broken declaration or a\n  failed import are left out, as they may not be real\n- nesting and the height of an expression are bounded: a stack overflow\n  could not be caught. The CLI runs in a thread, and the playground's wasm\n  with a stack, that holds the deepest source accepted\n- imports are read through `Sources`: an editor's unsaved text first, and\n  no devices or huge files\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: `zsc lsp`, a language server that shows diagnostics\n\nThe open files' errors and warnings, those of the output passes included\n(src/emit.rs, now shared with the CLI), as they are typed:\n\n- texts come whole, and a check that a change overtook is thrown away. Any\n  change checks the other open files again, as they may import that one\n- checks run in a thread of their own: a panic is caught, and a check that\n  does not end is given up\n- nothing is written and zustc is not run: the Rust in a `wasm fn` is not\n  checked yet\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: `zsc lsp` checks the Rust of `wasm fn`s with `zustc check`\n\nThe Rust is the text the build hands to zustc. Its errors are moved to their\nplaces in the .zsc file; those in Rust made from an `@wasm fn` are shown at\nthat function. zsc's own diagnostics are shown first, and an edit outside of\nthe Rust reuses zustc's last answer.\n\nzustc runs with a limit on its time and memory, is stopped when the text\nchanges, and a zustc that cannot answer gives a note, not an error.\n\nAlso: a `wasm fn` that takes a `Vec<T>`, `String` or `()` made the compiler\npanic. That, and returning a slice, `&str` or a callback, are errors at the\ntype now.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: `zsc lsp` answers hover and go to definition\n\nThe checker notes each name as it resolves it, so there is no second set of\nscoping rules to disagree with it (src/symbols.rs). A hover shows the\ndeclaration with the comment above it, or the type at that place; a\ndefinition also leads into imported .zsc and .ts files.\n\nA question waits for the check of the text it was asked about. One that a\nchange overtook is answered with ContentModified, and every question gets\none answer, also when a check panics or is given up.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: `zsc lsp` offers completions\n\nA name of our own is put at the cursor and the file is checked: the checker\nsays what it met there, so what is offered is what it would accept\n(src/complete.rs). When the declaration does not parse with that name in it,\nit is cut after the name and what is open there is read as closed. After a\n`.` on a value whose type is not known, nothing is offered.\n\nA completion does not wait for the checks: the checker's thread answers it\nbefore the next file, and while zustc runs.\n\nThe parser counted lines twice when it skipped an unclosed Rust body; nothing\nwas read after one until now.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: editor setups for `zsc lsp` (Neovim, Helix)\n\nTried in Neovim 0.11.5 and Helix 25.07.1.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: a VS Code extension for `zsc lsp`\n\nIt starts the server and highlights .zsc files; it is not published. A test\nruns it in a real VS Code, in CI too.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: fixes from review\n\n- The server's own thread asks the disk nothing: the open files' canonical\n  paths are found by the worker, which has a time limit.\n- A zustc found in PATH and then replaced is asked again.\n- A file open under two names: the text changed last counts.\n- A Rust string or comment with include_str! in it does not stop the check.\n- After a syntax error, a /* in a line comment hides nothing; an unfinished\n  interface in a .ts file is an error, not a panic; a record pattern whose\n  type a failed import may have brought is not an error.\n- The size limit of an imported file holds for the file that is read.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: fixes from the second review\n\n- zustc is watched by a thread of its own: a completion stuck on a slow disk\n  keeps no zustc running past its limit.\n- Completion offers no TS type that uses one zsc cannot read.\n- A file open under two names: a change of another file does not switch the\n  text that counts, and an error in it is linked by the name of that text.\n- --zustc zustc.dev runs zustc.dev, not zustc.\n- The VS Code extension restarts one at a time and colors nested comments.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-22T20:55:07+09:00",
+          "tree_id": "1e4931b5b5019e147bdaf33c4b63ca9fdf182bc0",
+          "url": "https://github.com/mizchi/zust/commit/91f286c72606b0ed19ab9f049fa48cec6d68664d"
+        },
+        "date": 1797941560590,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.046,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.113,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.558,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 25.956,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.193,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.78,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 3.578,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 585.897,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 456.988,
             "unit": "MiB"
           }
         ]
