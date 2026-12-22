@@ -1719,15 +1719,29 @@ impl<T> Vec<T> {
     }
     // `v.splice(a..b, it)`: the range's elements as an iterator; `it` is put in their place when that is dropped, as
     // std's (the elements are taken out now: the Vec is borrowed while the iterator lives, so nothing sees it)
-    pub fn splice<I: IntoIterator<Item = T>>(&mut self, r: Range<usize>, replace_with: I) -> __VecSplice<T, I> {
-        if r.start > r.end {
-            panic!("slice index starts at {} but ends at {}", r.start, r.end);
+    // (any range of usize, `v.splice(..0, it)` too, as std's `R: RangeBounds<usize>`)
+    pub fn splice<R: RangeBounds<usize>, I: IntoIterator<Item = T>>(&mut self, r: R, replace_with: I) -> __VecSplice<T, I> {
+        let n = self.len;
+        let lo = match r.start_bound() {
+            Bound::Included(s) => *s,
+            Bound::Excluded(s) if *s == usize::MAX => panic!("range start index {} out of range for slice of length {}", *s, n),
+            Bound::Excluded(s) => *s + 1,
+            Bound::Unbounded => 0,
+        };
+        let hi = match r.end_bound() {
+            Bound::Included(e) if *e == usize::MAX => panic!("range end index {} out of range for slice of length {}", *e, n),
+            Bound::Included(e) => *e + 1,
+            Bound::Excluded(e) => *e,
+            Bound::Unbounded => n,
+        };
+        if lo > hi {
+            panic!("slice index starts at {} but ends at {}", lo, hi);
         }
-        if r.end > self.len {
-            panic!("range end index {} out of range for slice of length {}", r.end, self.len);
+        if hi > n {
+            panic!("range end index {} out of range for slice of length {}", hi, n);
         }
-        let mut removed = self.split_off(r.start);
-        let tail = removed.split_off(r.end - r.start);
+        let mut removed = self.split_off(lo);
+        let tail = removed.split_off(hi - lo);
         __VecSplice { vec: self as *mut Vec<T>, removed: removed.into_iter(), replace: Some(replace_with), tail: Some(tail) }
     }
     pub fn __flat_prep(&mut self) {
@@ -2517,6 +2531,42 @@ impl<T, F: FnMut(&T) -> bool> Iterator for SliceSplitN<T, F> {
 
 fn __exr_slice_splitn<T, F: FnMut(&T) -> bool>(s: &[T], n: usize, pred: F) -> SliceSplitN<T, F> {
     SliceSplitN { ptr: s.as_ptr(), len: s.len(), n: n, pred: pred }
+}
+
+// `s.rsplitn(n, |x| ..)`: at most n pieces from the back between the elements pred takes, the last one the rest
+// (typed-path's `file.rsplitn(2, |b| *b == b'.')`)
+pub struct SliceRSplitN<T, F> {
+    ptr: *const T,
+    len: usize,
+    n: usize,
+    pred: F,
+}
+
+impl<T, F: FnMut(&T) -> bool> Iterator for SliceRSplitN<T, F> {
+    type Item = &[T];
+    fn next(&mut self) -> Option<&[T]> {
+        if self.n == 0 {
+            return None;
+        }
+        self.n -= 1;
+        if self.n > 0 {
+            let mut i = self.len;
+            while i > 0 {
+                if (self.pred)(unsafe { &*self.ptr.add(i - 1) }) {
+                    let piece = unsafe { core::slice::from_raw_parts(self.ptr.add(i), self.len - i) };
+                    self.len = i - 1;
+                    return Some(piece);
+                }
+                i -= 1;
+            }
+            self.n = 0;
+        }
+        Some(unsafe { core::slice::from_raw_parts(self.ptr, self.len) })
+    }
+}
+
+fn __exr_slice_rsplitn<T, F: FnMut(&T) -> bool>(s: &[T], n: usize, pred: F) -> SliceRSplitN<T, F> {
+    SliceRSplitN { ptr: s.as_ptr(), len: s.len(), n: n, pred: pred }
 }
 
 fn __exr_slice_windows<T>(s: &[T], n: usize) -> Windows<T> {
@@ -4036,6 +4086,8 @@ impl String {
         self.vec.try_reserve_exact(extra)
     }
     pub fn shrink_to_fit(&mut self) {}
+    // (a no-op, as the Vec's: typed-path's `self.inner.shrink_to(min_capacity)`)
+    pub fn shrink_to(&mut self, _min_capacity: usize) {}
     pub fn clear(&mut self) {
         self.vec.clear();
     }
@@ -4589,8 +4641,9 @@ pub trait Iterator {
         }
     }
     // (`a.to_lowercase().ne(b.to_lowercase())` (nom): the negation of eq)
+    // (Iterator's eq by its path: Self's own `PartialEq::eq(&self)` would be taken otherwise, typed-path's components)
     fn ne<I: Iterator>(self, other: I) -> bool {
-        !self.eq(other)
+        !Iterator::eq(self, other)
     }
     // (std's lexicographic lt / le / gt / ge of two sequences: by partial_cmp, false where it is None)
     fn lt<I: IntoIterator>(self, other: I) -> bool
@@ -8815,6 +8868,7 @@ pub trait Read {
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> Result<usize, IoError> { __exr_read_to_end(self, buf) }
     fn read_to_string(&mut self, buf: &mut String) -> Result<usize, IoError> { __exr_read_to_string(self, buf) }
     fn bytes(self) -> IoBytes<Self> where Self: Sized { IoBytes { inner: self } }
+    fn take(self, limit: u64) -> IoTake<Self> where Self: Sized { IoTake { inner: self, limit: limit } }
 }
 
 // std::io::Write (bytes; Stdout and the others have methods of their own)
@@ -8865,6 +8919,22 @@ impl<W: Write + ?Sized> Write for &mut W {
     }
     fn write_fmt<'a>(&mut self, args: Arguments<'a>) -> Result<(), IoError> {
         (**self).write_fmt(args)
+    }
+}
+
+// (std's `impl<R: Read + ?Sized> Read for Box<R>`: a `Box<dyn Read>` is a reader by value, for `take` and a `R: Read`)
+impl<R: Read + ?Sized> Read for Box<R> {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, IoError> {
+        (**self).read(out)
+    }
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), IoError> {
+        (**self).read_exact(out)
+    }
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, IoError> {
+        (**self).read_to_end(out)
+    }
+    fn read_to_string(&mut self, out: &mut String) -> Result<usize, IoError> {
+        (**self).read_to_string(out)
     }
 }
 
@@ -9782,6 +9852,13 @@ impl Debug for IoError {
 impl From<NulError> for IoError {
     fn from(_: NulError) -> IoError {
         IoError { code: -21, os: false, cx: 0 }
+    }
+}
+
+// (std's: a failed reservation is an OutOfMemory error, lzma-rust2's `blocks.try_reserve(1)?` in an io::Result)
+impl From<TryReserveError> for IoError {
+    fn from(_: TryReserveError) -> IoError {
+        IoError { code: 0, os: false, cx: (ErrorKind::OutOfMemory as usize) << 1 | 1 }
     }
 }
 
@@ -32498,6 +32575,32 @@ impl<R: Read> Iterator for IoBytes<R> {
                 }
             }
         }
+    }
+}
+
+// (std's `io::Take`: Read's `take(limit)`, a reader that ends after limit bytes)
+pub struct IoTake<R> {
+    inner: R,
+    limit: u64,
+}
+
+impl<R> IoTake<R> {
+    pub fn limit(&self) -> u64 { self.limit }
+    pub fn set_limit(&mut self, limit: u64) { self.limit = limit; }
+    pub fn into_inner(self) -> R { self.inner }
+    pub fn get_ref(&self) -> &R { &self.inner }
+    pub fn get_mut(&mut self) -> &mut R { &mut self.inner }
+}
+
+impl<R: Read> Read for IoTake<R> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        if self.limit == 0 {
+            return Ok(0);
+        }
+        let max = if (buf.len() as u64) < self.limit { buf.len() } else { self.limit as usize };
+        let n = self.inner.read(&mut buf[..max])?;
+        self.limit -= n as u64;
+        Ok(n)
     }
 }
 

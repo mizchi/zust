@@ -1422,6 +1422,28 @@ mod tests {
         assert!(out.contains("let _u: mylibc__unix__uid_t = mylibc__unix__linux__uid(&p);"), "{out}");
     }
 
+    /// An inline assembly's const operand in a dependency crate, `k = const SHIFT_BITS` (lzma-rust2's range decoder):
+    /// a use of the module's const, renamed as any other, not a block's `const` item of that name. A block's own
+    /// `const LOCAL: u32` keeps its name
+    #[test]
+    fn asm_const_operand_names_the_module_const() {
+        let src = "mod dep {\n    pub const K: u32 = 3;\n    mod m {\n        use crate::K;\n        pub fn f(x: u32) -> u32 {\n            const LOCAL: u32 = 1;\n            let mut y = x;\n            unsafe { core::arch::asm!(\"shl {y:e}, {k}\", y = inout(reg) y, k = const K, one = const LOCAL, options(pure, nomem, nostack)); }\n            y + K + LOCAL\n        }\n    }\n    pub use m::f;\n}\nfn main() {}\n";
+        let out = rename_module_collisions_in(src, &["dep".to_string()]).unwrap();
+        assert!(out.contains("k = const dep__K,"), "{out}");
+        assert!(out.contains("y + dep__K + LOCAL"), "{out}");
+        assert!(out.contains("one = const LOCAL,"), "{out}");
+    }
+
+    /// `crate::io::Error` of a crate whose root has `use std::{error, io};` (flate2's gz module), beside another crate
+    /// that declares a `mod io` of its own (zopfli's, in zip's graph): std's io for the first crate still
+    #[test]
+    fn crate_std_alias_beside_another_crates_module_of_the_name() {
+        let src = "mod flate2 {\n    use std::{error, io};\n    mod gz {\n        use crate::io::{ErrorKind, Error};\n        pub fn bad() -> Error { Error::new(ErrorKind::InvalidInput, \"x\") }\n    }\n}\nmod zopfli {\n    mod io {\n        pub struct Error;\n    }\n    use crate::io::Error;\n}\nfn main() {}\n";
+        let out = qualify_crate_std_aliases(src, &["flate2".to_string(), "zopfli".to_string()], &mut vec![]).unwrap();
+        assert!(out.contains("use std::io::{ErrorKind, Error};"), "{out}");
+        assert!(out.contains("    use crate::io::Error;\n}"), "{out}");
+    }
+
     /// A bare name a module's globs pass on from several levels down: libc's unix uses `time_t`, which
     /// `linux_like/linux/gnu/b64` defines, through `pub use self::linux_like::*;` and the globs below it
     #[test]
@@ -2956,7 +2978,9 @@ fn qualify_crate_std_aliases_with_spans(
     }
     // (each crate root's `use std::..` imports of a lowercase name, a module: (crate, alias, path))
     let mut alias: Vec<(usize, Vec<u8>, Vec<u8>)> = vec![];
-    let mut mods: Vec<&[u8]> = vec![];
+    // (the modules each crate declares: one of another crate's, zopfli's `mod io` beside flate2 in zip's graph, is
+    // none of this crate's `crate::io`)
+    let mut mods: Vec<(usize, &[u8])> = vec![];
     let mut depth = 0i32;
     let mut k = 0;
     while k < toks.len() {
@@ -2965,7 +2989,7 @@ fn qualify_crate_std_aliases_with_spans(
         } else if is_sym(k, b'}') {
             depth -= 1;
         } else if is_id(k, b"mod") && ident(k + 1) && !(depth == 0 && is_sym(k + 2, b'{') && crates.iter().any(|c| c.as_bytes() == tok(k + 1))) {
-            mods.push(tok(k + 1));
+            mods.push((scope[k], tok(k + 1)));
         } else if depth == root_depth[k] && is_id(k, b"use") && (is_id(k + 1, b"std") || is_id(k + 1, b"core") || is_id(k + 1, b"alloc")) && colons(k + 2) {
             // (the prefix's segments, then either `name [as a];` or `{ a, b as c, .. };`)
             let mut prefix: Vec<&[u8]> = vec![tok(k + 1)];
@@ -3022,7 +3046,7 @@ fn qualify_crate_std_aliases_with_spans(
         }
         k += 1;
     }
-    alias.retain(|(_, a, _)| !mods.contains(&a.as_slice()) && a.as_slice() != b"self");
+    alias.retain(|(c, a, _)| !mods.contains(&(*c, a.as_slice())) && a.as_slice() != b"self");
     if alias.is_empty() {
         return None;
     }
@@ -10376,6 +10400,9 @@ fn rename_module_collisions_pass(
                 if !base_type && !struct_type && !value_item { continue; }
                 let name = if kw == b"static" && is_id(k + 1, b"mut") { k + 2 } else { k + 1 };
                 if name >= toks.len() || toks[name].0 != 0 || def_tok[name] { continue; }
+                // (a const item is `const NAME:`: not an inline assembly's const operand, `k = const SHIFT_BITS,`
+                // (lzma-rust2), which names a value of the module's)
+                if kw == b"const" && !(name + 1 < toks.len() && is_sym(name + 1, b':')) { continue; }
                 let ty = base_type || atomic_type || future_type || struct_type && (has_record_aliases || value_variant_aliases.contains(tok(name)));
                 let value = value_item && interest.contains(&name_hash(tok(name)))
                     // A const generic is scoped to its own item.

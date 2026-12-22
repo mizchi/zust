@@ -5919,6 +5919,8 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
             && matches!(&sig.ret, TySyn::Ref(false, result) if **result == TySyn::Str)
             && matches!(&ow.self_ty, TySyn::Named(_) | TySyn::App(..));
         let value_method = sig.has_self && sig.params.first() == Some(&ow.self_ty);
+        // (`&self` to an integer, of a unit variant in an array length: zip's `[u8; AesMode::Aes128.salt_length()]`)
+        let scalar_method = scalar_receiver && matches!(sig.ret, TySyn::Prim(ty) if ty.is_int());
         // The static's type supplies the fields of a constructor of the generic owner.
         let generic_owner = matches!(&ow.self_ty, TySyn::App(_, parameters) if parameters.len() == ow.generics.len()
             && parameters.iter().zip(&ow.generics).all(|(ty, (name, _))| matches!(ty, TySyn::Named(p) if p == name)));
@@ -5958,7 +5960,7 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
             || turbofish_constructor
         {
             note_const_fn(item, sm, fs, &format!("{name}#const-generic"), sig.has_self);
-        } else if (simple_owner && (!sig.has_self || bool_method || value_method || array_view)) || generic_constructor || specialized || string_view {
+        } else if (simple_owner && (!sig.has_self || bool_method || value_method || array_view || scalar_method)) || generic_constructor || specialized || string_view {
             note_const_fn(item, sm, fs, &name, sig.has_self);
         }
     }

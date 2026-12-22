@@ -280,7 +280,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
         .find_map(|w| match w {
             "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "LazyLock" | "BinaryHeap" | "PeekMut" | "SplitStr" | "SplitChars" | "SplitTerminator" | "__SplitTerminatorFn" | "__SplitTerminatorStr" | "Matches" | "__SplitCharsPattern" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "__MatchIndicesFn" | "__MatchesFn" | "__RSplitFn" | "__SplitInclusiveFn" | "__SplitInclusiveStr" | "CharIndices" | "EncodeUtf16"
             | "Bytes" | "ToCase" | "CharEscape" | "AsciiEscape" | "EscapeDebug" | "EscapeDefault" | "CharTryFromError" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
-            | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "IoLines" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "ChunksExactMut" | "RChunks" | "RChunksExact" | "RChunksMut" | "RChunksExactMut" | "Iter" | "IterMut" | "MaybeUninit"
+            | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "IoLines" | "IoTake" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "ChunksExactMut" | "RChunks" | "RChunksExact" | "RChunksMut" | "RChunksExactMut" | "Iter" | "IterMut" | "MaybeUninit"
             | "HashSet" | "SetIntoIter" | "BTreeMap" | "BTreeSet" | "__BtE" | "__BtOccupiedE" | "__BtVacantE" | "__BtIntoKeys" | "__BtIntoValues" | "__BtProjection" | "Entry" | "OccupiedEntry" | "VacantEntry" | "BtIter" | "BtIterMut"
             | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIterMut" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "Backtrace" | "ParseBoolError" | "ParseCharError" | "__CharErrorKind" | "TryReserveError" | "__TryReserveErrorKind" | "Location" | "PanicHookInfo" | "i128" | "u128" | "FromUtf8Error" | "FromUtf16Error" | "Utf8Error" | "Utf8Chunks" | "Utf8Chunk" | "Rc" | "Arc" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "Scope" | "ScopedJoinHandle" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromCharError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "__ExrStdinBuffer" | "Stdout" | "StdoutLock" | "Stderr" | "StderrLock"
             | "BufWriter" | "BufReader" | "Cursor" | "IoError" | "IoSlice" | "IoSliceMut" | "__StrError" | "Args" | "DefaultHasher" | "SipHasher" | "BuildHasherDefault" | "VarError"
@@ -292,7 +292,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "Layout" | "LayoutError" | "__LayoutAlign" | "Infallible" | "Condvar" | "WaitTimeoutResult" | "ControlFlow"
             | "Waker" | "RawWaker" | "RawWakerVTable" | "RandomState" | "__PollFn" | "Poll"
             | "Ipv4Addr" | "Ipv6Addr" | "IpAddr" | "SocketAddrV4" | "SocketAddrV6" | "SocketAddr" | "AddrParseError"
-            | "SplitNStr" | "__RSplitNStr" | "__RSplitNFn" | "__RSplitChars" | "__SplitNChars" | "__SplitTerminatorChars" | "SliceSplitN" | "__SliceSplit" | "__SliceRSplit" | "__SliceSplitInclusive" | "__SliceSplitMut" | "PoisonError"
+            | "SplitNStr" | "__RSplitNStr" | "__RSplitNFn" | "__RSplitChars" | "__SplitNChars" | "__SplitTerminatorChars" | "SliceSplitN" | "SliceRSplitN" | "__SliceSplit" | "__SliceRSplit" | "__SliceSplitInclusive" | "__SliceSplitMut" | "PoisonError"
             | "File" | "OpenOptions" | "DirBuilder" | "Metadata" | "FileType" | "FileTimes" | "Permissions" | "FpCategory" | "ReadDir" | "DirEntry" | "DecodeUtf16" | "DecodeUtf16Error"
             | "OwnedFd" | "BorrowedFd" | "TcpStream" | "TcpListener" | "UdpSocket" | "Incoming"
             | "UnixStream" | "UnixListener" | "UnixDatagram" | "__UnixAddr" | "__UnixIncoming"
@@ -372,6 +372,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "T", "Sized", "From", "Box", "T", "for", "Pin", "Box", "T"] => Some("__pin_from_box"),
         ["impl", "I", "Iterator", "Sized", "Iterator", "for", "Box", "I"] => Some("__boxed_iterator"),
         ["impl", "W", "Write", "Sized", "Write", "for", "Box", "W"] => Some("__boxed_write"),
+        ["impl", "R", "Read", "Sized", "Read", "for", "Box", "R"] => Some("__boxed_read"),
         ["impl", "T", "From", "T", "for", "Option", "T"] => Some("__option_from"),
         // (a pair of bounds as a range: only for a program that writes `Bound`, not for every one with a range)
         ["impl", "T", "RangeBounds", "T", "for", "Bound", "T", "Bound", "T"] => Some("__bound_pair_range"),

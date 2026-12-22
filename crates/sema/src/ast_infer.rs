@@ -104,7 +104,7 @@ pub fn int_inherent_only(n: &str) -> bool {
             | "wrapping_pow" | "saturating_add" | "saturating_sub" | "saturating_mul" | "saturating_div"
             | "saturating_pow" | "saturating_abs" | "saturating_neg" | "overflowing_add" | "overflowing_sub"
             | "overflowing_mul" | "overflowing_neg" | "overflowing_abs" | "overflowing_pow" | "overflowing_shl"
-            | "overflowing_shr" | "rem_euclid" | "div_euclid" | "unsigned_abs" | "cast_signed" | "cast_unsigned"
+            | "overflowing_shr" | "unbounded_shl" | "unbounded_shr" | "rem_euclid" | "div_euclid" | "unsigned_abs" | "cast_signed" | "cast_unsigned"
             | "div_ceil" | "next_multiple_of" | "is_multiple_of"
     )
 }
@@ -157,6 +157,8 @@ pub fn is_builtin_scalar_method(n: &str) -> bool {
             | "checked_ilog10"
             | "wrapping_shl"
             | "wrapping_shr"
+            | "unbounded_shl"
+            | "unbounded_shr"
             | "checked_shl"
             | "checked_shr"
             | "overflowing_shl"
@@ -1576,7 +1578,7 @@ impl Inf<'_> {
         let prog = self.prog;
         let sig = &prog.sigs[id as usize];
         let owner = sig.self_ty.or_else(|| sig.trait_of.as_ref().map(|_| Ty::Param(0)))?;
-        let (alias, count) = prog.inferred_alias_self(path, self.env, self.edition)?;
+        let (alias, count) = prog.inferred_alias_self(path, self.env, self.edition).or_else(|| self.concrete_alias_owner(path))?;
         let mut parameters = vec![None; sig.generics.len()];
         for &(index, variable) in written {
             if let Some(parameter) = parameters.get_mut(index) {
@@ -1587,6 +1589,21 @@ impl Inf<'_> {
         let actual = self.known_g(owner, &mut parameters);
         self.unify(alias, actual);
         Some(parameters)
+    }
+
+    /// The type a non-generic alias of a generic type's instance names, as the owner of an associated fn called
+    /// through it: typed-path's `type Utf8WindowsPath = Utf8Path<Utf8WindowsEncoding>`, whose `Utf8WindowsPath::new(s)`
+    /// gives the impl's `T`
+    fn concrete_alias_owner(&self, path: &Path) -> Option<(Ty, usize)> {
+        let prog = self.prog;
+        let [prefix @ .., owner, _] = path.segs.as_slice() else { return None };
+        if !owner.args.is_empty() || self.env.params.iter().any(|(parameter, _)| *parameter == owner.name) {
+            return None;
+        }
+        if !prefix.is_empty() && prog.strip_mods_p(&PPath::of(path)).is_none_or(|p| p.segs.len() != 2) {
+            return None;
+        }
+        prog.concrete_alias_instance(&owner.name, self.edition).map(|ty| (ty, 0))
     }
 
     fn written_owner_parameters(&self, id: u32, path: &Path) -> Option<Vec<Option<Ty>>> {
@@ -8538,6 +8555,19 @@ impl Inf<'_> {
         // or `&[u8]` where the bounds in scope ask for `AsRef<[u8]>` alone, as the code generator's as_ref gives)
         if n == "as_ref" && args.is_empty() {
             let r = self.expr(recv);
+            // (a bound's target of the program's, `P: AsRef<Utf8Path<T>>` at a `&str`, a `String` or a `&[u8]`: that
+            // type, as rustc's lookup in the generic body takes the bound's (typed-path's `path.as_ref().as_str()`))
+            if tf.is_empty() && !self.asref_of.is_empty()
+                && let Some(rt) = self.resolve(r)
+                && let Some((_, x)) = self.asref_of.iter().find(|(p, _)| *p == rt || Self::strip_refs_ty(*p) == Self::strip_refs_ty(rt))
+                && !self.prog.std_text_alias(x)
+                && let Some((_, targets)) = crate::ast_summary::bound_args(&format!("AsRef<{x}>"))
+                && let [target] = targets.as_slice()
+                && let Ok(target @ Ty::Struct(_)) = self.prog.resolve_env_edition(target, self.env, self.edition)
+                && !self.prog.has_param(target)
+            {
+                return self.known(Ty::Ref(false, intern(target)));
+            }
             let rv = self.deref_expr(r);
             let root = self.find(rv);
             if tf.is_empty() && let Some(Shape::Arr(element, 0)) = self.shape[root as usize] {
@@ -10004,7 +10034,7 @@ impl Inf<'_> {
                 self.apply_recv(Some(id), avs, r)
             }
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
-            "as_ptr_range" | "as_mut_ptr_range" | "split_first" | "split_first_mut" | "split_last" | "split_last_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "rsplit" | "split_inclusive" | "split_mut" | "splitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut" | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut" | "utf8_chunks"
+            "as_ptr_range" | "as_mut_ptr_range" | "split_first" | "split_first_mut" | "split_last" | "split_last_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "rsplit" | "split_inclusive" | "split_mut" | "splitn" | "rsplitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut" | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut" | "utf8_chunks"
                 if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>
             {
                 let id = self.prog.index[&format!("__exr_slice_{n}")];
@@ -10699,7 +10729,7 @@ impl Inf<'_> {
             "wrapping_neg" | "abs" | "signum" | "swap_bytes" | "to_be" | "to_le" | "to_ascii_uppercase" | "to_ascii_lowercase" | "next_power_of_two" | "isqrt" => rv,
             "reverse_bits" => rv,
             // (the shift amount is a u32: `x.wrapping_shl(1)` is x's type, not the default bool)
-            "wrapping_shl" | "wrapping_shr" => {
+            "wrapping_shl" | "wrapping_shr" | "unbounded_shl" | "unbounded_shr" => {
                 for a in avs {
                     let k = self.known(Ty::U32);
                     self.unify(a, k);

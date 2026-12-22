@@ -4601,8 +4601,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("drain") && need.contains("VecDeque") {
         need.extend(["RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound", "DqIntoIter"]);
     }
-    // (String::replace_range takes any range of usize)
-    if need.contains("replace_range") {
+    // (String::replace_range and Vec::splice take any range of usize)
+    if need.contains("replace_range") || need.contains("splice") {
         need.extend(["RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
     }
     cache.vec_drain = sc.has("vec::Drain");
@@ -4643,6 +4643,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         ("split_inclusive", "__exr_slice_split_inclusive"),
         ("split_mut", "__exr_slice_split_mut"),
         ("splitn", "__exr_slice_splitn"),
+        ("rsplitn", "__exr_slice_rsplitn"),
         ("starts_with", "__exr_slice_starts_with"),
         ("ends_with", "__exr_slice_ends_with"),
         ("strip_prefix", "__exr_slice_strip_prefix"),
@@ -5035,6 +5036,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
         need.insert("IoBytes");
+    }
+    // (Read's `take(limit)` and the IoTake it makes: only beside a `take`, which Iterator's and Option's are too)
+    if need.contains("Read") && need.contains("take") {
+        need.insert("IoTake");
     }
     // `thread::Result<T>`'s boxed payload is implicit in the source.
     if need.contains("Result") && sc.has("thread") {
@@ -5693,6 +5698,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let mut entry_text: [Option<bool>; 2] = [None; 2];
     let mut fmt_text: [Option<bool>; 7] = [None; 7];
     let mut dyn_write: Option<bool> = None;
+    let mut dyn_read: Option<bool> = None;
     loop {
         let mut changed = false;
         // (a VecDeque orders and hashes by its elements, a BTreeMap orders by its entries: the helpers cmp_at and
@@ -5726,6 +5732,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             && *dyn_write.get_or_insert_with(|| sc.has_text("dyn Write") || sc.has_text("dyn io::Write") || sc.has_text("dyn std::io::Write"))
         {
             changed |= need.insert("__boxed_write");
+        }
+        // (a `Box<dyn Read>` read from by value, as `take`'s reader or a `R: Read`: where the source writes the object type)
+        if need.contains("Box") && need.contains("Read") && !need.contains("__boxed_read")
+            && *dyn_read.get_or_insert_with(|| sc.has_text("dyn Read") || sc.has_text("dyn io::Read") || sc.has_text("dyn std::io::Read"))
+        {
+            changed |= need.insert("__boxed_read");
         }
         let option_from = need.contains("Option") && (need.contains("into") || need.contains("From") || written_option_from);
         if option_from {
@@ -6016,7 +6028,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 if let Some(tn) = gated_trait(h as usize) {
                     // (ExactSizeIterator also for a range's `len` alone)
                     let wanted = need.contains(tn) || (range_len && tn == "ExactSizeIterator");
-                    if !wanted || (tn == "Read" && name.as_deref() == Some("bytes") && !need.contains("IoBytes")) {
+                    if !wanted
+                        || (tn == "Read" && name.as_deref() == Some("bytes") && !need.contains("IoBytes"))
+                        || (tn == "Read" && name.as_deref() == Some("take") && !need.contains("IoTake"))
+                    {
                         continue;
                     }
                 }

@@ -3135,7 +3135,411 @@ pub fn asm_sse2(g: &str) -> Option<String> {
     Some(format!("{{ {output} = {call}; }}"))
 }
 
-/// The Rust block an inline assembly stands for, where zustc lowers it so (asm_div, asm_sse2)
+/// The text of a string literal, `"..."` (with its escapes) or raw, `r#"..."#`: an inline assembly's template
+fn asm_template_text(lit: &str) -> Option<String> {
+    let lit = lit.trim();
+    if let Some(raw) = lit.strip_prefix('r') {
+        let hashes = raw.len() - raw.trim_start_matches('#').len();
+        let fence = "#".repeat(hashes);
+        let body = raw[hashes..].strip_prefix('"')?.strip_suffix(&format!("\"{fence}"))?;
+        return Some(body.to_string());
+    }
+    let body = lit.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            '\'' => out.push('\''),
+            '0' => out.push('\0'),
+            // (a line continuation: the newline and the next line's leading whitespace go)
+            '\n' => {
+                let rest: String = chars.collect();
+                out.push_str(rest.trim_start());
+                return Some(out);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// x86-64 integer instructions by inline assembly on `reg` operands, in Intel syntax, with numeric local labels and
+/// jumps (lzma-rust2's decode_direct_bits_x86_64: `shl` / `lea` / `cmp` / `cmovs` .., a `jnz 2b` loop): a Rust block
+/// that computes them on 64-bit values with the flags they set (ZF, SF, CF, OF), its basic blocks the arms of a loop
+/// over a block counter; inference reads it and the code generator lowers it in place of the call. Only `pure` ones:
+/// `nomem`, or `readonly` with loads alone. None for anything else (another register class, a register by its name,
+/// a store, an instruction or an operand form it does not know)
+pub fn asm_gpr(g: &str) -> Option<String> {
+    let inner = strip_delims(g)?;
+    let mut parts: Vec<String> = split_top_commas(inner)?.into_iter().map(|p| p.trim().to_string()).collect();
+    if parts.last().is_some_and(|p| p.is_empty()) {
+        parts.pop();
+    }
+    let mut template = String::new();
+    let mut k = 0;
+    while let Some(text) = parts.get(k).and_then(|p| asm_template_text(p)) {
+        template.push_str(&text);
+        template.push('\n');
+        k += 1;
+    }
+    if k == 0 {
+        return None;
+    }
+    // (each operand: its name (or position), its input and output expressions, or the expression of a `const`)
+    struct Operand {
+        name: String,
+        input: Option<String>,
+        output: Option<String>,
+        konst: Option<String>,
+    }
+    let mut ops: Vec<Operand> = vec![];
+    let (mut pure, mut nomem, mut readonly) = (false, false, false);
+    for part in &parts[k..] {
+        if let Some(list) = part.strip_prefix("options") {
+            let list = list.trim().strip_prefix('(')?.strip_suffix(')')?;
+            for o in list.split(',').map(str::trim) {
+                match o {
+                    "pure" => pure = true,
+                    "nomem" => nomem = true,
+                    "readonly" => readonly = true,
+                    "nostack" | "preserves_flags" | "" => {}
+                    _ => return None,
+                }
+            }
+            continue;
+        }
+        let (name, rest) = match part.split_once('=') {
+            Some((n, r)) if n.trim().chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !r.starts_with('>') => {
+                (n.trim().to_string(), r.trim())
+            }
+            _ => (ops.len().to_string(), part.as_str()),
+        };
+        if let Some(c) = rest.strip_prefix("const").filter(|c| c.starts_with(char::is_whitespace)) {
+            ops.push(Operand { name, input: None, output: None, konst: Some(c.trim().to_string()) });
+            continue;
+        }
+        let (dir, rest) = rest.split_once('(')?;
+        let (class, expression) = rest.split_once(')')?;
+        let expression = expression.trim();
+        if class.trim() != "reg" || expression.is_empty() || expression.contains(['{', '|', ';']) {
+            return None;
+        }
+        let place = |e: &str| (e.trim() != "_").then(|| e.trim().to_string());
+        let (input, output) = match dir.trim() {
+            "in" if !expression.contains("=>") => (Some(expression.to_string()), None),
+            "out" | "lateout" if !expression.contains("=>") => (None, place(expression)),
+            "inout" | "inlateout" => match expression.split_once("=>") {
+                Some((a, b)) => (Some(a.trim().to_string()), place(b)),
+                None => (Some(expression.to_string()), Some(expression.to_string())),
+            },
+            _ => return None,
+        };
+        if input.as_deref().is_some_and(|i| i.is_empty() || i == "_") {
+            return None;
+        }
+        ops.push(Operand { name, input, output, konst: None });
+    }
+    if !pure || !(nomem || readonly) {
+        return None;
+    }
+    // (an instruction's operand: a register operand at a width, an immediate (a literal or a `const` operand's
+    // expression), memory of a size at an address (a sum of registers, scaled registers and immediates), a label)
+    enum Arg {
+        Reg(usize, u32),
+        Imm(String),
+        Mem(Option<u32>, String),
+        Label(u32, bool),
+    }
+    let reg_or_imm = |text: &str| -> Option<Arg> {
+        let t = text.trim();
+        if let Some(body) = t.strip_prefix('{').and_then(|b| b.strip_suffix('}')) {
+            let (name, modifier) = body.split_once(':').unwrap_or((body, ""));
+            let i = ops.iter().position(|o| o.name == name)?;
+            if let Some(c) = &ops[i].konst {
+                return modifier.is_empty().then(|| Arg::Imm(format!("(({c}) as i64 as u64)")));
+            }
+            let width = match modifier {
+                "" | "r" => 64,
+                "e" => 32,
+                _ => return None,
+            };
+            return Some(Arg::Reg(i, width));
+        }
+        let digits = t.replace('_', "");
+        let value = match digits.strip_prefix("0x") {
+            Some(hex) => i64::from_str_radix(hex, 16).ok()?,
+            None => digits.parse::<i64>().ok()?,
+        };
+        Some(Arg::Imm(format!("({value}i64 as u64)")))
+    };
+    let parse_arg = |text: &str| -> Option<Arg> {
+        let t = text.trim();
+        let (size, rest) = match t.split_once(" ptr ") {
+            Some((size, rest)) => (Some(match size.trim() {
+                "byte" => 8,
+                "word" => 16,
+                "dword" => 32,
+                "qword" => 64,
+                _ => return None,
+            }), rest.trim()),
+            None => (None, t),
+        };
+        if let Some(address) = rest.strip_prefix('[').and_then(|a| a.strip_suffix(']')) {
+            let mut sum = String::from("0u64");
+            let spaced = address.replace('-', "+-");
+            for term in spaced.split('+').map(str::trim).filter(|t| !t.is_empty()) {
+                let (negative, term) = match term.strip_prefix('-') {
+                    Some(t) => (true, t.trim()),
+                    None => (false, term),
+                };
+                let (base, scale) = match term.split_once('*') {
+                    Some((b, s)) => (b.trim(), Some(s.trim().parse::<u64>().ok()?)),
+                    None => (term, None),
+                };
+                // (a 32-bit register too: `lea {r:e}, [{r:e} + 1]`, the address of its low half)
+                let value = match reg_or_imm(base)? {
+                    Arg::Reg(i, 64) => format!("__zxr{i}"),
+                    Arg::Reg(i, _) => format!("(__zxr{i} & 0xffff_ffffu64)"),
+                    Arg::Imm(v) => v,
+                    _ => return None,
+                };
+                let value = match scale {
+                    Some(s) => format!("({value}).wrapping_mul({s})"),
+                    None => value,
+                };
+                sum = if negative { format!("({sum}).wrapping_sub({value})") } else { format!("({sum}).wrapping_add({value})") };
+            }
+            return Some(Arg::Mem(size, sum));
+        }
+        if size.is_some() {
+            return None;
+        }
+        if let Some(n) = t.strip_suffix('b').or_else(|| t.strip_suffix('f')).and_then(|n| n.parse::<u32>().ok()) {
+            return Some(Arg::Label(n, t.ends_with('f')));
+        }
+        reg_or_imm(t)
+    };
+    // (the template's items: a label's definition or an instruction)
+    enum Item {
+        Label(u32),
+        Insn(String, Vec<Arg>),
+    }
+    let mut items = vec![];
+    for line in template.lines() {
+        let line = line.split("//").next().unwrap_or("").split('#').next().unwrap_or("");
+        for stmt in line.split(';') {
+            let mut stmt = stmt.trim();
+            while let Some((label, rest)) = stmt.split_once(':').filter(|(l, _)| !l.is_empty() && l.trim().chars().all(|c| c.is_ascii_digit())) {
+                items.push(Item::Label(label.trim().parse().ok()?));
+                stmt = rest.trim();
+            }
+            if stmt.is_empty() {
+                continue;
+            }
+            let (mnemonic, rest) = stmt.split_once(char::is_whitespace).unwrap_or((stmt, ""));
+            let mut args = vec![];
+            if !rest.trim().is_empty() {
+                for a in rest.split(',') {
+                    args.push(parse_arg(a)?);
+                }
+            }
+            items.push(Item::Insn(mnemonic.to_ascii_lowercase(), args));
+        }
+    }
+    // (each label's block: a new block at each definition)
+    let mut block_of_item = vec![0usize; items.len()];
+    let mut blocks = 1;
+    for (i, item) in items.iter().enumerate() {
+        if matches!(item, Item::Label(_)) {
+            blocks += 1;
+        }
+        block_of_item[i] = blocks - 1;
+    }
+    let target = |at: usize, n: u32, forward: bool| -> Option<usize> {
+        let found = if forward {
+            (at + 1..items.len()).find(|&j| matches!(items[j], Item::Label(m) if m == n))
+        } else {
+            (0..at).rev().find(|&j| matches!(items[j], Item::Label(m) if m == n))
+        };
+        found.map(|j| block_of_item[j])
+    };
+    let mask = |w: u32| if w == 32 { "0xffff_ffffu64" } else { "u64::MAX" };
+    let read = |a: &Arg, w: u32| -> Option<String> {
+        Some(match a {
+            Arg::Reg(i, rw) => if *rw == 32 { format!("(__zxr{i} & 0xffff_ffffu64)") } else { format!("__zxr{i}") },
+            Arg::Imm(v) => format!("({v} & {})", mask(w)),
+            Arg::Mem(size, address) => {
+                if nomem {
+                    return None;
+                }
+                match size.unwrap_or(w) {
+                    8 => format!("(*(({address}) as *const u8) as u64)"),
+                    16 => format!("(::core::ptr::read_unaligned(({address}) as *const u16) as u64)"),
+                    32 => format!("(::core::ptr::read_unaligned(({address}) as *const u32) as u64)"),
+                    64 => format!("::core::ptr::read_unaligned(({address}) as *const u64)"),
+                    _ => return None,
+                }
+            }
+            Arg::Label(..) => return None,
+        })
+    };
+    let cond = |cc: &str| -> Option<&'static str> {
+        Some(match cc {
+            "e" | "z" => "__zxz",
+            "ne" | "nz" => "!__zxz",
+            "s" => "__zxs",
+            "ns" => "!__zxs",
+            "b" | "c" | "nae" => "__zxc",
+            "ae" | "nb" | "nc" => "!__zxc",
+            "a" | "nbe" => "(!__zxc && !__zxz)",
+            "be" | "na" => "(__zxc || __zxz)",
+            "l" | "nge" => "(__zxs != __zxo)",
+            "ge" | "nl" => "(__zxs == __zxo)",
+            "g" | "nle" => "(!__zxz && __zxs == __zxo)",
+            "le" | "ng" => "(__zxz || __zxs != __zxo)",
+            "o" => "__zxo",
+            "no" => "!__zxo",
+            _ => return None,
+        })
+    };
+    let flags = |w: u32| format!("__zxz = __r == 0; __zxs = (__r >> {}) & 1 == 1;", w - 1);
+    let mut arms: Vec<String> = vec![String::new(); blocks];
+    let mut ended = vec![false; blocks];
+    for (at, item) in items.iter().enumerate() {
+        let Item::Insn(mnemonic, args) = item else { continue };
+        let block = block_of_item[at];
+        if ended[block] {
+            // (after an unconditional jump, nothing reaches the rest of the block)
+            continue;
+        }
+        let dest = |a: &Arg| match a {
+            Arg::Reg(i, w) => Some((*i, *w)),
+            _ => None,
+        };
+        let write = |i: usize, w: u32, v: &str| if w == 32 { format!("__zxr{i} = ({v}) & 0xffff_ffffu64;") } else { format!("__zxr{i} = {v};") };
+        let m = mnemonic.as_str();
+        let stmt = match (m, args.as_slice()) {
+            ("nop", []) => String::new(),
+            ("mov", [d, s]) => {
+                let (i, w) = dest(d)?;
+                write(i, w, &read(s, w)?)
+            }
+            ("movzx", [d, s @ Arg::Mem(Some(8 | 16), _)]) => {
+                let (i, w) = dest(d)?;
+                write(i, w, &read(s, w)?)
+            }
+            ("lea", [d, Arg::Mem(None, address)]) => {
+                let (i, w) = dest(d)?;
+                write(i, w, address)
+            }
+            ("add" | "sub" | "cmp" | "and" | "or" | "xor" | "test", [d, s]) => {
+                let w = match (d, s) {
+                    (Arg::Reg(_, w), _) => *w,
+                    _ => return None,
+                };
+                if matches!(s, Arg::Reg(_, sw) if *sw != w) {
+                    return None;
+                }
+                let (a, b) = (read(d, w)?, read(s, w)?);
+                let top = w - 1;
+                let body = match m {
+                    "add" => format!("let __r = __a.wrapping_add(__b) & {mk}; __zxc = __r < __a; __zxo = ((__a ^ __r) & (__b ^ __r)) >> {top} & 1 == 1;", mk = mask(w)),
+                    "sub" | "cmp" => format!("let __r = __a.wrapping_sub(__b) & {mk}; __zxc = __a < __b; __zxo = ((__a ^ __b) & (__a ^ __r)) >> {top} & 1 == 1;", mk = mask(w)),
+                    "and" | "test" => "let __r = __a & __b; __zxc = false; __zxo = false;".to_string(),
+                    "or" => "let __r = __a | __b; __zxc = false; __zxo = false;".to_string(),
+                    _ => "let __r = __a ^ __b; __zxc = false; __zxo = false;".to_string(),
+                };
+                let store = if matches!(m, "cmp" | "test") { String::new() } else { write(dest(d)?.0, w, "__r") };
+                format!("{{ let __a = {a}; let __b = {b}; {body} {} {store} }}", flags(w))
+            }
+            ("inc" | "dec" | "neg" | "not", [d]) => {
+                let (i, w) = dest(d)?;
+                let a = read(d, w)?;
+                let min = format!("(1u64 << {})", w - 1);
+                let body = match m {
+                    "inc" => format!("let __r = __a.wrapping_add(1) & {mk}; __zxo = __r == {min}; {f}", mk = mask(w), f = flags(w)),
+                    "dec" => format!("let __r = __a.wrapping_sub(1) & {mk}; __zxo = __a == {min}; {f}", mk = mask(w), f = flags(w)),
+                    "neg" => format!("let __r = 0u64.wrapping_sub(__a) & {mk}; __zxc = __a != 0; __zxo = __a == {min}; {f}", mk = mask(w), f = flags(w)),
+                    _ => format!("let __r = !__a & {mk};", mk = mask(w)),
+                };
+                format!("{{ let __a = {a}; {body} {} }}", write(i, w, "__r"))
+            }
+            ("shl" | "shr" | "sar", [d, c @ Arg::Imm(_)]) => {
+                let (i, w) = dest(d)?;
+                let a = read(d, w)?;
+                let count = format!("({} & {})", read(c, 64)?, w - 1);
+                let (shifted, carry, overflow) = match m {
+                    "shl" => ("(__a << __c)".to_string(), format!("(__a >> ({w} - __c)) & 1 == 1"), format!("((__r >> {}) & 1 == 1) != __zxc", w - 1)),
+                    "shr" => ("(__a >> __c)".to_string(), "(__a >> (__c - 1)) & 1 == 1".to_string(), format!("(__a >> {}) & 1 == 1", w - 1)),
+                    _ => (
+                        if w == 32 { "(((__a as u32 as i32) >> __c) as u32 as u64)".to_string() } else { "(((__a as i64) >> __c) as u64)".to_string() },
+                        "(__a >> (__c - 1)) & 1 == 1".to_string(),
+                        "false".to_string(),
+                    ),
+                };
+                format!("{{ let __a = {a}; let __c = {count}; if __c != 0 {{ let __r = {shifted} & {mk}; __zxc = {carry}; __zxo = {overflow}; {f} {store} }} }}",
+                    mk = mask(w), f = flags(w), store = write(i, w, "__r"))
+            }
+            (cmov, [d, s]) if cmov.starts_with("cmov") => {
+                let cc = cond(&cmov[4..])?;
+                let (i, w) = dest(d)?;
+                if matches!(s, Arg::Reg(_, sw) if *sw != w) || matches!(s, Arg::Imm(_)) {
+                    return None;
+                }
+                let (a, b) = (read(d, w)?, read(s, w)?);
+                // (a 32-bit cmov writes the destination's upper half with zeros, moved or not)
+                write(i, w, &format!("if {cc} {{ {b} }} else {{ {a} }}"))
+            }
+            ("jmp", [Arg::Label(n, forward)]) => {
+                let t = target(at, *n, *forward)?;
+                ended[block] = true;
+                format!("__zxp = {t}; continue;")
+            }
+            (jcc, [Arg::Label(n, forward)]) if jcc.starts_with('j') => {
+                let cc = cond(&jcc[1..])?;
+                let t = target(at, *n, *forward)?;
+                format!("if {cc} {{ __zxp = {t}; continue; }}")
+            }
+            _ => return None,
+        };
+        let code = &mut arms[block];
+        code.push_str(&stmt);
+        code.push(' ');
+    }
+    let mut out = String::from("{ ");
+    for (i, o) in ops.iter().enumerate() {
+        if o.konst.is_some() {
+            continue;
+        }
+        match &o.input {
+            Some(input) => out.push_str(&format!("let mut __zxr{i}: u64 = ({input}) as u64; ")),
+            None => out.push_str(&format!("let mut __zxr{i}: u64 = 0; ")),
+        }
+    }
+    out.push_str("let mut __zxz = false; let mut __zxs = false; let mut __zxc = false; let mut __zxo = false; let mut __zxp: usize = 0; loop { match __zxp { ");
+    for (b, arm) in arms.iter().enumerate() {
+        let next = if ended[b] { String::new() } else { format!("__zxp = {};", b + 1) };
+        out.push_str(&format!("{b} => {{ {arm}{next} }} "));
+    }
+    out.push_str("_ => break, } } ");
+    for (i, o) in ops.iter().enumerate() {
+        if let Some(place) = &o.output {
+            out.push_str(&format!("{place} = __zxr{i} as _; "));
+        }
+    }
+    out.push_str("let _ = (__zxz, __zxs, __zxc, __zxo); }");
+    Some(out)
+}
+
+/// The Rust block an inline assembly stands for, where zustc lowers it so (asm_div, asm_sse2, asm_gpr)
 pub fn asm_rust(g: &str) -> Option<String> {
-    asm_div(g).or_else(|| asm_sse2(g))
+    asm_div(g).or_else(|| asm_sse2(g)).or_else(|| asm_gpr(g))
 }

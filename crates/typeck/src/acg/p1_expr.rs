@@ -9578,7 +9578,7 @@ impl Cx<'_> {
                     // (the argument itself, which inference recorded (a `vec![..]`'s elements))
                     if let (Some(Ty::Struct(rs)), Some(Ty::Struct(vs))) = (rt, self.peek(x)) {
                         if let (Some(&Ty::Array(_, n)), true) = (self.prog.structs[rs as usize].args.first(), self.vec_fields(vs).is_some()) {
-                            return self.vec_try_into_array(x, rs, n);
+                            return self.vec_try_into_array(x, rs, n, false);
                         }
                     }
                     let ne: &Expr = self.keep_expr(mcall(x.clone(), "try_into", vec![]));

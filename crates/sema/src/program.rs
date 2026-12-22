@@ -9461,6 +9461,15 @@ impl Program {
             if let Ty::Struct(sid) = b {
                 return self.impls.contains(&(self.base_of(sid), "AsRef".to_string()));
             }
+            // (a program's impl for a slice, an array or str, which std's `impl AsRef<U> for &T` gives its references
+            // too: `&[u8]: AsRef<Path<Unix>>` of typed-path's `impl<T: Encoding> AsRef<Path<T>> for [u8]`)
+            if matches!(b, Ty::Slice(_) | Ty::Array(..) | Ty::Str) && !self.user_traits.contains("AsRef")
+                && let Some(target) = inner.strip_prefix('<').and_then(|want| want.strip_suffix('>'))
+                    .and_then(|want| crate::ast_summary::ty_of_text(want, None))
+                    .and_then(|want| self.resolve(&want).ok())
+            {
+                return self.tdb.select(self, b, "AsRef", Some(&[target])).is_some();
+            }
             return false;
         }
         // The built-in AsMut<[T]> of arrays, slices and Vec, AsMut<str> of str and String, and std's `impl AsMut<U>
@@ -11786,7 +11795,7 @@ impl Program {
                 "len" | "is_empty" | "first" | "first_mut" | "last" | "last_mut" | "split_first" | "split_first_mut" | "split_last"
                     | "split_last_mut" | "get" | "get_mut" | "get_unchecked" | "get_unchecked_mut" | "as_ptr" | "as_mut_ptr" | "swap"
                     | "reverse" | "iter" | "iter_mut" | "windows" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut"
-                    | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut" | "split_at" | "split_at_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "split_mut" | "splitn" | "rsplit" | "split_inclusive" | "contains"
+                    | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut" | "split_at" | "split_at_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "split_mut" | "splitn" | "rsplitn" | "rsplit" | "split_inclusive" | "contains"
                     | "starts_with" | "ends_with" | "strip_prefix" | "strip_suffix" | "binary_search" | "binary_search_by"
                     | "binary_search_by_key" | "sort" | "sort_by" | "sort_by_key" | "sort_by_cached_key" | "sort_unstable"
                     | "sort_unstable_by" | "sort_unstable_by_key" | "rotate_left" | "rotate_right" | "fill" | "fill_with"
@@ -11890,7 +11899,7 @@ impl Program {
     pub fn prim_self_method(&self, t: Ty, name: &str) -> Option<u32> {
         // (`impl<T> Fake for T {}`: the trait's methods are methods of every type, numbers too)
         let Some(id) = self.prim_method(t, name) else {
-            return self.prim_blanket_method(t, name).filter(|&i| self.sigs[i as usize].has_self);
+            return self.prim_blanket_method(t, name).filter(|&i| self.sigs[i as usize].has_self).or_else(|| self.box_trait_default(t, name));
         };
         if self.sigs[id as usize].has_self {
             return Some(id);
@@ -11912,6 +11921,37 @@ impl Program {
             }
         }
         Some(id)
+    }
+
+    /// A default method of a trait a Box implements by a generic impl, `impl<T: Tr + ?Sized> Tr for Box<T>`, which
+    /// has no method of the name itself: `b.wrap()` of a `Box<dyn Tr>` with `fn wrap(self) -> W<Self> where Self:
+    /// Sized`, whose Self is the Box (rustc's probe takes the Box by value before the object behind it; `Read::take` of
+    /// a `Box<dyn Read>`). None where two traits' defaults could be meant
+    #[cold]
+    #[inline(never)]
+    pub fn box_trait_default(&self, t: Ty, name: &str) -> Option<u32> {
+        let Ty::Box(_) = t else { return None };
+        let mut found = None;
+        for (tr, decls) in &self.traits {
+            // (a boxed iterator's adapters are the builtin ones, through the prelude's `impl Iterator for Box<I>`)
+            if tr == "Iterator" {
+                continue;
+            }
+            let Some(&d) = decls.iter().find(|&&d| {
+                let sig = &self.sigs[d as usize];
+                sig.has_body && sig.has_self && self.names[d as usize].path_tail() == Some(name)
+            }) else {
+                continue;
+            };
+            if !self.implements(t, tr) {
+                continue;
+            }
+            if found.is_some_and(|f| f != d) {
+                return None;
+            }
+            found = Some(d);
+        }
+        found
     }
 
     #[cold]
@@ -24155,6 +24195,17 @@ impl Program {
             self.generic_record_alias(&qualifier, env, edition)?.ok()?
         };
         Some((Ty::Struct(sid), arity))
+    }
+
+    /// The instance of a generic type that an alias with no parameters names, `type NumP = P<Num>`: P<Num>
+    pub fn concrete_alias_instance(&self, name: &str, edition: u16) -> Option<Ty> {
+        let (parameters, body) = self.aliases.get(name)?;
+        if !parameters.is_empty() || !matches!(body, TySyn::App(..)) {
+            return None;
+        }
+        let edition = self.alias_editions.get(name).copied().unwrap_or(edition);
+        let ty @ Ty::Struct(sid) = self.resolve_g_edition(body, &[], edition).ok()? else { return None };
+        (!self.structs[sid as usize].args.is_empty() && !self.has_param(ty)).then_some(ty)
     }
 
     fn generic_nominal_alias_pattern(&self, name: &str, edition: u16) -> Option<(u32, usize)> {
