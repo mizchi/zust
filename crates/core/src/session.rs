@@ -1175,7 +1175,7 @@ pub struct Options {
     pub cfgs: Vec<(String, Option<String>)>,
     /// `--test`: build the crate's `#[test]` functions with a harness for its `main` (crate::test_harness)
     pub test: bool,
-    /// The process exits after the session's one call (zago's check): what the call holds at its end, and the session
+    /// The process exits after the session's one call (zustc, zago's build and check): what the call holds at its end, and the session
     /// at Session::finish, is not freed (a large workspace's texts and items: a few ms), the exit frees it
     pub exits_after: bool,
 }
