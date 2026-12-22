@@ -4767,6 +4767,7 @@ compile-fail	imports/issue-53512.rs
 compile-fail	imports/issue-53565.rs
 compile-fail	imports/issue-55457.rs
 compile-fail	imports/issue-55884-1.rs
+compile-fail	imports/issue-55884-2.rs
 check-pass	imports/issue-56263.rs
 compile-fail	imports/issue-57015.rs
 compile-fail	imports/issue-57539.rs
@@ -4810,6 +4811,7 @@ compile-fail	imports/shadow-glob-module-resolution-2.rs
 compile-fail	imports/shadow-glob-module-resolution-3.rs
 compile-fail	imports/shadow-glob-module-resolution-4.rs
 compile-fail	imports/show-private-items-issue-138626.rs
+compile-fail	imports/suggest-remove-issue-121315.rs
 compile-fail	imports/tool-mod-child.rs
 compile-fail	imports/underscore-imports/shadow.rs
 compile-fail	imports/underscore-imports/unused-2018.rs

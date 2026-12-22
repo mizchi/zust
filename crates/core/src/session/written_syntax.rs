@@ -862,6 +862,48 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
                 let imported = if primitive { word(k + 7) } else { next };
                 return error(&format!("the item `{imported}` is imported redundantly"));
             }
+            // `use std::convert::TryFrom;` / `use core::convert::{Into, TryInto};` of a trait of the edition's prelude
+            // that the program uses, by its name or its method's (rustc counts a method call's trait import as used): the
+            // prelude's already. Not with a glob import, which the import would shadow, nor without the implicit
+            // prelude; an unused import is unused_imports's
+            if matches!(next, "std" | "core") && word(k + 2) == ":" && word(k + 3) == ":" && word(k + 4) == "convert"
+                && word(k + 5) == ":" && word(k + 6) == ":" && !src.contains("::*") && !src.contains("no_implicit_prelude")
+            {
+                let mut names = Vec::new();
+                if word(k + 7) == "{" {
+                    let mut j = k + 8;
+                    while tokens.get(j).is_some_and(|t| t.0 == 0) && matches!(word(j + 1), "," | "}") {
+                        names.push(j);
+                        if word(j + 1) == "}" { break; }
+                        j += 2;
+                    }
+                    if word(j + 1) != "}" || word(j + 2) != ";" { names.clear(); }
+                } else if tokens.get(k + 7).is_some_and(|t| t.0 == 0) && word(k + 8) == ";" {
+                    names.push(k + 7);
+                }
+                for j in names {
+                    let imported = word(j);
+                    let method = match imported {
+                        "Into" => "into",
+                        "From" => "from",
+                        "AsRef" => "as_ref",
+                        "AsMut" => "as_mut",
+                        "TryFrom" if edition >= 2021 => "try_from",
+                        "TryInto" if edition >= 2021 => "try_into",
+                        _ => continue,
+                    };
+                    let used = (0..tokens.len()).any(|t| t != j && tokens[t].0 == 0 && (word(t) == imported || word(t) == method));
+                    let declared = (1..tokens.len()).any(|t| word(t) == imported
+                        && matches!(word(t - 1), "trait" | "struct" | "enum" | "fn" | "type" | "mod" | "as"));
+                    if used && !declared && level(src, tokens[j].1, "redundant_imports", "", 1) {
+                        // (rustc's place: the path of a single import, the name in a list)
+                        let at = if word(k + 7) == "{" { tokens[j].1 } else { tokens[k + 1].1 };
+                        let line = src[..at].matches('\n').count() + 1;
+                        let col = at - src[..at].rfind('\n').map_or(0, |p| p + 1) + 1;
+                        return Some(format!("{line}:{col}: the item `{imported}` is imported redundantly"));
+                    }
+                }
+            }
         }
         if snake_modules && name == "mod" && next.chars().any(char::is_uppercase)
             && level(src, pos, "non_snake_case", "nonstandard_style", 1)
