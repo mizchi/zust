@@ -15,6 +15,7 @@ its probe does not pass.
 | `oracle.py` | 3 | `oracle.pkl`: the first variant of each probe that rustc 1.100.1 accepts |
 | `check.py` | 4 | `zust.pkl`: `zustc check` on each valid probe, one probe to a file |
 | `site_data.py` | 5 | `site/dashboard/stdapi.json`, the page's data (one row per item, with zustc's first error and the probe) |
+| `recheck.py` | 4 + 5 | `site/dashboard/stdapi.json` again, from the probes it already holds (no rustc toolchains needed) |
 | `common.py` | | the toolchains, the paths and the compiler runners |
 
 ## Running it
@@ -31,7 +32,14 @@ python3 scripts/stdapi/site_data.py
 
 `JOBS` sets the number of compiler processes (4), `ZUSTC` another zustc, `STDAPI_WORK` another work directory. The
 rustc stages need to run again only when the toolchains or the probes change; after a change to zustc, rerun
-`check.py` and `site_data.py`.
+`check.py` and `site_data.py`. Without the toolchains (or the work directory of an earlier run), `recheck.py` does the
+same from the JSON: each row keeps the probe rustc accepted, and only zustc's answer is asked again (`--dry` prints
+the counts and the rows that changed without writing).
+
+```bash
+cargo build --release --bin zustc
+python3 scripts/stdapi/recheck.py
+```
 
 ## What the numbers mean, and what they leave out
 

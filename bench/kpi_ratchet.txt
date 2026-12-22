@@ -14,14 +14,14 @@ traits check	281.119	0.5	4d9666cb
 traits edit	277.118	0.5	a1bbeb54
 crates no-op	2.852	2	01f4c140
 crates edit	11.205	0.5	59b99005
-patterns check	212.71	0.5	e6120b59
-patterns edit	215.397	0.5	a1bbeb54
+patterns check	215.231	0.5	fdee17ef
+patterns edit	216.49	0.5	37b36a18
 rw errors no-op	5.057	2	01f4c140
-rw errors edit-app	210.35	0.5	e6120b59
-rw errors edit-type	252.922	0.5	e6120b59
+rw errors edit-app	211.962	0.5	b9ae2f3e
+rw errors edit-type	256.08	0.5	74512045
 rw derive no-op	7.274	2	01f4c140
 rw derive edit-app	6966.349	0.5	01f4c140
-rw derive edit-type	1869.827	0.5	5b831585
+rw derive edit-type	1878.003	0.5	fdee17ef
 rw async no-op	14.467	2	01f4c140
 rw async edit-app	3500.204	0.5	412c0696
 rw async edit-type	1869.313	0.5	a6928188
