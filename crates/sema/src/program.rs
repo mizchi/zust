@@ -3023,7 +3023,8 @@ impl Insts {
                 // parameters are)
                 // (`Wf<Assoc = u8>` too, by its trait: a placeholder without `Wf` has no binding of it either. rustc
                 // names the trait alone, `T: Wf`)
-                if own && let Some(n) = crate::traits::bindings_only_trait(tr)
+                let bindings_only = if own { crate::traits::bindings_only_trait(tr) } else { None };
+                if let Some(n) = bindings_only
                     && prog.tdb.placeholder_lacks_own(prog, t, n)
                     && prog.tdb.excludes_rigid(prog, t, n)
                     && !crate::traits::where_clause_meets_impl(prog, t, base, &args, param)
@@ -3033,7 +3034,7 @@ impl Insts {
                 // (one with arguments, `Bar<N>` / `Baz<U>`, of a placeholder that none of its bounds (through their
                 // supertraits) gives the trait of, whatever the arguments, nor an impl for a type parameter: it lacks it
                 // with these arguments too, whatever the caller's parameters are)
-                if own && crate::traits::bindings_only_trait(tr).is_none()
+                if own && bindings_only.is_none() && tr.contains('<')
                     && !tr.contains(['(', '\'', '=']) && !tr.trim_start().starts_with("for")
                     && let Some(n) = tr.split('<').next().map(str::trim).map(|n| n.path_tail().unwrap_or(n))
                     && prog.is_placeholder_ty(t)
