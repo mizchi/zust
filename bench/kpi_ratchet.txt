@@ -14,7 +14,7 @@ traits check	281.119	0.5	4d9666cb
 traits edit	277.118	0.5	a1bbeb54
 crates no-op	2.852	2	01f4c140
 crates edit	11.205	0.5	59b99005
-patterns check	215.061	0.5	37b36a18
+patterns check	217.143	0.5	dee769d0
 patterns edit	216.49	0.5	37b36a18
 rw errors no-op	5.057	2	01f4c140
 rw errors edit-app	211.962	0.5	b9ae2f3e
