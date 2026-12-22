@@ -1851,25 +1851,7 @@ impl<T: Clone> Vec<T> {
     // (`v.extend_from_within(r)`: clones of the range's elements at the end, as std, its bounds checked as a slice's;
     // image-webp)
     pub fn extend_from_within<R: RangeBounds<usize>>(&mut self, src: R) {
-        let n = self.len;
-        let lo = match src.start_bound() {
-            Bound::Included(a) => *a,
-            Bound::Excluded(a) if *a == usize::MAX => panic!("range start index {} out of range for slice of length {}", *a, n),
-            Bound::Excluded(a) => *a + 1,
-            Bound::Unbounded => 0,
-        };
-        let hi = match src.end_bound() {
-            Bound::Included(e) if *e == usize::MAX => panic!("range end index {} out of range for slice of length {}", *e, n),
-            Bound::Included(e) => *e + 1,
-            Bound::Excluded(e) => *e,
-            Bound::Unbounded => n,
-        };
-        if lo > hi {
-            panic!("slice index starts at {} but ends at {}", lo, hi);
-        }
-        if hi > n {
-            panic!("range end index {} out of range for slice of length {}", hi, n);
-        }
+        let (lo, hi) = __std_slice_range(&src, self.len);
         self.reserve(hi - lo);
         let mut i = lo;
         while i < hi {
@@ -34809,26 +34791,7 @@ impl String {
         String::__from_utf8_lossy_owned(&v)
     }
     pub fn extend_from_within<R: RangeBounds<usize>>(&mut self, src: R) {
-        // (the range checks of Vec::extend_from_within: one past usize::MAX does not wrap to 0)
-        let n = self.len();
-        let start = match src.start_bound() {
-            Bound::Included(&s) => s,
-            Bound::Excluded(&s) if s == usize::MAX => panic!("range start index {} out of range for slice of length {}", s, n),
-            Bound::Excluded(&s) => s + 1,
-            Bound::Unbounded => 0,
-        };
-        let end = match src.end_bound() {
-            Bound::Included(&e) if e == usize::MAX => panic!("range end index {} out of range for slice of length {}", e, n),
-            Bound::Included(&e) => e + 1,
-            Bound::Excluded(&e) => e,
-            Bound::Unbounded => n,
-        };
-        if start > end {
-            panic!("slice index starts at {} but ends at {}", start, end);
-        }
-        if end > n {
-            panic!("range end index {} out of range for slice of length {}", end, n);
-        }
+        let (start, end) = __std_slice_range(&src, self.len());
         if !__exr_str_boundary(self.as_str(), start) {
             panic!("assertion failed: self.is_char_boundary(start)");
         }
@@ -35039,6 +35002,40 @@ fn __exr_str_prev_boundary(s: &str, i: usize) -> usize {
 }
 
 // (whether i is at a char's start in s, or at its end: the &mut str methods' check, without str's own helper)
+// std's core::slice::range: the end is checked first, a bound is reported as written (an inclusive end of
+// usize::MAX does not wrap to 0), and which message a failure gives is std's slice_index_fail's
+fn __std_slice_range<R: RangeBounds<usize>>(r: &R, len: usize) -> (usize, usize) {
+    let end = match r.end_bound() {
+        Bound::Included(&e) if e >= len => __std_slice_index_fail(0, e, len),
+        Bound::Included(&e) => e + 1,
+        Bound::Excluded(&e) if e > len => __std_slice_index_fail(0, e, len),
+        Bound::Excluded(&e) => e,
+        Bound::Unbounded => len,
+    };
+    let start = match r.start_bound() {
+        Bound::Excluded(&s) if s >= end => __std_slice_index_fail(s, end, len),
+        Bound::Excluded(&s) => s + 1,
+        Bound::Included(&s) if s > end => __std_slice_index_fail(s, end, len),
+        Bound::Included(&s) => s,
+        Bound::Unbounded => 0,
+    };
+    (start, end)
+}
+
+fn __std_slice_index_fail(start: usize, end: usize, len: usize) -> ! {
+    if start > len {
+        panic!("range start index {} out of range for slice of length {}", start, len);
+    }
+    if end > len {
+        panic!("range end index {} out of range for slice of length {}", end, len);
+    }
+    if start > end {
+        panic!("slice index starts at {} but ends at {}", start, end);
+    }
+    // (only an inclusive end of len, or an excluded start of the end, gets here)
+    panic!("range end index {} out of range for slice of length {}", end, len)
+}
+
 fn __exr_str_boundary(s: &str, i: usize) -> bool {
     i == 0 || i == s.len() || (i < s.len() && (s.as_bytes()[i] as i8) >= -64)
 }
