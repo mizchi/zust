@@ -24277,8 +24277,10 @@ impl Program {
                         let e = subst_consts(&e, &env);
                         let x = match self.eval_enum_discriminant(&e, dt) {
                             // (a value of another integer type, `A = F::V` of a `const V: i32` in an enum without a
-                            // repr: E0308 at the discriminant, before the discriminants are compared (E0081))
-                            Ok(_) if let (Some(want), Ok((_, Some(actual)))) = (dit, self.eval_t(&e, 0, dit)) && actual != want => {
+                            // repr: E0308 at the discriminant, before the discriminants are compared (E0081). By the
+                            // types' names: an isize is an i64 to It's `==`, and a target's isize can be of another
+                            // width than the literal's (wasm32's))
+                            Ok(_) if let (Some(want), Ok((_, Some(actual)))) = (dit, self.eval_t(&e, 0, dit)) && actual.name() != want.name() => {
                                 return Err(format!("{line}:1: \u{6}discriminant {}\u{6}mismatched types: expected `{}`, found `{}` (E0308)", v.name, want.name(), actual.name()));
                             }
                             Ok(x) => x,
