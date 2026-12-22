@@ -3244,8 +3244,12 @@ impl Cx<'_> {
                         }
                     }
                 }
+                // (and `Self: 'b` of a method of an impl whose self type holds the parameter, `impl<T> Tr for
+                // PhantomData<T>` with `where Self: 'static` (tokio's nonstatic_typeid): the self type's parts outlive
+                // 'b too, as rustc's outlives components do)
+                let in_self = || gsig.self_ty.is_some_and(|st| super::p2_call::names_param(prog, st, k as u8, 0));
                 for (tp, c) in rs.map(|r| r.ty_outlives.as_slice()).unwrap_or(&[]) {
-                    if tp == pname {
+                    if tp == pname || tp == "Self" && in_self() {
                         let b = if *c == R_STATIC { Some(STATIC) } else { lts.get(*c as usize).copied() };
                         if let Some(b) = b {
                             rg.known.push((v, b));
