@@ -28309,6 +28309,11 @@ impl Program {
                 if self.struct_index.get(n).is_some_and(|&id| !self.structs[id as usize].is_enum && !variant_wins(id)) {
                     return None;
                 }
+                // (nor a variant no `use` brings in where a fn or a constant of the program's has the name: `const B`
+                // (of a module, flattened) beside `enum E { A, B }` is the constant)
+                if v.is_some() && !value_free() && !imported() {
+                    return None;
+                }
                 return v;
             }
             // (a lowercase one too, `use color::{red, green};` of `enum color { red, green }`: a variant of an enum

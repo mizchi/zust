@@ -407,7 +407,8 @@ impl Session {
             }
         }
         let mut errors = Vec::new();
-        collect_const_errors(a, src, &mut errors);
+        // (a name a constant's value writes that resolves to nothing: build_output looked before the code)
+        collect_const_errors(a, src, &mut errors, false);
         if let Some(err) = errors.into_iter().next() { return Err(err); }
         let insts = insts.into_inner().unwrap();
         self.record_bodies(a, &insts, &blobs);
@@ -422,6 +423,15 @@ impl Session {
         let a = self.analyze(src).map_err(|e| self.analysis_error_location(src, e))?;
         rep.items_parsed = a.n_parsed;
         tm.lap("front", format!("{} items, {} parsed", a.items.len(), a.n_parsed));
+        // (a name a constant's or a static's value writes that resolves to nothing, E0425 / E0433, before the code that
+        // would read it reports it without its place: in a file of its own, of no other crate)
+        if self.ctx.map.inputs.len() <= 1 && self.ctx.deps.is_empty()
+            && let Some(error) = a.prog.consts.iter().take_while(|c| c.item < a.prog.prelude_from)
+                .filter(|c| a.ext_items.get(c.item as usize) != Some(&true))
+                .find_map(|c| super::unresolved_const_error(&a, src, c))
+        {
+            return Err(error);
+        }
         let obj = self.compile_object(&a, src, &mut rep, Some(tm)).map_err(|e| build_const_err(super::unhoist_err(&a, e), src, &a))?;
         if let Some(e) = &a.late_err {
             return Err(super::unhoist_err(&a, e.clone()));

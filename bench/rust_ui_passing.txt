@@ -4799,6 +4799,7 @@ check-pass	imports/overwrite-different-warn-ambiguity.rs
 check-pass	imports/overwrite-vis-unused.rs
 check-pass	imports/overwritten-extern-flag-ambig.rs
 check-pass	imports/overwritten-glob-ambig.rs
+compile-fail	imports/point_macro_input.rs
 compile-fail	imports/private-import-nested-suggestion-156060.rs
 compile-fail	imports/private-import-suggestion-relative.rs
 compile-fail	imports/private-std-reexport-suggest-public.rs
