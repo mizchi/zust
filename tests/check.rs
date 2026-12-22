@@ -2472,6 +2472,50 @@ fn loop_loans_end_at_break_and_ref_patterns_copy_out_referents() {
 }
 
 #[test]
+fn a_callback_reborrowing_through_a_shared_reference_copies_it_out() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let program = |body: &str| format!("use std::collections::HashMap; struct E(u32); struct A<'a> {{ m: HashMap<u8, &'a E>, n: u32 }}
+         impl<'a> A<'a> {{ fn v(&mut self, e: &E) -> u32 {{ self.n += 1; e.0 }}
+             fn g(&mut self) -> u32 {{ match self.m.get(&1).map({body}) {{ Some(e) => {{ let n = self.v(e); n + e.0 }} None => 0 }} }} }} fn main() {{}}");
+    // (`&**e` of a `&&'a E`: the `&'a E` the map holds, not a loan of the map)
+    let ds = check(&program("|e| &**e"));
+    assert!(ds.is_empty(), "{ds:?}");
+    // (`&*e`: a borrow of the map's own entry; nor through a `&mut` the shared reference points to)
+    let ds = check(&program("|e| &*e"));
+    assert!(ds.iter().any(|d| d.msg.contains("also borrowed as immutable")), "{ds:?}");
+    let src = "fn main() { let mut x = 1; let mut v: Vec<&mut i32> = vec![&mut x]; let r = v.first().map(|e| &**e); v.clear(); println!(\"{:?}\", r); }";
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.msg.contains("also borrowed as immutable")), "{ds:?}");
+}
+
+#[test]
+fn a_reference_five_structs_down_implies_its_outlives_bound() {
+    // (png's `&mut StreamWriter<'a, W>`: a `Wrapper<'a, W>` of a `ChunkWriter<'a, W>` of a `ChunkOutput<'a, W>` of a
+    // `&'a mut Writer<W>` implies W: 'a, so the method's `Wrapper<'a, W>` values are well formed)
+    let src = "pub struct Writer<W> { w: W }
+pub enum ChunkOutput<'a, W> { Borrowed(&'a mut Writer<W>) }
+pub struct ChunkWriter<'a, W> { writer: ChunkOutput<'a, W>, index: usize }
+pub enum Wrapper<'a, W> { Chunk(ChunkWriter<'a, W>), None }
+impl<'a, W> Wrapper<'a, W> {
+    fn take(&mut self) -> Wrapper<'a, W> { std::mem::replace(self, Wrapper::None) }
+}
+pub struct StreamWriter<'a, W> { writer: Wrapper<'a, W> }
+impl<'a, W> StreamWriter<'a, W> {
+    pub fn finish(&mut self) -> usize { match self.writer.take() { Wrapper::Chunk(c) => c.index, Wrapper::None => 0 } }
+    pub fn reset(&mut self, w: Wrapper<'a, W>) { let old = self.writer.take(); self.writer = w; drop(old); }
+}
+// (and one struct more, as dashmap's set::Iter around its map::Iter)
+pub struct Outer<'a, W> { inner: StreamWriter<'a, W> }
+impl<'a, W> Outer<'a, W> {
+    pub fn finish(&mut self) -> usize { match self.inner.writer.take() { Wrapper::Chunk(c) => c.index, Wrapper::None => 0 } }
+}
+fn main() {}
+";
+    let ds = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
 fn borrowing_an_unsized_deref_target_mutably_requires_deref_mut() {
     let src = r#"
 use std::ops::Deref;
@@ -6740,7 +6784,11 @@ fn trait_bounds_that_name_no_trait_in_scope() {
     assert_eq!(first("fn f<T>(_x: T) where T: Nope {}\nfn main() {}\n"), e(1, 25, "Nope", "E0405"), "where clause");
     assert_eq!(first("fn f(_x: impl Nope) {}\nfn main() {}\n"), e(1, 15, "Nope", "E0405"), "impl Trait");
     // (std's traits outside its prelude, not imported: E0404 for the ones with a derive macro of the name)
-    assert_eq!(first("fn foobar<T: Debug>(_x: T) {}\nfn main() {}\n"), e(1, 14, "Debug", "E0404"), "Debug");
+    assert_eq!(
+        first("fn foobar<T: Debug>(_x: T) {}\nfn main() {}\n"),
+        Some((1, 14, "expected trait, found derive macro `Debug` (E0404)".to_owned())),
+        "Debug"
+    );
     assert_eq!(first("fn g(_x: impl Display) {}\nfn main() {}\n"), e(1, 15, "Display", "E0405"), "Display");
     // (imported, by a path, a derive)
     assert_eq!(first("use std::fmt::Debug;\nfn f<T: Debug>(_x: T) {}\nfn main() {}\n"), None, "imported");
@@ -15032,5 +15080,140 @@ fn renames_of_root_and_glob_items_2015_paths_from_the_root_and_std_deref_calls()
     ] {
         let ds = check(edition, source);
         assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
+}
+
+#[test]
+fn std_traits_out_of_scope_and_std_f64_constants_without_consts() {
+    let check = |edition: u16, source: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+    // (E0405 / E0404: a std trait outside the prelude, not imported, by its name alone: in a `dyn` type, an impl
+    // header, a bound of an impl's or a struct's parameter, before the conflict with std's impl (resolve/issue-102946);
+    // a constant of std::f64::consts without the `consts`: E0425 in the module, E0599 of the type, E0432 imported)
+    for (edition, source, line, col, msg) in [
+        (2021, "fn main() -> Result<(), Box<dyn Error>> { Ok(()) }\n", 1, 33, "cannot find trait `Error` in this scope (E0405)"),
+        (2021, "struct P(i32);\nimpl FromStr for P { type Err = (); fn from_str(s: &str) -> Result<P, ()> { s.parse().map(P).map_err(|_| ()) } }\nfn main() {}\n", 2, 6, "cannot find trait `FromStr` in this scope (E0405)"),
+        (2021, "struct S;\nimpl Debug for S { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) } }\nfn main() {}\n", 2, 6, "expected trait, found derive macro `Debug` (E0404)"),
+        (2021, "struct W<T>(T);\nimpl<T: Display> W<T> { fn s(&self) -> String { format!(\"{}\", self.0) } }\nfn main() { W(1).s(); }\n", 2, 9, "cannot find trait `Display` in this scope (E0405)"),
+        (2021, "struct W<T: Display>(T);\nfn main() {}\n", 1, 13, "cannot find trait `Display` in this scope (E0405)"),
+        (2021, "fn all() -> Vec<Box<dyn Error>> { Vec::new() }\nfn main() { all(); }\n", 1, 25, "cannot find trait `Error` in this scope (E0405)"),
+        (2021, "struct P;\nimpl Hasher for P { fn finish(&self) -> u64 { 0 } fn write(&mut self, _: &[u8]) {} }\nfn main() {}\n", 2, 6, "cannot find trait `Hasher` in this scope (E0405)"),
+        (2021, "fn main() { let x = std::f64::PI; println!(\"{}\", x); }\n", 1, 31, "cannot find value `PI` in module `std::f64` (E0425)"),
+        (2021, "fn main() { let x = f64::PI; println!(\"{}\", x); }\n", 1, 26, "no associated function or constant named `PI` found for type `f64` in the current scope (E0599)"),
+        (2021, "use std::f64::PI;\nfn main() { println!(\"{}\", PI); }\n", 1, 5, "unresolved import `std::f64::PI` (E0432)"),
+        (2021, "impl Error for str::Utf8Error {}\nfn main() {}\n", 1, 6, "cannot find trait `Error` in this scope (E0405)"),
+    ] {
+        let first = check(edition, source).first().map(|d| (d.line, d.col, d.msg.clone()));
+        assert_eq!(first, Some((line, col, msg.to_string())), "{source}");
+    }
+    // (what rustc accepts: the traits imported (in braces, a glob, renamed, in a module, in a fn body, used by a macro),
+    // a program's trait or type of the name, derives, words in strings and comments; std::f64::consts's constants
+    // through the module, imported, renamed, and std::f64's own)
+    for (edition, source) in [
+        (2021, "use std::fmt::{self, Display};\nstruct S;\nimpl Display for S { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"s\") } }\nfn main() { println!(\"{}\", S); }\n"),
+        (2021, "use std::error::Error;\nuse std::fmt;\n#[derive(Debug)]\nstruct E;\nimpl fmt::Display for E { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"e\") } }\nimpl Error for E {}\nfn run() -> Result<(), Box<dyn Error>> { Err(Box::new(E)) }\nfn main() { println!(\"{}\", run().is_err()); }\n"),
+        (2021, "mod e { pub trait Error { fn code(&self) -> u8; } }\nuse e::Error;\nstruct X;\nimpl Error for X { fn code(&self) -> u8 { 3 } }\nfn f(x: &dyn Error) -> u8 { x.code() }\nfn main() { println!(\"{}\", f(&X)); }\n"),
+        (2015, "#[derive(Debug, Hash, PartialEq, Eq, Clone, Copy, PartialOrd, Ord, Default)]\nstruct P { x: i32 }\nfn main() { let p = P::default(); println!(\"{:?}\", p); }\n"),
+        (2018, "use std::fmt::Display;\nmacro_rules! imp { ($t:ident) => { impl Display for $t { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, \"m\") } } } }\nstruct S;\nimp!(S);\nfn main() { println!(\"{}\", S); }\n"),
+        (2021, "struct Error;\nfn f() -> Result<(), Error> { Err(Error) }\nfn main() { println!(\"{}\", f().is_err()); println!(\"Box<dyn Error> and impl Error for X\"); }\n// a comment: impl Display for X, Box<dyn Error>\n"),
+        (2021, "use std::error::Error as StdError;\n#[derive(Debug)]\nstruct E;\nimpl std::fmt::Display for E { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, \"e\") } }\nimpl StdError for E {}\nfn g() -> Result<(), Box<dyn StdError + Send + Sync>> { Ok(()) }\nfn main() { println!(\"{}\", g().is_ok()); }\n"),
+        (2021, "trait Display { fn show(&self) -> String; }\nimpl Display for i32 { fn show(&self) -> String { format!(\"<{}>\", self) } }\nfn p(x: &dyn Display) -> String { x.show() }\nfn main() { println!(\"{}\", p(&3)); }\n"),
+        (2021, "mod m {\n    use std::fmt::{self, Display};\n    pub struct S;\n    impl Display for S { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"s\") } }\n    pub fn b() -> Box<dyn Display> { Box::new(S) }\n}\nfn main() { println!(\"{}\", m::b()); }\n"),
+        (2021, "use std::{error::Error, fmt::{Debug, Display}};\nfn show<T: Display + Debug>(t: T) -> String { format!(\"{} {:?}\", t, t) }\nfn e() -> Box<dyn Error> { \"x\".into() }\nfn main() { println!(\"{} {}\", show(1), e()); }\n"),
+        (2021, "use std::f64::consts::PI;\nfn main() { println!(\"{}\", PI); }\n"),
+        (2021, "use std::f64::consts;\nfn main() { println!(\"{}\", consts::PI); }\n"),
+        (2021, "use std::f64;\nfn main() { println!(\"{} {}\", f64::consts::LN_2, f64::EPSILON); }\n"),
+        (2021, "fn main() { println!(\"{} {} {} {}\", f64::MAX, f32::MIN_POSITIVE, std::f64::NAN.is_nan(), std::f32::INFINITY); }\n"),
+        (2021, "fn main() { let pi = std::f64::consts::PI; let e = ::std::f64::consts::E; println!(\"{} {}\", pi, e); }\n"),
+        // (a tab or a newline after the `use`, tests/probe/fmt_result_use_newline.rs)
+        (2021, "use\tstd::fmt::{Display, Formatter};\nstruct P(u8);\nimpl Display for P { fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result { write!(f, \"P{}\", self.0) } }\nfn main() { println!(\"{}\", P(1)); }\n"),
+        (2021, "use\n    std::error::Error;\nfn f() -> Result<(), Box<dyn Error>> { Ok(()) }\nfn main() { println!(\"{}\", f().is_ok()); }\n"),
+        (2021, "use\tstd::fmt::Display;\nfn show<T: Display>(t: T) -> String { format!(\"{}\", t) }\nfn main() { println!(\"{}\", show(1)); }\n"),
+        (2021, "use\n    std::fmt::Debug;\nfn show(t: impl Debug) -> String { format!(\"{:?}\", t) }\nfn main() { println!(\"{}\", show(1)); }\n"),
+        (2021, "pub\tuse\tstd::fmt::Debug;\nstruct W<T: Debug>(T);\nimpl<T: Debug> W<T> { fn s(&self) -> String { format!(\"{:?}\", self.0) } }\nfn main() { println!(\"{}\", W(3).s()); }\n"),
+    ] {
+        let ds = check(edition, source);
+        assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
+}
+
+#[test]
+fn unresolved_names_in_constants_and_statics_and_constants_beside_variants() {
+    let check = |edition: u16, source: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+    // (E0425 / E0433: a name a constant's or a static's value writes that resolves to nothing, used or not, at rustc's
+    // place: a value, a fn called, a module's item, a type or a module the path starts with; in an associated
+    // constant, a fn body's constant, a macro's in a fn body at the argument that wrote it (imports/point_macro_input))
+    for (edition, source, line, col, msg) in [
+        (2021, "const X: u32 = nope;\nfn main() {}\n", 1, 16, "cannot find value `nope` in this scope (E0425)"),
+        (2021, "const X: u32 = nope;\nfn main() { let _ = X; }\n", 1, 16, "cannot find value `nope` in this scope (E0425)"),
+        (2021, "static X: u32 = nope;\nfn main() { let _ = X; }\n", 1, 17, "cannot find value `nope` in this scope (E0425)"),
+        (2021, "const X: u32 = foo() + 1;\nfn main() {}\n", 1, 16, "cannot find function `foo` in this scope (E0425)"),
+        (2021, "const X: Option<u32> = Som(1);\nfn main() {}\n", 1, 24, "cannot find function, tuple struct or tuple variant `Som` in this scope (E0425)"),
+        (2021, "mod things { pub const A: u32 = 1; }\nconst X: u32 = things::B;\nfn main() {}\n", 2, 24, "cannot find value `B` in module `things` (E0425)"),
+        (2021, "mod things {}\nconst X: u32 = things::nope(1);\nfn main() {}\n", 2, 24, "cannot find function `nope` in module `things` (E0425)"),
+        (2021, "const X: u32 = Nope::A;\nfn main() {}\n", 1, 16, "cannot find type `Nope` in this scope (E0433)"),
+        (2015, "const X: u32 = nope::A;\nfn main() {}\n", 1, 16, "cannot find module or crate `nope` in this scope (E0433)"),
+        (2021, "const X: u32 = { let a = 1; a + b };\nfn main() {}\n", 1, 33, "cannot find value `b` in this scope (E0425)"),
+        (2021, "const X: [u32; 2] = [1, Y];\nfn main() {}\n", 1, 25, "cannot find value `Y` in this scope (E0425)"),
+        (2021, "struct S;\nimpl S { const X: u32 = nope; }\nfn main() { let _ = S::X; }\n", 2, 25, "cannot find value `nope` in this scope (E0425)"),
+        (2021, "mod things {}\nfn foo() {\n    const _X: u32 = things::what1;\n}\nfn main() {}\n", 3, 29, "cannot find value `what1` in module `things` (E0425)"),
+        (2021, "macro_rules! mac { ($t:ident) => {{ const _X: u32 = $t; }} }\nfn foo() {\n    mac!(\n\n        what1\n    );\n}\nfn main() {}\n", 5, 9, "cannot find value `what1` in this scope (E0425)"),
+        (2021, "macro_rules! mac { ($t:ident) => { const _X: u32 = $t; } }\nmac!(\n    what1\n);\nfn main() {}\n", 3, 5, "cannot find value `what1` in this scope (E0425)"),
+    ] {
+        let first = check(edition, source).first().map(|d| (d.line, d.col, d.msg.clone()));
+        assert_eq!(first, Some((line, col, msg.to_string())), "{source}");
+    }
+    // (what rustc accepts: names a pattern of the value binds, items of the program's (of a module, of an impl, in a fn
+    // body, a macro's), imports (renamed, of a std module, a glob), std's prelude and its types' constants, a const
+    // parameter of the impl, `Self`; a module's constant of the name of another enum's variant, which no `use` brings
+    // in (it was the variant); a loop's `break` value of the constant's type (it was `i32`))
+    for (edition, source) in [
+        (2021, "use std::f64::consts::PI;\nuse std::u32::MAX as M;\nconst A: f64 = PI * 2.0;\nconst B: u32 = M - 1;\nconst C: Option<u32> = None;\nconst D: Result<u8, ()> = Ok(1);\nfn main() { let _ = (A, B, C, D); }\n"),
+        (2021, "const H: u32 = { let a = 1; let (b, c) = (2, 3); a + b + c };\nconst I: u32 = match 3 { n @ 1..=5 => n, _ => 0 };\nconst J: u32 = if let Some(x) = Some(5) { x } else { 0 };\nfn main() { let _ = (H, I, J); }\n"),
+        (2021, "const fn helper() -> u32 { 7 }\nconst K: fn() -> u32 = helper;\nconst L: u32 = helper() + u32::MAX / 2;\nstruct T(u32);\nenum En { X, Y(u32) }\nuse En::*;\nconst M2: T = T(3);\nconst M3: En = X;\nconst M4: En = Y(2);\nfn main() { let _ = (K, L, M2, M3, M4); }\n"),
+        (2021, "mod inner { pub const Q: u32 = 4; pub const fn f() -> u32 { 1 } pub mod n { pub const D: u32 = super::Q + 3; } pub use self::n::D as DD; }\nuse inner::n;\nconst N1: u32 = inner::Q + inner::f() + n::D + inner::DD + self::inner::Q + crate::inner::Q;\nfn main() { let _ = N1; }\n"),
+        (2021, "struct S;\nimpl S { const Z: u32 = 1; const ZZ: u32 = Self::Z + S::Z; }\nstruct G2<const N: usize>;\nimpl<const N: usize> G2<N> { const LEN: usize = N * 2; }\ntrait Tr { const V: u32; const W: u32 = Self::V + 1; }\nimpl Tr for S { const V: u32 = 3; }\nstruct Gen<T>(T);\nimpl<T: Tr> Gen<T> { const VV: u32 = T::V; }\nconst P: u32 = <S as Tr>::V;\nfn main() { let _ = (S::ZZ, G2::<3>::LEN, P); }\n"),
+        (2021, "macro_rules! mk { ($n:ident, $v:expr) => { const $n: u32 = $v; }; }\nmk!(MA, 3);\nmk!(MB, MA + 1);\nfn main() {\n    const LOCAL: u32 = 3;\n    const LOCAL2: u32 = LOCAL + MB;\n    fn h() -> u32 { 1 }\n    const LF: fn() -> u32 = h;\n    let _ = (LOCAL2, LF);\n}\n"),
+        (2021, "use std::cell::Cell;\nuse std::sync::{Mutex, OnceLock};\nuse std::f32::consts as c;\nthread_local! { static T: Cell<u32> = Cell::new(0); }\nstatic M: Mutex<Vec<u32>> = Mutex::new(Vec::new());\nstatic ONCE: OnceLock<String> = OnceLock::new();\nconst PI1: f32 = c::PI;\nfn main() { T.with(|t| t.set(1)); let _ = (&M, &ONCE, PI1); }\n"),
+        (2021, "mod m { pub const A: u32 = 1; }\nuse m::*;\nconst X: u32 = A;\nfn main() { let _ = X; }\n"),
+        (2021, "mod m {\n    pub const B: u32 = 2;\n    pub fn f() -> u32 { B }\n    pub mod n { pub const E: u32 = crate::m::B; }\n}\nenum E2 { A, B }\nconst E: u32 = m::B;\nfn main() { let x: u32 = m::B + m::f() + m::n::E + E; let _ = (x, E2::A, E2::B); }\n"),
+        (2021, "enum E2 { A, B }\nconst B: u32 = 2;\nfn main() { let x: u32 = B; let _ = (x, E2::A, E2::B); }\n"),
+        (2021, "struct S<T, F: FnOnce() -> T = fn() -> T> { f: F, x: Option<T> }\nimpl<T, F: FnOnce() -> T> S<T, F> { const fn new(f: F) -> Self { S { f, x: None } } }\n#[derive(Default)]\nstruct Foo;\nstatic L: S<Foo> = S::new(Default::default);\nconst B: fn(u8) -> u32 = From::from;\nfn main() { let _ = (&L, B); }\n"),
+        // (a literal a `break` takes out of a loop is the constant's type)
+        (2021, "const L1: u32 = loop { break 5; };\nconst L2: u32 = 'outer: loop { break 'outer 5; };\nconst L3: u64 = { let mut i = 0; loop { if i == 3 { break i * 2; } i += 1; } };\nfn main() { let _ = (L1, L2, L3); }\n"),
+    ] {
+        let ds = check(edition, source);
+        assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
+}
+
+#[test]
+fn methods_of_impls_for_both_references_and_std_f64_constants_in_constants() {
+    let check = |edition: u16, source: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+    // (a method of `impl Foo for &X` / `impl Foo for &mut X` called on `self` in the other's body, or in a default
+    // method's: the impl whose self is the receiver as it is (resolve/pointer-type-impls-14254); a default one impl
+    // overrides is the other's default; a default `&mut self` method of an impl for `&S` or `u32` that writes no
+    // `&mut self` one takes the local's address)
+    for (edition, source) in [
+        (2021, "trait Named: Sized {\n    fn name(self) -> &'static str { \"default\" }\n}\nstruct S;\nimpl<'a> Named for &'a S {}\nimpl<'a> Named for &'a mut S { fn name(self) -> &'static str { \"mut\" } }\nfn main() { let mut s = S; let a = &s; let _ = (a.name(), <&S as Named>::name(a)); let b = &mut s; let _ = b.name(); }\n"),
+        (2021, "mod a { pub trait Foo: Sized { fn baz(&self) -> u32 { 1 } } }\nmod b { pub trait Foo: Sized { fn baz(&self) -> u32 { 2 } } }\nmod c { pub trait Named: Sized { fn name(self) -> &'static str { \"c\" } } }\nstruct X;\nimpl<'a> a::Foo for &'a X {}\nimpl<'a> b::Foo for &'a X {}\nimpl<'a> c::Named for &'a X {}\nimpl<'a> c::Named for &'a mut X { fn name(self) -> &'static str { \"mut\" } }\nuse c::Named;\nfn main() { use b::Foo; let mut x = X; let _ = ((&x).baz(), (&x).name(), (&mut x).name()); }\n"),
+        (2021, "trait Bump: Sized {\n    fn bump(&mut self) -> u32 { self.get() + 1 }\n    fn get(&self) -> u32;\n}\nstruct S(u32);\nimpl<'a> Bump for &'a S { fn get(&self) -> u32 { self.0 } }\nimpl Bump for u32 { fn get(&self) -> u32 { *self } }\nfn main() { let s = S(5); let mut a = &s; let mut x = 5u32; let _ = (a.bump(), x.bump()); }\n"),
+        (2021, "trait Bump: Sized {\n    fn bump(&mut self) -> u32 { self.get() + 1 }\n    fn get(&self) -> u32;\n}\nstruct S(u32);\nimpl<'a> Bump for &'a S { fn get(&self) -> u32 { self.0 } }\nimpl<'a> Bump for &'a mut S { fn get(&self) -> u32 { self.0 * 2 } }\nfn main() { let mut s = S(5); let mut a = &s; let _ = a.bump(); let mut b = &mut s; let _ = b.bump(); }\n"),
+        (2021, "trait Foo {\n    fn bar(&self) -> u32;\n    fn req(&self) -> u32;\n}\nstruct BarTy;\nimpl<'a> Foo for &'a BarTy { fn bar(&self) -> u32 { self.req() } fn req(&self) -> u32 { 1 } }\nimpl<'a> Foo for &'a mut BarTy { fn bar(&self) -> u32 { self.req() } fn req(&self) -> u32 { 2 } }\nfn main() { let mut b = BarTy; let _ = ((&b).bar(), (&mut b).bar()); }\n"),
+        (2021, "trait Foo {\n    fn bar(&self) -> u32;\n    fn req(&self) -> u32;\n}\nstruct BarTy;\nimpl<'a> Foo for &'a mut BarTy { fn bar(&self) -> u32 { self.req() } fn req(&self) -> u32 { 2 } }\nimpl<'a> Foo for &'a BarTy { fn bar(&self) -> u32 { self.req() } fn req(&self) -> u32 { 1 } }\nfn main() { let mut b = BarTy; let _ = ((&b).bar(), (&mut b).bar()); }\n"),
+        (2021, "trait Foo {\n    fn bar(&mut self) -> u32;\n    fn req(&mut self) -> u32;\n}\nstruct BarTy;\nimpl<'a> Foo for &'a BarTy { fn bar(&mut self) -> u32 { self.req() } fn req(&mut self) -> u32 { 1 } }\nimpl<'a> Foo for &'a mut BarTy { fn bar(&mut self) -> u32 { self.req() } fn req(&mut self) -> u32 { 2 } }\nfn main() { let mut b = BarTy; let _ = ((&b).bar(), (&mut b).bar()); }\n"),
+        (2021, "trait Foo: Sized {\n    fn bar(&self);\n    fn baz(&self) {}\n}\nstruct BarTy { x: isize }\nimpl<'a> Foo for &'a BarTy {\n    fn bar(&self) { self.baz(); let _ = self.x; }\n}\nimpl<'a> Foo for &'a mut BarTy {\n    fn bar(&self) { self.baz(); let _ = self.x; }\n}\nfn main() {}\n"),
+        (2021, "trait Foo {\n    fn baz(&self) -> u32 { self.req() + 1 }\n    fn req(&self) -> u32;\n}\nstruct BarTy;\nimpl<'a> Foo for &'a BarTy { fn req(&self) -> u32 { 10 } }\nimpl<'a> Foo for &'a mut BarTy { fn req(&self) -> u32 { 20 } }\nfn main() { let mut b = BarTy; let _ = ((&b).baz(), (&mut b).baz()); }\n"),
+    ] {
+        let ds = check(edition, source);
+        assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
+    // (E0425: a constant of std::f64::consts written without the `consts` in a constant's value, as in a fn body's
+    // (resolve/issue-50599))
+    for (edition, source, line, col, msg) in [
+        (2015, "fn main() {\n    const N: u32 = 1_000;\n    const M: usize = (f64::from(N) * std::f64::LOG10_2) as usize;\n    let mut digits = [0u32; M];\n}\n", 3, 48, "cannot find value `LOG10_2` in module `std::f64` (E0425)"),
+        (2021, "const X: f32 = core::f32::PI;\nfn main() {}\n", 1, 27, "cannot find value `PI` in module `core::f32` (E0425)"),
+    ] {
+        let first = check(edition, source).first().map(|d| (d.line, d.col, d.msg.clone()));
+        assert_eq!(first, Some((line, col, msg.to_string())), "{source}");
     }
 }

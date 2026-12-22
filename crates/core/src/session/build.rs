@@ -407,7 +407,8 @@ impl Session {
             }
         }
         let mut errors = Vec::new();
-        collect_const_errors(a, src, &mut errors);
+        // (a name a constant's value writes that resolves to nothing: build_output looked before the code)
+        collect_const_errors(a, src, &mut errors, false);
         if let Some(err) = errors.into_iter().next() { return Err(err); }
         let insts = insts.into_inner().unwrap();
         self.record_bodies(a, &insts, &blobs);
@@ -422,6 +423,15 @@ impl Session {
         let a = self.analyze(src).map_err(|e| self.analysis_error_location(src, e))?;
         rep.items_parsed = a.n_parsed;
         tm.lap("front", format!("{} items, {} parsed", a.items.len(), a.n_parsed));
+        // (a name a constant's or a static's value writes that resolves to nothing, E0425 / E0433, before the code that
+        // would read it reports it without its place: in a file of its own, of no other crate)
+        if self.ctx.map.inputs.len() <= 1 && self.ctx.deps.is_empty()
+            && let Some(error) = a.prog.consts.iter().take_while(|c| c.item < a.prog.prelude_from)
+                .filter(|c| a.ext_items.get(c.item as usize) != Some(&true))
+                .find_map(|c| super::unresolved_const_error(&a, src, c))
+        {
+            return Err(error);
+        }
         let obj = self.compile_object(&a, src, &mut rep, Some(tm)).map_err(|e| build_const_err(super::unhoist_err(&a, e), src, &a))?;
         if let Some(e) = &a.late_err {
             return Err(super::unhoist_err(&a, e.clone()));
@@ -4010,7 +4020,7 @@ impl Session {
                 _ => e,
             }
         });
-        crate::session::drop_ctx_aside(std::mem::take(&mut self.ctx));
+        self.drop_ctx();
         self.finish_writes();
         self.last_map = Some(map);
         r
@@ -4443,7 +4453,7 @@ impl Session {
             let rec = std::mem::take(&mut self.rec);
             self.ws_types.insert(name.clone(), rec);
         }
-        crate::session::drop_ctx_aside(std::mem::take(&mut self.ctx));
+        self.drop_ctx();
         self.finish_writes();
         out
     }
@@ -4508,7 +4518,7 @@ impl Session {
                     Err(e) => {
                         let e = build_const_err(e, &src, &a);
                         let nth = bodies::err_at(&e).and_then(|(l, col)| bodies::dropped_at(&a.src, l, col));
-                        crate::session::drop_aside(a);
+                        self.drop_later(a);
                         Err(((bodies::err_line(&e), nth), format!("crate `{}`: {}", c.name, self.ctx.map.relocate_expanded_err(&e, &src))))
                     }
                 }
@@ -4543,7 +4553,7 @@ impl Session {
             let slots = a.inl.message_offsets.lock().unwrap();
             messages::save(&op, fp, &loaded[i].as_ref().unwrap().0, &slots, &obj);
         }
-        crate::session::drop_aside(a);
+        self.drop_later(a);
         r.object_bytes = obj.len();
         if !self.opts.no_cache {
             self.save_cache_keep(cp.as_path())?;
@@ -4563,7 +4573,7 @@ impl Session {
             crate::fsw::write(op.as_path(), &obj).map_err(|e| format!("{}: {e}", op.display()))?;
             changed = true;
         }
-        crate::session::drop_ctx_aside(std::mem::take(&mut self.ctx));
+        self.drop_ctx();
         self.finish_writes();
         Ok((r, changed, now_ns() - t1))
     }
@@ -6256,7 +6266,7 @@ impl Session {
         if stamped {
             self.write_ws_stamp(crates, &order, out_dir, wasm, &loaded, &env_reads, loaded_at);
         }
-        crate::session::drop_ctx_aside(std::mem::take(&mut self.ctx));
+        self.drop_ctx();
         self.finish_writes();
         if self.opts.time {
             eprintln!("  {:<12} {:>8.2} ms", "total", (now_ns() - t0) as f64 / 1e6);

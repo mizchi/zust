@@ -8009,6 +8009,17 @@ impl Program {
                 }
             }
         }
+        // (and a trait of the program's for a reference or a number whose impl writes no `&mut self` method, `impl<'a>
+        // Foo for &'a S {}` / `impl Foo for u32 { fn get(&self) .. }`: its default `fn bump(&mut self)` takes `&mut a`
+        // of a local `a: &S` too)
+        for (t, tr) in p.ref_impls.iter().chain(&p.prim_impls) {
+            let tr = tr.split('<').next().unwrap_or(tr).trim();
+            if (matches!(t, Ty::Ref(..) | Ty::Bool | Ty::Char) || t.is_int() || t.is_float())
+                && p.user_traits.contains(tr) && !scalar_traits.contains(&tr)
+            {
+                scalar_traits.push(tr);
+            }
+        }
         // (`f.flush()` / `f.write_all(b)` of a local `f: &File`: Write's defaults for `impl Write for &File`, which
         // take `&mut f` as its `write` does (mio's pipe))
         if !scalar_traits.is_empty() {
@@ -12035,6 +12046,8 @@ impl Program {
         // Match the standard-library path before checking for written arguments.
         let name = match (root.name.as_str(), module.name.as_str(), rest) {
             (_, "sync", [parent, item]) if parent.name == "atomic" && item.name == "ATOMIC_USIZE_INIT" => item.name.as_str(),
+            // (num_cpus' `static ONCE: Once = ::std::sync::ONCE_INIT;`)
+            ("std", "sync", [item]) if item.name == "ONCE_INIT" => item.name.as_str(),
             ("std", "env", [parent, item]) if parent.name == "consts" && matches!(item.name.as_str(),
                 "ARCH" | "OS" | "FAMILY" | "DLL_PREFIX" | "DLL_SUFFIX" | "EXE_SUFFIX" | "DLL_EXTENSION" | "EXE_EXTENSION") => item.name.as_str(),
             (_, "path", [item]) if matches!(item.name.as_str(), "MAIN_SEPARATOR" | "MAIN_SEPARATOR_STR") => item.name.as_str(),
@@ -12322,10 +12335,24 @@ impl Program {
                 }
                 None => false,
             };
-            if let Some(ids) = self.overloads.get(&self.names[id as usize])
-                && let Some(&i) = ids.iter().find(|&&i| fit(i))
-            {
+            let ids = self.overloads.get(&self.names[id as usize]);
+            if let Some(&i) = ids.and_then(|ids| ids.iter().find(|&&i| fit(i))) {
                 return Some(i);
+            }
+            // (`impl<const N: usize> WriteBuf for [u8; N]` alone: not the method of a `[u64; 19]`, whose own (the
+            // slice's inherent `as_mut_ptr`) the probe reaches. Only for the name of such a method, when every impl of
+            // the name has a self type that fails, and not for the literals' default element type, which the impl
+            // may yet type (`[0; 4].as_mut_ptr()` is the impl's, as `[1, 2, 3].m()` of `impl M for [u8; 3]` is))
+            // (the program's own impls only: the prelude's are for the types they fit)
+            let all = ids.map_or(std::slice::from_ref(&id), |v| v.as_slice());
+            let own = |i: u32| self.item_of[i as usize].is_some_and(|item| item < self.prelude_from);
+            if let Ty::Array(e, _) | Ty::Slice(e) = t
+                && own(id)
+                && !matches!(e, Ty::I32 | Ty::F64)
+                && (Self::std_inherent(t, name) || Self::std_inherent(Ty::Slice(e), name))
+                && all.iter().all(|&i| own(i) && self.sigs[i as usize].self_ty.is_some_and(|st| matches!(st, Ty::Array(..) | Ty::Slice(_))) && !fit(i))
+            {
+                return None;
             }
             // `Box<B>` may override a method while `Box<A>` uses the trait's default.
             if matches!(t, Ty::Box(_))
@@ -20316,7 +20343,7 @@ impl Program {
         }
     }
 
-    fn is_prelude_cow_slice(&self, base: u32) -> bool {
+    pub(crate) fn is_prelude_cow_slice(&self, base: u32) -> bool {
         self.cow_slice_base == Some(base)
     }
 
@@ -28307,6 +28334,11 @@ impl Program {
                 let value_free = || !self.index.contains_key(n) && !self.const_index.contains_key(n);
                 let variant_wins = |id: u32| unit && named(id) && value_free() && imported();
                 if self.struct_index.get(n).is_some_and(|&id| !self.structs[id as usize].is_enum && !variant_wins(id)) {
+                    return None;
+                }
+                // (nor a variant no `use` brings in where a fn or a constant of the program's has the name: `const B`
+                // (of a module, flattened) beside `enum E { A, B }` is the constant)
+                if v.is_some() && !value_free() && !imported() {
                     return None;
                 }
                 return v;

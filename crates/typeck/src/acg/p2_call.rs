@@ -9321,12 +9321,43 @@ impl Cx<'_> {
                 _ => None,
             }
         };
-        let Some(id) = lookup("__ref_") else { return Ok(None) };
+        let Some(mut id) = lookup("__ref_") else { return Ok(None) };
         if lookup("__ref___ref_").is_some() {
             return Ok(None);
         }
         let f = self.prog.names[id as usize].clone();
-        if let Some(group) = self.prog.overloads.get(&f).filter(|group| group.len() > 1) {
+        // (the probe's step that takes a method's self: the receiver k derefs further, by value or by its shared autoref)
+        let step_of = |c: u32| -> Option<(usize, bool)> {
+            let &p0 = self.prog.sigs[c as usize].params.first()?;
+            let (mut cur, mut k) = (t, 0usize);
+            while cur != p0 {
+                if k > 0 && p0 == Ty::Ref(false, intern(cur)) {
+                    return Some((k, true));
+                }
+                let Ty::Ref(_, i) = cur else { return None };
+                cur = *i;
+                k += 1;
+            }
+            Some((k, false))
+        };
+        if let Some(group) = self.prog.overloads.get(&f).filter(|group| group.len() > 1)
+            && !matches!(t, Ty::Ref(_, Ty::Ref(_, Ty::Str)))
+        {
+            // (the impls of one trait for `&X` and `&mut X`: the one the probe reaches first, `self.get()` with `self:
+            // &mut &S` in a default method's body takes `impl Tr for &S`'s at `&*self`)
+            let tr = self.prog.sigs[id as usize].impl_trait.clone();
+            if tr.is_none() || group.iter().any(|&c| self.prog.sigs[c as usize].impl_trait != tr
+                || self.prog.impl_fn_targs.contains_key(&c) || self.prog.generic_impl_fn_targs.contains_key(&c))
+            {
+                return Ok(None);
+            }
+            let mut steps = group.iter().filter_map(|&c| step_of(c).map(|s| (s, c))).collect::<Vec<_>>();
+            steps.sort_by_key(|&(s, _)| s);
+            match steps.as_slice() {
+                [(s, c), rest @ ..] if rest.first().is_none_or(|(s2, _)| s2 != s) => id = *c,
+                _ => return Ok(None),
+            }
+        } else if let Some(group) = self.prog.overloads.get(&f).filter(|group| group.len() > 1) {
             // Self still identifies its impl when &str, &OsStr, and &Path share a lowered type.
             let Ty::Ref(_, inner @ Ty::Ref(_, Ty::Str)) = t else { return Ok(None) };
             let Some(header) = self.prog.str_ref_impl_headers.get(&self.root) else { return Ok(None) };
@@ -9351,13 +9382,15 @@ impl Cx<'_> {
             return self.ref_impl_call(recv, own, 1, None, gargs, margs, expected, msp).map(Some);
         }
         let Some(&p0) = self.prog.sigs[id as usize].params.first() else { return Ok(None) };
+        // (or the shared autoref of a step's: `self.get()` with `self: &mut &S` in a default method's body, `get(&self)`
+        // of `impl Tr for &S` at `&*self`)
+        let Some((k, autoref)) = step_of(id) else { return Ok(None) };
         // (and whether a step derefs a shared reference)
-        let (mut cur, mut k, mut shared) = (t, 0usize, false);
-        while cur != p0 {
+        let (mut cur, mut shared) = (t, false);
+        for _ in 0..k {
             let Ty::Ref(m, i) = cur else { return Ok(None) };
             shared |= !m;
             cur = *i;
-            k += 1;
         }
         // (at the first step the receiver as it is, which the probe above takes; at `&X`, by value, a method of X's own
         // whose self is `&X` comes first)
@@ -9368,9 +9401,12 @@ impl Cx<'_> {
         for _ in 0..k {
             a0 = Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(a0), Default::default())));
         }
+        if autoref {
+            a0 = Expr::Ref(false, Box::new(a0));
+        }
         // (a `self` of `impl Tr for &mut X` reborrows what it reaches, `&mut **r`, as rustc's adjustment does: through a
         // shared reference that is E0596, not a move)
-        if matches!(p0, Ty::Ref(true, _)) {
+        if matches!(p0, Ty::Ref(true, _)) && !autoref {
             if shared {
                 return err(expr_start(recv), "cannot borrow data in a `&` reference as mutable (E0596)");
             }
@@ -9641,10 +9677,14 @@ impl Cx<'_> {
             let callee = |f: &str| with_targs(f, gargs, msp.at);
             // (`impl Tr for &str`'s `&self` method: its self is the receiver as it is)
             // (with a trait named, only that trait's)
-            let shadow = lookup("__ref_")
-                .and_then(of_named)
+            // (of the impls for `&X` / `&mut X` of one name, the one whose self is the receiver: in the second's
+            // body, `self.req()` with `self: &&mut X` beside `impl Foo for &X` (resolve/pointer-type-impls-14254))
+            let first = lookup("__ref_");
+            let group = first.and_then(|id| self.prog.overloads.get(&self.prog.names[id as usize]));
+            let shadow = first.into_iter().chain(group.into_iter().flatten().copied())
+                .filter_map(of_named)
                 .filter(|&o| self_is(o, t) && !outer.is_some_and(|id| self_is(id, t)))
-                .filter(|&o| named.as_ref().is_none_or(|tr| self.prog.sigs[o as usize].impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim() == tr.as_str())));
+                .find(|&o| named.as_ref().is_none_or(|tr| self.prog.sigs[o as usize].impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim() == tr.as_str())));
             // (and with no impl for `&&T`: the `&self` method of the one for `&T` takes the receiver as it is, at the
             // probe's first step, `(&x).f()` of `x: &u32` with `impl Tr for &u32`)
             if let Some(o) = shadow {
@@ -9903,6 +9943,17 @@ impl Cx<'_> {
                 return Ok(None);
             };
             if !matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..))) {
+                return Ok(None);
+            }
+            // (an impl for another element type's arrays, which the lookup keeps for the literals' default element
+            // type (Program::prim_method) while their type is open: not the method of an `[i32; 2]` that is one, whose
+            // own (the slice's `as_mut_ptr`) the probe reaches, as the prelude's pipe fds beside zstd-safe's
+            // `impl<const N: usize> WriteBuf for [u8; N]`)
+            if let Some(st @ (Ty::Array(..) | Ty::Slice(_))) = self.prog.sigs[id as usize].self_ty
+                && self.prog.item_of[id as usize].is_some_and(|item| item < self.prog.prelude_from)
+                && (Program::std_inherent(t, &name) || matches!(t, Ty::Array(e, _) if Program::std_inherent(Ty::Slice(e), &name)))
+                && !self.prog.match_ty(st, unsize.map_or(t, |(s, _)| s), &mut vec![None; self.prog.sigs[id as usize].generics.len()])
+            {
                 return Ok(None);
             }
             let recv = if t == Ty::Str && self.is_string_deref(recv) {
@@ -18297,15 +18348,17 @@ impl Cx<'_> {
         let same = |a: Ty, b: Ty| a == b || Self::same_dyn_ref(a, b);
         // (of a trait in scope: two traits of one name in two modules are told apart by it)
         let scope = self.traits_in_scope();
+        // (the scopes list only traits of a name two of them have: one of a name no other in scope has is visible,
+        // `impl Named for &S` beside two traits `Foo`)
         let visible = |tr: &str| {
             scope.is_none_or(|names| {
-                names.iter().any(|name| name == tr) || slice && {
+                names.iter().any(|name| name == tr) || {
                     let short = tr.rsplit("__").next();
                     !names.iter().any(|name| name.rsplit("__").next() == short)
                 }
             }) && (!slice || !self.prog.ref_trait_hidden(tr))
         };
-        let mut fits = cands.iter().filter_map(|(pattern, tr)| {
+        let fits = cands.iter().filter_map(|(pattern, tr)| {
             let Ty::Ref(mutable, _) = *pattern else { return None };
             let receiver = Ty::Ref(mutable, intern(x));
             let matched = if same(*pattern, receiver) {
@@ -18317,15 +18370,25 @@ impl Cx<'_> {
             };
             visible(tr).then_some((matched, tr))
         });
-        let (r, tr) = fits.next()?;
-        if fits.any(|candidate| candidate != (r, tr)) {
-            return None;
+        fn one<'a>(mut fits: impl Iterator<Item = (Ty, &'a String)>) -> Option<(Ty, &'a String)> {
+            let first = fits.next()?;
+            (!fits.any(|candidate| candidate != first)).then_some(first)
         }
+        // (of impls for `&X` and for `&mut X`, the one for a level of the receiver: `self.baz()` of the trait's
+        // default with `self: &&mut X` in `impl Foo for &mut X`'s body beside `impl Foo for &X`
+        // (resolve/pointer-type-impls-14254))
+        let levels = std::iter::successors(Some(rt), |t| match t { Ty::Ref(_, i) => Some(**i), _ => None });
+        let (r, tr) = match one(fits.clone()) {
+            Some(fit) => fit,
+            None => one(fits.filter(|&(r, _)| levels.clone().any(|l| same(l, r))))?,
+        };
         // (a method of an impl for a reference to x that defines it, of this trait or of another one in scope: the
         // probe's own lookup has it)
         let rk = format!("{key}::__ref_{method}");
+        // (and of that impl: `impl Foo for &mut X`'s `name` is not of the one for `&X` that leaves it out)
         let defined = self.prog.index.get(&rk).into_iter().chain(self.prog.overloads.get(&rk).into_iter().flatten()).any(|&id| {
             (!slice || self.self_fits(id, r))
+                && self.prog.sigs[id as usize].self_ty.is_none_or(|st| slice || self.prog.has_param(st) || same(st, r))
                 && self.prog.sigs[id as usize].impl_trait.as_deref().is_none_or(|t2| t2 == tr || visible(t2))
         });
         if defined {

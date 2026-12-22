@@ -7709,7 +7709,12 @@ impl Cx<'_> {
                         b => self.ty_key(b),
                     };
                     let key = format!("{base}::{pre}{m}");
-                    if let Some(i) = self.trait_candidate_where(&key, tr, own).or_else(|| self.trait_candidate(&key, tr)).or_else(|| self.ref_blanket_fn(t, &m, Some(tr))).or_else(default) {
+                    // (not the impl's for the other reference, `<&S as Foo>::name` beside `impl Foo for &mut S`'s `name`
+                    // where `impl Foo for &S` leaves it out: the trait's default)
+                    let other_ref = |c: u32| self.prog.sigs[c as usize].self_ty.is_some_and(|st| {
+                        matches!((st, t), (Ty::Ref(a, _), Ty::Ref(b, _)) if a != b) && !self.prog.has_param(st)
+                    });
+                    if let Some(i) = self.trait_candidate_where(&key, tr, own).or_else(|| self.trait_candidate(&key, tr).filter(|&c| !other_ref(c))).or_else(|| self.ref_blanket_fn(t, &m, Some(tr))).or_else(default) {
                         return Some((i, &self.prog.sigs[i as usize]));
                     }
                 }

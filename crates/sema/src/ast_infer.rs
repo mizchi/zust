@@ -580,6 +580,10 @@ struct Inf<'p> {
     aggregate_expected: Option<(ExpectedSite, u32, Option<Ty>)>,
     /// A Cow and the collection it owns, inferred after the surrounding uses constrain the Cow.
     cow_collects: Vec<(u32, u32, usize)>,
+    /// A Cow built from a local that nothing has typed yet, and that local: a closure's parameter that only its
+    /// calls give a type to (`let v = |name| Cow::Borrowed(name); v("a")`, target-lexicon). The standard Cow's
+    /// representation is chosen once the calls have typed it, as for `cow_collects`.
+    cow_open_args: Vec<(u32, u32, usize)>,
 }
 
 impl<'p> std::ops::Deref for Inf<'p> {
@@ -867,6 +871,7 @@ fn infer_block(
         ordered_arguments,
         aggregate_expected: None,
         cow_collects: vec![],
+        cow_open_args: vec![],
         user: root.is_some_and(|r| prog.item_of.get(r.0 as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)),
     };
     s.ret = match ret {
@@ -1014,6 +1019,7 @@ fn infer_block(
     s.finish_late_bounds();
     s.s.finish_bound_hints(s.gen_root);
     s.finish_cow_collects();
+    s.finish_cow_open_args();
     s.finish_collects();
     s.finish_sums();
     s.finish_assocs();
@@ -1228,6 +1234,45 @@ impl Inf<'_> {
             let inferred = self.adt_ctor(base, Some(variant), vec![("0".to_string(), collection)]);
             self.unify(result, inferred);
         }
+    }
+
+    fn finish_cow_open_args(&mut self) {
+        for (result, argument, variant) in std::mem::take(&mut self.cow_open_args) {
+            self.build_cow_open_arg(result, argument, variant);
+        }
+    }
+
+    /// (once a call has typed the local, before a method of the Cow it returns is looked up: `v("b").into_owned()`)
+    fn settle_cow_open_args(&mut self) {
+        let open = std::mem::take(&mut self.cow_open_args);
+        for (result, argument, variant) in open {
+            let r = self.find(result) as usize;
+            if self.shape[r].is_some() || self.resolve(argument).is_some() {
+                self.build_cow_open_arg(result, argument, variant);
+            } else {
+                self.cow_open_args.push((result, argument, variant));
+            }
+        }
+    }
+
+    fn build_cow_open_arg(&mut self, result: u32, argument: u32, variant: usize) {
+        let cow = self.prog.struct_index["Cow"];
+        // (the representation the Cow's uses fixed, else the one its argument as the calls typed it selects)
+        let root = self.find(result) as usize;
+        let fixed = match self.shape[root] {
+            Some(Shape::Known(Ty::Struct(id)) | Shape::Adt(id, _, _)) => Some(id),
+            _ => None,
+        }
+        .filter(|&id| {
+            let base = self.prog.base_of(id);
+            base == cow
+                || matches!(self.prog.structs[base as usize].name.as_str(), "__CowStr" | "__CowSized" | "__CowOwned" | "__CowPath" | "__CowOsStr")
+        });
+        let base = fixed
+            .or_else(|| self.resolve(argument).and_then(|arg| self.prog.cow_variant_from_arg(cow, variant, None, arg, true)))
+            .unwrap_or(cow);
+        let inferred = self.adt_ctor(base, Some(variant), vec![("0".to_string(), argument)]);
+        self.unify(result, inferred);
     }
 
     /// 書かれた型 (`Self` は env から)
@@ -4024,6 +4069,9 @@ impl Inf<'_> {
             self.defer -= 1;
             let deferred = self.pending.len() > mark;
             self.finish_closures(mark);
+            if !self.cow_open_args.is_empty() {
+                self.settle_cow_open_args();
+            }
             if deferred && (!self.fn_bound_waits.is_empty() || !self.async_out_waits.is_empty()) {
                 self.finish_fn_bound_waits();
             }
@@ -6883,6 +6931,29 @@ impl Inf<'_> {
                 }
                 if let Some((sid, vi)) = self.variant_by(p) {
                     let expected_type = expected.and_then(|value| self.resolve(value));
+                    // (a local nothing has typed yet: a closure's parameter its calls type later)
+                    if let [argument] = args
+                        && expected_type.is_none_or(|ty| self.prog.has_param(ty))
+                        && segs.iter().all(|seg| seg.args.is_empty())
+                        && self.prog.is_prelude_cow_slice(self.prog.base_of(sid))
+                        && let Expr::Path(None, local) = crate::program::strip_parens(argument)
+                        && let [name] = local.segs.as_slice()
+                        && name.args.is_empty()
+                        && let Some(value) = self.lookup(&name.name)
+                        && !self.is_path(value)
+                        && {
+                            let root = self.find(value) as usize;
+                            self.shape[root].is_none() && !self.int_lit[root] && !self.float_lit[root]
+                        }
+                    {
+                        let value = self.expr(argument);
+                        let result = self.var();
+                        if let Some(expected) = expected {
+                            self.unify(result, expected);
+                        }
+                        self.cow_open_args.push((result, value, vi));
+                        return result;
+                    }
                     let sid = self.prog.specialized_cow_variant(sid, expected_type).or_else(|| {
                         let path_cow = self.prog.path_cow_constructor(sid)?;
                         if let [argument] = args

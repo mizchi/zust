@@ -156,6 +156,9 @@ fn main() {
             std::process::exit(2);
         }
     }
+    // (one call of one session, whatever the mode: what it holds at the end is left to the exit. Freed on a thread
+    // beside the exit, how much of it was freed, and so the instructions a run counts, changed from run to run)
+    o.exits_after = true;
     if mode == "workspace" {
         let crates = zustc::session::read_workspace(&input).unwrap_or_else(|e| die(e));
         let out_dir = if output.as_os_str().is_empty() { input.parent().map(|d| d.join("target")).unwrap_or("target".into()) } else { output };
@@ -260,6 +263,7 @@ fn main() {
             if let Some(m) = s.last_map.as_ref().filter(|m| !m.volatile && !no_cache) {
                 stamp::save(&sp, &key, &m.inputs, &m.probes, &output);
             }
+            s.finish();
         }
         Err(e) => die(format!("{}: {e}", input.display())),
     }

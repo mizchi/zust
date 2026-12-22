@@ -1175,7 +1175,7 @@ const SHADOWABLE: &[&str] = &[
     "SocketAddr", "AddrParseError", "RwLock", "SystemTime", "SystemTimeError", "Bound", "Arguments", "Thread", "ThreadId",
     "Once", "OnceState", "Layout", "LayoutError", "System", "GlobalAlloc", "Condvar", "WaitTimeoutResult", "RandomState", "ControlFlow", "Repeat",
     "File", "OpenOptions", "Metadata", "FileType", "FileTimes", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "OwnedFd", "BorrowedFd", "AsFd", "TcpStream", "TcpListener", "UdpSocket", "Shutdown", "ToSocketAddrs", "Incoming", "UnixStream", "UnixListener", "UnixDatagram", "SocketAddrExt", "CommandExt", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
-    "DirBuilder", "DirBuilderExt", "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
+    "DirBuilder", "DirBuilderExt", "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory", "JoinPathsError", "EscapeAscii",
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
     "LockResult", "TryLockResult", "TryLockError", "ErrorKind", "Alignment", "Backtrace", "BacktraceStatus", "Location", "ParseBoolError", "ParseCharError",
@@ -3999,6 +3999,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("join_paths") {
         need.extend(["IntoIterator", "Iterator", "IntoIter", "into_iter", "next", "__ArrayIntoIter", "__exr_array_into_iter"]);
     }
+    // (`env::home_dir()` without $HOME reads the user's entry in /etc/passwd)
+    if need.contains("home_dir") {
+        need.extend(["lines", "split", "parse", "collect", "is_empty"]);
+    }
     // (an iterator's own methods that are no iterator method, `it.as_slice()` of a vec::IntoIter: the impl is an
     // iterator's)
     if need.contains("IntoIter") && (need.contains("as_slice") || need.contains("as_mut_slice")) {
@@ -4169,6 +4173,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         && sc.any("unix_prelude_import", &imports_unix_prelude)
     {
         need.insert("CommandExt");
+    }
+    // (`{:?}` of a Command, cmake's `format!("{:?}", cmd)`: only where the program's text names Command. Its paths
+    // bring a Command to every program that names a path, and the impl's formatting of the environment to it)
+    if need.contains("Command") && sc.has("Command") {
+        need.insert("__command_debug");
     }
 
     if process_name {

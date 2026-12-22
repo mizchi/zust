@@ -7949,6 +7949,15 @@ impl Cx<'_> {
                         y => self.peek(y).is_some_and(|t| !has_refs(self.prog, t, 0)),
                     })
             }
+            // (`&**v` of a `&&'a T`: a reborrow through the shared reference `*v` reads out, which lives as long as that
+            // one does, as `*v` copies it (fancy-regex's `map.get(&g).map(|v| &**v)`). Not `&*v`, a borrow of v's own
+            // referent)
+            Expr::Ref(false, x) if let Expr::Unary(op, y, _) = strip_paren(x)
+                && op == "*"
+                && matches!(self.peek(y), Some(Ty::Ref(false, _))) =>
+            {
+                self.bk_copies_referent_value(y, refs, copies, depth + 1)
+            }
             Expr::Cast(x, _) => self.bk_copies_referent_value(x, refs, copies, depth + 1),
             Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().all(|x| self.bk_copies_referent_value(x, refs, copies, depth + 1)),
             // (a tuple struct's or a variant's constructor: `Some(*s)`)

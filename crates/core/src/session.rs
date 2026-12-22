@@ -1175,7 +1175,7 @@ pub struct Options {
     pub cfgs: Vec<(String, Option<String>)>,
     /// `--test`: build the crate's `#[test]` functions with a harness for its `main` (crate::test_harness)
     pub test: bool,
-    /// The process exits after the session's one call (zago's check): what the call holds at its end, and the session
+    /// The process exits after the session's one call (zustc, zago's build and check): what the call holds at its end, and the session
     /// at Session::finish, is not freed (a large workspace's texts and items: a few ms), the exit frees it
     pub exits_after: bool,
 }
@@ -1821,7 +1821,7 @@ impl Session {
     /// preparation, spec_path's) on threads, for it (analyze) to find it read: the analysis's caches are open
     pub(crate) fn prefetch_for_analysis(&mut self, path: std::path::PathBuf) {
         if let Some(old) = self.spec_prefetch.take() {
-            old.join();
+            old.join(self);
         }
         let record = std::env::var_os("ZUSTC_NO_PREP_SPEC").is_none().then(|| spawn_record_read(path.clone()));
         let prog = (!self.opts.no_cache && std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none() && std::env::var_os("ZUSTC_NO_PROG_PREFETCH").is_none())
@@ -1860,7 +1860,7 @@ impl Session {
         // (what was read beside what came before, if it is this one's)
         let mut pre = self.spec_prefetch.take();
         if let Some(p) = pre.take_if(|p| p.path != path) {
-            p.join();
+            p.join(self);
         }
         let Prefetch { record: pre_record, prog: mut pre_prog, sums: mut pre_sums, .. } =
             pre.unwrap_or(Prefetch { path: path.clone(), record: None, prog: None, sums: None });
@@ -1880,7 +1880,7 @@ impl Session {
             self.sum_keys_path = Some(keys_path);
         }
         // (what was read and is not taken)
-        (Prefetch { path: path.clone(), record: None, prog: pre_prog, sums: pre_sums }).join();
+        (Prefetch { path: path.clone(), record: None, prog: pre_prog, sums: pre_sums }).join(self);
         // (what the front keeps of the dependencies' part: `<name>.front-deps`, read once)
         let deps_path = path.with_extension("front-deps");
         self.sel.deps.on = true;
@@ -1941,7 +1941,7 @@ impl Session {
         if let Some(h) = self.sel.prep.spec_record_load.take()
             && let Ok(x) = h.join()
         {
-            drop_aside(x);
+            self.drop_later(x);
         }
         if let Some(rec) = self.sel.prep.spec_new.take() {
             self.write_aside(path, move || rec.to_bytes());
@@ -1951,7 +1951,7 @@ impl Session {
         if let Some(h) = self.prog_prefetch.take()
             && let Ok(x) = h.join()
         {
-            drop_aside(x);
+            self.drop_later(x);
         }
         if let Some((path, key, prog)) = self.prog_write.take() {
             // (the program it replaces is kept beside it (prog2_path) when it is of another key: a build and a check,
@@ -1982,7 +1982,7 @@ impl Session {
         // (one an analysis stopped before taking: its threads are waited for, as the fork of a later one counts them)
         if let Some(h) = self.sum_prefetch.take() {
             if let Ok(x) = h.join() {
-                drop_aside(x);
+                self.drop_later(x);
             }
         }
         self.sum_keys_path = None;
@@ -2050,6 +2050,16 @@ impl Session {
             self.deferred.push(Box::new(v));
         } else {
             drop_aside(v);
+        }
+    }
+
+    /// Drops the crate's context: later (drop_later), or where it is when it holds little (CrateCtx::holds_little)
+    pub(crate) fn drop_ctx(&mut self) {
+        let ctx = std::mem::take(&mut self.ctx);
+        if ctx.holds_little() {
+            drop(ctx);
+        } else {
+            self.drop_later(ctx);
         }
     }
 
@@ -2761,7 +2771,7 @@ impl Session {
             self.write_aside(p, move || item_keys.iter().flat_map(|k| k.to_le_bytes()).collect());
         }
         if !pre.keys.is_empty() {
-            drop_aside(pre);
+            self.drop_later(pre);
         }
         if !item_editions.is_empty() {
             crate::ast_closure::WILD_FAKE_READS.with(|c| c.set(edition >= 2021));
@@ -4219,12 +4229,12 @@ impl Session {
             (x, _) => (None, x),
         };
         if let Some(x) = other {
-            drop_aside(x);
+            self.drop_later(x);
         }
         let kept = match (kept, &self.prog_path, disk_key) {
             (Some(k), _, _) => {
                 if let Some(p) = pre {
-                    drop_aside(p);
+                    self.drop_later(p);
                 }
                 Some(k)
             }
@@ -4272,6 +4282,16 @@ impl Session {
                         && missing.contains(&format!("`{name}`"))
                     {
                         return missing;
+                    }
+                    // (an impl of a std trait that is not in scope, `impl Error for str::Utf8Error` with no import of
+                    // Error, is not std's trait: rustc's E0405, not a conflict with std's impl (resolve/issue-102946))
+                    // (or one zustc's prelude does not have, `impl Hasher for P` with no import of it: at the name)
+                    if let Some((_, rest)) = e.split_once("conflicting implementations of trait `").or_else(|| e.split_once("cannot find trait `"))
+                        && let Some((tr, _)) = rest.split_once('`')
+                        && self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty()
+                        && let Some(error) = impl_of_std_trait_out_of_scope(&src, src0, &items[..user], &sums[..user], tr)
+                    {
+                        return error;
                     }
                     if e == "no `main` function" && main_globs_are_ambiguous(src0, src0_toks.as_deref(), &externs, edition) {
                         AMBIGUOUS_MAIN.to_owned()
@@ -4402,9 +4422,21 @@ impl Session {
                 return Err(format!("{}:{}: the trait bound `{}: GlobalAlloc` is not satisfied (E0277)", pos.line, pos.col + 1, prog.tn(def.ty)));
             }
         }
+        // (one look at the program's own text for `dyn`, for E0038's check and, in a standalone file, every `dyn` for
+        // the check below)
+        let standalone = self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty();
+        let user_text = items[..user].last().map_or(&b""[..], |l| &src.as_bytes()[..l.end.min(src.len())]);
+        let dyn_at: Vec<usize> = if standalone {
+            let mut at = Vec::with_capacity(64);
+            at.extend(memchr::memmem::find_iter(user_text, b"dyn"));
+            at
+        } else {
+            memchr::memmem::find(user_text, b"dyn").into_iter().collect()
+        };
+        let has_dyn = !dyn_at.is_empty();
         // (E0405 / E0404 for trait bounds in a standalone file)
-        if self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty() {
-            if let Some(e) = unknown_trait_bound(&prog, &src, src0, &items, &sums, user, self.edition(), &externs) {
+        if standalone {
+            if let Some(e) = unknown_trait_bound(&prog, &src, src0, &items, &sums, user, self.edition(), &externs, &dyn_at) {
                 return Err(e);
             }
             if let Some(e) = unknown_item_type(&prog, &src, src0, &items, &sums, user) {
@@ -4416,8 +4448,6 @@ impl Session {
         if let Some(error) = receiver::check(&prog, &src, &items, user) {
             return Err(error);
         }
-        // (one look at the program's own text for `dyn`, for this and E0038's check)
-        let has_dyn = items[..user].last().is_some_and(|l| memchr::memmem::find(&src.as_bytes()[..l.end.min(src.len())], b"dyn").is_some());
         prog.has_dyn = has_dyn;
         if let Some(e) = has_dyn.then(|| first_dyn_unspecified_assoc(&src, src0, &items[..user]).or_else(|| dyncompat::async_fn_object(&src, src0, &items[..user]))).flatten() {
             return Err(e);
@@ -4793,6 +4823,13 @@ impl Session {
             if let Some(&ci) = prog.const_index.get("__EXR_AARCH64") {
                 prog.consts[ci as usize].expr = "true".to_string();
             }
+        }
+        // (a program that names `created` (`metadata.created()`): its Metadata also reads the birth time, by statx. The
+        // const is there only with Metadata, so the source is searched only then)
+        if let Some(&ci) = prog.const_index.get("__EXR_BTIME")
+            && src0.contains("created")
+        {
+            prog.consts[ci as usize].expr = "true".to_string();
         }
         prog.path_lts = crate::regions::src_path_lts(src0);
         // An owned field may need drop glue even if its type was a
@@ -6273,10 +6310,23 @@ impl Session {
             let header = &sums[later];
             let (Some(tr), Some(subject)) = (&header.impl_trait, &header.impl_self) else { continue };
             if !read_all(earlier) || !read_all(later) || !prog.tdb.projected_impls_are_disjoint(&prog, tr, earlier, later) {
+                // (as below: an impl of a std trait that is not in scope)
+                if self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty()
+                    && let Some(e) = unknown_trait_bound(&prog, &src, src0, &items, &sums, user, self.edition(), &externs, &[])
+                {
+                    return Err(e);
+                }
                 return Err(format!("{}:1: conflicting implementations of trait `{tr}` for `{subject}` (E0119)", items[later].line));
             }
         }
         if let Some((later, _, tr, g)) = prog.tdb.conflict(&prog, &read_all, &|a, b| sums.get(a).zip(sums.get(b)).is_some_and(|(x, y)| crate::types::fn_quals_differ(x, y) || crate::types::written_args_differ(x, y, &sums))) {
+            // (an impl of a std trait that is not in scope, `impl Error for str::Utf8Error` with no import of Error, is
+            // not std's trait: rustc's E0405 (resolve/issue-102946))
+            if self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty()
+                && let Some(e) = unknown_trait_bound(&prog, &src, src0, &items, &sums, user, self.edition(), &externs, &[])
+            {
+                return Err(e);
+            }
             let line = items.get(later).map_or(1, |it| it.line);
             // (a self type written as a std type the prelude makes an alias of another: as written, `OsString`)
             let written = prog.tdb.clauses.get(&tr).and_then(|cs| cs.iter().find(|c| c.item == later && c.self_ty == g)).and_then(|c| c.alias.as_ref()?.first());
@@ -20919,6 +20969,18 @@ fn unstable_std_use(src: &str, text: &str, rest: &str, line: usize) -> Option<St
         {
             missing.get_or_insert_with(|| (col(at), format!("std::{module}")));
         }
+        // (the module std::f64 / std::f32 has its integer and float constants and `consts`: `use std::f64::PI;` is not
+        // std::f64::consts's PI)
+        if let Some(name) = std.strip_prefix("std::f64::").or_else(|| std.strip_prefix("std::f32::")) {
+            let name = name.strip_prefix("__p_").unwrap_or(name);
+            if !name.is_empty() && name.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric())
+                && !matches!(name, "self" | "consts" | "DIGITS" | "EPSILON" | "INFINITY" | "MANTISSA_DIGITS" | "MAX" | "MAX_10_EXP"
+                    | "MAX_EXP" | "MIN" | "MIN_10_EXP" | "MIN_EXP" | "MIN_POSITIVE" | "NAN" | "NEG_INFINITY" | "RADIX")
+                && !src.contains("mod std") && !src.contains("mod core")
+            {
+                missing.get_or_insert_with(|| (col(at), p.to_owned()));
+            }
+        }
         if let Some(name) = std.strip_prefix("std::time::") {
             // Standard items are renamed during prelude selection if the user shadows their names.
             let name = name.strip_prefix("__p_").unwrap_or(name);
@@ -26567,19 +26629,32 @@ fn duplicate_impl_item(src: &str, items: &[SrcItem]) -> Option<String> {
 }
 
 /// std's traits (zustc's prelude has others, by `__` names); the ones std's prelude does not bring into scope are
-/// NON_PRELUDE_TRAITS
+/// non_prelude_trait's
 const STD_TRAITS: &[&str] = &[
     "Sized", "Send", "Sync", "Unpin", "Copy", "Clone", "Fn", "FnMut", "FnOnce", "Drop", "Iterator", "IntoIterator", "DoubleEndedIterator",
     "ExactSizeIterator", "Extend", "FromIterator", "PartialEq", "Eq", "PartialOrd", "Ord", "Default", "AsRef", "AsMut", "Into", "From", "TryFrom",
     "TryInto", "ToOwned", "ToString", "Future", "IntoFuture",
 ];
-const NON_PRELUDE_TRAITS: &[&str] = &[
-    "Debug", "Display", "Hash", "Hasher", "BuildHasher", "Error", "FromStr", "Read", "Write", "BufRead", "Seek", "Deref", "DerefMut", "Add", "Sub",
-    "Mul", "Div", "Rem", "Neg", "Not", "BitAnd", "BitOr", "BitXor", "Shl", "Shr", "AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign",
-    "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign", "Index", "IndexMut", "Borrow", "BorrowMut", "FusedIterator", "Any",
-    "Sum", "Product", "Pointer", "LowerHex", "UpperHex", "Binary", "Octal", "LowerExp", "UpperExp", "RangeBounds", "Termination", "Step",
-    "UnwindSafe", "RefUnwindSafe", "Unsize", "CoerceUnsized", "DispatchFromDyn", "Tuple",
-];
+
+/// Whether n is one of std's traits that std's prelude does not bring into scope (by the name's length first: the
+/// checks ask it of every bound)
+fn non_prelude_trait(n: &str) -> bool {
+    match n.len() {
+        3 => matches!(n, "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "Not" | "Shl" | "Shr" | "Any" | "Sum"),
+        4 => matches!(n, "Hash" | "Read" | "Seek" | "Step"),
+        5 => matches!(n, "Debug" | "Error" | "Write" | "Deref" | "BitOr" | "Index" | "Octal" | "Tuple"),
+        6 => matches!(n, "Hasher" | "BitAnd" | "BitXor" | "Borrow" | "Binary" | "Unsize"),
+        7 => matches!(n, "Display" | "FromStr" | "BufRead" | "Product" | "Pointer"),
+        8 => matches!(n, "DerefMut" | "IndexMut" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp"),
+        9 => matches!(n, "AddAssign" | "SubAssign" | "MulAssign" | "DivAssign" | "RemAssign" | "ShlAssign" | "ShrAssign" | "BorrowMut"),
+        10 => matches!(n, "UnwindSafe"),
+        11 => matches!(n, "BuildHasher" | "BitOrAssign" | "RangeBounds" | "Termination"),
+        12 => matches!(n, "BitAndAssign" | "BitXorAssign"),
+        13 => matches!(n, "FusedIterator" | "RefUnwindSafe" | "CoerceUnsized"),
+        15 => matches!(n, "DispatchFromDyn"),
+        _ => false,
+    }
+}
 
 /// A `#[macro_export]` macro whose name a crate-root `pub use` of std's (or core's, alloc's) also brings as a macro:
 /// `pub use std::panic;` re-exports the module and the macro `panic!`, so `#[macro_export] macro_rules! panic` is
@@ -26862,7 +26937,11 @@ fn written_use_names(src0: &str) -> (bool, crate::fxhash::FxSet<&str>) {
     let id = |c: char| c == '_' || c.is_alphanumeric();
     // (a visibility's `pub`, as a word)
     let public = |t: &str| t.strip_suffix("pub").is_some_and(|r| !r.ends_with(id));
-    for (k, _) in src0.match_indices("use ") {
+    // (`use` and any white space after it: a newline or a tab as a space, `use\tstd::fmt::Display;`)
+    for k in memchr::memmem::find_iter(src0.as_bytes(), b"use") {
+        if !src0.as_bytes().get(k + 3).is_some_and(|c| c.is_ascii_whitespace()) {
+            continue;
+        }
         let line = src0[src0[..k].rfind('\n').map_or(0, |i| i + 1)..k].trim();
         let before = src0[..k].trim_end();
         let starts = line.is_empty() || line.starts_with("pub") || before.ends_with([';', '{', '}', ']']) || public(before)
@@ -26875,6 +26954,32 @@ fn written_use_names(src0: &str) -> (bool, crate::fxhash::FxSet<&str>) {
         names.extend(r.split(|c: char| !(c == '_' || c.is_ascii_alphanumeric())).filter(|w| !w.is_empty()));
     }
     (globs, names)
+}
+
+/// Whether a `use` of the source as written is a glob: a `*` after `::`, `{` or `,` and before `;`, `,` or `}`
+fn written_glob_use(src0: &str) -> bool {
+    let b = src0.as_bytes();
+    memchr::memchr_iter(b'*', b).any(|k| {
+        let before = b[..k].iter().rposition(|c| !c.is_ascii_whitespace()).map(|i| b[i]);
+        let after = b[k + 1..].iter().find(|c| !c.is_ascii_whitespace());
+        matches!(before, Some(b':' | b'{' | b',')) && matches!(after, Some(b';' | b',' | b'}'))
+    })
+}
+
+/// Whether a `use` of the source as written writes the word n: an n whose use tree, back to the first byte that
+/// is not of a path, braces, a comma or white space, has the word `use` (written_use_names, for one name: a search
+/// of the name, not of every `use`)
+fn written_use_of(src0: &str, n: &str) -> bool {
+    let b = src0.as_bytes();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    memchr::memmem::find_iter(b, n.as_bytes()).any(|k| {
+        if k > 0 && id(b[k - 1]) || b.get(k + n.len()).is_some_and(|&c| id(c)) {
+            return false;
+        }
+        let from = b[..k].iter().rposition(|&c| !(id(c) || c.is_ascii_whitespace() || matches!(c, b':' | b'{' | b'}' | b','))).map_or(0, |i| i + 1);
+        let tree = &b[from..k];
+        memchr::memmem::find_iter(tree, b"use").any(|u| (u == 0 || !id(tree[u - 1])) && tree.get(u + 3).is_some_and(|c| c.is_ascii_whitespace()))
+    })
 }
 
 /// A type an impl's header names that nothing declares (`impl A<B> {}`): "cannot find type `B` in this scope" (rustc
@@ -27068,11 +27173,57 @@ fn invalid_builtin_operator_impl(prog: &Program, src: &str, items: &[SrcItem], s
     None
 }
 
+/// The first impl header of the program's that implements the std trait tr (one outside std's prelude) by its name
+/// alone, where nothing of the program's gives the name: no trait, type or alias of it and no `use` that writes it
+/// (or a glob). rustc's E0405 (E0404 for `Debug` / `Hash`, derive macros of the prelude), at the name
+#[cold]
+#[inline(never)]
+fn impl_of_std_trait_out_of_scope(src: &str, src0: &str, items: &[SrcItem], sums: &[Summary], tr: &str) -> Option<String> {
+    if !non_prelude_trait(tr) {
+        return None;
+    }
+    let given = sums.iter().any(|sm| sm.trait_decl.as_deref() == Some(tr) || sm.structs.iter().any(|(n, _)| n == tr)
+        || sm.enums.iter().any(|(n, _)| n == tr) || sm.aliases.iter().any(|(n, ..)| n == tr));
+    let (globs, names) = written_use_names(src0);
+    if given || globs || names.contains(tr) {
+        return None;
+    }
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let (item, off) = items.iter().zip(sums).find_map(|(item, sm)| {
+        if item.kind != crate::lexer::ItemKind::ImplHeader || sm.impl_trait.as_deref() != Some(tr) {
+            return None;
+        }
+        // (the trait's path: the header's first word after `impl` and its parameters, by the name alone)
+        let raw = src.get(item.start..item.end)?;
+        let toks = lexer::tokenize(raw.as_bytes());
+        let t = |k: usize| toks.get(k).map_or("", |&(_, a, b)| &raw[a..b]);
+        let mut k = toks.iter().position(|&(_, a, b)| &raw[a..b] == "impl")? + 1;
+        if t(k) == "<" {
+            let mut depth = 0;
+            while k < toks.len() {
+                match t(k) { "<" => depth += 1, ">" => depth -= 1, ">>" => depth -= 2, _ => {} }
+                k += 1;
+                if depth <= 0 { break; }
+            }
+        }
+        if t(k) == "!" { k += 1; }
+        let at = toks.get(k)?.1;
+        (t(k) == tr && t(k + 1) != "::" && raw.as_bytes().get(at + tr.len()).is_none_or(|&c| !id(c))).then_some((item, at))
+    })?;
+    let marks = crate::prep::hoist_marks(src);
+    let (line, col) = item_pos(src, src0, &marks, item, off);
+    Some(if matches!(tr, "Debug" | "Hash") {
+        format!("{line}:{col}: expected trait, found derive macro `{tr}` (E0404)")
+    } else {
+        format!("{line}:{col}: cannot find trait `{tr}` in this scope (E0405)")
+    })
+}
+
 /// Diagnose trait bounds that name a type or an unresolved trait. Imports may
 /// supply traits that the prelude did not load.
 #[cold]
 #[inline(never)]
-fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem], sums: &[Summary], user: usize, edition: u16, externs: &[(usize, String)]) -> Option<String> {
+fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem], sums: &[Summary], user: usize, edition: u16, externs: &[(usize, String)], dyn_at: &[usize]) -> Option<String> {
     use crate::parse::{Bound, GParam, ItemKind as Parsed};
 
     fn generic_bounds(generics: &crate::parse::Generics) -> impl Iterator<Item = &Bound> {
@@ -27094,12 +27245,18 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
         Module,
         Type(&'static str),
     }
-    // (the names the `use`s of the source as written write, read once at the first std trait outside the prelude:
-    // the preprocessing takes std's `use`s away; and whether one is a glob)
-    let used: std::cell::OnceCell<(bool, crate::fxhash::FxSet<&str>)> = std::cell::OnceCell::new();
+    // (whether a `use` of the source as written writes the name, or is a glob, read at a std trait outside the
+    // prelude: the preprocessing takes std's `use`s away)
+    // (each name's answer kept: the headers ask again of the same bound)
+    let globbed: std::cell::OnceCell<bool> = std::cell::OnceCell::new();
+    let asked: std::cell::RefCell<Vec<(String, bool)>> = Default::default();
     let imported = |n: &str| {
-        let (globs, names) = used.get_or_init(|| written_use_names(src0));
-        *globs || names.contains(n)
+        if let Some(&(_, known)) = asked.borrow().iter().find(|(m, _)| m == n) {
+            return known;
+        }
+        let known = written_use_of(src0, n) || *globbed.get_or_init(|| written_glob_use(src0));
+        asked.borrow_mut().push((n.to_owned(), known));
+        known
     };
     let classify = |name: &str, shadows: bool| {
         if shadows {
@@ -27113,7 +27270,7 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
         }
         let known = prog.traits.contains_key(name) || STD_TRAITS.contains(&name);
         if known {
-            return NON_PRELUDE_TRAITS.contains(&name).then_some(InvalidBound::Missing);
+            return non_prelude_trait(name).then_some(InvalidBound::Missing);
         }
         if let Some(&sid) = prog.struct_index.get(name) {
             let kind = if prog.structs[sid as usize].is_enum { "enum" }
@@ -27133,16 +27290,18 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
         let message = match problem {
             InvalidBound::Module => format!("cannot find module or crate `{name}` in this scope (E0433)"),
             InvalidBound::Missing if imported(name) => return None,
-            InvalidBound::Missing => {
-                let code = if matches!(name, "Debug" | "Hash") { "E0404" } else { "E0405" };
-                format!("cannot find trait `{name}` in this scope ({code})")
-            }
+            // (std's prelude has derive macros of these names, which rustc names)
+            InvalidBound::Missing if matches!(name, "Debug" | "Hash") => format!("expected trait, found derive macro `{name}` (E0404)"),
+            InvalidBound::Missing => format!("cannot find trait `{name}` in this scope (E0405)"),
             InvalidBound::Type(kind) => format!("expected trait, found {kind} `{name}` (E0404)"),
         };
         let marks = hoist_marks.get_or_init(|| crate::prep::hoist_marks(src));
         let (line, col) = item_pos(src, src0, marks, item, off);
         Some((item.start + off, format!("{line}:{col}: {message}")))
     };
+    // (a std trait outside the prelude by a name that nothing of the program's gives: no trait, type or alias of it)
+    let out_of_scope = |n: &str| non_prelude_trait(n) && !prog.user_traits.contains(n) && !prog.use_names.contains(n)
+        && !prog.struct_index.contains_key(n) && !prog.aliases.contains_key(n);
     // ADTs and empty impls have no function signature from which to read
     // predicates on projections. Visit their syntax only when a candidate exists.
     let header_error = items.iter().zip(sums).take(user).find_map(|(item, summary)| {
@@ -27156,7 +27315,15 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
         });
         let projected_where = raw.split_once("where").is_some_and(|(_, rest)| rest.contains("::"));
         let qualified = (is_impl || !summary.aliases.is_empty()) && raw.contains("::");
-        if !shadowed_impl && !projected_where && !qualified {
+        // (a std trait outside the prelude that the header implements or bounds a parameter by, by its name alone, with
+        // no import of it: `impl Error for E {}`, `impl<T: Display> W<T>`, `struct W<T: Debug>(T);`)
+        let std_trait = is_impl && summary.impl_trait.as_deref()
+            .is_some_and(|n| out_of_scope(n) && raw.match_indices(n).any(|(k, _)| !raw[..k].ends_with("::")) && !imported(n));
+        let std_bound = summary.impl_generics.iter().chain(&summary.adt_bounds).any(|(_, bounds)| bounds.iter().any(|b| {
+            let n = b.split('<').next().unwrap_or("").trim();
+            out_of_scope(n) && !imported(n)
+        }));
+        if !shadowed_impl && !projected_where && !qualified && !std_trait && !std_bound {
             return None;
         }
         let fragment = if is_impl { std::borrow::Cow::Owned(format!("{raw}}}")) } else { std::borrow::Cow::Borrowed(raw) };
@@ -27187,7 +27354,7 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
                 if !raw.get(off..)?.starts_with(root) { continue; }
                 return diagnostic(item, off, root, InvalidBound::Module);
             }
-            if !shadowed_impl && !projected_where { return None; }
+            if !shadowed_impl && !projected_where && !std_trait && !std_bound { return None; }
         }
         let check_path = |path: &crate::parse::Path| {
             let [segment] = path.segs.as_slice() else { return None };
@@ -27203,10 +27370,56 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
         {
             return diagnostic(item, off, &name, problem);
         }
+        if std_trait || std_bound {
+            // (only the std traits that std_trait / std_bound found: the first in the header's text)
+            let std_path = |path: &crate::parse::Path| match path.segs.as_slice() {
+                [segment] if !path.global && out_of_scope(&segment.name) => check_path(path),
+                _ => None,
+            };
+            let bounds = generic_bounds(generics).filter_map(|bound| match bound { Bound::Trait(false, path) => std_path(path), _ => None });
+            let found = implemented.filter(|_| std_trait).and_then(std_path).into_iter().chain(bounds)
+                .filter(|(_, _, problem)| matches!(problem, InvalidBound::Missing)).min_by_key(|(off, ..)| *off);
+            if let Some((off, name, problem)) = found
+                && let Some(error) = diagnostic(item, off, &name, problem)
+            {
+                return Some(error);
+            }
+        }
+        if !shadowed_impl && !projected_where {
+            return None;
+        }
         generic_bounds(generics)
             .filter_map(|bound| match bound { Bound::Trait(false, path) => check_path(path), _ => None })
             .find_map(|(off, name, problem)| diagnostic(item, off, &name, problem))
     });
+    // (`dyn Error` anywhere in an item, by the name alone, of a std trait outside the prelude with no import of it:
+    // `fn main() -> Result<(), Box<dyn Error>>`, `struct S { e: Box<dyn Error> }`)
+    let dyn_error = {
+        let bytes = src.as_bytes();
+        let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+        // (each `dyn` of the program's text, in the item that holds it: the items are in the text's order)
+        dyn_at.iter().find_map(|&k| {
+            let item = &items[..user][items[..user].partition_point(|item| item.start <= k).checked_sub(1)?];
+            if k + 3 >= item.end || k > item.start && (id(bytes[k - 1]) || bytes[k - 1] == b'$') || !bytes[k + 3].is_ascii_whitespace() {
+                return None;
+            }
+            let raw = src.get(item.start..item.end)?;
+            let k = k - item.start;
+            let at = k + 3 + raw[k + 3..].len() - raw[k + 3..].trim_start().len();
+            let len = raw.as_bytes()[at..].iter().take_while(|&&c| id(c)).count();
+            let name = &raw[at..at + len];
+            if !out_of_scope(name) || raw[at + len..].trim_start().starts_with("::") || imported(name) {
+                return None;
+            }
+            // (the `dyn` a token of its own, not in a comment or a string)
+            lexer::tokenize(raw.as_bytes()).iter().any(|&(_, a, b)| a as usize == k && b as usize == k + 3)
+                .then(|| diagnostic(item, at, name, InvalidBound::Missing)).flatten()
+        })
+    };
+    let header_error = match (header_error, dyn_error) {
+        (Some(h), Some(d)) => Some(if d.0 < h.0 { d } else { h }),
+        (h, d) => h.or(d),
+    };
     let bound_owner = |ii: u32| match items.get(ii as usize).map(|it| it.kind) {
         Some(crate::lexer::ItemKind::ImplMember(h) | crate::lexer::ItemKind::TraitMember(h)) => sums.get(h as usize),
         _ => None,
@@ -27226,7 +27439,7 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
             if name.is_empty() || name.starts_with('\'') || name.starts_with('?') || name.contains(' ') || name.contains("__") || matches!(name, "use" | "for" | "const" | "async") {
                 continue;
             }
-            let std_outside = NON_PRELUDE_TRAITS.contains(&name);
+            let std_outside = non_prelude_trait(name);
             let shadows = sg.generics.iter().any(|(parameter, bounds)| parameter == name
                 && !const_parameter_bound(bounds));
             let Some(problem) = classify(name, shadows) else {
@@ -28149,7 +28362,7 @@ impl Session {
             self.type_table = rec.table(&a);
         }
         self.chk_took = n_memo > 0;
-        collect_const_errors(&a, src, &mut errs);
+        collect_const_errors(&a, src, &mut errs, self.ctx.map.inputs.len() <= 1 && self.ctx.deps.is_empty());
         merge_const_call_errors(&a, src, &mut errs);
         self.const_lines.clear();
         if errs.is_empty() {
@@ -28521,10 +28734,18 @@ struct CheckedBodies {
 
 /// Check concrete constant initializers even if no function refers to them. An associated
 /// constant is evaluated when a non-generic use needs its value.
-fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
+fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>, standalone: bool) {
     let named = a.prog.consts.iter().take_while(|c| c.item < a.prog.prelude_from);
-    for c in named.chain(&a.prog.anonymous_consts) {
+    let n_named = a.prog.consts.iter().take_while(|c| c.item < a.prog.prelude_from).count();
+    for (ci, c) in named.chain(&a.prog.anonymous_consts).enumerate() {
         if a.ext_items.get(c.item as usize) == Some(&true) { continue; }
+        // (a name its value writes that resolves to nothing: E0425 / E0433, in place of a use's error without one)
+        if standalone && ci < n_named && let Some(error) = unresolved_const_error(a, src, c) {
+            let used = format!("in constant `{}`: ", c.name);
+            errors.retain(|e| !(e.contains(&used) && e.contains("cannot find ")));
+            if !errors.contains(&error) { errors.push(error); }
+            continue;
+        }
         // (an associated constant's value too, `impl S { const N: u32 = u32::NOPE; }`: rustc checks each body. Not one
         // a fn's use reported already (`in constant `X`: ..`), which rustc reports once)
         if c.expr.contains("::")
@@ -28625,6 +28846,232 @@ fn missing_prim_const(prog: &Program, expr: &crate::parse::Expr) -> Option<Strin
         }
     });
     found
+}
+
+/// `const X: u32 = nope;` (E0425 at `nope`), `things::nope` of a module without it (E0425), `Nope::A` (E0433 at
+/// `Nope`): a name a constant's or a static's value writes that resolves to nothing, used or not (a fn's use of one
+/// reports it without its place, `in constant `X`: ..`). Only what is sure: a name a pattern of the value binds, any
+/// item, any import, a glob import, a parameter of the item around it, std's prelude, all count as resolving it
+#[cold]
+fn unresolved_const_name(prog: &Program, src: &str, whole: &crate::parse::Block, expr: &crate::parse::Expr) -> Option<String> {
+    use crate::parse::Expr;
+    match expr {
+        Expr::Path(None, p) => unresolved_const_path(prog, src, whole, p, false),
+        Expr::Call(callee, args) => {
+            let callee_error = match &**callee {
+                Expr::Path(None, p) => unresolved_const_path(prog, src, whole, p, true),
+                callee => unresolved_const_name(prog, src, whole, callee),
+            };
+            callee_error.or_else(|| args.iter().find_map(|x| unresolved_const_name(prog, src, whole, x)))
+        }
+        Expr::Macro(..) => None,
+        _ => {
+            let mut found = None;
+            crate::ast_closure::each_child_pub(expr, &mut |x| {
+                if found.is_none() {
+                    found = unresolved_const_name(prog, src, whole, x);
+                }
+            });
+            found
+        }
+    }
+}
+
+/// unresolved_const_name's error of the constant or static c (of the program's own, named), placed
+pub(crate) fn unresolved_const_error(a: &Analysis, src: &str, c: &crate::program::ConstDef) -> Option<String> {
+    // (each error is of a word no item of the program's, of std's prelude or of the language has: a value that writes
+    // only such words, `Perms(1 << 0)` of a `struct Perms`, `["alpha", "beta"]`, is not parsed)
+    let prog = &a.prog;
+    let known = |n: &str| {
+        prog.const_index.contains_key(n) || prog.index.contains_key(n) || prog.struct_index.contains_key(n)
+            || prog.aliases.contains_key(n) || prog.traits.contains_key(n) || std_prelude_name(n) || Ty::prim(n).is_some()
+            || matches!(n, "None" | "Some" | "Ok" | "Err" | "as" | "self" | "Self" | "crate" | "super")
+    };
+    if !names_outside_literals(&c.expr, known) || c.expr.starts_with(crate::parse::EXTERN_STATIC_SYM) {
+        return None;
+    }
+    let error = const_initializer_diagnostic(a, src, c, |expr| {
+        let whole = crate::parse::Block { stmts: vec![crate::parse::Stmt::Expr(expr.clone(), false)], spos: Default::default() };
+        unresolved_const_name(&a.prog, src, &whole, expr)
+    })?;
+    Some(at_macro_call(src, error))
+}
+
+/// Whether an expression's text may write a name that is not known: a word outside its string, byte and char literals
+/// other than a number's suffix, `true` or `false` (`["alpha", "beta"]`, `8080`, `b'a'` write none). A raw string or a
+/// lifetime is taken as one, to be parsed
+fn names_outside_literals(s: &str, known: impl Fn(&str) -> bool) -> bool {
+    let b = s.as_bytes();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            // (a char literal, `'a'` or `'\n'`; a lifetime has no closing quote after its first character)
+            b'\'' if b.get(i + 1) == Some(&b'\\') || b.get(i + 2) == Some(&b'\'') => {
+                // (past an escape's backslash and the character after it, `'\''`)
+                i += if b.get(i + 1) == Some(&b'\\') { 3 } else { 1 };
+                while i < b.len() && b[i] != b'\'' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'\'' => return true,
+            c if c.is_ascii_digit() => {
+                while i < b.len() && (id(b[i]) || b[i] == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+                    i += 1;
+                }
+            }
+            c if id(c) => {
+                let start = i;
+                while i < b.len() && id(b[i]) {
+                    i += 1;
+                }
+                match &s[start..i] {
+                    "true" | "false" => {}
+                    // (a byte string's or a byte's prefix, `b"ab"`, `b'a'`)
+                    "b" if matches!(b.get(i), Some(b'"' | b'\'')) => {}
+                    w if known(w) => {}
+                    _ => return true,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// unresolved_const_name's check of one path (`call`: the callee of a call)
+fn unresolved_const_path(prog: &Program, src: &str, whole: &crate::parse::Block, p: &crate::parse::Path, call: bool) -> Option<String> {
+    if p.global || p.pos.line == 0 || p.segs.iter().any(|s| !s.args.is_empty() || s.fn_args.is_some()) {
+        return None;
+    }
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    // (anything of that name the program has: an item, flattened from a module (`m__n`) or of an impl (`S::n`), an import)
+    let named = |n: &str| {
+        prog.const_index.contains_key(n) || prog.index.contains_key(n) || prog.struct_index.contains_key(n)
+            || prog.aliases.contains_key(n) || prog.traits.contains_key(n) || prog.use_names.contains(n)
+            || matches!(n, "None" | "Some" | "Ok" | "Err" | "self" | "Self" | "crate" | "super" | "std" | "core" | "alloc" | "drop")
+            || std_prelude_name(n)
+            || n.starts_with("__") || !n.bytes().all(id) || Ty::prim(n).is_some()
+            || written_use_of(src, n) || written_generic_param(src, n)
+            || [prog.const_index.keys(), prog.index.keys(), prog.struct_index.keys()].into_iter().flatten()
+                .any(|k| k.len() > n.len() + 1 && k.ends_with(n) && matches!(&k[..k.len() - n.len()], m if m.ends_with("__") || m.ends_with("::")))
+    };
+    let what = |n: &str| match (call, n.starts_with(|c: char| c.is_uppercase())) {
+        (false, _) => "value",
+        (true, false) => "function",
+        (true, true) => "function, tuple struct or tuple variant",
+    };
+    let (line, col) = (p.pos.line, p.pos.col as usize + 1);
+    match p.segs.as_slice() {
+        [seg] => {
+            let n = seg.name.as_str();
+            if named(n) || prog.variant_by_p(&crate::program::PPath::of(p), None).is_some()
+                || crate::ast_closure::block_binds_name(whole, n) || written_glob_use(src)
+            {
+                return None;
+            }
+            Some(format!("{line}:{col}: cannot find {} `{n}` in this scope (E0425)", what(n)))
+        }
+        [module, seg] if declares_mod(src, &module.name) => {
+            let n = seg.name.as_str();
+            if named(n) || prog.module_const(p).is_some() || written_glob_use(src) {
+                return None;
+            }
+            Some(format!("{line}:{}: cannot find {} `{n}` in module `{}` (E0425)", col + module.name.len() + 2, what(n), module.name))
+        }
+        // (a constant of std::f64::consts written without the `consts`, `std::f64::LOG10_2`: the module std::f64 has no
+        // value of that name (E0425), at the name, as acg's prim_module_path in a fn body (resolve/issue-50599))
+        [root, module, seg] if matches!(root.name.as_str(), "std" | "core") && matches!(module.name.as_str(), "f32" | "f64")
+            && !call && !declares_mod(src, &root.name) && memchr::memmem::find(src.as_bytes(), b"extern crate").is_none()
+            && crate::ast_consteval::float_consts_const(&seg.name).is_some()
+            && crate::ast_consteval::float_inherent_const(Ty::F64, &seg.name).is_none() =>
+        {
+            let at = col + root.name.len() + module.name.len() + 4;
+            Some(format!("{line}:{at}: cannot find value `{}` in module `{}::{}` (E0425)", seg.name, root.name, module.name))
+        }
+        [first, ..] => {
+            let n = first.name.as_str();
+            if named(n) || declares_mod(src, n) || written_glob_use(src) || memchr::memmem::find(src.as_bytes(), b"extern crate").is_some() {
+                return None;
+            }
+            let what = if n.starts_with(|c: char| c.is_uppercase()) { "type" } else { "module or crate" };
+            Some(format!("{line}:{col}: cannot find {what} `{n}` in this scope (E0433)"))
+        }
+        [] => None,
+    }
+}
+
+/// Whether n is a name std's prelude (of any edition) brings in, a path can start with: its traits and types
+/// (`Default::default`, `From::from`, `Iterator::next`, `Vec::new`)
+fn std_prelude_name(n: &str) -> bool {
+    matches!(n, "Copy" | "Send" | "Sized" | "Sync" | "Unpin" | "Drop" | "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut"
+        | "AsyncFnOnce" | "Box" | "ToOwned" | "Clone" | "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "AsRef" | "AsMut" | "Into"
+        | "From" | "Default" | "Iterator" | "Extend" | "IntoIterator" | "DoubleEndedIterator" | "ExactSizeIterator"
+        | "Option" | "Result" | "String" | "ToString" | "Vec" | "TryFrom" | "TryInto" | "FromIterator" | "Future" | "IntoFuture")
+}
+
+/// Whether the source may declare a generic parameter of the name n: `const n:`, or an n after `<` or `,` and before
+/// `:`, `,`, `>` or `=` (a parameter of an impl around an associated constant, `impl<const N: usize>`, `impl<T: Tr>`)
+fn written_generic_param(src: &str, n: &str) -> bool {
+    let b = src.as_bytes();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    memchr::memmem::find_iter(b, n.as_bytes()).any(|k| {
+        if k > 0 && id(b[k - 1]) || b.get(k + n.len()).is_some_and(|&c| id(c)) {
+            return false;
+        }
+        let before = src[..k].trim_end();
+        let after = src[k + n.len()..].trim_start();
+        before.ends_with('<') || before.ends_with(',') && matches!(after.bytes().next(), Some(b':' | b',' | b'>' | b'='))
+            || before.strip_suffix("const").is_some_and(|x| !x.bytes().next_back().is_some_and(id)) && after.starts_with(':')
+    })
+}
+
+/// An error unresolved_const_name found in a constant a macro call in a fn body wrote (moved out of the body, to the
+/// call's line), when the name is not where the error is: at the call's argument that wrote the name (macro_arg_at),
+/// as rustc
+fn at_macro_call(src: &str, error: String) -> String {
+    fn parse(e: &str) -> Option<(usize, usize, &str)> {
+        let (line, rest) = e.split_once(':')?;
+        let (col, msg) = rest.split_once(": ")?;
+        Some((line.parse::<usize>().ok()?, col.parse::<usize>().ok()?, msg))
+    }
+    let Some((line, col, msg)) = parse(&error) else { return error };
+    let Some(name) = msg.split('`').nth(1) else { return error };
+    let Some(row) = src.split('\n').nth(line.wrapping_sub(1)) else { return error };
+    if row.get(col.saturating_sub(1)..).is_some_and(|r| r.starts_with(name)) {
+        return error;
+    }
+    let b = row.as_bytes();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let call = memchr::memchr_iter(b'!', b).find_map(|k| {
+        let start = b[..k].iter().rposition(|&c| !id(c)).map_or(0, |i| i + 1);
+        (start < k && !b[start].is_ascii_digit()).then_some(start)
+    });
+    match call.and_then(|start| macro_arg_at(src, line, start + 1, name)) {
+        Some((line, col)) => format!("{line}:{col}: {msg}"),
+        None => error,
+    }
+}
+
+/// Whether the source declares a module of the name, `mod m {` / `mod m;`
+fn declares_mod(src: &str, m: &str) -> bool {
+    let b = src.as_bytes();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    memchr::memmem::find_iter(b, b"mod").any(|k| {
+        if k > 0 && id(b[k - 1]) || !b.get(k + 3).is_some_and(u8::is_ascii_whitespace) {
+            return false;
+        }
+        let rest = src[k + 3..].trim_start();
+        rest.strip_prefix(m).is_some_and(|tail| !tail.bytes().next().is_some_and(id))
+    })
 }
 
 fn const_path_def<'a>(prog: &'a Program, path: &crate::parse::Path) -> Option<&'a crate::program::ConstDef> {
@@ -39049,21 +39496,21 @@ fn spawn_program_read(path: std::path::PathBuf) -> Option<std::thread::JoinHandl
 
 impl Prefetch {
     /// Waits for what it reads, which is not taken (the fork of a later analysis counts the threads)
-    fn join(self) {
+    fn join(self, s: &mut Session) {
         if let Some(h) = self.record
             && let Ok(x) = h.join()
         {
-            drop_aside(x);
+            s.drop_later(x);
         }
         if let Some(h) = self.prog
             && let Ok(x) = h.join()
         {
-            drop_aside(x);
+            s.drop_later(x);
         }
         if let Some(h) = self.sums
             && let Ok(x) = h.join()
         {
-            drop_aside(x);
+            s.drop_later(x);
         }
     }
 }
@@ -39086,14 +39533,5 @@ impl CrateCtx {
     pub(crate) fn holds_little(&self) -> bool {
         self.map.segs.is_empty() && self.map.files.is_empty() && self.map.macro_spans.is_none() && self.deps.is_empty()
             && self.dep_ranges.is_empty() && self.dep_fns.is_empty() && self.body_record.is_none()
-    }
-}
-
-/// drop_aside of a crate's context, or a drop where it is of one that holds little (CrateCtx::holds_little)
-pub(crate) fn drop_ctx_aside(ctx: CrateCtx) {
-    if ctx.holds_little() {
-        drop(ctx);
-    } else {
-        drop_aside(ctx);
     }
 }
