@@ -2440,6 +2440,38 @@ fn main() {}
 }
 
 #[test]
+fn loop_loans_end_at_break_and_ref_patterns_copy_out_referents() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (the iterated loan is used where the loop asks for its next item: still live through a `continue`, a later
+    // turn, or an item used after the mutation)
+    for (src, msg) in [
+        ("fn main() { let mut s = vec![1, 2]; for e in s.iter() { if *e == 2 { s.clear(); continue; } } }", "also borrowed as immutable"),
+        ("fn main() { let mut s = vec![1, 2]; for e in s.iter() { if *e == 2 { s.clear(); } } }", "also borrowed as immutable"),
+        ("fn main() { let mut s = vec![1, 2]; for e in &s { s.clear(); println!(\"{e}\"); break; } }", "also borrowed as immutable"),
+        ("fn main() { let mut s = std::collections::HashMap::<u8, u8>::new(); for (k, _) in s.iter() { s.clear(); println!(\"{k}\"); break; } }", "also borrowed as immutable"),
+        // (below a `&` pattern, a copied reference still holds what it points to borrows)
+        ("fn main() { let mut x = 5; let r = &x; let rr = &r; let &e = rr; x = 6; println!(\"{e}\"); }", "because it is borrowed"),
+        ("fn main() { let mut v = vec![1]; let e = { let &e = &&v[0]; e }; v.push(2); println!(\"{e}\"); }", "also borrowed as immutable"),
+        ("fn main() { let mut v = vec![1]; let w: Vec<&i32> = vec![&v[0]]; for &e in w.iter() { v.push(2); println!(\"{e}\"); } }", "also borrowed as immutable"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+    for src in [
+        "fn main() { let mut s = vec![1, 2]; for (i, e) in s.iter().enumerate().rev() { if *e == 2 { s.truncate(i); break; } } }",
+        "fn main() { let mut s = vec![1, 2]; for e in s.iter() { s.push(*e); break; } }",
+        "fn main() { let mut s = vec![1, 2]; 'o: for _ in 0..2 { for e in s.iter() { if *e == 2 { s.clear(); continue 'o; } } } }",
+        "fn main() { let x = 1; let mut w: Vec<&i32> = vec![&x]; if let Some(&e) = w.first() { w.clear(); println!(\"{e}\"); } }",
+        "use std::collections::HashMap; struct E(u32); struct A<'a> { m: HashMap<u8, &'a E>, n: u32 }
+         impl<'a> A<'a> { fn v(&mut self, e: &'a E) -> u32 { self.n += 1; e.0 }
+             fn g(&mut self) -> u32 { if let Some(&e) = self.m.get(&1) { self.v(e) } else { 0 } } } fn main() {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
 fn borrowing_an_unsized_deref_target_mutably_requires_deref_mut() {
     let src = r#"
 use std::ops::Deref;
