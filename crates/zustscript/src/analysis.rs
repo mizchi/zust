@@ -14,6 +14,7 @@ use crate::tsimport::TsError;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The stack the front end and the emitters need for the deepest source the parser accepts: run them in a thread
 /// of this size (the memory is only reserved)
@@ -23,15 +24,15 @@ pub const STACK: usize = 512 << 20;
 const MAX_FILE: u64 = 16 << 20;
 
 /// Where the text of an imported file comes from: the unsaved text an editor holds, else the disk
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Sources {
-    open: HashMap<PathBuf, String>,
+    open: HashMap<PathBuf, Arc<str>>,
 }
 
 impl Sources {
     /// The text of `path` from here on, whatever the disk holds (`path` may not exist there yet)
     #[allow(dead_code)]
-    pub fn open(&mut self, path: &Path, text: String) {
+    pub fn open(&mut self, path: &Path, text: Arc<str>) {
         self.open.insert(self.key(path), text);
     }
 
@@ -50,7 +51,7 @@ impl Sources {
     /// (a device or a pipe is refused: reading one may never end)
     pub fn read(&self, path: &Path) -> io::Result<String> {
         if let Some(t) = self.open.get(&self.key(path)) {
-            return Ok(t.clone());
+            return Ok(t.to_string());
         }
         let md = std::fs::metadata(path)?;
         if !md.is_file() {
@@ -66,22 +67,21 @@ impl Sources {
 /// What a pass over the imports gives: the items with what the imports bring, and the errors
 pub struct Expanded {
     pub items: Vec<Item>,
-    pub errors: Vec<TsError>,
-    /// the imports that have an error: what they name may be missing from `items`
-    pub failed: Vec<Pos>,
+    /// each with the import it comes from. Such an import may bring less to `items` than it names
+    pub errors: Vec<(Pos, TsError)>,
 }
 
 impl Expanded {
     /// `starts`: each import, and how many errors there were before it
     pub fn new(items: Vec<Item>, errors: Vec<TsError>, starts: Vec<(Pos, usize)>) -> Expanded {
-        let ends = starts.iter().skip(1).map(|s| s.1).chain([errors.len()]);
-        let failed = starts.iter().zip(ends).filter(|(s, end)| s.1 < *end).map(|(s, _)| s.0).collect();
-        Expanded { items, errors, failed }
+        let import = |k: usize| starts.iter().rev().find(|s| s.1 <= k).map_or(Pos::default(), |s| s.0);
+        let errors = errors.into_iter().enumerate().map(|(k, e)| (import(k), e)).collect();
+        Expanded { items, errors }
     }
 
     /// The items, if every import worked
     pub fn all(self) -> Result<Vec<Item>, Vec<TsError>> {
-        if self.errors.is_empty() { Ok(self.items) } else { Err(self.errors) }
+        if self.errors.is_empty() { Ok(self.items) } else { Err(self.errors.into_iter().map(|e| e.1).collect()) }
     }
 }
 
@@ -93,8 +93,8 @@ pub struct Analysis {
     pub info: Info,
     /// Syntax and type errors, in the order of the file
     pub errors: Vec<Diag>,
-    /// The imports' errors: each in the file it names, or (`file: None`) at the import
-    pub imports: Vec<TsError>,
+    /// The imports' errors, each with its import: in the file the error names, or (`file: None`) in this one
+    pub imports: Vec<(Pos, TsError)>,
     pub warnings: Vec<Diag>,
 }
 
@@ -119,9 +119,9 @@ pub fn analyze(src: &str, path: &Path, sources: &Sources, target: Target) -> Ana
     let base = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let zsc = crate::zscimport::expand(items, &base, &mut vec![sources.key(path)], sources);
     let ts = crate::tsimport::expand(zsc.items, &base, sources);
-    let failed: Vec<Pos> = zsc.failed.into_iter().chain(ts.failed).collect();
     let mut imports = zsc.errors;
     imports.extend(ts.errors);
+    let failed: Vec<Pos> = imports.iter().map(|e| e.0).collect();
     let items = ast::with_prelude(ts.items);
 
     let mut found = if target.js_only { crate::check::js_target_errors(&items) } else { vec![] };
@@ -189,7 +189,7 @@ mod tests {
 
     fn with_sources(src: &str, sources: &Sources) -> Vec<String> {
         let a = analyze(src, Path::new("/nonexistent/main.zsc"), sources, Target::default());
-        let imports = a.imports.iter().map(|e| format!("{}: {}", e.file.as_ref().map_or("import", |f| &f.0), e.msg));
+        let imports = a.imports.iter().map(|(_, e)| format!("{}: {}", e.file.as_ref().map_or("import", |f| &f.0), e.msg));
         a.errors.iter().map(|(p, m)| format!("{}: {m}", p.line)).chain(imports).collect()
     }
 

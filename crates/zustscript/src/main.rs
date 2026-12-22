@@ -2,6 +2,8 @@
 //!
 //!   zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--inline-runtime] [--check-externs]
 //!
+//!   zsc lsp    (a language server on stdin / stdout: src/lsp.rs)
+//!
 //! (`--no-simd` compiles `@simd fn`s through zustc like `@wasm` ones (no vectors).
 //! `--emit-rust` writes a Rust module instead of a JS/Wasm package.
 //! `--all-js` runs SIMD kernels as JS and rejects Rust-only `@wasm fn`s.
@@ -18,8 +20,10 @@
 mod analysis;
 mod ast;
 mod check;
+mod emit;
 mod js;
 mod lower;
+mod lsp;
 mod own;
 mod simd;
 mod tsimport;
@@ -31,6 +35,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("lsp") {
+        std::process::exit(lsp::main());
+    }
     // (the passes are recursive: a deep source needs more stack than the main thread has)
     let run = std::thread::Builder::new().stack_size(analysis::STACK).spawn(compile).unwrap_or_else(|e| die(&format!("starting the compiler's thread: {e}")));
     if run.join().is_err() {
@@ -96,7 +103,7 @@ fn compile() {
         if !a.errors.is_empty() {
             report(&file, &src, &a.errors);
         }
-        for e in &a.imports {
+        for (_, e) in &a.imports {
             match &e.file {
                 Some((f, s)) => report(f, s, &[(e.pos, e.msg.clone())]),
                 None => report(&file, &src, &[(e.pos, e.msg.clone())]),
@@ -124,48 +131,15 @@ fn compile() {
         eprintln!("zsc: {file} → {}", path.display());
         return;
     }
-    let mut j = js::Js::new(&info, &jsx_runtime);
-    j.shared_runtime = !inline_runtime;
-    if !all_js {
-        j.wasm_fns = items.iter().filter_map(|it| match it {
-            ast::Item::Fn { name, wasm, simd, .. } if *wasm || *simd => Some(name.clone()),
-            _ => None,
-        }).collect();
-    }
-    let body = j.items(&items);
-    if !j.errors.is_empty() {
-        let mut errs = j.errors.clone();
-        errs.sort_by_key(|e| (e.0.line, e.0.col));
-        errs.dedup();
-        report(&file, &src, &errs);
-        std::process::exit(1);
-    }
+    let opts = emit::Options { jsx_runtime: &jsx_runtime, shared_runtime: !inline_runtime, all_js, no_simd };
+    let emit::Output { js: j, body, simd, lowered, raw } = emit::module(&items, &info, &opts).unwrap_or_else(|errors| {
+        report(&file, &src, &errors);
+        std::process::exit(1)
+    });
     let header = j.header();
     std::fs::create_dir_all(&out_dir).unwrap_or_else(|e| die(&format!("{}: {e}", out_dir.display())));
     let (dts, brands) = js::dts(&items, &info, !inline_runtime, &|ts| tsimport::specifier(&out_dir, ts));
     let wasm_name = format!("{stem}.wasm");
-    // `@wasm fn`s and their transitive ordinary helpers are lowered to Rust.
-    // `@simd fn`s: vectorized kernels (with --no-simd they go through zustc as @wasm ones)
-    let is_simd = |n: &str| items.iter().any(|it| matches!(it, ast::Item::Fn { name, simd: true, .. } if name == n));
-    let (simd_wanted, wasm_wanted): (Vec<_>, Vec<_>) = j.wasm_wanted.iter().cloned().partition(|(n, _)| is_simd(n) && !no_simd);
-    let simd_names: Vec<String> = simd_wanted.iter().map(|(n, _)| n.clone()).collect();
-    let simd = match simd::generate(&items, &info, &simd_names) {
-        Ok(s) => s,
-        Err(mut errs) => {
-            errs.sort_by_key(|e| (e.0.line, e.0.col));
-            report(&file, &src, &errs);
-            std::process::exit(1);
-        }
-    };
-    let (lowered, raw) = match lower::lower(&items, &info, &wasm_wanted, lower::Target::Wasm { scalar_simd: no_simd }) {
-        Ok(x) => x,
-        Err(mut errs) => {
-            errs.sort_by_key(|e| (e.0.line, e.0.col));
-            errs.dedup();
-            report(&file, &src, &errs);
-            std::process::exit(1);
-        }
-    };
     let w = wasm::generate(&items, lowered, &raw, &wasm_name);
     let t_front = t0.elapsed();
 
@@ -300,7 +274,7 @@ fn report_warnings(file: &str, src: &str, ws: &[(ast::Pos, String)]) {
 }
 
 fn usage() -> ! {
-    die("usage: zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--inline-runtime] [--check-externs]")
+    die("usage: zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--inline-runtime] [--check-externs]\n       zsc lsp")
 }
 
 fn die(m: &str) -> ! {

@@ -80,7 +80,7 @@ fn compile(src: &str) -> Result<(String, String, Vec<Diag>), Vec<Diag>> {
     let target = analysis::Target { rust: false, js_only: true };
     let a = analysis::analyze(src, Path::new("main.zsc"), &analysis::Sources::default(), target);
     if !a.ok() {
-        let imports = a.imports.into_iter().map(|e| (e.pos, if e.file.is_some() { e.msg } else { format!("{} (the playground has one file: no modules or TS files to import)", e.msg) }));
+        let imports = a.imports.into_iter().map(|(_, e)| (e.pos, if e.file.is_some() { e.msg } else { format!("{} (the playground has one file: no modules or TS files to import)", e.msg) }));
         return Err(sorted(a.errors.into_iter().chain(imports).collect()));
     }
     let mut items = a.items;

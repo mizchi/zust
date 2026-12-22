@@ -20,6 +20,10 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
 - ブラウザで試すプレイグラウンド: [editor/](../../editor/README.md)
   - tree-sitter でハイライトし、wasm にした zsc で編集のたびにトランスパイルして、iframe で `main` を実行する(JSX を返せば React で描画)
   - ブラウザでは通常の関数を JS で実行する。`@wasm` は Rust バックエンドを必要とするため、対象の宣言位置でエラーになる。
+- エディタ: `zsc lsp`(標準入出力の LSP サーバー)。開いている `.zsc` のエラーと警告を、入力のたびに表示する
+  - 未保存の内容で検査する。import 先を編集すると、それを使うファイルの診断も更新する
+  - ファイルを書かず、`zustc` も実行しない。`wasm fn` の中の Rust はまだ検査しない。hover と定義へ移動もまだない
+  - Neovim の例: `vim.lsp.config("zsc", { cmd = { "zsc", "lsp" }, filetypes = { "zustscript" } })` と `vim.lsp.enable("zsc")`(`vim.filetype.add({ extension = { zsc = "zustscript" } })` も要る)
 - テスト: `cargo test --release`
   - **Node 26** を使う(PATH 上の `node`。計測も Node 26.13.1。relaxed SIMD はフラグなしで動く)
   - app の例は zust 側の `target/release/zustc` を使う
