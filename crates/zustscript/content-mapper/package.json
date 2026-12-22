@@ -1,0 +1,16 @@
+{
+  "name": "zustscript-content-mapper",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Lets TypeScript 7.1 and later read the types of zustscript's .zsc files (runs `zsc content-mapper`, from PATH)",
+  "license": "MIT OR Apache-2.0",
+  "typescript": {
+    "contentMapper": {
+      "extensions": [".zsc"],
+      "exec": ["zsc", "content-mapper"],
+      "compilerOptions": [],
+      "dynamicConfig": false,
+      "outputExtensions": { ".zsc": ".js" }
+    }
+  }
+}

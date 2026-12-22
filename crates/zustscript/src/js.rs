@@ -2626,8 +2626,8 @@ pub fn brand_runtime(used: &[&str]) -> String {
     o
 }
 
-/// An enum's type in the `.d.ts`: a union of string literals, or of `{ TAG, _0, .. }` objects
-fn enum_dts(name: &str, params: &[String], info: &Info) -> String {
+/// An enum's type in the `.d.ts`: a union of string literals, or of `{ TAG, _0, .. }` objects (`shown`: its name there)
+fn enum_dts(name: &str, shown: &str, params: &[String], info: &Info) -> String {
     let e = &info.enums[name];
     let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
     let alts: Vec<String> = e
@@ -2646,12 +2646,55 @@ fn enum_dts(name: &str, params: &[String], info: &Info) -> String {
             }
         })
         .collect();
-    format!("export type {name}{g} = {};\n\n", alts.join(" | "))
+    format!("export type {shown}{g} = {};\n\n", alts.join(" | "))
+}
+
+/// A name in a `.d.ts`: where it starts, in bytes, its length, and the declaration it is of
+pub type Mapped = (usize, usize, Pos);
+
+/// The `.d.ts` with each name's declaration: `\u{1}line,col\u{2}name\u{3}` (no name has these characters)
+fn marked(at: Option<&Pos>, name: &str) -> String {
+    at.map_or_else(|| name.to_string(), |p| format!("\u{1}{},{}\u{2}{name}\u{3}", p.line, p.col))
+}
+
+/// The text without the marks of [`marked`], and what they said
+fn unmarked(s: &str) -> (String, Vec<Mapped>) {
+    let (mut o, mut found) = (String::with_capacity(s.len()), vec![]);
+    let mut rest = s;
+    let mark = |r: &str| {
+        let (p, r) = r.split_once('\u{2}')?;
+        let (l, c) = p.split_once(',')?;
+        Some((Pos { line: l.parse().ok()?, col: c.parse().ok()? }, r.len(), r.find('\u{3}')?))
+    };
+    while let Some(k) = rest.find('\u{1}') {
+        o.push_str(&rest[..k]);
+        rest = &rest[k + 1..];
+        // (a TS file's own text may hold the character)
+        let Some((pos, left, len)) = mark(rest) else {
+            o.push('\u{1}');
+            continue;
+        };
+        rest = &rest[rest.len() - left..];
+        found.push((o.len(), len, pos));
+        o.push_str(&rest[..len]);
+        rest = &rest[len + 1..];
+    }
+    o.push_str(rest);
+    (o, found)
 }
 
 /// The `.d.ts`, and the numeric brands it uses
 /// (`spec`: the module specifier of a TS file a record was read from, from the `.d.ts`'s directory)
 pub fn dts(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn Fn(&std::path::Path) -> String) -> (String, Vec<&'static str>) {
+    let (text, used, _) = dts_mapped(items, info, shared_runtime, spec, &HashMap::new());
+    (text, used)
+}
+
+/// [`dts`], and where the names in it are declared, in order: those `names` (the parser's) has. A declaration the
+/// checker did not get to, in a file with errors, is left out
+pub fn dts_mapped(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn Fn(&std::path::Path) -> String, names: &HashMap<Pos, ItemNames>) -> (String, Vec<&'static str>, Vec<Mapped>) {
+    let name_at = |pos: &Pos, n: &str| marked(names.get(pos).map(|a| &a.name), n);
+    let member_at = |pos: &Pos, k: usize, n: &str| marked(names.get(pos).and_then(|a| a.members.get(k)), n);
     let mut o = String::new();
     USES_JSX.with(|u| u.set(false));
     // (a record read from a TS file is that file's type: imported, not declared again)
@@ -2674,43 +2717,43 @@ pub fn dts(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn Fn(&std
                 }
                 o.push_str("}\n\n");
             }
-            Item::Record { name, params, .. } => {
-                let r = &info.records[name];
+            Item::Record { name, params, pos, .. } => {
+                let Some(r) = info.records.get(name) else { continue };
                 let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
-                let _ = writeln!(o, "export interface {name}{g} {{");
-                for (f, t) in &r.fields {
-                    let _ = writeln!(o, "  readonly {f}: {};", ts(t));
+                let _ = writeln!(o, "export interface {}{g} {{", name_at(pos, name));
+                for (k, (f, t)) in r.fields.iter().enumerate() {
+                    let _ = writeln!(o, "  readonly {}: {};", member_at(pos, k, f), ts(t));
                 }
                 o.push_str("}\n\n");
             }
             // (the prelude's: declared below, when the declarations use it)
             Item::Enum { pos, .. } if crate::ast::is_prelude(*pos) => {}
-            Item::Enum { name, params, .. } => o.push_str(&enum_dts(name, params, info)),
-            Item::Fn { name, public: true, generics, bounds, args, .. } if !bounds.is_empty() => {
-                let s = &info.fns[name];
+            Item::Enum { name, params, pos, .. } if info.enums.contains_key(name) => o.push_str(&enum_dts(name, &name_at(pos, name), params, info)),
+            Item::Fn { name, public: true, generics, bounds, args, pos, .. } if !bounds.is_empty() => {
+                let Some(s) = info.fns.get(name) else { continue };
                 for targs in all_instances(generics, bounds) {
                     let m: HashMap<String, Ty> = generics.iter().cloned().zip(targs.iter().cloned()).collect();
-                    let ps: Vec<String> = args.iter().zip(&s.args).map(|((n, _), t)| format!("{}: {}", ident(n), ts(&subst_ty(t, &m)))).collect();
-                    let _ = writeln!(o, "export declare function {}({}): {};", inst_name(name, &targs), ps.join(", "), ts(&subst_ty(&s.ret, &m)));
+                    let ps: Vec<String> = args.iter().zip(&s.args).enumerate().map(|(k, ((n, _), t))| format!("{}: {}", member_at(pos, k, &ident(n)), ts(&subst_ty(t, &m)))).collect();
+                    let _ = writeln!(o, "export declare function {}({}): {};", name_at(pos, &inst_name(name, &targs)), ps.join(", "), ts(&subst_ty(&s.ret, &m)));
                 }
             }
-            Item::Fn { name, public: true, generics, args, .. } => {
-                let s = &info.fns[name];
+            Item::Fn { name, public: true, generics, args, pos, .. } => {
+                let (Some(s), Some(effects)) = (info.fns.get(name), info.effects.get(name)) else { continue };
                 let g = if generics.is_empty() { String::new() } else { format!("<{}>", generics.join(", ")) };
-                let ps: Vec<String> = args.iter().zip(&s.args).map(|((n, _), t)| format!("{}: {}", ident(n), ts(t))).collect();
-                let r = if info.effects[name].is_empty() {
+                let ps: Vec<String> = args.iter().zip(&s.args).enumerate().map(|(k, ((n, _), t))| format!("{}: {}", member_at(pos, k, &ident(n)), ts(t))).collect();
+                let r = if effects.is_empty() {
                     ts(&s.ret)
                 } else {
                     // (an effectful function is a generator of the effects' operations)
-                    let ops: Vec<&String> = info.effects[name].iter().collect();
+                    let ops: Vec<&String> = effects.iter().collect();
                     format!("Generator<{}, {}, unknown>", ops.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" | "), ts(&s.ret))
                 };
-                let _ = writeln!(o, "export declare function {}{g}({}): {r};", ident(name), ps.join(", "));
+                let _ = writeln!(o, "export declare function {}{g}({}): {r};", name_at(pos, &ident(name)), ps.join(", "));
             }
-            Item::WasmFn { name, public: true, .. } => {
-                let (args, ret) = &info.wasm[name];
-                let ps: Vec<String> = args.iter().map(|(n, w)| format!("{}: {}", ident(n), ts(&crate::check::wty_to_ty(w)))).collect();
-                let _ = writeln!(o, "/** compiled to wasm */\nexport declare function {}({}): {};", ident(name), ps.join(", "), ts(&crate::check::wty_to_ty(ret)));
+            Item::WasmFn { name, public: true, pos, .. } => {
+                let Some((args, ret)) = info.wasm.get(name) else { continue };
+                let ps: Vec<String> = args.iter().enumerate().map(|(k, (n, w))| format!("{}: {}", member_at(pos, k, &ident(n)), ts(&crate::check::wty_to_ty(w)))).collect();
+                let _ = writeln!(o, "/** compiled to wasm */\nexport declare function {}({}): {};", name_at(pos, &ident(name)), ps.join(", "), ts(&crate::check::wty_to_ty(ret)));
             }
             _ => {}
         }
@@ -2721,7 +2764,7 @@ pub fn dts(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn Fn(&std
             && crate::ast::is_prelude(*pos)
             && uses_word(&o, name)
         {
-            o = enum_dts(name, params, info) + &o;
+            o = enum_dts(name, name, params, info) + &o;
         }
     }
     // (an extern type is TS's: imported from its module, or named as TS names it)
@@ -2768,5 +2811,6 @@ pub fn dts(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn Fn(&std
         }
         h.push('\n');
     }
-    (h + &o, used)
+    let (text, found) = unmarked(&(h + &o));
+    (text, used, found)
 }
