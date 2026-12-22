@@ -459,6 +459,9 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "T", "Default", "Default", "for", "RefCell", "T"] => Some("__refcell_default"),
         ["impl", "T", "Default", "Default", "for", "Range", "T"] => Some("__range_default"),
         ["impl", "T", "Default", "for", "RepeatN", "T"] => Some("__repeat_n_default"),
+        // (Chain's and Fuse's own `default`, std's Default of them, which their zero is not: only for a program that
+        // names one with Default)
+        ["impl", "A", "Default", "B", "Default", "Chain", "A", "B"] | ["impl", "I", "Default", "Fuse", "I"] => Some("__iter_default"),
         ["impl", "T", "Default", "for", "__RcWeak" | "__ArcWeak", ..] => Some("__weak_default"),
         // (`{:?}` of a range: only for a program that formats with Debug)
         ["impl", "T", "Debug", "for", r, ..] if matches!(*r, "Range" | "RangeInclusive") => Some("__range_debug"),

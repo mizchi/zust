@@ -8676,6 +8676,28 @@ impl Program {
                 name == "Error" && self.resolve(&ty) == Ok(error)
             }));
         }
+        // (std's fallible conversions of a char: `u8::try_from(c)` (and u16's, usize's) with TryFromCharError,
+        // `char::try_from(n)` of a u32 with CharTryFromError, which acg lowers itself. Their errors by name, when the
+        // program has them)
+        if (tr.starts_with("Try") || tr.starts_with("std::convert::Try") || tr.starts_with("core::convert::Try"))
+            && !self.user_traits.contains("TryFrom") && !self.user_traits.contains("TryInto")
+            && let Some(head) = tr.split_once('<').map(|(head, _)| head.trim().path_tail().unwrap_or(head))
+            && matches!(head, "TryFrom" | "TryInto")
+            && let Some((_, args)) = crate::ast_summary::bound_args(tr)
+            && let [other] = args.as_slice()
+            && let Ok(other) = self.resolve(other)
+            && let (source, target) = if head == "TryFrom" { (other, t) } else { (t, other) }
+            && let Some(error) = match (source, target) {
+                (Ty::Char, Ty::U8 | Ty::U16 | Ty::Usize) => Some("TryFromCharError"),
+                (Ty::U32, Ty::Char) => Some("CharTryFromError"),
+                _ => None,
+            }
+        {
+            let error = self.struct_index.get(error).map(|&id| Ty::Struct(id));
+            return Some(crate::ast_summary::assoc_bindings(tr).into_iter().all(|(name, ty)| {
+                name == "Error" && error.is_some_and(|e| self.resolve(&ty) == Ok(e))
+            }));
+        }
         // Slice-to-array conversions are lowered by acg. A generic caller can also require their std trait bound.
         if let Ty::Array(element, _) = t
             && let Some(source) = tr.strip_prefix("TryFrom").and_then(|r| r.trim().strip_prefix('<')).and_then(|r| r.strip_suffix('>'))
@@ -8785,9 +8807,9 @@ impl Program {
             }
             // (std's ExactSizeIterator of Copied: of one over an iterator that is one, as its impl's `I:
             // ExactSizeIterator` says, a bound of std's trait that impl_applies does not check. `iter().filter(p).copied()`
-            // is none)
+            // is none. Also Fuse's, Inspect's, Skip's and StepBy's)
             (Ty::Struct(sid), "ExactSizeIterator")
-                if matches!(base_name(t), Some("Copied" | "Map" | "Cloned" | "Rev" | "Enumerate" | "Take" | "Peekable")) && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) =>
+                if matches!(base_name(t), Some("Copied" | "Map" | "Cloned" | "Rev" | "Enumerate" | "Take" | "Peekable" | "Fuse" | "Inspect" | "Skip" | "StepBy")) && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) =>
             {
                 Some(self.structs[sid as usize].args.first().is_some_and(|&i| self.implements(i, tr)))
             }
@@ -9638,6 +9660,39 @@ impl Program {
             // std's for `Rc<str>` and `Rc<[T]>`)
             "Rc" | "Arc" if tr == "Default" => first(tr) || matches!(args.first(), Some(Ty::Str | Ty::Slice(_))),
             "__CowStr" | "CString" if tr == "Default" => true,
+            // (std's Default of its iterators, an empty one: a slice's, a Vec's (and so a BinaryHeap's and a
+            // LinkedList's IntoIter), the maps', sets' and VecDeque's, iter::Empty; and of Condvar, Once, ExitStatus and
+            // BuildHasherDefault. The prelude's all-zero value is each (default_into): null pointers with no length, an
+            // empty map, a zero state)
+            "Iter" | "IterMut" | "IntoIter" | "HmIter" | "HmIterMut" | "HmKeys" | "HmValues" | "HmValuesMut" | "HmIntoIter"
+            | "HmIntoKeys" | "HmIntoValues" | "HmSetIter" | "SetIntoIter" | "BtIter" | "BtIterMut" | "BtIntoIter"
+            | "__BtIntoKeys" | "__BtIntoValues" | "__SetHeapIter" | "__LinkedListIter" | "DqIter" | "DqIterMut"
+            | "__IterEmpty" | "Condvar" | "Once" | "__ExitStatus" | "BuildHasherDefault"
+                if tr == "Default" => true,
+            // (and of the adapters and holders whose zero is a default when what they hold is: `impl<I: Default> Default
+            // for Rev<I>`, Enumerate's, Cursor's)
+            "Rev" | "Enumerate" | "Cursor" if tr == "Default" => first(tr),
+            // (Chain's and Fuse's zero is none (Chain's `first`, Fuse's None): by their own `default`, which the prelude
+            // keeps for a program that names them with Default; DefaultHasher's by its keys)
+            "Chain" | "Fuse" if tr == "Default" => args.iter().all(|&a| self.implements(a, tr)) && self.method(sid, "default").is_some(),
+            "DefaultHasher" if tr == "Default" => self.method(sid, "default").is_some(),
+            // (std's Clone of these is their fields', which the code generator's clone of a type with no `clone` of its
+            // own is (clone_into): an Inspect of a Clone iterator and closure, a str's split iterators (of a char or a
+            // str), a slice's chunks (of any element), future::Ready / Pending, Successors, the hashers, a VecDeque's
+            // IntoIter (its VecDeque of what is left))
+            "Inspect" | "__FutReady" | "__FutPending" | "__IterSuccessors" | "ChunksExact" | "RChunks" | "RChunksExact"
+            | "DefaultHasher" | "SipHasher" | "DqIntoIter" | "Split" | "SplitStr" | "SplitNStr" | "RSplitStr"
+            | "__RSplitNStr" | "__SplitInclusiveStr" | "SplitTerminator" | "Matches" | "MatchIndices"
+                if tr == "Clone" => self.fields_implement(sid, tr),
+            // (a BuildHasherDefault equals any other, whatever its hasher; a RangeFrom compares and hashes by its start,
+            // field by field (hashes_by_fields))
+            "BuildHasherDefault" if matches!(tr, "PartialEq" | "Eq") => true,
+            "RangeFrom" if matches!(tr, "PartialEq" | "Eq" | "Hash") => first(tr),
+            // (a OnceLock's is of what it holds: its Once's state is a number, copied)
+            "OnceLock" if tr == "Clone" => first(tr),
+            // (vec::IntoIter's clones what is left to come, by its own `clone`, which the prelude keeps for a program
+            // that writes Clone as a bound: without it, the clone of its fields would clone the elements taken too)
+            "IntoIter" if tr == "Clone" => first(tr) && self.method(sid, "clone").is_some(),
             _ => return None,
         };
         // (Hash with the prelude's impl, which it keeps only for a program that names the type: a `.hash()` needs it.
@@ -9658,11 +9713,22 @@ impl Program {
     }
 
     /// Whether the struct is one of the prelude's std types whose Hash std derives and the prelude has no impl for:
-    /// Range / RangeInclusive (by their bounds, and RangeInclusive's exhaustion) and fmt::Error (by nothing). acg
-    /// hashes one's fields in order at a `.hash()`, as a tuple's
+    /// Range / RangeInclusive (by their bounds, and RangeInclusive's exhaustion), RangeFrom (by its start) and fmt::Error
+    /// (by nothing). acg hashes one's fields in order at a `.hash()`, as a tuple's
     pub fn hashes_by_fields(&self, sid: u32) -> bool {
         let base = self.base_of(sid);
-        self.is_prelude_struct(base) && matches!(self.structs[base as usize].name.as_str(), "Range" | "RangeInclusive" | "__FmtError")
+        self.is_prelude_struct(base) && matches!(self.structs[base as usize].name.as_str(), "Range" | "RangeInclusive" | "RangeFrom" | "__FmtError")
+    }
+
+    /// Whether every field of the struct (every variant's, of an enum) implements tr: a derive's bound, which std's
+    /// Clone of the prelude's types std_holder_impl lists is
+    fn fields_implement(&self, sid: u32, tr: &str) -> bool {
+        let sd = &self.structs[sid as usize];
+        if sd.is_enum {
+            sd.variants.iter().all(|v| v.fields.iter().all(|f| self.implements(f.1, tr)))
+        } else {
+            sd.fields.iter().all(|f| self.implements(f.1, tr))
+        }
     }
 
     /// implements, not counting a blanket impl of tr (`impl<T: Marker> Other for T`): an impl for t's type itself

@@ -5679,6 +5679,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if repeat_n_default {
         need.extend(["Default", "default", "__repeat_n_default"]);
     }
+    // (Chain's and Fuse's own default, std's Default of them: only for a program that names one with Default)
+    if (need.contains("Chain") || need.contains("Fuse")) && sc.has("Default")
+        && ["Chain", "Fuse"].iter().any(|w| sc.has(w) && sc.any(w, &|src| names_word(src, w)))
+    {
+        need.extend(["__iter_default", "default"]);
+    }
     let lock_default = (need.contains("Mutex") || need.contains("RwLock"))
         && (need.contains("Default") || need.contains("default"));
     if lock_default {

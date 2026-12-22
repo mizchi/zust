@@ -5054,6 +5054,10 @@ pub struct __IterRepeat<T> {
 // (no `T: Clone` on the impl: the bound is checked where `repeat` is called)
 impl<T> Iterator for __IterRepeat<T> {
     type Item = T;
+    // (std's: endless, so `repeat(x).take(n)` knows its length)
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (usize::MAX, None)
+    }
     fn next(&mut self) -> Option<T> {
         Some(__exr_clone(&self.v))
     }
@@ -5219,6 +5223,12 @@ pub fn __exr_iter_from_fn<T, F: FnMut() -> Option<T>>(f: F) -> __IterFromFn<T, F
 pub struct Fuse<I> {
     iter: Option<I>,
 }
+// (std's `impl<I: Default> Default for Fuse<I>`: a default iterator, not an exhausted one. As Chain's)
+impl<I: Default> Fuse<I> {
+    pub fn default() -> Fuse<I> {
+        Fuse { iter: Some(__exr_default::<I>()) }
+    }
+}
 impl<I: Iterator> Iterator for Fuse<I> {
     type Item = I::Item;
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -5333,6 +5343,14 @@ pub struct Chain<A, B> {
     a: A,
     b: B,
     first: bool,
+}
+
+// (std's `impl<A: Default, B: Default> Default for Chain<A, B>`: both halves to come, as Chain::new's. Inherent, as the
+// prelude's other defaults are; only for a program that names Chain with Default (__iter_default))
+impl<A: Default, B: Default> Chain<A, B> {
+    pub fn default() -> Chain<A, B> {
+        Chain { a: __exr_default::<A>(), b: __exr_default::<B>(), first: true }
+    }
 }
 
 impl<A: Iterator, B: Iterator> Iterator for Chain<A, B> {
@@ -5595,6 +5613,17 @@ pub struct StepBy<I> {
 
 impl<I: Iterator> Iterator for StepBy<I> {
     type Item = I::Item;
+    // (std's hint: of n left, the first and every step-th after it, or every step-th once the first is taken)
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (lo, hi) = self.iter.size_hint();
+        let step = self.step;
+        let first = self.first;
+        let size = |n: usize| if first { if n == 0 { 0 } else { 1 + (n - 1) / step } } else { n / step };
+        (size(lo), match hi {
+            Some(h) => Some(size(h)),
+            None => None,
+        })
+    }
     fn next(&mut self) -> Option<I::Item> {
         if self.first {
             self.first = false;
@@ -5851,6 +5880,84 @@ impl<I: ExactSizeIterator> ExactSizeIterator for Take<I> {
 impl<I: ExactSizeIterator> ExactSizeIterator for Enumerate<I> {
     fn len(&self) -> usize { self.iter.len() }
 }
+
+// (std's ExactSizeIterator of the maps' and sets' iterators, a VecDeque's IntoIter / Drain, a str's Bytes and the
+// adapters that keep an exact length: their `len` their exact hint's, counted without `size_hint` (which would bring
+// every iterator's hint). A `len` each, as an impl with no member is never selected)
+impl<K, V> ExactSizeIterator for HmIter<K, V> {
+    fn len(&self) -> usize {
+        self.__hm_left()
+    }
+}
+impl<K, V> ExactSizeIterator for HmIterMut<K, V> {
+    fn len(&self) -> usize {
+        self.__hm_left()
+    }
+}
+impl<K, V> ExactSizeIterator for HmKeys<K, V> {
+    fn len(&self) -> usize {
+        self.it.__hm_left()
+    }
+}
+impl<K, V> ExactSizeIterator for HmValues<K, V> {
+    fn len(&self) -> usize {
+        self.it.__hm_left()
+    }
+}
+impl<K, V> ExactSizeIterator for HmValuesMut<K, V> {
+    fn len(&self) -> usize {
+        self.it.__hm_left()
+    }
+}
+impl<K, V> ExactSizeIterator for HmIntoIter<K, V> {
+    fn len(&self) -> usize {
+        self.m.len
+    }
+}
+impl<T> ExactSizeIterator for HmSetIter<T> {
+    fn len(&self) -> usize {
+        self.keys.it.__hm_left()
+    }
+}
+impl<T> ExactSizeIterator for SetIntoIter<T> {
+    fn len(&self) -> usize {
+        self.it.m.len
+    }
+}
+impl<T> ExactSizeIterator for DqIntoIter<T> {
+    fn len(&self) -> usize {
+        self.d.len()
+    }
+}
+impl ExactSizeIterator for Bytes {
+    fn len(&self) -> usize {
+        self.len - self.i
+    }
+}
+impl<I: ExactSizeIterator> ExactSizeIterator for Fuse<I> {
+    fn len(&self) -> usize {
+        match &self.iter {
+            Some(it) => it.len(),
+            None => 0,
+        }
+    }
+}
+impl<I: ExactSizeIterator, F: FnMut(&I::Item)> ExactSizeIterator for Inspect<I, F> {
+    fn len(&self) -> usize {
+        self.iter.len()
+    }
+}
+impl<I: ExactSizeIterator> ExactSizeIterator for Skip<I> {
+    fn len(&self) -> usize {
+        self.iter.len().saturating_sub(self.n)
+    }
+}
+impl<I: ExactSizeIterator> ExactSizeIterator for StepBy<I> {
+    fn len(&self) -> usize {
+        let n = self.iter.len();
+        if self.first { if n == 0 { 0 } else { 1 + (n - 1) / self.step } } else { n / self.step }
+    }
+}
 impl<I: ExactSizeIterator, T> ExactSizeIterator for Peekable<I, T> {
     fn len(&self) -> usize {
         if !self.has { self.iter.len() } else if self.peeked.is_some() { self.iter.len() + 1 } else { 0 }
@@ -5969,6 +6076,21 @@ impl<T: Default> Default for Range<T> {
 
 impl<T: Copy + Ord> Iterator for Range<T> {
     type Item = T;
+    // (std's exact hint, as RangeInclusive's: the distance between the ends, none past usize::MAX)
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if !(self.start < self.end) {
+            return (0, Some(0));
+        }
+        let mut distance = (self.end as u128).wrapping_sub(self.start as u128);
+        if core::any::type_name::<T>() == "char" && (self.start as u32) < 0xd800 && (self.end as u32) >= 0xe000 {
+            distance -= 0x800;
+        }
+        if distance > usize::MAX as u128 {
+            (usize::MAX, None)
+        } else {
+            (distance as usize, Some(distance as usize))
+        }
+    }
     fn next(&mut self) -> Option<T> {
         if self.start < self.end {
             let v = self.start;
@@ -8982,7 +9104,7 @@ impl<W: Write + ?Sized> Write for Box<W> {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Sink {
     _private: (),
 }
@@ -9065,7 +9187,8 @@ impl Write for Vec<u8> {
     }
 }
 
-// std::io::Cursor over bytes
+// std::io::Cursor over bytes (std derives its Eq and PartialEq, and clones what it holds)
+#[derive(Clone, PartialEq, Eq)]
 pub struct Cursor<T> {
     inner: T,
     pos: u64,
@@ -12156,7 +12279,7 @@ impl __PathComponents for str {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Ancestors<'a> {
     path: Option<&'a str>,
 }
@@ -12197,7 +12320,9 @@ impl Display for StripPrefixError {
     }
 }
 
-impl Error for StripPrefixError {}
+impl Error for StripPrefixError {
+    fn __err_mark(&self) {}
+}
 
 pub fn __exr_path_strip_prefix<'a, P: __AsPathStr>(path: &'a str, prefix: P) -> Result<&'a str, StripPrefixError> {
     let mut remaining = Components::new(path);
@@ -12886,6 +13011,7 @@ pub struct __ExitStatus {
     raw: i32,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct __ProcOutput {
     pub status: __ExitStatus,
     pub stdout: Vec<u8>,
@@ -16318,7 +16444,7 @@ pub fn __core_compiler_fence(_o: __AtOrd_) {
     __exr_atomic_fence();
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum __AtOrd_ {
     Relaxed,
     Release,
@@ -17511,6 +17637,7 @@ fn __exr_tls_drop<T>(p: *mut u8) {
 }
 
 // `std::thread::AccessError`: the Err of a thread_local!'s `try_with` once the thread's value is being dropped
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AccessError {
     __ae: u8,
 }
@@ -18922,6 +19049,7 @@ impl<T> Debug for __Sndr<T> {
 
 // std's errors of the channels: a send's to a receiver that is gone (the value comes back; its Debug does not need
 // T's), a recv's when every sender is gone, a try_recv's
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SendError<T>(pub T);
 
 impl<T> Debug for SendError<T> {
@@ -18971,7 +19099,7 @@ impl Display for TryRecvError {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         match self {
             TryRecvError::Empty => f.pad("receiving on an empty channel"),
-            TryRecvError::Disconnected => f.pad("receiving on an empty and disconnected channel"),
+            TryRecvError::Disconnected => f.pad("receiving on a closed channel"),
         }
     }
 }
@@ -19446,7 +19574,7 @@ impl<T, E> Poll<Option<Result<T, E>>> {
 
 // (`std::task::RawWaker` / `RawWakerVTable`: a waker is a data pointer and a table of the four functions, as std's;
 // the no-op one has no table)
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RawWakerVTable {
     clone: unsafe fn(*const ()) -> RawWaker,
     wake: unsafe fn(*const ()),
@@ -21534,6 +21662,47 @@ impl<T> Error for PoisonError<T> {
     fn __err_mark(&self) {}
 }
 impl<T> Error for TryLockError<T> {
+    fn __err_mark(&self) {}
+}
+// (and std's other error types': the cells' borrow errors, env's, a BufWriter's into_inner, an address's parse, the
+// channels', a thread local's, the clock's and Duration's)
+impl Error for BorrowError {
+    fn __err_mark(&self) {}
+}
+impl Error for BorrowMutError {
+    fn __err_mark(&self) {}
+}
+impl Error for VarError {
+    fn __err_mark(&self) {}
+}
+impl<W: Send + Debug> Error for IntoInnerError<W> {
+    fn __err_mark(&self) {}
+}
+impl Error for AddrParseError {
+    fn __err_mark(&self) {}
+}
+impl Error for RecvError {
+    fn __err_mark(&self) {}
+}
+impl Error for RecvTimeoutError {
+    fn __err_mark(&self) {}
+}
+impl<T> Error for SendError<T> {
+    fn __err_mark(&self) {}
+}
+impl Error for TryRecvError {
+    fn __err_mark(&self) {}
+}
+impl<T> Error for TrySendError<T> {
+    fn __err_mark(&self) {}
+}
+impl Error for AccessError {
+    fn __err_mark(&self) {}
+}
+impl Error for SystemTimeError {
+    fn __err_mark(&self) {}
+}
+impl Error for TryFromFloatSecsError {
     fn __err_mark(&self) {}
 }
 
@@ -25415,10 +25584,27 @@ impl<K, V> HmIter<K, V> {
     pub fn clone(&self) -> Self {
         HmIter { st: self.st, ks: self.ks, vs: self.vs, cap: self.cap, i: self.i }
     }
+    // (the slots still to come that hold an entry: the exact hint and len of std's)
+    fn __hm_left(&self) -> usize {
+        let mut n = 0;
+        let mut i = self.i;
+        while i < self.cap {
+            if unsafe { *self.st.add(i) } == 1 {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
 }
 
 impl<K, V> Iterator for HmIter<K, V> {
     type Item = (&K, &V);
+    // (std's exact hint: the entries still to come)
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.__hm_left();
+        (n, Some(n))
+    }
     fn next(&mut self) -> Option<(&K, &V)> {
         while self.i < self.cap {
             let i = self.i;
@@ -25439,8 +25625,28 @@ pub struct HmIterMut<K, V> {
     i: usize,
 }
 
+impl<K, V> HmIterMut<K, V> {
+    // (the slots still to come that hold an entry: the exact hint and len of std's)
+    fn __hm_left(&self) -> usize {
+        let mut n = 0;
+        let mut i = self.i;
+        while i < self.cap {
+            if unsafe { *self.st.add(i) } == 1 {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+}
+
 impl<K, V> Iterator for HmIterMut<K, V> {
     type Item = (&K, &mut V);
+    // (std's exact hint: the entries still to come)
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.__hm_left();
+        (n, Some(n))
+    }
     fn next(&mut self) -> Option<(&K, &mut V)> {
         while self.i < self.cap {
             let i = self.i;
@@ -25465,6 +25671,9 @@ impl<K, V> HmKeys<K, V> {
 
 impl<K, V> Iterator for HmKeys<K, V> {
     type Item = &K;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.it.size_hint()
+    }
     fn next(&mut self) -> Option<&K> {
         match self.it.next() {
             Some((k, _)) => Some(k),
@@ -25485,6 +25694,9 @@ impl<K, V> HmValues<K, V> {
 
 impl<K, V> Iterator for HmValues<K, V> {
     type Item = &V;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.it.size_hint()
+    }
     fn next(&mut self) -> Option<&V> {
         match self.it.next() {
             Some((_, v)) => Some(v),
@@ -25499,6 +25711,9 @@ pub struct HmValuesMut<K, V> {
 
 impl<K, V> Iterator for HmValuesMut<K, V> {
     type Item = &mut V;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.it.size_hint()
+    }
     fn next(&mut self) -> Option<&mut V> {
         match self.it.next() {
             Some((_, v)) => Some(v),
@@ -25560,6 +25775,9 @@ impl<K, V> FusedIterator for HmIntoValues<K, V> {}
 
 impl<K, V> Iterator for HmIntoIter<K, V> {
     type Item = (K, V);
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.m.len, Some(self.m.len))
+    }
     fn next(&mut self) -> Option<(K, V)> {
         while self.i < self.m.cap {
             let i = self.i;
@@ -25624,6 +25842,9 @@ impl<T> HmSetIter<T> {
 
 impl<T> Iterator for HmSetIter<T> {
     type Item = &T;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.keys.size_hint()
+    }
     fn next(&mut self) -> Option<&T> {
         self.keys.next()
     }
@@ -25813,6 +26034,9 @@ pub struct SetIntoIter<T> {
 
 impl<T> Iterator for SetIntoIter<T> {
     type Item = T;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.it.size_hint()
+    }
     fn next(&mut self) -> Option<T> {
         match self.it.next() {
             Some((k, _)) => Some(k),
@@ -27673,6 +27897,9 @@ pub struct DqIntoIter<T> {
 
 impl<T> Iterator for DqIntoIter<T> {
     type Item = T;
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.d.len(), Some(self.d.len()))
+    }
     fn next(&mut self) -> Option<T> {
         self.d.pop_front()
     }
@@ -29504,7 +29731,7 @@ fn __exr_str_bytes<G>(s: &str) -> Bytes {
 }
 
 // `s.parse::<i32>()` など (整数だけ)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IntErrorKind {
     Empty,
     InvalidDigit,
@@ -37319,7 +37546,9 @@ impl Display for JoinPathsError {
     }
 }
 
-impl Error for JoinPathsError {}
+impl Error for JoinPathsError {
+    fn __err_mark(&self) {}
+}
 
 // `env::join_paths(paths)`: the paths with `:` between them
 pub fn __core_join_paths<I: IntoIterator>(paths: I) -> Result<OsString, JoinPathsError>
@@ -37485,7 +37714,11 @@ impl<'a> Iterator for CommandEnvs<'a> {
     }
 }
 
-impl<'a> ExactSizeIterator for CommandEnvs<'a> {}
+impl<'a> ExactSizeIterator for CommandEnvs<'a> {
+    fn len(&self) -> usize {
+        self.__ce_env.len() + self.__ce_rm.len() - self.__ce_i
+    }
+}
 
 impl<'a> Debug for CommandEnvs<'a> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
@@ -37603,7 +37836,9 @@ impl Display for __FsTryLockError {
     }
 }
 
-impl Error for __FsTryLockError {}
+impl Error for __FsTryLockError {
+    fn __err_mark(&self) {}
+}
 
 impl File {
     // (flock(2): LOCK_SH 1, LOCK_EX 2, LOCK_NB 4, LOCK_UN 8)
@@ -38139,7 +38374,9 @@ impl Display for GetDisjointMutError {
     }
 }
 
-impl Error for GetDisjointMutError {}
+impl Error for GetDisjointMutError {
+    fn __err_mark(&self) {}
+}
 
 // (std::fmt's DebugList / DebugSet: DebugTuple's kinds 2 and 3, under their own names)
 pub struct DebugList {
@@ -39066,7 +39303,9 @@ impl Display for FromVecWithNulError {
     }
 }
 
-impl Error for FromVecWithNulError {}
+impl Error for FromVecWithNulError {
+    fn __err_mark(&self) {}
+}
 
 /// `CString::into_string`'s error: the CString, which is not UTF-8, and where
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -39090,7 +39329,9 @@ impl Display for IntoStringError {
     }
 }
 
-impl Error for IntoStringError {}
+impl Error for IntoStringError {
+    fn __err_mark(&self) {}
+}
 
 // (an OsString is a String here: its encoded bytes are the text's)
 impl String {
@@ -39170,7 +39411,9 @@ impl Debug for WriterPanicked {
     }
 }
 
-impl Error for WriterPanicked {}
+impl Error for WriterPanicked {
+    fn __err_mark(&self) {}
+}
 
 // [T]'s other splits (rsplitn, the &mut ones) and chunk_by: the pieces, collected
 pub trait __SliceSplitExt<T> {
@@ -39305,6 +39548,7 @@ impl<T> __SliceSplitExt<T> for [T] {
 }
 
 // std::sync::mpsc's try_send of a sync_channel: Full instead of waiting for room
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TrySendError<T> {
     Full(T),
     Disconnected(T),
