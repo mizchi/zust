@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797942684673,
+  "lastUpdate": 1797942694189,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -480993,6 +480993,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 88.48,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "21b9faf267ad52208b0a2a42381016f7c797f86c",
+          "message": "Type a closure's parameter that only its calls type through a Cow constructor (#2391)\n\ntarget-lexicon's `|name, t| .. Cow::Borrowed(name)` (#2315) was rejected with\n\"cannot infer the type of this closure parameter\": the standard Cow picks its\nrepresentation (str, slice, sized, path) from the constructor's argument\nwhen it meets it, and a closure's parameter has no type yet there, so it\nwas taken for the slice form and the later `v(\"macos\")` call conflicted.\n\nA Cow constructor whose argument is a local nothing has typed yet now\nwaits: its representation is chosen right after the next call that types\nthe local (so `v(\"b\").into_owned() + \"!\"` sees the Cow's methods), or at\nthe end of the body's inference, by what the Cow's uses fixed or what the\nargument became.\n\nAlso format `__CowSized`'s value (`Cow<u8>`) through what `{}` / `{:?}`\nwrite, as the prelude's other wrappers do: `Display::fmt` of a number had\nno method to call there.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-22T12:11:34Z",
+          "tree_id": "9d7ac1e5e9500557af4f7de1d3adb09ffd325496",
+          "url": "https://github.com/mizchi/zust/commit/21b9faf267ad52208b0a2a42381016f7c797f86c"
+        },
+        "date": 1797942692843,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.918,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 90.323,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 68.75,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 78.788,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 88.778,
             "unit": "%"
           }
         ]
