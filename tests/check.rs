@@ -14364,6 +14364,36 @@ fn lint_levels_use_effective_visibility_and_the_written_argument() {
 }
 
 #[test]
+fn pointer_receivers_of_bounds_and_methods_of_one_name() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    let first = |source: &str| check(source).first().map(|d| (d.line, d.col, d.msg.clone()));
+    // (E0599: a method whose receiver is a pointer of Self, `self: Box<Self>`, called on a type parameter or a
+    // reference to one, whose probe steps are T, &T and &mut T)
+    for (source, line, col, ty) in [
+        ("trait Foo { fn m(self: Box<Self>); }\nfn foo<T: Foo>(a: T) { a.m(); }\nfn main() {}\n", 2, 26, "type parameter `T`"),
+        ("use std::sync::Arc;\ntrait Bar { fn m(self: Arc<Self>); }\nfn bar(b: impl Bar) { b.m(); }\nfn main() {}\n", 3, 25, "type parameter `impl Bar`"),
+        ("trait Foo { fn m(self: &Box<Self>) -> u8; }\nfn foo<T: Foo>(a: &T) -> u8 { a.m() }\nfn main() {}\n", 2, 33, "reference `&T`"),
+        ("use std::rc::Rc;\ntrait Base { fn m(self: Rc<Self>) -> u8; }\nstruct W<T>(T);\nimpl<T: Base> W<T> { fn k(&self) -> u8 { self.0.m() } }\nfn main() {}\n", 4, 49, "type parameter `T`"),
+    ] {
+        assert_eq!(first(source), Some((line, col, format!("no method named `m` found for {ty} in the current scope (E0599)"))), "{source}");
+    }
+    // (beside a method of the name of another bound, by value or by reference, the call is that one's; through the
+    // pointer, the pointer's)
+    let traits = "trait Foo { fn m(self: Box<Self>) -> u8; }\ntrait Bar { fn m(&self) -> u8; }\n";
+    for body in [
+        "fn f<T: Foo + Bar>(a: T) -> u8 { a.m() }",
+        "fn f<T: Foo + Bar>(a: &T) -> u8 { a.m() }",
+        "fn f<T: Foo + Bar>(a: &&T) -> u8 { a.m() }",
+        "fn f<T: Bar + Foo>(a: Box<T>) -> u8 { Bar::m(&*a) + a.m() }",
+        "struct W<T>(T);\nimpl<T: Foo + Bar> W<T> { fn f(&self) -> u8 { self.0.m() } }",
+        "struct W<T>(Vec<T>);\nimpl<T: Foo + Bar> W<T> { fn f(&self) -> u32 { self.0.iter().map(|x| x.m() as u32).sum() } }",
+    ] {
+        let source = format!("{traits}{body}\nfn main() {{}}\n");
+        assert!(check(&source).is_empty(), "{source}: {:?}", check(&source));
+    }
+}
+
+#[test]
 fn restricted_imports_and_exported_macro_origins() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     for (src, msg) in [
