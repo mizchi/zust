@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797964392792,
+  "lastUpdate": 1797966080115,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -249947,6 +249947,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 55.267,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bc77b3b14a49bc006e187fd6f3a82dd943fef03c",
+          "message": "zustc and zago leave what they hold to the exit: the same run counts the same instructions (#2423)\n\n* zustc leaves what its one call holds to the exit: the same check counts the same instructions in every run\n\nA check freed its analysis on a thread beside the end of the process, so how much of it was freed before the exit\nchanged from run to run: `patterns check` counted 218.4 or 220.4 M, `traits check` 284 to 288 M, with one binary.\nzustc now sets Options::exits_after, as zago's build and check do, and a build ends its session with\nSession::finish.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* Every drop of a session's parts goes through drop_later: a workspace build too counts the same in every run\n\nbuild_one freed the crate's analysis, and the front the kept program it did not take, on threads of their own\nwhatever Options::exits_after said. mimalloc frees a block slower once the thread that made it has ended, so the count of\none zago build moved by 12 to 15 M with which thread came first. In a process that exits after the session they\nnow wait for the next analysis or the exit, as the summaries and a check's analysis did.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T03:15:15+09:00",
+          "tree_id": "af329e87277a2b6b1d0608799e3e3b8957becd03",
+          "url": "https://github.com/mizchi/zust/commit/bc77b3b14a49bc006e187fd6f3a82dd943fef03c"
+        },
+        "date": 1797966077636,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 113.51,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.875,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 17.357,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 14.601,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 43.438,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.359,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.5,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.544,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 132.817,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 763.649,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 450.484,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.879,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 53.797,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 59.916,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 92.402,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.703,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2014.969,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.544,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 565.044,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3815.19,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 63.976,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 107.335,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 38.039,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 66.668,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 73.741,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 175.679,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 54.827,
             "unit": "ms"
           }
         ]
