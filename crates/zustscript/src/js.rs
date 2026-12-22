@@ -51,6 +51,10 @@ pub struct Js<'a> {
     pub wasm_wanted: Vec<(String, Vec<Ty>)>,
     /// the `push` / `concat` calls of the function being written that append in place ([`crate::own::inplace_changes`])
     inplace: HashSet<Id>,
+    /// the arrays copied where they are read or given ([`crate::own::Places`])
+    copies: HashSet<Id>,
+    /// [`crate::own::only_read_params`] of the module
+    only_read: HashMap<String, Vec<bool>>,
     /// the comparators written for `==` by content (one per type, `$eq1` ..), and their definitions
     eqs: HashMap<Ty, String>,
     eq_defs: String,
@@ -181,6 +185,8 @@ const HELPERS: &[(&str, &str)] = &[
     ("$f64_to_i32", "function $f64_to_i32(x) {\n  return x !== x ? 0 : x >= 2147483647 ? 2147483647 : x <= -2147483648 ? -2147483648 : x | 0;\n}"),
     ("$f64_to_u32", "function $f64_to_u32(x) {\n  return x !== x || x <= 0 ? 0 : x >= 4294967295 ? 4294967295 : x >>> 0;\n}"),
     ("$f64_to_i64", "function $f64_to_i64(x) {\n  if (x !== x) return 0n;\n  if (x >= 9223372036854775807) return 9223372036854775807n;\n  if (x <= -9223372036854775808) return -9223372036854775808n;\n  return BigInt(Math.trunc(x));\n}"),
+    // (`a[i] = v`, evaluated in this order)
+    ("$set", "function $set(i, v, a) {\n  if (i >= 0 && i < a.length) a[i] = v;\n  else throw new RangeError(\"index out of bounds: the len is \" + a.length + \" but the index is \" + i);\n}"),
     ("$at", "function $at(a, i) {\n  if (i >= 0 && i < a.length) return a[i];\n  throw new RangeError(\"index out of bounds: the len is \" + a.length + \" but the index is \" + i);\n}"),
     ("$range", "function $range(a, b) {\n  const r = [];\n  for (let i = a; i < b; i++) r.push(i);\n  return r;\n}"),
     // (appends `ys` onto `xs` in place: only onto an array no one else can see, see own::inplace_changes)
@@ -279,6 +285,8 @@ impl<'a> Js<'a> {
             shared_runtime: true,
             wasm_wanted: vec![],
             inplace: HashSet::new(),
+            copies: HashSet::new(),
+            only_read: HashMap::new(),
             eqs: HashMap::new(),
             eq_defs: String::new(),
             jsons: HashMap::new(),
@@ -350,6 +358,7 @@ impl<'a> Js<'a> {
         for t in ["Math", "String", "Number", "BigInt", "Array", "Object", "Float64Array", "Float32Array", "Int32Array", "console", "JSON", "Map", "Set", "RangeError"] {
             self.module_names.insert(t.to_string());
         }
+        self.only_read = crate::own::only_read_params(items, self.info);
         let mut bodies: HashMap<&String, &Item> = HashMap::new();
         for it in items {
             if let Item::Fn { name, public, generics, bounds, .. } = it {
@@ -436,7 +445,8 @@ impl<'a> Js<'a> {
         self.declared.clear();
         let ps: Vec<String> = args.iter().map(|a| self.bind(&a.0)).collect();
         let params: Vec<String> = args.iter().map(|a| a.0.clone()).collect();
-        self.inplace = crate::own::inplace_changes(&params, body, self.info);
+        let places = crate::own::inplace_changes(&params, body, self.info, &self.only_read);
+        (self.inplace, self.copies) = (places.inplace, places.copies);
         let saved = std::mem::take(&mut self.out);
         let is_async = matches!(it, Item::Fn { is_async: true, .. });
         self.line(&format!("{}{}function{} {js_name}({}) {{", if public { "export " } else { "" }, if is_async { "async " } else { "" }, if gen_ { "*" } else { "" }, ps.join(", ")));
@@ -604,6 +614,13 @@ impl<'a> Js<'a> {
             }
         };
         match &e.kind {
+            EK::Assign(n, x) if let EK::SetAt(_, i, v) = &x.kind => {
+                self.helpers.insert("$set");
+                let v = self.seq(&[i, v]);
+                self.line(&format!("$set({}, {}, {});", v[0], v[1], self.local(n)));
+                unit(self);
+                return;
+            }
             EK::Assign(n, x) => {
                 let target = self.local(n);
                 if Self::complex(x) {
@@ -752,7 +769,7 @@ impl<'a> Js<'a> {
                 // (a guard may assign the local: the arms after it test the value matched, kept first)
                 let guarded = arms.iter().any(|a| a.guard.is_some());
                 let subj = match &s.kind {
-                    EK::Var(n) if matches!(self.info.callee.get(&s.id), Some(Callee::Local)) && !guarded => self.local(n),
+                    EK::Var(n) if matches!(self.info.callee.get(&s.id), Some(Callee::Local)) && !guarded && !self.copies.contains(&s.id) => self.local(n),
                     _ => {
                         let t = self.fresh();
                         let v = self.expr(s);
@@ -1258,6 +1275,18 @@ impl<'a> Js<'a> {
         if Self::complex(e) {
             return self.iife(e);
         }
+        let s = self.plain_expr(e);
+        if !self.copies.contains(&e.id) {
+            s
+        } else if self.js_prec(e, &s) >= 17 {
+            format!("{s}.slice()")
+        } else {
+            format!("({s}).slice()")
+        }
+    }
+
+    /// An expression, not copied
+    fn plain_expr(&mut self, e: &Expr) -> String {
         match &e.kind {
             EK::Lit(l) => lit(l, self.num(e.id)),
             EK::Var(n) | EK::Path(_, n) => match self.info.callee.get(&e.id).cloned() {
@@ -1539,7 +1568,7 @@ impl<'a> Js<'a> {
             }
             EK::Block(_, Some(t)) => self.expr(t),
             EK::Block(_, None) => "undefined".into(),
-            EK::Match(..) | EK::Assign(..) | EK::While(..) | EK::For(..) | EK::Loop(_) | EK::Break | EK::Continue | EK::Return(_) => unreachable!(),
+            EK::Match(..) | EK::Assign(..) | EK::SetAt(..) | EK::While(..) | EK::For(..) | EK::Loop(_) | EK::Break | EK::Continue | EK::Return(_) => unreachable!(),
             EK::Closure(ps, body) => {
                 let saved = (self.gen_, std::mem::take(&mut self.conts), std::mem::take(&mut self.dconts), std::mem::replace(&mut self.arm_tail, false));
                 self.gen_ = false;
@@ -2244,7 +2273,7 @@ fn loop_exit(e: &Expr) -> Option<Pos> {
             EK::If(c, t, el) => walk(c).or_else(|| walk(t)).or_else(|| el.as_deref().and_then(walk)),
             EK::Match(s, arms) => walk(s).or_else(|| arms.iter().find_map(|a| a.guard.as_ref().and_then(walk).or_else(|| walk(&a.body)))),
             EK::Assign(_, x) | EK::Un(_, x) | EK::Field(x, _) | EK::Cast(x, _) | EK::Try(x) | EK::Await(x) => walk(x),
-            EK::Bin(_, a, b) | EK::Index(a, b) => walk(a).or_else(|| walk(b)),
+            EK::Bin(_, a, b) | EK::Index(a, b) | EK::SetAt(_, a, b) => walk(a).or_else(|| walk(b)),
             EK::Call(f, a) => walk(f).or_else(|| a.iter().find_map(walk)),
             EK::Method(r, _, a) => walk(r).or_else(|| a.iter().find_map(walk)),
             EK::Array(xs) | EK::Tuple(xs) | EK::Interp(_, xs) => xs.iter().find_map(walk),

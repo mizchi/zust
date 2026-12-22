@@ -1562,6 +1562,11 @@ impl<'a> Lower<'a> {
                 l.frozen.truncate(frozen);
                 Ok((s, f))
             }),
+            EK::Assign(n, x) if let EK::SetAt(_, i, v) = &x.kind => {
+                let (i, v) = (self.expr(i)?, self.expr(v)?);
+                val(format!("{{ let __zs_i = ({i}) as usize; let __zs_v = {v}; {}[__zs_i] = __zs_v; }}", local(n)))
+            }
+            EK::SetAt(..) => unreachable!("the value of an assignment"),
             EK::Assign(n, x) => {
                 // (`m = m.insert(k, f(m.get(k)))`: the arguments first, then `m` changed in place)
                 if own::assigned_change(e, self.info).is_some() {

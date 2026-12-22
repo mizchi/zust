@@ -280,6 +280,7 @@ fn children(e: &Expr) -> Vec<&Expr> {
         EK::Loop(b) => vec![b],
         EK::Return(x) => x.as_deref().into_iter().collect(),
         EK::Assign(_, x) => vec![x],
+        EK::SetAt(a, i, v) => vec![i, v, a],
         EK::Match(sc, arms) => std::iter::once(&**sc).chain(arms.iter().flat_map(|a| a.guard.iter().chain(std::iter::once(&a.body)))).collect(),
         EK::For(_, it, b) => vec![it, b],
         EK::Closure(_, b) => vec![b],
@@ -625,6 +626,7 @@ impl Lv<'_> {
                 self.frozen.truncate(n);
             }
             EK::Bin(_, a, b) | EK::Index(a, b) => self.operands(&[a, b], live),
+            EK::SetAt(a, i, v) => self.operands(&[i, v, a], live),
             EK::Record(_, fs, base) => self.operands(&fs.iter().map(|f| &f.1).chain(base.as_deref()).collect::<Vec<_>>(), live),
             EK::Array(xs) | EK::Tuple(xs) | EK::Interp(_, xs) => self.operands(&xs.iter().collect::<Vec<_>>(), live),
             _ => {
@@ -729,19 +731,32 @@ type Place = (usize, Option<String>);
 ///
 /// A mutable local cannot be captured by a closure. An accumulator can, and a closure that outlives the change would
 /// see it, so one that is captured does not qualify (nor does a field used in a handler's arm).
-pub fn inplace_changes(params: &[String], body: &Expr, info: &Info) -> HashSet<Id> {
+///
+/// A local with an element assigned (`a[i] = v`) is different: the assignment is always in place, so its cost never
+/// depends on what the rest of the function does. The array is made the local's own instead ([`Flow`]): copied when it
+/// is given one that someone else may hold, and where a use keeps it while the local goes on.
+pub fn inplace_changes(params: &[String], body: &Expr, info: &Info, only_read: &HashMap<String, Vec<bool>>) -> Places {
     let mut r = Resolve { scopes: vec![HashMap::new()], binds: HashMap::new(), uses: HashMap::new(), depth: vec![], closures: 0 };
     for p in params {
         r.bind((PARAM, p.clone()));
     }
     r.expr(body);
-    let mut c = InPlace { live: liveness(params, body, &|_| false), r, info, values: HashMap::new(), accs: HashSet::new(), ok: HashSet::new(), carried: HashSet::new(), out: HashSet::new() };
+    let mut c = InPlace { live: liveness(params, body, &|_| false), r, info, values: HashMap::new(), accs: HashSet::new(), ok: HashSet::new(), carried: HashSet::new(), out: HashSet::new(), set: HashSet::new(), lets: vec![] };
     c.values_of(body, &[]);
     c.places();
     c.uses(body, true, 0);
+    let copies = c.copies(body, only_read);
     c.last_uses(body);
     c.next_values();
-    c.out
+    Places { inplace: c.out, copies }
+}
+
+/// What the JS layer changes in place and what it copies
+pub struct Places {
+    /// the `push` / `concat` / `insert` / `remove` calls made in place
+    pub inplace: HashSet<Id>,
+    /// the expressions whose value (an array) is copied: see [`inplace_changes`] on `a[i] = v`
+    pub copies: HashSet<Id>,
 }
 
 struct InPlace<'e> {
@@ -756,6 +771,10 @@ struct InPlace<'e> {
     /// the uses that hand a place on to the local's next value (`..s`, `s.items` as the field `items`)
     carried: HashSet<(Id, Place)>,
     out: HashSet<Id>,
+    /// the locals with an element assigned: each owns its array
+    set: HashSet<usize>,
+    /// the immutable locals and their values
+    lets: Vec<(usize, &'e Expr)>,
 }
 
 /// The expressions that give `e` its value (the ends of its branches)
@@ -800,8 +819,14 @@ impl<'e> InPlace<'e> {
                     {
                         self.values.entry(*b).or_default().push((x, false));
                     }
+                    if let Stmt::Let(Pat::Bind(n, _), _, x) = st
+                        && let Some(b) = self.r.binds.get(&(x.id, n.clone()))
+                    {
+                        self.lets.push((*b, x));
+                    }
                 }
             }
+            EK::Assign(_, x) if matches!(x.kind, EK::SetAt(..)) => self.set.extend(self.r.uses.get(&e.id)),
             EK::Assign(_, x) => {
                 if let Some(b) = self.r.uses.get(&e.id) {
                     self.values.entry(*b).or_default().push((x, held.contains(b)));
@@ -825,7 +850,7 @@ impl<'e> InPlace<'e> {
         let cs = children(e);
         let operands = matches!(
             e.kind,
-            EK::Call(..) | EK::Method(..) | EK::Bin(..) | EK::Index(..) | EK::Record(..) | EK::Array(_) | EK::Tuple(_) | EK::Interp(..) | EK::Perform(..) | EK::Jsx(_)
+            EK::Call(..) | EK::Method(..) | EK::Bin(..) | EK::Index(..) | EK::SetAt(..) | EK::Record(..) | EK::Array(_) | EK::Tuple(_) | EK::Interp(..) | EK::Perform(..) | EK::Jsx(_)
         );
         for (k, c) in cs.iter().enumerate() {
             if operands && cs.len() > 1 {
@@ -864,8 +889,68 @@ impl<'e> InPlace<'e> {
                     )
             }
             EK::Call(f, _) => matches!(self.info.callee.get(&f.id), Some(Callee::Range | Callee::Coll(..))),
+            // (a local that owns its array, at its last use)
+            EK::Var(_) => self.live.last.contains(&x.id) && self.r.uses.get(&x.id).is_some_and(|b| self.set.contains(b)),
             _ => false,
         }
+    }
+
+    /// The copies that make the arrays of the locals in `set` their own
+    fn copies(&mut self, body: &Expr, only_read: &HashMap<String, Vec<bool>>) -> HashSet<Id> {
+        if self.set.is_empty() {
+            return HashSet::new();
+        }
+        use crate::check::Callee;
+        let (mut handles, mut in_arms) = (false, HashSet::new());
+        self.arms(body, &mut handles, &mut in_arms);
+        // (an arm may change one in the middle of an expression: its other changes are not made in place)
+        self.ok.retain(|p| !self.set.contains(&p.0));
+        self.ok.extend(self.set.iter().filter(|b| !in_arms.contains(b)).map(|b| (*b, None)));
+        let mut f = Flow { r: &self.r, info: self.info, set: &self.set, handles, only_read, uses: vec![] };
+        f.walk(body, true, &HashSet::new(), false);
+        let last = |id: Id| self.live.last.contains(&id);
+        let mut out: HashSet<Id> = f.uses.iter().filter(|u| self.set.contains(&u.b) && !last(u.id) && (u.keeps || u.held)).map(|u| u.id).collect();
+        // The locals that own their array: those of `set` and `ok`, and a `let` given one that is not kept before its
+        // last use (`let t = a; a = b; b = t;`)
+        let mut own: HashSet<usize> = self.set.iter().copied().chain(self.ok.iter().filter(|p| p.1.is_none()).map(|p| p.0)).collect();
+        let kept: HashSet<usize> = f.uses.iter().filter(|u| u.keeps && !last(u.id)).map(|u| u.b).collect();
+        let owned = |x: &Expr, own: &HashSet<usize>| {
+            self.fresh(x)
+                || match &x.kind {
+                    EK::Array(_) => true,
+                    EK::Call(f, _) => matches!(self.info.callee.get(&f.id), Some(Callee::TypedCtor(..))),
+                    EK::Var(_) => last(x.id) && self.r.uses.get(&x.id).is_some_and(|b| own.contains(b)),
+                    _ => false,
+                }
+        };
+        loop {
+            let n = own.len();
+            for (b, x) in &self.lets {
+                let mut es = vec![];
+                ends(x, &mut es);
+                if !kept.contains(b) && es.iter().all(|x| owned(x, &own)) {
+                    own.insert(*b);
+                }
+            }
+            if own.len() == n {
+                break;
+            }
+        }
+        for b in &self.set {
+            let mut es = vec![];
+            self.values.get(b).into_iter().flatten().for_each(|v| ends(v.0, &mut es));
+            out.extend(es.iter().filter(|x| !owned(x, &own)).map(|x| x.id));
+        }
+        out
+    }
+
+    /// Does `e` have a handler, and which locals from outside do the arms assign
+    fn arms(&self, e: &Expr, handles: &mut bool, assigns: &mut HashSet<usize>) {
+        if let EK::Handle(_, arms) = &e.kind {
+            *handles = true;
+            arms.iter().for_each(|a| self.used(&a.body, &mut HashSet::new(), assigns));
+        }
+        children(e).into_iter().for_each(|c| self.arms(c, handles, assigns));
     }
 
     /// What the field `f` of the record or tuple written at `x` is given: its expression, or (`None`) the base's
@@ -1110,6 +1195,220 @@ impl<'e> InPlace<'e> {
             // (another field of the record)
             EK::Field(y, f) if p.1.as_ref().is_some_and(|g| g != f) && self.is_place(y, &(p.0, None)) => true,
             _ => self.r.uses.get(&e.id) != Some(&p.0) && children(e).into_iter().all(|c| self.only_reads(c, p)),
+        }
+    }
+}
+
+/// A use of a local: is its array kept by what uses it, or held by a waiting operand while one of `set` is assigned
+struct Use {
+    id: Id,
+    b: usize,
+    keeps: bool,
+    held: bool,
+}
+
+/// Where the arrays in the locals go
+struct Flow<'a> {
+    r: &'a Resolve,
+    info: &'a Info,
+    set: &'a HashSet<usize>,
+    /// the function has a handler: a call may run an arm, or go on with the handled body
+    handles: bool,
+    only_read: &'a HashMap<String, Vec<bool>>,
+    uses: Vec<Use>,
+}
+
+impl Flow<'_> {
+    /// The locals of `set` that evaluating `es` may assign
+    fn assigns(&self, es: &[&Expr], out: &mut HashSet<usize>) {
+        if self.set.is_empty() {
+            return;
+        }
+        for e in es {
+            match &e.kind {
+                EK::Assign(..) => out.extend(self.r.uses.get(&e.id).filter(|b| self.set.contains(b))),
+                EK::Perform(..) | EK::Call(..) if self.handles => out.extend(self.set),
+                EK::Method(..) if self.handles && !self.info.builtin.contains_key(&e.id) => out.extend(self.set),
+                _ => {}
+            }
+            self.assigns(&children(e), out);
+        }
+    }
+
+    fn call(&mut self, args: &[&Expr], read: impl Fn(usize) -> bool, held: &HashSet<usize>, escapes: bool) {
+        for (k, a) in args.iter().enumerate() {
+            let mut h = held.clone();
+            self.assigns(&args[k + 1..], &mut h);
+            self.walk(a, !read(k), &h, escapes);
+        }
+    }
+
+    /// `keeps`: the value of `e` may be kept by what uses it; `held`: the locals that may be assigned while it waits to
+    /// be used; `escapes`: in a closure that may run later
+    fn walk(&mut self, e: &Expr, keeps: bool, held: &HashSet<usize>, escapes: bool) {
+        use crate::check::{Builtin as B, Callee};
+        let none = HashSet::new();
+        let after = |s: &Self, es: &[&Expr]| {
+            let mut h = HashSet::new();
+            s.assigns(es, &mut h);
+            h
+        };
+        match &e.kind {
+            EK::Var(_) => {
+                if let Some(&b) = self.r.uses.get(&e.id) {
+                    self.uses.push(Use { id: e.id, b, keeps: keeps || escapes, held: held.contains(&b) });
+                }
+            }
+            EK::Block(stmts, tail) => {
+                for st in stmts {
+                    match st {
+                        Stmt::Expr(x) => self.walk(x, false, &none, escapes),
+                        Stmt::Let(_, _, x) | Stmt::LetMut(_, _, x) => self.walk(x, true, &none, escapes),
+                    }
+                }
+                if let Some(t) = tail {
+                    self.walk(t, keeps, held, escapes);
+                }
+            }
+            EK::If(c, t, el) => {
+                self.walk(c, false, &none, escapes);
+                self.walk(t, keeps, held, escapes);
+                if let Some(el) = el {
+                    self.walk(el, keeps, held, escapes);
+                }
+            }
+            EK::Match(sc, arms) => {
+                self.walk(sc, true, &none, escapes);
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        self.walk(g, false, &none, escapes);
+                    }
+                    self.walk(&a.body, keeps, held, escapes);
+                }
+            }
+            EK::Method(recv, _, args) => {
+                if let Some((f, _)) = self.info.method_fn.get(&e.id) {
+                    let all: Vec<&Expr> = std::iter::once(&**recv).chain(args).collect();
+                    let read = self.only_read.get(f);
+                    return self.call(&all, |k| read.is_some_and(|r| r.get(k) == Some(&true)), &none, escapes);
+                }
+                let args: Vec<&Expr> = args.iter().collect();
+                let h = after(self, &args);
+                self.walk(recv, !reads(e, self.info), &h, escapes);
+                for (k, a) in args.iter().enumerate() {
+                    // (a closure given to a method of the language runs before the method ends)
+                    if let EK::Closure(_, b) = &a.kind
+                        && self.info.builtin.contains_key(&e.id)
+                    {
+                        self.walk(b, true, &none, escapes);
+                    } else {
+                        let h = after(self, &args[k + 1..]);
+                        self.walk(a, self.info.builtin.get(&e.id) != Some(&B::Concat), &h, escapes);
+                    }
+                }
+            }
+            EK::Index(x, i) => {
+                let h = after(self, &[i]);
+                self.walk(x, false, &h, escapes);
+                self.walk(i, false, &none, escapes);
+            }
+            // (the local is not read as a value: its element is replaced)
+            EK::SetAt(_, i, v) => {
+                self.walk(i, false, &none, escapes);
+                self.walk(v, true, &none, escapes);
+            }
+            EK::Bin(_, a, b) => {
+                let h = after(self, &[b]);
+                self.walk(a, false, &h, escapes);
+                self.walk(b, false, &none, escapes);
+            }
+            EK::Un(_, x) | EK::Cast(x, _) => self.walk(x, false, &none, escapes),
+            // (JS's `for .. of` walks the array object itself)
+            EK::For(_, it, b) => {
+                let h = after(self, &[b]);
+                self.walk(it, false, &h, escapes);
+                self.walk(b, false, &none, escapes);
+            }
+            EK::While(c, b) => {
+                self.walk(c, false, &none, escapes);
+                self.walk(b, false, &none, escapes);
+            }
+            EK::Loop(b) => self.walk(b, false, &none, escapes),
+            EK::Call(f, args) => {
+                self.walk(f, true, &none, escapes);
+                let args: Vec<&Expr> = args.iter().collect();
+                let name = match &f.kind {
+                    EK::Var(n) => n.clone(),
+                    EK::Path(t, n) => format!("{t}${n}"),
+                    _ => String::new(),
+                };
+                match self.info.callee.get(&f.id) {
+                    // (they copy it, or read it)
+                    Some(Callee::TypedCtor(..) | Callee::Coll(..) | Callee::Json(_) | Callee::Wasm | Callee::Range) => self.call(&args, |_| true, &none, escapes),
+                    Some(Callee::Fn) => {
+                        let read = self.only_read.get(&name);
+                        self.call(&args, |k| read.is_some_and(|r| r.get(k) == Some(&true)), &none, escapes)
+                    }
+                    _ => self.call(&args, |_| false, &none, escapes),
+                }
+            }
+            EK::Closure(_, b) => self.walk(b, true, &none, true),
+            EK::Async(b) => self.walk(b, true, &none, true),
+            _ => children(e).into_iter().for_each(|c| self.walk(c, true, &none, escapes)),
+        }
+    }
+}
+
+/// For each function of the module, which parameters it only reads: an array given there is not kept, nor part of the
+/// result, so the caller may go on to change it. (Empty when no element is assigned in the module: nobody asks.)
+pub fn only_read_params(items: &[Item], info: &Info) -> HashMap<String, Vec<bool>> {
+    fn sets(e: &Expr) -> bool {
+        matches!(e.kind, EK::SetAt(..)) || children(e).into_iter().any(sets)
+    }
+    let mut out = HashMap::new();
+    let fns: Vec<(&String, Vec<String>, &Expr)> = items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Fn { name, args, body, .. } => Some((name, args.iter().map(|a| a.0.clone()).collect(), body)),
+            _ => None,
+        })
+        .collect();
+    if !fns.iter().any(|f| sets(f.2)) {
+        return out;
+    }
+    let mut resolved = vec![];
+    for it in items {
+        let Item::Fn { name, args, is_async, body, .. } = it else { continue };
+        let mut r = Resolve { scopes: vec![HashMap::new()], binds: HashMap::new(), uses: HashMap::new(), depth: vec![], closures: 0 };
+        for a in args {
+            r.bind((PARAM, a.0.clone()));
+        }
+        r.expr(body);
+        resolved.push(r);
+        // (one that waits, or performs an operation, lets others run before it ends)
+        let runs_through = !is_async && info.effects.get(name).is_none_or(|e| e.is_empty());
+        out.insert(name.clone(), vec![runs_through; args.len()]);
+    }
+    // (assumed of all, then taken from those it does not hold for, until nothing changes)
+    let set = HashSet::new();
+    loop {
+        let mut changed = false;
+        for ((name, params, body), r) in fns.iter().zip(&resolved) {
+            if !out[*name].contains(&true) {
+                continue;
+            }
+            let mut f = Flow { r, info, set: &set, handles: false, only_read: &out, uses: vec![] };
+            f.walk(body, true, &set, false);
+            let kept: HashSet<usize> = f.uses.iter().filter(|u| u.keeps).map(|u| u.b).collect();
+            for (k, p) in params.iter().enumerate() {
+                if out[*name][k] && r.binds.get(&(PARAM, p.clone())).is_none_or(|b| kept.contains(b)) {
+                    out.get_mut(*name).unwrap()[k] = false;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return out;
         }
     }
 }

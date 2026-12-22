@@ -389,6 +389,69 @@ fn owned_same_in_js_and_wasm() {
     assert!(rs.contains("for x in xs.to_vec().into_iter() {\nxs = { let mut __zs_v = xs;"), "{rs}");
 }
 
+/// `a[i] = v`: the local's array changes in place, always; the array is copied when someone else has it or keeps it
+#[test]
+fn elements_assigned_in_js() {
+    let d = out_dir("elements");
+    let o = zsc(&root().join("tests/elements.zsc"), &d, &["--all-js"]);
+    assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
+    let out = node(
+        &d,
+        "const m = await import('./elements.js'); const xs = [1, 2, 3], f = new Float64Array([1, 2]); const t = (g) => { try { return g(); } catch (e) { return e.message; } }; \
+         for (const r of [m.param(xs), m.kept(xs), xs, m.alias(), m.swap(3), m.shared(), m.renamed(), m.while_iterated(), m.operands(), m.calls(6), m.bound(true), m.bound(false), m.grown(), m.order(), m.rows(3), m.sieve(100), [...m.typed(f), ...f], m.counts([0, 1, 1, 2]), m.past(1), t(() => m.past(2)), t(() => m.past(-1)), m.arms()]) console.log(JSON.stringify(r));",
+    );
+    let want = "[9,2,3]
+[[2,4,6],[[2,2,3],[2,4,3],[2,4,6]]]
+[1,2,3]
+[[5,6],[1,2],[5,2]]
+[12,20,23,16,9]
+[[1,2],[7,2],[7,8],[7,2]]
+[[3,4],[5,2],[1,2],[1]]
+[6,[0,0,0]]
+[125,1,5,5,6,3,7,8,6,7]
+[0,0,50,5]
+[[1,2],[3,2],[3,2],[3,4]]
+[[1,2],[0,0],[3,2],[3,4]]
+[[1],[1,3,9,27],[2,3,9,27,5]]
+[4,5,0]
+[[[1,0,0],[0,2,0],[0,0,3]],[[0,0,0],[0,0,0],[0,0,0]]]
+25
+[1.5,2,1,2]
+[1,2,1]
+[1,3]
+\"index out of bounds: the len is 2 but the index is 2\"
+\"index out of bounds: the len is 2 but the index is -1\"
+[1,2,2,223,59,5,2]
+";
+    assert_eq!(out, want);
+    // no copy where the array is the local's own: a new one, two that change places, one given to functions that only
+    // read it (the two copies of `calls` are for `same` and `later`, which keep it), a fold's accumulator
+    let js = std::fs::read_to_string(d.join("elements.js")).unwrap();
+    for (f, copies) in [("param", 1), ("swap", 0), ("calls", 2), ("sieve", 0), ("counts", 0), ("while_iterated", 1), ("order", 0)] {
+        let body = &js[js.find(&format!("export function {f}(")).unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert_eq!(body.matches(".slice()").count(), copies, "{body}");
+    }
+}
+
+/// `a[i] = v` in @wasm: the same results as in JS
+#[test]
+fn elements_same_in_js_and_wasm() {
+    let mut outs = vec![];
+    for (name, flags) in [("elements-wasm", &[][..]), ("elements-js", &["--all-js"][..])] {
+        let d = out_dir(name);
+        let o = compare_build(&root().join("tests/elements_wasm.zsc"), &d, flags);
+        assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
+        outs.push(node(
+            &d,
+            "const m = await import('./elements_wasm.js'); const stops = (i) => { try { m.past(i); return false; } catch { return true; } }; \
+             console.log(JSON.stringify([m.sieve(1000), m.param([1, 2]), m.swap(3), m.calls(7), m.iterated(), m.order(), m.rows(4), m.points(5), m.words(5), [...m.typed(new Float64Array([1, 2]))], m.past(1), stops(2), stops(-1)]))",
+        ));
+    }
+    assert_eq!(outs[0], outs[1], "wasm and JS differ");
+    assert_eq!(outs[0], "[168,[9,3,1,2],[12,20,23,16,9],[0,1,3,3,4,6,6],[2,4,6,3],[4,5,0],162,6,\"cbba-baccb-bac\",[1.5,2],3,true,true]\n");
+}
+
 /// examples/text.zsc: strings and `==` by content in @wasm. Lengths and order are JS's (UTF-16 code units: `"😀"` is
 /// 2 long, and `"｡" > "😀"` though UTF-8 orders them the other way), and `==` on arrays, records and enums compares
 /// contents in JS (`$eq`) and in Rust (derive(PartialEq))

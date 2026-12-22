@@ -117,6 +117,9 @@ pub enum EK {
     Jsx(Box<Jsx>),
     /// `x = e` (`x += e` is `x = x + e`): only a local declared `let mut`
     Assign(String, Box<Expr>),
+    /// `a[i] = e` is `a = SetAt(a, i, e)`: the array with that element replaced. Only the value of an `Assign` of the
+    /// same local. The index is evaluated first, then `e`; then the local is read
+    SetAt(Box<Expr>, Box<Expr>, Box<Expr>),
     /// `while c { .. }`
     While(Box<Expr>, Box<Expr>),
     /// `for x in xs { .. }` / `for i in range(a, b) { .. }`
@@ -415,6 +418,11 @@ pub fn each_expr_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
         EK::Bin(_, a, b) | EK::While(a, b) | EK::For(_, a, b) | EK::Index(a, b) => {
             each_expr_mut(a, f);
             each_expr_mut(b, f);
+        }
+        EK::SetAt(a, i, v) => {
+            each_expr_mut(i, f);
+            each_expr_mut(v, f);
+            each_expr_mut(a, f);
         }
         EK::If(c, t, el) => {
             each_expr_mut(c, f);

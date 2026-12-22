@@ -1,0 +1,87 @@
+// `a[i] = v` in @wasm: Rust's own assignment, on a local that owns its array
+type P = { x: f64, y: f64 }
+
+@wasm export fn sieve(n: i32) -> i32 {
+  let mut c = range(0, n + 1).map((i) => false);
+  let mut k = 0;
+  for i in range(2, n + 1) {
+    if !c[i] {
+      k += 1;
+      let mut j = i * 2;
+      while j <= n { c[j] = true; j += i; }
+    }
+  }
+  k
+}
+@wasm export fn param(xs: Array<f64>) -> Array<f64> {
+  let mut a = xs;
+  let b = a;
+  a[0] = 9.0;
+  a[1] += b[0];
+  a.concat(b)
+}
+@wasm export fn swap(n: i32) -> Array<i32> {
+  let mut a = range(0, 5).map((i) => i);
+  let mut b = [0, 0, 0, 0, 0];
+  for t in range(0, n) {
+    for i in range(0, 5) { b[i] = a[i] + a[(i + 1) % 5]; }
+    let t = a;
+    a = b;
+    b = t;
+  }
+  a
+}
+@wasm fn best(dp: Array<i32>, n: i32) -> i32 { range(0, n).fold(0, (m, i) => m.max(dp[i])) }
+@wasm export fn calls(n: i32) -> Array<i32> {
+  let mut dp = range(0, n).map((i) => i % 3);
+  for i in range(1, n) { dp[i] += best(dp, i); }
+  dp
+}
+@wasm export fn iterated() -> Array<i32> {
+  let mut a = [1, 2, 3];
+  let mut i = 0;
+  for x in a { a[2] = 100; a[i] = x * 2; i += 1; }
+  a.push(i)
+}
+@wasm export fn order() -> Array<i32> {
+  let mut a = [10, 20, 30];
+  let mut i = 0;
+  a[{ i += 1; i }] += { i += 1; i };
+  a[i] = { i = 0; 7 };
+  a[i] -= 1;
+  a[{ a = [4, 4]; 1 }] = a[0] + 1;
+  a.push(i)
+}
+// rows, records and strings: what an element holds is moved in
+@wasm export fn rows(n: i32) -> i32 {
+  let mut g = range(0, n).map((y) => range(0, n).map((x) => x));
+  let before = g;
+  for y in range(0, n) {
+    let mut row = g[y];
+    row[y] = y * 10;
+    g[y] = row;
+    row[0] = 1000;
+  }
+  let after = g;
+  range(0, n).fold(0, (s, y) => s * 3 + after[y].fold(0, (a, x) => a + x) - before[y].fold(0, (a, x) => a + x))
+}
+@wasm export fn points(n: i32) -> f64 {
+  let mut ps = range(0, n).map((i) => P { x: i as f64, y: 0.0 });
+  for i in range(1, n) { ps[i] = P { y: ps[i - 1].x + ps[i - 1].y, ..ps[i] }; }
+  ps[n - 1].y
+}
+@wasm export fn words(n: i32) -> String {
+  let mut w = ["a", "b", "c"];
+  for i in range(0, n) { w[i % 3] = w[(i + 1) % 3] + w[i % 3]; }
+  w.join("-")
+}
+@wasm export fn typed(xs: F64Array) -> F64Array {
+  let mut a = xs;
+  a[0] += 0.5;
+  a
+}
+@wasm export fn past(i: i32) -> i32 {
+  let mut a = [1, 2];
+  a[i] = 3;
+  a[1]
+}
