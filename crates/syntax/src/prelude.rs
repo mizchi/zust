@@ -3625,8 +3625,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // (std::path::absolute: only with its path written, not for every program that names something `absolute` (a
     // macro's, a field's), which would take the Path methods with it. It brings the two callees of its body that the
     // gates below keep to the program's own text: io::Error's `new`, for an empty path, and env's `current_dir`, for
-    // a relative one)
-    let user_absolute = need.contains("absolute") && (sc.has("path::absolute") || sc.has("std::path::{"));
+    // a relative one. Its path is written as `path::absolute`, in a list `std::path::{..}`, or in a glob `path::*`)
+    let user_absolute = need.contains("absolute")
+        && (sc.has("path::absolute") || sc.has("std::path::{") || sc.has("path::*"));
     // ErrorKind and kind can supply the argument of Error::new. Also recognize
     // Error::other through an import alias or a macro expansion.
     let user_io_new = user_absolute || need.contains("ErrorKind") || user_kind
@@ -6960,14 +6961,25 @@ fn process_child_types_come_only_by_use() {
     let out = picked("fn main() { let d = std::env::current_dir().unwrap(); std::env::set_current_dir(&d).unwrap(); }");
     assert!(out.contains("fn __core_set_current_dir") && out.contains("fn __core_current_dir") && !out.contains("pub struct __Child "));
     // (std::path::absolute alone brings what its body calls: the current directory and io::Error's `new`)
-    for src in ["fn main() { let _ = std::path::absolute(\"a\"); }", "use std::path::{absolute, Path}; fn main() { let _ = absolute(Path::new(\"a\")); }"] {
+    for src in [
+        "fn main() { let _ = std::path::absolute(\"a\"); }",
+        "use std::path::{absolute, Path}; fn main() { let _ = absolute(Path::new(\"a\")); }",
+        "use std::path::*; fn main() { let _ = absolute(\"a\"); }",
+        "use std::{path::*}; fn main() { let _ = absolute(\"a\"); }",
+    ] {
         let out = picked(src);
         assert!(out.contains("fn __core_absolute") && out.contains("fn __core_current_dir"), "{src}");
-        assert!(out.contains("impl IoError {") && out.contains("pub fn new<"), "{src}");
+        // (io::Error's `new` itself: a Command, which Path's methods can bring, has a generic `new` too)
+        assert!(out.contains("pub fn new<E: Into<Box<dyn Error + Send + Sync + 'static>>>(kind: ErrorKind, error: E) -> IoError"), "{src}");
     }
-    // (but not a program's own `absolute`)
-    let out = picked("fn absolute(x: i32) -> i32 { x } fn main() { let _ = absolute(1); }");
-    assert!(!out.contains("fn __core_absolute") && !out.contains("fn __core_current_dir"));
+    // (but not a program's own `absolute`, a glob of another module's included)
+    for src in [
+        "fn absolute(x: i32) -> i32 { x } fn main() { let _ = absolute(1); }",
+        "use std::fs::*; fn absolute(x: i32) -> i32 { x } fn main() { let _ = absolute(1); }",
+    ] {
+        let out = picked(src);
+        assert!(!out.contains("fn __core_absolute") && !out.contains("fn __core_current_dir"), "{src}");
+    }
 }
 
 #[cfg(test)]
