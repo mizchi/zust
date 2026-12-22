@@ -3622,9 +3622,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.insert("__result_from_iter");
     }
     let user_kind = need.contains("kind");
+    // (std::path::absolute: only with its path written, not for every program that names something `absolute` (a
+    // macro's, a field's), which would take the Path methods with it. It brings the two callees of its body that the
+    // gates below keep to the program's own text: io::Error's `new`, for an empty path, and env's `current_dir`, for
+    // a relative one)
+    let user_absolute = need.contains("absolute") && (sc.has("path::absolute") || sc.has("std::path::{"));
     // ErrorKind and kind can supply the argument of Error::new. Also recognize
     // Error::other through an import alias or a macro expansion.
-    let user_io_new = need.contains("ErrorKind") || user_kind
+    let user_io_new = user_absolute || need.contains("ErrorKind") || user_kind
         || (need.contains("other") || need.contains("r#other"))
             && sc.any_pre("io_error_other", &["::"], &has_io_error_other);
     let user_align = need.contains(FMT_ALIGN) || need.contains("Alignment");
@@ -5877,8 +5882,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // (whether the program writes `thread` / `Layout`: asked once one of the functions below is wanted)
     let mut thread_text: Option<bool> = None;
     // (the text the gates of the prelude's methods of common names look for, below: `Option<`, `IntoIter`, a `&mut
-    // str`, `CString`, `Weak`, std::path::absolute's path. Each looked for once)
-    let mut member_text: [Option<bool>; 7] = [None; 7];
+    // str`, `CString`, `Weak`, NonNull's `addr`. Each looked for once)
+    let mut member_text: [Option<bool>; 6] = [None; 6];
     let mut env_text: Option<bool> = None;
     let mut layout_text: Option<bool> = None;
     // Whether the program names the Rc accessors or the Rc and Arc copy-on-write method.
@@ -6183,9 +6188,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 let ok = match name.as_deref() {
                     Some("ChunksExactMut" | "__exr_slice_chunks_exact_mut") => exact_mut_chunks,
                     Some("current" | "park" | "park_timeout") => *thread_text.get_or_insert_with(|| sc.has("thread")),
-                    // (std::path::absolute: only with its path written, not for every program that names something
-                    // `absolute` (a macro's, a field's), which would take the Path methods with it)
-                    Some("absolute") => *member_text[5].get_or_insert_with(|| sc.has("path::absolute") || sc.has("std::path::{")),
+                    Some("absolute") => user_absolute,
+                    // (and the current directory std::path::absolute makes a relative path absolute against)
+                    Some("current_dir") if user_absolute => true,
                     // (std::env's, only where `env` can be in scope: its whole path, or a `use` list that brings the
                     // module. `env::current_dir` with neither stays a path to nothing, as rustc's "cannot find module
                     // or crate `env`" (tests/ui macros/builtin-prelude-no-accidents.rs); a Command's `current_dir`
@@ -6327,7 +6332,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                         Some("__RcWeak" | "__ArcWeak") => !*member_text[4].get_or_insert_with(|| sc.has("Weak") || sc.has("downgrade")),
                         _ => false,
                     },
-                    "addr" if owner(h) == Some("NonNull") => !*member_text[6].get_or_insert_with(|| sc.has(".addr(") || sc.has("::addr(")),
+                    "addr" if owner(h) == Some("NonNull") => !*member_text[5].get_or_insert_with(|| sc.has(".addr(") || sc.has("::addr(")),
                     _ => false,
                 };
                 if skip {
@@ -6954,6 +6959,15 @@ fn process_child_types_come_only_by_use() {
     }
     let out = picked("fn main() { let d = std::env::current_dir().unwrap(); std::env::set_current_dir(&d).unwrap(); }");
     assert!(out.contains("fn __core_set_current_dir") && out.contains("fn __core_current_dir") && !out.contains("pub struct __Child "));
+    // (std::path::absolute alone brings what its body calls: the current directory and io::Error's `new`)
+    for src in ["fn main() { let _ = std::path::absolute(\"a\"); }", "use std::path::{absolute, Path}; fn main() { let _ = absolute(Path::new(\"a\")); }"] {
+        let out = picked(src);
+        assert!(out.contains("fn __core_absolute") && out.contains("fn __core_current_dir"), "{src}");
+        assert!(out.contains("impl IoError {") && out.contains("pub fn new<"), "{src}");
+    }
+    // (but not a program's own `absolute`)
+    let out = picked("fn absolute(x: i32) -> i32 { x } fn main() { let _ = absolute(1); }");
+    assert!(!out.contains("fn __core_absolute") && !out.contains("fn __core_current_dir"));
 }
 
 #[cfg(test)]
