@@ -59,3 +59,26 @@ jobs:
       - name: Test zustscript_helper
         working-directory: crates/zustscript/helper/rust
         run: cargo test --release
+
+  # The VS Code extension, in a VS Code
+  vscode:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/zustscript -> target
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: Build zsc
+        working-directory: crates/zustscript
+        run: cargo build --release
+      - name: Test and package
+        working-directory: crates/zustscript/vscode
+        run: |
+          npm ci --no-audit --no-fund
+          xvfb-run -a npm test
+          npm run package

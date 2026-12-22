@@ -1,0 +1,25 @@
+{
+  "scopeName": "source.zustscript",
+  "patterns": [{ "include": "#code" }],
+  "repository": {
+    "code": { "patterns": [
+      { "name": "comment.line.double-slash.zustscript", "match": "//.*$" },
+      { "name": "comment.block.zustscript", "begin": "/\\*", "end": "\\*/" },
+      { "name": "string.quoted.double.zustscript", "begin": "\"", "end": "\"", "patterns": [{ "name": "constant.character.escape.zustscript", "match": "\\\\." }] },
+      { "name": "string.template.zustscript", "begin": "`", "end": "`", "patterns": [
+        { "name": "constant.character.escape.zustscript", "match": "\\\\." },
+        { "name": "meta.embedded.zustscript", "begin": "\\$\\{", "end": "\\}", "beginCaptures": { "0": { "name": "punctuation.definition.template-expression.begin" } }, "endCaptures": { "0": { "name": "punctuation.definition.template-expression.end" } }, "patterns": [{ "include": "#braces" }, { "include": "#code" }] }
+      ] },
+      { "match": "\\b(fn)\\s+([A-Za-z_]\\w*)", "captures": { "1": { "name": "keyword.other.fn.zustscript" }, "2": { "name": "entity.name.function.zustscript" } } },
+      { "name": "keyword.other.zustscript", "match": "@(wasm|simd)\\b|\\b(let|mut|fn|type|enum|extern|import|from|export|pub|async|wasm|impl)\\b" },
+      { "name": "keyword.control.zustscript", "match": "\\b(if|else|match|for|in|while|loop|return|break|continue|await|perform|handle|as)\\b" },
+      { "name": "constant.language.zustscript", "match": "\\b(true|false)\\b" },
+      { "name": "variable.language.zustscript", "match": "\\b(self|Self)\\b" },
+      { "name": "support.type.zustscript", "match": "\\b(i32|u32|i64|f32|f64|bool)\\b" },
+      { "name": "entity.name.type.zustscript", "match": "\\b[A-Z]\\w*\\b" },
+      { "name": "constant.numeric.zustscript", "match": "\\b\\d[\\d_]*(\\.\\d+)?([eE][+-]?\\d+)?\\b" },
+      { "name": "entity.name.function.zustscript", "match": "\\b[a-z_]\\w*(?=\\()" }
+    ] },
+    "braces": { "begin": "\\{", "end": "\\}", "patterns": [{ "include": "#braces" }, { "include": "#code" }] }
+  }
+}

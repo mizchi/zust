@@ -31,6 +31,7 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
     書きかけで構文が壊れている所でも、型検査器がその場所で受け付ける名前を出す。`.` の前の型が分からない時は何も出さない
   - hover も補完も、`wasm fn` の中の Rust と、HTML のタグと属性には答えない。補完はキーワードと、まだ import していない名前も出さない
   - 用意: zust の直下で `cargo install --path crates/zustscript`(`zsc`)と `cargo install --path .`(`zustc`。`wasm fn` の中を検査する時だけ要る)
+  - VS Code: 拡張は [vscode/](vscode/README.md)(未公開。`npm ci && npm run package` で作った `.vsix` を入れる)
   - Neovim(0.11 以降。`init.lua`):
 
     ```lua
