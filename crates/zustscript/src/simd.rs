@@ -471,7 +471,7 @@ fn kernel(it: &Item, info: &Info) -> SResult<Kernel> {
     let mut lets = vec![];
     for s in stmts {
         match s {
-            Stmt::Let(Pat::Bind(n), _, x) => {
+            Stmt::Let(Pat::Bind(n, _), _, x) => {
                 let v = cx.ve(x)?;
                 lets.push(v);
                 cx.scalars.insert(n.clone(), cx.nslots);

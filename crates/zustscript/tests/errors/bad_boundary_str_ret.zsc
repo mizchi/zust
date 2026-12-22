@@ -1,0 +1,2 @@
+// expect: are for arguments only
+wasm fn f(v: &str) -> &str { v }

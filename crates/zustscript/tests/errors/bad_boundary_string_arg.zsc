@@ -1,0 +1,2 @@
+// expect: a `String` is (take a `&str`) for results only
+wasm fn f(v: String) -> i32 { 0 }

@@ -12,6 +12,7 @@
 //! error already). The specifier is the file's with `.zsc` replaced by `.js`: the modules are compiled into one
 //! directory tree that mirrors the sources.
 
+use crate::analysis::{Expanded, Sources};
 use crate::ast::{Item, Member, Pos, TsFrom, TyS};
 use crate::tsimport::TsError;
 use std::collections::{BTreeSet, HashMap};
@@ -19,16 +20,20 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// Replaces each `import { .. } from "./x.zsc"` (and `import type` from one) by what it names. `stack`: the files
-/// being read, to report a cycle.
-pub fn expand(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>) -> Result<Vec<Item>, Vec<TsError>> {
-    expand_in(items, base, stack, &mut HashMap::new())
+/// being read, to report a cycle. An import with an error brings what it can.
+pub fn expand(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, sources: &Sources) -> Expanded {
+    expand_in(items, base, stack, &mut HashMap::new(), sources)
 }
+
+/// A chain of imports longer than this is an error (each module is read inside the one that imports it)
+const MAX_CHAIN: usize = 100;
 
 /// (`modules`: every module read in this compilation, by canonical path: one reached through two importers is
 /// read and checked once)
-fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, modules: &mut HashMap<PathBuf, Rc<Module>>) -> Result<Vec<Item>, Vec<TsError>> {
+fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, modules: &mut HashMap<PathBuf, Rc<Module>>, sources: &Sources) -> Expanded {
     let mut out = vec![];
-    let mut errs = vec![];
+    let mut errs: Vec<TsError> = vec![];
+    let mut failed = vec![];
     // (a type brought in once, even when two imports need it: by the file that defines it and its name)
     let mut done: BTreeSet<(PathBuf, String)> = BTreeSet::new();
     // (a bare input file name has an empty base: the current directory)
@@ -43,18 +48,23 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, modules: &
             out.push(it);
             continue;
         }
+        failed.push((*pos, errs.len()));
         if !from.starts_with("./") && !from.starts_with("../") {
             errs.push(TsError { file: None, pos: *pos, msg: format!("`{from}`: a module is imported by a relative path (`./lib.zsc`)") });
             continue;
         }
         let path = base.join(from);
-        let key = std::fs::canonicalize(&path).unwrap_or(path.clone());
+        let key = sources.key(&path);
         if stack.contains(&key) {
             errs.push(TsError { file: None, pos: *pos, msg: format!("`{from}`: an import cycle (a module cannot import one that imports it)") });
             continue;
         }
+        if stack.len() > MAX_CHAIN {
+            errs.push(TsError { file: None, pos: *pos, msg: format!("`{from}`: a chain of more than {MAX_CHAIN} imports") });
+            continue;
+        }
         if !modules.contains_key(&key) {
-            match Module::read(&path, &key, stack, modules) {
+            match Module::read(&path, &key, stack, modules, sources) {
                 Ok(m) => {
                     modules.insert(key.clone(), Rc::new(m));
                 }
@@ -179,7 +189,7 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, modules: &
             out.push(it);
         }
     }
-    if errs.is_empty() { Ok(out) } else { Err(errs) }
+    Expanded::new(out, errs, failed)
 }
 
 /// The mark of a type of the zustscript module `file`, used from the directory `here`: exported there (every type
@@ -243,17 +253,17 @@ struct Module {
 
 impl Module {
     /// Reads, expands and checks another module: an error in it is reported in its own file
-    fn read(path: &Path, key: &Path, stack: &mut Vec<PathBuf>, modules: &mut HashMap<PathBuf, Rc<Module>>) -> Result<Module, Vec<TsError>> {
-        let src = std::fs::read_to_string(path).map_err(|e| vec![TsError { file: None, pos: Pos { line: 1, col: 0 }, msg: format!("{}: {e}", path.display()) }])?;
+    fn read(path: &Path, key: &Path, stack: &mut Vec<PathBuf>, modules: &mut HashMap<PathBuf, Rc<Module>>, sources: &Sources) -> Result<Module, Vec<TsError>> {
+        let src = sources.read(path).map_err(|e| vec![TsError { file: None, pos: Pos { line: 1, col: 0 }, msg: format!("{}: {e}", path.display()) }])?;
         let file = path.display().to_string();
         let at = |pos: Pos, msg: String| TsError { file: Some((file.clone(), src.clone())), pos, msg };
         let items = crate::parse::Parser::new(&src).file().map_err(|(p, m)| vec![at(p, m)])?;
         let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         stack.push(key.to_path_buf());
-        let items = expand_in(items, &dir, stack, modules);
+        let items = expand_in(items, &dir, stack, modules, sources).all();
         stack.pop();
         let items = items.map_err(|es| es.into_iter().map(|e| if e.file.is_some() { e } else { at(e.pos, e.msg) }).collect::<Vec<_>>())?;
-        let items = crate::tsimport::expand(items, &dir).map_err(|es| es.into_iter().map(|e| if e.file.is_some() { e } else { at(e.pos, e.msg) }).collect::<Vec<_>>())?;
+        let items = crate::tsimport::expand(items, &dir, sources).all().map_err(|es| es.into_iter().map(|e| if e.file.is_some() { e } else { at(e.pos, e.msg) }).collect::<Vec<_>>())?;
         let items = crate::ast::with_prelude(items);
         let mut ck = crate::check::Checker::new();
         ck.check_file(&items, false);

@@ -8,6 +8,10 @@ description = "Prototype: a frontend language whose JS layer compiles to readabl
 # (a standalone crate: not a member of zust's workspace, so it does not affect zust's builds or KPIs)
 [workspace]
 
+[dependencies]
+# (the messages of `zsc lsp`; the compiler itself uses no crate)
+serde_json = "1"
+
 [[bin]]
 name = "zsc"
 path = "src/main.rs"
