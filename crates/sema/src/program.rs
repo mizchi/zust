@@ -9672,6 +9672,8 @@ impl Program {
             // (and of the adapters and holders whose zero is a default when what they hold is: `impl<I: Default> Default
             // for Rev<I>`, Enumerate's, Cursor's)
             "Rev" | "Enumerate" | "Cursor" if tr == "Default" => first(tr),
+            // (an io::Cursor's derived Clone, PartialEq and Eq: of what it holds and its position, field by field)
+            "Cursor" if matches!(tr, "Clone" | "PartialEq" | "Eq") => self.fields_implement(sid, tr),
             // (Chain's and Fuse's zero is none (Chain's `first`, Fuse's None): by their own `default`, which the prelude
             // keeps for a program that names them with Default; DefaultHasher's by its keys)
             "Chain" | "Fuse" if tr == "Default" => args.iter().all(|&a| self.implements(a, tr)) && self.method(sid, "default").is_some(),
@@ -9882,6 +9884,16 @@ impl Program {
             if (text && (inner == "<str>" || inner == "<[u8]>")) || (cow_str && inner == "<str>") || (seq && inner.starts_with("<[")) {
                 return true;
             }
+            // (std's `impl<T> AsRef<Vec<T>> for Vec<T>`: a Vec as itself)
+            if name == "Vec" && !self.user_traits.contains("AsRef") {
+                let want = inner.strip_prefix('<').and_then(|w| w.strip_suffix('>')).unwrap_or("");
+                let want = want.strip_prefix("std::vec::").or_else(|| want.strip_prefix("alloc::vec::")).unwrap_or(want);
+                if want.starts_with("Vec<")
+                    && crate::ast_summary::ty_of_text(want, None).and_then(|w| self.resolve(&w).ok()).is_none_or(|w| w == b)
+                {
+                    return true;
+                }
+            }
             // (std's AsRef<Path> / AsRef<OsStr> of str, String, Cow<str> and PathBuf: the prelude's Path and OsStr are
             // str, a PathBuf its String)
             let os = inner.strip_prefix('<').and_then(|r| r.strip_suffix('>')).is_some_and(|i| self.std_text_alias(i));
@@ -9950,7 +9962,7 @@ impl Program {
                     };
                     match (name, args) {
                         // (a set's or a map's hasher, after its elements, is not one)
-                        ("Vec" | "VecDeque" | "BinaryHeap" | "HashSet" | "BTreeSet", &[e]) | ("HashSet", &[e, _]) if valid_key(e) => {
+                        ("Vec" | "VecDeque" | "LinkedList" | "BinaryHeap" | "HashSet" | "BTreeSet", &[e]) | ("HashSet", &[e, _]) if valid_key(e) => {
                             let item = item_name(e);
                             if x2 == item || (x2 == format!("&{item}") && self.implements(e, "Copy")) { return true; }
                         }
@@ -9960,6 +9972,8 @@ impl Program {
                                 && self.implements(k, "Copy") && self.implements(v, "Copy") { return true; }
                         }
                         ("String", _) if matches!(x2.as_str(), "char" | "&char" | "&str" | "String") => return true,
+                        // (a PathBuf pushes each path, the prelude's `extend`: of anything AsRef<Path>)
+                        ("PathBuf", _) => return true,
                         _ => {}
                     }
                 }
@@ -10007,6 +10021,14 @@ impl Program {
             if let Ty::Struct(sid) = t {
                 let n = self.structs[self.base_of(sid) as usize].name.as_str();
                 if matches!(n, "String" | "Vec" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap" | "Option" | "Result") {
+                    return true;
+                }
+                // (and std's LinkedList, PathBuf (of anything AsRef<Path>), `Rc<[T]>` and `Arc<[T]>`, whose collect the
+                // prelude's `__FromIter` impls are)
+                let prelude = self.is_prelude_struct(sid);
+                if prelude && (matches!(n, "LinkedList" | "PathBuf")
+                    || matches!(n, "Rc" | "Arc") && matches!(self.structs[sid as usize].args.first(), Some(Ty::Slice(_))))
+                {
                     return true;
                 }
             }
@@ -12976,8 +12998,13 @@ impl Program {
     }
 
     fn default_method_inner(&self, sid: u32, name: &str, self_only: bool, mut allowed: impl FnMut(u32) -> bool) -> Option<u32> {
+        let instance = sid;
         let sid = self.base_of(sid);
         let mut found = None;
+        // (the earlier finds of another trait: of two traits' default methods of the name, the one whose trait the
+        // receiver's own arguments implement, as rustc's probe takes it (`input.by_ref()` of a `Cursor<&[u8]>`, Read's,
+        // beside Write's of `Cursor<&mut [u8]>`); else the last found, as the scan meets them)
+        let mut others: Vec<(u32, &str)> = vec![];
         // (the type's traits, in the order the scan of `impls` meets them: the last default method found wins)
         let scanned;
         let traits: &[String] = match &self.impls_by_type {
@@ -12997,8 +13024,16 @@ impl Program {
                     && self.names[d as usize].path_tail() == Some(name)
                     && allowed(d)
                 {
+                    others.push((d, tr.as_str()));
                     found = Some(d);
                 }
+            }
+        }
+        if others.len() > 1 && instance != sid && others.iter().any(|&(_, tr)| tr != others[0].1) {
+            let receiver = Ty::Struct(instance);
+            let mut held = others.iter().filter(|&&(_, tr)| self.implements(receiver, tr));
+            if let (Some(&(d, _)), None) = (held.next(), held.next()) {
+                return Some(d);
             }
         }
         found

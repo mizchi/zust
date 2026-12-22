@@ -6294,6 +6294,13 @@ impl<'a, T: 'a> Iter<'a, T> {
     }
 }
 
+// (std's AsRef<[T]> of the iterators over a slice and a Vec: what is left of it, as_slice)
+impl<'a, T> AsRef<[T]> for Iter<'a, T> {
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
 pub struct IterMut<T> {
     ptr: *mut T,
     len: usize,
@@ -6311,6 +6318,13 @@ impl<T> IterMut<T> {
         } else {
             None
         }
+    }
+}
+
+impl<T> AsRef<[T]> for IterMut<T> {
+    fn as_ref(&self) -> &[T] {
+        let data = if self.ptr.is_null() { core::mem::align_of::<T>() as *mut T } else { self.ptr };
+        unsafe { core::slice::from_raw_parts(data.add(self.i) as *const T, self.len - self.i) }
     }
 }
 
@@ -6498,6 +6512,12 @@ impl<T> Iterator for IntoIter<T> {
     }
 }
 
+impl<T> AsRef<[T]> for IntoIter<T> {
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
 impl<T> IntoIter<T> {
     pub fn as_slice(&self) -> &[T] {
         if self.i == self.v.len {
@@ -6545,6 +6565,12 @@ impl<'a, T> __VecDrain<'a, T> {
 
     pub fn len(&self) -> usize {
         self.inner.len()
+    }
+}
+
+impl<'a, T> AsRef<[T]> for __VecDrain<'a, T> {
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
     }
 }
 
@@ -6665,6 +6691,12 @@ pub struct StrDrain {
 impl StrDrain {
     pub fn as_str(&self) -> &str {
         &self.s.as_str()[self.front..self.back]
+    }
+}
+
+impl AsRef<str> for StrDrain {
+    fn as_ref(&self) -> &str {
+        self.as_str()
     }
 }
 
@@ -9187,8 +9219,8 @@ impl Write for Vec<u8> {
     }
 }
 
-// std::io::Cursor over bytes (std derives its Eq and PartialEq, and clones what it holds)
-#[derive(Clone, PartialEq, Eq)]
+// std::io::Cursor over bytes (std derives its Clone, Eq and PartialEq: std_holder_impl's, field by field, with no impls
+// here to select)
 pub struct Cursor<T> {
     inner: T,
     pos: u64,
@@ -11662,6 +11694,18 @@ pub struct CStr {
     b: [u8],
 }
 
+impl AsRef<CStr> for CStr {
+    fn as_ref(&self) -> &CStr {
+        self
+    }
+}
+
+impl AsRef<CStr> for CString {
+    fn as_ref(&self) -> &CStr {
+        self.as_c_str()
+    }
+}
+
 /// std's Debug of a C string: its bytes before the 0 in quotes. An ASCII byte as `escape_ascii` writes it (`\x01`,
 /// `\'`), a char of valid UTF-8 as `escape_debug` does (`é`, `\u{200b}`), and a byte of no char as `\xNN`
 fn __exr_cstr_debug(b: &[u8], f: &mut Formatter) -> Result<(), __FmtError> {
@@ -12239,12 +12283,31 @@ impl<'a> DoubleEndedIterator for Components<'a> {
 
 impl<'a> FusedIterator for Components<'a> {}
 
+// (std's AsRef<Path> / AsRef<OsStr> of a path's components: the prelude's Path and OsStr are str)
+impl<'a> AsRef<str> for Component<'a> {
+    fn as_ref(&self) -> &str {
+        (*self).as_os_str()
+    }
+}
+
+impl<'a> AsRef<str> for Components<'a> {
+    fn as_ref(&self) -> &str {
+        self.as_path()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct __PathIter<'a>(Components<'a>);
 
 impl<'a> __PathIter<'a> {
     pub fn as_path(&self) -> &'a str {
         self.0.as_path()
+    }
+}
+
+impl<'a> AsRef<str> for __PathIter<'a> {
+    fn as_ref(&self) -> &str {
+        self.as_path()
     }
 }
 
@@ -12510,6 +12573,13 @@ impl __PathExt for str {
 impl PathBuf {
     pub fn new() -> PathBuf {
         PathBuf { s: String::new() }
+    }
+    // (std's `impl<P: AsRef<Path>> Extend<P> for PathBuf`: each pushed in turn)
+    pub fn extend<I: IntoIterator>(&mut self, iter: I) {
+        let mut it = iter.into_iter();
+        while let Some(p) = it.next() {
+            self.push(p);
+        }
     }
     // (std と同じく、絶対パスを足すと置き換え)
     pub fn push<P: __AsPathStr>(&mut self, p: P) {
@@ -13154,6 +13224,12 @@ impl From<File> for __Stdio {
         __Stdio::__of_fd(file.into_raw_fd())
     }
 }
+impl FromRawFd for __Stdio {
+    unsafe fn from_raw_fd(fd: RawFd) -> __Stdio {
+        __Stdio::__of_fd(fd)
+    }
+}
+
 impl From<OwnedFd> for __Stdio {
     fn from(fd: OwnedFd) -> __Stdio {
         __Stdio::__of_fd(fd.into_raw_fd())
@@ -32335,6 +32411,16 @@ impl<'fd> AsFd for BorrowedFd<'fd> {
         *self
     }
 }
+impl IsTerminal for OwnedFd {
+    fn is_terminal(&self) -> bool {
+        unsafe { __exr_isatty(self.__o_fd) == 1 }
+    }
+}
+impl<'fd> IsTerminal for BorrowedFd<'fd> {
+    fn is_terminal(&self) -> bool {
+        unsafe { __exr_isatty(self.__b_fd) == 1 }
+    }
+}
 impl AsFd for File {
     fn as_fd(&self) -> BorrowedFd<'_> {
         BorrowedFd { __b_fd: self.__f_fd, __b_owner: PhantomData }
@@ -32374,6 +32460,78 @@ impl AsRawFd for Stdout {
 impl AsRawFd for Stderr {
     fn as_raw_fd(&self) -> RawFd {
         2
+    }
+}
+// (and their locks', and AsFd of the six, as std's)
+impl AsRawFd for StdinLock {
+    fn as_raw_fd(&self) -> RawFd {
+        0
+    }
+}
+impl AsRawFd for StdoutLock {
+    fn as_raw_fd(&self) -> RawFd {
+        1
+    }
+}
+impl AsRawFd for StderrLock {
+    fn as_raw_fd(&self) -> RawFd {
+        2
+    }
+}
+impl AsFd for Stdin {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        BorrowedFd { __b_fd: 0, __b_owner: PhantomData }
+    }
+}
+impl AsFd for Stdout {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        BorrowedFd { __b_fd: 1, __b_owner: PhantomData }
+    }
+}
+impl AsFd for Stderr {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        BorrowedFd { __b_fd: 2, __b_owner: PhantomData }
+    }
+}
+impl AsFd for StdinLock {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        BorrowedFd { __b_fd: 0, __b_owner: PhantomData }
+    }
+}
+impl AsFd for StdoutLock {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        BorrowedFd { __b_fd: 1, __b_owner: PhantomData }
+    }
+}
+impl AsFd for StderrLock {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        BorrowedFd { __b_fd: 2, __b_owner: PhantomData }
+    }
+}
+// (a Box's, an Rc's and an Arc's: of what they hold)
+impl<T: AsRawFd + ?Sized> AsRawFd for Box<T> {
+    fn as_raw_fd(&self) -> RawFd {
+        (**self).as_raw_fd()
+    }
+}
+impl<T: AsRawFd + ?Sized> AsRawFd for Rc<T> {
+    fn as_raw_fd(&self) -> RawFd {
+        (**self).as_raw_fd()
+    }
+}
+impl<T: AsRawFd + ?Sized> AsRawFd for Arc<T> {
+    fn as_raw_fd(&self) -> RawFd {
+        (**self).as_raw_fd()
+    }
+}
+impl<T: AsFd + ?Sized> AsFd for Rc<T> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        (**self).as_fd()
+    }
+}
+impl<T: AsFd + ?Sized> AsFd for Arc<T> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        (**self).as_fd()
     }
 }
 impl IntoRawFd for i32 {

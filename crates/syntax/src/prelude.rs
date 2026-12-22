@@ -5830,6 +5830,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if (need.contains("Rc") || need.contains("Arc")) && rc_unsized_of(&mut sc) {
         need.insert("__rc_default_unsized");
     }
+    // (std's AsRef of its iterators over a slice, a String's Drain, the C strings and a path's components (the impls'
+    // gate), for a program that names the trait: a bound (`T: AsRef<[u8]>`) names no method)
+    let names_as_ref = sc.has("AsRef") && sc.any("AsRef", &|src| names_word(src, "AsRef"));
+    if names_as_ref {
+        op_impls.push("AsRef");
+        need.extend(["AsRef", "__std_asref", "as_ref"]);
+    }
     if (need.contains("Rc") || need.contains("Arc")) && (need.contains("AsRef") || need.contains("as_ref") && rc_unsized_of(&mut sc)) {
         op_impls.push("AsRef");
         // (and its method, which a bound alone (`T: AsRef<u32>` given an `Arc<u32>`) does not name)
@@ -6139,6 +6146,24 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             let before = need.len();
             need.extend(["__err_mark", "description", "source", "__err_type_id"]);
             changed |= need.len() != before;
+        }
+        // (the descriptor traits' and ToSocketAddrs' impls are chosen by their methods' names, which a program that
+        // only bounds by the trait (`T: AsRawFd`, `A: ToSocketAddrs`) never writes: with the trait, its method)
+        // (what std's AsRef impls of the prelude's types call (`__std_asref`), as their owners come into `need`)
+        if names_as_ref {
+            for (ty, method) in [("Iter", "as_slice"), ("IntoIter", "as_slice"), ("__VecDrain", "as_slice"), ("StrDrain", "as_str"),
+                ("CString", "as_c_str"), ("Components", "as_path"), ("__PathIter", "as_path"), ("Component", "as_os_str")]
+            {
+                if need.contains(ty) && need.insert(method) {
+                    changed = true;
+                }
+            }
+        }
+        for (tr, method) in [("AsRawFd", "as_raw_fd"), ("FromRawFd", "from_raw_fd"), ("IntoRawFd", "into_raw_fd"), ("AsFd", "as_fd"), ("ToSocketAddrs", "to_socket_addrs")] {
+            if !need.contains(method) && (need.contains(tr) || sc.has(tr) && sc.any(tr, &|src| names_word(src, tr))) {
+                need.insert(method);
+                changed = true;
+            }
         }
         if !need.contains("__enumerate_back") && need.contains("Enumerate") && enumerate_back {
             changed = true;

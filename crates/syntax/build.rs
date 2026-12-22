@@ -366,6 +366,13 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "NonZero", "i128"] => Some("NonZeroI128"),
         ["impl", "NonZero", "isize"] => Some("NonZeroIsize"),
         ["impl", "Write" | "Debug", "for", "Sink"] => Some("Sink"),
+        // (std's AsRef of the iterators over a slice and a Vec, a String's Drain, the C strings and a path's
+        // components: only for a program that names AsRef, not for every one that calls `as_ref()` on something else)
+        w @ ["impl", ..]
+            if w.iter().position(|x| *x == "for").is_some_and(|f| {
+                w[..f].contains(&"AsRef")
+                    && w.get(f + 1).is_some_and(|t| matches!(*t, "Iter" | "IterMut" | "IntoIter" | "__VecDrain" | "StrDrain" | "CStr" | "CString" | "Component" | "Components" | "__PathIter"))
+            }) => Some("__std_asref"),
         ["impl", t, "for", ..] if matches!(*t, "Read" | "BufRead" | "Seek" | "Write" | "__FWr") => Some(*t),
         ["unsafe", "impl", "GlobalAlloc", "for", "System"] | ["impl", "GlobalAlloc", "for", "System"] => Some("System"),
         ["impl", param, bound, "Sized", tr, "for", "mut", target]
