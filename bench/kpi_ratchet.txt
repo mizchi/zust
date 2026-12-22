@@ -18,10 +18,10 @@ patterns check	215.231	0.5	fdee17ef
 patterns edit	216.49	0.5	37b36a18
 rw errors no-op	5.057	2	01f4c140
 rw errors edit-app	211.962	0.5	b9ae2f3e
-rw errors edit-type	256.08	0.5	74512045
+rw errors edit-type	254.657	0.5	382aba50
 rw derive no-op	7.274	2	01f4c140
 rw derive edit-app	6966.349	0.5	01f4c140
-rw derive edit-type	1893.345	0.5	c6882b5f
+rw derive edit-type	1878.42	0.5	382aba50
 rw async no-op	14.467	2	01f4c140
 rw async edit-app	3500.204	0.5	412c0696
 rw async edit-type	1869.313	0.5	a6928188
