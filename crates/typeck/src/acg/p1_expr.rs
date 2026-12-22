@@ -9373,7 +9373,7 @@ impl Cx<'_> {
         let first = generic_owner.then(|| cargs.first().and_then(|a| self.peek(a))).flatten();
         let scope = self.traits_in_scope();
         let mut candidates = self.prog.blanket_bounds.keys().filter_map(|trait_name| {
-            if self.prog.trait_ngen.get(trait_name) != Some(&1) || scope.is_some_and(|scope| !scope.contains(trait_name)) {
+            if self.prog.trait_ngen.get(trait_name) != Some(&1) || scope.is_some_and(|scope| !Self::scope_shows(scope, trait_name)) {
                 return None;
             }
             let decl = self.prog.traits.get(trait_name)?.iter().copied().find(|&id| {
@@ -9746,6 +9746,36 @@ impl Cx<'_> {
             && !self.names_type_param(&p.segs[0].name)
         {
             self.ufcs_self_bound(&p.segs[0].name, &p.segs[1].name, first, expected)?;
+        }
+        // (`FileExt::read_exact_at(self, ..)` of a std trait whose method the type also has from another trait, jiff's
+        // `impl Read for File` with its own `read_exact_at`: the named trait's, as `<File as FileExt>::read_exact_at` is)
+        if let (Expr::Path(None, p), Some(first)) = (strip_paren(func), cargs.first())
+            && !p.global && p.segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty())
+            && !self.prog.user_traits.contains(&p.segs[0].name)
+            && !self.names_type_param(&p.segs[0].name)
+            && let Some(decl) = self.prog.traits.get(&p.segs[0].name).and_then(|ds| {
+                ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(p.segs[1].name.as_str()))
+            })
+            && let Some(arg) = self.peek(first)
+        {
+            let (tr, m) = (&p.segs[0].name, &p.segs[1].name);
+            let self_ty = match (self.prog.sigs[decl as usize].params.first(), arg) {
+                (Some(Ty::Ref(..)), Ty::Ref(_, inner)) => *inner,
+                _ => arg,
+            };
+            let key = format!("{}::{m}", self.ty_key(self_ty));
+            if !self.prog.has_param(self_ty)
+                && (self.prog.index.contains_key(&key) || self.prog.overloads.contains_key(&key))
+                && self.trait_candidate(&key, tr).is_none()
+                && self.trait_default(tr, m, self_ty).is_some()
+                && let Ok(Expr::Path(q, np)) = crate::parse::parse_expr(&format!("<{} as {tr}>::{m}", self.prog.tn(self_ty)))
+            {
+                let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(q, np)), cargs.clone()));
+                if let Some(t) = self.lets.get(&(c as *const Expr as usize)).copied() {
+                    self.lets.insert(ne as *const Expr as usize, t);
+                }
+                return self.call(ne, expected);
+            }
         }
         // (`T::clone(x)`, `<T>::clone(x)`, `Self::U::clone(x)`, `<Self::U>::clone(x)`: the method one of the type's
         // bounds of a std trait declares, called as `<T as Clone>::clone(x)` is)

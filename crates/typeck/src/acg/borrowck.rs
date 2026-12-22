@@ -6189,6 +6189,11 @@ impl Cx<'_> {
                 let Some((p, Some(pt))) = self.bk_rooted_at(place, n) else { return false };
                 if !owned(&p) { return false; }
                 if let Some(m) = method {
+                    // (std's by-value methods of a `Box<str>` / `Box<[T]>`: `|| old.into_boxed_bytes()` is `FnOnce`)
+                    if matches!(pt, Ty::Box(Ty::Str | Ty::Slice(_))) {
+                        if !prog.method_takes_self(pt, m, self.edition()) { return false; }
+                        return pat.map_or_else(|| !self.bk.ty_info.get(&pt).map_or_else(|| is_copy(prog, pt, 0), |i| i.0), |pat| pat_moves(prog, pat, pt, 0));
+                    }
                     let Ty::Struct(sid) = pt else { return false };
                     let by_value = |id: u32| {
                         let sig = &prog.sigs[id as usize];

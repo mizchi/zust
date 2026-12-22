@@ -4258,7 +4258,7 @@ impl Session {
         // (and the dependencies' part, each crate a `pub mod` of its name: their generic bodies are compiled here too,
         // ppmd-rust's `self.mem.stamp(n)` of its ppmd7's and ppmd8's private `trait Records` in zip's program)
         if let Some(dep) = dep_part_of() {
-            let mut deps = lexer::trait_scopes_for_crate(&src0[dep.at..], true, None, None);
+            let mut deps = lexer::trait_scopes_for_deps(&src0[dep.at..]);
             if !deps.is_empty() {
                 for (lo, hi, _) in &mut deps {
                     *lo += dep.lines;

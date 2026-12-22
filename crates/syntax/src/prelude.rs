@@ -1153,7 +1153,7 @@ const SHADOWABLE: &[&str] = &[
     "SocketAddr", "AddrParseError", "RwLock", "SystemTime", "SystemTimeError", "Bound", "Arguments", "Thread", "ThreadId",
     "Once", "OnceState", "Layout", "LayoutError", "System", "GlobalAlloc", "Condvar", "WaitTimeoutResult", "RandomState", "ControlFlow", "Repeat",
     "File", "OpenOptions", "Metadata", "FileType", "FileTimes", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "OwnedFd", "BorrowedFd", "AsFd", "TcpStream", "TcpListener", "UdpSocket", "Shutdown", "ToSocketAddrs", "Incoming", "UnixStream", "UnixListener", "UnixDatagram", "SocketAddrExt", "CommandExt", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
-    "DirBuilder", "DirBuilderExt", "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory",
+    "DirBuilder", "DirBuilderExt", "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FileExt", "FpCategory",
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
     "LockResult", "TryLockResult", "TryLockError", "ErrorKind", "Alignment", "Backtrace", "BacktraceStatus", "Location", "ParseBoolError", "ParseCharError",
@@ -5825,6 +5825,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             let before = need.len();
             need.extend(["__err_mark", "description", "source", "__err_type_id"]);
             changed |= need.len() != before;
+        }
+        // (std::os::unix::fs::FileExt: its defaults, read_exact_at and write_all_at, call the impl's read_at and
+        // write_at, which a program calling `FileExt::read_exact_at(file, ..)` never names (jiff's tz database))
+        if need.contains("read_exact_at") && need.insert("read_at") {
+            changed = true;
+        }
+        if need.contains("write_all_at") && need.insert("write_at") {
+            changed = true;
         }
         if !need.contains("__enumerate_back") && need.contains("Enumerate") && enumerate_back {
             changed = true;

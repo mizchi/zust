@@ -743,6 +743,176 @@ fn main() {
     assert_eq!(actual, "65535 70003\n[254, 255, 0, 0, 112, 17, 1, 0]\n");
 }
 
+// (tracing-subscriber's program: sharded-slab's `C::validate()` of `impl<C: Config> CfgPrivate for C {}` in its
+// generic `Pool::new_with_config`, compiled in the dependent's program beside tracing-core's and tracing-log's
+// `trait Sealed`, two crates' traits of one name, which collide in no crate)
+#[test]
+fn blanket_trait_default_of_a_parameter_beside_same_named_traits_of_two_dependencies() {
+    let (actual, expected) = zustc_and_rustc(
+        "blanket_default_beside_two_crates_sealed",
+        &[
+            ("ws.txt", "lib core1 core1.rs edition=2021\nlib log1 log1.rs edition=2021\nlib slab slab.rs edition=2021\nbin app app.rs core1 log1 slab edition=2021\n"),
+            ("core1.rs", r#"
+mod private {
+    pub trait Sealed {}
+    impl Sealed for u8 {}
+}
+pub trait Field: private::Sealed {
+    fn get(&self) -> u8;
+}
+impl Field for u8 {
+    fn get(&self) -> u8 {
+        *self + 1
+    }
+}
+pub fn first<T: Field>(xs: &[T]) -> u8 {
+    xs[0].get()
+}
+"#),
+            ("log1.rs", r#"
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for u16 {}
+}
+pub trait Level: sealed::Sealed {
+    fn rank(&self) -> u16;
+}
+impl Level for u16 {
+    fn rank(&self) -> u16 {
+        *self * 2
+    }
+}
+pub fn top<T: Level>(xs: &[T]) -> u16 {
+    xs.iter().map(|x| x.rank()).max().unwrap_or(0)
+}
+"#),
+            ("slab.rs", r#"
+use std::marker::PhantomData;
+
+pub trait Config: Sized {
+    const PAGE: usize = 4;
+}
+
+pub(crate) trait CfgPrivate: Config {
+    const SIZE: usize = Self::PAGE * 2;
+    fn validate() {
+        assert!(Self::SIZE.is_power_of_two(), "invalid config");
+    }
+    fn size() -> usize {
+        Self::SIZE
+    }
+}
+
+impl<C: Config> CfgPrivate for C {}
+
+pub struct DefaultConfig;
+impl Config for DefaultConfig {}
+
+pub struct Pool<C> {
+    pub size: usize,
+    _cfg: PhantomData<C>,
+}
+
+pub fn new_with_config<C: Config>() -> Pool<C> {
+    C::validate();
+    Pool { size: C::size(), _cfg: PhantomData }
+}
+"#),
+            ("app.rs", r#"
+struct Big;
+impl slab::Config for Big {
+    const PAGE: usize = 16;
+}
+fn main() {
+    let p = slab::new_with_config::<Big>();
+    let q = slab::new_with_config::<slab::DefaultConfig>();
+    println!("{} {} {} {}", p.size, q.size, core1::first(&[3u8, 4]), log1::top(&[5u16, 9, 2]));
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "32 8 4 18\n");
+}
+
+// (js-sys's program: wasm-bindgen's `T::Abi::join(..)` of `impl<T: WasmPrimitive> WasmAbi for T` in its convert::slices,
+// compiled in the dependent's program, where a crate's own two `Sealed` (futures-core's) give the part scopes of the
+// traits whose names collide: WasmAbi's collides with none, so no scope hides it)
+#[test]
+fn crate_paths_and_a_blanket_assoc_fn_on_a_primitive_in_a_dependency_part() {
+    let (actual, expected) = zustc_and_rustc(
+        "crate_path_blanket_assoc_fn_dep",
+        &[
+            ("ws.txt", "lib wb wb.rs edition=2021\nbin app app.rs wb edition=2021\n"),
+            ("wb.rs", r#"
+pub mod sealed_a {
+    pub trait Sealed {
+        fn tag(&self) -> u8 {
+            1
+        }
+    }
+    impl Sealed for u32 {}
+}
+
+pub mod sealed_b {
+    pub trait Sealed {
+        fn tag(&self) -> u8 {
+            2
+        }
+    }
+    impl Sealed for u32 {}
+}
+
+pub mod convert {
+    mod traits {
+        pub trait Prim: Copy {}
+        impl Prim for u32 {}
+        pub trait WasmAbi {
+            fn join(p: u32) -> Self;
+        }
+        impl<T: Prim + From<u32>> WasmAbi for T {
+            fn join(p: u32) -> Self {
+                T::from(p + 1)
+            }
+        }
+        pub trait FromWasmAbi {
+            type Abi: WasmAbi;
+            fn from_abi(a: Self::Abi) -> Self;
+        }
+    }
+    pub use self::traits::*;
+
+    pub mod slices {
+        use crate::convert::{FromWasmAbi, WasmAbi};
+
+        pub fn decode<T: FromWasmAbi>(ps: &[u32]) -> Vec<T> {
+            ps.iter().map(|&p| T::from_abi(T::Abi::join(p))).collect()
+        }
+    }
+}
+"#),
+            ("app.rs", r#"
+use wb::convert::FromWasmAbi;
+
+struct W(u32);
+impl FromWasmAbi for W {
+    type Abi = u32;
+    fn from_abi(a: u32) -> W {
+        W(a * 10)
+    }
+}
+
+fn main() {
+    let v: Vec<W> = wb::convert::slices::decode(&[1, 2]);
+    println!("{:?}", v.iter().map(|w| w.0).collect::<Vec<_>>());
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "[20, 30]\n");
+}
+
 // (clap's `impl From<OsStr> for std::ffi::OsString` beside the prelude's `String::from(&str)`, OsString being String
 // here: the overload group's numbering is a crate's, so `String::from` is the prelude's in `first` and the library's
 // impl in `names`. `__CowStr::into_owned` compiled in `first` and read from the cache by `names` and `app` called the

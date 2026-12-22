@@ -10831,23 +10831,25 @@ impl Program {
         }
         let pb: &[String] = gens.get(param).map(|g| g.1.as_slice()).unwrap_or(&[]);
         let has = |tr: &str| pb.iter().any(|b| self.ref_bound_implies(b, tr));
-        let mut candidates = all.iter().filter(|c| !c.blanket && named.map_or_else(|| self.ref_trait_in_scope(&c.tr), |t| t == c.tr));
-        let first = candidates.next()?;
-        if candidates.clone().any(|c| c.tr != first.tr) {
-            return None;
-        }
-        // A by-value method on `&T` or `&mut T` is a candidate before dereferencing to `T`.
-        if !(first.recv == 0 && matches!(rt, Ty::Ref(..))) && has(&first.tr) {
-            return None;
-        }
         let meets = |c: &RefImplFn| {
             c.bounds.iter().all(|b| {
                 let b = b.trim();
                 b.starts_with('?') || b == "Sized" || has(b.split('<').next().unwrap_or(b).trim())
             })
         };
-        let cs: Vec<&RefImplFn> = std::iter::once(first).chain(candidates).filter(|c| meets(c)).collect();
-        let kind = cs.first()?.recv;
+        // (the impls whose bounds the parameter's meet: of `b: &mut B` with `B: Buf + ?Sized`, bytes'
+        // `impl<T: Buf + ?Sized> Buf for &mut T`, not std's `impl<R: Read + ?Sized> Read for &mut R` beside it (bytes'
+        // `self.take(len)` in its defaults); two traits' impls that it meets are left to the lookup)
+        let cs: Vec<&RefImplFn> = all.iter().filter(|c| !c.blanket && named.map_or_else(|| self.ref_trait_in_scope(&c.tr), |t| t == c.tr) && meets(c)).collect();
+        let first = cs.first()?;
+        if cs.iter().any(|c| c.tr != first.tr) {
+            return None;
+        }
+        // A by-value method on `&T` or `&mut T` is a candidate before dereferencing to `T`.
+        if !(first.recv == 0 && matches!(rt, Ty::Ref(..))) && has(&first.tr) {
+            return None;
+        }
+        let kind = first.recv;
         // (the steps &^k P, .., &P: a `self` method takes Self = the step; a `&self` / `&mut self` one the step's
         // referent where that is a reference to P or more (by value), else the step (by the autoref))
         let (mut cur, mut s) = (rt, 0usize);
@@ -10885,6 +10887,20 @@ impl Program {
         };
         let named = |tr: &str| named.map_or_else(|| self.ref_trait_in_scope(tr), |t| t == tr);
         let cs: Vec<&RefImplFn> = all.iter().filter(|c| (c.blanket || bound(&c.tr)) && named(&c.tr)).collect();
+        // (of a type of its own, the impls whose bounds what the references reach meets: of a `&mut Vec<u8>`, bytes'
+        // `impl<T: Buf + ?Sized> Buf for &mut T`, not std's `impl<R: Read + ?Sized> Read for &mut R` beside it (h2's
+        // `v.payload_mut().take(n)` and bytes' own `self.take(len)`, since Read's `take` is the prelude's))
+        let cs: Vec<&RefImplFn> = match cs.first() {
+            Some(first) if param.is_none() && cs.iter().any(|c| c.tr != first.tr) => {
+                let mut base = rt;
+                while let Ty::Ref(_, inner) = base {
+                    base = *inner;
+                }
+                let met: Vec<&RefImplFn> = cs.iter().copied().filter(|c| c.blanket || self.ref_bounds_hold(base, &c.bounds, 0)).collect();
+                if met.is_empty() { cs } else { met }
+            }
+            _ => cs,
+        };
         // (one trait's: two traits' impls for references with the method are left to the lookup)
         let first = cs.first()?;
         if cs.iter().any(|c| c.tr != first.tr) {
@@ -11943,7 +11959,10 @@ impl Program {
             }) else {
                 continue;
             };
-            if !self.implements(t, tr) {
+            // (by an impl for Box, not a blanket impl for every type, which prim_blanket_method weighs and whose bounds
+            // of std's traits implements takes to hold: futures' `impl<T: Future + ?Sized> FutureExt for T` is not a
+            // `Box<dyn Iterator<Item = SocketAddr> + Send>`'s, whose `map` is Iterator's (hyper-util's call_async))
+            if !self.implements_concrete(t, tr) {
                 continue;
             }
             if found.is_some_and(|f| f != d) {
@@ -19340,6 +19359,17 @@ impl Program {
         // value is copied out of it, and the box stays where it is)
         if matches!(t, Ty::Box(i) if self.implements(*i, "Copy")) {
             return false;
+        }
+        // (std's methods of a `Box<str>` / `Box<[T]>` that take the box: `|| old.into_boxed_bytes()` holds `old` by
+        // value (zip's `get_or_insert_with(|| file_comment.into_boxed_bytes())`))
+        if let Ty::Box(i) = t
+            && match *i {
+                Ty::Str => matches!(name, "into_string" | "into_boxed_bytes"),
+                Ty::Slice(_) => name == "into_vec",
+                _ => false,
+            }
+        {
+            return true;
         }
         let t = if let Ty::Box(i) = t { *i } else { t };
         let Ty::Struct(sid) = t else { return false };

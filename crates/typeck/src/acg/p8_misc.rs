@@ -213,6 +213,40 @@ impl Cx<'_> {
 }
 
 /// The (leading elements, `..` (and `x @ ..`), trailing elements) of a slice pattern
+/// Whether e calls an inherent fn without `self` that has impls for several instances of its type (std's
+/// `NonZero::new` of each `NonZero<T>`): which impl it is, its literal arguments and where the result goes tell, as
+/// only inference sees (zip's `const DEFAULT: Self = DateTime { datepart: NonZero::new(0b..).unwrap(), .. }` for a
+/// `NonZero<u16>` field)
+fn calls_instance_overload(prog: &crate::program::Program, e: &Expr, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let go = |x: &Expr| calls_instance_overload(prog, x, depth + 1);
+    match e {
+        Expr::Call(f, args) => {
+            let overloaded = match &**f {
+                Expr::Path(None, p) if let [.., owner, name] = p.segs.as_slice() && !args.is_empty() => {
+                    prog.overloads.get(&format!("{}::{}", owner.name, name.name)).is_some_and(|group| {
+                        let mut selfs = group.iter().filter_map(|&c| {
+                            let s = &prog.sigs[c as usize];
+                            (!s.has_self && s.impl_trait.is_none()).then_some(s.self_ty).flatten()
+                        });
+                        selfs.next().is_some_and(|first| selfs.any(|t| t != first))
+                    })
+                }
+                _ => false,
+            };
+            overloaded || go(f) || args.iter().any(go)
+        }
+        Expr::MethodCall(r, _, _, args, _) => go(r) || args.iter().any(go),
+        Expr::Struct(_, fields, base) => fields.iter().any(|(_, x)| go(x)) || base.as_deref().is_some_and(go),
+        Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().any(go),
+        Expr::Paren(x) | Expr::Ref(_, x) | Expr::Unary(_, x, _) | Expr::Cast(x, _) | Expr::Field(x, _, _) | Expr::Try(x) => go(x),
+        Expr::Binary(_, a, b, _) | Expr::Index(a, b, _) | Expr::Repeat(a, b) => go(a) || go(b),
+        _ => false,
+    }
+}
+
 pub(crate) fn slice_parts(sp: &Pat) -> (Vec<&Pat>, Option<&Pat>, Vec<&Pat>) {
     let mut pre = vec![];
     let mut post = vec![];
@@ -988,13 +1022,25 @@ impl Cx<'_> {
             return Ok(None);
         }
         // For `X::default()`, if X has its own default (a hand-written impl Default for X / its own fn), call it
+        // (but not an impl for another instance of X: in bstr's `impl Default for Box<BStr>`, `Box::default()` where a
+        // `Box<[u8]>` is expected is std's)
+        let written = expected.or_else(|| self.lets.get(&(c as *const Expr as usize)).copied());
+        let other_instance = |prog: &crate::program::Program, id: u32| {
+            prog.sigs[id as usize].self_ty.is_some_and(|own| {
+                !prog.has_param(own) && written.is_some_and(|w| w != own && !prog.has_param(w) && !has_hole(prog, w) && match (w, own) {
+                    (Ty::Box(_), Ty::Box(_)) => true,
+                    (Ty::Struct(a), Ty::Struct(b)) => prog.base_of(a) == prog.base_of(b),
+                    _ => false,
+                } && prog.implements(w, "Default"))
+            })
+        };
         if qself.is_none() && path.segs.len() == 2 && path.segs[0].name != "Default" {
             if let Some(id) = self.prog.fn_by_p(&PPath::of(path), self.self_sid) {
-                if self.prog.sigs[id as usize].has_body {
+                if self.prog.sigs[id as usize].has_body && !other_instance(self.prog, id) {
                     return Ok(None);
                 }
             }
-            if self.callee(func).is_some_and(|(id, _)| self.prog.sigs[id as usize].has_body) {
+            if self.callee(func).is_some_and(|(id, _)| self.prog.sigs[id as usize].has_body && !other_instance(self.prog, id)) {
                 return Ok(None);
             }
         }
@@ -1377,7 +1423,8 @@ impl Cx<'_> {
         let ce = crate::parse::parse_expr(&src).or_else(|er| err(SP, er))?;
         // A literal binding in an initializer can take its type from a later use, such as an array index.
         // A match arm can also carry the constant's declared type back into the scrutinee.
-        let infer_locals = crate::program::names_word(&src, "let") || matches!(ce, Expr::Match(..));
+        let infer_locals = crate::program::names_word(&src, "let") || matches!(ce, Expr::Match(..))
+            || calls_instance_overload(prog, &ce, 0);
         let ce = match ce {
             Expr::Block(..) => ce,
             ce if infer_locals => Expr::Block(None, false, PBlock {

@@ -12293,6 +12293,7 @@ pub trait __PathExt {
     fn read_dir(&self) -> Result<ReadDir, IoError>;
     fn canonicalize(&self) -> Result<PathBuf, IoError>;
     fn metadata(&self) -> Result<Metadata, IoError>;
+    fn symlink_metadata(&self) -> Result<Metadata, IoError>;
     fn as_encoded_bytes(&self) -> &[u8];
 }
 
@@ -12414,6 +12415,10 @@ impl __PathExt for str {
     }
     fn metadata(&self) -> Result<Metadata, IoError> {
         __core_metadata(self)
+    }
+    // (`path.symlink_metadata()`: `fs::symlink_metadata(path)`, the link's own (zip's stream.rs))
+    fn symlink_metadata(&self) -> Result<Metadata, IoError> {
+        __core_symlink_metadata(self)
     }
 }
 
@@ -31831,6 +31836,69 @@ impl OpenOptionsExt for OpenOptions {
     fn custom_flags(&mut self, flags: i32) -> &mut OpenOptions {
         self.__o_flags = flags;
         self
+    }
+}
+
+// (std::os::unix::fs::FileExt: pread(2) / pwrite(2) at an offset, the file's own position left as it is, retried when a
+// signal interrupts them; read_exact_at's end of the file is std's UnexpectedEof, write_all_at's no progress WriteZero)
+unsafe extern "C" {
+    #[link_name = "pread"]
+    fn __exr_pread(fd: i32, buf: *mut u8, n: usize, offset: i64) -> isize;
+}
+unsafe extern "C" {
+    #[link_name = "pwrite"]
+    fn __exr_pwrite(fd: i32, buf: *const u8, n: usize, offset: i64) -> isize;
+}
+pub trait FileExt {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize, IoError>;
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<usize, IoError>;
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<(), IoError> {
+        let mut at = 0;
+        while at < buf.len() {
+            let n = self.read_at(&mut buf[at..], offset + at as u64)?;
+            if n == 0 {
+                return Err(IoError { code: -3, os: false, cx: 0 });
+            }
+            at += n;
+        }
+        Ok(())
+    }
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> Result<(), IoError> {
+        let mut at = 0;
+        while at < buf.len() {
+            let n = self.write_at(&buf[at..], offset + at as u64)?;
+            if n == 0 {
+                return Err(IoError { code: -4, os: false, cx: 0 });
+            }
+            at += n;
+        }
+        Ok(())
+    }
+}
+impl FileExt for File {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize, IoError> {
+        loop {
+            let n = unsafe { __exr_pread(self.__f_fd, buf.as_mut_ptr(), buf.len(), offset as i64) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let e = IoError::last_os_error();
+            if e.code != 4 {
+                return Err(e);
+            }
+        }
+    }
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<usize, IoError> {
+        loop {
+            let n = unsafe { __exr_pwrite(self.__f_fd, buf.as_ptr(), buf.len(), offset as i64) };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let e = IoError::last_os_error();
+            if e.code != 4 {
+                return Err(e);
+            }
+        }
     }
 }
 

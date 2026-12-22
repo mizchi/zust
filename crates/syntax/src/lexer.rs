@@ -6880,38 +6880,87 @@ pub fn trait_scopes_in(src: &str, has_mod: bool, src_toks: Option<&[(u8, usize, 
 }
 
 pub fn trait_scopes_for_crate(src: &str, has_mod: bool, src_toks: Option<&[(u8, usize, usize)]>, root_module: Option<&str>) -> Vec<(u32, u32, Vec<String>)> {
-    if !has_mod || !src.contains("trait") {
+    if !has_mod || !trait_names_may_collide(src) {
         return vec![];
-    }
-    // (a quick look first: the names after the word `trait` and any whitespace, newlines too, by text; no name twice,
-    // nothing to do. Most programs stop here, without tokenizing. A comment after `trait` leaves it to the tokens)
-    {
-        let b = src.as_bytes();
-        let mut names: Vec<&str> = vec![];
-        let mut unsure = false;
-        for (i, _) in src.match_indices("trait") {
-            let before_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
-            let after = &src[i + 5..];
-            if !before_ok || !after.starts_with(|c: char| c.is_whitespace() || c == '/') {
-                continue;
-            }
-            let r = after.trim_start();
-            if r.starts_with('/') {
-                unsure = true;
-                break;
-            }
-            let n = &r[..r.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(r.len())];
-            if !n.is_empty() {
-                names.push(n);
-            }
-        }
-        names.sort_unstable();
-        if !unsure && !names.windows(2).any(|w| w[0] == w[1]) {
-            return vec![];
-        }
     }
     resolve_trait_scopes::<false>(src, src_toks, root_module, &[], &[]).into_iter()
         .map(|(start, end, traits)| (start.0, end.0, traits)).collect()
+}
+
+/// A quick look before trait_scopes_for_crate tokenizes: the names after the word `trait` and any whitespace, newlines
+/// too, by text. No name twice, nothing to do; most programs stop here. A comment after `trait` leaves it to the tokens
+fn trait_names_may_collide(src: &str) -> bool {
+    if !src.contains("trait") {
+        return false;
+    }
+    let b = src.as_bytes();
+    let mut names: Vec<&str> = vec![];
+    for (i, _) in src.match_indices("trait") {
+        let before_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+        let after = &src[i + 5..];
+        if !before_ok || !after.starts_with(|c: char| c.is_whitespace() || c == '/') {
+            continue;
+        }
+        let r = after.trim_start();
+        if r.starts_with('/') {
+            return true;
+        }
+        let n = &r[..r.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(r.len())];
+        if !n.is_empty() {
+            names.push(n);
+        }
+    }
+    names.sort_unstable();
+    names.windows(2).any(|w| w[0] == w[1])
+}
+
+/// trait_scopes_for_crate of a program's dependency part, its crates each a `pub mod <name> { .. }`, one crate at a
+/// time: a crate's `crate::` paths are its module's (wasm-bindgen's `use crate::convert::WasmAbi` in its
+/// convert::slices), and only traits of one name in one crate collide (futures-core's two `Sealed`, ppmd-rust's
+/// ppmd7 and ppmd8 `Records`), as in a crate's own program; a crate with none has no scopes. The lines are the part's
+/// (the whole part's where it is not a sequence of such modules)
+pub fn trait_scopes_for_deps(src: &str) -> Vec<(u32, u32, Vec<String>)> {
+    if !trait_names_may_collide(src) {
+        return vec![];
+    }
+    let b = src.as_bytes();
+    let toks = tokenize(b);
+    let word = |k: usize, w: &[u8]| k < toks.len() && toks[k].0 == 0 && &b[toks[k].1..toks[k].2] == w;
+    let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && b[toks[k].1] == c;
+    let mut out = vec![];
+    let (mut k, mut at, mut line) = (0usize, 0usize, 0u32);
+    while k < toks.len() {
+        if !(word(k, b"pub") && word(k + 1, b"mod") && k + 2 < toks.len() && toks[k + 2].0 == 0 && sym(k + 3, b'{')) {
+            return trait_scopes_for_crate(src, true, Some(&toks), None);
+        }
+        // (the module's closing `}`)
+        let (mut depth, mut end) = (0i32, k + 3);
+        loop {
+            if sym(end, b'{') {
+                depth += 1;
+            } else if sym(end, b'}') {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            end += 1;
+            if end >= toks.len() {
+                return trait_scopes_for_crate(src, true, Some(&toks), None);
+            }
+        }
+        let (lo, hi) = (toks[k].1, toks[end].2);
+        line += count_newlines(&b[at..lo]) as u32;
+        at = lo;
+        let name = std::str::from_utf8(&b[toks[k + 2].1..toks[k + 2].2]).unwrap_or("");
+        let text = &src[lo..hi];
+        let last = 1 + count_newlines(text.as_bytes()) as u32;
+        for (start, stop, traits) in trait_scopes_for_crate(text, true, None, Some(name)) {
+            out.push((start + line, stop.min(last) + line, traits));
+        }
+        k = end + 1;
+    }
+    out
 }
 
 /// A lexical source range and the selected traits in scope there.

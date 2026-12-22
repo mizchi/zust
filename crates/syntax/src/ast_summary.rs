@@ -6013,8 +6013,12 @@ fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> 
     let owned_object = g.params.is_empty() && crate::regions::dyn_default_owned(t, 0);
     // The reference in a higher-ranked subject gets its lifetime from the alias body.
     let reference_alias = matches!(t, PTy::Ref(..)) && g.params.iter().all(|p| matches!(p, GParam::Lifetime(_)));
+    // (and of a struct or enum whose lifetimes it fixes to 'static, without parameters: `Simple` in a signature is
+    // `Opts<'static, ()>`, not of an elided region (zip's `type SimpleFileOptions = FileOptions<'static, 'static, ()>`
+    // returned by `fn options(&self)`))
+    let static_adt = g.params.is_empty() && matches!(t, PTy::Path(..)) && !named.is_empty() && named.iter().all(|l| l == "'static");
     if (g.params.is_empty() && crate::regions::has_fn_ptr(t, 0)) || (lt_only && crate::regions::has_dyn_or_fn_ptr(t, 0))
-        || owned_object || reference_alias
+        || owned_object || reference_alias || static_adt
     {
         let mut s = crate::regions::Slots::new(g, None, &[]);
         let mut codes = vec![];

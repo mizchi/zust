@@ -339,9 +339,13 @@ pub(crate) fn debug_clo() -> bool {
 }
 
 pub fn err<T>(_: Sp, msg: impl std::fmt::Display) -> R<T> {
-    // (ACG_PANIC_ERR=1: エラーの場所をバックトレースで調べる)
+    // (ACG_PANIC_ERR=1: エラーの場所をバックトレースで調べる。ACG_PANIC_ERR=<text>: その文字列を含むエラーだけ)
     if panic_err() {
-        panic!("{msg}");
+        let msg = msg.to_string();
+        if std::env::var("ACG_PANIC_ERR").is_ok_and(|only| only == "1" || msg.contains(only.as_str())) {
+            panic!("{msg}");
+        }
+        return Err(msg);
     }
     Err(msg.to_string())
 }

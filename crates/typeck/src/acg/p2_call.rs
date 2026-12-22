@@ -5385,7 +5385,7 @@ impl Cx<'_> {
                     let signature = &self.prog.sigs[id as usize];
                     let implemented = signature.impl_trait.as_deref().map(|name| name.split('<').next().unwrap_or(name));
                     let in_scope = forced.map_or_else(
-                        || implemented.is_none_or(|tr| owner_trait == Some(tr) || visible.is_none_or(|traits| traits.iter().any(|name| name == tr))),
+                        || implemented.is_none_or(|tr| owner_trait == Some(tr) || visible.is_none_or(|traits| Self::scope_shows(traits, tr))),
                         |name| implemented == Some(name.as_str()),
                     );
                     signature.has_self && self.self_fits(id, boxed) && self.prog.impl_bounds_hold(id, boxed)
@@ -13180,6 +13180,16 @@ impl Cx<'_> {
         self.prog.traits_at_item(ii)
     }
 
+    /// Whether the trait tr is visible where traits_in_scope gave scope: the scopes list only traits whose names collide,
+    /// so one of them that scope lists, or one that no listed trait shares a name with (wasm-bindgen's `T::Abi::join`
+    /// of its `impl<T: WasmPrimitive> WasmAbi for T`, beside futures-core's two `Sealed` in js-sys's program)
+    pub(crate) fn scope_shows(scope: &[String], tr: &str) -> bool {
+        scope.iter().any(|name| name == tr) || {
+            let short = tr.rsplit("__").next();
+            !scope.iter().any(|name| name.rsplit("__").next() == short)
+        }
+    }
+
     fn mixed_safety(&self, id: u32) -> bool {
         let name = &self.prog.names[id as usize];
         self.prog.overloads.get(name.split('#').next().unwrap_or(name)).is_some_and(|group| {
@@ -17752,7 +17762,7 @@ impl Cx<'_> {
         let mut candidates = traits().filter(|&(id, owner)| {
             let signature = &prog.sigs[id as usize];
             matches!(signature.params.first(), Some(Ty::Ref(m, Ty::Param(0))) if *m == mutable)
-                && self.traits_in_scope().is_none_or(|scope| scope.iter().any(|name| name == owner))
+                && self.traits_in_scope().is_none_or(|scope| Self::scope_shows(scope, owner))
                 && prog.associated_trait_in_scope(owner)
                 && prog.blanket_bounds.contains_key(owner)
                 && prog.tdb.select_rigid(prog, rigid, owner, &[]).is_some_and(|(clause, _)| matches!(clause.self_ty, Some(Ty::Param(_))))
@@ -18858,7 +18868,7 @@ impl Cx<'_> {
             // Resolve its trait arguments from the call, as for an explicit qualified path.
             let scope = self.traits_in_scope();
             let mut candidates = self.prog.blanket_bounds.iter().filter_map(|(trait_name, bounds)| {
-                if !self.prog.tdb.user.contains(trait_name) || scope.is_some_and(|scope| !scope.contains(trait_name)) {
+                if !self.prog.tdb.user.contains(trait_name) || scope.is_some_and(|scope| !Self::scope_shows(scope, trait_name)) {
                     return None;
                 }
                 let matches = self.prog.traits.get(trait_name)?.iter().any(|&id| {
