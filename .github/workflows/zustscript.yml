@@ -2,8 +2,11 @@ name: zustscript
 
 # The zustscript prototype (crates/zustscript): a standalone crate, outside zust's workspace, so that it does not
 # get in the way of zust's own CI and KPIs. It runs only when the prototype (or this file) changes, and uses zustc as
-# an external command (built here from the checkout).
+# an external command (built here from the checkout). Once a day it runs on main as well: a change to zustc's wasm
+# output or command line can break zsc without touching the prototype, and does not start this workflow by itself.
 on:
+  schedule:
+    - cron: "11 18 * * *"
   push:
     branches: [main]
     paths:
