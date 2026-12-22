@@ -6,6 +6,35 @@ use crate::parse::{Expr, Path};
 use crate::program::{It, Program, R, strip_parens};
 use crate::types::{Ty, TySyn};
 
+/// The value of std::f64::consts's constant of that name (std::f32::consts's, rounded)
+pub fn float_consts_const(name: &str) -> Option<f64> {
+    match name {
+        "PI" => Some(std::f64::consts::PI),
+        "E" => Some(std::f64::consts::E),
+        "TAU" => Some(std::f64::consts::TAU),
+        "SQRT_2" => Some(std::f64::consts::SQRT_2),
+        "LN_2" => Some(std::f64::consts::LN_2),
+        "LN_10" => Some(std::f64::consts::LN_10),
+        "FRAC_PI_2" => Some(std::f64::consts::FRAC_PI_2),
+        "FRAC_PI_4" => Some(std::f64::consts::FRAC_PI_4),
+        "FRAC_1_SQRT_2" => Some(std::f64::consts::FRAC_1_SQRT_2),
+        "FRAC_PI_3" => Some(std::f64::consts::FRAC_PI_3),
+        "FRAC_PI_6" => Some(std::f64::consts::FRAC_PI_6),
+        "FRAC_PI_8" => Some(std::f64::consts::FRAC_PI_8),
+        "FRAC_1_PI" => Some(std::f64::consts::FRAC_1_PI),
+        "FRAC_2_PI" => Some(std::f64::consts::FRAC_2_PI),
+        "FRAC_2_SQRT_PI" => Some(std::f64::consts::FRAC_2_SQRT_PI),
+        "LOG2_E" => Some(std::f64::consts::LOG2_E),
+        "LOG10_E" => Some(std::f64::consts::LOG10_E),
+        "LOG2_10" => Some(std::f64::consts::LOG2_10),
+        "LOG10_2" => Some(std::f64::consts::LOG10_2),
+        // (std::f64::consts's newer two)
+        "EULER_GAMMA" => Some(0.577215664901532860606512090082402431_f64),
+        "GOLDEN_RATIO" => Some(1.618033988749894848204586834365638118_f64),
+        _ => None,
+    }
+}
+
 pub fn float_inherent_const(t: Ty, name: &str) -> Option<f64> {
     if !matches!(t, Ty::F32 | Ty::F64) {
         return None;
@@ -3274,6 +3303,15 @@ fn eval_float(prog: &Program, e: &Expr, depth: u32) -> R<f64> {
                 && let Some(value) = float_inherent_const(ty, &name.name)
             {
                 return Ok(value);
+            }
+            // (`std::f32::consts::E`, `core::f64::consts::PI`, `f64::consts::TAU`: std's constant, an f32's rounded)
+            let names: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
+            if let [.., module, "consts", name] = names.as_slice()
+                && matches!(*module, "f32" | "f64")
+                && matches!(&names[..names.len() - 3], [] | ["std" | "core"])
+                && let Some(value) = float_consts_const(name)
+            {
+                return Ok(if *module == "f32" { value as f32 as f64 } else { value });
             }
             let id = ident(p).ok_or("unsupported float constant")?;
             let ci = *prog.const_index.get(id).ok_or("unsupported float constant")?;

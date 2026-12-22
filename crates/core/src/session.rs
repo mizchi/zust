@@ -4273,6 +4273,16 @@ impl Session {
                     {
                         return missing;
                     }
+                    // (an impl of a std trait that is not in scope, `impl Error for str::Utf8Error` with no import of
+                    // Error, is not std's trait: rustc's E0405, not a conflict with std's impl (resolve/issue-102946))
+                    // (or one zustc's prelude does not have, `impl Hasher for P` with no import of it: at the name)
+                    if let Some((_, rest)) = e.split_once("conflicting implementations of trait `").or_else(|| e.split_once("cannot find trait `"))
+                        && let Some((tr, _)) = rest.split_once('`')
+                        && self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty()
+                        && let Some(error) = impl_of_std_trait_out_of_scope(&src, src0, &items[..user], &sums[..user], tr)
+                    {
+                        return error;
+                    }
                     if e == "no `main` function" && main_globs_are_ambiguous(src0, src0_toks.as_deref(), &externs, edition) {
                         AMBIGUOUS_MAIN.to_owned()
                     } else if e == "no `main` function" {
@@ -4402,9 +4412,21 @@ impl Session {
                 return Err(format!("{}:{}: the trait bound `{}: GlobalAlloc` is not satisfied (E0277)", pos.line, pos.col + 1, prog.tn(def.ty)));
             }
         }
+        // (one look at the program's own text for `dyn`, for E0038's check and, in a standalone file, every `dyn` for
+        // the check below)
+        let standalone = self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty();
+        let user_text = items[..user].last().map_or(&b""[..], |l| &src.as_bytes()[..l.end.min(src.len())]);
+        let dyn_at: Vec<usize> = if standalone {
+            let mut at = Vec::with_capacity(64);
+            at.extend(memchr::memmem::find_iter(user_text, b"dyn"));
+            at
+        } else {
+            memchr::memmem::find(user_text, b"dyn").into_iter().collect()
+        };
+        let has_dyn = !dyn_at.is_empty();
         // (E0405 / E0404 for trait bounds in a standalone file)
-        if self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty() {
-            if let Some(e) = unknown_trait_bound(&prog, &src, src0, &items, &sums, user, self.edition(), &externs) {
+        if standalone {
+            if let Some(e) = unknown_trait_bound(&prog, &src, src0, &items, &sums, user, self.edition(), &externs, &dyn_at) {
                 return Err(e);
             }
             if let Some(e) = unknown_item_type(&prog, &src, src0, &items, &sums, user) {
@@ -4416,8 +4438,6 @@ impl Session {
         if let Some(error) = receiver::check(&prog, &src, &items, user) {
             return Err(error);
         }
-        // (one look at the program's own text for `dyn`, for this and E0038's check)
-        let has_dyn = items[..user].last().is_some_and(|l| memchr::memmem::find(&src.as_bytes()[..l.end.min(src.len())], b"dyn").is_some());
         prog.has_dyn = has_dyn;
         if let Some(e) = has_dyn.then(|| first_dyn_unspecified_assoc(&src, src0, &items[..user]).or_else(|| dyncompat::async_fn_object(&src, src0, &items[..user]))).flatten() {
             return Err(e);
@@ -6280,10 +6300,23 @@ impl Session {
             let header = &sums[later];
             let (Some(tr), Some(subject)) = (&header.impl_trait, &header.impl_self) else { continue };
             if !read_all(earlier) || !read_all(later) || !prog.tdb.projected_impls_are_disjoint(&prog, tr, earlier, later) {
+                // (as below: an impl of a std trait that is not in scope)
+                if self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty()
+                    && let Some(e) = unknown_trait_bound(&prog, &src, src0, &items, &sums, user, self.edition(), &externs, &[])
+                {
+                    return Err(e);
+                }
                 return Err(format!("{}:1: conflicting implementations of trait `{tr}` for `{subject}` (E0119)", items[later].line));
             }
         }
         if let Some((later, _, tr, g)) = prog.tdb.conflict(&prog, &read_all, &|a, b| sums.get(a).zip(sums.get(b)).is_some_and(|(x, y)| crate::types::fn_quals_differ(x, y) || crate::types::written_args_differ(x, y, &sums))) {
+            // (an impl of a std trait that is not in scope, `impl Error for str::Utf8Error` with no import of Error, is
+            // not std's trait: rustc's E0405 (resolve/issue-102946))
+            if self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty()
+                && let Some(e) = unknown_trait_bound(&prog, &src, src0, &items, &sums, user, self.edition(), &externs, &[])
+            {
+                return Err(e);
+            }
             let line = items.get(later).map_or(1, |it| it.line);
             // (a self type written as a std type the prelude makes an alias of another: as written, `OsString`)
             let written = prog.tdb.clauses.get(&tr).and_then(|cs| cs.iter().find(|c| c.item == later && c.self_ty == g)).and_then(|c| c.alias.as_ref()?.first());
@@ -20926,6 +20959,18 @@ fn unstable_std_use(src: &str, text: &str, rest: &str, line: usize) -> Option<St
         {
             missing.get_or_insert_with(|| (col(at), format!("std::{module}")));
         }
+        // (the module std::f64 / std::f32 has its integer and float constants and `consts`: `use std::f64::PI;` is not
+        // std::f64::consts's PI)
+        if let Some(name) = std.strip_prefix("std::f64::").or_else(|| std.strip_prefix("std::f32::")) {
+            let name = name.strip_prefix("__p_").unwrap_or(name);
+            if !name.is_empty() && name.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric())
+                && !matches!(name, "self" | "consts" | "DIGITS" | "EPSILON" | "INFINITY" | "MANTISSA_DIGITS" | "MAX" | "MAX_10_EXP"
+                    | "MAX_EXP" | "MIN" | "MIN_10_EXP" | "MIN_EXP" | "MIN_POSITIVE" | "NAN" | "NEG_INFINITY" | "RADIX")
+                && !src.contains("mod std") && !src.contains("mod core")
+            {
+                missing.get_or_insert_with(|| (col(at), p.to_owned()));
+            }
+        }
         if let Some(name) = std.strip_prefix("std::time::") {
             // Standard items are renamed during prelude selection if the user shadows their names.
             let name = name.strip_prefix("__p_").unwrap_or(name);
@@ -26574,19 +26619,32 @@ fn duplicate_impl_item(src: &str, items: &[SrcItem]) -> Option<String> {
 }
 
 /// std's traits (zustc's prelude has others, by `__` names); the ones std's prelude does not bring into scope are
-/// NON_PRELUDE_TRAITS
+/// non_prelude_trait's
 const STD_TRAITS: &[&str] = &[
     "Sized", "Send", "Sync", "Unpin", "Copy", "Clone", "Fn", "FnMut", "FnOnce", "Drop", "Iterator", "IntoIterator", "DoubleEndedIterator",
     "ExactSizeIterator", "Extend", "FromIterator", "PartialEq", "Eq", "PartialOrd", "Ord", "Default", "AsRef", "AsMut", "Into", "From", "TryFrom",
     "TryInto", "ToOwned", "ToString", "Future", "IntoFuture",
 ];
-const NON_PRELUDE_TRAITS: &[&str] = &[
-    "Debug", "Display", "Hash", "Hasher", "BuildHasher", "Error", "FromStr", "Read", "Write", "BufRead", "Seek", "Deref", "DerefMut", "Add", "Sub",
-    "Mul", "Div", "Rem", "Neg", "Not", "BitAnd", "BitOr", "BitXor", "Shl", "Shr", "AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign",
-    "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign", "Index", "IndexMut", "Borrow", "BorrowMut", "FusedIterator", "Any",
-    "Sum", "Product", "Pointer", "LowerHex", "UpperHex", "Binary", "Octal", "LowerExp", "UpperExp", "RangeBounds", "Termination", "Step",
-    "UnwindSafe", "RefUnwindSafe", "Unsize", "CoerceUnsized", "DispatchFromDyn", "Tuple",
-];
+
+/// Whether n is one of std's traits that std's prelude does not bring into scope (by the name's length first: the
+/// checks ask it of every bound)
+fn non_prelude_trait(n: &str) -> bool {
+    match n.len() {
+        3 => matches!(n, "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "Not" | "Shl" | "Shr" | "Any" | "Sum"),
+        4 => matches!(n, "Hash" | "Read" | "Seek" | "Step"),
+        5 => matches!(n, "Debug" | "Error" | "Write" | "Deref" | "BitOr" | "Index" | "Octal" | "Tuple"),
+        6 => matches!(n, "Hasher" | "BitAnd" | "BitXor" | "Borrow" | "Binary" | "Unsize"),
+        7 => matches!(n, "Display" | "FromStr" | "BufRead" | "Product" | "Pointer"),
+        8 => matches!(n, "DerefMut" | "IndexMut" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp"),
+        9 => matches!(n, "AddAssign" | "SubAssign" | "MulAssign" | "DivAssign" | "RemAssign" | "ShlAssign" | "ShrAssign" | "BorrowMut"),
+        10 => matches!(n, "UnwindSafe"),
+        11 => matches!(n, "BuildHasher" | "BitOrAssign" | "RangeBounds" | "Termination"),
+        12 => matches!(n, "BitAndAssign" | "BitXorAssign"),
+        13 => matches!(n, "FusedIterator" | "RefUnwindSafe" | "CoerceUnsized"),
+        15 => matches!(n, "DispatchFromDyn"),
+        _ => false,
+    }
+}
 
 /// A `#[macro_export]` macro whose name a crate-root `pub use` of std's (or core's, alloc's) also brings as a macro:
 /// `pub use std::panic;` re-exports the module and the macro `panic!`, so `#[macro_export] macro_rules! panic` is
@@ -26869,7 +26927,11 @@ fn written_use_names(src0: &str) -> (bool, crate::fxhash::FxSet<&str>) {
     let id = |c: char| c == '_' || c.is_alphanumeric();
     // (a visibility's `pub`, as a word)
     let public = |t: &str| t.strip_suffix("pub").is_some_and(|r| !r.ends_with(id));
-    for (k, _) in src0.match_indices("use ") {
+    // (`use` and any white space after it: a newline or a tab as a space, `use\tstd::fmt::Display;`)
+    for k in memchr::memmem::find_iter(src0.as_bytes(), b"use") {
+        if !src0.as_bytes().get(k + 3).is_some_and(|c| c.is_ascii_whitespace()) {
+            continue;
+        }
         let line = src0[src0[..k].rfind('\n').map_or(0, |i| i + 1)..k].trim();
         let before = src0[..k].trim_end();
         let starts = line.is_empty() || line.starts_with("pub") || before.ends_with([';', '{', '}', ']']) || public(before)
@@ -26882,6 +26944,32 @@ fn written_use_names(src0: &str) -> (bool, crate::fxhash::FxSet<&str>) {
         names.extend(r.split(|c: char| !(c == '_' || c.is_ascii_alphanumeric())).filter(|w| !w.is_empty()));
     }
     (globs, names)
+}
+
+/// Whether a `use` of the source as written is a glob: a `*` after `::`, `{` or `,` and before `;`, `,` or `}`
+fn written_glob_use(src0: &str) -> bool {
+    let b = src0.as_bytes();
+    memchr::memchr_iter(b'*', b).any(|k| {
+        let before = b[..k].iter().rposition(|c| !c.is_ascii_whitespace()).map(|i| b[i]);
+        let after = b[k + 1..].iter().find(|c| !c.is_ascii_whitespace());
+        matches!(before, Some(b':' | b'{' | b',')) && matches!(after, Some(b';' | b',' | b'}'))
+    })
+}
+
+/// Whether a `use` of the source as written writes the word n: an n whose use tree, back to the first byte that
+/// is not of a path, braces, a comma or white space, has the word `use` (written_use_names, for one name: a search
+/// of the name, not of every `use`)
+fn written_use_of(src0: &str, n: &str) -> bool {
+    let b = src0.as_bytes();
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    memchr::memmem::find_iter(b, n.as_bytes()).any(|k| {
+        if k > 0 && id(b[k - 1]) || b.get(k + n.len()).is_some_and(|&c| id(c)) {
+            return false;
+        }
+        let from = b[..k].iter().rposition(|&c| !(id(c) || c.is_ascii_whitespace() || matches!(c, b':' | b'{' | b'}' | b','))).map_or(0, |i| i + 1);
+        let tree = &b[from..k];
+        memchr::memmem::find_iter(tree, b"use").any(|u| (u == 0 || !id(tree[u - 1])) && tree.get(u + 3).is_some_and(|c| c.is_ascii_whitespace()))
+    })
 }
 
 /// A type an impl's header names that nothing declares (`impl A<B> {}`): "cannot find type `B` in this scope" (rustc
@@ -27075,11 +27163,57 @@ fn invalid_builtin_operator_impl(prog: &Program, src: &str, items: &[SrcItem], s
     None
 }
 
+/// The first impl header of the program's that implements the std trait tr (one outside std's prelude) by its name
+/// alone, where nothing of the program's gives the name: no trait, type or alias of it and no `use` that writes it
+/// (or a glob). rustc's E0405 (E0404 for `Debug` / `Hash`, derive macros of the prelude), at the name
+#[cold]
+#[inline(never)]
+fn impl_of_std_trait_out_of_scope(src: &str, src0: &str, items: &[SrcItem], sums: &[Summary], tr: &str) -> Option<String> {
+    if !non_prelude_trait(tr) {
+        return None;
+    }
+    let given = sums.iter().any(|sm| sm.trait_decl.as_deref() == Some(tr) || sm.structs.iter().any(|(n, _)| n == tr)
+        || sm.enums.iter().any(|(n, _)| n == tr) || sm.aliases.iter().any(|(n, ..)| n == tr));
+    let (globs, names) = written_use_names(src0);
+    if given || globs || names.contains(tr) {
+        return None;
+    }
+    let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let (item, off) = items.iter().zip(sums).find_map(|(item, sm)| {
+        if item.kind != crate::lexer::ItemKind::ImplHeader || sm.impl_trait.as_deref() != Some(tr) {
+            return None;
+        }
+        // (the trait's path: the header's first word after `impl` and its parameters, by the name alone)
+        let raw = src.get(item.start..item.end)?;
+        let toks = lexer::tokenize(raw.as_bytes());
+        let t = |k: usize| toks.get(k).map_or("", |&(_, a, b)| &raw[a..b]);
+        let mut k = toks.iter().position(|&(_, a, b)| &raw[a..b] == "impl")? + 1;
+        if t(k) == "<" {
+            let mut depth = 0;
+            while k < toks.len() {
+                match t(k) { "<" => depth += 1, ">" => depth -= 1, ">>" => depth -= 2, _ => {} }
+                k += 1;
+                if depth <= 0 { break; }
+            }
+        }
+        if t(k) == "!" { k += 1; }
+        let at = toks.get(k)?.1;
+        (t(k) == tr && t(k + 1) != "::" && raw.as_bytes().get(at + tr.len()).is_none_or(|&c| !id(c))).then_some((item, at))
+    })?;
+    let marks = crate::prep::hoist_marks(src);
+    let (line, col) = item_pos(src, src0, &marks, item, off);
+    Some(if matches!(tr, "Debug" | "Hash") {
+        format!("{line}:{col}: expected trait, found derive macro `{tr}` (E0404)")
+    } else {
+        format!("{line}:{col}: cannot find trait `{tr}` in this scope (E0405)")
+    })
+}
+
 /// Diagnose trait bounds that name a type or an unresolved trait. Imports may
 /// supply traits that the prelude did not load.
 #[cold]
 #[inline(never)]
-fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem], sums: &[Summary], user: usize, edition: u16, externs: &[(usize, String)]) -> Option<String> {
+fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem], sums: &[Summary], user: usize, edition: u16, externs: &[(usize, String)], dyn_at: &[usize]) -> Option<String> {
     use crate::parse::{Bound, GParam, ItemKind as Parsed};
 
     fn generic_bounds(generics: &crate::parse::Generics) -> impl Iterator<Item = &Bound> {
@@ -27101,12 +27235,18 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
         Module,
         Type(&'static str),
     }
-    // (the names the `use`s of the source as written write, read once at the first std trait outside the prelude:
-    // the preprocessing takes std's `use`s away; and whether one is a glob)
-    let used: std::cell::OnceCell<(bool, crate::fxhash::FxSet<&str>)> = std::cell::OnceCell::new();
+    // (whether a `use` of the source as written writes the name, or is a glob, read at a std trait outside the
+    // prelude: the preprocessing takes std's `use`s away)
+    // (each name's answer kept: the headers ask again of the same bound)
+    let globbed: std::cell::OnceCell<bool> = std::cell::OnceCell::new();
+    let asked: std::cell::RefCell<Vec<(String, bool)>> = Default::default();
     let imported = |n: &str| {
-        let (globs, names) = used.get_or_init(|| written_use_names(src0));
-        *globs || names.contains(n)
+        if let Some(&(_, known)) = asked.borrow().iter().find(|(m, _)| m == n) {
+            return known;
+        }
+        let known = written_use_of(src0, n) || *globbed.get_or_init(|| written_glob_use(src0));
+        asked.borrow_mut().push((n.to_owned(), known));
+        known
     };
     let classify = |name: &str, shadows: bool| {
         if shadows {
@@ -27120,7 +27260,7 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
         }
         let known = prog.traits.contains_key(name) || STD_TRAITS.contains(&name);
         if known {
-            return NON_PRELUDE_TRAITS.contains(&name).then_some(InvalidBound::Missing);
+            return non_prelude_trait(name).then_some(InvalidBound::Missing);
         }
         if let Some(&sid) = prog.struct_index.get(name) {
             let kind = if prog.structs[sid as usize].is_enum { "enum" }
@@ -27140,16 +27280,18 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
         let message = match problem {
             InvalidBound::Module => format!("cannot find module or crate `{name}` in this scope (E0433)"),
             InvalidBound::Missing if imported(name) => return None,
-            InvalidBound::Missing => {
-                let code = if matches!(name, "Debug" | "Hash") { "E0404" } else { "E0405" };
-                format!("cannot find trait `{name}` in this scope ({code})")
-            }
+            // (std's prelude has derive macros of these names, which rustc names)
+            InvalidBound::Missing if matches!(name, "Debug" | "Hash") => format!("expected trait, found derive macro `{name}` (E0404)"),
+            InvalidBound::Missing => format!("cannot find trait `{name}` in this scope (E0405)"),
             InvalidBound::Type(kind) => format!("expected trait, found {kind} `{name}` (E0404)"),
         };
         let marks = hoist_marks.get_or_init(|| crate::prep::hoist_marks(src));
         let (line, col) = item_pos(src, src0, marks, item, off);
         Some((item.start + off, format!("{line}:{col}: {message}")))
     };
+    // (a std trait outside the prelude by a name that nothing of the program's gives: no trait, type or alias of it)
+    let out_of_scope = |n: &str| non_prelude_trait(n) && !prog.user_traits.contains(n) && !prog.use_names.contains(n)
+        && !prog.struct_index.contains_key(n) && !prog.aliases.contains_key(n);
     // ADTs and empty impls have no function signature from which to read
     // predicates on projections. Visit their syntax only when a candidate exists.
     let header_error = items.iter().zip(sums).take(user).find_map(|(item, summary)| {
@@ -27163,7 +27305,15 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
         });
         let projected_where = raw.split_once("where").is_some_and(|(_, rest)| rest.contains("::"));
         let qualified = (is_impl || !summary.aliases.is_empty()) && raw.contains("::");
-        if !shadowed_impl && !projected_where && !qualified {
+        // (a std trait outside the prelude that the header implements or bounds a parameter by, by its name alone, with
+        // no import of it: `impl Error for E {}`, `impl<T: Display> W<T>`, `struct W<T: Debug>(T);`)
+        let std_trait = is_impl && summary.impl_trait.as_deref()
+            .is_some_and(|n| out_of_scope(n) && raw.match_indices(n).any(|(k, _)| !raw[..k].ends_with("::")) && !imported(n));
+        let std_bound = summary.impl_generics.iter().chain(&summary.adt_bounds).any(|(_, bounds)| bounds.iter().any(|b| {
+            let n = b.split('<').next().unwrap_or("").trim();
+            out_of_scope(n) && !imported(n)
+        }));
+        if !shadowed_impl && !projected_where && !qualified && !std_trait && !std_bound {
             return None;
         }
         let fragment = if is_impl { std::borrow::Cow::Owned(format!("{raw}}}")) } else { std::borrow::Cow::Borrowed(raw) };
@@ -27194,7 +27344,7 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
                 if !raw.get(off..)?.starts_with(root) { continue; }
                 return diagnostic(item, off, root, InvalidBound::Module);
             }
-            if !shadowed_impl && !projected_where { return None; }
+            if !shadowed_impl && !projected_where && !std_trait && !std_bound { return None; }
         }
         let check_path = |path: &crate::parse::Path| {
             let [segment] = path.segs.as_slice() else { return None };
@@ -27210,10 +27360,56 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
         {
             return diagnostic(item, off, &name, problem);
         }
+        if std_trait || std_bound {
+            // (only the std traits that std_trait / std_bound found: the first in the header's text)
+            let std_path = |path: &crate::parse::Path| match path.segs.as_slice() {
+                [segment] if !path.global && out_of_scope(&segment.name) => check_path(path),
+                _ => None,
+            };
+            let bounds = generic_bounds(generics).filter_map(|bound| match bound { Bound::Trait(false, path) => std_path(path), _ => None });
+            let found = implemented.filter(|_| std_trait).and_then(std_path).into_iter().chain(bounds)
+                .filter(|(_, _, problem)| matches!(problem, InvalidBound::Missing)).min_by_key(|(off, ..)| *off);
+            if let Some((off, name, problem)) = found
+                && let Some(error) = diagnostic(item, off, &name, problem)
+            {
+                return Some(error);
+            }
+        }
+        if !shadowed_impl && !projected_where {
+            return None;
+        }
         generic_bounds(generics)
             .filter_map(|bound| match bound { Bound::Trait(false, path) => check_path(path), _ => None })
             .find_map(|(off, name, problem)| diagnostic(item, off, &name, problem))
     });
+    // (`dyn Error` anywhere in an item, by the name alone, of a std trait outside the prelude with no import of it:
+    // `fn main() -> Result<(), Box<dyn Error>>`, `struct S { e: Box<dyn Error> }`)
+    let dyn_error = {
+        let bytes = src.as_bytes();
+        let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+        // (each `dyn` of the program's text, in the item that holds it: the items are in the text's order)
+        dyn_at.iter().find_map(|&k| {
+            let item = &items[..user][items[..user].partition_point(|item| item.start <= k).checked_sub(1)?];
+            if k + 3 >= item.end || k > item.start && (id(bytes[k - 1]) || bytes[k - 1] == b'$') || !bytes[k + 3].is_ascii_whitespace() {
+                return None;
+            }
+            let raw = src.get(item.start..item.end)?;
+            let k = k - item.start;
+            let at = k + 3 + raw[k + 3..].len() - raw[k + 3..].trim_start().len();
+            let len = raw.as_bytes()[at..].iter().take_while(|&&c| id(c)).count();
+            let name = &raw[at..at + len];
+            if !out_of_scope(name) || raw[at + len..].trim_start().starts_with("::") || imported(name) {
+                return None;
+            }
+            // (the `dyn` a token of its own, not in a comment or a string)
+            lexer::tokenize(raw.as_bytes()).iter().any(|&(_, a, b)| a as usize == k && b as usize == k + 3)
+                .then(|| diagnostic(item, at, name, InvalidBound::Missing)).flatten()
+        })
+    };
+    let header_error = match (header_error, dyn_error) {
+        (Some(h), Some(d)) => Some(if d.0 < h.0 { d } else { h }),
+        (h, d) => h.or(d),
+    };
     let bound_owner = |ii: u32| match items.get(ii as usize).map(|it| it.kind) {
         Some(crate::lexer::ItemKind::ImplMember(h) | crate::lexer::ItemKind::TraitMember(h)) => sums.get(h as usize),
         _ => None,
@@ -27233,7 +27429,7 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
             if name.is_empty() || name.starts_with('\'') || name.starts_with('?') || name.contains(' ') || name.contains("__") || matches!(name, "use" | "for" | "const" | "async") {
                 continue;
             }
-            let std_outside = NON_PRELUDE_TRAITS.contains(&name);
+            let std_outside = non_prelude_trait(name);
             let shadows = sg.generics.iter().any(|(parameter, bounds)| parameter == name
                 && !const_parameter_bound(bounds));
             let Some(problem) = classify(name, shadows) else {

@@ -6740,7 +6740,11 @@ fn trait_bounds_that_name_no_trait_in_scope() {
     assert_eq!(first("fn f<T>(_x: T) where T: Nope {}\nfn main() {}\n"), e(1, 25, "Nope", "E0405"), "where clause");
     assert_eq!(first("fn f(_x: impl Nope) {}\nfn main() {}\n"), e(1, 15, "Nope", "E0405"), "impl Trait");
     // (std's traits outside its prelude, not imported: E0404 for the ones with a derive macro of the name)
-    assert_eq!(first("fn foobar<T: Debug>(_x: T) {}\nfn main() {}\n"), e(1, 14, "Debug", "E0404"), "Debug");
+    assert_eq!(
+        first("fn foobar<T: Debug>(_x: T) {}\nfn main() {}\n"),
+        Some((1, 14, "expected trait, found derive macro `Debug` (E0404)".to_owned())),
+        "Debug"
+    );
     assert_eq!(first("fn g(_x: impl Display) {}\nfn main() {}\n"), e(1, 15, "Display", "E0405"), "Display");
     // (imported, by a path, a derive)
     assert_eq!(first("use std::fmt::Debug;\nfn f<T: Debug>(_x: T) {}\nfn main() {}\n"), None, "imported");
@@ -15029,6 +15033,59 @@ fn renames_of_root_and_glob_items_2015_paths_from_the_root_and_std_deref_calls()
         (2018, "pub struct S;\nmod r { pub struct S; pub use S as Z; }\nfn main() { let _ = r::Z; }\n"),
         (2018, "pub struct S;\nmod r { use super::*; use S as Z; pub fn f() { let _ = Z; } }\nfn main() { r::f(); }\n"),
         (2021, "use std::ops::Deref;\nstruct Bytes(Vec<u8>);\nimpl Deref for Bytes {\n    type Target = [u8];\n    fn deref(&self) -> &[u8] { &self.0 }\n}\nfn n(b: &&Bytes) -> usize { b.len() }\nfn k(b: &Box<Bytes>) -> usize { b.len() }\nfn j(b: Box<Bytes>) -> usize { b.len() + b.deref().len() }\nfn main() { let x = Bytes(vec![1]); let _ = (n(&&x), k(&Box::new(Bytes(vec![2]))), j(Box::new(Bytes(vec![4])))); }\n"),
+    ] {
+        let ds = check(edition, source);
+        assert!(ds.is_empty(), "{source}: {ds:?}");
+    }
+}
+
+#[test]
+fn std_traits_out_of_scope_and_std_f64_constants_without_consts() {
+    let check = |edition: u16, source: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+    // (E0405 / E0404: a std trait outside the prelude, not imported, by its name alone: in a `dyn` type, an impl
+    // header, a bound of an impl's or a struct's parameter, before the conflict with std's impl (resolve/issue-102946);
+    // a constant of std::f64::consts without the `consts`: E0425 in the module, E0599 of the type, E0432 imported)
+    for (edition, source, line, col, msg) in [
+        (2021, "fn main() -> Result<(), Box<dyn Error>> { Ok(()) }\n", 1, 33, "cannot find trait `Error` in this scope (E0405)"),
+        (2021, "struct P(i32);\nimpl FromStr for P { type Err = (); fn from_str(s: &str) -> Result<P, ()> { s.parse().map(P).map_err(|_| ()) } }\nfn main() {}\n", 2, 6, "cannot find trait `FromStr` in this scope (E0405)"),
+        (2021, "struct S;\nimpl Debug for S { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) } }\nfn main() {}\n", 2, 6, "expected trait, found derive macro `Debug` (E0404)"),
+        (2021, "struct W<T>(T);\nimpl<T: Display> W<T> { fn s(&self) -> String { format!(\"{}\", self.0) } }\nfn main() { W(1).s(); }\n", 2, 9, "cannot find trait `Display` in this scope (E0405)"),
+        (2021, "struct W<T: Display>(T);\nfn main() {}\n", 1, 13, "cannot find trait `Display` in this scope (E0405)"),
+        (2021, "fn all() -> Vec<Box<dyn Error>> { Vec::new() }\nfn main() { all(); }\n", 1, 25, "cannot find trait `Error` in this scope (E0405)"),
+        (2021, "struct P;\nimpl Hasher for P { fn finish(&self) -> u64 { 0 } fn write(&mut self, _: &[u8]) {} }\nfn main() {}\n", 2, 6, "cannot find trait `Hasher` in this scope (E0405)"),
+        (2021, "fn main() { let x = std::f64::PI; println!(\"{}\", x); }\n", 1, 31, "cannot find value `PI` in module `std::f64` (E0425)"),
+        (2021, "fn main() { let x = f64::PI; println!(\"{}\", x); }\n", 1, 26, "no associated function or constant named `PI` found for type `f64` in the current scope (E0599)"),
+        (2021, "use std::f64::PI;\nfn main() { println!(\"{}\", PI); }\n", 1, 5, "unresolved import `std::f64::PI` (E0432)"),
+        (2021, "impl Error for str::Utf8Error {}\nfn main() {}\n", 1, 6, "cannot find trait `Error` in this scope (E0405)"),
+    ] {
+        let first = check(edition, source).first().map(|d| (d.line, d.col, d.msg.clone()));
+        assert_eq!(first, Some((line, col, msg.to_string())), "{source}");
+    }
+    // (what rustc accepts: the traits imported (in braces, a glob, renamed, in a module, in a fn body, used by a macro),
+    // a program's trait or type of the name, derives, words in strings and comments; std::f64::consts's constants
+    // through the module, imported, renamed, and std::f64's own)
+    for (edition, source) in [
+        (2021, "use std::fmt::{self, Display};\nstruct S;\nimpl Display for S { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"s\") } }\nfn main() { println!(\"{}\", S); }\n"),
+        (2021, "use std::error::Error;\nuse std::fmt;\n#[derive(Debug)]\nstruct E;\nimpl fmt::Display for E { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"e\") } }\nimpl Error for E {}\nfn run() -> Result<(), Box<dyn Error>> { Err(Box::new(E)) }\nfn main() { println!(\"{}\", run().is_err()); }\n"),
+        (2021, "mod e { pub trait Error { fn code(&self) -> u8; } }\nuse e::Error;\nstruct X;\nimpl Error for X { fn code(&self) -> u8 { 3 } }\nfn f(x: &dyn Error) -> u8 { x.code() }\nfn main() { println!(\"{}\", f(&X)); }\n"),
+        (2015, "#[derive(Debug, Hash, PartialEq, Eq, Clone, Copy, PartialOrd, Ord, Default)]\nstruct P { x: i32 }\nfn main() { let p = P::default(); println!(\"{:?}\", p); }\n"),
+        (2018, "use std::fmt::Display;\nmacro_rules! imp { ($t:ident) => { impl Display for $t { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, \"m\") } } } }\nstruct S;\nimp!(S);\nfn main() { println!(\"{}\", S); }\n"),
+        (2021, "struct Error;\nfn f() -> Result<(), Error> { Err(Error) }\nfn main() { println!(\"{}\", f().is_err()); println!(\"Box<dyn Error> and impl Error for X\"); }\n// a comment: impl Display for X, Box<dyn Error>\n"),
+        (2021, "use std::error::Error as StdError;\n#[derive(Debug)]\nstruct E;\nimpl std::fmt::Display for E { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, \"e\") } }\nimpl StdError for E {}\nfn g() -> Result<(), Box<dyn StdError + Send + Sync>> { Ok(()) }\nfn main() { println!(\"{}\", g().is_ok()); }\n"),
+        (2021, "trait Display { fn show(&self) -> String; }\nimpl Display for i32 { fn show(&self) -> String { format!(\"<{}>\", self) } }\nfn p(x: &dyn Display) -> String { x.show() }\nfn main() { println!(\"{}\", p(&3)); }\n"),
+        (2021, "mod m {\n    use std::fmt::{self, Display};\n    pub struct S;\n    impl Display for S { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"s\") } }\n    pub fn b() -> Box<dyn Display> { Box::new(S) }\n}\nfn main() { println!(\"{}\", m::b()); }\n"),
+        (2021, "use std::{error::Error, fmt::{Debug, Display}};\nfn show<T: Display + Debug>(t: T) -> String { format!(\"{} {:?}\", t, t) }\nfn e() -> Box<dyn Error> { \"x\".into() }\nfn main() { println!(\"{} {}\", show(1), e()); }\n"),
+        (2021, "use std::f64::consts::PI;\nfn main() { println!(\"{}\", PI); }\n"),
+        (2021, "use std::f64::consts;\nfn main() { println!(\"{}\", consts::PI); }\n"),
+        (2021, "use std::f64;\nfn main() { println!(\"{} {}\", f64::consts::LN_2, f64::EPSILON); }\n"),
+        (2021, "fn main() { println!(\"{} {} {} {}\", f64::MAX, f32::MIN_POSITIVE, std::f64::NAN.is_nan(), std::f32::INFINITY); }\n"),
+        (2021, "fn main() { let pi = std::f64::consts::PI; let e = ::std::f64::consts::E; println!(\"{} {}\", pi, e); }\n"),
+        // (a tab or a newline after the `use`, tests/probe/fmt_result_use_newline.rs)
+        (2021, "use\tstd::fmt::{Display, Formatter};\nstruct P(u8);\nimpl Display for P { fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result { write!(f, \"P{}\", self.0) } }\nfn main() { println!(\"{}\", P(1)); }\n"),
+        (2021, "use\n    std::error::Error;\nfn f() -> Result<(), Box<dyn Error>> { Ok(()) }\nfn main() { println!(\"{}\", f().is_ok()); }\n"),
+        (2021, "use\tstd::fmt::Display;\nfn show<T: Display>(t: T) -> String { format!(\"{}\", t) }\nfn main() { println!(\"{}\", show(1)); }\n"),
+        (2021, "use\n    std::fmt::Debug;\nfn show(t: impl Debug) -> String { format!(\"{:?}\", t) }\nfn main() { println!(\"{}\", show(1)); }\n"),
+        (2021, "pub\tuse\tstd::fmt::Debug;\nstruct W<T: Debug>(T);\nimpl<T: Debug> W<T> { fn s(&self) -> String { format!(\"{:?}\", self.0) } }\nfn main() { println!(\"{}\", W(3).s()); }\n"),
     ] {
         let ds = check(edition, source);
         assert!(ds.is_empty(), "{source}: {ds:?}");
