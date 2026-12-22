@@ -173,6 +173,27 @@ impl Cx<'_> {
 
     /// Some(witness) when the patterns do not cover `ty` (a `let` pattern that is refutable, E0005)
     pub(crate) fn non_exhaustive_pats(&self, pats: &[&crate::parse::Pat], ty: Ty) -> Option<String> {
+        // A union permits reading any one field. Patterns of different
+        // fields are alternatives: complete coverage of one field suffices.
+        if let Ty::Struct(id) = Self::strip_ref(ty)
+            && !self.prog.unions.is_empty()
+            && let base = &self.prog.structs[self.prog.base_of(id) as usize]
+            && self.prog.unions.contains(&base.name) && !pats.is_empty()
+        {
+            let mut groups = std::collections::BTreeMap::<&str, Vec<&Pat>>::new();
+            for pat in pats {
+                let Pat::Struct(_, fields, _) = pat else { return None };
+                let [(name, inner)] = fields.as_slice() else { return None };
+                groups.entry(name).or_default().push(inner);
+            }
+            let mut missing = Vec::new();
+            for (name, patterns) in groups {
+                let field = self.prog.structs[id as usize].fields.iter().find(|f| f.0 == name)?;
+                let witness = self.coverage(&patterns, field.1)??;
+                missing.push(format!("{} {{ {name}: {witness} }}", base.name));
+            }
+            return Some(missing.join("` and `"));
+        }
         self.coverage(pats, ty).flatten()
     }
 
@@ -573,6 +594,39 @@ impl Cx<'_> {
         Ok(domain.encode(value))
     }
 
+    /// Compare the same normalized inclusive integer intervals used by
+    /// usefulness. A single uncovered integer is suspicious only when
+    /// the preceding pattern has an exclusive upper bound.
+    pub(crate) fn range_endpoint_lint(&self, arms: &[crate::parse::Arm], pats: &[&Pat], ty: Ty) -> Option<(usize, &'static str)> {
+        int_domain(Self::strip_ref(ty))?;
+        let denied = |i: usize, scopes: &[crate::program::LintScope]| {
+            let (line, col) = self.origin.diagnostic_pos(arms[i].pos);
+            crate::program::Program::denied_at(scopes, (line, col.saturating_sub(1)))
+        };
+        let mut intervals = Vec::new();
+        for (i, pat) in pats.iter().enumerate() {
+            if arms[i].guard.is_some() { continue; }
+            if let Ok(N::Int(bounds)) = self.norm(pat, ty, 0) {
+                let (lo, hi) = *bounds;
+                intervals.push((lo, hi, i));
+            }
+        }
+        intervals.sort_unstable();
+        for pair in intervals.windows(2) {
+            let [(lo, hi, i), (start, end, j)] = *pair else { continue };
+            if lo < hi && start < end && hi == start && denied(i.max(j), &self.prog.range_overlap_lints) {
+                return Some((i.max(j), "multiple patterns overlap on their endpoints"));
+            }
+            if hi.checked_add(2) == Some(start) && matches!(pats[i], Pat::Range(_, Some(_), false))
+                && denied(i, &self.prog.range_gap_lints)
+                && !intervals.iter().any(|&(a, b, _)| a <= hi + 1 && b > hi)
+            {
+                return Some((i, "multiple ranges are one apart"));
+            }
+        }
+        None
+    }
+
     /// Compare range endpoints using the same integer ordering as coverage.
     pub(crate) fn range_pattern_order(&self, lo: &Expr, hi: &Expr, t: Ty) -> Option<std::cmp::Ordering> {
         let bound = |e: &Expr| {
@@ -680,8 +734,9 @@ impl Cx<'_> {
         }
         let ctors = self.ctors(t);
         let heads: Vec<usize> = rs.iter().filter_map(|r| if let N::Ctor(c, _) = &r[0] { Some(*c) } else { None }).collect();
-        // (constructors that cannot have a value (`V(!)`, an empty enum's) need no arm)
-        let live = |cs: &Vec<(String, Vec<Ty>)>, c: usize| cs[c].1.iter().all(|&f| self.inhabited(f, 0));
+        // Through a reference the payload may not be read. A missing
+        // variant cannot be ruled out merely by its uninhabited field.
+        let live = |cs: &Vec<(String, Vec<Ty>)>, c: usize| matches!(t, Ty::Ref(..)) || cs[c].1.iter().all(|&f| self.inhabited(f, 0));
         let complete = ctors.as_ref().is_some_and(|cs| (0..cs.len()).all(|c| heads.contains(&c) || !live(cs, c)));
         if let (true, Some(cs)) = (complete, &ctors) {
             for (ci, (cname, fts)) in cs.iter().enumerate() {

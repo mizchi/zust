@@ -509,8 +509,14 @@ struct Inf<'p> {
     /// The prelude's `sum` / `product` of an iterator over numbers or references to them: (S's variable, the
     /// number's, the method call's position in the program's code) (sum_of_numbers, finish_sums, finish_open_sums)
     sums: Vec<(u32, u32, Option<(crate::parse::Pos, &'static str)>)>,
-    /// the first of those whose S nothing gives (E0283), reported after the body's type check (TextTypes::ambiguity)
-    ambiguous_sum: Option<(crate::parse::Pos, String)>,
+    /// Unannotated bindings with no argument types to constrain their generic constructor.
+    open_constructors: Vec<(u32, crate::parse::Pos)>,
+    /// Default bindings and the iterator items projected from them before
+    /// their type is known. A later assignment cannot resolve an earlier
+    /// field or dereference operation on such a value.
+    open_defaults: Vec<(u32, crate::parse::Pos)>,
+    /// The first unresolved operation, reported after checking the body.
+    ambiguity: Option<(crate::parse::Pos, String)>,
     /// the program's `let x = ..` / `let _ = ..` without a type, met once a sum was (the binding's variable, where
     /// `let` is): rustc's E0283 is at the binding whose type is the S nothing gives ("consider giving `x` a type")
     sum_lets: Vec<(u32, crate::parse::Pos)>,
@@ -838,7 +844,9 @@ fn infer_block(
         vec_box_conversions: vec![],
         int_into_conversions: vec![],
         sums: vec![],
-        ambiguous_sum: None,
+        ambiguity: None,
+        open_constructors: Vec::new(),
+        open_defaults: Vec::new(),
         sum_ops: vec![],
         unary_sum: None,
         sum_lets: vec![],
@@ -1066,7 +1074,12 @@ fn infer_block(
     s.finish_gen_fns();
     s.finish_open_sums();
     if let Some(unary) = s.unary_sum.take() {
-        s.ambiguous_sum = Some(unary);
+        s.ambiguity = Some(unary);
+    }
+    for (v, pos) in std::mem::take(&mut s.open_constructors) {
+        if s.resolve(v).is_none() {
+            s.ambiguity.get_or_insert_with(|| (pos, "type annotations needed (E0282)".into()));
+        }
     }
     let lets = std::mem::take(&mut s.lets);
     let r = s.resolve(ret);
@@ -1137,7 +1150,7 @@ fn infer_block(
         os_string_calls: s.os_texts.map_or_else(Box::default, |hints| hints.calls.into_boxed_slice()),
         opaque_call_types: s.opaque_call_types,
         closure_param_bounds: s.closure_param_bounds,
-        ambiguity: s.ambiguous_sum,
+        ambiguity: s.ambiguity,
     };
     ((out, r, ps), margs, texts, s.ambiguous_numeric)
 }
@@ -2102,7 +2115,7 @@ impl Inf<'_> {
                 }
                 None => {
                     if let Some((at, method)) = at
-                        && self.ambiguous_sum.as_ref().is_none_or(|(first, _)| (at.line, at.col) < (first.line, first.col))
+                        && self.ambiguity.as_ref().is_none_or(|(first, _)| (at.line, at.col) < (first.line, first.col))
                     {
                         let (method, code) = match method.split_once(' ') {
                             Some((m, "as")) => (m, "E0282"),
@@ -2112,7 +2125,7 @@ impl Inf<'_> {
                         // (std's `fn sum<S>` and `fn product<P>`)
                         let param = if method == "product" { "P" } else { "S" };
                         let message = format!("type annotations needed: cannot infer type of the type parameter `{param}` declared on the method `{method}` ({code})");
-                        self.ambiguous_sum = Some((at, message));
+                        self.ambiguity = Some((at, message));
                     }
                     self.unify(s, number);
                 }
@@ -2272,11 +2285,13 @@ impl Inf<'_> {
     }
 
     /// (returns the first argument's variable: `write!`'s destination, write_dest_result's)
-    fn fmt_width_vars(&mut self, g: &crate::parse::MacroArguments) -> Option<u32> {
+    fn fmt_width_vars(&mut self, p: &crate::parse::Path, g: &crate::parse::MacroArguments) -> Option<u32> {
         let ki = self.macro_args_kept(g)?;
         let mut widths = Vec::new();
+        let mut positions = Vec::new();
+        let format_index = usize::from(matches!(macro_name(p), "write" | "writeln"));
         if g.contains(['$', '\\']) {
-            let fmt = self.keep[ki].iter().find_map(|e| match e {
+            let fmt = self.keep[ki].get(format_index).and_then(|e| match e {
                 Expr::Lit(t, _) => crate::ast_consteval::str_lit(t).map(|(_, b)| b),
                 _ => None,
             });
@@ -2294,6 +2309,14 @@ impl Inf<'_> {
                     for (i, _) in spec.match_indices('$') {
                         let before = &spec[..i];
                         let word = before.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+                        // Numeric counts refer to arguments after the format
+                        // string, including arguments supplied by name.
+                        if let Ok(index) = word.parse::<usize>() {
+                            if let Some(at) = index.checked_add(format_index + 1) {
+                                positions.push(at);
+                            }
+                            continue;
+                        }
                         let name = word.trim_start_matches('0');
                         if !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) {
                             widths.push(name.to_string());
@@ -2303,7 +2326,7 @@ impl Inf<'_> {
             }
         }
         let mut args = vec![];
-        for arg in &self.keep[ki] {
+        for (i, arg) in self.keep[ki].iter().enumerate() {
             match arg {
                 Expr::Lit(t, _) if t.starts_with('"') || t.starts_with("r\"") || t.starts_with("r#") => {}
                 Expr::Assign(left, right, _) => {
@@ -2313,9 +2336,9 @@ impl Inf<'_> {
                     if is_width {
                         widths.retain(|w| Some(w.as_str()) != name);
                     }
-                    args.push((&**right as *const Expr, is_width));
+                    args.push((&**right as *const Expr, is_width || positions.contains(&i)));
                 }
-                e => args.push((e as *const Expr, false)),
+                e => args.push((e as *const Expr, positions.contains(&i))),
             }
         }
         self.pos_record += 1;
@@ -3301,6 +3324,23 @@ impl Inf<'_> {
                     }
                     if self.no_record == 0 {
                         self.lets.push((stmt_key(st), v));
+                        if self.user && ann_ty.is_none() && matches!(pat, Pat::Ident(..))
+                            && let Some(Expr::Call(f, args)) = init
+                            && let Expr::Path(None, path) = &**f
+                            && let Stmt::Let(.., at) = st
+                        {
+                            if args.is_empty() && matches!(path.segs.as_slice(), [.., tr, fun]
+                                if tr.name == "Default" && tr.args.is_empty() && fun.name == "default")
+                            {
+                                self.open_defaults.push((v, *at));
+                            } else if let [Expr::Path(None, field)] = args.as_slice()
+                                && field.segs.last().is_some_and(|s| s.name == "PhantomData" && s.args.is_empty())
+                                && let Some(sid) = self.struct_by(path)
+                                && !self.prog.structs[sid as usize].generics.is_empty()
+                            {
+                                self.open_constructors.push((v, *at));
+                            }
+                        }
                         if !self.sums.is_empty() && ann.is_none() && self.user
                             && matches!(pat, Pat::Ident(false, _, _, None) | Pat::Wild)
                             && let Stmt::Let(.., at) = st
@@ -3377,7 +3417,7 @@ impl Inf<'_> {
                         }
                         if *semi || i + 1 < n {
                             if is_fmt_macro(p) {
-                                self.fmt_width_vars(g);
+                                self.fmt_width_vars(p, g);
                             } else if matches!(macro_name(p), "assert" | "debug_assert" | "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" | "ready") {
                                 self.macro_expr(p, g);
                             }
@@ -5105,9 +5145,12 @@ impl Inf<'_> {
                 }
                 None => self.fn_path_value(p),
             },
-            Expr::Unary(op, x, _) => {
+            Expr::Unary(op, x, span) => {
                 let v = self.expr(x);
                 if op == "*" {
+                    if self.open_default(v).is_some() {
+                        self.ambiguity.get_or_insert_with(|| (span.start, "type annotations needed (E0282)".into()));
+                    }
                     let target = self.deref_var(v);
                     if self.prog.track_path_values {
                         if let Some(path) = self.path_values.get(&v).copied() {
@@ -5168,6 +5211,9 @@ impl Inf<'_> {
             }
             Expr::Field(b, name, _) => {
                 let b = self.expr(b);
+                if let Some(at) = self.open_default(b) {
+                    self.ambiguity.get_or_insert_with(|| (at, "type annotations needed (E0282)".into()));
+                }
                 let (value, path) = self.field(b, name);
                 if let Some(path) = path {
                     self.path_values.insert(value, path);
@@ -5526,14 +5572,14 @@ impl Inf<'_> {
             return self.known(Ty::Ref(false, intern(Ty::Str)));
         }
         if name == "format" && self.prog.struct_index.contains_key("String") {
-            self.fmt_width_vars(g);
+            self.fmt_width_vars(p, g);
             let ss = self.prog.struct_index["String"];
             return self.known(Ty::Struct(ss));
         }
         // (`format_args!(..)`: the prelude's Arguments, which the code generator makes of the formatted String)
         if name == "format_args" && self.prog.index.contains_key("__exr_fmt_arguments") {
             if let Some(&a) = self.prog.struct_index.get("Arguments") {
-                self.fmt_width_vars(g);
+                self.fmt_width_vars(p, g);
                 return self.known(Ty::Struct(a));
             }
         }
@@ -5615,7 +5661,7 @@ impl Inf<'_> {
             return self.known(Ty::Bool);
         }
         if is_fmt_macro(p) {
-            let first = self.fmt_width_vars(g);
+            let first = self.fmt_width_vars(p, g);
             let unit = matches!(macro_name(p), "print" | "println" | "eprint" | "eprintln");
             if !unit && matches!(macro_name(p), "write" | "writeln") && let Some(t) = first.and_then(|v| self.write_dest_result(v)) {
                 return self.known(t);
@@ -6025,6 +6071,17 @@ impl Inf<'_> {
         Some((m, arg))
     }
 
+    fn open_default(&mut self, v: u32) -> Option<crate::parse::Pos> {
+        if self.open_defaults.is_empty() { return None; }
+        let root = self.find(v);
+        if self.shape[root as usize].is_some() { return None; }
+        for i in 0..self.open_defaults.len() {
+            let (other, at) = self.open_defaults[i];
+            if self.find(other) == root { return Some(at); }
+        }
+        None
+    }
+
     fn for_loop(&mut self, p: &Pat, it: &Expr, body: &Block) -> u32 {
         let mut e: &Expr = it;
         let mut adapters: Vec<String> = vec![];
@@ -6042,6 +6099,7 @@ impl Inf<'_> {
         adapters.reverse();
         let mut iter_item = None;
         let mut into_target = None;
+        let mut open_source = None;
         let item = if let Expr::Range(lo, hi, _) = e {
             let v = self.var();
             for x in lo.iter().chain(hi.iter()) {
@@ -6055,6 +6113,7 @@ impl Inf<'_> {
                 _ => (None, e),
             };
             let bv = self.expr(base_e);
+            open_source = self.open_default(bv);
             if !self.into_of.is_empty() && by_ref.is_none() && adapters.is_empty() {
                 into_target = self.into_target_for(bv, true);
             }
@@ -6176,6 +6235,9 @@ impl Inf<'_> {
             .then(|| self.gen_iter_item(it, 0)).flatten();
         self.scopes.push(vec![]);
         self.pat(p, item, None);
+        if let Some(pos) = open_source {
+            self.open_defaults.push((item, pos));
+        }
         if let Some(written) = written_item {
             self.written_pattern_bindings(p, written, 0);
         }
@@ -6432,6 +6494,37 @@ impl Inf<'_> {
                     }
                 }
             }
+        }
+        // (`u32::try_into(x)` / `TryInto::try_into(x)` / `std::convert::TryInto::try_into(x)`, std's TryInto with no
+        // target written: `x.try_into()`, whose target the uses decide, as the lowering makes it)
+        if let (Expr::Path(None, p), [x]) = (f, args)
+            && !p.global
+            && let [prefix @ .., owner, m] = p.segs.as_slice()
+            && m.name == "try_into"
+            && p.segs.iter().all(|s| s.args.is_empty())
+            && !self.prog.user_traits.contains("TryInto")
+            && self.prog.struct_index.contains_key("Result")
+            && match prefix {
+                [] => (self.edition >= 2021 || self.prog.use_names.contains("TryInto"))
+                    && (owner.name == "TryInto" || Ty::from_suffix(&owner.name).is_some_and(|t| t.is_int())
+                        && !self.prog.index.contains_key(&format!("{}::try_into", owner.name))),
+                [root, module] => matches!(root.name.as_str(), "core" | "std") && module.name == "convert" && owner.name == "TryInto",
+                _ => false,
+            }
+            // (not where the program implements TryInto itself, `impl TryInto<W> for u16`: x's type is not known here)
+            && (owner.name != "TryInto"
+                || !self.prog.index.iter().any(|(k, &i)| k.ends_with("::try_into") && self.prog.is_user_fn(i)))
+        {
+            // (`u32::try_into(5)`: Self is the written integer type, the literal's)
+            let a = self.expr(x);
+            if let Some(t) = Ty::from_suffix(&owner.name).filter(|t| t.is_int() && prefix.is_empty()) {
+                let k = self.known(t);
+                self.unify(a, k);
+            }
+            self.pre_recv = Some((x as *const Expr as usize, a));
+            let r = self.method_call(x, "try_into", &vec![], &[], Default::default());
+            self.pre_recv = None;
+            return r;
         }
         // (`Into::<U>::into(x)` / `<S as Into<U>>::into(x)`: U, the target the trait's argument names (ruzstd's
         // `<NonZeroUsize as Into<usize>>::into(x) - 1`))
@@ -7965,6 +8058,94 @@ impl Inf<'_> {
         Some(self.apply_with(Some(id), args, 1, types.first().copied(), variables))
     }
 
+    /// The target of std's `deref` / `deref_mut` (mutable) that a call on receiver v takes, typeck's std_deref_call: of a
+    /// `&X` / `&mut X`, X's own when X is a reference, a Box or a String, else the reference's (X); of a Box<T> or a
+    /// String, theirs. None where the receiver is not known that far, or another method is the one taken (a type with a
+    /// `deref` of its own)
+    fn std_deref_target(&mut self, v: u32, mutable: bool) -> Option<u32> {
+        let string = self.prog.struct_index.get("String").copied();
+        // (one step of std's impl: Box<T>'s T, String's str, a reference's pointee; a `&T` has no DerefMut)
+        let step = |me: &mut Self, v: u32| -> Option<u32> {
+            let r = me.find(v);
+            match me.shape[r as usize]? {
+                Shape::Bx(i) => Some(i),
+                Shape::Ref(m, i) if m || !mutable => Some(i),
+                Shape::Known(Ty::Box(y)) => Some(me.known(*y)),
+                Shape::Known(Ty::Ref(m, y)) if m || !mutable => Some(me.known(*y)),
+                Shape::Known(Ty::Struct(sid)) if Some(sid) == string => Some(me.known(Ty::Str)),
+                _ => None,
+            }
+        };
+        // (an X whose own methods have no `deref`)
+        let no_deref = |me: &Self, sid: u32| {
+            let base = me.prog.base_of(sid);
+            Some(base) != string && me.prog.method(sid, "deref").is_none() && me.prog.method(sid, "deref_mut").is_none()
+                && me.prog.method(base, "deref").is_none() && me.prog.structs[base as usize].name != "Pin"
+                && !matches!(me.prog.structs[base as usize].name.as_str(), "Vec" | "Rc" | "Arc" | "Cow" | "Ref" | "RefMut")
+        };
+        // (not a placeholder of a library's generic fn: its bound's impl, `T: DerefMut`, is the one the call takes)
+        let plain = |me: &mut Self, x: u32| -> bool {
+            let r = me.find(x);
+            match me.shape[r as usize] {
+                Some(Shape::Known(t)) => match t {
+                    Ty::Struct(sid) => no_deref(me, sid) && !me.prog.names_placeholder(t, 0),
+                    Ty::Param(_) | Ty::Dyn(_) | Ty::Assoc(_) | Ty::Never | Ty::ConstArg(_) | Ty::Vec(_) | Ty::Box(_) | Ty::Ref(..) => false,
+                    t => !me.prog.has_param(t),
+                },
+                Some(Shape::Adt(base, ..)) => no_deref(me, base) && !me.prog.is_placeholder(base),
+                Some(Shape::Arr(..) | Shape::Slc(_) | Shape::Ptr(..) | Shape::Fnp(..)) => true,
+                _ => false,
+            }
+        };
+        let r = self.find(v);
+        let (pointee, by_ref) = match self.shape[r as usize]? {
+            Shape::Ref(m, x) => (Some(x), m || !mutable),
+            Shape::Known(Ty::Ref(m, x)) => (Some(self.known(*x)), m || !mutable),
+            _ => (None, false),
+        };
+        let target = match pointee {
+            Some(_) if !by_ref => None,
+            Some(x) => {
+                let xr = self.find(x);
+                let shared = matches!(self.shape[xr as usize], Some(Shape::Ref(false, _) | Shape::Known(Ty::Ref(false, _))));
+                match step(self, x) {
+                    Some(y) if !(mutable && shared) => Some(y),
+                    Some(_) => None,
+                    None if plain(self, x) => Some(x),
+                    None => None,
+                }
+            }
+            None => step(self, v),
+        }?;
+        // (not what reaches a program's Deref through the references and Boxes, which the lowering leaves to the
+        // method call's autoderef too)
+        let mut cur = target;
+        loop {
+            let r = self.find(cur);
+            let sid = match self.shape[r as usize] {
+                Some(Shape::Bx(i) | Shape::Ref(_, i)) => {
+                    cur = i;
+                    continue;
+                }
+                Some(Shape::Known(Ty::Box(y) | Ty::Ref(_, y))) => {
+                    cur = self.known(*y);
+                    continue;
+                }
+                Some(Shape::Known(Ty::Struct(sid))) => sid,
+                Some(Shape::Adt(base, ..)) => base,
+                _ => break,
+            };
+            let base = self.prog.base_of(sid);
+            if Some(base) != string && (self.prog.method(sid, "deref").is_some() || self.prog.method(base, "deref").is_some())
+                || self.prog.is_placeholder(sid)
+            {
+                return None;
+            }
+            break;
+        }
+        Some(target)
+    }
+
     fn method_call(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], at: crate::parse::Pos) -> u32 {
         // (`Cell::from_mut(s).as_slice_of_cells()` of a slice: a `&[Cell<T>]` over its elements, the lowering's
         // `__exr_cell_slice_of(s)`)
@@ -7987,6 +8168,20 @@ impl Inf<'_> {
         {
             self.expr(recv);
             return self.known(result);
+        }
+        // (`b.deref()` of a Box, `r.deref()` of a `&i32`, `s.deref()` of a String: std's impls, a reference to the target,
+        // as typeck's std_deref_call lowers them)
+        let deref_trait = match n { "deref" => "Deref", "deref_mut" => "DerefMut", _ => "" };
+        if !deref_trait.is_empty() && tf.is_empty() && args.is_empty()
+            && named.as_deref().is_none_or(|name| name == deref_trait)
+            && !self.prog.std_deref_hidden(deref_trait) && self.prog.blanket_method(n).is_none()
+        {
+            let mutable = n == "deref_mut";
+            let receiver = self.expr(recv);
+            if let Some(target) = self.std_deref_target(receiver, mutable) {
+                return self.with(Shape::Ref(mutable, target));
+            }
+            self.pre_recv = Some((recv as *const Expr as usize, receiver));
         }
         let io_position = if self.user && named.is_none() && at.line != 0 && self.prog.has_scoped_io_method(n) {
             self.source_origin.map(|(line_base, first_col)| {

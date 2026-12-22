@@ -31,6 +31,7 @@ pub(crate) enum FmtPiece {
     Arg {
         /// The argument's number (determined from the position or the name)
         arg: usize,
+        positional: bool,
         debug: bool,
         spec: FmtSpec,
     },
@@ -91,6 +92,7 @@ pub(crate) fn parse_fmt(
             None => (inner.trim().to_string(), String::new()),
         };
         let implicit = a.is_empty();
+        let positional = implicit || a.parse::<usize>().is_ok();
         let mut arg = if a.is_empty() {
             next += 1;
             next - 1
@@ -231,7 +233,7 @@ pub(crate) fn parse_fmt(
             t => return err(span, format!("unsupported format specifier `{t}`")),
         };
         spec.radix = radix;
-        out.push(FmtPiece::Arg { arg, debug, spec });
+        out.push(FmtPiece::Arg { arg, debug, spec, positional });
     }
     if !lit.is_empty() {
         out.push(FmtPiece::Lit(lit));
@@ -592,6 +594,16 @@ impl Cx<'_> {
         let mut missing = false;
         for piece in &pieces {
             if let FmtPiece::Arg { arg, spec, .. } = piece {
+                if matches!(piece, FmtPiece::Arg { positional: true, .. }) && *arg >= pos.len() && *arg < provided
+                    && self.user_code && !self.prog.positional_format_lints.is_empty()
+                {
+                    let index = *arg - pos.len();
+                    let at = named_e[index].1;
+                    let (line, col) = self.origin.diagnostic_pos(at);
+                    if crate::program::Program::denied_at(&self.prog.positional_format_lints, (line, col.saturating_sub(1))) {
+                        return Err(self.at(at, format!("named argument `{}` is not used by name", named[index])));
+                    }
+                }
                 let counts = [spec.width_arg, spec.prec_arg].into_iter().flatten();
                 for index in std::iter::once(*arg).chain(counts.clone()) {
                     if let Some(used) = used.get_mut(index) {
@@ -695,7 +707,28 @@ impl Cx<'_> {
                         v
                     }
                 } else if t == sty {
+                    if self.user_code && !self.prog.fmt_write_scopes.is_empty()
+                        && !self.prog.sigs[self.root as usize].generics.iter().any(|(name, bounds)| {
+                            self.env.params.iter().any(|(n, ty)| n == name && (*ty == sty || matches!(*ty, Ty::Ref(_, inner) if *inner == sty)))
+                                && bounds.iter().any(|b| b == "__FWr" || b.ends_with("fmt::Write") || b.ends_with("::__FWr"))
+                        })
+                    {
+                        let (line, column) = self.origin.diagnostic_pos(self.mstart);
+                        let pos = (line, column.saturating_sub(1));
+                        if self.prog.fmt_write_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= pos && pos <= hi)
+                            .is_some_and(|scope| scope.2 == 0)
+                        {
+                            return err(self.mstart, "cannot write into `String`: trait `std::fmt::Write` is not in scope (E0599)");
+                        }
+                    }
                     self.call_named("__exr_formatter", vec![Ty::Unit], &[(v, sref)], span)?.0.unwrap()
+                } else if self.prog.is_placeholder_ty(t) && self.prog.implements(t, "__FWr") {
+                    // The format arguments and result are known even though a
+                    // generic writer's concrete method is not selected yet.
+                    let (s, _) = self.call_named("String::new", vec![], &[], span)?;
+                    let s = s.unwrap();
+                    self.own_temp_at(s, sty);
+                    self.call_named("__exr_formatter", vec![Ty::Unit], &[(s, sref)], span)?.0.unwrap()
                 } else if let Ty::Ref(_, Ty::Dyn(object)) | Ty::Box(Ty::Dyn(object)) = t
                     && let Some(trait_name) = ["__FWr", "Write"].into_iter().find(|name| self.prog.implements(Ty::Dyn(object), name))
                 {
@@ -744,7 +777,7 @@ impl Cx<'_> {
         // (a fn item by value, `format!("{}", foo)`: its own type, `fn() {foo}`, has none of the fmt traits; std's
         // Pointer is of fn pointers alone)
         for pc in &pieces {
-            if let FmtPiece::Arg { arg, debug, spec } = pc
+            if let FmtPiece::Arg { arg, debug, spec, .. } = pc
                 && let Some(e) = all.get(*arg).map(|e| strip_paren(e))
                 && matches!(e, Expr::Path(None, _))
                 && let Some(item) = self.fn_item(e)
@@ -800,7 +833,7 @@ impl Cx<'_> {
                     };
                     self.call_named("__exr_fmt_lit", vec![Ty::Unit], &[(f, fref), (l, str_ref)], span)?;
                 }
-                FmtPiece::Arg { arg, debug, spec } => {
+                FmtPiece::Arg { arg, debug, spec, .. } => {
                     let Some(&(v, t, asp)) = vals.get(*arg) else {
                         return err(span, format!("format string refers to argument {arg}, but there are {}", vals.len()));
                     };
