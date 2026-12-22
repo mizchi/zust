@@ -8872,7 +8872,8 @@ impl Program {
                     "__SliceRSplit", "SliceSplitN", "Matches", "MatchIndices", "ChunksMut", "ChunksExact", "ChunksExactMut",
                     "RChunks", "RChunksMut", "RChunksExact", "RChunksExactMut", "EscapeDefault", "EscapeDebug",
                     "EncodeUtf16", "Utf8Chunks", "__IterEmpty", "__IterOnce", "__IterRepeat", "__IterSuccessors",
-                    "RepeatN", "__ResultIter", "__PathIter", "Components", "Ancestors", "BoxedArrayIntoIter",
+                    "RepeatN", "__ResultIter", "__PathIter", "Components", "Ancestors", "BoxedArrayIntoIter", "Incoming",
+                    "EscapeAscii",
                 ];
                 const ADAPTERS: &[&str] = &[
                     "Map", "Filter", "FilterMap", "Enumerate", "Rev", "Skip", "Take", "Peekable", "Copied", "Cloned",
@@ -8897,7 +8898,10 @@ impl Program {
             (Ty::Ref(..), "Deref") | (Ty::Ref(true, _), "DerefMut") => Some(true),
             (Ty::Struct(sid), "Deref" | "DerefMut") if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) => {
                 match base_name(t)? {
-                    "String" | "Vec" | "RefMut" | "ManuallyDrop" | "MutexGuard" | "RwLockWriteGuard" | "PathBuf" => Some(true),
+                    "String" | "Vec" | "RefMut" | "ManuallyDrop" | "MutexGuard" | "RwLockWriteGuard" | "PathBuf" | "PeekMut" | "LazyCell"
+                    | "AssertUnwindSafe" | "DropGuard" => Some(true),
+                    // (`Pin<Ptr>`: Deref where Ptr is, DerefMut where Ptr is DerefMut)
+                    "Pin" => Some(self.structs[sid as usize].args.first().is_some_and(|&p| self.implements(p, tr))),
                     "Rc" | "Arc" | "Ref" | "CString" | "RwLockReadGuard" | "Cow" | "__CowStr" if tr == "Deref" => Some(true),
                     _ => None,
                 }
@@ -9945,6 +9949,18 @@ impl Program {
                 return true;
             }
         }
+        // (std's `impl Add<&str> for String` and `impl AddAssign<&str> for String`, which code generation does itself)
+        if let Ty::Struct(sid) = t
+            && self.structs[self.base_of(sid) as usize].name == "String"
+            && self.is_prelude_struct(sid)
+            && !self.user_traits.contains("Add") && !self.user_traits.contains("AddAssign")
+        {
+            let tr2: String = tr.split('\'').enumerate().map(|(i, p)| if i == 0 { p } else { p.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_') })
+                .collect::<String>().split_whitespace().collect();
+            if matches!(tr2.as_str(), "Add<&str>" | "AddAssign<&str>" | "Add<&str,Output=String>") {
+                return true;
+            }
+        }
         // std's Extend of Vec<T> (`Extend<T>`, and `Extend<&T>` of a Copy T) and of String (`char`, `&char`, `&str`,
         // `String`), whose own `extend` takes any of them; a program's own impls by their argument (a type with none is
         // asked below, by the trait's name)
@@ -9982,6 +9998,9 @@ impl Program {
                                 && self.implements(k, "Copy") && self.implements(v, "Copy") { return true; }
                         }
                         ("String", _) if matches!(x2.as_str(), "char" | "&char" | "&str" | "String") => return true,
+                        // (and of boxed strs and Cows of str, as std's, written with or without their paths)
+                        ("String", _) if matches!(x2.replace("<,", "<").trim_start_matches("std::boxed::").trim_start_matches("alloc::boxed::")
+                            .trim_start_matches("std::borrow::").trim_start_matches("alloc::borrow::"), "Box<str>" | "Cow<str>") => return true,
                         // (a PathBuf pushes each path, the prelude's `extend`: of anything AsRef<Path>)
                         ("PathBuf", _) => return true,
                         _ => {}
@@ -10077,7 +10096,7 @@ impl Program {
                     let en = plain(&self.tn(e));
                     let u8s = e == Ty::U8;
                     // (the borrowed forms clone the elements: std has them for `E: Clone` only)
-                    let borrowed = [format!("&[{en}]"), format!("&mut[{en}]"), format!("Cow<[{en}]>"), format!("Cow<{en}>")].iter().any(|f| *f == x) || x.starts_with(&format!("&[{en};"));
+                    let borrowed = [format!("&[{en}]"), format!("&mut[{en}]"), format!("Cow<[{en}]>"), format!("Cow<{en}>")].iter().any(|f| *f == x) || x.starts_with(&format!("&[{en};")) || x.starts_with(&format!("&mut[{en};"));
                     let owned = [format!("Box<[{en}]>"), format!("VecDeque<{en}>"), format!("BinaryHeap<{en}>"), format!("Vec<{en}>")].iter().any(|f| *f == x) || x.starts_with(&format!("[{en};"));
                     let fits = owned || (borrowed && self.implements(e, "Clone")) || (u8s && matches!(x.as_str(), "&str" | "String" | "CString"));
                     if fits {
@@ -10414,7 +10433,10 @@ impl Program {
             // (std's blanket impls for `&mut T` of the traits whose methods take `&mut self`: `impl<W: Write + ?Sized>
             // Write for &mut W` and the like, so a `&mut Formatter` is a `W: fmt::Write` (regex-syntax's printer))
             Ty::Ref(true, i) if matches!(tr, "__FWr" | "Write" | "Read" | "BufRead" | "Seek" | "Iterator" | "Hasher") => self.implements(*i, tr),
-            Ty::Box(i) if matches!(tr, "Write" | "Read" | "BufRead" | "Seek") && !self.user_traits.contains(tr) => self.implements(*i, tr),
+            Ty::Box(i) if matches!(tr, "Write" | "Read" | "BufRead" | "Seek" | "Hasher") && !self.user_traits.contains(tr) => self.implements(*i, tr),
+            // (std's `impl<T: Error + ?Sized> Error for &T` and `impl<T: Error> Error for Box<T>`, not of a `Box<dyn Error>`)
+            Ty::Ref(false, i) if tr == "Error" && !self.user_traits.contains(tr) && !matches!(i, Ty::Dyn(_)) => self.implements(*i, tr),
+            Ty::Box(i) if tr == "Error" && !self.user_traits.contains(tr) && !matches!(i, Ty::Dyn(_)) => self.implements(*i, tr),
             // (`&T` / `&mut T` write a number in a radix or as an exponent as T does: core's `impl<T: ?Sized + LowerHex>
             // LowerHex for &T` and the five others, `__p_LowerHex` where the program has a LowerHex of its own)
             Ty::Ref(_, i) if self.std_radix_trait(tr) => self.implements(*i, tr),

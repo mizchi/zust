@@ -4841,6 +4841,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("parse") {
         need.extend(["from_str", "FromStr"]);
     }
+    // (std's `String: FromStr` for a bound that names the trait, `fn f<X: FromStr>()` given a String, without a parse)
+    if !need.contains(&STRING_PARSE) && need.contains("FromStr") && (sc.has("String") || sc.has("OsString")) {
+        need.insert(STRING_PARSE);
+    }
     if (need.contains("FromStr") || need.contains("from_str")) && need.iter().any(|name| name.starts_with("NonZero")) {
         need.extend(["__nonzero_from_str", "__exr_default"]);
     }
@@ -5769,6 +5773,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if need.contains("reduce") {
         need.insert("fold");
+    }
+    // (a listener's `for stream in &listener`, std's `IntoIterator for &UnixListener`, with the trait's declaration)
+    if need.contains("UnixListener") && (sc.has("IntoIterator") || sc.has("in &")) {
+        need.extend(["__unix_listener_iter", "into_iter", "incoming", "__UnixIncoming"]);
+        if !op_impls.contains(&"IntoIterator") {
+            op_impls.push("IntoIterator");
+        }
     }
     // (the tuples' Extend impls (`__tuple_collect`) with the trait's declaration)
     if need.contains("__tuple_collect") && !op_impls.contains(&"Extend") {

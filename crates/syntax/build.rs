@@ -307,7 +307,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             // only with them, not with every program that writes `fmt` or `new`)
             "CommandEnvs" | "DebugList" | "DebugMap" | "DebugSet" | "DropGuard" | "EscapeAscii" | "FromFn" | "FromVecWithNulError"
             | "GetDisjointMutError" | "IntoInnerError" | "IntoStringError" | "JoinPathsError" | "LineWriter" | "NumBuffer"
-            | "TrySendError" | "Vars" | "WriterPanicked" | "__FromBytesWithNulErrorKind" | "__FsTryLockError" | "__IoEmpty"
+            | "TrySendError" | "Vars" | "WriterPanicked" | "__FromBytesWithNulErrorKind" | "__FsTryLockError" | "__IoEmpty" | "ErrorKind"
             | "__IterOnceWith" | "__ProcOutput" | "c_void" | "Context" => Some(w),
             // (an async body's stack and its thread's coroutine state: only with async)
             "__CoroOwner" | "__CoroTls" => Some(w),
@@ -369,6 +369,8 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // (the FromIterator / Extend of `()` and of the tuples, whose parameters are __TA and on: only for a program
         // that may collect into one)
         ["impl", "__FromIter", "for"] => Some("__tuple_collect"),
+        // (std's `IntoIterator for &UnixListener`: only for a program that may go through a listener's incoming connections)
+        w @ ["impl", ..] if w.contains(&"IntoIterator") && w.last() == Some(&"UnixListener") => Some("__unix_listener_iter"),
         // (std's `bool: TryFrom<integer>`: only for a program that names bool)
         ["impl", "TryFrom", _, "for", "bool"] => Some("__bool_try_from"),
         w @ ["impl", "__TA", ..] => w.contains(&"__FromIter").then_some("__tuple_collect").or(w.contains(&"Extend").then_some("__tuple_collect")),

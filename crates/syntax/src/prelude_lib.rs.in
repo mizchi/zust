@@ -10025,6 +10025,49 @@ impl Write for Cursor<Box<[u8]>> {
     }
 }
 
+// (std's: a VecDeque<u8> reads from the front of its first slice and writes at its back)
+impl Read for VecDeque<u8> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        let (front, _) = self.as_slices();
+        let n = if buf.len() < front.len() { buf.len() } else { front.len() };
+        let mut i = 0;
+        while i < n {
+            buf[i] = front[i];
+            i += 1;
+        }
+        self.drain(0..n);
+        Ok(n)
+    }
+}
+
+impl BufRead for VecDeque<u8> {
+    fn fill_buf(&mut self) -> Result<&[u8], IoError> {
+        let (front, _) = self.as_slices();
+        Ok(front)
+    }
+    fn consume(&mut self, amt: usize) {
+        self.drain(0..amt);
+    }
+}
+
+impl Write for VecDeque<u8> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        for &b in buf {
+            self.push_back(b);
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        Ok(())
+    }
+}
+
+impl<const N: usize> Write for Cursor<[u8; N]> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        Ok(__exr_cursor_write_slice(&mut self.inner, &mut self.pos, buf))
+    }
+}
+
 pub trait BufRead: Read {
     fn fill_buf(&mut self) -> Result<&[u8], IoError>;
     fn consume(&mut self, amt: usize);
@@ -10468,6 +10511,13 @@ fn __exr_io_kind_text(index: usize) -> (&'static str, &'static str) {
         end += 1;
     }
     (&__IO_KIND_TEXT[start..sep], &__IO_KIND_TEXT[sep + 1..end])
+}
+
+// (std's: the kind's description, written as it is)
+impl Display for ErrorKind {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str(__exr_io_kind_text(*self as usize).1)
+    }
 }
 
 fn __exr_io_kind_of<G>(code: i32, os: bool) -> ErrorKind {
@@ -11405,6 +11455,14 @@ impl From<__CowStr> for String {
         s.into_owned()
     }
 }
+// (std's: the bytes as UTF-8, or the error that gives them back)
+impl TryFrom<Vec<u8>> for String {
+    type Error = FromUtf8Error;
+    fn try_from(v: Vec<u8>) -> Result<String, FromUtf8Error> {
+        String::from_utf8(v)
+    }
+}
+
 impl From<Box<str>> for String {
     fn from(s: Box<str>) -> String {
         let mut r = String::with_capacity(s.len());
@@ -15217,6 +15275,16 @@ impl Stdin {
 }
 
 impl Read for Stdin {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        let lock = &raw mut __EXR_STDIN_LOCK;
+        __exr_lock(lock);
+        let result = unsafe { (*__exr_stdin_buffer()).read(buf) };
+        __exr_unlock(lock);
+        result
+    }
+}
+
+impl Read for &Stdin {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
         let lock = &raw mut __EXR_STDIN_LOCK;
         __exr_lock(lock);
@@ -33198,6 +33266,18 @@ pub trait IntoRawFd {
     fn into_raw_fd(self) -> RawFd;
 }
 
+// (std's: a raw fd is its own)
+impl FromRawFd for RawFd {
+    unsafe fn from_raw_fd(fd: RawFd) -> RawFd {
+        fd
+    }
+}
+impl IntoRawFd for RawFd {
+    fn into_raw_fd(self) -> RawFd {
+        self
+    }
+}
+
 pub struct File {
     __f_fd: i32,
 }
@@ -35142,6 +35222,15 @@ impl<'a> Iterator for __UnixIncoming<'a> {
     type Item = Result<UnixStream, IoError>;
     fn next(&mut self) -> Option<Result<UnixStream, IoError>> {
         Some(self.listener.accept().map(|p| p.0))
+    }
+}
+
+// (std's: a listener's incoming connections)
+impl<'a> IntoIterator for &'a UnixListener {
+    type Item = Result<UnixStream, IoError>;
+    type IntoIter = __UnixIncoming<'a>;
+    fn into_iter(self) -> __UnixIncoming<'a> {
+        self.incoming()
     }
 }
 
@@ -37428,6 +37517,9 @@ impl<T, F: FnOnce() -> T> LazyCell<T, F> {
     pub fn force_mut(this: &mut LazyCell<T, F>) -> &mut T {
         LazyCell::force(this);
         this.__lz_val.as_mut().unwrap()
+    }
+    pub fn deref_mut(&mut self) -> &mut T {
+        LazyCell::force_mut(self)
     }
 }
 
