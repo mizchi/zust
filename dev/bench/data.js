@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797933884838,
+  "lastUpdate": 1797933896687,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -480072,6 +480072,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 87.745,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "faf17d420b763963c356ad05fe556db24816f641",
+          "message": "Borrowck: end a for loop's iterated loan at break, copy references out under & patterns (#2389)\n\nTwo borrowck false positives from the crate survey (#2315):\n\n- bidi.rs: `for (i, e) in v.iter().enumerate() { .. v.truncate(i); break; }`\n  was rejected because the hidden temp holding the iterated loan was read\n  at the loop's exit. It is now read at the loop's head, each time the\n  loop asks for an item, so a `break` (or `continue 'outer`) after a\n  mutation leaves the loan behind, as in rustc.\n- fancy.rs: a binding under a `&` pattern (`Some(&r) = refs.first()`)\n  copies the reference out of the referent instead of keeping the outer\n  loan alive, so the container can be mutated afterwards.\n\nThe soundness cases (a mutation while the element is still used, or\nbefore the loop asks again) still error.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-22T09:45:53Z",
+          "tree_id": "fdc95d5fa86a956f438f42453bb673a234a84366",
+          "url": "https://github.com/mizchi/zust/commit/faf17d420b763963c356ad05fe556db24816f641"
+        },
+        "date": 1797933895059,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.918,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 83.871,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 62.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 77.143,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 85.714,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 86.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 87.581,
             "unit": "%"
           }
         ]
