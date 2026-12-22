@@ -1869,6 +1869,14 @@ impl<'a> Lower<'a> {
                 val(format!("{it}.fold({init}, {})", self.closure(&args[1], &[(None, ""), k("")])?))
             }
             B::Push => {
+                // (`a = a.push(f(a[i]))`: the argument first, then `a` itself, moved)
+                if self.move_recv == Some(e.id)
+                    && !self.live.last.contains(&r.id)
+                    && let EK::Var(n) = &r.kind
+                {
+                    let x = self.expr(&args[0])?;
+                    return val(format!("{{ let __zs_a0 = {x}; let mut __zs_v = {}; __zs_v.push(__zs_a0); __zs_v }}", local(n)));
+                }
                 // (in place when the array is owned and dead here: amortized O(1))
                 let v = self.owned(recv, &rf, &rt);
                 val(format!("{{ let mut __zs_v = {v}; __zs_v.push({}); __zs_v }}", self.expr(&args[0])?))

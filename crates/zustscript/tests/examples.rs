@@ -362,8 +362,10 @@ fn owned_same_in_js_and_wasm() {
     assert!(rs.contains("fn __zs_js_zs_appended(xs: &[f64], x: f64) -> Vec<f64> {\n    zs_appended(xs.to_vec(), x)\n}"), "{rs}");
     assert!(rs.contains("zs_longer(a, b).to_vec()"), "{rs}");
 
-    let (out, rs) = run("tests/owned_cases.zsc", "owned_cases", "[m.cases(4), m.more(4), m.grow([5]), m.borrows(4)]");
-    assert_eq!(out, "[[66.5,24,21.5,41.5,36,18.5,38,36],[65,10,5,4,9,6,4,13,6,2,6],[5,1],[12.5,7,12]]\n");
+    let (out, rs) = run("tests/owned_cases.zsc", "owned_cases", "[m.cases(4), m.more(4), m.grow([5]), m.borrows(4), m.climb(5)]");
+    assert_eq!(out, "[[66.5,24,21.5,41.5,36,18.5,38,36],[65,10,5,4,9,6,4,13,6,2,6],[5,1],[12.5,7,12],[1,2,4,8,16,32]]\n");
+    // the argument of the push reads the array: evaluated first, then the array itself is appended to
+    assert!(rs.contains("let mut __zs_v = row; __zs_v.push(__zs_a0);"), "{rs}");
     // a borrow of an owned local kept by a `let`: the local is frozen (copied, not moved, while the borrow lives);
     // assigned later in the block, or leaving it, the borrow is copied instead
     assert!(rs.contains("let f = zs_id(&ys[..]);\nlet z = zs_keep(ys.to_vec());"), "{rs}");
@@ -643,9 +645,31 @@ fn js_push_in_place() {
     assert_eq!(out, "[true,true,false]\n");
     let js = std::fs::read_to_string(d.join("js_inplace.js")).unwrap();
     // in place exactly where no one else can see the array: the loop's accumulator, a local made by a copying
-    // push, and a concat onto a fresh literal
-    assert_eq!(js.matches(".push(").count(), 2, "{js}");
+    // push, and a concat onto a fresh literal (up to `arg_reads`, the changes beyond the last use)
+    let (first, js) = js.split_at(js.find("export function arg_reads").unwrap());
+    assert_eq!(first.matches(".push(").count(), 2, "{first}");
+    let (rest, js) = (js, first);
     assert!(js.contains("acc = (acc.push(i), acc);") && js.contains("b = (b.push(3), b);") && js.contains("a = $append(a, [2, 3]);"), "{js}");
+    // the results are the copying change's: an argument that reads the array, a fold's accumulator, a field
+    let out = node(
+        &d,
+        "const m = await import('./js_inplace.js'); const p = { items: [1, 2], other: [], n: 0 }, xs = [1, 2, -3, 4]; \
+         console.log(JSON.stringify([m.arg_reads(), m.fold_acc(xs), m.chain_reads(), m.fold_from(xs), m.fold_captured(), m.fold_kept(), m.field_push()])); \
+         console.log(JSON.stringify([m.field_kept(), m.field_siblings(), m.field_param(p), p.items, m.tuple_acc(xs), m.held(), m.counts(['a', 'b', 'a']), m.arm_assigns(), xs]))",
+    );
+    assert_eq!(out, "[[1,2,4,7,14],[1,10,2,20,4,40],[5,1,1],84,[0,1,2],[1,2,3],2474]\n[[1,2,3],[1,4,2],32,[1,2],2222,22,[2,1,2,1,2,3],[1,5],[1,2,-3,4]]\n");
+    for inplace in [
+        "row = (row.push(",
+        "x < 0 ? acc : ($append((acc.push(x), acc), [Math.imul(x, 10)]))",
+        "s = { ...s, items: (s.items.push((i + s.items.length) | 0), s.items), n: (s.n + 1) | 0 };",
+        "[(p[0].push(x), p[0]), p[1]]",
+        "(m, w) => m.set(w, ",
+        "by: c.by.set(",
+    ] {
+        assert!(rest.contains(inplace), "{inplace}: {rest}");
+    }
+    // ... and no other: `seen.push(a)` is the one more
+    assert_eq!(rest.matches(".push(").count(), 6, "{rest}");
 }
 
 /// examples/kernels.zsc: the `@simd` kernels (v128, a module zsc writes), the same functions through zustc

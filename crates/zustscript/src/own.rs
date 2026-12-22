@@ -655,211 +655,472 @@ impl Lv<'_> {
     }
 }
 
-/// The JS layer's `push` / `concat` calls that can append in place (`(acc.push(x), acc)` instead of
-/// `[...acc, x]`): the receiver is a `let mut` local whose array no one else can see, at its last use.
+/// `a = a.push(f(a[i]))`, `m = m.insert(k, f(m.get(k)))`: the old collection is dead after the change (the local is
+/// assigned its result), and the arguments use it only through methods that read it and keep nothing of it
+/// ([`reads`]). They are all evaluated before the change, so it can be made in place. The arguments cannot assign the
+/// local or declare another of its name (a name there could be either).
 ///
-/// JS arrays are shared by reference, so "no one else can see it" is the whole question. A `let mut` local
-/// qualifies when
-/// - every value it is given is a new array: a literal, `range(..)`, or the result of `map` / `filter` / `push` /
-///   `concat` (not a parameter or a call's result, which someone else may hold);
-/// - every use reads it without keeping it (`len`, an index, a `for`, the receiver of `map` / `filter` / `fold` /
-///   `any` / `all` / `push` / `concat`, an operator), or is its last use (then it may go anywhere: it is dead here).
-///
-/// A mutable local cannot be captured by a closure, so no closure can see it either.
-/// `m = m.insert(k, f(m.get(k)))`: the old collection is dead after the change (`m` is assigned its result), and
-/// the arguments use `m` only as the receiver of a Map's / Set's reading method (`get`, `contains_key`, `len`, ..).
-/// They are all evaluated before the change and keep nothing of the collection, so it can be changed in place (no
-/// closure, block or `match` in them: a name there could be another local)
+/// The Rust lowering's rule; the JS layer's is [`inplace_changes`]
 pub fn assigned_change<'e>(e: &'e Expr, info: &Info) -> Option<&'e Expr> {
     let EK::Assign(n, x) = &e.kind else { return None };
     let EK::Method(r, _, args) = &x.kind else { return None };
-    (coll_change(info, x.id) && matches!(&r.kind, EK::Var(m) if m == n) && reads_only(n, args, info)).then_some(x)
-}
-
-fn reads_only(name: &str, args: &[Expr], info: &Info) -> bool {
-    use crate::check::{Builtin as B, On};
-    fn walk(e: &Expr, name: &str, info: &Info, uses: &mut Vec<(Id, bool)>) -> bool {
+    fn only_reads(e: &Expr, name: &str, info: &Info) -> bool {
+        let is = |x: &Expr| matches!(&x.kind, EK::Var(n) if n == name);
+        let shadows = |p: &Pat| pat_names(p).iter().any(|n| n == name);
         match &e.kind {
-            EK::Closure(..) | EK::Async(_) | EK::Block(..) | EK::Match(..) | EK::Handle(..) => false,
-            EK::Var(n) if n == name => {
-                uses.push((e.id, false));
-                true
-            }
-            EK::Method(r, _, a)
-                if matches!(&r.kind, EK::Var(n) if n == name)
-                    && matches!(info.builtin.get(&e.id), Some(B::Std(On::Map | On::Set, "get" | "contains_key" | "contains" | "len" | "is_empty"))) =>
+            EK::Async(_) | EK::Handle(..) => false,
+            EK::Var(_) => !is(e),
+            EK::Assign(n, _) if n == name => false,
+            EK::For(n, ..) if n == name => false,
+            EK::Closure(ps, _) if ps.iter().any(|p| p.0 == name) => false,
+            EK::Match(_, arms) if arms.iter().any(|a| shadows(&a.pat)) => false,
+            EK::Block(stmts, _)
+                if stmts.iter().any(|s| match s {
+                    Stmt::Let(p, ..) => shadows(p),
+                    Stmt::LetMut(n, ..) => n == name,
+                    Stmt::Expr(_) => false,
+                }) =>
             {
-                uses.push((r.id, true));
-                a.iter().all(|x| walk(x, name, info, uses))
+                false
             }
-            _ => children(e).into_iter().all(|c| walk(c, name, info, uses)),
+            EK::Method(r, _, a) if is(r) && reads(e, info) => a.iter().all(|x| only_reads(x, name, info)),
+            EK::Index(x, i) if is(x) => only_reads(i, name, info),
+            _ => children(e).into_iter().all(|c| only_reads(c, name, info)),
         }
     }
-    let mut uses = vec![];
-    args.iter().all(|a| walk(a, name, info, &mut uses)) && uses.iter().all(|u| u.1)
+    (changes(x, info) && matches!(&r.kind, EK::Var(m) if m == n) && args.iter().all(|a| only_reads(a, n, info))).then_some(x)
 }
 
-/// A Map's / Set's `insert` or `remove`: a new collection, made in place when no one else sees the old one
-fn coll_change(info: &Info, id: Id) -> bool {
+/// A method that gives a new array / Map / Set made from its receiver with something added or removed: the ones that
+/// can change the receiver in place when no one else sees it
+fn changes(e: &Expr, info: &Info) -> bool {
     use crate::check::{Builtin as B, On};
-    matches!(info.builtin.get(&id), Some(B::Std(On::Map | On::Set, "insert" | "remove")))
+    matches!(info.builtin.get(&e.id), Some(B::Push | B::Concat | B::Std(On::Map | On::Set, "insert" | "remove")))
 }
 
-pub fn inplace_pushes(params: &[String], body: &Expr, info: &Info) -> HashSet<Id> {
-    use crate::check::{Builtin as B, Callee};
-    let live = liveness(params, body, &|_| false);
+/// A method that reads its receiver (an array, a Map or a Set) and keeps nothing of it: its result is a new value, or
+/// an element
+fn reads(e: &Expr, info: &Info) -> bool {
+    use crate::check::{Builtin as B, On};
+    matches!(
+        info.builtin.get(&e.id),
+        Some(B::Len | B::Map | B::Filter | B::Fold | B::Any | B::All | B::Push | B::Concat | B::Join | B::Std(On::Array | On::Map | On::Set, _))
+    )
+}
+
+/// Something that holds an array, a Map or a Set: a local, or a field of the record / tuple in a local
+type Place = (usize, Option<String>);
+
+/// The JS layer's `push` / `concat` / `insert` / `remove` calls that can change the collection in place
+/// (`(acc.push(x), acc)` instead of `[...acc, x]`).
+///
+/// JS's arrays are shared by reference, so "no one else can see it" is the whole question. It is answered for a
+/// *place*: a `let mut` local, the accumulator of a `fold` whose function is written there, or a field of a record or
+/// tuple in one of these. A place qualifies when
+/// - every value it is given is new: a literal, `range(..)`, the result of a method that makes one. For a field: a
+///   record or tuple written there, whose field is new or the place's own, `S { items: s.items.push(x), ..s }` (not a
+///   parameter or a call's result, which someone else may hold);
+/// - every use reads it without keeping it ([`reads`], an index, a `for`, an operator), or is its last use (then it may
+///   go anywhere: it is dead here).
+///
+/// The change itself is made where the old value is dead: at the local's last use, or as the value the local is given
+/// next (`a = a.push(a[0])`, the result of the fold's function), when nothing evaluated after it, and no operand
+/// waiting beside it, reads the place.
+///
+/// A mutable local cannot be captured by a closure. An accumulator can, and a closure that outlives the change would
+/// see it, so one that is captured does not qualify (nor does a field used in a handler's arm).
+pub fn inplace_changes(params: &[String], body: &Expr, info: &Info) -> HashSet<Id> {
     let mut r = Resolve { scopes: vec![HashMap::new()], binds: HashMap::new(), uses: HashMap::new(), depth: vec![], closures: 0 };
     for p in params {
         r.bind((PARAM, p.clone()));
     }
     r.expr(body);
-    // the `let mut` bindings, and the values each is given
-    let mut values: HashMap<usize, Vec<&Expr>> = HashMap::new();
-    fn lets<'e>(e: &'e Expr, r: &Resolve, out: &mut HashMap<usize, Vec<&'e Expr>>) {
+    let mut c = InPlace { live: liveness(params, body, &|_| false), r, info, values: HashMap::new(), accs: HashSet::new(), ok: HashSet::new(), carried: HashSet::new(), out: HashSet::new() };
+    c.values_of(body, &[]);
+    c.places();
+    c.uses(body, true, 0);
+    c.last_uses(body);
+    c.next_values();
+    c.out
+}
+
+struct InPlace<'e> {
+    live: Live,
+    r: Resolve,
+    info: &'e Info,
+    /// the values each local is given; the flag: an operand beside the assignment holds the old one
+    values: HashMap<usize, Vec<(&'e Expr, bool)>>,
+    /// the locals that are a fold's accumulator
+    accs: HashSet<usize>,
+    ok: HashSet<Place>,
+    /// the uses that hand a place on to the local's next value (`..s`, `s.items` as the field `items`)
+    carried: HashSet<(Id, Place)>,
+    out: HashSet<Id>,
+}
+
+/// The expressions that give `e` its value (the ends of its branches)
+fn ends<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match &e.kind {
+        EK::If(_, t, Some(el)) => {
+            ends(t, out);
+            ends(el, out);
+        }
+        EK::Match(_, arms) => arms.iter().for_each(|a| ends(&a.body, out)),
+        EK::Block(_, Some(t)) => ends(t, out),
+        // (no value: it leaves)
+        EK::Block(_, None) | EK::Return(_) | EK::Break | EK::Continue => {}
+        _ => out.push(e),
+    }
+}
+
+impl<'e> InPlace<'e> {
+    /// The bindings `e` reads and assigns
+    fn used(&self, e: &Expr, reads: &mut HashSet<usize>, assigns: &mut HashSet<usize>) {
+        match &e.kind {
+            EK::Var(_) => reads.extend(self.r.uses.get(&e.id)),
+            EK::Assign(..) => assigns.extend(self.r.uses.get(&e.id)),
+            _ => {}
+        }
+        for c in children(e) {
+            self.used(c, reads, assigns);
+        }
+    }
+
+    fn mentions(&self, e: &Expr, b: usize) -> bool {
+        self.r.uses.get(&e.id) == Some(&b) || children(e).into_iter().any(|c| self.mentions(c, b))
+    }
+
+    /// `held`: the locals read by an operand whose value waits while `e` runs
+    fn values_of(&mut self, e: &'e Expr, held: &[usize]) {
         match &e.kind {
             EK::Block(stmts, _) => {
                 for st in stmts {
                     if let Stmt::LetMut(n, _, x) = st
-                        && let Some(b) = r.binds.get(&(x.id, n.clone()))
+                        && let Some(b) = self.r.binds.get(&(x.id, n.clone()))
                     {
-                        out.entry(*b).or_default().push(x);
+                        self.values.entry(*b).or_default().push((x, false));
                     }
                 }
             }
             EK::Assign(_, x) => {
-                if let Some(b) = r.uses.get(&e.id) {
-                    out.entry(*b).or_default().push(x);
+                if let Some(b) = self.r.uses.get(&e.id) {
+                    self.values.entry(*b).or_default().push((x, held.contains(b)));
+                }
+            }
+            EK::Method(_, _, args)
+                if self.info.builtin.get(&e.id) == Some(&crate::check::Builtin::Fold)
+                    && let [init, f] = &args[..]
+                    && let EK::Closure(ps, body) = &f.kind
+                    && let Some((acc, _)) = ps.first()
+                    // (`return` / `?` would give the accumulator another value)
+                    && !leaves(body) =>
+            {
+                if let Some(b) = self.r.binds.get(&(f.id, acc.clone())) {
+                    self.accs.insert(*b);
+                    self.values.entry(*b).or_default().extend([(init, false), (&**body, false)]);
                 }
             }
             _ => {}
         }
-        for c in children(e) {
-            lets(c, r, out);
+        let cs = children(e);
+        let operands = matches!(
+            e.kind,
+            EK::Call(..) | EK::Method(..) | EK::Bin(..) | EK::Index(..) | EK::Record(..) | EK::Array(_) | EK::Tuple(_) | EK::Interp(..) | EK::Perform(..) | EK::Jsx(_)
+        );
+        for (k, c) in cs.iter().enumerate() {
+            if operands && cs.len() > 1 {
+                let mut h: HashSet<usize> = held.iter().copied().collect();
+                for (j, o) in cs.iter().enumerate() {
+                    if j != k {
+                        self.used(o, &mut h, &mut HashSet::new());
+                    }
+                }
+                self.values_of(c, &h.into_iter().collect::<Vec<_>>());
+            } else {
+                self.values_of(c, held);
+            }
         }
     }
-    lets(body, &r, &mut values);
-    let fresh = |x: &Expr| match &x.kind {
-        EK::Array(_) => !info.typed_lit.contains_key(&x.id),
-        EK::Method(..) => matches!(info.builtin.get(&x.id), Some(B::Map | B::Filter | B::Push | B::Concat)) || coll_change(info, x.id),
-        EK::Call(f, _) => matches!(info.callee.get(&f.id), Some(Callee::Range | Callee::Coll(..))),
-        _ => false,
-    };
-    let mut ok: HashSet<usize> = values.iter().filter(|(_, vs)| vs.iter().all(|x| fresh(x))).map(|(b, _)| *b).collect();
-    // every use: read without keeping, or the last
-    fn uses(e: &Expr, keeps: bool, r: &Resolve, info: &Info, live: &Live, ok: &mut HashSet<usize>) {
-        use crate::check::Builtin as B;
-        if let EK::Var(_) = &e.kind {
-            if keeps
-                && let Some(b) = r.uses.get(&e.id)
-                && !live.last.contains(&e.id)
-            {
-                ok.remove(b);
-            }
-            return;
+
+    /// Is `x` the place itself
+    fn is_place(&self, x: &Expr, p: &Place) -> bool {
+        match (&x.kind, &p.1) {
+            (EK::Var(_), None) => self.r.uses.get(&x.id) == Some(&p.0),
+            (EK::Field(y, f), Some(g)) => f == g && matches!(y.kind, EK::Var(_)) && self.r.uses.get(&y.id) == Some(&p.0),
+            _ => false,
         }
-        match &e.kind {
-            EK::Method(recv, _, args) => {
-                // (a Map's / Set's methods give a new value or a part: none keeps the collection)
-                let reads = matches!(info.builtin.get(&e.id), Some(B::Len | B::Map | B::Filter | B::Fold | B::Any | B::All | B::Push | B::Concat | B::Join | B::Std(crate::check::On::Map | crate::check::On::Set, _)));
-                uses(recv, !reads, r, info, live, ok);
-                for a in args {
-                    uses(a, true, r, info, live, ok);
+    }
+
+    /// Is the value of `x` a new array / Map / Set
+    fn fresh(&self, x: &Expr) -> bool {
+        use crate::check::{Builtin as B, Callee, On};
+        match &x.kind {
+            EK::Array(_) => !self.info.typed_lit.contains_key(&x.id),
+            EK::Method(..) => {
+                changes(x, self.info)
+                    || matches!(
+                        self.info.builtin.get(&x.id),
+                        Some(B::Map | B::Filter | B::Split | B::Std(On::Array, "slice" | "reverse" | "sort" | "sort_by" | "flat_map") | B::Std(On::Str, "chars") | B::Std(On::Map | On::Set, "keys" | "values" | "entries"))
+                    )
+            }
+            EK::Call(f, _) => matches!(self.info.callee.get(&f.id), Some(Callee::Range | Callee::Coll(..))),
+            _ => false,
+        }
+    }
+
+    /// What the field `f` of the record or tuple written at `x` is given: its expression, or (`None`) the base's
+    fn slot<'x>(x: &'x Expr, f: &str) -> Option<Option<&'x Expr>> {
+        match &x.kind {
+            EK::Record(_, fs, base) => fs.iter().find(|g| g.0 == f).map(|g| Some(&g.1)).or(base.is_some().then_some(None)),
+            EK::Tuple(xs) => f.parse::<usize>().ok().and_then(|k| xs.get(k)).map(Some),
+            _ => None,
+        }
+    }
+
+    /// The places all of whose values are new
+    fn places(&mut self) {
+        for (b, vs) in &self.values {
+            let mut es = vec![];
+            vs.iter().for_each(|v| ends(v.0, &mut es));
+            let whole = (*b, None);
+            if es.iter().all(|x| self.fresh(x) || self.is_place(x, &whole)) {
+                self.ok.insert(whole);
+                continue;
+            }
+            // (the fields some value writes; one that none does is not changed either)
+            let mut fields: Vec<String> = vec![];
+            for x in &es {
+                match &x.kind {
+                    EK::Record(_, fs, _) => fields.extend(fs.iter().map(|f| f.0.clone())),
+                    EK::Tuple(xs) => fields.extend((0..xs.len()).map(|k| k.to_string())),
+                    _ => {}
                 }
             }
+            fields.sort();
+            fields.dedup();
+            for f in fields {
+                let p = (*b, Some(f));
+                let mut carried = vec![];
+                let ok = es.iter().all(|x| {
+                    if self.is_place(x, &whole) {
+                        return true;
+                    }
+                    if let EK::Record(_, _, Some(base)) = &x.kind
+                        && self.is_place(base, &whole)
+                    {
+                        carried.push((base.id, p.clone()));
+                    }
+                    match Self::slot(x, p.1.as_deref().unwrap()) {
+                        Some(Some(v)) => {
+                            let mut vs = vec![];
+                            ends(v, &mut vs);
+                            vs.iter().all(|v| {
+                                if self.is_place(v, &p) {
+                                    carried.push((v.id, p.clone()));
+                                }
+                                self.fresh(v) || self.is_place(v, &p)
+                            })
+                        }
+                        Some(None) => matches!(&x.kind, EK::Record(_, _, Some(base)) if self.is_place(base, &whole)),
+                        None => false,
+                    }
+                });
+                if ok {
+                    self.ok.insert(p);
+                    self.carried.extend(carried);
+                }
+            }
+        }
+    }
+
+    /// Drops the places of which a use keeps the value (other than the last). `keeps`: the value of `e` may be kept;
+    /// `depth`: the closures around it
+    fn uses(&mut self, e: &Expr, keeps: bool, depth: usize) {
+        match &e.kind {
+            EK::Var(_) => {
+                let Some(&b) = self.r.uses.get(&e.id) else { return };
+                let (last, captured) = (self.live.last.contains(&e.id), depth > self.r.depth[b]);
+                let (acc, carried) = (self.accs.contains(&b), &self.carried);
+                self.ok.retain(|p| {
+                    p.0 != b
+                        || match p.1 {
+                            None => (last || !keeps) && !(captured && acc),
+                            Some(_) => !captured && (last || carried.contains(&(e.id, p.clone()))),
+                        }
+                });
+            }
+            EK::Field(y, f) if matches!(y.kind, EK::Var(_)) => {
+                let Some(&b) = self.r.uses.get(&y.id) else { return };
+                let (last, captured) = (self.live.last.contains(&y.id), depth > self.r.depth[b]);
+                let carried = &self.carried;
+                self.ok.retain(|p| {
+                    p.0 != b
+                        || match &p.1 {
+                            None => true,
+                            Some(g) => !captured && (g != f || !keeps || last || carried.contains(&(e.id, p.clone()))),
+                        }
+                });
+            }
+            EK::Method(recv, _, args) => {
+                self.uses(recv, !reads(e, self.info), depth);
+                args.iter().for_each(|a| self.uses(a, true, depth));
+            }
             EK::Index(x, i) => {
-                uses(x, false, r, info, live, ok);
-                uses(i, true, r, info, live, ok);
+                self.uses(x, false, depth);
+                self.uses(i, true, depth);
             }
             EK::For(_, it, b) => {
                 // (JS's `for .. of` walks the array object itself: a local the iterable reads and the body assigns
-                // must not be appended to in place, or the loop would see the new elements)
+                // must not be changed in place, or the loop would see the new elements)
                 let (mut reads, mut assigns) = (HashSet::new(), HashSet::new());
-                bindings(it, r, &mut reads, &mut HashSet::new());
-                bindings(b, r, &mut HashSet::new(), &mut assigns);
-                for x in reads.intersection(&assigns) {
-                    ok.remove(x);
-                }
-                uses(it, false, r, info, live, ok);
-                uses(b, true, r, info, live, ok);
+                self.used(it, &mut reads, &mut HashSet::new());
+                self.used(b, &mut HashSet::new(), &mut assigns);
+                self.ok.retain(|p| !(reads.contains(&p.0) && assigns.contains(&p.0)));
+                self.uses(it, false, depth);
+                self.uses(b, true, depth);
             }
             EK::Bin(_, a, b) => {
                 // (the left operand's value is held while the right one runs: `xs == xs.push(2)` must not append
                 // to the array it compares)
-                uses(a, true, r, info, live, ok);
-                uses(b, false, r, info, live, ok);
+                self.uses(a, true, depth);
+                self.uses(b, false, depth);
             }
             // (a block's statements are not its value: an expression statement keeps nothing)
             EK::Block(stmts, tail) => {
                 for st in stmts {
                     match st {
-                        Stmt::Expr(x) => uses(x, false, r, info, live, ok),
-                        Stmt::Let(_, _, x) | Stmt::LetMut(_, _, x) => uses(x, true, r, info, live, ok),
+                        Stmt::Expr(x) => self.uses(x, false, depth),
+                        Stmt::Let(_, _, x) | Stmt::LetMut(_, _, x) => self.uses(x, true, depth),
                     }
                 }
                 if let Some(t) = tail {
-                    uses(t, keeps, r, info, live, ok);
+                    self.uses(t, keeps, depth);
                 }
             }
             EK::If(c, t, el) => {
-                uses(c, false, r, info, live, ok);
-                uses(t, keeps, r, info, live, ok);
+                self.uses(c, false, depth);
+                self.uses(t, keeps, depth);
                 if let Some(el) = el {
-                    uses(el, keeps, r, info, live, ok);
+                    self.uses(el, keeps, depth);
                 }
             }
-            _ => {
-                for c in children(e) {
-                    uses(c, true, r, info, live, ok);
+            EK::Closure(_, b) => self.uses(b, true, depth + 1),
+            EK::Handle(b, arms) => {
+                self.uses(b, true, depth);
+                // (an operation runs an arm in the middle of an expression: `a.push(perform Get)` would append to
+                // one array and give another, if the arm assigned `a`)
+                for a in arms {
+                    let mut assigns = HashSet::new();
+                    self.used(&a.body, &mut HashSet::new(), &mut assigns);
+                    self.ok.retain(|p| !assigns.contains(&p.0) || self.r.depth[p.0] > depth);
+                    self.uses(&a.body, true, depth + 1);
                 }
             }
+            // (an assigned value is kept by the local, which is the place itself: see `places`)
+            _ => children(e).into_iter().for_each(|c| self.uses(c, true, depth)),
         }
     }
-    fn bindings(e: &Expr, r: &Resolve, reads: &mut HashSet<usize>, assigns: &mut HashSet<usize>) {
-        match &e.kind {
-            EK::Var(_) => reads.extend(r.uses.get(&e.id)),
-            EK::Assign(..) => assigns.extend(r.uses.get(&e.id)),
-            _ => {}
-        }
-        for c in children(e) {
-            bindings(c, r, reads, assigns);
-        }
-    }
-    uses(body, true, &r, info, &live, &mut ok);
-    // the pushes and concats onto such a local, at its last use
-    let mut out = HashSet::new();
-    fn pushes(e: &Expr, r: &Resolve, info: &Info, live: &Live, ok: &HashSet<usize>, out: &mut HashSet<Id>) {
-        use crate::check::Builtin as B;
+
+    /// The changes of a local at its last use
+    fn last_uses(&mut self, e: &Expr) {
         if let EK::Method(recv, _, args) = &e.kind
-            && (matches!(info.builtin.get(&e.id), Some(B::Push | B::Concat)) || coll_change(info, e.id))
-            && let EK::Var(_) = &recv.kind
-            && let Some(b) = r.uses.get(&recv.id)
-            && ok.contains(b)
-            && live.last.contains(&recv.id)
+            && changes(e, self.info)
+            && matches!(recv.kind, EK::Var(_))
+            && let Some(b) = self.r.uses.get(&recv.id)
+            && self.ok.contains(&(*b, None))
+            && self.live.last.contains(&recv.id)
         {
             // (an argument that assigns the receiver, `a.push({ a = [7]; 2 })`, would make the appended array and
             // the one the expression yields differ)
             let mut assigns = HashSet::new();
-            for a in args {
-                bindings(a, r, &mut HashSet::new(), &mut assigns);
-            }
+            args.iter().for_each(|a| self.used(a, &mut HashSet::new(), &mut assigns));
             if !assigns.contains(b) {
-                out.insert(e.id);
+                self.out.insert(e.id);
             }
         }
-        // (`m = m.insert(k, m.get(k) ..)`: the receiver is read by the arguments too, so it is not its last use; but
-        // the old value is dead once the result is assigned)
-        if let Some(x) = assigned_change(e, info)
-            && let EK::Method(recv, ..) = &x.kind
-            && r.uses.get(&recv.id).is_some_and(|b| ok.contains(b))
-        {
-            out.insert(x.id);
+        children(e).into_iter().for_each(|c| self.last_uses(c));
+    }
+
+    /// The changes that give a place its next value
+    fn next_values(&mut self) {
+        let mut out = vec![];
+        for p in &self.ok {
+            for (v, held) in &self.values[&p.0] {
+                if *held {
+                    continue;
+                }
+                let mut es = vec![];
+                ends(v, &mut es);
+                for x in es {
+                    match &p.1 {
+                        None => self.chain(x, p, &mut out),
+                        Some(f) => {
+                            // (the record's other fields may be evaluated after the change: none reads the place)
+                            let Some(Some(slot)) = Self::slot(x, f) else { continue };
+                            let others = children(x).into_iter().filter(|c| c.id != slot.id);
+                            if others.into_iter().any(|c| self.reads_place(c, p)) {
+                                continue;
+                            }
+                            let mut vs = vec![];
+                            ends(slot, &mut vs);
+                            vs.into_iter().for_each(|v| self.chain(v, p, &mut out));
+                        }
+                    }
+                }
+            }
         }
-        for c in children(e) {
-            pushes(c, r, info, live, ok, out);
+        self.out.extend(out);
+    }
+
+    /// Does `e` read the field `p` (or assign the local). The base `..s` does not: it copies the reference
+    fn reads_place(&self, e: &Expr, p: &Place) -> bool {
+        if self.is_place(e, p) || (matches!(e.kind, EK::Assign(..)) && self.r.uses.get(&e.id) == Some(&p.0)) {
+            return true;
+        }
+        children(e).into_iter().any(|c| self.reads_place(c, p))
+    }
+
+    /// Adds `place.push(x)` and the changes chained on it, `place.push(x).push(y)`, when `x` is one: all of them or none
+    /// (a later argument that reads the place, `a.push(1).push(a.len())`, would see the first change)
+    fn chain(&self, x: &Expr, p: &Place, out: &mut Vec<Id>) {
+        let (mut x, mut ids) = (x, vec![]);
+        while let EK::Method(recv, _, args) = &x.kind
+            && changes(x, self.info)
+        {
+            ids.push(x.id);
+            if self.is_place(recv, p) {
+                // (evaluated before the first change)
+                if args.iter().all(|a| self.only_reads(a, p)) {
+                    out.extend(ids);
+                }
+                return;
+            }
+            if args.iter().any(|a| self.mentions(a, p.0)) {
+                return;
+            }
+            x = recv;
         }
     }
-    pushes(body, &r, info, &live, &ok, &mut out);
-    out
+
+    /// Does `e` use the place only through what reads it and keeps nothing, and not assign it
+    fn only_reads(&self, e: &Expr, p: &Place) -> bool {
+        match &e.kind {
+            EK::Method(r, _, a) if self.is_place(r, p) && reads(e, self.info) => a.iter().all(|x| self.only_reads(x, p)),
+            EK::Index(x, i) if self.is_place(x, p) => self.only_reads(i, p),
+            // (another field of the record)
+            EK::Field(y, f) if p.1.as_ref().is_some_and(|g| g != f) && self.is_place(y, &(p.0, None)) => true,
+            _ => self.r.uses.get(&e.id) != Some(&p.0) && children(e).into_iter().all(|c| self.only_reads(c, p)),
+        }
+    }
+}
+
+/// Does `e` have a `return` or a `?` of its own function
+fn leaves(e: &Expr) -> bool {
+    match &e.kind {
+        EK::Return(_) | EK::Try(_) => true,
+        EK::Closure(..) => false,
+        _ => children(e).into_iter().any(leaves),
+    }
 }
 
 #[cfg(test)]

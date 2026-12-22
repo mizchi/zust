@@ -49,7 +49,7 @@ pub struct Js<'a> {
     /// import the helpers from the shared `zsc-runtime.js` (the default), or write them into the module
     pub shared_runtime: bool,
     pub wasm_wanted: Vec<(String, Vec<Ty>)>,
-    /// the `push` / `concat` calls of the function being written that append in place ([`crate::own::inplace_pushes`])
+    /// the `push` / `concat` calls of the function being written that append in place ([`crate::own::inplace_changes`])
     inplace: HashSet<Id>,
     /// the comparators written for `==` by content (one per type, `$eq1` ..), and their definitions
     eqs: HashMap<Ty, String>,
@@ -183,7 +183,7 @@ const HELPERS: &[(&str, &str)] = &[
     ("$f64_to_i64", "function $f64_to_i64(x) {\n  if (x !== x) return 0n;\n  if (x >= 9223372036854775807) return 9223372036854775807n;\n  if (x <= -9223372036854775808) return -9223372036854775808n;\n  return BigInt(Math.trunc(x));\n}"),
     ("$at", "function $at(a, i) {\n  if (i >= 0 && i < a.length) return a[i];\n  throw new RangeError(\"index out of bounds: the len is \" + a.length + \" but the index is \" + i);\n}"),
     ("$range", "function $range(a, b) {\n  const r = [];\n  for (let i = a; i < b; i++) r.push(i);\n  return r;\n}"),
-    // (appends `ys` onto `xs` in place: only onto an array no one else can see, see own::inplace_pushes)
+    // (appends `ys` onto `xs` in place: only onto an array no one else can see, see own::inplace_changes)
     ("$append", "function $append(xs, ys) {\n  for (let i = 0; i < ys.length; i++) xs.push(ys[i]);\n  return xs;\n}"),
     ("$fold", "function $fold(xs, acc, f) {\n  for (let i = 0; i < xs.length; i++) acc = f(acc, xs[i]);\n  return acc;\n}"),
     ("$rangeFold", "function $rangeFold(a, b, acc, f) {\n  for (let i = a; i < b; i++) acc = f(acc, i);\n  return acc;\n}"),
@@ -436,7 +436,7 @@ impl<'a> Js<'a> {
         self.declared.clear();
         let ps: Vec<String> = args.iter().map(|a| self.bind(&a.0)).collect();
         let params: Vec<String> = args.iter().map(|a| a.0.clone()).collect();
-        self.inplace = crate::own::inplace_pushes(&params, body, self.info);
+        self.inplace = crate::own::inplace_changes(&params, body, self.info);
         let saved = std::mem::take(&mut self.out);
         let is_async = matches!(it, Item::Fn { is_async: true, .. });
         self.line(&format!("{}{}function{} {js_name}({}) {{", if public { "export " } else { "" }, if is_async { "async " } else { "" }, if gen_ { "*" } else { "" }, ps.join(", ")));
@@ -1195,7 +1195,7 @@ impl<'a> Js<'a> {
             (On::Map, "insert") => format!("new Map({recv}).set({}, {})", a[0], a[1]),
             (On::Set, "insert") if self.inplace.contains(&e.id) => format!("{recv}.add({})", a[0]),
             (On::Set, "insert") => format!("new Set({recv}).add({})", a[0]),
-            (On::Map | On::Set, "remove") if self.inplace.contains(&e.id) => format!("({recv}.delete({}), {recv})", a[0]),
+            (On::Map | On::Set, "remove") if self.inplace.contains(&e.id) && !matches!(&e.kind, EK::Method(r, ..) if matches!(r.kind, EK::Method(..))) => format!("({recv}.delete({}), {recv})", a[0]),
             (On::Map, "remove") => format!("{}({recv}, {})", h(self, "$m_remove"), a[0]),
             (On::Set, "remove") => format!("{}({recv}, {})", h(self, "$s_remove"), a[0]),
             (On::Map, "keys") => format!("[...{recv}.keys()]"),
@@ -1428,7 +1428,12 @@ impl<'a> Js<'a> {
                         let f = self.adapt(&args[1], v[1].clone(), 2);
                         format!("$fold({recv}, {}, {f})", v[0])
                     }
-                    // (in place onto a local array no one else sees, at its last use: amortized O(1), not a copy)
+                    // (in place onto an array no one else sees, see own::inplace_changes: amortized O(1), not a copy)
+                    // (the receiver is written twice, so one that is itself a change is appended to by the helper)
+                    Some(B::Push) if self.inplace.contains(&e.id) && matches!(r.kind, EK::Method(..)) => {
+                        self.helpers.insert("$append");
+                        format!("$append({recv}, [{}])", arg(self, 0))
+                    }
                     Some(B::Push) if self.inplace.contains(&e.id) => format!("({recv}.push({}), {recv})", arg(self, 0)),
                     Some(B::Concat) if self.inplace.contains(&e.id) => {
                         self.helpers.insert("$append");
