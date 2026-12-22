@@ -633,7 +633,7 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         crate::cfg::strip_validating(&src, cfg, &mut env, &mut externs, &mut cfg_error)
     };
     if map.inputs.is_empty() && map.keep_externs {
-        map.cfg_err = crate::cfg::fn_qualifier_order(&src).or_else(|| {
+        map.cfg_err = crate::cfg::pre_cfg_syntax(&src).or_else(|| {
             if directives { crate::cfg::malformed_cfg(&src, stripped.as_deref(), cfg) } else { None }
         }).or(cfg_error);
     } else if let Some(e) = cfg_error {
@@ -740,13 +740,22 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
     let mut top = vec![];
     // Attach only the immediate child's read error to its declaration. An
     // error inside that file already names its own source and position.
-    let at_mod = |error: String, child: &Path, declaration: usize| {
-        let file = child.display().to_string();
-        let Some(detail) = error.strip_prefix(&file).and_then(|rest| rest.strip_prefix(": ")) else { return error };
+    let at_declaration = |declaration: usize, msg: &str| {
         let before = &src[..declaration];
         let line = 1 + line_count(before);
         let col = 1 + before.rsplit('\n').next().unwrap_or_default().chars().count();
-        format!("{display}:{line}:{col}: couldn't find file `{file}`: {detail}")
+        format!("{display}:{line}:{col}: {msg}")
+    };
+    let at_mod = |error: String, child: &Path, declaration: usize| {
+        if let Some(msg) = error.strip_prefix(display).and_then(|s| s.strip_prefix(": ")).filter(|s| s.starts_with("circular modules:")) {
+            return at_declaration(declaration, msg);
+        }
+        let file = child.display().to_string();
+        let Some(detail) = error.strip_prefix(&file).and_then(|rest| rest.strip_prefix(": ")) else { return error };
+        at_declaration(declaration, &format!("couldn't find file `{file}`: {detail}"))
+    };
+    let ambiguous = |name: &str, a: &Path, b: &Path, declaration| {
+        at_declaration(declaration, &format!("file for module `{name}` found at both {:?} and {:?} (E0761)", a, b))
     };
     for ModuleFile { declaration, name, path_attr, nested, private, import_macros } in kids {
         let vis = if private { "pub(self)" } else { "pub" };
@@ -794,6 +803,9 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
                     });
                 }
                 let (c, d) = (hdir.join(format!("{}.rs", fs_name(&name))), hdir.join(fs_name(&name)).join("mod.rs"));
+                if a.is_file() && b.is_file() {
+                    return Err(ambiguous(&name, &a, &b, declaration));
+                }
                 if a.exists() {
                     (a, join_disp(&ddisp, &format!("{}.rs", fs_name(&name))), dir.join(fs_name(&name)), join_disp(&ddisp, fs_name(&name)))
                 } else if b.exists() {
@@ -851,6 +863,9 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         let b = mod_dir.join(fs_name(&name)).join("mod.rs");
         map.probes.push(a.clone());
         map.probes.push(b.clone());
+        if a.is_file() && b.is_file() {
+            return Err(ambiguous(&name, &a, &b, declaration));
+        }
         let (p, disp, sub, sub_disp) = if a.exists() {
             (a, join_disp(disp_dir, &format!("{}.rs", fs_name(&name))), mod_dir.join(fs_name(&name)), join_disp(disp_dir, fs_name(&name)))
         } else if b.exists() {
@@ -877,7 +892,7 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
 /// declare the module a second time. Invocations inside inline modules are left as they were.
 #[allow(clippy::too_many_arguments)]
 fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, start: u32, map: &mut SrcMap, cfg: &crate::cfg::CfgSet, open: &mut Vec<(String, String)>, fi: u32, end_line: u32) -> Result<String, String> {
-    if !text.contains("macro_rules") || !text.contains("mod") {
+    if memchr::memmem::find(text.as_bytes(), b"macro_rules").is_none() || memchr::memmem::find(text.as_bytes(), b"mod").is_none() {
         return Ok(text);
     }
     let b = text.as_bytes();
@@ -1264,7 +1279,7 @@ fn inside_macro_tokens(src: &[u8], tokens: &[(u8, usize, usize)]) -> bool {
 
 #[inline(never)]
 fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<ModuleFile>), String> {
-    if !src.contains("mod") {
+    if memchr::memmem::find(src.as_bytes(), b"mod").is_none() {
         return Ok((src.to_string(), vec![]));
     }
     // (the branches of `cfg_if!` calls not taken: their `mod x;` is blanked and not read)
@@ -1440,9 +1455,9 @@ mod circular_tests {
         std::fs::write(dir.join("b2.rs"), "pub fn f() {}\n").unwrap();
         let cfg = crate::cfg::CfgSet::default();
         let e = super::load_crate(&dir.join("a.rs"), "src/main.rs", &cfg).unwrap_err();
-        assert!(e.ends_with("circular modules: src/main.rs -> src/b.rs -> src/main.rs"), "{e}");
+        assert!(e.ends_with("src/b.rs:2:1: circular modules: src/main.rs -> src/b.rs -> src/main.rs"), "{e}");
         let e = super::load_crate(&dir.join("r.rs"), "src/lib.rs", &cfg).unwrap_err();
-        assert!(e.ends_with("circular modules: src/s.rs -> src/s.rs"), "{e}");
+        assert!(e.ends_with("src/s.rs:3:1: circular modules: src/s.rs -> src/s.rs"), "{e}");
         // (the same file twice, side by side, is not a cycle)
         assert!(super::load_crate(&dir.join("ok.rs"), "src/main.rs", &cfg).is_ok());
         // (p/a.rs names `link/../a.rs` with p/link -> q/sub: that is q/a.rs, another file, not a cycle)
@@ -1527,6 +1542,17 @@ mod circular_tests {
             std::fs::write(p, t).unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn ambiguous_module_paths_point_to_the_declaration() {
+        let cfg = crate::cfg::CfgSet::default();
+        let dir = tmp_crate("both_mods", &[("main.rs", "\npub mod child;"), ("child.rs", ""), ("child/mod.rs", "")]);
+        let err = super::load_crate(&dir.join("main.rs"), "src/main.rs", &cfg).unwrap_err();
+        assert!(err.starts_with("src/main.rs:2:5: file for module `child` found at both"), "{err}");
+        std::fs::write(dir.join("main.rs"), "#[path = \"child.rs\"] mod child;").unwrap();
+        super::load_crate(&dir.join("main.rs"), "src/main.rs", &cfg).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// `mod x;` in a branch of `cfg_if!` that is not taken is not read (chacha20 0.10's backends.rs declares
@@ -1910,7 +1936,7 @@ mod missing_mod_tests {
     /// E0583: a `mod x;` with no file is reported at the declaration's line (tests/ui error-codes/E0583.rs)
     #[test]
     fn file_not_found_at_the_declaration() {
-        let dir = std::env::temp_dir().join(format!("srcmap_missing_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("srcmap_missing_mod_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("main.rs"), "// a comment\nfn main() {}\n\nmod nowhere;\n").unwrap();

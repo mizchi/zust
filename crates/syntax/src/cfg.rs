@@ -737,7 +737,7 @@ fn strip_configured_items(src: &str, c: &CfgSet, externs: &mut Vec<(usize, usize
 pub(crate) fn may_have_test_attr(src: &str) -> bool {
     let bytes = src.as_bytes();
     let mut nested = None;
-    src.match_indices('#').any(|(at, _)| {
+    memchr::memchr_iter(b'#', bytes).any(|at| {
         let bracket = skip_trivia(bytes, at + 1);
         if bytes.get(bracket) != Some(&b'[') {
             return false;
@@ -1108,9 +1108,28 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                 continue;
             }
             if inner {
-                // (If `#![cfg(..)]` is false, the whole file. For now only the attribute is removed)
+                // A misplaced inner attribute after an item must not erase
+                // that item or suppress earlier syntax diagnostics.
+                if i > 0 && matches!(t(i - 1), b"}" | b";") {
+                    i = rb + 1;
+                    continue;
+                }
                 blank(&mut out, toks[i].1, toks[rb].2);
                 if !v {
+                    // An inner cfg on an impl applies to that item. It does
+                    // not disable the surrounding module or crate.
+                    if i > 0 && t(i - 1) == b"{" {
+                        let opening = i - 1;
+                        let mut start = opening;
+                        while start > 0 && !matches!(t(start - 1), b";" | b"{" | b"}") { start -= 1; }
+                        let head = item_head(s, &toks, start);
+                        if t(head) == b"impl" && let end = matching(s, &toks, opening) && end < toks.len() {
+                            blank(&mut out, toks[start].1, toks[end].2);
+                            changed = true;
+                            i = end + 1;
+                            continue;
+                        }
+                    }
                     blank(&mut out, 0, s.len());
                     return String::from_utf8(out).ok();
                 }
@@ -1135,7 +1154,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                         b"{" => t(rb + 1) == b"extern",
                         _ => false,
                     };
-                    if item {
+                    if item || t(head) == b"<" && (head..e).any(|j| t(j) == b"!" && j >= 3 && t(j-2) == b":" && t(j-3) == b":") {
                         record(toks[rb + 1].1, toks[e].2);
                     }
                 }
@@ -1157,6 +1176,15 @@ fn record_disabled_error(src: &str, start: usize, end: usize, error: &mut Option
 
 /// Place the parser's item-relative diagnostic at the original source position.
 pub(crate) fn disabled_item_error(src: &str, start: usize, end: usize) -> Option<String> {
+    if src[start..end].trim_start().starts_with('<') {
+        let text = &src[start..end];
+        let tokens = crate::lexer::tokenize(text.as_bytes());
+        if tokens.windows(5).any(|window| window.iter().zip([">", ":", ":", "", "!"]).all(|(&(_, a, b), word)| word.is_empty() || &text[a..b] == word)) {
+            let pos = crate::parse::pos_at(src, start, crate::parse::Pos { line: 1, col: 0 });
+            return Some(format!("{}:{}: macros cannot use qualified paths", pos.line, pos.col + 1));
+        }
+        return None;
+    }
     let error = crate::parse::validate_disabled_item(&src[start..end]).err()?;
     if let Some(message) = error.strip_prefix("end of input: ") {
         let pos = crate::parse::pos_at(src, end, crate::parse::Pos { line: 1, col: 0 });
@@ -1714,6 +1742,38 @@ pub fn not_a_literal(found: &str) -> String {
     format!("expected a literal (`1u8`, `1.0f32`, `\"string\"`, etc.) here, found {found}")
 }
 
+/// Syntax checked before cfg removes an expression or an item. Skip the
+/// contents of token trees, which have no expression grammar until expanded.
+pub fn pre_cfg_syntax(src: &str) -> Option<String> {
+    let followed_by = |word: &[u8], suffix: &str| memchr::memmem::find_iter(src.as_bytes(), word)
+        .any(|i| src[i + word.len()..].trim_start().starts_with(suffix));
+    if followed_by(b"static", "|") || followed_by(b"&&", "let") {
+        let tokens = crate::lexer::tokenize(src.as_bytes());
+        let word = |k: usize| tokens.get(k).map_or("", |&(_, a, b)| &src[a..b]);
+        let mut macro_depth = 0usize;
+        for k in 0..tokens.len() {
+            let prev = word(k.wrapping_sub(1));
+            if matches!(word(k), "(" | "[" | "{") && (macro_depth > 0 || prev == "!" || prev == "#"
+                || word(k.wrapping_sub(3)) == "macro_rules") {
+                macro_depth += 1;
+            }
+            if macro_depth > 0 {
+                if matches!(word(k), ")" | "]" | "}") { macro_depth -= 1; }
+                continue;
+            }
+            let msg = match word(k) {
+                "static" if word(k + 1) == "|" && !leading_inner_attrs(src).iter().any(|(_, a)| a.contains("feature") && a.contains("coroutines")) => "coroutine syntax is experimental (E0658)",
+                "let" if prev == "&" && word(k.wrapping_sub(2)) == "&" && word(k.wrapping_sub(3)) == "=" =>
+                    "expected expression, found `let` statement",
+                _ => continue,
+            };
+            let pos = crate::parse::pos_at(src, tokens[k].1, crate::parse::Pos { line: 1, col: 0 });
+            return Some(format!("{}:{}: {msg}", pos.line, pos.col + 1));
+        }
+    }
+    fn_qualifier_order(src)
+}
+
 /// The first fn qualifier out of rustc's order `const` `async` `unsafe`/`safe` `extern "abi"` before a `fn` (of an
 /// item, an associated fn or a fn pointer type), as rustc's parser reports it at that keyword: `unsafe async fn`
 /// "expected one of `extern` or `fn`, found keyword `async`". The parser reads every item, a configured-away one
@@ -1868,6 +1928,9 @@ pub fn cfg_check(p: &str) -> Result<(), String> {
     let raw = p.strip_prefix("r#").unwrap_or(p);
     let n = raw.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(raw.len());
     let (name, rest) = (&raw[..n], raw[n..].trim());
+    if matches!(name, "self" | "Self" | "crate" | "super") {
+        return Err(String::new());
+    }
     if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
         return Err(String::new());
     }
@@ -2107,6 +2170,37 @@ pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String
     if memchr::memmem::find(src.as_bytes(), b"cfg").is_none() {
         return None;
     }
+    // cfg_select! parses the syntax of unselected arms. Look for
+    // postfix increments before discarding them. Other macros' input
+    // token trees can legitimately contain adjacent plus signs.
+    if src.contains("cfg_select") && src.contains("++") {
+        let tokens = crate::lexer::tokenize(src.as_bytes());
+        let word = |k: usize| tokens.get(k).map_or("", |&(_, a, b)| &src[a..b]);
+        let mut i = 0;
+        while i + 2 < tokens.len() {
+            if word(i + 1) == "!" && matches!(word(i + 2), "(" | "[" | "{") {
+                let close = matching(src.as_bytes(), &tokens, i + 2).min(tokens.len());
+                if word(i) == "cfg_select" {
+                    let mut j = i + 3;
+                    while j + 1 < close {
+                        if word(j) == "!" && matches!(word(j + 1), "(" | "[" | "{") {
+                            j = matching(src.as_bytes(), &tokens, j + 1) + 1;
+                            continue;
+                        }
+                        if word(j) == "+" && word(j + 1) == "+" && tokens[j].2 == tokens[j + 1].1
+                            && (tokens[j - 1].0 != 1 || word(j - 1).starts_with(|ch: char| ch.is_ascii_digit()) || matches!(word(j - 1), ")" | "]" | "}"))
+                        {
+                            let pos = crate::parse::pos_at(src, tokens[j].1, crate::parse::Pos { line: 1, col: 0 });
+                            return Some(format!("{}:{}: Rust has no postfix increment operator", pos.line, pos.col + 1));
+                        }
+                        j += 1;
+                    }
+                }
+                if !expr_macro(word(i).as_bytes()) { i = close.saturating_add(1); continue; }
+            }
+            i += 1;
+        }
+    }
     // Parse the boundary of an attributed expression before removing disabled
     // statements. A call without a semicolon cannot precede an outer attribute.
     if memchr::memmem::find(src.as_bytes(), b"#[cfg").is_some() && (memchr::memmem::find(src.as_bytes(), b"#[expect(").is_some() || memchr::memmem::find_iter(src.as_bytes(), b"#[").any(|i| {
@@ -2310,6 +2404,20 @@ pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String
         });
         defs.iter().any(|&(o, e)| o < i && i < e)
     };
+    let denied = |lint: &str, group: &str| {
+        let mut deny = false;
+        for (_, attr) in leading_inner_attrs(src) {
+            let Some((level, args)) = attr.split_once('(') else { continue };
+            if !attr_entries(args.trim_end_matches(')')).iter().any(|&n| n == lint || n == group || n == "warnings") { continue; }
+            match level.trim() {
+                "forbid" => return true,
+                "deny" => deny = true,
+                "allow" | "warn" | "expect" => deny = false,
+                _ => {}
+            }
+        }
+        deny
+    };
     while let Some(f) = src[at..].find("cfg") {
         let i = at + f;
         at = i + 3;
@@ -2392,6 +2500,32 @@ pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String
         let entries = attr_entries(&inner);
         // (E0658: a predicate of a name behind a feature gate, `cfg(overflow_checks)`, at the name; read where rustc
         // reads the predicate, the first entry: a `cfg_attr`'s attributes are not predicates)
+        if name == "cfg_attr" && entries.len() == 1 && inner.trim_end().ends_with(',')
+            && denied("unused_attributes", "unused")
+        {
+            let line = src[..i].matches('\n').count() + 1;
+            return Some(format!("{line}:1: `#[cfg_attr]` does not expand to any attributes"));
+        }
+        // Values which unambiguously belong to another target property.
+        // Do not reject new target-specific strings just because the host
+        // toolchain has no target using them.
+        if let Some((key, value)) = entries.first().and_then(|p| p.split_once('='))
+            && let key = key.trim()
+            && matches!(key, "target_abi" | "target_os" | "target_env" | "target_arch")
+            && let Some(value) = str_value(value.trim())
+        {
+            let property = match value.as_str() {
+                "arm" | "aarch64" | "x86" | "x86_64" | "wasm32" | "riscv64" => "target_arch",
+                "gnu" | "msvc" | "musl" | "uclibc" => "target_env",
+                "openbsd" | "linux" | "freebsd" | "macos" | "windows" => "target_os",
+                "eabihf" | "eabi" | "macabi" => "target_abi",
+                _ => key,
+            };
+            if key != property && denied("unexpected_cfgs", "unexpected_cfgs") {
+                let line = src[..i].matches('\n').count() + 1;
+                return Some(format!("{line}:1: unexpected `cfg` condition value: `{value}` for `{key}` (this is a value of `{property}`)"));
+            }
+        }
         if let Some(&p) = entries.first().filter(|_| cfg_check(entries[0]).is_ok()) {
             if let Some((off, msg)) = gated_cfg(p, src) {
                 let pos = open + 1 + (p.as_ptr() as usize - inner.as_ptr() as usize) + off;

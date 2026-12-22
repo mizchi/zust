@@ -1566,7 +1566,9 @@ impl Cx<'_> {
         }
         // (a value whose type in the generic body is a type parameter with a Display or Debug bound, `self.0` of
         // `W<D>` with `D: Debug`, in its instance: the bound's, whatever else the instance's type implements (#1339))
-        let bound = if self.explicit_trait.is_none() { self.generic_fmt_bound(recv) } else { None };
+        let bound = if self.explicit_trait.is_none() { self.generic_fmt_bound(recv).or_else(|| self.rc_param_fmt_bound(recv, pos)) } else { None };
+        // (each `fmt` of the type's own of a std fmt trait out of scope: not the answer below either)
+        let mut own_unscoped = false;
         if let Ty::Struct(sid) = base {
             if let Some(tr) = bound.filter(|_| self.prog.structs[sid as usize].placeholder.is_none()) {
                 let own = |s: u32| format!("{}::<{tr}>::fmt", self.prog.structs[s as usize].name);
@@ -1576,8 +1578,28 @@ impl Cx<'_> {
                 }
             }
             // (a default `fmt` of a trait the type has an impl of; a blanket impl's is judged below, by its bounds)
+            // (not one of a std fmt trait out of scope, an Rc's of `impl Pointer`. With one in scope, `use
+            // std::fmt::Pointer;`: beside Display or Debug in scope, rustc's E0034; else that one's, LowerHex's in an
+            // `impl LowerHex` of a type with a Pointer impl too. Not an `Rc<T>` of the generic body, whose T may
+            // implement less than the instance's type)
+            let own_std = if bound.is_none() && self.prog.structs[sid as usize].placeholder.is_none() && self.explicit_trait.is_none() {
+                self.own_std_fmts_in_scope(sid, pos)
+            } else {
+                None
+            };
+            own_unscoped = own_std.as_ref().is_some_and(|v| v.is_empty());
+            if let Some(scoped) = own_std.as_ref().filter(|v| !v.is_empty()) {
+                if self.rc_payload_param(recv).is_none() && self.fmt_trait_for_type(base, pos, true)?.is_some() {
+                    return err(pos, "multiple applicable items in scope (E0034)");
+                }
+                if let [tr] = scoped.as_slice() {
+                    self.explicit_trait = Some(("fmt".to_string(), tr.to_string()));
+                }
+                return Ok(None);
+            }
             if self.prog.structs[sid as usize].placeholder.is_some()
-                || bound.is_none() && (self.prog.self_method(sid, "fmt").is_some() || self.prog.impl_default_method(sid, "fmt").is_some())
+                || bound.is_none()
+                    && (self.prog.self_method(sid, "fmt").is_some() && own_std.is_none() || self.prog.impl_default_method(sid, "fmt").is_some())
             {
                 return Ok(None);
             }
@@ -1597,6 +1619,11 @@ impl Cx<'_> {
                 None if scope.iter().any(|&k| k >= 2) => return Ok(None),
                 None => None,
             };
+            // (Display's or Debug's in scope, the impl's: not the plain `u8::fmt` of the prelude's `impl LowerHex for
+            // u8`, there where the program names LowerHex, in another module's `use std::fmt::LowerHex;` too)
+            if pick.is_some_and(|k| k < 2) {
+                own_unscoped = true;
+            }
             if let Some(k) = pick.filter(|&k| k >= 2) {
                 // (as the trait's path writes it, the prelude's impl for the number: `LowerHex::fmt(&x, f)`, through x's
                 // references; the prelude's trait under its own name where the program has one of that name)
@@ -1643,7 +1670,7 @@ impl Cx<'_> {
         };
         // (prim_method ends at the blanket impls' methods, whatever their bounds: not that answer)
         let is_blanket = |id: &u32| self.prog.blanket.get("fmt") == Some(id) || self.prog.blanket_all.get("fmt").is_some_and(|v| v.contains(id));
-        let prim_fmt = self.prog.prim_method(base, "fmt").filter(|id| !is_blanket(id)).is_some();
+        let prim_fmt = !own_unscoped && self.prog.prim_method(base, "fmt").filter(|id| !is_blanket(id)).is_some();
         if !named_std && bound.is_none() && (prim_fmt || blanket_fmt() || self.prog.user_traits.iter().any(user_fmt)) {
             return Ok(None);
         }
@@ -1691,7 +1718,99 @@ impl Cx<'_> {
         self.expr(call, expected).map(Some)
     }
 
-    fn fmt_imports_at(&self, pos: Sp) -> u8 {
+    /// Where each `fmt` of a struct's own (`Rc::fmt`, of the prelude's `impl Pointer for Rc<T>`; `S::fmt` of a
+    /// program's `impl fmt::LowerHex for S`: the impls of Display and Debug are `S::<Display>::fmt`) is of a std fmt
+    /// trait, those of them in scope at the call: imported, or the trait of the impl the call is in. rustc's probe does
+    /// not see the others, and `self.0.fmt(f)` of an `Rc<S>` in an `impl Display` is Display's, not the pointer's
+    /// address. None where the type has no such `fmt`, or one of another trait's or its own
+    fn own_std_fmts_in_scope(&self, sid: u32, pos: Sp) -> Option<Vec<&'static str>> {
+        const TRS: [(&str, u16); 7] = [("LowerHex", 4), ("UpperHex", 8), ("Binary", 16), ("Octal", 32), ("LowerExp", 64), ("UpperExp", 128), ("Pointer", 256)];
+        fn last(t: &str) -> &str {
+            t.split('<').next().unwrap_or(t).trim().rsplit("::").next().unwrap_or(t)
+        }
+        let key = format!("{}::fmt", self.prog.structs[self.prog.base_of(sid) as usize].name);
+        let inside = self.prog.sigs.get(self.root as usize).and_then(|s| s.impl_trait.as_deref()).map(last);
+        let imports = self.fmt_imports_at(pos);
+        let mut scoped = None;
+        for id in self.prog.index.get(&key).into_iter().copied().chain(self.prog.overloads.get(&key).into_iter().flatten().copied()) {
+            if !self.prog.sigs[id as usize].has_self {
+                continue;
+            }
+            let tr = self.prog.sigs[id as usize].impl_trait.as_deref().map(last).filter(|tr| !self.prog.user_traits.contains(*tr))?;
+            let &(n, bit) = TRS.iter().find(|&&(n, _)| n == tr)?;
+            let v = scoped.get_or_insert_with(Vec::new);
+            if (imports & bit != 0 || inside == Some(n)) && !v.contains(&n) {
+                v.push(n);
+            }
+        }
+        scoped
+    }
+
+    /// `self.0.fmt(f)` of an `Rc<T>` or `Arc<T>` whose T is a type parameter with a Display or Debug bound, in the
+    /// instance: as rustc's probe takes it, at the step of `Rc<T>` the fmt trait in scope that `Rc<T>` implements by
+    /// T's bounds, else at the step of T the bound's (`impl<T: Debug> Display for D<T>` is Debug's). None where Pointer
+    /// is in scope (each `Rc<T>` has it), or where the bounds give both
+    fn rc_param_fmt_bound(&self, recv: &Expr, pos: Sp) -> Option<&'static str> {
+        let i = self.rc_payload_param(recv)?;
+        let bounds = &self.prog.sigs.get(self.root as usize)?.generics.get(i as usize)?.1;
+        let has = |n: &str| bounds.iter().any(|b| {
+            b.split('<').next().unwrap_or(b).rsplit("::").next().map(str::trim) == Some(n) || self.prog.bound_implies(b, &[n], false, 0)
+        });
+        let (display, debug) = (has("Display"), has("Debug"));
+        let inside = self.prog.sigs.get(self.root as usize).and_then(|s| s.impl_trait.as_deref())
+            .map(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next().unwrap_or(t));
+        let imports = self.fmt_imports_at(pos);
+        if imports & 256 != 0 || inside == Some("Pointer") {
+            return None;
+        }
+        let one = |d: bool, g: bool| match (d, g) {
+            (true, false) => Some("Display"),
+            (false, true) => Some("Debug"),
+            _ => None,
+        };
+        let scoped = (display && (imports & 1 != 0 || inside == Some("Display")), debug && (imports & 2 != 0 || inside == Some("Debug")));
+        match scoped {
+            (false, false) => one(display, debug),
+            (d, g) => one(d, g),
+        }
+    }
+
+    /// The type parameter T of a receiver whose type in the generic body is `Rc<T>` or `Arc<T>` (under references)
+    fn rc_payload_param(&self, recv: &Expr) -> Option<u8> {
+        if self.env.params.is_empty() {
+            return None;
+        }
+        let mut g = match self.gen_ty(recv, 0) {
+            Some(g) => g,
+            // (a field, `self.0` of `D<T>(Rc<T>)`, which gen_ty does not give: the definition's, with the instance's
+            // arguments)
+            None => {
+                let Expr::Field(b, f, _) = strip_paren(recv) else { return None };
+                let mut t = self.gen_ty(b, 0)?;
+                while let Ty::Ref(_, i) = t {
+                    t = *i;
+                }
+                let Ty::Struct(sid) = t else { return None };
+                let sd = &self.prog.structs[sid as usize];
+                let base = &self.prog.structs[sd.base? as usize];
+                let ft = base.fields.iter().find(|x| x.0 == *f)?.1;
+                (sd.args.len() == base.generics.len()).then(|| self.prog.subst(ft, &sd.args))?
+            }
+        };
+        while let Ty::Ref(_, i) = g {
+            g = *i;
+        }
+        let (_, mut inner) = self.prog.rc_receiver(g)?;
+        while let Ty::Ref(_, i) = inner {
+            inner = *i;
+        }
+        match inner {
+            Ty::Param(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    fn fmt_imports_at(&self, pos: Sp) -> u16 {
         let (line, column) = self.origin.diagnostic_pos(pos);
         self.prog.fmt_imports_at((line, column - 1))
     }
@@ -2462,6 +2581,28 @@ impl Cx<'_> {
 
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
+        // Rust probes &T before &mut T and before dereferencing T.
+        // Borrow's shared receiver therefore wins over a mutable method
+        // and over a RefCell method reached through an Rc.
+        if self.user_code && self.prog.borrow_imported && method == "borrow" && !self.prog.user_traits.contains("Borrow")
+            && let Some(Ty::Struct(sid)) = self.peek(recv)
+        {
+            if !margs.is_empty() && let Some(id) = self.prog.method(sid, method)
+                && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _)))
+            {
+                return err(msp.at, format!("this method takes 0 arguments but {} supplied (E0061)", margs.len()));
+            }
+        }
+        if self.user_code && self.prog.recursion_limit < 128 && let Some(mut ty) = self.peek(recv) {
+            let mut depth = 0;
+            while let Ty::Ref(_, inner) = ty {
+                if depth == self.prog.recursion_limit {
+                    return err(msp.at, format!("reached the recursion limit while auto-dereferencing `{}` (E0055)", self.prog.tn(ty)));
+                }
+                depth += 1;
+                ty = *inner;
+            }
+        }
         // Read::by_ref hands take a mutable reference. The adapter must
         // own that reference and leave the reader available after the call.
         // Keep the helper out of unrelated method sets (Buf::take, Iterator::take).
@@ -3784,7 +3925,16 @@ impl Cx<'_> {
                     }
                     true
                 };
-                let m = crate::program::Program::slice_mut_self(method) && !shared_trait();
+                // (or a `&mut self` method of a trait the slice has, the prelude's `__SliceExt::swap_with_slice`)
+                let mut_trait = || {
+                    let st = match self.peek(recv).map(|t| self.strip_refs(t)) {
+                        Some(Ty::Slice(e)) | Some(Ty::Array(e, _)) => Ty::Slice(e),
+                        _ => return false,
+                    };
+                    self.prog.prim_self_method(st, method)
+                        .is_some_and(|id| matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _))))
+                };
+                let m = (crate::program::Program::slice_mut_self(method) || mut_trait()) && !shared_trait();
                 let ne = Expr::MethodCall(Box::new(Expr::Ref(m, Box::new(strip_paren(recv).clone()))), method.clone(), gargs.clone(), margs.clone(), crate::parse::Span::default());
                 let ne = self.keep_expr(ne);
                 return self.method_call(ne, expected);
@@ -3832,22 +3982,25 @@ impl Cx<'_> {
             {
                 self.lets.insert(strip_paren(recv) as *const Expr as usize, result);
             }
-            if let (Some(t), Expr::MethodCall(r2, m2, _, a2, _)) = (expected, strip_paren(recv)) {
-                if m2 == "try_into" && a2.is_empty() {
-                    // (`999.try_into().expect(..)`: 型に収まる整数リテラルなら定数)
-                    if let (true, Expr::Lit(l, _)) = (t.is_int(), strip_paren(r2)) {
-                        if let Some(Lit::Int(i)) = lit::lit(l) {
-                            if let Some(v) = i.value().filter(|&v| v <= i128::MAX as u128).map(|v| v as i128) {
-                                let lo = crate::program::prim_assoc_const(t, "MIN").unwrap_or(0);
-                                let hi = crate::program::prim_assoc_const(t, "MAX").unwrap_or(0);
-                                if (t == Ty::U128 && v >= 0) || (lo <= v && v <= hi) {
-                                    return Ok((Some(self.int_const(t, v)), t));
-                                }
+            let method_form = match strip_paren(recv) {
+                Expr::MethodCall(r2, m2, _, a2, _) if m2 == "try_into" && a2.is_empty() => Some(&**r2),
+                // (and the path call `u32::try_into(x)` / `TryInto::try_into(x)`, which is lowered as `x.try_into()`)
+                _ => self.path_try_into_arg(recv),
+            };
+            if let (Some(t), Some(r2)) = (expected, method_form) {
+                // (`999.try_into().expect(..)`: 型に収まる整数リテラルなら定数)
+                if let (true, Expr::Lit(l, _)) = (t.is_int(), strip_paren(r2)) {
+                    if let Some(Lit::Int(i)) = lit::lit(l) {
+                        if let Some(v) = i.value().filter(|&v| v <= i128::MAX as u128).map(|v| v as i128) {
+                            let lo = crate::program::prim_assoc_const(t, "MIN").unwrap_or(0);
+                            let hi = crate::program::prim_assoc_const(t, "MAX").unwrap_or(0);
+                            if (t == Ty::U128 && v >= 0) || (lo <= v && v <= hi) {
+                                return Ok((Some(self.int_const(t, v)), t));
                             }
                         }
                     }
-                    self.try_into_hint = Some(t);
                 }
+                self.try_into_hint = Some(t);
             }
         }
         // Lower unchecked indexing of arrays, slices, strings and Vecs through
@@ -6669,6 +6822,31 @@ impl Cx<'_> {
             }
         }
         let declared_recv = prog.sigs[id as usize].params[0];
+        // (a method whose receiver is a pointer of Self's, `self: Box<Self>`, `self: Rc<Self>`, `self: Pin<&mut Self>`,
+        // `self: &Arc<Self>`, called on a type parameter itself or a reference to it: rustc's probe takes it only at the
+        // step of that pointer, and the parameter's steps are T, &T and &mut T (E0599))
+        // (named as rustc does, by the receiver's type: "for reference `&T`" of a `&T`)
+        // (not where another trait of the parameter's declares a method of the name that takes self another way, `T: Foo
+        // + Bar` with Bar's `m(&self)`: the probe takes that one)
+        if rigid && self.user_code && prog.is_placeholder(sid) && !prog.blanket.contains_key(&name)
+            && let Some(rt) = self.peek(recv).filter(|&r| self.strip_refs(r) == st)
+            && pointer_of_self(prog, declared_recv, |t| t == st || (t == Ty::Param(0) && prog.sigs[id as usize].trait_of.is_some() && prog.sigs[id as usize].impl_trait.is_none()))
+            && !prog.traits.iter().any(|(tr, ds)| {
+                ds.iter().any(|&d| {
+                    let sg = &prog.sigs[d as usize];
+                    sg.has_self && prog.names[d as usize].path_tail().and_then(|n| n.split('#').next()) == Some(name.as_str())
+                        && !pointer_of_self(prog, sg.params[0], |x| x == Ty::Param(0))
+                }) && prog.implements(st, tr)
+            })
+        {
+            let kind = match rt {
+                Ty::Ref(true, _) => "mutable reference",
+                Ty::Ref(false, _) => "reference",
+                _ => "type parameter",
+            };
+            let tn = crate::traits::display_ty(prog, rt);
+            return err(msp.at, format!("no method named `{name}` found for {kind} `{tn}` in the current scope {}", super::RIGID_METHOD_BOUND));
+        }
         let mut borrows_box = false;
         // An explicit `self: &Arc<Self>` / `&Rc<Self>` borrows the pointer
         // used to find the method on Self. Its pointee is a different place.
@@ -14017,6 +14195,28 @@ impl Cx<'_> {
             self.rg_late_on();
         }
         let skip = recv.is_some() as usize;
+        // Two parameters with the same bare type variable must have
+        // compatible outer constructors even in a generic caller. Array
+        // literals cannot coerce to a tuple or a nominal enum.
+        if self.user_code && args.len() >= 2 && sig0.params.len() >= skip && !sig0.generics.is_empty()
+            && args.iter().any(|x| matches!(strip_paren(x), Expr::Array(_) | Expr::Repeat(..)))
+        {
+            for (i, (&arg, &ty)) in args.iter().zip(&sig0.params[skip..]).enumerate() {
+                if !matches!(ty, Ty::Param(_)) || !matches!(strip_paren(arg), Expr::Array(_) | Expr::Repeat(..)) { continue; }
+                for (j, (&other, &t)) in args.iter().zip(&sig0.params[skip..]).enumerate() {
+                    if i == j || t != ty { continue; }
+                    let nominal = match strip_paren(other) {
+                        Expr::Tuple(_) | Expr::Struct(..) => true,
+                        Expr::Call(f, _) => matches!(&**f, Expr::Path(None, path)
+                            if self.is_variant_path(path) && !self.prog.index.contains_key(&path.segs[0].name)),
+                        _ => false,
+                    };
+                    if nominal {
+                        return err(span, format!("mismatched types: array and aggregate arguments must have the same type {}", super::RIGID_ASSOC_MISMATCH));
+                    }
+                }
+            }
+        }
         // (a C variadic fn's arguments past the named ones, `syscall(SYS_futex, &FD, op, ..)`: passed as they are, after
         // the named ones)
         let named = sig0.params.len().saturating_sub(skip);
@@ -15441,6 +15641,9 @@ impl Cx<'_> {
             // (mismatched_types/fn-variance-1.rs). Only the references' shape: an integer literal's type may be
             // settled later)
             if let (Some((bps, _)), true) = (&fb, self.user_code) {
+                if let Ty::Fn(actual) = t && actual.params.len() != bps.len() && !actual.foreign_abi {
+                    return Err(self.at(super::borrowck::pos(a), format!("function is expected to take {} argument{}, but takes {} {}", bps.len(), if bps.len() == 1 { "" } else { "s" }, actual.params.len(), super::RIGID_FN_ARITY)));
+                }
                 // (the bound's types only once the argument names a fn item: substituting them for every argument
                 // costs the traits KPI)
                 let item = self.fn_item(strip_paren(a)).map(|f| (f, bps.iter().map(|&b| self.prog.partial_subst(b, &sol)).collect::<Vec<Ty>>()));
@@ -15597,6 +15800,15 @@ impl Cx<'_> {
                 }
             }
             if t == Ty::Never {
+                // A diverging argument prevents execution, but the call
+                // still has its declared result type in a never context.
+                if self.user_code && expected == Some(Ty::Never) {
+                    let result = self.prog.partial_subst(sig0.ret, &sol);
+                    if result != Ty::Never && !self.prog.has_param(result) {
+                        let at = if span.line == 0 { rg_sp } else { span };
+                        return Err(self.at(at, format!("mismatched types: expected `!`, found `{}` (E0308)", self.prog.tn(result))));
+                    }
+                }
                 return Ok((None, Ty::Never));
             }
             // ジェネリックな `&[T]` に `&[U; N]` / `&Vec<U>` を渡したら、型を解く前にスライスにする
@@ -16107,6 +16319,18 @@ impl Cx<'_> {
         if self.prog.names[id as usize] == "__core_transmute" && sig.params.len() == 1 {
             let from = sig.params[0];
             self.check_transmute(from, sig.ret, span)?;
+            if self.user_code && !self.prog.unnecessary_transmute_lints.is_empty() {
+                let at = if span.line == 0 { rg_sp } else { span };
+                let (line, col) = self.origin.diagnostic_pos(at);
+                let bytes = |ty: Ty| matches!(ty, Ty::Array(Ty::U8, _));
+                let number = |ty: Ty| (ty.is_int() && !matches!(ty, Ty::Char | Ty::Bool)) || ty.is_float();
+                if ((number(from) && bytes(sig.ret)) || (bytes(from) && number(sig.ret))
+                    || (from == Ty::Bool && sig.ret == Ty::U8))
+                    && crate::program::Program::denied_at(&self.prog.unnecessary_transmute_lints, (line, col.saturating_sub(1)))
+                {
+                    return err(at, "unnecessary transmute");
+                }
+            }
             if self.prog.target.is_wasm()
                 && from.is_pointer_sized() && from != Ty::Isize && !from.is_fat()
                 && sig.ret.is_pointer_sized() && !sig.ret.is_int() && !sig.ret.is_fat()
@@ -17007,12 +17231,95 @@ impl Cx<'_> {
         Some((Ty::Assoc(crate::types::intern_assoc(crate::types::AssocTy { base: Ty::Param(k), name: "Item".into() })), false))
     }
 
+    /// The type of a value that names no type parameter, a struct's literal or a name that no local binds (a unit
+    /// struct, a constant), where it is a struct with no type parameters: the generic body's type of it too
+    pub(crate) fn concrete_struct_literal(&self, e: &Expr) -> Option<Ty> {
+        match strip_paren(e) {
+            Expr::Struct(..) => {}
+            Expr::Path(None, p) if ident_of(p).is_some_and(|n| !self.scopes.iter().any(|s| s.iter().any(|b| b.0 == n))) => {}
+            _ => return None,
+        }
+        let t @ Ty::Struct(sid) = self.peek(e)? else { return None };
+        let base = self.prog.base_of(sid);
+        (self.prog.structs[base as usize].generics.is_empty() && !self.prog.is_placeholder(sid)).then_some(t)
+    }
+
+    /// e's value is no type parameter's in the generic body, whatever its type in the instance (by_type): a struct's
+    /// literal, `S { .. }`; a call of a tuple struct or a variant, `W(x)`, `E::V(x)`, `Some(x)`; a literal, a tuple or an
+    /// array; a constant, a static or a unit struct; a reference to one of them; a local that `let` binds to one of
+    /// them (Cx::not_param_lets); and, as a receiver (not as a `let`'s value, whose type the uses after it can infer,
+    /// `let d = Default::default();` of a T), a value that names no local and no type parameter, `mk().get()`
+    /// (closed_expr)
+    pub(crate) fn never_param(&self, e: &Expr, receiver: bool) -> bool {
+        match strip_paren(e) {
+            Expr::Struct(..) | Expr::Lit(..) | Expr::Tuple(..) | Expr::Array(..) | Expr::Repeat(..) => true,
+            Expr::Ref(_, i) => self.never_param(i, receiver),
+            e @ Expr::Call(f, _) if self.constructor_call(e, f) => true,
+            // (a local, by its `let`; or a constant, a static, a unit struct or variant, whose type is declared)
+            Expr::Path(None, p) => match ident_of(p).and_then(|n| self.scopes.iter().rev().find_map(|s| s.iter().rev().find(|b| b.0 == n).map(|b| b.1))) {
+                Some(loc) => self.not_param_lets.contains(&loc),
+                None => self.closed_path(p),
+            },
+            e => receiver && self.closed_expr(e, 0),
+        }
+    }
+
+    /// `W(x)` of a tuple struct `W`, `E::V(x)` or `Some(x)` of a variant: the path's last segment names the struct or a
+    /// variant of the enum whose value the call makes
+    fn constructor_call(&self, e: &Expr, f: &Expr) -> bool {
+        let Expr::Path(None, p) = strip_paren(f) else { return false };
+        let Some(last) = p.segs.last() else { return false };
+        let Some(Ty::Struct(sid)) = self.peek(e) else { return false };
+        let b = &self.prog.structs[self.prog.base_of(sid) as usize];
+        if b.is_enum { b.variants.iter().any(|v| v.name == last.name) } else { b.name == last.name || b.name.rsplit("::").next() == Some(last.name.as_str()) }
+    }
+
+    /// e names no local binding, no type parameter of the fn and no `Self`: it is made of literals, constants, unit
+    /// structs, and calls of items and of their methods
+    fn closed_expr(&self, e: &Expr, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let all = |xs: &[Expr]| xs.iter().all(|x| self.closed_expr(x, depth + 1));
+        match e {
+            Expr::Lit(..) => true,
+            Expr::Path(None, p) => self.closed_path(p),
+            Expr::Unary(_, i, _) | Expr::Ref(_, i) | Expr::Paren(i) | Expr::Field(i, ..) | Expr::Try(i) | Expr::Repeat(i, _) => self.closed_expr(i, depth + 1),
+            Expr::Binary(_, a, b, _) | Expr::Index(a, b, _) => self.closed_expr(a, depth + 1) && self.closed_expr(b, depth + 1),
+            Expr::Call(f, args) => self.closed_expr(f, depth + 1) && all(args),
+            Expr::MethodCall(r, _, gargs, args, _) => gargs.is_empty() && self.closed_expr(r, depth + 1) && all(args),
+            Expr::Tuple(xs) | Expr::Array(xs) => all(xs),
+            Expr::Struct(p, fields, rest) => {
+                self.closed_path(p) && fields.iter().all(|f| self.closed_expr(&f.1, depth + 1)) && rest.as_ref().is_none_or(|r| self.closed_expr(r, depth + 1))
+            }
+            Expr::Cast(i, t) => matches!(&**t, crate::parse::Ty::Path(None, p) if self.closed_path(p)) && self.closed_expr(i, depth + 1),
+            _ => false,
+        }
+    }
+
+    /// A path that is no local's name and whose segments and arguments name no type parameter of the fn, nor `Self`
+    fn closed_path(&self, p: &crate::parse::Path) -> bool {
+        if let [one] = p.segs.as_slice()
+            && one.args.is_empty()
+            && self.scopes.iter().any(|s| s.iter().any(|b| b.0 == one.name))
+        {
+            return false;
+        }
+        let gens = self.prog.sigs.get(self.root as usize).map(|s| &s.generics[..]).unwrap_or(&[]);
+        p.segs.iter().all(|seg| {
+            let text = if seg.text.is_empty() { &seg.name } else { &seg.text };
+            text.split(|c: char| !(c.is_alphanumeric() || c == '_')).all(|w| w != "Self" && w != "self" && !gens.iter().any(|g| g.0 == w))
+        })
+    }
+
     pub(crate) fn gen_ty(&self, e: &Expr, depth: u32) -> Option<Ty> {
         if depth > 8 || (self.gen_params.is_empty() && self.gen_lets.is_empty() && !self.prog.gen_tracked()) {
             return None;
         }
         match e {
             Expr::Paren(i) => self.gen_ty(i, depth + 1),
+            // (a struct's literal, `S { .. }`, of a struct with no type parameters: that struct)
+            Expr::Struct(..) => self.concrete_struct_literal(e),
             // (`T::ZERO`, a constant of a type parameter's bound: a value of T, as the bound's `const ZERO: Self`)
             Expr::Path(None, p) if p.segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty()) && p.segs[1].name.starts_with(|c: char| c.is_ascii_uppercase()) => {
                 let gens = &self.prog.sigs.get(self.root as usize)?.generics;
@@ -17025,7 +17332,11 @@ impl Cx<'_> {
                 let n = ident_of(p)?;
                 // (the innermost binding of the name: a `let` gen_lets has, or the parameter itself, the first binding of
                 // the fn's outermost scope)
-                let (si, loc) = self.scopes.iter().enumerate().rev().find_map(|(si, s)| s.iter().rev().find(|b| b.0 == n).map(|b| (si, b.1)))?;
+                // (no binding: a unit struct, a constant, of a type with no parameters, which is that type in the generic
+                // body too, as by_type asks of `let s = S; s.go()`)
+                let Some((si, loc)) = self.scopes.iter().enumerate().rev().find_map(|(si, s)| s.iter().rev().find(|b| b.0 == n).map(|b| (si, b.1))) else {
+                    return self.concrete_struct_literal(e);
+                };
                 if let Some(g) = self.gen_lets.iter().rev().find(|g| g.0 == loc) {
                     return Some(g.1);
                 }
@@ -18215,8 +18526,31 @@ impl Cx<'_> {
 
     fn bound_method_call(&self, recv: &Expr, method: &str, gargs: &[GArg], margs: &[Expr], sequence_wrapper: bool) -> Option<Expr> {
         if self.env.params.is_empty() { return None; }
+        // (how each trait of the parameter's bounds, or of their supertraits, declares a method of the name: 0 `self`, 1
+        // `&self`, 2 `&mut self` (recv_code))
+        // (4: a pointer of Self, `self: Box<Self>` / `self: Rc<Self>`, which no step of the parameter's receiver takes)
+        let declares = |tr: &str| -> Option<u8> {
+            self.prog.traits.get(tr)?.iter().copied()
+                .find(|&d| self.prog.sigs[d as usize].has_self && self.prog.names[d as usize].path_tail().and_then(|n| n.split('#').next()) == Some(method))
+                .map(|d| if pointer_of_self(self.prog, self.prog.sigs[d as usize].params[0], |x| x == Ty::Param(0)) { 4 } else { self.prog.recv_code(d) })
+        };
+        let supers_of = |tr: &str| -> Vec<String> {
+            let mut trs: Vec<String> = vec![tr.to_string()];
+            let mut k = 0;
+            while k < trs.len() {
+                for sup in self.prog.trait_supers.get(trs[k].as_str()).into_iter().flatten() {
+                    let sup = sup.split('<').next().unwrap_or(sup).trim().to_string();
+                    if !trs.contains(&sup) {
+                        trs.push(sup);
+                    }
+                }
+                k += 1;
+            }
+            trs
+        };
         let declared_param = || -> Option<String> {
-            if !self.prog.num_trait_methods.contains(method) && !self.prog.bound_inherent_methods.contains(method) && !self.prog.multi_blanket_methods.contains(method) { return None; }
+            // (also a name two traits declare, a field's or a dereference's receiver, `self.0.m()` of `T: Foo + Bar`)
+            if !self.prog.num_trait_methods.contains(method) && !self.prog.bound_inherent_methods.contains(method) && !self.prog.multi_blanket_methods.contains(method) && !self.prog.multi_trait_methods.contains(method) { return None; }
             let mut g = self.gen_ty(recv, 0)?;
             while let Ty::Ref(_, i) = g {
                 g = *i;
@@ -18227,7 +18561,37 @@ impl Cx<'_> {
         let param_name = match strip_paren(recv) { Expr::Path(None, p) => ident_of(p), _ => None };
         let direct = param_name.and_then(|n| self.generic_args.iter().find(|a| a.0 == n)
             .filter(|_| self.scopes.iter().rposition(|s| s.iter().any(|v| v.0 == n)) == Some(0)));
-        let declared = direct.map(|d| d.1.clone()).or_else(declared_param)?;
+        // (or a receiver of a parameter's type that no written type names, `x.go()` of a closure's `x` or of a `for`'s
+        // binding, `self.get().go()`: the one parameter whose instance the type is and whose bounds declare the method,
+        // for a name two traits declare, of which the instance's lookup would take the first trait's)
+        // (not a type with an inherent method of the name, nor a primitive, whose own method a receiver typed as the
+        // type itself takes: `n.checked_mul(2)` of `let n = T::N` with `const N: u32`, T = u32, is u32's)
+        // (not a receiver whose type in the generic body names no type parameter: `S.go()`, or `s.go()` of `let s = S;`,
+        // whose S is not the T whose instance it is; nor one that is no T's value whatever its type: never_param)
+        let by_type = || -> Option<String> {
+            if !self.prog.multi_trait_methods.contains(method) || self.concrete_struct_literal(recv).is_some() || self.never_param(recv, true)
+                || self.gen_ty(recv, 0).is_some_and(|g| !self.prog.has_param(g) && !self.prog.mentions_assoc(g))
+            {
+                return None;
+            }
+            let actual = self.strip_refs(self.peek(recv)?);
+            let Ty::Struct(s) = actual else { return None };
+            let key = format!("{}::{method}", self.prog.structs[self.prog.base_of(s) as usize].name);
+            if self.prog.index.get(&key).into_iter().copied().chain(self.prog.overloads.get(&key).into_iter().flatten().copied()).any(|id| {
+                let sg = &self.prog.sigs[id as usize];
+                sg.has_self && sg.impl_trait.is_none() && sg.trait_of.is_none()
+            }) {
+                return None;
+            }
+            let gens = &self.prog.sigs.get(self.root as usize)?.generics;
+            let mut found = self.env.params.iter().filter(|p| p.1 == actual).filter(|p| {
+                gens.iter().filter(|g| g.0 == p.0).flat_map(|g| g.1.iter())
+                    .any(|b| supers_of(b.split('<').next().unwrap_or(b).trim()).iter().any(|tr| declares(tr).is_some()))
+            });
+            let one = found.next()?;
+            found.next().is_none().then(|| one.0.clone())
+        };
+        let declared = direct.map(|d| d.1.clone()).or_else(declared_param).or_else(by_type)?;
         let t = self.env.params.iter().find(|p| p.0 == declared)?.1;
         let mut actual = self.peek(recv)?;
         let mut references = 0;
@@ -18296,39 +18660,22 @@ impl Cx<'_> {
             return None;
         }
         let gens = &self.prog.sigs.get(self.root as usize)?.generics;
-        // (how each trait of the parameter's bounds, or of their supertraits, declares a method of the name: 0 `self`, 1
-        // `&self`, 2 `&mut self` (recv_code))
-        let declares = |tr: &str| -> Option<u8> {
-            self.prog.traits.get(tr)?.iter().copied()
-                .find(|&d| self.prog.sigs[d as usize].has_self && self.prog.names[d as usize].path_tail().and_then(|n| n.split('#').next()) == Some(method))
-                .map(|d| self.prog.recv_code(d))
-        };
-        let supers_of = |tr: &str| -> Vec<String> {
-            let mut trs: Vec<String> = vec![tr.to_string()];
-            let mut k = 0;
-            while k < trs.len() {
-                for sup in self.prog.trait_supers.get(trs[k].as_str()).into_iter().flatten() {
-                    let sup = sup.split('<').next().unwrap_or(sup).trim().to_string();
-                    if !trs.contains(&sup) {
-                        trs.push(sup);
-                    }
-                }
-                k += 1;
-            }
-            trs
-        };
         // (rustc's probe takes the receiver the first autoderef step gives, by value, then by `&`, then by `&mut`: of a
         // value, a trait's `self` before another's `&self`, and that before `&mut self` (`T: BorrowRun + EatRun`'s
         // `t.run()` is EatRun's `run(self)`, whichever bound comes first, and `T: B` with `trait B: A` takes A's `run(self)`
         // before B's `run(&self)`); of a `&T`, `&self` first, then `self`; of a `&mut T`, `&mut self` first. Where the
-        // traits declare it one way only, any)
+        // traits declare it one way only, any; not one of a pointer of Self beside them (`T: Foo + Bar` with
+        // `Foo::m(self: Box<Self>)` and `Bar::m(&self)`: Bar's))
         let want = {
             let mut codes = 0u8;
+            let mut pointer = false;
             for (_, bounds) in gens.iter().filter(|g| g.0 == declared) {
                 for b in bounds {
                     for tr in supers_of(b.split('<').next().unwrap_or(b).trim()) {
-                        if let Some(c) = declares(&tr).filter(|&c| c < 3) {
-                            codes |= 1 << c;
+                        match declares(&tr) {
+                            Some(4) => pointer = true,
+                            Some(c) if c < 3 => codes |= 1 << c,
+                            _ => {}
                         }
                     }
                 }
@@ -18338,7 +18685,7 @@ impl Cx<'_> {
                 Some(Ty::Ref(true, _)) => [2, 0, 1],
                 _ => [1, 0, 2],
             };
-            (codes.count_ones() > 1).then(|| order.into_iter().find(|c| codes & (1 << c) != 0)).flatten()
+            (codes.count_ones() > 1 || pointer && codes != 0).then(|| order.into_iter().find(|c| codes & (1 << c) != 0)).flatten()
         };
         for (g, bounds) in gens {
             if *g != declared {
@@ -19324,7 +19671,9 @@ impl Cx<'_> {
         let rest: Vec<Expr> = args.cloned().collect();
         // (リテラルは型を付ける: `i32::pow(2, 10)` の 2 は i32)
         let recv = if matches!(a0, Expr::Lit(_, _)) { paren(Expr::Cast(Box::new(a0.clone()), ty_named(&self.prog.tn(t)))) } else { paren(a0.clone()) };
-        Some(Expr::MethodCall(Box::new(recv), ms.to_string(), vec![], rest, crate::parse::Span::default()))
+        let generics = p.segs[1].args.clone();
+        let span = crate::parse::Span { start: p.pos, at: p.pos };
+        Some(Expr::MethodCall(Box::new(recv), ms.to_string(), generics, rest, span))
     }
 }
 
@@ -20590,5 +20939,23 @@ fn returned_closures<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
             }
         }
         _ => {}
+    }
+}
+
+/// Whether a method's declared receiver is a pointer of Self's (`Box<Self>`, std's `Rc<Self>` or `Arc<Self>`, a `Pin`
+/// of a pointer to it), or a reference to one, Self what `is_self` takes (the receiver's type, or a trait's own
+/// parameter of Self in its declaration)
+fn pointer_of_self(prog: &Program, declared: Ty, is_self: impl Fn(Ty) -> bool) -> bool {
+    let declared = match declared {
+        Ty::Ref(_, inner) => *inner,
+        other => other,
+    };
+    match declared {
+        Ty::Box(inner) => is_self(*inner),
+        Ty::Struct(ps) if prog.is_prelude_pin(ps) => prog.structs[ps as usize].args.first().is_some_and(|&a| match a {
+            Ty::Ref(_, inner) | Ty::Box(inner) => is_self(*inner),
+            other => prog.rc_receiver(other).is_some_and(|(_, inner)| is_self(inner)),
+        }),
+        other => prog.rc_receiver(other).is_some_and(|(_, inner)| is_self(inner)),
     }
 }

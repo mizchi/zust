@@ -748,7 +748,7 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
     // `hash_map::Iter<'a, K, V>` / `btree_map::Keys<'a, K, V>` / `hash_set::Iter<'a, T>` / `vec_deque::IntoIter<T>`
     // (ahash's `type IntoIter = hash_map::Iter<'a, K, V>`): what the collections' methods give, the prelude's types of
     // them. Not a type of the program's own `mod hash_map` (std's path, or the module's own two segments)
-    if n >= 2 && (n == 2 || std_root(n - 3) || p.segs[n - 3].name == "collections") {
+    if n >= 2 && (n == 2 || std_root(n - 3) || p.segs[n - 3].name == "collections" || (p.segs[n - 3].name == "sync" && p.segs[n - 2].name == "mpsc")) {
         let tys = || -> R<Vec<TySyn>> { last.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(tysyn(t, self_ty)) } else { None }).collect() };
         let named = match (p.segs[n - 2].name.as_str(), last.name.as_str()) {
             ("iter", "Once") => Some("__IterOnce"),
@@ -775,6 +775,18 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             ("future", "Ready") => Some("__FutReady"),
             ("future", "Pending") => Some("__FutPending"),
             ("slice", "Split") => Some("__SliceSplit"),
+            ("slice", "RSplit") => Some("__SliceRSplit"),
+            ("slice", "SplitMut") => Some("__SliceSplitMut"),
+            ("slice", "SplitN") => Some("SliceSplitN"),
+            ("slice", "SplitInclusive") => Some("__SliceSplitInclusive"),
+            ("io", "Take") => Some("__IoTake"),
+            ("iter", "Successors") => Some("__IterSuccessors"),
+            ("fs", "TryLockError") => Some("__FsTryLockError"),
+            ("env", "ArgsOs") => Some("Args"),
+            ("mpsc", "TryIter") => Some("__RecvIter"),
+            ("io", "Empty") => Some("__IoEmpty"),
+            // (what the collections' drains and set operations give: IntoIter of the values or of references)
+            ("vec_deque", "Drain") => Some("DqIntoIter"),
             _ => None,
         };
         if let Some(nm) = named {
@@ -803,6 +815,58 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             ("btree_map", "ValuesMut") => {
                 let [_, value] = tys()?.try_into().map_err(|_| "`btree_map::ValuesMut` needs two type arguments")?;
                 return Ok(TySyn::App("IterMut".into(), vec![value]));
+            }
+            ("hash_set" | "binary_heap", "Drain") => {
+                let a = tys()?;
+                if a.len() != 1 {
+                    return Err(format!("`{}::Drain` needs one type argument", p.segs[n - 2].name));
+                }
+                return Ok(TySyn::App("IntoIter".into(), a));
+            }
+            ("hash_set" | "btree_set", "Union" | "Intersection" | "Difference" | "SymmetricDifference") => {
+                let a = tys()?;
+                let Some(t) = a.first() else {
+                    return Err(format!("`{}::{}` needs a type argument", p.segs[n - 2].name, last.name));
+                };
+                return Ok(TySyn::App("IntoIter".into(), vec![TySyn::Ref(false, Box::new(t.clone()))]));
+            }
+            ("btree_map", "Range") => {
+                let a = tys()?;
+                if a.len() != 2 {
+                    return Err("`btree_map::Range` needs two type arguments".to_string());
+                }
+                return Ok(TySyn::App("BtIter".into(), a));
+            }
+            ("env", "SplitPaths") => return Ok(TySyn::App("IntoIter".into(), vec![TySyn::Named("PathBuf".into())])),
+            // (str's iterators that `split_whitespace()` / `lines()` / `matches(p)` and the like give: the prelude's,
+            // which do not take the pattern's type; the ones collected first, an IntoIter of the pieces)
+            ("str", "SplitWhitespace" | "SplitAsciiWhitespace" | "Lines") => return Ok(TySyn::Named("Split".into())),
+            ("str", "Matches") => return Ok(TySyn::Named("Matches".into())),
+            ("str", "MatchIndices") => return Ok(TySyn::Named("MatchIndices".into())),
+            // (split_terminator's by its pattern, as the call makes it: a `&str`'s, or a char's (the others' too))
+            ("str", "SplitTerminator") => {
+                let by_str = tys()?.last().is_some_and(|p| matches!(p, TySyn::Ref(_, t) if matches!(**t, TySyn::Str)));
+                return Ok(TySyn::Named(if by_str { "__SplitTerminatorStr" } else { "SplitTerminator" }.into()));
+            }
+            ("str", "SplitInclusive") => return Ok(TySyn::Named("__SplitInclusiveStr".into())),
+            ("str", "SplitN") => return Ok(TySyn::Named("SplitNStr".into())),
+            ("str", "RSplitN") => return Ok(TySyn::Named("__RSplitNStr".into())),
+            ("str", "RSplit") => return Ok(TySyn::Named("RSplitStr".into())),
+            ("str", "EscapeUnicode") => return Ok(TySyn::App("IntoIter".into(), vec![TySyn::Prim(Ty::Char)])),
+            ("str", "RMatches" | "RSplitTerminator") => {
+                return Ok(TySyn::App("IntoIter".into(), vec![TySyn::Ref(false, Box::new(TySyn::Str))]));
+            }
+            ("str", "RMatchIndices") => {
+                let piece = TySyn::Tuple(vec![TySyn::Prim(Ty::Usize), TySyn::Ref(false, Box::new(TySyn::Str))]);
+                return Ok(TySyn::App("IntoIter".into(), vec![piece]));
+            }
+            // ([T]'s splits collected first, and chunk_by: an IntoIter of the pieces)
+            ("slice", "RSplitN" | "ChunkBy" | "RSplitMut" | "RSplitNMut" | "SplitNMut" | "SplitInclusiveMut" | "ChunkByMut") => {
+                let Some(t) = tys()?.into_iter().next() else {
+                    return Err(format!("`slice::{}` needs a type argument", last.name));
+                };
+                let m = last.name.ends_with("Mut");
+                return Ok(TySyn::App("IntoIter".into(), vec![TySyn::Ref(m, Box::new(TySyn::Slice(Box::new(t))))]));
             }
             // (a HashMap's drain: its pairs moved out)
             ("hash_map", "Drain") => {

@@ -953,14 +953,16 @@ impl Cx<'_> {
         }
         // (an entry for every loop, empty for one over a value: its items hold nothing of an enclosing loop's)
         self.bk.for_items.push(items.unwrap_or_default());
+        self.bk.for_temps.push(temp);
         let st0 = self.bk.stmt_temps.len();
         let r = self.for_inner(f, subslice_loan);
         // (the temporaries of the iterator's expression go away with the loop, a terminating scope: after it, before
         // the locals of a block whose tail it is)
         self.bk_temps_end(st0);
         self.bk.for_items.pop();
+        self.bk.for_temps.pop();
         if let Some(t0) = temp {
-            self.bk_call_temps_end(t0);
+            self.bk_for_temps_end(t0);
         }
         r
     }
@@ -1381,6 +1383,7 @@ impl Cx<'_> {
         let exit = self.b.create_block();
         self.b.ins().jump(head, &[]);
         self.b.switch_to_block(head);
+        self.bk_for_head();
         let iv = self.b.use_var(i);
         let c = if rev { self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, iv, 0) } else { self.b.ins().icmp(IntCC::UnsignedLessThan, iv, len) };
         self.b.ins().brif(c, body, &[], exit, &[]);
@@ -2385,8 +2388,17 @@ impl Cx<'_> {
                     };
                     if !args.is_empty() && lit.is_none() {
                         if self.prog.index.contains_key("__exr_panic_fmt") {
-                            let e: &Expr = self.keep_expr(Expr::Macro(path_of("format"), g.clone(), crate::parse::Span { start: self.mstart, at: self.mbase }));
-                            let (s, st) = self.expr(e, None)?;
+                            let (s, st) = if self.edition() < 2021 && args.len() == 1
+                                && matches!(name.as_str(), "panic" | "unreachable") && str_lit(&args[0]).is_none()
+                            {
+                                // Before 2021 a single expression is the payload,
+                                // not a format string. unreachable! displays it.
+                                let fmt = self.keep_expr(Expr::Lit("\"{}\"".into(), p.pos));
+                                self.fmt_macro_args(vec![fmt, &args[0]], "format")?
+                            } else {
+                                let e: &Expr = self.keep_expr(Expr::Macro(path_of("format"), g.clone(), crate::parse::Span { start: self.mstart, at: self.mbase }));
+                                self.expr(e, None)?
+                            };
                             if let Some(s) = s {
                                 let pre = if head.is_empty() { String::new() } else { format!("{head}: ") };
                                 let pv = self.str_const(&pre);
@@ -2471,6 +2483,11 @@ impl Cx<'_> {
                 }
                 // Compare as `a == b` / `a != b` (structural comparison, a hand-written eq, String and &str too)
                 let (a, b) = (&args[0], &args[1]);
+                if self.user_code && let (Some(lhs), Some(rhs)) = (self.peek(a), self.peek(b))
+                    && matches!((lhs, rhs), (Ty::Ref(_, Ty::Array(..)), Ty::Array(..)) | (Ty::Array(..), Ty::Ref(_, Ty::Array(..))))
+                {
+                    return Err(self.at(self.mstart, format!("can't compare `{}` with `{}` (E0277)", self.prog.tn(lhs), self.prog.tn(rhs))));
+                }
                 // (`assert_eq!(foo, foo)` of a fn item, whose own type, `fn() {foo}`, has no PartialEq: E0369 at the
                 // macro, as std's `*left_val == *right_val`)
                 if self.user_code && let Some(item) = self.fn_item_value(a).filter(|&f| !self.prog.sigs[f as usize].is_generic()) {
@@ -2624,6 +2641,9 @@ impl Cx<'_> {
                     let Some((ft, fo)) = self.prog.field(sid, f) else {
                         return err(SP, format!("no field `{f}` on type `{}`", self.prog.tn(t)));
                     };
+                    if ft.is_unsized() || matches!(ft, Ty::Struct(id) if self.prog.struct_tail_unsized(id, 0)) {
+                        return err(SP, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(ft)));
+                    }
                     off += fo;
                     t = ft;
                 }
@@ -5642,6 +5662,9 @@ impl Cx<'_> {
                 "LOG10_E" => Some(std::f64::consts::LOG10_E),
                 "LOG2_10" => Some(std::f64::consts::LOG2_10),
                 "LOG10_2" => Some(std::f64::consts::LOG10_2),
+                // (std::f64::consts's newer two)
+                "EULER_GAMMA" => Some(0.577215664901532860606512090082402431_f64),
+                "GOLDEN_RATIO" => Some(1.618033988749894848204586834365638118_f64),
                 _ => None,
             });
             // (the integer constants of a float type: `f64::MANTISSA_DIGITS` is a u32, `f64::MAX_EXP` an i32)
@@ -5904,6 +5927,22 @@ impl Cx<'_> {
             }) {
                 return self.fn_value(e, id, _expected);
             }
+        }
+        // A misspelt associated item on a known generic container does
+        // not depend on how its type arguments are instantiated. Only
+        // diagnose close matches here, since the prelude is incomplete.
+        if self.user_code && q.is_none() && let [owner, item] = p.segs.as_slice()
+            && !owner.args.is_empty()
+            && let Some(&sid) = self.prog.struct_index.get(&owner.name)
+            && self.std_struct_name(sid) == owner.name
+            && !self.prog.traits.values().flatten().any(|&id| self.prog.names[id as usize].rsplit("::").next() == Some(item.name.as_str()))
+            && let Some(candidate) = ["new", "with_capacity", "from_iter", "default"].into_iter().find(|name| {
+                name.len() == item.name.len() && name.bytes().zip(item.name.bytes()).filter(|(a, b)| a != b).count() == 1
+                    && (self.prog.index.contains_key(&format!("{}::{name}", owner.name))
+                        || (*name == "new" && matches!(owner.name.as_str(), "Vec" | "VecDeque" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "String")))
+            })
+        {
+            return err(p.pos, format!("no associated function or constant named `{}` found for struct `{}`, did you mean `{candidate}`? {}", item.name, owner.name, super::RIGID_METHOD_BOUND));
         }
         unsupported_path(q.as_deref(), p)
     }

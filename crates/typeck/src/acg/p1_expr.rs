@@ -857,6 +857,11 @@ impl Cx<'_> {
                         self.deref_depth -= 1;
                         r
                     }
+                    None if self.user_code && self.env_rigid && self.prog.is_placeholder(sid)
+                        && self.prog.tdb.placeholder_lacks_op(self.prog, Ty::Struct(sid), "Deref") =>
+                    {
+                        return Err(self.at(fsp.at, format!("no field `{fname}` on type `{}` (E0609){}", self.prog.structs[sid as usize].name, super::RIGID_NO_BOUND)));
+                    }
                     None => err(SP, format!("no field `{fname}` on type `{}`", self.prog.structs[sid as usize].name)),
                 }
             }
@@ -2574,6 +2579,17 @@ impl Cx<'_> {
             // (deref coercion of a guard: `&g` where a `&T` (or `&[U]` / `&str` of a Vec / String T) is expected, with
             // g a RefCell's Ref / RefMut or a MutexGuard: `&*g`)
             Expr::Ref(m, x) if self.guard_coercion(x, *m, expected).is_some() => {
+                // A shared Borrow implementation on Rc or Arc wins before
+                // autoderef can reach the RefCell method returning a guard.
+                if self.user_code && self.prog.borrow_imported && !self.prog.user_traits.contains("Borrow")
+                    && let Expr::MethodCall(recv, method, _, args, span) = strip_paren(x)
+                    && method == "borrow" && args.is_empty()
+                    && let Some(ty @ Ty::Struct(sid)) = self.peek(recv)
+                    && matches!(self.std_struct_name(sid), "Rc" | "Arc") && self.is_refcell(ty)
+                    && let Some(Ty::Ref(_, want)) = expected
+                {
+                    return err(span.at, format!("the trait bound `{}: Borrow<{}>` is not satisfied (E0277)", self.prog.tn(ty), self.prog.tn(*want)));
+                }
                 let ne = self.guard_coercion(x, *m, expected).unwrap();
                 let ne: &Expr = self.keep_expr(ne);
                 self.expr(ne, expected)
@@ -3308,6 +3324,9 @@ impl Cx<'_> {
                     // `ToString::to_string as fn(&u8) -> String`: its parameters, Self among them, from the pointer type,
                     // as a `let` of the type gives them)
                     Some(to)
+                } else if matches!(to, Ty::Ptr(..)) && matches!(strip_paren(x), Expr::Ref(_, inner) if self.fn_item(strip_paren(inner)).is_some()) {
+                    // A pointer cast supplies no expected fn pointer for a borrowed item.
+                    None
                 } else {
                     self.peek(x).or(match &**x {
                         Expr::Lit(l, _) if matches!(lit::lit(l), Some(Lit::Float(_))) => Some(Ty::F64),
@@ -3510,6 +3529,9 @@ impl Cx<'_> {
                 if let Ty::Struct(sid) = from {
                     let sd = &self.prog.structs[sid as usize];
                     if to.is_int() && sd.is_enum && sd.variants.iter().all(|v| v.fields.is_empty()) {
+                        if self.prog.explicit_payload_discr.contains(&self.prog.base_of(sid)) {
+                            return err(expr_start(x), format!("non-primitive cast: `{}` as `{}` (E0605)", self.prog.tn(from), self.prog.tn(to)));
+                        }
                         // (not one with a `Drop` impl: the cast would move the value out without dropping it)
                         if self.user_code && self.prog.has_drop && self.prog.drop_impls.contains(&sid) {
                             return err(expr_start(x), format!("cannot cast enum `{}` into integer `{}` because it implements `Drop`", self.prog.tn(from), self.prog.tn(to)));
@@ -4354,6 +4376,15 @@ impl Cx<'_> {
 
     pub(crate) fn reference(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Ref(m, rexpr) = e else { return err(SP, "internal: expected a reference") };
+        // The item-to-pointer coercion must take place before borrowing.
+        // A reference to the zero-sized item has no function pointer slot.
+        if self.user_code && !self.bk.exp_hint && let Some(want @ Ty::Ref(_, Ty::Fn(_))) = expected
+            && matches!(strip_paren(rexpr), Expr::Path(..))
+            && let Some(id) = self.fn_item(strip_paren(rexpr))
+        {
+            let name = &self.prog.names[id as usize];
+            return err(expr_start(rexpr), format!("mismatched types: expected `{}`, found a reference to fn item `{name}` (E0308)", self.prog.tn(want)));
+        }
         let m = *m;
         // (`&RawWakerVTable::new(clone, wake, wake_by_ref, drop)`, which std marks `#[rustc_promotable]`: a `&'static
         // RawWakerVTable` (tokio's `waker_vtable::<W>()`), as the prelude's struct literal of the four fns is)
@@ -4653,6 +4684,9 @@ impl Cx<'_> {
         let promote_consts = if mark.is_some() && !self.prog.const_generics.is_empty() { self.promoted_const_values(rexpr) } else { vec![] };
         let (v, t) = self.expr(rexpr, inner_exp)?;
         if t == Ty::Never {
+            if self.user_code && expected == Some(Ty::Unit) {
+                return err(expr_start(rexpr), "mismatched types: expected `()`, found `&_` (E0308)");
+            }
             return Ok((None, Ty::Never));
         }
         // A shared reference to a const expression is promoted to static data (`fn f() -> &'static S { &S { x: 1 } }`).
@@ -6569,6 +6603,17 @@ impl Cx<'_> {
         }
         let mut fns = vec![];
         let callable = crate::ast_summary::parse_fn_bound(tr);
+        if self.user_code && let Some((want, _, _)) = &callable
+            && matches!(want.as_str(), "Fn" | "FnMut")
+            && let Some((_, at)) = self.bk.clo_at.iter().find(|c| c.0 == t)
+        {
+            let actual = if self.bk.fnonce.contains(&t) { Some("FnOnce") }
+                else if want == "Fn" && self.bk.fnmut.contains(&t) { Some("FnMut") }
+                else { None };
+            if let Some(actual) = actual {
+                return Err(self.at(*at, format!("expected a closure that implements the `{want}` trait, but this closure only implements `{actual}` (E0525)")));
+            }
+        }
         let owns_closure = callable.as_ref().is_some_and(|(kind, _, _)| *kind == "FnOnce");
         if callable.as_ref().is_some_and(|(kind, _, _)| kind == "Fn")
             && matches!(t, Ty::Ref(..))
@@ -6587,6 +6632,9 @@ impl Cx<'_> {
             fns.push(iid);
         } else if let (Some((_, bps, _)), Ty::Fn(f)) = (&callable, t) {
             // Function pointer: a prelude shim that calls it from the data (the place holding the function pointer)
+            if self.user_code && f.ret.is_unsized() {
+                return err(span, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(f.ret)));
+            }
             if bps.len() != f.params.len() {
                 return err(span, format!("expected a function with {} arguments", bps.len()));
             }
@@ -6991,6 +7039,9 @@ impl Cx<'_> {
 
     /// A call through a function pointer / vtable
     pub(crate) fn indirect_call(&mut self, callee: Indirect, params: &[Ty], ret: Ty, args: &[&Expr], span: Sp) -> R<V> {
+        if self.user_code && ret.is_unsized() {
+            return err(span, format!("cannot move a value of type `{}` (E0161)", self.prog.tn(ret)));
+        }
         if params.len() != args.len() {
             return err(span, format!("expected {} arguments, found {}", params.len(), args.len()));
         }
@@ -9110,7 +9161,8 @@ impl Cx<'_> {
                         return Ok(r);
                     }
                     if self.user_code && self.env_rigid && self.inline_depth == 0 && !self.closure_body
-                        && self.prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bounds| self.prog.tdb.non_callable_bounds(bounds))
+                        && (self.prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bounds| self.prog.tdb.non_callable_bounds(bounds))
+                            || matches!(self.std_struct_name(sid), "Option" | "Result"))
                     {
                         return err(err_pos(func), format!("expected function, found `{}` {}", self.prog.tn(t), super::RIGID_CALLABLE));
                     }
@@ -9593,6 +9645,19 @@ impl Cx<'_> {
         {
             self.fallback_never_use(f)?;
         }
+        // The prelude implements some slice methods on Vec for dot calls.
+        // A type-qualified path does not perform receiver autoderef.
+        if self.user_code && let Expr::Call(f, _) = c
+            && let Expr::Path(None, path) = strip_paren(f)
+            && let [owner, method] = path.segs.as_slice()
+            && owner.name == "Vec"
+            && matches!(method.name.as_str(), "contains" | "binary_search" | "sort" | "sort_unstable" | "fill_with")
+            && self.prog.struct_index.get("Vec").is_some_and(|&id| self.std_struct_name(id) == "Vec")
+            && !self.prog.traits.values().flatten().any(|&id| self.prog.names[id as usize].path_tail() == Some(method.name.as_str())
+                && self.prog.item_of[id as usize].is_some_and(|i| i < self.prog.prelude_from))
+        {
+            return err(path.pos, format!("no associated function or constant named `{}` found for struct `Vec` (E0599)", method.name));
+        }
         // A derived Clone has no written fn signature. Infer the omitted owner
         // arguments of W::clone(&w) from the concrete receiver, as for w.clone().
         if let Expr::Call(f, args) = c
@@ -9725,6 +9790,58 @@ impl Cx<'_> {
         let path = Path { call_origin: p.call_origin, global: false, segs: vec![qualifier_seg, member.clone()], pos: p.pos };
         let callee = if generic_owner { Expr::Path(None, path) } else { Expr::Path(Some(Box::new(qualifier)), path) };
         Some(Expr::Call(Box::new(callee), cargs.to_vec()))
+    }
+
+    /// The argument x of `u32::try_into(x)`, `TryInto::try_into(x)` or `std::convert::TryInto::try_into(x)`: std's
+    /// TryInto's method of an integer x, with no target written (`TryInto::<i64>::try_into` is lowered as written) and
+    /// the owner, where it is an integer type, x's type. None for a program's `try_into` of that path or trait, or of
+    /// its own impl of TryInto for x's type
+    pub(crate) fn path_try_into_arg<'e>(&self, c: &'e Expr) -> Option<&'e Expr> {
+        let Expr::Call(func, args) = strip_paren(c) else { return None };
+        let (Expr::Path(None, p), [x]) = (&**func, args.as_slice()) else { return None };
+        if p.global || !p.segs.iter().all(|s| s.args.is_empty()) || self.prog.tdb.user.contains("TryInto") {
+            return None;
+        }
+        let [prefix @ .., owner, m] = p.segs.as_slice() else { return None };
+        if m.name != "try_into" || self.callee(func).is_some_and(|(id, _)| self.prog.is_user_fn(id)) {
+            return None;
+        }
+        let source = match Ty::from_suffix(&owner.name) {
+            Some(t) if prefix.is_empty() && t.is_int() && self.path_try_into_lit(t, x) => t,
+            _ => self.peek(x).filter(|t| t.is_int())?,
+        };
+        let by_trait = owner.name == "TryInto"
+            && match prefix {
+                [] => self.edition() >= 2021 || self.prog.use_names.contains("TryInto"),
+                [root, module] => matches!(root.name.as_str(), "core" | "std") && module.name == "convert",
+                _ => false,
+            };
+        let by_type = prefix.is_empty() && Ty::from_suffix(&owner.name) == Some(source) && self.lookup(&owner.name).is_none()
+            && (self.edition() >= 2021 || self.prog.use_names.contains("TryInto"));
+        // (not with the program's own `impl TryInto<W> for u16`, which is called as written)
+        let own = || self.trait_candidate_where(&format!("{}::try_into", self.prog.tn(source)), "TryInto", |i| self.prog.is_user_fn(i)).is_some();
+        ((by_trait || by_type) && !own()).then_some(x)
+    }
+
+    /// `u32::try_into(5)`'s argument, an unsuffixed integer literal of the written integer type t (one in t's range;
+    /// rustc's overflowing_literals denies the others)
+    fn path_try_into_lit(&self, t: Ty, x: &Expr) -> bool {
+        let value = |e: &Expr| match strip_paren(e) {
+            Expr::Lit(l, _) => match super::lit::lit(l) {
+                Some(Lit::Int(i)) => i.value().filter(|&v| v <= i128::MAX as u128).map(|v| v as i128),
+                _ => None,
+            },
+            _ => None,
+        };
+        let v = match strip_paren(x) {
+            Expr::Unary(op, y, _) if op == "-" => value(y).map(|v| -v),
+            y => value(y),
+        };
+        is_unsuffixed_int_lit(x) && v.is_some_and(|v| {
+            let lo = crate::program::prim_assoc_const(t, "MIN").unwrap_or(0);
+            let hi = crate::program::prim_assoc_const(t, "MAX").unwrap_or(0);
+            (t == Ty::U128 && v >= 0) || (lo <= v && v <= hi)
+        })
     }
 
     /// The `&mut` place `Tr::m(v, ..)` passes for a `self` the trait's declaration takes by value (`Tr::h(v)` of an
@@ -10788,6 +10905,33 @@ impl Cx<'_> {
                     }
                 }
             }
+        }
+        // `u32::try_into(x)` / `TryInto::try_into(x)` of an integer, std's TryInto with no target written: the method
+        // call `x.try_into()`, to the integer the call's use gives, as for the method call: the expected `Result<T, _>`,
+        // the type inference's record of the call, or the unwrap's (try_into_hint, which the unwrap's method_call sets
+        // for this call as for `x.try_into()`)
+        if let [x] = cargs.as_slice()
+            && let Some(arg) = self.path_try_into_arg(c)
+            && std::ptr::eq(arg, x)
+        {
+            // (`u32::try_into(5)`: the literal is a u32)
+            let recv = match strip_paren(func) {
+                Expr::Path(None, p) if let [owner, _] = p.segs.as_slice()
+                    && let Some(t) = Ty::from_suffix(&owner.name).filter(|&t| t.is_int() && self.path_try_into_lit(t, x)) =>
+                {
+                    Expr::Cast(Box::new(x.clone()), Box::new(crate::parse::Ty::Path(None, path_of(&self.prog.tn(t)))))
+                }
+                _ => x.clone(),
+            };
+            let e = self.keep_expr(mcall(recv, "try_into", vec![]));
+            if let Some(rt @ Ty::Struct(rs)) = expected.or_else(|| self.peek(c))
+                && self.std_struct_name(rs) == "Result"
+                && self.prog.structs[rs as usize].args.first().is_some_and(|t| t.is_int())
+            {
+                self.lets.insert(e as *const Expr as usize, rt);
+            }
+            self.explicit_traits.insert(e as *const Expr as usize, "TryInto".to_string());
+            return self.expr(e, expected);
         }
         // `i32::try_from(x)` (an integer type): `x.try_into()` to that type; not of a value of another type with the
         // program's `impl TryFrom<J> for u32`, which is called as written

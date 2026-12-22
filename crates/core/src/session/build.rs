@@ -69,7 +69,10 @@ impl Session {
             }
             return Ok(out);
         }
-        // Child process k compiles ids[i] (i % jobs == k) and writes a sequence of (index, failed?, contents) to the pipe
+        // A worker sends one record per compiled function. Tag 0 carries a
+        // blob, 1 an error, 2 a blob with the editable message slots
+        // recorded during lowering. Child writes to the mutex are private.
+        let track_messages = !a.inl.messages.is_empty();
         let mut kids = vec![];
         for k in 0..jobs {
             let mut fds = [0i32; 2];
@@ -89,6 +92,9 @@ impl Session {
                 while i < ids.len() {
                     let at = buf.len();
                     crate::build_cache::put_uv(&mut buf, i as u64);
+                    if track_messages {
+                        a.inl.emitted_messages.lock().unwrap().clear();
+                    }
                     match compile_id(a, insts, ids[i]) {
                         Ok(b) => {
                             let mut e = vec![];
@@ -105,8 +111,18 @@ impl Session {
                                 }
                                 crate::build_cache::encode_blob(&b, &a.prog, &*g, &mut e);
                             }
-                            buf.push(0);
+                            let slots = track_messages.then(|| a.inl.emitted_messages.lock().unwrap());
+                            let slots = slots.as_deref().filter(|v| !v.is_empty());
+                            buf.push(if slots.is_some() { 2 } else { 0 });
                             crate::build_cache::put_uv(&mut buf, e.len() as u64);
+                            if let Some(slots) = slots {
+                                crate::build_cache::put_uv(&mut buf, slots.len() as u64);
+                                for &(line, root, index) in slots {
+                                    crate::build_cache::put_uv(&mut buf, line as u64);
+                                    crate::build_cache::put_uv(&mut buf, root as u64);
+                                    crate::build_cache::put_uv(&mut buf, index as u64);
+                                }
+                            }
                             buf.extend_from_slice(&e);
                         }
                         Err(m) => {
@@ -131,10 +147,21 @@ impl Session {
             let mut st = 0i32;
             unsafe { c_waitpid(pid, &mut st, 0) };
             let mut r = crate::build_cache::Rd { d: &d, pos: 0 };
-            while r.pos < d.len() {
-                let (Some(i), Some(fail), Some(n)) = (r.uv(), r.u8(), r.uv()) else { break };
+            'records: while r.pos < d.len() {
+                let (Some(i), Some(tag), Some(n)) = (r.uv(), r.u8(), r.uv()) else { break };
+                let mut slots = Vec::new();
+                if tag == 2 {
+                    let Some(count) = r.uv() else { break };
+                    for _ in 0..count {
+                        let (Some(line), Some(root), Some(index)) = (r.uv(), r.uv(), r.uv()) else { break 'records };
+                        slots.push((line as u32, root as u32, index as usize));
+                    }
+                }
                 let Some(body) = r.take(n as usize) else { break };
-                let v = if fail == 0 { Ok(body.to_vec()) } else { Err(String::from_utf8_lossy(body).into_owned()) };
+                if !slots.is_empty() {
+                    a.inl.emitted_messages.lock().unwrap().extend(slots);
+                }
+                let v = if tag == 1 { Err(String::from_utf8_lossy(body).into_owned()) } else { Ok(body.to_vec()) };
                 if let Some(slot) = res.get_mut(i as usize) {
                     *slot = Some(v);
                 }
@@ -206,6 +233,7 @@ impl Session {
             graph.unnamed_roots = static_roots.iter().copied().collect();
         }
         let mut wave = user_live.clone();
+        let mut body_keys = FxMap::default();
         // (the groups of fns referred to whose fns are all live: a body that refers to one again adds none of them. The
         // traits bench's waves of instances of a few generic bodies collected each group's fns once per instance, and
         // took them off the stack as live. Which fns are added, and in which order, is as before: a fn that is live is
@@ -238,7 +266,7 @@ impl Session {
                 if blobs.contains_key(&id) || keys.contains_key(&id) {
                     continue;
                 }
-                let k = self.key_of(a, &insts, id);
+                let k = self.key_of_for(a, &insts, id, false, &mut body_keys).0;
                 keys.insert(id, k);
                 // (a fn with locations written into it is not used if its item's start line has changed)
                 let lb = {
