@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797933874744,
+  "lastUpdate": 1797933884838,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -356524,6 +356524,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 423.094,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "faf17d420b763963c356ad05fe556db24816f641",
+          "message": "Borrowck: end a for loop's iterated loan at break, copy references out under & patterns (#2389)\n\nTwo borrowck false positives from the crate survey (#2315):\n\n- bidi.rs: `for (i, e) in v.iter().enumerate() { .. v.truncate(i); break; }`\n  was rejected because the hidden temp holding the iterated loan was read\n  at the loop's exit. It is now read at the loop's head, each time the\n  loop asks for an item, so a `break` (or `continue 'outer`) after a\n  mutation leaves the loan behind, as in rustc.\n- fancy.rs: a binding under a `&` pattern (`Some(&r) = refs.first()`)\n  copies the reference out of the referent instead of keeping the outer\n  loan alive, so the container can be mutated afterwards.\n\nThe soundness cases (a mutation while the element is still used, or\nbefore the loop asks again) still error.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-22T09:45:53Z",
+          "tree_id": "fdc95d5fa86a956f438f42453bb673a234a84366",
+          "url": "https://github.com/mizchi/zust/commit/faf17d420b763963c356ad05fe556db24816f641"
+        },
+        "date": 1797933883434,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.213,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.104,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.353,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 54.128,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.344,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.233,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.085,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 605.211,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 411.926,
             "unit": "MiB"
           }
         ]
