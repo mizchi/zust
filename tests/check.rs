@@ -2472,6 +2472,23 @@ fn loop_loans_end_at_break_and_ref_patterns_copy_out_referents() {
 }
 
 #[test]
+fn a_callback_reborrowing_through_a_shared_reference_copies_it_out() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let program = |body: &str| format!("use std::collections::HashMap; struct E(u32); struct A<'a> {{ m: HashMap<u8, &'a E>, n: u32 }}
+         impl<'a> A<'a> {{ fn v(&mut self, e: &E) -> u32 {{ self.n += 1; e.0 }}
+             fn g(&mut self) -> u32 {{ match self.m.get(&1).map({body}) {{ Some(e) => {{ let n = self.v(e); n + e.0 }} None => 0 }} }} }} fn main() {{}}");
+    // (`&**e` of a `&&'a E`: the `&'a E` the map holds, not a loan of the map)
+    let ds = check(&program("|e| &**e"));
+    assert!(ds.is_empty(), "{ds:?}");
+    // (`&*e`: a borrow of the map's own entry; nor through a `&mut` the shared reference points to)
+    let ds = check(&program("|e| &*e"));
+    assert!(ds.iter().any(|d| d.msg.contains("also borrowed as immutable")), "{ds:?}");
+    let src = "fn main() { let mut x = 1; let mut v: Vec<&mut i32> = vec![&mut x]; let r = v.first().map(|e| &**e); v.clear(); println!(\"{:?}\", r); }";
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.msg.contains("also borrowed as immutable")), "{ds:?}");
+}
+
+#[test]
 fn borrowing_an_unsized_deref_target_mutably_requires_deref_mut() {
     let src = r#"
 use std::ops::Deref;
