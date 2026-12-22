@@ -2450,7 +2450,7 @@ impl RgSt {
     /// What the types of the signature imply among its regions: `&'a T` means every region in T outlives 'a; a
     /// struct's fields likewise (rustc's implied bounds, with the outlives requirements inferred from fields)
     pub fn implied(&mut self, prog: &Program, t: Ty, tree: &[u32], depth: u32) {
-        if depth > 4 {
+        if depth > 5 {
             return;
         }
         let mut k = 0;
@@ -2683,9 +2683,10 @@ impl RgSt {
                 let base = prog.base_of(sid);
                 if let Some(ar) = prog.adt_regions.get(&base) {
                     let bd = &prog.structs[base as usize];
-                    // (four structs down: png's `&mut StreamWriter<'a, W>`, whose `Wrapper<'a, W>` holds a
-                    // `ChunkWriter<'a, W>` that holds a `ChunkOutput<'a, W>` of a `&'a mut Writer<W>`, implies W: 'a)
-                    if depth < 4 && !self.wf_no_fields {
+                    // (five structs down: png's `&mut StreamWriter<'a, W>`, whose `Wrapper<'a, W>` holds a
+                    // `ChunkWriter<'a, W>` that holds a `ChunkOutput<'a, W>` of a `&'a mut Writer<W>`, implies W: 'a,
+                    // as dashmap's set::Iter, around its map::Iter, of an `Arc<RwLockReadGuard<'a, ..>>`, does K: 'a)
+                    if depth < 5 && !self.wf_no_fields {
                         let nf = bd.fields.len() + bd.variants.iter().map(|v| v.fields.len()).sum::<usize>();
                         let fts: Vec<Ty> = prog.structs[sid as usize].fields.iter().map(|f| f.1).chain(prog.structs[sid as usize].variants.iter().flat_map(|v| v.fields.iter().map(|f| f.1))).collect();
                         for i in 0..nf {

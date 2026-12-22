@@ -2489,7 +2489,7 @@ fn a_callback_reborrowing_through_a_shared_reference_copies_it_out() {
 }
 
 #[test]
-fn a_reference_four_structs_down_implies_its_outlives_bound() {
+fn a_reference_five_structs_down_implies_its_outlives_bound() {
     // (png's `&mut StreamWriter<'a, W>`: a `Wrapper<'a, W>` of a `ChunkWriter<'a, W>` of a `ChunkOutput<'a, W>` of a
     // `&'a mut Writer<W>` implies W: 'a, so the method's `Wrapper<'a, W>` values are well formed)
     let src = "pub struct Writer<W> { w: W }
@@ -2503,6 +2503,11 @@ pub struct StreamWriter<'a, W> { writer: Wrapper<'a, W> }
 impl<'a, W> StreamWriter<'a, W> {
     pub fn finish(&mut self) -> usize { match self.writer.take() { Wrapper::Chunk(c) => c.index, Wrapper::None => 0 } }
     pub fn reset(&mut self, w: Wrapper<'a, W>) { let old = self.writer.take(); self.writer = w; drop(old); }
+}
+// (and one struct more, as dashmap's set::Iter around its map::Iter)
+pub struct Outer<'a, W> { inner: StreamWriter<'a, W> }
+impl<'a, W> Outer<'a, W> {
+    pub fn finish(&mut self) -> usize { match self.inner.writer.take() { Wrapper::Chunk(c) => c.index, Wrapper::None => 0 } }
 }
 fn main() {}
 ";
