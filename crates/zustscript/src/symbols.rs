@@ -167,7 +167,7 @@ fn tys(ts: &[TyS]) -> String {
     ts.iter().map(ty).collect::<Vec<_>>().join(", ")
 }
 
-fn ty(t: &TyS) -> String {
+pub fn ty(t: &TyS) -> String {
     match t {
         TyS::Name(n, a, _) if a.is_empty() => n.clone(),
         TyS::Name(n, a, _) => format!("{n}<{}>", tys(a)),
@@ -227,10 +227,11 @@ impl Files<'_> {
     }
 }
 
-/// (text of the whole, text of the member asked for, place)
-type Found = (String, Option<Def>);
+/// (its text, or that of the member asked for; its place)
+pub type Found = (String, Option<Def>);
 
-struct Finder<'a> {
+/// Finds declarations, in this file and those it imports
+pub struct Finder<'a> {
     here: &'a Decls,
     files: Files<'a>,
     /// the types that came from other files, and the prelude's
@@ -240,7 +241,7 @@ struct Finder<'a> {
 
 impl Finder<'_> {
     /// `member`: of a type, or ""
-    fn find(&mut self, is_type: bool, name: &str, member: &str) -> Option<Found> {
+    pub fn find(&mut self, is_type: bool, name: &str, member: &str) -> Option<Found> {
         let k = (is_type, name.to_string(), member.to_string());
         if let Some(f) = self.memo.get(&k) {
             return f.clone();
@@ -294,24 +295,45 @@ impl Finder<'_> {
     }
 }
 
-/// `items`: the file's with its imports'; `ck`: after the check
-pub fn index(src: &str, here: &Decls, items: &[Item], ck: &Checker, base: &Path, sources: &Sources) -> Index {
-    let Some(notes) = &ck.notes else { return Index::default() };
-    let lines: Vec<&str> = src.split('\n').collect();
+/// `items`: the file's with its imports'
+pub fn finder<'a>(here: &'a Decls, items: &'a [Item], base: &'a Path, sources: &'a Sources) -> Finder<'a> {
     let foreign = items.iter().filter_map(|it| match it {
         Item::Record { name, .. } | Item::Enum { name, .. } | Item::ExternType { name, .. } => Some((name.as_str(), it)),
         _ => None,
     });
-    let mut f = Finder { here, files: Files { base, sources, zsc: HashMap::new() }, items: foreign.collect(), memo: HashMap::new() };
+    Finder { here, files: Files { base, sources, zsc: HashMap::new() }, items: foreign.collect(), memo: HashMap::new() }
+}
+
+/// The types and functions a `.zsc` file declares
+pub fn declared_in(path: &Path, sources: &Sources) -> Vec<String> {
+    let Ok(src) = sources.read(path) else { return vec![] };
+    let mut p = Parser::new(&src);
+    let items = p.file_recovering().0;
+    let ds = decls(&items, &p.names, &src);
+    ds.types.into_keys().chain(ds.fns.into_keys()).chain(ds.imports.into_iter().map(|i| i.0)).filter(|n| !n.contains('$')).collect()
+}
+
+/// A declaration's text, without its comment
+pub fn code(it: &Item) -> String {
+    decl(it).2.code
+}
+
+/// `fn head(A) -> B` for the type `fn(A) -> B`
+pub fn method(ck: &Checker, head: String, t: &Ty) -> String {
+    let s = holes(&ck.show(t));
+    match s.strip_prefix("fn") {
+        Some(r) if matches!(t, Ty::Fn(..)) => format!("fn {head}{}", r.strip_suffix(" -> ()").unwrap_or(r)),
+        _ => format!("{head}: {s}"),
+    }
+}
+
+/// `items`: the file's with its imports'; `ck`: after the check
+pub fn index(src: &str, here: &Decls, items: &[Item], ck: &Checker, base: &Path, sources: &Sources) -> Index {
+    let Some(notes) = &ck.notes else { return Index::default() };
+    let lines: Vec<&str> = src.split('\n').collect();
+    let mut f = finder(here, items, base, sources);
     let show = |t: &Ty| holes(&ck.show(t));
-    // (`fn(A) -> B` of `head`: `fn head(A) -> B`)
-    let method = |head: String, t: &Ty| {
-        let s = show(t);
-        match s.strip_prefix("fn") {
-            Some(r) if matches!(t, Ty::Fn(..)) => format!("fn {head}{}", r.strip_suffix(" -> ()").unwrap_or(r)),
-            _ => format!("{head}: {s}"),
-        }
-    };
+    let method = |head: String, t: &Ty| method(ck, head, t);
     let mut out = vec![];
     let mut add = |pos: Pos, name: &str, text: String, def: Option<Def>| {
         // (a position the name is not at: that of the thing it was made from)
@@ -378,7 +400,7 @@ pub fn index(src: &str, here: &Decls, items: &[Item], ck: &Checker, base: &Path,
 }
 
 /// A type inference did not decide (`?12`) is `_`
-fn holes(s: &str) -> String {
+pub fn holes(s: &str) -> String {
     let mut out = String::new();
     for (k, p) in s.split('?').enumerate() {
         if k > 0 {

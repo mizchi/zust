@@ -806,6 +806,11 @@ pub fn expand(items: Vec<Item>, base: &Path, sources: &Sources) -> Expanded {
     Expanded::new(out, errs, failed)
 }
 
+/// The types a TS file declares
+pub fn declared(path: &Path, sources: &Sources) -> Vec<String> {
+    TsFile::read(path, sources).map_or(vec![], |f| f.decls.into_keys().collect())
+}
+
 /// A TS file's text, and where it declares the type `name`
 pub fn declared_at(path: &Path, name: &str, sources: &Sources) -> Option<(String, Pos)> {
     let f = TsFile::read(path, sources).ok()?;

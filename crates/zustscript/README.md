@@ -26,7 +26,10 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
   - コンパイル結果は書かず、`.zsc` のコードも実行しない。`zustc` に渡す Rust は一時ディレクトリに置き、終わったら消す
   - `include_str!` や `mod x;` で他のファイルを読む Rust は検査せず、その旨を表示する
   - hover: 変数・関数・型・フィールド・メソッドの型と宣言、宣言の直前のコメント。定義へ移動は import 先の `.zsc` と `.ts` にも飛ぶ(`.ts` のフィールドは、その型の宣言へ)
-  - 構文エラーのある宣言の中、`wasm fn` の中の Rust、`extern` と `wasm fn` の引数名、HTML のタグと属性には答えない
+    構文エラーのある宣言の中、`extern` と `wasm fn` の引数名には答えない
+  - 補完: `x.` の後のフィールドとメソッド、`Shape::` の後、変数・関数・型・型引数、パターン、レコードと部品のフィールド、エフェクトの操作、import する名前。
+    書きかけで構文が壊れている所でも、型検査器がその場所で受け付ける名前を出す。`.` の前の型が分からない時は何も出さない
+  - hover も補完も、`wasm fn` の中の Rust と、HTML のタグと属性には答えない。補完はキーワードと、まだ import していない名前も出さない
   - Neovim の例: `vim.lsp.config("zsc", { cmd = { "zsc", "lsp" }, filetypes = { "zustscript" } })` と `vim.lsp.enable("zsc")`(`vim.filetype.add({ extension = { zsc = "zustscript" } })` も要る)
 - テスト: `cargo test --release`
   - **Node 26** を使う(PATH 上の `node`。計測も Node 26.13.1。relaxed SIMD はフラグなしで動く)

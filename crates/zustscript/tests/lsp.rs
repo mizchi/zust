@@ -276,7 +276,7 @@ fn names_are_answered() {
     let mut c = Client::raw();
     c.send(json!({"id": 1, "method": "initialize", "params": {"capabilities": {"textDocument": {"hover": {"contentFormat": ["markdown", "plaintext"]}}}}}));
     let caps = &c.read()["result"]["capabilities"];
-    assert!(caps["hoverProvider"] == true && caps["definitionProvider"] == true, "{caps}");
+    assert!(caps["hoverProvider"] == true && caps["definitionProvider"] == true && caps["completionProvider"].is_object(), "{caps}");
     let ask = |c: &mut Client, id: i32, what: &str, line: u32, col: u32| {
         c.send(json!({"id": id, "method": format!("textDocument/{what}"), "params": {"textDocument": {"uri": uri(&main)}, "position": {"line": line, "character": col}}}));
     };
@@ -308,6 +308,35 @@ fn names_are_answered() {
     }
     c.send(json!({"id": 9, "method": "textDocument/hover", "params": {"textDocument": {"uri": "file:///no"}, "position": {"line": 0, "character": 0}}}));
     assert_eq!(answer(&mut c, 9)["result"], Value::Null);
+    c.end();
+}
+
+/// Completion right after the change that asks for it, in a text that does not parse, and in UTF-16
+#[test]
+fn names_are_offered() {
+    let d = dir("lsp-complete");
+    let main = d.join("main.zsc");
+    std::fs::write(d.join("lib.zsc"), "// A point\nexport fn area(r: f64) -> f64 { r }\ntype P = { x: f64 }\n").unwrap();
+    let mut c = Client::start();
+    let head = "import { area, P } from \"./lib.zsc\";\nfn m(p: P) -> f64 {\n";
+    c.open(&main, &format!("{head}  1.0\n}}\n"));
+    let mut ask = |version: i32, line: &str| {
+        c.change(&main, version, &format!("{head}{line}\n}}\n"));
+        let col = line.encode_utf16().count();
+        c.send(json!({"id": 100 + version, "method": "textDocument/completion", "params": {"textDocument": {"uri": uri(&main)}, "position": {"line": 2, "character": col}, "context": {"triggerKind": 1}}}));
+        loop {
+            let m = c.read();
+            if m["id"] == 100 + version {
+                return m["result"].clone();
+            }
+        }
+    };
+    let r = ask(2, "  let s = \"😀\"; p.");
+    assert_eq!(r, json!([{"label": "x", "kind": 5, "detail": "x: f64", "sortText": "0x"}]));
+    let r = ask(3, "  let s = \"😀\"; ar");
+    let area = r.as_array().unwrap().iter().find(|c| c["label"] == "area").unwrap();
+    assert_eq!(*area, json!({"label": "area", "kind": 3, "detail": "export fn area(r: f64) -> f64", "documentation": {"kind": "plaintext", "value": "// A point"}, "sortText": "1area"}));
+    assert_eq!(ask(4, "  // p."), json!([]));
     c.end();
 }
 

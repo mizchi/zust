@@ -26,6 +26,7 @@ mod lower;
 mod lsp;
 mod own;
 mod simd;
+mod complete;
 mod symbols;
 mod tsimport;
 mod zscimport;

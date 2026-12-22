@@ -1,5 +1,6 @@
 //! `zsc lsp`: a language server on stdin / stdout. It shows the errors and warnings of the open files as they are typed,
-//! and answers what a name is and where it is declared.
+//! answers what a name is and where it is declared, and
+//! offers the names that can stand at a place ([`crate::complete`]).
 //!
 //! The Rust of a file without other errors is checked by `zustc check` ([`crate::rustcheck`]), after zsc's own checks
 //! of all open files have been shown.
@@ -10,7 +11,8 @@
 //! - the server outlives the checker: checks run in a thread of their own, a panic there is caught and shown on the
 //!   file, and a check that does not end is given up ([`LIMIT`]) while the server goes on answering;
 //! - the answer to a question about a name (hover, definition) is about that text too: it waits for the check of the
-//!   text, and a question that a change overtook is answered with `ContentModified`.
+//!   text, and a question that a change overtook is answered with `ContentModified`. Completion does not wait: the
+//!   checker's thread looks at the place before the next file, and while zustc runs.
 //!
 //! Changes come as the whole text (`TextDocumentSyncKind.Full`): there is no edited copy that could drift from the
 //! editor's. Positions are UTF-16, LSP's default.
@@ -18,6 +20,7 @@
 use crate::analysis::{self, Diag, Sources, Target};
 use crate::ast::{self, Item, Pos};
 use crate::symbols::{Def, Index, Name};
+use crate::complete::{self, Completion, Kind};
 use crate::rustcheck::{self, Outcome};
 use crate::{emit, wasm};
 use serde_json::{Value, json};
@@ -60,7 +63,7 @@ pub fn main(zustc: PathBuf) -> i32 {
             }
         }
     });
-    Server::new(tx, check, zustc, LIMIT).run(rx, &mut io::stdout().lock())
+    Server::new(tx, Engine { check, complete }, zustc, LIMIT).run(rx, &mut io::stdout().lock())
 }
 
 /// One message's body, or None at the end of the input
@@ -106,6 +109,8 @@ enum Ev {
     Checked { worker: u32, generation: u64, uri: String, found: Option<Vec<Value>>, index: Option<Arc<Index>> },
     /// The worker is done with a job
     Done { worker: u32 },
+    /// The names for the question `serial` (null: the search for them panicked)
+    Completed { worker: u32, serial: u64, items: Value },
 }
 
 /// What a check reads
@@ -124,7 +129,24 @@ struct Job {
     sources: Sources,
 }
 
-type Check = fn(&Doc, &Sources) -> Found;
+enum Task {
+    Check(Job),
+    Complete(Question),
+}
+
+struct Question {
+    serial: u64,
+    doc: Doc,
+    sources: Sources,
+    at: (u64, u64),
+}
+
+/// What the worker runs (a test has its own)
+#[derive(Clone, Copy)]
+struct Engine {
+    check: fn(&Doc, &Sources) -> Found,
+    complete: fn(&Doc, &Sources, (u64, u64)) -> Value,
+}
 
 #[derive(Default)]
 struct Found {
@@ -154,22 +176,35 @@ struct Open {
     index: Option<(u64, Arc<Index>)>,
 }
 
-/// A question about the name at a place, which waits for its file's check
+#[derive(Clone, Copy, PartialEq)]
+enum About {
+    Hover,
+    Definition,
+    /// (`Some`: the worker that has the question)
+    Completion(Option<u32>),
+}
+
+/// A question about a place, which waits for its file's check, or for the worker
 struct Ask {
+    serial: u64,
     id: Value,
     uri: String,
     /// LSP's line and character
     at: (u64, u64),
-    definition: bool,
+    about: About,
 }
 
 struct Worker {
-    jobs: Sender<Job>,
+    tasks: Sender<Task>,
+    /// It has a job
+    checking: bool,
+    /// How many questions it has
+    asked: u32,
     /// The running job's
     generation: u64,
     /// The files of the running job without an answer yet, in order
     waiting: Vec<String>,
-    /// When the first of them is given up (None: idle)
+    /// When what it does is given up (None: idle)
     until: Option<Instant>,
 }
 
@@ -185,7 +220,7 @@ struct Server {
     workers: u32,
     stuck: u32,
     events: Sender<Ev>,
-    check: Check,
+    engine: Engine,
     zustc: PathBuf,
     limit: Duration,
     initialized: bool,
@@ -195,10 +230,12 @@ struct Server {
     /// The editor shows Markdown in a hover
     markdown: bool,
     asks: Vec<Ask>,
+    /// The last question's number
+    serial: u64,
 }
 
 impl Server {
-    fn new(events: Sender<Ev>, check: Check, zustc: PathBuf, limit: Duration) -> Server {
+    fn new(events: Sender<Ev>, engine: Engine, zustc: PathBuf, limit: Duration) -> Server {
         Server {
             docs: HashMap::new(),
             generation: Arc::default(),
@@ -208,7 +245,7 @@ impl Server {
             workers: 0,
             stuck: 0,
             events,
-            check,
+            engine,
             zustc,
             limit,
             initialized: false,
@@ -216,6 +253,7 @@ impl Server {
             watch: false,
             markdown: false,
             asks: vec![],
+            serial: 0,
         }
     }
 
@@ -225,7 +263,7 @@ impl Server {
         // (a running zustc is stopped, and its directory removed)
         self.changed();
         let end = Instant::now() + Duration::from_secs(1);
-        while self.worker.as_ref().is_some_and(|w| w.until.is_some()) {
+        while self.worker.as_ref().is_some_and(|w| w.checking) {
             match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
                 Ok(Ev::Done { worker }) if worker == self.workers => break,
                 Ok(_) => {}
@@ -242,6 +280,7 @@ impl Server {
             let ev = match rx.try_recv() {
                 Ok(e) => Ok(e),
                 Err(_) => {
+                    self.ask_worker(&mut replies);
                     self.start_checks();
                     self.answer(&mut replies);
                     if !send(out, std::mem::take(&mut replies)) {
@@ -261,8 +300,19 @@ impl Server {
                 Ok(Ev::Checked { worker, generation, uri, found, index }) => self.checked(worker, generation, uri, found, index, &mut replies),
                 Ok(Ev::Done { worker }) => {
                     if let Some(w) = self.worker.as_mut().filter(|_| worker == self.workers) {
-                        w.until = None;
+                        w.checking = false;
                         w.waiting.clear();
+                        w.until = (w.asked > 0).then(|| Instant::now() + self.limit);
+                    }
+                }
+                Ok(Ev::Completed { worker, serial, items }) => {
+                    if let Some(w) = self.worker.as_mut().filter(|_| worker == self.workers) {
+                        w.asked -= 1;
+                        w.until = (w.asked > 0 || w.checking).then(|| Instant::now() + self.limit);
+                    }
+                    // (none: canceled, or overtaken by a change)
+                    if let Some(k) = self.asks.iter().position(|a| a.serial == serial) {
+                        replies.push(json!({"jsonrpc": "2.0", "id": self.asks.remove(k).id, "result": items}));
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => self.give_up(&mut replies),
@@ -289,7 +339,7 @@ impl Server {
                     self.watch = p["capabilities"]["workspace"]["didChangeWatchedFiles"]["dynamicRegistration"] == true;
                     self.markdown = p["capabilities"]["textDocument"]["hover"]["contentFormat"].as_array().is_some_and(|f| f.iter().any(|x| x == "markdown"));
                     json!({"jsonrpc": "2.0", "id": id, "result": {
-                        "capabilities": {"positionEncoding": "utf-16", "textDocumentSync": {"openClose": true, "change": 1, "save": true}, "hoverProvider": true, "definitionProvider": true},
+                        "capabilities": {"positionEncoding": "utf-16", "textDocumentSync": {"openClose": true, "change": 1, "save": true}, "hoverProvider": true, "definitionProvider": true, "completionProvider": {"triggerCharacters": [".", ":"]}},
                         "serverInfo": {"name": "zsc", "version": env!("CARGO_PKG_VERSION")},
                     }})
                 }
@@ -301,14 +351,20 @@ impl Server {
                     out.extend(self.asks.drain(..).map(|a| error(a.id, -32800, "the server is shutting down")));
                     json!({"jsonrpc": "2.0", "id": id, "result": null})
                 }
-                "textDocument/hover" | "textDocument/definition" => {
+                "textDocument/hover" | "textDocument/definition" | "textDocument/completion" => {
                     let (uri, at) = (&p["textDocument"]["uri"], &p["position"]);
                     let (Some(uri), Some(line), Some(col)) = (uri.as_str(), at["line"].as_u64(), at["character"].as_u64()) else {
                         out.push(error(id.clone(), -32602, "expected a document and a position"));
                         return;
                     };
                     // (answered once the messages that have arrived are read)
-                    self.asks.push(Ask { id: id.clone(), uri: uri.to_string(), at: (line, col), definition: method.ends_with("definition") });
+                    let about = match method {
+                        "textDocument/hover" => About::Hover,
+                        "textDocument/definition" => About::Definition,
+                        _ => About::Completion(None),
+                    };
+                    self.serial += 1;
+                    self.asks.push(Ask { serial: self.serial, id: id.clone(), uri: uri.to_string(), at: (line, col), about });
                     return;
                 }
                 _ => error(id.clone(), -32601, &format!("`{method}` is not supported")),
@@ -376,8 +432,12 @@ impl Server {
     fn answer(&mut self, out: &mut Vec<Value>) {
         let now = self.generation.load(Ordering::Relaxed);
         // (no check runs or can start)
-        let idle = self.worker.as_ref().is_none_or(|w| w.until.is_none());
+        let idle = self.worker.as_ref().is_none_or(|w| !w.checking);
         for a in std::mem::take(&mut self.asks) {
+            if let About::Completion(_) = a.about {
+                self.asks.push(a);
+                continue;
+            }
             let doc = self.docs.get(&a.uri);
             match doc.and_then(|o| o.index.as_ref().filter(|i| i.0 == now)) {
                 Some((_, index)) => {
@@ -396,7 +456,7 @@ impl Server {
         if names.is_empty() {
             return Value::Null;
         }
-        if a.definition {
+        if a.about == About::Definition {
             let mut places: Vec<Value> = vec![];
             for n in names {
                 let v = match &n.def {
@@ -426,9 +486,62 @@ impl Server {
         json!({"contents": contents, "range": {"start": text.position(from), "end": text.position(to)}})
     }
 
-    /// Gives the worker the open files, if something changed and it is idle
+    /// Gives the worker the questions it answers
+    fn ask_worker(&mut self, out: &mut Vec<Value>) {
+        for mut a in std::mem::take(&mut self.asks) {
+            if a.about == About::Completion(None) {
+                let sent = match self.docs.get(&a.uri).map(|o| o.doc.clone()) {
+                    Some(doc) if self.stuck < MAX_STUCK => {
+                        let q = Question { serial: a.serial, doc, sources: self.sources(), at: a.at };
+                        self.give(Task::Complete(q))
+                    }
+                    _ => false,
+                };
+                if !sent {
+                    out.push(json!({"jsonrpc": "2.0", "id": a.id, "result": null}));
+                    continue;
+                }
+                a.about = About::Completion(Some(self.workers));
+            }
+            self.asks.push(a);
+        }
+    }
+
+    /// The texts of the open files
+    fn sources(&self) -> Sources {
+        let mut sources = Sources::default();
+        for o in self.docs.values() {
+            sources.open(&o.doc.path, o.doc.text.clone());
+        }
+        sources
+    }
+
+    /// Sends the worker a task, starting one if there is none. false: it did not get it
+    fn give(&mut self, task: Task) -> bool {
+        let job = matches!(task, Task::Check(_));
+        if self.worker.is_none() {
+            self.workers += 1;
+            match spawn_worker(self.workers, self.engine, self.zustc.clone(), self.generation.clone(), self.events.clone()) {
+                Ok(tasks) => self.worker = Some(Worker { tasks, checking: false, asked: 0, generation: 0, waiting: vec![], until: None }),
+                Err(e) => {
+                    eprintln!("zsc lsp: starting the checker's thread: {e}");
+                    return false;
+                }
+            }
+        }
+        let Some(w) = &mut self.worker else { return false };
+        if w.tasks.send(task).is_err() {
+            self.worker = None;
+            return false;
+        }
+        w.until = w.until.or(Some(Instant::now() + self.limit));
+        if job { w.checking = true } else { w.asked += 1 }
+        true
+    }
+
+    /// Gives the worker the open files, if something changed and it has no job
     fn start_checks(&mut self) {
-        if !self.dirty || self.worker.as_ref().is_some_and(|w| w.until.is_some()) || self.stuck >= MAX_STUCK {
+        if !self.dirty || self.worker.as_ref().is_some_and(|w| w.checking) || self.stuck >= MAX_STUCK {
             return;
         }
         self.dirty = false;
@@ -438,27 +551,14 @@ impl Server {
             return;
         }
         docs.sort_by(|a, b| (a.uri != self.last, &a.uri).cmp(&(b.uri != self.last, &b.uri)));
-        let mut sources = Sources::default();
-        for o in self.docs.values() {
-            sources.open(&o.doc.path, o.doc.text.clone());
-        }
         let waiting = docs.iter().map(|d| d.uri.clone()).collect();
-        let until = Some(Instant::now() + self.limit);
-        let job = Job { generation, docs, open: self.docs.keys().cloned().collect(), sources };
-        if self.worker.is_none() {
-            self.workers += 1;
-            match spawn_worker(self.workers, self.check, self.zustc.clone(), self.generation.clone(), self.events.clone()) {
-                Ok(jobs) => self.worker = Some(Worker { jobs, generation, waiting: vec![], until: None }),
-                Err(e) => return eprintln!("zsc lsp: starting the checker's thread: {e}"),
-            }
-        }
-        if let Some(w) = &mut self.worker {
-            if w.jobs.send(job).is_ok() {
-                (w.generation, w.waiting, w.until) = (generation, waiting, until);
-            } else {
-                self.worker = None;
-                self.dirty = true;
-            }
+        let job = Job { generation, docs, open: self.docs.keys().cloned().collect(), sources: self.sources() };
+        let had = self.worker.is_some();
+        if !self.give(Task::Check(job)) {
+            // (a worker that has ended: the next one gets it)
+            self.dirty = had;
+        } else if let Some(w) = &mut self.worker {
+            (w.generation, w.waiting) = (generation, waiting);
         }
     }
 
@@ -490,6 +590,9 @@ impl Server {
         self.stuck += 1;
         self.dirty = true;
         // (its later answers are another worker's)
+        let (lost, asks) = std::mem::take(&mut self.asks).into_iter().partition(|a: &Ask| a.about == About::Completion(Some(self.workers)));
+        self.asks = asks;
+        out.extend(lost.into_iter().map(|a| json!({"jsonrpc": "2.0", "id": a.id, "result": null})));
         self.workers += 1;
         let generation = self.generation.load(Ordering::Relaxed);
         // (a text that has changed since gets its own check)
@@ -509,13 +612,27 @@ impl Server {
     }
 }
 
-fn spawn_worker(id: u32, check: Check, zustc: PathBuf, current: Arc<AtomicU64>, events: Sender<Ev>) -> io::Result<Sender<Job>> {
-    let (tx, rx) = channel::<Job>();
+fn spawn_worker(id: u32, engine: Engine, zustc: PathBuf, current: Arc<AtomicU64>, events: Sender<Ev>) -> io::Result<Sender<Task>> {
+    let (tx, rx) = channel::<Task>();
     std::thread::Builder::new().name("check".into()).stack_size(analysis::STACK).spawn(move || {
         // each file's last Rust and zustc's answer: most edits are outside of it
         let mut answers: HashMap<String, Answer> = HashMap::new();
-        for job in rx {
-            if run_job(&job, id, check, &zustc, &current, &events, &mut answers).and_then(|()| events.send(Ev::Done { worker: id }).ok()).is_none() {
+        let complete = |q: Question| {
+            let items = std::panic::catch_unwind(|| (engine.complete)(&q.doc, &q.sources, q.at)).unwrap_or_default();
+            events.send(Ev::Completed { worker: id, serial: q.serial, items }).ok()
+        };
+        // (during a job only questions come: the server gives the next job after `Done`)
+        let questions = || {
+            while let Ok(Task::Complete(q)) = rx.try_recv() {
+                complete(q);
+            }
+        };
+        while let Ok(task) = rx.recv() {
+            let ok = match task {
+                Task::Complete(q) => complete(q),
+                Task::Check(job) => run_job(&job, id, engine.check, &zustc, &current, &events, &mut answers, &questions).and_then(|()| events.send(Ev::Done { worker: id }).ok()),
+            };
+            if ok.is_none() {
                 return;
             }
         }
@@ -530,10 +647,14 @@ struct Answer {
     outcome: Outcome,
 }
 
-/// None: the server has ended
-fn run_job(job: &Job, id: u32, check: Check, zustc: &Path, current: &AtomicU64, events: &Sender<Ev>, answers: &mut HashMap<String, Answer>) -> Option<()> {
+/// None: the server has ended. `questions` answers those that have come
+#[allow(clippy::too_many_arguments)]
+fn run_job(job: &Job, id: u32, check: fn(&Doc, &Sources) -> Found, zustc: &Path, current: &AtomicU64, events: &Sender<Ev>, answers: &mut HashMap<String, Answer>, questions: &dyn Fn()) -> Option<()> {
     // (a change makes the rest of this job stale)
-    let stale = || current.load(Ordering::Relaxed) != job.generation;
+    let stale = || {
+        questions();
+        current.load(Ordering::Relaxed) != job.generation
+    };
     let send = |d: &Doc, found: Option<Vec<Value>>, index: Option<Arc<Index>>| events.send(Ev::Checked { worker: id, generation: job.generation, uri: d.uri.clone(), found, index }).ok();
     let built = std::fs::metadata(zustc).and_then(|m| m.modified()).ok();
     answers.retain(|u, _| job.open.contains(u));
@@ -582,6 +703,36 @@ fn rust_diagnostics(d: &Doc, r: &Rust, o: &Outcome) -> Vec<Value> {
         Outcome::Failed(why) => vec![diagnostic(text.range(r.first), 3, &format!("the Rust of this file is not checked: {why}"))],
         Outcome::Canceled => vec![],
     }
+}
+
+/// The names that can stand at a place, as LSP writes them
+fn complete(d: &Doc, sources: &Sources, at: (u64, u64)) -> Value {
+    let Some(at) = Lines::new(&d.text).offset_utf16(at) else { return Value::Null };
+    let found = complete::complete(&d.text, at, &d.path, sources);
+    let item = |c: &Completion| {
+        let kind = match c.kind {
+            Kind::Local => 6,
+            Kind::Field => 5,
+            Kind::Method => 2,
+            Kind::Function => 3,
+            Kind::Record => 22,
+            Kind::Enum => 13,
+            Kind::Variant => 20,
+            Kind::Type => 7,
+            Kind::Param => 25,
+            Kind::Bound => 8,
+        };
+        let mut v = json!({"label": c.label, "kind": kind, "sortText": format!("{}{}", c.group, c.label)});
+        if !c.detail.is_empty() {
+            v["detail"] = c.detail.clone().into();
+        }
+        if !c.doc.is_empty() {
+            // (not Markdown, as in a hover)
+            v["documentation"] = json!({"kind": "plaintext", "value": c.doc});
+        }
+        v
+    };
+    found.iter().map(item).collect()
 }
 
 /// The diagnostics of a file, as LSP writes them
@@ -887,7 +1038,7 @@ mod tests {
     }
 
     /// Runs a server with a checker of the test's; `drive` sends events and sees the output so far
-    fn serve(check: Check, drive: impl FnOnce(&Sender<Ev>, &dyn Fn(&str))) -> (i32, String) {
+    fn serve(check: fn(&Doc, &Sources) -> Found, drive: impl FnOnce(&Sender<Ev>, &dyn Fn(&str))) -> (i32, String) {
         #[derive(Clone, Default)]
         struct Out(Arc<std::sync::Mutex<Vec<u8>>>);
         impl Write for Out {
@@ -903,7 +1054,7 @@ mod tests {
         let (out, mut w) = (Out::default(), Out::default());
         w.0 = out.0.clone();
         let text = move || String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
-        let server = Server::new(tx.clone(), check, PathBuf::from("no-zustc"), Duration::from_millis(200));
+        let server = Server::new(tx.clone(), Engine { check, complete: fake_names }, PathBuf::from("no-zustc"), Duration::from_millis(200));
         let t = std::thread::spawn(move || server.run(rx, &mut w));
         tx.send(Ev::Message(json!({"id": 1, "method": "initialize", "params": {}}))).unwrap();
         let wait = |s: &str| {
@@ -918,6 +1069,16 @@ mod tests {
         tx.send(Ev::Message(json!({"method": "exit"}))).unwrap();
         let code = t.join().unwrap();
         (code, text())
+    }
+
+    fn fake_names(d: &Doc, _: &Sources, at: (u64, u64)) -> Value {
+        match at.0 {
+            1 => panic!("a test's panic"),
+            2 => loop {
+                std::thread::sleep(Duration::from_secs(1));
+            },
+            _ => json!([format!("names of {}", d.text)]),
+        }
     }
 
     fn fake(d: &Doc, _: &Sources) -> Found {
@@ -974,6 +1135,44 @@ mod tests {
         });
         assert_eq!(code, 0);
         assert!(!out.contains("saw"));
+    }
+
+    /// So does one for completion, which the worker answers: before the checks, or after them
+    #[test]
+    fn completions_are_always_answered() {
+        let ask = |id: u32, uri: &str, line: u32| Ev::Message(json!({"id": id, "method": "textDocument/completion", "params": {"textDocument": {"uri": uri}, "position": {"line": line, "character": 0}}}));
+        let (code, out) = serve(fake, |tx, wait| {
+            tx.send(open("file:///a", "one")).unwrap();
+            wait("saw one");
+            tx.send(ask(11, "file:///a", 0)).unwrap();
+            wait("names of one");
+            tx.send(open("file:///a", "two")).unwrap();
+            tx.send(ask(12, "file:///a", 0)).unwrap();
+            wait("names of two");
+            // (one that panics, one of no open file, one that does not end, and one that waits behind it)
+            tx.send(ask(13, "file:///a", 1)).unwrap();
+            wait("\"id\":13");
+            tx.send(ask(14, "file:///none", 0)).unwrap();
+            wait("\"id\":14");
+            tx.send(ask(15, "file:///a", 2)).unwrap();
+            tx.send(ask(16, "file:///a", 0)).unwrap();
+            wait("\"id\":15");
+            wait("\"id\":16");
+            // (canceled, and overtaken by a change, while a check hangs)
+            tx.send(open("file:///b", "hang")).unwrap();
+            tx.send(ask(17, "file:///b", 0)).unwrap();
+            tx.send(Ev::Message(json!({"method": "$/cancelRequest", "params": {"id": 17}}))).unwrap();
+            wait("\"id\":17");
+            tx.send(ask(18, "file:///b", 0)).unwrap();
+            tx.send(open("file:///b", "three")).unwrap();
+            wait("saw three");
+            tx.send(ask(19, "file:///b", 0)).unwrap();
+            wait("names of three");
+        });
+        assert_eq!(code, 0);
+        for id in 11..=19 {
+            assert_eq!(out.matches(&format!("\"id\":{id},")).count(), 1, "{id}: {out}");
+        }
     }
 
     /// Every question gets one answer, whatever becomes of its file

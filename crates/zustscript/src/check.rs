@@ -240,7 +240,65 @@ impl Notes {
     }
 }
 
+/// The name put at the place an editor asks completions for ([`crate::complete`])
+pub const MARK: &str = "zsc①here";
+
+/// What can stand where [`MARK`] does
+pub enum Place {
+    /// after `x.`: x's type
+    Member(Ty),
+    /// an expression's name: the locals in scope, the innermost first
+    Name(Vec<(String, Ty)>),
+    /// what an `=` assigns to: the mutable locals
+    Assigned(Vec<(String, Ty)>),
+    /// a type's name: the generic parameters in scope
+    Type(Vec<String>),
+    /// a generic parameter's bound
+    Bound,
+    /// after `X::`
+    Path(String),
+    /// a record's field, in a literal, a pattern or a component's attributes (`true`): the record, and those written
+    Field(Option<Ty>, Vec<String>, bool),
+    /// a pattern of a value of this type (`true`: one that always matches)
+    Pattern(Ty, bool),
+    /// an effect's operation, after `perform` / `perform X::` or in a handler
+    Operation(Option<String>),
+    /// a component's name, after `<`
+    Component,
+}
+
+#[derive(Default)]
+pub struct Want {
+    pub place: Option<Place>,
+    /// the bounds of the generic parameters there
+    bounds: HashMap<String, String>,
+    /// in a `let`'s pattern, or a handler's
+    always: bool,
+    /// the type whose `impl` it is in: `Self`
+    pub within: Option<String>,
+}
+
+/// Every built-in method's name (`method_sig` and `std_sig` say which a type has)
+const METHODS: &[&str] = &[
+    "len", "map", "filter", "any", "all", "fold", "to_array", "push", "concat", "join", "to_upper", "trim", "contains", "split", "to_string", "floor", "round", "sqrt", "abs", "max", "min",
+    "and_then", "unwrap_or", "unwrap_or_else", "ok_or", "ok_or_else", "is_some", "is_none", "map_err", "ok", "is_ok", "is_err", "try_map", "get", "first", "last", "is_empty", "slice", "reverse",
+    "includes", "index_of", "find", "find_index", "flat_map", "sort", "sort_by", "to_lower", "starts_with", "ends_with", "replace", "repeat", "trim_start", "trim_end", "chars", "to_i32", "to_f64",
+    "ceil", "trunc", "pow", "exp", "ln", "log10", "log2", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "is_nan", "contains_key", "insert", "remove", "keys", "values", "entries",
+];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum MemberOf {
+    Field,
+    /// of an extern type
+    Extern,
+    /// of an `impl`
+    Impl,
+    Builtin,
+}
+
 pub struct Checker {
+    /// (None: no completions are asked for)
+    pub want: Option<Want>,
     /// (None: nothing is noted)
     pub notes: Option<Notes>,
     pub info: Info,
@@ -488,6 +546,7 @@ impl Checker {
             try_ban: None,
             closure_try: false,
             notes: None,
+            want: None,
         }
     }
 
@@ -499,6 +558,112 @@ impl Checker {
         {
             n.mentions.push(Mention { pos, name: name.to_string(), what: what() });
         }
+    }
+
+    /// Is `name` the place asked about, not yet known
+    fn wanted(&self, name: &str) -> bool {
+        self.want.as_ref().is_some_and(|w| w.place.is_none()) && name == MARK
+    }
+
+    fn always(&mut self, on: bool) {
+        if let Some(w) = &mut self.want {
+            w.always = on;
+        }
+    }
+
+    fn found(&mut self, place: Place) {
+        let bounds = self.bounds.clone();
+        if let Some(w) = &mut self.want {
+            (w.place, w.bounds) = (Some(place), bounds);
+        }
+    }
+
+    /// The locals in scope, the innermost first; not those a closure here cannot capture
+    fn in_scope(&self) -> Vec<(String, Ty)> {
+        let base = self.closure_bases.last().copied().unwrap_or(0);
+        let mut out: Vec<(String, Ty)> = vec![];
+        let mut seen = HashSet::new();
+        for (k, s) in self.scopes.iter().enumerate().rev() {
+            let mut names: Vec<_> = s.iter().filter(|x| seen.insert(x.0.clone())).collect();
+            names.sort_by_key(|x| x.0);
+            out.extend(names.into_iter().filter(|x| k >= base || !self.muts.contains(&(k, x.0.clone()))).map(|(n, t)| (n.clone(), t.clone())));
+        }
+        out
+    }
+
+    /// The place asked about; the checker is then ready for questions on it
+    pub fn take_place(&mut self) -> Option<(Place, Option<String>)> {
+        let w = self.want.take()?;
+        self.bounds = w.bounds;
+        Some((w.place?, w.within))
+    }
+
+    /// The generic parameters there with a numeric bound (`T::zero()`)
+    pub fn numeric_params(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.bounds.iter().filter(|b| num_bound(b.1)).map(|b| b.0.clone()).collect();
+        v.sort();
+        v
+    }
+
+    /// What can be written after a `.` on a value of the type `t`, with its type (a method's without the receiver)
+    pub fn members(&mut self, t: &Ty) -> Vec<(String, Ty, MemberOf)> {
+        let mut out = vec![];
+        match t {
+            Ty::Tuple(ts) => return ts.iter().enumerate().map(|(k, t)| (k.to_string(), t.clone(), MemberOf::Field)).collect(),
+            Ty::Named(n, targs) => {
+                if let Some(x) = self.info.ext_types.get(n) {
+                    let m: HashMap<String, Ty> = x.params.iter().cloned().zip(targs.iter().cloned()).collect();
+                    out.extend(x.props.iter().map(|p| (p.0.clone(), Self::subst_params(&p.1, &m), MemberOf::Field)));
+                    out.extend(x.methods.iter().map(|(f, a, r, _)| (f.clone(), Self::subst_params(&Ty::Fn(a.clone(), Box::new(r.clone())), &m), MemberOf::Extern)));
+                    return out;
+                }
+                if let Some(r) = self.info.records.get(n) {
+                    let m: HashMap<String, Ty> = r.params.iter().cloned().zip(targs.iter().cloned()).collect();
+                    out.extend(r.fields.iter().map(|(f, t)| (f.clone(), Self::subst_params(t, &m), MemberOf::Field)));
+                }
+                let mut own: Vec<String> = self.info.self_methods.iter().filter(|f| f.strip_prefix(n.as_str()).is_some_and(|m| m.starts_with('$'))).cloned().collect();
+                own.retain(|f| self.info.effects.get(f).is_none_or(|e| e.is_empty()));
+                own.sort();
+                for f in own {
+                    let s = &self.info.fns[&f];
+                    let (g, mut ts) = (s.generics.clone(), s.args.clone());
+                    ts.push(s.ret.clone());
+                    let mut ts = self.instantiate(&g, &ts);
+                    // (an `impl` of the type at other arguments)
+                    if !self.unify_inner(&ts[0], t) {
+                        continue;
+                    }
+                    let r = ts.pop().unwrap();
+                    out.push((f[n.len() + 1..].to_string(), self.resolve(&Ty::Fn(ts.split_off(1), Box::new(r))), MemberOf::Impl));
+                }
+            }
+            _ => {}
+        }
+        for m in METHODS {
+            if out.iter().all(|x| x.0 != *m)
+                && let Some((a, r, _)) = self.method_sig(t, m)
+            {
+                out.push((m.to_string(), Ty::Fn(a, Box::new(r)), MemberOf::Builtin));
+            }
+        }
+        out
+    }
+
+    /// The functions of the language after `X::`
+    pub fn path_builtins(&self, tn: &str) -> &'static [&'static str] {
+        match tn {
+            "i32" | "u32" | "i64" | "f32" | "f64" => &["zero", "one"],
+            _ if self.bounds.get(tn).is_some_and(|b| num_bound(b)) => &["zero", "one"],
+            _ if TYPED.iter().any(|t| t.0 == tn) => &["zeros", "from"],
+            "Map" | "Set" if self.builtin_coll(tn) => &["new", "from"],
+            _ => &[],
+        }
+    }
+
+    /// Is `name` a component: one function of at most one argument that gives `Jsx`
+    pub fn is_component(&self, name: &str) -> bool {
+        let sig = self.info.fns.get(name).or_else(|| self.info.externs.get(name).map(|e| &e.0));
+        name.starts_with(char::is_uppercase) && sig.is_some_and(|s| s.generics.is_empty() && s.args.len() <= 1 && s.ret == Ty::Jsx)
     }
 
     /// The `k`th name in the expression `id` / in what starts at `pos`
@@ -535,6 +700,12 @@ impl Checker {
     }
 
     fn note_item(&mut self, it: &Item) {
+        if let Some(w) = self.want.as_mut().filter(|w| w.place.is_none()) {
+            w.within = match it {
+                Item::Fn { name, .. } => name.split_once('$').map(|n| n.0.to_string()),
+                _ => None,
+            };
+        }
         let Some(n) = &mut self.notes else { return };
         let (pos, params, foreign) = match it {
             Item::Record { params, pos, from, .. } | Item::Enum { params, pos, from, .. } => (pos, params, from.is_some() || is_prelude(*pos)),
@@ -727,6 +898,9 @@ impl Checker {
                     let def = self.notes.as_ref().and_then(|x| x.params.get(n).copied());
                     self.note(Some(*pos), n, || if param { What::Param(def) } else { What::Type(n.clone()) });
                 }
+                if self.wanted(n) {
+                    self.found(Place::Type(params.to_vec()));
+                }
                 let args: Vec<Ty> = args.iter().map(|t| self.ty_of(t, params)).collect();
                 let arity = |c: &mut Checker, want: usize| {
                     if args.len() != want {
@@ -904,6 +1078,9 @@ impl Checker {
                     }
                     self.prelude_name(name, *pos);
                     for (_, b) in bounds {
+                        if self.wanted(b) {
+                            self.found(Place::Bound);
+                        }
                         if !BOUNDS.contains(&b.as_str()) {
                             self.err(*pos, format!("unknown bound `{b}` (the bounds are Num, Integer, Float, Eq, Ord, Hash)"));
                         }
@@ -1353,6 +1530,9 @@ impl Checker {
         match p {
             Pat::Wild => {}
             Pat::Bind(n, bpos) => {
+                if self.wanted(n) {
+                    self.found(Place::Pattern(t.clone(), self.want.as_ref().is_some_and(|w| w.always)));
+                }
                 if let Some(x) = &mut self.notes {
                     // (each alternative of an `|` binds the first one's names)
                     let def = *x.bound.entry(n.clone()).or_insert(*bpos);
@@ -1372,6 +1552,11 @@ impl Checker {
                 }
             }
             Pat::Variant(en, v, subs, vpos) => {
+                if self.wanted(v)
+                    && let Some(en) = en
+                {
+                    self.found(Place::Path(en.clone()));
+                }
                 let Some(e) = self.info.variant_of.get(v).cloned() else {
                     return self.unknown(*vpos, v, format!("unknown variant `{v}`"));
                 };
@@ -1439,6 +1624,9 @@ impl Checker {
                 self.note(Some(*rpos), n, || What::Type(n.clone()));
                 self.unify(*rpos, t, &owner);
                 for (nth, (f, p)) in fs.iter().enumerate() {
+                    if self.wanted(f) {
+                        self.found(Place::Field(Some(owner.clone()), fs.iter().map(|f| f.0.clone()).collect(), false));
+                    }
                     if fs[..nth].iter().any(|x| x.0 == *f) {
                         self.err(*rpos, format!("the field `{f}` is named twice in the pattern"));
                     }
@@ -1587,6 +1775,9 @@ impl Checker {
         match &e.kind {
             EK::Lit(l) => self.lit_ty(l, e.id),
             EK::Var(n) => {
+                if self.wanted(n) {
+                    self.found(Place::Name(self.in_scope()));
+                }
                 if let Some((idx, t)) = self.lookup_idx(n) {
                     self.check_capture(pos, idx, n);
                     self.note_use(Some(pos), n, idx, &t);
@@ -1651,6 +1842,10 @@ impl Checker {
                 self.note(Some(pos), tn, || What::Type(tn.clone()));
                 self.note(self.at(e.id, 0), c, || What::Fn(f, t.clone()));
                 t
+            }
+            EK::Path(tn, c) if self.wanted(c) => {
+                self.found(Place::Path(tn.clone()));
+                self.fresh()
             }
             EK::Path(tn, c) if c == "zero" || c == "one" => {
                 // `T::zero()` / `i64::one()` (num-traits' constants)
@@ -1753,6 +1948,9 @@ impl Checker {
             EK::Method(recv, name, args) => {
                 let rt = self.infer(recv, None);
                 let mut rt = self.resolve(&rt);
+                if self.wanted(name) {
+                    self.found(Place::Member(rt.clone()));
+                }
                 // (a float literal's other methods: f64, the default, unless something decided)
                 if let Ty::Var(v) = rt
                     && self.floatv.contains(&v)
@@ -1907,6 +2105,9 @@ impl Checker {
             EK::Field(x, f) => {
                 let t = self.infer(x, None);
                 let owner = self.resolve(&t);
+                if self.wanted(f) {
+                    self.found(Place::Member(owner.clone()));
+                }
                 match owner.clone() {
                     Ty::Named(n, targs) if self.info.records.contains_key(&n) => {
                         let r = &self.info.records[&n];
@@ -1991,6 +2192,11 @@ impl Checker {
                 t
             }
             EK::Assign(n, x) => {
+                if self.wanted(n) {
+                    let mut v = self.in_scope();
+                    v.retain(|(n, _)| self.lookup_idx(n).is_some_and(|(k, _)| self.muts.contains(&(k, n.clone()))));
+                    self.found(Place::Assigned(v));
+                }
                 let Some((idx, t)) = self.lookup_idx(n) else {
                     self.unknown(pos, n, format!("unknown name `{n}`"));
                     return Ty::Unit;
@@ -2098,6 +2304,9 @@ impl Checker {
             }
             EK::Perform(en, v, args) => {
                 let id = e.id;
+                if self.wanted(v) {
+                    self.found(Place::Operation(en.clone()));
+                }
                 let Some(e) = self.info.variant_of.get(v).cloned() else {
                     self.unknown(pos, v, format!("unknown effect operation `{v}`"));
                     return self.fresh();
@@ -2138,6 +2347,9 @@ impl Checker {
                 self.unify(body.pos, &bt, &out);
                 let mut covered: HashMap<String, Vec<String>> = HashMap::new();
                 for (nth, a) in arms.iter().enumerate() {
+                    if self.wanted(&a.variant) {
+                        self.found(Place::Operation(None));
+                    }
                     let Some(en) = self.info.variant_of.get(&a.variant).cloned() else {
                         self.unknown(a.pos, &a.variant, format!("unknown effect operation `{}`", a.variant));
                         continue;
@@ -2158,7 +2370,9 @@ impl Checker {
                         if !irrefutable(p) {
                             self.err(a.pos, "a handler's arm binds the operation's arguments (names or `_`): match on them in the arm's body");
                         }
+                        self.always(true);
                         self.check_pat(p, t, a.pos, &mut binds);
+                        self.always(false);
                     }
                     let kt = Ty::Fn(vec![ret], Box::new(out.clone()));
                     self.note_bound(self.scopes.len());
@@ -2244,7 +2458,9 @@ impl Checker {
                                 self.err(x.pos, "an `|` pattern in a `let`: use `match`");
                             }
                             let mut binds = vec![];
+                            self.always(true);
                             self.check_pat(p, &t, x.pos, &mut binds);
+                            self.always(false);
                             let k = self.scopes.len() - 1;
                             self.note_bound(k);
                             for (n, t) in binds {
@@ -2381,6 +2597,9 @@ impl Checker {
                 let rt = Ty::Named(n.clone(), targs.to_vec());
                 self.note(Some(pos), n, || What::Type(n.clone()));
                 for (nth, (f, x)) in fields.iter().enumerate() {
+                    if self.wanted(f) {
+                        self.found(Place::Field(Some(rt.clone()), fields.iter().map(|f| f.0.clone()).collect(), false));
+                    }
                     let Some(k) = names.iter().position(|m| m == f) else {
                         self.err(x.pos, format!("`{n}` has no field `{f}`"));
                         continue;
@@ -2577,6 +2796,9 @@ impl Checker {
     }
 
     fn jsx(&mut self, j: &Jsx) {
+        if self.wanted(&j.tag) {
+            self.found(Place::Component);
+        }
         let component = j.tag.chars().next().is_some_and(|c| c.is_uppercase());
         if component {
             // (a component may be imported from another module: an `extern` of its JS)
@@ -2601,6 +2823,9 @@ impl Checker {
                         }
                     };
                     for (nth, (a, x)) in j.attrs.iter().enumerate() {
+                        if self.wanted(a) {
+                            self.found(Place::Field(args.first().cloned(), j.attrs.iter().map(|a| a.0.clone()).collect(), true));
+                        }
                         if a == "key" {
                             let t = self.infer(x, None);
                             self.deferred.push((x.pos, x.id, "ord", t));

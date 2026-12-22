@@ -47,7 +47,13 @@ pub struct Parser {
     in_raw: bool,
     /// in the body of the function being read: its name and signature were read
     in_body: bool,
+    /// the text ends in the middle of a declaration, at the place an editor asks about: everything open there ends
+    /// with it (its brackets close, and an expression or a name that is missing is [`HOLE`])
+    ends_open: bool,
 }
+
+/// The name of what is not written yet. No source can have it
+pub const HOLE: &str = "";
 
 /// How deep types, patterns, JSX and expressions nest, and how tall an expression's tree is. Every pass after the parser
 /// is recursive, and a stack overflow cannot be caught: it ends the process, an editor's server included.
@@ -89,7 +95,33 @@ const PUNCTS: &[&str] = &[
 
 impl Parser {
     pub fn new(src: &str) -> Parser {
-        Parser { src: src.chars().collect(), i: 0, line: 1, col: 0, peeked: None, next_id: 0, names: Names::default(), #[cfg(test)] idents: vec![], params: vec![], self_ty: None, depth: 0, heights: vec![], too_deep: None, in_raw: false, in_body: false }
+        Parser { src: src.chars().collect(), i: 0, line: 1, col: 0, peeked: None, next_id: 0, names: Names::default(), #[cfg(test)] idents: vec![], params: vec![], self_ty: None, depth: 0, heights: vec![], too_deep: None, in_raw: false, in_body: false, ends_open: false }
+    }
+
+    /// The items of `src`, then those of `rest` (from the start of a line on). The last declaration of `src` may stop
+    /// anywhere: what it has is read as if all that is open there ended
+    pub fn file_cut(&mut self, rest: &str) -> Vec<Item> {
+        self.ends_open = true;
+        let mut items = self.file_recovering().0;
+        self.ends_open = false;
+        self.peeked = None;
+        self.src.push('\n');
+        self.src.extend(rest.chars());
+        items.extend(self.file_recovering().0);
+        items
+    }
+
+    /// Everything open ends here (see `ends_open`)
+    fn ended(&mut self) -> PResult<bool> {
+        Ok(self.ends_open && self.peek()?.t == T::Eof)
+    }
+
+    /// Where the first declaration that starts on a line after `from` does (an offset in characters)
+    pub fn next_item(&mut self, from: usize) -> Option<usize> {
+        (from + 1..self.src.len()).find(|&k| {
+            self.i = k;
+            self.src[k - 1] == '\n' && self.starts_item()
+        })
     }
 
     fn here(&self) -> Pos {
@@ -292,6 +324,9 @@ impl Parser {
     }
 
     fn is(&mut self, p: &str) -> PResult<bool> {
+        if matches!(p, ")" | "]" | "}" | ">") && self.ended()? {
+            return Ok(true);
+        }
         Ok(matches!(&self.peek()?.t, T::P(q) if *q == p))
     }
 
@@ -309,9 +344,11 @@ impl Parser {
     }
 
     fn expect(&mut self, p: &str) -> PResult<Pos> {
+        let ended = self.ended()?;
         let t = self.next()?;
         match &t.t {
             T::P(q) if *q == p => Ok(t.pos),
+            _ if ended => Ok(t.pos),
             o => Err((t.pos, format!("expected `{p}`, found {}", show(o)))),
         }
     }
@@ -320,6 +357,7 @@ impl Parser {
         let t = self.next()?;
         match t.t {
             T::Ident(s) => Ok((s, t.pos)),
+            T::Eof if self.ends_open => Ok((HOLE.into(), t.pos)),
             o => Err((t.pos, format!("expected a name, found {}", show(&o)))),
         }
     }
@@ -431,13 +469,13 @@ impl Parser {
         self.depth = 0;
         self.too_deep = None;
         self.self_ty = None;
+        (self.i, self.line, self.col) = (start, at.line, at.col);
         if std::mem::take(&mut self.in_raw) {
             while self.i < self.src.len() {
                 self.bump();
             }
             return;
         }
-        (self.i, self.line, self.col) = (start, at.line, at.col);
         while self.i < self.src.len() {
             if self.col == 0 && self.i > start && self.starts_item() {
                 return;
@@ -1562,6 +1600,7 @@ impl Parser {
                 }
                 self.mk(pos, EK::Var(n))
             }
+            T::Eof if self.ends_open => self.mk(pos, EK::Var(HOLE.into())),
             o => return Err((pos, format!("expected an expression, found {}", show(&o)))),
         })
     }
@@ -1572,6 +1611,9 @@ impl Parser {
         let mut holes = vec![];
         loop {
             if self.i >= self.src.len() {
+                if self.ends_open {
+                    break;
+                }
                 return Err((pos, "unterminated template string".into()));
             }
             match self.bump() {
@@ -1616,7 +1658,9 @@ impl Parser {
                     return Ok(None);
                 }
             }
-            Ok(if self.eat("=>")? { Some((ps, at)) } else { None })
+            // (cut off in a parameter's type: nothing else has one there)
+            let typed = ps.last().is_some_and(|p| p.1.is_some()) && self.ended()?;
+            Ok(if self.eat("=>")? || typed { Some((ps, at)) } else { None })
         })();
         match r {
             Ok(Some(ps)) => Ok(Some(ps)),
@@ -1704,6 +1748,9 @@ impl Parser {
                 out.push(JsxChild::Text(s));
             }
             if self.i >= self.src.len() {
+                if self.ends_open {
+                    return Ok(out);
+                }
                 return Err((self.here(), format!("unclosed <{tag}>")));
             }
             if self.at(0) == '{' {
