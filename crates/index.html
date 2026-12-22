@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>zust crate support</title>
-<meta name="description" content="The few of crates.io's most used crates that zustc does not build yet, why, and what to fix first.">
+<meta name="description" content="Which of crates.io's 1000 most used crates zustc builds, the tier that must keep building, why the rest do not, and what to fix first.">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="zust">
 <meta property="og:url" content="https://mizchi.github.io/zust/crates/">
 <meta property="og:title" content="zust crate support">
-<meta property="og:description" content="The few of crates.io's most used crates that zustc does not build yet, why, and what to fix first.">
+<meta property="og:description" content="Which of crates.io's 1000 most used crates zustc builds, the tier that must keep building, why the rest do not, and what to fix first.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
 <link rel="stylesheet" href="../style.css">
@@ -55,6 +55,7 @@
     <nav class="toc" aria-label="On this page">
       <p class="label">On this page</p>
       <a href="#tiles">Summary</a>
+      <a href="#ranks">By rank, the required tier</a>
       <a href="#failing">Crates that do not build</a>
       <a href="#importance">What to fix, by importance</a>
       <a href="#history">Over time</a>
@@ -69,14 +70,48 @@
     <p class="eyebrow">Crate support</p>
     <h1>The crates zustc does not build yet</h1>
     <p class="lede" id="lede">Loading the data…</p>
-    <p class="note">The top crates of crates.io by recent downloads, and a few more (tokio with all its features, embassy),
-      measured with their default or listed features. zago builds each probe for x86_64 Linux or the Wasm target
-      shown in the table.
+    <p class="note">The top <span id="ntop">1000</span> crates of crates.io by recent downloads, and a few more (tokio
+      with all its features, embassy), measured with their default or listed features. zago builds each probe for
+      x86_64 Linux or the Wasm target shown in the table. The top ranks are a required tier, all of which must keep
+      building; the rest are measured only.
       Measured <span id="asof">—</span>. The same tables are in
       <a href="https://github.com/mizchi/zust/blob/main/CRATES_SUPPORT.md">CRATES_SUPPORT.md</a>.</p>
   </section>
 
   <section class="tiles" id="tiles" aria-label="Summary"></section>
+
+  <section class="sec" id="ranks">
+    <h2>By rank, and the required tier</h2>
+    <p class="note">The measured crates, <span class="step">100</span> ranks at a time. Every measured crate of the
+      required tier must build: the <em>Crate support ratchet</em> check fails a pull request otherwise, and the survey
+      on main fails too (cratebench/survey/passing.txt, <code>top N</code>). The ranks after it are measured only. The
+      survey on main raises the tier by <span class="step">100</span> ranks when every measured crate of the next
+      <span class="step">100</span> builds, so the support grows a step at a time and never goes back. <em>Measured</em>:
+      the crates with a probe: not the proc macros without a consumer probe, the crates for other targets, nor the few
+      that rustc does not build on x86_64 Linux either.</p>
+    <div class="legend" id="l-rank"></div>
+    <div class="chart" id="c-rank"></div>
+    <details class="fold">
+      <summary>The same, as a table</summary>
+      <div class="tablewrap"><table class="table" id="t-rank">
+        <thead><tr><th class="l">Ranks</th><th>Measured</th><th>Build</th><th>Share</th><th>The top N together</th><th class="l">Ratchet</th><th class="l">To raise the tier here</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+      <p class="note"><em>To raise the tier here</em>: the measured crates of the top N that do not build, and the
+        packages with errors of their graphs (or the crates zago cannot plan or build).</p>
+    </details>
+    <details class="fold" id="plan-fold">
+      <summary id="plan-sum">The next tier, in the order to fix it</summary>
+      <p class="note">Its measured crates that do not build, a crate at a time: the one with the fewest packages left to
+        fix first (then the one whose packages the most of the others need). <em>Fix</em>: the packages with errors its
+        graph has that the steps before have not fixed, with their errors; <em>builds then</em>: the crates of the tier that
+        build after this step, as far as zustc shows (it stops a crate at its first item error, so another can come next).</p>
+      <div class="tablewrap"><table class="table" id="t-plan">
+        <thead><tr><th>Step</th><th class="l">Crate</th><th>Rank</th><th class="l">Fix (errors)</th><th class="l">First error</th><th class="l">Builds then</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </details>
+  </section>
 
   <section class="sec" id="failing">
     <h2>Crates that do not build</h2>
@@ -96,6 +131,18 @@
         error.</p>
       <div class="tablewrap"><table class="table" id="t-pkg">
         <thead><tr><th class="l">Package</th><th>Errors</th><th>Lines</th><th class="l">Alone</th><th>Needed by</th><th class="l">First error</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </details>
+    <details class="fold">
+      <summary>Dependencies: the packages with errors under other crates</summary>
+      <p class="note">The packages with errors that hold back other surveyed crates than their own, the most first: fixing
+        one far down a graph helps every crate above it, but only the crates with nothing else to fix build. <em>Under
+        it</em>: the packages with errors its graph always has; fix them first. <em>Holds back</em>: the surveyed crates whose
+        graph has it, other than itself. <em>Builds with what is under it</em>: the surveyed crates that build once it and the
+        packages under it check, as far as zustc shows.</p>
+      <div class="tablewrap"><table class="table" id="t-dep">
+        <thead><tr><th class="l">Package</th><th>Errors</th><th class="l">Holds back</th><th class="l">Builds with what is under it</th><th class="l">Under it</th><th class="l">First error</th></tr></thead>
         <tbody></tbody>
       </table></div>
     </details>
@@ -122,6 +169,10 @@
     <h2>Over time</h2>
     <p class="note">One point per survey on main (cratebench/survey/history.tsv). A new crate list, or new versions in
       Cargo.lock, moves the numbers too: the list's date is in crates.tsv.</p>
+    <div class="pair">
+      <figure><figcaption>Crates that build</figcaption><div class="chart" id="c-hb"></div></figure>
+      <figure><figcaption>The required tier: the top N, all of which build</figcaption><div class="chart" id="c-ht"></div></figure>
+    </div>
     <div class="pair">
       <figure><figcaption>Crates that do not build</figcaption><div class="chart" id="c-hf"></div></figure>
       <figure><figcaption>Errors zustc reports in the probes' graphs</figcaption><div class="chart" id="c-he"></div></figure>
@@ -155,6 +206,10 @@
         or a successful build. Probes with a runtime check also have to pass that check.</li>
       <li>Proc-macro probes use a native zustc worker to expand a macro and run the resulting executable.
         The survey counts crates with a probe for Linux or Wasm.</li>
+      <li>The required tier: every measured crate of the top N (cratebench/survey/passing.txt) must build, and so must
+        every profile listed there. A pull request's <em>Crate support ratchet</em> check builds them all; the tier and the
+        list never go down. The survey on main raises N a step at a time, when every measured crate of the next step
+        builds, and adds them; the ranks after N are measured only.</li>
       <li>CI runs the survey after each push to main that changes the compiler and commits the results; this page is
         rebuilt from them.</li>
     </ul>
@@ -227,17 +282,145 @@
     document.getElementById('lede').textContent =
       `${b.length} of ${S.crates.length} surveyed crates build with zustc (${pct(d3.sum(b, (c) => c.downloads), S.dl)} of their downloads). ` +
       (S.failing.length ? `${S.failing.length} do not: ${counts.map(([s, n]) => `${n} ${s === 'errors' ? 'with errors in their own code' : s === 'blocked' ? 'blocked by a dependency' : stLabel(s)}`).join(', ')}. ` +
-        `zustc reports ${fmt(S.nErr)} errors in ${S.nPk} of the ${S.nAll} packages of their graphs.` : 'Every one of them does.');
+        `zustc reports ${fmt(S.nErr)} errors in ${S.nPk} of the ${S.nAll} packages of their graphs. ` : 'Every one of them does. ') +
+      `The required tier, the top ${fmt(tiersOf(R, S).required)}, must all build; the ranks after it are measured only.`;
     const now = {commit: R.commit};
+    const T = tiersOf(R, S), req = T.required, inReq = S.crates.filter((c) => c.rank <= req);
+    const reqOk = inReq.filter((c) => c.status === 'builds').length, nx = T.rows.find((t) => t.part === 'next');
     const tiles = [
       ['Build', `${b.length} / ${S.crates.length}`, pct(b.length, S.crates.length) + ' of the crates' + since(H, 'builds', now)],
+      ['Required tier', `top ${fmt(req)}`, reqOk === inReq.length ? `all ${fmt(inReq.length)} measured build, and must`
+        : `${fmt(inReq.length - reqOk)} of ${fmt(inReq.length)} do not build`],
+      ['Next tier', nx ? `top ${fmt(nx.hi)}` : '—', nx ? `${fmt(nx.measured - nx.builds)} of ${fmt(nx.measured)} to fix`
+        : 'the whole list is required'],
       ['By downloads', pct(d3.sum(b, (c) => c.downloads), S.dl), 'of the surveyed crates’ downloads'],
       ['Do not build', fmt(S.failing.length), counts.map(([s, n]) => `${n} ${s === 'errors' ? 'own errors' : s === 'blocked' ? 'blocked' : stLabel(s)}`).join(' · ') || 'none'],
       ['Errors left', fmt(S.nErr), `in ${S.nPk} packages${since(H, 'error_count', now)}`],
-      ['Fixes to make', fmt((R.fixes || []).length), `${(R.fixes || []).filter((g) => !g.issue).length} without an issue yet`],
+      ['Fixes to make', fmt(R.fix_count ?? (R.fixes || []).length),
+        `${fmt(R.fixes_without_issue ?? (R.fixes || []).filter((g) => !g.issue).length)} without an issue yet`],
     ];
     document.getElementById('tiles').replaceChildren(...tiles.map(([l, v, s]) =>
       el('div', {className: 'tile'}, el('span', {className: 'tl'}, l), el('span', {className: 'big'}, v), el('span', {className: 'sub'}, s))));
+  }
+
+  // (the measured crates by rank, a step at a time, then extra.tsv's; required: passing.txt's `top N`, or what this survey
+  //  raises it to, which the survey on main writes)
+  function tiersOf(R, S) {
+    const rt = R.ratchet || {}, n = rt.listed || R.top || 0, step = rt.step || 100;
+    const required = Math.max(rt.top || 0, rt.next || 0);
+    const rows = [];
+    let cumM = 0, cumB = 0, next = false;
+    for (let lo = 0; lo < n; lo += step) {
+      const hi = Math.min(lo + step, n), cs = S.crates.filter((c) => c.rank > lo && c.rank <= hi);
+      const builds = cs.filter((c) => c.status === 'builds').length;
+      cumM += cs.length; cumB += builds;
+      let part = 'measured';
+      if (hi <= required) part = 'required'; else if (!next) { part = 'next'; next = true; }
+      rows.push({label: `${lo + 1}–${hi}`, lo: lo + 1, hi, cs, measured: cs.length, builds, part, cumM, cumB});
+    }
+    const ex = S.crates.filter((c) => c.rank > n);
+    if (ex.length) {
+      const builds = ex.filter((c) => c.status === 'builds').length;
+      rows.push({label: 'extra.tsv', lo: n + 1, hi: null, cs: ex, measured: ex.length, builds, part: 'extra'});
+    }
+    return {rows, required, step, n, raised: (rt.next || 0) > (rt.top || 0) ? rt.top : null};
+  }
+
+  const partLabel = (t) => ({required: 'required', next: `next: ${t.measured - t.builds} of ${t.measured} to fix`,
+    measured: 'measured only', extra: 'required once they build'}[t.part]);
+
+  // (a horizontal bar's last segment: square at the baseline side, its data end rounded)
+  const endBar = (x, y, w, h, r) => {
+    r = Math.min(r, w, h / 2);
+    return `M${x},${y}h${w - r}a${r},${r} 0 0 1 ${r},${r}v${h - 2 * r}a${r},${r} 0 0 1 ${-r},${r}h${r - w}z`;
+  };
+
+  // (a list of crate names, its first n and how many more)
+  const names = (xs, n) => (xs.length ? `${xs.length}: ${xs.slice(0, n).join(', ')}${xs.length > n ? ', …' : ''}` : '0');
+
+  function renderPlan(R) {
+    const P = R.next_tier || {}, steps = R.next_tier_steps || [];
+    const fold = document.getElementById('plan-fold');
+    fold.hidden = !steps.length;
+    if (!steps.length) return;
+    const total = d3.sum(steps, (st) => st.builds.length);
+    document.getElementById('plan-sum').textContent = `The next tier, the top ${fmt(P.hi)}: ${total} crates to make ` +
+      `build, ${d3.sum(steps, (st) => st.fix.length)} packages to fix, in the order to fix them`;
+    let n = 0;
+    document.querySelector('#t-plan tbody').replaceChildren(...steps.map((st, k) => {
+      n += st.builds.length;
+      const more = st.builds.filter((b) => b !== st.crate);
+      const fix = st.fix.map((f) => f.package + (f.errors ? ` (${f.errors})` : '')).join(', ');
+      return el('tr', {},
+        el('td', {}, k + 1), el('td', {className: 'l mono'}, st.crate), el('td', {}, st.rank),
+        el('td', {className: 'short mono', title: fix}, clip(fix, 90)),
+        el('td', {className: 'err', title: st.fix[0].first}, clip(st.fix[0].first, 140)),
+        el('td', {className: 'l'}, `${n} / ${total}${more.length ? ` (and ${more.join(', ')})` : ''}`));
+    }));
+  }
+
+  function renderRanks(R, S) {
+    const T = tiersOf(R, S);
+    const raise = Object.fromEntries((R.to_raise || []).map((t) => [t.top, t]));
+    document.querySelectorAll('.step').forEach((e) => { e.textContent = T.step; });
+    document.getElementById('ntop').textContent = fmt(T.n);
+    const order = STATUS.filter(([s]) => S.by(s).length);
+    document.getElementById('l-rank').replaceChildren(...order.map(([s, label, color]) =>
+      el('span', {}, el('i', {style: `background:var(${color})`}), label)));
+    document.querySelector('#t-rank tbody').replaceChildren(...T.rows.map((t) => el('tr', {},
+      el('td', {className: 'l mono'}, t.label), el('td', {}, fmt(t.measured)), el('td', {}, fmt(t.builds)),
+      el('td', {}, pct(t.builds, t.measured)),
+      el('td', {}, t.hi ? `top ${fmt(t.hi)}: ${fmt(t.cumB)} / ${fmt(t.cumM)} (${pct(t.cumB, t.cumM)})` : ''),
+      el('td', {className: 'l'}, partLabel(t)),
+      el('td', {className: 'l'}, raise[t.hi] ? `${fmt(raise[t.hi].crates)} crates, ${fmt(raise[t.hi].packages)} packages` : ''))));
+    renderPlan(R);
+    const host = document.getElementById('c-rank');
+    host.replaceChildren();
+    if (!T.rows.length) { host.append(el('p', {className: 'note'}, 'No ranks yet.')); return; }
+    const W = host.clientWidth || 600, rowH = 30, barH = 18, left = 132, right = 56, top = 8;
+    // (the required rows, then a band for the tier's reference line, then the rest)
+    const k = T.rows.filter((t) => t.part === 'required').length, sep = k && k < T.rows.length ? 22 : 0;
+    const rowY = (i) => top + i * rowH + (i >= k ? sep : 0);
+    const H = T.rows.length * rowH + sep + top + 26;
+    const x = d3.scaleLinear().domain([0, d3.max(T.rows, (t) => t.measured) || 1]).nice().range([left, W - right]);
+    const svg = d3.select(host).append('svg').attr('width', W).attr('height', H).attr('role', 'img')
+      .attr('aria-label', `Measured crates by rank, ${T.step} at a time, by status; the required tier is the top ${T.required}`);
+    svg.append('g').attr('class', 'grid').attr('transform', `translate(0,${H - 22})`)
+      .call(d3.axisBottom(x).ticks(5).tickSize(-(H - 22 - top)).tickFormat(''));
+    svg.append('g').attr('class', 'axis').attr('transform', `translate(0,${H - 22})`).call(d3.axisBottom(x).ticks(5));
+    const surface = css('--panel');
+    T.rows.forEach((t, i) => {
+      const y = rowY(i) + (rowH - barH) / 2;
+      svg.append('text').attr('x', left - 10).attr('y', y + barH / 2).attr('text-anchor', 'end')
+        .attr('dominant-baseline', 'middle').attr('class', 'lbl').text(t.part === 'next' ? `next tier · ${t.label}` : t.label);
+      const segs = order.map(([s, label, color]) => ({s, label, color, n: t.cs.filter((c) => c.status === s).length})).filter((g) => g.n);
+      let at = 0;
+      segs.forEach((g, j) => {
+        const x0 = x(at), x1 = x(at + g.n), last = j === segs.length - 1;
+        const w = Math.max(1, x1 - x0 - (last ? 0 : 2));
+        const mark = last ? svg.append('path').attr('d', endBar(x0, y, w, barH, 4))
+          : svg.append('rect').attr('x', x0).attr('y', y).attr('width', w).attr('height', barH);
+        mark.attr('fill', css(g.color))
+          .on('mousemove', (ev) => tip.show(host, ev, [el('div', {className: 'strong'}, `Ranks ${t.label}: ${g.label}`),
+            el('div', {}, `${g.n} of the ${t.measured} measured crates`),
+            el('div', {className: 'mute'}, clip(t.cs.filter((c) => c.status === g.s).sort((a, b) => a.rank - b.rank)
+              .slice(0, 8).map((c) => c.id).join(', ') + (g.n > 8 ? ', …' : ''), 200))]))
+          .on('mouseleave', tip.hide);
+        at += g.n;
+      });
+      svg.append('text').attr('x', x(t.measured) + 6).attr('y', y + barH / 2).attr('dominant-baseline', 'middle')
+        .text(pct(t.builds, t.measured));
+    });
+    // (the required tier's end: a reference line in the band under its last row, ending in its name and number)
+    if (sep) {
+      const yr = top + k * rowH + sep / 2;
+      const label = svg.append('text').attr('x', W - 8).attr('y', yr).attr('text-anchor', 'end')
+        .attr('dominant-baseline', 'middle').attr('class', 'lbl').style('font-weight', 500)
+        .text(`required tier: top ${fmt(T.required)}${T.raised ? ` (raised from ${fmt(T.raised)})` : ''}`);
+      const lw = label.node().getComputedTextLength();
+      svg.append('line').attr('x1', 8).attr('x2', Math.max(8, W - 16 - lw)).attr('y1', yr).attr('y2', yr)
+        .attr('stroke', css('--muted')).attr('stroke-width', 1.5).attr('stroke-dasharray', '6 4');
+    }
   }
 
   function renderFailing(R, S) {
@@ -263,6 +446,12 @@
       el('td', {className: 'l mono'}, r.package), el('td', {}, fmt(r.errors)), el('td', {}, fmt(r.lines)),
       el('td', {className: 'short'}, r.alone.length ? `${r.alone.length}: ${r.alone.slice(0, 6).join(', ')}${r.alone.length > 6 ? ', …' : ''}` : '—'),
       el('td', {}, fmt(r.needed_by)), el('td', {className: 'err', title: r.first}, clip(r.first, 160)))));
+    document.querySelector('#t-dep tbody').replaceChildren(...(R.dependencies || []).slice(0, 40).map((r) => el('tr', {},
+      el('td', {className: 'l mono'}, r.package), el('td', {}, fmt(r.errors)),
+      el('td', {className: 'short', title: r.holds_back.join(', ')}, names(r.holds_back, 3)),
+      el('td', {className: 'short', title: r.builds_with_under.join(', ')}, names(r.builds_with_under, 3)),
+      el('td', {className: 'short mono', title: r.under.join(', ')}, r.under.length ? clip(r.under.map((q) => q.split(' ')[0]).join(', '), 80) : '—'),
+      el('td', {className: 'err', title: r.first}, clip(r.first, 140)))));
   }
 
   function lineChart(host, rows, key, color) {
@@ -285,6 +474,9 @@
   }
 
   function renderHistory(H) {
+    lineChart(document.getElementById('c-hb'), H, 'builds', '--good');
+    // (the rows from before the tier was kept have no value: they are left out)
+    lineChart(document.getElementById('c-ht'), H.filter((r) => Number.isFinite(r.required_top)), 'required_top', '--accent');
     lineChart(document.getElementById('c-hf'), H.map((r) => ({...r, failing: r.surveyed - r.builds})), 'failing', '--bad');
     lineChart(document.getElementById('c-he'), H, 'error_count', '--bad');
   }
@@ -365,7 +557,7 @@
   function render() {
     if (!R) return;
     const S = summarize(R);
-    renderHead(R, S, H); renderFailing(R, S); renderImportance(R); renderHistory(H); renderAll(R, S);
+    renderHead(R, S, H); renderRanks(R, S); renderFailing(R, S); renderImportance(R); renderHistory(H); renderAll(R, S);
   }
   Promise.all([
     fetch('data/results.json').then((r) => { if (!r.ok) throw new Error(`results.json: ${r.status}`); return r.json(); }),
