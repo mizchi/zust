@@ -18,11 +18,11 @@ issue is closed (`none yet (closed #N)`) needs it reopened or a new one filed.
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-22 14:18 UTC on `0043240`: 575 of 887 crates build (82.5% of their downloads); 8311 errors in 308 packages.
+Survey of 2026-12-22 19:57 UTC on `bc77b3b`: 580 of 887 crates build (83.0% of their downloads); 8302 errors in 304 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | none yet (closed [#259](https://github.com/mizchi/zust/issues/259)) | 2.5% | 16 |
+| 1 | mismatched types (to sort by cause) | none yet (closed [#259](https://github.com/mizchi/zust/issues/259)) | 2.4% | 15 |
 | 2 | methods zustc does not find (std methods the prelude lacks; lookup) | none yet (closed [#256](https://github.com/mizchi/zust/issues/256)) | 1.1% | 7 |
 | 3 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | none yet (closed [#254](https://github.com/mizchi/zust/issues/254)) | 1.1% | 11 |
 | 4 | value paths zustc cannot resolve | none yet (closed [#265](https://github.com/mizchi/zust/issues/265)) | 1.0% | 8 |
@@ -42,9 +42,9 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 | T2 | [#2088](https://github.com/mizchi/zust/issues/2088) | 0.1% | 1 | a captured value moved out of a closure without `move` by `x.try_into(… |
 | T2 | [#144](https://github.com/mizchi/zust/issues/144) | 0.0% | 1 | `impl<T: Tr> Tr for &T` |
 
-The next tier of the ratchet, the top 400: 24 crates to make build, 34 packages to fix. In order (the crates with the fewest packages left first; [CRATES_SUPPORT.md](CRATES_SUPPORT.md#by-rank) has the steps): constant_time_eq, aes, jiff, zstd, tokio-tungstenite, filetime, fancy-regex, num_cpus, dirs, dirs-sys, brotli-decompressor, combine, crypto-bigint, ff, png, dashmap, bstr, gimli, curve25519-dalek, prost-types, serde_with, tonic (+1), bindgen (+4), zip (+5).
+The next tier of the ratchet, the top 400: 19 crates to make build, 29 packages to fix. In order (the crates with the fewest packages left first; [CRATES_SUPPORT.md](CRATES_SUPPORT.md#by-rank) has the steps): constant_time_eq, aes, jiff, tokio-tungstenite, filetime, dirs, dirs-sys, brotli-decompressor, combine, crypto-bigint, ff, bstr, gimli, curve25519-dalek, prost-types, serde_with, tonic (+1), bindgen (+4), zip (+5).
 
-No issue yet, the next to file: mismatched types (to sort by cause) (2.5%, closed #259); methods zustc does not find (std methods the prelude lacks; … (1.1%, closed #256); a crate's own item zustc cannot find (resolution, cfg, a mac… (1.1%, closed #254); value paths zustc cannot resolve (1.0%, closed #265); E0277: std impls the prelude lacks, found as a bound (0.6%, closed #661).
+No issue yet, the next to file: mismatched types (to sort by cause) (2.4%, closed #259); methods zustc does not find (std methods the prelude lacks; … (1.1%, closed #256); a crate's own item zustc cannot find (resolution, cfg, a mac… (1.1%, closed #254); value paths zustc cannot resolve (1.0%, closed #265); E0277: std impls the prelude lacks, found as a bound (0.6%, closed #661).
 
 <!-- /crate-priorities -->
 
