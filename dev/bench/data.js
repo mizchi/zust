@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797933896687,
+  "lastUpdate": 1797933907666,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -579633,6 +579633,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/382aba50dbbdf446a834bb8e0c3ca46dd5953135"
         },
         "date": 1797928603500,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 93.76,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2253,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 95.64,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1734,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 95.56,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 129,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 96.7,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7142,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "faf17d420b763963c356ad05fe556db24816f641",
+          "message": "Borrowck: end a for loop's iterated loan at break, copy references out under & patterns (#2389)\n\nTwo borrowck false positives from the crate survey (#2315):\n\n- bidi.rs: `for (i, e) in v.iter().enumerate() { .. v.truncate(i); break; }`\n  was rejected because the hidden temp holding the iterated loan was read\n  at the loop's exit. It is now read at the loop's head, each time the\n  loop asks for an item, so a `break` (or `continue 'outer`) after a\n  mutation leaves the loan behind, as in rustc.\n- fancy.rs: a binding under a `&` pattern (`Some(&r) = refs.first()`)\n  copies the reference out of the referent instead of keeping the outer\n  loan alive, so the container can be mutated afterwards.\n\nThe soundness cases (a mutation while the element is still used, or\nbefore the loop asks again) still error.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-22T09:45:53Z",
+          "tree_id": "fdc95d5fa86a956f438f42453bb673a234a84366",
+          "url": "https://github.com/mizchi/zust/commit/faf17d420b763963c356ad05fe556db24816f641"
+        },
+        "date": 1797933906057,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
