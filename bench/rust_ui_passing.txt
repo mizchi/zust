@@ -3069,6 +3069,8 @@ compile-fail	dropck/drop-with-active-borrows-2.rs
 compile-fail	dropck/dropck-after-failed-type-lowering.rs
 run-pass	dropck/dropck-boxed-self-referencial-fnmut.rs
 run-pass	dropck/dropck-empty-array.rs
+compile-fail	dropck/dropck-only-error-async.rs
+compile-fail	dropck/dropck-only-error.rs
 run-pass	dropck/dropck-resolves-associated-type-in-field.rs
 run-pass	dropck/dropck-type-in-dyn-fn-param.rs
 compile-fail	dropck/dropck-union.rs

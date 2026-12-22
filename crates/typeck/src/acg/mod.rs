@@ -596,6 +596,28 @@ fn abi_rets(s: &FnSig, ret_fat: bool, wasm_scalar: Option<Type>) -> Vec<AbiParam
 // ---------------------------------------------------------------------------
 
 /// 関数 1 個 (自前の構文木)
+/// Where a parameter's pattern starts, from where its type does, as a parameter is written (`name: Type`, `mut name:
+/// Type`, `_: Type`): only of a type that is a path (its position is where it starts). None for another pattern
+fn pattern_before_type(p: &Pat, w: Option<&crate::parse::Ty>, at: Sp) -> Option<Sp> {
+    if !matches!(w, Some(crate::parse::Ty::Path(None, _))) {
+        return None;
+    }
+    let width = match p {
+        Pat::Ident(false, m, name, None) => name.len() as u32 + if *m { 4 } else { 0 },
+        Pat::Wild => 1,
+        _ => return None,
+    };
+    Some(Sp { line: at.line, col: at.col.checked_sub(width + 2)? })
+}
+
+/// The message of Program::dropck_unnormalized's projection: its self type does not implement its trait, "in" the
+/// type whose size depends on it (kept from a placeholder instance: solved)
+fn dropck_projection_msg(prog: &Program, base: Ty, tr: &str, within: Option<Ty>) -> String {
+    let show = |t: Ty| crate::traits::display_ty(prog, t).replace('#', "");
+    let within = within.map(|t| format!(" in `{}`", show(t))).unwrap_or_default();
+    format!("the trait bound `{}: {tr}` is not satisfied{within} {}", show(base), crate::traits::SOLVED_NO)
+}
+
 #[derive(Clone, Debug)]
 pub struct ItemFn {
     pub attrs: Vec<String>,
@@ -4462,6 +4484,28 @@ impl Cx<'_> {
         Ok(())
     }
 
+    /// E0277 of a projection that the drop of the fn's result or of a parameter reaches and that does not normalize
+    /// (Program::dropck_unnormalized), the result first, as rustc's return place: at the result's type; at a
+    /// parameter's pattern, as rustc's, where its size does not depend on the projection (else at its type, where rustc
+    /// asks the size)
+    #[inline(never)]
+    fn sig_dropck_projection(&self, f: &ItemFn, sig: &FnSig) -> R<()> {
+        let recv = f.sig.recv.is_some() as usize;
+        let written = |k: usize| if sig.params.len() == f.sig.params.len() + recv { k.checked_sub(recv).and_then(|k| f.sig.params.get(k)) } else { None };
+        let ret = f.sig.ret.as_ref().map(|r| (sig.ret, None, Some(r)));
+        for (t, p, w) in ret.into_iter().chain(sig.params.iter().enumerate().map(|(k, &t)| (t, written(k).map(|p| &p.0), written(k).map(|p| &p.1)))) {
+            if let Some((base, tr, sized)) = self.prog.dropck_unnormalized(t) {
+                let ty_at = w.and_then(crate::wf::pos_of);
+                let at = match (p, ty_at) {
+                    (Some(p), Some(at)) if !sized => pattern_before_type(p, w, at).unwrap_or(at),
+                    _ => ty_at.unwrap_or(f.declaration),
+                };
+                return Err(self.at(at, dropck_projection_msg(self.prog, base, &tr, sized.then_some(t))));
+            }
+        }
+        Ok(())
+    }
+
     /// E0320 of a `let`: at its pattern, or at its value where it binds none (`let _ = ..`, a temporary's)
     #[inline(never)]
     fn let_dropck(&mut self, st: &Stmt) -> R<()> {
@@ -4474,6 +4518,23 @@ impl Cx<'_> {
                 _ => *let_at,
             };
             return Err(self.at(at, format!("overflow while adding drop-check rules for `{}` (E0320)", self.prog.tn(t))));
+        }
+        // (E0277 of a projection its drop reaches that does not normalize, Program::dropck_unnormalized: at its
+        // pattern, as rustc's)
+        if let Stmt::Let(pat, ann_ty, init, _, let_at) = st
+            && self.check_unsized_assoc_locals
+            && self.env_rigid
+            && self.inline_depth == 0
+            && let Some(t) = self.lets.get(&crate::ast_infer::stmt_key(st)).copied().or_else(|| ann_ty.as_ref().and_then(|a| self.parse_ty(a).ok()))
+            && let Some((base, tr, sized)) = self.prog.dropck_unnormalized(t)
+        {
+            // (the pattern: after `let `, as at_pat_at's)
+            let at = match (pat, init) {
+                (Pat::Wild, Some(i)) => expr_start(i),
+                _ if let_at.line != 0 => Sp { line: let_at.line, col: let_at.col + 4 },
+                _ => *let_at,
+            };
+            return Err(self.at(at, dropck_projection_msg(self.prog, base, &tr, sized.then_some(t))));
         }
         Ok(())
     }
@@ -4517,6 +4578,12 @@ impl Cx<'_> {
         // (a result or parameter whose drop-check rules never end (E0320): the result first, as rustc's return place)
         if self.user_code && self.inline_depth == 0 && !self.prog.nonregular_drop.is_empty() {
             self.sig_dropck(f, sig)?;
+        }
+        // (a projection the drop of the result or a parameter reaches that does not normalize, E0277: only in an
+        // instance of placeholders whose bounds are all the fn's where clauses say of them (env_rigid): not where
+        // one bounds a projection, `where <U::B as Backend>::User: AuthUser`, which may give the trait to U)
+        if self.check_unsized_assoc_locals && self.env_rigid && self.inline_depth == 0 {
+            self.sig_dropck_projection(f, sig)?;
         }
         let entry = self.b.create_block();
         self.b.switch_to_block(entry);
@@ -5694,7 +5761,7 @@ impl Cx<'_> {
         let mut tail_srcs: Vec<borrowck::Src> = vec![];
         let dead0 = self.dead_stmt;
         // (a program with a type whose drop-check rules never end: each `let` is checked (E0320))
-        let dropck = self.user_code && !self.prog.nonregular_drop.is_empty();
+        let dropck = self.user_code && (!self.prog.nonregular_drop.is_empty() || self.check_unsized_assoc_locals && self.env_rigid);
         for k in 0..n {
             self.dead_stmt = dead0 || diverged;
             let (i, st) = if split.is_empty() { (k, &blk.stmts[k]) } else { split[k] };
