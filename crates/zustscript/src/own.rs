@@ -606,8 +606,14 @@ impl Lv<'_> {
                     acc.extend(l);
                 }
                 self.closure -= 1;
-                *live = acc;
+                // (an arm that does not resume leaves the body at any operation: what is read after the handle, or in
+                // an arm, may be read next, though the body would assign it first. It is live all through the body and before it)
+                let n = self.frozen.len();
+                self.frozen.extend(acc.iter().copied());
+                *live = acc.clone();
                 self.expr(body, live);
+                self.frozen.truncate(n);
+                live.extend(acc);
             }
             EK::Method(r, _, args) => self.operands(&std::iter::once(&**r).chain(args).collect::<Vec<_>>(), live),
             EK::Bin(op, a, b) if *op == "&&" || *op == "||" => {
@@ -727,7 +733,7 @@ type Place = (usize, Option<String>);
 ///
 /// The change itself is made where the old value is dead: at the local's last use, or as the value the local is given
 /// next (`a = a.push(a[0])`, the result of the fold's function), when nothing evaluated after it, and no operand
-/// waiting beside it, reads the place.
+/// waiting beside it, reads the place, and nothing evaluated after it can leave before the value is given.
 ///
 /// A mutable local cannot be captured by a closure. An accumulator can, and a closure that outlives the change would
 /// see it, so one that is captured does not qualify (nor does a field used in a handler's arm).
@@ -741,13 +747,15 @@ pub fn inplace_changes(params: &[String], body: &Expr, info: &Info, only_read: &
         r.bind((PARAM, p.clone()));
     }
     r.expr(body);
-    let mut c = InPlace { live: liveness(params, body, &|_| false), r, info, values: HashMap::new(), accs: HashSet::new(), ok: HashSet::new(), carried: HashSet::new(), out: HashSet::new(), set: HashSet::new(), lets: vec![] };
+    let mut c = InPlace { live: liveness(params, body, &|_| false), r, info, values: HashMap::new(), accs: HashSet::new(), ok: HashSet::new(), carried: HashSet::new(), out: HashSet::new(), set: HashSet::new(), lets: vec![], handles: false, in_arms: HashSet::new() };
+    c.arms(body);
     c.values_of(body, &[]);
     c.places();
     c.uses(body, true, 0);
-    let copies = c.copies(body, only_read);
+    let mut copies = c.copies(body, only_read);
     c.last_uses(body);
     c.next_values();
+    c.changed_as_is(body, &mut copies);
     Places { inplace: c.out, copies }
 }
 
@@ -775,6 +783,22 @@ struct InPlace<'e> {
     set: HashSet<usize>,
     /// the immutable locals and their values
     lets: Vec<(usize, &'e Expr)>,
+    /// the function has a handler
+    handles: bool,
+    /// the locals the arms of one assign
+    in_arms: HashSet<usize>,
+}
+
+/// Can evaluating `e` itself run a handler's arm (or, in an arm, go on with the handled body): an operation, or a call
+/// of a function
+fn runs(e: &Expr, info: &Info) -> bool {
+    use crate::check::Callee;
+    match &e.kind {
+        EK::Perform(..) => true,
+        EK::Call(f, _) => !matches!(info.callee.get(&f.id), Some(Callee::Variant(_) | Callee::Range | Callee::TypedCtor(..) | Callee::Coll(..) | Callee::Json(_))),
+        EK::Method(..) => !info.builtin.contains_key(&e.id),
+        _ => false,
+    }
 }
 
 /// The expressions that give `e` its value (the ends of its branches)
@@ -901,12 +925,10 @@ impl<'e> InPlace<'e> {
             return HashSet::new();
         }
         use crate::check::Callee;
-        let (mut handles, mut in_arms) = (false, HashSet::new());
-        self.arms(body, &mut handles, &mut in_arms);
         // (an arm may change one in the middle of an expression: its other changes are not made in place)
         self.ok.retain(|p| !self.set.contains(&p.0));
-        self.ok.extend(self.set.iter().filter(|b| !in_arms.contains(b)).map(|b| (*b, None)));
-        let mut f = Flow { r: &self.r, info: self.info, set: &self.set, handles, only_read, uses: vec![] };
+        self.ok.extend(self.set.iter().filter(|b| !self.in_arms.contains(b)).map(|b| (*b, None)));
+        let mut f = Flow { r: &self.r, info: self.info, set: &self.set, handles: self.handles, only_read, uses: vec![] };
         f.walk(body, true, &HashSet::new(), false);
         let last = |id: Id| self.live.last.contains(&id);
         let mut out: HashSet<Id> = f.uses.iter().filter(|u| self.set.contains(&u.b) && !last(u.id) && (u.keeps || u.held)).map(|u| u.id).collect();
@@ -944,13 +966,21 @@ impl<'e> InPlace<'e> {
         out
     }
 
-    /// Does `e` have a handler, and which locals from outside do the arms assign
-    fn arms(&self, e: &Expr, handles: &mut bool, assigns: &mut HashSet<usize>) {
+    /// Finds the handlers and the locals their arms assign
+    fn arms(&mut self, e: &Expr) {
         if let EK::Handle(_, arms) = &e.kind {
-            *handles = true;
-            arms.iter().for_each(|a| self.used(&a.body, &mut HashSet::new(), assigns));
+            self.handles = true;
+            let mut assigns = HashSet::new();
+            arms.iter().for_each(|a| self.used(&a.body, &mut HashSet::new(), &mut assigns));
+            self.in_arms.extend(assigns);
         }
-        children(e).into_iter().for_each(|c| self.arms(c, handles, assigns));
+        children(e).into_iter().for_each(|c| self.arms(c));
+    }
+
+    /// Can evaluating `e` leave the expression it is in, so that an assignment waiting for it is not made while the
+    /// function goes on: an operation whose arm does not resume, a `break` / `continue`
+    fn abandons(&self, e: &Expr) -> bool {
+        matches!(e.kind, EK::Break | EK::Continue) || (self.handles && runs(e, self.info)) || children(e).into_iter().any(|c| self.abandons(c))
     }
 
     /// What the field `f` of the record or tuple written at `x` is given: its expression, or (`None`) the base's
@@ -1140,10 +1170,11 @@ impl<'e> InPlace<'e> {
                     match &p.1 {
                         None => self.chain(x, p, &mut out),
                         Some(f) => {
-                            // (the record's other fields may be evaluated after the change: none reads the place)
+                            // (the record's other fields may be evaluated after the change: none reads the place, or leaves
+                            // before the record is assigned)
                             let Some(Some(slot)) = Self::slot(x, f) else { continue };
                             let others = children(x).into_iter().filter(|c| c.id != slot.id);
-                            if others.into_iter().any(|c| self.reads_place(c, p)) {
+                            if others.into_iter().any(|c| self.reads_place(c, p) || self.abandons(c)) {
                                 continue;
                             }
                             let mut vs = vec![];
@@ -1165,8 +1196,20 @@ impl<'e> InPlace<'e> {
         children(e).into_iter().any(|c| self.reads_place(c, p))
     }
 
+    /// The receiver of a change in place is the local's array itself, never a copy of it (nothing assigns the local while
+    /// the arguments run: that was asked before the change was made in place)
+    fn changed_as_is(&self, e: &Expr, copies: &mut HashSet<Id>) {
+        if let EK::Method(recv, ..) = &e.kind
+            && self.out.contains(&e.id)
+        {
+            copies.remove(&recv.id);
+        }
+        children(e).into_iter().for_each(|c| self.changed_as_is(c, copies));
+    }
+
     /// Adds `place.push(x)` and the changes chained on it, `place.push(x).push(y)`, when `x` is one: all of them or none
-    /// (a later argument that reads the place, `a.push(1).push(a.len())`, would see the first change)
+    /// (a later argument that reads the place, `a.push(1).push(a.len())`, would see the first change; one that leaves,
+    /// `a.push(1).push(perform Stop)`, would keep it without the assignment)
     fn chain(&self, x: &Expr, p: &Place, out: &mut Vec<Id>) {
         let (mut x, mut ids) = (x, vec![]);
         while let EK::Method(recv, _, args) = &x.kind
@@ -1180,7 +1223,7 @@ impl<'e> InPlace<'e> {
                 }
                 return;
             }
-            if args.iter().any(|a| self.mentions(a, p.0)) {
+            if args.iter().any(|a| self.mentions(a, p.0) || self.abandons(a)) {
                 return;
             }
             x = recv;
@@ -1227,8 +1270,7 @@ impl Flow<'_> {
         for e in es {
             match &e.kind {
                 EK::Assign(..) => out.extend(self.r.uses.get(&e.id).filter(|b| self.set.contains(b))),
-                EK::Perform(..) | EK::Call(..) if self.handles => out.extend(self.set),
-                EK::Method(..) if self.handles && !self.info.builtin.contains_key(&e.id) => out.extend(self.set),
+                _ if self.handles && runs(e, self.info) => out.extend(self.set),
                 _ => {}
             }
             self.assigns(&children(e), out);

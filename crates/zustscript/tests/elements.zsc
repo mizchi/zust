@@ -189,3 +189,37 @@ export fn arms() -> Array<i32> {
   };
   r.concat(a)
 }
+// an arm that does not resume leaves the body before it assigns the local again
+enum Halt { Stop -> i32 }
+fn stop() -> i32 { perform Stop }
+export fn left() -> (Array<i32>, Array<Array<i32>>) {
+  let mut a = [5];
+  let mut seen: Array<Array<i32>> = [];
+  handle { seen = seen.push(a); let n = perform Stop; a = [n]; () } { Stop, k => () };
+  a[0] = 9;
+  (a, seen)
+}
+export fn left_loop() -> (Array<i32>, Array<Array<i32>>) {
+  let mut a = [5];
+  let mut seen: Array<Array<i32>> = [];
+  for i in range(0, 3) {
+    handle { seen = seen.push(a); let n = stop(); a = [n]; () } { Stop, k => () };
+    a[0] += 1;
+  };
+  (a, seen)
+}
+// the value pushed comes from the handler: the push is still onto the local's own array
+enum Next { Next -> i32 }
+export fn asked(xs: Array<i32>) -> Array<i32> {
+  let mut a = xs;
+  handle { a = a.push(perform Next); a[0] = 7; () } { Next, k => k(5) };
+  handle { a = a.push(perform Next); () } { Next, k => { k(6) } };
+  a
+}
+// the arm changes the array the local had before the body assigns it
+export fn before() -> Array<Array<i32>> {
+  let mut a = [1, 2];
+  let b = a;
+  handle { let n = perform Next; a = [n]; () } { Next, k => { a[1] = 4; k(0) } };
+  [a, b]
+}

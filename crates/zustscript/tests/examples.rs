@@ -398,7 +398,7 @@ fn elements_assigned_in_js() {
     let out = node(
         &d,
         "const m = await import('./elements.js'); const xs = [1, 2, 3], f = new Float64Array([1, 2]); const t = (g) => { try { return g(); } catch (e) { return e.message; } }; \
-         for (const r of [m.param(xs), m.kept(xs), xs, m.alias(), m.swap(3), m.shared(), m.renamed(), m.while_iterated(), m.operands(), m.calls(6), m.bound(true), m.bound(false), m.grown(), m.order(), m.rows(3), m.sieve(100), [...m.typed(f), ...f], m.counts([0, 1, 1, 2]), m.past(1), t(() => m.past(2)), t(() => m.past(-1)), m.arms()]) console.log(JSON.stringify(r));",
+         for (const r of [m.param(xs), m.kept(xs), xs, m.alias(), m.swap(3), m.shared(), m.renamed(), m.while_iterated(), m.operands(), m.calls(6), m.bound(true), m.bound(false), m.grown(), m.order(), m.rows(3), m.sieve(100), [...m.typed(f), ...f], m.counts([0, 1, 1, 2]), m.past(1), t(() => m.past(2)), t(() => m.past(-1)), m.arms(), m.left(), m.left_loop(), m.asked(xs), m.before()]) console.log(JSON.stringify(r));",
     );
     let want = "[9,2,3]
 [[2,4,6],[[2,2,3],[2,4,3],[2,4,6]]]
@@ -422,6 +422,10 @@ fn elements_assigned_in_js() {
 \"index out of bounds: the len is 2 but the index is 2\"
 \"index out of bounds: the len is 2 but the index is -1\"
 [1,2,2,223,59,5,2]
+[[9],[[5]]]
+[[8],[[5],[6],[7]]]
+[7,2,3,5,6]
+[[0],[1,2]]
 ";
     assert_eq!(out, want);
     // no copy where the array is the local's own: a new one, two that change places, one given to functions that only
@@ -718,9 +722,10 @@ fn js_push_in_place() {
         &d,
         "const m = await import('./js_inplace.js'); const p = { items: [1, 2], other: [], n: 0 }, xs = [1, 2, -3, 4]; \
          console.log(JSON.stringify([m.arg_reads(), m.fold_acc(xs), m.chain_reads(), m.fold_from(xs), m.fold_captured(), m.fold_kept(), m.field_push()])); \
-         console.log(JSON.stringify([m.field_kept(), m.field_siblings(), m.field_param(p), p.items, m.tuple_acc(xs), m.held(), m.counts(['a', 'b', 'a']), m.arm_assigns(), xs]))",
+         console.log(JSON.stringify([m.field_kept(), m.field_siblings(), m.field_param(p), p.items, m.tuple_acc(xs), m.held(), m.counts(['a', 'b', 'a']), m.arm_assigns(), xs])); \
+         console.log(JSON.stringify([m.left_chain(), m.left_field(), m.left_last()]))",
     );
-    assert_eq!(out, "[[1,2,4,7,14],[1,10,2,20,4,40],[5,1,1],84,[0,1,2],[1,2,3],2474]\n[[1,2,3],[1,4,2],32,[1,2],2222,22,[2,1,2,1,2,3],[1,5],[1,2,-3,4]]\n");
+    assert_eq!(out, "[[1,2,4,7,14],[1,10,2,20,4,40],[5,1,1],84,[0,1,2],[1,2,3],2474]\n[[1,2,3],[1,4,2],32,[1,2],2222,22,[2,1,2,1,2,3],[1,5],[1,2,-3,4]]\n[[5],{\"items\":[5],\"n\":0},[5]]\n");
     for inplace in [
         "row = (row.push(",
         "x < 0 ? acc : ($append((acc.push(x), acc), [Math.imul(x, 10)]))",
