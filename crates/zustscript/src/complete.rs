@@ -419,10 +419,13 @@ fn Card(p: Props) -> Jsx { <p>{p.title}</p> }
         let mut s = Sources::default();
         s.open(Path::new("/nonexistent/lib.zsc"), "type D = { k: f64 }\n// The area\nexport fn area(d: D) -> f64 { d.k }\nfn own() -> i32 { 1 }\nexport fn sum<T: Num>(a: T) -> T { a }\n".into());
         s.open(Path::new("/nonexistent/m.ts"), "export interface User { name: string }\ninterface Hidden { a: string }\nexport type F = { [k: string]: Date };\n".into());
+        // (a type that uses one that cannot be read cannot be imported)
+        s.open(Path::new("/nonexistent/n.ts"), "export interface A { b: B }\nexport interface B { c: C[] }\nexport interface C { x?: string }\nexport interface L { next: L[], u: U }\nexport interface U { n: number }\nexport interface G { g: Gone }\n".into());
         let show = |src: &str| at_mark(src, &s).into_iter().filter(|c| c.group < 2).map(|c| format!("{}|{}|{}", c.label, c.detail, c.doc)).collect::<Vec<_>>();
         assert_eq!(show("import { a } from \"./lib.zsc\";\n          ^\n"), ["D|type D = { k: f64 }|", "area|fn area(D) -> f64|"]);
         assert_eq!(show("import type { D, } from \"./lib.zsc\";\n                ^\n"), [""; 0]);
         assert_eq!(show("import type {  } from \"./m.ts\";\n              ^\n"), ["User|type User = { name: String }|"]);
+        assert_eq!(show("import type {  } from \"./n.ts\";\n              ^\n").iter().map(|c| &c[..1]).collect::<String>(), "LU");
         let got = show("import { area } from \"./lib.zsc\";\nfn f(d: i32) -> f64 { ar\n                        ^\n");
         assert!(got.contains(&"area|export fn area(d: D) -> f64|// The area".to_string()), "{got:?}");
         assert_eq!(show("import { D } from \"./lib.zsc\";\nfn f(d: D) -> f64 { d.\n                      ^\n"), ["k|k: f64|"]);

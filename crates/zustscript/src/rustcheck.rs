@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 /// zustc takes about 10 ms for a small module
@@ -31,8 +31,27 @@ pub enum Outcome {
     Canceled,
 }
 
-/// `cancel`: asked while zustc runs
-pub fn run(zustc: &Path, rust: &str, cancel: &dyn Fn() -> bool) -> Outcome {
+/// `cancel`: asked while zustc runs. `meanwhile`: what the caller does in that time. It may take long, so zustc is
+/// watched, and stopped, by a thread of its own
+pub fn run(zustc: &Path, rust: &str, cancel: impl Fn() -> bool + Send + 'static, meanwhile: &dyn Fn()) -> Outcome {
+    let (tx, rx) = channel();
+    let (zustc, rust) = (zustc.to_path_buf(), rust.to_string());
+    let watch = move || {
+        let _ = tx.send(watched(&zustc, &rust, &cancel));
+    };
+    if let Err(e) = std::thread::Builder::new().name("zustc".into()).spawn(watch) {
+        return Outcome::Failed(format!("starting a thread: {e}"));
+    }
+    loop {
+        match rx.recv_timeout(Duration::from_millis(1)) {
+            Ok(o) => return o,
+            Err(RecvTimeoutError::Timeout) => meanwhile(),
+            Err(RecvTimeoutError::Disconnected) => return Outcome::Failed("an internal error".into()),
+        }
+    }
+}
+
+fn watched(zustc: &Path, rust: &str, cancel: &dyn Fn() -> bool) -> Outcome {
     let failed = |what: &str, e: io::Error| Outcome::Failed(format!("{what}: {e}"));
     let dir = match TempDir::new() {
         Ok(d) => d,
@@ -202,7 +221,11 @@ fn find_in(name: &Path, path: &std::ffi::OsStr) -> Option<PathBuf> {
         let x = true;
         m.is_file() && x
     };
-    std::env::split_paths(path).filter(|d| d.is_absolute()).map(|d| d.join(name).with_extension(std::env::consts::EXE_EXTENSION)).find(runs)
+    let mut file = name.to_string_lossy().to_string();
+    if !file.to_ascii_lowercase().ends_with(std::env::consts::EXE_SUFFIX) {
+        file.push_str(std::env::consts::EXE_SUFFIX);
+    }
+    std::env::split_paths(path).filter(|d| d.is_absolute()).map(|d| d.join(&file)).find(runs)
 }
 
 fn first_line(s: &str) -> String {
@@ -362,6 +385,9 @@ mod tests {
         std::fs::set_permissions(a.0.join("zustc"), std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(find_in(Path::new("zustc"), &path), Some(a.0.join("zustc")));
         assert_eq!(find_in(Path::new("gone"), &path), None);
+        assert_eq!(find_in(Path::new("zustc.dev"), &path), None);
+        let (c, dev) = script("zustc.dev", "");
+        assert_eq!(find_in(Path::new("zustc.dev"), &std::env::join_paths([&a.0, &c.0]).unwrap()), Some(dev));
     }
 
     #[test]
@@ -397,14 +423,14 @@ mod tests {
     #[cfg(unix)]
     fn a_zustc_that_fails_is_not_the_files_error() {
         let failed = |o: Outcome, part: &str| assert!(matches!(&o, Outcome::Failed(m) if m.contains(part)), "{o:?}");
-        failed(run(Path::new("/nonexistent/zustc"), "", &|| false), "was not found");
+        failed(run(Path::new("/nonexistent/zustc"), "", || false, &|| ()), "was not found");
         let (_d, p) = script("z", "echo 'error: unknown target' >&2; exit 1");
-        failed(run(&p, "", &|| false), "unknown target");
+        failed(run(&p, "", || false, &|| ()), "unknown target");
         let (_d, p) = script("z", "kill -9 $$");
-        failed(run(&p, "", &|| false), "zustc failed");
+        failed(run(&p, "", || false, &|| ()), "zustc failed");
         // (more than a pipe holds)
         let (_d, p) = script("z", "head -c 3000000 /dev/zero | tr '\\0' x >&2; exit 0");
-        assert_eq!(run(&p, "", &|| false), Outcome::Checked(vec![]));
+        assert_eq!(run(&p, "", || false, &|| ()), Outcome::Checked(vec![]));
     }
 
     #[test]
@@ -412,7 +438,26 @@ mod tests {
     fn a_canceled_check_ends_at_once() {
         let (_d, p) = script("z", "exec sleep 60");
         let start = Instant::now();
-        assert_eq!(run(&p, "", &|| start.elapsed() > Duration::from_millis(50)), Outcome::Canceled);
+        assert_eq!(run(&p, "", move || start.elapsed() > Duration::from_millis(50), &|| ()), Outcome::Canceled);
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    /// The caller is stuck in what it does meanwhile: zustc is stopped all the same
+    #[test]
+    #[cfg(unix)]
+    fn a_stuck_caller_does_not_keep_zustc() {
+        let (d, p) = script("z", "echo $$ > \"${0%/*}/pid.new\"; mv \"${0%/*}/pid.new\" \"${0%/*}/pid\"; exec sleep 60");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let asked = stop.clone();
+        let stuck = || {
+            let Ok(pid) = std::fs::read_to_string(d.0.join("pid")) else { return };
+            stop.store(true, Ordering::Relaxed);
+            let start = Instant::now();
+            while Command::new("kill").args(["-0", pid.trim()]).stderr(Stdio::null()).status().unwrap().success() {
+                assert!(start.elapsed() < Duration::from_secs(10), "zustc still runs");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert_eq!(run(&p, "", move || asked.load(Ordering::Relaxed), &stuck), Outcome::Canceled);
     }
 }

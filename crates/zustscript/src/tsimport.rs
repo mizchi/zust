@@ -809,9 +809,17 @@ pub fn expand(items: Vec<Item>, base: &Path, sources: &Sources) -> Expanded {
     Expanded::new(out, errs, failed)
 }
 
-/// The types a TS file declares
+/// The types a TS file declares that can be read, with all the types they use
 pub fn declared(path: &Path, sources: &Sources) -> Vec<String> {
-    TsFile::read(path, sources).map_or(vec![], |f| f.decls.into_keys().collect())
+    let Ok(f) = TsFile::read(path, sources) else { return vec![] };
+    let mut good: HashMap<&String, Vec<String>> = f.decls.keys().filter_map(|n| Some((n, f.decl(n).ok()?.1.into_iter().map(|u| u.0).collect()))).collect();
+    loop {
+        let bad: Vec<&String> = good.iter().filter(|(_, uses)| uses.iter().any(|u| !good.contains_key(u))).map(|(n, _)| *n).collect();
+        if bad.is_empty() {
+            return good.into_keys().cloned().collect();
+        }
+        bad.iter().for_each(|n| drop(good.remove(n)));
+    }
 }
 
 /// A TS file's text, and where it declares the type `name`

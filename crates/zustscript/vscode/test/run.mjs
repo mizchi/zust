@@ -2,11 +2,11 @@
 import { runTests } from "@vscode/test-electron";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const zsc = process.env.ZSC ?? join(root, "../target/release/zsc");
+const zsc = resolve(process.env.ZSC ?? join(root, "../target/release/zsc"));
 if (!existsSync(zsc)) {
   console.error(`${zsc}: not found (cargo build --release in crates/zustscript, or set ZSC)`);
   process.exit(1);

@@ -178,6 +178,8 @@ struct Names {
 struct Open {
     doc: Doc,
     version: Value,
+    /// The generation its text is from
+    since: u64,
     /// The generation in which its check did not end: not checked again until something changes
     stuck: Option<u64>,
     /// The names of the text, and the generation they were found in
@@ -426,9 +428,10 @@ impl Server {
         self.asks = asks;
         out.extend(old.into_iter().map(|a| error(a.id, -32801, "the text has changed")));
         let doc = Doc { uri: uri.to_string(), path: uri_path(uri), text: text.into() };
-        self.docs.insert(uri.to_string(), Open { doc, version, stuck: None, names: None });
         self.last = uri.to_string();
         self.changed();
+        let since = self.generation.load(Ordering::Relaxed);
+        self.docs.insert(uri.to_string(), Open { doc, version, since, stuck: None, names: None });
     }
 
     fn changed(&mut self) {
@@ -518,7 +521,7 @@ impl Server {
     /// The open files, the last changed one last: of two names of one file, that one counts
     fn open_docs(&self) -> Vec<&Open> {
         let mut docs: Vec<&Open> = self.docs.values().collect();
-        docs.sort_by_key(|o| (o.doc.uri == self.last, &o.doc.uri));
+        docs.sort_by_key(|o| o.since);
         docs
     }
 
@@ -664,11 +667,14 @@ struct Answer {
 
 /// None: the server has ended. `questions` answers those that have come
 #[allow(clippy::too_many_arguments)]
-fn run_job(job: &Job, id: u32, check: fn(&Doc, &Sources) -> Found, zustc: &Path, current: &AtomicU64, events: &Sender<Ev>, answers: &mut HashMap<String, Answer>, questions: &dyn Fn()) -> Option<()> {
+fn run_job(job: &Job, id: u32, check: fn(&Doc, &Sources) -> Found, zustc: &Path, current: &Arc<AtomicU64>, events: &Sender<Ev>, answers: &mut HashMap<String, Answer>, questions: &dyn Fn()) -> Option<()> {
     // (a change makes the rest of this job stale)
+    let generation = job.generation;
+    let now = current.clone();
+    let changed = move || now.load(Ordering::Relaxed) != generation;
     let stale = || {
         questions();
-        current.load(Ordering::Relaxed) != job.generation
+        changed()
     };
     let send = |d: &Doc, found: Option<Vec<Value>>, names: Option<Arc<Names>>| events.send(Ev::Checked { worker: id, generation: job.generation, uri: d.uri.clone(), found, names }).ok();
     // (what is known runs; without it, or its date, no answer is kept)
@@ -696,7 +702,7 @@ fn run_job(job: &Job, id: u32, check: fn(&Doc, &Sources) -> Found, zustc: &Path,
         send(d, Some(found), Some(Arc::new(Names { index, uris: uris.clone() })))?;
     }
     for (d, r, mut found) in left {
-        let outcome = rustcheck::run(zustc, &r.text, &stale);
+        let outcome = rustcheck::run(zustc, &r.text, changed.clone(), questions);
         if outcome == Outcome::Canceled {
             return Some(());
         }
@@ -769,7 +775,7 @@ fn check(d: &Doc, sources: &Sources) -> Found {
         // (an error inside the imported file, shown at the import, with a link to it)
         let name = Path::new(file).file_name().map_or(file.clone(), |f| f.to_string_lossy().to_string());
         let mut v = here(1, &(*import, format!("{name}:{}:{}: {}", e.pos.line, e.pos.col + 1, e.msg)));
-        v["relatedInformation"] = json!([{"location": {"uri": path_uri(&sources.key(Path::new(file))), "range": Lines::new(src).range(e.pos)}, "message": e.msg}]);
+        v["relatedInformation"] = json!([{"location": {"uri": path_uri(&sources.name(Path::new(file))), "range": Lines::new(src).range(e.pos)}, "message": e.msg}]);
         out.push(v);
     }
     if !a.ok() {

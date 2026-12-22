@@ -29,7 +29,7 @@ const MAX_FILE: u64 = 16 << 20;
 pub struct Sources {
     given: Vec<(PathBuf, Arc<str>)>,
     /// `given` by [`Sources::key`]: made when first read, as the disk it asks may be slow
-    open: OnceLock<HashMap<PathBuf, Arc<str>>>,
+    open: OnceLock<HashMap<PathBuf, (PathBuf, Arc<str>)>>,
 }
 
 impl Sources {
@@ -52,9 +52,20 @@ impl Sources {
         }
     }
 
+    /// The text the editor holds of a file, and the path it was opened by
+    fn opened(&self, path: &Path) -> Option<&(PathBuf, Arc<str>)> {
+        self.open.get_or_init(|| self.given.iter().map(|g| (self.key(&g.0), g.clone())).collect()).get(&self.key(path))
+    }
+
+    /// The path of the file whose text [`Sources::read`] gives: of two names of it, the one that was opened
+    #[allow(dead_code)]
+    pub fn name(&self, path: &Path) -> PathBuf {
+        self.opened(path).map_or_else(|| self.key(path), |o| o.0.clone())
+    }
+
     /// (a device or a pipe is refused: reading one may never end)
     pub fn read(&self, path: &Path) -> io::Result<String> {
-        if let Some(t) = self.open.get_or_init(|| self.given.iter().map(|(p, t)| (self.key(p), t.clone())).collect()).get(&self.key(path)) {
+        if let Some((_, t)) = self.opened(path) {
             return Ok(t.to_string());
         }
         // (before it is opened, as opening a pipe may not end; and the opened one, which may be another by then)

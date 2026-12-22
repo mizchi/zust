@@ -44,7 +44,10 @@ exports.run = async () => {
   await editor.edit((e) => e.insert(at("p.\n", 2), "x + true;"));
   await until("a type error", errors, (e) => e.length === 1 && e[0].startsWith("5: type mismatch"));
 
-  await commands.executeCommand("zustscript.restart");
+  // (two at once leave one server: each would answer a hover)
+  await Promise.all([1, 2].map(() => commands.executeCommand("zustscript.restart")));
+  const hovers = await until("hover", () => commands.executeCommand("vscode.executeHoverProvider", uri, at("norm(p)")), (h) => h.length > 0);
+  assert.equal(hovers.length, 1);
   await until("the error after a restart", errors, (e) => e.length === 1 && e[0].startsWith("5: type mismatch"));
   await commands.executeCommand("workbench.action.files.revert");
 };

@@ -3,6 +3,9 @@ const { commands, window, workspace } = require("vscode");
 const { LanguageClient } = require("vscode-languageclient/node");
 
 let client;
+// (one start or stop at a time: two at once could leave a server nobody stops)
+let last = Promise.resolve();
+const inTurn = (f) => (last = last.then(f, f));
 
 async function start() {
   const c = workspace.getConfiguration("zustscript");
@@ -26,10 +29,10 @@ async function stop() {
 }
 
 exports.activate = async (context) => {
-  context.subscriptions.push(commands.registerCommand("zustscript.restart", async () => {
+  context.subscriptions.push(commands.registerCommand("zustscript.restart", () => inTurn(async () => {
     await stop();
     await start();
-  }));
-  await start();
+  })));
+  await inTurn(start);
 };
-exports.deactivate = stop;
+exports.deactivate = () => inTurn(stop);

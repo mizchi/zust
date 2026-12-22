@@ -4,7 +4,7 @@
   "repository": {
     "code": { "patterns": [
       { "name": "comment.line.double-slash.zustscript", "match": "//.*$" },
-      { "name": "comment.block.zustscript", "begin": "/\\*", "end": "\\*/" },
+      { "include": "#block-comment" },
       { "name": "string.quoted.double.zustscript", "begin": "\"", "end": "\"", "patterns": [{ "name": "constant.character.escape.zustscript", "match": "\\\\." }] },
       { "name": "string.template.zustscript", "begin": "`", "end": "`", "patterns": [
         { "name": "constant.character.escape.zustscript", "match": "\\\\." },
@@ -20,6 +20,7 @@
       { "name": "constant.numeric.zustscript", "match": "\\b\\d[\\d_]*(\\.\\d+)?([eE][+-]?\\d+)?\\b" },
       { "name": "entity.name.function.zustscript", "match": "\\b[a-z_]\\w*(?=\\()" }
     ] },
+    "block-comment": { "name": "comment.block.zustscript", "begin": "/\\*", "end": "\\*/", "patterns": [{ "include": "#block-comment" }] },
     "braces": { "begin": "\\{", "end": "\\}", "patterns": [{ "include": "#braces" }, { "include": "#code" }] }
   }
 }

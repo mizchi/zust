@@ -293,6 +293,8 @@ fn a_file_open_under_two_names() {
         let (last, other) = if v % 2 == 0 { (&lib, &link) } else { (&link, &lib) };
         c.change(other, v, "export fn area(r: String) -> f64 { 1.0 }\n");
         c.change(last, v, &format!("{}export fn area(r: f64) -> f64 {{ r }}\n", "\n".repeat(v as usize)));
+        // (a change of another file is not one of these)
+        c.change(&main, v, src);
         c.send(json!({"id": 100 + v, "method": "textDocument/definition", "params": {"textDocument": {"uri": uri(&main)}, "position": {"line": 1, "character": 24}}}));
         let r = loop {
             let m = c.read();
@@ -301,6 +303,12 @@ fn a_file_open_under_two_names() {
             }
         };
         assert_eq!((&r[0]["uri"], &r[0]["range"]["start"]["line"]), (&json!(uri(last)), &json!(v)), "{r}");
+    }
+    // (an error in it, too, is linked by that name)
+    for (v, last) in [(20, &link), (21, &lib)] {
+        c.change(last, v, "export fn area(r: f64) -> f64 { \"x\" }\n");
+        // (the answers to the changes before come first)
+        while c.diagnostics(&main).2[0]["relatedInformation"][0]["location"]["uri"] != json!(uri(last)) {}
     }
     c.end();
 }
