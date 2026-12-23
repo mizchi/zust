@@ -9688,10 +9688,14 @@ fn a_transmute_of_fn_pointers_that_pass_differently_and_a_constant_array_s_len()
         let mut s = Session::new(Options { jobs: 1, ..Options::default() });
         s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()))
     };
-    // (a fn returning an enum, an aggregate zustc returns by address, as one returning a number in a register: a call
-    // through it would read the register as an address)
+    // The C ABI returns a fieldless repr(u32) enum in the u32 register.
     let src = "#[repr(u32)]\nenum Foo {\n    A = 0,\n    B = 23,\n}\nextern \"C\" fn foo(_x: usize) -> Foo {\n    Foo::B\n}\nfn main() {\n    let _f: extern \"C\" fn(usize) -> u32 = unsafe { std::mem::transmute(foo as extern \"C\" fn(usize) -> Foo) };\n}\n";
-    assert_eq!(first(src).map(|x| (x.0, x.2.contains("is not supported"))), Some((10, true)));
+    assert_eq!(first(src), None);
+    // Rust ABI aggregates still use a hidden result place. Also reject a
+    // pointer cast to a scalar of a different width under the C ABI.
+    for source in [src.replace("extern \"C\" ", ""), src.replace("-> u32", "-> u64")] {
+        assert_eq!(first(&source).map(|x| (x.0, x.2.contains("is not supported"))), Some((10, true)));
+    }
     let src = "fn f(x: u32) -> u32 {\n    x\n}\nfn main() {\n    let _g: fn(i32) -> i32 = unsafe { std::mem::transmute(f as fn(u32) -> u32) };\n}\n";
     assert_eq!(first(src), None);
     // (a struct literal whose type arguments nothing gives: an error, not the generic definition's fields (a double

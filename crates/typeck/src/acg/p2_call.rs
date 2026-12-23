@@ -16863,7 +16863,7 @@ impl Cx<'_> {
                     // any variant makes its eightbyte INTEGER under SysV.
                     let base = &self.prog.structs[self.prog.base_of(sid) as usize];
                     if self.prog.target != crate::target::Target::X86_64Linux
-                        || !self.prog.repr_c.contains(&base.name) && !self.prog.reprs.contains_key(&base.name)
+                        || !self.prog.repr_c.contains(&base.name)
                     {
                         return None;
                     }
@@ -17080,7 +17080,11 @@ impl Cx<'_> {
             }
             let classes = self.c_classes(pt);
             let (size, align) = self.prog.size_align(pt);
-            if sysv && align <= 8 && (size > 16 || classes.as_ref().is_some_and(|cls| {
+            // Only repr(C) payload enums use a C union. An integer tag
+            // alone does not establish that layout for the payload.
+            let c_layout = !matches!(pt, Ty::Struct(id) if self.prog.structs[id as usize].is_enum
+                && !self.prog.repr_c.contains(&self.prog.structs[self.prog.base_of(id) as usize].name));
+            if sysv && c_layout && align <= 8 && (size > 16 || classes.as_ref().is_some_and(|cls| {
                 let floats = cls.iter().filter(|t| t.is_float()).count();
                 ngrn + cls.len() - floats > gprs || nsrn + floats > fprs
             })) {
