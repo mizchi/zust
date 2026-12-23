@@ -14780,7 +14780,12 @@ fn __exr_try_hook<G>(f: *const u8, n: usize, line: u64, col: u64, msg: __PanicMe
         let invoke = unsafe { *(&dispatch_ptr as *const usize as *const fn(*const u8, usize, u64, u64, &__PanicMessage)) };
         invoke(f, n, line, col, &msg);
     }
-    __exr_try_catch(f, n, line, col, &msg, false);
+}
+
+// This fallback is installed by the first catch or when taking a hook.
+// Leave the ordinary trap path with one dispatch and no unwind imports.
+fn __exr_default_dispatch(f: *const u8, n: usize, line: u64, col: u64, msg: &__PanicMessage) {
+    __exr_try_catch(f, n, line, col, msg, false);
 }
 
 // The native catch runtime is selected only by programs that use it.
@@ -14851,7 +14856,7 @@ pub fn __core_set_hook(hook: Box<dyn Fn(&PanicHookInfo) + Send + Sync>) {
 pub fn __core_take_hook() -> Box<dyn Fn(&PanicHookInfo) + Send + Sync> {
     __exr_hook_key();
     let mut slot = __EXR_PANIC_HOOK.write().unwrap();
-    __exr_atomic_store(&raw mut __EXR_PANIC_DISPATCH, 0usize);
+    __exr_atomic_store(&raw mut __EXR_PANIC_DISPATCH, __exr_default_dispatch as usize);
     match slot.take() {
         Some(h) => h,
         None => Box::new(|info: &PanicHookInfo| __exr_default_hook(info)),
@@ -14888,6 +14893,10 @@ fn __exr_invoke_hook(f: *const u8, n: usize, line: u64, col: u64, msg: &__PanicM
             if let Some(h) = __EXR_THREAD_HOOK { h(7); }
             __exr_exit(101);
         }
+    } else {
+        // take_hook may have removed the hook after dispatch was read.
+        drop(slot);
+        __exr_default_dispatch(f, n, line, col, msg);
     }
 }
 
@@ -22852,6 +22861,8 @@ extern "C" fn __exr_init_catch() {
         }
     }
     __exr_atomic_store(&raw mut __EXR_CATCH_DISPATCH, __exr_catch_message as usize);
+    // Preserve a user hook installed before or during initialization.
+    __exr_atomic_cas(&raw mut __EXR_PANIC_DISPATCH, 0usize, __exr_default_dispatch as usize);
 }
 
 // Each entry lives in the stack frame of the owner. The compiler uses
