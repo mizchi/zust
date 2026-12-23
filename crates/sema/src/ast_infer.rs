@@ -8822,7 +8822,7 @@ impl Inf<'_> {
             && sig.is_generic() && sig.trait_of.is_none() && sig.impl_of.is_none() && sig.impl_trait.is_none()
             && !sig.is_extern
         {
-            let pointer = intern_fn(FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret });
+            let pointer = intern_fn(FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret });
             let mut variables = vec![None; sig.generics.len()];
             let receiver = self.expr(recv);
             let shaped = self.known_g(Ty::Fn(pointer), &mut variables);
