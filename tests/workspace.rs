@@ -3952,3 +3952,36 @@ fn explicit_2015_extern_uses_prior_workspace_library() {
     assert!(Command::new(target.join("app")).status().unwrap().success());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn global_allocation_is_independent_of_other_allocator_traits_on_system() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("global_and_system_allocators");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "bin app app.rs edition=2024\n").unwrap();
+    std::fs::write(dir.join("app.rs"), r#"
+use std::alloc::{Allocator, Global, Layout, System};
+use std::ptr::NonNull;
+
+struct LocalError;
+unsafe trait LocalAllocator {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, LocalError>;
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout);
+}
+unsafe impl LocalAllocator for System {
+    fn allocate(&self, _: Layout) -> Result<NonNull<[u8]>, LocalError> { Err(LocalError) }
+    unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) { panic!("wrong allocator") }
+}
+fn main() {
+    let layout = Layout::new::<u64>();
+    let block = Global.allocate(layout).unwrap();
+    unsafe { Global.deallocate(block.cast::<u8>(), layout); }
+}
+"#).unwrap();
+    let crates = zustc::session::read_workspace(&ws).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, no_cache: true, ..Default::default() });
+    let target = dir.join("target");
+    session.build_workspace(&crates, &target).unwrap();
+    let (_, err, code) = run(&target.join("app"), &dir, 0);
+    assert_eq!(code, Some(0), "{err}");
+}

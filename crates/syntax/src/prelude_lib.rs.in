@@ -1268,32 +1268,41 @@ pub unsafe trait Allocator {
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout);
 }
 
+// Both allocators use the same primitives. Method lookup on System here
+// could also see a downstream crate's own Allocator implementation.
+fn __exr_system_allocate(layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    // A zero-sized allocation still has a non-null aligned address.
+    let data = if layout.size() == 0 {
+        layout.align() as *mut u8
+    } else {
+        unsafe { __core_alloc(layout) }
+    };
+    match NonNull::new(data) {
+        Some(p) => Ok(NonNull::slice_from_raw_parts(p, layout.size())),
+        None => Err(AllocError),
+    }
+}
+unsafe fn __exr_system_deallocate(ptr: NonNull<u8>, layout: Layout) {
+    if layout.size() != 0 {
+        unsafe { __core_dealloc(ptr.as_ptr(), layout) }
+    }
+}
+
 unsafe impl Allocator for System {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        // A zero-sized allocation still has a non-null aligned address.
-        let data = if layout.size() == 0 {
-            layout.align() as *mut u8
-        } else {
-            unsafe { __core_alloc(layout) }
-        };
-        match NonNull::new(data) {
-            Some(p) => Ok(NonNull::slice_from_raw_parts(p, layout.size())),
-            None => Err(AllocError),
-        }
+        __exr_system_allocate(layout)
     }
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        if layout.size() != 0 {
-            unsafe { __core_dealloc(ptr.as_ptr(), layout) }
-        }
+        unsafe { __exr_system_deallocate(ptr, layout) }
     }
 }
 
 unsafe impl Allocator for Global {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        System.allocate(layout)
+        __exr_system_allocate(layout)
     }
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        unsafe { System.deallocate(ptr, layout) }
+        unsafe { __exr_system_deallocate(ptr, layout) }
     }
 }
 
