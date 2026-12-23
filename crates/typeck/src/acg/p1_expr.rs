@@ -247,21 +247,12 @@ impl Cx<'_> {
     /// module it is visible within (`s.x` with `mod a { pub struct S { x: u8 } }`). Known for the program's own
     /// structs by Program::field_priv; a position of no line (a rewrite's) is not read
     pub(crate) fn field_privacy(&self, sid: u32, fname: &str, at: Sp) -> R<()> {
-        if fname.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-            if let Some((kind, name)) = self.inaccessible_field_at(sid, fname, at) {
-                return Err(self.at(at, format!("field `{fname}` of {kind} `{name}` is private (E0616)")));
-            }
+        // Use the same scope as field selection and borrow checking, including
+        // a generated impl's original module. Dependency spans are encoded.
+        if self.origin.line_base >= 1 << 20 && !fname.as_bytes().first().is_some_and(u8::is_ascii_digit) {
             return Ok(());
         }
-
-        let Some(privacy) = self.prog.field_priv.as_deref() else { return Ok(()) };
-        if !self.user_code || at.line == 0 || self.origin.line_base >= 1 << 20 {
-            return Ok(());
-        }
-        let name = &self.prog.structs[self.prog.base_of(sid) as usize].name;
-        let Some((kind, fields)) = privacy.fields.get(name.as_str()) else { return Ok(()) };
-        let Some(&(_, scope)) = fields.iter().find(|(field, _)| field == fname) else { return Ok(()) };
-        if privacy.module_of(self.origin.line_base + at.line).is_some_and(|site| !privacy.within(site, scope)) {
+        if let Some((kind, name)) = self.inaccessible_field_at(sid, fname, at) {
             return Err(self.at(at, format!("field `{fname}` of {kind} `{name}` is private (E0616)")));
         }
         Ok(())
