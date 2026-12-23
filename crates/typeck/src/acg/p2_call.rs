@@ -10012,8 +10012,11 @@ impl Cx<'_> {
                 return Ok(None);
             }
             // (a deref to the unsized place, `*s` of a String, `**v` of a `&Vec<u8>` (combine's `impl StrLike for
-            // Vec<u8>`'s `(**self).from_utf8()`): borrowed as the method's self takes it, not read as a value)
-            let slice_deref = matches!(t, Ty::Slice(_)) && matches!(strip_paren(recv), Expr::Unary(op, _, _) if op == "*");
+            // Vec<u8>`'s `(**self).from_utf8()`), or a struct's unsized slice tail (crypto-bigint's `lo.limbs.ct_assign(..)`
+            // of `struct UintRef { limbs: [Limb] }`): borrowed as the method's self takes it, not read as a value)
+            let slice_deref = matches!(t, Ty::Slice(_))
+                && (matches!(strip_paren(recv), Expr::Unary(op, _, _) if op == "*")
+                    || matches!(strip_paren(recv), Expr::Field(..)) && matches!(self.peek(recv), Some(Ty::Slice(_))));
             let recv = if t == Ty::Str && self.is_string_deref(recv) || slice_deref {
                 let mutable = matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _)));
                 self.keep_expr(Expr::Ref(mutable, Box::new(recv.clone())))
