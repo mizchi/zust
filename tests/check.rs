@@ -15403,3 +15403,19 @@ fn braced_macro_calls_and_forwarded_expressions_end_statements() {
     let ds = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     assert!(ds.is_empty(), "{ds:?}");
 }
+
+#[test]
+fn static_initializers_distinguish_addresses_and_reads() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!("{src} fn main() {{}}"));
+    let valid = "struct Node { link: &'static Node } static A: Node = Node { link: &A };";
+    let ds = check(valid);
+    assert!(ds.is_empty(), "{ds:?}");
+    for (src, detail) in [
+        ("extern \"C\" { static EXTERN: u8; }\nstatic mut PTR: *const &u8 = [unsafe { &EXTERN }].as_ptr();", "dangling pointer"),
+        ("use std::cell::UnsafeCell; static N: u32 = 0;\nconst CELL: &UnsafeCell<u32> = unsafe { &*(&N as *const _ as *const UnsafeCell<u32>) };", "read-only memory"),
+        ("const fn load(x: &u32) -> u32 { unsafe { std::ptr::read(x) } }\nstatic S: u32 = load(&S);", "access itself"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(detail)), "{src} {ds:?}");
+    }
+}

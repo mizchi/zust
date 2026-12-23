@@ -893,6 +893,7 @@ compile-fail	attributes/unsafe/unsafe-safe-attribute.rs
 compile-fail	attributes/unsafe/unsafe-safe-attribute_diagnostic.rs
 compile-fail	attributes/use-doc-alias-name.rs
 check-pass	attributes/used/used-not-dead-code-lint.rs
+run-pass	attributes/used_with_archive.rs
 compile-fail	attributes/validation-on-associated-items-issue-121537.rs
 run-pass	auto-traits/auto-is-contextual.rs
 check-pass	auto-traits/auto-trait-projection-recursion.rs
@@ -2785,6 +2786,7 @@ compile-fail	consts/issue-87046.rs
 check-pass	consts/issue-88071.rs
 check-pass	consts/issue-88649.rs
 compile-fail	consts/issue-89088.rs
+run-pass	consts/issue-90762.rs
 compile-fail	consts/issue-90878-2.rs
 compile-fail	consts/issue-90878-3.rs
 compile-fail	consts/issue-90878.rs
@@ -2873,6 +2875,7 @@ run-pass	consts/static-lifetime-inference-from-const-array.rs
 run-pass	consts/static-mut-refs.rs
 check-pass	consts/static-promoted-to-mutable-static.rs
 run-pass	consts/static-raw-pointer-interning.rs
+run-pass	consts/static-raw-pointer-interning2.rs
 run-pass	consts/static-ref-to-const-array-element.rs
 compile-fail	consts/static_mut_containing_mut_ref2.rs
 compile-fail	consts/static_mut_containing_mut_ref3.rs
@@ -9385,6 +9388,7 @@ run-pass	rfcs/rfc-3348-c-string-literals/basic.rs
 compile-fail	rfcs/rfc-3348-c-string-literals/no-nuls.rs
 run-pass	rfcs/rfc-3348-c-string-literals/non-ascii.rs
 run-pass	runtime/deep_recursion.rs
+run-pass	runtime/stdout-before-main.rs
 compile-fail	rust-2018/async-ident-allowed.rs
 compile-fail	rust-2018/async-ident.rs
 compile-fail	rust-2018/dyn-keyword.rs
@@ -9744,6 +9748,7 @@ compile-fail	statics/check-immutable-mut-slices.rs
 run-pass	statics/conditional-static-declaration-16010.rs
 build-pass	statics/enum-with-static-str-variant-13214.rs
 compile-fail	statics/extern-static-in-static-ice-143174.rs
+compile-fail	statics/extern-static-promotion-rejected.rs
 run-pass	statics/inner-static.rs
 compile-fail	statics/issue-14227.rs
 build-pass	statics/issue-15261.rs
@@ -9752,8 +9757,10 @@ run-pass	statics/issue-17718-static-unsafe-interior.rs
 check-pass	statics/issue-44373-2.rs
 compile-fail	statics/issue-44373.rs
 compile-fail	statics/missing_lifetime.rs
+compile-fail	statics/mutable_memory_validation.rs
 build-pass	statics/nested-allocations-dont-inherit-codegen-attrs.rs
 check-pass	statics/nested_struct.rs
+compile-fail	statics/read_before_init.rs
 check-pass	statics/recursive_interior_mut.rs
 compile-fail	statics/static-cannot-use-local-variable.rs
 run-pass	statics/static-fn-inline-xc.rs

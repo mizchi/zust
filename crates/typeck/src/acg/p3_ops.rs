@@ -2953,6 +2953,10 @@ impl Cx<'_> {
                 }
             }
         }
+        // Before the aggregate exists, each initialized field is an
+        // independent temporary. Keep it live across later early exits.
+        let mut prefix = Vec::new();
+        let mut last_exit = None;
         for &(fi, e) in args {
             let exp = match inst {
                 Some(i) => Some(fields_of(self, i)[fi].1),
@@ -3008,8 +3012,20 @@ impl Cx<'_> {
             if inst.is_none() {
                 self.prog.match_ty(gen_fields[fi].1, vt, &mut sol);
             }
+            if vals.len() + 1 < args.len() && let Some(value) = v && self.needs_drop(vt) {
+                let last = *last_exit.get_or_insert_with(|| args.iter().rposition(|(_, e)| Self::may_leave(e)).unwrap_or(0));
+                if vals.len() < last {
+                    let index = self.temps.len();
+                    if self.own_temp(value, vt).is_some() {
+                        prefix.push(index);
+                    }
+                }
+            }
             // (a field's value of the wrong type: at the value (the field's name when shorthand), as rustc points)
             vals.push((fi, v, vt, expr_start(e)));
+        }
+        for index in prefix.into_iter().rev() {
+            self.temps.remove(index);
         }
         if inst.is_none() && alias_pattern.is_none() && sol.iter().any(Option::is_none) && !self.prog.adt_fn_bounds.is_empty() {
             self.sol_from_fn_bounds(self.prog.base_of(base), &mut sol);
@@ -4044,6 +4060,18 @@ impl Cx<'_> {
         result
     }
 
+    fn may_leave(e: &Expr) -> bool {
+        match e {
+            Expr::Break(..) | Expr::Continue(..) | Expr::Return(..) | Expr::Try(..) | Expr::Macro(..) => true,
+            Expr::Closure(..) => false,
+            _ => {
+                let mut found = false;
+                crate::ast_closure::each_child_pub(e, &mut |child| found = found || Self::may_leave(child));
+                found
+            }
+        }
+    }
+
     pub(crate) fn array_lit(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Array(elems) = e else { unreachable!() };
         let first_open = self.elems_first_open(expected, false);
@@ -4090,17 +4118,6 @@ impl Cx<'_> {
         }
         // Until the array is fully initialized, an early exit drops the
         // initialized prefix as separate temporaries in reverse order.
-        fn may_leave(e: &Expr) -> bool {
-            match e {
-                Expr::Break(..) | Expr::Continue(..) | Expr::Return(..) | Expr::Try(..) | Expr::Macro(..) => true,
-                Expr::Closure(..) => false,
-                _ => {
-                    let mut found = false;
-                    crate::ast_closure::each_child_pub(e, &mut |child| found = found || may_leave(child));
-                    found
-                }
-            }
-        }
         let mut last_exit = None;
         let mut prefix = vec![];
         let mut vals = vec![];
@@ -4129,7 +4146,7 @@ impl Cx<'_> {
             }
             soft = false;
             if k == 0 && elems.len() > 1 && self.needs_drop(t) {
-                last_exit = elems.iter().rposition(may_leave);
+                last_exit = elems.iter().rposition(Self::may_leave);
             }
             if last_exit.is_some_and(|last| k < last) && let Some(value) = v {
                 let index = self.temps.len();

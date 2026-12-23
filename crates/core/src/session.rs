@@ -29440,6 +29440,27 @@ fn escaped_const_reference(
     prog: &Program, value: &crate::parse::Expr, pointee: Ty, mutable: bool, mutable_static: bool,
     prefix: &[crate::parse::Stmt],
 ) -> Option<String> {
+    // Reinterpreting an address does not make a read-only allocation
+    // writable. A final &UnsafeCell must refer to mutable storage.
+    if let Ty::Struct(id) = pointee
+        && prog.struct_item.get(prog.base_of(id) as usize).is_some_and(|&item| item >= prog.prelude_from)
+        && crate::prelude::unrenamed(&prog.structs[prog.base_of(id) as usize].name) == "UnsafeCell"
+        && let crate::parse::Expr::Unary(op, ptr, _) = crate::acg::strip_paren(value)
+        && op == "*"
+    {
+        use crate::parse::Expr;
+        let mut src = crate::acg::strip_paren(ptr);
+        while let Expr::Cast(inner, ty) = src {
+            if !matches!(**ty, crate::parse::Ty::Ptr(..)) { return None; }
+            src = crate::acg::strip_paren(inner);
+        }
+        if let Expr::Ref(_, base) | Expr::RawRef(_, base) = src
+            && let ConstReferent::Static(def) = const_referent(prog, base)
+            && def.stat == Some(false) && !crate::program::const_contains_cell(prog, def.ty, 0, false)
+        {
+            return Some(crate::parse::err_at_expr(base, "encountered `UnsafeCell` in read-only memory (E0080)"));
+        }
+    }
     let message = match const_referent(prog, value) {
         ConstReferent::Static(def) if mutable && def.stat == Some(false) => {
             format!("cannot borrow immutable static item `{}` as mutable (E0596)", def.name)
@@ -29673,8 +29694,48 @@ fn static_initializer_error(a: &Analysis, src: &str, c: &crate::program::ConstDe
         Err(Some((expr_pos(expr), target.item == owner.item)))
     }
 
+    fn reads_pointer(expr: &Expr, param: &str) -> bool {
+        let named = |e: &Expr| matches!(crate::acg::strip_paren(e), Expr::Path(None, p)
+            if crate::acg::ident_of(p) == Some(param));
+        match crate::acg::strip_paren(expr) {
+            Expr::Call(f, args) if let Expr::Path(None, p) = crate::acg::strip_paren(f)
+                && matches!(p.segs.as_slice(), [root, module, method]
+                    if matches!(root.name.as_str(), "std" | "core") && module.name == "ptr"
+                        && matches!(method.name.as_str(), "copy" | "copy_nonoverlapping" | "read" | "read_unaligned")) =>
+                args.first().is_some_and(named),
+            Expr::Block(None, _, b) | Expr::Const(b) => {
+                for stmt in &b.stmts {
+                    match stmt {
+                        Stmt::Expr(e, _) if reads_pointer(e, param) => return true,
+                        Stmt::Let(crate::parse::Pat::Ident(_, _, n, None), _, _, _, _) if n != param => {}
+                        Stmt::Expr(Expr::Lit(..), _) => {}
+                        _ => break,
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn walk(prog: &Program, owner: &ConstDef, expr: &Expr) -> Walk {
         match expr {
+            // Copying from a field of the static currently being
+            // evaluated reads uninitialized storage. Follow direct arguments
+            // into const helpers, without treating a mere address as a read.
+            Expr::Call(callee, args) if let Expr::Path(None, function) = crate::acg::strip_paren(callee) => {
+                let name = prog.const_fn_name(function).ok_or(None)?;
+                let (params, body) = prog.const_fns.get(name).ok_or(None)?;
+                for (arg, param) in args.iter().zip(params) {
+                    let Expr::Ref(_, place) = crate::acg::strip_paren(arg) else { continue };
+                    if !matches!(const_referent(prog, place), ConstReferent::Static(def) if def.item == owner.item) { continue; }
+                    let Ok(body) = crate::parse::parse_expr(body) else { continue };
+                    if reads_pointer(&body, param) {
+                        return Err(Some((expr_pos(callee), true)));
+                    }
+                }
+                Err(None)
+            }
             Expr::Assign(place, value, _) => {
                 walk(prog, owner, value)?;
                 write(prog, owner, place, storage(prog, place))
@@ -29780,6 +29841,25 @@ fn const_value_check(prog: &Program, e: &crate::parse::Expr, ty: Ty, mode: Const
             return escaped_const_reference(prog, value, *pointee, *mutable, mutable_static, &[]);
         }
         if matches!(ty, Ty::Ptr(..)) {
+            // A reference to an extern static cannot be promoted as part
+            // of an anonymous array. The method borrows that array only
+            // until the initializer returns.
+            if let Expr::MethodCall(receiver, method, _, args, span) = e
+                && method == "as_ptr" && args.is_empty()
+                && let Expr::Array(values) = crate::acg::strip_paren(receiver)
+                && values.iter().any(|value| {
+                    let mut tail = crate::acg::strip_paren(value);
+                    while let Expr::Block(None, _, b) = tail {
+                        let [crate::parse::Stmt::Expr(x, false)] = b.stmts.as_slice() else { return false };
+                        tail = crate::acg::strip_paren(x);
+                    }
+                    matches!(tail, Expr::Ref(_, place)
+                        if matches!(const_referent(prog, place), ConstReferent::Static(def)
+                            if def.expr.starts_with(crate::parse::EXTERN_STATIC_SYM)))
+                })
+            {
+                return Some(format!("{}:{}: encountered dangling pointer to a temporary array in final value (E0080)", span.at.line, span.at.col + 1));
+            }
             // A pointer extracted from a temporary cell cannot outlive
             // its allocation. A named static cell is valid storage.
             if let Expr::MethodCall(receiver, method, _, args, span) = e
