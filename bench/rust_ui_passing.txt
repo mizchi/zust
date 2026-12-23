@@ -4773,6 +4773,7 @@ check-pass	impl-trait/impl-subtyper2.rs
 compile-fail	impl-trait/impl-trait-in-generic-param.rs
 compile-fail	impl-trait/impl-trait-in-macro.rs
 compile-fail	impl-trait/impl_trait_projections.rs
+check-pass	impl-trait/in-ctfe/array-len-size-of.rs
 check-pass	impl-trait/in-ctfe/array-len.rs
 check-pass	impl-trait/in-ctfe/enum-discr.rs
 check-pass	impl-trait/in-ctfe/fully_monomorphic_const_eval.rs

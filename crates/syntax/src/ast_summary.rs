@@ -4874,7 +4874,7 @@ fn local_ty_syn(b: &Block, n: &str, int_hint: Option<Ty>) -> Option<TySyn> {
 }
 
 /// A type from literal text (integers: suffix → context → i32)
-fn lit_ty(t: &str, int_hint: Option<Ty>) -> Option<TySyn> {
+pub fn lit_ty(t: &str, int_hint: Option<Ty>) -> Option<TySyn> {
     if t == "true" || t == "false" {
         return Some(TySyn::Prim(Ty::Bool));
     }
@@ -7788,6 +7788,7 @@ pub fn const_layout_intrinsic<'a>(body: &'a Block, source: &str) -> Option<(&'a 
     let Expr::Path(None, path) = callee.as_ref() else { return None };
     let (query, bare) = match path.segs.as_slice() {
         [query] if !path.global => (query, true),
+        [module, query] if module.name == "mem" && module.args.is_empty() && !path.global => (query, true),
         // The parser normalizes core/std paths. Require the absolute path in the source.
         [root, module, query] if matches!(root.name.as_str(), "core" | "std") && module.name == "mem"
             && root.args.is_empty() && module.args.is_empty()
@@ -7801,12 +7802,20 @@ pub fn const_layout_intrinsic<'a>(body: &'a Block, source: &str) -> Option<(&'a 
     Some((ty, query.name == "align_of", bare))
 }
 
-/// The two array parameters and the operation of a const layout helper.
-pub fn fn_pointer_array_layout<'a>(body: &'a Block, source: &str) -> Option<(&'a str, &'a str, bool)> {
-    let (PTy::Array(element, length), align, false) = const_layout_intrinsic(body, source)? else { return None };
-    let (PTy::Path(None, element), Expr::Path(None, length)) = (element.as_ref(), length.as_ref()) else { return None };
+/// The result type parameter, optional array length, operation and shadowing check.
+pub fn fn_pointer_layout<'a>(body: &'a Block, source: &str) -> Option<(&'a str, Option<&'a str>, bool, bool)> {
+    let (ty, align, bare) = const_layout_intrinsic(body, source)?;
     let name = |path: &Path| !path.global && matches!(path.segs.as_slice(), [segment] if segment.args.is_empty());
-    (name(element) && name(length)).then(|| (&*element.segs[0].name, &*length.segs[0].name, align))
+    let (element, count) = match ty {
+        PTy::Array(element, length) => {
+            let Expr::Path(None, length) = length.as_ref() else { return None };
+            if !name(length) { return None; }
+            (element.as_ref(), Some(length.segs[0].name.as_str()))
+        }
+        ty => (ty, None),
+    };
+    let PTy::Path(None, element) = element else { return None };
+    name(element).then(|| (&*element.segs[0].name, count, align, bare))
 }
 
 /// The inherent constructor called by a single-expression const forwarding function.
@@ -8000,17 +8009,26 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
         }
     }
     let mut sm = summarize(item, owner)?;
+    // Field lengths can require the layout before opaque return inference runs.
+    if owner.is_none()
+        && let ItemKind::Fn(sig, Some(body)) = &item.kind
+        && matches!(sig.ret, Some(PTy::Impl(..))) && sig.generics.params.is_empty()
+        && let [Stmt::Expr(Expr::Lit(literal, _), false)] = body.stmts.as_slice()
+    {
+        sm.const_fns.push((format!("{}#opaque-literal", sig.name), vec![], literal.clone()));
+    }
     if owner.is_none()
         && let ItemKind::Fn(sig, Some(body)) = &item.kind
         && !sig.generics.params.is_empty()
         && sig.quals.iter().any(|qualifier| qualifier == "const")
-        && let [(Pat::Wild, param)] = sig.params.as_slice()
+        && let [(pattern, param)] = sig.params.as_slice()
     {
-        if matches!(param, PTy::Fn(..)) && fn_pointer_array_layout(body, &item.init_text).is_some()
+        if matches!(pattern, Pat::Wild | Pat::Ident(false, _, _, None))
+            && matches!(param, PTy::Fn(..)) && fn_pointer_layout(body, &item.init_text).is_some()
             && fn_quals(&text).split(',').all(|qualifier| matches!(qualifier, "p" | "eRust"))
         {
             sm.const_fns.push((format!("{}#const-pointer-layout", sig.name), vec![], item.init_text.clone()));
-        } else if matches!(param, PTy::Path(None, path) if !path.global && path.segs.len() == 1)
+        } else if matches!(pattern, Pat::Wild) && matches!(param, PTy::Path(None, path) if !path.global && path.segs.len() == 1)
             && (const_layout_intrinsic(body, &item.init_text).is_some() || const_forwarded_constructor(body).is_some())
         {
             sm.const_fns.push((format!("{}#const-callable-fn", sig.name), vec![], item.init_text.clone()));

@@ -17553,3 +17553,17 @@ fn main() {
     let diagnostics = check(pointers);
     assert!(diagnostics.iter().any(|d| d.line == 2 && d.msg.contains("E0275")), "{diagnostics:?}");
 }
+
+#[test]
+fn layout_of_an_opaque_return_preserves_function_pointer_types() {
+    let source = include_str!("acg/opaque_return_layout.rs");
+    let check = |text: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(text);
+    assert!(check(source).is_empty());
+    for (from, to) in [
+        ("width(small)", "width::<u16>(small)"),
+        ("fn small()", "fn small(_: u32)"),
+        ("width::<u32>", "width::<u16>"),
+    ] {
+        assert!(!check(&source.replace(from, to)).is_empty(), "{to}");
+    }
+}
