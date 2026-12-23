@@ -23112,7 +23112,7 @@ impl Session {
             h.add(&lint);
             // A caller elsewhere in the crate can introduce the first catch
             // boundary. Recompile callees to publish their active drop flags.
-            if !check && ii < pf && a.prog.index.contains_key("__exr_cleanup_head") {
+            if !check && (ii < pf || a.prog.names[id] == crate::prelude::DROP_GLUE) && a.prog.index.contains_key("__exr_cleanup_head") {
                 h.add(&"native unwind cleanups");
             }
             hash_lexical_imports(ii, h);

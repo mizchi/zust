@@ -3034,7 +3034,7 @@ impl Cx<'_> {
             }
             if vals.len() + 1 < args.len() && let Some(value) = v && self.needs_drop(vt) {
                 let last = *last_exit.get_or_insert_with(|| args.iter().rposition(|(_, e)| Self::may_leave(e)).unwrap_or(0));
-                if vals.len() < last {
+                if self.cleanup_head.is_some() || vals.len() < last {
                     let index = self.temps.len();
                     if self.own_temp(value, vt).is_some() {
                         prefix.push(index);
@@ -3044,9 +3044,7 @@ impl Cx<'_> {
             // (a field's value of the wrong type: at the value (the field's name when shorthand), as rustc points)
             vals.push((fi, v, vt, expr_start(e)));
         }
-        for index in prefix.into_iter().rev() {
-            self.temps.remove(index);
-        }
+        self.finish_prefix(prefix);
         if inst.is_none() && alias_pattern.is_none() && sol.iter().any(Option::is_none) && !self.prog.adt_fn_bounds.is_empty() {
             self.sol_from_fn_bounds(self.prog.base_of(base), &mut sol);
         }
@@ -4043,12 +4041,12 @@ impl Cx<'_> {
             let len = self.load_fat_metadata(fat, 0);
             let Some((lo, hi)) = self.slice_index_bounds(rg, len)? else { return Ok((None, Ty::Never)) };
             let c1 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, lo, hi);
-            self.panic_unless(c1);
+            self.panic_unless_at(c1, 5, expr_start(rg), Some("slice index starts after it ends".into()));
             let c2 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, hi, len);
-            self.panic_unless(c2);
+            self.panic_unless_at(c2, 5, expr_start(rg), Some("slice end index out of range".into()));
             for idx in [lo, hi] {
                 let ok = self.char_boundary(ptr, len, idx);
-                self.panic_unless(ok);
+                self.panic_unless_at(ok, 5, expr_start(rg), Some("byte index is not a char boundary".into()));
             }
             let start = self.b.ins().iadd(ptr, lo);
             let n = self.b.ins().isub(hi, lo);
@@ -4069,9 +4067,9 @@ impl Cx<'_> {
         };
         let Some((lo, hi)) = self.slice_index_bounds(rg, len)? else { return Ok((None, Ty::Never)) };
         let c1 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, lo, hi);
-        self.panic_unless(c1);
+        self.panic_unless_at(c1, 5, expr_start(rg), Some("slice index starts after it ends".into()));
         let c2 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, hi, len);
-        self.panic_unless(c2);
+        self.panic_unless_at(c2, 5, expr_start(rg), Some("slice end index out of range".into()));
         let start = self.elem_addr(ptr, lo, elem);
         let n = self.b.ins().isub(hi, lo);
         let fat = self.make_fat_v(start, n);
@@ -4146,6 +4144,14 @@ impl Cx<'_> {
             self.bk.scrut_fields = sources;
         }
         result
+    }
+
+    /// The completed aggregate now owns each initialized element.
+    pub(crate) fn finish_prefix(&mut self, prefix: Vec<usize>) {
+        for index in prefix.into_iter().rev() {
+            let temp = self.temps.remove(index);
+            if self.cleanup_head.is_some() { self.clear_flag(temp.flag); }
+        }
     }
 
     fn may_leave(e: &Expr) -> bool {
@@ -4234,7 +4240,7 @@ impl Cx<'_> {
             }
             soft = false;
             if k == 0 && elems.len() > 1 && self.needs_drop(t) {
-                last_exit = elems.iter().rposition(Self::may_leave);
+                last_exit = if self.cleanup_head.is_some() { Some(elems.len() - 1) } else { elems.iter().rposition(Self::may_leave) };
             }
             if last_exit.is_some_and(|last| k < last) && let Some(value) = v {
                 let index = self.temps.len();
@@ -4245,9 +4251,7 @@ impl Cx<'_> {
             vals.push(v);
         }
         // On success the array takes ownership. Preserve unrelated temporaries.
-        for index in prefix.into_iter().rev() {
-            self.temps.remove(index);
-        }
+        self.finish_prefix(prefix);
         // (an empty array nothing around it types: what inference gave it, from a bound that picks one impl (either's
         // `Left(io::Cursor::new([]))` read as a Read: a `[u8; 0]`))
         if elem.is_none() && elems.is_empty() {

@@ -4457,7 +4457,7 @@ impl Cx<'_> {
             }
             _ => match clif_ty(ty) {
                 None => Loc::Zst(self.bk.fresh_zst()),
-                Some(_) if self.addr_taken.contains(&name) => {
+                Some(_) if self.addr_taken.contains(&name) || self.cleanup_head.is_some() && self.needs_drop(ty) => {
                     let ss = self.slot(ty);
                     if let Some(v) = v {
                         if self.stores_word_narrowly(ty) {
@@ -4647,12 +4647,8 @@ impl Cx<'_> {
         let entry = self.b.create_block();
         self.b.switch_to_block(entry);
         let mut params = self.entry_params(sig);
-        if self.user_code && !self.prog.target.is_wasm()
-            && let Some(&id) = self.prog.index.get("__exr_cleanup_head")
-        {
-            let f = self.fref(id, &self.prog.sigs[id as usize]);
-            let call = self.b.ins().call(f, &[]);
-            self.cleanup_head = self.b.inst_results(call).first().copied();
+        if self.user_code {
+            self.cleanup_head = self.save_cleanup_head();
         }
         if is_sret(sig) {
             self.sret = Some(params.remove(0));
@@ -5454,12 +5450,7 @@ impl Cx<'_> {
             }
             return;
         }
-        if let Some(head) = self.cleanup_head
-            && let Some(&id) = self.prog.index.get("__exr_cleanup_restore")
-        {
-            let f = self.fref(id, &self.prog.sigs[id as usize]);
-            self.b.ins().call(f, &[head]);
-        }
+        if let Some(head) = self.cleanup_head { self.restore_cleanup_head(head); }
         if self.const_fn && self.bk_on() {
             self.bk_ev(borrowck::Ev::ConstExit);
         }

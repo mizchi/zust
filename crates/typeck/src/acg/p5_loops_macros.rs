@@ -2167,6 +2167,8 @@ impl Cx<'_> {
             }
         }
         let mut vals = vec![];
+        let mut prefix = vec![];
+        let count = kept.len();
         for (k, a) in kept.into_iter().enumerate() {
             // (`vec![&f()]`: a macro's arguments are not extended, the temporary goes away with the statement)
             let d0 = self.bk.direct.len();
@@ -2201,8 +2203,13 @@ impl Cx<'_> {
             if elem.is_none() {
                 elem = Some(t);
             }
+            if self.cleanup_head.is_some() && k + 1 < count && let Some(value) = v {
+                let index = self.temps.len();
+                if self.own_temp(value, t).is_some() { prefix.push(index); }
+            }
             vals.push(v);
         }
+        self.finish_prefix(prefix);
         if lubbed {
             self.lub_fnptr -= 1;
         }

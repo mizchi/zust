@@ -3332,6 +3332,25 @@ impl Cx<'_> {
         self.b.ins().stack_store(z, flag, 0);
     }
 
+    pub(crate) fn save_cleanup_head(&mut self) -> Option<Value> {
+        if !self.prog.target.is_wasm()
+            && let Some(&id) = self.prog.index.get("__exr_cleanup_head")
+        {
+            let f = self.fref(id, &self.prog.sigs[id as usize]);
+            let call = self.b.ins().call(f, &[]);
+            return self.b.inst_results(call).first().copied();
+        }
+        None
+    }
+
+    pub(crate) fn restore_cleanup_head(&mut self, head: Value) {
+        if let Some(&id) = self.prog.index.get("__exr_cleanup_restore")
+        {
+            let f = self.fref(id, &self.prog.sigs[id as usize]);
+            self.b.ins().call(f, &[head]);
+        }
+    }
+
     /// Link the drop glue and its flag into the current catch boundary.
     /// All records in this function are detached together at return.
     #[cold]
@@ -5135,6 +5154,42 @@ impl Cx<'_> {
         }
     }
 
+    /// If Drop::drop panics, its fields still have to be destroyed in declaration
+    /// order. Register the active variant only, then unlink it on normal return.
+    #[cold]
+    fn guard_drop_fields(&mut self, sid: u32, p: Value) -> Option<Value> {
+        let head = self.save_cleanup_head()?;
+        let sd = &self.prog.structs[sid as usize];
+        let fields: Vec<_> = if sd.is_enum {
+            sd.variants.iter().map(|v| (Some(v.discr), &v.fields)).collect()
+        } else {
+            vec![(None, &sd.fields)]
+        };
+        let tag = sd.is_enum.then(|| self.load_tag(p, 0, sid));
+        for (discr, fs) in fields {
+            if !fs.iter().any(|f| self.needs_drop(f.1)) { continue; }
+            let next = tag.zip(discr).map(|(tag, d)| {
+                let yes = self.b.create_block();
+                let next = self.b.create_block();
+                let c = self.b.ins().icmp_imm_s(IntCC::Equal, tag, d);
+                self.b.ins().brif(c, yes, &[], next, &[]);
+                self.b.switch_to_block(yes);
+                next
+            });
+            for field in fs.iter().rev() {
+                if self.needs_drop(field.1) {
+                    let flag = self.new_flag(true);
+                    self.register_cleanup(Loc::Ptr(p), field.1, flag, field.2 as i32);
+                }
+            }
+            if let Some(next) = next {
+                self.b.ins().jump(next, &[]);
+                self.b.switch_to_block(next);
+            }
+        }
+        Some(head)
+    }
+
     /// `__exr_drop_in_place::<T>(p: *mut T)` の本体
     pub(crate) fn drop_glue_body(&mut self, sig: &FnSig) -> R<()> {
         let entry = self.b.create_block();
@@ -5285,7 +5340,13 @@ impl Cx<'_> {
                         }
                         let fs = self.insts.lock().unwrap().sig(self.prog, fid).clone();
                         let f = self.fref(fid, &fs);
+                        let guard = if self.prog.struct_item.get(self.prog.base_of(sid) as usize)
+                            .is_some_and(|&i| i < self.prog.prelude_from)
+                        {
+                            self.guard_drop_fields(sid, p)
+                        } else { None };
                         self.call_abi(f, &fs, &[p]);
+                        if let Some(head) = guard { self.restore_cleanup_head(head); }
                     }
                 }
                 let sd = &self.prog.structs[sid as usize];

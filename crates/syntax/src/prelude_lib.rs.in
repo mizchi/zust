@@ -17348,7 +17348,7 @@ struct __PacketHead {
 
 struct __Packet<T> {
     h: __PacketHead,
-    val: Option<T>,
+    val: Option<Result<T, Box<dyn Any + Send>>>,
 }
 
 // What a thread keeps for itself (pthread_getspecific of __EXR_TLS_KEY in a spawned thread; the main thread's is
@@ -17573,7 +17573,7 @@ fn __exr_thread_hook(q: u32) -> bool {
             return true;
         }
         // A custom hook has already handled the diagnostic.
-        if q != 7 {
+        if q != 7 && q != 8 {
             if __exr_atomic_xchg(&mut __EXR_PANICKED as *mut u32, 1) == 0 {
                 __exr_err_str::<()>("\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n");
             } else {
@@ -17595,6 +17595,9 @@ fn __exr_thread_hook(q: u32) -> bool {
             __exr_atomic_store(o, 4);
             __exr_futex_wake_all(o);
         }
+        // The Rust thread boundary will publish the payload and drop
+        // its closure before finishing the thread normally.
+        if q == 8 { return true; }
         let pk = (*c).packet;
         if !pk.is_null() {
             (*c).packet = 0usize as *mut __PacketHead;
@@ -17686,7 +17689,7 @@ fn __exr_thread_release(th: *mut __ThreadInner) {
 fn __exr_packet_release<T>(pk: *mut __Packet<T>) {
     unsafe {
         if __exr_atomic_xadd(&mut (*pk).h.refs as *mut usize, 18446744073709551615) == 1 {
-            __exr_drop_in_place(&mut (*pk).val as *mut Option<T>);
+            __exr_drop_in_place(&mut (*pk).val as *mut Option<Result<T, Box<dyn Any + Send>>>);
             __exr_free(pk as *mut u8);
         }
     }
@@ -17716,13 +17719,13 @@ impl<T> JoinHandle<T> {
         }
         __core_forget(self);
         __exr_thread_release(th);
-        let vp = unsafe { &mut (*pk).val as *mut Option<T> };
+        let vp = unsafe { &mut (*pk).val as *mut Option<Result<T, Box<dyn Any + Send>>> };
         let v = unsafe { vp.read() };
         unsafe { vp.write(None) };
         __exr_packet_release(pk);
         match v {
-            Some(x) => Ok(x),
-            // The thread runtime records that a panic occurred without retaining its payload.
+            Some(result) => result,
+            // A non-Rust trap can end a thread before it writes the result.
             None => Err(Box::new(())),
         }
     }
@@ -17795,10 +17798,14 @@ fn __exr_spawn<T, F: FnOnce() -> T>(f: F, name: Option<String>, stack: usize) ->
     let mut f = Some(f);
     let run: Box<dyn FnMut()> = Box::new(move || {
         if let Some(g) = f.take() {
-            let v = g();
+            let v = __exr_panic_catch_unwind(g);
+            let state = if v.is_err() {
+                __exr_thread_hook(8);
+                2u32
+            } else { 1u32 };
             unsafe {
-                (&mut (*pk).val as *mut Option<T>).write(Some(v));
-                __exr_atomic_store(&mut (*pk).h.state as *mut u32, 1);
+                (&mut (*pk).val as *mut Option<Result<T, Box<dyn Any + Send>>>).write(Some(v));
+                __exr_atomic_store(&mut (*pk).h.state as *mut u32, state);
                 (*__exr_thread_ctx()).packet = 0usize as *mut __PacketHead;
             }
             __exr_packet_release(pk);
@@ -22918,7 +22925,11 @@ fn __exr_catch_message(f: *const u8, n: usize, line: u64, col: u64, msg: &__Pani
                     __exr_err_num::<()>(*i as u64);
                 }
             }
-            __exr_err_str::<()>("\n");
+            if __exr_atomic_xchg(&raw mut __EXR_PANICKED, 1) == 0 {
+                __exr_err_str::<()>("\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n");
+            } else {
+                __exr_err_str::<()>("\n");
+            }
         }
         __exr_unwind_to(frame, payload);
     }
@@ -22952,6 +22963,9 @@ fn __exr_panic_catch_unwind<F: FnOnce() -> R, R>(f: F) -> Result<R, Box<dyn Any 
         let mut frame = __ExrCatch { env: [0u64; 64], outer: outer as *mut __ExrCatch, payload: None, cleanups: 0usize as *mut __ExrCleanup, unwinding: false };
         if __exr_save_catch(frame.env.as_mut_ptr(), 1) != 0 {
             if __exr_pthread_setspecific(key, outer) != 0 { __exr_abort(); }
+            // f transferred its captures to the call on the first return
+            // from sigsetjmp. The unwind path already ran their drop glue.
+            core::mem::forget(f);
             return Err(frame.payload.take().unwrap());
         }
         if __exr_pthread_setspecific(key, &mut frame as *mut __ExrCatch as *mut u8) != 0 { __exr_abort(); }
