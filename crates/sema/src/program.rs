@@ -26030,7 +26030,16 @@ impl Program {
         let owner = self.structs[self.base_of(sid) as usize].name.as_str();
         let item = || SCOPE_ITEM.with(|item| item.get()).map(|item| item as usize);
         let kind = self.field_priv.as_deref().and_then(|privacy| {
-            privacy.inaccessible_field(owner, field, || line.or_else(|| self.item_lines.get(item()?).copied()))
+            privacy.inaccessible_field(owner, field, || {
+                // Generated impls can be hoisted out of their declaring module.
+                // Resolve their fields at the expansion site, before autoderef.
+                if let Some(i) = item() && let Some(&original) = self.tuple_field_item_lines.get(i)
+                    && self.item_lines.get(i) != Some(&original)
+                {
+                    return Some(original);
+                }
+                line.or_else(|| self.item_lines.get(item()?).copied())
+            })
         }).or_else(|| {
             let privacy = self.tuple_field_priv.as_deref()?;
             privacy.inaccessible_field(owner, field, || self.tuple_field_item_lines.get(item()?).copied())
