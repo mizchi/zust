@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798028606403,
+  "lastUpdate": 1798028617011,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -362680,6 +362680,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 470.34,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9f3a60551d3387b347910165ae5b4bcfac30b827",
+          "message": "zustscript: @js / @native, the calls between sides checked, and --entry (#2438)\n\n`@js fn` runs only as JavaScript and `@native fn` only as native code (now the\nRust of --emit-rust); a function without an attribute runs where its caller\ndoes. What a function reaches must compile for its side, except JS calling\nwasm through the glue: a call that leaves its side is an error at the call,\nwith the way there.\n\n`--entry f` builds the exports named and what they reach. An export the output\ncannot hold is an error, not left out.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T12:02:35Z",
+          "tree_id": "1615af4fddf66219a5a3e7c78553a3cf6a6fd9b5",
+          "url": "https://github.com/mizchi/zust/commit/9f3a60551d3387b347910165ae5b4bcfac30b827"
+        },
+        "date": 1798028615805,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.219,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.623,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.573,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 72.55,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 5.162,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.23,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 6.029,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 617.334,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 480.938,
             "unit": "MiB"
           }
         ]
