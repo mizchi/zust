@@ -1667,6 +1667,9 @@ pub struct Program {
     /// The blanket extension traits a trait object receiver may use, by their own names, and their item scopes
     /// (lexer::trait_name_block_scopes) per 63 of them
     dyn_blanket_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<Vec<(u32, u32, u64)>>)>,
+    /// The same of the traits that declare a method another trait declares too (multi_trait_methods), for
+    /// projection_trait_hidden
+    multi_method_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<Vec<(u32, u32, u64)>>)>,
     io_trait_scopes: Option<OnceLock<Vec<crate::lexer::UseScope>>>,
     /// The same of the traits a `()` receiver's method call may use (unit_traits), for unit_trait_hidden
     pub unit_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
@@ -4115,6 +4118,39 @@ impl Program {
         bits & 1 << 63 == 0 && bits & 1 << (at % 63) == 0
     }
 
+    /// Whether trait tr, one that declares a method another trait declares too (multi_trait_methods), is surely not in
+    /// scope at the item being compiled: by the lexical scope of the item, as dyn_blanket_trait_hidden. A method call
+    /// on an associated type (`self.scalar.ct_eq(..)` of `scalar: C::Scalar`) takes the methods of the traits in scope
+    /// only, not those of the associated type's bounds as a type parameter's (rustc's E0599 where none is)
+    pub fn projection_trait_hidden(&self, tr: &str) -> bool {
+        if self.own_src.is_empty() {
+            return false;
+        }
+        let Some(line) = SCOPE_ITEM.with(|c| c.get()).and_then(|ii| self.item_lines.get(ii as usize).copied()) else { return false };
+        if line == 0 || line > self.own_last_line {
+            return false;
+        }
+        let (names, chunks) = self.multi_method_trait_scopes.get_or_init(|| {
+            let mut out: Vec<String> = self.traits.iter()
+                .filter(|(_, decls)| decls.iter().any(|&d| self.names[d as usize].path_tail().is_some_and(|m| self.multi_trait_methods.contains(m))))
+                .map(|(tr, _)| trait_short_name(tr).to_string())
+                .collect();
+            out.sort_unstable();
+            out.dedup();
+            let tokens = if out.is_empty() { vec![] } else { crate::lexer::tokenize(self.own_src.as_bytes()) };
+            let chunks = out.chunks(63).map(|chunk| {
+                let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                crate::lexer::trait_name_block_scopes(&self.own_src, Some(&tokens), &refs)
+            }).collect();
+            (out, chunks)
+        });
+        let Ok(at) = names.binary_search_by(|name| name.as_str().cmp(trait_short_name(tr))) else { return false };
+        let Some(&(_, _, bits)) = chunks[at / 63].iter().filter(|(lo, hi, _)| *lo <= line && line <= *hi).min_by_key(|(lo, hi, _)| hi - lo) else {
+            return false;
+        };
+        bits & 1 << 63 == 0 && bits & 1 << (at % 63) == 0
+    }
+
     /// The blanket extension traits for a dynamic receiver, and the block scopes of the own source that have each 63 of
     /// them (blanket_trait_hidden_at)
     fn dyn_blanket_scopes(&self) -> &(Vec<String>, Vec<Vec<(u32, u32, u64)>>) {
@@ -4747,6 +4783,7 @@ impl Program {
             expanded_struct_trait_source: None,
             struct_trait_item_positions: vec![],
             dyn_blanket_trait_scopes: Default::default(),
+            multi_method_trait_scopes: Default::default(),
             io_trait_scopes: Default::default(),
             unit_trait_scopes: Default::default(),
             unit_traits: vec![],

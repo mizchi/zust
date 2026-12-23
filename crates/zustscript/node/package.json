@@ -2,9 +2,15 @@
   "name": "zustscript",
   "version": "0.0.1",
   "private": true,
-  "description": "Runs zustscript's .zsc files in Node next to TypeScript and JavaScript, without a build: node --import zustscript/register app.ts (runs `zsc`, from PATH)",
+  "description": "Uses zustscript's .zsc files next to TypeScript and JavaScript, compiled as they are imported (runs `zsc`, from PATH): in Node (node --import zustscript/register app.ts), Vite, Rollup, Rolldown and esbuild",
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "engines": { "node": "^22.15.0 || >=23.5.0" },
-  "exports": { "./register": "./register.js" }
+  "exports": {
+    "./register": "./register.js",
+    "./vite": "./vite.js",
+    "./rollup": "./vite.js",
+    "./rolldown": "./vite.js",
+    "./esbuild": "./esbuild.js"
+  }
 }
