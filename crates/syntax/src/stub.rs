@@ -687,7 +687,7 @@ pub fn items(src: &str) -> Vec<StubItem> {
     let mut glob_enums = crate::fxhash::FxSet::default();
     // An enum imported by glob can be reached through a call to one
     // of its unit variants. Whitespace around :: varies after expansion.
-    if src.contains("enum") && src.contains("Deref") {
+    if src.contains("enum") && (src.contains("Deref") || src.contains("pub use")) {
         for i in 3..n {
             if sym(i, b'*') && sym(i - 1, b':') && sym(i - 2, b':') && toks[i - 3].0 == 0 {
                 glob_enums.insert(t(i - 3));

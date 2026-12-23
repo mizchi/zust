@@ -17246,8 +17246,29 @@ fn private_path(
                         bn_other.insert(t(raw(k + 4)));
                     }
                 }
-                // (an `extern` block's items, a `macro`: not read)
                 b"extern" if t(k + 1) == b"{" || toks.get(k + 1).is_some_and(|x| x.0 == 2) && t(k + 2) == b"{" => {
+                    // Foreign items have their own visibility. Skip groups
+                    // so a fn pointer parameter is never a declaration.
+                    let open = if t(k + 1) == b"{" { k + 1 } else { k + 2 };
+                    if close[open] < hi {
+                        let mut j = open + 1;
+                        let mut public = false;
+                        while j < close[open] {
+                            match t(j) {
+                                b"pub" => public = true,
+                                b";" => public = false,
+                                b"fn" | b"static" if is_id(j + 1) => {
+                                    let at = raw(j + 1 + usize::from(t(j + 1) == b"mut"));
+                                    let kind = if t(j) == b"fn" { "function" } else { "static" };
+                                    let vis = if public { PVis::Pub } else { PVis::Priv };
+                                    its.push(PItem { name: t(at), kind, vis, child: usize::MAX, at });
+                                }
+                                b"(" | b"[" | b"{" if close[j] < close[open] => j = close[j],
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                    }
                     ended = true;
                     opq = true;
                 }
@@ -17400,12 +17421,52 @@ fn private_path(
     };
     // (whether only the module's own items define its names)
     let closed = |cur: usize, name: &[u8]| !unknown_mods && !open_ended[cur] && !binds[cur].contains(name);
+    // The source loader lowers an aliased extern crate to a root
+    // import. Follow it to the dependency's module for visibility.
+    let mut dependency_aliases = FxMap::default();
+    if own_tokens < n {
+        for imp in &imps[0] {
+            if let [target] = imp.segs.as_slice() && imp.glob == 0 && imp.name != t(*target)
+                && let Some(item) = items[0].iter().find(|it| it.at >= own_tokens && it.name == t(*target) && it.child != usize::MAX)
+            {
+                dependency_aliases.insert(imp.name, item.child);
+            }
+        }
+    }
+    let make_resolver = || Ambiguity {
+        own_end,
+        b,
+        toks,
+        close: &close,
+        mods: &mods,
+        items: &items,
+        imps: &imps,
+        opaque: &opaque,
+        injected,
+        busy: vec![],
+        busy_imp: vec![],
+        steps: 0,
+        targets: FxMap::default(),
+        named: items
+            .iter()
+            .map(|its| {
+                let mut ix: FxMap<&[u8], Vec<u32>> = FxMap::default();
+                for (i, it) in its.iter().enumerate() {
+                    ix.entry(it.name).or_default().push(i as u32);
+                }
+                ix
+            })
+            .collect(),
+        cycles: vec![],
+        unknown: false,
+    };
     let check = |m: usize, segs: &[usize], from_root: bool, in_use: bool, glob: u8| -> Option<(usize, String)> {
         let first = t(segs[0]);
         let (mut cur, mut s) = match first {
             b"crate" => (0, 1),
             b"self" => (m, 1),
             b"super" => (m, 0),
+            _ if segs.len() > 1 && (m == 0 || from_root) && let Some(&child) = dependency_aliases.get(first) => (child, 1),
             _ if from_root => (0, 0),
             _ => (m, 0),
         };
@@ -17517,6 +17578,14 @@ fn private_path(
                 && !visible(cur, &target.vis, m)
             {
                 return Some((segs[i], format!("type `{}` is private", String::from_utf8_lossy(target.name))));
+            }
+            // A private module shadows types, but a glob may still
+            // export a constructor of that name in the value namespace.
+            if !in_use && t(segs[i] + 1) == b"." && defs.iter().all(|d| d.kind == "module")
+                && imps[cur].iter().any(|imp| imp.glob == 2)
+                && make_resolver().lookup(cur, name, m, 2).is_some_and(|defs| !defs.is_empty())
+            {
+                return None;
             }
             if defs.iter().any(|d| visible(cur, &d.vis, m)) {
                 return None;
@@ -17644,33 +17713,6 @@ fn private_path(
         parens::levels_around(src, 0, "unused_imports", true).map(|around| (levels, around))
     } else {
         None
-    };
-    let make_resolver = || Ambiguity {
-        own_end,
-        b,
-        toks,
-        close: &close,
-        mods: &mods,
-        items: &items,
-        imps: &imps,
-        opaque: &opaque,
-        injected,
-        busy: vec![],
-        busy_imp: vec![],
-        steps: 0,
-        targets: FxMap::default(),
-        named: items
-            .iter()
-            .map(|its| {
-                let mut ix: FxMap<&[u8], Vec<u32>> = FxMap::default();
-                for (i, it) in its.iter().enumerate() {
-                    ix.entry(it.name).or_default().push(i as u32);
-                }
-                ix
-            })
-            .collect(),
-        cycles: vec![],
-        unknown: false,
     };
     // Flattening must not make a sibling's constructors or type aliases
     // available as unqualified names. Resolve candidates before flattening.
@@ -18145,7 +18187,7 @@ fn private_path(
             if is_id(k) && t(k + 1) == b":" && t(k + 2) == b":" && (is_id(k + 3) || t(k + 3) == b"<") && !(after_colons(k) || matches!(t(k.wrapping_sub(1)), b"." | b"$" | b"'")) {
                 // (a path can reach a module of the program only from one of their names, `crate`, `self` or `super`)
                 let first = t(raw(k));
-                let reads = matches!(first, b"crate" | b"self" | b"super") || mod_names.contains_key(first);
+                let reads = matches!(first, b"crate" | b"self" | b"super") || mod_names.contains_key(first) || m == 0 && dependency_aliases.contains_key(first);
                 let mut segs = if reads { vec![raw(k)] } else { vec![] };
                 let mut j = k;
                 while t(j + 1) == b":" && t(j + 2) == b":" && is_id(j + 3) {
@@ -18639,10 +18681,16 @@ fn field_priv(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], mods: &[(u
     }
     let mut count: FxMap<&[u8], u32> = FxMap::default();
     for it in items.iter().flatten() {
-        *count.entry(it.name).or_insert(0) += 1;
+        // A constructor function can share the struct's name in
+        // the value namespace without making the field owner ambiguous.
+        if matches!(it.kind, "struct" | "union" | "tuple struct" | "unit struct" | "enum") {
+            *count.entry(it.name).or_insert(0) += 1;
+        }
     }
     let mut prefixes = vec![String::new(); mods.len()];
-    if items.iter().flatten().any(|it| it.kind == "tuple struct") {
+    // The workspace flattener qualifies named records as well as
+    // tuple structs. Keep their full path even when the leaf collides.
+    if !tuples_only || items.iter().flatten().any(|it| it.kind == "tuple struct") {
         for (m, its) in items.iter().enumerate() {
             for it in its.iter().filter(|it| it.child != usize::MAX) {
                 prefixes[it.child] = format!("{}{}__", prefixes[m], String::from_utf8_lossy(it.name));
@@ -18656,7 +18704,7 @@ fn field_priv(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], mods: &[(u
             let tuple = it.kind == "tuple struct";
             let (named, indexed) = if tuple {
                 (Vec::new(), tuple_fields(b, toks, close, it.at).unwrap_or_default())
-            } else if !tuples_only && unique_name && matches!(it.kind, "struct" | "union") {
+            } else if !tuples_only && matches!(it.kind, "struct" | "union") {
                 (struct_fields(b, toks, close, it.at, mods[m].1), Vec::new())
             } else {
                 continue;
@@ -18701,9 +18749,7 @@ fn field_priv(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], mods: &[(u
             if !hidden.is_empty() {
                 let name = String::from_utf8_lossy(it.name);
                 let kind = if it.kind == "union" { "union" } else { "struct" };
-                if tuple {
-                    fp.fields.insert(format!("{}{name}", prefixes[m]), (kind, hidden.clone()));
-                }
+                fp.fields.insert(format!("{}{name}", prefixes[m]), (kind, hidden.clone()));
                 if unique_name {
                     if let Some(parts) = parts.as_deref_mut() {
                         parts.plain.push(name.to_string());

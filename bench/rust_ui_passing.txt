@@ -5015,7 +5015,9 @@ compile-fail	imports/local-modularized-tricky-fail-2.rs
 check-pass	imports/local-modularized-tricky-pass-1.rs
 check-pass	imports/local-modularized.rs
 compile-fail	imports/macro-export-nested-import-visibility-issue-141134.rs
+compile-fail	imports/macro-paths.rs
 run-pass	imports/macro-use-as.rs
+compile-fail	imports/macros.rs
 compile-fail	imports/multiple-extern-by-macro-for-buitlin.rs
 compile-fail	imports/multiple-extern-by-macro-for-custom.rs
 compile-fail	imports/multiple-extern-by-macro-for-inexist.rs
@@ -5052,6 +5054,7 @@ compile-fail	imports/shadow-glob-module-resolution-1.rs
 compile-fail	imports/shadow-glob-module-resolution-2.rs
 compile-fail	imports/shadow-glob-module-resolution-3.rs
 compile-fail	imports/shadow-glob-module-resolution-4.rs
+compile-fail	imports/shadow_builtin_macros.rs
 compile-fail	imports/show-private-items-issue-138626.rs
 run-pass	imports/simple-dylib-import.rs
 run-pass	imports/simple-rlib-import.rs
@@ -5895,6 +5898,7 @@ compile-fail	lint/rfc-2457-non-ascii-idents/lint-non-ascii-idents.rs
 compile-fail	lint/rfc-2457-non-ascii-idents/lint-uncommon-codepoints.rs
 check-pass	lint/runtime-symbols-no-std.rs
 compile-fail	lint/rustdoc-renamed.rs
+compile-fail	lint/semicolon-in-expressions-from-macros/foreign-crate.rs
 compile-fail	lint/semicolon-in-expressions-from-macros/warn-semicolon-in-expressions-from-macros.rs
 check-pass	lint/special-upper-lower-cases.rs
 compile-fail	lint/static-mut-refs-interior-mutability-no-sugg.rs
@@ -6312,6 +6316,7 @@ compile-fail	macros/macro-rules-as-derive-or-attr-issue-132928.rs
 run-pass	macros/macro-rules-def-in-block-expr.rs
 run-pass	macros/macro-self-mutability-7911.rs
 check-pass	macros/macro-seq-followed-by-seq.rs
+compile-fail	macros/macro-shadowing.rs
 check-pass	macros/macro-stmt-2.rs
 run-pass	macros/macro-stmt.rs
 run-pass	macros/macro-stmt_macro_in_expr_macro.rs
@@ -6357,6 +6362,7 @@ check-pass	macros/non-fmt-panic-no_std.rs
 compile-fail	macros/non-function-call-in-macro.rs
 check-pass	macros/none-delim-lookahead.rs
 compile-fail	macros/not-utf8.rs
+compile-fail	macros/out-of-order-shadowing.rs
 check-pass	macros/out-of-scope-macro-calls-lint-registered.rs
 check-pass	macros/panic-temporaries-2018.rs
 check-pass	macros/panic-temporaries.rs
@@ -8411,6 +8417,7 @@ compile-fail	pin-macro/lifetime_errors_on_promotion_misusage.rs
 compile-fail	pin/pin-deref-target-partial-eq-67039.rs
 compile-fail	privacy/crate-private-reexport.rs
 compile-fail	privacy/ctor-not-accessible-due-to-inaccessible-field-in-reexport.rs
+build-pass	privacy/ctor.rs
 run-pass	privacy/deref-separate-compile-unit-6919.rs
 compile-fail	privacy/destructure-box-private-fields.rs
 compile-fail	privacy/export-tag-variant.rs
@@ -8450,6 +8457,7 @@ compile-fail	privacy/privacy-ufcs.rs
 run-pass	privacy/privacy1-rpass.rs
 compile-fail	privacy/privacy5.rs
 run-pass	privacy/private-class-field.rs
+compile-fail	privacy/private-extern-fn-visibility.rs
 compile-fail	privacy/private-field-access-in-mutex-54062.rs
 compile-fail	privacy/private-field-access-violation-3763.rs
 compile-fail	privacy/private-field-struct-construction-76077.rs
@@ -8461,6 +8469,7 @@ compile-fail	privacy/private-item-simple.rs
 compile-fail	privacy/private-method-inherited.rs
 run-pass	privacy/private-method-rpass.rs
 compile-fail	privacy/private-method.rs
+compile-fail	privacy/private-struct-field-cross-crate.rs
 compile-fail	privacy/private-struct-field-ctor.rs
 compile-fail	privacy/private-struct-field-in-module.rs
 compile-fail	privacy/private-struct-field-pattern.rs
@@ -8480,6 +8489,7 @@ check-pass	privacy/restricted/private-in-public.rs
 compile-fail	privacy/restricted/relative-2018.rs
 compile-fail	privacy/restricted/struct-literal-field.rs
 compile-fail	privacy/sealed-traits/false-sealed-traits-note.rs
+compile-fail	privacy/sealed-traits/private-trait-non-local.rs
 compile-fail	privacy/sealed-traits/private-trait.rs
 compile-fail	privacy/sealed-traits/re-exported-trait.rs
 compile-fail	privacy/sealed-traits/sealed-trait-local.rs
@@ -8612,6 +8622,7 @@ compile-fail	reachable/unreachable-code.rs
 compile-fail	reachable/unreachable-in-call.rs
 check-pass	reachable/unreachable-question-mark-forbid.rs
 compile-fail	reachable/unreachable-ret-after-panic.rs
+compile-fail	reachable/unreachable-variant.rs
 compile-fail	reachable/unwarned-match-on-never.rs
 run-pass	reborrow/reborrow-mutable-reference.rs
 run-pass	recursion/instantiable.rs
