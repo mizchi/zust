@@ -951,6 +951,18 @@ impl Cx<'_> {
                 }
             }
         }
+        // Moving a Vec into a loop transfers borrows stored in its
+        // elements. The iterator does not borrow the Vec itself.
+        if self.bk_on() && items.is_none() && let Expr::For(_, _, expr, _) = f
+            && let Expr::Path(None, _) = strip_paren(expr)
+            && let Some(Ty::Struct(sid)) = self.peek(expr)
+            && let Some((_, _, elem)) = self.vec_fields(sid)
+            && self.bk_ty(elem).1
+        {
+            let mut srcs = vec![];
+            self.bk_direct_pub(expr, &mut srcs);
+            items = Some(srcs);
+        }
         // (an entry for every loop, empty for one over a value: its items hold nothing of an enclosing loop's)
         self.bk.for_items.push(items.unwrap_or_default());
         self.bk.for_temps.push(temp);

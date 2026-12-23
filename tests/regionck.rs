@@ -25896,3 +25896,28 @@ fn run() {
         (&src.replace("*out = &a", "*out = &[1, 2]"), None, None),
     ]);
 }
+
+#[test]
+fn compound_assignment_retains_borrows_from_moved_vec_elements() {
+    let src = r#"use std::ops::AddAssign;
+struct Saved<'a>(Vec<&'a str>);
+impl<'a> AddAssign for Saved<'a> {
+    fn add_assign(&mut self, rhs: Saved<'a>) { self.0 = rhs.0; }
+}
+fn run() {
+    let mut acc = Saved(Vec::new());
+    for line in vec![String::from("one"), String::from("two")] {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let mut selected = Vec::new();
+        for word in words { selected.push(word); }
+        let next = Saved(selected);
+        acc += next;
+    }
+}
+"#;
+    let err = Some((9, "does not live long enough"));
+    part118_cases(&[
+        (src, err, err),
+        (&src.replace("selected.push(word)", "selected.push(\"owned\")"), None, None),
+    ]);
+}

@@ -7492,6 +7492,18 @@ impl Cx<'_> {
         let kept_out = matches!(recv_ty, Ty::Ref(true, _)) && stores.is_empty() && self.args_kept_out_of_self(id);
         let into_recv = self.bk_on() && (!via_deref || cell_deref) && self.bk_ty(st).1 && !kept_out && (matches!(recv_ty, Ty::Ref(true, _)) && holds_args() || !stores.is_empty());
         // (the arguments stored: their loans flow out of the call, as a result's that borrows them)
+        // A method taking (&mut T<'a>, T<'a>) may retain the second
+        // argument's borrows in the first, even when it returns unit.
+        // Include overloaded assignments such as acc += other.
+        if into_recv && matches!(recv_ty, Ty::Ref(true, _)) && args.len() == 1
+            && let sig = &self.prog.sigs[id as usize]
+            && matches!(sig.params.as_slice(), [Ty::Ref(true, inner), rhs] if **inner == *rhs)
+            && let Some(regions) = sig.regions.as_deref()
+            && let [receiver, rhs, _] = regions.slots.as_slice()
+            && receiver.get(1..) == Some(rhs.as_slice()) && rhs.iter().any(|&r| r < regions.outer)
+        {
+            stores.push(1);
+        }
         let stores0 = std::mem::replace(&mut self.bk.store_args, stores);
         if into_recv {
             self.bk_frame();
