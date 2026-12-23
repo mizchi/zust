@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798053525328,
+  "lastUpdate": 1798053537659,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -592989,6 +592989,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/6225f79fba192ed0e1ca71e2e9f694d59daf5589"
         },
         "date": 1798050315801,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 97.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2552,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.2,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1865,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 98.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 150,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 98.74,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7527,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cf1a3afe0e9578b4a6c7be4a2378c93971964a33",
+          "message": "zsc: run .zsc files in Node next to TypeScript, without a build (#2502)\n\n* zustscript: run .zsc files in Node next to TypeScript, without a build\n\n`node --import zustscript/register app.ts`: a resolve and load hook that has\nzsc compile each .zsc file as it is imported, in its own place. TypeScript and\nzustscript files of one directory import each other. `--no-native-exports`\nleaves out what a JavaScript module cannot export, for loaders.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: the hook's TODO line after the content mapper's\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T18:04:45Z",
+          "tree_id": "0bc5ef9f6a5210a2072467d52a51bd2a0c232658",
+          "url": "https://github.com/mizchi/zust/commit/cf1a3afe0e9578b4a6c7be4a2378c93971964a33"
+        },
+        "date": 1798053535778,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
