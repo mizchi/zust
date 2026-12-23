@@ -3837,7 +3837,10 @@ impl Cx<'_> {
         if let Some(&r) = self.bk.ty_info.get(&t) {
             return r;
         }
-        let r = (is_copy(self.prog, t, 0), has_refs(self.prog, t, 0));
+        // A predicate on the entire wrapper permits copies even when its
+        // derive's bounds on the individual parameters cannot be proved.
+        let copy = is_copy(self.prog, t, 0) || self.has_structured_bound("Copy", t, &[]);
+        let r = (copy, has_refs(self.prog, t, 0));
         self.bk.ty_info.insert(t, r);
         r
     }
@@ -5233,7 +5236,7 @@ impl Cx<'_> {
                 Some(Ev::Acc(p, Acc::Borrow(ln), sp))
             }
             _ => {
-                if t.is_some_and(|t| !matches!(t, Ty::Ref(..) | Ty::Box(_))) && !is_copy(self.prog, recv_ty, 0) {
+                if t.is_some_and(|t| !matches!(t, Ty::Ref(..) | Ty::Box(_))) && !self.bk_ty(recv_ty).0 {
                     return Some(Ev::Acc(p, Acc::Move, sp));
                 }
                 None

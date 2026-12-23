@@ -15695,3 +15695,28 @@ fn a_struct_can_shadow_a_primitive_in_the_type_namespace() {
         assert!(ds.is_empty(), "{ds:?}");
     }
 }
+
+#[test]
+fn copy_predicates_apply_to_array_elements_and_method_receivers() {
+    let src = r#"
+use std::marker::PhantomData;
+#[derive(Copy, Clone)] struct Wrapper<T>(PhantomData<T>);
+impl<T> Wrapper<T> { fn take(self) -> u8 { 1 } }
+struct Pair<T>([Wrapper<T>; 2]);
+trait Test { fn get(&self) -> u8; }
+impl<T> Test for Pair<T> where Wrapper<T>: Copy {
+    fn get(&self) -> u8 { let w = self.0[1]; self.0[0].take() + w.take() }
+}
+impl<T> Test for Wrapper<T> where Self: Copy {
+    fn get(&self) -> u8 { let w = *self; w.take() }
+}
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    for other in ["", "where Wrapper<u8>: Copy", "where Self: Copy"] {
+        let ds = check(&src.replace("where Wrapper<T>: Copy", other));
+        assert!(ds.iter().any(|d| d.msg.contains("cannot move out")), "{ds:?}");
+    }
+}
