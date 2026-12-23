@@ -6970,6 +6970,7 @@ impl Cx<'_> {
                         }
                         .filter(|&(f, _)| !self.prog.sigs[f as usize].is_generic())
                     } else { None };
+                    let before_binding = self.owned.len();
                     self.bind(name.clone(), ty, v);
                     if let Some((f, direct)) = fn_item_init && let Some((loc, _)) = self.lookup(&name) {
                         self.rg.fn_item_locals.push((loc, f, direct));
@@ -7007,6 +7008,11 @@ impl Cx<'_> {
                         self.extend_temps_but_guards(t0);
                     } else {
                         self.drop_temps(t0);
+                    }
+                    // The binding can use the borrowed temporary from its
+                    // destructor. It must drop first, as on the unwind path.
+                    if self.owned.len() > before_binding + 1 && self.needs_drop(ty) {
+                        self.owned[before_binding..].rotate_left(1);
                     }
                 }
                 // (`;` の付いたマクロの文。末尾の `vec![]` などは式として期待型を渡す)

@@ -9431,7 +9431,14 @@ impl Inf<'_> {
         if n == "drain" && args.len() == 1 && matches!(&args[0], Expr::Range(..)) && self.prog.struct_index.contains_key("__VecDrain") {
             let r = self.expr(recv);
             let d = self.deref_expr(r);
-            let vec = matches!(self.resolve(d), Some(Ty::Struct(sid)) if self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec");
+            // Vec::drain is also available through a mutable guard. Keep the
+            // iterator item tied to the guarded Vec while inferring collect().
+            let vec = matches!(self.resolve(d), Some(Ty::Struct(sid)) if {
+                let base = self.prog.base_of(sid);
+                self.is_vec(base) || (self.is_guard(base)
+                    && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from)
+                    && matches!(self.prog.structs[sid as usize].args.first(), Some(Ty::Struct(inner)) if self.is_vec(self.prog.base_of(*inner))))
+            });
             if let (true, Some(el)) = (vec, self.elem_of(d)) {
                 if let Expr::Range(lo, hi, _) = &args[0] {
                     for x in lo.iter().chain(hi.iter()) {

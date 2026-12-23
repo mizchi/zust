@@ -22895,6 +22895,30 @@ fn __exr_cleanup_restore(head: *mut __ExrCleanup) {
     if !frame.is_null() { unsafe { (*frame).cleanups = head; } }
 }
 
+// Keep a contiguous run of initialized operands ahead of the temporaries
+// introduced by the next field. The newest operand must still drop first.
+fn __exr_cleanup_prefix(newest: *mut u8, oldest: *mut u8) {
+    let frame = __exr_current_catch();
+    if frame.is_null() { return; }
+    unsafe {
+        if (*frame).unwinding { return; }
+        let mut link = &raw mut (*frame).cleanups;
+        while !(*link).is_null() && (**link).flag != newest {
+            link = &raw mut (**link).previous;
+        }
+        if (*link).is_null() || *link == (*frame).cleanups { return; }
+        let head = *link;
+        let mut tail = head;
+        while !tail.is_null() && (*tail).flag != oldest {
+            tail = (*tail).previous;
+        }
+        if tail.is_null() { return; }
+        *link = (*tail).previous;
+        (*tail).previous = (*frame).cleanups;
+        (*frame).cleanups = head;
+    }
+}
+
 fn __exr_cleanup_push(item: *mut __ExrCleanup, flag: *mut u8, data: *mut u8, destroy: fn(*mut u8), before: *mut u8) {
     let frame = __exr_current_catch();
     if frame.is_null() { return; }

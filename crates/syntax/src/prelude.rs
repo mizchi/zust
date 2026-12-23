@@ -4001,7 +4001,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("size_of") { need.insert("__exr_size_of_item"); }
     if sc.has("align_of") { need.insert("__exr_align_of_item"); }
     if sc.has("catch_unwind") {
-        need.extend(["__exr_panic_catch_unwind", "__exr_wasm_catch_unwind", "__exr_cleanup_head", "__exr_cleanup_restore", "__exr_cleanup_push"]);
+        need.extend(["__exr_panic_catch_unwind", "__exr_wasm_catch_unwind", "__exr_cleanup_head", "__exr_cleanup_restore", "__exr_cleanup_push", "__exr_cleanup_prefix"]);
         need.extend(FMT_NAMES.iter().copied());
     }
     // (a Peekable named in a type, `&mut Peekable<vec::IntoIter<i32>>`: its iterator's Item, through the Iterator
@@ -5951,7 +5951,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     loop {
         let mut changed = false;
         if need.contains("__exr_panic_catch_unwind") && !need.contains("__exr_cleanup_head") {
-            need.extend(["__exr_cleanup_head", "__exr_cleanup_restore", "__exr_cleanup_push"]);
+            need.extend(["__exr_cleanup_head", "__exr_cleanup_restore", "__exr_cleanup_push", "__exr_cleanup_prefix"]);
             need.extend(FMT_NAMES.iter().copied());
             changed = true;
         }

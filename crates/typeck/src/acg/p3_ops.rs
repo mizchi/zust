@@ -3030,12 +3030,18 @@ impl Cx<'_> {
             if field_sources.is_some() {
                 self.bk_frame();
             }
+            let temps = self.temps.len();
             let (v, vt) = self.expr(e, exp)?;
             if vt == Ty::Never {
                 if field_sources.is_some() {
                     self.bk_frame_end();
                 }
                 return Ok((None, Ty::Never));
+            }
+            // The initialized operands belong to the aggregate expression.
+            // Temporaries borrowed by completed fields live until the statement.
+            if self.cleanup_head.is_some() && self.temps.len() > temps && !prefix.is_empty() {
+                self.prioritize_prefix(&prefix);
             }
             if let Some(hint) = &mut hint_sol {
                 self.prog.match_ty(gen_fields[fi].1, vt, hint);
@@ -4169,6 +4175,16 @@ impl Cx<'_> {
         result
     }
 
+    fn prioritize_prefix(&mut self, prefix: &[usize]) {
+        let Some(&id) = self.prog.index.get("__exr_cleanup_prefix") else { return };
+        let last = self.temps[*prefix.last().unwrap()].flag;
+        let first = self.temps[prefix[0]].flag;
+        let last = self.b.ins().stack_addr(PTR, last, 0);
+        let first = self.b.ins().stack_addr(PTR, first, 0);
+        let f = self.fref(id, &self.prog.sigs[id as usize]);
+        self.b.ins().call(f, &[last, first]);
+    }
+
     /// The completed aggregate now owns each initialized element.
     pub(crate) fn finish_prefix(&mut self, prefix: Vec<usize>) {
         for index in prefix.into_iter().rev() {
@@ -4243,9 +4259,13 @@ impl Cx<'_> {
         let given = !soft && matches!(elem, Some(Ty::Ref(..)));
         for (k, e) in elems.iter().enumerate() {
             let moved = k == 0 && self.elem_first_hint(first_open, e, elem);
+            let temps = self.temps.len();
             let (v, t) = self.expr(e, elem)?;
             if t == Ty::Never {
                 return Ok((None, Ty::Never));
+            }
+            if self.cleanup_head.is_some() && self.temps.len() > temps && !prefix.is_empty() {
+                self.prioritize_prefix(&prefix);
             }
             // (a coercion site, as a struct literal's field: a place of a `&mut` is reborrowed, and the array holds the
             // loan (`[rr]` of rr: `&mut &mut i32` as a `[&mut i32; 1]`, then `**rr = 1` while it lives, E0506))

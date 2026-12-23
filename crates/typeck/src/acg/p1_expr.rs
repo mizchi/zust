@@ -2364,7 +2364,17 @@ impl Cx<'_> {
                 }
                 // (`&mut T` read where no reference type is expected is moved, not reborrowed: `{src}` / `let b = a;`)
                 let exp_none = self.bk.exp_none;
+                let temps = self.temps.len();
                 let p = self.place(e)?;
+                // Reading a field by value cannot carry a borrow of the
+                // temporary owner when the field holds no references.
+                if self.temps.len() > temps && matches!(e, Expr::Field(..))
+                    && !self.needs_drop(p.ty()) && !borrowck::has_refs(self.prog, p.ty(), 0)
+                    && let Place::Mem(base, _, _) = p
+                    && let Some(owner) = self.temps[temps..].iter_mut().find(|o| o.loc == Loc::Ptr(base))
+                {
+                    owner.extendable = false;
+                }
                 // (a field of an unsized type read as a value (`let t = r.tail;` with r: `&S<[u8]>`): its size is not
                 // known, as for `*slice`; a borrow of it (`&r.tail`) is a place, not here)
                 if p.ty().is_unsized() {
