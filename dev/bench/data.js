@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798016400506,
+  "lastUpdate": 1798016410659,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -587464,6 +587464,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 7369,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "606269e59a47294ee85b340ca0f874394b9d12bd",
+          "message": "Preserve transitive crate paths and infer closure and enum cast types (#2442)\n\nResolve re-exports across crate boundaries, handle async closure reborrows and avoid probing non-path tokens. Rust tests/ui gains 13 passing cases.",
+          "timestamp": "2026-12-23T17:32:32+09:00",
+          "tree_id": "c6d89e13ce24214160c0c77c3866fd16de50b62e",
+          "url": "https://github.com/mizchi/zust/commit/606269e59a47294ee85b340ca0f874394b9d12bd"
+        },
+        "date": 1798016409027,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 94.13,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2468,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 96.6,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1816,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 96.71,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 147,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 96.76,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7376,
             "unit": "tests"
           }
         ]
