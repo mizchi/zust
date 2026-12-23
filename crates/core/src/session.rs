@@ -28756,6 +28756,10 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>, stand
             continue;
         }
         if c.name.contains("::") { continue; }
+        if c.expr.contains('[') && c.expr.contains(';') && let Some(error) = const_initializer_diagnostic(a, src, c, huge_repeat) {
+            errors.push(error);
+            continue;
+        }
         if let Some(error) = static_initializer_error(a, src, c) {
             errors.push(error);
             continue;
@@ -28820,6 +28824,42 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>, stand
         let diagnostic = place_const_error(a, src, root, msg);
         if !errors.contains(&diagnostic) { errors.push(diagnostic); }
     }
+}
+
+/// An array of 4 TiB or more of literals that a constant's value makes, `&Data([0; (1 << 47) - 1])`: more memory than
+/// a compiler has, rustc's E0080 (at the `[` before the literal)
+#[cold]
+fn huge_repeat(expr: &crate::parse::Expr) -> Option<String> {
+    use crate::parse::Expr;
+    // (a count without casts, which the untyped evaluation would skip: `(1usize << 42) as u8 as usize` is 0)
+    fn has_cast(e: &Expr) -> bool {
+        let mut found = matches!(e, Expr::Cast(..));
+        crate::ast_closure::each_child_pub(e, &mut |x| found = found || has_cast(x));
+        found
+    }
+    if let Expr::Repeat(element, count) = expr
+        && let Expr::Lit(_, pos) = &**element
+        && pos.line != 0
+        && !has_cast(count)
+        && crate::ast_summary::const_int(count).is_ok_and(|n| n >= 1 << 42)
+    {
+        return Some(format!("{}:{}: tried to allocate more memory than available to compiler (E0080)", pos.line, pos.col.max(1)));
+    }
+    // (only the parts that evaluating the value runs: of an `if`, a `match`, a `while` the condition, of a `for` the
+    // iterable, of a `&&` / `||` the left side, and no closure's body: `if false { [0u8; 1 << 42].len() } else { 7 }`)
+    match expr {
+        Expr::If(c, ..) | Expr::Match(c, _) | Expr::While(_, c, _) | Expr::For(_, _, c, _) => return huge_repeat(c),
+        Expr::Binary(op, l, ..) if matches!(op.as_str(), "&&" | "||") => return huge_repeat(l),
+        Expr::Closure(..) => return None,
+        _ => {}
+    }
+    let mut found = None;
+    crate::ast_closure::each_child_pub(expr, &mut |x| {
+        if found.is_none() {
+            found = huge_repeat(x);
+        }
+    });
+    found
 }
 
 /// `const N: usize = usize::BYTES;` (E0599 at `BYTES`): a primitive's constant std does not have, in a constant's

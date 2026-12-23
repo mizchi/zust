@@ -2596,6 +2596,7 @@ run-pass	consts/const_fn_unsize.rs
 check-pass	consts/const_forget.rs
 compile-fail	consts/const_in_pattern/arrays-and-slices.rs
 check-pass	consts/const_in_pattern/const-bytes-slice-pattern.rs
+compile-fail	consts/const_in_pattern/cross-crate-fail.rs
 run-pass	consts/const_in_pattern/cross-crate-pass.rs
 run-pass	consts/const_in_pattern/custom-eq-branch-pass.rs
 run-pass	consts/const_in_pattern/cyclic-const-dag-pass.rs
@@ -2649,6 +2650,7 @@ compile-fail	consts/drop_box.rs
 compile-fail	consts/effect_param.rs
 build-pass	consts/empty-array-index-in-struct-init.rs
 build-pass	consts/enclosing-scope-rule.rs
+compile-fail	consts/enum-discr-type-err.rs
 compile-fail	consts/erroneous_type_in_const_return_value.rs
 compile-fail	consts/erroneous_type_in_promoted.rs
 compile-fail	consts/error-is-freeze.rs
@@ -2660,6 +2662,7 @@ compile-fail	consts/ice-extra-args-fn-abi-issue-127423.rs
 check-pass	consts/ice-zst-static-access.rs
 check-pass	consts/int_ptr_for_zst_slices.rs
 compile-fail	consts/invalid-const-in-body.rs
+compile-fail	consts/issue-102117.rs
 check-pass	consts/issue-104155.rs
 compile-fail	consts/issue-104609.rs
 compile-fail	consts/issue-104768.rs
@@ -2715,6 +2718,7 @@ check-pass	consts/issue-62045.rs
 compile-fail	consts/issue-63952.rs
 compile-fail	consts/issue-64662.rs
 check-pass	consts/issue-65348.rs
+check-pass	consts/issue-66342.rs
 compile-fail	consts/issue-66693-panic-in-array-len.rs
 compile-fail	consts/issue-66693.rs
 compile-fail	consts/issue-68542-closure-in-array-len.rs
@@ -2785,6 +2789,7 @@ check-pass	consts/promoted-storage.rs
 compile-fail	consts/promoted-type-error-issue-133968.rs
 compile-fail	consts/promoted_const_call3.rs
 run-pass	consts/promoted_const_call4.rs
+compile-fail	consts/promoted_running_out_of_memory_issue-130687.rs
 compile-fail	consts/promoted_size_overflow.rs
 check-pass	consts/promotion-drop-type-static-lifetime-86672.rs
 compile-fail	consts/qualif-union.rs

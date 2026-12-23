@@ -20146,6 +20146,19 @@ fn tail_only(e: &Expr) -> &Expr {
 }
 
 /// t names the type parameter k (an associated type or a `dyn` with parameters may: counted as naming it)
+/// names_param where what it cannot tell (past its depth, a type it does not look into) is no: for facts that only
+/// the parameter's being in t gives (`Self: 'b` of a method, for the impl's parameters the self type holds)
+pub(crate) fn surely_names_param(prog: &crate::program::Program, t: Ty, k: u8, depth: u32) -> bool {
+    match t {
+        Ty::Param(p) => p == k,
+        _ if depth >= 8 => false,
+        Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => surely_names_param(prog, *i, k, depth + 1),
+        Ty::Struct(s) => prog.structs[s as usize].symbolic && prog.structs[s as usize].args.iter().any(|&a| surely_names_param(prog, a, k, depth + 1)),
+        Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&a| surely_names_param(prog, a, k, depth + 1)),
+        _ => false,
+    }
+}
+
 pub(crate) fn names_param(prog: &crate::program::Program, t: Ty, k: u8, depth: u32) -> bool {
     match t {
         Ty::Param(p) => p == k,

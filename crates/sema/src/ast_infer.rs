@@ -6666,6 +6666,30 @@ impl Inf<'_> {
                 return self.known(Ty::Usize);
             }
         }
+        // (`TypeId::of::<T>()` / `any::type_name::<T>()`: a TypeId / a `&'static str`, which the code generator makes,
+        // so a closure that returns one has its type: `|| TypeId::of::<T>()`)
+        if let Expr::Path(None, p) = f
+            && args.is_empty()
+            && let [.., owner, last] = p.segs.as_slice()
+            && matches!(last.args.as_slice(), [crate::parse::GArg::Ty(_)])
+        {
+            if last.name == "of" && owner.name == "TypeId" && owner.args.is_empty()
+                && let Some(&id) = self.prog.struct_index.get("TypeId")
+                && self.prog.struct_item.get(id as usize).is_some_and(|&i| i >= self.prog.prelude_from)
+            {
+                return self.known(Ty::Struct(id));
+            }
+        }
+        if let Expr::Path(None, p) = f
+            && args.is_empty()
+            && let Some(last) = p.segs.last()
+            && last.name == "type_name"
+            && matches!(last.args.as_slice(), [crate::parse::GArg::Ty(_)])
+            && (p.segs.len() == 1 || p.segs[p.segs.len() - 2].name == "any")
+            && !self.prog.index.contains_key("type_name")
+        {
+            return self.known(Ty::Ref(false, intern(Ty::Str)));
+        }
         // (`slice::from_raw_parts(p, n)` / `_mut` (`ptr::slice_from_raw_parts` too): a slice of p's pointee, so a
         // `p.cast()` without a turbofish points to what the use wants: hashbrown's
         // `slice::from_raw_parts_mut(self.ctrl.as_ptr().cast(), n)` of a `&mut [MaybeUninit<Tag>]`. And

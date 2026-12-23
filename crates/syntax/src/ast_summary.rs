@@ -197,8 +197,10 @@ pub fn const_int(e: &Expr) -> R<i64> {
                 "*" => a.wrapping_mul(b),
                 "/" if b != 0 => a.wrapping_div(b),
                 "%" if b != 0 => a.wrapping_rem(b),
-                "<<" => a.wrapping_shl(b as u32),
-                ">>" => a.wrapping_shr(b as u32),
+                // (a shift by the width or more is no value of i64's: an error, for the caller's own evaluation of the
+                // expression at its type (`[u8; 1 << 70]`, E0080))
+                "<<" => u32::try_from(b).ok().and_then(|b| a.checked_shl(b)).ok_or_else(|| "attempt to shift left with overflow".to_string())?,
+                ">>" => u32::try_from(b).ok().and_then(|b| a.checked_shr(b)).ok_or_else(|| "attempt to shift right with overflow".to_string())?,
                 "|" => a | b,
                 "&" => a & b,
                 "^" => a ^ b,

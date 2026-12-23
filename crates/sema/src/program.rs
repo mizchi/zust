@@ -3023,12 +3023,25 @@ impl Insts {
                 // parameters are)
                 // (`Wf<Assoc = u8>` too, by its trait: a placeholder without `Wf` has no binding of it either. rustc
                 // names the trait alone, `T: Wf`)
-                if own && let Some(n) = crate::traits::bindings_only_trait(tr)
+                let bindings_only = if own { crate::traits::bindings_only_trait(tr) } else { None };
+                if let Some(n) = bindings_only
                     && prog.tdb.placeholder_lacks_own(prog, t, n)
                     && prog.tdb.excludes_rigid(prog, t, n)
                     && !crate::traits::where_clause_meets_impl(prog, t, base, &args, param)
                 {
                     return Err(format!("the trait bound `{}: {}` is not satisfied (for `{pn}`) {}", crate::traits::display_ty(prog, t), n.replace("__u_", ""), crate::traits::SOLVED_NO));
+                }
+                // (one with arguments, `Bar<N>` / `Baz<U>`, of a placeholder that none of its bounds (through their
+                // supertraits) gives the trait of, whatever the arguments, nor an impl for a type parameter: it lacks it
+                // with these arguments too, whatever the caller's parameters are)
+                if own && bindings_only.is_none() && tr.contains('<')
+                    && !tr.contains(['(', '\'', '=']) && !tr.trim_start().starts_with("for")
+                    && let Some(n) = tr.split('<').next().map(str::trim).map(|n| n.path_tail().unwrap_or(n))
+                    && prog.is_placeholder_ty(t)
+                    && prog.tdb.placeholder_lacks_own(prog, t, n)
+                    && !crate::traits::where_clause_meets_impl(prog, t, base, &args, param)
+                {
+                    return Err(format!("the trait bound `{}: {}` is not satisfied (for `{pn}`) {}", crate::traits::display_ty(prog, t), crate::traits::display_name(&crate::traits::bound_text(tr)), crate::traits::SOLVED_NO));
                 }
                 if self.lenient && tr.starts_with("Fn") && !own && prog.is_placeholder_ty(t)
                     && prog.item_of[base as usize].is_some_and(|item| item < prog.prelude_from)
@@ -10986,6 +10999,18 @@ impl Program {
     #[cold]
     #[inline(never)]
     fn const_default_errs(&self, items: &[SrcItem], sums: &[Summary], user: usize) -> R<()> {
+        // (the array lengths in t, at any depth)
+        fn lengths<'a>(t: &'a TySyn, out: &mut Vec<&'a str>) {
+            match t {
+                TySyn::Array(i, len) => {
+                    if let ArrLen::Const(text) = len { out.push(text) }
+                    lengths(i, out)
+                }
+                TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a, _) => a.iter().for_each(|x| lengths(x, out)),
+                TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) => lengths(i, out),
+                _ => {}
+            }
+        }
         for (item, summary) in items.iter().zip(sums).take(user) {
             if summary.adt_defaults.is_empty() {
                 continue;
@@ -10999,7 +11024,26 @@ impl Program {
             });
             let bounds = if trait_parameters.is_some() { &summary.trait_generics } else { &summary.adt_bounds };
             for (index, default) in summary.adt_defaults.iter().enumerate() {
-                let Some(default @ (TySyn::Array(_, ArrLen::Const(text)) | TySyn::ConstExpr(text))) = default else { continue };
+                let Some(default) = default else { continue };
+                // (an array's length inside another type, `T = ([u8; -1],)`: evaluated at the declaration too, as
+                // rustc does, not only at a use that takes the default)
+                if !matches!(default, TySyn::Array(_, ArrLen::Const(_)) | TySyn::ConstExpr(_)) {
+                    let mut nested = vec![];
+                    lengths(default, &mut nested);
+                    for text in nested {
+                        self.default_length_err(text, Ty::Usize).map_err(|message| format!("{}:1: {message}", item.line))?;
+                    }
+                    continue;
+                }
+                // (and of its element, `T = [[u8; -1]; N]`)
+                if let TySyn::Array(element, _) = default {
+                    let mut nested = vec![];
+                    lengths(element, &mut nested);
+                    for text in nested {
+                        self.default_length_err(text, Ty::Usize).map_err(|message| format!("{}:1: {message}", item.line))?;
+                    }
+                }
+                let (TySyn::Array(_, ArrLen::Const(text)) | TySyn::ConstExpr(text)) = default else { continue };
                 let declared = parameters.get(index).and_then(|parameter| {
                     bounds.iter().find(|(name, _)| name == parameter).and_then(|(_, bounds)| {
                         declared_const_param(bounds)
@@ -11010,19 +11054,30 @@ impl Program {
                         parameters.iter().take(index).any(|earlier| earlier == name)
                     }).map_err(|message| format!("{}:1: {message}", item.line))?;
                 }
-                if !text.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!')) {
-                    continue;
-                }
                 let ty = declared.and_then(|name| self.const_decl_ty(name)).unwrap_or(Ty::Usize);
-                let Ok(expression) = crate::parse::parse_expr(text) else { continue };
-                if let Err(message) = self.eval_const_as(&expression, ty)
-                    && message.ends_with("(E0080)")
-                {
-                    return Err(format!("{}:1: {message}", item.line));
-                }
+                self.default_length_err(text, ty).map_err(|message| format!("{}:1: {message}", item.line))?;
             }
         }
         Ok(())
+    }
+
+    /// The error of a default's constant expression of type ty (an array's length, a const parameter's value): an
+    /// E0080 of its evaluation, or any failure of one of literals only, `[u8; -1]`, which no use makes right
+    fn default_length_err(&self, text: &str, ty: Ty) -> R<()> {
+        use crate::parse::Expr;
+        fn literals_only(e: &Expr) -> bool {
+            let mut only = matches!(e, Expr::Lit(..) | Expr::Unary(..) | Expr::Binary(..) | Expr::Paren(..) | Expr::Cast(..));
+            crate::ast_closure::each_child_pub(e, &mut |x| only = only && literals_only(x));
+            only
+        }
+        if !text.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'<' | b'>' | b'(' | b'&' | b'|' | b'^' | b'!')) {
+            return Ok(());
+        }
+        let Ok(expression) = crate::parse::parse_expr(text) else { return Ok(()) };
+        match self.eval_const_as(&expression, ty) {
+            Err(message) if message.ends_with("(E0080)") || literals_only(&expression) => Err(message),
+            _ => Ok(()),
+        }
     }
 
     /// An alias that renames an ADT's parameters and can supply all of their defaults in type position.
@@ -13658,7 +13713,29 @@ impl Program {
                 return Err(format!("no associated function or constant named `{member}` found for type `{owner}` in the current scope (E0599)"));
             }
             let e = crate::parse::parse_expr(name)?;
-            let (value, ty) = self.eval_t(&e, 1, None).map_err(unplaced)?;
+            // (an unsuffixed literal out of a usize's range, `[u8; 18446744073709551616 + 0]`, before the evaluation
+            // wraps it to one; not in an expression where a cast or a suffixed literal may give literals another
+            // type, `(18446744073709551616 % 2u128) as usize`)
+            fn wide_literal(prog: &Program, e: &crate::parse::Expr, kind: It) -> R<()> {
+                // (its magnitude as a u128: lit_int's i128 wraps one of 2^127 or more below 0)
+                if let crate::parse::Expr::Lit(t, pos) = e && let Some(v) = lit_int(t) && v != 0 {
+                    prog.check_const_literal_range(v as u128, kind, false, *pos)?;
+                }
+                let mut result = Ok(());
+                crate::ast_closure::each_child_pub(e, &mut |x| if result.is_ok() { result = wide_literal(prog, x, kind) });
+                result
+            }
+            fn typed(e: &crate::parse::Expr) -> bool {
+                let mut found = matches!(e, crate::parse::Expr::Cast(..))
+                    || matches!(e, crate::parse::Expr::Lit(t, _) if t.starts_with(|c: char| c.is_ascii_digit()) && t.contains(['u', 'i']));
+                crate::ast_closure::each_child_pub(e, &mut |x| found = found || typed(x));
+                found
+            }
+            if let Some(usize) = It::of_ty(Ty::Usize) && !typed(&e) {
+                wide_literal(self, &e, self.target_const_int(usize)).map_err(unplaced)?;
+            }
+            // (its literals usizes, as the length's: `(1 << 47) - 1`, and `1 << 70` overflows)
+            let (value, ty) = self.eval_t(&e, 1, It::of_ty(Ty::Usize)).map_err(unplaced)?;
             if associated_alias && let Some(ty) = ty && ty.name() != "usize" {
                 return Err(format!("mismatched types: expected `usize`, found `{}`", ty.name()));
             }
@@ -24260,7 +24337,15 @@ impl Program {
                     } else {
                         // A same-enum dependency already has a value in env.
                         let e = crate::parse::parse_expr(&v.discr_src).map_err(|e| format!("{line}:1: {e}"))?;
-                        let x = match self.eval_enum_discriminant(&subst_consts(&e, &env), dt) {
+                        let e = subst_consts(&e, &env);
+                        let x = match self.eval_enum_discriminant(&e, dt) {
+                            // (a value of another integer type, `A = F::V` of a `const V: i32` in an enum without a
+                            // repr: E0308 at the discriminant, before the discriminants are compared (E0081). By the
+                            // types' names: an isize is an i64 to It's `==`, and a target's isize can be of another
+                            // width than the literal's (wasm32's))
+                            Ok(_) if let (Some(want), Ok((_, Some(actual)))) = (dit, self.eval_t(&e, 0, dit)) && actual.name() != want.name() => {
+                                return Err(format!("{line}:1: \u{6}discriminant {}\u{6}mismatched types: expected `{}`, found `{}` (E0308)", v.name, want.name(), actual.name()));
+                            }
                             Ok(x) => x,
                             // (a literal past the repr type is overflowing_literals, a lint: the discriminants
                             // are compared first, as values of that type, `0x8000_0000_0000_0000` as `i32` is 0, E0081)
@@ -26905,7 +26990,13 @@ fn subst_tysyn(t: &TySyn, ps: &[String], args: &[TySyn]) -> TySyn {
 /// keeps the wrapped value, as before
 pub fn syn_long_len(t: &TySyn) -> bool {
     match t {
-        TySyn::Array(i, len) => matches!(len, ArrLen::Lit(n) if *n >= crate::types::CONST_LEN_BASE as u64) || syn_long_len(i),
+        TySyn::Array(i, len) => (match len {
+            ArrLen::Lit(n) => *n >= crate::types::CONST_LEN_BASE as u64,
+            // (or an expression of literals of one, `[u8; 4294967296 + 0]`)
+            ArrLen::Const(e) => e.bytes().any(|b| b.is_ascii_digit()) && crate::parse::parse_expr(e).ok()
+                .and_then(|e| crate::ast_summary::const_int(&e).ok())
+                .is_some_and(|n| n >= i64::from(crate::types::CONST_LEN_BASE)),
+        }) || syn_long_len(i),
         TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a, _) => a.iter().any(syn_long_len),
         TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Assoc(i, _) => syn_long_len(i),
         _ => false,
