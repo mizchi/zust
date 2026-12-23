@@ -2232,6 +2232,7 @@ check-pass	const-generics/arg-in-pat-3.rs
 compile-fail	const-generics/argument_order.rs
 check-pass	const-generics/array-impls/alloc-traits-impls-length-32.rs
 check-pass	const-generics/array-impls/alloc-traits-impls-length-33.rs
+check-pass	const-generics/array-impls/alloc-types-impls-length-33.rs
 check-pass	const-generics/array-impls/core-traits-impls-length-32.rs
 check-pass	const-generics/array-impls/core-traits-impls-length-33.rs
 run-pass	const-generics/array-wrapper-struct-ctor.rs
@@ -3404,6 +3405,7 @@ compile-fail	dst/dst-bad-coerce2.rs
 compile-fail	dst/dst-bad-coerce3.rs
 compile-fail	dst/dst-bad-coerce4.rs
 compile-fail	dst/dst-bad-coercions.rs
+run-pass	dst/dst-coerce-rc.rs
 run-pass	dst/dst-coercions.rs
 run-pass	dst/dst-deref-mut.rs
 run-pass	dst/dst-deref.rs
@@ -11744,6 +11746,7 @@ run-pass	union/union-const-eval-field.rs
 check-pass	union/union-const-eval.rs
 compile-fail	union/union-const-pat.rs
 compile-fail	union/union-copy.rs
+compile-fail	union/union-deref.rs
 compile-fail	union/union-derive-clone.rs
 run-pass	union/union-derive-rpass.rs
 compile-fail	union/union-derive.rs
