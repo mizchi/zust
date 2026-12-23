@@ -1206,7 +1206,7 @@ fn std_debug_names(owner: &str) -> Option<(&'static [&'static str], &'static [&'
         "TakeWhile" => (ITER, &["TakeWhile"]),
         "SkipWhile" => (ITER, &["SkipWhile"]),
         "Scan" => (ITER, &["Scan"]),
-        "Chain" => (ITER, &["Chain"]),
+        "Chain" => (&["iter::", "io::"], &["Chain"]),
         "Fuse" => (ITER, &["Fuse"]),
         "Cycle" => (ITER, &["Cycle"]),
         "StepBy" => (ITER, &["StepBy"]),
@@ -5590,7 +5590,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // (the writes through a shared standard stream or sink, `impl Write for &Stdout`, `__stdio_ref`: for a program whose
     // own text borrows one, `&std::io::stdout()`, `let out = &stdout;`)
     if need.contains("Write") && ["Stdout", "Stderr", "Sink"].iter().any(|t| need.contains(*t))
-        && ["&Stdout", "&Stderr", "&Sink", "&std::io::", "&io::", "&stdout", "&stderr", "&sink", "&mut &"].iter().any(|t| sc.has_crate(t))
+        && ["&Stdout", "&Stderr", "&Sink", "&std::io::", "&io::", "&stdout", "&stderr", "&sink", "&mut &", "&'static std::io::"].iter().any(|t| sc.has_crate(t))
     {
         need.insert("__stdio_ref");
     }
@@ -6561,7 +6561,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if !ref_ops && (need.contains("Wrapping") || need.contains("Saturating") || need.contains("NonZero") || need.contains("Ipv4Addr") || need.contains("Ipv6Addr")) {
             ref_ops = true;
             const REF_OPS: [&str; 22] = ["+ &", "- &", "* &", "/ &", "% &", "& &", "| &", "^ &", "<< &", ">> &", "+= &", "-= &", "*= &", "/= &", "%= &", "&= &", "|= &", "^= &", "<<= &", ">>= &", "-&", "!&"];
-            if REF_OPS.iter().any(|t| sc.has_crate(t)) {
+            // (or names a borrowed one, whose operators a bound may ask for, `X: Sub<Wrapping<i32>>` of a
+            // `&'static std::num::Wrapping<i32>`, or an operator of two parameters `a: &Wrapping<u32>`)
+            const REF_TYPES: [&str; 9] = [
+                "&'static std::num::", "&'static std::net::Ip", "&Wrapping<", "&Saturating<", "&NonZero<", "&Ipv4Addr", "&Ipv6Addr",
+                "&std::num::", "&num::",
+            ];
+            if REF_OPS.iter().any(|t| sc.has_crate(t)) || REF_TYPES.iter().any(|t| sc.has_crate(t)) {
                 changed = true;
                 need.insert("__ref_ops");
                 // (with the declarations of the traits they are impls of, which the rules for the values' own
