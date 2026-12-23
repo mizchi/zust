@@ -1279,6 +1279,8 @@ pub struct Item {
     pub init_text: String,
     /// Index of the unit variant selected by derive(Default).
     pub enum_default: Option<usize>,
+    /// Indices of variants declared with #[non_exhaustive].
+    pub open_variants: Vec<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -5138,13 +5140,14 @@ impl Parser<'_> {
             None
         };
         let mut enum_default = None;
+        let mut open_variants = vec![];
         let trait_member = std::mem::take(&mut self.trait_member);
-        let kind = self.item_kind(derive_default, &mut enum_default, trait_member)?;
+        let kind = self.item_kind(derive_default, &mut enum_default, &mut open_variants, trait_member)?;
         let init_text = std::mem::take(&mut self.init_text);
-        Ok(Item { attrs: attrs, vis: vis, kind: kind, line: line, col: col, init_text: init_text, enum_default })
+        Ok(Item { attrs: attrs, vis: vis, kind: kind, line: line, col: col, init_text: init_text, enum_default, open_variants })
     }
 
-    fn item_kind(&mut self, derive_default: Option<(u32, u32)>, enum_default: &mut Option<usize>, trait_member: bool) -> R<ItemKind> {
+    fn item_kind(&mut self, derive_default: Option<(u32, u32)>, enum_default: &mut Option<usize>, open_variants: &mut Vec<u64>, trait_member: bool) -> R<ItemKind> {
         if self.fragment && (self.punct_at(0, "::")
             || self.is_ident("union") && self.punct_at(1, "!")
             || self.is_ident("macro_rules") && self.punct_at(1, "!") && self.tok(2).is_some_and(|t| t.kind == TokKind::Open))
@@ -5336,8 +5339,11 @@ impl Parser<'_> {
                                 }
                                 defaults += 1;
                             }
-                            non_exhaustive |= attr == "#[ non_exhaustive ]";
                         }
+                        non_exhaustive |= attr == "#[ non_exhaustive ]";
+                    }
+                    if non_exhaustive {
+                        open_variants.push(vs.len() as u64);
                     }
                     if self.fragment {
                         self.vis()?;

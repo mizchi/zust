@@ -1507,6 +1507,8 @@ pub struct Program {
     /// The crate of each item, for resolving blanket and unit impls in dependency bodies.
     /// Uses dependency indices, u32::MAX - 1 for the current crate and u32::MAX for the prelude.
     pub item_crate: Vec<u32>,
+    /// Base ADT to the type (None) and variants marked #[non_exhaustive].
+    pub non_exhaustive: FxMap<u32, Vec<Option<u64>>>,
     /// A blanket impl's trait → the bounds of its self type's parameter, its where clauses' too
     /// (`impl<T: ?Sized> FutureExt for T where T: Future`: ?Sized, Future)
     pub blanket_bounds: FxMap<String, Vec<Vec<String>>>,
@@ -4547,6 +4549,7 @@ impl Program {
             blanket: FxMap::default(),
             blanket_all: FxMap::default(),
             item_crate: vec![],
+            non_exhaustive: FxMap::default(),
             blanket_bounds: FxMap::default(),
             blanket_selfs: Default::default(),
             blanket_traits: Default::default(),
@@ -5407,6 +5410,12 @@ impl Program {
             }
         }
         p.struct_item = sdefs.iter().map(|d| d.0 as u32).collect();
+        for (sid, &item) in p.struct_item.iter().enumerate() {
+            let open = &sums[item as usize].non_exhaustive;
+            if !open.is_empty() {
+                p.non_exhaustive.insert(sid as u32, open.clone());
+            }
+        }
         // (the concrete types in where clauses: `where Missing: Trait`)
         for (it, sm) in items.iter().zip(sums) {
             // (and an impl's self type, at its header: `impl Tr for xyz::T`)

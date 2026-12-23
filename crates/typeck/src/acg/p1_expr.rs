@@ -3529,6 +3529,9 @@ impl Cx<'_> {
                 if let Ty::Struct(sid) = from {
                     let sd = &self.prog.structs[sid as usize];
                     if to.is_int() && sd.is_enum && sd.variants.iter().all(|v| v.fields.is_empty()) {
+                        if self.foreign_non_exhaustive(sid).iter().any(Option::is_some) {
+                            return err(expr_start(x), format!("casting `{}` as `{}` is invalid (E0606)", self.prog.tn(from), self.prog.tn(to)));
+                        }
                         if self.prog.explicit_payload_discr.contains(&self.prog.base_of(sid)) {
                             return err(expr_start(x), format!("non-primitive cast: `{}` as `{}` (E0605)", self.prog.tn(from), self.prog.tn(to)));
                         }
@@ -4801,6 +4804,9 @@ impl Cx<'_> {
         });
         if let Some((sid, vi)) = variant {
             let v = &self.prog.structs[sid as usize].variants[vi];
+            if self.foreign_non_exhaustive(sid).contains(&Some(vi as u64)) {
+                return err(path.pos, format!("cannot create non-exhaustive variant `{}` using struct expression (E0639)", v.name));
+            }
             let mut args = vec![];
             for (fid, fe) in sfields {
                 if v.kind == crate::types::VariantKind::Struct && fid.parse::<u32>().is_ok() {
@@ -4922,6 +4928,9 @@ impl Cx<'_> {
             }
             return err(SP, "cannot find struct");
         };
+        if self.foreign_non_exhaustive(sid).contains(&None) {
+            return err(path.pos, "cannot create non-exhaustive struct using struct expression (E0639)");
+        }
         if (self_projection || record_alias.is_some()) && self.prog.field_priv.is_some() {
             let record = &self.prog.structs[sid as usize];
             if let Some((field, ..)) = record.fields.iter().find(|(name, ..)| self.field_privacy(sid, name, path.pos).is_err()) {
