@@ -16535,3 +16535,65 @@ fn associated_types_are_checked_before_normalization() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn concrete_mismatches_precede_inference_and_lints() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let cast = "enum Mode { One = 1 }\nstatic N:f32 = Mode::One as f32; fn main(){}";
+    let branch = "fn value()->(u8,&'static [u8]){ (1, &[2]) } fn main(){let (a,b) = if true{value()} else {\n(2u8,&[])};}";
+    let hidden = "trait Make<T>{fn f()->Option<T>;} impl<bool> Make<bool> for bool { fn f()->Option<bool>{\nSome(false) } } fn main(){}";
+    let block = "fn main(){let _v=\"42\".parse(); if false {\nlet r:&bool=unsafe{&42}; }}";
+    for (src, msg) in [(cast,"casting"),(branch,"incompatible types"),(hidden,"type parameter"),(block,"mismatched types")] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+    for src in [
+        cast.replace("as f32", "as u8 as f32"),
+        branch.replace("(a,b) =", "(a,b):(u8,&[u8]) ="),
+        hidden.replace("impl<bool>", "impl"),
+        block.replace(".parse()", ".parse::<i32>()").replace("&42", "&true"),
+    ] {
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn async_recursion_through_an_associated_result_requires_an_instantiation() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = "trait Next { type Result: Step; async fn next(self)->Self::Result; } struct A;
+impl Next for A { type Result=A; async fn next(self)->Self::Result{A} }
+trait Step { async fn step(self); }
+impl<T:Next> Step for T {
+    async fn step(self){self.next().await.step().await;}
+}
+fn main(){let _=async{ A.step().await; };}";
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line==5 && d.msg.contains("E0733")), "{ds:?}");
+    for other in [src.replace("A.step().await;", ""), src.replace("self.next().await.step().await", "Box::pin(self.next().await.step()).await")] {
+        let ds = check(&other);
+        assert!(ds.is_empty(), "{other}: {ds:?}");
+    }
+}
+
+#[test]
+fn generic_calls_keep_their_definition_site_obligations() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let method = "trait Mark<const N:usize>{} struct Row<T,const N:usize>([T;N]); impl<T,const N:usize> Row<T,N> { fn run(self){\nself.consume()} fn consume(self) where T:Mark<N>{} } fn main(){}";
+    let param = "trait Make<T>:Sized{fn make(_:T)->Self;} trait Base:Make<Self>{fn make_any<U>(v:U)-> Self {\nMake::make(v)}} fn main(){}";
+    let closure = "fn run<F:FnOnce()->Option<i32>>(f:F){\nf().or_else(|| -> ! {panic!()});} fn main(){}";
+    let display = "fn show(xs:impl IntoIterator){ for v in xs.into_iter(){\nprintln!(\"{v}\"); }} fn main(){}";
+    for (src, msg) in [(method,"Mark<N>"),(param,"Self: Make<U>"),(closure,"to return"),(display,"Display")] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+    for src in [
+        method.replace("run(self)", "run(self) where T: Mark<N>"),
+        param.replace("-> Self", "-> Self where Self:Make<U>"),
+        closure.replace(" -> !", " -> Option<i32>"),
+        display.replace("impl IntoIterator", "impl IntoIterator<Item=i32>"),
+    ] {
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

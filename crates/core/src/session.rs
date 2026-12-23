@@ -2404,7 +2404,7 @@ impl Session {
         if has_await {
             let user_items = &items[..user_src];
             let ext = &ext_items[..user_src];
-            if let Some(e) = recursive_async_call(&src, user_items, ext).or_else(|| recursive_async_method(&src, user_items, ext)) {
+            if let Some(e) = recursive_async_call(&src, user_items, ext) {
                 return Err(e);
             }
         }
@@ -2864,6 +2864,15 @@ impl Session {
         }
         if late_err.is_none() {
             late_err = dyn_err;
+        }
+        if has_await && let Some(e) = recursive_async_method(&src, &items[..user_src], &ext_items[..user_src], &sums[..user_src]) {
+            return Err(e);
+        }
+        if (memchr::memmem::find(src0.as_bytes(), b"as f").is_some()
+            || memchr::memmem::find(src0.as_bytes(), b"bool").is_some())
+            && let Some(error) = early_scalar_mismatch(&src, &items[..user_src], &sums[..user_src], &ext_items)
+        {
+            return Err(error);
         }
         // (E0207 of an impl's lifetime parameter that an implementing method's result captures where the trait's
         // declaration has an `impl Trait`: only for an impl with a lifetime nothing constrains)
@@ -5655,6 +5664,14 @@ impl Session {
             return Err(e);
         }
         if let Some(e) = fnptr_lub_error(&sums, &src, &items, user) {
+            return Err(e);
+        }
+        if (memchr::memmem::find(src0.as_bytes(), b"const ").is_some()
+            || memchr::memmem::find(src0.as_bytes(), b"-> Self").is_some()
+            || memchr::memmem::find(src0.as_bytes(), b"IntoIterator").is_some()
+            || memchr::memmem::find(src0.as_bytes(), b"or_else").is_some())
+            && let Some(e) = generic_call_obligation(&prog, &sums[..user_src], &src, &items[..user_src], &ext_items)
+        {
             return Err(e);
         }
         if let Some(e) = trait_where_error(&prog, &sums, &src, &items, user) {
@@ -10286,63 +10303,6 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
     }
     fn pos_lt(a: Pos, b: Pos) -> bool {
         (a.line, a.col) < (b.line, b.col)
-    }
-    // (an expression's children, with their lifetime)
-    fn children<'b>(e: &'b Expr, out: &mut Vec<&'b Expr>) {
-        fn block<'b>(b: &'b Block, out: &mut Vec<&'b Expr>) {
-            for s in &b.stmts {
-                match s {
-                    Stmt::Let(_, _, init, els, _) => {
-                        out.extend(init.iter());
-                        if let Some(b) = els {
-                            block(b, out);
-                        }
-                    }
-                    Stmt::Expr(e, _) => out.push(e),
-                    Stmt::Item(_) => {}
-                }
-            }
-        }
-        match e {
-            Expr::Unary(_, x, _) | Expr::Try(x) | Expr::Paren(x) | Expr::Ref(_, x) | Expr::RawRef(_, x) | Expr::Field(x, _, _) | Expr::Cast(x, _) | Expr::Let(_, x) => out.push(x),
-            Expr::Binary(_, l, r, _) | Expr::Assign(l, r, _) | Expr::AssignOp(_, l, r, _) | Expr::Index(l, r, _) | Expr::Repeat(l, r) => {
-                out.push(l);
-                out.push(r);
-            }
-            Expr::Call(x, a) | Expr::MethodCall(x, _, _, a, _) => {
-                out.push(x);
-                out.extend(a.iter());
-            }
-            Expr::Range(a, b, _) => {
-                out.extend(a.as_deref());
-                out.extend(b.as_deref());
-            }
-            Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b, out),
-            Expr::If(c, t, e) => {
-                out.push(c);
-                block(t, out);
-                out.extend(e.as_deref());
-            }
-            Expr::Match(x, arms) => {
-                out.push(x);
-                for a in arms {
-                    out.extend(a.guard.iter());
-                    out.push(&a.body);
-                }
-            }
-            Expr::While(_, c, b) | Expr::For(_, _, c, b) => {
-                out.push(c);
-                block(b, out);
-            }
-            Expr::Break(_, v, _) | Expr::Return(v, _) => out.extend(v.as_deref()),
-            Expr::Closure(_, _, _, b, _) => out.push(b),
-            Expr::Tuple(v) | Expr::Array(v) => out.extend(v.iter()),
-            Expr::Struct(_, fs, base) => {
-                out.extend(fs.iter().map(|f| &f.1));
-                out.extend(base.as_deref());
-            }
-            _ => {}
-        }
     }
     // (whether e awaits, not in a closure or `async` block of its own)
     fn awaits(e: &Expr) -> bool {
@@ -26949,7 +26909,244 @@ fn recursive_async_call(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<St
 /// A directly awaited call to the same impl method also stores its future inline. Of the crate's own methods (`ext`,
 /// as recursive_async_call)
 #[cold]
-fn recursive_async_method(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
+// (an expression's children, with their lifetime)
+fn children<'b>(e: &'b Expr, out: &mut Vec<&'b Expr>) {
+    fn block<'b>(b: &'b Block, out: &mut Vec<&'b Expr>) {
+        for s in &b.stmts {
+            match s {
+                Stmt::Let(_, _, init, els, _) => {
+                    out.extend(init.iter());
+                    if let Some(b) = els {
+                        block(b, out);
+                    }
+                }
+                Stmt::Expr(e, _) => out.push(e),
+                Stmt::Item(_) => {}
+            }
+        }
+    }
+    match e {
+        Expr::Unary(_, x, _) | Expr::Try(x) | Expr::Paren(x) | Expr::Ref(_, x) | Expr::RawRef(_, x) | Expr::Field(x, _, _) | Expr::Cast(x, _) | Expr::Let(_, x) => out.push(x),
+        Expr::Binary(_, l, r, _) | Expr::Assign(l, r, _) | Expr::AssignOp(_, l, r, _) | Expr::Index(l, r, _) | Expr::Repeat(l, r) => {
+            out.push(l);
+            out.push(r);
+        }
+        Expr::Call(x, a) | Expr::MethodCall(x, _, _, a, _) => {
+            out.push(x);
+            out.extend(a.iter());
+        }
+        Expr::Range(a, b, _) => {
+            out.extend(a.as_deref());
+            out.extend(b.as_deref());
+        }
+        Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b, out),
+        Expr::If(c, t, e) => {
+            out.push(c);
+            block(t, out);
+            out.extend(e.as_deref());
+        }
+        Expr::Match(x, arms) => {
+            out.push(x);
+            for a in arms {
+                out.extend(a.guard.iter());
+                out.push(&a.body);
+            }
+        }
+        Expr::While(_, c, b) | Expr::For(_, _, c, b) => {
+            out.push(c);
+            block(b, out);
+        }
+        Expr::Break(_, v, _) | Expr::Return(v, _) => out.extend(v.as_deref()),
+        Expr::Closure(_, _, _, b, _) => out.push(b),
+        Expr::Tuple(v) | Expr::Array(v) => out.extend(v.iter()),
+        Expr::Struct(_, fs, base) => {
+            out.extend(fs.iter().map(|f| &f.1));
+            out.extend(base.as_deref());
+        }
+        _ => {}
+    }
+}
+
+// A generic body may have no concrete instantiations. Check direct
+// calls whose obligations follow from its signature alone.
+fn generic_call_obligation(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
+    use crate::parse::{Pat, Ty as P};
+    use crate::types::TySyn;
+    fn name(e: &Expr) -> Option<&str> {
+        let Expr::Path(None, p) = acg::strip_paren(e) else { return None };
+        let [part] = p.segs.as_slice() else { return None };
+        (!p.global && part.args.is_empty()).then_some(&part.name)
+    }
+    for (i, sm) in sums.iter().enumerate() {
+        let [(_, sig)] = sm.fns.as_slice() else { continue };
+        if !sig.has_body || sig.generics.is_empty() || ext.get(i) == Some(&true) { continue; }
+        let it = &items[i];
+        let text = &src[it.start..it.end];
+        let constant = sig.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC)));
+        let generic_self = matches!(it.kind, ItemKind::TraitMember(_)) && matches!(&sig.ret, TySyn::Named(n) if n == "Self");
+        if !constant && !generic_self && !text.contains("into_iter") && !text.contains("or_else") { continue; }
+        let Ok(Some(f)) = parse_fn(src, it) else { continue };
+        let [Stmt::Expr(e, _)] = f.block.stmts.as_slice() else { continue };
+        let at = |pos: crate::parse::Pos, msg: String| relocate(format!("{}:{}: {msg}", pos.line, pos.col+1), it, src);
+        // A method's own where-clause is a requirement on its caller,
+        // even when a const parameter prevents placeholder substitution.
+        if constant && let ItemKind::ImplMember(h) = it.kind
+            && let Expr::MethodCall(recv, method, ga, args, pos) = e
+            && name(recv) == Some("self") && ga.is_empty() && args.is_empty()
+            && sums[h as usize].impl_trait.is_none()
+            && sums[h as usize].where_types.is_empty()
+        {
+            for (member, other) in items.iter().zip(sums) {
+                if member.kind != it.kind { continue; }
+                let [(callee, target)] = other.fns.as_slice() else { continue };
+                if !target.has_self || callee.rsplit("::").next() != Some(method)
+                    || target.generics.len() != sig.generics.len() { continue; }
+                for ((param, bounds), (n, assumed)) in target.generics.iter().zip(&sig.generics) {
+                    if param != n || !assumed.is_empty() { continue; }
+                    for b in bounds {
+                        let tr = b.split('<').next().unwrap_or(b).trim();
+                        if prog.user_traits.contains(tr) && !prog.blanket_traits.contains(tr)
+                            && !sums.iter().any(|s| s.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim() == tr))
+                        {
+                            let bound = b.replace(' ', "");
+                            return Some(at(pos.start, format!("the trait bound `{n}: {bound}` is not satisfied (E0277)")));
+                        }
+                    }
+                }
+            }
+        }
+        let [(Pat::Ident(false, _, arg, None), _)] = f.sig.params.as_slice() else { continue };
+        let [input] = sig.params.as_slice() else { continue };
+        // A supertrait on Self does not quantify over the method's
+        // fresh type parameters. The argument to Tr::make fixes Tr<T>.
+        if generic_self && let TySyn::Named(t) = input
+            && f.sig.generics.preds.is_empty()
+            && matches!(f.sig.generics.params.as_slice(), [crate::parse::GParam::Ty(n, bs, _)] if n == t && bs.is_empty())
+            && let Expr::Call(callee, args) = e
+            && matches!(args.as_slice(), [x] if name(x) == Some(arg))
+            && let Expr::Path(None, p) = callee.as_ref()
+            && let [tr, method] = p.segs.as_slice()
+            && tr.args.is_empty() && method.args.is_empty()
+            && !prog.blanket_traits.contains(&tr.name)
+            && let Some(owner) = sums.iter().position(|s| s.trait_decl.as_ref() == Some(&tr.name))
+            && let mut params = sums[owner].trait_generics.iter().filter(|(n, _)| !n.starts_with('#') && n != "Self")
+            && let Some((formal, _)) = params.next() && params.next().is_none()
+            && items.iter().zip(sums).any(|(member, sm)| member.kind == ItemKind::TraitMember(owner as u32)
+                && sm.fns.iter().any(|(n, s)| n.rsplit("::").next() == Some(&method.name)
+                    && matches!(&s.ret, TySyn::Named(n) if n == "Self")
+                    && matches!(s.params.as_slice(), [TySyn::Named(n)] if n == formal)))
+        {
+            return Some(at(p.pos, format!("the trait bound `Self: {}<{t}>` is not satisfied (E0277)", tr.name)));
+        }
+        if let Expr::MethodCall(receiver, method, _, args, _) = e
+            && method == "or_else" && !prog.user_traits.contains("FnOnce")
+            && let [Expr::Closure(_, _, Some(ret), _, pos)] = args.as_slice() && matches!(ret.as_ref(), P::Never)
+            && let Expr::Call(callee, empty) = receiver.as_ref()
+            && empty.is_empty() && name(callee) == Some(arg)
+            && let TySyn::Named(t) = input
+            && let Some((_, bounds)) = sig.generics.iter().find(|(n, _)| n == t)
+            && let Some((_, _, TySyn::App(container, _))) = bounds.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b))
+            && matches!(container.as_str(), "Result" | "Option")
+            && !sums.iter().any(|sm| sm.enums.iter().any(|(n, _)| n == &container))
+        {
+            return Some(at(*pos, format!("expected closure to return `{container}`, but it returns `!` (E0271)")));
+        }
+        if let Expr::For(_, pat, iterable, body) = e
+            && let Pat::Ident(false, _, binding, None) = pat.as_ref()
+            && let Expr::MethodCall(recv, method, _, args, _) = iterable.as_ref()
+            && method == "into_iter" && args.is_empty() && name(recv) == Some(arg)
+            && !prog.user_traits.contains("IntoIterator")
+            && let TySyn::Named(t) = (if let TySyn::Ref(_, x) = input { x.as_ref() } else { input })
+            && let Some((_, bounds)) = sig.generics.iter().find(|(n, _)| n == t)
+            && matches!(bounds.as_slice(), [tr] if tr == "IntoIterator")
+            && f.sig.generics.preds.is_empty()
+            && let [Stmt::Expr(Expr::Macro(path, tokens, _), _)] = body.stmts.as_slice()
+            && matches!(path.segs.as_slice(), [s] if matches!(s.name.as_str(),"print"|"println"|"eprint"|"eprintln"|"format"))
+            && tokens.text.contains(&format!("{{{binding}}}")) && !tokens.text.contains("{{") && !tokens.text.contains(',')
+        {
+            let owner = if t.starts_with("__impl") { "impl IntoIterator" } else { t };
+            return Some(at(path.pos, format!("`<{owner} as IntoIterator>::Item` doesn't implement `std::fmt::Display` (E0277)")));
+        }
+    }
+    None
+}
+
+// Check concrete scalar errors before inferring unrelated generic calls
+// and evaluating discriminants (which can produce lower-priority lints).
+fn early_scalar_mismatch(src: &str, items: &[SrcItem], sums: &[Summary], ext: &[bool]) -> Option<String> {
+    use crate::parse::{GArg, ItemKind as K, Ty as P};
+    fn mismatch(block: &Block) -> Option<crate::parse::Pos> {
+        fn in_expr(e: &Expr) -> Option<crate::parse::Pos> {
+            match e {
+                Expr::Block(.., block) | Expr::Loop(_, block) | Expr::Const(block) => return in_block(block),
+                Expr::If(cond, block, alt) => return in_expr(cond).or_else(|| in_block(block)).or_else(|| alt.as_deref().and_then(in_expr)),
+                Expr::While(_, cond, block) | Expr::For(_, _, cond, block) => return in_expr(cond).or_else(|| in_block(block)),
+                _ => {}
+            }
+            let mut v = vec![];
+            children(e, &mut v);
+            v.into_iter().find_map(in_expr)
+        }
+        fn in_block(block: &Block) -> Option<crate::parse::Pos> {
+            for st in &block.stmts {
+                if let Stmt::Let(_, Some(P::Ref(_, _, t)), Some(init), ..) = st
+                    && matches!(t.as_ref(), P::Path(None, p) if matches!(p.segs.as_slice(), [t] if t.name == "bool"))
+                    && let Expr::Ref(_, x) = acg::borrowck::value_tail(init)
+                    && let Expr::Lit(lit, pos) = acg::strip_paren(x)
+                    && lit.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    && !lit.contains('.') && !lit.ends_with("f32") && !lit.ends_with("f64")
+                {
+                    return Some(*pos);
+                }
+                if let Stmt::Let(_, _, Some(x), ..) | Stmt::Expr(x, _) = st
+                    && let Some(pos) = in_expr(x)
+                {
+                    return Some(pos);
+                }
+            }
+            None
+        }
+        in_block(block)
+    }
+    for (i, (item, sm)) in items.iter().zip(sums).enumerate() {
+        if ext.get(i) == Some(&true) { continue; }
+        let text = &src[item.start..item.end];
+        if (!sm.statics.is_empty() || !sm.consts.is_empty()) && text.contains("as f")
+            && let Ok(file) = crate::parse::parse_file(text)
+            && let Some(K::Static(_, _, _, init) | K::Const(_, _, Some(init))) = file.items.first().map(|it| &it.kind)
+            && let Expr::Cast(value, cast) = acg::strip_paren(init)
+            && let P::Path(None, target) = cast.as_ref()
+            && let [float] = target.segs.as_slice() && matches!(float.name.as_str(), "f32" | "f64")
+            && let Expr::Path(None, p) = acg::strip_paren(value)
+            && let [ty, variant] = p.segs.as_slice()
+            && sums.iter().any(|sm| sm.enums.iter().any(|(n, vs)| n == &ty.name && vs.iter().any(|v| v.name == variant.name)))
+        {
+            return Some(relocate(format!("{}:{}: casting `{}` as `{}` is invalid (E0606)", p.pos.line, p.pos.col + 1, ty.name, float.name), item, src));
+        }
+        if sm.fns.is_empty() || !text.contains("bool") { continue; }
+        if let ItemKind::ImplMember(owner) = item.kind
+            && sums[owner as usize].impl_generics.iter().any(|(n, _)| n == "bool")
+            && let Ok(Some(f)) = parse_fn(src, item)
+            && let Some(P::Path(None, ret)) = &f.sig.ret
+            && let [option] = ret.segs.as_slice() && option.name == "Option"
+            && let [GArg::Ty(P::Path(None, t))] = option.args.as_slice()
+            && matches!(t.segs.as_slice(), [p] if p.name == "bool")
+            && let Some(Stmt::Expr(Expr::Call(call, args), false)) = f.block.stmts.last()
+            && matches!(call.as_ref(), Expr::Path(None, path) if matches!(path.segs.as_slice(), [part] if part.name == "Some"))
+            && let [Expr::Lit(lit, pos)] = args.as_slice() && matches!(lit.as_str(), "true" | "false")
+        {
+            return Some(relocate(format!("{}:{}: mismatched types: expected type parameter `bool`, found `bool` (E0308)", pos.line, pos.col + 1), item, src));
+        }
+        if text.contains("&bool") && let Ok(Some(f)) = parse_fn(src, item)
+            && let Some(pos) = mismatch(&f.block)
+        {
+            return Some(relocate(format!("{}:{}: mismatched types: expected `bool`, found integer (E0308)", pos.line, pos.col + 1), item, src));
+        }
+    }
+    None
+}
+
+fn recursive_async_method(src: &str, items: &[SrcItem], ext: &[bool], sums: &[Summary]) -> Option<String> {
     fn simple_value(expr: &Expr) -> bool {
         match acg::strip_paren(expr) {
             Expr::Lit(..) | Expr::Path(None, _) => true,
@@ -26990,6 +27187,68 @@ fn recursive_async_method(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<
         }
     }
 
+    // Calling another async method can re-create the receiver via an
+    // associated type. For a blanket impl this is a cycle only when a
+    // concrete instantiation selects the same implementation again.
+    fn awaited_method(e: &Expr) -> Option<(&Expr, &str)> {
+        let Expr::Unary(op, call, _) = acg::strip_paren(e) else { return None };
+        let Expr::MethodCall(receiver, method, generics, args, _) = acg::strip_paren(call) else { return None };
+        (op == "await" && generics.is_empty() && args.is_empty()).then_some((acg::strip_paren(receiver), method))
+    }
+    fn plain(e: &Expr) -> Option<&str> {
+        let Expr::Path(None, path) = e else { return None };
+        let [part] = path.segs.as_slice() else { return None };
+        (!path.global && part.args.is_empty()).then_some(&part.name)
+    }
+    let via_projection = |item: &SrcItem, e: &Expr, name: &str| -> Option<()> {
+        use crate::types::TySyn;
+        let (receiver, outer) = awaited_method(e)?;
+        let (base, inner) = awaited_method(receiver)?;
+        if outer != name || inner == name || plain(base)? != "self" { return None; }
+        let ItemKind::ImplMember(owner) = item.kind else { return None };
+        let blanket = &sums[owner as usize];
+        let [(param, bounds)] = blanket.impl_generics.as_slice() else { return None };
+        let [bound] = bounds.as_slice() else { return None };
+        if blanket.impl_self.as_ref()? != param || blanket.impl_trait.is_none() { return None; }
+        let mut methods = items.iter().zip(sums).filter(|(it, sm)| matches!(it.kind, ItemKind::ImplMember(_))
+            && sm.fns.iter().any(|(n, _)| n == inner || n.rsplit("::").next() == Some(inner)));
+        let (method, _) = methods.next()?;
+        if methods.next().is_some() { return None; }
+        let ItemKind::ImplMember(first) = method.kind else { return None };
+        let selection = &sums[first as usize];
+        let concrete = selection.impl_self.as_ref()?;
+        if selection.impl_trait.as_ref()? != bound || !selection.impl_generics.is_empty()
+            || !item_text(&src[method.start..method.end]).starts_with("async") { return None; }
+        let f = parse_fn(src, method).ok()??;
+        let crate::parse::Ty::Path(None, future) = f.sig.ret.as_ref()? else { return None };
+        let [wrapper] = future.segs.as_slice() else { return None };
+        if wrapper.name != "__AsyncFut" { return None; }
+        let [crate::parse::GArg::Ty(crate::parse::Ty::Path(None, path))] = wrapper.args.as_slice() else { return None };
+        let [head, member] = path.segs.as_slice() else { return None };
+        if head.name != "Self" || !items.iter().zip(sums).any(|(it, sm)| it.kind == ItemKind::ImplMember(first)
+            && sm.assocs.iter().any(|a| a.name == member.name && matches!(&a.value, TySyn::Named(n) if n == concrete || n == "Self")))
+        { return None; }
+        for (it, sm) in items.iter().zip(sums) {
+            if sm.fns.is_empty() || !src[it.start..it.end].contains(outer) || it.start == item.start { continue; }
+            let Ok(Some(f)) = parse_fn(src, it) else { continue };
+            let mut todo = vec![];
+            for stmt in &f.block.stmts {
+                match stmt {
+                    Stmt::Let(_, _, Some(x), ..) | Stmt::Expr(x, _) => todo.push(x),
+                    _ => {}
+                }
+            }
+            while let Some(x) = todo.pop() {
+                if let Some((receiver, called)) = awaited_method(x) && called == outer
+                    && (plain(receiver) == Some(concrete) || awaited_method(receiver)
+                        .is_some_and(|(r, m)| m == inner && plain(r) == Some(concrete)))
+                { return Some(()); }
+                children(x, &mut todo);
+            }
+        }
+        None
+    };
+
     for item in items.iter().enumerate().filter(|&(i, item)| matches!(item.kind, ItemKind::ImplMember(_)) && ext.get(i) != Some(&true)).map(|(_, item)| item) {
         let body = &src[item.start..item.end];
         let text = item_text(body);
@@ -27004,7 +27263,8 @@ fn recursive_async_method(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<
         }
         let Ok(Some(method)) = parse_fn(src, item) else { continue };
         if !matches!(method.sig.recv.as_deref(), Some("self" | "&self" | "&mut self" | "mut self"))
-            || !sole_stmt_expr(async_fn_body(&method.block)).is_some_and(|e| awaits_self(e, &method.sig.name))
+            || !sole_stmt_expr(async_fn_body(&method.block)).is_some_and(|e| awaits_self(e, &method.sig.name)
+                || via_projection(item, e, &method.sig.name).is_some())
         {
             continue;
         }

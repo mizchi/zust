@@ -2720,6 +2720,19 @@ impl Cx<'_> {
         };
         let (ev, et) = match else_branch {
             Some(e) => {
+                // Without a contextual tuple type each arm constructs its
+                // own tuple. An unsizing coercion cannot be introduced
+                // inside a completed tuple when joining the arms.
+                if self.user_code && expected.is_none() && let Ty::Struct(tuple) = tt
+                    && self.prog.is_tuple(self.prog.base_of(tuple))
+                    && let Expr::Tuple(fields) = super::borrowck::value_tail(e)
+                    && self.prog.structs[tuple as usize].args.iter().zip(fields).any(|(t, v)| {
+                        matches!(t, Ty::Ref(_, target) if matches!(**target, Ty::Slice(_)))
+                            && matches!(strip_paren(v), Expr::Ref(_, x) if matches!(strip_paren(x), Expr::Array(_) | Expr::Repeat(..)))
+                    })
+                {
+                    return Err(self.at(branch_pos(e), format!("`if` and `else` have incompatible types: expected `{}`, found a tuple containing an array reference (E0308)", self.prog.tn(tt))));
+                }
                 // (an annotation's holes the then branch filled: the else branch is checked against them)
                 if !(super::borrowck::hint_holed(&hint) && !super::borrowck::block_gives_no_type(then_branch, tt)) {
                     self.bk_give_hint(&hint);
