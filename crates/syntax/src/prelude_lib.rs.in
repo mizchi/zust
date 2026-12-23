@@ -22895,7 +22895,7 @@ fn __exr_cleanup_restore(head: *mut __ExrCleanup) {
     if !frame.is_null() { unsafe { (*frame).cleanups = head; } }
 }
 
-fn __exr_cleanup_push(item: *mut __ExrCleanup, flag: *mut u8, data: *mut u8, destroy: fn(*mut u8)) {
+fn __exr_cleanup_push(item: *mut __ExrCleanup, flag: *mut u8, data: *mut u8, destroy: fn(*mut u8), before: *mut u8) {
     let frame = __exr_current_catch();
     if frame.is_null() { return; }
     unsafe {
@@ -22909,11 +22909,17 @@ fn __exr_cleanup_push(item: *mut __ExrCleanup, flag: *mut u8, data: *mut u8, des
             }
             link = &raw mut (**link).previous;
         }
-        (*item).previous = (*frame).cleanups;
+        let mut insertion = &raw mut (*frame).cleanups;
+        if !before.is_null() {
+            while !(*insertion).is_null() && (**insertion).flag != before {
+                insertion = &raw mut (**insertion).previous;
+            }
+        }
+        (*item).previous = *insertion;
         (*item).flag = flag;
         (*item).data = data;
         (*item).destroy = destroy;
-        (*frame).cleanups = item;
+        *insertion = item;
     }
 }
 

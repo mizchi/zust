@@ -1048,6 +1048,7 @@ impl<'p> Cx<'p> {
             format_args_scopes: vec![],
             format_args_backing: None,
             owned_binds: 0,
+            parameter_owner: None,
             at_binds: vec![],
             at_pat_at: None,
             in_destructuring_assignment: false,
@@ -2852,6 +2853,8 @@ pub struct Cx<'p> {
     /// Address of the lowered formatting expression and scope of its String.
     format_args_backing: Option<(usize, usize)>,
     pub owned_binds: usize,
+    /// Drop slot just before the next binding of a destructured parameter.
+    parameter_owner: Option<StackSlot>,
     /// The bindings the subpattern of each `x @ sub` being bound makes, innermost last: by move (not `Copy`), by copy,
     /// or by reference (whether `mut`), with their names (pat_bind, at_conflict)
     pub at_binds: Vec<Vec<(AtBind, String)>>,
@@ -6237,7 +6240,19 @@ impl Cx<'_> {
                             }
                         }
                     }
+                    // Parameter patterns lower to leading lets over synthetic
+                    // places. Keep each binding next to its parameter, so later
+                    // arguments (including their remaining fields) drop first.
+                    if let Some((_, _, flag)) = pre
+                        && let Expr::Path(None, path) = init
+                        && path.pos.line == 0
+                        && let Some(name) = ident_of(path)
+                        && (borrowck::synthetic_param(name) || name.starts_with("__exr_arg"))
+                    {
+                        self.parameter_owner = Some(flag);
+                    }
                     let r = self.pat_bind(pat, place, BindMode::Move);
+                    self.parameter_owner = None;
                     self.bk.tuple_first_receiver = None;
                     self.in_destructuring_assignment = assignment;
                     self.at_pat_at = ap0;

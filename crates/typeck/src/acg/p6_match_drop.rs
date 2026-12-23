@@ -697,6 +697,10 @@ impl Cx<'_> {
             } else {
                 None
             };
+            // A failed guard leaves before the normal pop_scope. Chain
+            // cleanups so each failure drops only the values already made.
+            let mut guard_exits = Vec::new();
+            let mut guard_scopes = 0;
             if let Some(g) = &arm.guard {
                 // (`P if let Q = e && c => ..`: each `let` of the guard tests and binds in the arm's scope, each other
                 // condition must hold; a failure goes to the next arm)
@@ -715,17 +719,50 @@ impl Cx<'_> {
                 if !cs.iter().any(|c| matches!(c, Expr::Let(..))) {
                     cs = vec![g];
                 }
-                for c in cs {
+                let mut failure = next;
+                for (index, c) in cs.iter().enumerate() {
                     if let Expr::Let(lpat, lexpr) = c {
+                        let temps = self.temps.len();
                         let Some(lplace) = self.let_scrutinee(lpat, lexpr)? else {
                             break;
                         };
-                        // (a pattern that is not of the value's type: at the pattern, `Ok(x) if let Err(_) = x`)
-                        self.pat_test(lpat, lplace, next).map_err(|m| self.at(crate::parse::pat_pos(lpat), m))?;
+                        let flag = self.last_scrut;
+                        let miss = if self.temps.len() > temps {
+                            let block = self.b.create_block();
+                            guard_exits.push((block, failure, self.temps[temps..].to_vec()));
+                            block
+                        } else { failure };
+                        self.pat_test(lpat, lplace, miss).map_err(|m| self.at(crate::parse::pat_pos(lpat), m))?;
+                        // A later scrutinee may move an earlier binding, even
+                        // when the new pattern shadows it. release_outer must
+                        // only set aside the bindings of this clause.
+                        self.scopes.push(vec![]);
+                        guard_scopes += 1;
+                        let owners = self.owned.len();
+                        let bound = self.owned_binds;
+                        let moved = (self.pat_moved.len(), self.pat_vars.len());
                         self.bk_bind_begin();
                         let r = self.pat_bind(lpat, lplace, BindMode::Move);
                         self.bk_bind_end();
                         r?;
+                        let bindings = self.owned.len() - owners;
+                        if self.owned_binds > bound {
+                            self.rel_parts = self.pat_parts(lplace, moved);
+                            let r = self.release_outer(lexpr, flag);
+                            self.rel_parts = None;
+                            r?;
+                        }
+                        // The binding can borrow the scrutinee. Keep it until
+                        // after the binding drops, interleaved for each let.
+                        let first = self.owned.len() - bindings;
+                        let depth = self.scopes.len() - 1;
+                        self.owned.extend(self.temps.drain(temps..).map(|mut o| { o.depth = depth; o }));
+                        self.owned[first..].rotate_left(bindings);
+                        if index + 1 < cs.len() && first < self.owned.len() {
+                            let block = self.b.create_block();
+                            guard_exits.push((block, failure, self.owned[first..].to_vec()));
+                            failure = block;
+                        }
                         continue;
                     }
                     // (a guard is a terminating scope: its temporaries go away before the arm or the next one runs, also
@@ -743,7 +780,7 @@ impl Cx<'_> {
                     }
                     self.bk_temps_end(bk0);
                     if let Some(c) = c {
-                        self.require(c, next);
+                        self.require(c, failure);
                     }
                 }
             }
@@ -833,6 +870,7 @@ impl Cx<'_> {
                 self.bk_branch_value(value, &arm.body);
             }
             self.drop_tail_temps(t0, (v, t));
+            for _ in 0..guard_scopes { self.pop_scope(); }
             self.pop_scope();
             // (an arm whose type is not that of the arms before it: at its body's tail, as rustc points; an empty
             // block's, `None => {}`, at the arm)
@@ -846,6 +884,11 @@ impl Cx<'_> {
                 return Err(self.at(at, "`match` arms have incompatible types (E0308)".to_owned()));
             }
             self.finish_arm(v, t, merge, &mut result_ty, &mut param, at)?;
+            for (block, target, values) in guard_exits {
+                self.b.switch_to_block(block);
+                for owner in values.into_iter().rev() { self.emit_owned_drop(owner); }
+                self.b.ins().jump(target, &[]);
+            }
             self.b.switch_to_block(next);
         }
         // どの arm にも合わない (rustc が網羅性を保証するので到達しない)
@@ -3420,6 +3463,12 @@ impl Cx<'_> {
     /// All records in this function are detached together at return.
     #[cold]
     pub(super) fn register_cleanup(&mut self, loc: Loc, ty: Ty, flag: StackSlot, off: i32) {
+        self.register_cleanup_before(loc, ty, flag, off, None);
+    }
+
+    /// Partial moves create flags after the original local was initialized.
+    /// Place their unwind records in the same order as normal scope exit.
+    fn register_cleanup_before(&mut self, loc: Loc, ty: Ty, flag: StackSlot, off: i32, before: Option<StackSlot>) {
         let Some(&id) = self.prog.index.get("__exr_cleanup_push") else { return };
         let Some(&g) = self.prog.index.get(crate::prelude::DROP_GLUE) else { return };
         let data = match loc {
@@ -3439,7 +3488,11 @@ impl Cx<'_> {
         let node = self.b.ins().stack_addr(PTR, slot, 0);
         let active = self.b.ins().stack_addr(PTR, flag, 0);
         let push = self.fref(id, &self.prog.sigs[id as usize]);
-        self.b.ins().call(push, &[node, active, data, destroy]);
+        let next = match before {
+            Some(slot) => self.b.ins().stack_addr(PTR, slot, 0),
+            None => self.b.ins().iconst(PTR, 0),
+        };
+        self.b.ins().call(push, &[node, active, data, destroy, next]);
     }
 
     /// 今のスコープのローカル変数として所有する
@@ -3448,6 +3501,15 @@ impl Cx<'_> {
             return;
         }
         let flag = self.new_flag(initialized);
+        if let Some(previous) = self.parameter_owner
+            && let Some(index) = self.owned.iter().rposition(|o| o.flag == previous)
+        {
+            let depth = self.owned[index].depth;
+            self.owned.insert(index + 1, Owned { loc, ty, flag, depth, off: 0, extendable: true });
+            self.parameter_owner = Some(flag);
+            if self.cleanup_head.is_some() { self.register_cleanup_before(loc, ty, flag, 0, Some(previous)); }
+            return;
+        }
         let depth = self.scopes.len() - 1;
         self.owned.push(Owned { loc, ty, flag, depth, off: 0, extendable: true });
         if self.cleanup_head.is_some() { self.register_cleanup(loc, ty, flag, 0); }
@@ -4450,9 +4512,10 @@ impl Cx<'_> {
             while i < self.owned.len() && self.owned[i].off > off && self.parts.iter().any(|p| p.0 == f0 && p.3 == self.owned[i].flag) {
                 i += 1;
             }
+            let before = self.owned[i - 1].flag;
             self.owned.insert(i, Owned { loc, ty: t, flag: ss, depth, off, extendable: true });
+            if self.cleanup_head.is_some() { self.register_cleanup_before(loc, t, ss, off, Some(before)); }
         }
-        if self.cleanup_head.is_some() { self.register_cleanup(loc, t, ss, off); }
         self.parts.push((f0, off, t, ss));
         ss
     }

@@ -2561,8 +2561,9 @@ impl Cx<'_> {
             self.lub_fnptr -= 1;
             return result;
         }
-        // let chains (`if let Some(x) = o && x > 0 { A } else { B }`): nested ifs, B in each failing branch
-        // (`if let Some(x) = o { if x > 0 { A } else { B } } else { B }`)
+        // A let chain has a single failure edge outside the binding scope.
+        // Lower it as a guard on unit so each failed test drops the successful
+        // prefix before entering the else branch, including on shadowing.
         if let Expr::Binary(op, ..) = &**cond {
             if op == "&&" {
                 fn chain<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
@@ -2585,41 +2586,39 @@ impl Cx<'_> {
                         let pos = if pos.line == 0 { expr_start(scrutinee) } else { pos };
                         return err(pos, "let chains are only allowed in Rust 2024 or later");
                     }
-                    // Inference keys are AST addresses. The boxed conditions and statements in the cloned
-                    // branches keep their new addresses as the nested ifs are assembled.
-                    let mut body = then_branch.clone();
+                    let at = cs.iter().map(|c| match c {
+                        Expr::Let(_, x) => expr_start(x),
+                        c => expr_start(c),
+                    }).find(|p| p.line != 0).unwrap_or(SP);
+                    let arms = vec![
+                        crate::parse::Arm {
+                            pat: Pat::Wild, pos: at, guard: Some((**cond).clone()),
+                            body: Expr::Block(None, false, then_branch.clone()),
+                        },
+                        crate::parse::Arm {
+                            pat: Pat::Wild, pos: at, guard: None,
+                            body: else_branch.as_deref().cloned().unwrap_or(Expr::Tuple(vec![])),
+                        },
+                    ];
+                    let ne = self.keep_expr(Expr::Match(Box::new(Expr::Tuple(vec![])), arms));
+                    let Expr::Match(_, arms) = ne else { unreachable!() };
+                    let Expr::Block(_, _, body) = &arms[0].body else { unreachable!() };
                     let (mut original, mut copied) = (vec![], vec![]);
+                    expr_type_keys(cond, &mut original);
+                    expr_type_keys(arms[0].guard.as_ref().unwrap(), &mut copied);
                     block_type_keys(then_branch, &mut original);
-                    block_type_keys(&body, &mut copied);
-                    copy_types(&mut self.lets, original, copied);
-                    for (i, c) in cs.iter().enumerate().rev() {
-                        let condition = Box::new((*c).clone());
-                        let otherwise = else_branch.clone();
-                        let (mut original, mut copied) = (vec![], vec![]);
-                        expr_type_keys(c, &mut original);
-                        expr_type_keys(&condition, &mut copied);
-                        if let Some((before, after)) = else_branch.as_deref().zip(otherwise.as_deref()) {
-                            expr_type_keys(before, &mut original);
-                            expr_type_keys(after, &mut copied);
-                        }
-                        copy_types(&mut self.lets, original, copied);
-                        let nested = Expr::If(condition, body, otherwise);
-                        if i == 0 {
-                            let at = cs
-                                .iter()
-                                .map(|c| match c {
-                                    Expr::Let(_, x) => expr_start(x),
-                                    c => expr_start(c),
-                                })
-                                .find(|p| p.line != 0)
-                                .unwrap_or(SP);
-                            let ne: &Expr = self.keep_expr(nested);
-                            let h = self.bk_take_hint();
-                            self.bk_give_hint(&h);
-                            return self.expr(ne, expected).map_err(|m| self.at(at, m));
-                        }
-                        body = crate::parse::Block { stmts: vec![Stmt::Expr(nested, false)], spos: Default::default() };
+                    block_type_keys(body, &mut copied);
+                    if let Some(otherwise) = else_branch {
+                        expr_type_keys(otherwise, &mut original);
+                        expr_type_keys(&arms[1].body, &mut copied);
                     }
+                    copy_types(&mut self.lets, original, copied);
+                    let h = self.bk_take_hint();
+                    self.bk_give_hint(&h);
+                    if self.bk.stmt_block == e as *const Expr as usize {
+                        self.bk.stmt_block = ne as *const Expr as usize;
+                    }
+                    return self.expr(ne, expected).map_err(|m| self.at(at, m));
                 }
             }
         }
