@@ -3366,3 +3366,78 @@ fn workspace_globs_use_the_exporting_crates_root() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn workspace_macro_keywords_follow_the_definition_edition() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_macro_editions_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    std::fs::write(&manifest, "lib dep dep.rs edition=2018\nbin app app.rs dep edition=2015\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), r#"
+#[macro_export]
+macro_rules! declare {
+    () => { pub fn async() {} };
+    (raw) => { pub fn r#async() {} };
+    ($name:ident) => { pub fn $name() {} };
+}
+"#).unwrap();
+    let app = dir.join("app.rs");
+    std::fs::write(&app, "fn main() {}").unwrap();
+    let crates = zustc::session::read_workspace(&manifest).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (arg, reserved) in [("", true), ("raw", false), ("async", false)] {
+        let src = format!("#[macro_use] extern crate dep;\ndeclare!({arg});\nfn main() {{}}");
+        let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &[(app.clone(), src)]).unwrap();
+        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+        if reserved {
+            assert!(errors.iter().any(|e| e.contains("app.rs:2:") && e.contains("keyword `async`")), "{errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{arg}: {errors:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workspace_non_exhaustive_applies_only_outside_the_defining_crate() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_non_exhaustive_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    std::fs::write(&manifest, "lib dep dep.rs edition=2021\nbin app app.rs dep edition=2021\n").unwrap();
+    let dep = dir.join("dep.rs");
+    let app = dir.join("app.rs");
+    let lib = r#"
+#[non_exhaustive] pub enum State { Ready }
+#[non_exhaustive] pub struct Data { pub n: u8 }
+pub enum Event { #[non_exhaustive] Record { n: u8 }, Done }
+pub fn local(s: State) -> Data { match s { State::Ready => Data { n: 0 } } }
+"#;
+    std::fs::write(&dep, lib).unwrap();
+    std::fs::write(&app, "fn main() {}").unwrap();
+    let crates = zustc::session::read_workspace(&manifest).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    let nested = "fn f(x: Option<State>) { match x { Some(State::Ready) => (), None => () } }";
+    for (body, open, error) in [
+        (nested, true, "E0004"),
+        (nested, false, ""),
+        (nested, true, "E0004"),
+        ("fn f(x: State) { match x { State::Ready => (), _ => () } }", true, ""),
+        ("fn f() { let _ = Data { n: 0 }; }", true, "E0639"),
+        ("fn f() { let _ = Event::Record { n: 1 }; }", true, "E0639"),
+        ("fn f(x: Event) { match x { Event::Record { .. } => (), Event::Done => () } }", true, ""),
+    ] {
+        let src = format!("use dep::{{State, Data, Event}};\n{body}\nfn main() {{}}");
+        let decls = if open { lib.to_owned() } else { lib.replace("#[non_exhaustive]", "") };
+        let overlays = [(app.clone(), src), (dep.clone(), decls)];
+        let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &overlays).unwrap();
+        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+        if error.is_empty() {
+            assert!(errors.is_empty(), "{body}: {errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.contains("app.rs:2:") && e.contains(error)), "{body}: {errors:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

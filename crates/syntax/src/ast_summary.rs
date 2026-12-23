@@ -5821,6 +5821,10 @@ pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
         return err(&format!("ambiguous associated type `{member}`: use fully-qualified syntax, `<Self as Trait>::{member}` (E0223)"));
     }
     let mut sm = Summary::default();
+    if item.attrs.iter().any(|a| a == "#[ non_exhaustive ]") {
+        sm.non_exhaustive.push(None);
+    }
+    sm.non_exhaustive.extend(item.open_variants.iter().copied().map(Some));
     // (`type Assoc<T = u32>;` in a trait or an impl: an associated type's parameters take no defaults)
     if let ItemKind::Type(_, g, ..) = &item.kind {
         if owner.is_some() && g.params.iter().any(|p| matches!(p, GParam::Ty(_, _, Some(_)))) {
