@@ -7,6 +7,7 @@ const RULES: u8 = 2;
 const WARNINGS: u8 = 4;
 const INCOMPLETE_INCLUDE: u8 = 8;
 const OR_PATTERNS: u8 = 16;
+const FOREIGN_SEMICOLON: u8 = 32;
 
 type Token = (u8, usize, usize);
 type Position = (u32, u32);
@@ -60,6 +61,7 @@ impl Scope {
                     b"unused_macro_rules" => RULES,
                     b"warnings" => WARNINGS,
                     b"incomplete_include" => INCOMPLETE_INCLUDE,
+                    b"semicolon_in_expressions_from_non_local_macros" => FOREIGN_SEMICOLON,
                     b"rust_2021_incompatible_or_patterns" | b"rust_2021_compatibility" => OR_PATTERNS,
                     _ => 0,
                 };
@@ -84,6 +86,10 @@ impl Scope {
 
     pub(super) fn incomplete_include_denied(scopes: &[Self], call: usize) -> bool {
         Self::lint_denied(scopes, call, INCOMPLETE_INCLUDE, 2)
+    }
+
+    pub(super) fn foreign_semicolon_denied(scopes: &[Self], call: usize) -> bool {
+        Self::lint_denied(scopes, call, FOREIGN_SEMICOLON, 0)
     }
 
     pub(super) fn or_patterns_denied(scopes: &[Self], definition: usize) -> bool {

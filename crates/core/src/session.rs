@@ -17433,6 +17433,33 @@ fn private_path(
             }
         }
     }
+    let make_resolver = || Ambiguity {
+        own_end,
+        b,
+        toks,
+        close: &close,
+        mods: &mods,
+        items: &items,
+        imps: &imps,
+        opaque: &opaque,
+        injected,
+        busy: vec![],
+        busy_imp: vec![],
+        steps: 0,
+        targets: FxMap::default(),
+        named: items
+            .iter()
+            .map(|its| {
+                let mut ix: FxMap<&[u8], Vec<u32>> = FxMap::default();
+                for (i, it) in its.iter().enumerate() {
+                    ix.entry(it.name).or_default().push(i as u32);
+                }
+                ix
+            })
+            .collect(),
+        cycles: vec![],
+        unknown: false,
+    };
     let check = |m: usize, segs: &[usize], from_root: bool, in_use: bool, glob: u8| -> Option<(usize, String)> {
         let first = t(segs[0]);
         let (mut cur, mut s) = match first {
@@ -17551,6 +17578,14 @@ fn private_path(
                 && !visible(cur, &target.vis, m)
             {
                 return Some((segs[i], format!("type `{}` is private", String::from_utf8_lossy(target.name))));
+            }
+            // A private module shadows types, but a glob may still
+            // export a constructor of that name in the value namespace.
+            if !in_use && t(segs[i] + 1) == b"." && defs.iter().all(|d| d.kind == "module")
+                && imps[cur].iter().any(|imp| imp.glob == 2)
+                && make_resolver().lookup(cur, name, m, 2).is_some_and(|defs| !defs.is_empty())
+            {
+                return None;
             }
             if defs.iter().any(|d| visible(cur, &d.vis, m)) {
                 return None;
@@ -17678,33 +17713,6 @@ fn private_path(
         parens::levels_around(src, 0, "unused_imports", true).map(|around| (levels, around))
     } else {
         None
-    };
-    let make_resolver = || Ambiguity {
-        own_end,
-        b,
-        toks,
-        close: &close,
-        mods: &mods,
-        items: &items,
-        imps: &imps,
-        opaque: &opaque,
-        injected,
-        busy: vec![],
-        busy_imp: vec![],
-        steps: 0,
-        targets: FxMap::default(),
-        named: items
-            .iter()
-            .map(|its| {
-                let mut ix: FxMap<&[u8], Vec<u32>> = FxMap::default();
-                for (i, it) in its.iter().enumerate() {
-                    ix.entry(it.name).or_default().push(i as u32);
-                }
-                ix
-            })
-            .collect(),
-        cycles: vec![],
-        unknown: false,
     };
     // Flattening must not make a sibling's constructors or type aliases
     // available as unqualified names. Resolve candidates before flattening.
