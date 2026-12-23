@@ -165,7 +165,8 @@ const UNSIZED_ASSOC_LOCAL: &str = "cannot be known at compilation time (E0277, s
 /// (`struct H;`), which are no parameters left unsubstituted
 pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String], letters: &[&str]) -> bool {
     // (a local where a constant goes (E0435), a binding of a variant's name (E0170): hold whatever the parameters are)
-    if e.ends_with("attempt to use a non-constant value in a constant (E0435)")
+    if e.ends_with("type annotations needed for cast target (E0282)") || e.ends_with("(E0409)")
+        || e.ends_with("attempt to use a non-constant value in a constant (E0435)")
         || (e.ends_with("(E0170)") && e.contains("pattern binding `"))
         // (a pattern of a type parameter's const, `A::X` of `A: Foo`, or `Self::C` in a trait's default (E0158): rustc
         // reports it at the generic body, whatever the parameters are)
@@ -208,6 +209,8 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String], letter
     }
     let Some(m) = e.find("mismatched types: expected `") else { return false };
     let tys: Vec<&str> = e[m..].split('`').skip(1).step_by(2).take(2).collect();
+    // A reference cannot be unit, regardless of the inferred pointee.
+    if matches!(tys.as_slice(), ["()", found] if found.starts_with("&mut ")) { return true; }
     // (the result of a trait's method `fn create() -> impl Form;` through a type parameter (ast_summary's
     // RPITIT_PREFIX): no bound can name it and no impl's type is it in a generic body, so it is another type than
     // any other, whatever the parameters are (`T::create()` and `U::create()` as two arms,
@@ -504,8 +507,8 @@ pub fn is_sret(s: &FnSig) -> bool {
 }
 
 /// Whether the machine call takes the result's place as a hidden parameter.
-fn abi_sret(s: &FnSig, wasm_scalar: Option<Type>) -> bool {
-    is_sret(s) && !s.ret.is_fat() && wasm_scalar.is_none()
+fn abi_sret(s: &FnSig, scalar_result: Option<Type>) -> bool {
+    is_sret(s) && !s.ret.is_fat() && scalar_result.is_none()
 }
 
 /// The scalar leaf of a wasm C ABI argument or result, with its storage at offset zero.
@@ -536,12 +539,42 @@ pub fn wasm_c_scalar(prog: &Program, ty: Ty, depth: u8) -> Option<Ty> {
 }
 
 #[inline(always)]
-fn wasm_c_result(prog: &Program, sig: &FnSig) -> Option<Type> {
-    if prog.target.is_wasm() && sig.foreign_abi && !sig.is_main && sig.ret.is_agg() {
-        wasm_c_aggregate_result(prog, sig)
-    } else {
-        None
+fn c_scalar_result(prog: &Program, sig: &FnSig) -> Option<Type> {
+    if !sig.foreign_abi || sig.is_main || !sig.ret.is_agg() {
+        return None;
     }
+    if prog.target.is_wasm() {
+        return wasm_c_aggregate_result(prog, sig);
+    }
+    if sig.params.iter().any(|t| t.is_agg()) {
+        return None;
+    }
+    native_c_enum_scalar(prog, sig.ret)
+}
+
+/// Native C-compatible enum results are carried directly in a register,
+/// including when the address of a locally defined extern function escapes.
+fn native_c_enum_scalar(prog: &Program, ty: Ty) -> Option<Type> {
+    let Ty::Struct(id) = ty else { return None };
+    let sd = &prog.structs[id as usize];
+    if !sd.is_enum { return None; }
+    let base = &prog.structs[prog.base_of(id) as usize];
+    if sd.nullable_fn_pointer {
+        return Some(PTR);
+    }
+    if base.name == "Option" && prog.is_prelude_struct(prog.base_of(id))
+        && matches!(sd.discriminant_niche(), Some((0, _, 0, 0)))
+        && matches!(sd.variants[1].fields.as_slice(), [(_, t @ (Ty::Ref(..) | Ty::Box(_)), 0)] if !t.is_fat())
+    {
+        return Some(PTR);
+    }
+    if !(prog.reprs.contains_key(&base.name) || prog.repr_c.contains(&base.name))
+        || sd.variants.is_empty() || sd.variants.iter().any(|variant| !variant.fields.is_empty())
+        || prog.size_align(sd.tag) != (sd.size, sd.align)
+    {
+        return None;
+    }
+    clif_ty(sd.tag)
 }
 
 #[cold]
@@ -564,8 +597,8 @@ pub(crate) fn has_fat(s: &FnSig) -> bool {
 pub fn clif_sig(prog: &Program, s: &FnSig) -> Signature {
     let mut sig = Signature::default();
     let ret_fat = !s.is_main && s.ret.is_fat();
-    let wasm_scalar = wasm_c_result(prog, s);
-    if abi_sret(s, wasm_scalar) {
+    let scalar_result = c_scalar_result(prog, s);
+    if abi_sret(s, scalar_result) {
         sig.params.push(AbiParam::new(PTR));
     }
     for &p in &s.params {
@@ -575,18 +608,18 @@ pub fn clif_sig(prog: &Program, s: &FnSig) -> Signature {
             sig.params.push(AbiParam::new(t));
         }
     }
-    sig.returns = abi_rets(s, ret_fat, wasm_scalar);
+    sig.returns = abi_rets(s, ret_fat, scalar_result);
     sig
 }
 
 /// The machine results of a fn by s (clif_sig's returns): ret_fat is whether s returns a fat pointer
-fn abi_rets(s: &FnSig, ret_fat: bool, wasm_scalar: Option<Type>) -> Vec<AbiParam> {
+fn abi_rets(s: &FnSig, ret_fat: bool, scalar_result: Option<Type>) -> Vec<AbiParam> {
     if s.is_main {
         vec![AbiParam::new(types::I32)]
     } else if ret_fat {
         vec![AbiParam::new(PTR), AbiParam::new(PTR)]
     } else if s.ret.is_agg() {
-        wasm_scalar.map(AbiParam::new).into_iter().collect()
+        scalar_result.map(AbiParam::new).into_iter().collect()
     } else {
         clif_ty(s.ret).map(AbiParam::new).into_iter().collect()
     }
@@ -903,6 +936,7 @@ impl<'p> Cx<'p> {
             scopes: vec![vec![]],
             loops: vec![],
             loop_hints: vec![],
+            break_if: (0, 0),
             ret: Ty::Unit,
             is_main: false,
             user_code: true,
@@ -928,7 +962,7 @@ impl<'p> Cx<'p> {
             custom_panic_caller: None,
             self_sid: None,
             sret: None,
-            wasm_scalar_return: None,
+            c_scalar_return: None,
             fresh: Default::default(),
             held: vec![],
             env_rigid: false,
@@ -996,6 +1030,7 @@ impl<'p> Cx<'p> {
             hoisted: vec![],
             in_fmt_args: 0,
             late_flags: vec![],
+            cleanup_head: None,
             parts: vec![],
             pat_moved: vec![],
             pat_vars: vec![],
@@ -1054,6 +1089,25 @@ pub fn static_vtable(prog: &Program, insts: &Mutex<Insts>, inl: &Inline, vt: cra
     let mut cx = Cx::new(prog, insts, inl, &Signature::default(), Default::default());
     let layout = if vt.function_item { (0, 1) } else { prog.size_align(vt.concrete) };
     cx.vtable_entries(vt.concrete, vt.object, layout, Sp::default())
+}
+
+/// Resolve qualified and generic function items in a static initializer
+/// with the same expected signature as an ordinary pointer coercion.
+pub fn static_function(prog: &Program, insts: &Mutex<Insts>, inl: &Inline, expr: &Expr, ty: Ty) -> Option<(usize, u32)> {
+    let expr = strip_paren(expr);
+    let Ty::Fn(_) = ty else { return None };
+    if !matches!(expr, Expr::Path(..)) {
+        return None;
+    }
+    let mut cx = Cx::new(prog, insts, inl, &Signature::default(), Default::default());
+    let block = cx.b.create_block();
+    cx.b.switch_to_block(block);
+    cx.b.seal_block(block);
+    let (Some(_), actual) = cx.path_value(expr, Some(ty)).ok()? else { return None };
+    if actual != ty || cx.frefs.len() != 1 {
+        return None;
+    }
+    cx.frefs.keys().next().map(|&id| (expr as *const _ as usize, id))
 }
 
 /// Select the storage operation for the concrete inner iterator.
@@ -1399,7 +1453,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         rec_begin();
     }
     let mut cx = Cx::new(prog, insts, inl, &clif_sig(prog, &sig), margs);
-    cx.wasm_scalar_return = wasm_c_result(prog, &sig);
+    cx.c_scalar_return = c_scalar_result(prog, &sig);
     cx.bk.on = bk_level > 0;
     cx.bk.level = bk_level;
     cx.bk.origin = origin;
@@ -2208,6 +2262,7 @@ pub fn unit_stmt_pos(e: &Expr) -> Sp {
             _ => els.as_deref().map_or(SP, unit_stmt_pos),
         },
         Expr::Match(_, arms) => arms.iter().find_map(|a| match &a.body {
+            Expr::Macro(..) if arms.len() == 1 => Some(expr_start(&a.body)),
             Expr::Block(_, _, b) => Some(tail(b)).filter(|p| p.line != 0),
             _ => None,
         }).unwrap_or(SP),
@@ -2546,6 +2601,9 @@ pub struct Cx<'p> {
     /// (`loop { break Some(v); }` moves v; after a `break Some(w)`, `break Some(v)` reborrows). Not in Loop: its size
     /// is that of the allocation of every fn's loops
     pub loop_hints: Vec<(Block, Option<Ty>)>,
+    /// The if-expression directly supplying a break value and the
+    /// destination loop. A nested break may determine its type.
+    pub break_if: (usize, usize),
     pub pending_label: Option<String>,
     pub ret: Ty,
     pub is_main: bool,
@@ -2590,7 +2648,7 @@ pub struct Cx<'p> {
     custom_panic_caller: Option<(Value, Sp)>,
     pub self_sid: Option<u32>,
     pub sret: Option<Value>,
-    wasm_scalar_return: Option<Type>,
+    c_scalar_return: Option<Type>,
     /// 呼び出しの戻り値を書かせた一時領域 (まだ誰も使っていない): 値渡し・let ではコピーせずにそのまま使う
     pub fresh: crate::fxhash::FxMap<u32, StackSlot>,
     /// The operands (by address) whose values are copied as they are read (held.rs)
@@ -2752,6 +2810,8 @@ pub struct Cx<'p> {
     pub hoisted: Vec<(String, Value, Value, Ty, Option<(Value, Value, Value)>)>,
     pub in_fmt_args: u32,
     pub late_flags: Vec<StackSlot>,
+    /// The caller's cleanup list when a native panic boundary is available.
+    pub cleanup_head: Option<Value>,
     /// The parts of locals partly moved out of (split_moved): (the local's flag, offset, type, the part's flag)
     pub parts: Vec<(StackSlot, i32, Ty, StackSlot)>,
     /// What patterns bound by value that needs dropping: (the base address of the place, its offset, type). A release
@@ -2944,6 +3004,7 @@ pub fn names_std_path(t: &crate::parse::Ty) -> bool {
 pub fn has_hole(prog: &Program, t: Ty) -> bool {
     match t {
         Ty::Param(i) => i == crate::program::HOLE,
+        Ty::Assoc(a) => has_hole(prog, a.base),
         Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => has_hole(prog, *i),
         // (`_` は型パラメータなので、型パラメータの残らないインスタンス (symbolic でない) には無い: 辿らない)
         Ty::Struct(sid) => prog.structs[sid as usize].symbolic && prog.structs[sid as usize].args.iter().any(|&a| has_hole(prog, a)),
@@ -3904,7 +3965,7 @@ impl Cx<'_> {
     }
 
     pub(crate) fn resolve_body_ty(&self, t: &crate::types::TySyn) -> R<Ty> {
-        if let Some(trait_name) = self.prog.sigs[self.root as usize].trait_of.as_deref() {
+        if let Some(trait_name) = self.prog.sigs.get(self.root as usize).and_then(|sig| sig.trait_of.as_deref()) {
             return self.prog.resolve_trait_body_type(t, trait_name, &self.env, self.edition());
         }
         match self.prog.resolve_env_edition(t, &self.env, self.edition()) {
@@ -4124,7 +4185,7 @@ impl Cx<'_> {
         let mut out = Vec::with_capacity(cv.len() + 2);
         if is_sret(sig) {
             let dst = cv.next().expect("internal: the result's place is missing");
-            if abi_sret(sig, wasm_c_result(self.prog, sig)) {
+            if abi_sret(sig, c_scalar_result(self.prog, sig)) {
                 out.push(dst);
             }
         }
@@ -4151,7 +4212,7 @@ impl Cx<'_> {
         if sig.ret.is_fat() && !sig.is_main {
             let r = self.b.inst_results(call).to_vec();
             self.store_fat_parts(cv[0], r[0], r[1]);
-        } else if wasm_c_result(self.prog, sig).is_some() {
+        } else if c_scalar_result(self.prog, sig).is_some() {
             let value = self.b.inst_results(call)[0];
             self.b.ins().store(mf(), value, cv[0], 0);
         }
@@ -4159,7 +4220,7 @@ impl Cx<'_> {
 
     /// A direct call of f by sig, with its arguments in acg's form (see [`Cx::abi_args`])
     pub(crate) fn call_abi(&mut self, f: FuncRef, sig: &FnSig, cv: &[Value]) -> Inst {
-        if !has_fat(sig) && wasm_c_result(self.prog, sig).is_none() {
+        if !has_fat(sig) && c_scalar_result(self.prog, sig).is_none() {
             return self.b.ins().call(f, cv);
         }
         let args = self.abi_args(sig, cv);
@@ -4172,14 +4233,14 @@ impl Cx<'_> {
     /// slot of the frame and given as its address, and a fat result gets a place of its own (the first, as for
     /// is_sret; [`Cx::return_place`] returns what it holds). Call it in the entry block.
     pub(crate) fn entry_params(&mut self, sig: &FnSig) -> Vec<Value> {
-        let wasm_scalar = wasm_c_result(self.prog, sig);
-        if !has_fat(sig) && wasm_scalar.is_none() {
+        let scalar_result = c_scalar_result(self.prog, sig);
+        if !has_fat(sig) && scalar_result.is_none() {
             return self.b.func_params();
         }
         let mut ps = self.b.func_params().into_iter();
         let mut out = Vec::with_capacity(sig.params.len() + 1);
         if is_sret(sig) {
-            out.push(if abi_sret(sig, wasm_scalar) { ps.next().expect("internal: the result's place is missing") } else { self.temp(sig.ret) });
+            out.push(if abi_sret(sig, scalar_result) { ps.next().expect("internal: the result's place is missing") } else { self.temp(sig.ret) });
         }
         for &p in &sig.params {
             if p.is_fat() {
@@ -4404,7 +4465,7 @@ impl Cx<'_> {
             }
             _ => match clif_ty(ty) {
                 None => Loc::Zst(self.bk.fresh_zst()),
-                Some(_) if self.addr_taken.contains(&name) => {
+                Some(_) if self.addr_taken.contains(&name) || self.cleanup_head.is_some() && self.needs_drop(ty) => {
                     let ss = self.slot(ty);
                     if let Some(v) = v {
                         if self.stores_word_narrowly(ty) {
@@ -4594,6 +4655,9 @@ impl Cx<'_> {
         let entry = self.b.create_block();
         self.b.switch_to_block(entry);
         let mut params = self.entry_params(sig);
+        if self.user_code {
+            self.cleanup_head = self.save_cleanup_head();
+        }
         if is_sret(sig) {
             self.sret = Some(params.remove(0));
         }
@@ -4859,6 +4923,11 @@ impl Cx<'_> {
                 let Some(&local) = self.bk.params.get(j) else { continue };
                 let region = r.and_then(|r| r.slots.get(j)).and_then(|s| s.iter().copied().find(|&c| c != crate::types::R_ELIDED_ADT));
                 if matches!(t, Ty::Ref(..)) && !region.is_some_and(outlives) {
+                    if matches!(t, Ty::Ref(_, Ty::Ref(false, _))) && r.and_then(|r| r.slots.get(j))
+                        .and_then(|codes| codes.get(1)).is_some_and(|&inner| outlives(inner))
+                    {
+                        self.bk.inner_outlives.push(local);
+                    }
                     callable_refs = true;
                 } else {
                     self.bk.static_params.push(local);
@@ -5389,6 +5458,7 @@ impl Cx<'_> {
             }
             return;
         }
+        if let Some(head) = self.cleanup_head { self.restore_cleanup_head(head); }
         if self.const_fn && self.bk_on() {
             self.bk_ev(borrowck::Ev::ConstExit);
         }
@@ -5424,7 +5494,7 @@ impl Cx<'_> {
             let z = self.b.ins().iconst(types::I32, 0);
             self.b.ins().return_(&[z]);
         } else if let Some(dst) = self.sret {
-            if let Some(scalar) = self.wasm_scalar_return {
+            if let Some(scalar) = self.c_scalar_return {
                 let value = self.b.ins().load(scalar, mf(), v.unwrap_or(dst), 0);
                 self.b.ins().return_(&[value]);
                 return;
@@ -5748,6 +5818,70 @@ impl Cx<'_> {
             }
             _ => false,
         }
+    }
+
+    // A missing initializer type can be secondary to a concrete
+    // mismatch at its first use. Check the callee's outer result
+    // before asking inference to solve its type arguments.
+    fn deferred_result_error(&self, name: &str, next: &Stmt) -> Option<String> {
+        let Stmt::Let(_, Some(expected), Some(Expr::Call(callee, args)), _, _) = next else { return None };
+        if !args.iter().any(|e| matches!(e, Expr::Path(None, p) if is_ident(p, name))) { return None; }
+        let sig = &self.prog.sigs[self.fn_item(callee)? as usize];
+        let expected = self.parse_ty(expected).ok()?;
+        let Ty::Struct(sid) = sig.ret else { return None };
+        if !matches!(expected, Ty::Bool | Ty::Char) && !expected.is_int() && !expected.is_float() { return None; }
+        let owner = &self.prog.structs[self.prog.base_of(sid) as usize].name;
+        Some(self.at(expr_start(callee), format!("mismatched types: expected `{}`, found `{owner}` (E0308)", self.prog.tn(expected))))
+    }
+
+    // An inherent method's arity is fixed even when some generic
+    // parameters of a tuple struct receiver are still unknown.
+    fn deferred_arity_error(&self, name: &str, init: &Expr, next: &Stmt) -> Option<String> {
+        let Expr::Call(ctor, _) = strip_paren(init) else { return None };
+        let Expr::Path(None, p) = ctor.as_ref() else { return None };
+        let owner = ident_of(p)?;
+        let sid = *self.prog.struct_index.get(owner)?;
+        let Stmt::Expr(Expr::MethodCall(recv, method, _, args, span), _) = next else { return None };
+        if !matches!(recv.as_ref(), Expr::Path(None, p) if is_ident(p, name)) { return None; }
+        let id = *self.prog.index.get(&format!("{owner}::{method}"))?;
+        let sig = &self.prog.sigs[id as usize];
+        if sig.impl_of != Some(sid) || !sig.has_self || sig.trait_of.is_some() { return None; }
+        let want = sig.params.len().checked_sub(1)?;
+        let got = args.len();
+        if want == got { return None; }
+        let plural = |n| if n == 1 { "" } else { "s" };
+        let verb = if got == 1 { "was" } else { "were" };
+        Some(self.at(span.at, format!("this method takes {want} argument{} but {got} argument{} {verb} supplied (E0061)", plural(want), plural(got))))
+    }
+
+    // A placeholder in a function pointer's parameter list represents
+    // one type. It cannot acquire a late-bound lifetime from a later
+    // call, even when the initializer diverges and produces no value.
+    fn check_inferred_fn_inputs(&self, name: &str, arity: usize, later: &[Stmt]) -> R<()> {
+        for stmt in later {
+            let expr = match stmt {
+                Stmt::Let(pat, _, init, _, _) if !crate::ast_closure::pat_binds_name_pub(pat, name) => init.as_ref(),
+                Stmt::Expr(expr, _) => Some(expr),
+                Stmt::Item(_) => continue,
+                _ => break,
+            };
+            let Some(Expr::Call(callee, args)) = expr.map(strip_paren) else { continue };
+            let Some(id) = self.fn_item(callee) else { continue };
+            let sig = &self.prog.sigs[id as usize];
+            // A missing region summary means every lifetime was
+            // elided. Inside a fn pointer, elision introduces a binder.
+            for (i, (arg, ty)) in args.iter().zip(&sig.params).enumerate() {
+                if let Expr::Path(None, p) = strip_paren(arg)
+                    && is_ident(p, name) && matches!(ty, Ty::Fn(ft) if ft.params.len() == arity
+                        && ft.params.iter().any(|t| matches!(t, Ty::Ref(..))))
+                    && sig.regions.as_ref().is_none_or(|regions| regions.slots.get(i).is_some_and(|slots| slots.first() == Some(&crate::types::R_FN)
+                        && slots.iter().any(|&r| crate::types::is_bound_code(r))))
+                {
+                    return Err(self.at(p.pos, "mismatched types: one function pointer is more general than the other (E0308)".into()));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A binding declared without a value (`let x: T;` / a part of `let [x, ];`): its storage, zeroed, and its drop
@@ -6307,6 +6441,15 @@ impl Cx<'_> {
                 }
                 Stmt::Let(pat, ann_ty, init, _, let_at) => {
                     let name = pat_name(pat)?;
+                    // A rest pattern cannot infer an unknown tuple's arity
+                    // from assignments following the match.
+                    if init.is_none() && ann_ty.is_none()
+                        && let Some(Stmt::Expr(Expr::Match(value, arms), _)) = blk.stmts.get(i + 1)
+                        && matches!(strip_paren(value), Expr::Path(None, p) if ident_of(p) == Some(name.as_str()))
+                        && arms.first().is_some_and(|arm| matches!(&arm.pat, Pat::Tuple(parts) if parts.iter().any(|p| matches!(p, Pat::Rest))))
+                    {
+                        return Err(self.at(*let_at, format!("type annotations needed for `{name}` (E0282)")));
+                    }
                     // The call fixes the arity even when its closure has
                     // untyped parameters that cannot yet be inferred.
                     if self.user_code && ann_ty.is_none()
@@ -6318,17 +6461,22 @@ impl Cx<'_> {
                     {
                         return Err(self.at(path.pos, format!("this function takes {} arguments but {} supplied (E0057)", params.len(), args.len())));
                     }
-                    // Field selection needs a known receiver at the
-                    // point of the access. A later assignment may have
-                    // supplied a whole-body inference hint too late.
+                    // Field lookup and indexing must choose a receiver before
+                    // later uses can constrain an unqualified Default call.
                     if self.user_code && ann_ty.is_none()
-                        && let Some(Expr::Call(f, args)) = init && args.is_empty()
-                        && matches!(&**f, Expr::Path(None, p) if matches!(p.segs.as_slice(), [tr, method]
-                            if tr.name == "Default" && tr.args.is_empty() && method.name == "default"))
-                        && let Some(Stmt::Expr(Expr::Field(receiver, _, _), _)) = blk.stmts.get(i+1)
-                        && matches!(&**receiver, Expr::Path(None, path) if ident_of(path) == Some(&name))
+                        && let Some(init) = init
+                        && let Some(Stmt::Expr(access, _)) = blk.stmts.get(i + 1)
+                        && let Expr::Field(receiver, ..) | Expr::Index(receiver, ..) = strip_paren(access)
+                        && matches!(strip_paren(receiver), Expr::Path(None, path) if ident_of(path) == Some(&name))
                     {
-                        return Err(self.at(*let_at, format!("type annotations needed for `{name}` (E0282)")));
+                        let mut value = strip_paren(init);
+                        while let Expr::Ref(_, inner) = value { value = strip_paren(inner); }
+                        if let Expr::Call(f, args) = value && args.is_empty()
+                            && matches!(&**f, Expr::Path(None, p) if matches!(p.segs.as_slice(), [tr, method]
+                                if tr.name == "Default" && tr.args.is_empty() && method.name == "default" && method.args.is_empty()))
+                        {
+                            return Err(self.at(*let_at, format!("type annotations needed for `{name}` (E0282)")));
+                        }
                     }
                     // Range expressions use ops::Range and its siblings.
                     // The new range module has distinct nominal types.
@@ -6377,7 +6525,27 @@ impl Cx<'_> {
                     let ann = match ann_ty {
                         // (`let v: Vec<Box<_>> = Vec::new();`: the holes are what inference found, when it did)
                         Some(t) => {
-                            let a = self.parse_let_ty(t, st)?;
+                            let mut a = self.parse_let_ty(t, st)?;
+                            if let Ty::Ref(_, Ty::Dyn(text)) = a && text.contains('_') {
+                                if let Some(Expr::Path(None, p)) = init.as_ref().map(strip_paren)
+                                    && let Some((_, source)) = ident_of(p).and_then(|n| self.lookup(n))
+                                {
+                                    a = fill_object_arguments(a, source);
+                                }
+                                // A subsequent annotation on the same binding can
+                                // constrain the arguments of the unsizing coercion.
+                                for stmt in &blk.stmts[i + 1..] {
+                                    let Stmt::Let(pat, annotation, value, ..) = stmt else { continue };
+                                    if let Some(Expr::Path(None, p)) = value.as_ref().map(strip_paren)
+                                        && ident_of(p) == Some(name.as_str())
+                                        && let Some(t) = annotation
+                                        && let Ok(target) = self.parse_let_ty(t, stmt)
+                                    {
+                                        a = fill_object_arguments(a, target);
+                                    }
+                                    if crate::ast_closure::pat_binds_name_pub(pat, &name) { break; }
+                                }
+                            }
                             if self.bk_on() && has_hole(self.prog, a) {
                                 holed = Some(a);
                             }
@@ -6415,7 +6583,7 @@ impl Cx<'_> {
                                 Some(body) => str_items(body),
                                 None => crate::ast_closure::vec_body_in(g, self.mbase).is_some_and(|body| str_items(&body)),
                             });
-                        !str_lit(e) && !str_vec
+                        !str_lit(e) && !str_items(e) && !str_vec
                     };
                     let other = match name.as_str() {
                         "__exr_r" => Some("__exr_l"),
@@ -6426,6 +6594,11 @@ impl Cx<'_> {
                         (Some(i), Some(o)) if ann.is_none() && hintable(i) => self.lookup(o).map(|x| x.1),
                         _ => None,
                     };
+                    if let Some(crate::parse::Ty::Fn(inputs, _, _)) = ann_ty
+                        && !inputs.is_empty() && inputs.iter().all(|t| matches!(t, crate::parse::Ty::Infer))
+                    {
+                        self.check_inferred_fn_inputs(&name, inputs.len(), &blk.stmts[i + 1..])?;
+                    }
                     // A deferred binding has storage but its drop flag stays clear until assignment.
                     let Some(init) = init else {
                         let ann = ann.filter(|&a| !has_hole(self.prog, a));
@@ -6434,6 +6607,9 @@ impl Cx<'_> {
                                 && let Some(at) = recursive_box_assignment(&name, &blk.stmts[i + 1..])
                             {
                                 return Err(self.at(at, "overflow assigning `Box<_>` to `_` (E0275)".to_string()));
+                            }
+                            if let Some(e) = blk.stmts.get(i + 1).and_then(|st| self.deferred_result_error(&name, st)) {
+                                return Err(e);
                             }
                             return err(SP, "cannot infer the type of this `let`; annotate it");
                         };
@@ -6519,6 +6695,13 @@ impl Cx<'_> {
                             }
                         }
                     }
+                    // Fill the pointee before lowering an unsizing
+                    // coercion to a raw slice or a struct with a slice tail.
+                    if let Some(t @ Ty::Ptr(..)) = ann && has_hole(self.prog, t)
+                        && let Some(actual @ Ty::Ref(..)) = self.peek(init)
+                    {
+                        ann = Some(fill_let_holes(self.prog, t, actual));
+                    }
                     // (`let x: &[_] = &[1, 2];`: the slice of the array's element type)
                     let ann = match ann {
                         Some(Ty::Ref(m, Ty::Slice(e))) if has_hole(self.prog, **e) => match self.peek(init) {
@@ -6563,6 +6746,11 @@ impl Cx<'_> {
                     };
                     let lit0 = std::mem::replace(&mut self.bk.lit_fields_for, lit);
                     let r = self.expr(init, ann.or(hint)).map_err(|e| {
+                        if e.contains("type annotations needed") && let Some(error) = blk.stmts.get(i + 1)
+                            .and_then(|st| self.deferred_arity_error(&name, init, st))
+                        {
+                            return error;
+                        }
                         // With a single arm and no expected type, the type
                         // variable belongs to the binding of the whole match.
                         if ann.is_none() && hint.is_none() && matches!(strip_paren(init), Expr::Match(_, arms) if arms.len() == 1)
@@ -6701,7 +6889,7 @@ impl Cx<'_> {
                     }
                     self.bk.mut_next = pat_mut(pat);
                     let rg_init = if self.rg_on() { self.rt_expr(init) } else { None };
-                    let opaque_once = ty.is_agg() && self.opaque_once_expr(init);
+                    let opaque_once = ty.is_agg() && (self.opaque_once_expr(init) || self.inferred_once_result(init, ty));
                     let coercion = stable_dyn.then(|| self.dyn_coercion_lifetimes(init, ty)).flatten();
                     let ty = coercion.as_ref().map_or(ty, |c| c.ty);
                     let origin = if stable_dyn {
@@ -6909,6 +7097,22 @@ impl Cx<'_> {
                     } else {
                         self.expr(e, exp)
                     };
+                    // A closure used as a statement does not bind its
+                    // parameters in the following expression. Report an
+                    // unresolved name there before inferring the closure.
+                    if *semi && r.as_ref().is_err_and(|m| m.contains("cannot infer the type of this closure parameter"))
+                        && let Expr::Closure(_, params, ..) = strip_paren(e)
+                        && let Some(Stmt::Expr(next, _)) = blk.stmts.get(i + 1)
+                    {
+                        for (name, at) in crate::ast_closure::used_vars_at(next) {
+                            if params.iter().any(|(pat, _)| crate::ast_closure::pat_binds_name_pub(pat, &name))
+                                && self.lookup(&name).is_none() && !self.prog.index.contains_key(&name)
+                                && !self.prog.const_index.contains_key(&name) && !self.prog.variant_names.contains_key(&name)
+                            {
+                                return Err(self.at(at, format!("cannot find value `{name}` in this scope (E0425)")));
+                            }
+                        }
+                    }
                     if self.user_code && *semi && let Expr::Index(_, _, at) = strip_paren(e)
                         && let Ok((_, ty)) = &r && ty.is_unsized()
                     {
@@ -7633,7 +7837,7 @@ impl Cx<'_> {
                 }
                 let Ty::Struct(mut sid) = t else { return None };
                 let field = self.prog.field(sid, name);
-                if span.start == span.at || self.private_tuple_field_at(sid, name, span.at).is_none() {
+                if span.start == span.at || self.inaccessible_field_at(sid, name, span.at).is_none() {
                     return field.map(|(t, _)| t);
                 }
                 for _ in 0..128 {
@@ -7643,7 +7847,7 @@ impl Cx<'_> {
                     }
                     sid = target;
                     if let Some((t, _)) = self.prog.field(sid, name)
-                        && self.private_tuple_field_at(sid, name, span.at).is_none()
+                        && self.inaccessible_field_at(sid, name, span.at).is_none()
                     {
                         return Some(t);
                     }
@@ -8139,7 +8343,7 @@ impl Cx<'_> {
         if let Some(&f) = self.frefs.get(&id) {
             return f;
         }
-        let rets: Vec<Type> = abi_rets(sig, !sig.is_main && sig.ret.is_fat(), wasm_c_result(self.prog, sig)).iter().map(|p| p.value_type).collect();
+        let rets: Vec<Type> = abi_rets(sig, !sig.is_main && sig.ret.is_fat(), c_scalar_result(self.prog, sig)).iter().map(|p| p.value_type).collect();
         // (a variadic C fn's name marked \u{2}: the Cranelift backend calls it through a trampoline that sets al)
         let name = if sig.variadic { format!("\u{2}{}", sym_name('f', id)) } else { sym_name('f', id) };
         let f = self.b.import_function(&name, rets);
@@ -8438,6 +8642,22 @@ pub(crate) fn raw_ptr_coerces(t: Ty, want: Ty) -> bool {
     }
 }
 
+/// Fill positional inference variables in a reference to the same trait
+/// object. Leave explicit arguments for the ordinary coercion check.
+fn fill_object_arguments(target: Ty, source: Ty) -> Ty {
+    let (Ty::Ref(m, Ty::Dyn(a)), Ty::Ref(_, Ty::Dyn(b))) = (target, source) else { return target };
+    let (Some((left, mut args)), Some((right, values))) = (dyn_type_arguments(a), dyn_type_arguments(b)) else { return target };
+    if left != right || args.len() != values.len() { return target; }
+    for (arg, val) in args.iter_mut().zip(values) {
+        if val.contains('=') || val.starts_with('\'') { return target; }
+        if *arg == "_" { *arg = val; }
+        else if val != "_" && *arg != val { return target; }
+    }
+    if args.is_empty() { return target; }
+    let Some(text) = crate::parse::norm_tokens(&format!("{left}<{}>", args.join(", "))) else { return target };
+    Ty::Ref(m, intern(Ty::Dyn(crate::types::intern_str(&text))))
+}
+
 /// Fill each written underscore from the corresponding part of the initializer, preserving
 /// concrete types and mutability even when the initializer disagrees with them.
 fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
@@ -8460,7 +8680,7 @@ fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
         (Ty::Ptr(m, w), Ty::Ptr(_, i)) => Ty::Ptr(m, inner(w, i)),
         // A raw pointer annotation requests a coercion of the reference
         // initializer even when its pointee type was left for inference.
-        (Ty::Ptr(m, Ty::Param(crate::program::HOLE)), Ty::Ref(r, i)) if !m || r => Ty::Ptr(m, i),
+        (Ty::Ptr(m, w), Ty::Ref(r, i)) if !m || r => Ty::Ptr(m, inner(w, i)),
         (Ty::Box(w), Ty::Box(i)) => Ty::Box(inner(w, i)),
         (Ty::Array(w, n), Ty::Array(i, _)) => Ty::Array(inner(w, i), n),
         (Ty::Slice(w), Ty::Slice(i) | Ty::Array(i, _)) => Ty::Slice(inner(w, i)),
@@ -8775,7 +8995,7 @@ pub(crate) fn elided_dyn_lifetimes_fit(prog: &crate::program::Program, mut want:
 }
 
 /// The outer trait arguments. Groups and nested angle brackets keep their commas.
-fn dyn_type_arguments(text: &str) -> Option<(&str, Vec<&str>)> {
+pub fn dyn_type_arguments(text: &str) -> Option<(&str, Vec<&str>)> {
     let Some((name, rest)) = text.split_once('<') else { return Some((text.trim(), Vec::new())) };
     let inner = rest.trim().strip_suffix('>')?;
     let mut args = Vec::new();

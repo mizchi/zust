@@ -2102,7 +2102,8 @@ pub(crate) fn std_renames_edits(
     let has_fmt_write = has("Write") && has("fmt");
     let has_bt_entry = has("btree_map") && has("Entry");
     let has_env = has("env") && (has("vars_os") || has("var_os"));
-    if !has_atomic && !has_mpsc && !has_fmt_write && !has_bt_entry && !has_env {
+    let has_iter_once = has("Once") && has("iter");
+    if !has_atomic && !has_mpsc && !has_fmt_write && !has_bt_entry && !has_env && !has_iter_once {
         return None;
     }
     let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
@@ -2138,7 +2139,7 @@ pub(crate) fn std_renames_edits(
     });
     let mut renamed: Vec<(u32, u8)> = vec![];
     for (ri, &(m, name, to)) in STD_RENAMES.iter().enumerate() {
-        if !(match m { "atomic" => has_atomic, "fmt" => has_fmt_write, "btree_map" => has_bt_entry, "env" => has_env, _ => has_mpsc })
+        if !(match m { "atomic" => has_atomic, "fmt" => has_fmt_write, "btree_map" => has_bt_entry, "env" => has_env, "iter" => has_iter_once, _ => has_mpsc })
             || !has(name)
         {
             continue;

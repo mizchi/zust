@@ -402,6 +402,8 @@ pub struct Bk {
     /// reference (`m.a` of `m: &MyStruct<'b>` with `a: &'static Int`), by the parameter's local. A closure with no
     /// `move` that uses the parameter only through one holds a copy of the field, not the parameter (bk_capture)
     pub static_fields: Vec<(u32, String)>,
+    /// The inner shared reference of a parameter outlives the callable result.
+    pub inner_outlives: Vec<u32>,
     /// The result is an `impl Trait`: a closure that borrows a local and is returned from a local holding it is
     /// rustc's E0597 at the use in its body (one returned itself, or in a `Box<dyn ..>`, is E0373)
     pub ret_impl: bool,
@@ -997,6 +999,10 @@ fn copy_kind<const STRICT: bool>(prog: &Program, t: Ty, depth: u32) -> bool {
                 // (an instance the impl's where clause bindings exclude, `impl<T: Copy> Copy for S<T> where S<T>:
                 // Tr<Out = T>` of `S<u8>` whose `Out` is `S<u8>`: moved (issue-25700))
                 prog.impls.contains(&(base, "Copy".to_string())) && (base == sid || !prog.copy_impl_excluded(t))
+                    // A derived impl bounds its parameters even in PhantomData or behind references.
+                    && (sd.args.is_empty() || prog.is_prelude_struct(base)
+                        || !prog.derived.get(&base).is_some_and(|ds| ds.iter().any(|d| d == "Copy"))
+                        || sd.args.iter().copied().all(part))
                     || prog.structs[base as usize].name == "ManuallyDrop" && prog.is_prelude_struct(base)
             };
             has_copy && sd.fields.iter().all(|f| part(f.1))
@@ -1016,6 +1022,29 @@ pub fn static_copy(prog: &Program, t: Ty, depth: u32) -> u8 {
         Ty::Array(e, _) => static_copy(prog, *e, depth + 1),
         Ty::Struct(sid) if prog.is_tuple(sid) => prog.structs[sid as usize].fields.iter().map(|f| static_copy(prog, f.1, depth + 1)).max().unwrap_or(0),
         _ => 2 * has_refs(prog, t, 0) as u8,
+    }
+}
+
+/// A tuple pattern implicitly dereferences its argument. An explicit reference
+/// pattern inside it resets the binding mode and can move a non-Copy field.
+pub(crate) fn moves_through_ref(prog: &Program, pat: &Pat, mut ty: Ty, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match pat {
+        Pat::Ref(_, inner) => matches!(ty, Ty::Ref(_, t) if matches!(&**inner, Pat::Ident(false, ..)) && pat_moves(prog, inner, *t, 0)),
+        Pat::Tuple(parts) => {
+            while let Ty::Ref(_, inner) = ty {
+                ty = *inner;
+            }
+            let Ty::Struct(sid) = ty else { return false };
+            if !prog.is_tuple(sid) { return false; }
+            let fs = &prog.structs[sid as usize].fields;
+            Cx::tuple_fields(parts.iter(), fs.len(), super::SP).is_ok_and(|pairs| {
+                pairs.iter().any(|(i, sub)| moves_through_ref(prog, sub, fs[*i].1, depth + 1))
+            })
+        }
+        _ => false,
     }
 }
 
@@ -1837,7 +1866,7 @@ impl Bk {
                         need_moves = true;
                     }
                     let lo = &self.locals[p.local as usize];
-                    if *a == Acc::Write && p.proj.is_empty() {
+                    if matches!(*a, Acc::Write | Acc::Modify) && p.proj.is_empty() {
                         need_inited |= lo.mutable == Some(false);
                     } else {
                         self.check_mut(&State::default(), p, *a, *sp, &mut errs);
@@ -2458,7 +2487,7 @@ impl Bk {
                 }
                 Ev::Acc(p, a, sp) => {
                     if let Some(errs) = errs.as_deref_mut() {
-                        if *a == Acc::Write && p.proj.is_empty() {
+                        if matches!(*a, Acc::Write | Acc::Modify) && p.proj.is_empty() {
                             self.check_mut(st, p, *a, *sp, errs);
                             // (unused_mut: a `let mut x;` assigned when it may have a value already needs the `mut`)
                             if st.inited.binary_search(&p.local).is_ok() && self.mut_flow.borrow().0.binary_search(&p.local).is_ok() {
@@ -3083,7 +3112,7 @@ pub enum CapMode {
 }
 
 /// The expression whose value e is: through parentheses and the tails of blocks (`unsafe { *p }`)
-pub(crate) fn value_tail(e: &Expr) -> &Expr {
+pub fn value_tail(e: &Expr) -> &Expr {
     match e {
         Expr::Paren(x) => value_tail(x),
         Expr::Block(None, _, b) => match b.stmts.last() {
@@ -3813,7 +3842,10 @@ impl Cx<'_> {
         if let Some(&r) = self.bk.ty_info.get(&t) {
             return r;
         }
-        let r = (is_copy(self.prog, t, 0), has_refs(self.prog, t, 0));
+        // A predicate on the entire wrapper permits copies even when its
+        // derive's bounds on the individual parameters cannot be proved.
+        let copy = is_copy(self.prog, t, 0) || self.has_structured_bound("Copy", t, &[]);
+        let r = (copy, has_refs(self.prog, t, 0));
         self.bk.ty_info.insert(t, r);
         r
     }
@@ -4054,7 +4086,7 @@ impl Cx<'_> {
             return None;
         }
         let fields = self.bk_value_fields(base)?;
-        if fields.option || sp.start != sp.at && self.private_tuple_field_at(fields.owner, name, sp.at).is_some() {
+        if fields.option || sp.start != sp.at && self.inaccessible_field_at(fields.owner, name, sp.at).is_some() {
             return None;
         }
         let def = &self.prog.structs[fields.owner as usize];
@@ -4242,7 +4274,7 @@ impl Cx<'_> {
                         // (a field of what an overloaded `Deref` reaches: `rc.y` with `rc: Rc<Point>`)
                         Ty::Struct(sid) if !self.prog.structs[sid as usize].is_enum
                             && (self.prog.field(sid, name).is_none()
-                                || span.start != span.at && self.private_tuple_field_at(sid, name, span.at).is_some()) =>
+                                || span.start != span.at && self.inaccessible_field_at(sid, name, span.at).is_some()) =>
                         {
                             // (as far as rustc's recursion limit, past which it rejects the program (E0055): a chain
                             // that long is followed, and a cycle (`type Target = Self`) ends)
@@ -4787,7 +4819,7 @@ impl Cx<'_> {
                     let deref = self.prog.method(sid, "deref");
                     if !(prelude && deref.is_some()) {
                         if let Some((ft, _)) = self.prog.field(sid, name)
-                            && (span.start == span.at || self.private_tuple_field_at(sid, name, span.at).is_none())
+                            && (span.start == span.at || self.inaccessible_field_at(sid, name, span.at).is_none())
                         {
                             return Some(ft);
                         }
@@ -5348,7 +5380,7 @@ impl Cx<'_> {
                 Some(Ev::Acc(p, Acc::Borrow(ln), sp))
             }
             _ => {
-                if t.is_some_and(|t| !matches!(t, Ty::Ref(..) | Ty::Box(_))) && !is_copy(self.prog, recv_ty, 0) {
+                if t.is_some_and(|t| !matches!(t, Ty::Ref(..) | Ty::Box(_))) && !self.bk_ty(recv_ty).0 {
                     return Some(Ev::Acc(p, Acc::Move, sp));
                 }
                 None
@@ -6235,6 +6267,11 @@ impl Cx<'_> {
         let move_kw = matches!(c, Expr::Closure(true, ..)) || self.once_env && self.async_move_future == Some(sp);
         // (a parameter the closure uses only through `&'static` fields of what it points to (bk_static_capture): not
         // a source of the closure's value)
+        if let Some(("**", _)) = field && self.bk.inner_outlives.contains(&l) {
+            let proj = vec![ref_deref(matches!(t, Ty::Ref(true, _)))];
+            self.bk_acc_place(BPlace { local: l, proj }, Acc::Read, sp);
+            return false;
+        }
         let had_src = static_rooted && self.bk.frames.last().is_some_and(|f| f.contains(&Src::Local(l)));
         if (by_move || move_kw || consumes_param) && field.map_or(self.bk.locals[l as usize].refs, |(_, ty)| self.bk_ty(ty).1) && !static_rooted {
             self.bk.cap_held.entry(c as *const Expr as usize).or_default().push(l);
@@ -6401,14 +6438,20 @@ impl Cx<'_> {
         if let Some((field, ty)) = field {
             let at = paths.iter().map(|x| x.3).find(|pos| pos.line != 0).unwrap_or(super::SP);
             // (a dotted path, `inner.zone`, is a field of each field before it)
-            let proj = field.split('.').map(|part| Proj::Field(part.to_owned())).collect();
-            paths = vec![(BPlace { local: l, proj }, Some(ty), CapMode::Val, at)];
+            let (proj, mode) = match field {
+                "*" => (vec![Proj::Deref(false)], CapMode::Ref),
+                "**" => (vec![ref_deref(matches!(t, Ty::Ref(true, _))), Proj::Shr], CapMode::Ref),
+                _ => (field.split('.').map(|part| Proj::Field(part.to_owned())).collect(), CapMode::Val),
+            };
+            paths = vec![(BPlace { local: l, proj }, Some(ty), mode, at)];
         } else if (by_move || move_kw) && !self.bk_ty(t).0 && self.needs_drop(t) {
             let used: Vec<&(BPlace, Option<Ty>, CapMode, Sp)> = paths.iter().filter(|x| x.0.local == l).collect();
             let parts = !used.is_empty() && used.iter().all(|x| !x.0.proj.is_empty() && x.0.proj.iter().all(|p| matches!(p, Proj::Field(_))) && x.1.is_some_and(|pt| self.bk_ty(pt).0));
             if parts && self.zeroable(t) {
                 copy_cap = true;
-            } else if !parts {
+            // Preserve a mixed pattern's borrows alongside its moves so
+            // returning the closure still checks the borrowed fields.
+            } else if !parts && (move_kw || !used.iter().any(|x| x.2 == CapMode::Ref && !x.0.proj.is_empty())) {
                 let at = paths.iter().map(|x| x.3).find(|a| a.line != 0).unwrap_or(super::SP);
                 paths = vec![(BPlace { local: l, proj: vec![] }, Some(t), CapMode::Val, at)];
             }
@@ -6598,7 +6641,7 @@ impl Cx<'_> {
                     };
                     self.bk_pat_cap(p, &field(base, name), Some(f.1), sp, &mut sub);
                 }
-                if sd.is_enum && sd.variants.len() > 1 {
+                if sd.is_enum && (sd.variants.len() > 1 || self.prog.non_exhaustive.get(&self.prog.base_of(sid)).is_some_and(|attrs| attrs.contains(&None))) {
                     // (the discriminant is read: the whole place, as strongly as its parts are used)
                     let mode = sub.iter().map(|x| x.2).max().unwrap_or(CapMode::Ref).max(CapMode::Ref);
                     out.push((base.clone(), t, mode, sp));
@@ -7074,13 +7117,13 @@ impl Cx<'_> {
         self.bk.call_temps.push(id);
     }
 
-    /// `IndexMut::index_mut(&mut b, ..)` of a place written: the `&mut b` loan, held until the index is evaluated
+    /// Keep a checked slice stable or hold the mutable IndexMut receiver while evaluating an index.
     /// (bk_call_temps_end)
-    pub(crate) fn bk_index_mut(&mut self, b: &Expr) -> bool {
+    pub(crate) fn bk_index_loan(&mut self, b: &Expr, mutable: bool) -> bool {
         let Some((p, _)) = self.bk_place(b) else { return false };
         let sp = err_pos(b);
         let ln = self.bk.loans.len() as u32;
-        self.bk.loans.push(Loan { place: p.clone(), mutable: true, sp, at: sp, quiet: false, capture: false });
+        self.bk.loans.push(Loan { place: p.clone(), mutable, sp, at: sp, quiet: false, capture: false });
         self.bk_ev(Ev::Acc(p, Acc::Borrow(ln), sp));
         self.bk_call_temp(&[Src::Loan(ln)], true);
         true
