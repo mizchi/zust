@@ -11305,6 +11305,15 @@ impl<T: Clone> __CowSized<T> {
     }
 }
 
+impl<T> AsRef<T> for __CowSized<T> {
+    fn as_ref(&self) -> &T {
+        match self {
+            Self::Borrowed(value) => *value,
+            Self::Owned(value) => value,
+        }
+    }
+}
+
 // (shown as the value it holds, as std's `Cow<B>`: clap's `write!(f, "{}", self.formatted())`, a `Cow<StyledStr>`)
 impl<T: Display> Display for __CowSized<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
@@ -11333,6 +11342,16 @@ impl<T: Debug> Debug for __CowSized<T> {
 impl<T> __CowSized<T> {
     pub fn is_borrowed(&self) -> bool {
         matches!(self, Self::Borrowed(_))
+    }
+
+    // (std's `impl<T: ?Sized + ToOwned> AsRef<T> for Cow<'_, T>`: the value it holds, `n.as_ref()` of a
+    // `Cow<BigUint>` (num-bigint-dig). Inherent as well, as Rc's: the compiler gives `as_ref()` of std's types its
+    // meaning itself)
+    pub fn as_ref(&self) -> &T {
+        match self {
+            Self::Borrowed(value) => *value,
+            Self::Owned(value) => value,
+        }
     }
 
     pub fn is_owned(&self) -> bool {

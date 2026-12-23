@@ -11179,7 +11179,12 @@ impl Cx<'_> {
                                 return self.expr_with_fixed_type(x, t);
                             }
                             let n = format!("{}::from", self.ty_key(t));
-                            let src = if self.trait_candidate(&n, "From").is_some() {
+                            // (a number from a primitive is std's whatever the program's own `impl From<W> for i64`: no
+                            // impl of a program's takes a primitive to a number. num-traits' `FromPrimitive::from_i64(From::from(n))`
+                            // of an `i8`, in num-bigint-dig, whose dependencies bring the prelude's `From<NonZero<i64>> for i64`)
+                            let prim_source = (t.is_int() || t.is_float()) && !self.prog.user_traits.contains("From")
+                                && self.peek(x).is_some_and(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char));
+                            let src = if !prim_source && self.trait_candidate(&n, "From").is_some() {
                                 Some(format!("<{} as From>::from", self.prog.tn(t)))
                             } else if (t.is_int() || t.is_float()) && self.peek(x).is_some_and(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char)) {
                                 // (`let b: u32 = From::from(4u16)`: a number's `from`, the widening cast; a narrowing

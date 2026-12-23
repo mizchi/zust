@@ -6090,6 +6090,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         // (and its method, which a bound alone (`T: AsRef<u32>` given an `Arc<u32>`) does not name)
         need.extend(["__rc_asref", "as_ref"]);
     }
+    if need.contains("__CowSized") && need.contains("AsRef") {
+        op_impls.push("AsRef");
+        need.insert("__cow_sized_asref");
+    }
     if need.contains("String") && need.contains("as_ref") && type_function_path(&mut sc, "String", "as_ref") {
         op_impls.push("AsRef");
         need.extend(["__string_asref", "as_str"]);

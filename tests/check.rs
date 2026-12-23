@@ -15632,6 +15632,92 @@ fn main() { println!("{}", addr::run()); }
 }
 
 #[test]
+fn an_operator_method_through_a_reference_to_a_number_is_stds() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (num-bigint-dig's `*d = d.not()` of a `d: &mut u8`: std's `impl Not for &u8` and the u8's, through the
+    // references, `!*d`; rustc prints `250 252 false -4 -1.5` for this one)
+    let source = "use std::ops::{Neg, Not};\nfn main() {\n    let a = 5u8;\n    let r = &a;\n    let x = r.not();\n    let mut b = 3u8;\n    let d = &mut b;\n    *d = d.not();\n    let t = true;\n    let rb = &t;\n    let y = rb.not();\n    let mut c = 4i8;\n    let m = &mut c;\n    let z = m.neg();\n    let f = 1.5f64;\n    let rr = &&f;\n    let w = rr.neg();\n    println!(\"{} {} {} {} {}\", x, b, y, z, w);\n}\n";
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // (still errors, E0599 in rustc: `neg` of an unsigned number, and `not` without the trait in scope)
+    for source in [
+        "use std::ops::Neg;\nfn main() { let a = 1u8; let r = &a; let _ = r.neg(); }\n",
+        "fn main() { let a = 1u8; let r = &a; let _ = r.not(); }\n",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.iter().any(|d| d.line == 2 || d.line == 1), "{source}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn an_index_of_a_programs_type_takes_its_impl_for_the_key() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (smallvec-like types: `d[..]` and `d[1..]` of the type's own `impl Index<RangeFull>` / `Index<RangeFrom<usize>>`,
+    // or of its `Deref` to a slice, are slices, not elements; and of several Index impls, `d[0]` is the usize one's,
+    // whichever is written first)
+    for source in [
+        "use std::ops::{Index, RangeFull, RangeFrom};\npub struct D(Vec<u64>);\nimpl Index<RangeFull> for D { type Output = [u64]; fn index(&self, _: RangeFull) -> &[u64] { &self.0 } }\nimpl Index<RangeFrom<usize>> for D { type Output = [u64]; fn index(&self, r: RangeFrom<usize>) -> &[u64] { &self.0[r] } }\nfn main() { let d = D(vec![1, 1, 2]); println!(\"{} {}\", d[..] == [1, 1, 2], d[1..] == [1, 2]); }\n",
+        "use std::ops::{Index, RangeFull, RangeFrom};\npub struct D<T>(Vec<T>);\nimpl<T> Index<RangeFull> for D<T> { type Output = [T]; fn index(&self, _: RangeFull) -> &[T] { &self.0 } }\nimpl<T> Index<RangeFrom<usize>> for D<T> { type Output = [T]; fn index(&self, r: RangeFrom<usize>) -> &[T] { &self.0[r] } }\nfn main() { let d = D(vec![1u64, 1, 2]); println!(\"{} {}\", d[..] == [1, 1, 2], d[1..] == [1, 2]); }\n",
+        "use std::ops::Deref;\npub struct D(Vec<u64>);\nimpl Deref for D { type Target = [u64]; fn deref(&self) -> &[u64] { &self.0 } }\nfn main() { let d = D(vec![1, 1, 2]); println!(\"{} {} {}\", d[..] == [1, 1, 2], d[1..] == [1, 2], d[..2] == [1, 1]); }\n",
+        "use std::ops::{Index, RangeFull};\npub struct D(Vec<u64>);\nimpl Index<RangeFull> for D { type Output = [u64]; fn index(&self, _: RangeFull) -> &[u64] { &self.0 } }\nimpl Index<usize> for D { type Output = u64; fn index(&self, i: usize) -> &u64 { &self.0[i] } }\nfn main() { let d = D(vec![1, 1, 2]); println!(\"{} {}\", d[0] == 1, d[..] == [1, 1, 2]); }\n",
+        "use std::ops::{Index, Range};\npub struct D(Vec<u64>);\nimpl Index<Range<usize>> for D { type Output = [u64]; fn index(&self, r: Range<usize>) -> &[u64] { &self.0[r] } }\nimpl Index<usize> for D { type Output = u64; fn index(&self, i: usize) -> &u64 { &self.0[i] } }\nfn main() { let d = D(vec![1, 1, 2]); let i = 2usize; println!(\"{} {} {}\", d[0] == 1, d[0..1] == [1], d[i] == 2); }\n",
+        // (smallvec's own: `impl<A: Array, I: SliceIndex<[A::Item]>> Index<I>` and a Deref to `[A::Item]`,
+        // num-bigint-dig's `self.data[..] == [1]`)
+        "use std::ops::{Deref, Index};\nuse std::slice::SliceIndex;\npub unsafe trait Array { type Item; fn slice(&self) -> &[Self::Item]; }\nunsafe impl<T, const N: usize> Array for [T; N] { type Item = T; fn slice(&self) -> &[T] { self } }\npub struct SmallVec<A: Array> { a: A, len: usize }\nimpl<A: Array> Deref for SmallVec<A> { type Target = [A::Item]; fn deref(&self) -> &[A::Item] { &self.a.slice()[..self.len] } }\nimpl<A: Array, I: SliceIndex<[A::Item]>> Index<I> for SmallVec<A> { type Output = I::Output; fn index(&self, index: I) -> &I::Output { &(**self)[index] } }\npub struct B { data: SmallVec<[u64; 4]> }\nimpl B { fn is_one(&self) -> bool { self.data[..] == [1] } fn first(&self) -> u64 { self.data[0] } fn tail(&self) -> bool { self.data[1..] == [2] } }\nfn main() { let b = B { data: SmallVec { a: [1, 2, 0, 0], len: 2 } }; println!(\"{} {} {}\", b.is_one(), b.first(), b.tail()); }\n",
+        "use std::ops::Index;\npub struct K; pub struct L;\npub struct D(u8, u16);\nimpl Index<K> for D { type Output = u8; fn index(&self, _: K) -> &u8 { &self.0 } }\nimpl Index<L> for D { type Output = u16; fn index(&self, _: L) -> &u16 { &self.1 } }\nfn main() { let d = D(3, 400); let a: u8 = d[K]; let b: u16 = d[L]; println!(\"{} {} {}\", a, b, d[L] == 400); }\n",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn a_cows_as_ref_and_a_numbers_from_of_a_primitive_are_stds() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (num-bigint-dig: `x + n.as_ref()` of a `n: Cow<BigUint>`, std's `AsRef<T> for Cow<'_, T>`, also as a bound's;
+    // and num-traits' `FromPrimitive::from_i64(From::from(n))` of an `i8` beside the program's own `impl From<W> for
+    // i64`: std's widening `From<i8>`; rustc prints `I(4) I(1) 5 9 3 7 4`)
+    let source = r#"
+use std::borrow::Cow;
+use std::ops::Add;
+#[derive(Clone, Debug)]
+struct U(u64);
+#[derive(Debug)]
+struct I(i64);
+impl<'a> Add<&'a U> for I { type Output = I; fn add(self, o: &U) -> I { I(self.0 + o.0 as i64) } }
+fn f(n: Cow<U>) -> I { let x = I(-1); x + n.as_ref() }
+fn g<T: AsRef<U>>(t: T) -> u64 { t.as_ref().0 }
+struct W(i64);
+impl From<W> for i64 { fn from(w: W) -> i64 { w.0 } }
+pub trait FP: Sized {
+    fn from_i8(n: i8) -> Option<Self> { FP::from_i64(From::from(n)) }
+    fn from_u16(n: u16) -> Option<Self> { FP::from_u64(From::from(n)) }
+    fn from_i64(n: i64) -> Option<Self>;
+    fn from_u64(n: u64) -> Option<Self>;
+}
+struct B(i64);
+impl FP for B {
+    fn from_i64(n: i64) -> Option<Self> { Some(B(n)) }
+    fn from_u64(n: u64) -> Option<Self> { Some(B(n as i64)) }
+}
+fn main() {
+    let u = U(5);
+    let c: Cow<u32> = Cow::Owned(9);
+    let n: &u32 = c.as_ref();
+    let e: i64 = From::from(W(4));
+    println!("{:?} {:?} {} {} {} {} {}", f(Cow::Borrowed(&u)), f(Cow::Owned(U(2))), g(Cow::Borrowed(&u)), n,
+        B::from_i8(3).unwrap().0, B::from_u16(7).unwrap().0, e);
+}
+"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // (still E0277 in rustc beside the program's impl: a narrowing `From`)
+    let source = "struct W(i64);\nimpl From<W> for u8 { fn from(w: W) -> u8 { w.0 as u8 } }\nfn main() { let _x: u8 = From::from(300u16); }\n";
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0277")), "{diagnostics:?}");
+}
+
+#[test]
 fn scoped_local_lints_follow_the_binding_and_its_reads() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     for (src, message, line) in [
