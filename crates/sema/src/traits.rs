@@ -1226,6 +1226,24 @@ impl TraitDb {
             if std::iter::once(subject).chain(args).any(crate::program::syn_has_assoc) {
                 return None;
             }
+            // For an unqualified GAT the syntactic base packs Self followed
+            // by the member arguments. Only accept an unambiguous owner.
+            if let Some((name, 0)) = crate::ast_types::gat_name(member) {
+                let TySyn::Tuple(parts) = subject else { return None };
+                let (base, params) = parts.split_first()?;
+                let subject @ Ty::Param(_) = p.resolve_g(base, names).ok()? else { return None };
+                let mut bounds = body.iter().filter(|pred| pred.ty == subject);
+                let bound = bounds.next()?;
+                if bounds.next().is_some() || owner.is_some_and(|tr| tr != bound.tr)
+                    || !args.is_empty() || bound.args.as_deref() != Some(&[])
+                    || !self.user.contains(&bound.tr) || !p.gat_declared_of(&bound.tr, name)
+                {
+                    return None;
+                }
+                let args = params.iter().map(|arg| p.resolve_g(arg, names).ok()).collect::<Option<Vec<_>>>()?;
+                projections.push(OverlapProjection { index, subject, owner: bound.tr.clone(), member: member.to_string(), args });
+                continue;
+            }
             let subject = p.resolve_g(subject, names).ok()?;
             if !matches!(subject, Ty::Param(_)) {
                 return None;
@@ -3197,9 +3215,29 @@ impl TraitDb {
     }
 
     /// Use an exact concrete impl as a witness. Match its ordinary arguments before normalizing projections.
+    /// In coherence a projection that reduces directly to itself cannot
+    /// establish disjointness. Verify the cycle under the same substitution
+    /// that proves the two impl bodies. Other failed normalizations stay unknown.
+    fn recursive_gat(p: &Program, receiver: Ty, owner: &str, member: &str, args: &[Ty]) -> Option<()> {
+        let mut definitions = p.assocs.iter().filter(|a| a.trait_name == owner && a.name == member
+            && a.ngen == 0 && a.ngat == args.len() && a.self_ty == receiver);
+        let def = definitions.next()?;
+        if definitions.next().is_some() || !p.trait_parameters(owner).is_empty() { return None; }
+        let Ty::Assoc(next) = def.value else { return None };
+        let (name, tr) = crate::ast_types::split_trait_assoc(&next.name);
+        if tr != Some(owner) || crate::ast_types::gat_name(name) != Some((member, 0)) { return None; }
+        let Ty::Struct(id) = next.base else { return None };
+        if !p.is_tuple(id) { return None; }
+        let parts = &p.structs[id as usize].args;
+        // Skip the GAT parameter marker. Substitute only the inputs, since
+        // substituting the entire projected result would enter the cycle.
+        let subst = std::iter::once(Ty::Unit).chain(args.iter().copied()).collect::<Vec<_>>();
+        parts.iter().map(|&t| p.subst(t, &subst)).eq(std::iter::once(receiver).chain(args.iter().copied())).then_some(())
+    }
+
     #[cold]
     fn projected_overlap(&self, p: &Program, projected: &Clause, concrete: &Clause) -> Option<ProjectedOverlap> {
-        if concrete.n != 0 || !concrete.where_ok || !projected.where_ok || concrete.alias.is_some()
+        if !concrete.where_ok || !projected.where_ok || concrete.alias.is_some()
             || projected.alias.is_some() || concrete.head.is_some() || projected.head.is_some()
         {
             return None;
@@ -3208,6 +3246,21 @@ impl TraitDb {
         let known = concrete.args.as_deref()?;
         let patterns = projected.args.as_deref()?;
         let projections = self.overlap_projections.get(&projected.item)?;
+        // A shared witness suffices even if a type argument is free. Failure
+        // at this witness never proves two generic heads disjoint.
+        let witness;
+        let known = if concrete.n == 0 {
+            known
+        } else {
+            if !concrete.body.is_empty() || !projections.iter().any(|pr| crate::ast_types::gat_name(&pr.member).is_some()) {
+                return None;
+            }
+            witness = known.iter().map(|&t| match t {
+                Ty::Param(_) => Ty::Unit,
+                other => other,
+            }).collect::<Vec<_>>();
+            &witness
+        };
         let projection_at = |index| projections.iter().find(|projection| projection.index == index);
         if patterns.len() != known.len()
             || std::iter::once(subject).chain(known.iter().copied()).any(|t| !ground(p, t, 0) || has_ref(p, t, 0) || has_dyn(p, t, 0))
@@ -3236,12 +3289,16 @@ impl TraitDb {
             let value = if let Some(projection) = projection_at(index) {
                 let receiver = cx.isubst(projection.subject, &sol, 0)?;
                 let args = projection.args.iter().map(|&arg| cx.isubst(arg, &sol, 0)).collect::<Option<Vec<_>>>()?;
+                if let Some((member, 0)) = crate::ast_types::gat_name(&projection.member) {
+                    Self::recursive_gat(p, receiver, &projection.owner, member, &args)?;
+                    continue;
+                }
                 cx.normalize_binding(receiver, &projection.member, &projection.owner, Some(&args))?.0
             } else {
                 cx.isubst(pattern, &sol, 0)?
             };
             if value != actual {
-                if ground(p, value, 0) && matches!((head(p, value), head(p, actual)), (Some(a), Some(b)) if a != b) {
+                if concrete.n == 0 && ground(p, value, 0) && matches!((head(p, value), head(p, actual)), (Some(a), Some(b)) if a != b) {
                     return Some(ProjectedOverlap::Disjoint);
                 }
                 return None;

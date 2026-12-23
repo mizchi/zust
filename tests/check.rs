@@ -17593,3 +17593,24 @@ fn main() { require(()); }
     let diagnostics = check(&source.replace("Output = bool", "Output = u8"));
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+#[test]
+fn recursive_gat_does_not_prove_impl_heads_disjoint() {
+    let source = r#"trait Family { type Member<T: Family>; }
+struct Node;
+impl Family for Node { type Member<T: Family> = <T as Family>::Member<Node>; }
+trait Visit<T, V> {}
+impl<T: Family, V: Copy> Visit<T::Member<T>, V> for T {}
+impl<V> Visit<u32, V> for Node {}
+fn main() {}"#;
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|d| d.line == 6 && d.msg.contains("E0119")), "{diagnostics:?}");
+    for valid in [
+        source.replace("<T as Family>::Member<Node>", "bool"),
+        source.replace("impl<V> Visit<u32, V>", "impl Visit<u32, String>"),
+    ] {
+        let diagnostics = check(&valid);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+}
