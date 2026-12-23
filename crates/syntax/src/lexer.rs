@@ -8710,7 +8710,6 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
 // even a lowercase path or a path with turbofish, whose fields are not candidates for qualification either.
 fn is_shorthand_field(toks: &[(u8, usize, usize)], s: &[u8], f: usize, k: usize, module_glob: bool) -> bool {
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
-    let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == w;
     if f == 0 || k + 1 >= toks.len() || !(is_sym(f - 1, b'{') || is_sym(f - 1, b',')) || !(is_sym(k + 1, b',') || is_sym(k + 1, b'}')) {
         return false;
     }
@@ -8734,6 +8733,12 @@ fn is_shorthand_field(toks: &[(u8, usize, usize)], s: &[u8], f: usize, k: usize,
             d -= 1;
         }
     };
+    record_expression_open(toks, s, open, module_glob)
+}
+
+fn record_expression_open(toks: &[(u8, usize, usize)], s: &[u8], open: usize, module_glob: bool) -> bool {
+    let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
+    let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == w;
     let segment = |end: usize| -> Option<usize> {
         if !module_glob || !is_sym(end, b'>') {
             return (toks[end].0 == 0).then_some(end);
@@ -10862,7 +10867,12 @@ fn rename_module_collisions_pass(
         };
         // In a record expression the colon introduces a value. The same
         // punctuation in a declaration introduces a type.
+        // Reject declaration blocks before scanning backwards over fields.
+        // The full check also rules out nested argument lists and statements.
         let field_value = start >= 3 && is_sym(start - 1, b':') && toks[start - 2].0 == 0
+            && block_of[start - 2] != usize::MAX && block_of[start - 2] != 0
+            && !variant_tok[block_of[start - 2] - 1]
+            && record_expression_open(&toks, s, block_of[start - 2], true)
             && is_shorthand_field(&toks, s, start - 2, j, true);
         let want = if call || field_value {
             NS_VALUE
@@ -12715,6 +12725,13 @@ mod raw_mod_tests {
         assert!(flat.contains("&dyn Trait"), "{flat}");
         assert_eq!(flat.matches("__rmod_dyn____rmod_dyn").count(), 2, "{flat}");
         assert!(super::rename_raw_mods(src).unwrap().contains("dyn::dyn;"));
+    }
+
+    #[test]
+    fn enum_record_fields_use_imported_types() {
+        let src = "mod types { pub struct Ident { pub name: u8 } } mod values { pub fn Ident() {} } use types::Ident; use values::Ident; enum Kind { A, B { name: Ident, } }";
+        let flat = super::flatten_modules_in(src, &[]).unwrap();
+        assert!(flat.contains("name: types__Ident"), "{flat}");
     }
 
     #[test]
