@@ -8225,8 +8225,11 @@ impl Program {
                 }
                 if !scalar_traits.is_empty()
                     && trs.iter().any(|tr| scalar_traits.contains(tr))
-                    && p.blanket.contains_key(*n)
-                    && trs.iter().any(|tr| p.blanket_traits.contains(*tr) && p.user_traits.contains(*tr))
+                    && (p.blanket.contains_key(*n)
+                        && trs.iter().any(|tr| p.blanket_traits.contains(*tr) && p.user_traits.contains(*tr))
+                        // Two concrete impls in different crates also compete
+                        // when both traits are in scope at the call.
+                        || seen.iter().any(|(&ty, &count)| count > 1 && scalar_extension_receiver(ty)))
                     && !p.builtin_named(n)
                 {
                     let mut methods = Vec::new();
@@ -11844,6 +11847,11 @@ impl Program {
             return Ok(None);
         }
         let Some(traits) = self.scalar_extension_methods.get(method) else { return Ok(None) };
+        // In one module concrete impls are all in scope. Keep the ordinary
+        // lookup, which also compares default methods on the current Self.
+        if !self.has_mods && self.item_crate.is_empty() && !self.blanket.contains_key(method) {
+            return Ok(None);
+        }
         let Some(visible) = self.traits_imported_at(position) else { return Ok(None) };
         let mut current = receiver;
         let mut derefs = 0;
@@ -13036,7 +13044,7 @@ impl Program {
     pub fn trait_item_overloads(&self, id: u32, path: &crate::parse::Path) -> Option<(u32, u32, &[u32])> {
         let [.., owner, method] = path.segs.as_slice() else { return None };
         let receiver = self.sigs[id as usize].has_self;
-        if !method.args.is_empty() || receiver != !owner.args.is_empty()
+        if !method.args.is_empty() || receiver == owner.args.is_empty()
             || owner.args.iter().any(|a| !matches!(a, crate::parse::GArg::Ty(crate::parse::Ty::Infer)))
         {
             return None;

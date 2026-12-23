@@ -6635,6 +6635,7 @@ compile-fail	methods/issues/issue-84495.rs
 compile-fail	methods/issues/issue-90315.rs
 compile-fail	methods/issues/issue-94581.rs
 compile-fail	methods/method-ambig-one-trait-unknown-int-type.rs
+compile-fail	methods/method-ambig-two-traits-cross-crate.rs
 compile-fail	methods/method-ambig-two-traits-from-bounds.rs
 compile-fail	methods/method-ambig-two-traits-from-impls.rs
 compile-fail	methods/method-ambig-two-traits-from-impls2.rs
@@ -8561,6 +8562,7 @@ compile-fail	privacy/issue-29161.rs
 compile-fail	privacy/issue-30079.rs
 compile-fail	privacy/issue-46209-private-enum-variant-reexport.rs
 check-pass	privacy/issue-57264-1.rs
+check-pass	privacy/issue-57264-2.rs
 compile-fail	privacy/issue-75062-fieldless-tuple-struct.rs
 compile-fail	privacy/issue-75906.rs
 compile-fail	privacy/issue-75907.rs
@@ -10688,6 +10690,7 @@ run-pass	traits/default-method/xc-2.rs
 run-pass	traits/default_method_simple.rs
 compile-fail	traits/derive-implicit-bound-on-clone.rs
 compile-fail	traits/derive-implicit-bound.rs
+compile-fail	traits/do-not-mention-type-params-by-name-in-suggestion-issue-96292.rs
 compile-fail	traits/dont-autoderef-ty-with-escaping-var.rs
 compile-fail	traits/dont-match-error-ty-with-calller-supplied-obligation-issue-121941.rs
 compile-fail	traits/dont-suggest-impl-as-closure-arg.rs
@@ -10851,6 +10854,7 @@ check-pass	traits/make-sure-to-filter-projections-by-def-id.rs
 compile-fail	traits/map-types.rs
 compile-fail	traits/matching-lifetimes.rs
 compile-fail	traits/method-argument-mismatch-variance-ice-119867.rs
+compile-fail	traits/method-on-deeply-nested-struct-perf-2.rs
 run-pass	traits/method-on-deeply-nested-struct-perf.rs
 compile-fail	traits/method-on-unbounded-type-param.rs
 compile-fail	traits/method-private.rs
@@ -11162,6 +11166,7 @@ compile-fail	type-inference/sort_by_key.rs
 compile-fail	type-inference/swap-with-unspecified-type.rs
 compile-fail	type-inference/type-inference-none-in-generic-ref.rs
 compile-fail	type-inference/type-inference-unconstrained-none.rs
+compile-fail	type-inference/unbounded-associated-type.rs
 compile-fail	type-inference/unbounded-type-param-in-fn-with-assoc-type.rs
 compile-fail	type-inference/unbounded-type-param-in-fn.rs
 compile-fail	type/ascription/issue-34255-1.rs
@@ -11276,6 +11281,7 @@ compile-fail	typeck/ice-with-expr-not-struct-127332.rs
 compile-fail	typeck/impl-for-nonexistent-type-error-8767.rs
 compile-fail	typeck/incorrect-self-type-in-trait-impl-48276.rs
 compile-fail	typeck/index-out-of-bounds-on-partial-cmp-ice-114056.rs
+run-pass	typeck/infer-struct-with-trait-object.rs
 run-pass	typeck/inference-method-chain-diverging-fallback.rs
 compile-fail	typeck/invalid-stashed-level-issue-121812.rs
 compile-fail	typeck/isize-usize-mismatch-error.rs

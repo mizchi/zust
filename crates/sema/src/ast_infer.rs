@@ -509,7 +509,7 @@ struct Inf<'p> {
     /// The prelude's `sum` / `product` of an iterator over numbers or references to them: (S's variable, the
     /// number's, the method call's position in the program's code) (sum_of_numbers, finish_sums, finish_open_sums)
     sums: Vec<(u32, u32, Option<(crate::parse::Pos, &'static str)>)>,
-    /// Unannotated bindings with no argument types to constrain their generic constructor.
+    /// Generic constructors and method owners not constrained by arguments.
     open_constructors: Vec<(u32, crate::parse::Pos)>,
     repeat_copy: Vec<u32>,
     /// Default bindings and the iterator items projected from them before
@@ -7797,7 +7797,7 @@ impl Inf<'_> {
     }
 
     /// The impls of id's trait for id's Self whose methods of id's name differ only in the trait's arguments and the
-    /// result, none generic and each result a type of its own (`AsPrimitive<u8> for u32`, `AsPrimitive<f32> for u32`):
+    /// result, with the same generics and a concrete result for each (`AsPrimitive<u8> for u32`, `AsPrimitive<f32> for u32`):
     /// which of them a call is, only the use of its result tells
     fn result_overloads_of(&self, id: u32) -> Option<Vec<u32>> {
         let prog = self.prog;

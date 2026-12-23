@@ -3735,3 +3735,36 @@ fn main() {
     ]);
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn competing_scalar_methods_follow_imports_across_crates() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_scalar_traits_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    std::fs::write(&manifest, "lib dep dep.rs edition=2021\nbin app app.rs dep edition=2021\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), r#"
+pub trait Remote { fn pick(&self) -> u32; }
+impl Remote for usize { fn pick(&self) -> u32 { 1 } }
+"#).unwrap();
+    let app = dir.join("app.rs");
+    std::fs::write(&app, "fn main() {}").unwrap();
+    let crates = zustc::session::read_workspace(&manifest).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (imports, expr, ambiguous) in [
+        ("", "1usize.pick()", false),
+        ("use dep::Remote;", "1usize.pick()", true),
+        ("use dep::Remote;", "Remote::pick(&1usize)", false),
+        ("", "1usize.pick()", false),
+    ] {
+        let src = format!("{imports}\ntrait Local {{ fn pick(&self) -> u32; }}\nimpl Local for usize {{ fn pick(&self) -> u32 {{ 2 }} }}\nfn main() {{ let _ = {expr}; }}");
+        let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &[(app.clone(), src)]).unwrap();
+        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+        if ambiguous {
+            assert!(errors.iter().any(|e| e.contains("E0034")), "{errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{expr} {errors:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
