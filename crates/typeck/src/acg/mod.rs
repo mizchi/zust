@@ -1441,6 +1441,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         let (line, col) = origin.diagnostic_pos(pos);
         ((line, col), format!("{line}:{col}: {message}"))
     });
+    let marker_origin = texts.marker_origin.map(|(call, marker)| (origin.diagnostic_pos(call), origin.diagnostic_pos(marker)));
     let ambiguity = texts.ambiguity.take().map(|(pos, message)| {
         let (line, col) = origin.diagnostic_pos(pos);
         format!("{line}:{col}: {message}")
@@ -1577,6 +1578,13 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         (Err(e), Some((at, _))) if has_loc(&e) && before(&e, at) => Err(e),
         (_, Some((_, e0689))) => Err(e0689),
         (r, None) => r,
+    };
+    // Report an unconstrained marker where it enters the inferred value.
+    let r = match (r, marker_origin) {
+        (Err(e), Some(((line, col), (l, c)))) if infer_failure(&e) && e.starts_with(&format!("{line}:{col}: ")) => {
+            Err(format!("{l}:{c}: type annotations needed (E0282)"))
+        }
+        (r, _) => r,
     };
     // (rustc's ambiguity errors come at the end of the type check, before the match and unsafety checks run)
     let ambiguity = ambiguity.or_else(|| cx.pending_ambiguity.take());

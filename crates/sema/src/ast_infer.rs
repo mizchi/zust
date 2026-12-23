@@ -511,6 +511,10 @@ struct Inf<'p> {
     sums: Vec<(u32, u32, Option<(crate::parse::Pos, &'static str)>)>,
     /// Generic constructors and method owners not constrained by arguments.
     open_constructors: Vec<(u32, crate::parse::Pos)>,
+    marker_records: Vec<(u32, crate::parse::Pos)>,
+    open_calls: Vec<(u32, crate::parse::Pos)>,
+    pending_trait_calls: Vec<(u32, Vec<u32>)>,
+    pending_assignments: Vec<(u32, u32)>,
     repeat_copy: Vec<u32>,
     /// Default bindings and the iterator items projected from them before
     /// their type is known. A later assignment cannot resolve an earlier
@@ -632,6 +636,9 @@ pub struct TextTypes {
     /// an error rustc gives at the end of the fn's type check, where no other error is (E0283 of a sum's S nothing
     /// gives: Inf::finish_open_sums): reported once the body's check passes
     pub ambiguity: Option<(crate::parse::Pos, String)>,
+    /// Generic call and marker field that left its return type undetermined.
+    /// Only refine an existing inference diagnostic at that call.
+    pub marker_origin: Option<(crate::parse::Pos, crate::parse::Pos)>,
 }
 
 struct OpaqueReceiver {
@@ -849,6 +856,10 @@ fn infer_block(
         sums: vec![],
         ambiguity: None,
         open_constructors: Vec::new(),
+        marker_records: Vec::new(),
+        open_calls: Vec::new(),
+        pending_trait_calls: Vec::new(),
+        pending_assignments: Vec::new(),
         repeat_copy: Vec::new(),
         open_defaults: Vec::new(),
         sum_ops: vec![],
@@ -1108,6 +1119,21 @@ fn infer_block(
     if let Some(unary) = s.unary_sum.take() {
         s.ambiguity = Some(unary);
     }
+    for (id, args) in std::mem::take(&mut s.pending_trait_calls) {
+        let sig = &prog.sigs[id as usize];
+        let Some(receiver) = s.resolve(args[0]) else { continue };
+        let Some(tr) = sig.trait_of.as_deref() else { continue };
+        let holes = vec![Ty::Param(crate::program::HOLE); sig.generics.len() - 1];
+        let Some(types) = prog.tdb.infer_bound_args(prog, receiver, tr, &holes) else { continue };
+        let mut vars = std::iter::once(receiver).chain(types).map(|ty| Some(s.known(ty))).collect();
+        for (&param, &arg) in sig.params.iter().zip(&args).skip(1) {
+            let formal = s.known_g(param, &mut vars);
+            s.unify_argument(arg, formal);
+        }
+    }
+    for (l, r) in std::mem::take(&mut s.pending_assignments) {
+        s.unify_assigned(l, r);
+    }
     for (v, pos) in std::mem::take(&mut s.open_constructors) {
         if s.resolve(v).is_none() {
             s.ambiguity.get_or_insert_with(|| (pos, "type annotations needed (E0282)".into()));
@@ -1118,6 +1144,11 @@ fn infer_block(
     for element in std::mem::take(&mut s.repeat_copy) {
         s.copy_hint(element);
     }
+    let marker_origin = std::mem::take(&mut s.marker_records).into_iter().find_map(|(v, pos)| {
+        let root = s.find(v);
+        if s.resolve(root).is_some() { return None; }
+        s.open_calls.iter().find_map(|&(call, path)| s.s.occurs(root, call, 0).then_some((path, pos)))
+    });
     let lets = std::mem::take(&mut s.lets);
     let r = s.resolve(ret);
     let ps = pvars.into_iter().map(|v| s.resolve(v)).collect();
@@ -1188,6 +1219,7 @@ fn infer_block(
         opaque_call_types: s.opaque_call_types,
         closure_param_bounds: s.closure_param_bounds,
         ambiguity: s.ambiguity,
+        marker_origin,
     };
     ((out, r, ps), margs, texts, s.ambiguous_numeric)
 }
@@ -3420,6 +3452,11 @@ impl Inf<'_> {
                     }
                     if self.no_record == 0 {
                         self.lets.push((stmt_key(st), v));
+                        if self.user && ann_ty.is_none() && let Some(Expr::Call(f, args)) = init
+                            && args.is_empty() && let Expr::Path(None, path) = &**f
+                        {
+                            self.open_calls.push((v, path.pos));
+                        }
                         if self.user && ann_ty.is_none() && matches!(pat, Pat::Ident(..))
                             && let Some(Expr::Call(f, args)) = init
                             && let Expr::Path(None, path) = &**f
@@ -5377,6 +5414,16 @@ impl Inf<'_> {
                     let bv = self.expr(b);
                     self.unify(bv, v);
                 }
+                // A marker-only record can leave its type parameter open,
+                // just like the corresponding tuple struct. Let uses of
+                // the record constrain it before diagnosing the marker.
+                if self.user && self.no_record == 0 && base.is_none()
+                    && direct.is_some_and(|sid| !prog.structs[sid as usize].generics.is_empty())
+                    && let [(_, Expr::Path(None, field))] = fs.as_slice()
+                    && field.segs.last().is_some_and(|s| s.name == "PhantomData" && s.args.is_empty())
+                {
+                    self.marker_records.push((v, field.pos));
+                }
                 v
             }
             Expr::Binary(op, l, r, _) => self.binary(op, l, r),
@@ -5386,7 +5433,15 @@ impl Inf<'_> {
                 let l = self.expr(l);
                 let expected = if self.ordered_arguments { self.resolve(l) } else { None };
                 let r = self.expr_expected(r, expected);
-                self.unify_assigned(l, r);
+                // Preserve distinct parameter types until impl selection.
+                // Assignment permits coercion, so it cannot identify them.
+                if !self.pending_trait_calls.is_empty() && self.resolve(l).is_none() && self.resolve(r).is_none()
+                    && self.pending_trait_calls.iter().any(|(_, args)| args[1..].contains(&l) && args[1..].contains(&r))
+                {
+                    self.pending_assignments.push((l, r));
+                } else {
+                    self.unify_assigned(l, r);
+                }
                 self.known(Ty::Unit)
             }
             Expr::If(c, t, els) => {
@@ -7031,6 +7086,23 @@ impl Inf<'_> {
                     && Ty::prim(&p.segs[0].name).is_some_and(|t| t.is_int() || t.is_float())
                     && self.prelude_only_from(&p.segs[0].name));
         if let Some(x) = self.prim_method_call(fq, args, num_arg) {
+            // A default method's parameters can depend on the trait's
+            // arguments even when the receiver is inferred later.
+            if self.user && args.len() > 1 && let Expr::Path(None, p) = fq
+                && let [tr, method] = p.segs.as_slice()
+                && self.prog.tdb.user.contains(&tr.name)
+                && let Some(&count) = self.prog.trait_ngen.get(&tr.name) && count > 1
+                && let Some(&id) = self.prog.traits.get(&tr.name).into_iter().flatten().find(|&&id| {
+                    let sig = &self.prog.sigs[id as usize];
+                    sig.has_self && sig.has_body && sig.params.len() == args.len() && sig.params[0] == Ty::Param(0)
+                        && sig.generics.len() == count && sig.ret == Ty::Unit
+                        && self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
+                })
+            {
+                let vars = args.iter().map(|arg| self.expr(arg)).collect();
+                self.pending_trait_calls.push((id, vars));
+                return self.known(Ty::Unit);
+            }
             // (`A::get(&&s)` of a trait with an impl for references: the method call it becomes is A's, which
             // ref_impl_method keeps to (as the code generator's explicit_traits))
             if !self.prog.ref_dispatch.is_empty() {

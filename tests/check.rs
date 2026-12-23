@@ -16852,3 +16852,47 @@ fn main() { let _ = Entry::<u8, u16>::ID; }
         assert!(ds.is_empty(), "{ds:?}");
     }
 }
+
+#[test]
+fn deferred_trait_receiver_keeps_assignment_inputs_distinct() {
+    let src = r#"
+trait Store<A, B>: Sized { fn put(self, a: Option<A>, b: Option<B>) {} }
+struct Left;
+struct Right;
+impl Store<Left, Right> for () {}
+impl Store<u32, u32> for bool {}
+fn main() {
+    let mut a = None;
+    let b = None;
+    let mut key = None;
+    Store::put(key.unwrap(), a, b);
+    a = b;
+    key = Some(());
+}
+"#;
+    let check = |src: &str| Session::new(Options::default()).check(src);
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 12 && d.msg.contains("Option<Left>") && d.msg.contains("Option<Right>")), "{ds:?}");
+    for ok in [src.replace("Some(())", "Some(true)"), src.replace("a = b;", "")] {
+        let ds = check(&ok);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn marker_record_points_to_the_unsolved_field() {
+    let src = r#"
+use std::sync::mpsc::channel;
+use std::marker::PhantomData;
+struct Tag<T> { marker: PhantomData<T> }
+fn main() {
+    let (tx, rx) = channel();
+    tx.send(Tag { marker: PhantomData });
+}
+"#;
+    let check = |src: &str| Session::new(Options::default()).check(src);
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 7 && d.msg.contains("type annotations needed")), "{ds:?}");
+    let ds = check(&src.replace("channel()", "channel::<Tag<i32>>()"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
