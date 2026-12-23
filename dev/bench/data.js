@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798047076353,
+  "lastUpdate": 1798047086906,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -490510,6 +490510,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 91.95,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a46da5bc3e45930e0d9e5fadd4e1854e86fa1110",
+          "message": "zsc: standard modules for OS functions (#2478)\n\n* zustscript: @js / @native, the calls between sides checked, and --entry\n\n`@js fn` runs only as JavaScript and `@native fn` only as native code (now the\nRust of --emit-rust); a function without an attribute runs where its caller\ndoes. What a function reaches must compile for its side, except JS calling\nwasm through the glue: a call that leaves its side is an error at the call,\nwith the way there.\n\n`--entry f` builds the exports named and what they reach. An export the output\ncannot hold is an error, not left out.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* A `str` range of a block inside another such range keeps its locals' types\n\n`&({ let s = ..; s.push_str(&({ let t = f(); t })[..]); s })[..]` is E0608\nno more: the outer range is written as a method call on a copy of the block,\nwhose expressions had lost the types inference found for them.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* A range of a new value: blocks in a `for`'s body, and its elements are dropped\n\n`&({ let t = f(); t })[..]` in a loop's body has no type from inference: the\nblock is evaluated once, for the type it has. `&f()[..]` and `&({ .. })[..]`\nof a Vec or a box now drop it with the statement's temporaries: it leaked.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: `native fn`, and executables with `--target native`\n\nA `native fn`'s body is Rust that only native code calls: the way to the OS.\nIts results may be std's Option / Result, which become the file's own.\n`zsc app.zsc --target native -o app` builds the entry (`main`) with zustc.\nA `wasm fn` that takes a `&str` can be called from lowered code too.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* A block's value a range owns is copied out of the variable it was moved from\n\n`f(&({ xs })[..], &({ xs = g(); h() })[..])`: the first range read the new\n`xs`, and once the range owned its value, both dropped it.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* Bring the methods of an OsString the program does not name, and rmdir without mkdir\n\n`env::var_os(k)?.to_string_lossy()` and `env::args_os()`'s items failed (\"no method named\") unless the program\nalso wrote `OsString` or `to_str`; `fs::remove_dir` failed without `fs::create_dir`.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zsc: standard modules for OS functions (std:env, std:fs, std:process, std:time)\n\nThey are native functions built into zsc; the output holds the ones a program imports. i64 is allowed in the\nsignature of a native fn, as its error message said.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* Borrow check: a match's or an if let's value that borrows what an arm's binding owns\n\n`let a = match v { Some(s) => s.trim(), None => return };` was accepted when `a` was not read after. The value is\nnow held by a hidden local, as a block's is. rustc's match/issue-74050-end-span.rs had passed only because\n`to_str` of an `args_os` item was not found.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T16:42:54Z",
+          "tree_id": "45190a02f1582e1daddd4d1d1c1a3dad05cedd9f",
+          "url": "https://github.com/mizchi/zust/commit/a46da5bc3e45930e0d9e5fadd4e1854e86fa1110"
+        },
+        "date": 1798047085184,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.92,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 84.375,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 65.714,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 78.788,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 68.182,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 91.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 86.615,
             "unit": "%"
           }
         ]
