@@ -18020,6 +18020,11 @@ fn private_path(
     }
     if (scan != PrivacyScan::Methods && priv_on) || !methods.is_empty() {
         let mut fp = field_priv(b, toks, &close, &mods, &items, injected, scan != PrivacyScan::Methods, false, None);
+        if scan == PrivacyScan::Members {
+            // The separate tuple scan maps hoisted items to their original modules.
+            // Do not let a second entry with generated line numbers override it.
+            fp.fields.retain(|_, (_, fields)| !fields.iter().any(|(name, _)| name.starts_with(|c: char| c.is_ascii_digit())));
+        }
         fp.methods = methods;
         *fpriv = Some(Box::new(fp));
     }
