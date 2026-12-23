@@ -228,6 +228,7 @@ impl Cx<'_> {
             "to_owned" if matches!(self.peek(mc_recv).map(|t| self.strip_refs(t)), Some(Ty::Slice(_))) => Some(("__exr_slice_to_vec", false)),
             "reverse" => Some(("__exr_slice_reverse", true)),
             "fill" => Some(("__exr_slice_fill", true)),
+            "fill_with" => Some(("__exr_slice_fill_with", true)),
             "rotate_left" => Some(("__exr_slice_rotate_left", true)),
             "copy_within" => Some(("__exr_slice_copy_within", true)),
             "rotate_right" => Some(("__exr_slice_rotate_right", true)),
@@ -245,8 +246,6 @@ impl Cx<'_> {
             "is_ascii" if self.slice_recv(mc_recv) => Some(("__exr_slice_is_ascii", false)),
             // (`[u8]::utf8_chunks`, jiff's strtime printer)
             "utf8_chunks" if self.slice_recv(mc_recv) => Some(("__exr_slice_utf8_chunks", false)),
-            // (`[u8]::escape_ascii`, zip's `name.escape_ascii()`)
-            "escape_ascii" if self.slice_recv(mc_recv) => Some(("__exr_slice_escape_ascii", false)),
             _ => None,
         }
         .filter(|(f, _)| self.prog.index.contains_key(*f));
@@ -286,9 +285,20 @@ impl Cx<'_> {
                         return Ok(Some((v, t)));
                     }
                 }
-                if let (Ty::Struct(es), "join", [separator]) = (elem, name.as_str(), &mc_args[..])
-                    && self.prog.struct_index.get("Cow") == Some(&self.prog.base_of(es))
-                    && let Some(&inner) = self.prog.structs[es as usize].args.first()
+                // (a join of `Cow<[T]>`s, and std's `[V]::join` for `V: Borrow<[T]>` of a Vec's or a slice's elements:
+                // `[vec![1], vec![2, 3]].join(&0)`, of a separator `&T` or `&[T]`)
+                let slice_join = match elem {
+                    Ty::Struct(es) if self.prog.struct_index.get("Cow") == Some(&self.prog.base_of(es)) => {
+                        self.prog.structs[es as usize].args.first().map(|&inner| ("__exr_join_cow", inner))
+                    }
+                    Ty::Struct(es) if self.prog.structs[self.prog.base_of(es) as usize].name == "Vec" => {
+                        self.vec_fields(es).map(|(_, _, inner)| ("__exr_join_vec", inner))
+                    }
+                    Ty::Ref(false, Ty::Slice(inner)) => Some(("__exr_join_slices", **inner)),
+                    _ => None,
+                };
+                if let ("join", [separator], Some((join_fn, inner))) = (name.as_str(), &mc_args[..], slice_join)
+                    && self.prog.index.contains_key(join_fn)
                 {
                     let contents = self.make_fat_v(base, len);
                     let contents_ty = Ty::Ref(false, intern(Ty::Slice(intern(elem))));
@@ -307,12 +317,13 @@ impl Cx<'_> {
                         Ty::Ref(false, Ty::Slice(i)) if **i == inner => value,
                         _ => return err(SP, format!("invalid separator type for slice join: `{}`", self.prog.tn(ty))),
                     };
-                    return self.call_named("__exr_join_cow", vec![inner], &[(contents, contents_ty), (value, slice_ty)], SP).map(Some);
+                    return self.call_named(join_fn, vec![inner], &[(contents, contents_ty), (value, slice_ty)], SP).map(Some);
                 }
                 let f = match elem {
                     Ty::Ref(_, Ty::Str) => "__exr_join_str",
                     Ty::Struct(es) if self.prog.structs[es as usize].name == "String" => "__exr_join_string",
-                    Ty::Struct(es) if name == "join" && self.prog.structs[es as usize].name == "__CowStr" && self.prog.index.contains_key("__exr_join_cowstr") => "__exr_join_cowstr",
+                    // (and a concat, the join with no separator: std's `[S]::concat` for `S: Borrow<str>`)
+                    Ty::Struct(es) if self.prog.structs[es as usize].name == "__CowStr" && self.prog.index.contains_key("__exr_join_cowstr") => "__exr_join_cowstr",
                     t => return err(SP, format!("`{name}` on elements of type `{}` is not supported", self.prog.tn(t))),
                 };
                 let fat = self.make_fat_v(base, len);
@@ -447,6 +458,38 @@ impl Cx<'_> {
         if matches!(rt, Ty::Slice(_) | Ty::Str) {
             rt = Ty::Ref(false, intern(rt));
         }
+        // (and through Boxes and std's Rc and Arc, `b.to_uppercase()` of a `Box<String>` or an `Rc<String>`: the String's
+        // place, `(*b)`, one deref for each reference, Box and Rc on the way, is the receiver of its `as_str()` below)
+        // (the cheap tests first, of the struct's base b: this runs at each method call of a struct)
+        let rc_string = |s: u32| {
+            self.prog.structs[s as usize].args.first().copied()
+                .filter(|a| matches!(a, Ty::Struct(x) if self.std_struct_name(*x) == "String"))
+                .filter(|_| self.prog.self_method(s, &name).is_none())
+        };
+        // (or a struct of the program's whose Deref reaches a String, `Logged<String>`'s `to_uppercase()`, of no
+        // method of the name of its own: rustc's probe goes on through the deref)
+        let user_deref = |s: u32, b: u32| {
+            let user = self.prog.struct_item.get(b as usize).is_some_and(|&i| i < self.prog.prelude_from);
+            (user && self.prog.has_deref(b) && self.prog.self_method(s, &name).is_none() && self.prog.self_default_method(s, &name).is_none())
+                .then(|| self.deref_target(s))
+                .flatten()
+        };
+        let (mut string_rt, mut layers, mut boxed) = (rt, 0, false);
+        loop {
+            let next = match string_rt {
+                Ty::Ref(_, i) if !string_rt.is_fat() => Some((*i, false)),
+                Ty::Box(i) if !string_rt.is_fat() => Some((*i, true)),
+                Ty::Struct(s) if layers < 8 => {
+                    let b = self.prog.base_of(s);
+                    if self.prog.is_prelude_rc(b) { rc_string(s) } else { user_deref(s, b) }.map(|a| (a, true))
+                }
+                _ => None,
+            };
+            let Some((inner, owner)) = next else { break };
+            string_rt = inner;
+            boxed |= owner;
+            layers += 1;
+        }
         while let Ty::Ref(_, i) = rt {
             if rt.is_fat() {
                 break;
@@ -454,7 +497,8 @@ impl Cx<'_> {
             rt = *i;
         }
         // Methods of String that String itself does not have (split etc.) are &str's methods
-        if let Ty::Struct(sid) = rt {
+        if let st @ Ty::Struct(sid) = if boxed { string_rt } else { rt } {
+            let rt = st;
             let sd = &self.prog.structs[sid as usize];
             let str_method = crate::prelude::str_method_name(&name);
             if sd.base.is_none()
@@ -476,7 +520,17 @@ impl Cx<'_> {
                             && self.prog.self_default_method(sid, &name)
                                 .is_some_and(|candidate| self.blanket_holds_of(candidate, rt)))))
             {
-                let r = &*mc_recv;
+                let deref_recv;
+                let r = if boxed {
+                    let mut place = Expr::Paren(Box::new(mc_recv.clone()));
+                    for _ in 0..layers {
+                        place = Expr::Unary("*".into(), Box::new(place), crate::parse::Span::default());
+                    }
+                    deref_recv = place;
+                    &deref_recv
+                } else {
+                    &*mc_recv
+                };
                 if str_method != name || matches!(name.as_str(), "char_indices" | "encode_utf16" | "escape_debug" | "escape_default") {
                     self.bk_builtin_recv(mc, r, false, true);
                 }
@@ -548,6 +602,19 @@ impl Cx<'_> {
                 }
                 return r;
             }
+        }
+        if name == "each_mut" && matches!(rt, Ty::Array(..))
+            && mc_args.is_empty() && mc_tf.is_empty()
+            && let Some(&helper) = self.prog.index.get("__exr_array_each_mut")
+        {
+            let mut place = mc_recv.clone();
+            let mut ty = self.peek(mc_recv).unwrap();
+            while let Ty::Ref(_, inner) = ty {
+                place = Expr::Unary("*".into(), Box::new(place), Default::default());
+                ty = *inner;
+            }
+            let receiver = self.keep_expr(Expr::Ref(true, Box::new(place)));
+            return self.call_fn(helper, None, &[receiver], None, expected, SP).map(Some);
         }
         if name == "each_ref" && matches!(rt, Ty::Array(..))
             && mc_args.is_empty() && mc_tf.is_empty()
@@ -1917,6 +1984,9 @@ impl Cx<'_> {
         if !INT_BUILTINS.contains(&name) {
             return Ok(None);
         }
+        if !mc_tf.is_empty() && name != "try_into" {
+            return err(span.at, format!("method takes 0 generic arguments but {} supplied (E0107)", mc_tf.len()));
+        }
         let args: Vec<&Expr> = mc_args.iter().collect();
         if matches!((name, t.signed()), ("cast_signed", true) | ("cast_unsigned", false)) {
             return Ok(None);
@@ -2213,7 +2283,7 @@ impl Cx<'_> {
             ),
             "pow" | "wrapping_pow" | "checked_pow" | "saturating_pow" | "overflowing_pow" => {
                 // exponentiation by squaring (also keeps the overflow flag: of the multiplied result and of the square still to be used)
-                let checked = ((name != "pow" && name != "wrapping_pow") || (name == "pow" && self.overflow_checks)) && t.bits() < 128;
+                let checked = (name != "pow" && name != "wrapping_pow") || (name == "pow" && self.overflow_checks);
                 let e0 = arg(self, 0, Ty::U32)?;
                 let ofv = self.b.declare_var(types::I8);
                 let f0 = self.b.ins().iconst(types::I8, 0);
@@ -2238,8 +2308,8 @@ impl Cx<'_> {
                 let rv = self.b.use_var(r);
                 let bb = self.b.use_var(bv);
                 let (rm, b2, e2) = if checked {
-                    let (rm, o1) = if s { self.b.ins().smul_overflow(rv, bb) } else { self.b.ins().umul_overflow(rv, bb) };
-                    let (b2, o2) = if s { self.b.ins().smul_overflow(bb, bb) } else { self.b.ins().umul_overflow(bb, bb) };
+                    let (rm, o1) = self.integer_method_overflow(2, s, rv, bb, t);
+                    let (b2, o2) = self.integer_method_overflow(2, s, bb, bb, t);
                     let e2 = self.b.ins().ushr_imm_u(e, 1);
                     // (the last square is not used, so its overflow is not counted)
                     let more = self.b.ins().icmp_imm_u(IntCC::NotEqual, e2, 0);

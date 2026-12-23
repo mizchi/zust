@@ -13,6 +13,7 @@ use zust_core::pm::Kind;
 #[derive(Debug, Default, PartialEq)]
 pub struct Macros {
     pub derives: Vec<String>,
+    pub helpers: Vec<(String, String)>,
     pub attributes: Vec<String>,
     pub functions: Vec<String>,
 }
@@ -149,7 +150,15 @@ pub fn macros_of(src: &str) -> Macros {
         let kind = tk.text(k + 2).to_string();
         let list = match kind.as_str() {
             "proc_macro_derive" if tk.text(k + 3) == "(" => {
-                if let Some((n, _)) = tk.name(k + 4) {
+                if let Some((n, end)) = tk.name(k + 4) {
+                    if tk.text(end) == "," && tk.text(end + 1) == "attributes" && tk.text(end + 2) == "(" {
+                        let mut j = end + 3;
+                        while let Some((helper, next)) = tk.name(j) {
+                            m.helpers.push((n.clone(), helper));
+                            if tk.text(next) != "," { break; }
+                            j = next + 1;
+                        }
+                    }
                     if !m.derives.contains(&n) {
                         m.derives.push(n);
                     }
@@ -406,7 +415,7 @@ mod tests {
     fn reads_the_macros_and_their_uses() {
         let src = "/// #[proc_macro_attribute] in a doc comment\n#[proc_macro_derive(Error, attributes(error, from))]\npub fn derive_error(i: TokenStream) -> TokenStream { i }\n#[proc_macro_attribute]\npub fn route(a: TokenStream, i: TokenStream) -> TokenStream { i }\n#[proc_macro]\npub fn\n    html(i: TokenStream) -> TokenStream { i }\n# [proc_macro]\npub fn r#type(i: TokenStream) -> TokenStream { i }\n";
         let m = macros_of(src);
-        assert_eq!(m, Macros { derives: vec!["Error".into()], attributes: vec!["route".into()], functions: vec!["html".into(), "r#type".into()] });
+        assert_eq!(m, Macros { derives: vec!["Error".into()], helpers: vec![("Error".into(), "error".into()), ("Error".into(), "from".into())], attributes: vec!["route".into()], functions: vec!["html".into(), "r#type".into()] });
         assert!(stub_text("web", &m).contains("macro_rules! html"));
         let u = uses_in(
             "#[derive(Debug, thiserror::Error)]\nstruct E;\n// #[derive(Fake)]\nconst S: &str = r#\"#[web::route] \"quoted\"\"#;\n#[test]\nfn t() {}\n# [ web :: route ( \"/\" ) ]\nfn r() {}\n#[inline]\nfn i() {}\nuse web::route as get;\n#[get]\nfn g() {}\n#[derive (Clone)]\nstruct C;\n",

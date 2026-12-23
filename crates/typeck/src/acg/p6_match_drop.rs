@@ -437,6 +437,11 @@ impl Cx<'_> {
                     self.non_exhaustive_match = Some(self.at(expr_start(scrut), format!("non-exhaustive patterns: `{w}` not covered (E0004)")));
                 }
             }
+            if (!self.prog.range_gap_lints.is_empty() || !self.prog.range_overlap_lints.is_empty())
+                && let Some((i, msg)) = self.range_endpoint_lint(arms, &pats, place.ty())
+            {
+                return Err(self.at(arms[i].pos, msg.into()));
+            }
             if self.prog.deny_unreachable {
                 if let Some(i) = self.unreachable_arm(arms, &pats, place.ty()) {
                     return Err(self.at(arms[i].pos, "unreachable pattern".into()));
@@ -792,6 +797,25 @@ impl Cx<'_> {
             .map(|(_, loc, ty)| (*loc, *ty)));
     }
 
+    /// A refutable slice pattern can match either a slice or an array.
+    /// Its length does not select a conversion target for `Into::into`.
+    pub(super) fn check_slice_conversion(&self, pat: &Pat, value: &Expr) -> R<()> {
+        if !self.user_code { return Ok(()); }
+        let Pat::Slice(parts) = (match pat { Pat::Ref(_, inner) => &**inner, other => other }) else { return Ok(()) };
+        if !parts.iter().all(|p| matches!(p, Pat::Wild | Pat::Ident(false, _, _, None))) { return Ok(()); }
+        let Expr::MethodCall(receiver, name, types, args, span) = strip_paren(value) else { return Ok(()) };
+        if name == "into" && types.is_empty() && args.is_empty()
+            && !self.prog.user_traits.contains("Into") && self.prog.user_trait_methods(name).is_empty()
+            && let Some(source @ Ty::Struct(sid)) = self.peek(receiver)
+            && self.prog.self_method(sid, name).is_none_or(|id| self.prog.sigs[id as usize].impl_trait.as_deref() == Some("Into")) && !self.prog.has_deref(sid)
+            && self.prog.impl_targs.get("Into").into_iter().flatten().any(|(input, targets, _)|
+                *input == source && matches!(targets.as_slice(), [Ty::Array(..) | Ty::Ref(_, Ty::Array(..) | Ty::Slice(_))]))
+        {
+            return Err(self.at(span.at, "type annotations needed for the target of `into` (E0283)".into()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn if_let(&mut self, i: &Expr, l: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::If(_, then_branch, else_branch) = i else {
             return err(SP, "internal: if_let on a non-if expression");
@@ -799,6 +823,7 @@ impl Cx<'_> {
         let Expr::Let(lpat, lexpr) = l else {
             return err(SP, "internal: if_let without `let`");
         };
+        self.check_slice_conversion(lpat, lexpr)?;
         // (an or-pattern whose alternatives move out of a local's place, `if let (E::A(x, _), _, 0) | (_, x, 1) = p`:
         // the `match` of it, whose arms take each alternative apart (match_), so that only the alternative that matched
         // moves out and names its variant)
@@ -834,6 +859,7 @@ impl Cx<'_> {
         let pm = self.bk.pat_moves;
         self.bk_bind_begin();
         let pv0 = (self.pat_moved.len(), self.pat_vars.len());
+        let next_item = self.next_item(lpat, lexpr);
         let r = self.pat_bind(lpat, place, BindMode::Move);
         self.bk_bind_end();
         r?;
@@ -850,6 +876,8 @@ impl Cx<'_> {
             && let Some((_, location, _)) = self.scopes.last().and_then(|scope| scope.iter().find(|(bound, _, _)| bound == name))
         {
             self.gen_lets.push((*location, *payload));
+        } else {
+            self.bind_next_item(lpat, next_item);
         }
         if self.owned_binds > ob {
             self.rel_parts = self.pat_parts(place, pv0);
@@ -913,18 +941,60 @@ impl Cx<'_> {
             unreachable!()
         };
         self.presplit_loop(Some(e), body);
-        self.while_let_parts(pat, e, body, "while", None)
+        self.while_let_parts(pat, e, body, "while", None, None)
     }
 
     /// `while let pat = e { body }` (for ループのイテレータ版からも使う)
     /// (kind: the loop the source wrote, `while` or `for`, for E0571)
+    /// Record the written type of a loop's item (gen_iter_item's) for the binding of the pattern p that takes it, `a` of
+    /// `for a in i` or of `for (k, a) in i.enumerate()`, in the innermost scope
+    pub(crate) fn bind_written_item(&mut self, p: &Pat, written_item: Option<(Ty, bool)>) {
+        // (the innermost binding of the name: a pattern may shadow one of the same scope)
+        let Some((item, enumerated)) = written_item else { return };
+        let Some(Pat::Ident(false, _, name, None)) = (match (p, enumerated) {
+            (Pat::Tuple(parts), true) if parts.len() == 2 => Some(&parts[1]),
+            (p, false) => Some(p),
+            _ => None,
+        }) else { return };
+        if let Some(&(_, location, _)) = self.scopes.last().and_then(|scope| scope.iter().rev().find(|(bound, _, _)| bound == name)) {
+            self.gen_lets.push((location, item));
+        }
+    }
+
+    /// The item that the payload of `Some(a)` matched against `i.next()` takes (`if let`, `while let`, `let .. else`),
+    /// found before the pattern binds its names, which may shadow the iterator's (`while let Some(i) = i.next()`)
+    pub(crate) fn next_item(&self, p: &Pat, e: &Expr) -> Option<(Ty, bool)> {
+        if let Pat::TupleStruct(path, items) = p
+            && path.segs.last().is_some_and(|segment| segment.name == "Some")
+            && items.len() == 1
+            && let Some(iterator) = self.item_call(e)
+            && let Some(item @ (_, false)) = self.gen_iter_item(iterator, 0)
+        {
+            return Some(item);
+        }
+        None
+    }
+
+    /// Record next_item's item for the payload's binding, after the pattern bound it
+    pub(crate) fn bind_next_item(&mut self, p: &Pat, item: Option<(Ty, bool)>) {
+        if let Pat::TupleStruct(_, items) = p
+            && let [inner] = items.as_slice()
+        {
+            self.bind_written_item(inner, item);
+        }
+    }
+
     pub(crate) fn while_let_parts(
         &mut self, pat: &Pat, e: &Expr, body: &PBlock, kind: &'static str, fields: Option<Vec<Vec<borrowck::Src>>>,
+        written_item: Option<(Ty, bool)>,
     ) -> R<V> {
         let header = self.b.create_block();
         let exit = self.b.create_block();
         self.b.ins().jump(header, &[]);
         self.b.switch_to_block(header);
+        if kind == "for" {
+            self.bk_for_head();
+        }
         // 毎回 match 対象を評価し直す (一時値は 1 回ごとに drop する)
         let t0 = self.temps.len();
         let bk_t0 = self.bk.stmt_temps.len();
@@ -952,9 +1022,19 @@ impl Cx<'_> {
             self.bk.bind_fields = fields;
         }
         let pv0 = (self.pat_moved.len(), self.pat_vars.len());
+        // (the item as the generic body writes it, `I::Item` of `for a in i` (the loop's written_item) or of `while let
+        // Some(a) = i.next()` with `i: I` and `I: Iterator`: its bounds choose `a.clone()`, gen_ty)
+        let written_item = written_item.or_else(|| self.next_item(pat, e));
         let r = self.pat_bind(pat, place, BindMode::Move);
         self.bk_bind_end();
         r?;
+        if written_item.is_some()
+            && let Pat::TupleStruct(path, items) = pat
+            && path.segs.last().is_some_and(|segment| segment.name == "Some")
+            && let [inner] = items.as_slice()
+        {
+            self.bind_written_item(inner, written_item);
+        }
         if self.owned_binds > ob {
             self.rel_parts = self.pat_parts(place, pv0);
             let r = self.release_outer(e, sflag);
@@ -1051,7 +1131,7 @@ impl Cx<'_> {
         }
         let traits = self.param_bound_traits(&ty.name)?;
         let e0158 = || Some((p.pos, "constant pattern cannot depend on generic parameters (E0158)".to_string()));
-        if self.prog.const_by_last.contains_key(&item.name) || traits.iter().any(|t| self.prog.trait_const_names.contains(&format!("{t}::{}", item.name))) {
+        if self.prog.const_by_last.contains_key(&item.name) || traits.iter().any(|t| self.prog.trait_const_types.contains_key(&format!("{t}::{}", item.name))) {
             return e0158();
         }
         if !traits.iter().all(|t| self.prog.user_traits.contains(t)) {
@@ -1067,7 +1147,7 @@ impl Cx<'_> {
 
     /// The traits a type parameter the fn declares (or its base fn, for an instance; `Self` of a trait's default
     /// method) is bound by, with their supertraits: not `?Sized` nor a lifetime, each named by its path's head
-    fn param_bound_traits(&self, name: &str) -> Option<Vec<String>> {
+    pub(crate) fn param_bound_traits(&self, name: &str) -> Option<Vec<String>> {
         let declared = |id: u32| self.prog.sigs.get(id as usize).and_then(|sig| sig.generics.iter().find(|(n, _)| n == name).map(|(_, bounds)| bounds));
         let bounds = declared(self.root).or_else(|| declared(self.rg.base))?;
         let head = |b: &str| b.split('<').next().unwrap_or(b).trim().to_string();
@@ -1097,13 +1177,25 @@ impl Cx<'_> {
         };
         let crate::parse::Ty::Path(None, qp) = &**q else { return None };
         let ([ty], Some((item, tr))) = (qp.segs.as_slice(), path.segs.split_last()) else { return None };
+        if !ty.args.is_empty() && self.prog.const_by_last.contains_key(&item.name)
+            && ty.args.iter().any(|a| {
+                let name = match a {
+                    crate::parse::GArg::Ty(crate::parse::Ty::Path(None, p)) => ident_of(p),
+                    crate::parse::GArg::Const(Expr::Path(None, p)) => ident_of(p),
+                    _ => None,
+                };
+                name.is_some_and(|n| self.param_bound_traits(n).is_some())
+            })
+        {
+            return before(qp.pos);
+        }
         if qp.global || !ty.args.is_empty() || !item.args.is_empty() || item.fn_args.is_some() {
             return None;
         }
         let traits = self.param_bound_traits(&ty.name)?;
         let found = match tr {
-            [] => self.prog.const_by_last.contains_key(&item.name) || traits.iter().any(|t| self.prog.trait_const_names.contains(&format!("{t}::{}", item.name))),
-            [.., t] => traits.contains(&t.name) && self.prog.trait_const_names.contains(&format!("{}::{}", t.name, item.name)),
+            [] => self.prog.const_by_last.contains_key(&item.name) || traits.iter().any(|t| self.prog.trait_const_types.contains_key(&format!("{t}::{}", item.name))),
+            [.., t] => traits.contains(&t.name) && self.prog.trait_const_types.contains_key(&format!("{}::{}", t.name, item.name)),
         };
         if found { before(qp.pos) } else { None }
     }
@@ -1117,6 +1209,19 @@ impl Cx<'_> {
     }
 
     fn validate_const_pattern(&self, ty: Ty, name: &str, initializer: Option<&str>) -> R<()> {
+        // ManuallyDrop suppresses drop glue, but comparing a constant
+        // pattern still reads the reference it wraps.
+        if let Ty::Struct(sid) = ty
+            && self.prog.structs[self.prog.base_of(sid) as usize].name == "ManuallyDrop"
+            && matches!(self.prog.structs[sid as usize].args.as_slice(), [Ty::Ref(..)])
+            && let Some(init) = initializer.filter(|text| text.contains("transmute"))
+            && let Ok(Expr::Block(_, _, block)) = crate::parse::parse_expr(init)
+            && let [Stmt::Expr(Expr::Call(f, args), false)] = block.stmts.as_slice()
+            && matches!(&**f, Expr::Path(None, p) if p.segs.last().is_some_and(|s| s.name == "transmute"))
+            && matches!(args.as_slice(), [Expr::Lit(n, _)] if n.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            return err(SP, format!("constant {name} cannot be used as pattern: dangling reference"));
+        }
         // An empty slice contains no values to match. Its element still needs PartialEq.
         if let Ty::Ref(_, Ty::Slice(element)) = ty
             && let Some(initializer) = initializer
@@ -1128,11 +1233,38 @@ impl Cx<'_> {
             return Ok(());
         }
         if let Ty::Struct(sid) = self.strip_refs(ty) {
+            if self.strip_refs(ty).is_dst_struct() {
+                return err(SP, format!("cannot use unsized non-slice type `{}` in constant patterns", self.prog.tn(self.strip_refs(ty))));
+            }
             if self.prog.unions.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name) {
                 return err(SP, "cannot use unions in constant patterns".to_string());
             }
         }
         if let Some(bad) = self.non_structural(ty, 0) {
+            return err(SP, format!("constant of non-structural type `{}` in a pattern", self.prog.tn(bad)));
+        }
+        // (an enum's constant of more than one variant: the variant its value is made of, whose fields must be
+        // structural too: `Some(CustomEq)`, not `None`, of an `Option<CustomEq>` with a PartialEq of its own)
+        if let Ty::Struct(sid) = self.strip_refs(ty)
+            && self.prog.structs[sid as usize].is_enum
+            && self.prog.structs[sid as usize].variants.len() > 1
+            && let Some(init) = initializer.filter(|text| text.contains('('))
+            && let Ok(e) = crate::parse::parse_expr(init)
+            && let Expr::Call(f, _) = strip_paren(&e)
+            && let Expr::Path(None, p) = strip_paren(f)
+            && let Some(last) = p.segs.last()
+            // (the enum's constructor: `Some(..)`, `Option::Some(..)`, not `Factory::Some()`, a fn of another type)
+            && match p.segs.as_slice() {
+                [_] => !self.prog.const_fns.contains_key(&last.name),
+                [.., owner, _] => {
+                    let name = &self.prog.structs[self.prog.base_of(sid) as usize].name;
+                    name.split('<').next().and_then(|n| n.rsplit("::").next()) == Some(owner.name.as_str())
+                }
+                [] => false,
+            }
+            && let Some(v) = self.prog.structs[sid as usize].variants.iter().find(|v| v.name == last.name)
+            && let Some(bad) = v.fields.iter().find_map(|f| self.non_structural(f.1, 1))
+        {
             return err(SP, format!("constant of non-structural type `{}` in a pattern", self.prog.tn(bad)));
         }
         if let Ty::Dyn(_) = self.strip_refs(ty) {
@@ -1413,6 +1545,19 @@ impl Cx<'_> {
     }
 
     /// パターンの判定値 (リテラル / 範囲の端) を place の型で作る
+    /// A trait constant of type Self used as a pattern gets its owner
+    /// from the scrutinee. Use the same qualified lookup as an explicit
+    /// `<Type as Trait>::ITEM` and check that the owner round-trips.
+    fn trait_pattern_constant(&self, path: &Path, ty: Ty) -> Option<Expr> {
+        let [tr, item] = path.segs.as_slice() else { return None };
+        if !tr.args.is_empty() || !item.args.is_empty() || !self.prog.user_traits.contains(&tr.name)
+            || !self.prog.trait_const_types.contains_key(&format!("{}::{}", tr.name, item.name))
+        { return None; }
+        let Expr::Path(Some(owner), _) = crate::parse::parse_expr(&format!("<{} as {}>::{}", self.prog.tn(ty), tr.name, item.name)).ok()? else { return None };
+        if self.parse_ty(&owner).ok()? != ty { return None; }
+        Some(Expr::Path(Some(owner), path.clone()))
+    }
+
     fn pat_const(&mut self, e: &Expr, t: Ty) -> R<Value> {
         // (`i32::MIN..=-1` や const の名前は式として評価する)
         let Expr::Lit(l, _) = e else {
@@ -1429,6 +1574,9 @@ impl Cx<'_> {
                     return Err(self.at(path.pos, "statics cannot be referenced in patterns (E0158)".into()));
                 }
             }
+            let e = if let Expr::Path(None, path) = e && let Some(qualified) = self.trait_pattern_constant(path, t) {
+                self.keep_expr(qualified)
+            } else { e };
             let (v, vt) = self.expr(e, Some(t))?;
             self.same(SP, vt, t)?;
             return v.ok_or_else(|| "range pattern bound has no value".to_string());
@@ -1663,6 +1811,9 @@ impl Cx<'_> {
         }
         match t {
             t if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit | Ty::Never | Ty::Str) => None,
+            // (an empty array holds no element, so it is structural whatever the element's type, as the Reference
+            // says: `const C: Option<[CustomEq; 0]> = Some([]);`)
+            Ty::Array(_, 0) => None,
             Ty::Ref(_, i) | Ty::Array(i, _) | Ty::Slice(i) => self.non_structural(*i, depth + 1),
             Ty::Struct(sid) => {
                 let base = self.prog.base_of(sid);
@@ -1690,10 +1841,14 @@ impl Cx<'_> {
                 {
                     return Some(t);
                 }
-                // (an enum's variants are not looked into: only the variant the constant holds counts, which is not
-                // evaluated here; a struct's fields all are)
-                let fields: Vec<Ty> = if sd.is_enum { vec![] } else { sd.fields.iter().map(|f| f.1).collect() };
-                fields.into_iter().find_map(|f| self.non_structural(f, depth + 1))
+                // Only the active variant matters. With exactly one
+                // variant its fields are present in every value.
+                let fields = match sd.variants.as_slice() {
+                    [v] => &v.fields,
+                    _ if sd.is_enum => return None,
+                    _ => &sd.fields,
+                };
+                fields.iter().find_map(|f| self.non_structural(f.1, depth + 1))
             }
             _ => None,
         }
@@ -1809,9 +1964,11 @@ impl Cx<'_> {
             Pat::Lit(e) if self.user_code && self.generic_qpath_pat(e).is_some() => {
                 Err(self.at(self.generic_qpath_pat(e).unwrap(), "constant pattern cannot depend on generic parameters (E0158)".to_string()))
             }
-            Pat::Path(path) if self.variant_on(path, p.ty()).is_none() && self.path_const_pat(path) => {
+            Pat::Path(path) if self.variant_on(path, p.ty()).is_none()
+                && (self.path_const_pat(path) || self.trait_pattern_constant(path, p.ty()).is_some()) => {
                 let t = p.ty();
-                let ce = self.keep_expr(Expr::Path(None, path.clone()));
+                let value = self.trait_pattern_constant(path, t).unwrap_or_else(|| Expr::Path(None, path.clone()));
+                let ce = self.keep_expr(value);
                 let (c, ct) = self.expr(ce, Some(t))?;
                 self.same(SP, ct, t)?;
                 self.nan_pattern(t, c)?;
@@ -1861,11 +2018,8 @@ impl Cx<'_> {
                 self.validate_const_pattern(ct, n, Some(&c.expr))?;
                 // (a structural constant of the scrutinee's type (`const C: [u8; 2]`, a struct deriving PartialEq):
                 // equal to its value, as `==` compares)
-                // (`match &[2u8] { C => .. }` with `const C: [u8; 1]`: the scrutinee through its references)
-                let mut p = p;
-                while p.ty() != ct && matches!(p.ty(), Ty::Ref(..)) {
-                    p = self.pat_deref_once(p).0;
-                }
+                // A constant is a value pattern. Unlike destructuring
+                // patterns, it does not auto-dereference a reference.
                 let t = p.ty();
                 // (`match 0 { OR => .. }` with `const OR: usize`: rustc types the literal from the constant; here the
                 // scrutinee kept its own integer type, and the constant's value is compared in it)
@@ -2033,7 +2187,17 @@ impl Cx<'_> {
                                 return err(SP, "literal patterns need an integer, float, char, bool or string");
                             }
                             let name = match &**l { Expr::Path(_, path) => path.segs.last().map(|s| s.name.clone()).unwrap_or_default(), _ => String::new() };
-                            let initializer = self.const_of(l).map(|ci| self.prog.consts[ci as usize].expr.as_str());
+                            // (`<Defaulted as AssocConst>::SOME` of an impl that leaves it to the trait: the trait's
+                            // default, when no impl of the trait gives the const)
+                            let default = || match &**l {
+                                Expr::Path(Some(_), path) if let [.., tr, member] = path.segs.as_slice() => {
+                                    let own = format!(" as {}::{}", tr.name, member.name);
+                                    self.prog.const_index.get(&format!("{}::{}", tr.name, member.name)).copied()
+                                        .filter(|_| !self.prog.const_index.keys().any(|k| k.ends_with(&own)))
+                                }
+                                _ => None,
+                            };
+                            let initializer = self.const_of(l).or_else(default).map(|ci| self.prog.consts[ci as usize].expr.as_str());
                             self.validate_const_pattern(ct, &name, initializer)?;
                         }
                         let cond = self.eq_at(v.unwrap(), c.unwrap(), t, SP)?;
@@ -2181,7 +2345,7 @@ impl Cx<'_> {
         };
         // (`S::<u16>(_)` matching an `S<u8>`: the turbofish's arguments are the value's)
         if let (Some(args), Ty::Struct(_)) = (self.turbofish_split(path).1, t) {
-            if !args.is_empty() && args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(_))) && self.prog.struct_by_p(&PPath::of(path), self.self_sid).is_none() {
+            if self.alias_struct_instance(path).is_none() && !args.is_empty() && args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(_))) && self.prog.struct_by_p(&PPath::of(path), self.self_sid).is_none() {
                 let ts = self.turbofish_targs(sid, args)?;
                 let n = self.prog.structs[self.prog.base_of(sid) as usize].generics.len();
                 if ts.len() != n {
@@ -2580,7 +2744,7 @@ impl Cx<'_> {
                         // `Linked { mut next }`; fancy-regex's `if let Some(&e) = self.map.get(&k)` of a map of
                         // `&'a Expr`, then `self.visit(e)`))
                         let mut restore = None;
-                        if (reset || self.bk.under_ref_pat) && self.bk_on() && self.bk.level >= 2 && self.bk_ty(t) == (true, true) {
+                        if (reset || self.bk.pat_ref_depth > 0) && self.bk_on() && self.bk.level >= 2 && self.bk_ty(t) == (true, true) {
                             if let Some(bs) = self.bk.bind_srcs.clone().filter(|s| !s.is_empty()) {
                                 let c = self.bk_copy_out_srcs(bs, t);
                                 restore = Some(self.bk.bind_srcs.replace(vec![borrowck::Src::Local(c)]));
@@ -2651,9 +2815,9 @@ impl Cx<'_> {
                 self.rg_pat_align(q.ty());
                 // (an explicit `&` pattern: what it binds is by value again)
                 self.rg.pat_ref = None;
-                let under = std::mem::replace(&mut self.bk.under_ref_pat, true);
+                self.bk.pat_ref_depth += 1;
                 let r = self.pat_bind(inner, q, BindMode::Move);
-                self.bk.under_ref_pat = under;
+                self.bk.pat_ref_depth -= 1;
                 self.rg.pat = rs.0;
                 self.rg.pat_ref = rs.1;
                 self.bk.pat_path = saved;
@@ -2940,6 +3104,7 @@ impl Cx<'_> {
                 Ok(())
             }
             Pat::Struct(spath, fps, _) => {
+                self.check_record_name(spath)?;
                 let (p, mode) = self.pat_deref(p, mode);
                 self.rg_pat_align(p.ty());
                 self.rg_pat_lifetimes(spath);
@@ -4701,6 +4866,40 @@ impl Cx<'_> {
         for mut o in ts.into_iter().filter(|o| o.extendable) {
             o.depth = depth;
             self.owned.push(o);
+        }
+    }
+
+    /// A let whose value may hold a reference only by a `dyn Trait` with no lifetime (`Option<Box<dyn FnOnce() +
+    /// Send>>`, borrowck::has_refs_with's elided_dyn): its guards go at the end of the let, as rustc drops them (`let
+    /// job = jobs.lock().unwrap().pop();` must not hold the lock while the job runs, nor `let last =
+    /// c.borrow_mut().pop();` the RefCell's borrow), and the rest stay to the block's end, as extend_temps keeps them
+    /// for a value that may hold a reference (a `Box::new(String::new().as_str())` made into a `Box<dyn Debug>`, which
+    /// rustc rejects (E0716), would otherwise point at a String gone)
+    pub(crate) fn extend_temps_but_guards(&mut self, t: usize) {
+        let depth = self.scopes.len() - 1;
+        let ts: Vec<Owned> = self.temps.drain(t.min(self.temps.len())..).collect();
+        let kept: Vec<bool> = ts.iter().map(|o| o.extendable && !self.guard_ty(o.ty)).collect();
+        for (&o, _) in ts.iter().zip(&kept).rev().filter(|(_, k)| !**k) {
+            self.emit_owned_drop(o);
+        }
+        for (mut o, _) in ts.into_iter().zip(kept).filter(|(_, k)| *k) {
+            o.depth = depth;
+            self.owned.push(o);
+        }
+    }
+
+    /// A guard of the prelude's, whose drop releases a lock or a borrow (`MutexGuard`, a RefCell's `Ref` / `RefMut`, a
+    /// `StdoutLock`), or a Result or an Option of one (`m.lock()`'s LockResult, `m.try_lock().ok()`)
+    fn guard_ty(&self, t: Ty) -> bool {
+        let Ty::Struct(s) = t else { return false };
+        let base = self.prog.base_of(s);
+        if !self.prog.is_prelude_struct(base) {
+            return false;
+        }
+        match self.prog.structs[base as usize].name.as_str() {
+            "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "Ref" | "RefMut" | "PeekMut" | "StdoutLock" | "StderrLock" | "StdinLock" => true,
+            "Result" | "Option" => self.prog.structs[s as usize].args.first().is_some_and(|&a| self.guard_ty(a)),
+            _ => false,
         }
     }
 

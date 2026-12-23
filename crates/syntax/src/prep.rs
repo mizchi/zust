@@ -104,6 +104,7 @@ fn expands_module_scope(written: &str, expanded: &str) -> bool {
         }
     }
     let scope_keyword = |line: &str| {
+        if line.contains("super") && line.contains("pub") { return true; }
         [b"mod", b"use"].iter().any(|word| {
             let b = line.as_bytes();
             memchr::memmem::find_iter(b, *word).any(|at| {
@@ -278,6 +279,8 @@ pub(crate) fn prep_to_flatten(
     if let Some(spans) = spans.as_deref_mut() {
         spans.scope_offsets = scope_source.as_ref().map(|_| Default::default());
     }
+    let derive_aliases = crate::macros::lower_derive_aliases(s2, spans.as_deref_mut());
+    let s2 = derive_aliases.as_deref().unwrap_or(s2);
     let aliases = if may_have_std_aliases { crate::macros::lower_std_macro_aliases_with_spans(s2, None, spans.as_deref_mut()) } else { None };
     let s2 = aliases.as_deref().unwrap_or(s2);
     lap.lap("scope, aliases");
@@ -294,7 +297,7 @@ pub(crate) fn prep_to_flatten(
     lap.lap("glob variants");
     let paths = lexer::flatten_modules_paths_with_spans(s2, crates, fix, spans.as_deref_mut());
     lap.lap("module paths");
-    let rewritten = paths.or(qualified).or(unraw).or(aliases);
+    let rewritten = paths.or(qualified).or(unraw).or(aliases).or(derive_aliases);
     Ok(Flattened { rewritten, thread_local: tl, expanded, scope_source, local_spans })
 }
 
@@ -1007,7 +1010,8 @@ fn spec_prep(
     src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, memo: &mut PrepMemo,
     mut spans: Option<&mut MacroSpans>, scope_lines: Option<usize>,
 ) -> R<String> {
-    if let Some(real) = memo.spec_real.take() {
+    use crate::prep_spec::SplitPrediction;
+    let verified = |memo: &mut PrepMemo, fix: &mut Vec<(u32, u32, i32)>, spans: Option<&mut MacroSpans>, real: crate::prep_spec::Real| {
         let (text, f, spans_out, lint, scope) = real?;
         fix.extend(f);
         if let (Some(s), Some(out)) = (spans, spans_out) {
@@ -1015,7 +1019,10 @@ fn spec_prep(
         }
         memo.expanded_lint_source = lint;
         memo.module_scope_source = scope;
-        return Ok(text);
+        Ok(text)
+    };
+    if let Some(real) = memo.spec_real.take() {
+        return verified(memo, fix, spans, real);
     }
     let key = crate::prep_spec::key(crates, cfg, memo.expanded, scope_lines.is_some(), spans.is_some());
     let spans_in = spans.as_deref().cloned();
@@ -1034,19 +1041,20 @@ fn spec_prep(
         let stage0 = crate::prep_spec::Stage0 { raw: guess.raw, tokens };
         let (src, crates, cfg) = (src.to_string(), crates.to_vec(), cfg.cloned());
         memo.spec = Some(match rec.filter(|_| splits(&predicted)) {
-            Some(rec) => crate::prep_spec::start_split(predicted, rec, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Err(stage0), memo.spec_record_path.clone()),
+            Some(rec) => crate::prep_spec::start_split(SplitPrediction::Final(predicted), rec, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Err(stage0), memo.spec_record_path.clone()),
             None => crate::prep_spec::start(predicted, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Err(stage0), memo.spec_record_path.clone()),
         });
         return Ok(text);
     }
     let renames = memo.spec_renames.take();
     let record = memo.spec_record.take().or_else(|| memo.spec_record_load.take().and_then(|h| h.join().ok().flatten()));
-    let predicted = record.as_ref().filter(|_| memo.expanded && std::env::var_os("ZUSTC_NO_PREP_SPEC").is_none())
-        .and_then(|rec| crate::prep_spec::predict(rec, key, src, spans_in.as_ref()));
-    if let (Some(predicted), Some(rec)) = (predicted, record) {
+    let record = record.filter(|_| memo.expanded && std::env::var_os("ZUSTC_NO_PREP_SPEC").is_none()).map(std::sync::Arc::new);
+    if let Some(rec) = &record
+        && let Some(predicted) = crate::prep_spec::predict(rec, key, src, spans_in.as_ref())
+    {
         // (the text after the modules' flattening predicted too, on the thread of the second stage: the full
         // preparation's two stages are verified beside each other, the second on the predicted text)
-        let rec = std::sync::Arc::new(rec);
+        let rec = rec.clone();
         let predicted = std::sync::Arc::new(predicted);
         fix.extend(predicted.fix.iter().copied());
         if let (Some(s), Some(out)) = (spans, &predicted.spans) {
@@ -1056,11 +1064,26 @@ fn spec_prep(
         let text = predicted.text.clone();
         let (src, crates, cfg) = (src.to_string(), crates.to_vec(), cfg.cloned());
         memo.spec = Some(if splits(&predicted) {
-            crate::prep_spec::start_split(predicted, rec, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Ok(renames), memo.spec_record_path.clone())
+            crate::prep_spec::start_split(SplitPrediction::Final(predicted), rec, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Ok(renames), memo.spec_record_path.clone())
         } else {
             crate::prep_spec::start(predicted, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Ok(renames), memo.spec_record_path.clone())
         });
         return Ok(text);
+    }
+    // A line shift can leave the flattened input predictable even when
+    // hoisting has to regenerate names. Verify it before exposing the text.
+    if let Some(rec) = record
+        && std::env::var_os("ZUSTC_NO_PREP_SPLIT").is_none()
+        && let Some(mid) = crate::prep_spec::predict_mid(&rec, key, src, spans_in.as_ref())
+    {
+        memo.spec = Some(crate::prep_spec::start_split(
+            SplitPrediction::Flattened(mid), rec, key, src.to_string(), crates.to_vec(),
+            cfg.cloned(), spans_in.clone(), scope_lines, memo.expanded, Ok(renames.clone()), memo.spec_record_path.clone(),
+        ));
+        memo.finish_speculation();
+        if let Some(real) = memo.spec_real.take() {
+            return verified(memo, fix, spans, real);
+        }
     }
     let mut f = vec![];
     let mut mids = crate::prep_spec::Mids::default();

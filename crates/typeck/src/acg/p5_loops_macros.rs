@@ -957,20 +957,16 @@ impl Cx<'_> {
         }
         // (an entry for every loop, empty for one over a value: its items hold nothing of an enclosing loop's)
         self.bk.for_items.push(items.unwrap_or_default());
-        self.bk.for_iter_temps.push((temp.unwrap_or(usize::MAX), false));
+        self.bk.for_temps.push(temp);
         let st0 = self.bk.stmt_temps.len();
         let r = self.for_inner(f, subslice_loan);
         // (the temporaries of the iterator's expression go away with the loop, a terminating scope: after it, before
         // the locals of a block whose tail it is)
         self.bk_temps_end(st0);
         self.bk.for_items.pop();
-        let (_, read_at_step) = self.bk.for_iter_temps.pop().unwrap_or_default();
+        self.bk.for_temps.pop();
         if let Some(t0) = temp {
-            if read_at_step {
-                self.bk_for_iter_temps_end(t0);
-            } else {
-                self.bk_call_temps_end(t0);
-            }
+            self.bk_for_temps_end(t0);
         }
         r
     }
@@ -1209,7 +1205,10 @@ impl Cx<'_> {
             };
             let src_e: &Expr = match via {
                 Some(v) => self.keep_expr(v),
-                None => fexpr,
+                None => match self.tuple_adapter(fexpr, fpat) {
+                    Some(iter) => self.keep_expr(iter),
+                    None => fexpr,
+                },
             };
             self.scopes.push(vec![]);
             // (the iterator holds what the iterable expression borrows: `for x in &mut xs { xs.push(1) }`)
@@ -1253,7 +1252,8 @@ impl Cx<'_> {
                 self.explicit_traits.insert(call as *const Expr as usize, "Iterator".to_string());
             }
             let pat = Pat::TupleStruct(path_of("Some"), vec![(**fpat).clone()]);
-            let r = self.while_let_parts(&pat, call, fbody, "for", zip_sources);
+            let written_item = self.gen_iter_item(fexpr, 0);
+            let r = self.while_let_parts(&pat, call, fbody, "for", zip_sources, written_item);
             self.pop_scope();
             r?;
             return Ok((None, Ty::Unit));
@@ -1387,6 +1387,7 @@ impl Cx<'_> {
         let exit = self.b.create_block();
         self.b.ins().jump(head, &[]);
         self.b.switch_to_block(head);
+        self.bk_for_head();
         let iv = self.b.use_var(i);
         let c = if rev { self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, iv, 0) } else { self.b.ins().icmp(IntCC::UnsignedLessThan, iv, len) };
         self.b.ins().brif(c, body, &[], exit, &[]);
@@ -1524,8 +1525,8 @@ impl Cx<'_> {
     }
 
     pub(crate) fn for_body(&mut self, f: &Expr, val: Option<Value>, vt: Ty, step: Block, exit: Block) -> R<()> {
-        let Expr::For(_, fpat, _, fbody) = f else { unreachable!() };
-        self.bk_for_iter_step(step);
+        let Expr::For(_, fpat, fexpr, fbody) = f else { unreachable!() };
+        let written_item = self.gen_iter_item(fexpr, 0);
         // (what the pattern leaves of the item: dropped at the end of each pass, after the bindings)
         let (t_rest, bk_rest) = (self.temps.len(), self.bk.stmt_temps.len());
         self.scopes.push(vec![]);
@@ -1553,6 +1554,7 @@ impl Cx<'_> {
             self.bk_for_item_end(saved);
             self.bk.bind_srcs = srcs0;
             r?;
+            self.bind_written_item(fpat, written_item);
             self.for_item_rest(pv, ob, pv0);
         } else {
             let place = to_place(self, val, vt);
@@ -1566,6 +1568,7 @@ impl Cx<'_> {
             self.bk_for_item_end(saved);
             self.bk.bind_srcs = srcs0;
             r?;
+            self.bind_written_item(fpat, written_item);
             self.for_item_rest(place, ob, pv0);
             self.rg.pat = None;
         }
@@ -2344,7 +2347,27 @@ impl Cx<'_> {
             "panic" | "unreachable" | "todo" | "unimplemented" => {
                 if self.prog.panic_handler.is_none() {
                     // Message: a plain string as it is; with a format, formatted first; then panics through a prelude function
-                    let args = self.macro_args(p, g).unwrap_or_default();
+                    let args = self.macro_args(p, g)?;
+                    if self.user_code && (self.const_fn || self.const_initializer) {
+                        if args.len() > 1 && !matches!(args.as_slice(), [fmt, _] if str_lit(fmt).as_deref() == Some("{}")) {
+                            return err(p.pos, "cannot call non-const formatting macro in const contexts (E0015)");
+                        }
+                        if let [arg @ Expr::Lit(_, at)] = args.as_slice() && str_lit(arg).is_none() {
+                            return err(*at, "argument to panic!() in a const context must have type &str");
+                        }
+                    }
+                    if self.user_code && self.edition() >= 2021 && let Some(arg @ Expr::Lit(_, at)) = args.get(0)
+                        && str_lit(arg).is_none()
+                    {
+                        return err(*at, "format argument must be a string literal");
+                    }
+                    if name == "panic" && let [Expr::Call(f, inputs)] = args.as_slice()
+                        && inputs.is_empty() && let Expr::Path(None, path) = strip_paren(f)
+                        && matches!(path.segs.as_slice(), [.., tr, method] if tr.name == "Default" && tr.args.is_empty() && method.name == "default")
+                        && self.lookup("Default").is_none()
+                    {
+                        return err(path.pos, "type annotations needed for the panic payload (E0283)");
+                    }
                     let head = match name.as_str() {
                         "unreachable" => "internal error: entered unreachable code",
                         "todo" => "not yet implemented",
@@ -2369,8 +2392,17 @@ impl Cx<'_> {
                     };
                     if !args.is_empty() && lit.is_none() {
                         if self.prog.index.contains_key("__exr_panic_fmt") {
-                            let e: &Expr = self.keep_expr(Expr::Macro(path_of("format"), g.clone(), crate::parse::Span { start: self.mstart, at: self.mbase }));
-                            let (s, st) = self.expr(e, None)?;
+                            let (s, st) = if self.edition() < 2021 && args.len() == 1
+                                && matches!(name.as_str(), "panic" | "unreachable") && str_lit(&args[0]).is_none()
+                            {
+                                // Before 2021 a single expression is the payload,
+                                // not a format string. unreachable! displays it.
+                                let fmt = self.keep_expr(Expr::Lit("\"{}\"".into(), p.pos));
+                                self.fmt_macro_args(vec![fmt, &args[0]], "format")?
+                            } else {
+                                let e: &Expr = self.keep_expr(Expr::Macro(path_of("format"), g.clone(), crate::parse::Span { start: self.mstart, at: self.mbase }));
+                                self.expr(e, None)?
+                            };
                             if let Some(s) = s {
                                 let pre = if head.is_empty() { String::new() } else { format!("{head}: ") };
                                 let pv = self.str_const(&pre);
@@ -2404,6 +2436,11 @@ impl Cx<'_> {
             }
             "assert" | "debug_assert" => {
                 let args = self.macro_args(p, g)?;
+                if self.user_code && self.edition() >= 2021 && let Some(arg @ Expr::Lit(_, at)) = args.get(1)
+                    && str_lit(arg).is_none()
+                {
+                    return err(*at, "format argument must be a string literal");
+                }
                 let Some(c) = args.first() else {
                     return err(SP, "assert! needs a condition");
                 };
@@ -2440,11 +2477,21 @@ impl Cx<'_> {
             }
             "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => {
                 let args = self.macro_args(p, g)?;
+                if self.user_code && self.edition() >= 2021 && let Some(arg @ Expr::Lit(_, at)) = args.get(2)
+                    && str_lit(arg).is_none()
+                {
+                    return err(*at, "format argument must be a string literal");
+                }
                 if args.len() < 2 {
                     return err(SP, format!("{name}! needs two arguments"));
                 }
                 // Compare as `a == b` / `a != b` (structural comparison, a hand-written eq, String and &str too)
                 let (a, b) = (&args[0], &args[1]);
+                if self.user_code && let (Some(lhs), Some(rhs)) = (self.peek(a), self.peek(b))
+                    && matches!((lhs, rhs), (Ty::Ref(_, Ty::Array(..)), Ty::Array(..)) | (Ty::Array(..), Ty::Ref(_, Ty::Array(..))))
+                {
+                    return Err(self.at(self.mstart, format!("can't compare `{}` with `{}` (E0277)", self.prog.tn(lhs), self.prog.tn(rhs))));
+                }
                 // (`assert_eq!(foo, foo)` of a fn item, whose own type, `fn() {foo}`, has no PartialEq: E0369 at the
                 // macro, as std's `*left_val == *right_val`)
                 if self.user_code && let Some(item) = self.fn_item_value(a).filter(|&f| !self.prog.sigs[f as usize].is_generic()) {
@@ -2600,6 +2647,9 @@ impl Cx<'_> {
                     let Some((ft, fo)) = self.prog.field(sid, f) else {
                         return err(SP, format!("no field `{f}` on type `{}`", self.prog.tn(t)));
                     };
+                    if ft.is_unsized() || matches!(ft, Ty::Struct(id) if self.prog.struct_tail_unsized(id, 0)) {
+                        return err(SP, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(ft)));
+                    }
                     off += fo;
                     t = ft;
                 }
@@ -3641,7 +3691,7 @@ impl Cx<'_> {
 
     /// A layout query does not materialize its argument type. Compute array
     /// layouts in the target's word size even when Ty::Array cannot store the length.
-    fn queried_layout(&self, syntax: &crate::parse::Ty) -> R<(u64, u32)> {
+    pub(super) fn queried_layout(&self, syntax: &crate::parse::Ty) -> R<(u64, u32)> {
         if let Some(layout) = self.wide_array_layout(syntax)? {
             return Ok(layout);
         }
@@ -3822,6 +3872,15 @@ impl Cx<'_> {
         // `TypeId::of::<T>()` (a hash of T's name) / `type_name::<T>()` (T's name)
         if (name == "of" && n >= 2 && p.segs[n - 2].name == "TypeId" && self.prog.struct_index.contains_key("TypeId")) || name == "type_name" {
             if let (Some(GArg::Ty(t)), true) = (p.segs[n - 1].args.first(), cargs.is_empty()) {
+                // (`TypeId::of` requires `T: 'static` (E0310, and of the lifetimes in T): the prelude's
+                // `__type_id_static::<T>()`, called where the program calls it)
+                if name == "of" && self.user_code && self.prog.index.contains_key("__type_id_static") {
+                    let mut f = path_of("__type_id_static");
+                    f.pos = p.pos;
+                    f.segs[0].args = p.segs[n - 1].args.clone();
+                    let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, f)), vec![]));
+                    self.expr(call, None)?;
+                }
                 let t = self.parse_ty(t)?;
                 let tn = self.prog.tn(t);
                 let e = if name == "type_name" {
@@ -3909,6 +3968,13 @@ impl Cx<'_> {
             }
             // (`Box::from(s)` of a `&[T]` into a `Box<[T]>`: a copy, `s.to_vec().into_boxed_slice()`)
             let to_slice = matches!(target, Some(Ty::Box(Ty::Slice(_))));
+            // (of a Vec: its buffer, `v.into_boxed_slice()`, std's `From<Vec<T>> for Box<[T]>`)
+            let vec_arg = matches!(arg, Some(Ty::Struct(sid)) if self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec");
+            if !user_from && to_slice && vec_arg {
+                let sp = crate::parse::Span { start: p.pos, at: p.pos };
+                let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(cargs[0].clone()), "into_boxed_slice".into(), vec![], vec![], sp));
+                return self.expr(ne, target).map(Some);
+            }
             if !user_from && (to_slice || matches!(arg, Some(Ty::Ref(_, Ty::Slice(_))))) && !matches!(arg, Some(Ty::Box(_) | Ty::Struct(_))) {
                 let sp = crate::parse::Span { start: p.pos, at: p.pos };
                 let v = Expr::MethodCall(Box::new(cargs[0].clone()), "to_vec".into(), vec![], vec![], sp);
@@ -4845,7 +4911,7 @@ impl Cx<'_> {
         // A trait's default function item takes Self from the qualified type.
         if alias_owner.is_none() && sig0.trait_of.is_some() && sol.first() == Some(&None) {
             let written_owner = || q.as_deref().and_then(|ty| self.parse_ty(ty).ok());
-            if let Some(t) = owner.or_else(written_owner).or_else(|| self.path_self_ty(p)).filter(|&t| !self.prog.has_param(t)) {
+            if let Some(t) = owner.or_else(written_owner).or_else(|| self.path_owner_ty(p)).filter(|&t| !self.prog.has_param(t)) {
                 sol[0] = Some(t);
             }
         }
@@ -4854,7 +4920,7 @@ impl Cx<'_> {
         if let (Some(st), true) = (sig0.self_ty, sol.iter().any(Option::is_none))
             && alias_owner.is_none()
         {
-            let qt = q.as_deref().and_then(|q| self.parse_ty(q).ok()).or_else(|| self.path_self_ty(p));
+            let qt = q.as_deref().and_then(|q| self.parse_ty(q).ok()).or_else(|| self.path_owner_ty(p));
             if let Some(qt) = qt.filter(|&t| !self.prog.has_param(t)) {
                 self.prog.match_ty(st, qt, &mut sol);
             }
@@ -5117,9 +5183,25 @@ impl Cx<'_> {
     #[cold]
     #[inline(never)]
     fn prim_module_path(&mut self, p: &crate::parse::Path, expected: Option<Ty>) -> R<V> {
+        // (a constant of std::f64::consts written without the `consts`, `std::f64::PI`: the module std::f64 has no value
+        // of that name (E0425), at the name)
+        let (module, name) = (p.segs[1].name.as_str(), p.segs[2].name.as_str());
+        let t = match module { "f32" => Some(Ty::F32), "f64" => Some(Ty::F64), _ => None };
+        if self.user_code && !p.global && let Some(t) = t
+            && Self::float_inherent_const(t, name).is_none() && Self::float_consts_const(name).is_some()
+            && p.segs.iter().all(|s| s.args.is_empty() && s.fn_args.is_none())
+        {
+            let root = p.segs[0].name.as_str();
+            let at = crate::parse::Pos { line: p.pos.line, col: p.pos.col + (root.len() + module.len() + 4) as u32 };
+            return Err(self.at(at, format!("cannot find value `{name}` in module `{root}::{module}` (E0425)")));
+        }
         let np = crate::parse::Path { call_origin: None, global: false, segs: p.segs[1..].to_vec(), pos: p.pos };
         let ne: &Expr = self.keep_expr(Expr::Path(None, np));
         self.expr(ne, expected)
+    }
+
+    fn float_consts_const(name: &str) -> Option<f64> {
+        zust_sema::ast_consteval::float_consts_const(name)
     }
 
     pub(super) fn float_inherent_const(t: Ty, name: &str) -> Option<f64> {
@@ -5449,12 +5531,14 @@ impl Cx<'_> {
             && self.lookup("Default").is_none()
             && !self.prog.user_traits.contains("Default") && !self.prog.struct_index.contains_key("Default")
             && !self.prog.aliases.contains_key("Default")
-            && let (Some(Ty::Fn(f)), Some(&id)) = (_expected, self.prog.index.get("__exr_default"))
+            && let Some(Ty::Fn(f)) = _expected.filter(|&t| !self.prog.has_param(t))
+                .or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
+            && let Some(&id) = self.prog.index.get("__exr_default")
             && f.params.is_empty() && !self.prog.has_param(f.ret) && self.prog.implements(f.ret, "Default")
             && let Ok(Expr::Path(None, path)) = crate::parse::parse_expr(&format!("__exr_default::<{}>", self.prog.tn(f.ret)))
         {
             let default = self.keep_expr(Expr::Path(None, path));
-            return self.fn_value(default, id, _expected);
+            return self.fn_value(default, id, Some(Ty::Fn(f)));
         }
         // (`Tr::f` of a trait's fn where a fn of known types is expected, `.map_err(ser::Error::custom)` (serde): Self
         // is what the expected fn's result and parameters make it, `<Fail as Error>::custom`)
@@ -5632,28 +5716,16 @@ impl Cx<'_> {
         if let Some(i) = fl {
             let t = if segs[i] == "f32" { Ty::F32 } else { Ty::F64 };
             let name = segs.last().unwrap().as_str();
-            let x = Self::float_inherent_const(t, name).or_else(|| match name {
-                "PI" => Some(std::f64::consts::PI),
-                "E" => Some(std::f64::consts::E),
-                "TAU" => Some(std::f64::consts::TAU),
-                "SQRT_2" => Some(std::f64::consts::SQRT_2),
-                "LN_2" => Some(std::f64::consts::LN_2),
-                "LN_10" => Some(std::f64::consts::LN_10),
-                "FRAC_PI_2" => Some(std::f64::consts::FRAC_PI_2),
-                "FRAC_PI_4" => Some(std::f64::consts::FRAC_PI_4),
-                "FRAC_1_SQRT_2" => Some(std::f64::consts::FRAC_1_SQRT_2),
-                "FRAC_PI_3" => Some(std::f64::consts::FRAC_PI_3),
-                "FRAC_PI_6" => Some(std::f64::consts::FRAC_PI_6),
-                "FRAC_PI_8" => Some(std::f64::consts::FRAC_PI_8),
-                "FRAC_1_PI" => Some(std::f64::consts::FRAC_1_PI),
-                "FRAC_2_PI" => Some(std::f64::consts::FRAC_2_PI),
-                "FRAC_2_SQRT_PI" => Some(std::f64::consts::FRAC_2_SQRT_PI),
-                "LOG2_E" => Some(std::f64::consts::LOG2_E),
-                "LOG10_E" => Some(std::f64::consts::LOG10_E),
-                "LOG2_10" => Some(std::f64::consts::LOG2_10),
-                "LOG10_2" => Some(std::f64::consts::LOG10_2),
-                _ => None,
-            });
+            let x = Self::float_inherent_const(t, name).or_else(|| Self::float_consts_const(name));
+            // (a constant of std::f64::consts, written without the `consts`: `std::f64::PI` names a value of the module
+            // std::f64, which has none of that name (E0425), and `f64::PI` an associated constant of the type (E0599))
+            if x.is_some() && self.user_code && q.is_none() && !p.global && i == 0 && segs.len() == 2
+                && Self::float_inherent_const(t, name).is_none() && p.segs[0].args.is_empty()
+            {
+                // (at the constant's name, as rustc)
+                let at = crate::parse::Pos { line: p.pos.line, col: p.pos.col + segs[0].len() as u32 + 2 };
+                return Err(self.at(at, format!("no associated function or constant named `{name}` found for type `{}` in the current scope (E0599)", segs[0])));
+            }
             // (the integer constants of a float type: `f64::MANTISSA_DIGITS` is a u32, `f64::MAX_EXP` an i32)
             if x.is_none() {
                 if let Some(r) = self.float_int_const(t, name) {
@@ -5785,6 +5857,28 @@ impl Cx<'_> {
                 return self.fn_value_with_owner(e, id, _expected, Some(owner));
             }
             if let Some((id, sg)) = self.callee(e) {
+                // A concrete overload found by Self may implement the same trait
+                // for another input. A function item also retains the written args.
+                if let [tr, member] = p.segs.as_slice() && !tr.args.is_empty()
+                    && let Some(concrete) = self.prog.impl_fn_targs.get(&id)
+                    && let Some(args) = tr.args.iter().map(|arg| match arg {
+                        GArg::Ty(t) => self.parse_ty(t).ok(),
+                        _ => None,
+                    }).collect::<Option<Vec<_>>>()
+                    && *concrete != args
+                    && let Ok(owner) = self.parse_ty(q)
+                {
+                    let mut matching = self.prog.generic_impl_fn_targs.iter().filter_map(|(&candidate, patterns)| {
+                        let sig = &self.prog.sigs[candidate as usize];
+                        let name = self.prog.names[candidate as usize].split('#').next()?.rsplit("::").next()?;
+                        (name == member.name && sig.impl_trait.as_deref()?.split('<').next()?.trim() == tr.name
+                            && self.generic_impl_targs_match(candidate, owner, patterns, &args)
+                            && self.prog.impl_bounds_hold(candidate, owner)).then_some(candidate)
+                    });
+                    if let (Some(selected), None) = (matching.next(), matching.next()) {
+                        return self.fn_value(e, selected, _expected);
+                    }
+                }
                 if sg.has_body || sg.is_extern {
                     return self.fn_value(e, id, _expected);
                 }
@@ -5896,6 +5990,43 @@ impl Cx<'_> {
         // E0277 at the type)
         if let (Some(q), [.., tr, m]) = (q.as_deref(), &p.segs[..]) && let Some(msg) = self.unmet_qself_trait(q, &tr.name, &m.name) {
             return err(SP, msg);
+        }
+        // A conversion trait's associated function can be used as a
+        // callback. Its expected return type identifies Self, and the
+        // callback inputs distinguish impls for different source types.
+        if q.is_none() && let [tr, member] = p.segs.as_slice()
+            && tr.args.is_empty() && member.args.is_empty()
+            && let Some(Ty::Fn(signature)) = _expected
+            && let Ty::Struct(owner) = signature.ret
+            && self.prog.traits.get(&tr.name).is_some_and(|items| items.iter().any(|&id| {
+                let sig = &self.prog.sigs[id as usize];
+                !sig.has_self && sig.ret == Ty::Param(0)
+                    && self.prog.names[id as usize].rsplit("::").next() == Some(member.name.as_str())
+            }))
+        {
+            let key = format!("{}::{}", self.prog.structs[self.prog.base_of(owner) as usize].name, member.name);
+            if let Some(id) = self.trait_candidate_where(&key, &tr.name, |id| {
+                let sig = &self.prog.sigs[id as usize];
+                sig.generics.is_empty() && sig.ret == signature.ret && sig.params == signature.params
+            }) {
+                return self.fn_value(e, id, _expected);
+            }
+        }
+        // A misspelt associated item on a known generic container does
+        // not depend on how its type arguments are instantiated. Only
+        // diagnose close matches here, since the prelude is incomplete.
+        if self.user_code && q.is_none() && let [owner, item] = p.segs.as_slice()
+            && !owner.args.is_empty()
+            && let Some(&sid) = self.prog.struct_index.get(&owner.name)
+            && self.std_struct_name(sid) == owner.name
+            && !self.prog.traits.values().flatten().any(|&id| self.prog.names[id as usize].rsplit("::").next() == Some(item.name.as_str()))
+            && let Some(candidate) = ["new", "with_capacity", "from_iter", "default"].into_iter().find(|name| {
+                name.len() == item.name.len() && name.bytes().zip(item.name.bytes()).filter(|(a, b)| a != b).count() == 1
+                    && (self.prog.index.contains_key(&format!("{}::{name}", owner.name))
+                        || (*name == "new" && matches!(owner.name.as_str(), "Vec" | "VecDeque" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "String")))
+            })
+        {
+            return err(p.pos, format!("no associated function or constant named `{}` found for struct `{}`, did you mean `{candidate}`? {}", item.name, owner.name, super::RIGID_METHOD_BOUND));
         }
         unsupported_path(q.as_deref(), p)
     }

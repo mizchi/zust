@@ -2,16 +2,18 @@
 //!   zustc <input.rs> [-o out] [...]   build (our own frontend + Cranelift; minclif with `--backend=minclif`)
 //!   zustc build <workspace> [-o dir]   build a workspace (several crates)
 //!   zustc check <input.rs> [-j N]     type check only (shows all diagnostics; with many fns, splits them across N child processes)
+//!   zustc check --workspace <workspace> [-o dir]   type check every crate of a workspace (no objects)
 
 use std::path::PathBuf;
 
 use zustc::session::{Options, Session};
 
 mod stamp;
+mod check_cache;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: zustc <input.rs> [-o out] [-O] [--backend=cranelift|minclif] [--target=wasm32-unknown-unknown|aarch64-unknown-linux-gnu] [--linker=NAME] [--features=a,b] [--cfg spec] [--test] [-L dir] [--time] [-j N] [--no-cache] [--keep-obj] [--edition=2015|2018|2021|2024]\n       zustc build <workspace-file> [-o out-dir] [-O] [--backend=..] [--target=..] [-j N] [--time] [--no-cache]\n       zustc check <input.rs> [-j N] [--edition=..]"
+        "usage: zustc <input.rs> [-o out] [-O] [--backend=cranelift|minclif] [--target=wasm32-unknown-unknown|aarch64-unknown-linux-gnu] [--linker=NAME] [--features=a,b] [--cfg spec] [--test] [-L dir] [--time] [-j N] [--no-cache] [--keep-obj] [--edition=2015|2018|2021|2024]\n       zustc build <workspace-file> [-o out-dir] [-O] [--backend=..] [--target=..] [-j N] [--time] [--no-cache]\n       zustc check <input.rs> [-j N] [--edition=..] [--no-cache]\n       zustc check --workspace <workspace-file> [-o dir] [-j N] [--no-cache]"
     );
     std::process::exit(2)
 }
@@ -80,6 +82,8 @@ fn main() {
     let mut input = PathBuf::new();
     let mut output = PathBuf::new();
     let mut mode = "build";
+    // (`check --workspace`: the input is a workspace file, as `zustc build` takes)
+    let mut workspace = false;
     // (Backend: Cranelift by default. minclif with ZUSTC_BACKEND=minclif / --backend=minclif)
     let mut backend = std::env::var("ZUSTC_BACKEND").unwrap_or_else(|_| "cranelift".to_string());
     let mut target = String::from(zustc::target::Target::X86_64Linux.triple());
@@ -122,6 +126,7 @@ fn main() {
             s if s.starts_with("--cfg=") => o.cfgs.push(cfg_arg(&s["--cfg=".len()..])),
             // `--test`: the crate's `#[test]` functions, with a harness for `main` (zust_syntax::test_harness)
             "--test" => o.test = true,
+            "--workspace" if mode == "check" => workspace = true,
             s if s.starts_with("--features=") => o.features.extend(s["--features=".len()..].split(',').filter(|f| !f.is_empty()).map(|f| f.to_string())),
             s if s.starts_with('-') => usage(),
             s => input = s.into(),
@@ -155,6 +160,32 @@ fn main() {
             std::process::exit(2);
         }
     }
+    // (one call of one session, whatever the mode: what it holds at the end is left to the exit. Freed on a thread
+    // beside the exit, how much of it was freed, and so the instructions a run counts, changed from run to run)
+    o.exits_after = true;
+    // (`zustc check --workspace ws`: each crate checked in dependency order, as `zago check` does (Session::check_workspace),
+    // its errors as `error: file:line:col: message`, the file as the workspace file writes its root. A crate's errors do
+    // not stop the check of the crates that use it)
+    if mode == "check" && workspace {
+        let crates = zustc::session::read_workspace(&input).unwrap_or_else(|e| die(e));
+        let out_dir = if output.as_os_str().is_empty() { input.parent().map(|d| d.join("target")).unwrap_or("target".into()) } else { output };
+        let mut s = Session::new(o);
+        let checks = s.check_workspace(&crates, &out_dir, vec![]);
+        s.finish();
+        let checks = checks.unwrap_or_else(|e| die(e));
+        let mut errors = 0;
+        for c in &checks {
+            for e in &c.errors {
+                eprintln!("error: {}", e.replace("__u_", ""));
+                errors += 1;
+            }
+            if let Some(dep) = &c.blocked_by {
+                eprintln!("error: crate `{}` not checked: its dependency `{dep}` could not be read", c.name);
+                errors += 1;
+            }
+        }
+        std::process::exit(if errors == 0 { 0 } else { 1 });
+    }
     if mode == "workspace" {
         let crates = zustc::session::read_workspace(&input).unwrap_or_else(|e| die(e));
         let out_dir = if output.as_os_str().is_empty() { input.parent().map(|d| d.join("target")).unwrap_or("target".into()) } else { output };
@@ -163,6 +194,15 @@ fn main() {
             Ok(_) => std::process::exit(0),
             Err(e) => die(e),
         }
+    }
+    // rustc infers a standalone crate name from the file stem unless
+    // the source supplies its own. Only read the file here on error.
+    if let Some(stem) = input.file_stem().and_then(|s| s.to_str())
+        && let Some(c) = stem.chars().find(|c| c.is_ascii() && !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+        && let Ok(source) = std::fs::read_to_string(&input)
+        && !zustc::cfg::leading_inner_attrs(&source).iter().any(|(_, a)| a.split_once('=').is_some_and(|(k, _)| k.trim() == "crate_name"))
+    {
+        die(format!("invalid character '{c}' in crate name: `{}`", stem.replace('-', "_")));
     }
     if mode == "check" {
         // (Files of `mod x;` are read too. Diagnostic lines are those of the combined source: as is for a single file)
@@ -175,7 +215,11 @@ fn main() {
         } else {
             src
         };
-        let mut s = Session::new(Options { no_cache: true, ..o });
+        let cache = if o.no_cache || map.volatile { None } else { check_cache::path(&argv) };
+        let mut s = Session::new(Options { no_cache: cache.is_none(), ..o });
+        if let Some(path) = &cache {
+            s.load_cache(path);
+        }
         // (a crate of one file: the `extern crate` items the configuring blanked, in their places in it (the loader
         // drops them when an expansion moved them))
         // (the root file's first malformed `cfg`, at its line in the combined source: other files' lines come before
@@ -196,6 +240,9 @@ fn main() {
             s.file_segs = map.segs.clone();
         }
         let diags = s.check(&src);
+        if let Some(path) = cache.filter(|_| diags.is_empty()) {
+            let _ = s.finish_standalone_check(&path);
+        }
         let root_text = std::cell::OnceCell::new();
         for d in &diags {
             // (a line of the root file: its line there (a `#[macro_use] mod` is inlined where it is declared); one of
@@ -243,6 +290,7 @@ fn main() {
             if let Some(m) = s.last_map.as_ref().filter(|m| !m.volatile && !no_cache) {
                 stamp::save(&sp, &key, &m.inputs, &m.probes, &output);
             }
+            s.finish();
         }
         Err(e) => die(format!("{}: {e}", input.display())),
     }

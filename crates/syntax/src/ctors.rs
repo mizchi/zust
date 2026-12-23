@@ -146,8 +146,15 @@ pub fn rewrite_ctor_values(src: &str, has_paths: bool) -> Option<String> {
 pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: Option<&mut crate::macro_spans::MacroSpans>) -> Option<String> {
     let s = src.as_bytes();
     // (Skip fast: do nothing if no candidate shape like `(Some)` / `::X)` is present)
-    let quick = has_paths || src.contains("(Some)") || src.contains("(Ok)") || src.contains("(Err)") || src.contains("struct")
-        || src.contains("Some as") || src.contains("Ok as") || src.contains("Err as");
+    // (a variant's name as a value: `(Some)`, `Some as ..`, a `let`'s value or an array's element, `let f = Some;` /
+    // `[Some]`. One pass over the capitals the names start with)
+    let variant_value = || memchr::memchr3_iter(b'S', b'O', b'E', s).any(|i| {
+        let Some(n) = ["Some", "Ok", "Err"].into_iter().find(|n| s[i..].starts_with(n.as_bytes())) else { return false };
+        let (before, after) = (src[..i].trim_end(), src[i + n.len()..].trim_start());
+        before.ends_with('(') && after.starts_with(')') || after.starts_with("as")
+            || before.ends_with(['=', '[', ',']) && after.starts_with([';', ']', ','])
+    });
+    let quick = has_paths || src.contains("struct") || variant_value();
     if !quick {
         return None;
     }
@@ -248,12 +255,19 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
     let mut impls: Option<Vec<(usize, usize, String)>> = None;
     let mut tuple_variants = None;
     let mut alias_prim: crate::fxhash::FxMap<String, bool> = Default::default();
+    let mut type_param: crate::fxhash::FxMap<String, bool> = Default::default();
     let mut k = 1;
     while k < toks.len() {
         // Before: `(` / `,` / `=` (not `==` etc.)
         let p = k - 1;
         // (none of the symbols the forms below follow, `(` `,` `=` `:` `>`: nothing to look at, the common case)
-        if !(toks[p].0 == 1 && toks[p].2 == toks[p].1 + 1 && matches!(s[toks[p].1], b'(' | b',' | b'=' | b':' | b'>')) {
+        if !(toks[p].0 == 1 && toks[p].2 == toks[p].1 + 1 && matches!(s[toks[p].1], b'(' | b',' | b'=' | b':' | b'>' | b'[')) {
+            k += 1;
+            continue;
+        }
+        // (after a `[`, only a name with a capital first, as a variant's or a type's is: not an index, `a[i]`, nor
+        // an element's type, `[u8; 4]`)
+        if s[toks[p].1] == b'[' && !tok(k).first().is_some_and(u8::is_ascii_uppercase) {
             k += 1;
             continue;
         }
@@ -298,12 +312,16 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         let alias = eq && p >= 2 && toks[p - 1].0 == 0 && toks[p - 2].0 == 0 && tok(p - 2) == b"type";
         // (or a struct literal's field value, `Bar { bar: Foo }`: after a `:` (not a path's `::`) in braces a path opens,
         // not a definition's (`struct Bar { bar: Foo }`, an enum's variant, a where clause's `T: X { .. }`))
-        let field = is_sym(p, b':')
+        let field = !ar.is_empty() && is_sym(p, b':')
             && !(p >= 1 && is_sym(p - 1, b':'))
-            && (is_sym(k + 1, b',') || is_sym(k + 1, b'}'))
-            && ar.iter().any(|a| a.0.is_empty() && a.2 != 0 && a.1.as_bytes() == tok(k))
+            && (((is_sym(k + 1, b',') || is_sym(k + 1, b'}'))
+                    && first_of("", &String::from_utf8_lossy(tok(k))).is_some())
+                || (is_sym(k + 1, b':') && is_sym(k + 2, b':') && (is_sym(k + 4, b',') || is_sym(k + 4, b'}'))
+                    && first_of(&String::from_utf8_lossy(tok(k)), &String::from_utf8_lossy(tok(k + 3))).is_some()))
             && literal_brace(p, &defs);
-        let prev_ok = (is_sym(p, b'(') || is_sym(p, b',') || eq || field || arrow) && !alias;
+        // (or an array's first element, `[Some]`: a variant's constructor, below, which no type is)
+        let bracket = is_sym(p, b'[');
+        let prev_ok = (is_sym(p, b'(') || is_sym(p, b',') || eq || field || arrow || bracket) && !alias;
         if !prev_ok {
             k += 1;
             continue;
@@ -397,6 +415,15 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 // `Box<[Box<OsStr>]>` (cc's logger.rs); not one a binding's written fn type takes, `let f: fn(u32) ->
                 // Box<dyn Error> = Box::from`, which the path's own reading checks)
                 || ty == "Box" && name == "from" && (is_sym(p, b'(') || is_sym(p, b','))
+                // (so is std's Vec / PathBuf / Cow of several From impls: `.map(Vec::from)` of arrays, `.map(PathBuf::from)`
+                // of `&&str`s (by `From<&T>` of `T: AsRef<OsStr>`), `.map(Cow::from)` of `&str`s, where the program
+                // declares no type of the name)
+                || name == "from" && (is_sym(p, b'(') || is_sym(p, b',')) && matches!(ty, "Vec" | "PathBuf" | "Cow")
+                    && !names_own_type(s, &toks, ty)
+                // (a type parameter's, `.map(U::from)` of a `U: From<T>`: the call, whose impl the instance's types
+                // choose, std's conversions too (`String: From<&str>`, `f64: From<f32>`), which have no fn)
+                || name == "from" && (is_sym(p, b'(') || is_sym(p, b','))
+                    && *type_param.entry(ty.to_string()).or_insert_with(|| bounded_type_param(src, ty))
                 || crate::types::Ty::prim(ty).is_some()
                 // (or an alias of one, `type Limb = u64;` and `ORDER.map(Limb::from)` (ring); by name once, each
                 // reading of an alias scans the source)
@@ -406,12 +433,30 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 k = last + 1;
                 continue;
             }
+            // (a type's of std's blanket impls as an argument, `.map(Id::to_string)` of a Display impl /
+            // `.map(String::to_string)` / `.map(Id::to_owned)` of a Clone one: the trait's, whose call the method
+            // answers, as `.map(ToString::to_string)` is read; not of a program's own fn of the name, nor of std's
+            // other types, whose own impls answer (`Path::to_owned` gives a PathBuf))
+            let blanket = match name {
+                "to_string" => "ToString",
+                "to_owned" => "ToOwned",
+                _ => "",
+            };
+            if !blanket.is_empty() && (is_sym(p, b'(') || is_sym(p, b','))
+                && (ty == "String" && name == "to_string" || ty.starts_with(|c: char| c.is_ascii_uppercase()) && declares_type(src, ty))
+                && !src.contains(&format!("fn {name}"))
+            {
+                repl.push((toks[start].1, toks[last].2, format!("(|__fv| {blanket}::{name}(__fv))")));
+                k = last + 1;
+                continue;
+            }
         }
         // (`str::parse::<u32>` as a value, `.map(str::parse::<u32>)` (cc): a closure of the method call with the
         // turbofish, whose result the turbofish's FromStr gives (the path call's is not inferred); its parameter is
-        // the path's `&str`, so a `fn(String) -> _` it is not)
+        // the path's `&str`, so a `fn(String) -> _` it is not; and without one, `.map(str::parse).collect()` into a
+        // `Vec<Result<Cmd, _>>`, the closure's call, whose FromStr the use infers as the method call's is)
         if next_ok
-            && last > k + 3
+            && last >= k + 3
             && ty == "str"
             && name == "parse"
             && (is_sym(p, b'(') || is_sym(p, b',') || (eq && !alias_value(p)))
@@ -460,7 +505,15 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         let inferred_cast = (is_sym(p, b'(') || is_sym(p, b','))
             && (is_sym(last + 3, b')') || is_sym(last + 3, b','))
             && tok(last + 1) == b"as" && tok(last + 2) == b"_";
-        if !(next_ok || inferred_cast) || !ctor_name {
+        // (an array's element, `[Some]` / `[f, Some]`, the last one before its `]`)
+        let element = (bracket || is_sym(p, b',')) && is_sym(last + 1, b']');
+        // (after a `[`, a variant's only, which no type is (`&[Wrapper]` is a slice's type), and not the operand of
+        // `[Some; 3]`)
+        // (nor where the program has a type of the variant's name, `struct Some(u8);`: `&[Some]` may be its slice)
+        // (last: it may read every token)
+        let bracket_ok = || !bracket || (!ty.is_empty() || matches!(name, "Some" | "Ok" | "Err") && !names_own_type(s, &toks, name))
+            && !is_sym(last + 1, b';');
+        if !(next_ok || inferred_cast || element) || !ctor_name || !bracket_ok() {
             k += 1;
             continue;
         }
@@ -542,7 +595,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                     })
             }),
         };
-        let Some(n) = n.filter(|&n| n > 0) else {
+        let Some(n) = n else {
             k += 1;
             continue;
         };
@@ -676,6 +729,75 @@ fn alias_of<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], name: &str, top_level:
     Some((std::str::from_utf8(tok(start + 3)).ok()?, sym(start + 4, b';')))
 }
 
+/// Whether name is declared as a bounded type parameter somewhere in src: `<U: From<T>>`, `, U: Into<f64>`, or a
+/// where clause's `where U: ..` / `, U: ..` (a type's name is never written so)
+fn bounded_type_param(src: &str, name: &str) -> bool {
+    if name.is_empty() || !name.starts_with(|c: char| c.is_ascii_uppercase()) || name == "Self" {
+        return false;
+    }
+    let b = src.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    src.match_indices(name).any(|(i, _)| {
+        let end = i + name.len();
+        if i > 0 && word(b[i - 1]) || end < b.len() && word(b[end]) {
+            return false;
+        }
+        let after = src[end..].trim_start();
+        if !after.starts_with(':') || after.starts_with("::") {
+            return false;
+        }
+        let before = src[..i].trim_end();
+        before.ends_with('<') || before.ends_with(',') || before.ends_with("where") && !before[..before.len() - 5].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// Whether src declares a struct, enum or union of the name (word-bounded: `struct Id(u32)`, `enum Id {`)
+/// Whether the program gives a type the name: a struct, enum, union or trait, an alias (`type Vec = Custom;`), a type
+/// parameter (`<Vec>`, `<A, Vec: X>`), or an import of it under the name (`use a::Vec;`, `use a::B as Vec;`), not one
+/// of std's (`use std::borrow::Cow;`). By the tokens, so comments and line breaks between them do not matter
+fn names_own_type(s: &[u8], toks: &[(u8, usize, usize)], name: &str) -> bool {
+    let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
+    let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
+    // (the `use` item the token at k is in, by its root: None where k is in none, before the item's `;`)
+    let use_root = |k: usize| -> Option<&[u8]> {
+        let mut j = k;
+        while j > 0 && k - j < 64 {
+            j -= 1;
+            if is_sym(j, b';') {
+                return None;
+            }
+            if toks[j].0 == 0 && tok(j) == b"use" {
+                let mut r = j + 1;
+                while is_sym(r, b':') {
+                    r += 1;
+                }
+                return (r < toks.len() && toks[r].0 == 0).then(|| tok(r));
+            }
+        }
+        None
+    };
+    (1..toks.len()).any(|k| {
+        toks[k].0 == 0 && tok(k) == name.as_bytes() && (
+            toks[k - 1].0 == 0 && matches!(tok(k - 1), b"struct" | b"enum" | b"union" | b"trait" | b"type" | b"as")
+                || is_sym(k - 1, b'<') && (is_sym(k + 1, b'>') || is_sym(k + 1, b':') || is_sym(k + 1, b','))
+                || is_sym(k - 1, b',') && (is_sym(k + 1, b'>') || is_sym(k + 1, b':') && !is_sym(k + 2, b':'))
+                || (is_sym(k - 1, b':') || is_sym(k - 1, b'{') || is_sym(k - 1, b','))
+                    && (is_sym(k + 1, b';') || is_sym(k + 1, b',') || is_sym(k + 1, b'}'))
+                    && use_root(k).is_some_and(|root| !matches!(root, b"std" | b"core" | b"alloc"))
+        )
+    })
+}
+
+fn declares_type(src: &str, name: &str) -> bool {
+    ["struct ", "enum ", "union "].iter().any(|kw| {
+        src.match_indices(&format!("{kw}{name}")).any(|(i, m)| {
+            let b = src.as_bytes();
+            (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+                && b.get(i + m.len()).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+        })
+    })
+}
+
 /// Follow simple aliases after nested items are hoisted and modules flattened.
 fn primitive_alias<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], mut name: &'a str) -> Option<crate::types::Ty> {
     let mut visited = Vec::new();
@@ -713,6 +835,42 @@ mod tests {
             fn take<Ok, Err>(_: Result<Ok, Err>) {}\n";
         let expected = source.replace("map(Ok)", "map(|__c0| Ok(__c0))");
         assert_eq!(rewrite_ctor_values(source, false), Some(expected));
+    }
+
+    #[test]
+    fn variant_values_of_a_let_and_an_array() {
+        // (with no `struct` nor `(Some)` in the source for the quick check to find)
+        let source = "fn main() { let f = Some; let x = f(5); let g: [fn(u8) -> Result<u8, ()>; 2] = [Ok, Ok]; }";
+        let expected = source.replace("= Some;", "= |__c0| Some(__c0);").replace("[Ok, Ok]", "[|__c0| Ok(__c0), |__c0| Ok(__c0)]");
+        assert_eq!(rewrite_ctor_values(source, false), Some(expected));
+    }
+
+    #[test]
+    fn a_slice_of_a_tuple_struct_stays_a_type() {
+        let source = "struct Wrapper(u8); fn f(xs: &[Wrapper]) -> [Option<u8>; 1] { let _ = xs; [Some; 1].map(|f| f(1)) }";
+        assert_eq!(rewrite_ctor_values(source, false), None);
+    }
+
+    #[test]
+    fn std_conversions_of_several_impls_as_arguments() {
+        let source = "fn f(a: Vec<[u8; 2]>) -> Vec<Vec<u8>> { a.into_iter().map(Vec::from).collect() }";
+        let expected = source.replace("map(Vec::from)", "map((|__fv| Vec::from(__fv)))");
+        assert_eq!(rewrite_ctor_values(source, true), Some(expected));
+    }
+
+    #[test]
+    fn names_the_program_gives_its_own_types_stay_paths() {
+        // (an alias of the name, whose `from` may take two arguments; a type of a variant's name, whose slice `&[Some]`
+        // is a type)
+        let alias = "struct Custom(u8, u8);\nimpl Custom { fn from(a: u8, b: u8) -> Custom { Custom(a, b) } }\ntype Vec = Custom;\n\
+            fn apply(f: fn(u8, u8) -> Custom) -> Custom { f(1, 2) }\nfn main() { let c = apply(Vec::from); }";
+        assert!(rewrite_ctor_values(alias, true).is_none_or(|out| !out.contains("__fv")));
+        let slice = "struct Some(u8);\nfn main() { let x: &[Some] = &[]; }";
+        assert_eq!(rewrite_ctor_values(slice, false), None);
+        // (std's own, imported, is still std's)
+        let imported = "use std::borrow::Cow;\nfn f(a: Vec<&str>) -> Vec<Cow<str>> { a.into_iter().map(Cow::from).collect() }";
+        let expected = imported.replace("map(Cow::from)", "map((|__fv| Cow::from(__fv)))");
+        assert_eq!(rewrite_ctor_values(imported, true), Some(expected));
     }
 
     #[test]

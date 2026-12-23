@@ -123,6 +123,22 @@ fn wasm_wrapper_bindings() {
     assert_eq!(got.trim(), "[[2,3],[5,7]]");
 }
 
+/// The Rust file is `my.app.wasm.rs`, no crate name of its own; and an empty result owns no memory to free (its
+/// pointer dangles), so the allocator still works after it
+#[test]
+fn wasm_dotted_file_name_and_empty_results() {
+    let d = out_dir("wasm-dotted-name");
+    let src = d.join("my.app.zsc");
+    std::fs::write(&src, r#"
+        export wasm fn none(n: i32) -> Vec<f64> { Vec::new() }
+        @wasm export fn doubled(xs: Array<i32>) -> Array<i32> { xs.map((x) => x * 2) }
+    "#).unwrap();
+    let o = zsc(&src, &d, &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let got = node(&d, "const m = await import('./my.app.js'); const r = []; for (let i = 0; i < 3; i++) r.push(m.none(i), m.doubled([]), m.doubled([i, 7])); console.log(JSON.stringify(r));");
+    assert_eq!(got.trim(), "[[],[],[0,14],[],[],[2,14],[],[],[4,14]]");
+}
+
 #[test]
 fn wasm_specialization_symbols() {
     let d = out_dir("wasm-specialization-symbols");
@@ -346,8 +362,10 @@ fn owned_same_in_js_and_wasm() {
     assert!(rs.contains("fn __zs_js_zs_appended(xs: &[f64], x: f64) -> Vec<f64> {\n    zs_appended(xs.to_vec(), x)\n}"), "{rs}");
     assert!(rs.contains("zs_longer(a, b).to_vec()"), "{rs}");
 
-    let (out, rs) = run("tests/owned_cases.zsc", "owned_cases", "[m.cases(4), m.more(4), m.grow([5]), m.borrows(4)]");
-    assert_eq!(out, "[[66.5,24,21.5,41.5,36,18.5,38,36],[65,10,5,4,9,6,4,13,6,2,6],[5,1],[12.5,7,12]]\n");
+    let (out, rs) = run("tests/owned_cases.zsc", "owned_cases", "[m.cases(4), m.more(4), m.grow([5]), m.borrows(4), m.climb(5)]");
+    assert_eq!(out, "[[66.5,24,21.5,41.5,36,18.5,38,36],[65,10,5,4,9,6,4,13,6,2,6],[5,1],[12.5,7,12],[1,2,4,8,16,32]]\n");
+    // the argument of the push reads the array: evaluated first, then the array itself is appended to
+    assert!(rs.contains("let mut __zs_v = row; __zs_v.push(__zs_a0);"), "{rs}");
     // a borrow of an owned local kept by a `let`: the local is frozen (copied, not moved, while the borrow lives);
     // assigned later in the block, or leaving it, the borrow is copied instead
     assert!(rs.contains("let f = zs_id(&ys[..]);\nlet z = zs_keep(ys.to_vec());"), "{rs}");
@@ -369,6 +387,73 @@ fn owned_same_in_js_and_wasm() {
     assert!(rs.contains("zs_pair(&xs[..], &(zs_keep(xs.to_vec()))[..])"), "{rs}");
     // iterated and reassigned in the loop: the loop iterates a copy, and the push inside still reuses the array
     assert!(rs.contains("for x in xs.to_vec().into_iter() {\nxs = { let mut __zs_v = xs;"), "{rs}");
+}
+
+/// `a[i] = v`: the local's array changes in place, always; the array is copied when someone else has it or keeps it
+#[test]
+fn elements_assigned_in_js() {
+    let d = out_dir("elements");
+    let o = zsc(&root().join("tests/elements.zsc"), &d, &["--all-js"]);
+    assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
+    let out = node(
+        &d,
+        "const m = await import('./elements.js'); const xs = [1, 2, 3], f = new Float64Array([1, 2]); const t = (g) => { try { return g(); } catch (e) { return e.message; } }; \
+         for (const r of [m.param(xs), m.kept(xs), xs, m.alias(), m.swap(3), m.shared(), m.renamed(), m.while_iterated(), m.operands(), m.calls(6), m.bound(true), m.bound(false), m.grown(), m.order(), m.rows(3), m.sieve(100), [...m.typed(f), ...f], m.counts([0, 1, 1, 2]), m.past(1), t(() => m.past(2)), t(() => m.past(-1)), m.arms(), m.left(), m.left_loop(), m.asked(xs), m.before()]) console.log(JSON.stringify(r));",
+    );
+    let want = "[9,2,3]
+[[2,4,6],[[2,2,3],[2,4,3],[2,4,6]]]
+[1,2,3]
+[[5,6],[1,2],[5,2]]
+[12,20,23,16,9]
+[[1,2],[7,2],[7,8],[7,2]]
+[[3,4],[5,2],[1,2],[1]]
+[6,[0,0,0]]
+[125,1,5,5,6,3,7,8,6,7]
+[0,0,50,5]
+[[1,2],[3,2],[3,2],[3,4]]
+[[1,2],[0,0],[3,2],[3,4]]
+[[1],[1,3,9,27],[2,3,9,27,5]]
+[4,5,0]
+[[[1,0,0],[0,2,0],[0,0,3]],[[0,0,0],[0,0,0],[0,0,0]]]
+25
+[1.5,2,1,2]
+[1,2,1]
+[1,3]
+\"index out of bounds: the len is 2 but the index is 2\"
+\"index out of bounds: the len is 2 but the index is -1\"
+[1,2,2,223,59,5,2]
+[[9],[[5]]]
+[[8],[[5],[6],[7]]]
+[7,2,3,5,6]
+[[0],[1,2]]
+";
+    assert_eq!(out, want);
+    // no copy where the array is the local's own: a new one, two that change places, one given to functions that only
+    // read it (the two copies of `calls` are for `same` and `later`, which keep it), a fold's accumulator
+    let js = std::fs::read_to_string(d.join("elements.js")).unwrap();
+    for (f, copies) in [("param", 1), ("swap", 0), ("calls", 2), ("sieve", 0), ("counts", 0), ("while_iterated", 1), ("order", 0)] {
+        let body = &js[js.find(&format!("export function {f}(")).unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert_eq!(body.matches(".slice()").count(), copies, "{body}");
+    }
+}
+
+/// `a[i] = v` in @wasm: the same results as in JS
+#[test]
+fn elements_same_in_js_and_wasm() {
+    let mut outs = vec![];
+    for (name, flags) in [("elements-wasm", &[][..]), ("elements-js", &["--all-js"][..])] {
+        let d = out_dir(name);
+        let o = compare_build(&root().join("tests/elements_wasm.zsc"), &d, flags);
+        assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
+        outs.push(node(
+            &d,
+            "const m = await import('./elements_wasm.js'); const stops = (i) => { try { m.past(i); return false; } catch (e) { if (/index out of bounds|wasm layer exited with 101/.test(e.message)) return true; throw e; } }; \
+             console.log(JSON.stringify([m.sieve(1000), m.param([1, 2]), m.swap(3), m.calls(7), m.iterated(), m.order(), m.names(), m.rows(4), m.points(5), m.words(5), [...m.typed(new Float64Array([1, 2]))], m.past(1), stops(2), stops(-1)]))",
+        ));
+    }
+    assert_eq!(outs[0], outs[1], "wasm and JS differ");
+    assert_eq!(outs[0], "[168,[9,3,1,2],[12,20,23,16,9],[0,1,3,3,4,6,6],[2,4,6,3],[4,5,0],[28,20,6],162,6,\"cbba-baccb-bac\",[1.5,2],3,true,true]\n");
 }
 
 /// examples/text.zsc: strings and `==` by content in @wasm. Lengths and order are JS's (UTF-16 code units: `"😀"` is
@@ -627,9 +712,32 @@ fn js_push_in_place() {
     assert_eq!(out, "[true,true,false]\n");
     let js = std::fs::read_to_string(d.join("js_inplace.js")).unwrap();
     // in place exactly where no one else can see the array: the loop's accumulator, a local made by a copying
-    // push, and a concat onto a fresh literal
-    assert_eq!(js.matches(".push(").count(), 2, "{js}");
+    // push, and a concat onto a fresh literal (up to `arg_reads`, the changes beyond the last use)
+    let (first, js) = js.split_at(js.find("export function arg_reads").unwrap());
+    assert_eq!(first.matches(".push(").count(), 2, "{first}");
+    let (rest, js) = (js, first);
     assert!(js.contains("acc = (acc.push(i), acc);") && js.contains("b = (b.push(3), b);") && js.contains("a = $append(a, [2, 3]);"), "{js}");
+    // the results are the copying change's: an argument that reads the array, a fold's accumulator, a field
+    let out = node(
+        &d,
+        "const m = await import('./js_inplace.js'); const p = { items: [1, 2], other: [], n: 0 }, xs = [1, 2, -3, 4]; \
+         console.log(JSON.stringify([m.arg_reads(), m.fold_acc(xs), m.chain_reads(), m.fold_from(xs), m.fold_captured(), m.fold_kept(), m.field_push()])); \
+         console.log(JSON.stringify([m.field_kept(), m.field_siblings(), m.field_param(p), p.items, m.tuple_acc(xs), m.held(), m.counts(['a', 'b', 'a']), m.arm_assigns(), xs])); \
+         console.log(JSON.stringify([m.left_chain(), m.left_field(), m.left_last()]))",
+    );
+    assert_eq!(out, "[[1,2,4,7,14],[1,10,2,20,4,40],[5,1,1],84,[0,1,2],[1,2,3],2474]\n[[1,2,3],[1,4,2],32,[1,2],2222,22,[2,1,2,1,2,3],[1,5],[1,2,-3,4]]\n[[5],{\"items\":[5],\"n\":0},[5]]\n");
+    for inplace in [
+        "row = (row.push(",
+        "x < 0 ? acc : ($append((acc.push(x), acc), [Math.imul(x, 10)]))",
+        "s = { ...s, items: (s.items.push((i + s.items.length) | 0), s.items), n: (s.n + 1) | 0 };",
+        "[(p[0].push(x), p[0]), p[1]]",
+        "(m, w) => m.set(w, ",
+        "by: c.by.set(",
+    ] {
+        assert!(rest.contains(inplace), "{inplace}: {rest}");
+    }
+    // ... and no other: `seen.push(a)` is the one more
+    assert_eq!(rest.matches(".push(").count(), 6, "{rest}");
 }
 
 /// examples/kernels.zsc: the `@simd` kernels (v128, a module zsc writes), the same functions through zustc

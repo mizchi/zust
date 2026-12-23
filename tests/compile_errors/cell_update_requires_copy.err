@@ -1,0 +1,1 @@
+7:7: the trait bound `String: Copy` is not satisfied (for `T`)

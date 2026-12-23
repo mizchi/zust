@@ -6,6 +6,35 @@ use crate::parse::{Expr, Path};
 use crate::program::{It, Program, R, strip_parens};
 use crate::types::{Ty, TySyn};
 
+/// The value of std::f64::consts's constant of that name (std::f32::consts's, rounded)
+pub fn float_consts_const(name: &str) -> Option<f64> {
+    match name {
+        "PI" => Some(std::f64::consts::PI),
+        "E" => Some(std::f64::consts::E),
+        "TAU" => Some(std::f64::consts::TAU),
+        "SQRT_2" => Some(std::f64::consts::SQRT_2),
+        "LN_2" => Some(std::f64::consts::LN_2),
+        "LN_10" => Some(std::f64::consts::LN_10),
+        "FRAC_PI_2" => Some(std::f64::consts::FRAC_PI_2),
+        "FRAC_PI_4" => Some(std::f64::consts::FRAC_PI_4),
+        "FRAC_1_SQRT_2" => Some(std::f64::consts::FRAC_1_SQRT_2),
+        "FRAC_PI_3" => Some(std::f64::consts::FRAC_PI_3),
+        "FRAC_PI_6" => Some(std::f64::consts::FRAC_PI_6),
+        "FRAC_PI_8" => Some(std::f64::consts::FRAC_PI_8),
+        "FRAC_1_PI" => Some(std::f64::consts::FRAC_1_PI),
+        "FRAC_2_PI" => Some(std::f64::consts::FRAC_2_PI),
+        "FRAC_2_SQRT_PI" => Some(std::f64::consts::FRAC_2_SQRT_PI),
+        "LOG2_E" => Some(std::f64::consts::LOG2_E),
+        "LOG10_E" => Some(std::f64::consts::LOG10_E),
+        "LOG2_10" => Some(std::f64::consts::LOG2_10),
+        "LOG10_2" => Some(std::f64::consts::LOG10_2),
+        // (std::f64::consts's newer two)
+        "EULER_GAMMA" => Some(0.577215664901532860606512090082402431_f64),
+        "GOLDEN_RATIO" => Some(1.618033988749894848204586834365638118_f64),
+        _ => None,
+    }
+}
+
 pub fn float_inherent_const(t: Ty, name: &str) -> Option<f64> {
     if !matches!(t, Ty::F32 | Ty::F64) {
         return None;
@@ -632,6 +661,115 @@ fn const_variant(prog: &Program, sid: u32, path: &Path) -> Option<usize> {
     }
     let name = &path.segs.last()?.name;
     prog.structs[sid as usize].variants.iter().position(|variant| variant.name == *name)
+}
+
+/// Peel transparent blocks when following the value stored in a constant.
+fn const_tail(mut e: &Expr) -> &Expr {
+    loop {
+        e = match e {
+            Expr::Paren(inner) => inner,
+            Expr::Block(_, _, b) | Expr::Const(b) => match b.stmts.last() {
+                Some(crate::parse::Stmt::Expr(inner, false)) => inner,
+                _ => return e,
+            },
+            _ => return e,
+        };
+    }
+}
+
+/// Follow references across casts that erase the lifetime of the source.
+/// Keep this separate from the ordinary borrow error. These expressions
+/// are well typed, but the destination has no live allocation after CTFE.
+fn invalid_const_ref(prog: &Program, e: &Expr) -> Option<&'static str> {
+    use crate::parse::{Stmt, Pat, Ty as PTy};
+    let transmuted_value = |expr| transmute_input(prog, const_tail(expr)).map(|(_, value)| value);
+    if let Some(Expr::Ref(_, value)) = transmuted_value(e)
+        && let Expr::Block(_, _, b) = &**value
+        && let Expr::Path(None, p) = const_tail(value)
+        && let [local] = p.segs.as_slice()
+        && b.stmts.iter().any(|s| matches!(s, Stmt::Let(Pat::Ident(_, _, n, _), ..) if *n == local.name))
+    {
+        return Some("encountered a dangling reference to a temporary");
+    }
+    // A union can reinterpret a short reference as one with static lifetime.
+    if let Expr::Block(_, _, b) | Expr::Const(b) = e
+        && let Expr::Field(base, read, _) = const_tail(e)
+        && let Expr::Struct(path, fields, None) = &**base
+        && path.segs.last().is_some_and(|s| prog.unions.contains(&s.name))
+        && let [(written, Expr::Ref(_, value))] = fields.as_slice()
+        && written != read
+        && let Expr::Path(None, p) = &**value
+        && let [local] = p.segs.as_slice()
+        && b.stmts.iter().any(|s| matches!(s, Stmt::Let(Pat::Ident(_, _, n, _), ..) if *n == local.name))
+    {
+        return Some("encountered a dangling reference to a local");
+    }
+    // A transmute to a reference requires a non-null address even when
+    // the reference is only used in a closure environment.
+    if let Expr::Ref(_, inner) = const_tail(e)
+        && let Expr::Block(_, _, b) = &**inner
+    {
+        for stmt in &b.stmts {
+            if let Stmt::Let(_, Some(PTy::Ref(..)), Some(init), ..) = stmt
+                && let Some(arg @ Expr::Lit(..)) = transmuted_value(init)
+                && prog.eval_const_as(arg, Ty::Usize).ok() == Some(0)
+            {
+                return Some("encountered a null reference");
+            }
+        }
+    }
+    None
+}
+
+
+/// Invalid storage reached from an initializer, even if it is never read by a function.
+pub fn invalid_const_storage(prog: &Program, e: &Expr, target: Ty) -> Option<String> {
+    // A trait object's metadata needs a real vtable pointer. A
+    // reference to an integer array cannot provide that provenance.
+    if matches!(target, Ty::Ref(_, Ty::Dyn(_)))
+        && let Some((_, source)) = transmute_input(prog, const_tail(e))
+        && let Expr::Tuple(fields) = strip_parens(source)
+        && let [_, Expr::Ref(_, metadata)] = fields.as_slice()
+        && matches!(strip_parens(metadata), Expr::Array(_) | Expr::Repeat(..))
+    {
+        return Some("expected a vtable pointer for a trait object (E0080)".into());
+    }
+    // A two-word union representation of a slice still has to satisfy
+    // the target's object size bound, even if nobody indexes the slice.
+    if let Ty::Ref(_, Ty::Slice(element)) = target
+        && let Expr::Field(union, _, _) = const_tail(e)
+        && let Expr::Struct(path, fields, None) = strip_parens(union)
+        && path.segs.last().is_some_and(|s| prog.unions.contains(&s.name))
+        && let [(_, Expr::Struct(record, parts, None))] = fields.as_slice()
+        && let Some(&id) = record.segs.last().and_then(|s| prog.struct_index.get(&s.name))
+        && let [(_, Ty::Ptr(..), _), (len, Ty::Usize, _)] = prog.structs[id as usize].fields.as_slice()
+        && let Some((_, length)) = parts.iter().find(|(name, _)| name == len)
+        && let Ok(n) = prog.eval_const_as(length, Ty::Usize)
+        && let Some((size, _)) = prog.known_size_align(**element, 0)
+        && size != 0 && n > ((1i128 << (prog.size_align(Ty::Usize).0 * 8 - 1)) - 1) / i128::from(size)
+    {
+        return Some("slice is bigger than largest supported object (E0080)".into());
+    }
+    if matches!(target, Ty::Ref(..)) {
+        let reason = invalid_const_ref(prog, e)?;
+        return Some(format!("constructing invalid value of type `{}`: {reason} (E0080)", prog.tn(target)));
+    }
+    // A union initialized through a zero-sized field supplies no bytes to
+    // a transmute into an integer array. Padding cannot initialize an integer.
+    if let Ty::Array(element, len) = target
+        && element.is_int() && len != 0 && !prog.unions.is_empty()
+        && let Some((_, Expr::Array(values))) = transmute_input(prog, const_tail(e))
+    {
+        for (index, item) in values.iter().enumerate() {
+            if let Expr::Struct(path, fields, None) = strip_parens(item)
+                && path.segs.last().is_some_and(|s| prog.unions.contains(&s.name))
+                && matches!(fields.as_slice(), [(_, Expr::Tuple(items))] if items.is_empty())
+            {
+                return Some(format!("constructing invalid value of type `{}`: encountered uninitialized memory from union element {index} (E0080)", prog.tn(target)));
+            }
+        }
+    }
+    None
 }
 
 fn transmute_input<'a>(prog: &Program, expr: &'a Expr) -> Option<(&'a crate::parse::Seg, &'a Expr)> {
@@ -3241,6 +3379,15 @@ fn eval_float(prog: &Program, e: &Expr, depth: u32) -> R<f64> {
             {
                 return Ok(value);
             }
+            // (`std::f32::consts::E`, `core::f64::consts::PI`, `f64::consts::TAU`: std's constant, an f32's rounded)
+            let names: Vec<&str> = p.segs.iter().map(|s| s.name.as_str()).collect();
+            if let [.., module, "consts", name] = names.as_slice()
+                && matches!(*module, "f32" | "f64")
+                && matches!(&names[..names.len() - 3], [] | ["std" | "core"])
+                && let Some(value) = float_consts_const(name)
+            {
+                return Ok(if *module == "f32" { value as f32 as f64 } else { value });
+            }
             let id = ident(p).ok_or("unsupported float constant")?;
             let ci = *prog.const_index.get(id).ok_or("unsupported float constant")?;
             let ce = crate::parse::parse_expr(&prog.consts[ci as usize].expr)?;
@@ -3567,7 +3714,9 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
             }
             // (a call's arguments, `let d = dec_exp(bin_exp, true);` in a table's loop: the callee is the integer
             // evaluator's to run)
-            Expr::Call(f, args) if matches!(&**f, Expr::Path(None, _)) => Expr::Call(f.clone(), args.iter().map(|a| put(prog, a, env)).collect::<R<Vec<_>>>()?),
+            Expr::Call(f, args) if matches!(strip_parens(f), Expr::Path(None, _)) => {
+                Expr::Call(Box::new(strip_parens(f).clone()), args.iter().map(|a| put(prog, a, env)).collect::<R<Vec<_>>>()?)
+            }
             Expr::Lit(..) | Expr::Path(..) => e.clone(),
             _ => return Err("unsupported array constant".to_string()),
         })

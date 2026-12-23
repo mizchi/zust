@@ -1,1 +1,1 @@
-15:32: cannot move out of dereference of `MyBox<Vec<i32>>` (E0507)
+15:14: cannot move out of dereference of `MyBox<Vec<i32>>` (E0507)

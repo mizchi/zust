@@ -67,7 +67,7 @@ fn int_repr(attrs: &[String]) -> Option<String> {
         let c = compact(a);
         let Some(inner) = c.strip_prefix("#[repr(").and_then(|x| x.strip_suffix(")]")) else { continue };
         for part in inner.split(',') {
-            if matches!(part, "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "usize" | "isize") {
+            if matches!(part, "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16" | "i32" | "i64" | "i128" | "usize" | "isize") {
                 return Some(part.to_string());
             }
         }
@@ -190,16 +190,23 @@ pub fn const_int(e: &Expr) -> R<i64> {
             Expr::Repeat(_, n) => const_int(n),
             _ => err("only integer literals are supported as discriminants"),
         },
+        // Constructing a capture-free closure does not execute its body.
+        Expr::Match(value, arms) if let Expr::Closure(_, _, _, body, _) = &**value
+            && matches!(**body, Expr::Lit(..))
+            && let [arm] = arms.as_slice() && arm.guard.is_none()
+            && matches!(arm.pat, crate::parse::Pat::Wild | crate::parse::Pat::Ident(_, _, _, None)) => const_int(&arm.body),
         Expr::Binary(op, a, b, _) => {
             let (a, b) = (const_int(a)?, const_int(b)?);
             Ok(match op.as_str() {
                 "+" => a.wrapping_add(b),
                 "-" => a.wrapping_sub(b),
                 "*" => a.wrapping_mul(b),
-                "/" if b != 0 => a / b,
-                "%" if b != 0 => a % b,
-                "<<" => a.wrapping_shl(b as u32),
-                ">>" => a.wrapping_shr(b as u32),
+                "/" if b != 0 => a.wrapping_div(b),
+                "%" if b != 0 => a.wrapping_rem(b),
+                // (a shift by the width or more is no value of i64's: an error, for the caller's own evaluation of the
+                // expression at its type (`[u8; 1 << 70]`, E0080))
+                "<<" => u32::try_from(b).ok().and_then(|b| a.checked_shl(b)).ok_or_else(|| "attempt to shift left with overflow".to_string())?,
+                ">>" => u32::try_from(b).ok().and_then(|b| a.checked_shr(b)).ok_or_else(|| "attempt to shift right with overflow".to_string())?,
                 "|" => a | b,
                 "&" => a & b,
                 "^" => a ^ b,
@@ -278,6 +285,10 @@ fn const_param_type(t: &PTy) -> Option<&str> {
 
 fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>, enforced: Option<&[String]>) -> R<()> {
     // (`T: Iterator<Item = impl Foo>`)
+    collect_generics_for_owner(g, out, enforced, None)
+}
+
+fn collect_generics_for_owner(g: &Generics, out: &mut Vec<(String, Vec<String>)>, enforced: Option<&[String]>, owner: Option<&Owner>) -> R<()> {
     for p in &g.params {
         if let GParam::Ty(_, bs, _) = p {
             for b in bs {
@@ -354,7 +365,16 @@ fn collect_generics(g: &Generics, out: &mut Vec<(String, Vec<String>)>, enforced
         if p.segs[0].name.starts_with('\'') {
             continue;
         }
-        let id = p.segs[0].name.clone();
+        // In a blanket impl for T, a method's `where Self: Sized`
+        // strengthens T for this method only. Self is not T in an
+        // impl for a wrapper such as Box<T> or for a reference.
+        let id = match (p.segs[0].name.as_str(), owner) {
+            ("Self", Some(o)) if !o.is_trait => match &o.self_ty {
+                TySyn::Named(n) if o.generics.iter().any(|(name, _)| name == n) => n.as_str(),
+                _ => "Self",
+            },
+            (id, _) => id,
+        };
         let bs = bound_names(bs)?;
         match out.iter_mut().find(|g| g.0 == id) {
             Some(g) => g.1.extend(bs),
@@ -1126,7 +1146,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
     let mut generics = owner.map(|o| o.generics.clone()).unwrap_or_default();
     // (the lifetime bounds of the parameters' `impl Trait`s, by the type parameters they are lifted to: regions)
     let mut impl_lts: Vec<(String, String)> = vec![];
-    collect_generics(&sig.generics, &mut generics, Some(owner.and_then(|o| o.regions.as_deref()).map_or(&[], |r| &r.lts)))?;
+    collect_generics_for_owner(&sig.generics, &mut generics, Some(owner.and_then(|o| o.regions.as_deref()).map_or(&[], |r| &r.lts)), owner)?;
     if is_extern && !generics.is_empty() {
         return err("extern fns cannot be generic");
     }
@@ -1444,7 +1464,9 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         foreign_abi: sig.quals.iter().any(|qualifier| qualifier.starts_with("extern ") && qualifier != "extern \"Rust\""),
         target_features: None,
         async_no_suspend: false,
-        variadic: is_extern && sig.quals.iter().any(|q| q == crate::parse::VARIADIC),
+        // Foreign declarations use the variadic calling convention. Trait
+        // declarations also need this flag for dyn compatibility checks.
+        variadic: (is_extern || owner.is_some_and(|o| o.is_trait)) && sig.quals.iter().any(|q| q == crate::parse::VARIADIC),
         is_main: is_main,
         impl_of: owner.filter(|o| !o.is_trait).map(|o| o.base.clone()),
         has_self: has_self,
@@ -1456,7 +1478,11 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         self_ty: owner.filter(|_| !is_trait).map(|o| o.self_ty.clone()),
         export: false,
         panic_handler: false,
-        ret_from: ret_from(sig, self_ty),
+        // (self_lts only of an impl for a reference, whose `self` is the reference: a self type with lifetimes by value
+        // (syn's `Cursor<'a>`, Copy) holds what it holds, which a receiver through a deref (`cursor.ident()` of a
+        // `StepCursor`) would give as a borrow of the local)
+        ret_from: ret_from(sig, self_ty, &owner.filter(|o| !o.is_trait && matches!(o.self_ty, TySyn::Ref(..))).and_then(|o| o.regions.as_deref())
+            .map(|r| r.self_slots.iter().filter_map(|&c| r.lts.get(c as usize).cloned()).collect::<Vec<_>>()).unwrap_or_default()),
         opaque_static: match &sig.ret {
             Some(PTy::Impl(bs)) => crate::regions::opaque_static_code(bs),
             // (`-> &'a impl Trait` with no lifetime bound: Program::opaque_ref_captures, which its callers' region
@@ -2127,15 +2153,19 @@ pub fn drop_bound_lint(src: &str, it: &SrcItem, bounds: bool, dyns: bool) -> Opt
 /// `for (S, S)`, `for u8`, E0117), or std's own impl (`for Box<S>`, E0119). std_trait: whether a trait's name is std's
 /// (and not the program's); local: whether a path's last name is one of the crate's types (Some(true)) or std's
 /// (Some(false)); one it does not know (an alias, an import's name) is not followed. (line in imp's text, column, message)
-pub fn foreign_impl_self_err(src: &str, imp: &SrcItem, std_trait: &dyn Fn(&str) -> bool, local: &dyn Fn(&str) -> Option<bool>) -> Option<(usize, usize, String)> {
+pub fn foreign_impl_self_err(src: &str, imp: &SrcItem, std_trait: &dyn Fn(&str) -> bool, dep_trait: &dyn Fn(&str) -> bool, local: &dyn Fn(&str) -> Option<bool>) -> Option<(usize, usize, String)> {
     use crate::parse::{GArg, TokKind};
     let it = format!("{}}}", src.get(imp.start..imp.end)?);
     let f = parse_file(&it).ok()?;
     let ItemKind::Impl(ig, Some((false, tp)), st, _) = &f.items.first()?.kind else { return None };
     let tseg = tp.segs.last()?;
     // (`fmt::Display`, `std::ops::Drop`: a trait the program has none of by the name is std's)
-    if !std_trait(&tseg.name) || tp.segs.first().is_some_and(|s| matches!(s.name.as_str(), "crate" | "self" | "super")) || tseg.fn_args.is_some() {
+    let dependency = dep_trait(&tseg.name);
+    if !(dependency || std_trait(&tseg.name)) || tp.segs.first().is_some_and(|s| matches!(s.name.as_str(), "crate" | "self" | "super")) || tseg.fn_args.is_some() {
         return None;
+    }
+    if tseg.name == "Copy" && matches!(st, PTy::Ref(_, true, _)) {
+        return Some((tp.pos.line as usize, tp.pos.col as usize + 1, "the trait `Copy` cannot be implemented for this type (E0206)".into()));
     }
     let drop = tseg.name == "Drop" && tseg.args.is_empty();
     let params: Vec<&str> = ig.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.as_str()) } else { None }).collect();
@@ -2163,35 +2193,38 @@ pub fn foreign_impl_self_err(src: &str, imp: &SrcItem, std_trait: &dyn Fn(&str) 
         Local,
         Foreign,
     }
-    let mut under = st.clone();
-    let mut depth = 0;
-    let found = loop {
-        if let Some(n) = single(&under).filter(|s| s.args.is_empty()).and_then(|s| params.iter().find(|p| **p == s.name)) {
-            break Under::Param(n);
-        }
-        if let PTy::Path(None, p) = &under
-            && let Some(s) = p.segs.last()
-            && local(&s.name) == Some(true)
-        {
-            break Under::Local;
-        }
-        match wrapped(&under) {
-            Some(i) if depth < 8 => {
-                under = i;
-                depth += 1;
+    let classify = |ty: &PTy| {
+        let mut under = ty.clone();
+        for _ in 0..=8 {
+            if let Some(n) = single(&under).filter(|s| s.args.is_empty()).and_then(|s| params.iter().find(|p| **p == s.name)) {
+                return Some(Under::Param(*n));
             }
-            _ => break Under::Foreign,
+            if let Some(inner) = wrapped(&under) {
+                under = inner;
+                continue;
+            }
+            return match &under {
+                PTy::Path(None, p) => local(&p.segs.last()?.name).map(|own| if own { Under::Local } else { Under::Foreign }),
+                PTy::Tuple(_) | PTy::Array(..) | PTy::Slice(_) | PTy::Ptr(..) | PTy::Fn(..) | PTy::Never => Some(Under::Foreign),
+                _ => None,
+            };
         }
+        None
     };
-    // (a foreign type: a path std's (one whose name is not known is not followed), or a type no path names)
-    if matches!(found, Under::Foreign) && !match &under {
-        PTy::Path(None, p) => p.segs.last().is_some_and(|s| local(&s.name) == Some(false)),
-        PTy::Tuple(_) | PTy::Array(..) | PTy::Slice(_) | PTy::Ptr(..) | PTy::Fn(..) | PTy::Never => true,
-        _ => false,
-    } {
-        return None;
+    let mut found = classify(st)?;
+    // For a foreign trait, inspect Self and then each type argument in
+    // order. Only fundamental types expose their parameter for this rule.
+    if dependency && matches!(found, Under::Foreign) {
+        for arg in &tseg.args {
+            if let GArg::Ty(ty) = arg {
+                found = classify(ty)?;
+                if !matches!(found, Under::Foreign) {
+                    break;
+                }
+            }
+        }
     }
-    if !drop && !matches!(found, Under::Param(_)) {
+    if !drop && (matches!(found, Under::Local) || !dependency && matches!(found, Under::Foreign)) {
         return None;
     }
     let toks = crate::parse::tokenize(&it).ok()?;
@@ -3807,7 +3840,47 @@ fn type_param_in_array_len(t: &PTy, ps: &[&str]) -> Option<crate::parse::Pos> {
     }
 }
 
+/// A const default or an array length has its own parameter environment.
+/// A local annotation in its block cannot name an enclosing lifetime.
+fn check_const_block(e: &Expr, g: &Generics) -> R<()> {
+    let b = match e {
+        Expr::Block(_, _, b) | Expr::Const(b) => b,
+        Expr::Paren(e) => return check_const_block(e, g),
+        _ => return Ok(()),
+    };
+    for (i, stmt) in b.stmts.iter().enumerate() {
+        let Stmt::Let(pat, ty, init, _, at) = stmt else { continue };
+        if let Some(ty) = ty {
+            let mut used = vec![];
+            named_lifetimes(ty, &mut used);
+            if g.params.iter().any(|p| matches!(p, GParam::Lifetime(l) if used.iter().any(|n| *n == l.as_str()))) {
+                return Err(format!("\u{3}{}\u{3}generic parameters may not be used in const operations", at.line));
+            }
+        }
+        // A direct read in the following expression leaves no intervening assignment.
+        if init.is_none() && let Pat::Ident(_, _, name, _) = pat
+            && let Some(Stmt::Expr(x, _)) = b.stmts.get(i + 1)
+        {
+            let mut place = x;
+            while let Expr::MethodCall(r, ..) | Expr::Field(r, ..) | Expr::Paren(r) = place {
+                place = r;
+            }
+            if let Expr::Path(None, p) = place
+                && matches!(p.segs.as_slice(), [s] if s.name == *name)
+            {
+                return Err(format!("\u{3}{}\u{3}used binding `{name}` isn't initialized (E0381)", p.pos.line));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn adt_checks(attrs: &[String], g: &Generics, tys: &[&PTy], union: bool, nfields: usize) -> R<()> {
+    for p in &g.params {
+        if let GParam::Const(_, _, Some(e)) = p {
+            check_const_block(e, g)?;
+        }
+    }
     // (a type parameter in an array length of a field or of a parameter's default: `struct Foo<T, U = [u8;
     //  size_of::<T>()]>` (tests/ui generics/param-in-ct-in-ty-param-default.rs))
     {
@@ -4075,6 +4148,23 @@ fn names_self(t: &PTy, depth: u32) -> bool {
     }
 }
 
+/// Whether a type has an `impl Trait`, a macro or `_` in it, whose lifetimes the written type does not show (`dyn
+/// Trait` shows its own)
+fn hides_type(t: &PTy) -> bool {
+    match t {
+        PTy::Impl(_) | PTy::Macro(_) | PTy::Infer => true,
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => hides_type(i),
+        PTy::Tuple(ts) => ts.iter().any(hides_type),
+        PTy::Fn(ps, r, _) => ps.iter().any(hides_type) || hides_type(r),
+        PTy::Path(q, p) => q.as_deref().is_some_and(hides_type) || p.segs.iter().any(|s| {
+            s.args.iter().any(|a| matches!(a, crate::parse::GArg::Ty(t) | crate::parse::GArg::Bind(_, t) if hides_type(t)))
+                || s.fn_args.as_ref().is_some_and(|(ps, r)| ps.iter().chain(r.as_deref()).any(hides_type))
+        }),
+        PTy::Dyn(bs) => bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if hides_type(&PTy::Path(None, p.clone())))),
+        PTy::Never => false,
+    }
+}
+
 /// Lifetimes in a type (`'_` and elided `&` count as "elided")
 fn lifetimes(t: &PTy, out: &mut Vec<String>, elided: &mut bool, opaque: &mut bool) {
     match t {
@@ -4175,7 +4265,8 @@ fn outlived_by(sig: &PSig, ls: &mut Vec<String>) {
 
 /// SigSyn::ret_from: the elision rules (`&self` methods return borrows of self, else the only argument with
 /// lifetimes) and named lifetimes (`fn f<'a>(x: &'a T, y: &U) -> &'a T` borrows from x only)
-fn ret_from(sig: &PSig, self_ty: Option<&TySyn>) -> u64 {
+/// (self_lts: the lifetimes an impl's self type names, `'a` of `impl<'a, T> IntoIterator for &'a Stack<T>`)
+fn ret_from(sig: &PSig, self_ty: Option<&TySyn>, self_lts: &[String]) -> u64 {
     const KNOWN: u64 = 1 << 63;
     // (an `async fn`'s future holds its parameters, so it borrows what each of them borrows: `show(&s)` keeps `s`
     // borrowed while the future lives, as rustc's opaque future that captures every lifetime)
@@ -4203,6 +4294,16 @@ fn ret_from(sig: &PSig, self_ty: Option<&TySyn>) -> u64 {
     let Some(ret) = &sig.ret else { return KNOWN };
     let (mut rl, mut relided, mut opaque) = (vec![], false, false);
     lifetimes(ret, &mut rl, &mut relided, &mut opaque);
+    // (a result `dyn Trait` is no hidden type: `-> Box<dyn Fn() -> usize + 'a>` borrows what 'a is, `+ '_` is elided,
+    // and `Box<dyn Error>`, whose object lifetime is 'static, borrows nothing. Not known before, so that `let g =
+    // mk(&String::from(..))` was not E0716 and `drop(s)` while `g = mk(&s)` lives not E0505)
+    if opaque && !hides_type(ret) {
+        opaque = false;
+        if rl.iter().any(|l| l == "'_") {
+            rl.retain(|l| l != "'_");
+            relided = true;
+        }
+    }
     if opaque {
         return opaque_from(sig);
     }
@@ -4237,6 +4338,21 @@ fn ret_from(sig: &PSig, self_ty: Option<&TySyn>) -> u64 {
             if rl.contains(l) && l != "'static" {
                 mask |= 1 << i;
             }
+        }
+    }
+    // (`self` by value of an impl for a reference, `impl<'a, T> IntoIterator for &'a Stack<T>`'s `fn into_iter(self)
+    // -> Iter<'a, T>`: the result holds what self holds, as `(&s).into_iter()` and `for x in &s` borrow s while their
+    // items live. `-> Self::IntoIter` does as the impl's `type IntoIter` says (SELF_PROJ_FROM): not
+    // `vec::IntoIter<i32>` or `Box<dyn Iterator<Item = i32>>`, which hold nothing of self)
+    if !self_lts.is_empty()
+        && let Some(PTy::Path(None, p)) = &sig.recv_ty
+        && let [seg] = p.segs.as_slice()
+        && seg.name == "Self"
+    {
+        if self_lts.iter().any(|l| l != "'static" && rl.contains(l)) {
+            mask |= 1;
+        } else if matches!(ret, PTy::Path(None, rp) if rp.segs.len() == 2 && rp.segs[0].name == "Self" && rp.segs[0].args.is_empty() && rp.segs[1].args.is_empty()) {
+            mask |= crate::types::SELF_PROJ_FROM;
         }
     }
     if relided {
@@ -5081,7 +5197,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
                 _ => false,
             }));
         }
-        let by_move = *mv || (!moved.is_empty() && moved.iter().all(|&m| m));
+
         let has_self = sig_ast.recv_ty.is_some() as u64;
         let param_caps: Vec<u64> = caps
             .iter()
@@ -5114,7 +5230,7 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             fields: fields,
             owning_fields,
             sig: csig,
-            by_move: by_move,
+            by_move: *mv,
             moved: moved,
             consumed_params,
             ret_ann: ret_ann,
@@ -5161,8 +5277,9 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             return Ok(());
         }
         let mut args: Vec<TySyn> = sig.generics.iter().map(|g| TySyn::Named(g.0.clone())).collect();
+        let by_value = cl.by_move || cl.moved.iter().all(|&m| m);
         for (i, (n, _)) in cl.fields.iter().enumerate() {
-            if cl.by_move {
+            if by_value {
                 let ty = cl.param_caps.get(i).and_then(|position| position.checked_sub(1))
                     .filter(|&position| position >= u64::from(sig.has_self))
                     .and_then(|position| sig.params.get(position as usize)).cloned();
@@ -5436,7 +5553,12 @@ fn anon_bound_err(item: &Item) -> Option<String> {
             }
         }
     }
-    g.preds.iter().find_map(|(_, bs)| bs_err(bs))
+    g.preds.iter().find_map(|(subject, bs)| {
+        if let PTy::Ref(None, _, inner) = subject && let Some(pos) = crate::wf::pos_of(inner) {
+            return Some(format!("\u{3}{}\u{3}`&` without an explicit lifetime name cannot be used here (E0637)", pos.line));
+        }
+        bs_err(bs)
+    })
 }
 
 /// E0597: the initializer of a const or a static, a block that ends in a borrow of one of its own `let` locals
@@ -5448,6 +5570,24 @@ fn const_local_borrow_err(item: &Item) -> Option<String> {
         ItemKind::Static(_, _, t, e) => (e, "static", Some(t)),
         _ => return None,
     };
+    // A repeated numeric value consumes storage. Report lengths
+    // outside the concrete array representation at the initializer,
+    // before trying to materialize the constant.
+    if let Expr::Block(_, _, block) = e {
+        for stmt in &block.stmts {
+            if let Stmt::Let(_, _, Some(Expr::Repeat(value, count)), _, pos) = stmt
+                && matches!(&**value, Expr::Lit(text, _) if text.starts_with(|c: char| c.is_ascii_digit()))
+                && let Ok(n) = const_int(count) && n >= i64::from(crate::types::CONST_LEN_BASE)
+            {
+                return Some(format!("\u{3}{}\u{3}array length exceeds the compiler's allocation limit (E0080)", pos.line));
+            }
+        }
+    }
+    if matches!(ty, Some(PTy::Array(..))) && let Expr::Macro(p, _, _) = e
+        && p.segs.last().is_some_and(|s| s.name == "vec")
+    {
+        return Some(format!("\u{3}{}\u{3}mismatched types: expected an array, found a vector (E0308)", p.pos.line));
+    }
     // (the initializer's own block, or one in it whose value it uses: `mem::transmute({ .. { let s = [0; 10]; &s } })`)
     let (line, name, inited) = block_borrowing_own_local(e, 0)?;
     // (a local with no value (`let x; &x`): the borrow of what is not initialized, E0381 there)
@@ -5713,10 +5853,15 @@ pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
         ItemKind::Type(n, g, _, Some(t)) if owner.is_some() => summarize_assoc_type(owner, &mut sm, n, g, t)?,
         ItemKind::Fn(fs, Some(body)) if owner.is_some() => summarize_assoc_fn(item, owner, &mut sm, fs, body)?,
         // Type alias (`type Key = u128;`)
+        ItemKind::Type(_, _, _, Some(PTy::Impl(_))) => return err("`impl Trait` in type aliases is unstable (E0658)"),
         ItemKind::Type(n, g, _, Some(t)) => summarize_type_alias(&mut sm, n, g, t)?,
         ItemKind::Trait(n, g, supers, _) => summarize_trait(&mut sm, n, g, supers)?,
         ItemKind::Impl(g, tr, self_ty, _) => summarize_impl(&mut sm, g, tr, self_ty)?,
         ItemKind::Fn(fs, Some(body)) => summarize_fn(item, &mut sm, fs, body)?,
+        ItemKind::Fn(_, None) if has_attr(&item.attrs, "rustc_intrinsic") => {
+            return err("the `rustc_intrinsic` attribute is used to declare intrinsics as function items (E0658)");
+        }
+        ItemKind::Fn(_, None) if owner.is_none() => return err("free function without a body"),
         ItemKind::Use(_) => {}
         ItemKind::Const(n, Some(t), Some(_)) => summarize_const(item, owner, &mut sm, n, t)?,
         ItemKind::Static(m, n, t, _) => summarize_static(item, &mut sm, m, n, t)?,
@@ -5843,6 +5988,40 @@ fn check_exported_generics(item: &Item, sig: &SigSyn) -> R<()> {
     Ok(())
 }
 
+// An explicit Sized predicate on the returned object postpones
+// the implicit return-size obligation. Check concrete tail values first.
+fn concrete_tail(fs: &PSig, body: &Block, owner: Option<&Owner>) -> R<()> {
+    // Const-generic bodies can have no concrete instances. A bare
+    // break still yields unit, never an array, for every array length.
+    if matches!(fs.ret, Some(PTy::Array(..)))
+        && let Some(Stmt::Expr(Expr::Loop(_, block), false)) = body.stmts.last()
+    {
+        for stmt in &block.stmts {
+            if let Stmt::Expr(Expr::Break(None, None, at), _) = stmt {
+                return Err(format!("{}:{}: mismatched types: expected array, found `()` (E0308)", at.line, at.col + 1));
+            }
+        }
+    }
+    let Some(PTy::Dyn(_)) = &fs.ret else { return Ok(()) };
+    let sized = fs.generics.preds.iter().any(|(ty, bounds)| matches!(ty, PTy::Dyn(_))
+        && bounds.iter().any(|b| matches!(b, Bound::Trait(false, p) if p.segs.last().is_some_and(|s| s.name == "Sized"))));
+    if !sized && !owner.is_some_and(|o| matches!(o.self_ty, TySyn::Dyn(_))) { return Ok(()); }
+    let Some(Stmt::Expr(tail, false)) = body.stmts.last() else { return Ok(()) };
+    let concrete = |x: &Expr| matches!(x, Expr::Lit(..) | Expr::Tuple(..) | Expr::Array(..) | Expr::Struct(..))
+        || matches!(x, Expr::Path(None, p) if p.segs.last().is_some_and(|s| s.name == "None"));
+    let value = match tail {
+        Expr::Match(_, arms) => arms.iter().map(|a| &a.body).find(|e| concrete(e)),
+        _ => concrete(tail).then_some(tail),
+    };
+    if let Some(x) = value {
+        let pos = crate::parse::expr_pos(x);
+        if pos.line != 0 {
+            return Err(format!("{}:{}: mismatched types: expected a trait object, found a concrete value (E0308)", pos.line, pos.col + 1));
+        }
+    }
+    Ok(())
+}
+
 /// [`summarize`] of a fn with a body in a trait or an impl: its signature with the owner's generics, and the closures in it
 fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()> {
     let ow = owner.unwrap();
@@ -5872,6 +6051,7 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
             }
         }
     }
+    concrete_tail(fs, body, Some(ow))?;
     let mut sig = parse_sig(fs, false, false, Some(ow))?;
     sig.target_features = target_features(&item.attrs);
     sig.async_no_suspend = fs.quals.iter().any(|qualifier| qualifier == "async") && !crate::ast_closure::may_suspend(body);
@@ -5972,6 +6152,13 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
 
 /// [`summarize`] of a type alias (`type Key = u128;`)
 fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> R<()> {
+    // Only associated types carry an enclosing Self. Look through
+    // generics and associated type bindings in a free alias's definition.
+    let mut roots = Vec::new();
+    ty_path_names(t, &mut roots, false);
+    if roots.iter().any(|name| name == "Self") {
+        return err("cannot find `Self` in this scope (E0433)");
+    }
     let mut gs = Vec::new();
     // Ordinary type alias bounds are recorded, but Rust does not enforce them here.
     collect_generics(g, &mut gs, None)?;
@@ -6448,6 +6635,9 @@ fn projected_impl_self(generics: &Generics, ty: &PTy) -> Option<(Generics, PTy)>
 
 /// [`summarize`] of an impl: inherent or of a trait, with the checks its header needs (E0207, coherence's inputs)
 fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, self_ty: &PTy) -> R<()> {
+    if has_infer(self_ty) {
+        return err("the placeholder `_` is not allowed within types on item signatures for implementations (E0121)");
+    }
     if tr.is_some() && (matches!(self_ty, PTy::Path(Some(_), _)) || matches!(self_ty, PTy::Path(None, path) if path.segs.len() == 2))
         && let Some((generics, self_ty)) = projected_impl_self(g, self_ty)
     {
@@ -6616,6 +6806,14 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
         sm.impl_self_ty = Some(tysyn(self_ty, None)?);
         return Ok(());
     }
+    if matches!(self_path, PTy::Never) {
+        if tr.is_none() && matches!(self_ty, PTy::Never) {
+            sm.adt_err = Some("cannot define inherent `impl` for primitive types (E0390)".to_string());
+        }
+        sm.impl_self = Some("!".to_string());
+        sm.impl_self_ty = Some(tysyn(self_ty, None)?);
+        return Ok(());
+    }
     let PTy::Path(None, tp) = self_path else {
         return err("unsupported impl self type");
     };
@@ -6684,6 +6882,7 @@ fn note_const_fn(item: &Item, sm: &mut Summary, fs: &PSig, name: &str, receiver:
     }
     let ps: Option<Vec<String>> = fs.params.iter().map(|(p, _)| match p {
         Pat::Ident(false, _, n, None) => Some(n.clone()),
+        Pat::Wild => Some("_".to_string()),
         _ => None,
     }).collect();
     let Some(mut ps) = ps else { return };
@@ -6738,6 +6937,13 @@ fn note_unit_const_fn(item: &Item, sm: &mut Summary, sig: &SigSyn, fs: &PSig, bo
 
 /// [`summarize`] of a free fn with a body: its signature, and the closures in it
 fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()> {
+    for (ty, _) in &fs.generics.preds {
+        if let PTy::Array(_, len) = ty {
+            if let Err(e) = check_const_block(len, &fs.generics) {
+                sm.adt_err.get_or_insert(e);
+            }
+        }
+    }
     let name = fs.name.clone();
     let no_mangle = has_attr(&item.attrs, "no_mangle");
     // The executable uses the root main directly as its native entry point.
@@ -6752,6 +6958,7 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     //  the entry. The summary does not depend on the rest of the crate, as it is cached by the item's text)
     let named_main = name == "main" && !export && !entry;
     let generic = named_main && !fs.generics.params.is_empty();
+    concrete_tail(fs, body, None)?;
     let mut sig = parse_sig(fs, false, (named_main && !generic) || entry, None)?;
     sig.target_features = target_features(&item.attrs);
     sig.async_no_suspend = fs.quals.iter().any(|qualifier| qualifier == "async") && !crate::ast_closure::may_suspend(body);
@@ -6879,7 +7086,33 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
         }
         Some(_) => item.init_text.clone(),
     };
-    sm.consts.push((name, tysyn(t, owner.map(|o| &o.self_ty))?, initializer));
+    let declared = tysyn(t, owner.map(|o| &o.self_ty))?;
+    // Reject an invalid initializer before another declaration
+    // tries to evaluate the constant as an array length.
+    if let ItemKind::Const(_, _, Some(Expr::Binary(op, left, right, span))) = &item.kind {
+        let message = match op.as_str() {
+            "&&" | "||" if lit_discr(left) || lit_discr(right) => Some("expected `bool`, found number"),
+            "<<" | ">>" | "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^"
+                if matches!(declared, TySyn::Tuple(_)) && lit_discr(left) && lit_discr(right) =>
+                    Some("expected tuple, found number"),
+            _ => None,
+        };
+        if let Some(message) = message {
+            return Err(format!("{}:{}: mismatched types: {message} (E0308)", span.at.line, span.at.col + 1));
+        }
+    }
+    // A Self constructor denotes the impl's instantiation even when a
+    // different instantiation of the same ADT is expected.
+    if let Some(ow) = owner && let TySyn::App(base, args) = &ow.self_ty
+        && let TySyn::App(other, expected) = &declared && base == other
+        && args.iter().zip(expected).any(|(a, b)| matches!((a, b), (TySyn::Prim(x), TySyn::Prim(y)) if x != y))
+        && let ItemKind::Const(_, _, Some(init)) = &item.kind
+        && matches!(init, Expr::Call(f, _) if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "Self"))
+    {
+        let pos = crate::parse::expr_pos(init);
+        return Err(format!("{}:{}: mismatched types: `Self` has different type arguments (E0308)", pos.line, pos.col + 1));
+    }
+    sm.consts.push((name, declared, initializer));
     Ok(())
 }
 
@@ -7026,6 +7259,9 @@ fn summarize_extern(sm: &mut Summary, items: &[Item], rust_abi: bool) -> R<()> {
         }
         // (an error at the fn's line in the block)
         let mut sig = parse_sig(fs, true, false, None).map_err(|e| if e.starts_with(|c: char| c.is_ascii_digit()) { e } else { format!("{}:1: {e}", fi.line) })?;
+        if rust_abi && sig.variadic {
+            return Err(format!("{}:1: C-variadic functions with the Rust calling convention are not supported (E0045)", fi.line));
+        }
         sig.extern_rust = rust_abi;
         if let Some(l) = link_name(&fi.attrs) {
             sig.symbol = l;
@@ -7035,8 +7271,24 @@ fn summarize_extern(sm: &mut Summary, items: &[Item], rust_abi: bool) -> R<()> {
     Ok(())
 }
 
+fn summarize_derives(item: &Item, sm: &mut Summary, sn: &String, g: &Generics) -> R<()> {
+    let d = derive_names(&item.attrs);
+    if !d.is_empty() {
+        // The generated impl names the item with its generic arguments.
+        // A type parameter in that impl can shadow the generated path.
+        if g.params.iter().any(|param| matches!(param, GParam::Ty(name, ..) if name == sn))
+            && d.iter().any(|name| matches!(name.as_str(), "Debug" | "Clone" | "Copy" | "PartialEq" | "Eq" | "Default" | "Hash" | "PartialOrd" | "Ord"))
+        {
+            return Err(format!("{}:{}: type arguments are not allowed on type parameter `{sn}` (E0109)", item.line, item.col + 1));
+        }
+        sm.derives.push((sn.clone(), d));
+    }
+    Ok(())
+}
+
 /// [`summarize`] of an enum: its variants, layout attributes, generics and derives
 fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars: &Vec<(String, Fields, Option<Expr>)>) -> R<()> {
+    let repr = int_repr(&item.attrs);
     {
         let mut tys: Vec<&PTy> = vec![];
         for (_, f, _) in vars {
@@ -7061,7 +7313,7 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
                 sm.adt_err = Some(format!("\u{1}{l}\u{1}{e}"));
             }
         }
-        if let Some(r) = int_repr(&item.attrs) {
+        if let Some(r) = repr.clone() {
             sm.reprs.push((sn.clone(), r));
         }
         for r in layout_reprs(&item.attrs)? {
@@ -7101,6 +7353,28 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
                 (VariantKind::Struct, fs)
             }
         };
+        if let Some(Expr::Macro(path, _, _)) = d
+            && path.segs.last().is_some_and(|s| matches!(s.name.as_str(), "assert" | "assert_eq" | "assert_ne" | "println" | "print" | "eprintln" | "eprint"))
+        {
+            return Err(format!("{}:{}: mismatched types: expected integer discriminant, found `()` (E0308)", path.pos.line, path.pos.col + 1));
+        }
+        // Projecting a literal from a tuple of literals and capture-free
+        // closures need not call the closures. Do not skip other computations.
+        let d = d.as_ref().map(|e| {
+            if let Expr::Field(base, index, _) = e && let Expr::Tuple(fields) = &**base
+                && let Ok(k) = index.parse::<usize>() && let Some(value) = fields.get(k)
+                && fields.iter().all(|f| lit_discr(f) || matches!(f, Expr::Closure(_, _, None, body, _)
+                    if matches!(&**body, Expr::Block(None, _, b) if b.stmts.is_empty())))
+            {
+                return value;
+            }
+            e
+        });
+        if let Some(Expr::Unary(op, operand, pos)) = d && op == "-" && lit_discr(operand)
+            && let Some(ty) = repr.as_deref().filter(|r| r.starts_with('u'))
+        {
+            return Err(format!("{}:{}: cannot apply unary operator `-` to type `{ty}` (E0600)", pos.start.line, pos.start.col + 1));
+        }
         let mut discr_src = String::new();
         let discr = match d {
             None => None,
@@ -7134,10 +7408,7 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
         vs.push(VariantSyn { name: vn.clone(), kind: kind, fields: fs, discr: discr, discr_src, is_default });
     }
     sm.adt_field_bounds = adt_field_bounds(g, vs.iter().flat_map(|variant| variant.fields.iter().map(|(_, ty)| ty)));
-    let d = derive_names(&item.attrs);
-    if !d.is_empty() {
-        sm.derives.push((sn.clone(), d));
-    }
+    summarize_derives(item, sm, sn, g)?;
     sm.enums.push((sn.clone(), vs));
     Ok(())
 }
@@ -7178,6 +7449,20 @@ fn summarize_struct(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, fi
             Fields::Tuple(v) => v.iter().collect(),
             Fields::Unit => vec![],
         };
+        // A direct size_of query creates a layout cycle through
+        // the array length. Point at the query, before layout walks the
+        // dependency as though the struct were held by value.
+        for ty in &tys {
+            if let PTy::Array(_, len) = ty && let Expr::Call(callee, args) = &**len && args.is_empty()
+                && let Expr::Path(None, p) = &**callee
+                && let [root, mem, query] = p.segs.as_slice()
+                && matches!(root.name.as_str(), "core" | "std") && mem.name == "mem" && query.name == "size_of"
+                && let [crate::parse::GArg::Ty(PTy::Path(None, target))] = query.args.as_slice()
+                && matches!(target.segs.as_slice(), [name] if name.name == *sn || name.name == "Self")
+            {
+                return Err(format!("{}:{}: cycle detected when evaluating type-level constant (E0391)", p.pos.line, p.pos.col + 1));
+            }
+        }
         if union && matches!(fields, Fields::Tuple(_)) {
             return err("tuple unions are not allowed");
         }
@@ -7247,10 +7532,7 @@ fn summarize_struct(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, fi
         }
         Fields::Unit => {}
     }
-    let d = derive_names(&item.attrs);
-    if !d.is_empty() {
-        sm.derives.push((sn.clone(), d));
-    }
+    summarize_derives(item, sm, sn, g)?;
     sm.adt_field_bounds = adt_field_bounds(g, fs.iter().map(|(_, ty)| ty));
     sm.structs.push((sn.clone(), fs));
     Ok(())
@@ -7383,16 +7665,16 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
         };
         return Err(crate::wf::at((Some(path.pos), message)));
     }
-    // (E0496 / E0403: a generic associated type's own parameters named as its trait's or impl's: `type Bar<'a>` in
-    // `trait Shadow<'a>`)
-    if let (ItemKind::Type(_, g, ..), Some(ow)) = (&item.kind, owner) {
+    // Associated types and methods share the enclosing trait or impl's
+    // parameter namespace, even when the method has no default body.
+    if let (ItemKind::Type(_, g, ..) | ItemKind::Fn(PSig { generics: g, .. }, _), Some(ow)) = (&item.kind, owner) {
         let lts: &[String] = ow.regions.as_ref().map(|r| r.lts.as_slice()).unwrap_or(&[]);
         for p in &g.params {
             match p {
                 GParam::Lifetime(l) if lts.iter().any(|x| x == l) => {
                     return Err(format!("lifetime name `{l}` shadows a lifetime name that is already in scope (E0496)"));
                 }
-                GParam::Ty(n, ..) if n != "Self" && ow.generics.iter().any(|x| x.0 == *n) => {
+                GParam::Ty(n, ..) | GParam::Const(n, ..) if n != "Self" && ow.generics.iter().any(|x| x.0 == *n) => {
                     return Err(format!("the name `{n}` is already used for a generic parameter in this item's generic parameters (E0403)"));
                 }
                 _ => {}

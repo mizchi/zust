@@ -57,9 +57,12 @@ const RUST_KW: &[&str] = &[
 /// A source name in Rust: keywords get a `_`, and names in the generated `__zs` namespace are moved out of it, so
 /// no source name can meet a temporary the lowering makes. A name of the form `u..u__zs..` (any number of `u`s) gets
 /// one more `u`, so the mapping stays injective (`__zs_x` -> `u__zs_x`, `u__zs_x` -> `uu__zs_x`). Likewise a keyword
-/// followed by any number of `_`s gets one more (`async` -> `async_`, `async_` -> `async__`)
+/// followed by any number of `_`s gets one more (`async` -> `async_`, `async_` -> `async__`). A name the parser made
+/// (`$index`) goes into the `__zs` namespace
 pub(crate) fn local(n: &str) -> String {
-    if RUST_KW.contains(&n.trim_end_matches('_')) {
+    if let Some(made) = n.strip_prefix('$') {
+        format!("__zs_{made}")
+    } else if RUST_KW.contains(&n.trim_end_matches('_')) {
         format!("{n}_")
     } else if n.trim_start_matches('u').starts_with("__zs") {
         format!("u{n}")
@@ -343,7 +346,7 @@ pub fn rust_module(items: &[Item], info: &Info) -> Result<String, Vec<(Pos, Stri
                 }
                 rust.push_str(text);
             }
-            Item::WasmRaw(text) => rust.push_str(text),
+            Item::WasmRaw(text, _) => rust.push_str(text),
             _ => continue,
         }
         rust.push_str("\n\n");
@@ -464,7 +467,7 @@ impl Lower<'_> {
                                 // (the glue passes arrays as slices and takes an owned result: an instance whose
                                 // inferred signature differs gets an adapter)
                                 let (text, entry) = self.adapter(rs, text, &args, &ret)?;
-                                out.push(WFn { js: inst_name(&name, &targs), rs: entry, args: wargs, ret: wret, text, public: *public })
+                                out.push(WFn { js: inst_name(&name, &targs), rs: entry, args: wargs, ret: wret, text, public: *public, at: None })
                             }
                             Err(e) => errors.push(e),
                         }
@@ -1049,7 +1052,7 @@ impl<'a> Lower<'a> {
 
     fn stmt(&mut self, st: &Stmt) -> LResult<String> {
         match st {
-            Stmt::Let(Pat::Bind(n), _, x) => {
+            Stmt::Let(Pat::Bind(n, _), _, x) => {
                 let t = self.ty(x.id);
                 if self.copy(&t) {
                     // (the initializer still sees the binding this one shadows)
@@ -1208,7 +1211,7 @@ impl<'a> Lower<'a> {
     fn pat(&mut self, p: &Pat, t: &Ty, by_ref: bool, roots: &Option<BTreeSet<String>>, pre: &mut String, pos: Pos) -> LResult<String> {
         Ok(match p {
             Pat::Wild => "_".to_string(),
-            Pat::Bind(n) => {
+            Pat::Bind(n, _) => {
                 if self.copy(t) {
                     self.vars.remove(n);
                     local(n)
@@ -1536,7 +1539,7 @@ impl<'a> Lower<'a> {
                 let declared: HashSet<String> = stmts
                     .iter()
                     .filter_map(|st| match st {
-                        Stmt::Let(Pat::Bind(n), ..) | Stmt::LetMut(n, ..) => Some(format!("@{n}")),
+                        Stmt::Let(Pat::Bind(n, _), ..) | Stmt::LetMut(n, ..) => Some(format!("@{n}")),
                         _ => None,
                     })
                     .collect();
@@ -1562,6 +1565,11 @@ impl<'a> Lower<'a> {
                 l.frozen.truncate(frozen);
                 Ok((s, f))
             }),
+            EK::Assign(n, x) if let EK::SetAt(_, i, v) = &x.kind => {
+                let (i, v) = (self.expr(i)?, self.expr(v)?);
+                val(format!("{{ let __zs_i = ({i}) as usize; let __zs_v = {v}; {}[__zs_i] = __zs_v; }}", local(n)))
+            }
+            EK::SetAt(..) => unreachable!("the value of an assignment"),
             EK::Assign(n, x) => {
                 // (`m = m.insert(k, f(m.get(k)))`: the arguments first, then `m` changed in place)
                 if own::assigned_change(e, self.info).is_some() {
@@ -1869,6 +1877,14 @@ impl<'a> Lower<'a> {
                 val(format!("{it}.fold({init}, {})", self.closure(&args[1], &[(None, ""), k("")])?))
             }
             B::Push => {
+                // (`a = a.push(f(a[i]))`: the argument first, then `a` itself, moved)
+                if self.move_recv == Some(e.id)
+                    && !self.live.last.contains(&r.id)
+                    && let EK::Var(n) = &r.kind
+                {
+                    let x = self.expr(&args[0])?;
+                    return val(format!("{{ let __zs_a0 = {x}; let mut __zs_v = {}; __zs_v.push(__zs_a0); __zs_v }}", local(n)));
+                }
                 // (in place when the array is owned and dead here: amortized O(1))
                 let v = self.owned(recv, &rf, &rt);
                 val(format!("{{ let mut __zs_v = {v}; __zs_v.push({}); __zs_v }}", self.expr(&args[0])?))

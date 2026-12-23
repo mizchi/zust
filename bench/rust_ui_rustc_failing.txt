@@ -9,6 +9,7 @@ fail	compile-fail	compiletest-self-test/ui-test-missing-annotations-detection.rs
 wrong-line	compile-fail	conditional-compilation/cfg-arg-invalid-7.rs
 wrong-line	compile-fail	entry-point/imported_main_conflict.rs
 wrong-line	compile-fail	lifetimes/conflicting-bounds.rs
+fail	compile-fail	macros/non-fmt-panic.rs
 crash	compile-fail	parallel-rustc/default-trait-shadow-cycle-issue-151358.rs
 wrong-line	compile-fail	parallel-rustc/variances-cycle-ice-154560.rs
 wrong-line	compile-fail	parser/circular_modules_main.rs

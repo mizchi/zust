@@ -43,6 +43,10 @@ impl PEnc for BlockSource {
                 w.push(2);
                 PEnc::penc(f0, w);
             }
+            BlockSource::ArrayLength(f0) => {
+                w.push(3);
+                PEnc::penc(f0, w);
+            }
         }
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
@@ -50,6 +54,7 @@ impl PEnc for BlockSource {
             0 => BlockSource::Positions { entries: PEnc::pdec(r)?, edition: PEnc::pdec(r)? },
             1 => BlockSource::Assignment(PEnc::pdec(r)?),
             2 => BlockSource::WhileChain(PEnc::pdec(r)?),
+            3 => BlockSource::ArrayLength(PEnc::pdec(r)?),
             _ => return None,
         })
     }

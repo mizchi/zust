@@ -89,6 +89,88 @@ pub fn out_dir(g: &Graph, o: &BuildOpts) -> PathBuf {
     d.join(if o.release { "release" } else { "debug" })
 }
 
+/// Keep the workspace stamp, objects and linked outputs together across feature
+/// switches. Include the selected crates (which affect which bodies are
+/// reachable) and dependency features, including those from dev-dependencies.
+/// The directory only selects a cache. Session still validates every input.
+pub(crate) fn workspace_dir(out: &Path, crates: &[CrateSpec]) -> PathBuf {
+    let mut h = DefaultHasher::new();
+    for c in crates {
+        c.name.hash(&mut h);
+        c.lib.hash(&mut h);
+        c.test.hash(&mut h);
+        c.features.hash(&mut h);
+    }
+    out.join(".zago-units").join(format!("{:016x}", h.finish()))
+}
+
+/// Under the profile lock, keep the current configuration and up to three
+/// others. Only prune our own cache directories. The public binaries and
+/// build script and proc-macro outputs live outside this directory.
+fn prepare_workspace(units: &Path, seed: &[CrateSpec]) {
+    if units.exists() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(units.parent().unwrap()) else { return };
+    let mut caches: Vec<_> = entries.flatten().filter_map(|entry| {
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        if name.len() != 16 || !name.bytes().all(|b| b.is_ascii_hexdigit()) || !entry.file_type().ok()?.is_dir() {
+            return None;
+        }
+        Some((entry.metadata().ok()?.modified().ok()?, entry.path()))
+    }).collect();
+    caches.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, path) in caches.iter().skip(3) {
+        let _ = std::fs::remove_dir_all(path);
+    }
+    if seed.is_empty() || std::fs::create_dir(units).is_err() {
+        return;
+    }
+    // Start with a successful build's per-crate cache. These files are replaced,
+    // never modified in place. Session checks their keys as usual. Never inherit
+    // the whole-workspace stamp or binaries.
+    let Some((_, previous)) = caches.iter().take(3).find(|(_, p)| p.join("zust-ws.stamp").is_file()) else { return };
+    for c in seed {
+        let link = |ext: &str| {
+            let file = format!("{}.{ext}", c.name);
+            std::fs::hard_link(previous.join(&file), units.join(file))
+        };
+        // BodyRecord validates each dependency's interface and replaces the
+        // file on write. Seed it alongside the functions compiled with it.
+        for ext in ["cache", "prep", "load", "bodies"] {
+            let _ = link(ext);
+        }
+        if link("o").is_ok() && link("fp").is_ok() {
+            let _ = link("fp2");
+        }
+    }
+}
+
+/// Publish the selected binary at its usual path, including on a cache hit.
+/// The profile lock covers the temporary name and replacement. Never copy
+/// over the previous binary in place: it may still belong to another build.
+fn publish_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let a = std::fs::metadata(src)?;
+        if let Ok(b) = std::fs::symlink_metadata(dst) && (a.dev(), a.ino()) == (b.dev(), b.ino()) {
+            return Ok(());
+        }
+    }
+    let tmp = dst.parent().unwrap().join(".zago-units/publish.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    if std::fs::hard_link(src, &tmp).is_err() {
+        std::fs::copy(src, &tmp)?;
+    }
+    let result = std::fs::rename(&tmp, dst);
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
 /// The workspace for zustc (also written by `-v`, in the format of `zustc build`)
 pub fn plan(g: &Graph, o: &BuildOpts) -> R<Vec<CrateSpec>> {
     plan_labeled(g, o).map(|p| p.0)
@@ -128,6 +210,35 @@ fn worker_stamp(stamp: &Path, configuration: &impl Hash) -> Option<(String, Work
     let (header, inputs) = WorkspaceInputs::read_stamp(stamp)?;
     let (key, exports) = header.split_once('\t')?;
     (key == inputs.fingerprint(configuration)).then(|| (exports.to_owned(), inputs))
+}
+
+/// ListMacros omits derive helpers. Reuse the scan on a fresh build,
+/// including for dylibs built by rustc. Both the source and the cfg
+/// inputs must match before the stored pairs can be used.
+fn derive_helpers(stub: &Path, src: &str, features: &BTreeSet<String>, cfgs: &[(String, Option<String>)], debug: bool, cache: bool) -> Vec<(String, String)> {
+    if !src.contains("attributes") {
+        return vec![];
+    }
+    let stamp = stub.with_extension("helpers");
+    let configuration = ("derive helpers 2", src, features, cfgs, debug);
+    if cache && let Some((pairs, _)) = worker_stamp(&stamp, &configuration)
+        && let Some(helpers) = pairs.split_ascii_whitespace().map(|pair| {
+            let (name, attr) = pair.split_once(':')?;
+            Some((name.to_owned(), attr.to_owned()))
+        }).collect::<Option<Vec<_>>>()
+    {
+        return helpers;
+    }
+    let cfg = zust_core::cfg::CfgSet { features: features.iter().cloned().collect(), cfgs: cfgs.to_vec(), debug_assertions: debug, ..Default::default() };
+    let stripped = zust_core::cfg::strip(src, &cfg);
+    let helpers = proc_macro_stub::macros_of(stripped.as_deref().unwrap_or(src)).helpers;
+    if cache {
+        let inputs = WorkspaceInputs::default();
+        let key = inputs.fingerprint(&configuration);
+        let pairs = helpers.iter().map(|(name, attr)| format!("{name}:{attr}")).collect::<Vec<_>>().join(" ");
+        inputs.write_stamp(&stamp, format!("{key}\t{pairs}"));
+    }
+    helpers
 }
 
 fn worker_artifact(path: &Path, exports: &str) -> Artifact {
@@ -289,6 +400,17 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
         built.insert(pm, artifact.clone());
         return Ok(artifact);
     }
+    // A failed native build with a working rustc fallback can be as
+    // expensive as checking the whole app. Only auto mode may reuse
+    // this decision. The dylib still goes through its usual checks.
+    let fallback = dir.join("worker.fallback");
+    let remember = !o.no_cache && o.pm_compiler == Compiler::Auto;
+    if remember && let Some((reason, _)) = worker_stamp(&fallback, &configuration)
+        && zust_core::pm::server_path().is_some()
+    {
+        return Err(format!("cached worker failure: {reason}"));
+    }
+    let _ = std::fs::remove_file(&fallback);
     let _ = std::fs::remove_file(&stamp);
     // A nested proc macro can read inputs through its own process while compiling this worker.
     let shared = bs.store.as_ref().filter(|_| !o.no_cache && crates.iter().all(|c| c.proc_macro.is_none()))
@@ -354,6 +476,7 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
         native_archives: vec![],
         proc_macro: None,
         proc_macro_key: None,
+        derive_helpers: vec![],
         shared: false,
         cap_lints: false,
         test: false,
@@ -364,7 +487,8 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
     spec.exe = Some("worker".into());
     spec.deps.push("proc_macro".into());
     crates.push(spec);
-    let compile = || match Session::new(opts.clone()).build_workspace(&crates, &dir) {
+    let mut failure = None;
+    let compile = || match Session::new(opts.clone()).build_workspace_tracking_errors(&crates, &dir, remember.then_some(&mut failure)) {
         Err(wrapper_error) if !wrapped.is_empty() => {
             if o.time {
                 eprintln!("  proc-macro worker {name}: retrying with proc-macro2's text bridge: {wrapper_error}");
@@ -372,8 +496,14 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
             for index in wrapped {
                 crates[index].cfgs.retain(|(name, _)| name != "wrap_proc_macro");
             }
-            Session::new(opts).build_workspace(&crates, &dir)
-                .map_err(|error| format!("{wrapper_error}; proc-macro2 text bridge: {error}"))
+            let mut retry = None;
+            let report = Session::new(opts).build_workspace_tracking_errors(&crates, &dir, remember.then_some(&mut retry));
+            failure = failure.take().zip(retry).map(|(mut first, second)| {
+                first.files.extend(second.files);
+                first.env.extend(second.env);
+                first
+            });
+            report.map_err(|error| format!("{wrapper_error}; proc-macro2 text bridge: {error}"))
         }
         report => report,
     };
@@ -384,6 +514,20 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
             (compile(), vec![])
         }
     });
+    if let (Err(error), Some(mut inputs)) = (&report, failure) {
+        let compiler = Path::new("/proc/self/exe");
+        inputs.add_source_map(&map);
+        inputs.files.extend(nested_workers.iter().cloned());
+        inputs.files.push(compiler.to_owned());
+        inputs.env.extend(env.iter().chain(&compile_env).cloned());
+        if inputs.normalize() && inputs.unchanged_since(loaded_at, &[&root, &shim_root, &stub, compiler])
+            && map.inputs.iter().all(|p| p.is_file()) && zust_core::pm::server_path().is_some()
+        {
+            let key = inputs.fingerprint(&configuration);
+            let reason = error.lines().next().unwrap_or_default();
+            inputs.write_stamp(&fallback, format!("{key}\t{reason}"));
+        }
+    }
     let report = report?;
     if o.time {
         let action = if report.linked != 0 { "built by zustc" } else { "reused" };
@@ -622,6 +766,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             native_archives: vec![],
             proc_macro: None,
             proc_macro_key: None,
+            derive_helpers: vec![],
             shared: false,
             cap_lints: false,
             test: false,
@@ -687,6 +832,13 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 },
                 None => None,
             };
+            let derive_helpers = if artifact.is_some() {
+                // Host proc macros may be absent from the target order.
+                // Runner retains their completed build-script outputs.
+                let output = bs.run(pn)?;
+                let cfgs = output.as_ref().map_or(&[][..], |o| o.cfgs.as_slice());
+                derive_helpers(&stub, &src, &r.nodes[&pn].features, cfgs, !o.release, !o.no_cache)
+            } else { vec![] };
             let mut stub_macros = None;
             let text = match &artifact {
                 Some(Artifact::Dylib(_)) => format!("// (zago: `{}` is a proc-macro crate: rustc builds it, the toolchain's proc-macro server runs its macros)\n", pk.name),
@@ -734,6 +886,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                 native_archives: vec![],
                 proc_macro: artifact,
                 proc_macro_key,
+                derive_helpers,
                 shared: false,
                 cap_lints: false,
                 test: false,
@@ -777,6 +930,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             native_archives: bs_out.get(&n).map_or_else(Vec::new, |output| output.native_archives(&pk.m.dir)),
             proc_macro: None,
             proc_macro_key: None,
+            derive_helpers: vec![],
             // (a registry package's sources do not change: its crate may come from the store shared by projects)
             shared: pk.source.is_some(),
             // (and its lints fail nothing, as cargo's `--cap-lints allow` for a package that is not a path one)
@@ -844,6 +998,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                     .map_or_else(Vec::new, |output| output.native_archives(&pk.m.dir)),
                 proc_macro: None,
                 proc_macro_key: None,
+                derive_helpers: vec![],
                 shared: false,
                 cap_lints: pk.source.is_some(),
                 test: false,
@@ -946,6 +1101,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
                         .map_or_else(Vec::new, |output| output.native_archives(&pk.m.dir)),
                     proc_macro: None,
                     proc_macro_key: None,
+                    derive_helpers: vec![],
                     shared: false,
                     cap_lints: pk.source.is_some(),
                     test: t.harness,
@@ -1166,9 +1322,10 @@ pub fn native_backend() -> Option<zust_core::session::Backend> {
 }
 
 /// zustc's options for a build (or a check) with `o`: the target's backend and module writer
-pub(crate) fn session_opts(o: &BuildOpts) -> R<Options> {
+pub(crate) fn session_opts(o: &BuildOpts, out: &Path) -> R<Options> {
     // (the store of registry crates' outputs shared by projects: `ZUST_STORE=1` or a directory)
     let mut opts = Options { opt: o.release, time: o.time, no_cache: o.no_cache, store: zust_core::store::Store::from_env(), exits_after: o.exits_after, ..Options::default() };
+    opts.workspace_output_root = Some(out.to_owned());
     if let Some(j) = o.jobs {
         opts.jobs = j;
     }
@@ -1198,8 +1355,10 @@ pub fn check(g: &Graph, o: &BuildOpts) -> R<Vec<CrateCheck>> {
     let _lock = build_script::lock_file(&out.join(".zago-lock"))?;
     let mut errs = vec![];
     let (crates, _) = plan_keeping(g, o, Some(&mut errs))?;
-    let mut s = Session::new(session_opts(o)?);
-    let r = s.check_workspace(&crates, &out, errs);
+    let mut s = Session::new(session_opts(o, &out)?);
+    let units = workspace_dir(&out, &crates);
+    prepare_workspace(&units, &[]);
+    let r = s.check_workspace(&crates, &units, errs);
     s.finish();
     r
 }
@@ -1218,14 +1377,21 @@ pub fn build(g: &Graph, o: &BuildOpts) -> R<Built> {
         eprint!("{}", ws_text_in(&crates, true));
         eprintln!("(written to {}, with the environment's values)", p.display());
     }
-    let opts = session_opts(o)?;
+    let opts = session_opts(o, &out)?;
     let wasm = opts.module_writer.is_some();
     // (its writes finished, and, for a process that exits after it (BuildOpts::exits_after), what it holds left to the
     // exit, the error's too)
     let mut s = Session::new(opts);
-    let r = s.build_workspace(&crates, &out);
+    let units = workspace_dir(&out, &crates);
+    prepare_workspace(&units, if o.no_cache { &[] } else { &crates });
+    let r = s.build_workspace(&crates, &units);
     s.finish();
     r?;
+    for exe in crates.iter().filter_map(|c| c.exe.as_ref()) {
+        let file = if wasm { format!("{exe}.wasm") } else { exe.clone() };
+        let dst = out.join(&file);
+        publish_binary(&units.join(&file), &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    }
     // (wasm32: a bin is the module `<name>.wasm`)
     let is_test: Vec<usize> = labels.iter().map(|l| l.0).collect();
     let bins = crates
@@ -1243,4 +1409,32 @@ pub fn build(g: &Graph, o: &BuildOpts) -> R<Built> {
         })
         .collect();
     Ok(Built { out_dir: out, bins, tests, crates })
+}
+
+#[test]
+fn cached_derive_helpers_follow_source_and_cfg() {
+    let stub = std::env::temp_dir().join(format!("zago-helpers-{}.rs", std::process::id()));
+    let stamp = stub.with_extension("helpers");
+    let src = r#"#[cfg(feature = "enabled")]
+#[proc_macro_derive(First, attributes(a, b))]
+pub fn derive_first() {}
+#[cfg(debug_assertions)]
+#[proc_macro_derive(Second, attributes(c))]
+pub fn derive_second() {}"#;
+    let enabled = BTreeSet::from(["enabled".to_string()]);
+    let first = vec![("First".to_string(), "a".to_string()), ("First".to_string(), "b".to_string())];
+    assert_eq!(derive_helpers(&stub, src, &enabled, &[], false, true), first);
+    assert!(stamp.exists());
+    assert_eq!(derive_helpers(&stub, src, &enabled, &[], false, true), first);
+    assert!(derive_helpers(&stub, src, &BTreeSet::new(), &[], false, true).is_empty());
+    assert_eq!(derive_helpers(&stub, src, &enabled, &[], true, true).len(), 3);
+    let changed = src.replace("a, b", "other");
+    assert_eq!(derive_helpers(&stub, &changed, &enabled, &[], true, true).len(), 2);
+    std::fs::write(&stamp, "bad stamp").unwrap();
+    assert_eq!(derive_helpers(&stub, src, &enabled, &[], false, true), first);
+    let gated = src.replace("feature = \"enabled\"", "host_mode");
+    let cfgs = [("host_mode".into(), None)];
+    assert_eq!(derive_helpers(&stub, &gated, &enabled, &cfgs, false, true), first);
+    assert!(derive_helpers(&stub, &gated, &enabled, &[], false, true).is_empty());
+    std::fs::remove_file(stamp).unwrap();
 }

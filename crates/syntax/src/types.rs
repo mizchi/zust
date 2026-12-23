@@ -806,6 +806,7 @@ pub struct ClosureSyn {
     /// Potential owning projections, as a capture index and its direct field.
     pub owning_fields: Vec<(u64, String)>,
     pub sig: SigSyn,
+    /// Whether the closure was written with the move keyword.
     pub by_move: bool,
     /// Per capture, whether it is held by value (`move`, or the body passes / returns that capture by value). The rest are held by reference
     pub moved: Vec<bool>,
@@ -865,6 +866,10 @@ pub const RPITIT_PREFIX: &str = "__rpitit_";
 /// A return value of `impl Trait` that is not a closure (`-> impl Iterator<Item = u32>`): decided by the body's type inference
 /// SigSyn::ret_from's mark for a result `impl Trait`
 pub const OPAQUE_FROM: u64 = 1 << 62;
+/// SigSyn::ret_from's mark for `fn into_iter(self) -> Self::IntoIter` of an impl for a type with lifetimes (`impl<'a,
+/// T> IntoIterator for &'a Stack<T>`): whether the result borrows self is what the impl's own `type IntoIter = ..`
+/// names, which the program reads (FnSig::ret_from has it as bit 0 or not, never this mark)
+pub const SELF_PROJ_FROM: u64 = 1 << 61;
 pub const OPAQUE_RET: &str = "impl Trait (opaque)";
 /// `-> Option<impl Debug>`: `App(OPAQUE_NESTED, [the declared type with each impl Trait as _])`. The whole type comes
 /// from the body, as for OPAQUE_RET; the declared type is resolved only for the names it does not find

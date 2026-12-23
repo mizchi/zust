@@ -212,7 +212,6 @@ impl Cx<'_> {
     }
 }
 
-/// The (leading elements, `..` (and `x @ ..`), trailing elements) of a slice pattern
 /// Whether e calls an inherent fn without `self` that has impls for several instances of its type (std's
 /// `NonZero::new` of each `NonZero<T>`): which impl it is, its literal arguments and where the result goes tell, as
 /// only inference sees (zip's `const DEFAULT: Self = DateTime { datepart: NonZero::new(0b..).unwrap(), .. }` for a
@@ -233,6 +232,13 @@ fn calls_instance_overload(prog: &crate::program::Program, e: &Expr, depth: u32)
                         });
                         selfs.next().is_some_and(|first| selfs.any(|t| t != first))
                     })
+                    // (or the one generic impl's, `impl<T: ZeroablePrimitive> NonZero<T> { const fn new(n: T) }`, of a
+                    // literal argument: T is the one the expected result gives, as for a `let`'s)
+                    || owner.args.is_empty() && args.iter().any(|a| matches!(a, Expr::Lit(..)))
+                        && prog.index.get(&format!("{}::{}", owner.name, name.name)).is_some_and(|&id| {
+                            let s = &prog.sigs[id as usize];
+                            !s.has_self && s.impl_trait.is_none() && s.self_ty.is_some_and(|t| prog.has_param(t))
+                        })
                 }
                 _ => false,
             };
@@ -247,6 +253,7 @@ fn calls_instance_overload(prog: &crate::program::Program, e: &Expr, depth: u32)
     }
 }
 
+/// The (leading elements, `..` (and `x @ ..`), trailing elements) of a slice pattern
 pub(crate) fn slice_parts(sp: &Pat) -> (Vec<&Pat>, Option<&Pat>, Vec<&Pat>) {
     let mut pre = vec![];
     let mut post = vec![];
@@ -1211,7 +1218,14 @@ impl Cx<'_> {
         }
         if let Ty::Struct(sid) = base {
             let bname = self.prog.structs[self.prog.base_of(sid) as usize].name.clone();
-            if let Some(&id) = self.prog.index.get(&format!("{bname}::{}default", "__ref_".repeat(refs))) {
+            let key = format!("{bname}::{}default", "__ref_".repeat(refs));
+            // (of std's several, `impl<T: Default> Default for Rc<T>` beside `impl Default for Rc<str>`: the one whose
+            // bounds hold for t)
+            let id = match self.prog.overloads.get(&key) {
+                Some(group) if group.len() > 1 && refs == 0 => group.iter().copied().find(|&c| self.prog.impl_bounds_hold(c, t)),
+                _ => None,
+            };
+            if let Some(id) = id.or_else(|| self.prog.index.get(&key).copied()) {
                 let sig0 = self.prog.sigs[id as usize].clone();
                 let (fid, sig) = if sig0.is_generic() {
                     let mut sol = vec![None; sig0.generics.len()];
@@ -1423,8 +1437,9 @@ impl Cx<'_> {
         let ce = crate::parse::parse_expr(&src).or_else(|er| err(SP, er))?;
         // A literal binding in an initializer can take its type from a later use, such as an array index.
         // A match arm can also carry the constant's declared type back into the scrutinee.
+        // (and a `break` out of a loop with a literal value, `loop { break 5; }` of a `u32` constant)
         let infer_locals = crate::program::names_word(&src, "let") || matches!(ce, Expr::Match(..))
-            || calls_instance_overload(prog, &ce, 0);
+            || crate::program::names_word(&src, "break") || calls_instance_overload(prog, &ce, 0);
         let ce = match ce {
             Expr::Block(..) => ce,
             ce if infer_locals => Expr::Block(None, false, PBlock {

@@ -174,6 +174,7 @@ pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
             }
         }
         // (`unsafe { 1 + 2 }` inside another expression keeps its `unsafe`: `1 + (unsafe { 1 + 2 })`)
+        Expr::Block(None, _, b) | Expr::Const(b) if let Some(text) = b.spos.length_text() => text.to_owned(),
         Expr::Block(None, true, b) if b.stmts.len() == 1 => match &b.stmts[0] {
             Stmt::Expr(x, false) => format!("(unsafe {{ {} }})", const_expr_text(x)?),
             _ => return None,
@@ -316,11 +317,13 @@ fn auto_dyn(t: &PTy) -> Option<String> {
             _ => return None,
         }
     }
-    let first = autos.first()?.clone();
-    if autos.iter().any(|a| a == "Send") && autos.iter().any(|a| a == "Sync") {
-        return Some("Send + Sync".to_string());
-    }
-    Some(first)
+    // Auto traits form a set. Keep all of them for coherence, preserving
+    // the trailing Send / Sync order consumed by dyn_autos.
+    if autos.is_empty() { return None; }
+    autos.sort_unstable_by_key(|s| match s.as_str() {
+        "RefUnwindSafe" => 0, "Unpin" => 1, "UnwindSafe" => 2, "Send" => 3, _ => 4,
+    });
+    Some(autos.join(" + "))
 }
 
 pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
@@ -364,10 +367,7 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
                     // (`Self` in it is the impl's self type, named where the type is written: hashbrown's `hasher: &dyn
                     // Fn(&mut Self, usize) -> u64` of a `RawTableInner` method is that type also where `RawTable<T>`'s
                     // method passes a closure to it, whose own Self is another)
-                    let mut s = match self_ty {
-                        Some(TySyn::Named(n)) if n != "Self" && s.contains("Self") => replace_self_word(&s, n),
-                        _ => s,
-                    };
+                    let mut s = bind_object_self(s, self_ty);
                     for a in ["Send", "Sync"] {
                         if has(a) {
                             s.push_str(" + ");
@@ -387,6 +387,23 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
         PTy::Ptr(m, i) => TySyn::Ptr(*m, Box::new(auto_dyn(i).map(TySyn::Dyn).map(Ok).unwrap_or_else(|| tysyn(i, self_ty))?)),
         PTy::Slice(i) => TySyn::Slice(Box::new(tysyn(i, self_ty)?)),
         PTy::Array(e, n) => {
+            // A length must type-check even when its enclosing type is a
+            // default that will never be instantiated. Keep the original span
+            // of an invalid expression before the summary stores its tokens.
+            if let Expr::Block(_, _, block) | Expr::Const(block) = &**n {
+                if matches!(block.stmts.last(), Some(Stmt::Expr(Expr::Tuple(_), false))) {
+                    return Err(crate::parse::err_at_expr(n, "mismatched types: expected `usize`, found tuple (E0308)"));
+                }
+                for stmt in &block.stmts {
+                    if let Stmt::Let(_, _, Some(value @ Expr::Repeat(element, count)), ..) = stmt
+                        && matches!(&**element, Expr::Lit(..))
+                        && matches!(&**count, Expr::Unary(op, x, _) if op == "!" && matches!(&**x, Expr::Lit(token, _) if token.ends_with("usize")))
+                        && crate::ast_summary::const_int(count).is_ok_and(|n| n < 0)
+                    {
+                        return Err(crate::parse::err_at_expr(value, "values of this array type are too big for the target architecture (E0080)"));
+                    }
+                }
+            }
             let len = match &**n {
                 Expr::Lit(t, _) if t.starts_with(|c: char| c.is_ascii_digit()) => match lit_u64(t) {
                     Some(v) => ArrLen::Lit(v),
@@ -409,14 +426,15 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
                 x => match crate::ast_summary::const_int(x) {
                     Ok(v) if (0..=u32::MAX as i64).contains(&v) => ArrLen::Lit(v as u64),
                     // (an expression over other consts, `[u8; N * 2]` / `[T; ARR[0]]`: its text, for Program to evaluate)
+                    // (and one of literals past u32, `(1 << 47) - 1`, or below 0: Program's evaluation as a usize,
+                    // which reports an overflow, not const_int's wrapping i64)
                     // (at the length, its line in the item's text: tysyn's only error with a position)
-                    Err(_) => match const_expr_text(x) {
+                    _ => match const_expr_text(x) {
                         // (`Self::N` in a struct's own field type: the struct's const)
                         Some(t) if t.contains("Self::") => ArrLen::Const(self_in_text(&t, self_ty)),
                         Some(t) => ArrLen::Const(t),
                         None => return Err(crate::parse::err_at_expr(x, "array length must be a literal or a const")),
                     },
-                    _ => return Err(crate::parse::err_at_expr(x, "array length must be a literal or a const")),
                 },
             };
             TySyn::Array(Box::new(tysyn(e, self_ty)?), len)
@@ -561,12 +579,7 @@ pub fn impl_assoc_value(t: &PTy, owner: &crate::types::Owner, trait_name: &str) 
                 if let Some(marked) = rewrite_object_self_projections(bounds, |name| Some(format!("{IMPL_OBJECT_ASSOC}{name}"))) {
                     *bounds = marked;
                 }
-                if let TySyn::Named(name) = &owner.self_ty
-                    && name != "Self"
-                    && bounds.contains("Self")
-                {
-                    *bounds = replace_self_word(bounds, name);
-                }
+                *bounds = bind_object_self(std::mem::take(bounds), Some(&owner.self_ty));
             }
             TySyn::Assoc(inner, _) | TySyn::Ref(_, inner) | TySyn::Ptr(_, inner)
             | TySyn::Slice(inner) | TySyn::Array(inner, _) => bind(inner, owner, trait_name),
@@ -686,12 +699,12 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
     if n >= 2 && p.segs[n - 2].name == "io" && (n == 2 || matches!(p.segs[n - 3].name.as_str(), "std")) && last.name == "Repeat" {
         return Ok(TySyn::Named("IoRepeat".into()));
     }
-    // `io::Take<R>`: what Read's `take(limit)` gives, the prelude's IoTake (its `Take` is Iterator's)
+    // `io::Take<R>`: what Read's `take(limit)` gives, the prelude's __IoTake (its `Take` is Iterator's)
     if n >= 2 && p.segs[n - 2].name == "io" && (n == 2 || matches!(p.segs[n - 3].name.as_str(), "std")) && last.name == "Take" {
         let Some(a) = last.args.iter().find_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }) else {
             return Err("`io::Take` needs a type argument".to_string());
         };
-        return Ok(TySyn::App("IoTake".into(), vec![tysyn(a, self_ty)?]));
+        return Ok(TySyn::App("__IoTake".into(), vec![tysyn(a, self_ty)?]));
     }
     // `io::Error` / `io::Result<T>` (the prelude's IoError)
     if n >= 2 && p.segs[n - 2].name == "io" && (last.name == "Result" || last.name == "Error") {
@@ -747,7 +760,7 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
     // `hash_map::Iter<'a, K, V>` / `btree_map::Keys<'a, K, V>` / `hash_set::Iter<'a, T>` / `vec_deque::IntoIter<T>`
     // (ahash's `type IntoIter = hash_map::Iter<'a, K, V>`): what the collections' methods give, the prelude's types of
     // them. Not a type of the program's own `mod hash_map` (std's path, or the module's own two segments)
-    if n >= 2 && (n == 2 || std_root(n - 3) || p.segs[n - 3].name == "collections") {
+    if n >= 2 && (n == 2 || std_root(n - 3) || p.segs[n - 3].name == "collections" || (p.segs[n - 3].name == "sync" && p.segs[n - 2].name == "mpsc")) {
         let tys = || -> R<Vec<TySyn>> { last.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(tysyn(t, self_ty)) } else { None }).collect() };
         let named = match (p.segs[n - 2].name.as_str(), last.name.as_str()) {
             ("iter", "Once") => Some("__IterOnce"),
@@ -774,6 +787,18 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             ("future", "Ready") => Some("__FutReady"),
             ("future", "Pending") => Some("__FutPending"),
             ("slice", "Split") => Some("__SliceSplit"),
+            ("slice", "RSplit") => Some("__SliceRSplit"),
+            ("slice", "SplitMut") => Some("__SliceSplitMut"),
+            ("slice", "SplitN") => Some("SliceSplitN"),
+            ("slice", "SplitInclusive") => Some("__SliceSplitInclusive"),
+            ("io", "Take") => Some("__IoTake"),
+            ("iter", "Successors") => Some("__IterSuccessors"),
+            ("fs", "TryLockError") => Some("__FsTryLockError"),
+            ("env", "ArgsOs") => Some("Args"),
+            ("mpsc", "TryIter") => Some("__RecvIter"),
+            ("io", "Empty") => Some("__IoEmpty"),
+            // (what the collections' drains and set operations give: IntoIter of the values or of references)
+            ("vec_deque", "Drain") => Some("DqIntoIter"),
             _ => None,
         };
         if let Some(nm) = named {
@@ -802,6 +827,58 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             ("btree_map", "ValuesMut") => {
                 let [_, value] = tys()?.try_into().map_err(|_| "`btree_map::ValuesMut` needs two type arguments")?;
                 return Ok(TySyn::App("IterMut".into(), vec![value]));
+            }
+            ("hash_set" | "binary_heap", "Drain") => {
+                let a = tys()?;
+                if a.len() != 1 {
+                    return Err(format!("`{}::Drain` needs one type argument", p.segs[n - 2].name));
+                }
+                return Ok(TySyn::App("IntoIter".into(), a));
+            }
+            ("hash_set" | "btree_set", "Union" | "Intersection" | "Difference" | "SymmetricDifference") => {
+                let a = tys()?;
+                let Some(t) = a.first() else {
+                    return Err(format!("`{}::{}` needs a type argument", p.segs[n - 2].name, last.name));
+                };
+                return Ok(TySyn::App("IntoIter".into(), vec![TySyn::Ref(false, Box::new(t.clone()))]));
+            }
+            ("btree_map", "Range") => {
+                let a = tys()?;
+                if a.len() != 2 {
+                    return Err("`btree_map::Range` needs two type arguments".to_string());
+                }
+                return Ok(TySyn::App("BtIter".into(), a));
+            }
+            ("env", "SplitPaths") => return Ok(TySyn::App("IntoIter".into(), vec![TySyn::Named("PathBuf".into())])),
+            // (str's iterators that `split_whitespace()` / `lines()` / `matches(p)` and the like give: the prelude's,
+            // which do not take the pattern's type; the ones collected first, an IntoIter of the pieces)
+            ("str", "SplitWhitespace" | "SplitAsciiWhitespace" | "Lines") => return Ok(TySyn::Named("Split".into())),
+            ("str", "Matches") => return Ok(TySyn::Named("Matches".into())),
+            ("str", "MatchIndices") => return Ok(TySyn::Named("MatchIndices".into())),
+            // (split_terminator's by its pattern, as the call makes it: a `&str`'s, or a char's (the others' too))
+            ("str", "SplitTerminator") => {
+                let by_str = tys()?.last().is_some_and(|p| matches!(p, TySyn::Ref(_, t) if matches!(**t, TySyn::Str)));
+                return Ok(TySyn::Named(if by_str { "__SplitTerminatorStr" } else { "SplitTerminator" }.into()));
+            }
+            ("str", "SplitInclusive") => return Ok(TySyn::Named("__SplitInclusiveStr".into())),
+            ("str", "SplitN") => return Ok(TySyn::Named("SplitNStr".into())),
+            ("str", "RSplitN") => return Ok(TySyn::Named("__RSplitNStr".into())),
+            ("str", "RSplit") => return Ok(TySyn::Named("RSplitStr".into())),
+            ("str", "EscapeUnicode") => return Ok(TySyn::App("IntoIter".into(), vec![TySyn::Prim(Ty::Char)])),
+            ("str", "RMatches" | "RSplitTerminator") => {
+                return Ok(TySyn::App("IntoIter".into(), vec![TySyn::Ref(false, Box::new(TySyn::Str))]));
+            }
+            ("str", "RMatchIndices") => {
+                let piece = TySyn::Tuple(vec![TySyn::Prim(Ty::Usize), TySyn::Ref(false, Box::new(TySyn::Str))]);
+                return Ok(TySyn::App("IntoIter".into(), vec![piece]));
+            }
+            // ([T]'s splits collected first, and chunk_by: an IntoIter of the pieces)
+            ("slice", "RSplitN" | "ChunkBy" | "RSplitMut" | "RSplitNMut" | "SplitNMut" | "SplitInclusiveMut" | "ChunkByMut") => {
+                let Some(t) = tys()?.into_iter().next() else {
+                    return Err(format!("`slice::{}` needs a type argument", last.name));
+                };
+                let m = last.name.ends_with("Mut");
+                return Ok(TySyn::App("IntoIter".into(), vec![TySyn::Ref(m, Box::new(TySyn::Slice(Box::new(t))))]));
             }
             // (a HashMap's drain: its pairs moved out)
             ("hash_map", "Drain") => {
@@ -879,7 +956,13 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
     })
 }
 
-/// s with each word `Self` (not part of a longer name) as n
+fn bind_object_self(bounds: String, owner: Option<&TySyn>) -> String {
+    if !bounds.contains("Self") { return bounds; }
+    let name = self_name("Self", owner);
+    if name == "Self" { bounds } else { replace_self_word(&bounds, &name) }
+}
+
+/// Replace each whole word `Self` with n.
 fn replace_self_word(s: &str, n: &str) -> String {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let mut out = String::with_capacity(s.len());

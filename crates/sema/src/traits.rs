@@ -2455,6 +2455,33 @@ impl TraitDb {
         self.select_in(p, t, tr, args, false)
     }
 
+    /// The impl a ground goal `t: tr<args..>` selects by its head alone: exactly one impl's self type and trait
+    /// arguments match, whose where clauses the caller has proved another way (a closure returning a nonsuspending
+    /// async block, whose `Fut: Send` the solver alone leaves undecided: infer_bound_args_for_nonsuspending_callable)
+    pub fn select_by_head(&self, p: &Program, t: Ty, tr: &str, args: &[Ty]) -> Option<(&Clause, Vec<Option<Ty>>)> {
+        if !ground(p, t, 0) || args.iter().any(|&x| !ground(p, x, 0)) {
+            return None;
+        }
+        let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
+        let mut found = None;
+        for c in self.clauses.get(tr)? {
+            let mut sol: Vec<Option<Ty>> = vec![None; c.n];
+            let (Some(st), Some(ha)) = (c.self_ty, c.args.as_ref()) else { return None };
+            if !mtch(p, st, t, &mut sol, false, 0) || ha.len() != args.len()
+                || !ha.iter().zip(args).all(|(&h, &g)| mtch(p, h, g, &mut sol, false, 0))
+            {
+                continue;
+            }
+            // (or one not exact only by a std bound's bindings, `Fut: Future<Output = Res>`, which the proof read)
+            if found.is_some() || !(c.exact || c.loose) || !c.where_ok {
+                return None;
+            }
+            cx.infer_projection_parameters(c, &mut sol);
+            found = Some((c, sol));
+        }
+        found
+    }
+
     /// Select an impl under a type parameter's written bounds.
     pub fn select_rigid(&self, p: &Program, t: Ty, tr: &str, args: &[Ty]) -> Option<(&Clause, Vec<Option<Ty>>)> {
         self.select_in(p, t, tr, Some(args), true)
@@ -2825,6 +2852,27 @@ impl TraitDb {
     pub(crate) fn closure_signature(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<Ty> {
         let ty = Ty::Fn(self.partial_closure_signature(p, tr, args)?);
         (!p.has_param(ty)).then_some(ty)
+    }
+
+    /// Fill omitted trait arguments from a unique callable impl when
+    /// a known argument already fixes its callback signature.
+    pub fn infer_callable_head(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<Vec<Ty>> {
+        let mut choice = None;
+        for clause in self.clauses.get(tr)? {
+            let Some(head) = clause.args.as_deref() else { continue };
+            if head.len() != args.len() || clause.self_ty.is_some_and(|s| !matches!(s, Ty::Param(_))) { continue; }
+            let mut solved = vec![None; clause.n];
+            if !head.iter().zip(args).all(|(&pattern, &ty)| ty == Ty::Param(crate::program::HOLE) || p.match_ty_exact(pattern, ty, &mut solved)) {
+                continue;
+            }
+            if !clause.exact || !clause.where_ok || !self.callable_signatures.contains_key(&clause.item) || choice.is_some() {
+                return None;
+            }
+            let types = head.iter().map(|&ty| p.partial_subst(ty, &solved)).collect::<Vec<_>>();
+            if types.iter().any(|&ty| p.has_param(ty)) { return None; }
+            choice = Some(types);
+        }
+        choice
     }
 
     /// A callable impl can fix the inputs while leaving the output to the closure body.
@@ -3869,10 +3917,44 @@ impl Cx<'_> {
             if !arguments.iter().zip(args).all(|(&formal, &actual)| mtch(p, formal, actual, &mut substitutions, false, 0)) {
                 continue;
             }
-            if !clause.exact || !clause.where_ok {
+            if !clause.where_ok {
                 return None;
             }
-            self.infer_projection_parameters(clause, &mut substitutions);
+            let mut checked;
+            let clause = if clause.exact {
+                self.infer_projection_parameters(clause, &mut substitutions);
+                clause
+            } else if clause.loose && p.is_tuple(base) && !self.db.user.contains("Iterator") {
+                // A tuple implementation may be determined by a standard
+                // Iterator::Item equality. Check every omitted binding
+                // against the actual iterator before testing the rest.
+                checked = clause.clone();
+                let binding = |pred: &Pred| pred.raw.contains('=') && !self.db.user.contains(&pred.tr);
+                for pred in clause.body.iter().filter(|pred| binding(pred)) {
+                    let [(member, pattern)] = pred.eqs.as_slice() else { return None };
+                    if pred.tr != "Iterator" || member != "Item" || !pred.eqs_read || pred.hr.is_some() { return None; }
+                    let input = self.isubst(pred.ty, &substitutions, 0)?;
+                    let item = self.std_iterator_item(input, "Iterator").or_else(|| {
+                        // Filter and other standard adapters forward an Item projection.
+                        let Ty::Struct(id) = input else { return None };
+                        p.is_prelude_struct(id).then(|| p.assoc_of(input, "Item")).flatten()
+                    })?;
+                    if !p.match_ty_exact(*pattern, item, &mut substitutions)
+                        || self.isubst(*pattern, &substitutions, 0)? != item
+                    {
+                        return None;
+                    }
+                    for other in &mut checked.body {
+                        if matches!(other.ty, Ty::Assoc(a) if a.base == pred.ty && matches!(a.name.as_str(), "Item" | "#tr:Iterator:Item")) {
+                            other.ty = item;
+                        }
+                    }
+                }
+                checked.body.retain(|pred| !binding(pred));
+                &checked
+            } else {
+                return None;
+            };
             let this = clause.self_ty?;
             if let Ty::Param(param) = this
                 && substitutions.get(param as usize).is_some_and(Option::is_none)
@@ -3931,7 +4013,7 @@ impl Cx<'_> {
         let def = &self.p.closures[closure];
         match predicate.tr.as_str() {
             "FnOnce" => {},
-            "FnMut" if def.captures.is_empty() || def.by_move && def.moved.iter().all(|&moved| moved)
+            "FnMut" if def.captures.is_empty() || def.moved.iter().all(|&moved| moved)
                 && self.p.structs[sid as usize].fields.iter().all(|field| {
                     self.p.evaluate(field.1, "Copy") == crate::program::Certainty::Yes
                 }) => {},
@@ -4308,7 +4390,12 @@ impl Cx<'_> {
                     let Some((_, actual)) = callable_output.filter(|(formal, _)| *formal == pred.ty) else {
                         return Err(());
                     };
-                    let (inputs, _) = self.p.callable_sig(actual).ok_or(())?;
+                    let (mut inputs, _) = self.p.callable_sig(actual).ok_or(())?;
+                    // (and a closure's captures, which are all else its async block can move in: `move || async move
+                    // { n }`. A reference capture is its `&T`, Send where T is Sync)
+                    if let Ty::Struct(closure) = actual && self.p.closure_of_struct.contains_key(&self.p.base_of(closure)) {
+                        inputs.extend(self.p.structs[closure as usize].fields.iter().map(|field| field.1));
+                    }
                     for parameter in inputs {
                         match self.auto_goal(parameter, &pred.tr, &[]) {
                             Ans::Yes => {}
@@ -4328,19 +4415,23 @@ impl Cx<'_> {
             if !args.iter().zip(&concrete).all(|(&given, &actual)| given == actual || self.p.fits_holes(given, actual, 0)) {
                 continue;
             }
-            let result = if discharged.is_empty() {
-                self.body(FUEL, clause, &sol)
+            let remaining = if discharged.is_empty() {
+                std::borrow::Cow::Borrowed(clause)
             } else {
                 let mut remaining = clause.clone();
                 for index in discharged.into_iter().rev() {
                     remaining.body.remove(index);
                 }
-                self.body(FUEL, &remaining, &sol)
+                std::borrow::Cow::Owned(remaining)
             };
-            match result {
+            match self.body(FUEL, &remaining, &sol) {
                 Ans::No => continue,
-                Ans::Overflow => return Err(()),
-                Ans::Yes => {}
+                // (an impl whose only undecided predicates are standard ones the solver does not model, `&str:
+                // ToString` through std's `impl<T: Display + ?Sized> ToString for T`: still a candidate, as rustc's
+                // winnowing keeps one whose nested obligations are ambiguous and selects it when no other is left.
+                // Any other: no guess)
+                Ans::Overflow if !self.undecided_only_standard(&remaining, &sol) => return Err(()),
+                Ans::Overflow | Ans::Yes => {}
             }
             if found.as_ref().is_some_and(|answer| *answer != concrete) {
                 return Err(());
@@ -4658,6 +4749,26 @@ impl Cx<'_> {
             return Ans::Overflow;
         }
         r
+    }
+
+    /// Whether each predicate of the clause that body does not prove is one of a standard trait (not the program's)
+    /// whose subject and arguments the solution gives, and none is disproved: body's Overflow only for what the
+    /// solver does not model, not for a predicate it cannot even state or a trait of the program's. Not an auto
+    /// trait's, which hangs on what a type hides (a closure's captures, an async body's state across an await)
+    #[cold]
+    fn undecided_only_standard(&mut self, c: &Clause, sol: &[Option<Ty>]) -> bool {
+        c.body.iter().all(|w| {
+            let one = Clause { body: vec![w.clone()], ..c.clone() };
+            match self.body(FUEL, &one, sol) {
+                Ans::Yes => true,
+                Ans::No => false,
+                Ans::Overflow => !self.db.user.contains(&w.tr)
+                    && !matches!(w.tr.as_str(), "Send" | "Sync" | "Unpin" | "UnwindSafe" | "RefUnwindSafe")
+                    && self.isubst(w.ty, sol, 0).is_some()
+                    && w.args.iter().flatten().all(|&ty| self.isubst(ty, sol, 0).is_some())
+                    && w.eqs.iter().all(|&(_, ty)| self.isubst(ty, sol, 0).is_some()),
+            }
+        })
     }
 
     /// The where clauses of a candidate under what matching its head found
@@ -5757,9 +5868,52 @@ impl Cx<'_> {
             && (!send || self.auto_goal(source, "Send", &[]) == Ans::Yes && self.auto_goal(source, "Sync", &[]) == Ans::Yes)
     }
 
+    /// Prove Clone for standard iterator compositions without assuming that
+    /// the presence of a generic clone method proves its bounds.
+    fn structural_clone(&self, ty: Ty, depth: u32) -> bool {
+        if depth > 24 { return false; }
+        match ty {
+            Ty::Ref(false, _) | Ty::Fn(_) => true,
+            Ty::Struct(id) if prelude_struct_name(self.p, id) == "Iter" => true,
+            Ty::Struct(id) if self.p.is_closure(self.p.base_of(id)) => {
+                let Some(key) = self.p.closure_of_struct.get(&self.p.base_of(id)) else { return false };
+                let closure = &self.p.closures[key];
+                let fields = &self.p.structs[id as usize].fields;
+                // Shared and mutable captures both lower to raw pointers.
+                // Only shared captures can be cloned by copying that pointer.
+                fields.len() == closure.captures.len() && fields.iter().enumerate().all(|(i, field)| {
+                    if closure.moved.get(i) == Some(&false) {
+                        closure.mutated.get(i) == Some(&false) && matches!(field.1, Ty::Ptr(..))
+                    } else {
+                        self.structural_clone(field.1, depth + 1)
+                    }
+                })
+            }
+            Ty::Struct(id) if matches!(prelude_struct_name(self.p, id), "Filter" | "Zip") || self.p.is_tuple(id) =>
+            {
+                let fields = &self.p.structs[id as usize].fields;
+                fields.iter().all(|field| self.structural_clone(field.1, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
     /// A trait that is not the program's: `implements`, believed when it says no only for the types and the
     /// prelude's traits it judges exactly
     fn std_goal(&self, t: Ty, tr: &str, raw: &str) -> Ans {
+        // std's Display impls for primitive values, and its forwarding
+        // impl for references, prove the blanket ToString bound even
+        // when no formatting method selected those traits in the prelude.
+        if tr == "ToString" && raw.trim() == tr && !self.db.user.contains("Display") && !self.db.user.contains(tr) {
+            let mut value = t;
+            while let Ty::Ref(_, inner) = value { value = *inner; }
+            if value.is_int() || value.is_float() || matches!(value, Ty::Bool | Ty::Char | Ty::Str) {
+                return Ans::Yes;
+            }
+        }
+        if tr == "Clone" && raw.trim() == tr && !self.db.user.contains(tr) && self.structural_clone(t, 0) {
+            return Ans::Yes;
+        }
         // (a shared reference: std's `impl<T: ?Sized> Clone for &T` and its Copy, whatever the referent and its
         // lifetime: nom's `alt((delimited(..), ..))` of `I: Clone` at `I = &[u8]`)
         if matches!(tr, "Copy" | "Clone") && raw.trim() == tr
@@ -6106,7 +6260,7 @@ pub fn mtch(p: &Program, pt: Ty, t: Ty, sol: &mut [Option<Ty>], lenient: bool, d
         }
         (Ty::Dyn(a), Ty::Dyn(b)) if a != b && p.has_param(pt) => {
             let mut inferred = sol.to_vec();
-            if !p.match_ty_exact(pt, t, &mut inferred) || p.partial_subst(pt, &inferred) != t {
+            if !p.match_ty_exact(pt, t, &mut inferred) || !p.same_dyn_alias_type(p.partial_subst(pt, &inferred), t) {
                 return false;
             }
             sol.copy_from_slice(&inferred);

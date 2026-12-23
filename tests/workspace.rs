@@ -1288,7 +1288,7 @@ fn exe_moved_between_crates_relinks() {
         env: vec![],
         native_archives: vec![],
         proc_macro: None,
-        proc_macro_key: None,
+        proc_macro_key: None, derive_helpers: vec![],
         shared: false,
         cap_lints: false,
         test: false,
@@ -1467,7 +1467,7 @@ fn unused_parens_in_a_library_and_not_in_dependencies() {
         env: vec![],
         native_archives: vec![],
         proc_macro: None,
-        proc_macro_key: None,
+        proc_macro_key: None, derive_helpers: vec![],
         shared: false,
         cap_lints: false,
         test: false,
@@ -2308,7 +2308,7 @@ fn main() {
         env: vec![],
         native_archives: vec![],
         proc_macro: None,
-        proc_macro_key: None,
+        proc_macro_key: None, derive_helpers: vec![],
         shared: false,
         cap_lints: false,
         test: false,
@@ -2390,7 +2390,7 @@ fn macro_written_impl_bounds_by_the_trait_they_name() {
             env: vec![],
             native_archives: vec![],
             proc_macro: None,
-            proc_macro_key: None,
+            proc_macro_key: None, derive_helpers: vec![],
             shared: false,
             cap_lints: false,
             test: false,
@@ -2425,7 +2425,7 @@ fn check_workspace_with_overlay_no_main_at_unsaved_end() {
         env: vec![],
         native_archives: vec![],
         proc_macro: None,
-        proc_macro_key: None,
+        proc_macro_key: None, derive_helpers: vec![],
         shared: false,
         cap_lints: false,
         test: false,
@@ -2469,7 +2469,7 @@ fn check_workspace_with_overlay_and_only() {
         env: vec![],
         native_archives: vec![],
         proc_macro: None,
-        proc_macro_key: None,
+        proc_macro_key: None, derive_helpers: vec![],
         shared: false,
         cap_lints: false,
         test: false,
@@ -2656,7 +2656,7 @@ fn bare_trait_object_in_a_2021_workspace_crate() {
         env: vec![],
         native_archives: vec![],
         proc_macro: None,
-        proc_macro_key: None,
+        proc_macro_key: None, derive_helpers: vec![],
         shared: false,
         cap_lints: false,
         test: false,
@@ -3884,4 +3884,143 @@ fn extension_impl_in_raw_named_library_module_is_visible() {
         ("app.rs", r#"use ext::Ext; fn main() { println!("{}", Some("hi").has(&"hi")); }"#),
     ]);
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn workspace_orphans_and_extern_bindings() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_foreign_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    std::fs::write(&manifest, "lib dep dep.rs edition=2015\nbin app app.rs dep edition=2015\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), "pub trait Trait<T> {} pub struct Pair<T>(pub T);").unwrap();
+    let app = dir.join("app.rs");
+    std::fs::write(&app, "fn main() {}").unwrap();
+    let crates = zustc::session::read_workspace(&manifest).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (item, code) in [
+        ("impl<T> Trait<Local> for T {}", "E0210"),
+        ("impl<T> Trait<T> for u32 {}", "E0210"),
+        ("impl Trait<dep::Pair<Local>> for u32 {}", "E0117"),
+        ("impl Trait<i32> for Vec<Local> {}", "E0117"),
+        ("extern crate dep as dep;", "E0259"),
+        ("use std as dep;", "E0254"),
+        ("impl Trait<Local> for u32 {}", ""),
+        ("impl<T> Trait<T> for &Local {}", ""),
+        ("impl<T> Trait<Local> for Vec<T> {}", ""),
+        ("#[cfg(any())] extern crate dep; extern crate dep as _;", ""),
+    ] {
+        let src = format!("extern crate dep; use dep::Trait; struct Local;\n{item}\nfn main() {{}}");
+        let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &[(app.clone(), src)]).unwrap();
+        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+        if code.is_empty() {
+            assert!(errors.is_empty(), "{item}: {errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.contains("app.rs:2:") && e.contains(code)), "{item}: {errors:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extern_macro_lists_and_qualified_calls() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_macro_lists_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    std::fs::write(&manifest, "lib dep dep.rs edition=2015\nbin app app.rs dep edition=2015\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), "#[macro_export] macro_rules! one { () => {} } #[macro_export] macro_rules! two { () => {} }").unwrap();
+    let app = dir.join("app.rs");
+    std::fs::write(&app, "fn main() {}").unwrap();
+    let crates = zustc::session::read_workspace(&manifest).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (imports, body, expected) in [
+        ("extern crate dep;", "two!();", "cannot find macro `two`"),
+        ("#[macro_use(one)] extern crate dep;", "two!();", "cannot find macro `two`"),
+        ("#[macro_use()] extern crate dep;", "one!();", "cannot find macro `one`"),
+        ("#[macro_use(nope)] extern crate dep;", "", "E0469"),
+        ("mod sub { #[macro_use] extern crate dep; }", "", "E0468"),
+        ("#[macro_use] extern crate dep as d;", "two!();", ""),
+        ("#[macro_use(one)] extern crate dep;", "one!(); dep::two!();", ""),
+        ("extern crate dep; use dep::two;", "two!();", ""),
+        ("extern crate dep; macro_rules! two { () => {} }", "two!();", ""),
+    ] {
+        let src = format!("{imports}\nfn main() {{ {body} }}");
+        let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &[(app.clone(), src)]).unwrap();
+        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+        if expected.is_empty() {
+            assert!(errors.is_empty(), "{imports}: {errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.contains(expected)), "{imports}: {errors:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workspace_checks_allocator_conflicts_per_binary_and_unused_dependencies() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_allocators_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    let allocator = "#[global_allocator] static A: std::alloc::System = std::alloc::System;";
+    for name in ["left", "right"] {
+        std::fs::write(dir.join(format!("{name}.rs")), allocator).unwrap();
+    }
+    let app = dir.join("app.rs");
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (deps, src, expected) in [
+        ("left", "extern crate left; #[cfg(any())] #[global_allocator] static B: () = ();", ""),
+        ("left", "extern crate left; macro_rules! m { () => { #[global_allocator] static B: () = (); } }", ""),
+        ("left", "#![deny(unused_extern_crates)] extern crate left;", "unused extern crate"),
+        ("left", "#![deny(unused_crate_dependencies)]", "extern crate `left` is unused"),
+        ("left", "#![deny(unused_crate_dependencies)] extern crate left as _;", ""),
+        ("left right", "extern crate left; extern crate right;", "in left conflicts with global allocator in: right"),
+        ("left", allocator, "in this crate conflicts with global allocator in: left"),
+    ] {
+        let spec = format!("lib left left.rs\nlib right right.rs\nbin app app.rs {deps} edition=2018\n");
+        std::fs::write(&manifest, spec).unwrap();
+        std::fs::write(&app, format!("{src}\nfn main() {{}}")).unwrap();
+        let crates = zustc::session::read_workspace(&manifest).unwrap();
+        let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &[]).unwrap();
+        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+        if expected.is_empty() {
+            assert!(errors.is_empty(), "{src}: {errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.contains(expected)), "{src}: {errors:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workspace_globs_use_the_exporting_crates_root() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_glob_privacy_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    std::fs::write(&manifest, "lib dep dep.rs edition=2015\nbin app app.rs dep edition=2015\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), "mod inner { pub struct Value(u8); pub trait Tag {} } pub use inner::*;").unwrap();
+    let app = dir.join("app.rs");
+    std::fs::write(&app, "fn main() {}").unwrap();
+    let crates = zustc::session::read_workspace(&manifest).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (src, code) in [
+        ("use dep::Tag; fn main() {}", "E0432"),
+        ("fn main() { extern crate dep; use dep::Tag; }", "E0432"),
+        ("extern crate dep; fn main() { let _ = dep::Value(1); }", "E0423"),
+        ("extern crate dep; mod local { pub trait Tag {} } use local::*; use dep::*; fn f<T: Tag>() {} fn main() {}", "E0659"),
+        ("extern crate dep; use dep::Tag; fn f<T: Tag>() {} fn main() {}", ""),
+        ("extern crate dep; mod local { pub trait Tag {} } use local::*; use dep::Tag; fn f<T: Tag>() {} fn main() {}", ""),
+        ("extern crate dep; use dep::Value; fn f(_: Value) {} fn main() {}", ""),
+    ] {
+        let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &[(app.clone(), src.to_owned())]).unwrap();
+        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+        if code.is_empty() {
+            assert!(errors.is_empty(), "{src}: {errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.contains("app.rs:1:") && e.contains(code)), "{src}: {errors:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

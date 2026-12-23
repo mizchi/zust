@@ -86,6 +86,34 @@ fn cargo(args: &[&str], manifest: &Path, target_dir: &Path) -> (bool, String, St
 }
 
 #[test]
+fn dependency_raw_format_captures() {
+    let project = Scratch::new("raw-captures");
+    project.write(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"lib\"]\nresolver = \"2\"\n"),
+        ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncfglib = { path = \"../lib\" }\n"),
+        ("lib/Cargo.toml", "[package]\nname = \"cfglib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("lib/src/lib.rs", r####"
+pub const ASSET_ROOT_ENV: &str = "DIOXUS_ASSET_ROOT";
+pub const FIRST: &str = "first";
+pub const LAST: &str = "last";
+pub fn meta(path: &str) -> String {
+    let start = format!(r"{FIRST}");
+    let end = format!(r###"{LAST}"###);
+    format!(r#"{start} <meta name="{ASSET_ROOT_ENV}" content="{path}"> {end}"#,)
+}
+"####),
+        ("app/src/main.rs", r#"fn main() { println!("{}", cfglib::meta("/app")); }"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    let args = ["run", "-p", "app"];
+    let (ok, expected, err) = cargo(&args, &manifest, &project.0.join("cargo"));
+    assert!(ok, "{err}");
+    let (ok, actual, err) = zago(&args, &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn tokio_pinned_read_infers_callback_output_with_futures_io_present() {
     let project = Scratch::new("tokio-pinned-read");
     project.write(&[
@@ -696,7 +724,7 @@ fn build_scripts_match_cargo() {
     let m = sc.0.join("Cargo.toml");
     let (ok, want, err) = cargo(&["run", "-q", "--offline"], &m, &sc.0.join("cargo-target"));
     assert!(ok, "cargo run: {err}");
-    // (rustc for every script; auto: zustc for gen's (it can), rustc for the app's (`env::vars()`))
+    // (rustc for every script; auto: zustc for gen's (it can), rustc for the app's (a slice's `Read::chain`))
     for c in ["rustc", "auto"] {
         let t = sc.0.join(format!("t-{c}"));
         let (ok, got, err) = zago(&["run", "--build-script-compiler", c], &m, &t);
@@ -1123,7 +1151,9 @@ pub fn describe(input: TokenStream) -> TokenStream {
     assert!(err.contains("built by zustc") && err.matches("expanded Describe").count() == 2, "{err}");
     assert_eq!(err.matches("started proc-macro worker").count(), 1, "{err}");
     let exp = |target: &Path| {
-        let prep = std::fs::read_to_string(target.join("zust/debug/app.prep")).unwrap();
+        let files = files_with(&target.join("zust/debug/.zago-units"), "/app.prep");
+        assert_eq!(files.len(), 1);
+        let prep = std::fs::read_to_string(&files[0]).unwrap();
         let mut parts = prep.splitn(4, '\n');
         let own_len: usize = parts.nth(1).unwrap().parse().unwrap();
         let own = &parts.nth(1).unwrap()[..own_len];
@@ -1624,7 +1654,7 @@ futures = "=0.3.34"
 [workspace]
 "#),
         ("src/main.rs", r#"
-use futures::stream::{self, StreamExt};
+use futures::stream::{self, StreamExt, TryStreamExt};
 
 fn main() {
     let total = futures::executor::block_on(async {
@@ -1635,6 +1665,12 @@ fn main() {
             .await
     });
     println!("{total}");
+
+    // The eager map in poll_next borrows the projection only for the call.
+    let mut mapped = stream::iter([Err::<u8, _>(std::io::Error::other("mapped"))])
+        .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) });
+    let result = futures::executor::block_on(mapped.next()).unwrap();
+    println!("{}", result.unwrap_err());
 }
 "#),
     ]);
@@ -1644,7 +1680,7 @@ fn main() {
     assert!(ok, "cargo fetch: {err}");
     let (ok, actual, err) = zago(&["run", "--offline", "-j1"], &manifest, &project.0.join("zust"));
     assert!(ok, "{err}");
-    assert_eq!(actual, "204\n");
+    assert_eq!(actual, "204\nmapped\n");
 }
 
 #[test]
@@ -2112,6 +2148,40 @@ pub fn forward_derive(item: TokenStream) -> TokenStream {
 }
 
 #[test]
+fn auto_proc_macro_reuses_a_failed_build_until_the_input_changes() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || zust_core::pm::server_path().is_none() {
+        return;
+    }
+    let sc = Scratch::new("worker-failure-cache");
+    let source = r#"extern crate proc_macro;
+#[proc_macro]
+pub fn answer(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let _: u32 = "bad";
+    "42".parse().unwrap()
+}
+"#;
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\npm = { path = \"pm\" }\n[workspace]\n"),
+        ("pm/Cargo.toml", "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+        ("pm/src/lib.rs", source),
+        ("src/main.rs", "fn main() { println!(\"{}\", pm::answer!()); }\n"),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let target = sc.0.join("zust");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &target);
+    assert!(ok, "{err}");
+    let check = || run(Command::new(ZAGO).args(["check", "--time", "--manifest-path"]).arg(&manifest)
+        .env("CARGO_TARGET_DIR", &target).env_remove("ZUST_STORE"));
+    let (ok, _, err) = check();
+    assert!(!ok && err.contains("falling back to rustc") && !err.contains("cached worker failure"), "{err}");
+    let (ok, _, err) = check();
+    assert!(!ok && err.contains("cached worker failure") && err.contains("mismatched types"), "{err}");
+    sc.write(&[("pm/src/lib.rs", &source.replace("\"bad\"", "42"))]);
+    let (ok, _, err) = check();
+    assert!(ok && err.contains("worker pm built by zustc") && !err.contains("falling back"), "{err}");
+}
+
+#[test]
 fn auto_proc_macro_falls_back_after_worker_exits() {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || zust_core::pm::server_path().is_none() {
         return;
@@ -2270,6 +2340,51 @@ fn generated_exported_macro_passes_its_type_on_in_a_dependent() {
     assert!(ok, "cargo run: {err}");
     assert_eq!(expected, "24 1\n");
     let (ok, actual, err) = zago_no_server(&["run"], &manifest, &sc.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn a_dependency_keeps_a_callable_unit_variant_imported_by_glob() {
+    let sc = Scratch::new("callable-unit-variant");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"dep\" }\n[workspace]\n"),
+        ("src/main.rs", "fn main() { dep::run(&vec![1u32, 2]); }"),
+        ("dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("dep/src/lib.rs", r#"
+mod warn {
+    pub trait Warning { const ID: u32; }
+    #[allow(non_camel_case_types)]
+    pub struct hoisted {}
+    impl Warning for hoisted { const ID: u32 = 7; }
+    mod inner {
+        use super::*;
+        pub(crate) enum Callable<T: 'static> {
+            #[allow(non_camel_case_types)]
+            hoisted,
+            Marker(std::marker::PhantomData<T>),
+        }
+        impl<T: 'static> Callable<T> {
+            fn call(arg: &Vec<T>) {
+                fn hoisted<T>(v: &Vec<T>) { println!("{}", v.len()); }
+                if <hoisted as Warning>::ID == 7 { hoisted(arg); }
+            }
+        }
+        impl<T: 'static> std::ops::Deref for Callable<T> {
+            type Target = fn(&Vec<T>);
+            fn deref(&self) -> &Self::Target { &(Self::call as fn(&Vec<T>)) }
+        }
+    }
+    pub use inner::Callable::*;
+}
+pub fn run<T: 'static>(v: &Vec<T>) { crate::warn::hoisted(v); }
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &sc.0.join("cargo"));
+    assert!(ok, "{err}");
+    assert_eq!(expected, "2\n");
+    let (ok, actual, err) = zago_no_server(&["run", "--offline"], &manifest, &sc.0.join("zust"));
     assert!(ok, "{err}");
     assert_eq!(actual, expected);
 }
@@ -2813,6 +2928,176 @@ fn files_with(d: &Path, ext: &str) -> Vec<PathBuf> {
     out
 }
 
+/// The features change on the dependency alone. Returning to either configuration must
+/// publish its binary without compiling or linking, and still notice a subsequent edit.
+#[test]
+fn dependency_feature_switch_reuses_both_builds() {
+    let project = Scratch::new("feature-switch");
+    let target = project.0.join("target");
+    let manifest = project.0.join("Cargo.toml");
+    let bin = target.join("zust/debug/switch");
+    project.write(&[
+        ("src/main.rs", "fn main() { println!(\"{}\", fixed::id(dep::value())); }"),
+        ("dep/Cargo.toml", "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n[features]\nextra=[]\n"),
+        ("dep/src/lib.rs", "pub fn value() -> u32 { if cfg!(feature=\"extra\") { 42 } else { 7 } }"),
+        ("fixed/Cargo.toml", "[package]\nname='fixed'\nversion='0.1.0'\nedition='2021'\n"),
+        ("fixed/src/lib.rs", "pub fn id(n: u32) -> u32 { n }"),
+    ]);
+    let build = |extra: bool, want: &str, fresh: bool| {
+        let features = if extra { "'extra'" } else { "" };
+        let toml = format!("[workspace]\n[package]\nname='switch'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={{ path='dep', features=[{features}] }}\nfixed={{path='fixed'}}\n");
+        project.write(&[("Cargo.toml", &toml)]);
+        let (ok, _, err) = zago(&["build", "--offline", "--time"], &manifest, &target);
+        assert!(ok, "{err}");
+        if extra && want == "42" {
+            assert!(err.lines().any(|l| l.split_whitespace().eq(["fixed", "fresh"])), "{err}");
+        }
+        if fresh {
+            assert!(!err.contains("fns compiled") && !err.contains("link switch"), "{err}");
+        }
+        let (ok, out, err) = run(&mut Command::new(&bin));
+        assert!(ok, "{err}");
+        assert_eq!(out.trim(), want);
+    };
+    build(false, "7", false);
+    build(true, "42", false);
+    build(false, "7", true);
+    std::fs::remove_file(&bin).unwrap();
+    build(true, "42", true);
+    project.write(&[("dep/src/lib.rs", "pub fn value() -> u32 { 99 }")]);
+    build(false, "99", false);
+    build(true, "99", false);
+}
+
+#[test]
+fn workspace_cache_keeps_build_and_check_predictions_separate() {
+    let p = Scratch::new("alternating-check");
+    let target = p.0.join("target");
+    let manifest = p.0.join("Cargo.toml");
+    p.write(&[
+        ("Cargo.toml", "[workspace]\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n"),
+        ("src/main.rs", "fn main() {\n    println!(\"{}\", 1u32);\n}\n"),
+    ]);
+    let invoke = |cmd: &str| {
+        let (ok, _, err) = zago(&[cmd, "--offline"], &manifest, &target);
+        assert!(ok, "{err}");
+    };
+    invoke("build");
+    let build = files_with(&target, "app.pspec").pop().unwrap();
+    let check = build.with_extension("check-pspec");
+    let initial = std::fs::read(&build).unwrap();
+    p.write(&[("src/main.rs", "fn main() {\n    println!(\"{}\", 2u32);\n}\n")]);
+    invoke("check");
+    let checked = std::fs::read(&check).unwrap();
+    assert_eq!(std::fs::read(&build).unwrap(), initial);
+    invoke("build");
+    assert_ne!(std::fs::read(&build).unwrap(), initial);
+    assert_eq!(std::fs::read(&check).unwrap(), checked);
+    p.write(&[("src/main.rs", "fn main() {\n    let x: u32 = false;\n}\n")]);
+    let (ok, _, err) = zago(&["check", "--offline"], &manifest, &target);
+    assert!(!ok && err.contains("mismatched types"), "{err}");
+}
+
+#[test]
+fn workspace_cache_tracks_lines_in_generic_dependency_panics() {
+    let p = Scratch::new("dependency-lines");
+    let target = p.0.join("target");
+    p.write(&[
+        ("Cargo.toml", "[workspace]\nmembers=['dep']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={path='dep'}\n"),
+        ("src/main.rs", "fn main() { dep::fail(42u32); }\n"),
+        ("dep/Cargo.toml", "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n"),
+    ]);
+    for (padding, line, reused) in [
+        ("", 5, false), ("\n", 6, false), ("", 5, true), ("\n", 6, true),
+        ("\n\n", 7, false), ("", 5, false), ("\n\n", 7, false),
+    ] {
+        // The last transition would hit the saved layout, except that
+        // its record has been truncated. It must compile again.
+        if line == 7 {
+            let prior = files_with(&target, "app.prev-obj").pop().unwrap();
+            let mut bytes = std::fs::read(&prior).unwrap();
+            bytes.pop();
+            std::fs::write(prior, bytes).unwrap();
+        }
+        let src = format!("pub fn helper() {{\n{padding}}}\npub fn fail<T>(_: T) {{\n    helper();\n    panic!(\"line {{}}\", line!());\n}}\n");
+        p.write(&[("dep/src/lib.rs", &src)]);
+        let (ok, _, err) = zago(&["build", "--offline", "--time"], &p.0.join("Cargo.toml"), &target);
+        assert!(ok, "{err}");
+        assert_eq!(err.contains("fresh (previous dependency interface)"), reused, "{err}");
+        let (ok, _, err) = run(&mut Command::new(target.join("zust/debug/app")));
+        assert!(!ok && err.contains(&format!("lib.rs:{line}:")) && err.contains(&format!("line {line}")), "{err}");
+    }
+}
+
+#[test]
+fn package_switch_reuses_the_selected_workspace_and_bounds_disk_use() {
+    let p = Scratch::new("package-switch");
+    let target = p.0.join("target");
+    p.write(&[
+        ("Cargo.toml", "[workspace]\nmembers=['dep']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={path='dep'}\n[features]\na=[]\nb=[]\nc=[]\n"),
+        ("src/main.rs", "fn main() { println!(\"{}\", dep::call()); }"),
+        ("dep/Cargo.toml", "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nhelper={path='../helper'}\n"),
+        ("helper/Cargo.toml", "[package]\nname='helper'\nversion='0.1.0'\nedition='2021'\n"),
+        ("helper/src/lib.rs", "pub fn id<T>(x: T) -> T { x }\npub fn second<T>(_: T, x: T) -> T { x }"),
+        ("dep/src/lib.rs", "pub fn call() -> u32 { helper::id(7) }\npub fn other() -> u32 { helper::second(7, 8) }"),
+    ]);
+    let build = |args: &[&str]| {
+        let (ok, _, err) = zago(args, &p.0.join("Cargo.toml"), &target);
+        assert!(ok, "{err}");
+        err
+    };
+    for round in 0..2 {
+        for name in ["app", "dep"] {
+            let err = build(&["build", "--offline", "--time", "-p", name]);
+            if round == 1 {
+                assert!(!err.contains("fns compiled") && !err.contains("link app"), "{err}");
+            }
+        }
+    }
+    let units = target.join("zust/debug/.zago-units");
+    let count = || std::fs::read_dir(&units).unwrap().flatten().filter(|e| e.path().is_dir()).count();
+    assert_eq!(count(), 2);
+    // A fresh dependency still needs its record on the first edit in the new unit.
+    let records = files_with(&units, "dep.bodies");
+    assert_eq!(records.len(), 2);
+    let original = std::fs::read(&records[0]).unwrap();
+    assert_eq!(std::fs::read(&records[1]).unwrap(), original);
+    for feature in ["a", "b", "c"] {
+        build(&["build", "--offline", "--features", feature]);
+    }
+    assert_eq!(count(), 4);
+    p.write(&[("dep/src/lib.rs", "pub fn call() -> u32 { helper::second(7, 8) }")]);
+    build(&["build", "--offline", "-p", "dep"]);
+    build(&["build", "--offline", "-p", "app"]);
+    assert_eq!(count(), 4);
+    let (ok, out, err) = run(&mut Command::new(target.join("zust/debug/app")));
+    assert!(ok, "{err}");
+    assert_eq!(out.trim(), "8");
+}
+
+#[test]
+fn dev_dependency_feature_switch_reuses_test_and_build() {
+    let project = Scratch::new("dev-feature-switch");
+    project.write(&[
+        ("Cargo.toml", "[workspace]\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={path='dep'}\n[dev-dependencies]\ndep={path='dep',features=['extra']}\n"),
+        ("src/main.rs", "fn main() { assert!(!dep::extra()); }\n#[test]\nfn dev() { assert!(dep::extra()); }"),
+        ("dep/Cargo.toml", "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n[features]\nextra=[]\n"),
+        ("dep/src/lib.rs", "pub fn extra() -> bool { cfg!(feature=\"extra\") }"),
+    ]);
+    for round in 0..2 {
+        for sub in ["run", "test"] {
+            let (ok, out, err) = zago(&[sub, "--offline", "--time"], &project.0.join("Cargo.toml"), &project.0.join("target"));
+            assert!(ok, "{out}\n{err}");
+            if sub == "test" {
+                assert!(err.contains("1 passed"), "{err}");
+            }
+            if round == 1 {
+                assert!(!err.contains("fns compiled") && !err.contains("link app"), "{err}");
+            }
+        }
+    }
+}
+
 /// Shapes of serde_core's that the check of a library crate (whose items its crate's name prefixes, `serde_shapes__`)
 #[test]
 fn tokio_rwlock_write_uses_shared_arc_capture() {
@@ -3099,9 +3384,24 @@ fn check_takes_crates_an_earlier_check_found_clean_as_fresh() {
     let (ok, _, err) = zago(&["check", "--time"], &m, &t);
     assert!(!ok && err.contains(&format!("error: crate `util`: {lib}:5:5: mismatched types")) && err.contains("1 error in 1 crate"), "{err}");
     assert!(err.matches(" fresh (checked)").count() == 1 && err.contains("app          fresh (checked)"), "{err}");
-    // (and found again by the next check: a crate with an error is not kept as checked)
-    let (ok, _, err) = zago(&["check"], &m, &t);
-    assert!(!ok && err.contains("1 error in 1 crate"), "{err}");
+    // A second check replays the original error. Editing the app still checks
+    // it against the failing dependency's interface.
+    let (ok, _, err) = zago(&["check", "--time"], &m, &t);
+    assert!(!ok && err.contains("util         fresh (checked, errors)") && err.contains("1 error in 1 crate"), "{err}");
+    assert!(err.contains(&format!("error: crate `util`: {lib}:5:5: mismatched types")), "{err}");
+    // A truncated error record must trigger a recheck.
+    let stamp = files_with(&t, ".chk").into_iter().find(|p| p.ends_with("util.chk")).unwrap();
+    let mut data = std::fs::read(&stamp).unwrap();
+    data.pop();
+    std::fs::write(&stamp, data).unwrap();
+    let (ok, _, err) = zago(&["check", "--time"], &m, &t);
+    assert!(!ok && !err.contains("util         fresh") && err.contains("1 error in 1 crate"), "{err}");
+    assert!(err.contains(&format!("error: crate `util`: {lib}:5:5: mismatched types")), "{err}");
+    sc.write(&[("app/src/main.rs", "fn main() { let _: bool = util::one(); }\n")]);
+    let (ok, _, err) = zago(&["check", "--time"], &m, &t);
+    assert!(!ok && err.contains("util         fresh (checked, errors)") && err.contains("2 errors in 2 crates"), "{err}");
+    assert!(err.contains("error: crate `app`") && err.contains("expected `bool`, found `u32`"), "{err}");
+    sc.write(&[("app/src/main.rs", "fn main() {\n    let x: u32 = util::one();\n    println!(\"{x}\");\n}\n")]);
     // (fixed, and the library's interface changed: the app is checked again, and its error found)
     sc.write(&[("util/src/lib.rs", "pub fn one() -> u64 {\n    1\n}\nfn private() -> u8 {\n    2\n}\n")]);
     let (ok, _, err) = zago(&["check", "--time"], &m, &t);
@@ -4248,4 +4548,44 @@ pub fn fallible() {}
     assert_eq!(run(ZAGO, &["--lib"]).0, Some(0));
     project.write(&[("Cargo.toml", "[workspace]\n[package]\nname='sample'\nversion='0.1.0'\nedition='2024'\n[lib]\ndoctest=false\n")]);
     assert_eq!(run(ZAGO, &[]).0, Some(0));
+}
+
+#[test]
+fn shared_derive_helpers_survive_until_the_last_derive() {
+    let sc = Scratch::new("shared-derive-helpers");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\npm = { path = \"pm\" }\n[workspace]\n"),
+        ("src/main.rs", r#"
+use pm::*;
+#[derive(First)]
+#[derive(Second)]
+#[route(test)]
+struct Item;
+fn main() { println!("{}", FIRST + SECOND); }
+"#),
+        ("pm/Cargo.toml", "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+        ("pm/build.rs", r#"fn main() { println!("cargo:rustc-cfg=host_mode"); }"#),
+        ("pm/src/lib.rs", r#"
+extern crate proc_macro;
+use proc_macro::TokenStream;
+#[cfg(host_mode)]
+#[proc_macro_derive(First, attributes(route))]
+pub fn first(input: TokenStream) -> TokenStream {
+    assert!(input.to_string().contains("route"));
+    "const FIRST: u32 = 20;".parse().unwrap()
+}
+#[cfg(host_mode)]
+#[proc_macro_derive(Second, attributes(route))]
+pub fn second(input: TokenStream) -> TokenStream {
+    assert!(input.to_string().contains("route"));
+    "const SECOND: u32 = 22;".parse().unwrap()
+}
+#[proc_macro_attribute]
+pub fn route(_: TokenStream, _: TokenStream) -> TokenStream { panic!("unexpected expansion") }
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, output, err) = zago(&["run", "--proc-macro-compiler", "rustc"], &manifest, &sc.0.join("target"));
+    assert!(ok, "{err}");
+    assert_eq!(output, "42\n");
 }

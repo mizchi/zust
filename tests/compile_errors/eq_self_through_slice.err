@@ -1,1 +1,0 @@
-10:23: `==` on `Node` is not supported yet: the type holds itself (through a slice or a reference), and its comparison is written out field by field without end

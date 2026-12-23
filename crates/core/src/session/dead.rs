@@ -10,7 +10,7 @@ use crate::fxhash::{FxMap, FxSet};
 use crate::lexer::{ItemKind, SrcItem};
 
 /// The first dead part of the program's items, as `(line, message)`
-pub(super) fn first_dead_part(src: &str, items: &[SrcItem], crate_denied: bool, warn_denied: bool) -> Option<(usize, String)> {
+pub(super) fn first_dead_part(src: &str, items: &[SrcItem], crate_denied: bool, warn_denied: bool, private_exports: &FxSet<String>) -> Option<(usize, String)> {
     let (Some(first), Some(last)) = (items.first(), items.last()) else { return None };
     let base = first.start;
     let region = src.get(base..last.end)?;
@@ -351,7 +351,17 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], crate_denied: bool, 
     // (the field names and numbers something reads: after a `.`; `self.f` in an impl reads its self type's)
     let mut read: FxSet<String> = Default::default();
     let mut read_by: FxSet<(String, String)> = Default::default();
+    let mut offset_types = FxSet::default();
     for k in 0..n {
+        // offset_of! reads the first field of its named type, without
+        // creating an instance. Nested fields still follow a dot.
+        if word(k) == "offset_of" && sym(k + 1, b'!') && sym(k + 2, b'(')
+            && close[k + 2] != none && struct_names.contains(word(k + 3)) && sym(k + 4, b',')
+            && !word(k + 5).is_empty()
+        {
+            offset_types.insert(word(k + 3));
+            read_by.insert((word(k + 3).to_string(), word(k + 5).to_string()));
+        }
         if !sym(k, b'.') {
             continue;
         }
@@ -510,7 +520,8 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], crate_denied: bool, 
         }
         let name = word(k + 1);
         let a = attrs_of(ii);
-        if name.is_empty() || name.contains("__") || name.starts_with('_') || skip_attr(a) || (0..k).any(|j| item_of[j] == ii && word(j) == "pub") {
+        let public = (0..k).any(|j| item_of[j] == ii && word(j) == "pub");
+        if name.is_empty() || name.contains("__") || name.starts_with('_') || skip_attr(a) || public && kw != "struct" {
             continue;
         }
         let ds = derives(a);
@@ -571,7 +582,12 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], crate_denied: bool, 
         }
         // (the occurrences of the name: whether anything constructs it, whether a pattern (or anything unclear) names
         // it, whether an update fills it)
-        let mut built = false;
+        // A public record can be used by downstream crates. Its private
+        // fields remain subject to dead_code even without a local literal.
+        if public && tuple { continue; }
+        let offset_only = offset_types.contains(name) && (0..n).all(|q|
+            word(q) != name || q == k + 1 || q >= 3 && word(q - 3) == "offset_of" && sym(q - 2, b'!') && sym(q - 1, b'('));
+        let mut built = public || offset_types.contains(name);
         let mut unclear = false;
         let mut written: FxSet<&str> = Default::default();
         for q in 0..n {
@@ -679,6 +695,9 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], crate_denied: bool, 
                 skip |= skip_attr(at) || at.contains("cfg");
                 f = close[f + 1] + 1;
             }
+            if word(f) == "pub" && private_exports.contains(name) {
+                f += 1;
+            }
             if skip || word(f) == "pub" || f >= e {
                 continue;
             }
@@ -699,7 +718,10 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], crate_denied: bool, 
                 if fname.is_empty() || fname.starts_with('_') || !sym(f + 1, b':') {
                     continue;
                 }
-                if !is_read(name, fname) && !written.contains(fname) {
+                // A type mentioned only in offset_of! cannot be the owner
+                // of a nested field with the same name on another type.
+                let used = if offset_only { read_by.contains(&(name.to_string(), fname.to_string())) } else { is_read(name, fname) };
+                if !used && !written.contains(fname) {
                     dead.push((fname.to_string(), f, level));
                 }
             }
@@ -824,4 +846,65 @@ fn pattern_paths(region: &str) -> Option<(FxSet<(u32, u32)>, FxMap<String, usize
     let mut out = Out::default();
     file.items.iter().for_each(|it| item(it, &mut out));
     Some((out.starts, out.binders))
+}
+
+/// Identify public items with a private ancestor before flattening.
+/// Re-exports and duplicate names need full path resolution.
+pub(super) fn private_module_exports(src: &str) -> FxSet<String> {
+    let toks = crate::lexer::tokenize_shared(src.as_bytes());
+    let t = |k: usize| toks.get(k).map_or("", |&(_, a, b)| &src[a..b]);
+    let mut hidden = FxSet::default();
+    let mut seen = FxSet::default();
+    let mut stack = vec![false];
+    for k in 0..toks.len() {
+        match t(k) {
+            "{" => {
+                let private_module = k >= 2 && t(k - 2) == "mod" && t(k.wrapping_sub(3)) != "pub";
+                stack.push(private_module || stack.last() == Some(&true));
+            }
+            "}" => { stack.pop(); }
+            "pub" if t(k + 1) == "use" => return FxSet::default(),
+            "pub" if matches!(t(k + 1), "fn" | "struct") => {
+                let name = t(k + 2);
+                if !seen.insert(name) {
+                    hidden.remove(name);
+                } else if stack.last() == Some(&true) {
+                    hidden.insert(name.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    hidden
+}
+
+/// A public trait implementation can expose a type declared inside
+/// a private module even when its name has no public path.
+pub(super) fn unnameable_impl_type(src: &str) -> Option<String> {
+    let hidden = private_module_exports(src);
+    if hidden.is_empty() { return None; }
+    let toks = crate::lexer::tokenize_shared(src.as_bytes());
+    let t = |k: usize| toks.get(k).map_or("", |&(_, a, b)| &src[a..b]);
+    let public_traits: FxSet<_> = (0..toks.len())
+        .filter(|&k| t(k) == "pub" && t(k + 1) == "trait").map(|k| t(k + 2)).collect();
+    let ends = super::delimiter_ends(src.as_bytes(), &toks);
+    for i in 0..toks.len() {
+        if t(i) != "mod" || t(i + 2) != "{" || t(i.wrapping_sub(1)) == "pub" { continue; }
+        let module = t(i + 1);
+        for k in i + 3..ends[i + 2].min(toks.len()) {
+            let name = t(k + 2);
+            if t(k) != "pub" || t(k + 1) != "struct" || !hidden.contains(name) { continue; }
+            let exposed = (0..toks.len()).any(|j| {
+                t(j) == "impl" && public_traits.contains(t(j + 1)) && t(j + 2) == "<"
+                    && t(j + 3) == module && t(j + 4) == ":" && t(j + 5) == ":" && t(j + 6) == name
+                    && t(j + 7) == ">" && t(j + 8) == "for" && crate::types::Ty::prim(t(j + 9)).is_some()
+            });
+            let off = toks[k].1;
+            if exposed && super::written_syntax::level(src, off, "unnameable_types", "", 0) {
+                let line = src[..off].matches('\n').count() + 1;
+                return Some(format!("{line}:1: struct `{name}` is reachable but cannot be named"));
+            }
+        }
+    }
+    None
 }

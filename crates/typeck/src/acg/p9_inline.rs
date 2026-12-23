@@ -15,6 +15,13 @@ use super::*;
 /// The bodies of the fns that may be expanded (fn ID → syntax tree)
 #[derive(Default)]
 pub struct Inline {
+    /// Standalone output statements in a native workspace executable. A slot
+    /// is recorded only when codegen actually lowers that literal.
+    pub messages: crate::fxhash::FxMap<u32, String>,
+    /// The (line, function, data index) actually emitted by this compilation.
+    pub emitted_messages: Mutex<Vec<(u32, u32, usize)>>,
+    /// (line, file offset) of each independent data definition in the object.
+    pub message_offsets: Mutex<Vec<(u32, usize)>>,
     pub bodies: crate::fxhash::FxMap<u32, ItemFn>,
     /// For user fns, the item's line and first-column offsets. Prelude fns have none
     pub user_origins: crate::fxhash::FxMap<u32, ItemOrigin>,
@@ -113,7 +120,7 @@ impl<'p> Cx<'p> {
         let distinguish_bound_receivers = super::needs_bound_receiver(self.prog, root);
         let mut gen_params = gen_params_of(self.prog, f, root, body_id, distinguish_bound_receivers);
         if let (Some(closure), Some(bounds)) = (self.prog.closures.get(&body_id), closure_param_bounds) {
-            add_inferred_closure_params(&mut gen_params, f, sig, &env, closure.n_parent, fnptr, &bounds);
+            add_inferred_closure_params(self.prog, &mut gen_params, f, sig, &env, closure.n_parent, fnptr, &bounds);
         }
         // A specialized body is rebuilt for this expansion. Its expression addresses are valid only for this call.
         let shared_body = flat_adapter.is_none() && projected_body.is_none();
@@ -186,6 +193,8 @@ impl<'p> Cx<'p> {
         let s_bound_call = std::mem::take(&mut self.bound_call);
         let s_glets = std::mem::take(&mut self.gen_lets);
         let s_gpend = self.gen_pending.take();
+        let s_notparam = (std::mem::take(&mut self.not_param_lets), self.not_param_pending.take());
+        let s_giter = (std::mem::take(&mut self.gen_iter_lets), self.gen_iter_pending.take());
         let s_cix = std::mem::take(&mut self.closure_ix);
         let s_hint = self.closure_hint.take();
         let s_seg = self.seg_self.take();
@@ -240,6 +249,8 @@ impl<'p> Cx<'p> {
         self.bound_call = s_bound_call;
         self.gen_lets = s_glets;
         self.gen_pending = s_gpend;
+        (self.not_param_lets, self.not_param_pending) = s_notparam;
+        (self.gen_iter_lets, self.gen_iter_pending) = s_giter;
         self.closure_ix = s_cix;
         self.closure_hint = s_hint;
         self.seg_self = s_seg;

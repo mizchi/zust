@@ -52,6 +52,15 @@ fn is_ident_cont(c: char) -> bool {
     unicode_ident::is_xid_continue(c)
 }
 
+/// The lightweight lexer groups all non-ASCII bytes into identifiers. Check those
+/// candidates with the same Unicode tables as the parser, before expansion.
+pub fn invalid_identifier_char(word: &str) -> Option<char> {
+    word.chars().enumerate().find_map(|(i, c)| {
+        let valid = if i == 0 { is_ident_start(c) } else { is_ident_cont(c) };
+        (!valid && !c.is_ascii() && !other_white_space(c)).then_some(c)
+    })
+}
+
 /// The diagnostic for a malformed Unicode escape, given the bytes following `\u`.
 fn unicode_escape_error(tail: &[u8], quote: u8) -> Option<&'static str> {
     let Some(body) = tail.strip_prefix(b"{") else { return Some("incorrect unicode escape sequence") };
@@ -1013,7 +1022,7 @@ fn while_expr(label: Option<String>, c: Expr, b: Block) -> Expr {
 pub struct Block {
     pub stmts: Vec<Stmt>,
     /// Positions of statements that have no span of their own. For an empty `else` block, index zero holds
-    /// the position of the opening brace.
+    /// the position of the opening brace. For an empty loop it holds the keyword.
     pub spos: Spos,
 }
 
@@ -1027,6 +1036,9 @@ enum BlockSource {
     Assignment(usize),
     /// The `loop` of a `while` whose condition chains a `let` (while_expr), and its edition
     WhileChain(Option<u16>),
+    // Retain tokens of complex anonymous constants that have to cross
+    // the item-summary boundary before their names can be resolved.
+    ArrayLength(Box<(Vec<(u32, Pos)>, Option<u16>, String)>),
 }
 
 impl Spos {
@@ -1036,8 +1048,15 @@ impl Spos {
     pub fn with_edition(entries: Vec<(u32, Pos)>, edition: Option<u16>) -> Spos {
         Spos((!entries.is_empty() || edition.is_some()).then(|| Box::new(BlockSource::Positions { entries, edition })))
     }
+    pub(crate) fn length_text(&self) -> Option<&str> {
+        match self.0.as_deref() {
+            Some(BlockSource::ArrayLength(length)) => Some(&length.2),
+            _ => None,
+        }
+    }
     pub fn edition(&self) -> Option<u16> {
         match self.0.as_deref() {
+            Some(BlockSource::ArrayLength(length)) => length.1,
             Some(BlockSource::Positions { edition, .. } | BlockSource::WhileChain(edition)) => *edition,
             _ => None,
         }
@@ -1063,6 +1082,7 @@ impl Spos {
     }
     pub fn entries(&self) -> &[(u32, Pos)] {
         match self.0.as_deref() {
+            Some(BlockSource::ArrayLength(length)) => &length.0,
             Some(BlockSource::Positions { entries, .. }) => entries,
             _ => &[],
         }
@@ -2014,6 +2034,10 @@ impl Parser<'_> {
                 && !self.punct_at(1, "==")
             {
                 let n = self.ident()?;
+                if !self.fragment && v.iter().any(|arg| matches!(arg, GArg::Bind(previous, _) if *previous == n)) {
+                    self.i = start;
+                    return Err(self.err_plain(&format!("the value of the associated type `{n}` is already specified (E0719)")));
+                }
                 self.expect_punct("=")?;
                 v.push(GArg::Bind(n, self.ty()?));
             } else if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) && self.punct_at(1, ":") && !self.punct_at(1, "::") {
@@ -2510,7 +2534,7 @@ impl Parser<'_> {
             self.i += 1;
             let t = self.ty()?;
             if self.eat_punct(";") {
-                let n = self.const_expr()?;
+                let n = self.array_length()?;
                 self.expect_close("]")?;
                 return Ok(Ty::Array(Box::new(t), Box::new(n)));
             }
@@ -2884,6 +2908,36 @@ impl Parser<'_> {
         Ok(Some(Box::new(self.pat_lit_expr()?)))
     }
 
+    fn check_literal_suffix(&self, text: &str) -> R<()> {
+        // (most number literals are one digit or digits only: no suffix to look at)
+        let tb = text.as_bytes();
+        let suffixed = tb.len() > 1 && tb[0].is_ascii_digit() && tb.iter().any(|c| c.is_ascii_alphabetic());
+        if let Some(sfx) = if suffixed { bad_num_suffix(text) } else { None } {
+            let base = match text.get(..2) {
+                Some("0b") => 2,
+                Some("0o") => 8,
+                _ => 0,
+            };
+            // (`0b121`: a digit the base does not have; `0XFF`: an uppercase base prefix before digits of it)
+            let upper = text.get(..2).and_then(|p| match p {
+                "0X" => Some(16),
+                "0O" => Some(8),
+                "0B" => Some(2),
+                _ => None,
+            });
+            if base > 0 && sfx.starts_with(|c: char| c.is_ascii_digit()) {
+                return Err(self.err(&format!("invalid digit for a base {base} literal")));
+            }
+            if !self.fragment {
+                if upper.is_some_and(|r| !text[2..].is_empty() && text[2..].chars().all(|c| c == '_' || c.to_digit(r).is_some())) {
+                    return Err(self.err("invalid base prefix for number literal"));
+                }
+                return Err(self.err(&format!("invalid suffix `{sfx}` for number literal")));
+            }
+        }
+        Ok(())
+    }
+
     fn pat_lit_expr(&mut self) -> R<Expr> {
         let p0 = self.pos();
         if self.is_punct("<") && (self.fragment || !self.punct_at(0, "<<")) {
@@ -2892,11 +2946,13 @@ impl Parser<'_> {
         if self.eat_punct("-") {
             let lp = self.pos();
             let t = self.tok(0).ok_or_else(|| self.err("expected a literal"))?.text.clone();
+            self.check_literal_suffix(&t)?;
             self.i += 1;
             return Ok(Expr::Unary("-".to_string(), Box::new(Expr::Lit(t, lp)), Span { start: p0, at: p0 }));
         }
         if self.tok(0).is_some_and(|t| t.kind == TokKind::Lit) {
             let t = self.toks[self.i].text.clone();
+            self.check_literal_suffix(&t)?;
             self.i += 1;
             return Ok(Expr::Lit(t, p0));
         }
@@ -2920,6 +2976,7 @@ impl Parser<'_> {
                 Pat::Lit(e) => e,
                 Pat::Path(pa) => Box::new(Expr::Path(None, pa)),
                 Pat::Ident(false, false, n, None) => Box::new(Expr::Path(None, Path { call_origin: None, global: false, segs: vec![Seg { name: n, args: Vec::new(), fn_args: None, text: String::new() }], pos: Default::default() })),
+                Pat::Ref(..) => return Err(self.err_plain("the range pattern here has ambiguous interpretation; add parentheses to clarify the precedence")),
                 _ => return Err(self.err("bad range pattern")),
             };
             self.i += 3;
@@ -3135,7 +3192,7 @@ impl Parser<'_> {
         if let Some(token) = self.tok(0).filter(|token| token.kind == TokKind::Lifetime) {
             return Err(self.err_plain(&format!("unexpected lifetime `{}` in pattern", token.text)));
         }
-        let inner = if self.fragment && self.punct_at(1, "...") { self.pat_one()? } else { self.pat_atom()? };
+        let inner = if self.punct_at(1, "...") { self.pat_one()? } else { self.pat_atom()? };
         Ok(Pat::Ref(m, Box::new(inner)))
     }
 
@@ -3288,6 +3345,9 @@ impl Parser<'_> {
                 break;
             }
             let at = self.pos();
+            if op == "<" && self.toks[self.i].joint && self.punct_at(1, "-") {
+                return Err(self.err_plain("unexpected token: `<-`"));
+            }
             self.i += op.len();
             let r = self.bin_expr(p, ss)?;
             l = Expr::Binary(op.to_string(), Box::new(l), Box::new(r), Span { start, at });
@@ -3301,12 +3361,15 @@ impl Parser<'_> {
     fn bin_continue(&mut self, mut l: Expr, start: Pos) -> R<Expr> {
         while self.is_ident("as") {
             self.i += 1;
-            let t = self.ty_no_bounds()?;
+            let t = self.cast_type()?;
             l = Expr::Cast(Box::new(l), Box::new(t));
         }
         loop {
             let Some((op, p)) = self.bin_op() else { break };
             let at = self.pos();
+            if op == "<" && self.toks[self.i].joint && self.punct_at(1, "-") {
+                return Err(self.err_plain("unexpected token: `<-`"));
+            }
             self.i += op.len();
             let r = self.bin_expr(p, true)?;
             l = Expr::Binary(op.to_string(), Box::new(l), Box::new(r), Span { start, at });
@@ -3318,10 +3381,23 @@ impl Parser<'_> {
         let mut e = self.unary_expr(ss)?;
         while self.is_ident("as") {
             self.i += 1;
-            let t = self.ty_no_bounds()?;
+            let t = self.cast_type()?;
             e = Expr::Cast(Box::new(e), Box::new(t));
         }
         Ok(e)
+    }
+
+    fn cast_type(&mut self) -> R<Ty> {
+        let start = self.i;
+        self.ty_no_bounds().map_err(|err| {
+            if err.contains("expected `,` or `>`") && self.i > start + 1
+                && self.toks[start].kind == TokKind::Ident && self.toks[start + 1].text == "<"
+            {
+                self.i = start + 1;
+                return self.err_plain("`<` is interpreted as a start of generic arguments, not a comparison");
+            }
+            err
+        })
     }
 
     fn unary_expr(&mut self, ss: bool) -> R<Expr> {
@@ -3680,6 +3756,20 @@ impl Parser<'_> {
     }
 
     /// An expression that must be a constant (E0572 for a `return` in it)
+    fn array_length(&mut self) -> R<Expr> {
+        let start = self.i;
+        let mut expr = self.const_expr()?;
+        if matches!(&expr, Expr::Block(None, _, _) | Expr::Const(_))
+            && crate::ast_types::const_expr_text(&expr).is_none()
+            && let Expr::Block(_, _, block) | Expr::Const(block) = &mut expr
+        {
+            let text = self.tokens_text(start, self.i);
+            let length = (block.spos.entries().to_vec(), block.spos.edition(), text);
+            block.spos = Spos(Some(Box::new(BlockSource::ArrayLength(Box::new(length)))));
+        }
+        Ok(expr)
+    }
+
     fn const_expr(&mut self) -> R<Expr> {
         let o = std::mem::replace(&mut self.in_const, true);
         let e = self.expr(true);
@@ -3696,7 +3786,7 @@ impl Parser<'_> {
         } else {
             self.expect_punct("|")?;
             while !self.is_punct("|") {
-                if self.fragment && self.is_punct("#") {
+                if self.is_punct("#") {
                     self.attrs()?;
                 }
                 let p = self.pat_no_or()?;
@@ -3746,32 +3836,7 @@ impl Parser<'_> {
         match t.kind {
             TokKind::Lit => {
                 let lp = self.pos();
-                // (most number literals are one digit or digits only: no suffix to look at)
-                let tb = t.text.as_bytes();
-                let suffixed = tb.len() > 1 && tb[0].is_ascii_digit() && tb.iter().any(|c| c.is_ascii_alphabetic());
-                if let Some(sfx) = if suffixed { bad_num_suffix(&t.text) } else { None } {
-                    let base = match t.text.get(..2) {
-                        Some("0b") => 2,
-                        Some("0o") => 8,
-                        _ => 0,
-                    };
-                    // (`0b121`: a digit the base does not have; `0XFF`: an uppercase base prefix before digits of it)
-                    let upper = t.text.get(..2).and_then(|p| match p {
-                        "0X" => Some(16),
-                        "0O" => Some(8),
-                        "0B" => Some(2),
-                        _ => None,
-                    });
-                    if base > 0 && sfx.starts_with(|c: char| c.is_ascii_digit()) {
-                        return Err(self.err(&format!("invalid digit for a base {base} literal")));
-                    }
-                    if !self.fragment {
-                        if upper.is_some_and(|r| !t.text[2..].is_empty() && t.text[2..].chars().all(|c| c == '_' || c.to_digit(r).is_some())) {
-                            return Err(self.err("invalid base prefix for number literal"));
-                        }
-                        return Err(self.err(&format!("invalid suffix `{sfx}` for number literal")));
-                    }
-                }
+                self.check_literal_suffix(&t.text)?;
                 self.i += 1;
                 return Ok(Expr::Lit(t.text, lp));
             }
@@ -3788,6 +3853,7 @@ impl Parser<'_> {
                 if self.eat_ident("while") {
                     let c = self.cond()?;
                     let b = self.block()?;
+                    self.check_while_breaks(&b)?;
                     self.loop_else("while")?;
                     return Ok(while_expr(l, c, b));
                 }
@@ -3837,7 +3903,7 @@ impl Parser<'_> {
                     }
                     let first = self.expr(true)?;
                     if self.eat_punct(";") {
-                        let n = self.const_expr()?;
+                        let n = self.array_length()?;
                         self.expect_close("]")?;
                         return Ok(Expr::Repeat(Box::new(first), Box::new(n)));
                     }
@@ -3942,7 +4008,7 @@ impl Parser<'_> {
                 self.i += 1;
                 let e = self.expr(false)?;
                 self.expect_open("{")?;
-                self.fragment_inner_attrs()?;
+                while self.is_punct("#") && self.peek_is(1, "!") { self.attr()?; }
                 let mut arms = Vec::new();
                 while !self.is_close() {
                     self.attrs()?;
@@ -3951,6 +4017,15 @@ impl Parser<'_> {
                     let pat = self.pat()?;
                     let guard = if self.eat_ident("if") { Some(self.expr(true)?) } else { None };
                     if let Err(error) = self.expect_punct("=>") {
+                        // In a guard a path followed by a brace can start a
+                        // struct literal. Report an invalid first field there.
+                        if guard.is_some() && self.is_open("{")
+                            && self.tok(1).is_some_and(|t| t.kind == TokKind::Ident && reserved_kw(&t.text, true))
+                            && matches!(guard.as_ref(), Some(Expr::Path(..) | Expr::Binary(..)))
+                        {
+                            self.i += 1;
+                            self.decl_ident()?;
+                        }
                         if self.peek_is(0, "}") || guard.is_some() && self.is_punct(",") {
                             let t = &self.toks[start];
                             return Err(format!("{}:{}: `match` arm with no body", t.line, t.col + 1));
@@ -3977,12 +4052,17 @@ impl Parser<'_> {
                 self.i += 1;
                 let c = self.cond()?;
                 let b = self.block()?;
+                self.check_while_breaks(&b)?;
                 self.loop_else("while")?;
                 return Ok(while_expr(None, c, b));
             }
             "loop" => {
+                let at = self.pos();
                 self.i += 1;
-                let b = self.block()?;
+                let mut b = self.block()?;
+                if b.stmts.is_empty() {
+                    b.spos = Spos::with_edition(vec![(0, at)], b.spos.edition());
+                }
                 self.loop_else("loop")?;
                 return Ok(Expr::Loop(None, b));
             }
@@ -4009,6 +4089,12 @@ impl Parser<'_> {
                 }
                 let kw = self.pos();
                 self.i += 1;
+                if let Some(tok) = self.tok(0)
+                    && tok.kind == TokKind::Ident
+                    && matches!(tok.text.as_str(), "enum" | "fn" | "impl" | "mod" | "pub" | "static" | "struct" | "trait" | "type" | "use" | "where")
+                {
+                    return Err(self.err_plain(&format!("expected one of `;`, `}}`, or an operator, found keyword `{}`", tok.text)));
+                }
                 let v = if self.expr_follows() { Some(Box::new(self.expr(ss)?)) } else { None };
                 return Ok(Expr::Return(v, kw));
             }
@@ -4055,6 +4141,8 @@ impl Parser<'_> {
             None => false,
             Some(t) => match t.kind {
                 TokKind::Close => false,
+                // A bare return or break may itself be the operand of a cast.
+                TokKind::Ident if t.text == "as" => false,
                 TokKind::Punct => !matches!(t.text.as_str(), ";" | "," | "=" ) || t.text == "-" || t.text == "!" || t.text == "*" || t.text == "&" || t.text == "|",
                 _ => true,
             },
@@ -4074,6 +4162,19 @@ impl Parser<'_> {
         let b = self.block()?;
         self.loop_else("for")?;
         Ok(Expr::For(l, Box::new(p), Box::new(e), b))
+    }
+
+    // Constant blocks (for example array lengths) may be evaluated
+    // without lowering the body. A nested loop has its own break target.
+    fn check_while_breaks(&self, body: &Block) -> R<()> {
+        if !self.fragment {
+            for stmt in &body.stmts {
+                if let Stmt::Expr(Expr::Break(None, Some(_), pos), _) = stmt {
+                    return Err(format!("{}:{}: `break` with value from a `while` loop (E0571)", pos.line, pos.col + 1));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `for x in y {} else {}`: rustc's parser error at the `else`
@@ -4128,7 +4229,7 @@ impl Parser<'_> {
                         self.i += 1;
                         s
                     }
-                    _ => self.ident()?,
+                    _ => self.decl_ident()?,
                 };
                 if self.eat_punct(":") {
                     fs.push((field_name(n), self.expr(true)?));
@@ -4277,7 +4378,7 @@ impl Parser<'_> {
         match t.text.as_str() {
             "fn" | "struct" | "enum" | "trait" | "impl" | "mod" | "use" | "static" | "type" | "extern" => true,
             "union" => self.tok(k + 1).is_some_and(|name| {
-                name.kind == TokKind::Ident && (!self.fragment || !reserved_kw(&name.text, true) && !unused_kw(&name.text))
+                name.kind == TokKind::Ident && name.text != "as" && (!self.fragment || !reserved_kw(&name.text, true) && !unused_kw(&name.text))
             }),
             "const" => self.tok(k + 1).is_some_and(|x| x.kind == TokKind::Ident && x.text != "move") || self.peek_is(k + 1, "_"),
             "unsafe" => self.peek_ident(k + 1, "fn") || self.peek_ident(k + 1, "impl") || self.peek_ident(k + 1, "trait") || self.peek_ident(k + 1, "extern"),
@@ -4325,6 +4426,9 @@ impl Parser<'_> {
             }
             // (a `const` / `static` in a body (often from a macro): an immutable binding of its value)
             match it.kind {
+                ItemKind::Fn(_, None) if !macro_capture && !self.fragment => {
+                    return Err(format!("{}:{}: free function without a body", it.line, it.col + 1));
+                }
                 ItemKind::Const(n, t, Some(e)) => {
                     let p = if n == "_" { Pat::Wild } else { Pat::Ident(false, false, n, None) };
                     return Ok(Stmt::Let(p, t, Some(e), None, spos));
@@ -4340,12 +4444,29 @@ impl Parser<'_> {
             let pattern_start = self.i;
             let p = self.pat()?;
             self.check_top_alt(&p, pattern_start, "`let` bindings require top-level or-patterns in parentheses")?;
-            let t = if self.eat_punct(":") { Some(self.ty()?) } else { None };
+            let t = if self.eat_punct(":") {
+                let start = self.i;
+                let ty = self.ty()?;
+                if !self.fragment && self.deferred.is_none() {
+                    self.defer_opaque_type(start, opaque_bound_pos(&ty), "`impl Trait` is not allowed in the type of variable bindings");
+                }
+                Some(ty)
+            } else { None };
             let init = if !(macro_capture && self.punct_at(0, "=>")) && self.eat_punct("=") {
                 Some(self.expr(true)?)
             } else {
                 None
             };
+            if self.is_ident("else") && let Some(Expr::Binary(op, _, _, span)) = &init
+                && matches!(op.as_str(), "&&" | "||")
+            {
+                return Err(format!("{}:{}: a `{op}` expression cannot be directly assigned in `let...else`", span.at.line, span.at.col + 1));
+            }
+            if self.is_ident("else") && init.is_some() && !matches!(init, Some(Expr::Macro(..)))
+                && let Some(last) = self.toks.get(self.i.wrapping_sub(1)).filter(|t| t.text == "}")
+            {
+                return Err(format!("{}:{}: right curly brace `}}` before `else` in a `let...else` statement not allowed", last.line, last.col + 1));
+            }
             let els = if self.eat_ident("else") { Some(self.block()?) } else { None };
             if !macro_capture {
                 self.expect_punct(";")?;
@@ -4385,6 +4506,24 @@ impl Parser<'_> {
         let mac_brace = matches!(&e, Expr::Macro(_, g, _) if g.starts_with('{'));
         if blocky || mac_brace || self.is_close() {
             return Ok(Stmt::Expr(e, false));
+        }
+        // A comma after the first expression directly inside a
+        // block suggests an array. Keep errors inside let statements
+        // and other nested syntax at the unexpected token.
+        if self.is_punct(",") && !self.fragment && attr_start > 0 && self.toks[attr_start - 1].text == "{" {
+            let start = &self.toks[attr_start - 1];
+            return Err(format!("{}:{}: this is a block expression, not an array", start.line, start.col + 1));
+        }
+        // At a missing semicolon, a leading `{ name: value, ... }` is a
+        // literal missing its path. Keep malformed statements like `x: T = v;`
+        // or `std:io::stdin();` at the colon instead.
+        if self.is_punct(":") && !self.is_punct("::") && self.i >= 2 && self.toks[self.i - 2].text == "{"
+            && self.toks[self.i - 1].kind == TokKind::Ident && !self.fragment
+            && self.toks[self.i + 1..].iter().find(|t| matches!(t.text.as_str(), "=" | ";" | "," | "}"))
+                .is_some_and(|t| matches!(t.text.as_str(), "," | "}"))
+        {
+            let start = &self.toks[self.i - 2];
+            return Err(format!("{}:{}: struct literal body without path", start.line, start.col + 1));
         }
         // (where expect_punct puts a missing `;`: right after the expression when the next token is on a later line)
         self.expect_punct(";")?;
@@ -4628,7 +4767,7 @@ impl Parser<'_> {
                 }
                 // (`dyn A + 'static: B`: a trait object type takes its bounds)
                 let st = self.i;
-                let t = if self.is_ident("dyn") { self.ty()? } else { self.ty_no_bounds()? };
+                let t = if self.is_ident("dyn") || self.is_ident("for") { self.ty()? } else { self.ty_no_bounds()? };
                 if !self.fragment && let Ty::Path(None, p) = &t {
                     constraint_check(&self.toks, p, st)?;
                 }
@@ -4745,6 +4884,7 @@ impl Parser<'_> {
     }
 
     fn fn_sig(&mut self, quals: Vec<String>, trait_member: bool) -> R<(FnSig, Option<(Pos, bool)>)> {
+        let name_at = self.i;
         let name = self.decl_ident()?;
         let mut g = self.generics()?;
         if !self.gdefaults.is_empty() {
@@ -4811,6 +4951,11 @@ impl Parser<'_> {
             // (C variadics `extern "C" { fn printf(f: *const u8, ...); }`: the arguments past the named ones are passed
             // as they are, FnSig::quals' VARIADIC)
             if self.punct_at(0, "...") {
+                // A macro may discard an item fragment, so enforce the
+                // pattern requirement only on its actual expansion.
+                if !self.in_extern && !self.fragment {
+                    return Err(self.err_plain("missing pattern for `...` argument"));
+                }
                 self.i += 3;
                 variadic = true;
                 if self.fragment && self.eat_punct(",") {
@@ -4865,7 +5010,15 @@ impl Parser<'_> {
             }
             self.expect_punct(":")?;
             let t = if self.punct_at(0, "...") {
+                variadic = true;
+                if !self.fragment && !self.in_extern && !quals.iter().any(|q| q.starts_with("extern ") && q != "extern \"Rust\"") {
+                    return Err(self.err_plain("C-variadic functions with the Rust calling convention are not supported (E0045)"));
+                }
                 self.i += 3;
+                if self.in_extern {
+                    self.eat_punct(",");
+                    break;
+                }
                 Ty::Infer
             } else {
                 let ty_at = self.i;
@@ -4883,6 +5036,11 @@ impl Parser<'_> {
             if !self.eat_punct(",") {
                 break;
             }
+        }
+        if params.len() + usize::from(recv.is_some()) > u16::MAX as usize {
+            let token = &self.toks[name_at];
+            let at = self.shift(token.line, token.col);
+            return Err(format!("{}:{}: function can not have more than 65535 arguments", at.line, at.col + 1));
         }
         self.in_params = in_params;
         self.expect_close(")")?;
@@ -5079,6 +5237,11 @@ impl Parser<'_> {
                     }
                     return Ok(ItemKind::Fn(sig, None));
                 }
+                if self.in_extern && self.peek_is(0, "}") {
+                    let prev = &self.toks[self.i - 1];
+                    let end = self.shift(prev.line, prev.col + prev.text.chars().count() as u32);
+                    return Err(format!("{}:{}: expected `;` after foreign function declaration", end.line, end.col + 1));
+                }
                 // (E0415: a name bound by two parameters of a fn with a body; a declaration (a trait's, an extern
                 // one) may repeat one)
                 if !self.fragment && sig.params.len() > 1 && !sig.params.iter().all(|(p, _)| matches!(p, Pat::Wild)) {
@@ -5131,6 +5294,17 @@ impl Parser<'_> {
                 } else {
                     b
                 };
+                // The argument list borrows the current call frame and
+                // cannot be returned with a caller-provided lifetime.
+                if !self.fragment && sig.quals.iter().any(|q| q == VARIADIC)
+                    && let Some((Pat::Ident(_, _, param, _), Ty::Infer)) = sig.params.last()
+                    && let Some(Ty::Path(None, ret)) = &sig.ret
+                    && ret.segs.last().is_some_and(|s| s.name == "VaList")
+                    && let Some(Stmt::Expr(Expr::Path(None, p), false)) = b.stmts.last()
+                    && matches!(p.segs.as_slice(), [s] if s.name == *param)
+                {
+                    return Err(format!("{}:{}: lifetime may not live long enough to return the variadic arguments", p.pos.line, p.pos.col + 1));
+                }
                 // (a `const fn`'s body text: constants may call it)
                 if sig.quals.iter().any(|q| q == "const") {
                     self.init_text = self.tokens_text(st, self.i);
@@ -5146,7 +5320,15 @@ impl Parser<'_> {
                     self.misplaced_default(&g, true);
                 }
                 let w0 = self.i;
-                self.where_clause(&mut g)?;
+                if let Err(e) = self.where_clause(&mut g) {
+                    // A tuple followed by a semicolon is the struct body,
+                    // not a predicate whose colon was omitted.
+                    if self.is_punct(";") && self.i > w0 && self.toks[self.i - 1].text == ")" {
+                        self.i = w0;
+                        return Err(self.err_plain("where clauses are not allowed before tuple struct bodies"));
+                    }
+                    return Err(e);
+                }
                 self.self_wf_overflow(w0, &n);
                 let f = self.fields()?;
                 let w1 = self.i;
@@ -5254,7 +5436,8 @@ impl Parser<'_> {
                 if self.is_punct("<") && self.punct_at(1, ">") {
                     self.i += 2;
                 }
-                let neg = self.eat_punct("!");
+                // `impl ! {}` implements methods on the never type.
+                let neg = !self.peek_is(1, "{") && !self.peek_ident(1, "where") && self.eat_punct("!");
                 // (`impl dyn Tr + 'a { .. }` / `impl X for dyn Tr + Send`: the self type takes bounds)
                 let first = if self.is_ident("dyn") { self.ty()? } else { self.ty_no_bounds()? };
                 let (tr, self_ty) = if self.eat_ident("for") {
@@ -5275,6 +5458,9 @@ impl Parser<'_> {
                     };
                     (Some((neg, p)), ty)
                 } else {
+                    if !self.is_ident("where") && self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) {
+                        return Err(self.err_plain("missing `for` in a trait impl"));
+                    }
                     (None, first)
                 };
                 self.where_clause_inner(&mut g)?;
@@ -6351,3 +6537,14 @@ fn future_output_bound(bs: &[Bound]) -> Option<Ty> {
 
 #[path = "parse_penc.rs"]
 mod penc_impl;
+
+/// A direct call on entry that forwards every argument unchanged. No branch,
+/// local binding or argument evaluation can avoid this recursive call.
+pub fn forwards_to_self(body: &Block, name: &str, params: &[String]) -> bool {
+    let Some(Stmt::Expr(Expr::Call(f, args), _)) = body.stmts.first() else { return false };
+    matches!(&**f, Expr::Path(None, p) if !p.global && matches!(p.segs.as_slice(), [seg] if seg.name == name && seg.args.is_empty()))
+        && args.len() == params.len()
+        && args.iter().zip(params).all(|(arg, param)| {
+            matches!(arg, Expr::Path(None, path) if !path.global && matches!(path.segs.as_slice(), [seg] if seg.name == *param))
+        })
+}

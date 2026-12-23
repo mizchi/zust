@@ -21,6 +21,35 @@
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
 <link rel="stylesheet" href="../style.css">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.9.0/d3.min.js"></script>
+<style>
+@media (min-width: 580px) {
+  #kpi-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+/* the std API section */
+.std-scroll { max-height: 420px; overflow-y: auto; }
+.std-scroll.std-list { max-height: 640px; }
+.std-scroll .table th { position: sticky; top: 0; background: var(--bg); }
+.std-filters { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: end; margin: 12px 0 8px; }
+.std-filters label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); }
+.std-filters label.chk { flex-direction: row; align-items: center; gap: 6px; padding-bottom: 6px; }
+.std-filters input[type=search], .std-filters select, .std-more { font: 13px var(--sans); color: var(--fg); background: var(--panel);
+  border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
+.std-filters input[type=search] { min-width: 15em; }
+.std-filters :focus-visible, .std-more:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.std-more { margin-top: 10px; cursor: pointer; }
+.table td.code { font-family: var(--mono); font-size: 12px; white-space: normal; overflow-wrap: anywhere; min-width: 16em; max-width: 34em; text-align: left; }
+.table td.err { white-space: normal; overflow-wrap: anywhere; min-width: 16em; max-width: 30em; text-align: left; color: var(--muted); }
+.table td.err b { display: block; color: var(--fg); font-weight: 500; }
+.table td.probe { text-align: left; white-space: normal; }
+.table td.probe summary { cursor: pointer; color: var(--muted); }
+.table td.probe pre { margin: 4px 0 0; font: 11.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-width: 40em; }
+.table td.barcell { width: 28%; min-width: 70px; }
+.table td.name { white-space: normal; overflow-wrap: anywhere; min-width: 9em; }
+@media (max-width: 560px) { .table .barcol { display: none; } }
+.hbar { height: 8px; border-radius: 4px; background: var(--grid); overflow: hidden; }
+.hbar i { display: block; height: 100%; background: var(--s1); }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
 </head>
 <body>
 <header class="bar">
@@ -48,6 +77,7 @@
       <a href="#commits">Commits</a>
       <a href="#ui">tests/ui pass rate</a>
       <a href="#progress">Open PRs and 90%</a>
+      <a href="#std">std API coverage</a>
       <a href="#kpi">Speed KPIs</a>
       <a href="#code">Code size</a>
       <a href="#daily">By day</a>
@@ -115,11 +145,61 @@
     </details>
   </section>
 
+  <section class="sec" id="std">
+    <h2>std API coverage against rustc 1.100.1</h2>
+    <p class="note">Every public item of std that is stable in rustc 1.100.1 (types, traits, functions, constants,
+      methods, associated constants, enum variants and trait impls) gets a small probe that uses it. A probe that rustc
+      1.100.1 accepts is given to <code>zustc check</code>, alone in its file; an item is missing when its probe fails.
+      Deprecated items are not counted. zustc <span id="std-asof">—</span>.</p>
+    <p class="lede" id="std-lede">Loading the data…</p>
+    <div class="tiles" id="std-tiles"></div>
+    <div class="pair">
+      <figure><figcaption>Passing, by the version an item became stable (without trait impls)</figcaption>
+        <div class="chart short" id="c-std-ver"></div></figure>
+      <figure><figcaption>By kind of item</figcaption>
+        <div class="tablewrap"><table class="table" id="t-std-kind">
+          <thead><tr><th class="l">Kind</th><th>Items</th><th>Missing</th><th>Passing</th><th class="l barcol"><span class="sr">Passing, as a bar</span></th></tr></thead>
+          <tbody></tbody>
+        </table></div></figure>
+    </div>
+    <div class="pair">
+      <figure><figcaption>By module, most missing first (without trait impls; primitive is the built-in types: integers, floats, str, slices, pointers)</figcaption>
+        <div class="tablewrap std-scroll"><table class="table" id="t-std-mod">
+          <thead><tr><th class="l">Module</th><th>Items</th><th>Missing</th><th>Passing</th></tr></thead>
+          <tbody></tbody>
+        </table></div></figure>
+      <figure><figcaption>Types and traits with the most missing items (methods, associated constants, variants, trait methods)</figcaption>
+        <div class="tablewrap std-scroll"><table class="table" id="t-std-owner">
+          <thead><tr><th class="l">Type or trait</th><th>Items</th><th>Missing</th><th>Passing</th></tr></thead>
+          <tbody></tbody>
+        </table></div></figure>
+    </div>
+    <details class="fold" id="std-all">
+      <summary>Every item, with zustc's error and the probe</summary>
+      <div class="std-filters" role="group" aria-label="Filter the items">
+        <label>Name<input type="search" id="std-q" placeholder="e.g. trim_ascii, Vec::, NonZero"></label>
+        <label>Status<select id="std-status"><option value="missing">missing</option><option value="passing">passing</option><option value="">all</option></select></label>
+        <label>Kind<select id="std-kind"><option value="noimpl">all but trait impls</option><option value="">all</option></select></label>
+        <label>Module<select id="std-mod"><option value="">all</option></select></label>
+        <label>Stable since<select id="std-ver"><option value="">all</option></select></label>
+        <label>Reason<select id="std-reason"><option value="">all</option></select></label>
+        <label class="chk"><input type="checkbox" id="std-dep">deprecated too</label>
+      </div>
+      <p class="note" id="std-count">—</p>
+      <div class="tablewrap std-scroll std-list"><table class="table" id="t-std-all">
+        <thead><tr><th class="l">Item</th><th class="l">Kind</th><th class="l">Module</th><th>Since</th><th class="l">Status</th><th class="l">zustc says</th><th class="l">Probe</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+      <button type="button" class="std-more" id="std-more" hidden>Show 200 more</button>
+    </details>
+  </section>
+
   <section class="sec" id="kpi">
     <h2>Speed KPIs against the first measurement</h2>
     <p class="note">bench/kpi_log.tsv, one row per change, in instructions executed (lower is faster). The no-op build is
       left out: a stat-stamp short-circuit took it from <span id="noop-a">—</span>M to <span id="noop-b">—</span>M
-      instructions. Rows whose commit was rebased away are placed between their neighbours.</p>
+      instructions. Checks take the best of three runs and can reuse cached body summaries. The edit workloads change a
+      decimal initializer in gen5000 and a plain print literal in each crate app. Rows whose commit was rebased away are placed between their neighbours.</p>
     <div class="chart tall" id="c-kpi"></div>
     <div class="tiles small" id="kpi-tiles"></div>
   </section>
@@ -153,6 +233,14 @@
       <li>Open pull requests: the Pages workflow lists them with the GitHub API when it builds the site; a PR's gain is
         its head's bench/rust_ui_ratchet.txt less the one at its merge base with its base branch, by kind (0 for a kind
         it has fewer of). The applicable tests are the last CI run's passing tests over its rate.</li>
+      <li>std API coverage: <code>site/dashboard/stdapi.json</code>, from <code>scripts/stdapi</code> (run by hand; its README
+        says how). The list of items is rust-docs-json of core, alloc and std; probes replace type parameters with
+        concrete types, since zustc does not check the body of a generic fn nobody calls. The trait impl figure is an
+        upper bound: zustc does not check some of a bound's trait arguments, so <code>String: From&lt;u128&gt;</code> passes.
+        Only the front end is tested, not code generation. Not covered: macros, OS modules other than unix,
+        <code>arch</code>, <code>simd</code>, <code>f16</code> / <code>f128</code>, and items no probe rustc accepts could be
+        written for. A few items fail only when their type is named: zust's <code>Peekable</code> has one more type
+        parameter, but <code>.peekable()</code> works.</li>
       <li>Code size is counted on one first-parent commit every 3 hours. The peak on 11-16 is when the old and the new
         driver both existed.</li>
     </ul>
@@ -257,7 +345,13 @@
       tile('Implementation / tests', `${si(S.l1.impl_lines)} / ${si(S.l1.test_lines)}`,
         `lines; ×${(S.l1.impl_lines / S.l0.impl_lines).toFixed(1)} / ×${(S.l1.test_lines / S.l0.test_lines).toFixed(1)} since the start`),
     );
-    document.getElementById('kpi-tiles').replaceChildren(...KPIS.slice(2).map(([k, n]) => { const v = S.drift(k); return tile(n, pct(v), 'against the first measurement', good(v)); }));
+    document.getElementById('kpi-tiles').replaceChildren(...KPIS.map(([k, n]) => {
+      const [first, latest] = S.kpiFL(k);
+      const unit = k.endsWith('_G') ? 'G' : 'M';
+      const count = (x) => x.toFixed(unit === 'G' ? 3 : 1) + unit;
+      const v = S.drift(k);
+      return tile(n, pct(v), count(first) + ' → ' + count(latest) + ' instructions', good(v));
+    }));
   }
 
   // ---- commits: two linked charts ----
@@ -516,6 +610,156 @@
     .catch((e) => { document.getElementById('lede').textContent = `The data did not load (${e.message}). Run scripts/retro/extract.py --out site/dashboard/data.`; });
   let rt; window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(render, 150); });
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render);
+})();
+</script>
+<script>
+// The std API section: site/dashboard/stdapi.json, written by scripts/stdapi/site_data.py.
+(() => {
+  const KINDS = ['type', 'trait', 'function', 'constant', 'method', 'associated const', 'trait method', 'variant', 'trait impl'];
+  const VERSIONS = [['1.0', 'in 1.0'], ['1.1-1.59', '1.1 to 1.59'], ['1.60-1.79', '1.60 to 1.79'], ['1.80-1.100', '1.80 to 1.100']];
+  const fmt = d3.format(','), f1 = (v) => (v == null ? '—' : v.toFixed(1));
+  const css = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+  const tip = document.getElementById('tip');
+  const el = (tag, attrs = {}, text) => { const e = document.createElement(tag); Object.assign(e, attrs); if (text != null) e.textContent = text; return e; };
+  const tile = (label, big, sub) => {
+    const d = el('div', {className: 'tile'});
+    d.append(el('span', {className: 'tl'}, label), el('span', {className: 'big'}, big), el('span', {className: 'sub'}, sub));
+    return d;
+  };
+  function showTip(ev, lines) {
+    tip.replaceChildren(...lines.map(([t, cls]) => el('div', {className: cls || ''}, t)));
+    tip.hidden = false;
+    const r = tip.getBoundingClientRect(), W = document.documentElement.clientWidth;
+    let x = ev.pageX + 14; if (x + r.width > window.scrollX + W - 8) x = ev.pageX - r.width - 14;
+    tip.style.left = Math.max(window.scrollX + 8, x) + 'px'; tip.style.top = (ev.pageY + 12) + 'px';
+  }
+  const hideTip = () => { tip.hidden = true; };
+  const ver = (s) => s.split('.').map(Number);
+  const bucket = (since) => {
+    const [a, b = 0, c = 0] = ver(since);
+    if (a === 1 && b === 0) return '1.0';
+    return b < 60 ? '1.1-1.59' : b < 80 ? '1.60-1.79' : '1.80-1.100';
+  };
+  // (items, missing and the passing share of a list of rows)
+  const count = (rows) => {
+    const missing = rows.filter((r) => !r.ok).length;
+    return {total: rows.length, missing, rate: rows.length ? (100 * (rows.length - missing)) / rows.length : null};
+  };
+  const groupBy = (rows, key) => d3.groups(rows, (r) => r[key]).map(([k, rs]) => ({key: k, ...count(rs)}));
+  const numRow = (name, c, cls) => {
+    const tr = el('tr');
+    tr.append(el('td', {className: 'l ' + (cls || '')}, name), el('td', {}, fmt(c.total)), el('td', {}, fmt(c.missing)), el('td', {}, f1(c.rate) + '%'));
+    return tr;
+  };
+
+  let R = null, M = null, limit = 100;
+
+  function renderSummary() {
+    const live = R.filter((r) => !r.deprecated);
+    const api = live.filter((r) => r.kind !== 'trait impl'), impls = live.filter((r) => r.kind === 'trait impl');
+    const a = count(api), t = count(impls);
+    const byVer = new Map(groupBy(api, 'version').map((g) => [g.key, g]));
+    const old = byVer.get('1.0'), recent = byVer.get('1.80-1.100');
+    document.getElementById('std-lede').textContent =
+      `zustc passes ${f1(a.rate)}% of the ${fmt(a.total)} std items stable in rustc 1.100.1, trait impls aside: ` +
+      `${f1(old?.rate)}% of those stable since 1.0, and ${f1(recent?.rate)}% of those stabilized in 1.80 to 1.100.`;
+    document.getElementById('std-asof').textContent =
+      `${M.zust_commit}${M.zust_dirty ? ' (with local changes)' : ''}, measured ${M.generated_at.slice(0, 10)}`;
+    document.getElementById('std-tiles').replaceChildren(
+      tile('Items, without trait impls', `${f1(a.rate)}%`, `${fmt(a.missing)} of ${fmt(a.total)} missing`),
+      tile('Stable since 1.0', `${f1(old?.rate)}%`, `${fmt(old?.missing ?? 0)} of ${fmt(old?.total ?? 0)} missing`),
+      tile('Stabilized in 1.80 to 1.100', `${f1(recent?.rate)}%`, `${fmt(recent?.missing ?? 0)} of ${fmt(recent?.total ?? 0)} missing`),
+      tile('Trait impls (an upper bound)', `${f1(t.rate)}%`, `${fmt(t.missing)} of ${fmt(t.total)} missing; zustc does not check some trait arguments of a bound`),
+    );
+
+    // by kind, with a bar
+    const byKind = new Map(groupBy(live, 'kind').map((g) => [g.key, g]));
+    document.querySelector('#t-std-kind tbody').replaceChildren(...KINDS.filter((k) => byKind.has(k)).map((k) => {
+      const c = byKind.get(k), tr = numRow(k, c);
+      const td = el('td', {className: 'barcell barcol'}), bar = el('div', {className: 'hbar'}), fill = el('i');
+      fill.style.width = `${c.rate}%`; bar.append(fill); td.append(bar); tr.append(td);
+      return tr;
+    }));
+    const most = (gs) => gs.filter((g) => g.missing > 0).sort((x, y) => y.missing - x.missing || y.total - x.total);
+    document.querySelector('#t-std-mod tbody').replaceChildren(...most(groupBy(api, 'module')).map((g) => numRow(g.key, g, 'mono name')));
+    const members = live.filter((r) => ['method', 'associated const', 'variant', 'trait method'].includes(r.kind));
+    document.querySelector('#t-std-owner tbody').replaceChildren(...most(groupBy(members, 'owner')).slice(0, 60).map((g) => numRow(g.key, g, 'mono name')));
+
+    // by version: one bar each, its rate printed at its end
+    const node = document.getElementById('c-std-ver');
+    node.replaceChildren();
+    const rows = VERSIONS.map(([k, label]) => ({label, ...(byVer.get(k) || {total: 0, missing: 0, rate: 0})}));
+    const W = node.clientWidth, rowH = 40, h = rows.length * rowH;
+    const svg = d3.select(node).append('svg').attr('width', W).attr('height', h).attr('viewBox', `0 0 ${W} ${h}`).attr('role', 'img')
+      .attr('aria-label', 'Passing share by the version an item became stable: ' + rows.map((r) => `${r.label}, ${f1(r.rate)}% of ${fmt(r.total)}`).join('; '));
+    const g = svg.selectAll('g').data(rows).join('g').attr('transform', (r, i) => `translate(0,${i * rowH})`);
+    g.append('text').attr('class', 'lbl').attr('x', 0).attr('y', 13).text((r) => `${r.label} · ${fmt(r.missing)} of ${fmt(r.total)} missing`);
+    g.append('text').attr('class', 'lbl').attr('x', W).attr('y', 13).attr('text-anchor', 'end').style('fill', css('--fg')).text((r) => `${f1(r.rate)}%`);
+    g.append('rect').attr('x', 0).attr('y', 19).attr('width', W).attr('height', 12).attr('rx', 3).attr('fill', css('--grid'));
+    g.append('rect').attr('x', 0).attr('y', 19).attr('width', (r) => (W * r.rate) / 100).attr('height', 12).attr('rx', 3).attr('fill', css('--s1'));
+    g.append('rect').attr('x', 0).attr('y', 0).attr('width', W).attr('height', rowH).attr('fill', 'transparent')
+      .on('pointermove', (ev, r) => showTip(ev, [[`stable ${r.label}`, 'mute'], [`${f1(r.rate)}% passing`, 'strong'],
+        [`${fmt(r.total - r.missing)} passing, ${fmt(r.missing)} missing`]]))
+      .on('pointerleave', hideTip);
+  }
+
+  // ---- every item ----
+  const $ = (id) => document.getElementById(id);
+  function options(sel, values) {
+    const keep = sel.value;
+    sel.append(...values.map(([v, t]) => new Option(t, v)));
+    sel.value = keep;
+  }
+  function filtered() {
+    const q = $('std-q').value.trim().toLowerCase(), st = $('std-status').value, kind = $('std-kind').value;
+    const mod = $('std-mod').value, v = $('std-ver').value, why = $('std-reason').value, dep = $('std-dep').checked;
+    return R.filter((r) => (dep || !r.deprecated) && (!st || (st === 'missing') === !r.ok) &&
+      (!kind || (kind === 'noimpl' ? r.kind !== 'trait impl' : r.kind === kind)) && (!mod || r.module === mod) &&
+      (!v || r.version === v) && (!why || r.reason === why) && (!q || r.api.toLowerCase().includes(q)));
+  }
+  function renderList() {
+    const rows = filtered();
+    $('std-count').textContent = `${fmt(rows.length)} items` + (rows.length > limit ? `; the first ${fmt(limit)} are shown` : '');
+    $('std-more').hidden = rows.length <= limit;
+    document.querySelector('#t-std-all tbody').replaceChildren(...rows.slice(0, limit).map((r) => {
+      const tr = el('tr');
+      const err = el('td', {className: 'err'});
+      if (!r.ok) err.append(el('b', {}, r.reason), r.error);
+      const probe = el('td', {className: 'probe'});
+      if (r.probe) {
+        const d = el('details');
+        d.append(el('summary', {}, 'show'), el('pre', {}, r.probe));
+        probe.append(d);
+      }
+      tr.append(el('td', {className: 'code'}, r.api + (r.deprecated ? ' (deprecated)' : '')), el('td', {className: 'l'}, r.kind),
+        el('td', {className: 'l mono'}, r.module), el('td', {}, r.since), el('td', {className: 'l ' + (r.ok ? 'good' : 'bad')}, r.ok ? 'passing' : 'missing'),
+        err, probe);
+      return tr;
+    }));
+  }
+  function setupList() {
+    options($('std-kind'), KINDS.map((k) => [k, k]));
+    options($('std-mod'), [...new Set(R.map((r) => r.module))].sort((a, b) => (a === 'primitive' ? -1 : b === 'primitive' ? 1 : a.localeCompare(b))).map((m) => [m, m]));
+    options($('std-ver'), VERSIONS);
+    options($('std-reason'), d3.groups(R.filter((r) => !r.ok), (r) => r.reason).sort((a, b) => b[1].length - a[1].length).map(([k]) => [k, k]));
+    const again = () => { limit = 100; renderList(); };
+    let t;
+    $('std-q').addEventListener('input', () => { clearTimeout(t); t = setTimeout(again, 200); });
+    ['std-status', 'std-kind', 'std-mod', 'std-ver', 'std-reason', 'std-dep'].forEach((id) => $(id).addEventListener('change', again));
+    $('std-more').addEventListener('click', () => { limit += 200; renderList(); });
+    renderList();
+  }
+
+  fetch('stdapi.json')
+    .then((r) => { if (!r.ok) throw new Error(`stdapi.json: ${r.status}`); return r.json(); })
+    .then((data) => {
+      M = data;
+      R = data.rows.map((row) => { const r = Object.fromEntries(data.cols.map((c, i) => [c, row[i]])); r.version = bucket(r.since); return r; });
+      renderSummary(); setupList();
+    })
+    .catch((e) => { document.getElementById('std-lede').textContent = `The data did not load (${e.message}). Run the scripts in scripts/stdapi.`; });
+  let rt; window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => R && renderSummary(), 150); });
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => R && renderSummary());
 })();
 </script>
 <script src="../nav.js"></script>

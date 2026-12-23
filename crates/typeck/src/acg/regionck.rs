@@ -307,8 +307,6 @@ pub struct RgSt {
     pub imp_cache: HashMap<(u32, u32, bool), Option<Vec<(u32, u32)>>>,
     /// The relations imp_rel makes, while imp computes entries of imp_cache
     pub imp_rec: Vec<Vec<(u32, u32)>>,
-    /// The structs (bases) imp reads from their own fields again, past the depth it follows fields to
-    pub imp_restart: Vec<u32>,
     /// imp_cache was taken from Insts (rg_begin), to be put back
     pub imp_taken: bool,
     pub clo_shared: Vec<(u32, Vec<u32>)>,
@@ -2452,7 +2450,7 @@ impl RgSt {
     /// What the types of the signature imply among its regions: `&'a T` means every region in T outlives 'a; a
     /// struct's fields likewise (rustc's implied bounds, with the outlives requirements inferred from fields)
     pub fn implied(&mut self, prog: &Program, t: Ty, tree: &[u32], depth: u32) {
-        if depth > 4 {
+        if depth > 5 {
             return;
         }
         let mut k = 0;
@@ -2685,16 +2683,10 @@ impl RgSt {
                 let base = prog.base_of(sid);
                 if let Some(ar) = prog.adt_regions.get(&base) {
                     let bd = &prog.structs[base as usize];
-                    if depth >= 3 && !self.wf_no_fields && !self.imp_restart.contains(&base) {
-                        // (past that depth, what its fields require of its parameters still holds of it, as rustc
-                        // infers a struct's outlives requirements from its fields through every struct they hold:
-                        // `&mut self` of png's `StreamWriter<'a, W>`, whose writer's `ChunkWriter<'a, W>` holds a
-                        // `ChunkOutput<'a, W>` of a `&'a mut Writer<W>`, implies `W: 'a`, which `self.writer.take()`
-                        // requires of its `Wrapper<'a, W>`. Read from the struct itself, once, by its positions)
-                        self.imp_restart.push(base);
-                        self.imp(prog, t, &me, &mut 0, &mut vec![], 0);
-                        self.imp_restart.pop();
-                    } else if depth < 3 && !self.wf_no_fields {
+                    // (five structs down: png's `&mut StreamWriter<'a, W>`, whose `Wrapper<'a, W>` holds a
+                    // `ChunkWriter<'a, W>` that holds a `ChunkOutput<'a, W>` of a `&'a mut Writer<W>`, implies W: 'a,
+                    // as dashmap's set::Iter, around its map::Iter, of an `Arc<RwLockReadGuard<'a, ..>>`, does K: 'a)
+                    if depth < 5 && !self.wf_no_fields {
                         let nf = bd.fields.len() + bd.variants.iter().map(|v| v.fields.len()).sum::<usize>();
                         let fts: Vec<Ty> = prog.structs[sid as usize].fields.iter().map(|f| f.1).chain(prog.structs[sid as usize].variants.iter().flat_map(|v| v.fields.iter().map(|f| f.1))).collect();
                         for i in 0..nf {
@@ -3252,8 +3244,12 @@ impl Cx<'_> {
                         }
                     }
                 }
+                // (and `Self: 'b` of a method of an impl whose self type holds the parameter, `impl<T> Tr for
+                // PhantomData<T>` with `where Self: 'static` (tokio's nonstatic_typeid): the self type's parts outlive
+                // 'b too, as rustc's outlives components do)
+                let in_self = || gsig.self_ty.is_some_and(|st| super::p2_call::surely_names_param(prog, st, k as u8, 0));
                 for (tp, c) in rs.map(|r| r.ty_outlives.as_slice()).unwrap_or(&[]) {
-                    if tp == pname {
+                    if tp == pname || tp == "Self" && in_self() {
                         let b = if *c == R_STATIC { Some(STATIC) } else { lts.get(*c as usize).copied() };
                         if let Some(b) = b {
                             rg.known.push((v, b));
@@ -3687,10 +3683,11 @@ impl Cx<'_> {
         }
         let x = strip(e);
         let k = x as *const Expr as usize;
-        // (a constant whose type needs dropping (`&Test` with `impl Drop for Test`) is not promoted either)
-        let dropped = || matches!(x, Expr::Path(None, p) if p.segs.len() != 1 || self.lookup(&p.segs[0].name).is_none()) && self.needs_drop(t);
-        let mutable_storage = mutable && !matches!(t, Ty::Array(_, 0));
-        if self.rg.calls.contains_key(&k) || !mutable_storage && (!(self.not_const(x) || dropped()) || self.bk_ty(t).1) {
+        // Promotion has already returned from lowering. Any remaining
+        // storage here belongs to this frame, even for a constant expression.
+        if self.rg.calls.contains_key(&k) || matches!(t, Ty::Array(_, 0))
+            || !mutable && !self.not_const(x) && self.prog.size_align(t).0 == 0 && !self.needs_drop(t)
+        {
             return;
         }
         self.rg.temps.insert(k, t);
@@ -3812,11 +3809,26 @@ impl Cx<'_> {
         self.prog.sigs.get(self.rg.base as usize).map(|s| s.params.len())
     }
 
-    /// A parameter's trait object not behind a reference (`Box<dyn Tr>`): 'static by default, written or not
-    pub(crate) fn static_object(t: Ty) -> bool {
+    /// A parameter's trait object not behind a reference (`Box<dyn Tr>`): 'static by default, written or not. And
+    /// one that is a struct's type argument with no lifetime bound, behind a reference too (`&RefCell<dyn Read>`,
+    /// `Rc<RefCell<dyn Obs>>`): the default is the parameter's bound, 'static without one
+    pub(crate) fn static_object(prog: &Program, t: Ty) -> bool {
         match t {
             Ty::Dyn(_) => true,
-            Ty::Box(i) => Self::static_object(*i),
+            Ty::Box(i) => Self::static_object(prog, *i),
+            Ty::Ref(_, i @ Ty::Struct(_)) => Self::static_object(prog, *i),
+            Ty::Struct(sid) => {
+                let base = prog.base_of(sid);
+                let bounded = |j: usize| {
+                    let ar = prog.adt_regions.get(&base);
+                    prog.structs[base as usize].generics.get(j).is_some_and(|g| ar.is_some_and(|ar| ar.ty_outlives.iter().any(|x| x.0 == *g)))
+                };
+                prog.structs[sid as usize].args.iter().enumerate().any(|(j, &a)| match a {
+                    Ty::Dyn(_) => !bounded(j),
+                    Ty::Struct(_) => Self::static_object(prog, a),
+                    _ => false,
+                })
+            }
             _ => false,
         }
     }
@@ -5041,6 +5053,30 @@ impl Cx<'_> {
                     if open.is_empty() {
                         continue;
                     }
+                    if matches!(t, Ty::Struct(s) if prog.is_closure(prog.base_of(s))) {
+                        let partial = pa.iter().map(|&arg| match arg {
+                            Ty::Param(k) => sol_own.get(k as usize).copied().flatten().unwrap_or(Ty::Param(crate::program::HOLE)),
+                            _ => prog.partial_subst(arg, &sol_own),
+                        }).collect::<Vec<_>>();
+                        // (a closure returning a nonsuspending async block: as the call's inference selects its impl,
+                        // whose `Fut: Send` the general one leaves undecided, so that the impl's `F: 'static` is asked
+                        // of its captures too (`let r = &s; get(move || async move { r.len() })`))
+                        let selected = prog.tdb.infer_bound_args(prog, t, tr, &partial).or_else(|| {
+                            matches!(t, Ty::Struct(s) if self.nonsuspending_closures.contains(&prog.base_of(s)))
+                                .then(|| prog.tdb.infer_bound_args_for_nonsuspending_callable(prog, t, tr, &partial))
+                                .flatten()
+                        });
+                        if let Some(selected) = selected {
+                            for &(k, u) in &open {
+                                let Some(&ut) = selected.get(k) else { continue };
+                                if prog.has_param(ut) || prog.holds_placeholder(ut, 0) { continue; }
+                                sol_own[u as usize] = Some(ut);
+                                targs_own[u as usize] = self.rg.fresh(prog, ut);
+                                inferred.push(u as usize);
+                            }
+                            continue;
+                        }
+                    }
                     let Some((c, isol)) = prog.tdb.select_by_self(prog, t, tr) else { continue };
                     let Some(ha) = c.args.as_ref().filter(|ha| ha.len() == pa.len()) else { continue };
                     let Some(isol) = isol.into_iter().collect::<Option<Vec<Ty>>>() else { continue };
@@ -5217,7 +5253,15 @@ impl Cx<'_> {
         if prog.holds_placeholder(t, 0) && (prog.is_placeholder_ty(t) || self.env_names(tr)) {
             return;
         }
-        let sel = prog.tdb.select(prog, t, tr, args);
+        // (a closure returning a nonsuspending async block: the impl the call's inference proved, by its head, as
+        // the solver alone leaves its `Fut: Send` undecided)
+        let sel = prog.tdb.select(prog, t, tr, args).or_else(|| {
+            let args = args?;
+            (matches!(t, Ty::Struct(s) if self.nonsuspending_closures.contains(&prog.base_of(s)))
+                && prog.tdb.infer_bound_args_for_nonsuspending_callable(prog, t, tr, args).is_some_and(|proved| proved == args))
+                .then(|| prog.tdb.select_by_head(prog, t, tr, args))
+                .flatten()
+        });
         if debug() {
             eprintln!("regionck: obligation {}: {b} (args {:?}) selects {:?}", prog.tn(t), args.map(|a| a.iter().map(|&x| prog.tn(x)).collect::<Vec<_>>()), sel.as_ref().map(|x| (x.0.item, x.0.head.is_some())));
         }
@@ -7646,7 +7690,10 @@ impl Cx<'_> {
             let p = field.into_iter().flat_map(|field| field.split('.'))
                 .fold(p, |p, part| Expr::Field(Box::new(p), part.to_owned(), Default::default()));
             let Some((_, tr, derefs)) = self.rt_place(&p) else { return };
-            if field.is_none() && !cd.moved.get(i).copied().unwrap_or(false) {
+            // (one the instance holds by value where the summary did not say so (typed_capture_move): its type's
+            // regions, not a loan of the local)
+            let typed_move = !matches!(args.get(cd.n_parent + i), None | Some(Ty::Ptr(true, _)));
+            if field.is_none() && !cd.moved.get(i).copied().unwrap_or(false) && !typed_move {
                 let r = self.rg.var();
                 if derefs.is_empty() {
                     // (the borrow is the closure's; it is reported where the body uses it first, as rustc does)

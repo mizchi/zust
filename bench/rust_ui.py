@@ -14,11 +14,16 @@ Each test's kind comes from its header directives, as in rustc's compiletest:
   line an annotation points at. Rejections that only report other lines are counted as "wrong line"
 Each is compiled in its `//@ edition:` (`--edition=`), 2015 without one, as compiletest does.
 
+A test with auxiliary crates (`//@ aux-build: f.rs`, `//@ aux-crate: name=f.rs`, from the `auxiliary` directory beside
+it, and theirs) is run as a workspace of those crates and the test's (`zustc check --workspace`, `zustc build`), and
+with rustc as rlibs it finds through `-L` and `--extern` (aux_plan). Only its errors in the test's own file count.
+
 Tests zustc cannot be asked to handle are counted as "not applicable", not as failures: nightly `#![feature(..)]`,
-auxiliary crates (`aux-build`, `aux-crate`), `compile-flags` other than `--test` and `--cfg`, `revisions`, `needs-*` other than what Linux x86-64 has,
+auxiliary crates that are proc macros, binaries or have nightly features or other flags, `compile-flags` other than
+`--test` and `--cfg`, `revisions`, `needs-*` other than what Linux x86-64 has,
 `only-*` / `ignore-*` that exclude Linux x86-64, and `ignore-test`. A zustc panic or signal is counted as a crash.
 """
-import argparse, json, os, re, subprocess, sys, tempfile, time
+import argparse, functools, json, os, re, shutil, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -27,6 +32,9 @@ ZUSTC = os.path.join(ROOT, "target/release/zustc")
 # harness is not compiletest (no `-Zui-testing`, no nightly flags, a stable rustc), so the tests rustc fails here are
 # kept in RUSTC_FAILING and left out of the denominator zustc's pass rate is reported against)
 COMPILER = "zustc"
+# (`--workspace`: every test as a workspace of its crates, as a test with auxiliary crates is: how zago checks and builds
+# a crate, against zustc's checks of one file)
+WORKSPACE = False
 RUSTC_FAILING = os.path.join(ROOT, "bench/rust_ui_rustc_failing.txt")
 TESTS = os.path.join(ROOT, "out/rust-tests")
 # (rust-lang/rust 1.100.0: the rustc this repository is developed with)
@@ -80,6 +88,150 @@ def extra_flags(text):
     return out
 
 
+def crate_name(path, text):
+    """A crate's name: its `#![crate_name = ".."]`, else its file's stem with `-` as `_`, as rustc names it"""
+    m = re.search(r'^\s*#!\[crate_name\s*=\s*"([^"]+)"\]', text, re.M)
+    return m.group(1) if m else re.sub(r"\W", "_", os.path.splitext(os.path.basename(path))[0])
+
+
+def aux_deps(text):
+    """A file's auxiliary crates, [(the name `--extern` gives it, or None; its file)]: `//@ aux-build: f.rs` (found
+    through `-L`, named by an `extern crate`), `//@ aux-crate: name=f.rs` (`--extern name=..`). None for another form
+    (`aux-crate: priv:..` / `noprelude:..`, a path for the name)"""
+    ds = directives(text)
+    out = []
+    for v in ds.get("aux-build", []):
+        if not re.fullmatch(r"[\w.-]+\.rs", v):
+            return None
+        out.append((None, v))
+    for v in ds.get("aux-crate", []):
+        m = re.fullmatch(r"(\w+)\s*=\s*([\w.-]+\.rs)", v)
+        if not m:
+            return None
+        out.append((m.group(1), m.group(2)))
+    return out
+
+
+def aux_cfgs(text):
+    """An auxiliary crate's `//@ compile-flags:` as its `--cfg`s; the flags that change nothing zustc builds
+    (`-C prefer-dynamic`, `-C metadata=..`, `--crate-type lib`) are left out. None when there are others"""
+    words = " ".join(directives(text).get("compile-flags", [])).replace("-C ", "-C").split()
+    out, i = [], 0
+    while i < len(words):
+        w = words[i]
+        if w == "--cfg" and i + 1 < len(words):
+            out.append(words[i + 1])
+            i += 1
+        elif w == "--crate-type" and i + 1 < len(words) and words[i + 1] in ("lib", "rlib", "dylib"):
+            i += 1
+        elif not (w == "-Cprefer-dynamic" or w.startswith("-Cmetadata=") or w in ("--crate-type=lib", "--crate-type=rlib", "--crate-type=dylib")):
+            return None
+        i += 1
+    return out
+
+
+@functools.lru_cache(maxsize=None)
+def aux_plan(path):
+    """The auxiliary crates of a test, in the order they are built (each after its own), as dicts of name, path,
+    edition, deps (names), aliases ((the `--extern` name of an `aux-crate`, the crate's name)) and cfgs; and the test's own deps and
+    aliases. None when one is missing or not a library zustc can be asked to build: a proc macro, a binary, nightly
+    features, other flags, revisions, two crates of one name"""
+    crates, order = {}, []
+
+    def visit(file, stack):
+        if file in crates:
+            return crates[file]["name"]
+        if file in stack or not os.path.isfile(file):
+            return None
+        text = open(file, errors="replace", newline="\n").read()
+        ds = directives(text)
+        if "#![feature(" in text or any(d in ds for d in ("proc-macro", "force-host", "aux-bin", "revisions", "rustc-env")):
+            return None
+        m = re.search(r'^\s*#!\[crate_type\s*=\s*"([^"]+)"\]', text, re.M)
+        cfgs = aux_cfgs(text)
+        deps = aux_deps(text)
+        if m and m.group(1) not in ("lib", "rlib", "dylib") or cfgs is None or deps is None:
+            return None
+        names, aliases = [], []
+        for alias, f in deps:
+            n = visit(os.path.join(os.path.dirname(file), f), stack | {file})
+            if n is None:
+                return None
+            names.append(n)
+            if alias:
+                aliases.append((alias, n))
+        name = crate_name(file, text)
+        if not re.fullmatch(r"[A-Za-z_]\w*", name) or any(c["name"] == name for c in crates.values()):
+            return None
+        crates[file] = {"name": name, "path": file, "edition": edition(text), "deps": names, "aliases": aliases, "cfgs": cfgs,
+                        "helpers": "rust_test_helpers" in text}
+        order.append(file)
+        return name
+
+    text = open(path, errors="replace", newline="\n").read()
+    deps = aux_deps(text)
+    if deps is None:
+        return None
+    names, aliases = [], []
+    for alias, f in deps:
+        n = visit(os.path.join(os.path.dirname(path), "auxiliary", f), frozenset())
+        if n is None:
+            return None
+        names.append(n)
+        if alias:
+            aliases.append((alias, n))
+    return [crates[f] for f in order], names, aliases
+
+
+def ws_line(kind, name, path, deps, aliases, ed, extra=()):
+    """A crate's line of a workspace file (zust_core's read_workspace): a dependency is in its extern prelude by its
+    own name, as cargo passes `--extern`; `extern=` gives it the `aux-crate` name"""
+    return " ".join([kind, name, path, *deps, f"edition={ed}", *(f"extern={a}={n}" for a, n in aliases if a != n), *extra])
+
+
+def aux_commands(path, text, kind, flags, tmp, libs):
+    """For a test with auxiliary crates: (the commands that build the auxiliary crates first, the test's command, the
+    built program's path). zustc: one workspace file of the crates and the test, checked (`zustc check --workspace`)
+    or built. rustc: each auxiliary crate an rlib in the test's directory of outputs, found through `-L` (`--extern`
+    for `aux-crate`)"""
+    auxs, names, aliases = aux_plan(path)
+    os.makedirs(tmp, exist_ok=True)
+    tname = crate_name(path, text)
+    if not re.fullmatch(r"[A-Za-z_]\w*", tname):
+        tname = "t_" + re.sub(r"\W", "_", tname)
+    while any(c["name"] == tname for c in auxs):
+        tname += "_test"
+    exe = os.path.join(tmp, tname)
+    check = kind in ("check-pass", "compile-fail")
+    # (the C helpers compiletest links into every test (test_helpers), for a crate that links them)
+    helpers = ["native-archive=" + os.path.join(libs[1], "librust_test_helpers.a")] if libs else []
+    if COMPILER == "zustc":
+        lines = [ws_line("lib", c["name"], c["path"], c["deps"], c["aliases"], c["edition"],
+                         [f"cfg={x}" for x in c["cfgs"]] + (helpers if c["helpers"] else [])) for c in auxs]
+        m = re.search(r'^\s*#!\[crate_type\s*=\s*"([^"]+)"\]', text, re.M)
+        extra = ["test=true"] if "--test" in flags else []
+        extra += [f"cfg={flags[i + 1]}" for i, w in enumerate(flags) if w == "--cfg"]
+        if "rust_test_helpers" in text:
+            extra += helpers
+        lines.append(ws_line("lib" if m and m.group(1) in ("lib", "rlib", "dylib") else "bin", tname, path, names, aliases, edition(text), extra))
+        ws = os.path.join(tmp, "ws.txt")
+        with open(ws, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        out = os.path.join(tmp, "out")
+        if check:
+            return [], [ZUSTC, "check", "--workspace", ws, "-o", out, "-j", "1", "--no-cache"], exe
+        return [], [ZUSTC, "build", ws, "-o", out, "-j", "1", "--no-cache"], os.path.join(out, tname)
+    def externs(aliases):
+        return [a for alias, n in aliases for a in ("--extern", f"{alias}={os.path.join(tmp, 'lib' + n + '.rlib')}")]
+    pre = [["rustc", c["path"], "--crate-type", "lib", "--crate-name", c["name"], "--edition", c["edition"], "--out-dir", tmp,
+            "-L", tmp, *libs, *externs(c["aliases"]), *(a for x in c["cfgs"] for a in ("--cfg", x))] for c in auxs]
+    deps = ["-L", tmp, *externs(aliases)]
+    ed = "--edition=" + edition(text)
+    if check:
+        return pre, ["rustc", path, ed, *flags, *deps, "--emit=metadata", "-o", exe + ".rmeta"], exe
+    return pre, ["rustc", path, "-o", exe, ed, *flags, *libs, *deps], exe
+
+
 def run_flags(ds):
     """Split run flags like compiletest, where single quotes preserve a whole argument."""
     flags = []
@@ -127,9 +279,8 @@ def classify(path):
         return kind, "ignore-test"
     if "#![feature(" in text:
         return kind, "nightly feature"
-    for d in ("aux-build", "aux-crate", "aux-bin", "proc-macro"):
-        if d in ds:
-            return kind, "auxiliary crate"
+    if "aux-bin" in ds or "proc-macro" in ds or ("aux-build" in ds or "aux-crate" in ds) and aux_plan(path) is None:
+        return kind, "auxiliary crate"
     if "revisions" in ds:
         return kind, "revisions"
     if (ds.get("compile-flags") and extra_flags(text) is None) or "rustc-env" in ds or "exec-env" in ds:
@@ -178,19 +329,24 @@ def crashed(r):
     return r.returncode < 0 or "panicked at" in r.stderr or "RUST_BACKTRACE" in r.stderr or "internal compiler error" in r.stderr
 
 
-def reported_lines(stderr):
+def reported_lines(stderr, file=None):
     """The source lines the compiler reports errors on: zustc's `error: <file>:<line>:<col>: ..`, rustc's `error..`
-    followed by ` --> <file>:<line>:<col>`"""
+    followed by ` --> <file>:<line>:<col>`. `file`: only those in that file (a test with auxiliary crates, whose errors
+    in theirs do not count)"""
     if COMPILER == "zustc":
-        return {int(m.group(1)) for m in re.finditer(r"^error: [^\n]*?:(\d+):\d+:", stderr, re.M)}
+        at = re.escape(file) + r":(\d+):\d+:" if file else r"[^\n]*?:(\d+):\d+:"
+        return {int(m.group(1)) for m in re.finditer(r"^error: " + at, stderr, re.M)}
     got, in_error = set(), False
     for line in stderr.splitlines():
         if line.startswith(("error", "warning", "note", "help")) and not line.startswith(" "):
             in_error = line.startswith("error") and not line.startswith("error: aborting")
             continue
-        m = re.match(r"\s*--> .*?:(\d+):\d+$", line)
+        m = re.match(r"\s*--> (.*?):(\d+):\d+$", line)
+        if m and in_error and file and m.group(1) != file:
+            in_error = False
+            continue
         if m and in_error:
-            got.add(int(m.group(1)))
+            got.add(int(m.group(2)))
             in_error = False
     return got
 
@@ -259,9 +415,25 @@ def run_one_inner(path, kind, tmp):
     ed = "--edition=" + edition(text)
     # (`//@ compile-flags: --test`: the test harness; a run runs every test, as compiletest runs the test binary)
     flags = extra_flags(text) or []
+    ds = directives(text)
+    aux = WORKSPACE or "aux-build" in ds or "aux-crate" in ds
+    libs = ["-L", HELPERS] if HELPERS else []
+
+    def build_aux(pre):
+        """(rustc) the auxiliary crates' builds: why the first that fails does, else None"""
+        for c in pre:
+            p = subprocess.run([*LIMIT, *c], capture_output=True, text=True, timeout=60)
+            if p.returncode != 0:
+                return f"auxiliary crate {os.path.basename(c[1])}: {first_error(p.stderr)}"
+        return None
     try:
         if kind in ("check-pass", "compile-fail"):
-            if COMPILER == "zustc":
+            if aux:
+                pre, cmd, _ = aux_commands(path, text, kind, flags, exe + ".d", libs)
+                why = build_aux(pre)
+                if why:
+                    return "fail", why
+            elif COMPILER == "zustc":
                 cmd = [ZUSTC, "check", "-j", "1", path, ed, *flags]
             else:
                 cmd = ["rustc", path, ed, *flags, "--emit=metadata", "-o", exe + ".rmeta"]
@@ -275,7 +447,7 @@ def run_one_inner(path, kind, tmp):
                 return "fail", "accepted: no error reported"
             # (rejected: count it only when an error is reported on a line an annotation points at)
             want = error_lines(text)
-            got = reported_lines(r.stderr)
+            got = reported_lines(r.stderr, path if aux else None)
             # //~? matches an error by message without requiring a source line.
             any_line = re.findall(r"//~\?\s+(?:ERROR|error)[ \t]+([^\n]+)", text)
             if want & got or any_line and any(
@@ -285,8 +457,12 @@ def run_one_inner(path, kind, tmp):
             ):
                 return "pass", ""
             return "wrong-line", first_error(r.stderr)
-        libs = ["-L", HELPERS] if HELPERS else []
-        if COMPILER == "zustc":
+        if aux:
+            pre, cmd, exe = aux_commands(path, text, kind, flags, exe + ".d", libs)
+            why = build_aux(pre)
+            if why:
+                return "fail", why
+        elif COMPILER == "zustc":
             cmd = [ZUSTC, path, "-o", exe, "--no-cache", ed, *flags, *libs]
         else:
             cmd = ["rustc", path, "-o", exe, ed, *flags, *libs]
@@ -297,7 +473,6 @@ def run_one_inner(path, kind, tmp):
             return "fail", first_error(r.stderr)
         if kind == "build-pass":
             return "pass", ""
-        ds = directives(text)
         with tempfile.TemporaryDirectory(dir=tmp) as run_tmp:
             # (MALLOC_ARENA_MAX: glibc's malloc gives the threads that contend for it an arena each, up to 8 per core,
             # and each arena reserves 64 MiB of address space: on a loaded 4-core runner a test of many threads
@@ -319,6 +494,7 @@ def run_one_inner(path, kind, tmp):
     except subprocess.TimeoutExpired:
         return "timeout", "timeout"
     finally:
+        shutil.rmtree(os.path.join(tmp, re.sub(r"[^\w]", "_", os.path.relpath(path, TESTS))) + ".d", ignore_errors=True)
         for suf in ("", ".o", ".cache", ".link", ".rmeta"):
             try:
                 os.remove(exe + suf)
@@ -341,10 +517,12 @@ def main():
     ap.add_argument("--write-baseline", action="store_true", help="with --baseline: write the passing tests to it")
     ap.add_argument("--bench-json", default=None, help="write pass rates in github-action-benchmark's customBiggerIsBetter format")
     ap.add_argument("--compiler", choices=["zustc", "rustc"], default="zustc", help="rustc: run the tests with the rustc on PATH")
+    ap.add_argument("--workspace", action="store_true", help="run every test as a workspace (zustc check --workspace / zustc build), as a test with auxiliary crates is")
     ap.add_argument("--write-rustc-failing", action="store_true", help=f"with --compiler rustc: write the tests rustc does not pass to {os.path.relpath(RUSTC_FAILING, ROOT)}")
     a = ap.parse_args()
-    global COMPILER
+    global COMPILER, WORKSPACE
     COMPILER = a.compiler
+    WORKSPACE = a.workspace
     if a.compiler == "rustc" and (a.baseline or a.write_baseline or a.bench_json):
         raise SystemExit("--compiler rustc does not go with --baseline / --write-baseline / --bench-json (they are zustc's)")
     if a.fetch:

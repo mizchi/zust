@@ -1,0 +1,225 @@
+// `a[i] = v`: the local's own array changes, and no other value does (src/own.rs: Flow). Each function gives what a
+// copy at every assignment would give
+type Row = { items: Array<i32>, n: i32 }
+
+// the caller's array, and one kept before a change
+export fn param(xs: Array<i32>) -> Array<i32> {
+  let mut a = xs;
+  a[0] = 9;
+  a
+}
+export fn kept(xs: Array<i32>) -> (Array<i32>, Array<Array<i32>>) {
+  let mut a = xs;
+  let mut seen: Array<Array<i32>> = [];
+  for i in range(0, a.len()) {
+    a[i] = a[i] * 2;
+    seen = seen.push(a);
+  };
+  (a, seen)
+}
+export fn alias() -> Array<Array<i32>> {
+  let mut a = [1, 2];
+  let b = a;
+  a[0] = 5;
+  let r = Row { items: a, n: a.len() };
+  a[1] = 6;
+  [a, b, r.items]
+}
+// two arrays that change places every turn: nothing is copied
+export fn swap(n: i32) -> Array<i32> {
+  let mut a = range(0, 5).map((i) => i);
+  let mut b = [0, 0, 0, 0, 0];
+  for t in range(0, n) {
+    for i in range(0, 5) { b[i] = a[i] + a[(i + 1) % 5]; }
+    let t = a;
+    a = b;
+    b = t;
+  }
+  a
+}
+// a `let` that is still read after it is given: copied
+export fn shared() -> Array<Array<i32>> {
+  let t = [1, 2];
+  let mut a = t;
+  a[0] = 7;
+  let u = a;
+  let mut b = u;
+  b[1] = 8;
+  [t, a, b, u]
+}
+// given away while another name still has it: copied
+export fn renamed() -> Array<Array<i32>> {
+  let mut a = [1, 2];
+  let mut b = [3, 4];
+  let t = a;
+  a = b;
+  let x = t;
+  let f = (i) => t[i];
+  b = t;
+  b[0] = 5;
+  [a, b, x, [f(0)]]
+}
+// the loop goes over the array it began with
+export fn while_iterated() -> (i32, Array<i32>) {
+  let mut a = [1, 2, 3];
+  let mut sum = 0;
+  let mut i = 0;
+  for x in a {
+    sum += x;
+    a[2] = 100;
+    a[i] = 0;
+    i += 1;
+  };
+  (sum, a)
+}
+// an operand read before the change that a later one makes
+fn first_two(xs: Array<i32>, n: i32) -> i32 { xs[0] * 100 + xs[1] * 10 + n }
+export fn operands() -> Array<i32> {
+  let mut a = [1, 2, 3];
+  let p = first_two(a, { a[0] = 5; a[0] });
+  let q = a == { a[1] = 6; [5, 2, 3] };
+  let r = a.concat({ a[2] = 7; [a[2]] });
+  let s = a[{ a[0] = 8; 0 }];
+  [p, if q { 1 } else { 0 }, s].concat(r).concat(a)
+}
+// functions that only read the array take it as it is; one that gives it back does not
+fn best(dp: Array<i32>, n: i32) -> i32 { range(0, n).fold(0, (m, i) => m.max(dp[i])) }
+fn through(dp: Array<i32>, n: i32) -> i32 { best(dp, n) + dp.len() }
+fn same(dp: Array<i32>) -> Array<i32> { dp }
+fn later(dp: Array<i32>) -> fn(i32) -> i32 { (i) => dp[i] }
+export fn calls(n: i32) -> Array<i32> {
+  let mut dp = range(0, n).map((i) => 0);
+  for i in range(1, n) { dp[i] = through(dp, i) - n + 1; }
+  let s = same(dp);
+  let f = later(dp);
+  dp[0] = 50;
+  [s[0], f(0), dp[0], dp[n - 1]]
+}
+// the local a match binds, a branch's value, a tuple's
+export fn bound(c: bool) -> Array<Array<i32>> {
+  let mut a = [1, 2];
+  let m = match a { y => { a[0] = 3; y } };
+  let b = if c { a } else { [0, 0] };
+  let (d, _) = (a, 1);
+  a[1] = 4;
+  [m, b, d, a]
+}
+// other changes of the same local
+export fn grown() -> Array<Array<i32>> {
+  let mut a = [1];
+  let k = a;
+  for i in range(1, 4) {
+    a = a.push(0);
+    a[i] = a[i - 1] * 3;
+  }
+  let l = a;
+  a = a.push(5);
+  a[0] = 2;
+  [k, l, a]
+}
+// the index is evaluated once, before the value
+export fn order() -> Array<i32> {
+  let mut a = [10, 20, 30];
+  let mut i = 0;
+  a[{ i += 1; i }] += { i += 1; i };
+  a[i] = { i = 0; 7 };
+  a[i] -= 1;
+  a[2] *= 3;
+  a[{ a = [4, 4]; 1 }] = a[0] + 1;
+  a.push(i)
+}
+// a row taken out, changed and put back
+export fn rows(n: i32) -> (Array<Array<i32>>, Array<Array<i32>>) {
+  let mut g = range(0, n).map((y) => range(0, n).map((x) => 0));
+  let before = g;
+  for y in range(0, n) {
+    let mut row = g[y];
+    row[y] = y + 1;
+    g[y] = row;
+    row[0] = -1;
+  };
+  (g, before)
+}
+// typed arrays
+export fn sieve(n: i32) -> i32 {
+  let mut c = I32Array::zeros(n + 1);
+  let mut k = 0;
+  for i in range(2, n + 1) {
+    if c[i] == 0 {
+      k += 1;
+      let mut j = i * 2;
+      while j <= n { c[j] = 1; j += i; }
+    }
+  }
+  k
+}
+export fn typed(xs: F64Array) -> F64Array {
+  let mut a = xs;
+  a[0] += 0.5;
+  a
+}
+// a fold's accumulator, changed through a local
+export fn counts(xs: Array<i32>) -> Array<i32> {
+  xs.fold([0, 0, 0], (acc, x) => { let mut a = acc; a[x] += 1; a })
+}
+// `?` in the value and the index
+export fn tries(xs: Array<Option<i32>>) -> Option<Array<i32>> {
+  let mut a = [0, 0, 0];
+  let mut i = 0;
+  for x in xs { a[i] = x? + 1; i += 1; }
+  Some(a)
+}
+export fn past(i: i32) -> Array<i32> {
+  let mut a = [1, 2];
+  a[i] = 3;
+  a
+}
+// an arm that changes the array while the body waits
+enum Bump { Bump() -> i32 }
+export fn arms() -> Array<i32> {
+  let mut a = [1, 2];
+  let r = handle {
+    let s = a.concat([perform Bump]);
+    let t = first_two(a, perform Bump);
+    let mut n = 0;
+    for x in a { n += x * 10 + perform Bump; }
+    s.push(t).push(n)
+  } {
+    Bump(), k => { a[0] += 1; k(a[0]) },
+  };
+  r.concat(a)
+}
+// an arm that does not resume leaves the body before it assigns the local again
+enum Halt { Stop -> i32 }
+fn stop() -> i32 { perform Stop }
+export fn left() -> (Array<i32>, Array<Array<i32>>) {
+  let mut a = [5];
+  let mut seen: Array<Array<i32>> = [];
+  handle { seen = seen.push(a); let n = perform Stop; a = [n]; () } { Stop, k => () };
+  a[0] = 9;
+  (a, seen)
+}
+export fn left_loop() -> (Array<i32>, Array<Array<i32>>) {
+  let mut a = [5];
+  let mut seen: Array<Array<i32>> = [];
+  for i in range(0, 3) {
+    handle { seen = seen.push(a); let n = stop(); a = [n]; () } { Stop, k => () };
+    a[0] += 1;
+  };
+  (a, seen)
+}
+// the value pushed comes from the handler: the push is still onto the local's own array
+enum Next { Next -> i32 }
+export fn asked(xs: Array<i32>) -> Array<i32> {
+  let mut a = xs;
+  handle { a = a.push(perform Next); a[0] = 7; () } { Next, k => k(5) };
+  handle { a = a.push(perform Next); () } { Next, k => { k(6) } };
+  a
+}
+// the arm changes the array the local had before the body assigns it
+export fn before() -> Array<Array<i32>> {
+  let mut a = [1, 2];
+  let b = a;
+  handle { let n = perform Next; a = [n]; () } { Next, k => { a[1] = 4; k(0) } };
+  [a, b]
+}
