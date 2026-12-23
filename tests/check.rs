@@ -15378,6 +15378,7 @@ fn projections_obey_the_assumptions_of_their_declaration() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
     for (src, msg) in [
+        ("trait Base { type Out; } trait Ext<T: Base> { const K: T::Out; } impl<T: Base> Ext<T> for () { const K: T::Out = 7u8; }", "E0308"),
         ("struct S; trait Read { type Out; } enum E<'a> { V(<&'a S as Read>::Out) }", "E0277"),
         ("trait Base { type Out; } trait Ext: Base { const K: Self::Out; } impl<T: Base> Ext for T { const K: u8 = 1; }", "E0326"),
         ("trait A {} trait B: A {} trait C {} impl<'a> A for &'a (dyn C + 'static) {} impl B for &dyn C {}", "E0308"),

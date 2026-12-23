@@ -5920,6 +5920,16 @@ impl Program {
                 // arguments. Its own parameters can shadow constants from the program.
                 let resolved = if names_param { p.resolve_g(t, &gn) } else { p.resolve(t) };
                 let scoped_value_ty = names_param.then(|| resolved.as_ref().ok().copied()).flatten();
+                // An abstract projection is not an inference variable. Even if
+                // an impl currently selects an integer, a parameter bound alone
+                // does not promise that equality to the initializer.
+                if on_param && matches!(scoped_value_ty, Some(Ty::Assoc(_)))
+                    && header.is_some_and(|h| h.impl_generics.iter().all(|(_, bounds)| bounds.iter().all(|b|
+                        !b.contains('=') && p.trait_super_binds.get(b).is_none_or(|(_, sups)| sups.iter().all(|s| !s.contains('='))))))
+                    && let Ok(crate::parse::Expr::Lit(literal, _)) = crate::parse::parse_expr(e)
+                {
+                    return Err(format!("{}:1: mismatched types: expected an associated type, found `{literal}` (E0308)", it.line));
+                }
                 let impl_const = |error: &str| error.strip_prefix("cannot find constant `")
                     .and_then(|rest| rest.strip_suffix('`'))
                     .is_some_and(|name| gn.contains(&name));
