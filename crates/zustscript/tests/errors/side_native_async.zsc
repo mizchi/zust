@@ -1,0 +1,2 @@
+// expect: `f` cannot be both async and @native
+@native async fn f() -> i32 { 1 }

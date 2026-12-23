@@ -126,11 +126,13 @@ impl Analysis {
 
 /// Which outputs the file is checked for
 #[derive(Clone, Copy, Default)]
-pub struct Target {
+pub struct Target<'a> {
     /// `--emit-rust`: every function becomes Rust
     pub rust: bool,
     /// `--all-js`: an `@wasm fn` is an error
     pub js_only: bool,
+    /// `--entry`: the exports the build takes (empty: all)
+    pub entries: &'a [String],
     /// an editor will ask about the names
     pub index: bool,
 }
@@ -148,7 +150,7 @@ pub fn analyze(src: &str, path: &Path, sources: &Sources, target: Target) -> Ana
     let failed: Vec<Pos> = imports.iter().map(|e| e.0).collect();
     let items = ast::with_prelude(ts.items);
 
-    let mut found = if target.js_only { crate::check::js_target_errors(&items) } else { vec![] };
+    let mut found = if target.js_only && target.entries.is_empty() { crate::check::js_target_errors(&items) } else { vec![] };
     let mut warnings = vec![];
     let mut info = Info::default();
     let mut index = symbols::Index::default();
@@ -174,6 +176,9 @@ pub fn analyze(src: &str, path: &Path, sources: &Sources, target: Target) -> Ana
         }
     }
     errors.extend(found);
+    if errors.is_empty() && imports.is_empty() {
+        errors = crate::target::check(&items, &info, target);
+    }
     Analysis { items, info, errors: sorted(errors), imports, warnings: sorted(warnings), index }
 }
 
