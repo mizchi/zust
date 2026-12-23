@@ -600,7 +600,7 @@ fn modules_import_types_and_functions() {
         ("import { helper } from \"./shapes.zsc\";", "does not export `helper` (write `export fn helper` there)"),
         ("import { nothing } from \"./shapes.zsc\";", "declares no type or function `nothing`"),
         ("import type { area } from \"./shapes.zsc\";", "`area` is a function: `import { area } from"),
-        ("import { area } from \"./shapes.ts\";", "a TS file gives types only"),
+        ("import { area } from \"./shapes.ts\";", "shapes.ts: "),
         ("import { a } from \"./cycle_a.zsc\";", "an import cycle"),
         (include_str!("modules/wasm_calls_import.zsc"), "calling `area` (imported from another module, so it is JS here)"),
     ] {
@@ -1451,6 +1451,53 @@ fn wasm_fn_takes_a_string_in_wasm() {
     let o = zsc(&f, &d, &[]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(node(&d, "const m = await import('./s.js'); console.log(m.both('é', 'a'));"), "5\n");
+}
+
+/// tests/native/link: a program of several modules, with the same names in each, is one Rust module; its page is JS
+/// modules that import each other
+#[test]
+fn native_imports() {
+    let d = out_dir("native-link");
+    let src = root().join("tests/native/link/main.zsc");
+    let want = "<40 a:false b:false>\n<103 50 0 40>\n<r 2 true>\n<true false>\n<b:y none 2>\n";
+    for flags in [&[][..], &["-O"]] {
+        let o = zsc(&src, &d.join("app"), &[&["--target", "native"], flags].concat());
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let o = Command::new(d.join("app")).current_dir(&d).output().unwrap();
+        assert_eq!((String::from_utf8_lossy(&o.stdout).as_ref(), o.status.code()), (want, Some(0)));
+    }
+    let o = zsc(&src, &d, &["--emit-rust"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    std::fs::write(d.join("run.rs"), "mod main_ { include!(\"main.rs\"); } fn main() { let _ = main_::zs_main(); }").unwrap();
+    let o = Command::new("rustc").arg("--edition=2024").arg(d.join("run.rs")).arg("-o").arg(d.join("by-rustc")).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&Command::new(d.join("by-rustc")).current_dir(&d).output().unwrap().stdout), want);
+    // the page: nothing native in it
+    for (f, out, entries) in [("main", "", &["page"][..]), ("shapes", "", &["walk", "swap"]), ("a/lib", "a", &["next"]), ("b/lib", "b", &["count"])] {
+        let flags: Vec<&str> = entries.iter().flat_map(|e| ["--entry", e]).collect();
+        let o = zsc(&root().join(format!("tests/native/link/{f}.zsc")), &d.join(out), &flags);
+        assert!(o.status.success(), "{f}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    assert_eq!(node(&d, "const m = await import('./main.js'); console.log(m.page('abc'));"), "153\n");
+
+    // what a side cannot use, and an error of another file's Rust
+    std::fs::write(d.join("lib.zsc"), "extern fn log(s: String) = \"console.log\";\nfn go(s: String) -> i32 { log(s); 1 }\nexport fn deep(s: String) -> i32 { go(s) }\nnative fn bad(p: &str) -> String {\n  let v = p.to_string(); drop(v);\n  v }\n@native export fn nat(s: String) -> String { bad(s) }\nexport native fn raw(x: i32) -> i32 { x }\n@js export fn page() -> i32 { 1 }\n").unwrap();
+    let f = d.join("e.zsc");
+    for (names, text, native, want) in [
+        ("deep", "@native export fn main() -> i32 { deep(\"a\") }", true, "(main → deep → go → log)\n  --> ./lib.zsc:2:27"),
+        ("nat", "@native export fn main() -> i32 { nat(\"a\").len() }", true, "`v` (moved at 5:31)\n  --> ./lib.zsc:6:3"),
+        ("page", "@native export fn main() -> i32 { page() }", true, "`page` is @js, and `main` is compiled to native code"),
+        ("nat", "export fn page() -> String { nat(\"a\") }", false, "`nat` is @native, and `page` is compiled to JavaScript (page → nat)"),
+        ("raw", "export fn page() -> i32 { raw(1) }", false, "`raw` is @native, and `page` is compiled to JavaScript"),
+        ("raw", "native { }\nexport fn page() -> i32 { raw(1) }", false, "`raw` is a `native fn`, and `page` is compiled to JavaScript"),
+        ("nat", "@wasm export fn page() -> i32 { nat(\"a\").len() }", false, "`nat` is @native, and `page` is compiled to Wasm"),
+        ("deep", "native { }\n@wasm export fn page() -> i32 { deep(\"a\") }", false, "calling `deep` (imported from another module, so it is JS here): `page` is compiled to Wasm"),
+    ] {
+        std::fs::write(&f, format!("import {{ {names} }} from \"./lib.zsc\";\n{text}\n")).unwrap();
+        let o = zsc(&f, &d.join("x"), if native { &["--target", "native"] } else { &[] });
+        let err = String::from_utf8_lossy(&o.stderr).replace(&format!("{}/", d.display()), "");
+        assert!(!o.status.success() && err.contains(want), "{text}: {err}");
+    }
 }
 
 /// tests/native/std.zsc: every function of the standard modules

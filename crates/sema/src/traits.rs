@@ -477,10 +477,20 @@ pub fn where_clause_meets_impl(p: &Program, t: Ty, callee: u32, args: &[Ty], par
     if !p.names_param(self_pattern, param) && !trait_patterns.iter().any(|&ty| p.names_param(ty, param)) {
         return false;
     }
-    if sig.regions.as_ref().is_some_and(|r| r.outer != 0)
-        || !region_free_impl_pattern(p, self_pattern, 0)
-        || !trait_patterns.iter().all(|&ty| region_free_impl_pattern(p, ty, 0))
-    {
+    // (an impl for a reference, `impl<P: Copy> Mul<S> for &NI<P>`, or of a trait for one, `Mul<&S>`: the caller's where
+    // clause for the reference, `for<'a> &'a NI<P>: Mul<&'a S>`, gives the goal at the references' lifetimes whatever
+    // the impl's lifetimes are, elliptic-curve's NonIdentity. Its lifetimes are those of the references the self type
+    // and the trait's arguments start with, and nothing else names one)
+    let mut refs = 0;
+    let mut referent = |mut ty: Ty| {
+        while let Ty::Ref(_, inner) = ty {
+            ty = *inner;
+            refs += 1;
+        }
+        ty
+    };
+    let referents: Vec<Ty> = std::iter::once(self_pattern).chain(trait_patterns.iter().copied()).map(&mut referent).collect();
+    if sig.regions.as_ref().is_some_and(|r| r.outer > refs) || !referents.iter().all(|&ty| region_free_impl_pattern(p, ty, 0)) {
         return false;
     }
     let wanted_trait = trait_name(imp);
@@ -500,7 +510,10 @@ pub fn where_clause_meets_impl(p: &Program, t: Ty, callee: u32, args: &[Ty], par
     };
     preds.iter().any(|(subject, qual, bounds)| {
         bounds.iter().any(|bound| {
-            if trait_name(bound) != wanted_trait || bound.contains(['\'', '=']) {
+            // (a bound with bindings, `Mul<S, Output = P>`, too: bound_args leaves them out, and the trait's arguments
+            // decide the impl)
+            // (lifetimes only of references, `Mul<&'a S>`: the impl's are of its references, above)
+            if trait_name(bound) != wanted_trait || !lifetimes_of_references_only(bound) {
                 return false;
             }
             let same_args = if bound.contains('<') {
@@ -511,8 +524,24 @@ pub fn where_clause_meets_impl(p: &Program, t: Ty, callee: u32, args: &[Ty], par
             } else {
                 trait_patterns.is_empty()
             };
+            // (whose bindings are the impl's associated types: `Output = u8` of an impl whose Output is `P` makes
+            // the result another type, which the impl does not give, so the impl's bounds are still asked)
             same_args && resolve(subject, qual) == Some(owner)
+                && (!bound.contains('=') || p.binding_mismatch(owner, bound, &caller_names, &caller_args).is_none())
         })
+    })
+}
+
+/// Whether every lifetime a bound writes is a reference's, `&'a S` (not `Foo<'a>`, `'a` or `dyn Tr + 'a`)
+fn lifetimes_of_references_only(bound: &str) -> bool {
+    let b = bound.as_bytes();
+    (0..b.len()).filter(|&i| b[i] == b'\'').all(|i| {
+        let mut j = i;
+        while j > 0 && b[j - 1] == b' ' {
+            j -= 1;
+        }
+        let after = b[i + 1..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
+        j > 0 && b[j - 1] == b'&' && b.get(i + 1 + after).is_some_and(|c| *c == b' ')
     })
 }
 

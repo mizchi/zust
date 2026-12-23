@@ -7,6 +7,9 @@
 //! - its `export fn`s, as `extern fn`s of the module `./lib.js` (the JS that zsc writes for it): the JS output imports
 //!   them, and the checker sees their signatures.
 //!
+//! A file with a native side is also linked with the modules it reaches, into one Rust program (link.rs): there an
+//! import is the function itself, and `@native fn`s and `native fn`s can be imported too.
+//!
 //! Not yet: a function with a numeric bound (one JS function per numeric type), one that performs an effect (a
 //! generator), a raw Rust `wasm fn`, and calling an imported function from an `@wasm fn` (an `extern` there is an
 //! error already). A standard module (`"std:fs"`, stdlib.rs) is no file: its `native fn`s come in whole.
@@ -14,7 +17,8 @@
 //! directory tree that mirrors the sources.
 
 use crate::analysis::{Expanded, Sources};
-use crate::ast::{Item, Member, Only, Pos, TsFrom, TyS};
+use crate::ast::{Item, Member, NTy, Only, Pos, TsFrom, TyS, WTy, ZscFn};
+use crate::check::Info;
 use crate::tsimport::TsError;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -22,16 +26,27 @@ use std::rc::Rc;
 
 /// Replaces each `import { .. } from "./x.zsc"` (and `import type` from one) by what it names. `stack`: the files
 /// being read, to report a cycle. An import with an error brings what it can.
-pub fn expand(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, sources: &Sources) -> Expanded {
-    expand_in(items, base, stack, &mut HashMap::new(), sources)
+/// `typed`: the modules will be compiled with the file, to native code (their types are kept)
+pub fn expand(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, sources: &Sources, typed: bool) -> Expanded {
+    let mut read = Read { modules: HashMap::new(), typed, sources };
+    let mut out = expand_in(items, base, stack, &mut read);
+    out.modules = read.modules.into_values().collect();
+    out.modules.sort_by_key(|m| m.order);
+    out
 }
 
 /// A chain of imports longer than this is an error (each module is read inside the one that imports it)
 const MAX_CHAIN: usize = 100;
 
-/// (`modules`: every module read in this compilation, by canonical path: one reached through two importers is
-/// read and checked once)
-fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, modules: &mut HashMap<PathBuf, Rc<Module>>, sources: &Sources) -> Expanded {
+struct Read<'a> {
+    /// every module read in this compilation, by canonical path: one reached through two importers is read and checked
+    /// once
+    modules: HashMap<PathBuf, Rc<Module>>,
+    typed: bool,
+    sources: &'a Sources,
+}
+
+fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, read: &mut Read) -> Expanded {
     let mut out = vec![];
     let mut errs: Vec<TsError> = vec![];
     let mut failed = vec![];
@@ -60,7 +75,7 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, modules: &
             continue;
         }
         let path = base.join(from);
-        let key = sources.key(&path);
+        let key = read.sources.key(&path);
         if stack.contains(&key) {
             errs.push(TsError { file: None, pos: *pos, msg: format!("`{from}`: an import cycle (a module cannot import one that imports it)") });
             continue;
@@ -69,10 +84,10 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, modules: &
             errs.push(TsError { file: None, pos: *pos, msg: format!("`{from}`: a chain of more than {MAX_CHAIN} imports") });
             continue;
         }
-        if !modules.contains_key(&key) {
-            match Module::read(&path, &key, stack, modules, sources) {
+        if !read.modules.contains_key(&key) {
+            match Module::read(&path, &key, stack, read) {
                 Ok(m) => {
-                    modules.insert(key.clone(), Rc::new(m));
+                    read.modules.insert(key.clone(), Rc::new(m));
                 }
                 Err(mut e) => {
                     if e.is_empty() {
@@ -89,7 +104,7 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, modules: &
                 }
             }
         }
-        let m = modules[&key].clone();
+        let m = read.modules[&key].clone();
         let spec = format!("{}.js", from.strip_suffix(".zsc").unwrap());
         let mut types: Vec<String> = vec![];
         for (n, npos) in names {
@@ -101,16 +116,18 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, modules: &
                 Some(Item::Fn { .. }) | Some(Item::WasmFn { .. }) | Some(Item::NativeFn { .. }) if !values => {
                     errs.push(TsError { file: None, pos: *npos, msg: format!("`{n}` is a function: `import {{ {n} }} from \"{from}\";` (`import type` brings types only)") });
                 }
-                Some(Item::Fn { only: Some(Only::Native), .. }) | Some(Item::NativeFn { .. }) => {
-                    errs.push(TsError { file: None, pos: *npos, msg: format!("`{n}` is native: it cannot be imported yet (imports are called through JavaScript)") });
+                Some(Item::NativeFn { name, args, ret, .. }) => {
+                    let args = args.iter().map(|a| written(&a.1, *npos)).collect();
+                    let zsc = Some(ZscFn { file: key.clone(), native: true });
+                    out.push(Item::Extern { name: name.clone(), module: Some(spec.clone()), generics: vec![], args, ret: written(ret, *npos), js: name.clone(), pos: *npos, zsc });
                 }
                 Some(Item::Fn { bounds, .. }) if !bounds.is_empty() => {
                     errs.push(TsError { file: None, pos: *npos, msg: format!("`{n}` has a numeric bound (one JS function per numeric type): it cannot be imported yet") });
                 }
-                Some(Item::Fn { name, .. }) if m.effects.get(name).is_some_and(|e| !e.is_empty()) => {
+                Some(Item::Fn { name, .. }) if m.info.effects.get(name).is_some_and(|e| !e.is_empty()) => {
                     errs.push(TsError { file: None, pos: *npos, msg: format!("`{n}` performs an effect (a generator in JS): it cannot be imported yet") });
                 }
-                Some(Item::Fn { name, generics, args, ret, is_async, .. }) => {
+                Some(Item::Fn { name, generics, args, ret, is_async, only, .. }) => {
                     let args: Vec<TyS> = args.iter().map(|(_, t)| t.clone()).collect();
                     let ret = ret.clone().unwrap_or(TyS::Unit);
                     // (an `async fn`'s callers get a `Promise` of its result)
@@ -118,7 +135,7 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, modules: &
                     for t in args.iter().chain([&ret]) {
                         uses(t, generics, &mut types);
                     }
-                    out.push(Item::Extern { name: name.clone(), module: Some(spec.clone()), generics: generics.clone(), args, ret, js: crate::js::ident(name), pos: *npos, zsc: true });
+                    out.push(Item::Extern { name: name.clone(), module: Some(spec.clone()), generics: generics.clone(), args, ret, js: crate::js::ident(name), pos: *npos, zsc: Some(ZscFn { file: key.clone(), native: *only == Some(Only::Native) }) });
                 }
                 Some(Item::WasmFn { .. }) => {
                     errs.push(TsError { file: None, pos: *npos, msg: format!("`{n}` is a Rust `wasm fn`: it cannot be imported yet (an `@wasm fn` can)") });
@@ -259,6 +276,19 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
+/// A type of a `native fn`, as zustscript writes it
+fn written(t: &NTy, pos: Pos) -> TyS {
+    let name = |n: &str, args: Vec<&NTy>| TyS::Name(n.into(), args.into_iter().map(|t| written(t, pos)).collect(), pos);
+    match t {
+        NTy::Scalar(WTy::Unit) => TyS::Unit,
+        NTy::Scalar(_) => name(&t.to_string(), vec![]),
+        NTy::Str(_) => name("String", vec![]),
+        NTy::Array(t, _) => name("Array", vec![t]),
+        NTy::Option(t) => name("Option", vec![t]),
+        NTy::Result(t, e) => name("Result", vec![t, e]),
+    }
+}
+
 /// The named types `t` uses (not its generic parameters, not the built-in ones)
 fn uses(t: &TyS, params: &[String], out: &mut Vec<String>) {
     match t {
@@ -279,34 +309,42 @@ fn uses(t: &TyS, params: &[String], out: &mut Vec<String>) {
     }
 }
 
-struct Module {
-    items: Vec<Item>,
-    effects: HashMap<String, BTreeSet<String>>,
+/// A module that is imported, without errors
+pub struct Module {
+    /// (canonical)
+    pub key: PathBuf,
+    /// as messages name it
+    pub path: String,
+    pub src: String,
+    pub items: Vec<Item>,
+    pub info: Info,
+    /// (a module comes after those it imports)
+    order: usize,
 }
 
 impl Module {
     /// Reads, expands and checks another module: an error in it is reported in its own file
-    fn read(path: &Path, key: &Path, stack: &mut Vec<PathBuf>, modules: &mut HashMap<PathBuf, Rc<Module>>, sources: &Sources) -> Result<Module, Vec<TsError>> {
-        let src = sources.read(path).map_err(|e| vec![TsError { file: None, pos: Pos { line: 1, col: 0 }, msg: format!("{}: {e}", path.display()) }])?;
+    fn read(path: &Path, key: &Path, stack: &mut Vec<PathBuf>, read: &mut Read) -> Result<Module, Vec<TsError>> {
+        let src = read.sources.read(path).map_err(|e| vec![TsError { file: None, pos: Pos { line: 1, col: 0 }, msg: format!("{}: {e}", path.display()) }])?;
         let file = path.display().to_string();
         let at = |pos: Pos, msg: String| TsError { file: Some((file.clone(), src.clone())), pos, msg };
         let items = crate::parse::Parser::new(&src).file().map_err(|(p, m)| vec![at(p, m)])?;
         let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         stack.push(key.to_path_buf());
-        let items = expand_in(items, &dir, stack, modules, sources).all();
+        let items = expand_in(items, &dir, stack, read).all();
         stack.pop();
         let items = items.map_err(|es| es.into_iter().map(|e| if e.file.is_some() { e } else { at(e.pos, e.msg) }).collect::<Vec<_>>())?;
-        let items = crate::tsimport::expand(items, &dir, sources).all().map_err(|es| es.into_iter().map(|e| if e.file.is_some() { e } else { at(e.pos, e.msg) }).collect::<Vec<_>>())?;
+        let items = crate::tsimport::expand(items, &dir, read.sources).all().map_err(|es| es.into_iter().map(|e| if e.file.is_some() { e } else { at(e.pos, e.msg) }).collect::<Vec<_>>())?;
         let items = crate::ast::with_prelude(items);
         let mut ck = crate::check::Checker::new();
-        ck.check_file(&items, false);
+        ck.check_file(&items, read.typed);
         if !ck.errors.is_empty() {
             let mut es = ck.errors.clone();
             es.sort_by_key(|e| (e.0.line, e.0.col));
             es.dedup();
             return Err(es.into_iter().map(|(p, m)| at(p, m)).collect());
         }
-        Ok(Module { items, effects: ck.info.effects })
+        Ok(Module { key: key.to_path_buf(), path: file, src, items, info: ck.info, order: read.modules.len() })
     }
 
     fn find(&self, n: &str) -> Option<&Item> {

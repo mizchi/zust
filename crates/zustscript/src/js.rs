@@ -1307,7 +1307,7 @@ impl<'a> Js<'a> {
                     let (args, ret) = (sig.args.clone(), sig.ret.clone());
                     // (a constructor is called with `new`: a function of its own)
                     let ctor = js.starts_with("new ");
-                    let zsc = self.info.zsc_externs.contains(n);
+                    let zsc = self.info.zsc_externs.contains_key(n);
                     if !ctor && (zsc || (!args.iter().any(is_option) && !needs_js_result(&ret))) {
                         return js;
                     }
@@ -1386,7 +1386,7 @@ impl<'a> Js<'a> {
                         }
                         Some(Callee::Extern(js)) => {
                             self.note_extern(n);
-                            if self.info.zsc_externs.contains(n) {
+                            if self.info.zsc_externs.contains_key(n) {
                                 return format!("{js}({})", a.join(", "));
                             }
                             let (sig, _, _) = &self.info.externs[n];
@@ -2470,7 +2470,14 @@ fn ts_plain_def(n: &str, items: &[Item], info: &Info, named: &mut BTreeSet<Strin
                 let alts: Vec<String> = e
                     .variants
                     .iter()
-                    .map(|(v, fs)| {
+                    .enumerate()
+                    .map(|(n, (v, fs))| {
+                        // (a union of a TS file: its own values)
+                        if let Some(r) = &e.ts {
+                            let Some(key) = &r.key else { return js_str(&r.tags[n]) };
+                            let fs = r.fields[n].iter().zip(fs).map(|(f, t)| format!("; readonly {f}: {}", ts_plain(t, named)));
+                            return format!("{{ readonly {key}: {}{} }}", js_str(&r.tags[n]), fs.collect::<String>());
+                        }
                         if e.unit_only() && !e.is_effect() {
                             js_str(v)
                         } else {
@@ -2501,7 +2508,7 @@ pub fn extern_check(items: &[Item], info: &Info) -> Option<(String, Vec<(usize, 
         if let Item::Extern { name, module, pos, .. } = it {
             let (sig, _, js) = &info.externs[name];
             let g = if sig.generics.is_empty() { String::new() } else { format!("<{}>", sig.generics.join(", ")) };
-            let side = |t: &Ty, named: &mut BTreeSet<String>, ret: bool| if info.zsc_externs.contains(name) { ts_plain(t, named) } else { ts_js_side(t, named, ret) };
+            let side = |t: &Ty, named: &mut BTreeSet<String>, ret: bool| if info.zsc_externs.contains_key(name) { ts_plain(t, named) } else { ts_js_side(t, named, ret) };
             let ps: Vec<String> = sig.args.iter().enumerate().map(|(k, t)| format!("a{k}: {}", side(t, &mut named, false))).collect();
             let want = format!("{g}({}) => {}", ps.join(", "), side(&sig.ret, &mut named, true));
             let k = checks.len();

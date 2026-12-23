@@ -6931,6 +6931,45 @@ impl Cx<'_> {
         r
     }
 
+    /// The call lowered through Deref can lose the loan of the original
+    /// owner (especially when another smart pointer wraps the sequence).
+    /// Only constrain the slice view, leaving element lifetimes intact.
+    pub(crate) fn rg_slice_deref_result(&mut self, e: &Expr, recv: &Expr, receiver: Ty, sid: u32, t: Ty) {
+        if !self.rg_on() || count(self.prog, t, 0).unwrap_or(0) == 0 {
+            return;
+        }
+        let Some(target) = self.deref_target(sid) else { return };
+        let elem = match self.strip_refs(target) {
+            Ty::Slice(elem) | Ty::Array(elem, _) => *elem,
+            _ => return,
+        };
+        let Some(n) = count(self.prog, elem, 0) else { return };
+        let Some(view) = Self::builtin_elem_tree(self.prog, t, elem, 1, &vec![0; n]) else { return };
+        if !view.contains(&1) { return; }
+        let key = e as *const Expr as usize;
+        let Some((_, tr)) = self.rg.calls.get(&key).cloned() else { return };
+        if tr.len() != view.len() { return; }
+        let sp = super::borrowck::pos(recv);
+        let r = if matches!(receiver, Ty::Ref(..)) {
+            let Some((_, tree)) = self.rt_expr(recv) else { return };
+            let mut ds = vec![];
+            let mut ty = receiver;
+            for lr in tree {
+                let Ty::Ref(m, inner) = ty else { break };
+                deref(&mut ds, lr, m);
+                ty = *inner;
+            }
+            let r = self.rg.var();
+            for d in ds { self.rg.edge(d, r, sp); }
+            r
+        } else {
+            self.rg_autoref(recv, receiver)
+        };
+        for (v, lr) in view.into_iter().zip(tr) {
+            if v == 1 { self.rg.edge(r, lr, sp); }
+        }
+    }
+
     /// A builtin view of a Deref target borrows the original receiver.
     pub(crate) fn rg_autoref_result(&mut self, e: &Expr, recv: &Expr, receiver: Ty, result: Ty, temporary: bool) {
         if !self.rg_on() {

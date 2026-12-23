@@ -4597,7 +4597,33 @@ impl<'p> Solver<'p> {
     /// A `collect`'s elements from its iterator's item (false: not known yet)
     fn collect_into(&mut self, recv: u32, r: u32) -> bool {
         let Some(item) = self.assoc_var(recv, "Item") else { return false };
+        self.collect_item_into(item, r)
+    }
+
+    /// collect_into with the item's variable
+    fn collect_item_into(&mut self, item: u32, r: u32) -> bool {
         let root = self.find(r);
+        // (a tuple of collections, std's FromIterator of tuples: each one from its part of the item, `(Vec<_>,
+        // String)` from `(i32, char)`)
+        let tuple = match self.shape[root as usize] {
+            Some(Shape::Adt(b, st, l)) if self.prog.is_tuple(b) => Some(self.adt_vars_of(st, l)),
+            Some(Shape::Known(Ty::Struct(sid))) if self.prog.is_tuple(sid) => {
+                let args = self.prog.structs[sid as usize].args.clone();
+                Some(args.into_iter().map(|a| self.known(a)).collect())
+            }
+            _ => None,
+        };
+        if let Some(parts) = tuple {
+            let items: Vec<u32> = parts.iter().map(|_| self.var()).collect();
+            let tb = self.prog.tuple_base(parts.len());
+            let t = self.adt(tb, items.clone());
+            self.unify(item, t);
+            let mut all = true;
+            for (i, p) in items.into_iter().zip(parts) {
+                all &= self.collect_item_into(i, p);
+            }
+            return all;
+        }
         match self.shape[root as usize] {
             Some(Shape::Bx(inner)) => {
                 if let Some(element) = self.slice_element_var(inner) {

@@ -1,2 +1,2 @@
-// expect: declares no type `Nope`
+// expect: declares no type or function `Nope`
 import type { Nope } from "../ts/unsupported.ts";

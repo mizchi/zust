@@ -1,0 +1,21 @@
+import { Shape, area, greet, role, older, find, first, load, each, pick, sum, big, plain } from "./ts/api.ts";
+import type { User, Role } from "./ts/types.ts";
+
+extern fn log(s: String) = "console.log";
+
+export async fn demo() {
+  let u = User { name: "ana", age: 30.0 };
+  log(greet(u, None) + ", " + greet(u, Some("yo")));
+  let r = match role(older(u, 5.0)) { Admin => "admin", Guest => "guest" };
+  log(r);
+  let f = match find([u], "bob") { Some(x) => x.name, None => "nobody" };
+  log(f + " " + first("xyz").unwrap_or("-") + first("").unwrap_or("-"));
+  let l = match await load("eve") { Some(x) => x.name, None => "nobody" };
+  let l2 = match await load("") { Some(x) => x.name, None => "nobody" };
+  log(l + " " + l2);
+  each(["a", "b"], (s, i) => log(s + i.to_string()));
+  let (a, b) = pick(3, (n) => n * 2);
+  log((a + b).to_string());
+  log(sum([1.0, 2.0], None).to_string() + " " + sum([1.0], Some(0.0)).to_string());
+  log(big(4, true).to_string() + " " + plain(1.0).to_string() + " " + area(Circle(2.0)).to_string());
+}

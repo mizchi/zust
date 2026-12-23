@@ -1,0 +1,6 @@
+// (what both sides use, from two modules: one type)
+export type Pair<T> = { left: T, right: T }
+export enum Step { Go(i32), Stop }
+fn help(x: i32) -> i32 { x * 10 }
+export fn walk(s: Step) -> i32 { match s { Go(n) => help(n), Stop => 0 } }
+export fn swap<T>(p: Pair<T>) -> Pair<T> { Pair { left: p.right, right: p.left } }

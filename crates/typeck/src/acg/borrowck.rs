@@ -142,6 +142,9 @@ pub enum Ev {
     /// ends (None). The events between are the guard's, in the order they are made: a guard's evaluation is one piece
     /// of the source, nested in the match's
     Guard(Option<Vec<(BPlace, bool)>>),
+    /// A by-value arm binding is only borrowed during its guard. At guard success
+    /// the scrutinee moves into it, invalidating loans of the old storage.
+    GuardMove(u32, Sp),
 }
 
 #[derive(Clone, Debug)]
@@ -2709,6 +2712,12 @@ impl Bk {
                     }
                 }
                 // (checked in the pre-pass, in the order the events are made)
+                Ev::GuardMove(id, sp) => {
+                    if loans_on && let Some(errs) = errs.as_deref_mut() {
+                        let live = live_loans(st, &live_at[i * w..(i + 1) * w]);
+                        self.check_loans(&live, &BPlace { local: *id, proj: vec![] }, Acc::Move, *sp, errs);
+                    }
+                }
                 Ev::Guard(_) | Ev::ConstValue(..) | Ev::ConstExit => {}
                 Ev::HoldThrough(l, srcs) => {
                     let ls = self.resolve(srcs, st);
@@ -7724,6 +7733,21 @@ impl Cx<'_> {
     pub(crate) fn bk_assign(&mut self, left: &Expr, srcs: &[Src]) {
         if !self.bk_on() {
             return;
+        }
+        // A store through a temporary write guard flows into the lock.
+        // The borrow of the stored value can outlive the guard itself.
+        if !srcs.is_empty() && self.bk.level >= 2
+            && let Expr::Unary(op, guard, _) = strip_paren(left)
+            && op == "*"
+            && let Expr::MethodCall(acquire, unwrap, _, _, _) = strip_paren(guard)
+            && matches!(unwrap.as_str(), "unwrap" | "expect")
+            && let Expr::MethodCall(lock, method, _, args, _) = strip_paren(acquire)
+            && args.is_empty()
+            && let Some((place, Some(Ty::Struct(sid)))) = self.bk_place(strip_paren(lock))
+            && matches!((self.std_struct_name(sid), method.as_str()), ("Mutex", "lock") | ("RwLock", "write"))
+            && self.bk.locals[place.local as usize].refs
+        {
+            self.bk_ev(Ev::Flow(place.local, srcs.to_vec()));
         }
         let Some((p, pt)) = self.bk_place(strip_paren(left)) else { return };
         let l = p.local;
