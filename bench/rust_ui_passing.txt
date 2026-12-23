@@ -3217,13 +3217,16 @@ run-pass	drop/issue-2734.rs
 run-pass	drop/issue-2735-2.rs
 run-pass	drop/issue-2735-3.rs
 run-pass	drop/issue-2735.rs
+run-pass	drop/issue-30018-nopanic.rs
 build-pass	drop/issue-35546.rs
 run-pass	drop/issue-48962.rs
 run-pass	drop/issue-90752-raw-ptr-shenanigans.rs
 run-pass	drop/issue-90752.rs
 run-pass	drop/issue-979.rs
 check-pass	drop/lint-if-let-rescope-false-positives.rs
+compile-fail	drop/lint-tail-expr-drop-order-borrowck.rs
 check-pass	drop/lint-tail-expr-drop-order-gated.rs
+compile-fail	drop/lint-tail-expr-drop-order.rs
 compile-fail	drop/missing-drop-method.rs
 run-pass	drop/multiple-drop-safe-code-25549.rs
 run-pass	drop/nested-return-drop-order.rs
@@ -3236,6 +3239,7 @@ run-pass	drop/same-alloca-reassigned-match-binding-16151.rs
 run-pass	drop/static-issue-17302.rs
 build-pass	drop/static-variable-with-drop-trait-9243.rs
 run-pass	drop/struct-field-drop-order.rs
+compile-fail	drop/tail_expr_drop_order-on-coroutine-unwind.rs
 check-pass	drop/tail_expr_drop_order-on-recursive-boxed-fut.rs
 run-pass	drop/terminate-in-initializer.rs
 run-pass	drop/trait-object-drop-10802.rs
@@ -5778,6 +5782,7 @@ compile-fail	lint/issue-109152.rs
 compile-fail	lint/issue-109529.rs
 check-pass	lint/issue-110573.rs
 compile-fail	lint/issue-111359.rs
+check-pass	lint/issue-112489.rs
 check-pass	lint/issue-121070-let-range.rs
 check-pass	lint/issue-14837.rs
 build-pass	lint/issue-1866.rs
@@ -6164,6 +6169,7 @@ check-pass	macros/expr_2021_implicit_in_2024.rs
 compile-fail	macros/failed-to-reparse-issue-137874.rs
 compile-fail	macros/failed-to-reparse-issue-139445.rs
 run-pass	macros/for-loop-macro-rules-hygiene.rs
+check-pass	macros/format-args-temporaries-async.rs
 check-pass	macros/format-args-temporaries.rs
 compile-fail	macros/format-empty-block-unit-tuple-suggestion-130170.rs
 compile-fail	macros/format-foreign-dollar-without-spec.rs
