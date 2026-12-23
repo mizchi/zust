@@ -3232,7 +3232,30 @@ impl Insts {
                     };
                     let blanket = matches!(n, "Borrow" | "BorrowMut" | "Any" | "DoubleEndedIterator");
                     // (`&F` is every Fn trait F is; `&mut F` is FnMut and FnOnce when F is FnMut, never Fn of itself)
-                    let fn_of_ref = match t {
+                    let callable = match t {
+                        // A nullary callback forwarded to another generic
+                        // function can name the same output with different
+                        // parameter names in the two signatures.
+                        Ty::Struct(s) if n == "FnOnce" && prog.structs[s as usize].placeholder.is_some() => {
+                            (|| {
+                                let (_, ps, ret) = parse_fn_bound(tr)?;
+                                if !ps.is_empty() { return None; }
+                                let want = prog.subst(prog.resolve_g(&ret, &gn).ok()?, &args);
+                                let (owner, _) = prog.placeholder_owner(s)?;
+                                let gens = &prog.sigs.get(owner as usize)?.generics;
+                                let env = TyEnv {
+                                    self_sid: None, self_ty: None,
+                                    params: gens.iter().enumerate().map(|(i, (name, bs))|
+                                        (name.clone(), Ty::Struct(prog.placeholder(owner, i as u32, name, bs)))).collect(),
+                                };
+                                Some(prog.structs[s as usize].placeholder.as_ref()?.iter().any(|b| {
+                                    parse_fn_bound(b).is_some_and(|(kind, args, ret)| {
+                                        matches!(kind.as_str(), "Fn" | "FnMut" | "FnOnce") && args.is_empty()
+                                            && prog.resolve_env(&ret, &env).ok() == Some(want)
+                                    })
+                                }))
+                            })().unwrap_or(false)
+                        }
                         Ty::Ref(m, Ty::Struct(s)) if prog.closure_of_struct.contains_key(&prog.base_of(*s)) || prog.structs[*s as usize].placeholder.is_some() => {
                             if m { matches!(n, "FnMut" | "FnOnce") } else { matches!(n, "Fn" | "FnMut" | "FnOnce") }
                         }
@@ -3284,7 +3307,7 @@ impl Insts {
                     let unit_known = t == Ty::Unit && crate::traits::unit_judged(n);
                     // (never more than `implements`' own no on the bound as written: the instantiated bound is only a
                     // second opinion that can take a no back)
-                    let r = !blanket && !fn_of_ref && !unit_known && inst_tr().as_deref().is_none_or(|b| b == tr || !prog.implements(t, b));
+                    let r = !blanket && !callable && !unit_known && inst_tr().as_deref().is_none_or(|b| b == tr || !prog.implements(t, b));
                     r
                 };
                 // (std's Borrow, which `blanket` leaves to its impls above: a bound of the program's fn whose type and
@@ -3302,6 +3325,12 @@ impl Insts {
                         }),
                         _ => false,
                     });
+                if std_no && matches!(t, Ty::Ref(false, Ty::Dyn(d)) if d.split('<').next().is_some_and(|name| name.trim() == "IntoIterator"))
+                    && tr.split('<').next().is_some_and(|s| s.trim() == "IntoIterator") && !prog.tdb.user.contains("IntoIterator")
+                    && !prog.ref_impls_trait("Iterator") && !prog.ref_impls_trait("IntoIterator")
+                {
+                    return Err(format!("`{}` is not an iterator {}", prog.tn(t), crate::traits::SOLVED_NO));
+                }
                 if std_no || borrow_no || ((own || t == Ty::Unit) && !prog.has_param(t) && held.unwrap_or_else(|| holds(tr)) == crate::traits::Ans::No) {
                     return Err(format!(
                         "the trait bound `{}: {}` is not satisfied (for `{pn}`)",

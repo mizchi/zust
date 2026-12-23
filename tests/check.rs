@@ -16397,3 +16397,31 @@ fn ambiguous_array_lengths_and_operator_casts_stay_unresolved() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn bindings_and_generic_diagnostics_survive_lowering() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let nested = "fn use_cb<T>(_:impl FnMut()->T) {} fn call<T>(f:impl FnMut()->T){\nuse_cb(async || f as _); } fn main(){}";
+    let callback = "fn set<V>(value:&mut Option<V>, create:impl FnOnce()->V){\nif value.is_none(){value.get_or_insert_with(create)} } fn main(){}";
+    let iter = "fn take<I:IntoIterator<Item=i32>>(_:I){} fn f<I:Iterator<Item=i32>>(x:&dyn IntoIterator<Item=i32,IntoIter=I>){\ntake(x); } fn main(){}";
+    for (src, msg) in [
+        ("fn main(){match &Some((1,2)) {\n Some((x, 3)) | &Some((ref x, 4)) => (), _=>() }}", "E0409"),
+        ("fn main(){match (1,2) {\n (mut x,1) | (2,x) => (), _=>() }}", "E0409"),
+        ("trait T {fn f(&self){\n || self.missing() }} fn main(){}", "E0599"),
+        (nested, "E0282"),
+        (callback, "mismatched types"),
+        (iter, "not an iterator"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+    for src in [
+        "fn main(){match (1,2) {(mut x,1) | (2,mut x) => {x+=1;}, _=>() }}".to_string(),
+        "trait T {fn g(&self); fn f(&self){let _c = || self.g();}} fn main(){}".into(),
+        callback.replace("with(create)", "with(create);"),
+        "fn take<I:IntoIterator<Item=i32>>(_:I){} fn f<I:Iterator<Item=i32>>(x:I){take(x);} fn main(){}".into(),
+    ] {
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

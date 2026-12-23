@@ -5754,6 +5754,26 @@ impl Cx<'_> {
             {
                 return Err(self.at(branch_pos(body), "type annotations needed for the closure result (E0282)".into()));
             }
+            // A cast to an inferred type at the tail of an async
+            // closure needs a concrete expected output type.
+            if let Some(Expr::Closure(_, _, None, body, _)) = crate::ast_closure::async_closure_inner(c)
+                && let tail @ Expr::Cast(_, ty) = super::borrowck::value_tail(body)
+                && matches!(**ty, crate::parse::Ty::Infer)
+            {
+                return Err(self.at(expr_start(tail), "type annotations needed for cast target (E0282)".into()));
+            }
+            // In a default method, an unconstrained closure result can
+            // mask a failed lookup on the trait's own receiver.
+            if let Expr::Closure(_, _, _, body, _) = c
+                && let Expr::MethodCall(receiver, method, _, _, sp) = super::borrowck::value_tail(body)
+                && matches!(&**receiver, Expr::Path(None, path) if ident_of(path) == Some("self"))
+                && let Some(tr) = self.prog.sigs.get(self.root as usize).and_then(|sig| sig.trait_of.as_deref())
+                && !self.prog.bound_has_supertraits(tr) && self.prog.fns_named(method).is_none()
+                && !self.prog.traits.get(tr).is_some_and(|ids| ids.iter().any(|&id|
+                    self.prog.names[id as usize].rsplit("::").next() == Some(method)))
+            {
+                return Err(self.at(sp.at, format!("no method named `{method}` found for `&Self` (E0599){RIGID_NO_BOUND}")));
+            }
             return err(SP, "cannot infer the return type of this closure; annotate it (`|..| -> T { .. }`)");
         };
         if self.user_code && self.bk.level >= 1 {

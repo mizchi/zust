@@ -314,18 +314,16 @@ impl Cx<'_> {
                 // (the bindings in the first alternative's order, which their drops follow (in reverse) whichever
                 // alternative matched: `E::A(x, y) | E::B(y, x)` drops y, then x. An arm of an alternative that binds
                 // them in another order rebinds them in that order first, `let (x, y) = (x, y);`)
-                let mut first: Vec<String> = vec![];
+                let mut first = vec![];
                 self.or_pat_names(&alts[0], &mut first)?;
-                let mut muts = vec![];
-                ident_muts(&alts[0], &mut muts);
                 for (k, p) in alts.into_iter().enumerate() {
                     let mut body = a.body.clone();
                     if k > 0 && first.len() > 1 && !binds_by_ref(&p) {
                         let mut mine = vec![];
                         self.or_pat_names(&p, &mut mine)?;
                         if mine != first {
-                            let pat = Pat::Tuple(first.iter().map(|n| Pat::Ident(false, muts.iter().any(|(m, b)| m == n && *b), n.clone(), None)).collect());
-                            let init = Expr::Tuple(first.iter().map(|n| path_expr(n)).collect());
+                            let pat = Pat::Tuple(first.iter().map(|(n, _, m)| Pat::Ident(false, *m, n.clone(), None)).collect());
+                            let init = Expr::Tuple(first.iter().map(|(n, _, _)| path_expr(n)).collect());
                             body = Expr::Block(
                                 None,
                                 false,
@@ -2706,11 +2704,11 @@ impl Cx<'_> {
     /// E0408: the alternatives of each or-pattern in p bind the same names, checked as rustc's resolver does before
     /// any type (an or-pattern inside an alternative first, then the alternatives). The names p binds go to out,
     /// each once, in the order rustc's binding map has them
-    pub(crate) fn or_pat_names(&self, p: &Pat, out: &mut Vec<String>) -> R<()> {
+    pub(crate) fn or_pat_names(&self, p: &Pat, out: &mut Vec<(String, bool, bool)>) -> R<()> {
         match p {
-            Pat::Ident(_, _, n, sub) => {
-                if !self.pat_ident_names_item(p) && !out.contains(n) {
-                    out.push(n.clone());
+            Pat::Ident(by_ref, mutable, n, sub) => {
+                if !self.pat_ident_names_item(p) && !out.iter().any(|x| x.0 == *n) {
+                    out.push((n.clone(), *by_ref, *mutable));
                 }
                 if let Some(s) = sub {
                     self.or_pat_names(s, out)?;
@@ -2738,9 +2736,17 @@ impl Cx<'_> {
                 // name of the others in order)
                 for (i, v) in each.iter().enumerate() {
                     let mut others = each.iter().enumerate().filter(|&(j, _)| j != i).flat_map(|(_, w)| w);
-                    if let Some(n) = others.find(|n| !v.contains(n)) {
+                    if let Some((n, _, _)) = others.find(|n| !v.iter().any(|x| x.0 == n.0)) {
                         let sp = at.get(i).copied().unwrap_or_default();
                         return Err(self.at(sp, format!("variable `{n}` is not bound in all patterns (E0408)")));
+                    }
+                }
+                // E0409 compares the written modes before match
+                // ergonomics makes two different bindings the same type.
+                for (i, bindings) in each.iter().enumerate().skip(1) {
+                    if let Some((name, _, _)) = bindings.iter().find(|b| !each[0].contains(b)) {
+                        let sp = at.get(i).copied().unwrap_or_default();
+                        return Err(self.at(sp, format!("variable `{name}` is bound inconsistently across alternatives (E0409)")));
                     }
                 }
                 for n in each.into_iter().flatten() {
@@ -5401,22 +5407,6 @@ fn binds_by_value(p: &Pat) -> bool {
 }
 
 /// Whether p has a `ref` / `ref mut` binding
-/// The `mut` flag of each name a pattern binds (`mut x` gives (x, true))
-fn ident_muts(p: &Pat, out: &mut Vec<(String, bool)>) {
-    match p {
-        Pat::Ident(_, m, n, sub) => {
-            out.push((n.clone(), *m));
-            if let Some(s) = sub {
-                ident_muts(s, out);
-            }
-        }
-        Pat::Ref(_, q) => ident_muts(q, out),
-        Pat::Tuple(v) | Pat::TupleStruct(_, v) | Pat::Slice(v) | Pat::Or(v, _) => v.iter().for_each(|q| ident_muts(q, out)),
-        Pat::Struct(_, fs, _) => fs.iter().for_each(|f| ident_muts(&f.1, out)),
-        _ => {}
-    }
-}
-
 fn binds_by_ref(p: &Pat) -> bool {
     match p {
         Pat::Ident(r, _, _, sub) => *r || sub.as_deref().is_some_and(binds_by_ref),
