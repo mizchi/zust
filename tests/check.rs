@@ -17050,3 +17050,87 @@ fn main() {
     let errors = Session::new(Options::default()).check(&good);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn associated_type_sized_proofs_retain_the_receiver_region() {
+    let source = r#"trait View { type Target: ?Sized; }
+fn take<'a, T: 'static>(x: Box<<&'a T as View>::Target>)
+where for<'b> &'b T: View, <&'static T as View>::Target: Sized {
+    let _owned = *x;
+}
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options::default()).check(src);
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|d| d.line == 4 && d.msg.contains("must outlive")), "{diagnostics:?}");
+    for good in [source.replace("&'static T", "&'a T"), source.replace("let _owned = *x", "let _borrow = &*x")] {
+        let diagnostics = check(&good);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn mutable_tree_views_preserve_key_and_value_types() {
+    for kind in ["IterMut", "RangeMut", "OccupiedEntry", "VacantEntry"] {
+        let src = format!("use std::collections::btree_map::{kind};
+fn narrow<'a>(x: {kind}<'static, u8, u8>) -> {kind}<'a, u8, u8> {{ x }}
+fn convert<'a, 'b>(x: {kind}<'a, &'static u8, u8>) -> {kind}<'a, &'b u8, u8> {{
+    x
+}}
+fn main() {{}}");
+        let diagnostics = Session::new(Options::default()).check(&src);
+        assert!(diagnostics.iter().any(|d| d.line == 4 && d.msg.contains("lifetime may not live long enough")), "{kind} {diagnostics:?}");
+        let good = src.replace("&'b u8", "&'static u8");
+        let diagnostics = Session::new(Options::default()).check(&good);
+        assert!(diagnostics.is_empty(), "{kind} {diagnostics:?}");
+    }
+}
+
+#[test]
+fn recursive_opaque_results_distinguish_defining_uses() {
+    let check = |src: &str| Session::new(Options::default()).check(src);
+    let source = r#"fn nested<T>(x: T) -> Option<&'static T> { None }
+fn recurse<T>(x: &'static T) -> &'static impl Sized {
+    if let Some(y) = nested(x) { return recurse(y); }
+    panic!()
+}
+fn main() {}
+"#;
+    let ds = check(source);
+    assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("cannot resolve opaque type")), "{ds:?}");
+    let ds = check(&source.replace("Option<&'static T>", "Option<T>"));
+    assert!(ds.is_empty(), "{ds:?}");
+
+    let source = r#"fn collect(x: impl AsRef<str>) -> impl IntoIterator<Item = u8> {
+    let _: Vec<u8> = collect(x.as_ref());
+    Vec::new()
+}
+fn main() {}
+"#;
+    let ds = check(source);
+    assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("E0792")), "{ds:?}");
+    let ds = check(&source.replace("_: Vec<u8>", "_"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn object_binding_uses_the_impl_lifetime() {
+    let source = r#"trait Sink { type Value; }
+trait Source<'a> {
+    type Item;
+    fn attach(&mut self, sink: Box<dyn Sink<Value=Self::Item> + 'a>);
+}
+struct Outlet<'a>(Box<dyn Sink<Value=u64> + 'a>);
+impl<'a> Source<'a> for Outlet<'a> {
+    type Item = u64;
+    fn attach(&mut self, sink: Box<dyn Sink<Value=<Self as Source>::Item> + 'a>) {
+        self.0 = sink;
+    }
+}
+fn main() {}
+"#;
+    let ds = Session::new(Options::default()).check(source);
+    assert!(ds.iter().any(|d| d.line == 9 && d.msg.contains("E0803")), "{ds:?}");
+    let ds = Session::new(Options::default()).check(&source.replace("as Source>", "as Source<'a>>"));
+    assert!(ds.is_empty(), "{ds:?}");
+}

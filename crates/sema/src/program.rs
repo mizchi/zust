@@ -5443,14 +5443,13 @@ impl Program {
                             p.direct_ref_fields.insert(id, mask);
                         }
                     }
-                } else if ii >= user && crate::prelude::unrenamed(name) == "Iter" {
-                    // The prelude's slice iterator uses a raw pointer. Its public type
-                    // carries the slice borrow, so the element must outlive that region.
+                } else if ii >= user && matches!(crate::prelude::unrenamed(name), "Iter" | "BtIterMut" | "__BtRMut") {
+                    // Raw-pointer iterators still carry the lifetime of the collection.
                     p.adt_regions.insert(sdefs.len() as u32, std::sync::Arc::new(crate::types::RAdtSyn {
                         lts: vec!["'slice".to_owned()],
                         fields: vec![],
                         outlives: vec![],
-                        ty_outlives: vec![("T".to_owned(), 0)],
+                        ty_outlives: sm.adt_generics.iter().map(|g| (g.clone(), 0)).collect(),
                     }));
                 }
                 // The declared types of its const parameters, by the parameter's place.
@@ -24385,7 +24384,10 @@ impl Program {
 
     fn same_closed_dyn_arguments(&self, a: &str, b: &str, depth: u32) -> bool {
         use crate::parse::{Bound, ItemKind, Ty as PTy};
-        if depth > 24 || [a, b].iter().any(|s| s.contains('\'') || s.contains(PMARK)) {
+        // A lifetime written solely on a qualified projection may
+        // disappear during normalization. Its result still has to pass
+        // the region-free comparison below.
+        if depth > 24 || [a, b].iter().any(|s| s.contains(PMARK) || s.contains('\'') && !s.contains(" as ")) {
             return false;
         }
         let ((a, a_send, a_sync), (b, b_send, b_sync)) = (crate::types::dyn_autos(a), crate::types::dyn_autos(b));
@@ -24393,7 +24395,7 @@ impl Program {
             return false;
         }
 
-        let parse = |text| {
+        let parse = |text: &str| {
             let file = crate::parse::parse_file(&format!("type __B = dyn {text};")).ok()?;
             let ItemKind::Type(_, _, _, Some(PTy::Dyn(mut bounds))) = file.items.into_iter().next()?.kind else { return None };
             let Bound::Trait(false, path) = bounds.pop()? else { return None };
@@ -24401,6 +24403,11 @@ impl Program {
                 return None;
             }
             if path.segs[..path.segs.len() - 1].iter().any(|seg| !seg.args.is_empty()) {
+                return None;
+            }
+            if text.contains('\'') && !path.segs.last()?.args.iter().all(|a| {
+                matches!(a, crate::parse::GArg::Bind(_, PTy::Path(Some(_), _)))
+            }) {
                 return None;
             }
             Some(path)
@@ -28325,7 +28332,13 @@ impl VarianceCache {
         // (the prelude's types stand for std's: raw pointers in them are as `NonNull` (covariant); its cells are
         // invariant)
         if let Some(covariant) = prog.prelude_adt_covariant(base, self.prelude_from.unwrap_or(prog.prelude_from)) {
-            let v: std::sync::Arc<[Var]> = vec![if covariant { Var::Co } else { Var::Inv }; nl + ng].into();
+            // Mutable BTreeMap views borrow the map covariantly, but both
+            // key and value types must remain invariant.
+            let mut slots = vec![if covariant { Var::Co } else { Var::Inv }; nl + ng];
+            if matches!(prog.structs[base as usize].name.as_str(), "BtIterMut" | "__BtRMut" | "__BtOccupiedE" | "__BtVacantE" | "__BtE") {
+                slots[nl..].fill(Var::Inv);
+            }
+            let v: std::sync::Arc<[Var]> = slots.into();
             self.variance.insert(base, v.clone());
             return v;
         }

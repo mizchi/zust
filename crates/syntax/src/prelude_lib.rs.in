@@ -24873,6 +24873,17 @@ impl<K, V> BtIter<K, V> {
     }
 }
 
+pub type __BtIMu<K, V> = BtIterMut<K, V>;
+
+pub struct __BtRMut<K, V> {
+    inner: BtIterMut<K, V>,
+}
+
+impl<K, V> Iterator for __BtRMut<K, V> {
+    type Item = (&K, &mut V);
+    fn next(&mut self) -> Option<(&K, &mut V)> { self.inner.next() }
+}
+
 pub struct BtIterMut<K, V> {
     ks: *const K,
     vs: *mut V,
