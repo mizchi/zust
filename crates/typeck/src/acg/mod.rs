@@ -5820,6 +5820,70 @@ impl Cx<'_> {
         }
     }
 
+    // A missing initializer type can be secondary to a concrete
+    // mismatch at its first use. Check the callee's outer result
+    // before asking inference to solve its type arguments.
+    fn deferred_result_error(&self, name: &str, next: &Stmt) -> Option<String> {
+        let Stmt::Let(_, Some(expected), Some(Expr::Call(callee, args)), _, _) = next else { return None };
+        if !args.iter().any(|e| matches!(e, Expr::Path(None, p) if is_ident(p, name))) { return None; }
+        let sig = &self.prog.sigs[self.fn_item(callee)? as usize];
+        let expected = self.parse_ty(expected).ok()?;
+        let Ty::Struct(sid) = sig.ret else { return None };
+        if !matches!(expected, Ty::Bool | Ty::Char) && !expected.is_int() && !expected.is_float() { return None; }
+        let owner = &self.prog.structs[self.prog.base_of(sid) as usize].name;
+        Some(self.at(expr_start(callee), format!("mismatched types: expected `{}`, found `{owner}` (E0308)", self.prog.tn(expected))))
+    }
+
+    // An inherent method's arity is fixed even when some generic
+    // parameters of a tuple struct receiver are still unknown.
+    fn deferred_arity_error(&self, name: &str, init: &Expr, next: &Stmt) -> Option<String> {
+        let Expr::Call(ctor, _) = strip_paren(init) else { return None };
+        let Expr::Path(None, p) = ctor.as_ref() else { return None };
+        let owner = ident_of(p)?;
+        let sid = *self.prog.struct_index.get(owner)?;
+        let Stmt::Expr(Expr::MethodCall(recv, method, _, args, span), _) = next else { return None };
+        if !matches!(recv.as_ref(), Expr::Path(None, p) if is_ident(p, name)) { return None; }
+        let id = *self.prog.index.get(&format!("{owner}::{method}"))?;
+        let sig = &self.prog.sigs[id as usize];
+        if sig.impl_of != Some(sid) || !sig.has_self || sig.trait_of.is_some() { return None; }
+        let want = sig.params.len().checked_sub(1)?;
+        let got = args.len();
+        if want == got { return None; }
+        let plural = |n| if n == 1 { "" } else { "s" };
+        let verb = if got == 1 { "was" } else { "were" };
+        Some(self.at(span.at, format!("this method takes {want} argument{} but {got} argument{} {verb} supplied (E0061)", plural(want), plural(got))))
+    }
+
+    // A placeholder in a function pointer's parameter list represents
+    // one type. It cannot acquire a late-bound lifetime from a later
+    // call, even when the initializer diverges and produces no value.
+    fn check_inferred_fn_inputs(&self, name: &str, arity: usize, later: &[Stmt]) -> R<()> {
+        for stmt in later {
+            let expr = match stmt {
+                Stmt::Let(pat, _, init, _, _) if !crate::ast_closure::pat_binds_name_pub(pat, name) => init.as_ref(),
+                Stmt::Expr(expr, _) => Some(expr),
+                Stmt::Item(_) => continue,
+                _ => break,
+            };
+            let Some(Expr::Call(callee, args)) = expr.map(strip_paren) else { continue };
+            let Some(id) = self.fn_item(callee) else { continue };
+            let sig = &self.prog.sigs[id as usize];
+            // A missing region summary means every lifetime was
+            // elided. Inside a fn pointer, elision introduces a binder.
+            for (i, (arg, ty)) in args.iter().zip(&sig.params).enumerate() {
+                if let Expr::Path(None, p) = strip_paren(arg)
+                    && is_ident(p, name) && matches!(ty, Ty::Fn(ft) if ft.params.len() == arity
+                        && ft.params.iter().any(|t| matches!(t, Ty::Ref(..))))
+                    && sig.regions.as_ref().is_none_or(|regions| regions.slots.get(i).is_some_and(|slots| slots.first() == Some(&crate::types::R_FN)
+                        && slots.iter().any(|&r| crate::types::is_bound_code(r))))
+                {
+                    return Err(self.at(p.pos, "mismatched types: one function pointer is more general than the other (E0308)".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A binding declared without a value (`let x: T;` / a part of `let [x, ];`): its storage, zeroed, and its drop
     /// flag clear until an assignment
     fn declare_uninit(&mut self, name: String, ty: Ty, is_mut: Option<bool>, let_at: crate::parse::Pos) {
@@ -6525,6 +6589,11 @@ impl Cx<'_> {
                         (Some(i), Some(o)) if ann.is_none() && hintable(i) => self.lookup(o).map(|x| x.1),
                         _ => None,
                     };
+                    if let Some(crate::parse::Ty::Fn(inputs, _, _)) = ann_ty
+                        && !inputs.is_empty() && inputs.iter().all(|t| matches!(t, crate::parse::Ty::Infer))
+                    {
+                        self.check_inferred_fn_inputs(&name, inputs.len(), &blk.stmts[i + 1..])?;
+                    }
                     // A deferred binding has storage but its drop flag stays clear until assignment.
                     let Some(init) = init else {
                         let ann = ann.filter(|&a| !has_hole(self.prog, a));
@@ -6533,6 +6602,9 @@ impl Cx<'_> {
                                 && let Some(at) = recursive_box_assignment(&name, &blk.stmts[i + 1..])
                             {
                                 return Err(self.at(at, "overflow assigning `Box<_>` to `_` (E0275)".to_string()));
+                            }
+                            if let Some(e) = blk.stmts.get(i + 1).and_then(|st| self.deferred_result_error(&name, st)) {
+                                return Err(e);
                             }
                             return err(SP, "cannot infer the type of this `let`; annotate it");
                         };
@@ -6669,6 +6741,11 @@ impl Cx<'_> {
                     };
                     let lit0 = std::mem::replace(&mut self.bk.lit_fields_for, lit);
                     let r = self.expr(init, ann.or(hint)).map_err(|e| {
+                        if e.contains("type annotations needed") && let Some(error) = blk.stmts.get(i + 1)
+                            .and_then(|st| self.deferred_arity_error(&name, init, st))
+                        {
+                            return error;
+                        }
                         // With a single arm and no expected type, the type
                         // variable belongs to the binding of the whole match.
                         if ann.is_none() && hint.is_none() && matches!(strip_paren(init), Expr::Match(_, arms) if arms.len() == 1)

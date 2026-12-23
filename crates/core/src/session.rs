@@ -6603,6 +6603,7 @@ impl Session {
                     }
                     match prog.tdb.assoc_bound(&prog, v, b, (names, args), (&gn, &rigid)) {
                         (_, Some((proj, got, want))) => {
+                            let proj = proj.replace('#', "");
                             return Err(format!("{}:1: type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", line(), prog.tn(want).replace('#', ""), prog.tn(got).replace('#', "")));
                         }
                         (crate::traits::Ans::No, None) => {

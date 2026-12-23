@@ -1660,11 +1660,23 @@ impl TraitDb {
         }
         w.eqs = eqs;
         let local = self.user.contains(&w.tr);
+        // A rigid parameter with only a bare Deref bound has
+        // an abstract Target. An associated type declaration that
+        // requires a particular target needs a separate equality.
+        let deref = !strict && !local && w.tr == "Deref";
         let iterator = strict && !local && w.tr == "Iterator";
-        if (local || iterator) && w.eqs_read {
+        if (local || iterator || deref) && w.eqs_read {
             for (n, x) in &w.eqs {
                 let actual = if local {
                     cx.normalize_binding(t, n, &w.tr, w.args.as_deref())
+                } else if deref && n == "Target" && !p.mentions_assoc(*x)
+                    && let Ty::Struct(sid) = t
+                    && let Some(bounds) = &p.structs[sid as usize].placeholder
+                    && bounds.iter().any(|b| b == "Deref")
+                    && bounds.iter().all(|b| matches!(b.as_str(), "Copy" | "Clone" | "Sized" | "Send" | "Sync" | "Deref"))
+                {
+                    let projection = crate::types::AssocTy { base: t, name: n.clone() };
+                    Some((Ty::Assoc(crate::types::intern_assoc(projection)), BindingOwner::Written("Deref")))
                 } else if n == "Item" && p.implements(t, "Iterator") {
                     p.normalize(t, "Iterator", n).filter(|&ty| ground(p, ty, 0))
                         .map(|ty| (ty, BindingOwner::Written("Iterator")))

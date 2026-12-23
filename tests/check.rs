@@ -16662,3 +16662,26 @@ fn owned_array_pattern_moves_non_copy_elements() {
         assert!(ds.is_empty(), "{ok}: {ds:?}");
     }
 }
+
+#[test]
+fn deferred_argument_errors_and_rigid_deref_target() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ptr = "fn take(_:fn(&str)){} fn main(){let p:fn(_)=unimplemented!();\ntake(p);}";
+    let ret = "fn get<T>(_:Vec<T>)->Option<T>{None} fn main(){let v;\nlet x:char=get(v);}";
+    let args = "struct S<T>(Option<T>); impl<T> S<T>{fn take(&self,_:T,_:T){}} fn main(){let s=S(None);\ns.take(1u32);}";
+    let gat = "use std::ops::Deref; trait A<U>{type I<'a>:Deref<Target=U>;} impl<T:Copy+Deref> A<T> for T{\ntype I<'a>=T;} fn main(){}";
+    for (src, msg) in [(ptr, "more general"), (ret, "mismatched types"), (args, "E0061"), (gat, "E0271")] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+    for src in [
+        ptr.replace("&str", "&'static str"),
+        ptr.replace("fn(_)", "fn(&str)"),
+        ret.replace("let v;", "let v=vec!['x'];").replace("x:char","x:Option<char>"),
+        args.replace("S(None)", "S(None::<u32>)").replace("take(1u32)", "take(1,2)"),
+        gat.replace("Copy+Deref>", "Copy+Deref<Target=T>>"),
+    ] {
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
