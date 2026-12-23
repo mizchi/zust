@@ -4124,7 +4124,7 @@ fn adt_checks(attrs: &[String], g: &Generics, tys: &[&PTy], union: bool, nfields
         if nfields == 0 {
             return err("unions cannot have zero fields");
         }
-        if let Some(d) = derives.iter().find(|d| !matches!(d.as_str(), "Clone" | "Copy")) {
+        if let Some(d) = derives.iter().find(|d| !matches!(d.as_str(), "Clone" | "Copy" | "Eq")) {
             return Err(format!("\u{5}{d}\u{5}this trait cannot be derived for unions: `{d}`"));
         }
         if derives.iter().any(|d| d == "Clone") && !derives.iter().any(|d| d == "Copy") {
@@ -6188,7 +6188,8 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
             && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC])
         {
             note_const_fn(item, sm, fs, &format!("{name}#const-generic"), sig.has_self);
-        } else if (simple_owner && (!sig.has_self || bool_method || value_method || array_view)) || generic_constructor || specialized || string_view {
+        } else if (simple_owner && (!sig.has_self || bool_method || value_method || array_view
+                || scalar_receiver && matches!(sig.ret, TySyn::Prim(ty) if ty.is_int()))) || generic_constructor || specialized || string_view {
             note_const_fn(item, sm, fs, &name, sig.has_self);
         }
     }
@@ -7097,7 +7098,7 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     // Layout helpers can require a named bound even when they take no value arguments.
     if sig.is_const && !sig.is_unsafe && !sig.generics.is_empty() && !item.init_text.is_empty()
         && sig.preds.is_empty()
-        && (sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| bound == "Copy"))
+        && (sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| bound == "Copy" || bound.starts_with(CONST_GENERIC)))
             || sig.params.is_empty() && sig.ret == TySyn::Prim(Ty::Usize)
                 && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| {
                     !bound.contains(['<', '('])
@@ -7119,7 +7120,12 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     }
     check_exported_generics(item, &sig)?;
     let result_ret = matches!(&sig.ret, TySyn::App(n, _) if n == "Result");
-    let bad_main = named_main && (generic || !sig.params.is_empty() || (sig.ret != TySyn::Prim(Ty::Unit) && !result_ret));
+    // Resolve the hidden type of an opaque termination result from
+    // the body before checking its entry-point ABI.
+    let termination = named_main && matches!(&fs.ret, Some(PTy::Impl(bounds))
+        if bounds.iter().any(|b| matches!(b, Bound::Trait(false, path)
+            if path.segs.last().is_some_and(|s| s.name == "Termination"))));
+    let bad_main = named_main && (generic || !sig.params.is_empty() || (sig.ret != TySyn::Prim(Ty::Unit) && !result_ret && !termination));
     // (an `async fn main` cannot be the entry either (E0752): its symbol tells it from the others)
     let async_main = named_main && fs.quals.iter().any(|q| q == "async");
     if bad_main || async_main {
@@ -7197,13 +7203,13 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
         // by its initializer as well, since impls of one type for different arguments (`impl S<u8>`, `impl S<u16>`)
         // can each have a const of one name, with one initializer too (`|| size_of::<Self>()` of `impl S<u8>` and of
         // `impl S<u16>`: the impl's self type is in the name). The callback is a fn outside the impl: `Self` in it is
-        // the impl's type, and a closure that names the impl's parameters is left as it was. A trait impl's member
-        // that has fns is taken for a method (the E0046 check), so its consts are left as they were)
-        Some(o) if !o.is_trait && o.impl_trait.is_none() => {
+        // the impl's type, and a closure that names the impl's parameters is left as it was. Include the trait
+        // in the callback's identity since two impls can declare identical constants on the same type)
+        Some(o) if !o.is_trait => {
             let hidden: Vec<&str> = o.generics.iter().map(|g| g.0.as_str()).collect();
             let self_ty = if hidden.is_empty() { Some(&o.self_ty) } else { None };
             let hidden = if self_ty.is_some() { hidden } else { std::iter::once("Self").chain(hidden).collect() };
-            let identity = format!("{:?}", o.self_ty).bytes().fold(text_hash(), |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+            let identity = format!("{:?} {:?}", o.self_ty, o.impl_trait).bytes().fold(text_hash(), |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
             initializer_callbacks(&format!("{}${n}${identity:x}", o.base), &item.init_text, sm, self_ty, &hidden)
         }
         Some(_) => item.init_text.clone(),

@@ -263,7 +263,7 @@ Known differences from rust-analyzer are listed in [CONTRIBUTING.md](CONTRIBUTIN
 
 ## Status
 
-Numbers measured <!-- measured -->2026-12-23, d221735<!-- /measured --> by CI on each push to main. Details:
+Numbers measured <!-- measured -->2026-12-23, eaeae08<!-- /measured --> by CI on each push to main. Details:
 [SUPPORT.md](SUPPORT.md) (what is supported) and [PERFORMANCE.md](PERFORMANCE.md) (speed, size, memory, and
 comparisons with rustc and others).
 
@@ -276,10 +276,10 @@ features, or special flags):
 <!-- auto:ui -->
 | kind | applicable | pass |
 |---|---:|---:|
-| run-pass (builds, runs, same output) | 2622 | 2442 (93.1%) |
-| check-pass (accepted by `zustc check`) | 1880 | 1799 (95.7%) |
+| run-pass (builds, runs, same output) | 2622 | 2450 (93.4%) |
+| check-pass (accepted by `zustc check`) | 1880 | 1807 (96.1%) |
 | build-pass | 152 | 143 (94.1%) |
-| compile-fail (rejected at an annotated line) | 7623 | 7346 (96.4%) |
+| compile-fail (rejected at an annotated line) | 7623 | 7357 (96.5%) |
 <!-- /auto:ui -->
 
 [SUPPORT.md](SUPPORT.md) breaks this down by area: the language, the checks, the runtime and std, and what is left.
