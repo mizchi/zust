@@ -10966,7 +10966,17 @@ impl Cx<'_> {
         // address, a number in a register. A call through the result would read a register as an address)
         if let (Ty::Fn(f), Ty::Fn(g)) = (from, to) {
             let differs = |x: Ty, y: Ty| x.is_agg() != y.is_agg();
-            if differs(f.ret, g.ret) || f.params.iter().zip(&g.params).any(|(&x, &y)| differs(x, y)) {
+            let machine_result = |sig: &crate::types::FnTy| {
+                if !sig.ret.is_agg() {
+                    return clif_ty(sig.ret);
+                }
+                if sig.foreign_abi && !self.prog.target.is_wasm() && !sig.params.iter().any(|t| t.is_agg()) {
+                    return native_c_enum_scalar(self.prog, sig.ret);
+                }
+                None
+            };
+            if (differs(f.ret, g.ret) && (machine_result(f).is_none() || machine_result(f) != machine_result(g)))
+                || f.params.iter().zip(&g.params).any(|(&x, &y)| differs(x, y)) {
                 return err(span, format!(
                     "transmuting `{}` to `{}` is not supported: zustc passes an aggregate by address, a number in a register",
                     self.prog.tn(from), self.prog.tn(to)));
@@ -16849,7 +16859,21 @@ impl Cx<'_> {
                     return Some(());
                 }
                 if sd.is_enum {
-                    return None;
+                    // C tagged unions overlay all payloads. An integer leaf in
+                    // any variant makes its eightbyte INTEGER under SysV.
+                    let base = &self.prog.structs[self.prog.base_of(sid) as usize];
+                    if self.prog.target != crate::target::Target::X86_64Linux
+                        || !self.prog.repr_c.contains(&base.name) && !self.prog.reprs.contains_key(&base.name)
+                    {
+                        return None;
+                    }
+                    out.push((off, false, self.prog.size_align(sd.tag).0));
+                    for variant in &sd.variants {
+                        for &(_, ft, fo) in &variant.fields {
+                            self.c_leaves(ft, off + fo, out)?;
+                        }
+                    }
+                    return Some(());
                 }
                 for &(_, ft, fo) in &sd.fields {
                     self.c_leaves(ft, off + fo, out)?;
@@ -16928,21 +16952,6 @@ impl Cx<'_> {
         if self.prog.target.is_aarch64() && ct == types::F32 { 4 * k as i32 } else { 8 * k as i32 }
     }
 
-    /// A fieldless enum with a C or explicit integer representation has that integer's C ABI.
-    fn c_enum_tag(&self, ty: Ty) -> Option<Type> {
-        let Ty::Struct(id) = ty else { return None };
-        let sd = &self.prog.structs[id as usize];
-        let base = &self.prog.structs[self.prog.base_of(id) as usize];
-        if !sd.is_enum || !(self.prog.reprs.contains_key(&base.name) || self.prog.repr_c.contains(&base.name))
-            || sd.variants.is_empty()
-            || sd.variants.iter().any(|variant| !variant.fields.is_empty())
-            || self.prog.size_align(sd.tag) != (sd.size, sd.align)
-        {
-            return None;
-        }
-        clif_ty(sd.tag)
-    }
-
     /// Lowers aggregate values at a foreign call. Rust fat pointers use a pair of scalar registers and zero-sized
     /// values are ignored. C aggregates use the target's aggregate classification and may return through sret.
     pub(crate) fn c_call(&mut self, target: CCall, sig: &FnSig, cv: Vec<Value>, sret: Option<Value>, span: Sp) -> R<V> {
@@ -16977,9 +16986,9 @@ impl Cx<'_> {
         let ret_regs = match sret {
             Some(_) => {
                 let p = it.next().unwrap();
-                let classes = if let Some(scalar) = wasm_c_result(self.prog, sig) {
+                let classes = if let Some(scalar) = c_scalar_result(self.prog, sig) {
                     Some(vec![scalar])
-                } else if imported_c && let Some(tag) = self.c_enum_tag(sig.ret) {
+                } else if !sig.extern_rust && !self.prog.target.is_wasm() && let Some(tag) = native_c_enum_scalar(self.prog, sig.ret) {
                     Some(vec![tag])
                 } else if sig.extern_rust && sig.ret.is_fat() {
                     Some(vec![PTR, PTR])
@@ -17007,17 +17016,41 @@ impl Cx<'_> {
         // (the argument registers taken so far, general and FP: a struct goes whole in registers or whole on the
         // stack, which the struct's scalars, each a Cranelift argument, would not do)
         let (gprs, fprs) = if self.prog.target.is_aarch64() { (8, 8) } else { (6, 8) };
+        // SysV decides register allocation before laying out the outgoing
+        // stack. A MEMORY argument consumes no registers, so later scalar
+        // arguments can still use them. Keep stack words in source order.
+        let sysv = self.prog.target == crate::target::Target::X86_64Linux && !sig.extern_rust && !sig.variadic;
+        let mut stack = Vec::new();
         let (mut ngrn, mut nsrn) = (args.len(), 0);
         for &pt in &sig.params {
             if !pt.is_agg() && clif_ty(pt).is_none() {
                 continue;
             }
             let v = it.next().unwrap();
-            let tag = if imported_c { self.c_enum_tag(pt) } else { None };
+            let tag = if imported_c { native_c_enum_scalar(self.prog, pt) } else { None };
             if !pt.is_agg() || tag.is_some() {
                 let v = if let Some(tag) = tag { self.b.ins().load(tag, mf(), v, 0) } else { v };
                 match tag.or_else(|| clif_ty(pt)) {
+                    Some(t) if sysv && t.is_float() && nsrn >= fprs => {
+                        let bits = if t == types::F32 { types::I32 } else { types::I64 };
+                        stack.push(self.b.ins().bitcast(bits, mf(), v));
+                        continue;
+                    }
                     Some(t) if t.is_float() => nsrn += 1,
+                    Some(types::I128) if sysv && ngrn + 2 > gprs => {
+                        if stack.len() % 2 != 0 {
+                            stack.push(self.b.ins().iconst(types::I64, 0));
+                        }
+                        let tmp = self.temp(pt);
+                        self.b.ins().store(mf(), v, tmp, 0);
+                        stack.push(self.b.ins().load(types::I64, mf(), tmp, 0));
+                        stack.push(self.b.ins().load(types::I64, mf(), tmp, 8));
+                        continue;
+                    }
+                    _ if sysv && ngrn >= gprs => {
+                        stack.push(v);
+                        continue;
+                    }
                     // (AAPCS64 starts an i128 at an even register)
                     Some(types::I128) => ngrn = if self.prog.target.is_aarch64() { ngrn.next_multiple_of(2) } else { ngrn } + 2,
                     _ => ngrn += 1,
@@ -17036,17 +17069,48 @@ impl Cx<'_> {
             }
             if let Ty::Struct(id) = pt && self.prog.structs[id as usize].nullable_fn_pointer {
                 // This scalar can still go on the stack after the argument registers are full.
-                args.push(self.load_pointer_word(v, 0));
-                ngrn += 1;
+                let pointer = self.load_pointer_word(v, 0);
+                if sysv && ngrn >= gprs {
+                    stack.push(pointer);
+                } else {
+                    args.push(pointer);
+                    ngrn += 1;
+                }
                 continue;
             }
-            let Some(cls) = self.c_classes(pt) else {
+            let classes = self.c_classes(pt);
+            let (size, align) = self.prog.size_align(pt);
+            if sysv && align <= 8 && (size > 16 || classes.as_ref().is_some_and(|cls| {
+                let floats = cls.iter().filter(|t| t.is_float()).count();
+                ngrn + cls.len() - floats > gprs || nsrn + floats > fprs
+            })) {
+                // The last stack slot can extend beyond the source object.
+                // Bound the IR expansion (one scalar operand per eightbyte).
+                if size > 64 * 1024 {
+                    return err(span, "by-value C argument exceeds the supported stack argument size (64 KiB)");
+                }
+                let words = size.div_ceil(8);
+                let place = if size % 8 == 0 {
+                    v
+                } else {
+                    let tmp = self.temp(Ty::Array(intern(Ty::U64), words));
+                    let zero = self.b.ins().iconst(types::I64, 0);
+                    self.b.ins().store(mf(), zero, tmp, (words * 8 - 8) as i32);
+                    self.copy(tmp, v, pt);
+                    tmp
+                };
+                for word in 0..words {
+                    stack.push(self.b.ins().load(types::I64, mf(), place, (word * 8) as i32));
+                }
+                continue;
+            }
+            let Some(cls) = classes else {
                 return err(span, "passing this struct by value to an extern fn is not supported (only C structs of up to 16 bytes are)");
             };
             if cls.is_empty() {
                 continue;
             }
-            // (scalars past the registers go on the stack alone: a struct is refused only for the kind it needs)
+            // Targets without stack aggregate lowering still need the register check.
             let floats = cls.iter().filter(|c| c.is_float()).count();
             let ints = cls.len() - floats;
             if (ints > 0 && ngrn + ints > gprs) || (floats > 0 && nsrn + floats > fprs) {
@@ -17060,6 +17124,14 @@ impl Cx<'_> {
                 let off = self.c_class_off(k, ct);
                 args.push(self.b.ins().load(ct, mf(), tmp, off));
             }
+        }
+        if !stack.is_empty() {
+            // Unused integer argument registers are caller-saved. Fill them
+            // so both scalar backends put every following word on the stack.
+            for _ in ngrn..gprs {
+                args.push(self.b.ins().iconst(types::I64, 0));
+            }
+            args.extend(stack);
         }
         // (a variadic fn's arguments past its named ones, in their order: scalars, as E0617 leaves them)
         args.extend(it);

@@ -1,4 +1,5 @@
 # tests/ui tests zustc passes (rust-lang/rust 1.100.0, 0ef1bc386); bench/rust_ui.py --write-baseline
+run-pass	abi/abi-sysv64-arg-passing.rs
 run-pass	abi/anon-extern-mod.rs
 run-pass	abi/c-stack-as-value.rs
 run-pass	abi/c-stack-returning-int64.rs
@@ -30,15 +31,19 @@ run-pass	abi/extern/extern-return-TwoU32s.rs
 run-pass	abi/extern/extern-return-TwoU64s.rs
 run-pass	abi/extern/extern-return-TwoU8s.rs
 run-pass	abi/foreign/foreign-dupe.rs
+run-pass	abi/foreign/foreign-fn-with-byval.rs
 run-pass	abi/foreign/invoke-external-foreign.rs
 compile-fail	abi/invalid-self-parameter-type-56806.rs
+run-pass	abi/issue-28676.rs
 run-pass	abi/issues/issue-62350-sysv-neg-reg-counts.rs
 run-pass	abi/issues/issue-97463-broken-abi-leaked-uninit-data.rs
 run-pass	abi/mir/mir_codegen_calls_variadic.rs
+run-pass	abi/nullable-pointer-ffi-compat.rs
 run-pass	abi/numbers-arithmetic/float-struct.rs
 run-pass	abi/numbers-arithmetic/i128-ffi.rs
 build-pass	abi/return-ref-as-immediate-in-codegen.rs
 run-pass	abi/statics/static-mut-foreign.rs
+run-pass	abi/struct-enums/struct-return.rs
 run-pass	abi/union/union-c-interop.rs
 compile-fail	allocator/allocator-args.rs
 run-pass	allocator/empty-alloc-nonnull-guarantee.rs
@@ -3474,6 +3479,7 @@ compile-fail	enum/assoc-fn-call-on-variant.rs
 compile-fail	enum/closure-in-enum-issue-48838.rs
 check-pass	enum/dead-code-associated-function.rs
 compile-fail	enum/enum-and-module-in-same-scope.rs
+run-pass	enum/enum-clike-ffi-as-int.rs
 compile-fail	enum/enum-discrim-autosizing.rs
 run-pass	enum/enum-discrim-manual-sizing.rs
 check-pass	enum/enum-discrim-range-overflow.rs

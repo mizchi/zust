@@ -504,8 +504,8 @@ pub fn is_sret(s: &FnSig) -> bool {
 }
 
 /// Whether the machine call takes the result's place as a hidden parameter.
-fn abi_sret(s: &FnSig, wasm_scalar: Option<Type>) -> bool {
-    is_sret(s) && !s.ret.is_fat() && wasm_scalar.is_none()
+fn abi_sret(s: &FnSig, scalar_result: Option<Type>) -> bool {
+    is_sret(s) && !s.ret.is_fat() && scalar_result.is_none()
 }
 
 /// The scalar leaf of a wasm C ABI argument or result, with its storage at offset zero.
@@ -536,12 +536,42 @@ pub fn wasm_c_scalar(prog: &Program, ty: Ty, depth: u8) -> Option<Ty> {
 }
 
 #[inline(always)]
-fn wasm_c_result(prog: &Program, sig: &FnSig) -> Option<Type> {
-    if prog.target.is_wasm() && sig.foreign_abi && !sig.is_main && sig.ret.is_agg() {
-        wasm_c_aggregate_result(prog, sig)
-    } else {
-        None
+fn c_scalar_result(prog: &Program, sig: &FnSig) -> Option<Type> {
+    if !sig.foreign_abi || sig.is_main || !sig.ret.is_agg() {
+        return None;
     }
+    if prog.target.is_wasm() {
+        return wasm_c_aggregate_result(prog, sig);
+    }
+    if sig.params.iter().any(|t| t.is_agg()) {
+        return None;
+    }
+    native_c_enum_scalar(prog, sig.ret)
+}
+
+/// Native C-compatible enum results are carried directly in a register,
+/// including when the address of a locally defined extern function escapes.
+fn native_c_enum_scalar(prog: &Program, ty: Ty) -> Option<Type> {
+    let Ty::Struct(id) = ty else { return None };
+    let sd = &prog.structs[id as usize];
+    if !sd.is_enum { return None; }
+    let base = &prog.structs[prog.base_of(id) as usize];
+    if sd.nullable_fn_pointer {
+        return Some(PTR);
+    }
+    if base.name == "Option" && prog.is_prelude_struct(prog.base_of(id))
+        && matches!(sd.discriminant_niche(), Some((0, _, 0, 0)))
+        && matches!(sd.variants[1].fields.as_slice(), [(_, t @ (Ty::Ref(..) | Ty::Box(_)), 0)] if !t.is_fat())
+    {
+        return Some(PTR);
+    }
+    if !(prog.reprs.contains_key(&base.name) || prog.repr_c.contains(&base.name))
+        || sd.variants.is_empty() || sd.variants.iter().any(|variant| !variant.fields.is_empty())
+        || prog.size_align(sd.tag) != (sd.size, sd.align)
+    {
+        return None;
+    }
+    clif_ty(sd.tag)
 }
 
 #[cold]
@@ -564,8 +594,8 @@ pub(crate) fn has_fat(s: &FnSig) -> bool {
 pub fn clif_sig(prog: &Program, s: &FnSig) -> Signature {
     let mut sig = Signature::default();
     let ret_fat = !s.is_main && s.ret.is_fat();
-    let wasm_scalar = wasm_c_result(prog, s);
-    if abi_sret(s, wasm_scalar) {
+    let scalar_result = c_scalar_result(prog, s);
+    if abi_sret(s, scalar_result) {
         sig.params.push(AbiParam::new(PTR));
     }
     for &p in &s.params {
@@ -575,18 +605,18 @@ pub fn clif_sig(prog: &Program, s: &FnSig) -> Signature {
             sig.params.push(AbiParam::new(t));
         }
     }
-    sig.returns = abi_rets(s, ret_fat, wasm_scalar);
+    sig.returns = abi_rets(s, ret_fat, scalar_result);
     sig
 }
 
 /// The machine results of a fn by s (clif_sig's returns): ret_fat is whether s returns a fat pointer
-fn abi_rets(s: &FnSig, ret_fat: bool, wasm_scalar: Option<Type>) -> Vec<AbiParam> {
+fn abi_rets(s: &FnSig, ret_fat: bool, scalar_result: Option<Type>) -> Vec<AbiParam> {
     if s.is_main {
         vec![AbiParam::new(types::I32)]
     } else if ret_fat {
         vec![AbiParam::new(PTR), AbiParam::new(PTR)]
     } else if s.ret.is_agg() {
-        wasm_scalar.map(AbiParam::new).into_iter().collect()
+        scalar_result.map(AbiParam::new).into_iter().collect()
     } else {
         clif_ty(s.ret).map(AbiParam::new).into_iter().collect()
     }
@@ -928,7 +958,7 @@ impl<'p> Cx<'p> {
             custom_panic_caller: None,
             self_sid: None,
             sret: None,
-            wasm_scalar_return: None,
+            c_scalar_return: None,
             fresh: Default::default(),
             held: vec![],
             env_rigid: false,
@@ -1418,7 +1448,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         rec_begin();
     }
     let mut cx = Cx::new(prog, insts, inl, &clif_sig(prog, &sig), margs);
-    cx.wasm_scalar_return = wasm_c_result(prog, &sig);
+    cx.c_scalar_return = c_scalar_result(prog, &sig);
     cx.bk.on = bk_level > 0;
     cx.bk.level = bk_level;
     cx.bk.origin = origin;
@@ -2609,7 +2639,7 @@ pub struct Cx<'p> {
     custom_panic_caller: Option<(Value, Sp)>,
     pub self_sid: Option<u32>,
     pub sret: Option<Value>,
-    wasm_scalar_return: Option<Type>,
+    c_scalar_return: Option<Type>,
     /// 呼び出しの戻り値を書かせた一時領域 (まだ誰も使っていない): 値渡し・let ではコピーせずにそのまま使う
     pub fresh: crate::fxhash::FxMap<u32, StackSlot>,
     /// The operands (by address) whose values are copied as they are read (held.rs)
@@ -4143,7 +4173,7 @@ impl Cx<'_> {
         let mut out = Vec::with_capacity(cv.len() + 2);
         if is_sret(sig) {
             let dst = cv.next().expect("internal: the result's place is missing");
-            if abi_sret(sig, wasm_c_result(self.prog, sig)) {
+            if abi_sret(sig, c_scalar_result(self.prog, sig)) {
                 out.push(dst);
             }
         }
@@ -4170,7 +4200,7 @@ impl Cx<'_> {
         if sig.ret.is_fat() && !sig.is_main {
             let r = self.b.inst_results(call).to_vec();
             self.store_fat_parts(cv[0], r[0], r[1]);
-        } else if wasm_c_result(self.prog, sig).is_some() {
+        } else if c_scalar_result(self.prog, sig).is_some() {
             let value = self.b.inst_results(call)[0];
             self.b.ins().store(mf(), value, cv[0], 0);
         }
@@ -4178,7 +4208,7 @@ impl Cx<'_> {
 
     /// A direct call of f by sig, with its arguments in acg's form (see [`Cx::abi_args`])
     pub(crate) fn call_abi(&mut self, f: FuncRef, sig: &FnSig, cv: &[Value]) -> Inst {
-        if !has_fat(sig) && wasm_c_result(self.prog, sig).is_none() {
+        if !has_fat(sig) && c_scalar_result(self.prog, sig).is_none() {
             return self.b.ins().call(f, cv);
         }
         let args = self.abi_args(sig, cv);
@@ -4191,14 +4221,14 @@ impl Cx<'_> {
     /// slot of the frame and given as its address, and a fat result gets a place of its own (the first, as for
     /// is_sret; [`Cx::return_place`] returns what it holds). Call it in the entry block.
     pub(crate) fn entry_params(&mut self, sig: &FnSig) -> Vec<Value> {
-        let wasm_scalar = wasm_c_result(self.prog, sig);
-        if !has_fat(sig) && wasm_scalar.is_none() {
+        let scalar_result = c_scalar_result(self.prog, sig);
+        if !has_fat(sig) && scalar_result.is_none() {
             return self.b.func_params();
         }
         let mut ps = self.b.func_params().into_iter();
         let mut out = Vec::with_capacity(sig.params.len() + 1);
         if is_sret(sig) {
-            out.push(if abi_sret(sig, wasm_scalar) { ps.next().expect("internal: the result's place is missing") } else { self.temp(sig.ret) });
+            out.push(if abi_sret(sig, scalar_result) { ps.next().expect("internal: the result's place is missing") } else { self.temp(sig.ret) });
         }
         for &p in &sig.params {
             if p.is_fat() {
@@ -5443,7 +5473,7 @@ impl Cx<'_> {
             let z = self.b.ins().iconst(types::I32, 0);
             self.b.ins().return_(&[z]);
         } else if let Some(dst) = self.sret {
-            if let Some(scalar) = self.wasm_scalar_return {
+            if let Some(scalar) = self.c_scalar_return {
                 let value = self.b.ins().load(scalar, mf(), v.unwrap_or(dst), 0);
                 self.b.ins().return_(&[value]);
                 return;
@@ -8158,7 +8188,7 @@ impl Cx<'_> {
         if let Some(&f) = self.frefs.get(&id) {
             return f;
         }
-        let rets: Vec<Type> = abi_rets(sig, !sig.is_main && sig.ret.is_fat(), wasm_c_result(self.prog, sig)).iter().map(|p| p.value_type).collect();
+        let rets: Vec<Type> = abi_rets(sig, !sig.is_main && sig.ret.is_fat(), c_scalar_result(self.prog, sig)).iter().map(|p| p.value_type).collect();
         // (a variadic C fn's name marked \u{2}: the Cranelift backend calls it through a trampoline that sets al)
         let name = if sig.variadic { format!("\u{2}{}", sym_name('f', id)) } else { sym_name('f', id) };
         let f = self.b.import_function(&name, rets);
