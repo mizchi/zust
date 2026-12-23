@@ -3991,6 +3991,36 @@ fn unwrap_workspace_lib<'a>(src: &'a str, spec: &CrateSpec) -> &'a str {
     src
 }
 
+/// In 2015 a dependency provided by the workspace is not in the extern
+/// prelude. A use path starts at the crate root even in a nested block.
+fn legacy_import_error(src: &str, map: &crate::srcmap::SrcMap, c: &CrateSpec) -> Option<String> {
+    if c.deps.is_empty() || !src.contains("use") { return None }
+    if !c.cap_lints && (src.contains("absolute_paths_not_starting_with_crate") || src.contains("rust_2018_compatibility"))
+        && let Some(e) = written_syntax::check(src, 2015, &map.externs)
+    {
+        return Some(e);
+    }
+    if src.contains("macro_rules") || written_glob_use(src) { return None }
+    let toks = crate::lexer::tokenize(src.as_bytes());
+    let t = |i: usize| toks.get(i).map_or("", |&(_, a, b)| &src[a..b]);
+    for (i, &(_, at, _)) in toks.iter().enumerate() {
+        if t(i) != "use" || t(i + 2) != ":" || t(i + 3) != ":" { continue }
+        let root = t(i + 1);
+        if !c.deps.iter().any(|d| d == root) && !c.aliases.iter().any(|(a, _)| a == root) { continue }
+        if (0..toks.len()).any(|j| matches!(t(j), "mod" | "enum" | "as" | "trait" | "struct") && t(j + 1) == root) { continue }
+        if map.externs.iter().any(|(p, item)| {
+            let name = item.trim_end_matches(';').split_whitespace().next_back().unwrap_or("");
+            name == root && toks.iter().take_while(|t| t.1 < *p).fold(0i32, |n, &(_, a, b)| n + match &src[a..b] {
+                "{" => 1, "}" => -1, _ => 0,
+            }) == 0
+        }) { continue }
+        let line = memchr::memchr_iter(b'\n', &src.as_bytes()[..at]).count() + 1;
+        let col = src[..toks[i + 1].1].rsplit('\n').next()?.chars().count() + 1;
+        return Some(format!("{line}:{col}: unresolved import `{root}` (E0432)"));
+    }
+    None
+}
+
 /// A dependency with no reference in the configured root, including
 /// explicit extern crate declarations erased by configuration. Leave
 /// macro-generated imports and multi-file crates to name resolution.
@@ -4997,6 +5027,7 @@ impl Session {
             let edition = c.edition.unwrap_or(self.opts.edition);
             if map.inputs.len() == 1 && let Some(error) = (!map.externs.is_empty())
                 .then(|| super::duplicate_name(&text, None, &map.externs, edition < 2018, &mut None)).flatten()
+                .or_else(|| if edition < 2018 { legacy_import_error(&text, &map, c) } else { None })
                 .or_else(|| {
                     if c.cap_lints { return None }
                     if unused_extern_crates::needed(&text, &map.externs)
