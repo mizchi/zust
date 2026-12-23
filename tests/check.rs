@@ -17488,3 +17488,22 @@ fn main() { send(outer()); }
         assert!(ds.is_empty(), "{ds:?}");
     }
 }
+
+#[test]
+fn nested_impl_overlap_requires_a_consistent_concrete_witness() {
+    let source = r#"trait Source<X> {}
+trait Convert<X> {}
+trait Target<X> {}
+impl<T: ?Sized, U> Convert<U> for &T where T: Source<U> {}
+impl<T, U> Target<T> for U where T: Convert<U> {}
+struct Wrap<T>(T);
+impl<T> Target<&[T]> for Wrap<T> {}
+impl Source<Wrap<u8>> for [u8] {}
+fn main() {}"#;
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 7 && d.msg.contains("E0119")), "{errors:?}");
+    let disjoint = source.replace("for [u8]", "for [u16]");
+    let errors = check(&disjoint);
+    assert!(errors.is_empty(), "{errors:?}");
+}

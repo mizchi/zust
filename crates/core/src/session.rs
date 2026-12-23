@@ -6701,7 +6701,7 @@ impl Session {
                 return Err(format!("{}:1: conflicting implementations of trait `{tr}` for `{subject}` (E0119)", items[later].line));
             }
         }
-        if let Some((later, _, tr, g)) = prog.tdb.conflict(&prog, &read_all, &|a, b| sums.get(a).zip(sums.get(b)).is_some_and(|(x, y)| crate::types::fn_quals_differ(x, y) || crate::types::written_args_differ(x, y, &sums))) {
+        if let Some((later, earlier, tr, g)) = prog.tdb.conflict(&prog, &read_all, &|a, b| sums.get(a).zip(sums.get(b)).is_some_and(|(x, y)| crate::types::fn_quals_differ(x, y) || crate::types::written_args_differ(x, y, &sums))) {
             // (an impl of a std trait that is not in scope, `impl Error for str::Utf8Error` with no import of Error, is
             // not std's trait: rustc's E0405 (resolve/issue-102946))
             if self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty()
@@ -6709,6 +6709,11 @@ impl Session {
             {
                 return Err(e);
             }
+            // Dependency stubs follow the crate's own items in the combined
+            // source. Report a cross-crate overlap on the local impl.
+            let later = if ext_items.get(later) == Some(&true) && ext_items.get(earlier) == Some(&false) {
+                earlier
+            } else { later };
             let line = items.get(later).map_or(1, |it| it.line);
             // (a self type written as a std type the prelude makes an alias of another: as written, `OsString`)
             let written = prog.tdb.clauses.get(&tr).and_then(|cs| cs.iter().find(|c| c.item == later && c.self_ty == g)).and_then(|c| c.alias.as_ref()?.first());

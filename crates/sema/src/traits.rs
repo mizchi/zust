@@ -3312,11 +3312,78 @@ impl TraitDb {
         if g != p.subst(sb, &fin) || aa.iter().zip(ba.iter()).any(|(&x, &y)| p.subst(x, &fin) != p.subst(y, &fin)) {
             return None;
         }
-        let sub_b: Vec<Ty> = (0..b.n).map(|i| fin[a.n + i]).collect();
-        // (an unsized type for a parameter: the implicit `T: Sized` may be what tells the impls apart, which the
-        // clauses do not hold, so only a goal proved counts there)
+        if let Some(shared) = self.overlap_at(p, a, b, &fin, g) {
+            return Some(shared);
+        }
+        // Head unification can leave an existential variable. A blanket
+        // conversion may apply only at a concrete impl of a nested bound.
+        // Find candidate substitutions there, then prove *both* original
+        // impls with the same substitution, including associated equalities.
+        if a.exact && b.exact && fin.iter().any(|t| matches!(t, Ty::Param(i) if *i >= FREE)) {
+            return self.overlap_witness(p, a, b, &fin);
+        }
+        None
+    }
+
+    #[cold]
+    fn overlap_witness(&self, p: &Program, a: &Clause, b: &Clause, fin: &[Ty]) -> Option<Option<Ty>> {
+        // Matching types here erases regions. Do not instantiate a
+        // universally bound lifetime as an existential witness.
+        if a.body.iter().chain(&b.body).any(|w| w.hr.is_some() || w.raw.contains("for<") || w.raw.contains("for <")) {
+            return None;
+        }
+        let mut goals = Vec::new();
+        let enqueue = |c: &Clause, sub: &[Ty], goals: &mut Vec<(Ty, String, Vec<Ty>)>| {
+            for w in &c.body {
+                let Some(args) = &w.args else { continue };
+                let t = p.subst(w.ty, sub);
+                let args: Vec<_> = args.iter().map(|&x| p.subst(x, sub)).collect();
+                if !ground(p, t, 0) || args.iter().any(|&x| !ground(p, x, 0)) {
+                    goals.push((t, w.tr.clone(), args));
+                }
+            }
+        };
+        enqueue(a, &fin[..a.n], &mut goals);
+        enqueue(b, &fin[a.n..], &mut goals);
+        let mut seen = FxSet::default();
+        let mut fuel = FUEL;
+        while let Some((t, tr, args)) = goals.pop() {
+            if !seen.insert((t, tr.clone(), args.clone())) { continue; }
+            let Some(clauses) = self.clauses.get(&tr) else { continue };
+            for c in clauses {
+                let (Some(subject), Some(params)) = (c.self_ty, &c.args) else { continue };
+                if !c.exact || args.len() != params.len() { continue; }
+                fuel = fuel.checked_sub(1)?;
+                if c.n != 0 {
+                    let mut sol = vec![None; c.n];
+                    if mtch(p, subject, t, &mut sol, false, 0)
+                        && params.iter().zip(&args).all(|(&x, &y)| mtch(p, x, y, &mut sol, false, 0))
+                        && let Some(sub) = sol.into_iter().collect::<Option<Vec<_>>>()
+                    {
+                        enqueue(c, &sub, &mut goals);
+                    }
+                    continue;
+                }
+                let mut sol = vec![None; FREE as usize + fin.len()];
+                if !mtch(p, t, subject, &mut sol, false, 0)
+                    || !args.iter().zip(params).all(|(&x, &y)| mtch(p, x, y, &mut sol, false, 0))
+                { continue; }
+                if sol.iter().flatten().any(|&ty| has_ref(p, ty, 0)) { continue; }
+                let sub: Vec<_> = sol.into_iter().enumerate().map(|(i, x)| x.unwrap_or(Ty::Param(i as u8))).collect();
+                let concrete: Vec<_> = fin.iter().map(|&x| p.subst(x, &sub)).collect();
+                if concrete.iter().all(|&x| ground(p, x, 0) && !matches!(x, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)))
+                    && let Some(shared) = self.overlap_at(p, a, b, &concrete, p.subst(a.self_ty?, &concrete))
+                {
+                    return Some(shared);
+                }
+            }
+        }
+        None
+    }
+
+    fn overlap_at(&self, p: &Program, a: &Clause, b: &Clause, fin: &[Ty], g: Ty) -> Option<Option<Ty>> {
         let sized = fin.iter().all(|t| !matches!(t, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)));
-        for (c, sub) in [(a, &fin[..a.n]), (b, &sub_b[..])] {
+        for (c, sub) in [(a, &fin[..a.n]), (b, &fin[a.n..])] {
             for w in &c.body {
                 let t = p.subst(w.ty, sub);
                 let args: Option<Vec<Ty>> = w.args.as_ref().map(|v| v.iter().map(|&x| p.subst(x, sub)).collect());

@@ -3845,6 +3845,7 @@ compile-fail	error-codes/E0799.rs
 compile-fail	error-codes/E0800.rs
 compile-fail	error-codes/e0119/complex-impl.rs
 compile-fail	error-codes/e0119/conflict-with-std.rs
+compile-fail	error-codes/e0119/issue-23563.rs
 compile-fail	error-codes/e0119/issue-27403.rs
 compile-fail	error-codes/e0119/issue-28981.rs
 compile-fail	error-codes/e0119/so-37347311.rs
