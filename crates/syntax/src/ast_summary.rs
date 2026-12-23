@@ -5252,8 +5252,12 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
             // Tuple constructors can bind only Copy fields, and a slice
             // pattern may reborrow a reference via match ergonomics.
             // Defer these decisions to the typed capture.
+            // (a slice pattern only of a parameter declared a reference, `xs: &mut [String]`: of an owned array,
+            // `let [_, _s] = s` of `s = [String; 2]`, it moves, and the closure is FnOnce, closure-origin-array-
+            // diagnostics)
+            let reference = fn_params[i] && sig_ast.params.iter().any(|(p, ty)| pat_name(p) == Some(n.as_str()) && matches!(ty, PTy::Ref(..)));
             let takes = !*mv && !assigns && ast_closure::moves_capture_by(c, std::slice::from_ref(n), &|pat, _|
-                !matches!(pat, Pat::TupleStruct(..) | Pat::Slice(..)) && ast_closure::binds_by_value(pat));
+                !matches!(pat, Pat::TupleStruct(..)) && !(reference && matches!(pat, Pat::Slice(..))) && ast_closure::binds_by_value(pat));
             let capture = if !*mv && fn_params[i] { callable_capture(c, n, sig_ast, takes) } else { CallableCapture::None };
             moved.push(*mv || takes || capture != CallableCapture::None);
             if capture == CallableCapture::ByValue {
