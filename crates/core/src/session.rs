@@ -2497,7 +2497,7 @@ impl Session {
             }
         }
         let segments = if self.checking { &self.file_segs } else { &self.ctx.map.segs };
-        if has_attrs && !segments.is_empty() && src0.contains("crate_name") {
+        if has_attrs && !segments.is_empty() && memchr::memmem::find(src0.as_bytes(), b"crate_name").is_some() {
             let starts = line_starts(src0);
             for &(start, file, original) in segments {
                 if file == 0 || original != 1 { continue; }
@@ -4602,7 +4602,7 @@ impl Session {
         // inputs that disable the implicit prelude until its visibility is tracked per item.
         let competing_traits = prog.competing_number_from_traits();
         let has_competing_numeric_from = !competing_traits.is_empty();
-        let has_no_implicit_prelude = if has_competing_numeric_from && src0.contains("no_implicit_prelude") {
+        let has_no_implicit_prelude = if has_competing_numeric_from && memchr::memmem::find(src0.as_bytes(), b"no_implicit_prelude").is_some() {
             let tokens;
             let source_tokens = match src0_toks.as_deref() {
                 Some(tokens) => tokens,
@@ -4682,7 +4682,12 @@ impl Session {
                 // A program may import competing extension methods without calling one
                 // on a scalar. Hash the scope input here for caching and resolve it on demand.
                 let mut hash = KeyHasher::new();
-                hash.add(src0);
+                // The dependency suffix is already fingerprinted for scope queries.
+                // Include the complete source, without hashing that suffix again.
+                let part = dep_part_of();
+                let end = part.map_or(src0.len(), |p| p.at);
+                hash.add(&crate::key::text_key(&src0.as_bytes()[..end]));
+                hash.add(&part.map(|p| p.key));
                 hash.add(&self.ctx.lib);
                 hash.add(&crates);
                 hash.add(&imported_traits);
@@ -4907,7 +4912,7 @@ impl Session {
         // (a program that names `created` (`metadata.created()`): its Metadata also reads the birth time, by statx. The
         // const is there only with Metadata, so the source is searched only then)
         if let Some(&ci) = prog.const_index.get("__EXR_BTIME")
-            && src0.contains("created")
+            && memchr::memmem::find(src0.as_bytes(), b"created").is_some()
         {
             prog.consts[ci as usize].expr = "true".to_string();
         }
@@ -5392,7 +5397,8 @@ impl Session {
             }
         }
         // (after the auto traits of the program's traits' supertraits: `T: Tr` of a `trait Tr: Send` is Send)
-        if src[..user_end].contains("Send") && (src[..user_end].contains("async") || src[..user_end].contains("AsyncFn"))
+        if memchr::memmem::find(&sb[..user_end], b"Send").is_some()
+            && (memchr::memmem::find(&sb[..user_end], b"async").is_some() || memchr::memmem::find(&sb[..user_end], b"AsyncFn").is_some())
             && items[..user].iter().zip(&sums).any(|(item, summary)| {
                 !summary.fns.is_empty()
                     && item.idents.iter().any(|&(start, end)| {
