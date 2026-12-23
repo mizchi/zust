@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798013802447,
+  "lastUpdate": 1798013812775,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -486212,6 +486212,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 84.205,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "923bc9b40dc4d1c86af7a0f4ea051c03c213b53f",
+          "message": "Survey fixes: std trait defaults by path, aliased std impls in dependents, generic layouts after assoc types, const-param consts (#2427)\n\n* Survey fixes: std trait defaults by path, aliased std impls in dependents, generic layouts after assoc types, inline consts and const-param consts\n\n- A std trait's path call whose method the impl leaves to the trait's\n  default, beside the program's own method of that name for the type,\n  keeps the path call (jiff's `FileExt::read_exact_at(self, ..)` in its\n  `impl Read for File`).\n- A dependency's interface keeps an impl for std's Result written by a\n  `use` alias or by its path as an open impl, reached by its trait's\n  methods (tungstenite's `impl<T, E> NonBlockingResult for\n  StdResult<T, E>`, whose `no_block` a generic fn calls).\n- A generic struct whose field is a projection of an impl's associated\n  type that names a generic struct is laid out once those associated\n  types are read (brotli-decompressor's `Decompressor<R>`).\n- A const fn's inline const statement evaluates without a type\n  environment (crypto-bigint's `u32_to_usize`).\n- A const-generic impl's associated const that is its const parameter\n  evaluates with the parameter's value (`<U128>::LIMBS / 2`).\n- A lifetime-only GAT named without its lifetimes before an associated\n  fn, in an expression, is no E0107.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n* Read std aliases for open impls only; GAT bypass for fn calls only\n\nA `use std::result::Result as R` alias now only makes an impl for it\nopen (reached by its trait's methods): the impl keeps its keys and\ngate, so a crate's own `struct R` beside an alias of the same name in\nanother module stays keyed by R and gated by its trait. Names the\ntext defines a type of are no alias.\n\nThe lifetime-only GAT bypass in first_gat_use_error now needs an\nassociated fn's call after the path (`F::Multiplier::from(p)`), not\nany `::` (a type path, `Self::A::Output`).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n* Keep std aliases past associated types; GAT bypass through turbofish\n\nAn associated type of an alias's name (`impl Neg for X { type Output =\nX; }` beside `use std::result::Result as Output`) no longer cancels the\nalias: only a struct, enum, union or trait of the name does.\n\nThe lifetime-only GAT bypass now also reads a turbofish on the\nassociated fn, `<F as Form>::Multiplier::tagged::<u8>(p)`, which rustc\naccepts.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T07:35:50Z",
+          "tree_id": "cbd26fcbebcc28f37b8323e33233302efd570461",
+          "url": "https://github.com/mizchi/zust/commit/923bc9b40dc4d1c86af7a0f4ea051c03c213b53f"
+        },
+        "date": 1798013811177,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.919,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 92.593,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 66.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 78.125,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 90.476,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 87.778,
             "unit": "%"
           }
         ]
