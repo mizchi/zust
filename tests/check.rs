@@ -17315,3 +17315,82 @@ fn main() {}
     let ds = check(&src.replace("&async { Box", "&*async { Box"));
     assert!(ds.is_empty(), "{ds:?}");
 }
+
+#[test]
+fn send_at_box_coercions_checks_suspended_locals() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+async fn make() -> Box<dyn Send> {
+    Box::new(async {
+        let p = std::ptr::null::<()>();
+        let _ = &p;
+        async {}.await
+    })
+}
+fn main() {}
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 3 && d.msg.contains("future cannot be sent")), "{ds:?}");
+    for valid in [src.replace("let p", "{ let p").replace(" = &p;", " = &p; }"), src.replace("let _ = &p;", "")] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    let src = r#"
+trait Local {}
+fn resource() -> Box<dyn Local> { loop {} }
+fn queue() {
+    async {
+        let pending = async { let _value = resource(); async {}.await; };
+        let _: Box<dyn Send> = Box::new(pending);
+    };
+}
+fn main() {}
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 7 && d.msg.contains("future cannot be sent")), "{ds:?}");
+    let ds = check(&src.replace("dyn Local", "dyn Local + Send"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn send_distinguishes_awaited_projection_impl_lifetimes() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+use std::future::{Future, Ready};
+trait Load<'a>: Sized {
+    type Task: Future;
+    fn start(self) -> Self::Task { loop {} }
+}
+impl<'a> Load<'a> for &'a u8 { type Task = Ready<()>; }
+fn load<'a, T: Load<'a>>(x: T) -> impl Future {
+    async { x.start().await; }
+}
+fn send<T: Send>(_: T) {}
+fn main() { send(load(&0u8)); }
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 12 && d.msg.contains("implementation of `Load` is not general enough")), "{ds:?}");
+    for valid in [src.replace("impl<'a> Load<'a> for &'a", "impl<'a, 'b> Load<'a> for &'b"), src.replace(".await", "")] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn nested_send_obligation_uses_the_awaited_gat_binder() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+trait Project { type Item<'a> where Self: 'a; }
+impl<T> Project for T { type Item<'a> = () where Self: 'a; }
+async fn inner<'a, T: Project + 'a>(_: T, x: T::Item<'a>) -> T::Item<'a> { x }
+async fn outer() { let n = 1u32; inner(&n, ()).await; }
+fn send<T: Send>(_: T) {}
+fn main() { send(outer()); }
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 7 && d.msg.contains("implementation of `Send` is not general enough")), "{ds:?}");
+    for valid in [src.replace("inner(&n,", "inner(n,"), src.replace("send(outer())", "send(inner(&1u32, ()))")] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}

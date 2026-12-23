@@ -645,6 +645,7 @@ check-pass	async-await/bound-normalization.rs
 compile-fail	async-await/clone-suggestion.rs
 compile-fail	async-await/const-async-fn-in-main.rs
 run-pass	async-await/context-is-sorta-unwindsafe.rs
+compile-fail	async-await/coroutine-auto-trait-span-issue-155880.rs
 compile-fail	async-await/coroutine-desc.rs
 build-pass	async-await/default-struct-update.rs
 compile-fail	async-await/dont-ice-for-type-mismatch-in-closure-in-async.rs
@@ -1384,6 +1385,7 @@ compile-fail	borrowck/ice-on-non-ref-sig-ty.rs
 compile-fail	borrowck/immut-function-arguments.rs
 compile-fail	borrowck/immutable-arg.rs
 compile-fail	borrowck/immutable-borrow-prevents-mut-method.rs
+compile-fail	borrowck/implementation-not-general-enough-ice-133252.rs
 run-pass	borrowck/incorrect-loan-error-on-local-update-5550.rs
 compile-fail	borrowck/index-mut-help-with-impl.rs
 compile-fail	borrowck/index-mut-help.rs
@@ -3005,6 +3007,7 @@ compile-fail	coroutine/coroutine-in-orphaned-anon-const.rs
 check-pass	coroutine/issue-53548-1.rs
 check-pass	coroutine/issue-62506-two_awaits.rs
 run-pass	coroutine/issue-93161.rs
+compile-fail	coroutine/stalled-coroutine-obligations.rs
 compile-fail	coroutine/static-closure-unexpanded.rs
 compile-fail	coroutine/unresolved-ct-var.rs
 check-pass	coroutine/witness-ignore-fake-reads.rs
