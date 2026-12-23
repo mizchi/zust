@@ -7328,6 +7328,39 @@ impl Cx<'_> {
         self.bk_capture_direct_method(call).is_some_and(|id| self.static_result(&self.prog.sigs[id as usize]))
     }
 
+    /// A call of a fn item, or of a method, whose signature asks no argument to be `'static`: a borrow given to it need
+    /// not outlive the call but for what its result holds
+    pub(crate) fn bk_takes_any_borrow(&self, call: &Expr) -> bool {
+        let id = match call {
+            // (a trait's own fn too, `ToTokens::to_tokens(&name, &mut tokens)`)
+            Expr::Call(callee, _) => {
+                let Expr::Path(None, path) = strip_paren(callee) else { return false };
+                if ident_of(path).is_some_and(|name| self.lookup(name).is_some()) {
+                    return false;
+                }
+                match self.fn_item(strip_paren(callee)).or_else(|| self.prog.fn_by_p(&crate::program::PPath::of(path), self.self_sid)) {
+                    Some(id) => id,
+                    None => return false,
+                }
+            }
+            Expr::MethodCall(receiver, name, ..) => match self.peek(receiver).map(|t| self.strip_refs(t)) {
+                Some(Ty::Struct(sid)) => match self.prog.self_method(sid, name) {
+                    Some(id) => id,
+                    None => return true,
+                },
+                _ => return true,
+            },
+            _ => return false,
+        };
+        let sig = &self.prog.sigs[id as usize];
+        !sig.generics.iter().any(|(_, bounds)| bounds.iter().any(|b| b.contains("'static") || crate::program::trait_short_name(b) == "Any"))
+            && sig.regions.as_deref().is_none_or(|regions| {
+                !regions.slots.iter().take(sig.params.len()).any(|codes| codes.contains(&crate::types::R_STATIC))
+                    && !regions.ty_outlives.iter().any(|x| x.1 == crate::types::R_STATIC)
+                    && !regions.outlives.iter().any(|x| x.1 == crate::types::R_STATIC)
+            })
+    }
+
     fn bk_capture_direct_method(&self, call: &Expr) -> Option<u32> {
         let Expr::MethodCall(receiver, ..) = call else { return None };
         self.bk_capture_method_on(call, self.peek(receiver)?)
