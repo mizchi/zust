@@ -141,7 +141,7 @@
 </code></pre>
 <p><code>out/native/peak.rs</code> には <code>pub fn zs_peak(xs: &amp;[i32]) -&gt; ZsPeak</code> と <code>pub enum ZsPeak</code> が生成されます。Rust から直接呼ぶ場合はスライスをそのまま渡せます。この出力ではモジュール内の関数を Rust に変換するため、JS の extern 呼び出しや JSX などの非対応構文はソース位置付きのエラーになります。</p>
 <p>JS で動く関数と同じファイルに書くときは、<code>@native export fn</code> と <code>@js export fn</code> で動く場所を決め、<code>--entry peak</code> のように出力する関数を選びます。詳しくは <a href="../README.md#js-%E3%81%A8-native-%E3%81%A7%E5%8B%95%E3%81%8F%E5%A0%B4%E6%89%80%E3%82%92%E6%B1%BA%E3%82%81%E3%82%8B">README の「<code>@js</code> と <code>@native</code>」</a> にあります。</p>
-<p>ファイルや環境変数などの OS の機能は、<code>native fn</code> として Rust で書いて呼びます。<code>--target native</code> で、そのまま実行ファイルにもできます。詳しくは <a href="../README.md#native-fn-%E3%81%A8---target-native-%E3%81%A7%E5%AE%9F%E8%A1%8C%E3%83%95%E3%82%A1%E3%82%A4%E3%83%AB%E3%82%92%E4%BD%9C%E3%82%8B">README の「<code>native fn</code> と <code>--target native</code>」</a> にあります。</p>
+<p>ファイルや環境変数などの OS の機能は、<code>native fn</code> として Rust で書いて呼びます。よく使うものは <code>import { read_text } from &quot;std:fs&quot;;</code> のように標準モジュールから取り込めます。<code>--target native</code> で、そのまま実行ファイルにもできます。詳しくは <a href="../README.md#native-fn-%E3%81%A8---target-native-%E3%81%A7%E5%AE%9F%E8%A1%8C%E3%83%95%E3%82%A1%E3%82%A4%E3%83%AB%E3%82%92%E4%BD%9C%E3%82%8B">README の「<code>native fn</code> と <code>--target native</code>」</a> にあります。</p>
 <p>同じ本体を JS で実行するときは属性のない <code>export fn</code> を使います。<code>@wasm</code> を残したまま <code>--all-js</code> を指定すると、対象の関数名と位置が報告されます。所有権やバッファ確保を自分で指定したい関数は、<code>export wasm fn</code> で、zustc が扱える Rust のサブセットを本体に書けます。生成コードと手書きのループを比べる例は次の記事にあります。<a href="rust-costs.html">Rust から見る変換コスト</a> · <a href="index.html">zustscript 入門</a></p>
     </article>
   </main>
