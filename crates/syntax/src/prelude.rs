@@ -2654,27 +2654,29 @@ struct ScanPart<'a> {
     /// The byte indexes of the text before the part and after it (each built at the first pattern that reads it)
     before: Option<ByteIdx>,
     after: Option<ByteIdx>,
-    /// The crate's own items of the text after the part (own_hoisted), and their byte index: built at the first pattern
-    /// has_crate looks for
-    own_tail: Option<(String, ByteIdx)>,
+    /// The ranges of the text after the part hoisted out of a dependency's lines (deps_hoisted): built at the first
+    /// pattern has_crate looks for
+    deps_tail: Option<Vec<(usize, usize)>>,
 }
 
-/// The items of t, the text after a workspace crate's dependencies' part, that preprocessing hoisted out of the crate's
-/// own lines: those whose mark (prep::HOIST_MARK, `/*zust:line=12*/`) names a line up to own_lines, to the next mark;
-/// and the text before the first mark
-fn own_hoisted(t: &str, own_lines: usize) -> String {
-    let mut out = String::new();
-    let (mut start, mut keep) = (0, true);
+/// The ranges of t, the text after a workspace crate's dependencies' part, of the items preprocessing hoisted out of a
+/// dependency's lines: those whose mark (prep::HOIST_MARK, `/*zust:line=12*/`) names a line past own_lines, each to
+/// the next mark. In order
+fn deps_hoisted(t: &str, own_lines: usize) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut open: Option<usize> = None;
     for i in crate::prep::hoist_mark_starts(t) {
-        if keep {
-            out.push_str(&t[start..i]);
+        if let Some(lo) = open.take() {
+            out.push((lo, i));
         }
         let line = t.as_bytes()[i + crate::prep::HOIST_MARK.len()..].iter().take_while(|b| b.is_ascii_digit())
             .fold(0usize, |n, &b| n.saturating_mul(10).saturating_add((b - b'0') as usize));
-        (start, keep) = (i, line <= own_lines);
+        if line > own_lines {
+            open = Some(i);
+        }
     }
-    if keep {
-        out.push_str(&t[start..]);
+    if let Some(lo) = open {
+        out.push((lo, t.len()));
     }
     out
 }
@@ -2783,7 +2785,7 @@ impl<'a> PreludeScan<'a> {
         {
             let key = crate::key::text_key(&self.src.as_bytes()[a..z]);
             let tail = deps.tail_key(self.src, z);
-            self.part = Some(ScanPart { a, z, key, tail, deps, idx: None, before: None, after: None, own_tail: None });
+            self.part = Some(ScanPart { a, z, key, tail, deps, idx: None, before: None, after: None, deps_tail: None });
         }
         self
     }
@@ -3038,7 +3040,7 @@ impl<'a> PreludeScan<'a> {
     }
 
     /// Whether the crate's own text has `pat`: its own lines, before the dependencies' part, and of the items
-    /// preprocessing hoists after the part, those hoisted out of its own lines (own_hoisted), not a dependency's (serde's
+    /// preprocessing hoists after the part, those hoisted out of its own lines (not deps_hoisted), not a dependency's (serde's
     /// `struct NonZeroVisitor` out of a fn body of its interface, which names NonZero and `|`). The whole text where the
     /// source has no such part, as has_own
     fn has_crate(&mut self, pat: &str) -> bool {
@@ -3048,19 +3050,22 @@ impl<'a> PreludeScan<'a> {
         if p.is_empty() {
             return true;
         }
-        let found = |h: &[u8]| memchr::memmem::find(h, p).is_some();
         let a = part.a;
         let before = part.before.get_or_insert_with(|| ByteIdx::new(&src[..a]));
-        if before.contains(&src[..a], p).unwrap_or_else(|| found(&src[..a])) {
+        if before.contains(&src[..a], p).unwrap_or_else(|| memchr::memmem::find(&src[..a], p).is_some()) {
             return true;
         }
+        // (a match in the text after the part, by its index (the one has_text_by_part reads), outside the items
+        // hoisted out of a dependency's lines)
         let (z, own_lines) = (part.z, part.deps.own_lines);
-        let (text, idx) = part.own_tail.get_or_insert_with(|| {
-            let text = own_hoisted(&whole[z..], own_lines);
-            let idx = ByteIdx::new(text.as_bytes());
-            (text, idx)
-        });
-        idx.contains(text.as_bytes(), p).unwrap_or_else(|| found(text.as_bytes()))
+        let tail = &src[z..];
+        let skip = part.deps_tail.get_or_insert_with(|| deps_hoisted(&whole[z..], own_lines));
+        let own = |at: usize| {
+            let i = skip.partition_point(|&(lo, _)| lo <= at);
+            i == 0 || at >= skip[i - 1].1
+        };
+        let after = part.after.get_or_insert_with(|| ByteIdx::new(tail));
+        after.any_match(tail, p, own).unwrap_or_else(|| memchr::memmem::find_iter(tail, p).any(own))
     }
 
     /// Whether the crate's own text may have `pat`: has_crate where the source has a dependencies' part, else true (the
@@ -5503,14 +5508,20 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("Read") && need.contains("take")
         && (need.contains("by_ref")
             || sc.has("io::prelude") && sc.crate_may_have("io::prelude")
-            || ["Read", "BufRead"].iter().any(|w| sc.has(w) && sc.any(w, &|src| names_word(src, w)) && sc.crate_may_have(w)))
+            || ["Read", "BufRead"].iter().any(|w| sc.has(w) && sc.any(w, &|src| names_word(src, w)) && sc.crate_may_have(w))
+                // (the trait is io's, which the program's text names: a `Perm::Read` of its own is not it)
+                && sc.has("io::") && sc.crate_may_have("io::"))
     {
         need.extend(["__IoTake", "__exr_read_take", "read"]);
     }
-    // (a VecDeque's Read / BufRead / Write, gated_impl's `__dq_io`: for a program whose own text names VecDeque, not
-    // every one with a reader and a dependency's VecDeque)
+    // (a VecDeque's Read / BufRead / Write, gated_impl's `__dq_read` / `__dq_bufread` / `__dq_write`, each with its
+    // trait: for a program whose own text names VecDeque, not every one with a reader and a dependency's VecDeque)
     if need.contains("VecDeque") && ["Read", "BufRead", "Write"].iter().any(|t| need.contains(*t)) && sc.has_crate("VecDeque") {
-        need.insert("__dq_io");
+        for (t, gate) in [("Read", "__dq_read"), ("BufRead", "__dq_bufread"), ("Write", "__dq_write")] {
+            if need.contains(t) {
+                need.insert(gate);
+            }
+        }
     }
     if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
         need.insert("IoBytes");
@@ -5989,13 +6000,26 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         op_impls.push("From");
         need.insert("__arc_from_value");
     }
-    // (std's conversions into a cell, a lock or an atomic, `Mutex::from(5)`, `let a: AtomicU8 = 3.into()`, gated_impl's
-    // `__cell_from`: for a program whose own text names one, not every one whose dependency brings the type)
+    // (std's conversions into a cell, a lock or an atomic, `Mutex::from(5)` or by a bound `X: From<i32>`, gated_impl's
+    // `__cell_from`: for a program whose own text names one and converts into it, not every one whose dependency brings
+    // the type, nor one that converts its own errors (`impl From<ParseIntError> for AppError`) beside a RefCell)
     if ["From", "Into", "from", "into"].iter().any(|name| need.contains(name))
         && ["Atomic", "Cell", "Mutex", "RwLock", "OnceLock"].iter().any(|t| sc.has_crate(t))
+        && ([": From<", "+ From<", "convert::From<", ": Into<", "+ Into<", "convert::Into<"].iter().any(|t| sc.has_crate(t))
+            || sc.has("::from(") && sc.any_at_by_part("prelude: a cell's or an atomic's from", "::from(", &cell_from_at))
     {
         op_impls.push("From");
         need.insert("__cell_from");
+    }
+    // (std's ExactSizeIterator of the maps' and sets' iterators, a str's Bytes and Fuse / Skip / StepBy / Inspect,
+    // gated_impl's `__more_esi` (with the trait itself, which the selection decides): for a program that names the
+    // trait or takes the `len()` of such an iterator, not for every one whose `v.len()` brings the trait)
+    const ESI_LEN: [&str; 10] = [
+        ".keys().len()", ".values().len()", ".values_mut().len()", ".iter().len()", ".iter_mut().len()", ".into_keys().len()",
+        ".into_values().len()", ".bytes().len()", ".drain().len()", ".fuse().len()",
+    ];
+    if sc.has("ExactSizeIterator") && sc.crate_may_have("ExactSizeIterator") || ESI_LEN.iter().any(|t| sc.has_crate(t)) {
+        need.insert("__more_esi");
     }
     // (an io::ErrorKind's Display, `__errorkind_display`: for a program whose own text names ErrorKind or an error's kind)
     if need.contains("ErrorKind") && (sc.has_crate("ErrorKind") || sc.has_crate("kind()")) {
@@ -6719,7 +6743,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             // (impls such as `impl Read for &[u8]` also only when the trait's name is needed)
             if let ItemKind::ImplMember(h) = it.kind {
                 if let Some(tn) = gated_impl(h as usize) {
-                    let wanted = need.contains(tn)
+                    let wanted = need.contains(tn) && (tn != "__more_esi" || need.contains("ExactSizeIterator"))
                         || (tn == "__range_len" && !adapter_len_only && need.contains("ExactSizeIterator"));
                     if !wanted {
                         continue;
@@ -7730,6 +7754,13 @@ fn nonzero_from_call(src: &str) -> bool {
 /// `Vec<(String, String)>`, whose tuple is no collect's)
 /// Whether the `: () =` at `at` of text types a let's binding, `let _: () =` / `let mut r : () =`: not a constant's
 /// (`const _ : () = { .. }` of serde's derive) or a static's
+/// Whether the `::from(` at `at` is a cell's, a lock's or an atomic's, `RefCell::from(` / `AtomicU8::from(`
+fn cell_from_at(text: &str, at: usize) -> bool {
+    let before = &text[..at];
+    let owner = &before[before.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_').len()..];
+    owner.starts_with("Atomic") || ["Cell", "Mutex", "RwLock", "OnceLock"].iter().any(|t| owner.ends_with(t))
+}
+
 fn unit_let_at(text: &str, at: usize) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let before = text[..at].trim_end();

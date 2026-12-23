@@ -365,7 +365,8 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
     // only for a program that writes an operator with a borrowed operand (`__ref_ops`). Not Wrapping's `+` of one,
     // which every program with a Wrapping had before)
     let borrowed_operand = ["&Wrapping<", "&Saturating<", "&NonZero<", "&Ipv4Addr", "&Ipv6Addr"].iter().any(|t| header.contains(t))
-        || (header.contains("Assign<&T> for") && matches!(words.iter().skip_while(|w| **w != "for").nth(1), Some(&"Wrapping" | &"Saturating")));
+        || ((header.contains("Assign<&T> for") || header.contains("<&usize> for"))
+            && matches!(words.iter().skip_while(|w| **w != "for").nth(1), Some(&"Wrapping" | &"Saturating")));
     // (a Saturating's `-`, of its value or a borrowed one: with the trait that bounds it, `__SatNeg`, which a program
     // whose own text names Saturating has)
     if matches!(words.as_slice(), ["impl", "T", "__WrapSat", "Copy", "__SatNeg", "Neg", "for", "Saturating", "T"]) {
@@ -392,9 +393,12 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "T", "__ZeroablePrimitive", "BitOr", "Output", "T", "BitOr" | "BitOrAssign", .., "for", "NonZero", "T"] => Some("__nz_ops"),
         ["impl", "BitAnd" | "BitOr" | "BitAndAssign" | "BitOrAssign" | "Not", .., "for", "Ipv4Addr" | "Ipv6Addr"] => Some("__ip_ops"),
         // (a VecDeque's io, `impl Read for VecDeque<u8>`, and the writes through a shared standard stream or sink, `impl
-        // Write for &Stdout`: only for a program whose own text names one (`__dq_io`, `__stdio_ref`), not for every one
+        // Write for &Stdout`: only for a program whose own text names one (`__dq_read` and the others, `__stdio_ref`), not for every one
         // with a reader and a VecDeque (serde_json's), whose drain, RangeBounds and NonNull they bring)
-        ["impl", "Read" | "BufRead" | "Write", "for", "VecDeque", "u8"] => Some("__dq_io"),
+        // (each with its own trait: a Write of a program that only reads would make a reader's `by_ref` ambiguous)
+        ["impl", "Read", "for", "VecDeque", "u8"] => Some("__dq_read"),
+        ["impl", "BufRead", "for", "VecDeque", "u8"] => Some("__dq_bufread"),
+        ["impl", "Write", "for", "VecDeque", "u8"] => Some("__dq_write"),
         // (std's conversions into a cell, a lock or an atomic, and an ErrorKind's Display: for a program whose own text
         // names one, `__cell_from` / `__errorkind_display`)
         ["impl", "T", "From", "T", "for", "Cell" | "RefCell" | "Mutex" | "RwLock" | "OnceCell" | "OnceLock", "T"]
@@ -548,6 +552,13 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // (a range's `len`, `bounds.len()`: with the trait, or for a program that seems to hold a range in a
         // variable (`__range_len`), without the other iterators' impls)
         ["impl", "ExactSizeIterator", "for", r, ..] if matches!(*r, "Range" | "RangeInclusive") => Some("__range_len"),
+        // (std's ExactSizeIterator of the maps' and sets' iterators, a str's Bytes and Fuse / Skip / StepBy / Inspect:
+        // for a program that names the trait or takes such an iterator's `len()` (`__more_esi`))
+        _ if words.windows(3).any(|w| {
+            w[0] == "ExactSizeIterator" && w[1] == "for"
+                && matches!(w[2], "HmIter" | "HmIterMut" | "HmKeys" | "HmValues" | "HmValuesMut" | "HmIntoIter" | "HmSetIter"
+                    | "SetIntoIter" | "DqIntoIter" | "Bytes" | "Fuse" | "Skip" | "StepBy" | "Inspect")
+        }) => Some("__more_esi"),
         // (std's ExactSizeIterator of Copied and Range: their `len` only with the trait, not with every `len`)
         _ if words.windows(2).any(|w| w == ["ExactSizeIterator", "for"]) => Some("ExactSizeIterator"),
         _ => None,
