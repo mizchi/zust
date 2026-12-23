@@ -1410,7 +1410,11 @@ impl Cx<'_> {
         if !prog.tdb.user.contains(tr) || prog.structs[sid as usize].placeholder.is_some() || prog.holds_placeholder(Ty::Struct(sid), 0) {
             return false;
         }
-        prog.struct_trait_hidden(tr) && !self.bound_names_trait(tr, sid)
+        // The implemented trait is in scope inside its own impl, including
+        // calls on another receiver implementing the same trait.
+        let owner = &prog.sigs[self.root as usize];
+        !owner.impl_trait.as_deref().or(owner.trait_of.as_deref()).is_some_and(|name| name.split('<').next() == Some(tr))
+            && prog.struct_trait_hidden(tr) && !self.bound_names_trait(tr, sid)
     }
 
     /// Whether id, the method a call on a value of sid's type found, is a trait's of the program that the module of
