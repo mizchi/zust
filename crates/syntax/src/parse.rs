@@ -4434,6 +4434,9 @@ impl Parser<'_> {
     fn stmt_mode(&mut self, macro_capture: bool) -> R<Stmt> {
         let attr_start = self.i;
         let attrs = self.attrs()?;
+        if !attrs.is_empty() && self.eat_punct(";") {
+            return Ok(Stmt::Expr(Expr::Tuple(Vec::new()), true));
+        }
         if !attrs.is_empty() && (self.is_close() || self.at_end()) {
             let token = &self.toks[attr_start];
             let at = self.shift(token.line, token.col);

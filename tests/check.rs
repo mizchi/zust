@@ -16090,3 +16090,21 @@ mod right {
         }
     }
 }
+
+#[test]
+fn source_locations_for_declaration_and_statement_errors() {
+    for (source, line, expected) in [
+        ("#[derive(Debug)]\nstruct Record {\n    field: vec![u8],\n}\nfn main() {}", 3, "items with type macros"),
+        ("struct Array([bool; size as usize]);\nfn size() -> Missing {}\nfn main() {}", 2, "cannot find type `Missing`"),
+        ("fn main() {\n    |x| println!(\"{}\", x);\n    Some(x * 3)\n}", 3, "cannot find value `x`"),
+        ("macro_rules! decl { ($n:ident) => {\n    mod $n;\n} }\nfn main() { decl!(sub); }", 2, "file module inside a block"),
+        ("#![deny(redundant_semicolons)]\nmacro_rules! forward { ($s:stmt) => {\n #[allow(non_snake_case)] $s\n} }\nfn main() { forward!(;); }", 3, "unnecessary trailing semicolon"),
+        ("macro_rules! len { () => {\n    N\n} }\nstruct Array<const N: usize>;\nfn f<const N: usize>() -> Array<{ len!{} len!{} }> { loop {} }\nfn main() {}", 2, "generic parameters may not be used"),
+    ] {
+        let diagnostics = Session::new(Options::default()).check(source);
+        assert!(diagnostics.iter().any(|d| d.line == line && d.msg.contains(expected)), "{source}\n{diagnostics:?}");
+    }
+    let source = "macro_rules! forward { ($s:stmt) => { #[allow(non_snake_case)] $s } } fn main() { forward!(;); }";
+    let diagnostics = Session::new(Options::default()).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

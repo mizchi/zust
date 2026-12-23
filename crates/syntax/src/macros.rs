@@ -6815,6 +6815,39 @@ fn expand_joined(
                                 body = format!("{n}__mh");
                             }
                             let expansion = body.trim_start();
+                            // Source loading has already checked written file modules.
+                            // A generated declaration inside a block needs a path too.
+                            if !r.external && expansion.starts_with("mod ") && !in_items()
+                                && file_module_items(expansion)
+                                && let Some(Pt::Tok(TokenTree::Ident(kw))) = r.body.first()
+                                && kw == "mod"
+                            {
+                                let at = span_start(kw.span()).and_then(|at| r.site.as_ref()?.locate(at,
+                                    lines.as_ref().unwrap_or_else(|| error_lines.get_or_init(|| LineIndex::new(src)))));
+                                let (line, col) = at.unwrap_or_else(|| (pos().0 as u32, pos().1 as u32));
+                                return Err(format!("{line}:{}: {}", col + 1, crate::srcmap::BLOCK_FILE_MODULE));
+                            }
+                            // An empty statement captured by a stmt fragment can carry
+                            // outer attributes. Diagnose the substituted statement
+                            // at its occurrence in the template.
+                            if !r.external && expansion.starts_with('#') && expansion.trim_end().ends_with(';')
+                                && let Some(Pt::Var(_, _, span)) = r.body.last()
+                                && !in_items() && !cfg.is_some_and(|c| c.cap_lints)
+                            {
+                                let ts = crate::lexer::tokenize(expansion.as_bytes());
+                                let (ends, _) = brackets(expansion.as_bytes(), &ts);
+                                let mut j = 0;
+                                while j + 1 < ts.len() && expansion.as_bytes()[ts[j].1] == b'#'
+                                    && expansion.as_bytes()[ts[j + 1].1] == b'[' && ends[j + 1] != usize::MAX {
+                                    j = ends[j + 1] + 1;
+                                }
+                                if j + 1 == ts.len() && unused::Scope::redundant_semicolons_denied(&unused::Scope::all(b, &toks, &close), i) {
+                                    let at = span_start(*span).and_then(|at| r.site.as_ref()?.locate(at,
+                                        lines.as_ref().unwrap_or_else(|| error_lines.get_or_init(|| LineIndex::new(src)))));
+                                    let (line, col) = at.unwrap_or_else(|| (pos().0 as u32, pos().1 as u32));
+                                    return Err(format!("{line}:{}: unnecessary trailing semicolon", col + 1));
+                                }
+                            }
                             if r.external && (expansion.starts_with("use") || expansion.starts_with("mod")) {
                                 let qualifier = if qualified && i >= 3 && !colons(i - 3) { Some(tk_str(i - 3)) } else { None };
                                 let weak = !qualified && aliases.binding(name, i, None).is_some_and(|binding| {

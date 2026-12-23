@@ -2269,6 +2269,7 @@ run-pass	const-generics/early/const-param-hygiene.rs
 compile-fail	const-generics/early/const-param-shadowing.rs
 compile-fail	const-generics/early/const_arg_trivial_macro_expansion-2.rs
 check-pass	const-generics/early/const_arg_trivial_macro_expansion-3-pass.rs
+compile-fail	const-generics/early/const_arg_trivial_macro_expansion-4.rs
 compile-fail	const-generics/early/invalid-const-arguments.rs
 compile-fail	const-generics/early/macro_rules-braces.rs
 compile-fail	const-generics/early/trivial-const-arg-macro-braced-expansion.rs
@@ -2753,6 +2754,7 @@ compile-fail	consts/eval-enum.rs
 compile-fail	consts/gate-do-not-const-check.rs
 build-pass	consts/huge-values.rs
 run-pass	consts/ice-48279.rs
+compile-fail	consts/ice-bad-input-type-for-cast-83056.rs
 compile-fail	consts/ice-extra-args-fn-abi-issue-127423.rs
 check-pass	consts/ice-zst-static-access.rs
 check-pass	consts/int_ptr_for_zst_slices.rs
@@ -3057,6 +3059,7 @@ check-pass	derives/debug/derive-debug-generic-with-lifetime.rs
 check-pass	derives/debug/derive-debug-newtype-unsized-slice.rs
 run-pass	derives/debug/derive-debug.rs
 compile-fail	derives/debug/derives-span-Debug.rs
+compile-fail	derives/debug/nonsense-input-to-debug.rs
 compile-fail	derives/default/derives-span-Default.rs
 run-pass	derives/default/deriving-default-box.rs
 run-pass	derives/default/deriving-default-enum.rs
@@ -3227,6 +3230,7 @@ compile-fail	did_you_mean/trait-object-reference-without-parens-suggestion.rs
 compile-fail	did_you_mean/typo-suggestion-improvement-46332.rs
 compile-fail	did_you_mean/use_instead_of_import.rs
 compile-fail	directory_ownership/file-mod-restriction.rs
+compile-fail	directory_ownership/macro-expanded-mod.rs
 compile-fail	disallowed-deconstructing/disallowed-deconstructing-destructing-struct-let.rs
 compile-fail	disallowed-deconstructing/disallowed-deconstructing-destructing-struct-match.rs
 compile-fail	dollar-crate/dollar-crate-is-keyword-2.rs
@@ -3816,6 +3820,7 @@ compile-fail	expr/malformed_closure/missing-braces-before-close-brace.rs
 compile-fail	expr/malformed_closure/missing_block_in_fn_call.rs
 compile-fail	expr/malformed_closure/missing_block_in_let_binding.rs
 compile-fail	expr/malformed_closure/missing_braces_around_block.rs
+compile-fail	expr/malformed_closure/ruby_style_closure.rs
 compile-fail	expr/malformed_closure/ruby_style_closure_parse_error.rs
 compile-fail	expr/malformed_closure/ruby_style_closure_successful_parse.rs
 run-pass	expr/return-in-block-tuple.rs
@@ -5980,6 +5985,7 @@ check-pass	lint/ptr_null_checks.rs
 check-pass	lint/reasons.rs
 compile-fail	lint/recommend-literal.rs
 compile-fail	lint/redundant-semicolon/item-stmt-semi.rs
+compile-fail	lint/redundant-semicolon/suggest-remove-semi-in-macro-expansion-issue-142143.rs
 check-pass	lint/removed-lints/ptr_cast_add_auto_to_object.rs
 check-pass	lint/removed-lints/undefined_naked_function_abi.rs
 check-pass	lint/rfc-2383-lint-reason/avoid_delayed_good_path_ice.rs

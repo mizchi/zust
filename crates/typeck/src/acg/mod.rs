@@ -6958,6 +6958,22 @@ impl Cx<'_> {
                     } else {
                         self.expr(e, exp)
                     };
+                    // A closure used as a statement does not bind its
+                    // parameters in the following expression. Report an
+                    // unresolved name there before inferring the closure.
+                    if *semi && r.as_ref().is_err_and(|m| m.contains("cannot infer the type of this closure parameter"))
+                        && let Expr::Closure(_, params, ..) = strip_paren(e)
+                        && let Some(Stmt::Expr(next, _)) = blk.stmts.get(i + 1)
+                    {
+                        for (name, at) in crate::ast_closure::used_vars_at(next) {
+                            if params.iter().any(|(pat, _)| crate::ast_closure::pat_binds_name_pub(pat, &name))
+                                && self.lookup(&name).is_none() && !self.prog.index.contains_key(&name)
+                                && !self.prog.const_index.contains_key(&name) && !self.prog.variant_names.contains_key(&name)
+                            {
+                                return Err(self.at(at, format!("cannot find value `{name}` in this scope (E0425)")));
+                            }
+                        }
+                    }
                     if self.user_code && *semi && let Expr::Index(_, _, at) = strip_paren(e)
                         && let Ok((_, ty)) = &r && ty.is_unsized()
                     {

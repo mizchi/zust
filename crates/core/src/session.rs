@@ -2749,6 +2749,9 @@ impl Session {
                     None => {
                         let ow = if pass == 1 { crate::ast_summary::owner_of(it, &sums) } else { None };
                         summarize(i, ow.as_ref()).map_err(|e| {
+                            if let Some(error) = summary_syntax_error(src0, &src, it, &e, self.edition()) {
+                                return error;
+                            }
                             if (e == "free function without a body" || e.starts_with("the `rustc_intrinsic` attribute")) && let Some(line) = crate::prep::hoisted_at(&marks, it.line) {
                                 return format!("{line}:1: {e}");
                             }
@@ -4389,6 +4392,25 @@ impl Session {
                                 }
                             }
                         }
+                    }
+                    // Resolve a function item's signature before reporting it
+                    // as an unknown constant in an array length.
+                    if let Some(name) = e.split_once("cannot find constant `").and_then(|(_, s)| s.split_once('`')).map(|p| p.0)
+                        && let Some((it, sig)) = items[..user_src].iter().zip(&sums).find_map(|(it, sm)|
+                            sm.fns.iter().find(|(n, _)| n == name).map(|(_, sig)| (it, sig)))
+                        && let crate::types::TySyn::Named(ret) = &sig.ret
+                        && ret.starts_with(char::is_uppercase) && ret != "Self"
+                        && !sig.generics.iter().any(|(n, _)| n == ret)
+                        && !sums.iter().any(|sm| sm.structs.iter().any(|(n, _)| n == ret)
+                            || sm.enums.iter().any(|(n, _)| n == ret) || sm.aliases.iter().any(|(n, _, _)| n == ret))
+                        && !written_use_of(src0, ret) && !written_glob_use(src0)
+                        && let Some((head, _)) = src[it.start..it.end].split_once("->")
+                    {
+                        let pos = it.start + head.len() + 2;
+                        let at = src.len() - src[pos..].trim_start().len();
+                        let line = it.line + src[it.start..at].matches('\n').count();
+                        let col = src[..at].rsplit('\n').next().unwrap_or("").chars().count() + 1;
+                        return format!("{line}:{col}: cannot find type `{ret}` in this scope (E0412)");
                     }
                     // Layout can encounter a generic Self before the const-argument checks.
                     if e.contains("cannot find constant `Self::")
@@ -27537,6 +27559,53 @@ fn written_use_of(src0: &str, n: &str) -> bool {
         let tree = &b[from..k];
         memchr::memmem::find_iter(tree, b"use").any(|u| (u == 0 || !id(tree[u - 1])) && tree.get(u + 3).is_some_and(|c| c.is_ascii_whitespace()))
     })
+}
+
+/// A summary may fail before the checks over complete signatures run.
+/// Recover errors which are already evident in the item's own tokens.
+#[cold]
+fn summary_syntax_error(original: &str, src: &str, item: &SrcItem, message: &str, edition: u16) -> Option<String> {
+    let text = &src[item.start..item.end];
+    let locate = |at: usize| {
+        let prefix = &text[..at];
+        (item.line + prefix.matches('\n').count(), src[..item.start + at].rsplit('\n').next().unwrap_or("").chars().count() + 1)
+    };
+    if message.contains("unsupported type") && text.contains("derive") && text.contains('!') {
+        // A macro in a field's type must expand before derive can
+        // inspect the field. This also applies to tuple fields.
+        let toks = crate::lexer::tokenize(text.as_bytes());
+        let word = |k: usize| toks.get(k).map_or("", |&(_, a, b)| &text[a..b]);
+        if (0..toks.len()).any(|k| word(k) == "derive" && word(k + 1) == "(") {
+            for k in 1..toks.len() {
+                if toks[k].0 == 0 && matches!(word(k - 1), ":" | "(" | "," | "pub" | "<" | "&")
+                    && word(k + 1) == "!" && matches!(word(k + 2), "[" | "(" | "{")
+                {
+                    let (line, col) = locate(toks[k].1);
+                    return Some(format!("{line}:{col}: `derive` cannot be used on items with type macros"));
+                }
+            }
+        }
+    }
+    if (message.contains("expected `;`") || message.contains("const arguments must be"))
+        && text.contains("const ") && original.contains("macro_rules!")
+    {
+        // Consecutive brace-delimited macro invocations in a const
+        // block are separate statements, even without a semicolon.
+        let toks = crate::lexer::tokenize(text.as_bytes());
+        let word = |k: usize| toks.get(k).map_or("", |&(_, a, b)| &text[a..b]);
+        for k in 2..toks.len() {
+            let name = word(k);
+            if word(k - 2) == "<" && word(k - 1) == "{" && toks[k].0 == 0 && word(k + 1) != "}"
+                && (0..k).any(|i| word(i) == "const" && word(i + 1) == name && word(i + 2) == ":")
+            {
+                let (line, col) = locate(toks[k].1);
+                if let Some((l, c)) = macro_body_at(original, line, col, name, edition) {
+                    return Some(format!("{l}:{c}: {GENERIC_CONST_OPERATION}"));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// A type an impl's header names that nothing declares (`impl A<B> {}`): "cannot find type `B` in this scope" (rustc

@@ -1255,7 +1255,7 @@ struct ModuleFile {
     import_macros: bool,
 }
 
-const BLOCK_FILE_MODULE: &str = "cannot declare a file module inside a block unless it has a path attribute";
+pub(crate) const BLOCK_FILE_MODULE: &str = "cannot declare a file module inside a block unless it has a path attribute";
 
 /// Module declarations in unexpanded macro tokens are interpreted at their expansion site.
 #[cold]
