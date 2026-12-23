@@ -5,6 +5,7 @@
 use crate::analysis::{Diag, Target, sorted};
 use crate::ast::{EK, Expr, Item, Only, Pos};
 use crate::check::{Callee, Info, subexprs};
+use crate::link::{Files, Linked};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -125,14 +126,29 @@ fn shown(n: &str) -> String {
     n.replace('$', "::")
 }
 
-/// The calls that leave their side, each at its place with the way there. `info`: of a file without errors
-pub fn check(items: &[Item], info: &Info, target: Target) -> Vec<Diag> {
+/// Does the file hold what runs in native code only
+pub fn has_native(items: &[Item]) -> bool {
+    items.iter().any(is_native)
+}
+
+fn is_native(it: &Item) -> bool {
+    it.only() == Some(Only::Native) || matches!(it, Item::NativeFn { at: Some(_), .. } | Item::NativeRaw(..))
+}
+
+/// The calls that leave their side, each at its place with the way there. `info`: of a file without errors.
+/// `files`: the file is linked with those it imports. Then what native code calls there is looked into; what JavaScript
+/// calls is another module, checked when it is compiled
+pub fn check(items: &[Item], info: &Info, target: Target, files: Option<&Files>) -> Vec<Diag> {
+    let file = |pos: Pos| files.map_or(0, |f| f.of(pos));
     let g = Graph::new(items, info);
     // (all the roots at once, so the way shown is a shortest one)
     let mut from: HashMap<(&str, Side), Option<(&str, Side)>> = HashMap::new();
     let mut todo = VecDeque::new();
     for it in items {
-        let Item::Fn { name, public, .. } = it else { continue };
+        let Item::Fn { name, public, pos, .. } = it else { continue };
+        if file(*pos) > 0 {
+            continue;
+        }
         let root = if target.entries.is_empty() { *public || Side::of(it).is_some() } else { *public && target.entries.contains(name) };
         if root {
             let k = (name.as_str(), Side::of(it).unwrap_or(Side::of_output(target.rust)));
@@ -140,6 +156,8 @@ pub fn check(items: &[Item], info: &Info, target: Target) -> Vec<Diag> {
             todo.push_back(k);
         }
     }
+    let native = |n: &str, me: &str, on: &str, way: &str| format!("`{n}` is @native, and `{me}` {on} ({way}): only native code calls it");
+    let imported = |n: &str| format!("`{n}` (imported from another module, so it is JS here):");
     let mut errors = vec![];
     while let Some(at @ (name, side)) = todo.pop_front() {
         let way = |last: &str| {
@@ -157,20 +175,24 @@ pub fn check(items: &[Item], info: &Info, target: Target) -> Vec<Diag> {
             let me = shown(name);
             let on = side.compiled();
             match u {
+                Use::Extern(n) if info.zsc_externs.get(n) == Some(&true) => errors.push((*pos, native(n, &me, on, &way(n)))),
                 Use::Extern(n) if side != Side::Js => {
                     let n = shown(n);
-                    let what = if info.zsc_externs.contains(&n) { format!("`{n}` (imported from another module, so it is JS here):") } else { format!("`{n}`: it is a JavaScript function, and") };
+                    let what = if info.zsc_externs.contains_key(&n) { imported(&n) } else { format!("`{n}`: it is a JavaScript function, and") };
                     errors.push((*pos, format!("calling {what} `{me}` {on} ({})", way(&n))));
                 }
                 Use::Native(n) if matches!(side, Side::Js | Side::Wasm) => errors.push((*pos, format!("`{n}` is a `native fn`, and `{me}` {on} ({}): only native code calls it", way(n)))),
                 Use::Jsx if side != Side::Js => errors.push((*pos, format!("JSX is JavaScript's, and `{me}` {on} ({})", way("JSX")))),
                 Use::Fn(n) => {
                     let Some((f, it)) = g.fns.get_key_value(n.as_str()) else { continue };
-                    let Item::Fn { is_async, simd, wasm, .. } = it else { continue };
+                    let Item::Fn { is_async, simd, wasm, pos: at_fn, .. } = it else { continue };
+                    let other = file(*at_fn) != file(*pos);
                     let to = Side::of(it);
                     let n = shown(f);
                     let refused = match (side, to) {
-                        (Side::Js | Side::Wasm, Some(Side::Native)) => Some(format!("`{n}` is @native, and `{me}` {on} ({}): only native code calls it", way(f))),
+                        (Side::Js | Side::Wasm, Some(Side::Native)) => Some(native(&n, &me, on, &way(f))),
+                        (Side::Wasm, _) if other => Some(format!("calling {} `{me}` {on} ({})", imported(&n), way(f))),
+                        (Side::Js, _) if other => continue,
                         (Side::Wasm | Side::Native | Side::Rust, Some(Side::Js)) => Some(format!("`{n}` is @js, and `{me}` {on} ({}): only JavaScript calls it", way(f))),
                         (Side::Native, Some(Side::Wasm)) if *simd => {
                             Some(format!("`{n}` is @simd (Wasm only), and `{me}` {on} ({}): write the loop in a function without @simd", way(f)))
@@ -199,8 +221,8 @@ pub fn check(items: &[Item], info: &Info, target: Target) -> Vec<Diag> {
 
 /// Keeps what the build takes, after [`crate::ast::desugar_methods`]. With `entries`, what they reach, and only they are
 /// exported; without, everything but the other side's functions. Gives the exports (or entries) the output cannot hold:
-/// a build refuses these, an editor does not ask
-pub fn select(items: &mut Vec<Item>, info: &Info, entries: &[String], rust: bool) -> Vec<Diag> {
+/// a build refuses these, an editor does not ask. `files`: as for [`check`]
+pub fn select(items: &mut Vec<Item>, info: &Info, entries: &[String], rust: bool, files: Option<&Files>) -> Vec<Diag> {
     let g = Graph::new(items, info);
     let other = |it: &Item| it.only() == Some(if rust { Only::Js } else { Only::Native }) || !rust && matches!(it, Item::NativeFn { .. });
     let mut errors = vec![];
@@ -242,6 +264,13 @@ pub fn select(items: &mut Vec<Item>, info: &Info, entries: &[String], rust: bool
             }
         }
     }
+    let kept: Option<HashSet<String>> = files.map(|files| {
+        let own = |it: &&Item| matches!(it, Item::Fn { name, pos, .. } if files.of(*pos) == 0 && !drop.contains(name));
+        g.reach(items.iter().filter(own).filter_map(|it| if let Item::Fn { name, .. } = it { Some(name.as_str()) } else { None })).into_iter().map(|n| n.to_string()).collect()
+    });
+    if let (Some(files), Some(kept)) = (files, kept) {
+        prune(items, files, &kept);
+    }
     items.retain_mut(|it| match it {
         Item::Fn { name, public, .. } => {
             *public &= entries.is_empty() || entries.contains(name);
@@ -263,26 +292,43 @@ pub fn select(items: &mut Vec<Item>, info: &Info, entries: &[String], rust: bool
     sorted(errors)
 }
 
+/// Leaves of the imported files what is in `kept`, with all the Rust of a file it is in
+fn prune(items: &mut Vec<Item>, files: &Files, kept: &HashSet<String>) {
+    let used: HashSet<usize> = items.iter().filter_map(|it| match it {
+        Item::NativeFn { name, pos, .. } | Item::WasmFn { name, pos, .. } if kept.contains(name) => Some(files.of(*pos)),
+        _ => None,
+    }).collect();
+    items.retain(|it| match it {
+        Item::Fn { name, pos, .. } | Item::Extern { name, pos, .. } => files.of(*pos) == 0 || kept.contains(name),
+        Item::NativeFn { pos, .. } | Item::WasmFn { pos, .. } | Item::NativeRaw(_, pos) | Item::WasmRaw(_, pos) => files.of(*pos) == 0 || used.contains(&files.of(*pos)),
+        _ => true,
+    });
+}
+
 /// The Rust of the file's native side: its `native fn`s, its `@native` functions and what they reach. None: it has none.
-/// An output that leaves them out checks them too
-pub fn native_module(items: &[Item], info: &Info) -> Result<Option<crate::lower::Module>, Vec<Diag>> {
-    let native = |it: &Item| it.only() == Some(Only::Native) || matches!(it, Item::NativeFn { at: Some(_), .. } | Item::NativeRaw(..));
-    if !items.iter().any(native) {
+/// An output that leaves them out checks them too. (The errors' positions are the program's: see [`Files::split`])
+pub fn native_module(l: &Linked) -> Result<Option<crate::lower::Module>, Vec<Diag>> {
+    let native = |it: &&Item| matches!(it, Item::Fn { pos, .. } | Item::NativeFn { pos, .. } | Item::NativeRaw(_, pos) if l.files.of(*pos) == 0) && is_native(it);
+    if !l.items.iter().any(|it| native(&it)) {
         return Ok(None);
     }
-    let g = Graph::new(items, info);
-    let kept = g.reach(items.iter().filter(|it| native(it)).filter_map(|it| if let Item::Fn { name, .. } | Item::NativeFn { name, .. } = it { Some(name.as_str()) } else { None }));
-    let raw = items.iter().any(|it| matches!(it, Item::WasmFn { name, .. } if kept.contains(name.as_str())));
-    let kept = |it: &&Item| match it {
+    let g = Graph::new(&l.items, &l.info);
+    let kept = g.reach(l.items.iter().filter(native).filter_map(|it| if let Item::Fn { name, .. } | Item::NativeFn { name, .. } = it { Some(name.as_str()) } else { None }));
+    let raw = l.items.iter().any(|it| matches!(it, Item::WasmFn { name, .. } if kept.contains(name.as_str())));
+    let own = |it: &&Item| match it {
         Item::Fn { name, .. } => kept.contains(name.as_str()),
         Item::WasmFn { .. } | Item::WasmRaw(..) => raw,
         _ => true,
     };
-    let items: Vec<Item> = items.iter().filter(kept).cloned().collect();
-    crate::lower::rust_module(&items, info).map(Some).map_err(sorted)
+    let mut items: Vec<Item> = l.items.iter().filter(own).cloned().collect();
+    prune(&mut items, &l.files, &kept.iter().map(|n| n.to_string()).collect());
+    crate::lower::rust_module(&items, &l.info, &l.files).map(Some).map_err(sorted)
 }
 
-/// The errors of [`native_module`]
-pub fn native_errors(items: &[Item], info: &Info) -> Vec<Diag> {
-    native_module(items, info).err().unwrap_or_default()
+/// The errors of [`native_module`], as an editor shows them: one in an imported file is at the import
+pub fn native_errors(l: Option<&Linked>) -> Vec<Diag> {
+    let Some(l) = l else { return vec![] };
+    let (mut own, others) = l.files.split(native_module(l).err().unwrap_or_default());
+    own.extend(others.iter().map(|(import, e)| (*import, e.at_import())));
+    own
 }

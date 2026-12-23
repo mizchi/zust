@@ -16,6 +16,8 @@ mod ast;
 mod check;
 #[path = "../../../crates/zustscript/src/js.rs"]
 mod js;
+#[path = "../../../crates/zustscript/src/link.rs"]
+mod link;
 #[path = "../../../crates/zustscript/src/lower.rs"]
 #[allow(dead_code)]
 mod lower;
@@ -95,11 +97,11 @@ fn compile(src: &str) -> Result<(String, String, Vec<Diag>), Vec<Diag>> {
     // (a method call is a call of its `impl`'s function from here on)
     ast::desugar_methods(&mut items, &mut info);
     // `@native fn`s are checked, and left out of the JS
-    let native = target::native_errors(&items, &info);
+    let native = target::native_errors(a.linked.as_ref());
     if !native.is_empty() {
         return Err(native);
     }
-    target::select(&mut items, &info, &[], false);
+    target::select(&mut items, &info, &[], false, None);
     // `wasm fn`s / `wasm { .. }` are Rust for zustc, which does not run here: calling one throws
     let mut stubs = String::new();
     for it in &items {

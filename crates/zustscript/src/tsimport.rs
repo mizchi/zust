@@ -866,7 +866,7 @@ pub fn expand(items: Vec<Item>, base: &Path, sources: &Sources) -> Expanded {
                 match f.function(&n) {
                     Ok(s) => {
                         todo.extend(s.uses.into_iter().map(|(name, pos)| Ask { file: path.clone(), name, pos, named: false }));
-                        out.push(Item::Extern { name: n.clone(), module: Some(js_name(&from)), generics: s.generics, args: s.args, ret: s.ret, js: n, pos: npos, zsc: false });
+                        out.push(Item::Extern { name: n.clone(), module: Some(js_name(&from)), generics: s.generics, args: s.args, ret: s.ret, js: n, pos: npos, zsc: None });
                     }
                     Err(e) => errs.push(e),
                 }
