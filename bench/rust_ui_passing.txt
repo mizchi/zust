@@ -363,6 +363,7 @@ compile-fail	associated-types/associated-types-project-from-hrtb-in-trait-method
 run-pass	associated-types/associated-types-project-from-type-param-via-bound-in-where.rs
 check-pass	associated-types/associated-types-projection-bound-ambiguity.rs
 check-pass	associated-types/associated-types-projection-bound-in-supertraits.rs
+run-pass	associated-types/associated-types-projection-from-known-type-in-impl.rs
 run-pass	associated-types/associated-types-projection-in-object-type.rs
 run-pass	associated-types/associated-types-projection-in-supertrait.rs
 run-pass	associated-types/associated-types-projection-in-where-clause.rs
@@ -2069,6 +2070,9 @@ compile-fail	coherence/inter-crate-ambiguity-causes-notes.rs
 compile-fail	coherence/normalize-for-errors.rs
 compile-fail	coherence/orphan-check-diagnostics.rs
 compile-fail	coherence/orphan-check-error-reporting-ty-var.rs
+check-pass	coherence/orphan-check-projections-covering.rs
+check-pass	coherence/pr-review-132289-1.rs
+run-pass	coherence/pr-review-132289-3.rs
 run-pass	coherence/re-rebalance-coherence-default-generic-associated-type.rs
 run-pass	coherence/re-rebalance-coherence.rs
 compile-fail	coherence/skip-reporting-if-references-err.rs
@@ -2295,6 +2299,7 @@ compile-fail	const-generics/min_const_generics/const_default_first.rs
 compile-fail	const-generics/min_const_generics/default_function_param.rs
 check-pass	const-generics/min_const_generics/default_trait_param.rs
 compile-fail	const-generics/min_const_generics/forbid-non-static-lifetimes.rs
+compile-fail	const-generics/min_const_generics/forbid-self-no-normalize.rs
 run-pass	const-generics/min_const_generics/inferred_const.rs
 compile-fail	const-generics/min_const_generics/invalid-patterns.rs
 compile-fail	const-generics/min_const_generics/macro-fail-const.rs
@@ -4313,6 +4318,7 @@ run-pass	generics/generic-object.rs
 compile-fail	generics/generic-params-nested-fn-scope-error.rs
 run-pass	generics/generic-recursive-tag.rs
 run-pass	generics/generic-static-methods.rs
+compile-fail	generics/generic-struct-self-unconstrained-inference-vars-69306.rs
 run-pass	generics/generic-tag-corruption.rs
 run-pass	generics/generic-tag-local.rs
 run-pass	generics/generic-tag-match.rs
@@ -5817,6 +5823,7 @@ check-pass	lint/lints-in-foreign-macros.rs
 check-pass	lint/lints-on-stmt-not-overridden-130142.rs
 check-pass	lint/mention-lint-group-in-default-level-lint-note-issue-65464.rs
 check-pass	lint/missing-copy-implementations-non-exhaustive.rs
+check-pass	lint/missing-debug-implementations-lint/impl-debug-for-project.rs
 check-pass	lint/missing-doc-unsugard-doc-attr-10853.rs
 check-pass	lint/missing-docs-private-trait.rs
 check-pass	lint/must_not_suspend/gated.rs

@@ -4274,6 +4274,7 @@ impl Program {
                 // the summary names one written `[U]`)
                 TySyn::Slice(_) => return Some("__slice".into()),
                 TySyn::Array(..) => return Some("__array".into()),
+                TySyn::Dyn(bound) => return Some(format!("__dyn_{}", bound.split(['<', '+']).next()?.trim())),
                 _ => return None,
             }
         }
