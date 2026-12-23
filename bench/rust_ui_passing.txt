@@ -172,6 +172,7 @@ run-pass	associated-consts/associated-const-in-global-const.rs
 compile-fail	associated-consts/associated-const-in-trait.rs
 run-pass	associated-consts/associated-const-inherent-impl.rs
 run-pass	associated-consts/associated-const-marks-live-code.rs
+run-pass	associated-consts/associated-const-match-patterns.rs
 compile-fail	associated-consts/associated-const-no-item.rs
 check-pass	associated-consts/associated-const-outer-ty-refs.rs
 run-pass	associated-consts/associated-const-overwrite-default.rs
@@ -1691,6 +1692,7 @@ check-pass	closures/2229_closure_analysis/diagnostics/liveness.rs
 check-pass	closures/2229_closure_analysis/diagnostics/liveness_unintentional_copy.rs
 compile-fail	closures/2229_closure_analysis/diagnostics/multilevel-path.rs
 compile-fail	closures/2229_closure_analysis/diagnostics/mut_ref.rs
+compile-fail	closures/2229_closure_analysis/diagnostics/repr_packed.rs
 compile-fail	closures/2229_closure_analysis/diagnostics/simple-struct-min-capture.rs
 compile-fail	closures/2229_closure_analysis/diagnostics/union.rs
 compile-fail	closures/2229_closure_analysis/incompatible-captures-without-drop-location.rs
@@ -2306,6 +2308,7 @@ compile-fail	const-generics/min_const_generics/complex-types.rs
 compile-fail	const-generics/min_const_generics/const-expression-suggest-missing-braces-without-turbofish.rs
 compile-fail	const-generics/min_const_generics/const-expression-suggest-missing-braces.rs
 compile-fail	const-generics/min_const_generics/const_default_first.rs
+run-pass	const-generics/min_const_generics/const_fn_in_generics.rs
 compile-fail	const-generics/min_const_generics/default_function_param.rs
 check-pass	const-generics/min_const_generics/default_trait_param.rs
 compile-fail	const-generics/min_const_generics/forbid-non-static-lifetimes.rs
@@ -2462,6 +2465,7 @@ compile-fail	consts/const-eval/const_raw_ptr_ops2.rs
 check-pass	consts/const-eval/const_signed_pat.rs
 check-pass	consts/const-eval/double_check.rs
 check-pass	consts/const-eval/double_check2.rs
+check-pass	consts/const-eval/duration_conversion.rs
 run-pass	consts/const-eval/enum_discr.rs
 compile-fail	consts/const-eval/field-access-after-const-eval-fail-in-ty.rs
 compile-fail	consts/const-eval/format.rs
@@ -3381,6 +3385,8 @@ build-pass	entry-point/hello-world.rs
 compile-fail	entry-point/imported_main_conflict.rs
 check-pass	entry-point/imported_main_conflict_lib.rs
 compile-fail	entry-point/imported_main_const_forbidden.rs
+run-pass	entry-point/imported_main_from_extern_crate.rs
+compile-fail	entry-point/imported_main_from_extern_crate_wrong_type.rs
 run-pass	entry-point/imported_main_from_inner_mod.rs
 compile-fail	entry-point/main-in-submodule.rs
 compile-fail	entry-point/main-where-fn-bound.rs
@@ -9193,6 +9199,8 @@ compile-fail	rfcs/rfc-1937-termination-trait/issue-103052-1.rs
 compile-fail	rfcs/rfc-1937-termination-trait/issue-103052-2.rs
 run-pass	rfcs/rfc-1937-termination-trait/termination-trait-for-box-dyn-error-ok.rs
 run-pass	rfcs/rfc-1937-termination-trait/termination-trait-for-empty.rs
+run-pass	rfcs/rfc-1937-termination-trait/termination-trait-for-exitcode.rs
+run-pass	rfcs/rfc-1937-termination-trait/termination-trait-for-impl-termination.rs
 run-pass	rfcs/rfc-1937-termination-trait/termination-trait-for-result-box-error_ok.rs
 run-pass	rfcs/rfc-1937-termination-trait/termination-trait-for-result.rs
 run-pass	rfcs/rfc-1937-termination-trait/termination-trait-for-str-ok.rs
@@ -9796,6 +9804,8 @@ check-pass	structs-enums/simple-generic-tag.rs
 run-pass	structs-enums/simple-match-generic-tag.rs
 run-pass	structs-enums/small-enum-range-edge.rs
 run-pass	structs-enums/small-enums-with-fields.rs
+run-pass	structs-enums/struct-aliases-xcrate.rs
+run-pass	structs-enums/struct-aliases.rs
 run-pass	structs-enums/struct-destructuring-cross-crate.rs
 compile-fail	structs-enums/struct-enum-ignoring-field-with-underscore.rs
 run-pass	structs-enums/struct-field-shorthand.rs
@@ -10967,11 +10977,13 @@ compile-fail	type-alias-enum-variants/enum-variant-priority-lint-ambiguous_assoc
 compile-fail	type-alias-enum-variants/incorrect-variant-form-through-Self-issue-58006.rs
 compile-fail	type-alias-enum-variants/incorrect-variant-form-through-alias-caught.rs
 check-pass	type-alias-enum-variants/issue-57866.rs
+check-pass	type-alias-enum-variants/issue-61801-path-pattern-can-infer.rs
 check-pass	type-alias-enum-variants/issue-63151-dead-code-lint-fields-in-patterns.rs
 compile-fail	type-alias-enum-variants/module-type-args-error.rs
 compile-fail	type-alias-enum-variants/no-type-application-on-aliased-enum-variant.rs
 compile-fail	type-alias-enum-variants/resolve-to-enum-variant-in-type-namespace-and-error.rs
 compile-fail	type-alias-enum-variants/self-in-enum-definition.rs
+run-pass	type-alias-enum-variants/type-alias-enum-variants-pass.rs
 compile-fail	type-alias-impl-trait/coherence/orphanck-tait-with-projection-arg.rs
 check-pass	type-alias-impl-trait/cross_inference_rpit.rs
 check-pass	type-alias-impl-trait/implied_bounds3.rs
@@ -11412,9 +11424,11 @@ run-pass	union/union-basic.rs
 compile-fail	union/union-borrow-move-parent-sibling.rs
 run-pass	union/union-const-codegen.rs
 run-pass	union/union-const-eval-field.rs
+check-pass	union/union-const-eval.rs
 compile-fail	union/union-const-pat.rs
 compile-fail	union/union-copy.rs
 compile-fail	union/union-derive-clone.rs
+run-pass	union/union-derive-rpass.rs
 compile-fail	union/union-derive.rs
 run-pass	union/union-drop-assign.rs
 run-pass	union/union-drop.rs

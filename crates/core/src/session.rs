@@ -1116,7 +1116,10 @@ impl Analysis {
 impl Analysis {
     /// 依存するクレートの .o にある関数 (ここではコンパイルしない)
     pub fn is_ext(&self, id: u32) -> bool {
+        // A re-export selected as the executable entry has a new symbol
+        // and ABI. The dependency supplies only its ordinary Rust symbol.
         concrete(&self.prog, id as usize) && self.prog.item_of[id as usize].is_some_and(|ii| self.ext_items[ii as usize])
+            && !self.prog.sigs[id as usize].is_main
     }
     /// 依存するクレートの static
     pub fn is_ext_static(&self, ci: u32) -> bool {
@@ -5192,6 +5195,15 @@ impl Session {
             }
         }
         resolve_opaque(&mut prog, &src, &items)?;
+        if let Some(&main) = prog.index.get("main")
+            && let sig = &prog.sigs[main as usize]
+            && sig.is_main && !matches!(sig.ret, Ty::Unit | Ty::Never)
+            && !prog.is_exit_code(sig.ret)
+            && !matches!(sig.ret, Ty::Struct(sid) if prog.structs[prog.base_of(sid) as usize].name == "Result")
+        {
+            let line = prog.item_of[main as usize].map_or(1, |i| items[i as usize].line);
+            return Err(format!("{line}:1: the trait bound `{}: Termination` is not satisfied (E0277)", prog.tn(sig.ret)));
+        }
         // (a use of a moved result is borrowck's error, which rustc reports after the type check's: as late_err)
         let mut moved = None;
         if let Some(e) = opaque_identity_error(&prog, &src, &items, &ext_items, &mut moved) {
