@@ -13873,9 +13873,10 @@ fn first_gat_use_error(prog: &Program, src: &str, orig: &str, items: &[SrcItem],
             if next.is_some_and(|q| sym(q, b'(')) {
                 continue;
             }
-            // (a GAT of lifetimes only, named without them before an associated fn's path, `<U::MontyForm as
-            // MontyForm>::Multiplier::from(params)` of crypto-bigint: an expression's path, whose lifetimes are inferred)
-            if args.is_none() && tys == 0 && sym(k + 1, b':') && sym(k + 2, b':') {
+            // (a GAT of lifetimes only, named without them before an associated fn's call, `<U::MontyForm as
+            // MontyForm>::Multiplier::from(params)` of crypto-bigint: an expression's path, whose lifetimes are inferred;
+            // not a type's path, `Self::A::Output`, which names the GAT without its lifetimes)
+            if args.is_none() && tys == 0 && sym(k + 1, b':') && sym(k + 2, b':') && !w(k + 3).is_empty() && sym(k + 4, b'(') {
                 continue;
             }
             let (glts, type_args) = if let Some(open) = args {
