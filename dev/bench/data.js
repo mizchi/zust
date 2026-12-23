@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798045182040,
+  "lastUpdate": 1798045199415,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -364048,6 +364048,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 478.312,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0ec7ebd76a4e761fe1be1b7964c2a8a640329f43",
+          "message": "Borrow check: a str, a slice or an element reached through a reference to a shared one (#2487)\n\n`t.trim()`, `&t[1..]`, `t.first()` and `t[0]` with `t: &&'a str`, `&&'a [T]`\nor `&Vec<&'a str>` give what the inner reference borrows, as `(*t).trim()` did:\nthe implicit dereference copies it out. They were taken as borrows of the\nouter reference, so a value returned or used after it was E0515 / E0505.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T15:36:37Z",
+          "tree_id": "6ded5140cb3115fc13b2ea2d06c5865177ca6b4c",
+          "url": "https://github.com/mizchi/zust/commit/0ec7ebd76a4e761fe1be1b7964c2a8a640329f43"
+        },
+        "date": 1798045197616,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.461,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.686,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 4.587,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 92.667,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 7.308,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.639,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 9.318,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 745.53,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 481.82,
             "unit": "MiB"
           }
         ]
