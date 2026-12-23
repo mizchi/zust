@@ -5151,7 +5151,7 @@ impl Cx<'_> {
         }
         let &id = self.prog.index.get(helper)?;
         let ty = self.parse_ty(qualifier).ok()?;
-        let caller = &self.prog.sigs[self.root as usize];
+        let caller = self.prog.sigs.get(self.root as usize)?;
         let mut partial_bound = false;
         if caller.is_generic() {
             let written = crate::ast_types::tysyn(qualifier, Some(&crate::types::TySyn::Named("Self".into()))).ok()?;
@@ -5505,7 +5505,7 @@ impl Cx<'_> {
             && owner.args.is_empty() && member.args.is_empty()
             && crate::prelude::partial_order_fn(&member.name).is_some()
             && !self.prog.user_traits.contains("PartialOrd")
-            && let Some((_, bounds)) = self.prog.sigs[self.root as usize].generics.iter().find(|(name, _)| name == &owner.name)
+            && let Some((_, bounds)) = self.prog.sigs.get(self.root as usize).into_iter().flat_map(|s| &s.generics).find(|(name, _)| name == &owner.name)
             && self.has_self_partial_ord_bound(bounds) && self.method_in_bounds(bounds, &member.name).is_none()
         {
             let source = format!("<{} as PartialOrd>::{}", owner.name, member.name);
@@ -5540,6 +5540,50 @@ impl Cx<'_> {
                 }
             }
         }
+        // FromIterator::from_iter takes the collection type from the function pointer result.
+        if matches!(p.segs.as_slice(), [tr, member] if tr.name == "FromIterator" && member.name == "from_iter")
+            && !self.prog.user_traits.contains("FromIterator")
+            && let Some(Ty::Fn(ft)) = _expected
+            && let Ty::Struct(sid) = ft.ret
+            && self.std_struct_name(sid) == "Vec" && ft.params.len() == 1
+            && q.as_deref().is_none_or(|ty| self.parse_ty(ty).is_ok_and(|t| matches!(t, Ty::Struct(owner)
+                if self.prog.base_of(owner) == self.prog.base_of(sid) && (t == ft.ret || has_hole(self.prog, t)))))
+            && let Some(id) = self.prog.method(sid, "from_iter")
+        {
+            let mut path = p.clone();
+            path.segs[0].name = "Vec".into();
+            path.segs[0].args.clear();
+            let value = self.keep_expr(Expr::Path(None, path));
+            return self.fn_value_with_owner(value, id, _expected, Some(ft.ret));
+        }
+        // Primitive trait methods have no ordinary body. Use the same glue
+        // for primitive::method, <primitive>::method and qualified UFCS.
+        if let Some(method) = p.segs.last()
+            && method.args.is_empty() && matches!(method.name.as_str(), "default" | "clone" | "add")
+            && let (tr, helper) = match method.name.as_str() {
+                "default" => ("Default", "__exr_default"),
+                "clone" => ("Clone", "__exr_clone"),
+                _ => ("Add", "__exr_primitive_add"),
+            }
+            && !self.prog.user_traits.contains(tr)
+            && let Some(owner) = match (q.as_deref(), p.segs.as_slice()) {
+                (Some(ty), [_]) => Some(ty.clone()),
+                (Some(ty), [.., trait_seg, _]) if trait_seg.name == tr && self.trait_prefix_known(p) && (trait_seg.args.is_empty()
+                    || tr == "Add" && matches!(trait_seg.args.as_slice(), [GArg::Ty(rhs)]
+                        if crate::ast_summary::has_infer(rhs) || self.parse_ty(rhs).ok() == self.parse_ty(ty).ok())) => Some(ty.clone()),
+                (None, [primitive, _]) if Ty::prim(&primitive.name).is_some() => {
+                    Some(crate::parse::Ty::Path(None, Path { segs: vec![primitive.clone()], ..p.clone() }))
+                }
+                _ => None,
+            }
+            && self.parse_ty(&owner).is_ok_and(|t| t.is_int() || t.is_float() || tr != "Add" && matches!(t, Ty::Char | Ty::Bool))
+            && let Some(&id) = self.prog.index.get(helper)
+        {
+            let mut path = path_of(helper);
+            path.segs[0].args.push(GArg::Ty(owner));
+            let value = self.keep_expr(Expr::Path(None, path));
+            return self.fn_value(value, id, _expected);
+        }
         // Built-in defaults also work as function values when the Default trait declaration is present.
         if q.is_none() && let [owner, method] = p.segs.as_slice()
             && owner.name == "Default" && method.name == "default" && owner.args.is_empty() && method.args.is_empty()
@@ -5559,6 +5603,46 @@ impl Cx<'_> {
         // is what the expected fn's result and parameters make it, `<Fail as Error>::custom`)
         if q.is_none() {
             if let Some(Ty::Fn(ft)) = _expected {
+                // Self alone does not disambiguate implementations of a generic
+                // trait. Match all concrete input types and the return type.
+                if let [owner, member] = p.segs.as_slice()
+                    && owner.args.is_empty() && member.args.is_empty()
+                    && self.prog.trait_ngen.get(&owner.name).is_some_and(|&n| n > 1)
+                    && self.prog.tdb.user.contains(&owner.name)
+                {
+                    let mut matches = self.prog.impl_fn_targs.keys().copied().filter(|&id| {
+                        let sig = &self.prog.sigs[id as usize];
+                        sig.has_self && !sig.is_generic() && sig.params == ft.params && sig.ret == ft.ret
+                            && sig.impl_trait.as_deref().and_then(|s| s.split('<').next()) == Some(owner.name.as_str())
+                            && self.prog.names[id as usize].split('#').next().and_then(|n| n.rsplit("::").next()) == Some(member.name.as_str())
+                    });
+                    if let (Some(id), None) = (matches.next(), matches.next()) {
+                        return self.fn_value(e, id, _expected);
+                    }
+                }
+                // A pointer to a method on a trait object must dispatch at call time.
+                // The concrete receiver (and its vtable) is not known here.
+                if let Some(&receiver @ Ty::Ref(_, Ty::Dyn(object))) = ft.params.first()
+                    && p.segs.len() >= 2 && p.segs[p.segs.len() - 2].name == dyn_base(object)
+                    && p.segs.iter().all(|seg| seg.args.is_empty())
+                    && let Some(decl) = self.prog.fn_by_p(&PPath::of(p), self.self_sid)
+                    && let sig = &self.prog.sigs[decl as usize]
+                    && sig.has_self && sig.generics.len() == 1
+                    && sig.trait_of.as_deref() == Some(dyn_base(object))
+                    && self.prog.dyn_vtable_methods(dyn_base(object)).any(|id| id == decl)
+                    && let Ty::Ref(_, inner) = receiver
+                    && sig.params.iter().map(|&ty| self.prog.subst(ty, &[*inner])).eq(ft.params.iter().copied())
+                    && self.prog.subst(sig.ret, &[*inner]) == ft.ret && !sig.pointer_is_unsafe() && !ft.foreign_abi
+                {
+                    let (target, signature) = {
+                        let mut g = self.insts.lock().unwrap();
+                        let id = g.request(self.prog, decl, vec![*inner])?;
+                        (id, g.sig(self.prog, id).clone())
+                    };
+                    self.requested.push(target);
+                    let reference = self.fref(target, &signature);
+                    return Ok((Some(self.b.ins().func_addr(PTR, reference)), Ty::Fn(ft)));
+                }
                 if let Some(ne) = self.trait_fn_for_expected(p, ft) {
                     return self.expr(ne, _expected);
                 }
@@ -5586,6 +5670,25 @@ impl Cx<'_> {
         }
         if let Some(id) = item {
             return self.fn_value(e, id, _expected);
+        }
+        if let Some(Ty::Fn(_)) = _expected
+            && let Some(method) = p.segs.last()
+            && !self.prog.blanket_traits.is_empty()
+            && let Some(owner) = q.as_deref().and_then(|ty| self.parse_ty(ty).ok()).or_else(|| self.path_owner_ty(p))
+            && (owner.is_int() || owner.is_float() || matches!(owner, Ty::Char | Ty::Bool))
+        {
+            let mut matches = self.prog.blanket_traits.iter().filter(|tr| {
+                (p.segs.len() == 1 || q.is_none() || p.segs.first().is_some_and(|s| &s.name == *tr))
+                    && self.prog.tdb.user.contains(tr.as_str())
+            }).filter_map(|tr| self.prog.index.get(&format!("{tr}::{}", method.name)).copied()).filter(|&id| {
+                let sig = &self.prog.sigs[id as usize];
+                !sig.has_self && sig.has_body && sig.trait_of.as_deref().is_some_and(|tr| {
+                    self.prog.blanket_bounds.get(tr).is_some_and(|bs| super::p2_call::blanket_impls_hold(self.prog, owner, bs, &mut vec![], &mut vec![]))
+                })
+            });
+            if let (Some(id), None) = (matches.next(), matches.next()) {
+                return self.fn_value_with_owner(e, id, _expected, Some(owner));
+            }
         }
         // An inherent integer operation can also be used as a function item.
         if q.is_none() && let [owner, method] = p.segs.as_slice()

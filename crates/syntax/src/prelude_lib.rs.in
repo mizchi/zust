@@ -332,6 +332,9 @@ pub unsafe fn __core_swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) 
 fn __exr_default<T>() -> T {
     loop {}
 }
+fn __exr_primitive_add<T>(left: T, right: T) -> T {
+    left + right
+}
 fn __exr_int_saturating_add<T>(left: T, right: T) -> T {
     left.saturating_add(right)
 }

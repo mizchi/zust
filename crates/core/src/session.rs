@@ -4823,8 +4823,17 @@ impl Session {
                 }).collect()
             };
         }
-        // For a workspace crate, recover the visibility of competing inherent methods from the combined source.
-        if !self.ctx.map.inputs.is_empty() && has_mod_word && prog.overloads.values().any(|group| {
+        // A receiver can have an inaccessible field or method with the same name
+        // as a member of its Deref target. Preserve visibility in workspace builds too.
+        let workspace_deref = !self.ctx.map.inputs.is_empty() && has_mod_word
+            && items[..user_src].last().is_some_and(|item| memchr::memmem::find(src[..item.end].as_bytes(), b"Deref").is_some());
+        let deref_members = workspace_deref && prog.sigs.iter().any(|sig| {
+            sig.impl_trait.as_deref().is_some_and(|name| name.rsplit("::").next() == Some("Deref"))
+                && matches!(sig.ret, Ty::Ref(_, Ty::Struct(_) | Ty::Param(_)))
+                && matches!(sig.self_ty, Some(Ty::Struct(s)) if prog.struct_item.get(prog.base_of(s) as usize)
+                    .is_some_and(|&item| (item as usize) < user_src))
+        });
+        if deref_members || !self.ctx.map.inputs.is_empty() && has_mod_word && prog.overloads.values().any(|group| {
             group.iter().any(|&id| prog.sigs[id as usize].impl_trait.is_some() && prog.sigs[id as usize].has_self)
                 && group.iter().any(|&id| {
                     let sig = &prog.sigs[id as usize];
@@ -4835,13 +4844,12 @@ impl Session {
                 })
         }) {
             let tokens = crate::lexer::tokenize(own.as_bytes());
-            let _ = private_path(own, &tokens, &externs, self.edition() < 2018, false, &mut fpriv, &mut None, None, None, PrivacyScan::Methods, None, None);
+            let scan = if deref_members { PrivacyScan::Members } else { PrivacyScan::Methods };
+            let _ = private_path(own, &tokens, &externs, self.edition() < 2018, false, &mut fpriv, &mut None, None, None, scan, None, None);
         }
         // Deref to a sequence cannot expose a replacement field. Skip the combined
         // source scan when all tuple wrappers dereference only to these targets.
-        if !self.ctx.map.inputs.is_empty() && has_mod_word
-            && items[..user_src].last().is_some_and(|item| src[..item.end].contains("Deref"))
-            && prog.sigs.iter().any(|sig| {
+        if workspace_deref && prog.sigs.iter().any(|sig| {
                 sig.impl_trait.as_deref().is_some_and(|name| name.rsplit("::").next() == Some("Deref"))
                     && !matches!(sig.ret, Ty::Ref(_, Ty::Slice(_) | Ty::Array(..) | Ty::Str))
                     && sig.self_ty.is_some_and(|ty| {
@@ -17236,6 +17244,7 @@ enum PrivacyScan {
     Full,
     Workspace(usize),
     Methods,
+    Members,
     TupleFields,
 }
 
@@ -17266,7 +17275,7 @@ fn private_path(
 ) -> Option<String> {
     let own_end = match scan { PrivacyScan::Workspace(end) => end, _ => usize::MAX };
     let own_tokens = if own_end == usize::MAX { toks.len() } else { toks.partition_point(|t| t.1 < own_end) };
-    let methods_only = scan == PrivacyScan::Methods;
+    let methods_only = matches!(scan, PrivacyScan::Methods | PrivacyScan::Members);
     let tuples_only = scan == PrivacyScan::TupleFields;
     let b = src.as_bytes();
     let n = toks.len();
@@ -18009,8 +18018,8 @@ fn private_path(
             }
         }
     }
-    if (!methods_only && priv_on) || !methods.is_empty() {
-        let mut fp = field_priv(b, toks, &close, &mods, &items, injected, !methods_only, false, None);
+    if (scan != PrivacyScan::Methods && priv_on) || !methods.is_empty() {
+        let mut fp = field_priv(b, toks, &close, &mods, &items, injected, scan != PrivacyScan::Methods, false, None);
         fp.methods = methods;
         *fpriv = Some(Box::new(fp));
     }
@@ -24352,14 +24361,39 @@ fn sig_part(text: &str, part: &str) -> Option<usize> {
 
 /// compile_id と、コード生成が要求した (総称関数の) インスタンス
 fn compile_id_req(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<(Blob, Vec<u32>)> {
-    let body = insts.lock().unwrap().body_of(id);
+    let (body, virtual_method) = {
+        let g = insts.lock().unwrap();
+        let body = g.body_of(id);
+        let decl = &a.prog.sigs[body as usize];
+        let virtual_method = decl.has_self && decl.trait_of.as_deref().is_some_and(|tr| {
+            matches!(g.sig(&a.prog, id).self_ty, Some(crate::types::Ty::Dyn(object))
+                if crate::types::dyn_autos(object).0.split('<').next() == Some(tr))
+        });
+        (body, virtual_method)
+    };
     // (本体の構文木は本体ごとに 1 回だけ読む: 総称関数のインスタンスごとに読み直していた (コンパイルの 10%))
     let mut asts = a.asts.lock().unwrap();
-    if !asts.contains_key(&body) {
-        let f = fn_ast(a, body)?;
-        asts.insert(body, f);
-    }
-    let f = asts.get(&body).unwrap();
+    // A reified virtual method has the declaration's instantiated ABI. Give
+    // it a forwarding body without replacing the trait's cached default body.
+    let forwarding;
+    let f = if virtual_method {
+        let name = a.prog.names[body as usize].rsplit("::").next().unwrap();
+        let args: Vec<_> = (1..a.prog.sigs[body as usize].params.len()).map(|i| format!("a{i}")).collect();
+        let params = args.iter().map(|n| format!(", {n}: ()")).collect::<String>();
+        let text = format!("fn dispatch(receiver: (){params}) {{ receiver.{name}({}) }}", args.join(", "));
+        let parsed = crate::parse::parse_file(&text).map_err(|e| format!("{e:?}"))?;
+        let Some(crate::parse::ItemKind::Fn(sig, Some(block))) = parsed.items.into_iter().next().map(|it| it.kind) else {
+            return Err("could not generate virtual method adapter".into());
+        };
+        forwarding = ItemFn { attrs: vec![], sig, block, declaration: Default::default() };
+        &forwarding
+    } else {
+        if !asts.contains_key(&body) {
+            let f = fn_ast(a, body)?;
+            asts.insert(body, f);
+        }
+        asts.get(&body).unwrap()
+    };
     let ii = a.prog.item_of[body as usize].unwrap() as usize;
     let it = &a.items[ii];
     // (acg のエラーはファイルの中の `行:桁:` を持つ。持たないものはアイテムの先頭の行にする)

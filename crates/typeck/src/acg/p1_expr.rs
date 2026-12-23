@@ -248,7 +248,7 @@ impl Cx<'_> {
     /// structs by Program::field_priv; a position of no line (a rewrite's) is not read
     pub(crate) fn field_privacy(&self, sid: u32, fname: &str, at: Sp) -> R<()> {
         if fname.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-            if let Some((kind, name)) = self.private_tuple_field_at(sid, fname, at) {
+            if let Some((kind, name)) = self.inaccessible_field_at(sid, fname, at) {
                 return Err(self.at(at, format!("field `{fname}` of {kind} `{name}` is private (E0616)")));
             }
             return Ok(());
@@ -268,8 +268,8 @@ impl Cx<'_> {
     }
 
     #[inline]
-    pub(crate) fn private_tuple_field_at(&self, sid: u32, field: &str, at: Sp) -> Option<(&'static str, &str)> {
-        if !field.as_bytes().first().is_some_and(u8::is_ascii_digit) || !self.user_code || at.line == 0 {
+    pub(crate) fn inaccessible_field_at(&self, sid: u32, field: &str, at: Sp) -> Option<(&'static str, &str)> {
+        if !self.user_code || at.line == 0 || self.prog.field_priv.is_none() && self.prog.tuple_field_priv.is_none() {
             return None;
         }
         // A dependency's diagnostic line is encoded separately. Use the current item's
@@ -308,7 +308,7 @@ impl Cx<'_> {
                 }
                 let Ty::Struct(sid) = t else { return Ok(None) };
                 match self.prog.field(sid, f) {
-                    Some(_) if self.private_tuple_field_at(sid, f, sp.at).is_some() && self.prog.method(sid, "deref").is_some() => Ok(None),
+                    Some(_) if self.inaccessible_field_at(sid, f, sp.at).is_some() && self.prog.method(sid, "deref").is_some() => Ok(None),
                     Some((ft, _)) => {
                         self.field_privacy(sid, f, sp.at)?;
                         Ok(Some(ft))
@@ -772,7 +772,7 @@ impl Cx<'_> {
                 // An inaccessible field can be shadowed by a visible field reached through Deref.
                 if let Some(Ty::Struct(sid)) = self.peek(base).map(|t| self.strip_refs(t)) {
                     let field = self.prog.field(sid, fname);
-                    let hidden = field.is_some() && fsp.start != fsp.at && self.private_tuple_field_at(sid, fname, fsp.at).is_some();
+                    let hidden = field.is_some() && fsp.start != fsp.at && self.inaccessible_field_at(sid, fname, fsp.at).is_some();
                     if hidden || field.is_none() {
                         // (a Deref chain that does not reach a field of that name within rustc's default recursion
                         // limit (128): a cycle (`impl Deref for Foo { type Target = Foo }`), or a chain that long,
@@ -802,7 +802,7 @@ impl Cx<'_> {
                             };
                             t = n;
                             if self.prog.field(t, fname).is_some()
-                                && (fsp.start == fsp.at || self.private_tuple_field_at(t, fname, fsp.at).is_none())
+                                && (fsp.start == fsp.at || self.inaccessible_field_at(t, fname, fsp.at).is_none())
                             {
                                 found = true;
                                 over = false;
@@ -2338,7 +2338,7 @@ impl Cx<'_> {
             }
             Expr::Path(Some(owner), p)
                 if matches!(&**owner, crate::parse::Ty::Path(Some(_), _))
-                    || p.segs.len() == 1 && self.callee(e).is_some_and(|(_, sig)| sig.has_body || sig.is_extern) =>
+                    || p.segs.len() == 1 && (matches!(expected, Some(Ty::Fn(_))) || self.callee(e).is_some_and(|(_, sig)| sig.has_body || sig.is_extern)) =>
             {
                 self.path_value(e, expected)
             }
@@ -4955,7 +4955,9 @@ impl Cx<'_> {
         let to_projection = found.is_none() && path.segs.last().and_then(|last| self.prog.aliases.get(&last.name))
             .is_some_and(|(_, rhs)| !matches!(rhs, crate::types::TySyn::Named(_) | crate::types::TySyn::App(..)));
         let found = found.or_else(|| {
-            if !to_projection && !self_projection {
+            let parameter_projection = !path.global && matches!(path.segs.as_slice(), [owner, _]
+                if owner.args.is_empty() && self.env.params.iter().any(|(name, _)| *name == owner.name));
+            if !to_projection && !self_projection && !parameter_projection {
                 return None;
             }
             let ty = self_projection.then(|| self.impl_record_projection(&path.segs[1])).flatten()
@@ -10326,6 +10328,24 @@ impl Cx<'_> {
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
+        if cargs.len() == 1 && let Expr::Path(q, path) = strip_paren(func)
+            && matches!(path.segs.as_slice(), [tr, m] if tr.name == "FromIterator" && m.name == "from_iter")
+            && !self.prog.user_traits.contains("FromIterator")
+        {
+            let owner = q.as_deref().and_then(|ty| self.parse_ty(ty).ok());
+            if let Some(Ty::Struct(sid)) = owner.or(expected)
+                && self.std_struct_name(sid) == "Vec"
+            {
+                let mut callee = path.clone();
+                callee.segs[0].name = "Vec".into();
+                callee.segs[0].args = match q.as_deref() {
+                    Some(crate::parse::Ty::Path(None, ty)) if ty.segs.last().is_some_and(|s| s.name == "Vec") => ty.segs.last().unwrap().args.clone(),
+                    _ => vec![],
+                };
+                let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, callee)), cargs.clone()));
+                return self.expr(call, expected);
+            }
+        }
         if self.user_code && let [arg] = cargs.as_slice()
             && let Expr::Path(None, path) = strip_paren(func)
             && matches!(path.segs.as_slice(), [.., owner, method] if owner.name == "File" && method.name == "open")

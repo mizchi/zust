@@ -2495,8 +2495,9 @@ impl Cx<'_> {
             variant = self.prog.structs[sid as usize].is_enum;
             self.prog.structs[sid as usize].variants[vi].fields.clone()
         } else if let Ty::Struct(owner) = p.ty()
-            && let [segment] = path.segs.as_slice()
-            && self.prog.aliases.contains_key(&segment.name)
+            && (matches!(path.segs.as_slice(), [segment] if self.prog.aliases.contains_key(&segment.name))
+                || !path.global && matches!(path.segs.as_slice(), [param, _]
+                    if param.args.is_empty() && self.env.params.iter().any(|(name, _)| *name == param.name)))
         {
             let actual = Ty::Struct(owner);
             let (template, count) = match self.prog.generic_record_alias(path, &self.env, self.edition()).transpose()

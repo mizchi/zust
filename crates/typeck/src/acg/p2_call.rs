@@ -2941,6 +2941,15 @@ impl Cx<'_> {
             if self.prog.self_method_at(sid, method, wrap).is_none_or(|id| self.prog.sigs[id as usize].impl_trait.is_none())
                 && self.prog.self_default_method(sid, method).is_none()
             {
+                // An inaccessible method does not hide a visible one on a Deref target.
+                if let Some(Ty::Struct(target)) = self.deref_target(sid)
+                    && target != sid && !self.prog.inherent_method_hidden(target, method)
+                    && self.prog.self_method(target, method).is_some()
+                {
+                    let through = self.deref_call(recv, sid, "deref");
+                    let call = self.keep_expr(Expr::MethodCall(Box::new(through), method.clone(), gargs.clone(), margs.clone(), msp));
+                    return self.expr(call, expected);
+                }
                 return Err(private);
             }
         }

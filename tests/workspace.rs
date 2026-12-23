@@ -3647,3 +3647,36 @@ macro_rules! forward { ($e:expr) => { $e } }
         }
     }
 }
+
+#[test]
+fn deref_exposes_visible_fields_and_methods_in_workspace_builds() {
+    let (got, want) = zustc_and_rustc(
+        "deref_members",
+        &[
+            ("app.rs", r#"
+pub struct Target { pub n: i32 }
+impl Target { pub fn value(&self) -> i32 { self.n } }
+mod inner {
+    pub struct Outer { n: crate::Target }
+    impl Outer {
+        pub fn new() -> Self { Self { n: crate::Target { n: 7 } } }
+        fn value(&self) -> i32 { 42 }
+    }
+    impl std::ops::Deref for Outer {
+        type Target = crate::Target;
+        fn deref(&self) -> &crate::Target { &self.n }
+    }
+    pub fn own(x: &Outer) -> i32 { x.value() }
+}
+fn main() {
+    let x = inner::Outer::new();
+    let n: i32 = x.n;
+    println!("{} {} {}", n, x.value(), inner::own(&x));
+}
+"#),
+            ("ws.txt", "bin app app.rs\n"),
+        ],
+    );
+    assert_eq!(want, "7 7 42\n");
+    assert_eq!(got, want);
+}

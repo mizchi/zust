@@ -3914,6 +3914,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             need.insert(helper);
         }
     }
+    if need.contains("add") && sc.has("::add") {
+        need.insert("__exr_primitive_add");
+    }
     if need.contains("saturating_add") {
         need.insert("__exr_int_saturating_add");
     }

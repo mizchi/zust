@@ -4078,7 +4078,7 @@ impl Cx<'_> {
             return None;
         }
         let fields = self.bk_value_fields(base)?;
-        if fields.option || sp.start != sp.at && self.private_tuple_field_at(fields.owner, name, sp.at).is_some() {
+        if fields.option || sp.start != sp.at && self.inaccessible_field_at(fields.owner, name, sp.at).is_some() {
             return None;
         }
         let def = &self.prog.structs[fields.owner as usize];
@@ -4266,7 +4266,7 @@ impl Cx<'_> {
                         // (a field of what an overloaded `Deref` reaches: `rc.y` with `rc: Rc<Point>`)
                         Ty::Struct(sid) if !self.prog.structs[sid as usize].is_enum
                             && (self.prog.field(sid, name).is_none()
-                                || span.start != span.at && self.private_tuple_field_at(sid, name, span.at).is_some()) =>
+                                || span.start != span.at && self.inaccessible_field_at(sid, name, span.at).is_some()) =>
                         {
                             // (as far as rustc's recursion limit, past which it rejects the program (E0055): a chain
                             // that long is followed, and a cycle (`type Target = Self`) ends)
@@ -4739,7 +4739,7 @@ impl Cx<'_> {
                     let deref = self.prog.method(sid, "deref");
                     if !(prelude && deref.is_some()) {
                         if let Some((ft, _)) = self.prog.field(sid, name)
-                            && (span.start == span.at || self.private_tuple_field_at(sid, name, span.at).is_none())
+                            && (span.start == span.at || self.inaccessible_field_at(sid, name, span.at).is_none())
                         {
                             return Some(ft);
                         }

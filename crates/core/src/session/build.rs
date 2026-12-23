@@ -850,7 +850,11 @@ impl ObjectGraph {
     fn read_static(&mut self, a: &Analysis, insts: &Mutex<Insts>, ci: u32, statics: &mut Vec<u32>, functions: &mut Vec<u32>) -> R<()> {
         use crate::ast_consteval::DRef;
         let c = &a.prog.consts[ci as usize];
-        let mut value = crate::ast_consteval::eval_src(&a.prog, &c.expr, c.ty)?;
+        let expr = crate::parse::parse_expr(&c.expr)?;
+        let mut value = crate::ast_consteval::eval(&a.prog, &expr, c.ty).or_else(|err| {
+            let target = acg::static_function(&a.prog, insts, &a.inl, &expr, c.ty).ok_or(err)?;
+            crate::ast_consteval::eval_with_instances(&a.prog, &expr, c.ty, vec![target], vec![])
+        })?;
         let mut data = vec![&mut value];
         while let Some(d) = data.pop() {
             for (_, r) in &mut d.relocs {

@@ -918,6 +918,7 @@ run-pass	autoref-autoderef/autoderef-method-on-trait.rs
 run-pass	autoref-autoderef/autoderef-method-priority.rs
 run-pass	autoref-autoderef/autoderef-method-twice.rs
 run-pass	autoref-autoderef/autoderef-method.rs
+run-pass	autoref-autoderef/autoderef-privacy.rs
 run-pass	autoref-autoderef/autoderef-vec-box-fn-36786.rs
 run-pass	autoref-autoderef/autoderef-vec-to-slice-by-value.rs
 run-pass	autoref-autoderef/autoref-intermediate-types-issue-3585.rs
@@ -2405,6 +2406,8 @@ compile-fail	const-generics/wrong-normalization.rs
 compile-fail	const-ptr/out_of_bounds_read.rs
 run-pass	const-ptr/pointer-address-stability.rs
 check-pass	const_prop/const-prop-overflowing-casts.rs
+run-pass	const_prop/dont-propagate-generic-instance-2.rs
+run-pass	const_prop/dont-propagate-generic-instance.rs
 build-pass	const_prop/ice-issue-96944.rs
 compile-fail	const_prop/ice-type-mismatch-when-copying-112824.rs
 build-pass	const_prop/unreachable-bounds.rs
@@ -7371,6 +7374,7 @@ compile-fail	or-patterns/while-parsing-this-or-pattern.rs
 run-pass	overloaded/fixup-deref-mut.rs
 run-pass	overloaded/overloaded-autoderef-count.rs
 run-pass	overloaded/overloaded-autoderef-indexing.rs
+run-pass	overloaded/overloaded-autoderef-order.rs
 run-pass	overloaded/overloaded-autoderef-vtable.rs
 run-pass	overloaded/overloaded-autoderef-xcrate.rs
 run-pass	overloaded/overloaded-autoderef.rs
@@ -9999,6 +10003,7 @@ run-pass	structs/struct-partial-move-2.rs
 compile-fail	structs/struct-pat-derived-error.rs
 compile-fail	structs/struct-pat-unmentioned-tuple-indices.rs
 compile-fail	structs/struct-path-alias-bounds.rs
+run-pass	structs/struct-path-associated-type-2.rs
 compile-fail	structs/struct-path-associated-type.rs
 run-pass	structs/struct-path-self-2.rs
 compile-fail	structs/struct-path-self-type-mismatch.rs
@@ -11427,6 +11432,7 @@ compile-fail	typeck/while-type-error.rs
 compile-fail	typeck/wrong-ret-type.rs
 compile-fail	ufcs/bad-builder.rs
 compile-fail	ufcs/ufcs-explicit-self-bad.rs
+run-pass	ufcs/ufcs-polymorphic-paths.rs
 compile-fail	ufcs/ufcs-qpath-missing-params.rs
 compile-fail	ufcs/ufcs-qpath-self-mismatch.rs
 run-pass	ufcs/ufcs-trait-object-format.rs

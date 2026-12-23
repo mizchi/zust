@@ -1056,6 +1056,25 @@ pub fn static_vtable(prog: &Program, insts: &Mutex<Insts>, inl: &Inline, vt: cra
     cx.vtable_entries(vt.concrete, vt.object, layout, Sp::default())
 }
 
+/// Resolve qualified and generic function items in a static initializer
+/// with the same expected signature as an ordinary pointer coercion.
+pub fn static_function(prog: &Program, insts: &Mutex<Insts>, inl: &Inline, expr: &Expr, ty: Ty) -> Option<(usize, u32)> {
+    let expr = strip_paren(expr);
+    let Ty::Fn(_) = ty else { return None };
+    if !matches!(expr, Expr::Path(..)) {
+        return None;
+    }
+    let mut cx = Cx::new(prog, insts, inl, &Signature::default(), Default::default());
+    let block = cx.b.create_block();
+    cx.b.switch_to_block(block);
+    cx.b.seal_block(block);
+    let (Some(_), actual) = cx.path_value(expr, Some(ty)).ok()? else { return None };
+    if actual != ty || cx.frefs.len() != 1 {
+        return None;
+    }
+    cx.frefs.keys().next().map(|&id| (expr as *const _ as usize, id))
+}
+
 /// Select the storage operation for the concrete inner iterator.
 fn flat_adapter_body(prog: &Program, body_id: u32, sig: &FnSig, f: &ItemFn) -> Option<ItemFn> {
     use crate::parse::Stmt;
@@ -3904,7 +3923,7 @@ impl Cx<'_> {
     }
 
     pub(crate) fn resolve_body_ty(&self, t: &crate::types::TySyn) -> R<Ty> {
-        if let Some(trait_name) = self.prog.sigs[self.root as usize].trait_of.as_deref() {
+        if let Some(trait_name) = self.prog.sigs.get(self.root as usize).and_then(|sig| sig.trait_of.as_deref()) {
             return self.prog.resolve_trait_body_type(t, trait_name, &self.env, self.edition());
         }
         match self.prog.resolve_env_edition(t, &self.env, self.edition()) {
@@ -7633,7 +7652,7 @@ impl Cx<'_> {
                 }
                 let Ty::Struct(mut sid) = t else { return None };
                 let field = self.prog.field(sid, name);
-                if span.start == span.at || self.private_tuple_field_at(sid, name, span.at).is_none() {
+                if span.start == span.at || self.inaccessible_field_at(sid, name, span.at).is_none() {
                     return field.map(|(t, _)| t);
                 }
                 for _ in 0..128 {
@@ -7643,7 +7662,7 @@ impl Cx<'_> {
                     }
                     sid = target;
                     if let Some((t, _)) = self.prog.field(sid, name)
-                        && self.private_tuple_field_at(sid, name, span.at).is_none()
+                        && self.inaccessible_field_at(sid, name, span.at).is_none()
                     {
                         return Some(t);
                     }

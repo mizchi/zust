@@ -3678,7 +3678,7 @@ impl Drop for ScopeGuard {
 impl Program {
     pub fn pointer_is_unsafe_in(&self, callee: &FnSig, caller: u32) -> bool {
         callee.is_unsafe || callee.target_features.is_some_and(|required| {
-            self.sigs[caller as usize].target_features.is_none_or(|enabled| {
+            self.sigs.get(caller as usize).and_then(|sig| sig.target_features).is_none_or(|enabled| {
                 let enabled = &self.target_feature_lists[enabled.get() as usize - 1];
                 self.target_feature_lists[required.get() as usize - 1].iter().any(|feature| !enabled.contains(feature))
             })
