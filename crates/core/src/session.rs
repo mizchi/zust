@@ -4828,12 +4828,33 @@ impl Session {
         // as a member of its Deref target. Preserve visibility in workspace builds too.
         let workspace_deref = !self.ctx.map.inputs.is_empty() && has_mod_word
             && items[..user_src].last().is_some_and(|item| memchr::memmem::find(src[..item.end].as_bytes(), b"Deref").is_some());
-        let deref_members = workspace_deref && prog.sigs.iter().any(|sig| {
-            sig.impl_trait.as_deref().is_some_and(|name| name.rsplit("::").next() == Some("Deref"))
-                && matches!(sig.ret, Ty::Ref(_, Ty::Struct(_) | Ty::Param(_)))
-                && matches!(sig.self_ty, Some(Ty::Struct(s)) if prog.struct_item.get(prog.base_of(s) as usize)
-                    .is_some_and(|&item| (item as usize) < user_src))
-        });
+        // Only the receiver's fields that hide a field of its Deref target
+        // participate in this lookup. The module coordinates in the original
+        // source do not describe unrelated generated or hoisted records.
+        let mut shadows: FxMap<&str, FxSet<&str>> = FxMap::default();
+        if workspace_deref {
+            for sig in &prog.sigs {
+                let (Some(Ty::Struct(s)), Ty::Ref(_, target)) = (sig.self_ty, sig.ret) else { continue };
+                if !sig.impl_trait.as_deref().is_some_and(|name| name.rsplit("::").next() == Some("Deref")) {
+                    continue;
+                }
+                let base = prog.base_of(s) as usize;
+                if !prog.struct_item.get(base).is_some_and(|&item| (item as usize) < user_src) {
+                    continue;
+                }
+                let receiver = &prog.structs[base];
+                for (field, ..) in &receiver.fields {
+                    if !field.starts_with(|c: char| c.is_ascii_digit()) && match target {
+                        Ty::Struct(id) => prog.structs[*id as usize].fields.iter().any(|(name, ..)| name == field),
+                        Ty::Param(_) => true,
+                        _ => false,
+                    } {
+                        shadows.entry(receiver.name.as_str()).or_default().insert(field.as_str());
+                    }
+                }
+            }
+        }
+        let deref_members = !shadows.is_empty();
         if deref_members || !self.ctx.map.inputs.is_empty() && has_mod_word && prog.overloads.values().any(|group| {
             group.iter().any(|&id| prog.sigs[id as usize].impl_trait.is_some() && prog.sigs[id as usize].has_self)
                 && group.iter().any(|&id| {
@@ -4847,6 +4868,13 @@ impl Session {
             let tokens = crate::lexer::tokenize(own.as_bytes());
             let scan = if deref_members { PrivacyScan::Members } else { PrivacyScan::Methods };
             let _ = private_path(own, &tokens, &externs, self.edition() < 2018, false, &mut fpriv, &mut None, None, None, scan, None, None);
+            if deref_members && let Some(privacy) = fpriv.as_mut() {
+                privacy.fields.retain(|owner, (_, fields)| {
+                    let Some(names) = shadows.get(owner.as_str()) else { return false };
+                    fields.retain(|(name, _)| names.contains(name.as_str()));
+                    !fields.is_empty()
+                });
+            }
         }
         // Deref to a sequence cannot expose a replacement field. Skip the combined
         // source scan when all tuple wrappers dereference only to these targets.
@@ -18032,11 +18060,6 @@ fn private_path(
     }
     if (scan != PrivacyScan::Methods && priv_on) || !methods.is_empty() {
         let mut fp = field_priv(b, toks, &close, &mods, &items, injected, scan != PrivacyScan::Methods, false, None);
-        if scan == PrivacyScan::Members {
-            // The separate tuple scan maps hoisted items to their original modules.
-            // Do not let a second entry with generated line numbers override it.
-            fp.fields.retain(|_, (_, fields)| !fields.iter().any(|(name, _)| name.starts_with(|c: char| c.is_ascii_digit())));
-        }
         fp.methods = methods;
         *fpriv = Some(Box::new(fp));
     }
