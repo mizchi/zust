@@ -4654,6 +4654,9 @@ impl Session {
         {
             return Err(error);
         }
+        if has_mod_word && !prog.user_traits.is_empty() && written_glob_use(src0) {
+            prog.track_shadowed_scalar_traits(src0);
+        }
         // The numeric From preference assumes that std's From is imported. Preserve the existing lookup for
         // inputs that disable the implicit prelude until its visibility is tracked per item.
         let competing_traits = prog.competing_number_from_traits();
@@ -4719,6 +4722,13 @@ impl Session {
         };
         let disambiguate_numeric_from = has_competing_numeric_from && !has_no_implicit_prelude;
         let mut imported_traits: Vec<_> = prog.scalar_extension_traits().collect();
+        if !imported_traits.is_empty() {
+            // A second trait of the same name can shadow a glob even
+            // if it declares none of the methods being probed.
+            let names: FxSet<_> = imported_traits.iter().map(|tr| crate::program::trait_short_name(tr)).collect();
+            imported_traits.extend(prog.user_traits.iter().map(String::as_str)
+                .filter(|tr| names.contains(crate::program::trait_short_name(tr))));
+        }
         if has_mod_word || own_lines != 0 {
             // Include traits with unit receivers in lexical import resolution.
             imported_traits.extend(prog.prim_impls.iter()
@@ -23115,9 +23125,19 @@ impl Session {
         let op_assign_mask = || (a.prog.op_assign_imports != 0
             && a.src.get(a.items[ii].start..a.items[ii].end).is_some_and(|t| t.contains("_assign")))
             .then_some(a.prog.op_assign_imports);
-        let hash_variant_imports = |id: usize, h: &mut KeyHasher| {
+        let hash_item_imports = |id: usize, h: &mut KeyHasher| {
             let item = a.prog.item_of[id].unwrap() as usize;
-            if item >= pf || a.imported_variant_keys.is_empty() { return; }
+            if item >= pf { return; }
+            if !a.prog.own_src.is_empty() && a.items[item].line <= a.prog.own_last_line as usize {
+                for &target in &a.refs[id] {
+                    let sig = &a.prog.sigs[target as usize];
+                    if !sig.has_self && let Some(tr) = sig.impl_trait.as_deref().filter(|tr| tr.contains("__")) {
+                        let _guard = a.prog.scope_guard(id as u32);
+                        h.add(&a.prog.struct_trait_hidden(tr));
+                    }
+                }
+            }
+            if a.imported_variant_keys.is_empty() { return; }
             let idents = |item: usize| a.items[item].idents.iter()
                 .map(|&(start, end)| &a.src[start as usize..end as usize]);
             let mut add_variant = |name: &str| {
@@ -23157,7 +23177,7 @@ impl Session {
             if ii < pf && a.macro_spans_key != 0 { h.add(&item_spans()); }
             h.add(&a.backend_id);
             h.add(&a.items[ii].hash);
-            hash_variant_imports(id, &mut h);
+            hash_item_imports(id, &mut h);
             h.add(&a.sig_key(id as u32));
             if !a.prog.member_parts.0.is_empty() {
                 let seen = |sid: u32| in_u(a.prog.struct_item.get(sid as usize).copied());
@@ -23266,7 +23286,7 @@ impl Session {
         if a.macro_spans_key != 0 { h.add(&item_spans()); }
         h.add(&a.backend_id);
         h.add(&a.items[ii].hash);
-        hash_variant_imports(id, &mut h);
+        hash_item_imports(id, &mut h);
         // (with traits of one name in two modules, which impl a method call takes depends on the traits in scope at the
         // item: a `use` changed elsewhere changes it, with the body the same)
         if let Some(vis) = a.prog.traits_at_item(ii as u32) {
@@ -23302,7 +23322,7 @@ impl Session {
                     if !check {
                         h.add(&origin.line_base);
                     }
-                    hash_variant_imports(r as usize, h);
+                    hash_item_imports(r as usize, h);
                     // (and the member names the inlined body writes, and those of the user fns inlined into it)
                     if any_member {
                         member_parts(ri as usize, h, &|_| true);
@@ -23337,7 +23357,7 @@ impl Session {
                         }
                         for r2 in a.ref_fns(r as usize) {
                             if a.inl.user_origins.contains_key(&r2) && let Some(ri2) = a.prog.item_of[r2 as usize] {
-                                hash_variant_imports(r2 as usize, h);
+                                hash_item_imports(r2 as usize, h);
                                 if scalar_scopes || io_scopes || blanket_scopes || borrow_scopes || !a.prog.fmt_write_scopes.is_empty() {
                                     hash_lexical_imports(ri2 as usize, h);
                                 }

@@ -1417,7 +1417,7 @@ impl Cx<'_> {
     /// the item being compiled surely does not have in scope, with no inherent method of the name for the type
     #[cold]
     #[inline(never)]
-    fn struct_trait_out_of_scope(&self, id: u32, sid: u32, name: &str) -> bool {
+    pub(crate) fn struct_trait_out_of_scope(&self, id: u32, sid: u32, name: &str) -> bool {
         let prog = self.prog;
         // (the trait's scope first: it is in scope at most calls, and the inherent methods are looked up only then)
         if !self.struct_trait_hidden_at(id, sid) {
@@ -3014,6 +3014,9 @@ impl Cx<'_> {
         {
             let (line, column) = self.origin.diagnostic_pos(msp.at);
             let position = self.prog.trait_import_position(line, column.saturating_sub(1));
+            if self.prog.scalar_trait_shadowed(receiver, method, position) {
+                return err(msp.at, format!("no method named `{method}` found for type `{}` in the current scope (E0599)", self.prog.tn(receiver)));
+            }
             match self.prog.scoped_scalar_method(receiver, method, position) {
                 Ok(Some(crate::program::PrimPick::Fn(id, derefs, autoref))) => {
                     // (the receiver's and the result's trees for the region check, as the ordinary primitive call's)
@@ -4067,7 +4070,9 @@ impl Cx<'_> {
             };
             if let (Some(t), Some(r2)) = (expected, method_form) {
                 // (`999.try_into().expect(..)`: 型に収まる整数リテラルなら定数)
-                if let (true, Expr::Lit(l, _)) = (t.is_int(), strip_paren(r2)) {
+                if let (true, Expr::Lit(l, _)) = (t.is_int(), strip_paren(r2))
+                    && !self.prog.has_scoped_scalar_method("try_into")
+                {
                     if let Some(Lit::Int(i)) = lit::lit(l) {
                         if let Some(v) = i.value().filter(|&v| v <= i128::MAX as u128).map(|v| v as i128) {
                             let lo = crate::program::prim_assoc_const(t, "MIN").unwrap_or(0);

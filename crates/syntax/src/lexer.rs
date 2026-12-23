@@ -2466,6 +2466,22 @@ mod aliased {
         assert!(t.elapsed().as_secs() < 5);
     }
 
+    #[test]
+    fn explicit_root_extern_uses_the_dependency_despite_a_local_module() {
+        let src = "mod data { pub fn read() { crate::remote::fetch(); } } mod data { pub fn fetch() {} }";
+        let out = rename_module_collisions_in(src, &["data".into(), ":crate::remote=data".into()]).unwrap();
+        assert!(out.contains("data__fetch();"), "{out}");
+    }
+
+    #[test]
+    fn allowed_ambiguous_glob_uses_the_first_reexport() {
+        let modules = "mod d { mod a { pub fn f<T>() {} } mod b { pub fn f() {} } pub use a::*; pub use b::*; }";
+        let src = format!("#![allow(ambiguous_glob_imports)]\nfn main() {{ d::f::<u8>(); }}\n{modules}");
+        assert!(ren(&src).contains("d__a__f::<u8>();"));
+        let denied = src.replace("allow", "deny");
+        assert!(ren(&denied).contains("d::f::<u8>();"));
+    }
+
     /// Review of #147: two globs that give different items are ambiguous (E0659): a module path's segment, a named
     /// import's item and a bare name stay as written
     #[test]
@@ -7695,7 +7711,8 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool>(
             } else if LEXICAL && import.binding != b"_" {
                 if let Some(target) = module_binding(&aliases, &ix, import.module, m, &import.name) {
                     next_aliases.push(ModuleAlias { scope: import.scope, name: import.binding.clone(), target, public: import.public, glob });
-                } else if types_at.get(&(slot_of(m), import.name.as_slice())).is_some_and(|v| v.iter().any(|&public| accessible(import.module, m, public)))
+                } else if traits_at.contains_key(&(slot_of(m), import.name.as_slice()))
+                    || types_at.get(&(slot_of(m), import.name.as_slice())).is_some_and(|v| v.iter().any(|&public| accessible(import.module, m, public)))
                     || ix.type_import_at.get(&(slot_of(m), import.name.as_slice())).is_some_and(|v| v.iter().any(|&public| accessible(import.module, m, public)))
                 {
                     next_type_imports.push((import.scope, import.binding.clone(), import.public));
@@ -7740,7 +7757,13 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool>(
         type_imports = next_type_imports;
     }
     let ix = index(&aliases, &type_imports, &imported);
+    let mut glob_names = LMap::default();
     for (scope, name, key, glob, _) in &imported {
+        // Rust currently permits a method of the first ambiguously
+        // glob-imported trait, warning at its use.
+        if LEXICAL && *glob && name != b"_" && glob_names.insert((*scope, name), ()).is_some() {
+            continue;
+        }
         if NAMED_BORROW && name != b"Borrow" {
             continue;
         }
@@ -8097,7 +8120,11 @@ fn trait_name_scopes_with<const COLUMNS: bool>(
                 k = end + 1;
                 continue;
             }
-            out[scope].2 |= name_bit(t);
+            // A qualified path in an impl header or type annotation does
+            // not bring the trait into scope. Imports were handled above.
+            if k < 2 || !is_sym(k - 1, b':') || !is_sym(k - 2, b':') {
+                out[scope].2 |= name_bit(t);
+            }
         } else if is_sym(k, b'{') {
             depth += 1;
             // (a macro's braces, what it expands to may be at the module's top level; an item that starts on the
@@ -8847,9 +8874,14 @@ fn rename_module_collisions_pass(
     opens.sort_by_key(|o| o.0);
     let mut next_open = 0;
     let mut mod_of_path: LMap<Vec<Vec<u8>>, usize> = LMap::default();
+    // A binary's module can shadow the extern prelude. The workspace
+    // appends the actual dependency after the binary's own modules.
+    let mut shadowed_crates = LMap::default();
     for (i, m) in mods.iter().enumerate() {
         if !mod_of_path.contains_key(&m.0) {
             mod_of_path.insert(m.0.clone(), i);
+        } else if m.0.len() == 1 && crates.iter().any(|c| c.as_bytes() == m.0[0]) {
+            shadowed_crates.insert(m.0[0].as_slice(), i);
         }
     }
     let trie = ModTrie::new(&mods);
@@ -8990,7 +9022,10 @@ fn rename_module_collisions_pass(
     }
     // (whether each module is of one of the crates, and that crate's root module and node: read once, not by a scan of
     // the crates at each path)
-    let in_crate_v: Vec<bool> = mods.iter().map(|m| m.0.first().is_some_and(|r| crates.iter().any(|c| c.as_bytes() == r.as_slice()))).collect();
+    let in_crate_v: Vec<bool> = mods.iter().map(|m| m.0.first().is_some_and(|r| {
+        crates.iter().any(|c| c.as_bytes() == r.as_slice())
+            && (shadowed_crates.is_empty() || shadowed_crates.get(r.as_slice()).is_none_or(|&dep| mods[dep].1 <= m.1))
+    })).collect();
     let in_crate = |m: usize| -> bool { m != usize::MAX && in_crate_v[m] };
     // (each name's scopes, read once (a scan of all the definitions per name is quadratic in a crate of many items):
     // the first scope defining it, whether another scope does too, whether one that is not the root does)
@@ -9097,7 +9132,11 @@ fn rename_module_collisions_pass(
         let root = if owner.is_empty() { Some(usize::MAX) } else { mod_of_path.get(&vec![owner.as_bytes().to_vec()]).copied() };
         if let (Some(root), Some(&t)) = (root, mod_of_path.get(&vec![target.as_bytes().to_vec()])) {
             if let Some(name) = alias.strip_prefix("crate::") {
-                root_externs.insert((root, name.as_bytes()), t);
+                // Workspace dependencies follow the crate's own modules. An
+                // explicit extern item refers to the dependency even if the
+                // crate has declared a module of the same name.
+                let target = shadowed_crates.get(target.as_bytes()).copied().unwrap_or(t);
+                root_externs.insert((root, name.as_bytes()), target);
                 continue;
             }
             // An unrenamed dependency already resolves at the source root.
@@ -9166,7 +9205,7 @@ fn rename_module_collisions_pass(
             if !root_externs.is_empty() && let Some(name) = rest.first()
                 && let Some(&target) = root_externs.get(&(crate_root(from), name.as_slice()))
             {
-                return trie.get(trie.node(target), &rest[1..]);
+                return if rest.len() == 1 { Some(target) } else { trie.get(trie.node(target), &rest[1..]) };
             }
         } else if rest.first().is_some_and(|x| x.as_slice() == b"self") {
             rest = &rest[1..];
@@ -9571,9 +9610,18 @@ fn rename_module_collisions_pass(
     }
     vis.aliases.extend(alias_pub.iter().cloned());
     let no_imports: LMap<(usize, Vec<u8>), (Vec<u8>, u8)> = LMap::default();
+    // The compatibility lint permits choosing the first re-export. Only
+    // inspect crate attributes here, before flattening the dependency graph.
+    let allow_ambiguous = memchr::memmem::find(s, b"ambiguous_glob_imports").is_some()
+        && (0..toks.len().saturating_sub(6)).any(|k| {
+            block_of[k] == usize::MAX && text(k) == b"#" && text(k + 1) == b"!" && text(k + 2) == b"["
+                && text(k + 3) == b"allow" && text(k + 4) == b"("
+                && (k + 5..toks.len()).take_while(|&i| text(i) != b")").any(|i| text(i) == b"ambiguous_glob_imports")
+        });
     macro_rules! names_with {
         ($g:expr, $i:expr) => {
             Names {
+                allow_ambiguous,
                 mods: &mods,
                 mod_pub: &mod_pub,
                 vis: &vis,
@@ -12104,6 +12152,7 @@ impl<'a> ModTrie<'a> {
 /// name, namespaces) and (viewer, module, segment) is worked out once (a graph whose routes meet is not walked once
 /// per route); one in progress is nothing, which stops a cycle (`pub use super::dsl::*;` back and forth)
 struct Names<'a> {
+    allow_ambiguous: bool,
     mods: &'a [(Vec<Vec<u8>>, usize, usize)],
     /// whether each module is declared `pub` (in any form)
     mod_pub: &'a [bool],
@@ -12273,6 +12322,7 @@ impl<'a> Names<'a> {
         for entry in globs.iter().filter(|entry| inner || self.vis.globs.contains(entry)) {
             let r = self.item_at(viewer, entry.1, n, want);
             if !add_hit(&mut found, r) {
+                if self.allow_ambiguous && found != GlobHit::None { break; }
                 found = GlobHit::Ambiguous;
                 break;
             }

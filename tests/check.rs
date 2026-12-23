@@ -16060,3 +16060,33 @@ fn main() {}
     let ds = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("E0764")), "{ds:?}");
 }
+
+#[test]
+fn same_named_scalar_traits_respect_glob_order_and_explicit_bindings() {
+    let declarations = r#"
+mod left {
+    pub trait Ext { fn left(&self) {} }
+    impl Ext for u8 {}
+}
+mod right {
+    pub trait Ext { fn right(&self) {} }
+    impl Ext for u8 {}
+}
+"#;
+    for (imports, call, ok) in [
+        ("use left::*; use right::*;", "left", true),
+        ("use right::*; use left::*;", "left", false),
+        ("use right::*; use left::Ext;", "left", true),
+        ("use left::*; use right::Ext;", "left", false),
+        ("use right::*; use left::Ext as _;", "left", true),
+        ("use right::*; use left::Ext as Other;", "right", true),
+    ] {
+        let source = format!("{declarations}fn main() {{ {imports} 0u8.{call}(); }}");
+        let errors = Session::new(Options::default()).check(&source);
+        if ok {
+            assert!(errors.is_empty(), "{imports} {errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.msg.contains("E0599")), "{imports} {errors:?}");
+        }
+    }
+}

@@ -3768,3 +3768,34 @@ impl Remote for usize { fn pick(&self) -> u32 { 1 } }
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn qualified_impl_does_not_import_an_associated_function() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_assoc_scope_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    std::fs::write(&manifest, "lib dep dep.rs edition=2021\nbin app app.rs dep edition=2021\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), "pub trait Build { fn make() -> u32; }").unwrap();
+    let app = dir.join("app.rs");
+    std::fs::write(&app, "fn main() {}").unwrap();
+    let crates = zustc::session::read_workspace(&manifest).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (imports, call, visible) in [
+        ("", "A::make()", false),
+        ("use dep::Build;", "A::make()", true),
+        ("use dep::Build as _;", "A::make()", true),
+        ("", "<A as dep::Build>::make()", true),
+        ("", "A::make()", false),
+    ] {
+        let src = format!("{imports}\nstruct A;\nimpl dep::Build for A {{ fn make() -> u32 {{ 1 }} }}\nfn main() {{ let _ = {call}; }}");
+        let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &[(app.clone(), src)]).unwrap();
+        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+        if visible {
+            assert!(errors.is_empty(), "{imports} {call} {errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.contains("E0599")), "{call} {errors:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

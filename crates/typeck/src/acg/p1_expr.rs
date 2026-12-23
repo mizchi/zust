@@ -10404,6 +10404,19 @@ impl Cx<'_> {
         {
             return err(path.pos, "no associated function named `from_vec` found for `OsString`; import OsStringExt");
         }
+        // An impl for a local type need not import the trait it names.
+        // Its associated functions still need the trait in the caller's scope.
+        if self.user_code && !self.prog.own_src.is_empty()
+            && let Expr::Path(None, path) = strip_paren(func)
+            && let [owner, function] = path.segs.as_slice()
+            && let Some(&sid) = self.prog.struct_index.get(&owner.name)
+            && let Some(id) = self.prog.fn_by_p(&PPath::of(path), self.self_sid)
+            && !self.prog.sigs[id as usize].has_self
+            && self.prog.sigs[id as usize].impl_trait.as_ref().is_some_and(|tr| tr.contains("__"))
+            && self.struct_trait_out_of_scope(id, sid, &function.name)
+        {
+            return err(path.pos, format!("no associated function or constant named `{}` found for type `{}` in the current scope (E0599)", function.name, owner.name));
+        }
         if self.user_code && self.env.params.is_empty() && !self.prog.ambiguous_methods.is_empty()
             && let Expr::Path(None, path) = strip_paren(func)
             && self.ambiguous_associated_call(path)

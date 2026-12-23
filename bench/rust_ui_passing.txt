@@ -4959,7 +4959,9 @@ compile-fail	imports/ambiguous-panic-re-emit.rs
 compile-fail	imports/ambiguous-panic-rename-builtin.rs
 compile-fail	imports/ambiguous-panic-rename-panics.rs
 compile-fail	imports/ambiguous-panic.rs
+build-pass	imports/ambiguous-reachable.rs
 check-pass	imports/ambiguous-trait-and-struct-in-scope.rs
+compile-fail	imports/ambiguous-trait-in-scope.rs
 check-pass	imports/ambiguous-trait-with-mixed-import-paths.rs
 compile-fail	imports/append-import-suggestion.rs
 compile-fail	imports/bad-import-in-nested.rs
@@ -5049,6 +5051,7 @@ compile-fail	imports/issue-109148.rs
 compile-fail	imports/issue-109343.rs
 compile-fail	imports/issue-113953.rs
 compile-fail	imports/issue-114682-2.rs
+compile-fail	imports/issue-114682-3.rs
 compile-fail	imports/issue-114682-4.rs
 compile-fail	imports/issue-114682-6.rs
 check-pass	imports/issue-119369.rs
@@ -9482,6 +9485,7 @@ check-pass	rust-2018/edition-lint-inter-outlives/explicit-outlives-recursive-119
 compile-fail	rust-2018/edition-lint-nested-empty-paths.rs
 compile-fail	rust-2018/edition-lint-nested-paths.rs
 compile-fail	rust-2018/edition-lint-paths.rs
+check-pass	rust-2018/extern-crate-alias-shadowed-by-module-55759.rs
 run-pass	rust-2018/extern-crate-referenced-by-self-path.rs
 compile-fail	rust-2018/extern-crate-rename.rs
 compile-fail	rust-2018/extern-crate-submod.rs
@@ -9503,6 +9507,7 @@ check-pass	rust-2018/uniform-paths/block-scoped-shadow-nested.rs
 check-pass	rust-2018/uniform-paths/block-scoped-shadow.rs
 compile-fail	rust-2018/uniform-paths/issue-54253.rs
 check-pass	rust-2018/uniform-paths/issue-55779.rs
+compile-fail	rust-2018/uniform-paths/issue-87932.rs
 compile-fail	rust-2018/uniform-paths/prelude-fail.rs
 run-pass	rust-2018/uniform-paths/redundant.rs
 compile-fail	rust-2018/unresolved-asterisk-imports.rs
@@ -9511,6 +9516,7 @@ check-pass	rust-2021/future-prelude-collision-generic-trait.rs
 check-pass	rust-2021/future-prelude-collision-generic.rs
 check-pass	rust-2021/future-prelude-collision-imported.rs
 check-pass	rust-2021/future-prelude-collision-macros.rs
+compile-fail	rust-2021/future-prelude-collision-shadow.rs
 check-pass	rust-2021/future-prelude-collision-turbofish.rs
 check-pass	rust-2021/future-prelude-collision-unneeded.rs
 check-pass	rust-2021/future-prelude-collision.rs

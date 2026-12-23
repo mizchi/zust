@@ -4240,9 +4240,7 @@ fn externs_of(
             let n = crates[k].aliases.iter().find(|x| x.0 == *n).map_or(n, |x| &x.1);
             // Unlike an implicit extern-prelude entry, an explicit item also
             // introduces a path relative to the declaring crate's root.
-            if !owner.is_empty() {
-                externs.push(format!("{owner}:crate::{a}={n}"));
-            }
+            externs.push(format!("{owner}:crate::{a}={n}"));
             let entry = format!("{owner}:{a}={n}");
             if !externs.contains(&entry) {
                 externs.push(entry);

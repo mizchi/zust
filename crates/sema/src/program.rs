@@ -11837,6 +11837,61 @@ impl Program {
         }
     }
 
+    // A glob can hide even the only trait declaring a method, when
+    // another trait of the same short name is imported first or explicitly.
+    pub fn track_shadowed_scalar_traits(&mut self, source: &str) {
+        let mut names = FxSet::default();
+        let mut repeated = FxSet::default();
+        for tr in &self.user_traits {
+            let short = trait_short_name(tr);
+            if !names.insert(short) { repeated.insert(short); }
+        }
+        // Collect possible alias names once. Lexical resolution below
+        // determines whether these are actual imports at the call site.
+        for (i, _) in source.match_indices("as") {
+            let rest = &source[i + 2..];
+            if rest.starts_with(char::is_whitespace) {
+                let alias = rest.trim_start().split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("");
+                if names.contains(alias) { repeated.insert(alias); }
+            }
+        }
+        if repeated.is_empty() { return; }
+        for tr in &self.user_traits {
+            if !repeated.contains(trait_short_name(tr)) { continue; }
+            if !self.unbounded_blankets.contains(tr)
+                && !self.prim_impls.iter().any(|(ty, name)| name == tr && scalar_extension_receiver(*ty)) { continue; }
+            let Some(ids) = self.traits.get(tr) else { continue };
+            for &id in ids {
+                let sig = &self.sigs[id as usize];
+                let Some(method) = self.names[id as usize].path_tail() else { continue };
+                if !sig.has_self || self.std_trait_at(Ty::U8, method)
+                    || (method != "try_into" && self.builtin_named(method))
+                    || self.traits.iter().any(|(other, ds)| other != tr && self.user_traits.contains(other) && ds.iter().any(|&d| self.names[d as usize].path_tail() == Some(method)))
+                {
+                    continue;
+                }
+                let by_ref = match sig.params.first() { Some(Ty::Ref(m, _)) => Some(*m), _ => None };
+                self.scalar_extension_methods.entry(method.to_string()).or_insert_with(|| vec![(tr.clone(), by_ref)]);
+            }
+        }
+    }
+
+    pub fn scalar_trait_shadowed(&self, receiver: Ty, method: &str, position: (u32, u32)) -> bool {
+        let Some(candidates) = self.scalar_extension_methods.get(method) else { return false };
+        let Some((tr, _)) = candidates.first() else { return false };
+        let mut ty = receiver;
+        while let Ty::Ref(_, inner) = ty { ty = *inner; }
+        if !scalar_extension_receiver(ty) { return false; }
+        let Some(visible) = self.traits_imported_at(position) else { return false };
+        if candidates.iter().any(|(name, _)| visible.contains(name)) { return false; }
+        if candidates.len() > 1 {
+            let short = trait_short_name(tr);
+            if !candidates.iter().all(|(name, _)| trait_short_name(name) == short)
+                || !visible.iter().any(|name| trait_short_name(name) == short) { return false; }
+        }
+        candidates.iter().any(|(name, _)| self.prim_has(ty, name) || self.unbounded_blankets.contains(name))
+    }
+
     pub fn scalar_extension_traits(&self) -> impl Iterator<Item = &str> {
         self.scalar_extension_methods.values().flatten().map(|(name, _)| name.as_str())
     }
