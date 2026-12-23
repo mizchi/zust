@@ -1,0 +1,5 @@
+{
+  "compilerOptions": { "strict": true, "module": "nodenext", "target": "es2022", "declaration": true, "rewriteRelativeImportExtensions": true, "rootDir": "src", "outDir": "out" },
+  "contentMappers": [{ "package": "zustscript-content-mapper" }],
+  "include": ["src"]
+}

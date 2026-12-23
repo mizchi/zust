@@ -2302,6 +2302,27 @@ fn string_from_other_argument(scan: &mut PreludeScan<'_>) -> bool {
     })
 }
 
+/// `String::from(c)` of a char `c`, or `.map(String::from)` of chars: an argument that is no string literal nor
+/// reference, or the fn as a value, in a program that has chars (`.chars()`, `: char`), so `From<char>` of String's
+/// From impls (`__string_from`) may be the one
+fn string_from_of_chars(scan: &mut PreludeScan<'_>) -> bool {
+    ["chars()", ": char", "-> char", "as char", "char_indices", "<char>", "&char"].into_iter().any(|h| scan.has(h))
+        && scan.any_at_by_part("String::from of a value that may be a char", "String::from", &|text, k| {
+            let b = text.as_bytes();
+            if k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_' || b[k - 1] == b':') {
+                return false;
+            }
+            let rest = text[k + "String::from".len()..].trim_start();
+            match rest.strip_prefix('(') {
+                Some(argument) => {
+                    let argument = argument.trim_start();
+                    !argument.starts_with(['"', '&', ')']) && !argument.starts_with("r\"") && !argument.starts_with("r#")
+                }
+                None => rest.starts_with([')', ',']),
+            }
+        })
+}
+
 fn type_function_path(scan: &mut PreludeScan<'_>, owner: &str, function: &str) -> bool {
     scan.any_at_by_part(&format!("a path to a type's function {owner}::{function}"), owner, &|text, k| type_function_path_at(text, k, owner, function))
 }
@@ -4429,6 +4450,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("Hash") {
         need.insert("__exr_derived_hash");
     }
+    // (`TypeId::of::<T>()`'s requirement of T, which acg calls)
+    if sc.has("TypeId") {
+        need.insert("__type_id_static");
+    }
     // (a raw or fn pointer's `hash`, its own or a derived Hash's of its field, where the program writes one's type or a
     // NonNull: the helpers that write its address to the hasher)
     if (need.contains("hash") || sc.has("Hash")) && (sc.has("*const") || sc.has("*mut") || sc.has("fn(") || need.contains("NonNull")) {
@@ -5904,6 +5929,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let mut fmt_text: [Option<bool>; 7] = [None; 7];
     let mut dyn_write: Option<bool> = None;
     let mut string_from_text: Option<bool> = None;
+    let mut string_from_chars: Option<bool> = None;
     let mut cow_text: Option<bool> = None;
     loop {
         let mut changed = false;
@@ -5958,7 +5984,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             && (need.contains("into") || need.contains("Cow") || need.contains("__CowStr") || sc.has("From")
                 // (or by `?`, `o.ok_or("none")?` in a fn of `Result<_, String>`; not the `?` of a `{:?}`)
                 || ["?;", "?)", ")?", "?."].into_iter().any(|q| sc.has(q)) && sc.has("String>")
-                || *string_from_text.get_or_insert_with(|| string_from_other_argument(&mut sc)))
+                || *string_from_text.get_or_insert_with(|| string_from_other_argument(&mut sc))
+                || *string_from_chars.get_or_insert_with(|| string_from_of_chars(&mut sc)))
         {
             if !include_from {
                 include_from = true;
@@ -6705,6 +6732,22 @@ fn string_from_mut_str_and_cow_collect_come_with_their_text() {
     assert!(picked(mut_str).contains("impl From<&mut str> for String"));
     let cow = "use std::borrow::Cow;\nfn main() { let w: Cow<str> = \"abc\".chars().rev().collect(); let _ = w.len(); }";
     assert!(picked(cow).contains("impl __FromIter for __CowStr"));
+}
+
+/// String's From impls come for `String::from(c)` of a char variable and `.map(String::from)` of chars, in a program
+/// that has chars (`From<char>`, not the inherent `from(&str)`); not for one whose `String::from` takes string literals
+#[cfg(test)]
+#[test]
+fn string_from_of_chars_comes_with_chars() {
+    let picked = |src: &str| select(src, &crate::lexer::split(src).unwrap());
+    for src in [
+        "fn main() { let c: char = 'x'; let s = String::from(c); println!(\"{s}\"); }",
+        "fn main() { let v: Vec<String> = \"ab\".chars().map(String::from).collect(); println!(\"{:?}\", v); }",
+    ] {
+        assert!(picked(src).contains("impl From<char> for String"), "{src}");
+    }
+    let literal = "fn main() { let s = String::from(\"ab\"); for c in s.chars() { println!(\"{c}\"); } }";
+    assert!(!picked(literal).contains("impl From<char> for String"));
 }
 
 /// std::os::fd's descriptors and std::net's sockets come with their names, not with a program's own `impl Drop` /

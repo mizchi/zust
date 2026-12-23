@@ -197,3 +197,10 @@ enum Tree { Leaf(Array<f64>), Node(Poly, Array<f64>), Nil }
 }
 
 @wasm export fn borrows(n: i32) -> Array<f64> { [borrow_then_move(n), borrow_then_assign(n), borrow_leaves_block(n)] }
+
+// the pushed value reads the array it is pushed onto
+@wasm export fn climb(n: i32) -> Array<f64> {
+  let mut row = [1.0];
+  for j in range(0, n) { row = row.push(if row.len() > 0 { row[j] * 2.0 } else { 0.0 }); }
+  row
+}

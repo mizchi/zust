@@ -634,7 +634,10 @@ impl Cx<'_> {
         }
         let outer = self.bk.place_depth == 0;
         self.bk.place_depth += 1;
+        let held = self.held.len();
+        self.hold_base(e);
         let r = self.place_inner(e, expected).map_err(|m| self.at(err_pos(e), m));
+        self.held.truncate(held);
         self.bk.place_depth -= 1;
         if outer && r.is_ok() {
             self.bk_acc(e, borrowck::Acc::Read);
@@ -1469,11 +1472,17 @@ impl Cx<'_> {
         if returned {
             self.bk.in_ret += 1;
         }
+        let held = self.held.len();
+        self.hold_operands(e);
         let r = self.expr_at(e, expected);
+        self.held.truncate(held);
         if returned {
             self.bk.in_ret -= 1;
         }
-        let r = r?;
+        let mut r = r?;
+        if held != 0 {
+            r = self.settle_held(e, r);
+        }
         // (Inline::record: the type at the expression's own token, a path's start, a method's or a field's name)
         if self.types_rec && self.inline_depth == 0 {
             match e {

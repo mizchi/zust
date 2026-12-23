@@ -7281,6 +7281,10 @@ impl Cx<'_> {
         // (a temporary receiver's holder ends after the call, which takes it after the arguments)
         let mut consumed_holder = None;
         let mut moved_field = None;
+        // (an argument may write to the place the receiver is taken from: `v.join({ v = new(); 1 })`)
+        if !matches!(recv_ty, Ty::Ref(..)) && st.is_agg() && !margs.is_empty() && self.written_by(recv, &mut margs.iter()) {
+            recv_v = self.own_place(recv_v, st);
+        }
         if !matches!(recv_ty, Ty::Ref(..)) && self.needs_drop(st) {
             match recv_temp {
                 Some(f) => self.clear_flag(f),
@@ -14023,6 +14027,37 @@ impl Cx<'_> {
         Some((Some(self.scalar_from_storage(t, ct, storage_type, v)), t))
     }
 
+    /// Whether a and b are surely different types by their outermost constructors: a scalar (or str) against another
+    /// or against a struct, a struct against one of another base, a reference against a value, and references of
+    /// one mutability by what they point to. Not a closure's struct, nor std's Cow by its forms the prelude writes
+    /// apart (`Cow<str>`, `Cow<[T]>`, `Cow<T>` of a sized T ..), but `Cow<str>` against `Cow<[T]>`; nothing of other
+    /// types (boxes, trait objects, fn pointers, arrays)
+    fn surely_other_head(&self, a: Ty, b: Ty) -> bool {
+        let scalar = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit | Ty::Str);
+        let base = |t: Ty| match t {
+            Ty::Struct(id) => {
+                let base = self.prog.base_of(id);
+                (!self.prog.closure_of_struct.contains_key(&base)).then_some(base)
+            }
+            _ => None,
+        };
+        let cow = |id: u32| matches!(self.std_struct_name(id), "Cow" | "__CowStr" | "__CowSized" | "__CowOwned" | "__CowPath" | "__CowOsStr");
+        match (a, b) {
+            (x, y) if scalar(x) && scalar(y) => x != y,
+            (x, y) if scalar(x) && base(y).is_some() || scalar(y) && base(x).is_some() => true,
+            (Ty::Struct(_), Ty::Struct(_)) => {
+                let (Some(x), Some(y)) = (base(a), base(b)) else { return false };
+                x != y && (!cow(x) || !cow(y) || {
+                    let names = [self.std_struct_name(x), self.std_struct_name(y)];
+                    names.contains(&"Cow") && names.contains(&"__CowStr")
+                })
+            }
+            (Ty::Ref(m, x), Ty::Ref(n, y)) => m == n && self.surely_other_head(*x, *y),
+            (Ty::Ref(..), x) | (x, Ty::Ref(..)) => scalar(x) && x != Ty::Str || base(x).is_some(),
+            _ => false,
+        }
+    }
+
     fn check_collect_item(&self, result: Ty, item: Ty, span: Sp) -> R<()> {
         if self.prog.has_param(item) || has_hole(self.prog, item) {
             return Ok(());
@@ -14032,6 +14067,12 @@ impl Cx<'_> {
             Ty::Struct(id) if self.std_struct_name(id) == "Vec" && scalar_iterator_item(item) => {
                 let element = self.prog.structs[id as usize].args.first().copied();
                 element.is_none_or(|ty| self.prog.has_param(ty) || has_hole(self.prog, ty) || ty == item)
+            }
+            // (and of other items, a Vec of a type surely not theirs: std's one `FromIterator<T> for Vec<T>`.
+            // `Vec<u32>` of Strings, `Vec<String>` of `&String`s, `Vec<Cow<[u8]>>` of `Cow<str>`s)
+            Ty::Struct(id) if self.std_struct_name(id) == "Vec" => {
+                let element = self.prog.structs[id as usize].args.first().copied();
+                element.is_none_or(|ty| self.prog.has_param(ty) || has_hole(self.prog, ty) || !self.surely_other_head(ty, item))
             }
             Ty::Struct(id) if matches!(self.std_struct_name(id), "Rc" | "Arc") => {
                 match self.prog.structs[id as usize].args.as_slice() {
@@ -14047,8 +14088,22 @@ impl Cx<'_> {
             _ => true,
         };
         if !fits {
-            let result = self.prog.tn(result);
-            let item = self.prog.tn(item);
+            // (std's Cow by the name written, not the prelude's form of it: the whole name only, not `My__CowStr`)
+            let shown = |t: Ty| {
+                let mut text = self.prog.tn(t);
+                for (form, written) in [("__CowStr", "Cow<str>"), ("__CowOsStr", "Cow<OsStr>"), ("__CowPath", "Cow<Path>")] {
+                    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+                    let at: Vec<usize> = text.match_indices(form).map(|(i, _)| i)
+                        .filter(|&i| !word(text[..i].chars().next_back()) && !word(text[i + form.len()..].chars().next()))
+                        .collect();
+                    for i in at.into_iter().rev() {
+                        text.replace_range(i..i + form.len(), written);
+                    }
+                }
+                text
+            };
+            let result = shown(result);
+            let item = shown(item);
             return err(span, format!("a value of type `{result}` cannot be built from an iterator over elements of type `{item}` (E0277)"));
         }
         Ok(())
@@ -20151,6 +20206,19 @@ fn tail_only(e: &Expr) -> &Expr {
 }
 
 /// t names the type parameter k (an associated type or a `dyn` with parameters may: counted as naming it)
+/// names_param where what it cannot tell (past its depth, a type it does not look into) is no: for facts that only
+/// the parameter's being in t gives (`Self: 'b` of a method, for the impl's parameters the self type holds)
+pub(crate) fn surely_names_param(prog: &crate::program::Program, t: Ty, k: u8, depth: u32) -> bool {
+    match t {
+        Ty::Param(p) => p == k,
+        _ if depth >= 8 => false,
+        Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => surely_names_param(prog, *i, k, depth + 1),
+        Ty::Struct(s) => prog.structs[s as usize].symbolic && prog.structs[s as usize].args.iter().any(|&a| surely_names_param(prog, a, k, depth + 1)),
+        Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&a| surely_names_param(prog, a, k, depth + 1)),
+        _ => false,
+    }
+}
+
 pub(crate) fn names_param(prog: &crate::program::Program, t: Ty, k: u8, depth: u32) -> bool {
     match t {
         Ty::Param(p) => p == k,

@@ -263,22 +263,23 @@ Known differences from rust-analyzer are listed in [CONTRIBUTING.md](CONTRIBUTIN
 
 ## Status
 
-Numbers measured <!-- measured -->2026-12-22, e9df46f<!-- /measured --> by CI on each push to main. Details:
+Numbers measured <!-- measured -->2026-12-23, d081635<!-- /measured --> by CI on each push to main. Details:
 [SUPPORT.md](SUPPORT.md) (what is supported) and [PERFORMANCE.md](PERFORMANCE.md) (speed, size, memory, and
 comparisons with rustc and others).
 
 ### Coverage of rustc's test suite
 
 zustc run against rustc's own UI tests (`tests/ui` of rust-lang/rust 1.100.0, `python3 bench/rust_ui.py`), counting
-only the tests it can be asked to handle (no nightly features, auxiliary crates or special flags):
+only the tests it can be asked to handle (no nightly features, auxiliary crates that are proc macros or have nightly
+features, or special flags):
 
 <!-- auto:ui -->
 | kind | applicable | pass |
 |---|---:|---:|
-| run-pass (builds, runs, same output) | 2403 | 2254 (93.8%) |
-| check-pass (accepted by `zustc check`) | 1813 | 1736 (95.8%) |
-| build-pass | 135 | 129 (95.6%) |
-| compile-fail (rejected at an annotated line) | 7386 | 7144 (96.7%) |
+| run-pass (builds, runs, same output) | 2622 | 2441 (93.1%) |
+| check-pass (accepted by `zustc check`) | 1880 | 1797 (95.6%) |
+| build-pass | 152 | 143 (94.1%) |
+| compile-fail (rejected at an annotated line) | 7623 | 7282 (95.5%) |
 <!-- /auto:ui -->
 
 [SUPPORT.md](SUPPORT.md) breaks this down by area: the language, the checks, the runtime and std, and what is left.

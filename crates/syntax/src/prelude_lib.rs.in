@@ -20014,6 +20014,10 @@ pub struct TypeId {
     t: u64,
 }
 
+// (what `TypeId::of::<T>()` requires of T, as std's `of<T: ?Sized + 'static>`: acg calls it before the hash, in a
+// program's code)
+fn __type_id_static<T: ?Sized + 'static>() {}
+
 /// `std::ptr::NonNull`
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct NonNull<T> {
