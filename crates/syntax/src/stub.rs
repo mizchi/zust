@@ -671,12 +671,14 @@ fn std_ty(w: &[u8], own_std: u16) -> bool {
 
 /// The names a `use` gives types of STD_TYS, `use std::result::Result as StdResult`: tungstenite's `impl<T, E>
 /// NonBlockingResult for StdResult<T, E>` is for std's Result, an open impl, as one written with `Result` is
-/// (not a type the text defines of one of these names, own_std_tys, nor a name the text defines a type of: a
-/// `pub struct R` beside a `use std::result::Result as R` of another module is its own)
+/// (not a type the text defines of one of these names, own_std_tys, nor a name the text defines a struct, enum,
+/// union or trait of: a `pub struct R` beside a `use std::result::Result as R` of another module is its own. Not
+/// `type`: an associated type of the name, an impl's `type Output = ..`, is no type an impl can be for, and an
+/// alias read for one only makes the impl open, reached by its trait's methods besides its keys)
 fn std_aliases<'s>(s: &'s [u8], toks: &[Tok], own_std: u16) -> Vec<&'s [u8]> {
     let t = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let defined: Vec<&[u8]> = (0..toks.len().saturating_sub(1))
-        .filter(|&q| toks[q].0 == 0 && toks[q + 1].0 == 0 && matches!(t(q), b"struct" | b"enum" | b"union" | b"type" | b"trait"))
+        .filter(|&q| toks[q].0 == 0 && toks[q + 1].0 == 0 && matches!(t(q), b"struct" | b"enum" | b"union" | b"trait"))
         .map(|q| t(q + 1))
         .collect();
     let mut out: Vec<&[u8]> = vec![];
@@ -2106,6 +2108,14 @@ impl Clone for R { fn clone(&self) -> R { R(self.0) } }
         assert_eq!(imp.open_trait, None);
         assert_eq!(imp.keys.as_deref(), Some(&["R".to_string()][..]));
         assert_eq!(imp.gate.as_deref(), Some("Clone"));
+        // (an associated type of the alias's name leaves it an alias)
+        let assoc = items("use std::result::Result as Output;
+pub trait Nb { fn nb(self); }
+impl<T, E> Nb for Output<T, E> {}
+impl std::ops::Neg for X { type Output = X; }
+");
+        let open: Vec<Option<&str>> = assoc.iter().map(|it| it.open_trait.as_deref()).collect();
+        assert_eq!(open, [None, None, Some("Nb"), None]);
     }
 
     /// An inherent impl's fns and consts are items of their own after it (StubItem::parent), the impl's identifiers

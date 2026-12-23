@@ -1,7 +1,8 @@
 // crypto-bigint's shapes: a const fn whose body starts with an inline const's assertion, before its tail
 // (`u32_to_usize`); a const-generic impl's associated const that is its parameter, through an alias and a
 // qualified path, in a type's const argument and an array length (`<U128>::LIMBS / 2`); and a GAT of lifetimes
-// only named without them before an associated fn, in an expression (`<F as Form>::Multiplier::from(p)`)
+// only named without them before an associated fn, in an expression (`<F as Form>::Multiplier::from(p)`, with a
+// turbofish `::tagged::<u8>(p)`)
 use std::fmt::Debug;
 
 const fn u32_to_usize(n: u32) -> usize {
@@ -60,6 +61,9 @@ impl SplitEven for U256 {
 pub trait Multiply<'a>: Sized {
     fn from_params(p: &'a u32) -> Self;
     fn get(&self) -> u32;
+    fn tagged<T: Default>(p: &'a u32) -> (Self, T) {
+        (Self::from_params(p), T::default())
+    }
 }
 
 pub trait Form {
@@ -96,7 +100,8 @@ where
 {
     let m = <F as Form>::Multiplier::from_params(p);
     let n = <F as Form>::Multiplier::from(p);
-    m.get() + n.get()
+    let (t, z) = <F as Form>::Multiplier::tagged::<u8>(p);
+    m.get() + n.get() + t.get() + u32::from(z)
 }
 
 const K: usize = U256::LIMBS;
