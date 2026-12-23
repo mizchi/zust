@@ -2251,6 +2251,23 @@ impl Cx<'_> {
                 let target = self.fn_aliases.iter().rev().find(|a| a.0 == n).unwrap().1;
                 self.expr(target, expected)
             }
+            // Merge the written arguments of a unit constructor with the
+            // expected instance. Either side can have holes.
+            Expr::Path(None, p) if let Some(Ty::Struct(want)) = expected
+                && p.segs.last().is_some_and(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(crate::parse::Ty::Infer))))
+                && let (path, Some(args)) = self.turbofish_split(p)
+                && let Some(sid) = self.prog.struct_by_p(&path, self.self_sid)
+                && self.prog.base_of(want) == self.prog.base_of(sid)
+                && self.prog.structs[sid as usize].fields.is_empty() && !self.prog.structs[sid as usize].is_enum =>
+            {
+                let supplied = self.turbofish_targs(sid, args)?;
+                let target = &self.prog.structs[want as usize].args;
+                let args = supplied.into_iter().enumerate().map(|(i, t)| t.or_else(|| target.get(i).copied())
+                    .filter(|&t| !has_hole(self.prog, t))).collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| self.at(p.pos, "type annotations needed for the constructor (E0282)".into()))?;
+                let ty = Ty::Struct(self.prog.instantiate(self.prog.base_of(sid), args)?);
+                Ok((Some(self.temp(ty)), ty))
+            }
             // An unqualified const parameter is a local value, before a variant of the same name.
             Expr::Path(..) if self.const_generic(e).is_some() => {
                 let n = self.const_generic(e).unwrap();
@@ -2641,6 +2658,20 @@ impl Cx<'_> {
             Expr::Binary(..) => self.binary(e, expected, false),
             Expr::AssignOp(_, left, _, _) => self.assign_op(e, left, expected, false),
             Expr::Assign(left, right, asp) => {
+                // Unit variants in a destructuring assignment are patterns,
+                // not storage locations. A sole variant always matches.
+                if let Expr::Path(None, path) = strip_paren(left)
+                    && path.segs.len() >= 2
+                    && let Some((sid, vi)) = self.prog.variant_by_p(&crate::program::PPath::of(path), self.self_sid)
+                    && self.prog.structs[sid as usize].variants.len() == 1
+                    && self.prog.structs[sid as usize].variants[vi].kind == crate::types::VariantKind::Unit
+                {
+                    let (v, ty) = self.expr(right, Some(Ty::Struct(sid)))?;
+                    if ty == Ty::Never { return Ok((None, ty)); }
+                    self.same(expr_start(right), ty, Ty::Struct(sid))?;
+                    if let Some(v) = v { self.own_temp(v, ty); }
+                    return Ok((None, Ty::Unit));
+                }
                 if let Some(m) = self.prog.any_immutable_static.then(|| self.immutable_static(left)).flatten() {
                     return err(expr_start(left), m);
                 }
@@ -3110,7 +3141,10 @@ impl Cx<'_> {
             }
             Expr::MethodCall(..) => self.method_call(e, expected),
             Expr::Cast(x, ty) => {
-                let (tc, tn) = self.cast_lints;
+                let (tc, tn) = match x.as_ref() {
+                    Expr::Path(_, p) if p.call_origin.is_some_and(|origin| origin.external) => (false, false),
+                    _ => self.cast_lints,
+                };
                 let to = self.parse_ty(ty)?;
                 // An array can supply a slice's metadata but cannot become the tail of an unrelated struct.
                 if let Ty::Ptr(_, pointee) = to && pointee.is_dst_struct()
@@ -3336,6 +3370,10 @@ impl Cx<'_> {
                 } else if matches!(to, Ty::Ptr(..)) && matches!(strip_paren(x), Expr::Ref(_, inner) if self.fn_item(strip_paren(inner)).is_some()) {
                     // A pointer cast supplies no expected fn pointer for a borrowed item.
                     None
+                } else if matches!(to, Ty::Struct(_)) && has_hole(self.prog, to) {
+                    // An identity cast such as Err(()) as Result<(), _>
+                    // supplies the missing variant argument to its operand.
+                    Some(self.peek(x).map_or(to, |inferred| super::fill_let_holes(self.prog, to, inferred)))
                 } else {
                     self.peek(x).or(match &**x {
                         Expr::Lit(l, _) if matches!(lit::lit(l), Some(Lit::Float(_))) => Some(Ty::F64),
@@ -3355,6 +3393,7 @@ impl Cx<'_> {
                 // `x as _` (the expected type, else the same type) / `&x as *const _` (the pointee of the expected
                 // pointer, else the source's)
                 let to = match to {
+                    Ty::Struct(_) if has_hole(self.prog, to) => super::fill_let_holes(self.prog, to, from),
                     Ty::Param(h) if h == crate::program::HOLE => expected.filter(|&e| !has_hole(self.prog, e)).unwrap_or(from),
                     Ty::Ptr(m, i) if has_hole(self.prog, *i) => match (expected, from) {
                         // (`buf.as_mut_ptr() as *mut _` for a `*mut c_char` parameter: rustc unifies the cast's type
@@ -3538,6 +3577,9 @@ impl Cx<'_> {
                 if let Ty::Struct(sid) = from {
                     let sd = &self.prog.structs[sid as usize];
                     if to.is_int() && sd.is_enum && sd.variants.iter().all(|v| v.fields.is_empty()) {
+                        if self.foreign_non_exhaustive(sid).iter().any(Option::is_some) {
+                            return err(expr_start(x), format!("casting `{}` as `{}` is invalid (E0606)", self.prog.tn(from), self.prog.tn(to)));
+                        }
                         if self.prog.explicit_payload_discr.contains(&self.prog.base_of(sid)) {
                             return err(expr_start(x), format!("non-primitive cast: `{}` as `{}` (E0605)", self.prog.tn(from), self.prog.tn(to)));
                         }
@@ -4352,6 +4394,17 @@ impl Cx<'_> {
         }
     }
 
+    pub(crate) fn check_packed_reference(&self, rexpr: &Expr, ty: Ty) -> R<()> {
+        if self.user_code && !self.prog.packed.is_empty()
+            && let Some((align, union)) = self.packed_place_alignment(rexpr)
+            && self.prog.size_align(ty).1 > align
+        {
+            let kind = if union { "union" } else { "struct" };
+            return err(expr_start(rexpr), format!("reference to field of packed {kind} is unaligned (E0793)"));
+        }
+        Ok(())
+    }
+
     /// The alignment cap on a projected field or array element. Dereferencing a pointer starts a new place.
     #[cold]
     fn packed_place_alignment(&self, expr: &Expr) -> Option<(u32, bool)> {
@@ -4599,12 +4652,8 @@ impl Cx<'_> {
                 }
             }
             let pl = pl?;
-            if self.user_code && self.raw_ref == 0 && !self.prog.packed.is_empty()
-                && let Some((align, union)) = self.packed_place_alignment(rexpr)
-                && self.prog.size_align(pl.ty()).1 > align
-            {
-                let kind = if union { "union" } else { "struct" };
-                return err(expr_start(rexpr), format!("reference to field of packed {kind} is unaligned (E0793)"));
+            if self.raw_ref == 0 {
+                self.check_packed_reference(rexpr, pl.ty())?;
             }
             // (`&a` of a reference `a: &T` (or `&&T` ..) where a `&T` is expected (a deref coercion, also as a result): the
             // pointer a holds, a reborrow of `*a` (`**a` ..), not a borrow of the local a)
@@ -4772,6 +4821,19 @@ impl Cx<'_> {
 
     pub(crate) fn struct_lit(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         if let Expr::Struct(path, ..) = e {
+            // pin!(expr) stores expr itself. An expected Pin<&mut T> must
+            // not cause an implicit dereference of an &mut T operand.
+            if let Some((true, target)) = expected.and_then(|t| self.prog.pinned_reference(t))
+                && matches!(path.segs.as_slice(), [root, module, pin] if root.name == "core" && module.name == "pin" && pin.name == "Pin")
+                && let Expr::Struct(_, fields, None) = e
+                && let [(name, Expr::Ref(true, tmp))] = fields.as_slice() && name == "pointer"
+                && let Expr::Block(None, _, body) = &**tmp
+                && let [Stmt::Expr(operand, false)] = body.stmts.as_slice()
+                && let Some(actual @ Ty::Ref(_, inner)) = self.peek(operand)
+                && *inner == target && !has_hole(self.prog, target)
+            {
+                return err(path.pos, format!("mismatched types: expected `Pin<&mut {}>`, found `Pin<&mut {}>` (E0308)", self.prog.tn(target), self.prog.tn(actual)));
+            }
             self.check_record_name(path)?;
             self.rg_written_on(path);
         }
@@ -4810,6 +4872,9 @@ impl Cx<'_> {
         });
         if let Some((sid, vi)) = variant {
             let v = &self.prog.structs[sid as usize].variants[vi];
+            if self.foreign_non_exhaustive(sid).contains(&Some(vi as u64)) {
+                return err(path.pos, format!("cannot create non-exhaustive variant `{}` using struct expression (E0639)", v.name));
+            }
             let mut args = vec![];
             for (fid, fe) in sfields {
                 if v.kind == crate::types::VariantKind::Struct && fid.parse::<u32>().is_ok() {
@@ -4931,6 +4996,9 @@ impl Cx<'_> {
             }
             return err(SP, "cannot find struct");
         };
+        if self.foreign_non_exhaustive(sid).contains(&None) {
+            return err(path.pos, "cannot create non-exhaustive struct using struct expression (E0639)");
+        }
         if (self_projection || record_alias.is_some()) && self.prog.field_priv.is_some() {
             let record = &self.prog.structs[sid as usize];
             if let Some((field, ..)) = record.fields.iter().find(|(name, ..)| self.field_privacy(sid, name, path.pos).is_err()) {
@@ -5258,6 +5326,23 @@ impl Cx<'_> {
     }
 
 
+    // Copying these shared references into the generated future keeps
+    // the borrow tied to their pointees, independently of the closure.
+    fn async_copies_references(&self, c: &Expr, name: &str, ty: Ty) -> bool {
+        if self.edition() < 2021 { return false; }
+        match ty {
+            Ty::Ref(false, _) => crate::ast_closure::deref_uses_only(c, name),
+            Ty::Struct(id) => {
+                let sd = &self.prog.structs[id as usize];
+                !sd.is_enum && !sd.fields.is_empty()
+                    && sd.fields.iter().all(|(_, t, _)| matches!(t, Ty::Ref(false, _)))
+                    && !self.prog.drop_impls.contains(&self.prog.base_of(id))
+                    && crate::ast_closure::deref_fields_only(c, name)
+            }
+            _ => false,
+        }
+    }
+
     /// `|..| ..`: the captures packed in a struct. Its type arguments (capture, argument, return types) are set here
     pub(crate) fn closure_value(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Closure(by_move, inputs, _, body, pos) = c else { return err(SP, "internal: expected a closure") };
@@ -5372,6 +5457,10 @@ impl Cx<'_> {
             let Some((loc, t)) = self.lookup(n) else {
                 return err(SP, format!("cannot capture `{n}` here"));
             };
+            // An AsyncFnOnce call transfers the environment owned by
+            // an async move closure into the generated future.
+            let transfer = self.async_move_future == Some(*pos) && self.caps.iter().any(|cap| cap.0 == *n)
+                && (self.once_env || self.async_copies_references(c, n, t));
             let consumes_param = cd.consumed_params.contains(&(i as u64)) || consumes_receiver && n == "self";
             let field = if projected.peek().is_some_and(|(_, (index, _))| *index == i) {
                 let (marker, (_, field)) = projected.next().unwrap();
@@ -5393,7 +5482,7 @@ impl Cx<'_> {
             // (a value the body gives away by its name where only its type tells that it is moved (`*slot = n`,
             // `core.store(n)`, `n.run()` of a `fn run(self)`): the closure holds it by value, as the inference's
             // type of the closure says too)
-            let by_move = field.is_some() || consumes_param || cd.moved.get(i).copied().unwrap_or(false)
+            let by_move = transfer || field.is_some() || consumes_param || cd.moved.get(i).copied().unwrap_or(false)
                 || self.typed_capture_move(c, n, t);
             capture_modes.push(by_move);
             let ct = field.map_or_else(|| if by_move { t } else { Ty::Ptr(true, intern(t)) }, |(_, ty)| ty);
@@ -5644,6 +5733,13 @@ impl Cx<'_> {
             return err(expr_start(c), super::p6_match_drop::unsized_value(self.prog, u));
         }
         let Some(args) = sol.into_iter().collect::<Option<Vec<Ty>>>() else {
+            // When the result is partially annotated, the tail expression
+            // is the remaining inference site, not the closure parameters.
+            if let Expr::Closure(_, _, Some(ret), body, _) = c
+                && crate::ast_summary::has_infer(ret)
+            {
+                return Err(self.at(branch_pos(body), "type annotations needed for the closure result (E0282)".into()));
+            }
             return err(SP, "cannot infer the return type of this closure; annotate it (`|..| -> T { .. }`)");
         };
         // (with captures too: the future's auto traits are then its inputs' and captures', TraitDb's discharge)
@@ -6041,6 +6137,18 @@ impl Cx<'_> {
         // (an async closure's kind as rustc's: `AsyncFnOnce` where its future's body moves a capture (fnonce_sure's
         // for one without `move`), `AsyncFnMut` where it mutates one)
         if async_closure && self.bk_on() {
+            // A future may borrow the environment while polling, but its
+            // output cannot expose a reference to the owned environment.
+            if *by_move && let Some(Expr::Closure(_, _, _, future, _)) = crate::ast_closure::async_closure_inner(c)
+                && let Expr::Block(_, _, block) = future.as_ref()
+                && let Some(crate::parse::Stmt::Expr(tail, false)) = block.stmts.last()
+                && let Expr::Ref(_, value) = strip_paren(tail)
+                && let Expr::Path(None, path) = strip_paren(value)
+                && let Some(name) = ident_of(path)
+                && cd.captures.iter().any(|n| n == name)
+            {
+                return Err(self.at(path.pos, format!("lifetime may not live long enough: a reference to captured `{name}` escapes the async closure")));
+            }
             let ca = c as *const Expr as usize;
             let once = self.bk.async_once.iter().any(|x| x.0 == ca);
             let kind = if once { "AsyncFnOnce" } else if self.bk.fnmut_exprs.contains(&ca) { "AsyncFnMut" } else { "AsyncFn" };
@@ -6053,7 +6161,7 @@ impl Cx<'_> {
             // borrows the capture itself)
             let lends = if *by_move {
                 cd.captures.iter().zip(&caps).any(|(n, &(_, t))| !self.bk.async_once.iter().any(|x| x.0 == ca && x.1 == *n)
-                    && !(matches!(t, Ty::Ref(false, _)) && crate::ast_closure::deref_uses_only(c, n)))
+                    && !self.async_copies_references(c, n, t))
             } else {
                 kind == "AsyncFnMut"
             };
@@ -7186,6 +7294,15 @@ impl Cx<'_> {
                 None
             }
         } else {
+            // A plain fn pointer or untracked vtable slot carries no caller
+            // location. A tracked implementation falls back to its declaration.
+            if !self.prog.track_caller.is_empty() && self.prog.panic_handler.is_none()
+                && let Some(&ci) = self.prog.const_index.get("__EXR_CALLER")
+            {
+                let address = self.static_sym(ci);
+                let zero = self.b.ins().iconst(types::I64, 0);
+                self.b.ins().store(mf(), zero, address, 0);
+            }
             None
         };
         if let Indirect::Vtable { receiver_drop: Some(flag), .. } = callee {
@@ -8263,7 +8380,7 @@ impl Cx<'_> {
         for e in es {
             let c = strip_paren(e);
             match c {
-                Expr::Macro(p, _, _) if matches!(p.segs.last().map(|s| s.name.as_str()), Some("panic" | "todo" | "unimplemented" | "unreachable")) => continue,
+                _ if super::diverges(c) => continue,
                 Expr::Closure(_, ps, ret_ann, _, _) => {
                     let k = self.closure_ix.get(&format!("@{}", c as *const Expr as usize)).or_else(|| self.closure_ix.get(&crate::ast_closure::closure_key(c)));
                     match k.and_then(|k| self.prog.closure_by.get(&(self.root, *k))) {
@@ -8861,7 +8978,7 @@ impl Cx<'_> {
         // A generic body chooses the call trait from its bounds, even if the concrete closure implements Fn.
         if let Some(Ty::Param(i)) = self.gen_ty(func, 0) {
             if let Some((_, bounds)) = self.prog.sigs[self.root as usize].generics.get(i as usize) {
-                let mut kinds = bounds.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b).map(|(kind, _, _)| kind));
+                let mut kinds = bounds.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b.strip_prefix("Async").unwrap_or(b)).map(|(kind, _, _)| kind));
                 if let Some(first) = kinds.next() {
                     return first == "FnOnce" && kinds.all(|k| k == "FnOnce");
                 }
@@ -9045,6 +9162,16 @@ impl Cx<'_> {
             let p = self.place(func)?;
             self.read(p)
         } else {
+            // An immediately called closure has argument types even if a
+            // parameter never occurs in its body.
+            if let Expr::Closure(_, params, _, _, _) = strip_paren(func)
+                && !params.is_empty() && params.len() == cargs.len()
+                && self.closure_hint.is_none()
+                && params.iter().all(|(_, t)| t.is_none())
+                && let Some(inputs) = cargs.iter().map(|arg| self.peek(arg)).collect::<Option<Vec<_>>>()
+            {
+                self.closure_hint = Some((inputs, expected));
+            }
             let r = self.expr(func, None)?;
             if let (Some(v), t) = r {
                 temporary = self.own_temp(v, t).and_then(|_| self.temps.last().copied());
@@ -9053,6 +9180,14 @@ impl Cx<'_> {
         };
         let callee_srcs = self.bk_frame_end();
         let Some(mut v) = v else {
+            if t == Ty::Never && let Expr::Block(_, _, block) = strip_paren(func) {
+                // The callee diverges before the call can constrain its type.
+                let pos = match block.stmts.last() {
+                    Some(Stmt::Expr(Expr::Return(_, pos), _)) => *pos,
+                    _ => block.spos.get(0).unwrap_or_else(|| block_end_pos(block)),
+                };
+                return Err(self.at(pos, "type annotations needed for the callee (E0282)".into()));
+            }
             return err(SP, "expected a function");
         };
         let raw_callee = (v, t);
@@ -10173,6 +10308,15 @@ impl Cx<'_> {
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
+        if self.user_code && let [arg] = cargs.as_slice()
+            && let Expr::Path(None, path) = strip_paren(func)
+            && matches!(path.segs.as_slice(), [.., owner, method] if owner.name == "File" && method.name == "open")
+            && self.prog.struct_index.get("File").is_some_and(|&id| self.prog.is_prelude_ty(Ty::Struct(id)))
+            && let Some(Ty::Struct(id)) = self.peek(arg)
+            && self.std_struct_name(id) == "Option"
+        {
+            return err(expr_start(arg), format!("the trait bound `{}: AsRef<Path>` is not satisfied (E0277)", self.prog.tn(Ty::Struct(id))));
+        }
         // Pin::new requires the dereference target to implement Unpin.
         // A reference itself is Unpin even when its referent is not.
         if self.user_code && let [Expr::Ref(_, place)] = cargs.as_slice()

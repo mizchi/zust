@@ -81,6 +81,20 @@ pub fn const_arg_syn(e: &Expr) -> R<TySyn> {
     }
 }
 
+fn local_unit(item: &crate::parse::Item, path: &[crate::parse::Seg]) -> bool {
+    use crate::parse::{Fields, ItemKind};
+    let Some((head, tail)) = path.split_first() else { return false };
+    if !head.args.is_empty() || head.fn_args.is_some() { return false; }
+    match &item.kind {
+        // Module expansion may already have hoisted the unit item into
+        // the block while the expression retains its source path.
+        ItemKind::Struct(name, _, Fields::Unit) => path.last().is_some_and(|s| s.name == *name)
+            && tail.iter().all(|s| s.args.is_empty() && s.fn_args.is_none()),
+        ItemKind::Mod(name, Some(items)) if *name == head.name => items.iter().any(|item| local_unit(item, tail)),
+        _ => false,
+    }
+}
+
 /// Text of an integer const expression or None when the expression cannot be serialized here.
 pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
     Some(match e {
@@ -192,6 +206,12 @@ pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
                     Stmt::Let(crate::parse::Pat::Ident(false, _, v, None), _, Some(init), None, ..) => {
                         out.push_str(&format!("let {v} = {}; ", const_expr_text(init)?));
                     }
+                    // A discarded local unit constructor has no initializer to
+                    // evaluate. Check the declaration before dropping the path.
+                    Stmt::Let(crate::parse::Pat::Wild, None, Some(Expr::Path(None, path)), None, _)
+                        if !path.global && b.stmts.iter().any(|stmt| {
+                            matches!(stmt, Stmt::Item(item) if local_unit(item, &path.segs))
+                        }) => {}
                     Stmt::Item(_) | Stmt::Expr(Expr::Closure(..) | Expr::Lit(..), true) => {}
                     // (`x = 3;` / `x += 1;` to a local of the block)
                     Stmt::Expr(Expr::Assign(l, r, _), _) if matches!(&**l, Expr::Path(None, p) if single(p).is_some()) => {

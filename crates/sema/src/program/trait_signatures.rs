@@ -165,22 +165,43 @@ impl Program {
                 &remaining
             };
             let differs = |a, b| self.signature_type_differs(self.subst(a, args), b, &method.generics, 0);
+            // (a trait without arguments has one impl for a Self type: the declaration's projections of the trait's
+            // own associated types from Self (`fn a(&self) -> Self::A`) are this impl's, which the substitution takes.
+            // Only where the types differ: the definitions of the name are read then)
+            let own_projections = |t: &TySyn| ntrait == 0 && self.only_own_self_projections(t, tr, self_ty);
+            let self_projections = |t: &TySyn| ntrait == 0 && only_self_projections_written(t);
             let parameters = decl.params.iter().zip(&method.params).enumerate().skip(first);
+            // (the impl writes its own value of the trait's `Self::X` there, as written: the same type. The impl's
+            // `type X = ..;` are its member items beside this one)
+            let impl_assocs = || -> Vec<&crate::types::AssocSyn> {
+                let member = |j: usize| matches!(items[j].kind, crate::lexer::ItemKind::ImplMember(h) if h == header);
+                let mut lo = ii;
+                while lo > 0 && member(lo - 1) { lo -= 1; }
+                let mut hi = ii + 1;
+                while hi < items.len() && member(hi) { hi += 1; }
+                (lo..hi).flat_map(|j| sums[j].assocs.iter()).collect()
+            };
+            let same_as_written = |d: Option<&TySyn>, m: Option<&TySyn>| d.zip(m).is_some_and(|(d, m)| ntrait == 0 && syn_has_assoc(d) && same_under_own_assocs(d, m, &impl_assocs()));
             for (i, (&a, &b)) in parameters {
                 if same_concrete(a, b) { continue; }
+                if same_as_written(declaration.and_then(|sig| sig.params.get(i)), implementation.and_then(|sig| sig.params.get(i))) { continue; }
                 // Substitution can normalize an associated type using another impl of the
                 // trait on the same Self type. Check structural differences only where the
                 // written signature leaves no projection to select.
                 let projects = |sig: Option<&crate::types::SigSyn>| sig.and_then(|sig| sig.params.get(i)).is_some_and(syn_has_assoc);
-                if !projects(declaration) && !projects(implementation) && differs(a, b) {
+                let written = declaration.and_then(|sig| sig.params.get(i));
+                let declaration_projects = written.is_some_and(|t| syn_has_assoc(t) && !self_projections(t));
+                if !declaration_projects && !projects(implementation) && differs(a, b)
+                    && !written.is_some_and(|t| syn_has_assoc(t) && !own_projections(t))
+                {
                     return Err(signature_error(line, &format!("p{i}"), name, tr));
                 }
             }
-            if same_return {
+            if same_return || same_as_written(declaration.map(|sig| &sig.ret), implementation.map(|sig| &sig.ret)) {
                 continue;
             }
             let return_shape = |signature: &FnSig, written: Option<&crate::types::SigSyn>| match written.map(|sig| &sig.ret) {
-                Some(ret) if syn_has_assoc(ret) => None,
+                Some(ret) if syn_has_assoc(ret) && !(std::ptr::eq(signature, decl) && self_projections(ret)) => None,
                 // Read both signatures' outer shapes from syntax when lowering has erased
                 // a nested opaque type. Inference holes stand for the opaque components.
                 Some(TySyn::App(tag, inner)) if tag == OPAQUE_NESTED => inner.first().and_then(|t| {
@@ -213,17 +234,55 @@ impl Program {
                         let (expected, found) = (self.tn(self.subst(expected, args)), self.tn(found));
                         return Err(format!("{line}:1: \u{6}r\u{6}expected `impl Future<Output = {found}>` to be a future that resolves to `{expected}`, but it resolves to `{found}` (E0271)"));
                     }
-                    (None, Some(_)) if !opaque_return(decl) && return_shape(decl, declaration).is_some() => {
+                    (None, Some(_)) if !opaque_return(decl) && return_shape(decl, declaration).is_some()
+                        && !declaration.is_some_and(|sig| syn_has_assoc(&sig.ret) && !own_projections(&sig.ret)) => {
                         return Err(signature_error(line, "r", name, tr));
                     }
                     _ => {}
                 }
             }
-            if return_shape(decl, declaration).zip(return_shape(method, implementation)).is_some_and(|(a, b)| differs(a, b)) {
+            if return_shape(decl, declaration).zip(return_shape(method, implementation)).is_some_and(|(a, b)| differs(a, b))
+                && !declaration.is_some_and(|sig| syn_has_assoc(&sig.ret) && !own_projections(&sig.ret))
+            {
                 return Err(signature_error(line, "r", name, tr));
             }
         }
         Ok(())
+    }
+
+    /// Whether every projection in a trait's declared type is `Self::X` of an associated type X of the trait tr itself
+    /// (one an impl of tr defines; not a supertrait's, nor a generic one's with type arguments), and the impl's self
+    /// type implements no other trait with an associated type of the name, whose X the substitution could take
+    /// (`Iterator::Item` beside `IteratorLike::Item`)
+    fn only_own_self_projections(&self, t: &TySyn, tr: &str, self_ty: Ty) -> bool {
+        let own = |t: &TySyn| self.only_own_self_projections(t, tr, self_ty);
+        match t {
+            TySyn::Assoc(base, name) => matches!(&**base, TySyn::Named(n) if n == "Self")
+                && self.assoc_defs_named(name).any(|a| a.trait_name == tr && a.ngat == 0)
+                // (another trait's definition of the name: one for this self type, or one whose self type could be it
+                // (a blanket impl's) whose trait this self type implements)
+                && !self.assoc_defs_named(name).any(|a| {
+                    a.trait_name != tr && !a.trait_name.is_empty() && self.heads_may_match(a.self_ty, self_ty)
+                        && (a.self_ty == self_ty || self.implements(self_ty, &a.trait_name))
+                }),
+            TySyn::Dyn(bounds) => !bounds.contains(crate::ast_types::IMPL_OBJECT_ASSOC),
+            TySyn::App(n, a) => !n.contains("::") && a.iter().all(own),
+            TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => own(i),
+            TySyn::Tuple(a) | TySyn::FnPtr(a, _) => a.iter().all(own),
+            _ => true,
+        }
+    }
+
+    /// Whether two types could be one type: the same outer constructor (a struct's by its generic definition), or a
+    /// type parameter or a projection on either side
+    fn heads_may_match(&self, a: Ty, b: Ty) -> bool {
+        match (a, b) {
+            (Ty::Param(_) | Ty::Assoc(_), _) | (_, Ty::Param(_) | Ty::Assoc(_)) => true,
+            (Ty::Struct(x), Ty::Struct(y)) => self.base_of(x) == self.base_of(y),
+            (Ty::Ref(m, x), Ty::Ref(n, y)) | (Ty::Ptr(m, x), Ty::Ptr(n, y)) => m == n && self.heads_may_match(*x, *y),
+            (Ty::Box(x), Ty::Box(y)) | (Ty::Slice(x), Ty::Slice(y)) | (Ty::Array(x, _), Ty::Array(y, _)) => self.heads_may_match(*x, *y),
+            _ => std::mem::discriminant(&a) == std::mem::discriminant(&b),
+        }
     }
 
     /// The part of an impl's method of std's operator traits that is not the trait's, as rustc's E0053 points at it.
@@ -362,5 +421,35 @@ fn syn_has_opaque(t: &TySyn) -> bool {
         TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => syn_has_opaque(i),
         TySyn::Tuple(a) | TySyn::FnPtr(a, _) => a.iter().any(syn_has_opaque),
         _ => false,
+    }
+}
+
+/// Whether every projection in a written type is `Self::X` (a syntactic check, before only_own_self_projections reads
+/// the definitions of X)
+fn only_self_projections_written(t: &TySyn) -> bool {
+    match t {
+        TySyn::Assoc(base, _) => matches!(&**base, TySyn::Named(n) if n == "Self"),
+        TySyn::Dyn(bounds) => !bounds.contains(crate::ast_types::IMPL_OBJECT_ASSOC),
+        TySyn::App(n, a) => !n.contains("::") && a.iter().all(only_self_projections_written),
+        TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => only_self_projections_written(i),
+        TySyn::Tuple(a) | TySyn::FnPtr(a, _) => a.iter().all(only_self_projections_written),
+        _ => true,
+    }
+}
+
+/// Whether a declaration's written type is an impl's written type once its `Self::X` are the impl's own `type X = ..;`
+/// as written
+fn same_under_own_assocs(decl: &TySyn, imp: &TySyn, assocs: &[&crate::types::AssocSyn]) -> bool {
+    let same = |a: &TySyn, b: &TySyn| same_under_own_assocs(a, b, assocs);
+    match (decl, imp) {
+        (TySyn::Assoc(base, x), _) if matches!(&**base, TySyn::Named(n) if n == "Self") => {
+            assocs.iter().find(|a| a.name == *x && a.generics.is_empty()).is_some_and(|a| &a.value == imp)
+        }
+        (TySyn::App(n, a), TySyn::App(m, b)) => n == m && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)),
+        (TySyn::Ref(m, a), TySyn::Ref(n, b)) | (TySyn::Ptr(m, a), TySyn::Ptr(n, b)) => m == n && same(a, b),
+        (TySyn::Slice(a), TySyn::Slice(b)) => same(a, b),
+        (TySyn::Array(a, l), TySyn::Array(b, k)) => l == k && same(a, b),
+        (TySyn::Tuple(a), TySyn::Tuple(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)),
+        _ => decl == imp,
     }
 }

@@ -588,6 +588,25 @@ fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
     v
 }
 
+/// Keep a projection justified by a where-clause on a borrowed type symbolic
+/// after region erasure. The assumption belongs only to this declaration.
+fn adt_field_type(g: &Generics, t: &PTy, self_ty: &TySyn) -> R<TySyn> {
+    let mut ty = tysyn(t, Some(self_ty))?;
+    if let PTy::Path(Some(subject), _) = t
+        && let PTy::Ref(Some(lt), _, _) = subject.as_ref()
+        && g.params.iter().any(|p| matches!(p, GParam::Lifetime(l) if l == lt))
+        && let TySyn::Assoc(_, member) = &mut ty
+        && let (_, Some(tr)) = crate::ast_types::split_trait_assoc(member)
+        && g.preds.iter().any(|(base, bounds)| {
+            crate::parse::ty_text(base) == crate::parse::ty_text(subject)
+                && bounds.iter().any(|b| matches!(b, Bound::Trait(false, path) if crate::parse::path_text(path) == tr))
+        })
+    {
+        member.insert_str(0, "#where:");
+    }
+    Ok(ty)
+}
+
 fn adt_field_bounds<'a>(g: &Generics, mut fields: impl Iterator<Item = &'a TySyn>) -> Option<Box<AdtFieldBounds>> {
     fn has_projection(ty: &TySyn) -> bool {
         match ty {
@@ -2141,13 +2160,51 @@ pub fn drop_bound_lint(src: &str, it: &SrcItem, bounds: bool, dyns: bool) -> Opt
     None
 }
 
+/// The traits of std's prelude, which a program names with no import
+const PRELUDE_TRAITS: &[&str] = &[
+    "Copy", "Clone", "Send", "Sync", "Sized", "Unpin", "Drop", "Fn", "FnMut", "FnOnce", "AsRef", "AsMut", "Into", "From", "Default",
+    "Iterator", "Extend", "IntoIterator", "DoubleEndedIterator", "ExactSizeIterator", "Eq", "PartialEq", "Ord", "PartialOrd",
+    "ToOwned", "ToString", "TryFrom", "TryInto", "FromIterator", "Future", "IntoFuture",
+];
+
+/// Whether an item of the program can give the name: a `use` that has it (or any glob import), an `extern crate` of
+/// it, or a `mod` of the name. Not scoped: a name another module imports counts
+fn item_names(src: &str, name: &str) -> bool {
+    let word_char = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let b = src.as_bytes();
+    let has_word = |t: &str| {
+        t.match_indices(name).any(|(i, _)| {
+            !(i > 0 && word_char(t.as_bytes()[i - 1])) && !t.as_bytes().get(i + name.len()).is_some_and(|&c| word_char(c))
+        })
+    };
+    ["use", "extern", "mod"].into_iter().any(|k| {
+        src.match_indices(k).any(|(i, _)| {
+            if i > 0 && word_char(b[i - 1]) || !b.get(i + k.len()).is_some_and(|c| c.is_ascii_whitespace()) {
+                return false;
+            }
+            let rest = src[i + k.len()..].trim_start();
+            if k == "mod" {
+                return rest.strip_prefix(name).is_some_and(|r| !r.bytes().next().is_some_and(word_char));
+            }
+            // (the item's text to its `;`: a path, braces, commas, `*`, `as` and spaces only)
+            let Some(end) = rest.find(';') else { return false };
+            let t = &rest[..end];
+            let path = t.bytes().all(|c| word_char(c) || c.is_ascii_whitespace() || b":{},*".contains(&c));
+            path && if k == "use" { has_word(t) || t.contains('*') } else { t.starts_with("crate") && has_word(&t[5..]) }
+        })
+    })
+}
+
 /// An impl of one of std's traits whose self type is a type parameter not covered by a local type (`impl<T> Display
 /// for T`, `for &T`, E0210), or a `Drop` impl whose self type is not one of the crate's structs, enums or unions (E0120),
 /// with the error of the orphan rule rustc reports before it: E0210, a type with no local type in it (`for Vec<S>`,
 /// `for (S, S)`, `for u8`, E0117), or std's own impl (`for Box<S>`, E0119). std_trait: whether a trait's name is std's
 /// (and not the program's); local: whether a path's last name is one of the crate's types (Some(true)) or std's
-/// (Some(false)); one it does not know (an alias, an import's name) is not followed. (line in imp's text, column, message)
-pub fn foreign_impl_self_err(src: &str, imp: &SrcItem, std_trait: &dyn Fn(&str) -> bool, local: &dyn Fn(&str) -> Option<bool>) -> Option<(usize, usize, String)> {
+/// (Some(false)); one it does not know (an alias, an import's name) is not followed. user_text: the program's own text,
+/// where its `use` items are; is_crate: whether a name is a dependency crate's. (line in imp's text, column, message)
+pub fn foreign_impl_self_err(
+    src: &str, user_text: &str, imp: &SrcItem, std_trait: &dyn Fn(&str) -> bool, local: &dyn Fn(&str) -> Option<bool>, is_crate: &dyn Fn(&str) -> bool,
+) -> Option<(usize, usize, String)> {
     use crate::parse::{GArg, TokKind};
     let it = format!("{}}}", src.get(imp.start..imp.end)?);
     let f = parse_file(&it).ok()?;
@@ -2155,6 +2212,20 @@ pub fn foreign_impl_self_err(src: &str, imp: &SrcItem, std_trait: &dyn Fn(&str) 
     let tseg = tp.segs.last()?;
     // (`fmt::Display`, `std::ops::Drop`: a trait the program has none of by the name is std's)
     if !std_trait(&tseg.name) || tp.segs.first().is_some_and(|s| matches!(s.name.as_str(), "crate" | "self" | "super")) || tseg.fn_args.is_some() {
+        return None;
+    }
+    // (a trait the impl cannot name is rustc's E0405 or E0433 first: a name std's prelude has, or one a `use`, an
+    // `extern crate` or a `mod` item gives (or a glob import); a path's first name may also be a crate's. With no
+    // `use` the program names the trait with, the impl is left to those errors)
+    let nameable = match tp.segs.as_slice() {
+        _ if tp.global => true,
+        // (a dependency's item the workspace's flattening named `crate__Name`)
+        [one] => PRELUDE_TRAITS.contains(&one.name.as_str()) || one.name.match_indices("__").any(|(i, _)| is_crate(&one.name[..i]))
+            || item_names(user_text, &one.name),
+        [first, ..] => matches!(first.name.as_str(), "std" | "core" | "alloc") || is_crate(&first.name) || item_names(user_text, &first.name),
+        [] => false,
+    };
+    if !nameable {
         return None;
     }
     if tseg.name == "Copy" && matches!(st, PTy::Ref(_, true, _)) {
@@ -2186,35 +2257,57 @@ pub fn foreign_impl_self_err(src: &str, imp: &SrcItem, std_trait: &dyn Fn(&str) 
         Local,
         Foreign,
     }
-    let mut under = st.clone();
-    let mut depth = 0;
-    let found = loop {
-        if let Some(n) = single(&under).filter(|s| s.args.is_empty()).and_then(|s| params.iter().find(|p| **p == s.name)) {
-            break Under::Param(n);
-        }
-        if let PTy::Path(None, p) = &under
-            && let Some(s) = p.segs.last()
-            && local(&s.name) == Some(true)
-        {
-            break Under::Local;
-        }
-        match wrapped(&under) {
-            Some(i) if depth < 8 => {
-                under = i;
-                depth += 1;
+    // (a type of the header: None where it is not known, a path of a name not known (an alias, an import's) or a
+    // trait object; a foreign type is a path std's or a dependency's, or a type no path names)
+    let classify = |t: &PTy| -> Option<Under<'_>> {
+        let mut under = t.clone();
+        let mut depth = 0;
+        loop {
+            if let Some(n) = single(&under).filter(|s| s.args.is_empty()).and_then(|s| params.iter().find(|p| **p == s.name)) {
+                return Some(Under::Param(n));
             }
-            _ => break Under::Foreign,
+            if let PTy::Path(None, p) = &under
+                && let Some(s) = p.segs.last()
+                && local(&s.name) == Some(true)
+            {
+                return Some(Under::Local);
+            }
+            match wrapped(&under) {
+                Some(i) if depth < 8 => {
+                    under = i;
+                    depth += 1;
+                }
+                _ => break,
+            }
         }
+        match &under {
+            PTy::Path(None, p) => p.segs.last().is_some_and(|s| local(&s.name) == Some(false)),
+            PTy::Tuple(_) | PTy::Array(..) | PTy::Slice(_) | PTy::Ptr(..) | PTy::Fn(..) | PTy::Never => true,
+            _ => false,
+        }
+        .then_some(Under::Foreign)
     };
-    // (a foreign type: a path std's (one whose name is not known is not followed), or a type no path names)
-    if matches!(found, Under::Foreign) && !match &under {
-        PTy::Path(None, p) => p.segs.last().is_some_and(|s| local(&s.name) == Some(false)),
-        PTy::Tuple(_) | PTy::Array(..) | PTy::Slice(_) | PTy::Ptr(..) | PTy::Fn(..) | PTy::Never => true,
-        _ => false,
-    } {
-        return None;
+    let mut found = classify(st)?;
+    // (a foreign self type: the trait's type arguments in order (`impl<..> ForeignTrait<T1, .., Tn> for T0`). The
+    // first local one allows the impl, unless a type parameter not covered by a type comes before it (E0210, at that
+    // parameter); with neither, E0117)
+    if !drop && matches!(found, Under::Foreign) {
+        for a in &tseg.args {
+            match a {
+                GArg::Ty(t) => match classify(t)? {
+                    Under::Local => return None,
+                    Under::Param(n) => {
+                        found = Under::Param(n);
+                        break;
+                    }
+                    Under::Foreign => {}
+                },
+                GArg::Lifetime(_) => {}
+                _ => return None,
+            }
+        }
     }
-    if !drop && !matches!(found, Under::Param(_)) {
+    if !drop && matches!(found, Under::Local) {
         return None;
     }
     let toks = crate::parse::tokenize(&it).ok()?;
@@ -4050,7 +4143,7 @@ fn adt_checks(attrs: &[String], g: &Generics, tys: &[&PTy], union: bool, nfields
         if nfields == 0 {
             return err("unions cannot have zero fields");
         }
-        if let Some(d) = derives.iter().find(|d| !matches!(d.as_str(), "Clone" | "Copy")) {
+        if let Some(d) = derives.iter().find(|d| !matches!(d.as_str(), "Clone" | "Copy" | "Eq")) {
             return Err(format!("\u{5}{d}\u{5}this trait cannot be derived for unions: `{d}`"));
         }
         if derives.iter().any(|d| d == "Clone") && !derives.iter().any(|d| d == "Copy") {
@@ -5817,6 +5910,10 @@ pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
         return err(&format!("ambiguous associated type `{member}`: use fully-qualified syntax, `<Self as Trait>::{member}` (E0223)"));
     }
     let mut sm = Summary::default();
+    if item.attrs.iter().any(|a| a == "#[ non_exhaustive ]") {
+        sm.non_exhaustive.push(None);
+    }
+    sm.non_exhaustive.extend(item.open_variants.iter().copied().map(Some));
     // (`type Assoc<T = u32>;` in a trait or an impl: an associated type's parameters take no defaults)
     if let ItemKind::Type(_, g, ..) = &item.kind {
         if owner.is_some() && g.params.iter().any(|p| matches!(p, GParam::Ty(_, _, Some(_)))) {
@@ -6110,7 +6207,8 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
             && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC])
         {
             note_const_fn(item, sm, fs, &format!("{name}#const-generic"), sig.has_self);
-        } else if (simple_owner && (!sig.has_self || bool_method || value_method || array_view)) || generic_constructor || specialized || string_view {
+        } else if (simple_owner && (!sig.has_self || bool_method || value_method || array_view
+                || scalar_receiver && matches!(sig.ret, TySyn::Prim(ty) if ty.is_int()))) || generic_constructor || specialized || string_view {
             note_const_fn(item, sm, fs, &name, sig.has_self);
         }
     }
@@ -6532,6 +6630,84 @@ fn unconstrained_impl_type_param<'a>(g: &'a Generics, own: Option<&Path>, self_t
 
 pub const PROJECTED_IMPL_SELF: &str = "__ZustImplSelf";
 
+/// Some impl headers use a fully qualified projection for Self. Before
+/// collecting methods, reduce an unambiguous projection with a concrete
+/// impl or an unconditional blanket impl. Depend on both the selected
+/// header and its associated type, including for cached method summaries.
+pub fn concrete_impl_projections(src: &str, items: &[SrcItem]) -> crate::fxhash::FxMap<usize, (Summary, usize, usize)> {
+    fn header(s: &str) -> Option<Item> {
+        parse_file(&format!("{s}}}")).ok()?.items.into_iter().next()
+    }
+    fn resolve(src: &str, items: &[SrcItem], mut item: Item) -> Option<(Summary, usize, usize)> {
+        let ItemKind::Impl(g, Some(_), ty, _) = &mut item.kind else { return None };
+        if projected_impl_self(g, ty).is_some() { return None; }
+        let PTy::Path(Some(base), path) = ty else { return None };
+        let [tr, assoc] = path.segs.as_slice() else { return None };
+        if !tr.args.is_empty() || !assoc.args.is_empty() { return None; }
+        let mut selected = None;
+        for (index, member) in items.iter().enumerate() {
+            let LexKind::ImplMember(parent) = member.kind else { continue };
+            let text = &src[member.start..member.end];
+            if !text.contains(&assoc.name) || !text.contains("type") { continue; }
+            let decl = &items[parent as usize];
+            let head = &src[decl.start..decl.end];
+            if !head.contains(&tr.name) { continue; }
+            let Some(Item { kind: ItemKind::Impl(params, Some((false, owner)), subject, _), .. }) = header(head) else { continue };
+            if !matches!(owner.segs.as_slice(), [s] if s.name == tr.name && s.args.is_empty()) || !params.preds.is_empty() {
+                continue;
+            }
+            let Ok(file) = parse_file(text) else { continue };
+            let Some(ItemKind::Type(name, args, _, Some(rhs))) = file.items.first().map(|it| &it.kind) else { continue };
+            if *name != assoc.name || !args.params.is_empty() { continue; }
+            let subject_name = ty_compact(&subject);
+            let output = ty_compact(rhs);
+            let normalized = match params.params.as_slice() {
+                [] if subject_name == ty_compact(base) => {
+                    if output == "Self" { base.as_ref().clone() } else { rhs.clone() }
+                }
+                [GParam::Ty(param, bounds, _)] if (bounds.is_empty() || bounds.len() == 1 && relaxes_sized(bounds)) && subject_name == *param => {
+                    if output == "Self" || output == *param { base.as_ref().clone() }
+                    else if !type_mentions(rhs, param) { rhs.clone() }
+                    else { continue }
+                }
+                [GParam::Ty(param, bounds, _)] if bounds.is_empty() => {
+                    let (PTy::Path(None, pat), PTy::Path(None, actual)) = (&subject, base.as_ref()) else { continue };
+                    let ([lhs], [input]) = (pat.segs.as_slice(), actual.segs.as_slice()) else { continue };
+                    if lhs.name != input.name || !matches!(lhs.args.as_slice(), [crate::parse::GArg::Ty(t)] if ty_compact(t) == *param) {
+                        continue;
+                    }
+                    let [crate::parse::GArg::Ty(arg)] = input.args.as_slice() else { continue };
+                    if output == "Self" { base.as_ref().clone() }
+                    else if output == *param { arg.clone() }
+                    else if !type_mentions(rhs, param) { rhs.clone() }
+                    else { continue }
+                }
+                _ => continue,
+            };
+            if selected.replace((normalized, parent as usize, index)).is_some() { return None; }
+        }
+        let (normalized, parent, index) = selected?;
+        *ty = normalized;
+        Some((summarize(&item, None).ok()?, parent, index))
+    }
+    fn type_mentions(ty: &PTy, name: &str) -> bool {
+        crate::parse::ty_text(ty).split(|c: char| !c.is_alphanumeric() && c != '_').any(|s| s == name || s == "Self")
+    }
+    let mut result = crate::fxhash::FxMap::default();
+    for (i, it) in items.iter().enumerate() {
+        if !matches!(it.kind, LexKind::ImplHeader) { continue; }
+        let text = &src[it.start..it.end];
+        if text.contains("::") && text.contains("as")
+            && text.match_indices("for").any(|(at, _)| text[at + 3..].trim_start().starts_with('<'))
+            && let Some(item) = header(text)
+            && let Some(resolution) = resolve(src, items, item)
+        {
+            result.insert(i, resolution);
+        }
+    }
+    result
+}
+
 /// Name a projected self type once the impl's trait arguments determine the projection's input.
 /// `impl<L: Listener> Connected<Incoming<L>> for L::Addr` introduces a type parameter for
 /// `Self` and binds `L: Listener<Addr = SelfType>` so normal impl matching can use the equality.
@@ -6941,7 +7117,7 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     // Layout helpers can require a named bound even when they take no value arguments.
     if sig.is_const && !sig.is_unsafe && !sig.generics.is_empty() && !item.init_text.is_empty()
         && sig.preds.is_empty()
-        && (sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| bound == "Copy"))
+        && (sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| bound == "Copy" || bound.starts_with(CONST_GENERIC)))
             || sig.params.is_empty() && sig.ret == TySyn::Prim(Ty::Usize)
                 && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| {
                     !bound.contains(['<', '('])
@@ -6963,7 +7139,12 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     }
     check_exported_generics(item, &sig)?;
     let result_ret = matches!(&sig.ret, TySyn::App(n, _) if n == "Result");
-    let bad_main = named_main && (generic || !sig.params.is_empty() || (sig.ret != TySyn::Prim(Ty::Unit) && !result_ret));
+    // Resolve the hidden type of an opaque termination result from
+    // the body before checking its entry-point ABI.
+    let termination = named_main && matches!(&fs.ret, Some(PTy::Impl(bounds))
+        if bounds.iter().any(|b| matches!(b, Bound::Trait(false, path)
+            if path.segs.last().is_some_and(|s| s.name == "Termination"))));
+    let bad_main = named_main && (generic || !sig.params.is_empty() || (sig.ret != TySyn::Prim(Ty::Unit) && !result_ret && !termination));
     // (an `async fn main` cannot be the entry either (E0752): its symbol tells it from the others)
     let async_main = named_main && fs.quals.iter().any(|q| q == "async");
     if bad_main || async_main {
@@ -7041,13 +7222,13 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
         // by its initializer as well, since impls of one type for different arguments (`impl S<u8>`, `impl S<u16>`)
         // can each have a const of one name, with one initializer too (`|| size_of::<Self>()` of `impl S<u8>` and of
         // `impl S<u16>`: the impl's self type is in the name). The callback is a fn outside the impl: `Self` in it is
-        // the impl's type, and a closure that names the impl's parameters is left as it was. A trait impl's member
-        // that has fns is taken for a method (the E0046 check), so its consts are left as they were)
-        Some(o) if !o.is_trait && o.impl_trait.is_none() => {
+        // the impl's type, and a closure that names the impl's parameters is left as it was. Include the trait
+        // in the callback's identity since two impls can declare identical constants on the same type)
+        Some(o) if !o.is_trait => {
             let hidden: Vec<&str> = o.generics.iter().map(|g| g.0.as_str()).collect();
             let self_ty = if hidden.is_empty() { Some(&o.self_ty) } else { None };
             let hidden = if self_ty.is_some() { hidden } else { std::iter::once("Self").chain(hidden).collect() };
-            let identity = format!("{:?}", o.self_ty).bytes().fold(text_hash(), |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+            let identity = format!("{:?} {:?}", o.self_ty, o.impl_trait).bytes().fold(text_hash(), |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
             initializer_callbacks(&format!("{}${n}${identity:x}", o.base), &item.init_text, sm, self_ty, &hidden)
         }
         Some(_) => item.init_text.clone(),
@@ -7229,6 +7410,7 @@ fn summarize_extern(sm: &mut Summary, items: &[Item], rust_abi: bool) -> R<()> {
             return Err(format!("{}:1: C-variadic functions with the Rust calling convention are not supported (E0045)", fi.line));
         }
         sig.extern_rust = rust_abi;
+        sig.track_caller = rust_abi && has_attr(&fi.attrs, "track_caller");
         if let Some(l) = link_name(&fi.attrs) {
             sig.symbol = l;
         }
@@ -7307,14 +7489,14 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
             Fields::Tuple(v) => {
                 let mut fs = Vec::new();
                 for (i, t) in v.iter().enumerate() {
-                    fs.push((i.to_string(), tysyn(t, Some(&selft))?));
+                    fs.push((i.to_string(), adt_field_type(g, t, &selft)?));
                 }
                 (VariantKind::Tuple, fs)
             }
             Fields::Named(v) => {
                 let mut fs = Vec::new();
                 for (n, t) in v {
-                    fs.push((n.clone(), tysyn(t, Some(&selft))?));
+                    fs.push((n.clone(), adt_field_type(g, t, &selft)?));
                 }
                 (VariantKind::Struct, fs)
             }
@@ -7488,12 +7670,12 @@ fn summarize_struct(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, fi
     match fields {
         Fields::Named(v) => {
             for (n, t) in v {
-                fs.push((n.clone(), tysyn(t, Some(&selft))?));
+                fs.push((n.clone(), adt_field_type(g, t, &selft)?));
             }
         }
         Fields::Tuple(v) => {
             for (i, t) in v.iter().enumerate() {
-                fs.push((i.to_string(), tysyn(t, Some(&selft))?));
+                fs.push((i.to_string(), adt_field_type(g, t, &selft)?));
             }
         }
         Fields::Unit => {}
@@ -7765,6 +7947,9 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
                 where_types(item, Some(ow), &mut sm.where_types);
                 return Ok(sm);
             }
+            ItemKind::Struct(..) => return err("struct is not supported in `trait`s or `impl`s"),
+            ItemKind::Enum(..) => return err("enum is not supported in `trait`s or `impl`s"),
+            ItemKind::Union(..) => return err("union is not supported in `trait`s or `impl`s"),
             _ => return err("unsupported trait member"),
         }
     }

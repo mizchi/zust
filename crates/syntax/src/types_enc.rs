@@ -172,6 +172,7 @@ crate::enc_struct!(Summary {
     structs,
     unions,
     unit,
+    non_exhaustive,
     reprs,
     const_fns,
     const_fn_tys,

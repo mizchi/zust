@@ -31,6 +31,20 @@ struct Unknown;
 const MAX_WORK: u32 = 20_000;
 
 impl Cx<'_> {
+    /// A local match sees every constructor. A dependency may add variants
+    /// (or fields of a marked variant) without breaking its consumers.
+    pub(crate) fn foreign_non_exhaustive(&self, sid: u32) -> &[Option<u64>] {
+        let p = self.prog;
+        if p.non_exhaustive.is_empty() || p.item_crate.is_empty() {
+            return &[];
+        }
+        let base = p.base_of(sid);
+        let Some(open) = p.non_exhaustive.get(&base) else { return &[] };
+        let owner = p.item_crate[p.struct_item[base as usize] as usize];
+        let caller = p.item_of.get(self.root as usize).copied().flatten().and_then(|i| p.item_crate.get(i as usize));
+        if owner != u32::MAX && caller.is_some_and(|&c| c != owner) { open } else { &[] }
+    }
+
     /// The index of the first arm that no value can reach (the arms before it, without guards, cover all it matches)
     pub(crate) fn unreachable_arm(&self, arms: &[crate::parse::Arm], pats: &[&crate::parse::Pat], ty: Ty) -> Option<usize> {
         let mut rows: Vec<Vec<N>> = vec![];
@@ -239,7 +253,12 @@ impl Cx<'_> {
                 }
                 if sd.is_enum {
                     let en = self.prog.structs[self.prog.base_of(sid) as usize].name.clone();
-                    Some(sd.variants.iter().map(|v| (format!("{en}::{}", v.name), v.fields.iter().map(|f| f.1).collect())).collect())
+                    let mut ctors: Vec<_> = sd.variants.iter().map(|v| (format!("{en}::{}", v.name), v.fields.iter().map(|f| f.1).collect())).collect();
+                    if self.foreign_non_exhaustive(sid).contains(&None) {
+                        // Keep the real variant indices stable. Only a wildcard covers this one.
+                        ctors.push(("_".to_owned(), vec![]));
+                    }
+                    Some(ctors)
                 } else if self.prog.unions.contains(&self.prog.structs[self.prog.base_of(sid) as usize].name) {
                     None
                 } else {
@@ -264,7 +283,8 @@ impl Cx<'_> {
                     return true;
                 }
                 if sd.is_enum {
-                    sd.variants.iter().any(|v| v.fields.iter().all(|f| self.inhabited(f.1, depth + 1)))
+                    self.foreign_non_exhaustive(sid).contains(&None)
+                        || sd.variants.iter().any(|v| v.fields.iter().all(|f| self.inhabited(f.1, depth + 1)))
                 } else {
                     sd.fields.iter().all(|f| self.inhabited(f.1, depth + 1))
                 }
@@ -482,8 +502,8 @@ impl Cx<'_> {
                     variants => {
                         let discr = if sd.nullable_fn_pointer {
                             (bits(Ty::Usize)? != 0) as i64
-                        } else if let Some((offset, scalar, none)) = sd.option_niche() {
-                            (bits_at(scalar, offset as usize)? != u128::from(none)) as i64
+                        } else if let Some((offset, scalar, none, empty)) = sd.discriminant_niche() {
+                            i64::from(empty) ^ (bits_at(scalar, offset as usize)? != u128::from(none)) as i64
                         } else {
                             bits(sd.tag)? as i64
                         };

@@ -258,22 +258,30 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
     let mut type_param: crate::fxhash::FxMap<String, bool> = Default::default();
     let mut k = 1;
     while k < toks.len() {
+        // Skip item headers before testing their punctuation and path context.
+        // Only a name or a qualified path can start a constructor value.
+        if skip[k] || (toks[k].0 != 0 && !is_sym(k, b'<')) {
+            k += 1;
+            continue;
+        }
         // Before: `(` / `,` / `=` (not `==` etc.)
         let p = k - 1;
         // (none of the symbols the forms below follow, `(` `,` `=` `:` `>`: nothing to look at, the common case)
-        if !(toks[p].0 == 1 && toks[p].2 == toks[p].1 + 1 && matches!(s[toks[p].1], b'(' | b',' | b'=' | b':' | b'>' | b'[')) {
+        if !(toks[p].0 == 1 && toks[p].2 == toks[p].1 + 1 && matches!(s[toks[p].1], b'(' | b',' | b'=' | b':' | b'>' | b'[' | b'{')) {
             k += 1;
             continue;
         }
         // (after a `[`, only a name with a capital first, as a variant's or a type's is: not an index, `a[i]`, nor
         // an element's type, `[u8; 4]`)
-        if s[toks[p].1] == b'[' && !tok(k).first().is_some_and(u8::is_ascii_uppercase) {
+        if matches!(s[toks[p].1], b'[' | b'{') && !tok(k).first().is_some_and(u8::is_ascii_uppercase)
+            && !(has_paths && tok(k).windows(2).any(|w| w == b"__"))
+        {
             k += 1;
             continue;
         }
         // A qualified slice or str method used as a value needs its receiver
         // type even in a binding without an expected fn type.
-        if is_sym(k, b'<') && !skip[k] && matches!(s[toks[p].1], b'(' | b',' | b'=')
+        if is_sym(k, b'<') && matches!(s[toks[p].1], b'(' | b',' | b'=')
             && k + 5 < toks.len() && (is_sym(k + 1, b'[') || tok(k + 1) == b"str")
         {
             let mut end = k + 2;
@@ -298,7 +306,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 continue;
             }
         }
-        if toks[k].0 != 0 || skip[k] {
+        if toks[k].0 != 0 {
             k += 1;
             continue;
         }
@@ -307,7 +315,13 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         let p = if global { p - 2 } else { p };
         // (or a match arm's `=>`, for the operator traits' methods below: `"+" => ::std::ops::Add::add,`)
         let arrow = p >= 1 && is_sym(p, b'>') && is_sym(p - 1, b'=') && toks[p - 1].2 == toks[p].1;
-        let eq = is_sym(p, b'=') && !(p >= 1 && matches!(s[toks[p].1 - 1], b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'|' | b'&' | b'^' | b'%')) && !is_sym(k, b'=');
+        // In expanded declarations, a generic return type may end right
+        // beside the initializer: `const F: fn(T) -> Option<T>=Some;`.
+        let fn_context = |at: usize| (0..at).rev().take_while(|&i| !matches!(tok(i), b";" | b"{" | b"}"))
+            .any(|i| tok(i) == b"fn" && is_sym(i + 1, b'('));
+        let after_ret = is_sym(p, b'=') && p > 0 && is_sym(p - 1, b'>') && fn_context(p);
+        let block = is_sym(p, b'{') && p > 0 && (is_sym(p - 1, b'=') || fn_context(p));
+        let eq = after_ret || is_sym(p, b'=') && !(p >= 1 && matches!(s[toks[p].1 - 1], b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'|' | b'&' | b'^' | b'%')) && !is_sym(k, b'=');
         // (not a type alias's right side: `type Ok = Ok;` names a type (a parameter `Ok`), not the variant)
         let alias = eq && p >= 2 && toks[p - 1].0 == 0 && toks[p - 2].0 == 0 && tok(p - 2) == b"type";
         // (or a struct literal's field value, `Bar { bar: Foo }`: after a `:` (not a path's `::`) in braces a path opens,
@@ -321,7 +335,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             && literal_brace(p, &defs);
         // (or an array's first element, `[Some]`: a variant's constructor, below, which no type is)
         let bracket = is_sym(p, b'[');
-        let prev_ok = (is_sym(p, b'(') || is_sym(p, b',') || eq || field || arrow || bracket) && !alias;
+        let prev_ok = (is_sym(p, b'(') || is_sym(p, b',') || eq || field || arrow || bracket || block) && !alias;
         if !prev_ok {
             k += 1;
             continue;
@@ -377,7 +391,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             }
         }
         // After: `)` / `,` / `;` (not a continuation of `::`)
-        let next_ok = last + 1 < toks.len() && (is_sym(last + 1, b')') || is_sym(last + 1, b',') || is_sym(last + 1, b';') || (field && is_sym(last + 1, b'}'))) && !(is_sym(last + 1, b':'));
+        let next_ok = last + 1 < toks.len() && (is_sym(last + 1, b')') || is_sym(last + 1, b',') || is_sym(last + 1, b';') || ((field || arrow) && is_sym(last + 1, b'}'))) && !(is_sym(last + 1, b':'));
         // (a std trait's method or a number's conversion as a value, `.map(From::from)` / `.map(u64::from)` /
         // `.map(ToString::to_string)` (untrusted, #316): a closure of one argument calling the path, which the impls
         // the types choose then answer as a call does)
@@ -394,7 +408,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             k = last + 1;
             continue;
         }
-        if arrow {
+        if arrow && (ty.is_empty() || first_of(ty, name).is_none()) {
             k += 1;
             continue;
         }
@@ -513,7 +527,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         // (last: it may read every token)
         let bracket_ok = || !bracket || (!ty.is_empty() || matches!(name, "Some" | "Ok" | "Err") && !names_own_type(s, &toks, name))
             && !is_sym(last + 1, b';');
-        if !(next_ok || inferred_cast || element) || !ctor_name || !bracket_ok() {
+        if !(next_ok || inferred_cast || element || block && is_sym(last + 1, b'}')) || !ctor_name || !bracket_ok() {
             k += 1;
             continue;
         }
@@ -557,7 +571,9 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 // (or the value of a `let` / `const` / assignment: `let f: fn(isize) -> Foo = Foo;`, not `type A = Foo;`)
                 // Type positions include fn pointers, Fn bounds, and the tuple type in `impl Trait for (Foo,)`.
                 .filter(|_| call_argument
-                    || (eq && is_sym(last + 1, b';') && !alias_value(p) && !(p >= 1 && is_sym(p - 1, b'>')))
+                    || (eq && is_sym(last + 1, b';') && !alias_value(p) && (after_ret || !(p >= 1 && is_sym(p - 1, b'>'))))
+                    || (block && is_sym(last + 1, b'}'))
+                    || (is_sym(p, b'(') && p > 0 && is_sym(p - 1, b'=') && fn_context(p) && is_sym(last + 1, b')'))
                     || field)
                 // (std's tuple structs, `.map(Wrapping)` (num-traits): one field, where the program has none of the name
                 // and the name is a call's argument)
