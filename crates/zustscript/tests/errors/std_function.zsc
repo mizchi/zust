@@ -1,0 +1,3 @@
+// expect: `std:fs` has no function `read`
+import { read } from "std:fs";
+export fn f() -> i32 { 1 }

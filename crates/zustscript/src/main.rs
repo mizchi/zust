@@ -35,6 +35,7 @@ mod mapper;
 mod own;
 mod simd;
 mod complete;
+mod stdlib;
 mod symbols;
 mod target;
 mod tsimport;

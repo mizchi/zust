@@ -30,6 +30,8 @@ mod simd;
 mod symbols;
 #[path = "../../../crates/zustscript/src/target.rs"]
 mod target;
+#[path = "../../../crates/zustscript/src/stdlib.rs"]
+mod stdlib;
 #[path = "../../../crates/zustscript/src/tsimport.rs"]
 mod tsimport;
 #[path = "../../../crates/zustscript/src/zscimport.rs"]

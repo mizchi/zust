@@ -1,0 +1,22 @@
+// Clocks. Times are in whole milliseconds.
+
+// The time since 1970
+export native fn now_ms() -> i64 {
+  match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+    Ok(d) => d.as_millis() as i64,
+    Err(e) => -(e.duration().as_millis() as i64),
+  }
+}
+
+// A clock that never goes back, to measure how long something takes: the time since its first call
+export native fn clock_ms() -> i64 {
+  static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+  START.get_or_init(std::time::Instant::now).elapsed().as_millis() as i64
+}
+
+// Waits
+export native fn sleep_ms(ms: i64) {
+  if ms > 0 {
+    std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+  }
+}

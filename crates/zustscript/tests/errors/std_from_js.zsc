@@ -1,0 +1,3 @@
+// expect: `now_ms` is a `native fn`, and `f` is compiled to JavaScript
+import { now_ms } from "std:time";
+export fn f() -> i64 { now_ms() }

@@ -213,7 +213,8 @@ struct Files<'a> {
 
 impl Files<'_> {
     fn key(&self, from: &str) -> PathBuf {
-        self.sources.key(&self.base.join(from))
+        // (a standard module is no file)
+        if crate::stdlib::is_std(from) { PathBuf::from(from) } else { self.sources.key(&self.base.join(from)) }
     }
 
     fn zsc(&mut self, path: &Path) -> Option<&(Arc<str>, Decls)> {
@@ -221,7 +222,10 @@ impl Files<'_> {
         self.zsc
             .entry(path.to_path_buf())
             .or_insert_with(|| {
-                let src = sources.read(path).ok()?;
+                let src = match crate::stdlib::source_at(path) {
+                    Some(src) => src.to_string(),
+                    None => sources.read(path).ok()?,
+                };
                 let mut p = Parser::new(&src);
                 let items = p.file_recovering().0;
                 let ds = decls(&items, &p.names, &src);
@@ -290,7 +294,9 @@ impl Finder<'_> {
         };
         let (src, ds) = self.files.zsc(&file)?;
         let d = if is_type { &ds.types } else { &ds.fns }.get(name)?;
-        found(d, member, |p| Def::There(file.clone(), src.clone(), p))
+        let f = found(d, member, |p| Def::There(file.clone(), src.clone(), p))?;
+        // (no editor can open a standard module)
+        Some(if crate::stdlib::source_at(&file).is_some() { (f.0, None) } else { f })
     }
 
     /// Is an imported name a type or a function: what the file it is imported from declares
@@ -576,6 +582,17 @@ fn b(s: String) -> i32 { let n = a(); let m = n; s.len() }
         assert_eq!((at(1, 9), at(3, 23)), (area.into(), area.into()));
         assert_eq!((at(3, 28), at(3, 35)), ("type Deep = { k: f64 } @deep.zsc:2:5".into(), "Deep.k: f64 @deep.zsc:2:14".into()));
         assert_eq!((at(2, 14), at(4, 28)), ("type User = { name: String } @m.ts:2:17".into(), "User.name: String @m.ts:2:17".into()));
+    }
+
+    /// A standard module's function: its text and comment, and no place to go to
+    #[test]
+    fn standard_names() {
+        let src = "import { now_ms } from \"std:time\";\n@native fn f() -> i64 { now_ms() }\n";
+        let got = names(src, Path::new("/nonexistent/main.zsc"), &Sources::default());
+        for (line, col) in [(1, 9), (2, 24)] {
+            let n = got.iter().find(|n| n.pos == Pos { line, col }).unwrap_or_else(|| panic!("{line}:{col}: {got:?}"));
+            assert_eq!((n.text.as_str(), &n.def), ("// The time since 1970\nexport native fn now_ms() -> i64", &None));
+        }
     }
 
     fn identifiers(src: &str) -> Vec<(Pos, String)> {
