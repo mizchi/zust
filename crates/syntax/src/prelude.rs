@@ -4071,6 +4071,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.extend(["__exr_box_new_in", "__AllocBox", "Allocator", "Layout", "NonNull", "AllocError",
             "allocate", "deallocate", "deref", "deref_mut", "__core_handle_alloc_error"]);
     }
+    // An implementation can name GlobalAlloc without using System.
+    if sc.has_text("GlobalAlloc") {
+        need.extend(["GlobalAlloc", "System", "Layout", "alloc", "dealloc"]);
+    }
     // A coercion to dyn Allocator also needs both vtable entries.
     if sc.has_text("Allocator") && (need.contains("System") || need.contains("Global")) {
         need.extend(["Allocator", "allocate", "deallocate", "Layout", "NonNull", "AllocError"]);
