@@ -4925,7 +4925,21 @@ impl Cx<'_> {
         // (and the values of the generic constants it names, as this instance binds their parameters: `&Vtable {
         // trailer_offset: OffsetHelper::<T, S>::TRAILER_OFFSET }`, tokio's task vtable)
         let promote_consts = if mark.is_some() && !self.prog.const_generics.is_empty() { self.promoted_const_values(rexpr) } else { vec![] };
+        let inferred = self.bk.exp_hint;
         let (v, t) = self.expr(rexpr, inner_exp)?;
+        // An await desugars to a block. A sized expectation on a
+        // borrowed block applies to its result before borrowing, so a
+        // deref coercion of the outer reference cannot rescue the tail.
+        // Unsized pointees still allow &Vec<T> to coerce to &[T].
+        if self.user_code && !inferred
+            && let Some(Ty::Ref(_, want)) = expected
+            && !self.prog.maybe_unsized(*want) && !self.prog.has_param(*want)
+            && matches!(t, Ty::Box(inner) | Ty::Ref(_, inner) if inner == want)
+            && (matches!(strip_paren(rexpr), Expr::Unary(op, ..) if op == "await")
+                || matches!(strip_paren(rexpr), Expr::Block(..)))
+        {
+            return err(expr_start(rexpr), format!("mismatched types: expected `{}`, found `{}` (E0308)", self.prog.tn(*want), self.prog.tn(t)));
+        }
         if t == Ty::Never {
             if self.user_code && expected == Some(Ty::Unit) {
                 return err(expr_start(rexpr), "mismatched types: expected `()`, found `&_` (E0308)");

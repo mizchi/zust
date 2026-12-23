@@ -212,6 +212,14 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String], letter
     let tys: Vec<&str> = e[m..].split('`').skip(1).step_by(2).take(2).collect();
     // A reference cannot be unit, regardless of the inferred pointee.
     if matches!(tys.as_slice(), ["()", found] if found.starts_with("&mut ")) { return true; }
+    // No finite type parameter can equal a reference to itself,
+    // even in a context with associated type equalities.
+    if let [expected, found] = tys.as_slice()
+        && expected.strip_prefix('&') == Some(*found)
+        && found.strip_suffix('#').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_'))
+    {
+        return true;
+    }
     // (the result of a trait's method `fn create() -> impl Form;` through a type parameter (ast_summary's
     // RPITIT_PREFIX): no bound can name it and no impl's type is it in a generic body, so it is another type than
     // any other, whatever the parameters are (`T::create()` and `U::create()` as two arms,

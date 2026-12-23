@@ -34124,6 +34124,35 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
     }
     // (the bound of the trait seg for the type parameter q, or the error)
     type Defaults<'d> = &'d dyn Fn(&str) -> Option<Vec<(String, Option<String>)>>;
+    // In a bound like Expr: Expression<Output = <T::Item as Convert>::Out>,
+    // T::Item is rigid. Only a blanket impl can prove Convert without
+    // further information about Item. Check its prerequisite where the
+    // projection is written, even when the ADT is never instantiated.
+    fn unmet_projection_impl(prog: &Program, params: &[(String, Vec<String>)], q: &PTy, tr: &Seg) -> Option<String> {
+        let PTy::Path(None, path) = q else { return None };
+        let [base, member] = path.segs.as_slice() else { return None };
+        if !tr.args.is_empty() || !member.args.is_empty() || !base.args.is_empty() { return None; }
+        let bounds = &params.iter().find(|(p, _)| p == &base.name)?.1;
+        if bounds.iter().any(|b| b.contains(['<', '='])) { return None; }
+        let mut sources = prog.assoc_bounds.iter().filter(|((owner, key), _)| {
+            key == &member.name && bounds.iter().any(|b| prog.bound_implies(b, &[owner], false, 0))
+        });
+        let ((owner, _), declared) = sources.next()?;
+        if sources.next().is_some() || declared.iter().any(|b| b != "Sized") { return None; }
+        let mut blanket = prog.tdb.clauses.get(&tr.name)?.iter().filter(|c| {
+            c.self_ty.is_none_or(|t| matches!(t, Ty::Param(_) | Ty::Assoc(_)))
+        });
+        let c = blanket.next()?;
+        let [need] = c.body.as_slice() else { return None };
+        if blanket.next().is_some() || !c.exact || !c.where_ok || c.self_ty != Some(Ty::Param(0))
+            || need.ty != Ty::Param(0) || !prog.user_traits.contains(&need.tr)
+            || need.raw != need.tr || prog.blanket_traits.contains(&need.tr)
+        {
+            return None;
+        }
+        let target = format!("<{} as {owner}>::{}", base.name, member.name);
+        Some(format!("the trait bound `{target}: {}` is not satisfied (E0277); requires `{target}: {}`", tr.name, need.tr))
+    }
     fn unmet_auto_projection(prog: &Program, generics: &[(String, Vec<String>)], q: &PTy, tr: &Seg) -> Option<String> {
         // A concrete impl beside a blanket impl doesn't satisfy a
         // projection on an arbitrary instantiation of its owner.
@@ -34518,6 +34547,31 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                 }
             }
             continue;
+        }
+        if !sm.adt_generics.is_empty() && (!sm.structs.is_empty() || !sm.enums.is_empty()) {
+            let text = src.get(it.start..it.end).unwrap_or("");
+            if text.contains(" as ") && text.contains("::") && text.contains('=')
+                && let Ok(file) = crate::parse::parse_file(text)
+                && let Some(crate::parse::ItemKind::Struct(_, g, _) | crate::parse::ItemKind::Enum(_, g, _)) = file.items.first().map(|i| &i.kind)
+                && g.preds.iter().all(|(t, _)| matches!(t, PTy::Path(None, p) if p.segs.len() == 1))
+                && let Some(params) = adt_bounds_of_generics(g)
+            {
+                let mut missing = None;
+                for (_, bounds) in &g.preds {
+                    for b in bounds {
+                        if let crate::parse::Bound::Trait(false, path) = b {
+                            in_path(path, &mut |q, tr, pos| {
+                                if missing.is_none() {
+                                    missing = unmet_projection_impl(prog, &params, q, tr).map(|m| (pos, m));
+                                }
+                            });
+                        }
+                    }
+                }
+                if let Some((pos, message)) = missing {
+                    return Some(format!("{}:{}: {message}", it.line + (pos.line as usize).max(1) - 1, pos.col + 1));
+                }
+            }
         }
         if !sm.consts.is_empty() {
             let text = src.get(it.start..it.end).unwrap_or("");
@@ -36913,12 +36967,17 @@ fn adt_shorthand_param(sm: &Summary) -> bool {
 /// The bounds of a struct's or an enum's type parameters as written (text: the item's), its where clauses' on them
 /// too: (parameter, bounds), as a signature's generics hold them
 fn adt_generic_bounds(text: &str) -> Option<Vec<(String, Vec<String>)>> {
-    use crate::parse::{GParam, ItemKind, Ty as PTy};
+    use crate::parse::ItemKind;
     let f = crate::parse::parse_file(text).ok()?;
     let g = match &f.items.first()?.kind {
         ItemKind::Struct(_, g, _) | ItemKind::Enum(_, g, _) | ItemKind::Union(_, g, _) => g,
         _ => return None,
     };
+    adt_bounds_of_generics(g)
+}
+
+fn adt_bounds_of_generics(g: &crate::parse::Generics) -> Option<Vec<(String, Vec<String>)>> {
+    use crate::parse::{GParam, Ty as PTy};
     let mut out: Vec<(String, Vec<String>)> = vec![];
     for p in &g.params {
         if let GParam::Ty(n, bs, _) = p {

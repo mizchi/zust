@@ -2382,6 +2382,76 @@ impl Cx<'_> {
         (super::regionck::count(self.prog, projection.base, 0) == Some(0)).then_some(Ty::Assoc(projection))
     }
 
+    /// A method on a projected receiver can require a bound on its
+    /// projected result. An equality in the receiver's where clause
+    /// normalizes the result but does not prove the method's bound.
+    fn missing_gat_result_bound(&self, receiver: Ty, method: &str, result: Ty) -> Option<String> {
+        use crate::types::TySyn;
+        let p = self.prog;
+        let predicates = p.fn_preds.get(&self.root)?;
+        let sig = &p.sigs[self.root as usize];
+        let names: Vec<_> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        let resolve = |t| p.resolve_g(t, &names).ok();
+        let mut candidates = predicates.iter().filter(|(subject, _, _)| resolve(subject) == Some(receiver))
+            .flat_map(|(_, _, bounds)| bounds).filter(|bound| bound.contains('='))
+            .filter_map(|bound| {
+                let (owner, _) = crate::ast_summary::bound_args(bound)?;
+                let id = p.traits.get(&owner)?.iter().copied().find(|&id| p.names[id as usize].path_tail() == Some(method))?;
+                Some((bound, id))
+            });
+        let (bound, id) = candidates.next()?;
+        if candidates.next().is_some() { return None; }
+        let decl = &p.sigs[id as usize];
+        let Ty::Assoc(ret) = decl.ret else { return None };
+        let (member, 0) = crate::ast_types::gat_name(&ret.name)? else { return None };
+        let bindings = crate::ast_summary::assoc_bindings(bound);
+        let [(key, replacement)] = bindings.as_slice() else { return None };
+        if key != member || resolve(replacement) != Some(result) { return None; }
+
+        // For Self::Item<U> with Self::Item<U>: Trait<U>, substitute
+        // the argument of the caller's Item<X> = ... equation.
+        let Ty::Struct(tuple) = ret.base else { return None };
+        let [Ty::Param(0), Ty::Param(index)] = p.structs[tuple as usize].args.as_slice() else { return None };
+        let param = &decl.generics.get(*index as usize)?.0;
+        let (lhs, _) = bound.split_once('=')?;
+        let (prefix, arg) = lhs.rsplit_once('<')?;
+        if prefix.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|s| !s.is_empty()).next_back()? != member { return None; }
+        let arg = arg.trim().strip_suffix('>')?.trim();
+        let index = names.iter().position(|&n| n == arg)?;
+        let Ty::Assoc(projected) = result else { return None };
+        let Ty::Struct(args) = projected.base else { return None };
+        if projected.name != ret.name || !matches!(p.structs[args as usize].args.as_slice(),
+            [Ty::Param(_), Ty::Param(k)] if *k as usize == index)
+        {
+            return None;
+        }
+        let formal: Vec<_> = decl.generics.iter().map(|g| g.0.as_str()).collect();
+        for (subject, _, required) in p.fn_preds.get(&id)? {
+            if p.resolve_g(subject, &formal).ok() != Some(decl.ret) { continue; }
+            for requirement in required {
+                let (tr, args) = crate::ast_summary::bound_args(requirement)?;
+                if !matches!(args.as_slice(), [TySyn::Named(t)] if t == param) { continue; }
+                // Leave concrete and blanket impls, or another bound on
+                // the same projection, to normal trait selection.
+                if p.tdb.clauses.get(&tr).is_some_and(|cs| !cs.is_empty())
+                    || predicates.iter().any(|(ty, _, _)| resolve(ty) == Some(result))
+                {
+                    continue;
+                }
+                let mut owners = p.gat_declared.iter().filter(|(_, name)| name == member);
+                let owner = owners.next()?;
+                if owners.next().is_some() || p.assoc_bounds.get(owner).is_some_and(|bs| bs.iter().any(|b| b != "Sized")) {
+                    continue;
+                }
+                let shown = p.tn_gat(result, self.root);
+                let (base, rest) = shown.split_once("::")?;
+                let target = format!("<{base} as {}>::{rest}", owner.0);
+                return Some(format!("the trait bound `{target}: {tr}<{arg}>` is not satisfied {}", super::RIGID_UFCS_BOUND));
+            }
+        }
+        None
+    }
+
     /// A trait method supplied by a where clause for a structured or reference receiver during generic checking.
     #[cold]
     pub(crate) fn method_from_where_bound(&self, e: &Expr, operator_trait: Option<&str>) -> Option<Expr> {
@@ -5856,6 +5926,11 @@ impl Cx<'_> {
                     return r;
                 }
                 (_, t) => {
+                    if let (Ty::Assoc(_), Some(result @ Ty::Assoc(_))) = (t, expected)
+                        && let Some(error) = self.missing_gat_result_bound(t, method, result)
+                    {
+                        return err(msp.at, error);
+                    }
                     return err(SP, format!("no method `{}` on type `{}`", method, self.prog.tn(t)));
                 }
             }
@@ -16079,18 +16154,26 @@ impl Cx<'_> {
             // A callback passed through a generic body can supply the
             // callee's missing type arguments. Resolve its inputs in the
             // caller's environment before checking higher-ranked bounds.
-            if let (Some((inputs, _, _)), Ty::Struct(sid)) = (&fbt, t)
+            if let (Some((inputs, output, _)), Ty::Struct(sid)) = (&fbt, t)
                 && sol.iter().any(Option::is_none)
-                && inputs.iter().any(|t| matches!(t, Ty::Ref(_, Ty::Struct(_))) && self.prog.has_param(*t))
+                && (matches!(sig0.ret, Ty::Assoc(r) if crate::ast_types::gat_name(&r.name).is_some())
+                    || inputs.iter().any(|t| matches!(t, Ty::Ref(_, Ty::Struct(_))) && self.prog.has_param(*t)))
                 && let Some(bounds) = &self.prog.structs[sid as usize].placeholder
                 && self.prog.placeholder_owner(sid).is_some_and(|(owner, _)| owner == self.rg.base)
             {
                 let mut callbacks = bounds.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b));
-                if let Some((_, available, _)) = callbacks.next() && callbacks.next().is_none() && inputs.len() == available.len() {
+                if let Some((_, available, ret)) = callbacks.next() && callbacks.next().is_none() && inputs.len() == available.len() {
                     let mut trial = sol.clone();
                     if inputs.iter().zip(&available).all(|(&pattern, supplied)| {
                         self.resolve_body_ty(supplied).is_ok_and(|ty| !self.prog.has_param(ty) && self.prog.match_ty_exact(pattern, ty, &mut trial))
                     }) {
+                        if let Ty::Param(index) = *output
+                            && trial.get(index as usize) == Some(&None)
+                            && let Ok(result) = self.resolve_body_ty(&ret)
+                            && !self.prog.has_param(result)
+                        {
+                            trial[index as usize] = Some(result);
+                        }
                         sol = trial;
                     }
                 }

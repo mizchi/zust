@@ -17232,3 +17232,86 @@ fn main() {
     let ds = check(&src.replace("(1, 2)", "(1isize, 2isize)"));
     assert!(ds.is_empty(), "{ds:?}");
 }
+
+#[test]
+fn higher_ranked_gat_equality_in_default_method() {
+    let src = r#"
+trait Source {
+    type Item<'a> where Self: 'a;
+    fn get(&self) -> Self::Item<'_>;
+}
+trait View<T> where Self: 'static, for<'a> Self: Source<Item<'a> = &'a T> {
+    fn view(&self) -> Self::Item<'_> where T: Copy {
+        *self.get()
+    }
+}
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 8 && d.msg.contains("expected `&T`, found `T`")), "{ds:?}");
+    let ds = check(&src.replace("*self.get()", "self.get()"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn chained_gat_methods_require_the_result_bound() {
+    let src = r#"
+trait Family { type Item<B>; }
+trait Map<A>: Family {
+    fn map<B>(self, f: impl Fn(A) -> B) -> Self::Item<B> where Self::Item<B>: Map<B>;
+}
+fn apply<T, A, B, C>(t: T, f: impl Fn(A) -> B, g: impl Fn(B) -> C) -> T::Item<C>
+where T: Map<A>, T::Item<B>: Map<B, Item<C> = T::Item<C>> {
+    t.map(f).map(g)
+}
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 8 && d.msg.contains("<T as Family>::Item<C>: Map<C>")), "{ds:?}");
+    for valid in [src.replace("where T:", "where T::Item<C>: Map<C>, T:"), src.replace("type Item<B>;", "type Item<B>: Map<B>;")] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn projection_in_adt_where_clause_requires_blanket_impl_prerequisite() {
+    let src = r#"
+trait Known {}
+trait Convert { type Out; }
+impl<X: Known> Convert for X { type Out = X; }
+impl Convert for u8 { type Out = u8; }
+trait Input { type Item; }
+trait Column: Input {}
+struct Pair<T, U> where T: Column,
+    U: Input<Item = <T::Item as Convert>::Out> { a: T, b: U }
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 9 && d.msg.contains("<T as Input>::Item: Convert") && d.msg.contains("Known")), "{ds:?}");
+    for valid in [src.replace("T: Column,", "T: Column, T::Item: Known,"), src.replace("type Item;", "type Item: Known;")] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn borrowing_await_result_respects_sized_expectation() {
+    let src = r#"
+fn take<T: ?Sized>(_: &T) {}
+async fn read() {
+    take::<i32>(&Box::new(1i32));
+    take::<[i32]>(&async { vec![1i32] }.await);
+    take::<i32>(&async { Box::new(1i32) }.await);
+}
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 6 && d.msg.contains("expected `i32`, found `Box<i32>`")), "{ds:?}");
+    let ds = check(&src.replace("&async { Box", "&*async { Box"));
+    assert!(ds.is_empty(), "{ds:?}");
+}

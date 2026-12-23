@@ -476,6 +476,7 @@ compile-fail	associated-types/issue-32323.rs
 compile-fail	associated-types/issue-36499.rs
 check-pass	associated-types/issue-37808.rs
 check-pass	associated-types/issue-37883.rs
+compile-fail	associated-types/issue-38821.rs
 check-pass	associated-types/issue-38917.rs
 check-pass	associated-types/issue-39532.rs
 check-pass	associated-types/issue-40093.rs
@@ -2030,6 +2031,7 @@ run-pass	coercion/box-dyn-to-ref-dyn.rs
 check-pass	coercion/cast-higher-ranked-unsafe-fn-ptr.rs
 compile-fail	coercion/closure-in-array.rs
 run-pass	coercion/coerce-bare-fn-returning-zst-to-closure.rs
+compile-fail	coercion/coerce-block-tail-83783.rs
 compile-fail	coercion/coerce-box-new-to-unboxed.rs
 run-pass	coercion/coerce-expect-unsized.rs
 check-pass	coercion/coerce-issue-49593-box-never.rs
@@ -4430,6 +4432,7 @@ check-pass	generic-associated-types/issue-87429-2.rs
 check-pass	generic-associated-types/issue-87429.rs
 check-pass	generic-associated-types/issue-87748.rs
 check-pass	generic-associated-types/issue-87750.rs
+compile-fail	generic-associated-types/issue-88360.rs
 check-pass	generic-associated-types/issue-88405.rs
 check-pass	generic-associated-types/issue-88459.rs
 check-pass	generic-associated-types/issue-89352.rs
@@ -11615,6 +11618,7 @@ compile-fail	typeck/issue-98982.rs
 compile-fail	typeck/main-termination-lifetime-issue-148421.rs
 check-pass	typeck/match-boxed-fn-entry-type-inference.rs
 run-pass	typeck/method-call-on-computed-array-index.rs
+compile-fail	typeck/method-chain-gats.rs
 compile-fail	typeck/minus-string.rs
 compile-fail	typeck/mismatched-map-under-self.rs
 compile-fail	typeck/mismatched-types-ref-binding.rs

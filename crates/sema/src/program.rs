@@ -18944,17 +18944,39 @@ impl Program {
             return s;
         }
         let mut d = StructDef::blank(format!("{name}#"), false);
-        d.placeholder = Some(bounds.to_vec());
+        // Default methods can rely on a higher-ranked GAT equality
+        // declared on Self. A binding at one specific lifetime cannot
+        // be used for all instantiations of that associated type.
+        let mut effective = bounds.to_vec();
+        if name == "Self" && !self.gat_declared.is_empty()
+            && let Some(owner) = self.sigs.get(id as usize).and_then(|s| s.trait_of.as_ref())
+            && let Some((params, supers)) = self.trait_lt_supers.get(owner)
+        {
+            for bound in supers {
+                let Some((lhs, _)) = bound.split_once('=') else { continue };
+                let Some((_, arg)) = lhs.rsplit_once('<') else { continue };
+                let Some(lt) = arg.trim().strip_suffix('>').map(str::trim) else { continue };
+                if lt.starts_with('\'') && lt != "'static" && lt != "'_"
+                    && lt[1..].chars().all(|c| c.is_alphanumeric() || c == '_')
+                    && !params.iter().any(|p| p == lt) && !effective.contains(bound)
+                    && let [(member, _)] = crate::ast_summary::assoc_bindings(bound).as_slice()
+                    && self.gat_declared_of(bound, member)
+                {
+                    effective.push(bound.clone());
+                }
+            }
+        }
         d.placeholder_of = Some((id, k));
         d.maybe_unsized = self.fn_unsized_gens.get(&id).is_some_and(|v| v.contains(&(k as usize)));
         // (by the fn's name, not its number, which another build of the program may give another fn: an instance's
         // check is cached by the key this makes (placeholder_named reads the name back))
         let mut h = KeyHasher::new();
         match self.names.get(id as usize) {
-            Some(owner) => h.add(&("placeholder", owner.as_str(), k, bounds)),
+            Some(owner) => h.add(&("placeholder", owner.as_str(), k, effective.as_slice())),
             None => h.add(&("placeholder", id, k)),
         }
         d.deep = h.finish();
+        d.placeholder = Some(effective);
         let mut g = self.structs.placeholders.lock().unwrap();
         if let Some(&s) = g.get(&(id, k)) {
             return s;
