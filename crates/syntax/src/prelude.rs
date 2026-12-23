@@ -2171,7 +2171,7 @@ pub(crate) fn std_paths_to_shadowed_in(
         return None;
     }
     let whole = || {
-        let aliases = if user_src.contains("use") { std_module_aliases(user_src, &crate::lexer::tokenize(user_src.as_bytes()), orig, crates) } else { vec![] };
+        let aliases = if user_src.contains("use") { std_module_aliases(user_src, &crate::lexer::tokenize_shared(user_src.as_bytes()), orig, crates) } else { vec![] };
         shadow_reps(user_src, defined, &aliases)
     };
     let reps = match deps.range(user_src).and_then(|r| shadow_reps_by_part(user_src, defined, orig, crates, deps, r)) {
@@ -2215,32 +2215,30 @@ fn shadow_reps(user_src: &str, defined: &[&str], aliases: &[&str]) -> Vec<(usize
     let (mut lk, mut ls) = (0usize, LexAt::Code);
     // (the std modules a `use` names, `use std::time;`: `time::Duration` is a std path too. Not after `::`, where the
     // name is a module of another path's, `crate::time::Duration`)
-    let alias_at = |i: usize| -> Option<usize> {
-        if aliases.is_empty() || !b[i].is_ascii_lowercase() || (i >= 2 && &b[i - 2..i] == b"::") {
-            return None;
-        }
-        let e = ident_end(i);
-        (b[e..].starts_with(b"::") && aliases.contains(&&user_src[i..e])).then_some(e - i + 2)
-    };
-    // (byte ranges and what replaces them, in order)
+    // Only identifiers followed by a path separator can start a match.
+    // Skip separators already consumed by an earlier path or import group.
     let mut reps: Vec<(usize, usize, String)> = vec![];
-    let mut i = 0;
-    while i < b.len() {
-        let at_word = i == 0 || !is_id(b[i - 1]);
-        let at_root = at_word && matches!(b[i], b's' | b'c' | b'a');
-        let root = if at_root { ["std::", "core::", "alloc::"].into_iter().find(|r| b[i..].starts_with(r.as_bytes())).map(str::len) } else { None };
-        let Some(root) = root.or_else(|| at_word.then(|| alias_at(i)).flatten()) else {
-            i += 1;
+    let mut resume = 0;
+    for sep in memchr::memmem::find_iter(b, b"::") {
+        if sep <= resume || !is_id(b[sep - 1]) { continue; }
+        let mut i = sep - 1;
+        while i > 0 && is_id(b[i - 1]) { i -= 1; }
+        if i < resume || !b[i].is_ascii_lowercase() {
             continue;
-        };
+        }
+        if !matches!(&b[i..sep], b"std" | b"core" | b"alloc")
+            && (aliases.is_empty() || (i >= 2 && &b[i - 2..i] == b"::") || !aliases.contains(&&user_src[i..sep]))
+        {
+            continue;
+        }
         if lex_to(b, &mut lk, &mut ls, i) != LexAt::Code {
-            i += root;
+            resume = sep + 2;
             continue;
         }
         // (a leading `::`, `::std::..`, is part of the path)
         let start = if i >= 2 && &b[i - 2..i] == b"::" && (i == 2 || !is_id(b[i - 3])) { i - 2 } else { i };
         // (the modules: lowercase segments, each followed by `::`)
-        let mut k = i + root;
+        let mut k = sep + 2;
         loop {
             let e = ident_end(k);
             if e > k && b[k].is_ascii_lowercase() && b[e..].starts_with(b"::") {
@@ -2264,7 +2262,7 @@ fn shadow_reps(user_src: &str, defined: &[&str], aliases: &[&str]) -> Vec<(usize
                     j += 1;
                 }
             }
-            i = j;
+            resume = j;
             continue;
         }
         let e = ident_end(k);
@@ -2284,7 +2282,7 @@ fn shadow_reps(user_src: &str, defined: &[&str], aliases: &[&str]) -> Vec<(usize
                 reps.push((start, e, format!("{}{to}", " ".repeat(pad))));
             }
         }
-        i = e.max(k).max(i + 1);
+        resume = e;
     }
     reps
 }
@@ -2322,7 +2320,7 @@ fn shadow_reps_by_part(user_src: &str, defined: &[&str], orig: &str, crates: &[S
     let tail = deps.tail_key(user_src, z);
     let mut aliases: Vec<String> = vec![];
     if user_src.contains("use") {
-        let uses = |t: &str| std_module_uses(t, &crate::lexer::tokenize(t.as_bytes())).into_iter().map(str::to_string).collect::<Vec<_>>();
+        let uses = |t: &str| std_module_uses(t, &crate::lexer::tokenize_shared(t.as_bytes())).into_iter().map(str::to_string).collect::<Vec<_>>();
         let part = &user_src[a..z];
         let uses_b = names_of(&deps.get_or(part_key("front: std module uses", &[part]), || Some(names_bytes(&uses(part))))?)?;
         let uses_c = match &tail {
@@ -8003,4 +8001,20 @@ fn char_variables_and_own_flag_consts_skip_character_collection_helpers() {
     assert!(!may_use_char_set_by("impl Perm { const Read : Perm = Perm(1); } fn r(p: Perm) { p.contains(Perm  ::  Read ) }", "contains", false));
     assert!(may_use_char_set_by("const Read: [char; 2] = ['a', 'b']; fn r(s: &str) { s.contains(Perm::Read) }", "contains", false));
     assert!(!may_use_char_set_by("macro_rules! m { ($n:ident, $f:ident) => { self.contains($n::$f) } }", "contains", false));
+}
+
+#[cfg(test)]
+#[test]
+fn shadowed_paths_ignore_comments_literals_and_non_root_aliases() {
+    let src = r#"use std::time::{Duration, Instant};
+        // std::time::Duration
+        let s = "time::Duration";
+        let a: time::Duration;
+        let b: crate::time::Duration;
+        let c: ::std::time::Duration;
+        let d: mystd::time::Duration;
+    "#;
+    let found = shadow_reps(src, &["Duration", "Instant"], &["time"]);
+    let fields: Vec<_> = found.iter().map(|(start, end, _)| &src[*start..*end]).collect();
+    assert_eq!(fields, ["Duration", "Instant", "time::Duration", "::std::time::Duration"]);
 }
