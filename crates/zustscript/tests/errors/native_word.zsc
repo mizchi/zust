@@ -1,0 +1,2 @@
+// expect: expected `fn` or `{` after `native`
+native type A = { x: i32 }

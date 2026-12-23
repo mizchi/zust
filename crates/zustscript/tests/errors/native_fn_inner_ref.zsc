@@ -1,0 +1,2 @@
+// expect: `&str` inside another type of a `native fn`
+native fn n() -> Result<&str, String> { Ok("a") }

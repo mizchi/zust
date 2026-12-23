@@ -59,7 +59,7 @@ pub fn decls(items: &[Item], names: &Names, src: &str) -> Decls {
     let lines: Vec<&str> = src.split('\n').collect();
     let mut out = Decls::default();
     for it in items {
-        let (Item::Record { pos, .. } | Item::Enum { pos, .. } | Item::Fn { pos, .. } | Item::Extern { pos, .. } | Item::ExternType { pos, .. } | Item::WasmFn { pos, .. } | Item::ImportType { pos, .. }) = it else { continue };
+        let (Item::Record { pos, .. } | Item::Enum { pos, .. } | Item::Fn { pos, .. } | Item::Extern { pos, .. } | Item::ExternType { pos, .. } | Item::WasmFn { pos, .. } | Item::NativeFn { pos, .. } | Item::ImportType { pos, .. }) = it else { continue };
         let Some(at) = names.item.get(pos) else { continue };
         if let Item::ImportType { names, from, .. } = it {
             out.imports.extend(names.iter().map(|(n, p)| (n.clone(), *p, from.clone())));
@@ -158,7 +158,11 @@ fn decl(it: &Item) -> (bool, String, Decl) {
             let args: Vec<String> = args.iter().map(|(a, t)| format!("{a}: {}", wty(t))).collect();
             (false, name, format!("{}wasm fn {name}({}){}", if *public { "export " } else { "" }, args.join(", "), ret(wty(r))), false)
         }
-        Item::ImportType { .. } | Item::WasmRaw(..) => unreachable!("not a declaration of a name"),
+        Item::NativeFn { name, public, args, ret: r, .. } => {
+            let args: Vec<String> = args.iter().map(|(a, t)| format!("{a}: {t}")).collect();
+            (false, name, format!("{}native fn {name}({}){}", if *public { "export " } else { "" }, args.join(", "), ret(r.to_string())), false)
+        }
+        Item::ImportType { .. } | Item::WasmRaw(..) | Item::NativeRaw(_) => unreachable!("not a declaration of a name"),
     };
     (is_type, name.clone(), Decl { pos: p0, code, doc: String::new(), generic, members })
 }
