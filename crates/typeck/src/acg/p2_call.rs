@@ -7107,6 +7107,15 @@ impl Cx<'_> {
                 }
             }
             let bk_recv_ty = if self.bk.shared_recv == e as *const Expr as usize { Ty::Ref(false, intern(st)) } else { recv_ty };
+            // A literal shared borrow is a temporary with no place for
+            // bk_recv_ev. Dereferencing it still cannot yield &mut Self.
+            if let Ty::Ref(true, target) = bk_recv_ty
+                && !matches!(*target, Ty::Ref(..))
+                && let Expr::Ref(false, inner) = strip_paren(recv)
+                && self.peek(inner) == Some(*target)
+            {
+                return err(msp.start, "cannot borrow data in a `&` reference as mutable (E0596)");
+            }
             // The field reached through Pin's DerefMut borrows the pin itself, even if the field holds an &mut.
             let ev = if matches!(bk_recv_ty, Ty::Ref(true, _))
                 && let Expr::Field(base, field, _) = strip_paren(recv)
@@ -20105,7 +20114,7 @@ fn auto_trait_fails_of(prog: &Program, t: Ty, sync: bool, seen: &mut AutoSeen, d
                     // whatever its T)
                     (n, _) if n.starts_with("Atomic") => false,
                     ("__IterEmpty" | "LocalKey" | "__p_LocalKey", _) => false,
-                    ("Rc" | "__RcWeak", _) | ("MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" | "StderrLock", false) => true,
+                    ("Rc" | "__RcWeak" | "Arguments", _) | ("MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" | "StderrLock", false) => true,
                     // (a RefCell's guards share the cell's non-atomic borrow flag: neither Send nor Sync, as in std)
                     ("Ref" | "RefMut", _) => true,
                     ("Cell" | "RefCell" | "UnsafeCell" | "LazyCell" | "OnceCell" | "__Rcvr__", true) => true,
