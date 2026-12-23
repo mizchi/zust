@@ -495,6 +495,9 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         _ if matches!(words.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && words.contains(&"From") => Some("__rc_from"),
         _ if matches!(words.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && words.contains(&"AsRef") => Some("__rc_asref"),
         ["impl", "AsRef", "str", "for", "String"] => Some("__string_asref"),
+        // (std's AsRef of a Cow of a sized type: only with the trait's name, a bound `T: AsRef<U>` given a `Cow<U>`;
+        // `cow.as_ref()` takes the inherent one)
+        ["impl", "T", "AsRef", "T", "for", "__CowSized", "T"] => Some("__cow_sized_asref"),
         ["impl", "T", "Sized", "Option", rc, "T"] if matches!(*rc, "Rc" | "Arc") => Some("__rc_as_deref"),
         // (the numbers' impls of the radix and exponent fmt traits, only with the trait)
         ["impl", t, "for", ..] if matches!(*t, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp") => Some(*t),

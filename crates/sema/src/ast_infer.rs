@@ -6040,6 +6040,47 @@ impl Inf<'_> {
             if is_str {
                 return self.known(Ty::Str);
             }
+            // (a struct of the program's: its own Index impl for that range, `impl Index<RangeFull> for S { type Output
+            // = [u64]; }`, or else the slice it derefs to, which a smallvec's `impl<A: Array, I: SliceIndex<[A::Item]>>
+            // Index<I>` gives too (num-bigint-dig's `self.data[..] == [1]`, whose `1` is then a u64))
+            if let Some(Expr::Range(lo, hi, incl)) = Some(ix)
+                && let Some(base @ Ty::Struct(sid)) = self.resolve(d)
+                && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&x| x < self.prog.prelude_from)
+            {
+                let want = match (lo.is_some(), hi.is_some(), *incl) {
+                    (false, false, _) => "RangeFull",
+                    (true, false, _) => "RangeFrom",
+                    (false, true, false) => "RangeTo",
+                    (false, true, true) => "RangeToInclusive",
+                    (true, true, false) => "Range",
+                    (true, true, true) => "RangeInclusive",
+                };
+                let prog = self.prog;
+                let keyed = prog.fns_named("index").into_iter().flatten().filter_map(|&f| {
+                    let sig = &prog.sigs[f as usize];
+                    let key @ Ty::Struct(ks) = *sig.params.get(1)? else { return None };
+                    (sig.impl_trait.as_deref() == Some("Index") && crate::prelude::unrenamed(&prog.structs[prog.base_of(ks) as usize].name) == want).then_some(key)
+                });
+                if let Some(out) = keyed.filter_map(|key| prog.index_method(base, key, "index")).map(|(_, _, out)| out).find(|&out| !prog.has_param(out)) {
+                    return self.known(out);
+                }
+                if prog.deref_to_seq.contains(&prog.base_of(sid))
+                    && let Some(method) = prog.method(sid, "deref")
+                    && let seq @ Ty::Slice(_) = Self::strip_refs_ty(prog.sigs[method as usize].ret)
+                {
+                    if !prog.has_param(seq) {
+                        return self.known(seq);
+                    }
+                    // (of a generic one, `impl<A: Array> Deref for SmallVec<A> { type Target = [A::Item]; }`: the
+                    // instance's, as a method call's receiver steps through it)
+                    let target = self.apply_recv(Some(method), vec![], d);
+                    let target = self.deref_expr(target);
+                    let tr = self.find(target);
+                    if matches!(self.shape[tr as usize], Some(Shape::Slc(_))) {
+                        return target;
+                    }
+                }
+            }
             // (and of a `Cow<[T]>`, the slice it derefs to: `self.0[0 .. 256].try_into()` (data-encoding))
             return match self.elem_of(b).or_else(|| self.cow_elem(b)) {
                 Some(e) => self.with(Shape::Slc(e)),
@@ -6070,7 +6111,31 @@ impl Inf<'_> {
             let base_prelude = self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&x| x >= self.prog.prelude_from);
             let prog = self.prog;
             let own_impl = |id: u32| prog.item_of.get(id as usize).copied().flatten().is_some_and(|x| x < prog.prelude_from);
-            if let Some(id) = self.prog.method(sid, "index") {
+            if let Some(first) = self.prog.method(sid, "index") {
+                // (of several Index impls, the one whose key the index is: `d[1]` of `impl Index<Range<usize>> for S`
+                // beside `impl Index<usize> for S` is the usize one's, whichever is written first; an unsuffixed integer
+                // literal is the one integer key's)
+                let mut id = first;
+                if let Some(group) = prog.overloads.get(&prog.names[first as usize])
+                    && group.iter().filter(|&&c| prog.sigs[c as usize].has_self).nth(1).is_some()
+                {
+                    let i = pre_i.unwrap_or_else(|| self.expr(ix));
+                    pre_i = Some(i);
+                    let key = |c: u32| prog.sigs[c as usize].params.get(1).copied();
+                    let int_lit = matches!(ix, Expr::Lit(t, _) if t.bytes().all(|b| b.is_ascii_digit() || b == b'_'));
+                    let it = self.resolve(i);
+                    let mut fit = group.iter().copied().filter(|&c| {
+                        prog.sigs[c as usize].has_self && match it {
+                            // (an unsuffixed literal is an `i32` here until a key takes it)
+                            _ if int_lit => key(c).is_some_and(|k| k.is_int()),
+                            Some(t) => key(c) == Some(t),
+                            None => false,
+                        }
+                    });
+                    if let (Some(c), None) = (fit.next(), fit.next()) {
+                        id = c;
+                    }
+                }
                 if let Ty::Ref(_, out) = self.prog.sigs[id as usize].ret {
                     if !self.prog.has_param(*out) {
                         let pt = self.prog.sigs[id as usize].params.get(1).copied().filter(|&pt| !self.prog.has_param(pt));

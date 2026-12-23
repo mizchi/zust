@@ -5486,10 +5486,17 @@ impl Cx<'_> {
             let in_scope = self.prog.op_imports & crate::program::op_trait_bit(tr) != 0
                 || self.concrete_generic_inst && self.parameter_bounds(recv).is_some_and(|bs| bs.iter().any(bound_names));
             if in_scope && let Some(t) = self.peek(recv) {
-                let given = if method == "neg" { t.signed() || t.is_float() } else { t.is_int() || t == Ty::Bool };
-                if given && self.prog.prim_self_method(t, method).is_none() {
+                // (also through references: `r.not()` of an `r: &u8` is std's `impl Not for &u8`, and `d.not()` of a
+                // `d: &mut u8` the u8's, of its copy, both the value of `!*r` (num-bigint-dig's `*d = d.not()`))
+                let (mut number, mut operand) = (t, paren((*recv).clone()));
+                while let Ty::Ref(_, inner) = number {
+                    number = *inner;
+                    operand = Expr::Unary("*".into(), Box::new(operand), msp);
+                }
+                let given = if method == "neg" { number.signed() || number.is_float() } else { number.is_int() || number == Ty::Bool };
+                if given && self.prog.prim_self_method(number, method).is_none() && (number == t || self.prog.prim_self_method(t, method).is_none()) {
                     let op = if method == "neg" { "-" } else { "!" };
-                    let u = Expr::Unary(op.to_string(), Box::new(paren((*recv).clone())), msp);
+                    let u = Expr::Unary(op.to_string(), Box::new(paren(operand)), msp);
                     let u: &Expr = self.keep_expr(u);
                     return self.expr(u, expected);
                 }
