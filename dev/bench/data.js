@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798003691274,
+  "lastUpdate": 1798003701738,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -584456,6 +584456,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/174c9c95900e8e36e32774eb937cc1727862c86c"
         },
         "date": 1797999914828,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 93.1,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2441,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 95.59,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1797,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 94.08,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 143,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 95.53,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7282,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d081635961c299fa44e412a17fe869aae972c7e1",
+          "message": "zsc content-mapper: TypeScript 7.1 reads the types of .zsc files without a build (#2425)\n\nTypeScript runs it as a content mapper (the package in crates/zustscript/content-mapper) and asks for each .zsc\nfile. The answer is the .d.ts the compiler would write, with where each name is declared and zsc's errors.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T14:04:19+09:00",
+          "tree_id": "ec6e6c6f2f4a3b604d68de5754566fb513e4162d",
+          "url": "https://github.com/mizchi/zust/commit/d081635961c299fa44e412a17fe869aae972c7e1"
+        },
+        "date": 1798003700181,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
