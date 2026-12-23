@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798050305972,
+  "lastUpdate": 1798050317654,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -592618,6 +592618,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/a46da5bc3e45930e0d9e5fadd4e1854e86fa1110"
         },
         "date": 1798047094969,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 97.33,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2552,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.2,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1865,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 98.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 150,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 98.74,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7527,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6225f79fba192ed0e1ca71e2e9f694d59daf5589",
+          "message": "zustscript: the errors of a `native fn`'s Rust at their places in the .zsc file (#2498)\n\n`--target native` reports zustc's errors, all of them, where they are in the\nsource instead of in `.native.rs`. `zsc lsp` checks the Rust of the native side\n(the `native fn`s, the `@native` functions and what they reach) as it does the\nwasm layer's, for the host.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T17:19:57Z",
+          "tree_id": "c07d190b62139bd522543b0843b1842282c1bd62",
+          "url": "https://github.com/mizchi/zust/commit/6225f79fba192ed0e1ca71e2e9f694d59daf5589"
+        },
+        "date": 1798050315801,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
