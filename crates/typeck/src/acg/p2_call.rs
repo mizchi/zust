@@ -7111,7 +7111,8 @@ impl Cx<'_> {
             // bk_recv_ev. Dereferencing it still cannot yield &mut Self.
             if let Ty::Ref(true, target) = bk_recv_ty
                 && !matches!(*target, Ty::Ref(..))
-                && matches!(strip_paren(recv), Expr::Ref(false, _))
+                && let Expr::Ref(false, inner) = strip_paren(recv)
+                && self.peek(inner) == Some(*target)
             {
                 return err(msp.start, "cannot borrow data in a `&` reference as mutable (E0596)");
             }
