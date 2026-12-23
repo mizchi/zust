@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798006100022,
+  "lastUpdate": 1798007952313,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -251060,6 +251060,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 35.768,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d221735fabb1211781762739683a2d8243c4e691",
+          "message": "Check dependency macro editions, include diagnostics and cross-crate layouts (#2432)\n\nProtect 20 additional Rust UI cases and reuse qualified macro definitions on workspace cache hits.",
+          "timestamp": "2026-12-23T15:17:44+09:00",
+          "tree_id": "d9aa0a613bf6f6398555e9a5060ea5dbccd7f2f6",
+          "url": "https://github.com/mizchi/zust/commit/d221735fabb1211781762739683a2d8243c4e691"
+        },
+        "date": 1798007948940,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 79.799,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.9,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 16.138,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 11.898,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 44.746,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.359,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.5,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.544,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 131.818,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 767.568,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 285.432,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 1.007,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 46.149,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 47.669,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 95.402,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.703,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2014.969,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.544,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 559.784,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3825.511,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 44.288,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 89.465,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 28.211,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 47.383,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 45.164,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 145.701,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 40.055,
             "unit": "ms"
           }
         ]
