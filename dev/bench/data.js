@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798045199415,
+  "lastUpdate": 1798045212108,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -490203,6 +490203,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 92.014,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0ec7ebd76a4e761fe1be1b7964c2a8a640329f43",
+          "message": "Borrow check: a str, a slice or an element reached through a reference to a shared one (#2487)\n\n`t.trim()`, `&t[1..]`, `t.first()` and `t[0]` with `t: &&'a str`, `&&'a [T]`\nor `&Vec<&'a str>` give what the inner reference borrows, as `(*t).trim()` did:\nthe implicit dereference copies it out. They were taken as borrows of the\nouter reference, so a value returned or used after it was E0515 / E0505.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T15:36:37Z",
+          "tree_id": "6ded5140cb3115fc13b2ea2d06c5865177ca6b4c",
+          "url": "https://github.com/mizchi/zust/commit/0ec7ebd76a4e761fe1be1b7964c2a8a640329f43"
+        },
+        "date": 1798045210424,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.919,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 93.939,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 76.471,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 91.95,
             "unit": "%"
           }
         ]
