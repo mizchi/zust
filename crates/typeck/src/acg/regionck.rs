@@ -6157,6 +6157,64 @@ impl Cx<'_> {
         }
     }
 
+    /// A callback can write a borrow of a capture through an argument.
+    /// In F: FnOnce(S, T), T = &mut &'a U, this requires the capture to
+    /// outlive 'a. The closure body alone cannot know which lifetime the
+    /// caller chose for T.
+    fn callback_writes(rg: &mut RgSt, prog: &Program, sig: &crate::program::FnSig, sol: &[Option<Ty>],
+        targs: &[Option<RT>], param: Ty, expr: &Expr)
+    {
+        use crate::parse::Pat;
+        use crate::types::TySyn;
+        let Ty::Param(k) = param else { return };
+        let Expr::Closure(false, inputs, _, body, _) = expr else { return };
+        let Some((Ty::Struct(sid), tree)) = rg.calls.get(&(expr as *const Expr as usize)) else { return };
+        let Some((fields, moved)) = captures(prog, *sid) else { return };
+        let Some(cd) = prog.closure_of_struct.get(&prog.base_of(*sid)).and_then(|id| prog.closures.get(id)) else { return };
+        let Some((_, bs)) = sig.generics.get(k as usize) else { return };
+        let Some((_, types, _)) = bs.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b)) else { return };
+        if inputs.len() != types.len() { return; }
+        let mut edges = Vec::new();
+        let mut store = |e: &Expr| {
+            let Expr::Assign(dst, value, _) = strip(e) else { return };
+            let Expr::Unary(op, slot, _) = strip(dst) else { return };
+            if op != "*" { return; }
+            let Expr::Path(None, p) = strip(slot) else { return };
+            let Some(i) = inputs.iter().position(|(pat, _)|
+                matches!(pat, Pat::Ident(false, _, n, None) if super::ident_of(p) == Some(n.as_str()))) else { return };
+            let TySyn::Named(name) = &types[i] else { return };
+            let Some(j) = sig.generics.iter().position(|g| g.0 == *name) else { return };
+            if !matches!(sol.get(j), Some(Some(Ty::Ref(true, Ty::Ref(..))))) { return; }
+            let Some(&dest) = targs.get(j).and_then(|t| t.as_ref()?.get(1)) else { return };
+            let Expr::Ref(_, value) = strip(value) else { return };
+            let Expr::Path(None, p) = strip(value) else { return };
+            let Some(index) = cd.captures.iter().position(|n| super::ident_of(p) == Some(n.as_str())) else { return };
+            let mut offset = 0;
+            for (idx, &field) in fields.iter().enumerate() {
+                let by_ref = !moved.get(idx).copied().unwrap_or(false) && matches!(field, Ty::Ptr(..));
+                if idx == index {
+                    if by_ref && let Some(&source) = tree.get(offset) {
+                        edges.push((source, dest, super::borrowck::pos(value)));
+                    }
+                    break;
+                }
+                let Some(size) = count(prog, field, 0) else { return };
+                offset += size + usize::from(by_ref);
+            }
+        };
+        match strip(body) {
+            Expr::Block(_, _, block) => for stmt in &block.stmts {
+                match stmt {
+                    Stmt::Expr(e, _) => store(e),
+                    Stmt::Let(..) => break,
+                    _ => {}
+                }
+            },
+            e => store(e),
+        }
+        for (source, dest, pos) in edges { rg.edge(source, dest, pos); }
+    }
+
     /// A call of id (generic signature sig0, type arguments sol, instance's parameter types params) with these
     /// arguments (the receiver's tree is rg.recv): relate the arguments to the parameters, and keep the result's tree
     #[allow(clippy::too_many_arguments)]
@@ -6576,6 +6634,13 @@ impl Cx<'_> {
         // The lowered future's type argument describes its output. A direct async block
         // holding values uses its captured regions instead. Keep the existing loan checks
         // for by-reference captures, whose regions may depend on a reborrow through the local.
+        if !prelude {
+            for (&param, &arg) in sig0.params.iter().skip(has_recv as usize).zip(args) {
+                if matches!(arg, Expr::Closure(false, ..)) {
+                    Self::callback_writes(rg, prog, sig0, sol, &targs, param, arg);
+                }
+            }
+        }
         let async_captures = |rg: &RgSt, g: usize| {
             let Ty::Struct(sid) = sol.get(g).copied().flatten()? else { return None };
             if !prog.is_async_fut(sid) {

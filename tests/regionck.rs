@@ -25864,3 +25864,35 @@ fn cloning_a_cow_preserves_its_input_borrow() {
     }; }"#;
     part118_cases(&[(ok, None, None)]);
 }
+
+#[test]
+fn named_reference_argument_can_capture_the_binding() {
+    let src = r#"fn take<T>(_: T) {}
+fn make<'a>(r: &'a u8) -> impl Fn() + 'a {
+    || take::<&'a u8>(r)
+}
+"#;
+    let err = Some((3, "closure may outlive"));
+    part118_cases(&[
+        (src, err, err),
+        (&src.replace("||", "move ||"), None, None),
+        (&src.replace("::<&'a u8>", "::<&u8>"), None, None),
+    ]);
+}
+
+#[test]
+fn callback_output_slot_requires_the_captured_borrow_to_live_long_enough() {
+    let src = r#"fn invoke<T, F: FnOnce(T)>(f: F, dst: T) { f(dst) }
+fn run() {
+    let a = [1, 2];
+    let mut dst: &'static [i32] = &[];
+    invoke(|out: &mut &[i32]| *out = &a, &mut dst);
+}
+"#;
+    let err = Some((5, "does not live long enough"));
+    part118_cases(&[
+        (src, err, err),
+        (&src.replace("'static ", ""), None, None),
+        (&src.replace("*out = &a", "*out = &[1, 2]"), None, None),
+    ]);
+}

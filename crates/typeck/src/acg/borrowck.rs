@@ -7013,12 +7013,45 @@ impl Cx<'_> {
         found
     }
 
+    /// Passing a shared reference as an explicitly identical type needs
+    /// no reborrow. The closure then captures the binding itself. An
+    /// elided lifetime in the turbofish still permits a shorter reborrow.
+    fn capture_same_reference(&self, f: &Expr, arg: &Expr, n: &str, idx: usize) -> Option<(BPlace, Ty)> {
+        use crate::parse::{GArg, Ty as P};
+        let Expr::Path(None, path) = f else { return None };
+        let written = &path.segs.last()?.args;
+        if written.is_empty() || !matches!(strip_paren(arg), Expr::Path(None, p) if ident_of(p) == Some(n)) { return None; }
+        let (place, Some(ty @ Ty::Ref(false, _))) = self.bk_rooted_at(arg, n)? else { return None };
+        let sig = self.prog.sigs.get(self.root as usize)?;
+        let slot = self.bk.params.iter().position(|&l| l == place.local)?;
+        if self.bk.params.len() != sig.params.len() || sig.params[slot] != ty { return None; }
+        let rs = sig.regions.as_deref()?;
+        let [lt] = rs.slots.get(slot)?.as_slice() else { return None };
+        let name = rs.lts.get(*lt as usize)?;
+        let target = &self.prog.sigs[self.fn_item(f)? as usize];
+        let Ty::Param(k) = target.params.get(idx)? else { return None };
+        let GArg::Ty(w @ P::Ref(Some(lifetime), false, _)) = written.iter()
+            .filter(|a| !matches!(a, GArg::Lifetime(_))).nth(*k as usize)? else { return None };
+        (lifetime == name && self.parse_ty(w).ok()? == ty).then_some((place, ty))
+    }
+
     /// The places rooted at the variable n that the closure body uses
     pub(crate) fn bk_cap_paths(&self, e: &Expr, n: &str, out: &mut Vec<(BPlace, Option<Ty>, CapMode, Sp)>) {
         // (destructuring a captured place captures the parts the patterns use: `let (ref mut x, _) = a;`)
         // (a use that captures nothing (`match a { [_, ..] => .. }`) is marked by a place of no local)
         let seen = BPlace { local: u32::MAX, proj: vec![] };
         match e {
+            Expr::Call(f, args) if matches!(&**f, Expr::Path(None, p) if p.segs.last().is_some_and(|s| !s.args.is_empty())) => {
+                self.bk_cap_paths(f, n, out);
+                for (i, arg) in args.iter().enumerate() {
+                    if let Some((place, ty)) = self.capture_same_reference(f, arg, n, i) {
+                        out.push((place, Some(ty), CapMode::Ref, err_pos(arg)));
+                    } else {
+                        self.bk_cap_paths(arg, n, out);
+                    }
+                }
+                return;
+            }
             // Await consumes a named mutable reference. An explicit reborrow captures through it.
             Expr::Unary(op, x, _) if op == "await" && matches!(strip_paren(x), Expr::Path(..)) => {
                 if let Some((p, t @ Some(Ty::Ref(true, _)))) = self.bk_rooted_at(x, n) {
