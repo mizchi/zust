@@ -2750,7 +2750,7 @@ impl Cx<'_> {
                             v => v,
                         };
                         let p = self.place(left)?;
-                        let refill = if self.needs_drop(t) { self.drop_before_assign(left, p) } else { None };
+                        let refill = if self.needs_drop(t) { self.drop_before_assign(left, p, v) } else { None };
                         self.write(p, v);
                         if let Some(f) = refill {
                             let one = self.b.ins().iconst(types::I8, 1);
@@ -2816,8 +2816,16 @@ impl Cx<'_> {
                     _ => rt,
                 };
                 self.same(SP, rt, t)?;
-                let refill = if self.needs_drop(t) { self.drop_before_assign(left, p) } else { None };
+                // A moved RHS still belongs to the assignment if the old local's destructor panics.
+                let incoming = if self.cleanup_head.is_some() && matches!(strip_paren(left), Expr::Path(..)) {
+                    v.and_then(|x| self.own_temp(x, t))
+                } else { None };
+                let refill = if self.needs_drop(t) { self.drop_before_assign(left, p, v) } else { None };
                 self.write(p, v);
+                if let Some(flag) = incoming {
+                    self.clear_flag(flag);
+                    self.temps.pop();
+                }
                 if let Some(f) = refill {
                     let one = self.b.ins().iconst(types::I8, 1);
                     self.b.ins().stack_store(one, f, 0);

@@ -652,6 +652,7 @@ build-pass	async-await/drop-and-assign.rs
 compile-fail	async-await/drop-live-upvar.rs
 check-pass	async-await/drop-option-future.rs
 run-pass	async-await/drop-order/drop-order-for-async-fn-parameters-by-ref-binding.rs
+run-pass	async-await/drop-order/drop-order-for-locals-when-cancelled.rs
 compile-fail	async-await/drop-order/drop-order-locals-are-hidden.rs
 compile-fail	async-await/drop-track-bad-field-in-fru.rs
 compile-fail	async-await/edition-deny-async-fns-2015.rs
@@ -3310,6 +3311,7 @@ compile-fail	drop/drop_elaboration_with_errors3.rs
 run-pass	drop/dropck_legal_cycles.rs
 run-pass	drop/dropflag-reinit-in-loop.rs
 run-pass	drop/dst-coerce-unsized-drop.rs
+run-pass	drop/dynamic-drop-async.rs
 run-pass	drop/enum-destructor-on-unwind.rs
 run-pass	drop/enum-drop-impl-15063.rs
 compile-fail	drop/explicit-call-to-dtor.rs
@@ -8789,6 +8791,7 @@ compile-fail	proc-macro/visibility-path.rs
 run-pass	process-termination/process-termination-blocking-io.rs
 run-pass	process-termination/process-termination-simple.rs
 run-pass	process/env-vars.rs
+run-pass	process/process-sigpipe.rs
 run-pass	process/windows-exit-code-still-active.rs
 run-pass	ptr_ops/ptr-swap-basic.rs
 run-pass	ptr_ops/ptr-swap-overlapping-regions.rs

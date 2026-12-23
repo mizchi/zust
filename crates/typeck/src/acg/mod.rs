@@ -1030,6 +1030,7 @@ impl<'p> Cx<'p> {
             hoisted: vec![],
             in_fmt_args: 0,
             late_flags: vec![],
+            part_cleanups: vec![],
             cleanup_head: None,
             parts: vec![],
             pat_moved: vec![],
@@ -2819,6 +2820,7 @@ pub struct Cx<'p> {
     pub hoisted: Vec<(String, Value, Value, Ty, Option<(Value, Value, Value)>)>,
     pub in_fmt_args: u32,
     pub late_flags: Vec<StackSlot>,
+    pub part_cleanups: Vec<(StackSlot, StackSlot)>,
     /// The caller's cleanup list when a native panic boundary is available.
     pub cleanup_head: Option<Value>,
     /// The parts of locals partly moved out of (split_moved): (the local's flag, offset, type, the part's flag)
@@ -4666,7 +4668,8 @@ impl Cx<'_> {
         let entry = self.b.create_block();
         self.b.switch_to_block(entry);
         let mut params = self.entry_params(sig);
-        if self.user_code {
+        // The by-value await helper owns the pending future on the suspended stack.
+        if self.user_code || f.sig.name == "__exr_await" {
             self.cleanup_head = self.save_cleanup_head();
         }
         if is_sret(sig) {

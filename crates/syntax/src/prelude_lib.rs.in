@@ -296,8 +296,9 @@ pub unsafe fn __core_write_unaligned<T>(p: *mut T, v: T) {
 pub unsafe fn __core_uninitialized<T>() -> T {
     unsafe { core::mem::zeroed::<T>() }
 }
-// (one thread: there is nothing to wait for)
-pub fn __core_sleep_ms(_ms: u32) {}
+pub fn __core_sleep_ms(ms: u32) {
+    __core_sleep(Duration::from_millis(ms as u64));
+}
 // An unqualified call after `use std::future::ready` has the same
 // concrete future type as the qualified function.
 pub fn __core_ready<T>(x: T) -> __FutReady<T> {
@@ -1444,12 +1445,8 @@ impl<T> Vec<T> {
         }
         self.len = n;
         if core::mem::needs_drop::<T>() {
-            let mut i = n;
-            while i < old {
-                unsafe {
-                    __exr_drop_in_place(self.ptr.add(i));
-                }
-                i += 1;
+            unsafe {
+                __exr_drop_in_place(core::ptr::slice_from_raw_parts_mut(self.ptr.add(n), old - n));
             }
         }
     }
@@ -19736,6 +19733,8 @@ struct __Coro {
     run: Option<Box<dyn FnOnce()>>,
     done: bool,
     prev: *mut __Coro,
+    catch: *mut __ExrCatch,
+    panic: Option<Box<dyn Any + Send>>,
 }
 // What a thread keeps for the async bodies: the body running on it (null: none), whether the next poll of an
 // `__AsyncFut` is an `.await`'s of it (the awaited future's address and type, then 1 for yes), and the freed stacks
@@ -19812,14 +19811,16 @@ fn __exr_coro_new(run: Box<dyn FnOnce()>) -> Result<*mut __Coro, Box<dyn FnOnce(
         *(co.add(16) as *mut *mut u8) = stack;
         *(co.add(32) as *mut usize) = __EXR_CORO_STACK;
         __exr_makecontext(co, __exr_coro_entry, 0);
-        Ok(Box::into_raw(Box::new(__Coro { uc: uc, stack: stack, cx: 0usize as *mut u8, run: Some(run), done: false, prev: 0usize as *mut __Coro })))
+        Ok(Box::into_raw(Box::new(__Coro { uc: uc, stack: stack, cx: 0usize as *mut u8, run: Some(run), done: false, prev: 0usize as *mut __Coro, catch: 0usize as *mut __ExrCatch, panic: None })))
     }
 }
 extern "C" fn __exr_coro_entry() {
     unsafe {
         let co = (*__exr_coro_tls()).coro;
         if let Some(run) = (*co).run.take() {
-            run();
+            if let Err(payload) = __exr_panic_catch_unwind(run) {
+                (*co).panic = Some(payload);
+            }
         }
         // (the body may have been resumed on another thread: this one's current body is still co)
         let co = (*__exr_coro_tls()).coro;
@@ -19834,8 +19835,18 @@ fn __exr_coro_resume(co: *mut __Coro, cx: &mut Context<'_>) -> bool {
         (*co).cx = cx as *mut Context<'_> as *mut u8;
         (*co).prev = (*tc).coro;
         (*tc).coro = co;
+        // A suspended stack must never refer to a catch frame from a previous poll.
+        if __exr_panic_pthread_once(&raw mut __EXR_CATCH_ONCE, __exr_init_catch) != 0 { __exr_abort(); }
+        let key = __EXR_CATCH_KEY;
+        let outer = __exr_pthread_getspecific(key);
+        if __exr_pthread_setspecific(key, (*co).catch as *mut u8) != 0 { __exr_abort(); }
         __exr_swapcontext((*co).uc, (*co).uc.add(__EXR_CORO_UC));
+        (*co).catch = __exr_current_catch();
+        if __exr_pthread_setspecific(key, outer) != 0 { __exr_abort(); }
         (*tc).coro = (*co).prev;
+        if let Some(payload) = (*co).panic.take() {
+            __core_resume_unwind(payload);
+        }
         (*co).done
     }
 }
@@ -19845,8 +19856,27 @@ fn __exr_coro_suspend(co: *mut __Coro) {
         __exr_swapcontext((*co).uc.add(__EXR_CORO_UC), (*co).uc);
     }
 }
-// A coroutine's owner, in the future's poll closure: dropping it frees the coroutine. The stack of a body that waits
-// is not freed (it holds the body's values, which are not dropped, and what they lent may still be reached)
+// Cancel without resuming the body. Cleanup flags and values are still live
+// on the suspended stack. Run their destructors in the dropping thread.
+fn __exr_coro_cancel(mut frame: *mut __ExrCatch) -> Option<Box<dyn Any + Send>> {
+    let mut panic = None;
+    unsafe {
+        while !frame.is_null() {
+            let head = (*frame).cleanups;
+            // Transfer the remaining records to a live catch frame so a
+            // panicking destructor still unwinds the rest of the stack.
+            if let Err(payload) = __exr_panic_catch_unwind(move || {
+                __exr_cleanup_restore(head);
+                __exr_drain_cleanups(__exr_current_catch());
+            }) {
+                if panic.is_some() { __exr_abort(); }
+                panic = Some(payload);
+            }
+            frame = (*frame).outer;
+        }
+    }
+    panic
+}
 struct __CoroOwner {
     co: *mut __Coro,
 }
@@ -19858,16 +19888,16 @@ impl Drop for __CoroOwner {
         }
         self.co = 0usize as *mut __Coro;
         unsafe {
-            if (*co).done || (*co).run.is_some() {
-                let tc = __exr_coro_tls();
-                if (*tc).stacks.len() < 16 {
-                    (*tc).stacks.push((*co).stack);
-                } else {
-                    __exr_munmap((*co).stack, __EXR_CORO_STACK);
-                }
+            let panic = __exr_coro_cancel((*co).catch);
+            let tc = __exr_coro_tls();
+            if (*tc).stacks.len() < 16 {
+                (*tc).stacks.push((*co).stack);
+            } else {
+                __exr_munmap((*co).stack, __EXR_CORO_STACK);
             }
             __exr_free((*co).uc);
             drop(Box::from_raw(co));
+            if let Some(payload) = panic { __core_resume_unwind(payload); }
         }
     }
 }
@@ -22884,6 +22914,16 @@ fn __exr_current_catch() -> *mut __ExrCatch {
     unsafe { __exr_pthread_getspecific(__EXR_CATCH_KEY) as *mut __ExrCatch }
 }
 
+// Install the new value if the destructor of a field or pointee unwinds.
+fn __exr_cleanup_replace<T>(pair: *mut *mut T) {
+    unsafe { (*pair).write((*pair.add(1)).read()); }
+}
+
+// Cleanup callbacks take one pointer, while slice drop glue takes two words.
+fn __exr_cleanup_slice<T>(tail: *mut *mut [T]) {
+    unsafe { __exr_drop_in_place(*tail); }
+}
+
 fn __exr_cleanup_head() -> *mut __ExrCleanup {
     let frame = __exr_current_catch();
     if frame.is_null() { return 0usize as *mut __ExrCleanup; }
@@ -22981,11 +23021,8 @@ fn __exr_catch_message(f: *const u8, n: usize, line: u64, col: u64, msg: &__Pani
     }
 }
 
-fn __exr_unwind_to(frame: *mut __ExrCatch, payload: Box<dyn Any + Send>) -> ! {
+fn __exr_drain_cleanups(frame: *mut __ExrCatch) {
     unsafe {
-        if (*frame).unwinding { __exr_abort(); }
-        (*frame).unwinding = true;
-        (*frame).payload = Some(payload);
         while !(*frame).cleanups.is_null() {
             let item = (*frame).cleanups;
             (*frame).cleanups = (*item).previous;
@@ -22995,6 +23032,15 @@ fn __exr_unwind_to(frame: *mut __ExrCatch, payload: Box<dyn Any + Send>) -> ! {
                 destroy((*item).data);
             }
         }
+    }
+}
+
+fn __exr_unwind_to(frame: *mut __ExrCatch, payload: Box<dyn Any + Send>) -> ! {
+    unsafe {
+        if (*frame).unwinding { __exr_abort(); }
+        (*frame).unwinding = true;
+        (*frame).payload = Some(payload);
+        __exr_drain_cleanups(frame);
         __exr_jump_catch((*frame).env.as_mut_ptr(), 1);
         __exr_abort();
         loop {}

@@ -1680,6 +1680,15 @@ impl Cx<'_> {
     /// Drops n elements of type e from ptr
     fn drop_elems(&mut self, ptr: Value, n: Value, e: Ty) {
         let (size, _) = self.prog.size_align(e);
+        // A single slice record tracks the unvisited tail, even for large arrays.
+        let guard = if self.needs_drop(e) {
+            self.save_cleanup_head().map(|head| {
+                let tail = self.make_fat_v(ptr, n);
+                let flag = self.new_flag(true);
+                self.register_cleanup(Loc::Ptr(tail), Ty::Slice(intern(e)), flag, 0);
+                (head, tail)
+            })
+        } else { None };
         let i = self.b.declare_var(types::I64);
         let z = self.b.ins().iconst(types::I64, 0);
         self.b.def_var(i, z);
@@ -1694,11 +1703,17 @@ impl Cx<'_> {
         self.b.switch_to_block(body);
         let off = self.b.ins().imul_imm_s(iv, size as i64);
         let a = self.b.ins().iadd(ptr, off);
-        self.drop_in_place(a, e);
         let next = self.b.ins().iadd_imm_s(iv, 1);
+        if let Some((_, tail)) = guard {
+            let start = self.b.ins().iadd_imm_s(a, size as i64);
+            let left = self.b.ins().isub(n, next);
+            self.store_fat_parts(tail, start, left);
+        }
+        self.drop_in_place(a, e);
         self.b.def_var(i, next);
         self.b.ins().jump(head, &[]);
         self.b.switch_to_block(done);
+        if let Some((head, _)) = guard { self.restore_cleanup_head(head); }
     }
 
     /// The alignment of an unsized tail t that is (or ends in) `dyn Tr`, from the vtable vt; None for a slice tail
@@ -3493,7 +3508,6 @@ impl Cx<'_> {
     /// Partial moves create flags after the original local was initialized.
     /// Place their unwind records in the same order as normal scope exit.
     fn register_cleanup_before(&mut self, loc: Loc, ty: Ty, flag: StackSlot, off: i32, before: Option<StackSlot>) {
-        let Some(&id) = self.prog.index.get("__exr_cleanup_push") else { return };
         let Some(&g) = self.prog.index.get(crate::prelude::DROP_GLUE) else { return };
         let data = match loc {
             Loc::Zst(_) => self.b.ins().iconst(PTR, self.prog.size_align(ty).1 as i64),
@@ -3503,12 +3517,31 @@ impl Cx<'_> {
             }
             Loc::Var(_) | Loc::ForTail(_) => return,
         };
+        let (g, ty) = match ty {
+            Ty::Slice(e) => {
+                let Some(&helper) = self.prog.index.get("__exr_cleanup_slice") else { return };
+                (helper, *e)
+            }
+            _ => (g, ty),
+        };
+        self.register_cleanup_callback(data, flag, before, g, ty);
+    }
+
+    fn register_cleanup_callback(&mut self, data: Value, flag: StackSlot, before: Option<StackSlot>, g: u32, ty: Ty) {
+        let Some(&id) = self.prog.index.get("__exr_cleanup_push") else { return };
         let Ok(iid) = self.insts.lock().unwrap().request(self.prog, g, vec![ty]) else { return };
         self.requested.push(iid);
         let sig = self.insts.lock().unwrap().sig(self.prog, iid).clone();
         let dropper = self.fref(iid, &sig);
         let destroy = self.b.ins().func_addr(PTR, dropper);
-        let slot = self.b.create_stack_slot(32, 8);
+        let slot = if before.is_some() {
+            if let Some(&(_, slot)) = self.part_cleanups.iter().find(|&&(f, _)| f == flag) { slot }
+            else {
+                let slot = self.b.create_stack_slot(32, 8);
+                self.part_cleanups.push((flag, slot));
+                slot
+            }
+        } else { self.b.create_stack_slot(32, 8) };
         let node = self.b.ins().stack_addr(PTR, slot, 0);
         let active = self.b.ins().stack_addr(PTR, flag, 0);
         let push = self.fref(id, &self.prog.sigs[id as usize]);
@@ -4094,6 +4127,7 @@ impl Cx<'_> {
             // ranges from right to left, each range in index order.
             parts[..len].sort_by_key(|o| (moved.iter().filter(|(at, _)| *at < o.off).count(), std::cmp::Reverse(o.off)));
         }
+        self.link_part_cleanups(f);
         self.part_vars.clear();
         true
     }
@@ -4536,15 +4570,27 @@ impl Cx<'_> {
             while i < self.owned.len() && self.owned[i].off > off && self.parts.iter().any(|p| p.0 == f0 && p.3 == self.owned[i].flag) {
                 i += 1;
             }
-            let before = self.owned[i - 1].flag;
             self.owned.insert(i, Owned { loc, ty: t, flag: ss, depth, off, extendable: true });
-            if self.cleanup_head.is_some() { self.register_cleanup_before(loc, t, ss, off, Some(before)); }
         }
         self.parts.push((f0, off, t, ss));
         ss
     }
 
     /// パターンが match 対象 e から値でムーブした (flag は e が一時値のときのフラグ)
+    // The same flags can be shared by several match arms. Link them on the
+    // path that actually splits the value, in the final order of scope exit.
+    fn link_part_cleanups(&mut self, root: StackSlot) {
+        if self.cleanup_head.is_none() { return; }
+        let Some(pos) = self.owned.iter().rposition(|o| o.flag == root) else { return };
+        let mut before = root;
+        for i in pos + 1..self.owned.len() {
+            let part = self.owned[i];
+            if !self.parts.iter().any(|p| p.0 == root && p.3 == part.flag) { break; }
+            self.register_cleanup_before(part.loc, part.ty, part.flag, part.off, Some(before));
+            before = part.flag;
+        }
+    }
+
     pub(crate) fn release(&mut self, e: &Expr, flag: Option<StackSlot>) -> R<()> {
         self.deref_move_check(e)?;
         self.release_inner(e, flag)
@@ -4924,7 +4970,7 @@ impl Cx<'_> {
     }
 
     /// 代入で上書きする前に古い値を drop する。ローカル変数ならフラグを見て、代入後に立て直すフラグを返す
-    pub(crate) fn drop_before_assign(&mut self, left: &Expr, p: Place) -> Option<StackSlot> {
+    pub(crate) fn drop_before_assign(&mut self, left: &Expr, p: Place, value: Option<Value>) -> Option<StackSlot> {
         if let Expr::Path(_, pp) = strip_paren(left) {
             if let Some(id) = ident_of(pp) {
                 if let Some((loc, ty)) = self.lookup(id) {
@@ -4984,7 +5030,7 @@ impl Cx<'_> {
                     let done = self.b.create_block();
                     self.b.ins().brif(x, yes, &[], done, &[]);
                     self.b.switch_to_block(yes);
-                    self.drop_in_place(addr, t);
+                    self.drop_for_replace(addr, t, value);
                     self.b.ins().jump(done, &[]);
                     self.b.switch_to_block(done);
                 }
@@ -5002,8 +5048,30 @@ impl Cx<'_> {
             }
             Place::Zst(_) => return None,
         };
-        self.drop_in_place(addr, p.ty());
+        self.drop_for_replace(addr, p.ty(), value);
         None
+    }
+
+    // The enclosing owner remains live while a field or pointee is dropped. On
+    // unwind, write the RHS before the owner can observe the destroyed value.
+    fn drop_for_replace(&mut self, addr: Value, ty: Ty, value: Option<Value>) {
+        let mut guard = None;
+        if self.cleanup_head.is_some() && let Some(v) = value
+            && let Some(&helper) = self.prog.index.get("__exr_cleanup_replace")
+            && let Some(head) = self.save_cleanup_head()
+        {
+            let src = if ty.is_agg() { v } else {
+                let slot = self.slot(ty);
+                self.b.ins().stack_store(v, slot, 0);
+                self.b.ins().stack_addr(PTR, slot, 0)
+            };
+            let pair = self.make_fat_v(addr, src);
+            let flag = self.new_flag(true);
+            self.register_cleanup_callback(pair, flag, None, helper, ty);
+            guard = Some(head);
+        }
+        self.drop_in_place(addr, ty);
+        if let Some(head) = guard { self.restore_cleanup_head(head); }
     }
 
     /// `x.a = v` with x a local split by a partial move (split_moved): x.a's own flag, split out of x's, after its old
@@ -5051,6 +5119,7 @@ impl Cx<'_> {
             return None;
         }
         self.split_part((f, loc, depth), f, 0, t, &[(off, pt)], false);
+        self.link_part_cleanups(f);
         let pf = self.parts.iter().find(|p| p.0 == f && p.1 == off && p.2 == pt)?.3;
         // (the parts of x.a an earlier move split out: those still there are dropped, in order, and their flags
         // cleared, so that the new value has x.a's flag alone)
@@ -5342,6 +5411,27 @@ impl Cx<'_> {
         Some(head)
     }
 
+    // As each field starts dropping, leave only its successors armed for unwinding.
+    fn drop_fields(&mut self, p: Value, fields: &[(Ty, u32)]) {
+        let head = if fields.len() > 1 { self.save_cleanup_head() } else { None };
+        let mut flags = Vec::new();
+        if head.is_some() {
+            for &(ty, off) in fields.iter().skip(1).rev() {
+                let flag = self.new_flag(true);
+                self.register_cleanup(Loc::Ptr(p), ty, flag, off as i32);
+                flags.push(flag);
+            }
+        }
+        for (index, &(ty, off)) in fields.iter().enumerate() {
+            if index > 0 && let Some(flag) = flags.pop() {
+                self.clear_flag(flag);
+            }
+            let addr = self.addr_plus(p, off as i32);
+            self.drop_in_place(addr, ty);
+        }
+        if let Some(head) = head { self.restore_cleanup_head(head); }
+    }
+
     /// `__exr_drop_in_place::<T>(p: *mut T)` の本体
     pub(crate) fn drop_glue_body(&mut self, sig: &FnSig) -> R<()> {
         let entry = self.b.create_block();
@@ -5436,27 +5526,8 @@ impl Cx<'_> {
                 self.b.switch_to_block(out);
             }
             Ty::Array(e, n) => {
-                let (size, _) = self.prog.size_align(*e);
-                // 要素ごとに drop (長さは静的に分かるので展開しないループ)
-                let i = self.b.declare_var(types::I64);
-                let z = self.b.ins().iconst(types::I64, 0);
-                self.b.def_var(i, z);
-                let head = self.b.create_block();
-                let body = self.b.create_block();
-                let done = self.b.create_block();
-                self.b.ins().jump(head, &[]);
-                self.b.switch_to_block(head);
-                let iv = self.b.use_var(i);
-                let more = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, iv, n as i64);
-                self.b.ins().brif(more, body, &[], done, &[]);
-                self.b.switch_to_block(body);
-                let off = self.b.ins().imul_imm_s(iv, size as i64);
-                let a = self.b.ins().iadd(p, off);
-                self.drop_in_place(a, *e);
-                let next = self.b.ins().iadd_imm_s(iv, 1);
-                self.b.def_var(i, next);
-                self.b.ins().jump(head, &[]);
-                self.b.switch_to_block(done);
+                let n = self.b.ins().iconst(types::I64, n as i64);
+                self.drop_elems(p, n, *e);
             }
             // (`drop_in_place::<dyn Tr>(p)` / `::<[T]>(p)`, an Rc's or Arc's value: p is the address of the (data,
             // metadata) pair; the value is dropped where it is, its memory is not freed)
@@ -5518,19 +5589,13 @@ impl Cx<'_> {
                         let c = self.b.ins().icmp_imm_s(IntCC::Equal, tag, d);
                         self.b.ins().brif(c, yes, &[], next, &[]);
                         self.b.switch_to_block(yes);
-                        for (ft, off) in fs {
-                            let a = self.addr_plus(p, off as i32);
-                            self.drop_in_place(a, ft);
-                        }
+                        self.drop_fields(p, &fs);
                         self.b.ins().jump(next, &[]);
                         self.b.switch_to_block(next);
                     }
                 } else {
                     let fs: Vec<(Ty, u32)> = sd.fields.iter().filter(|f| self.needs_drop(f.1)).map(|f| (f.1, f.2)).collect();
-                    for (ft, off) in fs {
-                        let a = self.addr_plus(p, off as i32);
-                        self.drop_in_place(a, ft);
-                    }
+                    self.drop_fields(p, &fs);
                 }
             }
             _ => {}
