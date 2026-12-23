@@ -1167,7 +1167,7 @@ impl Checker {
                     x.props = props;
                     x.methods = methods;
                 }
-                Item::WasmRaw(..) | Item::NativeRaw(_) | Item::ImportType { .. } => {}
+                Item::WasmRaw(..) | Item::NativeRaw(..) | Item::ImportType { .. } => {}
             }
         }
         let mut errs = vec![];

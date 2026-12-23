@@ -210,14 +210,39 @@ fn the_rust_is_checked() {
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
 }
 
+/// The Rust of `native fn`s, and what the `@native` functions become, is checked too
+#[test]
+fn the_native_side_is_checked() {
+    let f = dir("lsp-native").join("a.zsc");
+    let mut c = Client::start();
+    let good = "import { print } from \"std:env\";\nnative { use std::fs; }\nnative fn read(p: &str) -> Result<String, String> {\n    fs::read_to_string(p).map_err(|e| e.to_string())\n}\n@native export fn main() -> () { print(read(\"a\").unwrap_or(\"b\")); }\nexport fn page(x: i32) -> i32 { x }\n";
+    let none = Vec::<String>::new();
+    c.open(&f, good);
+    assert_eq!((c.diagnostics(&f).1, c.diagnostics(&f).1), (none.clone(), none.clone()));
+    let bad = format!("wasm fn w() -> i32 {{ \"w\" }}\n{}export native fn n() -> i32 {{ /* 😀 */ \"x\" }}\n", good.replace("e.to_string()", "e.kind()"));
+    c.change(&f, 2, &bad);
+    assert_eq!(c.diagnostics(&f).1, none);
+    let got = c.diagnostics(&f).1;
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert!(got.iter().zip(["0:21-", "4:", "8:39-"]).all(|(g, at)| g.starts_with(at)), "{got:?}");
+    // (the same Rust: at once, and at its new place)
+    c.change(&f, 3, &format!("\n{bad}"));
+    let moved = c.diagnostics(&f).1;
+    assert!(moved.iter().zip(["1:21-", "5:", "9:39-"]).all(|(g, at)| g.starts_with(at)) && moved.len() == 3, "{moved:?}");
+    c.change(&f, 4, "native fn a() -> i32 { include_str!(\"x\").len() as i32 }\n");
+    let got = c.diagnostics(&f).1;
+    assert!(got.len() == 1 && got[0].contains("not checked: it names other files"), "{got:?}");
+    c.end();
+}
+
 /// The Rust of the examples, and that made from their `@wasm fn`s, has no errors
 #[test]
 fn the_rust_of_the_examples() {
     let mut c = Client::start();
-    for dir in ["examples", "tests"] {
+    for dir in ["examples", "tests", "tests/native"] {
         for f in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(dir)).unwrap().map(|f| f.unwrap().path()) {
             let Ok(src) = std::fs::read_to_string(&f) else { continue };
-            if f.extension().is_none_or(|e| e != "zsc") || !(src.contains("@wasm") || src.contains("wasm fn")) {
+            if f.extension().is_none_or(|e| e != "zsc") || !["@wasm", "wasm fn", "@native", "native fn"].iter().any(|w| src.contains(w)) {
                 continue;
             }
             c.open(&f, &src);
