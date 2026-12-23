@@ -399,3 +399,33 @@ fn main() {{
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn used_init_array_entries_run_before_main() {
+    let dir = private_dir("zust_init_array");
+    let source = dir.join("init.rs");
+    let binary = dir.join("init");
+    std::fs::write(&source, r#"
+        #[used]
+        #[unsafe(link_section = ".init_array")]
+        static INIT: extern "C" fn() = hello;
+        extern "C" fn hello() { println!("hello"); }
+
+        #[used]
+        #[unsafe(link_section = ".init_array")]
+        static OTHER: extern "C" fn() = again;
+        extern "C" fn again() { println!("again"); }
+
+        #[used] static ORDINARY: extern "C" fn() = unused;
+        extern "C" fn unused() { println!("unused"); }
+        fn main() { println!("main"); }
+    "#).unwrap();
+    let compiled = std::process::Command::new(env!("CARGO_BIN_EXE_zustc"))
+        .arg(&source).arg("-o").arg(&binary).output().unwrap();
+    assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
+    let result = std::process::Command::new(&binary).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(matches!(text.as_str(), "hello\nagain\nmain\n" | "again\nhello\nmain\n"), "{text:?}");
+}

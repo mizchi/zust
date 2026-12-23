@@ -3612,3 +3612,36 @@ fn crate_relative_glob_reexports_preserve_the_original_type() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cast_lints_distinguish_external_templates_from_callers() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cast_macro_spans");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "lib fixtures macros.rs edition=2021\nbin app app.rs fixtures edition=2021\n").unwrap();
+    std::fs::write(dir.join("macros.rs"), r#"
+#[macro_export]
+macro_rules! as_ptr { ($x:ident) => { $x as *const i32 } }
+#[macro_export]
+macro_rules! forward { ($e:expr) => { $e } }
+"#).unwrap();
+    let crates = zustc::session::read_workspace(&ws).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (call, reject) in [
+        ("fixtures::as_ptr!(x)", false),
+        ("fixtures::forward!(x as *const i32)", true),
+        ("x as *const i32", true),
+    ] {
+        let src = format!("#![deny(trivial_casts)]\nfn main() {{ let x = &1i32; let _ = {call}; }}");
+        std::fs::write(dir.join("app.rs"), src).unwrap();
+        for _ in 0..2 {
+            let check = session.check_workspace(&crates, &dir.join("target"), vec![]).unwrap();
+            assert!(check[0].errors.is_empty() && check[1].blocked_by.is_none(), "{check:?}");
+            if reject {
+                assert!(check[1].errors.iter().any(|e| e.contains("trivial cast")), "{call} {check:?}");
+            } else {
+                assert!(check[1].errors.is_empty(), "{call} {check:?}");
+            }
+        }
+    }
+}

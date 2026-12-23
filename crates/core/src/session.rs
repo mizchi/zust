@@ -2497,7 +2497,7 @@ impl Session {
             }
         }
         let segments = if self.checking { &self.file_segs } else { &self.ctx.map.segs };
-        if has_attrs && !segments.is_empty() && src0.contains("crate_name") {
+        if has_attrs && !segments.is_empty() && memchr::memmem::find(src0.as_bytes(), b"crate_name").is_some() {
             let starts = line_starts(src0);
             for &(start, file, original) in segments {
                 if file == 0 || original != 1 { continue; }
@@ -3838,6 +3838,7 @@ impl Session {
         // (`#![crate_type = "lib"]`: a library, no `main` needed)
         let mut deny_unreachable = false;
         let mut deny_unused_vars = false;
+        let mut deny_assignments = false;
         let mut forbid_unused_vars = false;
         let mut deny_dead_code = false;
         // (`deny(warnings)` / `forbid(warnings)` of the crate: a lint an item or field sets to warn is an error)
@@ -3851,6 +3852,7 @@ impl Session {
         let mut forbid_must_use = false;
         let mut deny_bare = false;
         let mut deny_unused_mut = false;
+        let mut deny_tail_expr_drop_order = false;
         let mut deny_trivial_casts = (false, false);
         let mut deny_unused_lifetimes = (false, false);
         let mut deny_mismatched_lts = false;
@@ -3942,6 +3944,7 @@ impl Session {
                 }
             };
             deny_dead_code = grouped("dead_code", "unused");
+            deny_assignments = grouped("unused_assignments", "unused");
             if levels.iter().any(|l| matches!(*l, "unused_must_use" | "unused" | "warnings")) {
                 deny_must_use = grouped("unused_must_use", "unused");
                 forbid_must_use = last_of("forbid", &["unused_must_use"]).is_some();
@@ -4009,6 +4012,7 @@ impl Session {
                 Some("warn") | None => matches!(last_level(&["warnings"]), Some("forbid" | "deny")),
                 _ => false,
             };
+            deny_tail_expr_drop_order = lint("tail_expr_drop_order");
             deny_unused_mut = lint("unused_mut") || (!levels.contains(&"unused_mut") && levels.iter().any(|l| matches!(*l, "unused" | "warnings")) && !c.contains("#![allow(unused"));
             for (k, n) in ["non_snake_case", "non_camel_case_types", "non_upper_case_globals"].iter().enumerate() {
                 deny_style[k] = levels.iter().any(|l| l == n || *l == "nonstandard_style" || *l == "warnings") && !c.contains(&format!("#![allow({n}"));
@@ -4176,14 +4180,14 @@ impl Session {
         // all of the fn)
         // (or an item of the program's whose own attributes deny it: an item starts with its attributes. A `deny` on a
         // statement or an arm alone, with none on an item, is not seen: finding one would read all of the source)
-        let scoped_vars = item_attrs && !deny_unused_vars
+        let scoped_vars = item_attrs && !deny_unused_vars && !deny_unused_mut
             && items[..user_src].iter().any(|it| {
                 src.as_bytes().get(it.start) == Some(&b'#') && src.get(it.start..it.end).is_some_and(|t| t.starts_with("#[")) && {
                     let head = leading_attrs(&src[it.start..it.end]);
-                    (head.contains("deny") || head.contains("forbid")) && lint_attrs(head, "unused_variables").iter().any(|a| a.2 > 0)
+                    (head.contains("deny") || head.contains("forbid")) && ["unused_variables", "unused_mut"].iter().any(|name| lint_attrs(head, name).iter().any(|a| a.2 > 0))
                 }
             });
-        if deny_unused_vars || scoped_vars {
+        if deny_unused_vars || deny_unused_mut || deny_assignments || scoped_vars {
             // (a dependency's items, whose text the crate's carries, are not the crate's: rustc caps a dependency's lints)
             let dep_ranges = &self.ctx.dep_ranges;
             for it in &items[..user_src] {
@@ -4192,12 +4196,12 @@ impl Session {
                     continue;
                 }
                 let attrs = if text.contains("unused") || text.contains("warnings") { lint_attrs(text, "unused_variables") } else { vec![] };
-                if !deny_unused_vars && !attrs.iter().any(|a| a.2 > 0) {
+                let mut_attrs = if text.contains("unused") || text.contains("warnings") { lint_attrs(text, "unused_mut") } else { vec![] };
+                if !deny_unused_vars && !deny_unused_mut && !deny_assignments && !attrs.iter().chain(&mut_attrs).any(|a| a.2 > 0) {
                     continue;
                 }
                 // (the level at a place of the item's text: the crate's, then each attribute that covers it, in order)
-                let denied = |o: usize| {
-                    let (mut on, mut forbid) = (deny_unused_vars, forbid_unused_vars);
+                let denied = |o: usize, attrs: &[(usize, usize, u8, u8)], mut on: bool, mut forbid: bool| {
                     for &(_, _, l, _) in attrs.iter().filter(|a| a.0 <= o && o < a.1) {
                         if l == 2 {
                             on = true;
@@ -4212,7 +4216,17 @@ impl Session {
                 let params: Vec<&Pat> = f.sig.params.iter().map(|(p, _)| p).collect();
                 let starts: Vec<usize> = crate::session::line_starts(text);
                 let sig_at = text.find("fn ").unwrap_or(0);
-                for (pos, n) in crate::ast_closure::unused_bindings(&params, &f.block) {
+                if deny_assignments && text.contains('=') {
+                    let levels = lint_attrs(text, "unused_assignments");
+                    for (pos, name) in crate::ast_closure::overwritten_locals(&f.block) {
+                        let Some(&start) = starts.get((pos.line as usize).wrapping_sub(1)) else { continue };
+                        if denied(start + pos.col as usize, &levels, true, false) {
+                            let line = it.line + pos.line as usize - 1;
+                            return Err(format!("{line}:{}: value assigned to `{name}` is never read (unused_assignments)", pos.col as usize + 1));
+                        }
+                    }
+                }
+                for (pos, n, mutable) in crate::ast_closure::unused_bindings(&params, &f.block) {
                     let at = match pos {
                         Some(p) if p.line > 0 => starts.get(p.line as usize - 1).map_or(sig_at, |&l| l + p.col as usize),
                         _ => sig_at,
@@ -4222,20 +4236,27 @@ impl Session {
                     let tb = text.as_bytes();
                     let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
                     let own = text.get(at..).and_then(|r| r.match_indices(n.as_str()).map(|(i, _)| at + i).find(|&i| (i == 0 || !id(tb[i - 1])) && tb.get(i + n.len()).is_none_or(|&c| !id(c))));
-                    if !denied(own.unwrap_or(at)) {
+                    let binding = own.unwrap_or(at);
+                    let msg = if denied(binding, &attrs, deny_unused_vars, forbid_unused_vars) {
+                        format!("unused variable: `{n}`")
+                    } else if mutable && pos.is_some() && denied(binding, &mut_attrs, deny_unused_mut, false) {
+                        // An entirely unused local or closure binding cannot require mutability.
+                        // Parameters and bindings with uses are checked by borrowck.
+                        format!("variable does not need to be mutable: `{n}` (unused_mut)")
+                    } else {
                         continue;
-                    }
-                    // (reported there when it is on the line of the binding's statement, arm or condition)
-                    if let Some(o) = own.filter(|&o| !text[at.min(o)..o].contains('\n')) {
+                    };
+                    // Parameters can span the signature. Other bindings use their statement, arm or condition line.
+                    if let Some(o) = own.filter(|&o| pos.is_none() || !text[at.min(o)..o].contains('\n')) {
                         let abs = it.start + o;
                         let col = abs - src[..abs].rfind('\n').map_or(0, |p| p + 1) + 1;
-                        return Err(format!("{}:{col}: unused variable: `{n}`", it.line + text[..o].matches('\n').count()));
+                        return Err(format!("{}:{col}: {msg}", it.line + text[..o].matches('\n').count()));
                     }
                     let (line, col) = match pos {
                         Some(p) if p.line > 0 => (it.line + p.line as usize - 1, p.col as usize + 1),
                         _ => (it.line, 1),
                     };
-                    return Err(format!("{line}:{col}: unused variable: `{n}`"));
+                    return Err(format!("{line}:{col}: {msg}"));
                 }
             }
         }
@@ -4593,7 +4614,7 @@ impl Session {
         // inputs that disable the implicit prelude until its visibility is tracked per item.
         let competing_traits = prog.competing_number_from_traits();
         let has_competing_numeric_from = !competing_traits.is_empty();
-        let has_no_implicit_prelude = if has_competing_numeric_from && src0.contains("no_implicit_prelude") {
+        let has_no_implicit_prelude = if has_competing_numeric_from && memchr::memmem::find(src0.as_bytes(), b"no_implicit_prelude").is_some() {
             let tokens;
             let source_tokens = match src0_toks.as_deref() {
                 Some(tokens) => tokens,
@@ -4654,6 +4675,12 @@ impl Session {
         };
         let disambiguate_numeric_from = has_competing_numeric_from && !has_no_implicit_prelude;
         let mut imported_traits: Vec<_> = prog.scalar_extension_traits().collect();
+        if has_mod_word || own_lines != 0 {
+            // Include traits with unit receivers in lexical import resolution.
+            imported_traits.extend(prog.prim_impls.iter()
+                .filter(|(ty, name)| *ty == Ty::Unit && prog.user_traits.contains(name))
+                .map(|(_, name)| name.strip_prefix("__u_").unwrap_or(name)));
+        }
         if disambiguate_numeric_from {
             imported_traits.extend(competing_traits);
         }
@@ -4667,7 +4694,12 @@ impl Session {
                 // A program may import competing extension methods without calling one
                 // on a scalar. Hash the scope input here for caching and resolve it on demand.
                 let mut hash = KeyHasher::new();
-                hash.add(src0);
+                // The dependency suffix is already fingerprinted for scope queries.
+                // Include the complete source, without hashing that suffix again.
+                let part = dep_part_of();
+                let end = part.map_or(src0.len(), |p| p.at);
+                hash.add(&crate::key::text_key(&src0.as_bytes()[..end]));
+                hash.add(&part.map(|p| p.key));
                 hash.add(&self.ctx.lib);
                 hash.add(&crates);
                 hash.add(&imported_traits);
@@ -4892,7 +4924,7 @@ impl Session {
         // (a program that names `created` (`metadata.created()`): its Metadata also reads the birth time, by statx. The
         // const is there only with Metadata, so the source is searched only then)
         if let Some(&ci) = prog.const_index.get("__EXR_BTIME")
-            && src0.contains("created")
+            && memchr::memmem::find(src0.as_bytes(), b"created").is_some()
         {
             prog.consts[ci as usize].expr = "true".to_string();
         }
@@ -4985,6 +5017,7 @@ impl Session {
                 list.split(',').any(|x| matches!(x.trim(), "unused_mut" | "unused" | "warnings"))
             })
         });
+        prog.deny_tail_expr_drop_order = deny_tail_expr_drop_order;
         prog.allow_implicit_autorefs = allow_implicit_autorefs;
         prog.deny_trivial_casts = deny_trivial_casts;
         if deny_trivial_casts != (false, false) && own_lines != 0 {
@@ -5377,7 +5410,8 @@ impl Session {
             }
         }
         // (after the auto traits of the program's traits' supertraits: `T: Tr` of a `trait Tr: Send` is Send)
-        if src[..user_end].contains("Send") && (src[..user_end].contains("async") || src[..user_end].contains("AsyncFn"))
+        if memchr::memmem::find(&sb[..user_end], b"Send").is_some()
+            && (memchr::memmem::find(&sb[..user_end], b"async").is_some() || memchr::memmem::find(&sb[..user_end], b"AsyncFn").is_some())
             && items[..user].iter().zip(&sums).any(|(item, summary)| {
                 !summary.fns.is_empty()
                     && item.idents.iter().any(|&(start, end)| {
@@ -6274,7 +6308,7 @@ impl Session {
         let heads: Vec<&SrcItem> = head_at.iter().map(|&i| &items[i]).collect();
         // (whether each is a dependency's)
         let heads_ext: Vec<bool> = head_at.iter().map(|&i| ext_items.get(i) == Some(&true)).collect();
-        if let Some(e) = supertrait_lifetime_error(&src, &heads, &heads_ext) {
+        if let Some(e) = supertrait_lifetime_error(&prog, &src, &heads, &heads_ext) {
             return Err(e);
         }
         if let Some(e) = where_projection_outlives_error(&src, &heads, &items, user, &ext_items) {
@@ -28916,7 +28950,14 @@ impl Session {
                                         let diagnostic = e[m..].replace(" in constant functions (E0015)", " in constants (E0015)")
                                             .replace("function pointer calls are not allowed in constant functions", "function pointer calls are not allowed in constant initializers");
                                         // (at its place in the initializer, where the check's error has one in it)
-                                        match self.const_places.get(k).copied().flatten().and_then(|p| p.place(&e)) {
+                                        // A cycle reported while probing another initializer starts
+                                        // at the associated constant that was entered twice.
+                                        let cycle = diagnostic.strip_prefix("cycle detected when const-evaluating `")
+                                            .and_then(|s| s.split_once('`')).and_then(|(name, _)| a.prog.const_index.get(name))
+                                            .and_then(|&index| a.items.get(a.prog.consts[index as usize].item as usize))
+                                            .filter(|it| matches!(it.kind, crate::lexer::ItemKind::TraitMember(_)))
+                                            .map(|it| (it.line, 1));
+                                        match cycle.or_else(|| self.const_places.get(k).copied().flatten().and_then(|p| p.place(&e))) {
                                             Some((pl, pc)) => errs.push(format!("{pl}:{pc}: {diagnostic}")),
                                             None => errs.push(format!("{l}:1: {diagnostic}")),
                                         }
@@ -29430,6 +29471,27 @@ fn escaped_const_reference(
     prog: &Program, value: &crate::parse::Expr, pointee: Ty, mutable: bool, mutable_static: bool,
     prefix: &[crate::parse::Stmt],
 ) -> Option<String> {
+    // Reinterpreting an address does not make a read-only allocation
+    // writable. A final &UnsafeCell must refer to mutable storage.
+    if let Ty::Struct(id) = pointee
+        && prog.struct_item.get(prog.base_of(id) as usize).is_some_and(|&item| item >= prog.prelude_from)
+        && crate::prelude::unrenamed(&prog.structs[prog.base_of(id) as usize].name) == "UnsafeCell"
+        && let crate::parse::Expr::Unary(op, ptr, _) = crate::acg::strip_paren(value)
+        && op == "*"
+    {
+        use crate::parse::Expr;
+        let mut src = crate::acg::strip_paren(ptr);
+        while let Expr::Cast(inner, ty) = src {
+            if !matches!(**ty, crate::parse::Ty::Ptr(..)) { return None; }
+            src = crate::acg::strip_paren(inner);
+        }
+        if let Expr::Ref(_, base) | Expr::RawRef(_, base) = src
+            && let ConstReferent::Static(def) = const_referent(prog, base)
+            && def.stat == Some(false) && !crate::program::const_contains_cell(prog, def.ty, 0, false)
+        {
+            return Some(crate::parse::err_at_expr(base, "encountered `UnsafeCell` in read-only memory (E0080)"));
+        }
+    }
     let message = match const_referent(prog, value) {
         ConstReferent::Static(def) if mutable && def.stat == Some(false) => {
             format!("cannot borrow immutable static item `{}` as mutable (E0596)", def.name)
@@ -29663,8 +29725,48 @@ fn static_initializer_error(a: &Analysis, src: &str, c: &crate::program::ConstDe
         Err(Some((expr_pos(expr), target.item == owner.item)))
     }
 
+    fn reads_pointer(expr: &Expr, param: &str) -> bool {
+        let named = |e: &Expr| matches!(crate::acg::strip_paren(e), Expr::Path(None, p)
+            if crate::acg::ident_of(p) == Some(param));
+        match crate::acg::strip_paren(expr) {
+            Expr::Call(f, args) if let Expr::Path(None, p) = crate::acg::strip_paren(f)
+                && matches!(p.segs.as_slice(), [root, module, method]
+                    if matches!(root.name.as_str(), "std" | "core") && module.name == "ptr"
+                        && matches!(method.name.as_str(), "copy" | "copy_nonoverlapping" | "read" | "read_unaligned")) =>
+                args.first().is_some_and(named),
+            Expr::Block(None, _, b) | Expr::Const(b) => {
+                for stmt in &b.stmts {
+                    match stmt {
+                        Stmt::Expr(e, _) if reads_pointer(e, param) => return true,
+                        Stmt::Let(crate::parse::Pat::Ident(_, _, n, None), _, _, _, _) if n != param => {}
+                        Stmt::Expr(Expr::Lit(..), _) => {}
+                        _ => break,
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn walk(prog: &Program, owner: &ConstDef, expr: &Expr) -> Walk {
         match expr {
+            // Copying from a field of the static currently being
+            // evaluated reads uninitialized storage. Follow direct arguments
+            // into const helpers, without treating a mere address as a read.
+            Expr::Call(callee, args) if let Expr::Path(None, function) = crate::acg::strip_paren(callee) => {
+                let name = prog.const_fn_name(function).ok_or(None)?;
+                let (params, body) = prog.const_fns.get(name).ok_or(None)?;
+                for (arg, param) in args.iter().zip(params) {
+                    let Expr::Ref(_, place) = crate::acg::strip_paren(arg) else { continue };
+                    if !matches!(const_referent(prog, place), ConstReferent::Static(def) if def.item == owner.item) { continue; }
+                    let Ok(body) = crate::parse::parse_expr(body) else { continue };
+                    if reads_pointer(&body, param) {
+                        return Err(Some((expr_pos(callee), true)));
+                    }
+                }
+                Err(None)
+            }
             Expr::Assign(place, value, _) => {
                 walk(prog, owner, value)?;
                 write(prog, owner, place, storage(prog, place))
@@ -29770,6 +29872,25 @@ fn const_value_check(prog: &Program, e: &crate::parse::Expr, ty: Ty, mode: Const
             return escaped_const_reference(prog, value, *pointee, *mutable, mutable_static, &[]);
         }
         if matches!(ty, Ty::Ptr(..)) {
+            // A reference to an extern static cannot be promoted as part
+            // of an anonymous array. The method borrows that array only
+            // until the initializer returns.
+            if let Expr::MethodCall(receiver, method, _, args, span) = e
+                && method == "as_ptr" && args.is_empty()
+                && let Expr::Array(values) = crate::acg::strip_paren(receiver)
+                && values.iter().any(|value| {
+                    let mut tail = crate::acg::strip_paren(value);
+                    while let Expr::Block(None, _, b) = tail {
+                        let [crate::parse::Stmt::Expr(x, false)] = b.stmts.as_slice() else { return false };
+                        tail = crate::acg::strip_paren(x);
+                    }
+                    matches!(tail, Expr::Ref(_, place)
+                        if matches!(const_referent(prog, place), ConstReferent::Static(def)
+                            if def.expr.starts_with(crate::parse::EXTERN_STATIC_SYM)))
+                })
+            {
+                return Some(format!("{}:{}: encountered dangling pointer to a temporary array in final value (E0080)", span.at.line, span.at.col + 1));
+            }
             // A pointer extracted from a temporary cell cannot outlive
             // its allocation. A named static cell is valid storage.
             if let Expr::MethodCall(receiver, method, _, args, span) = e
@@ -31510,6 +31631,48 @@ fn where_projection_outlives_error(src: &str, heads: &[&SrcItem], items: &[SrcIt
     None
 }
 
+/// A supertrait impl restricted to a static trait object does not
+/// cover every object lifetime admitted by an impl on `&dyn Trait`.
+fn object_supertrait_lifetime(prog: &Program, src: &str, heads: &[&SrcItem], ext: &[bool]) -> Option<String> {
+    use crate::parse::{Bound, ItemKind, Ty};
+    let mut impls = vec![];
+    for (it, &dep) in heads.iter().zip(ext) {
+        let head = src.get(it.start..it.end)?.split('{').next()?;
+        if !head.contains("dyn") || !head.contains('&') { continue; }
+        let Ok(file) = crate::parse::parse_file(&format!("{head}{{}}")) else { continue };
+        let Some(ItemKind::Impl(g, Some((false, tr)), Ty::Ref(region, mutable, inner), _)) =
+            file.items.into_iter().next().map(|it| it.kind) else { continue };
+        let Ty::Dyn(bounds) = *inner else { continue };
+        let [trait_seg] = tr.segs.as_slice() else { continue };
+        if !trait_seg.args.is_empty() || !g.preds.is_empty() { continue; }
+        let mut object = None;
+        let mut static_obj = false;
+        for b in bounds {
+            match b {
+                Bound::Trait(false, p) if object.is_none() => object = Some(crate::parse::path_text(&p)),
+                Bound::Lifetime(lt) if lt == "'static" => static_obj = true,
+                _ => { object = None; break; }
+            }
+        }
+        if let Some(obj) = object {
+            impls.push((&**it, dep, trait_seg.name.clone(), obj, mutable, region, static_obj));
+        }
+    }
+    for (item, dep, tr, obj, mutable, region, restricted) in &impls {
+        if *dep || *restricted || region.as_deref() == Some("'static") || obj == "Any"
+            || prog.trait_self_outlives.get(obj).is_some_and(|lts| lts.iter().any(|l| l == "'static")) { continue; }
+        for (_, _, parent, other, m, _, is_static) in &impls {
+            if !*is_static || obj != other || mutable != m { continue; }
+            let requires = (tr == "Eq" && parent == "PartialEq" && !prog.user_traits.contains("Eq"))
+                || prog.trait_supers.get(tr).is_some_and(|parents| parents.contains(parent));
+            if requires && !impls.iter().any(|(_, _, name, target, mt, _, st)| name == parent && target == obj && mt == mutable && !*st) {
+                return Some(format!("{}:1: mismatched types: `{parent}` requires a `'static` trait object (E0308)", item.line));
+            }
+        }
+    }
+    None
+}
+
 /// E0803: an impl of a trait whose supertrait takes the trait's lifetimes (`trait T2<'x, 'y>: T1<'x>`), for a type of
 /// which the program's impls of the supertrait give it only with other lifetimes (`impl<'a, 'b> T2<'a, 'b> for S<'a,
 /// 'b>` asks `S<'a, 'b>: T1<'a>`, and `impl<'a, 'b> T1<'b> for S<'a, 'b>` gives T1 for the type's second lifetime): the
@@ -31519,7 +31682,7 @@ fn where_projection_outlives_error(src: &str, heads: &[&SrcItem], items: &[SrcIt
 ///
 /// (the impls of a dependency (heads_ext) are not looked at: they were checked when it was; its traits and impls are
 /// read as the supertraits' and their impls)
-fn supertrait_lifetime_error(src: &str, heads: &[&SrcItem], heads_ext: &[bool]) -> Option<String> {
+fn supertrait_lifetime_error(prog: &Program, src: &str, heads: &[&SrcItem], heads_ext: &[bool]) -> Option<String> {
     // (an impl of the crate's with a lifetime: none, and nothing is read)
     let lifetimes = |it: &SrcItem| {
         let raw = src.get(it.start..it.end).unwrap_or("");
@@ -31527,6 +31690,12 @@ fn supertrait_lifetime_error(src: &str, heads: &[&SrcItem], heads_ext: &[bool]) 
     };
     if !heads.iter().zip(heads_ext).any(|(it, &dep)| !dep && lifetimes(it)) {
         return None;
+    }
+    if heads.iter().any(|it| {
+        let head = src.get(it.start..it.end).unwrap_or("");
+        head.contains("dyn") && head.contains("'static")
+    }) && let Some(error) = object_supertrait_lifetime(prog, src, heads, heads_ext) {
+        return Some(error);
     }
     // (a header's text without whitespace but between two identifier characters, comments blanked)
     fn norm(t: &str) -> String {
@@ -38027,6 +38196,7 @@ fn lint_bits_for_edition(p: &Program, edition: u16, cast_lints: (bool, bool)) ->
         | (p.deny_deprecated_safe as u16) << 11
         | (p.const_trait_impl as u16) << 12
         | (p.deny_future_prelude_collision as u16) << 13
+        | (p.deny_tail_expr_drop_order as u16) << 14
 }
 
 /// The attributes behind a feature gate, and the feature

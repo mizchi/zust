@@ -1146,6 +1146,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn crate_root_standard_aliases_do_not_leak_between_dependencies() {
+        let src = "mod a { mod inside { type E = crate::sys::Error; } use std::io as sys; }\n                   mod b { use std::fs as sys; type F = crate::sys::File; }\n                   fn f() { use std::io as sys; let _ = crate::sys::Result; }";
+        let out = qualify_crate_std_aliases(src, &["a".into(), "b".into()], &mut vec![]).unwrap();
+        assert!(out.contains("type E = std::io::Error;"), "{out}");
+        assert!(out.contains("type F = std::fs::File;"), "{out}");
+        assert!(out.contains("let _ = crate::sys::Result;"), "{out}");
+    }
+
+    #[test]
     fn appended_items_compose_with_pending_token_edits() {
         let base = "fn x() {}\n".repeat(1100);
         let _ = tokenize_shared(base.as_bytes());
@@ -2926,29 +2935,12 @@ fn qualify_crate_std_aliases_with_spans(
     // only where some `crate::m::` names one of them are the tokens read)
     let b = src.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    // (nothing to do without a `crate::`: the `:`s found with memchr (`str::find` of an ASCII char), not a substring
-    // search, as this reads every program's whole text)
-    let mut from = 0;
-    let mut crate_path = false;
-    while let Some(k) = src[from..].find(':') {
-        let i = from + k;
-        from = i + 1;
-        if b.get(i + 1) == Some(&b':') && i >= 5 && &b[i - 5..i] == b"crate" && (i == 5 || !word(b[i - 6])) {
-            crate_path = true;
-            break;
-        }
-    }
-    if !crate_path {
+    if !memchr::memmem::find_iter(b, b"crate::").any(|i| i == 0 || !word(b[i - 1])) {
         return None;
     }
     let mut names: Vec<&str> = vec![];
-    // (the `u`s found with memchr (`str::find` of an ASCII char), not a substring search: this pass reads every
-    // program's whole text)
-    let mut from = 0;
-    while let Some(k) = src[from..].find('u') {
-        let i = from + k;
-        from = i + 1;
-        if !b[i..].starts_with(b"use ") || (i > 0 && word(b[i - 1])) {
+    for i in memchr::memmem::find_iter(b, b"use ") {
+        if i > 0 && word(b[i - 1]) {
             continue;
         }
         let rest = &src[i + 4..];
@@ -2986,32 +2978,10 @@ fn qualify_crate_std_aliases_with_spans(
     let is_id = |k: usize, w: &[u8]| k < toks.len() && toks[k].0 == 0 && tok(k) == w;
     let colons = |k: usize| is_sym(k, b':') && is_sym(k + 1, b':');
     let ident = |k: usize| k < toks.len() && toks[k].0 == 0;
-    // (each crate's root: the text's, or, where crates are wrapped in modules of their names (a build's
-    // dependencies), that module's body. scope[k] is the crate token k is in: usize::MAX for the text's root)
-    let mut scope = vec![usize::MAX; toks.len()];
-    let mut root_depth = vec![0i32; toks.len()];
-    {
-        let (mut depth, mut cur, mut cur_depth) = (0i32, usize::MAX, 0i32);
-        let mut k = 0;
-        while k < toks.len() {
-            if depth == 0 && is_id(k, b"mod") && ident(k + 1) && is_sym(k + 2, b'{') && crates.iter().any(|c| c.as_bytes() == tok(k + 1)) {
-                cur = k;
-                cur_depth = 1;
-            }
-            if is_sym(k, b'{') {
-                depth += 1;
-            } else if is_sym(k, b'}') {
-                depth -= 1;
-                if depth == 0 {
-                    cur = usize::MAX;
-                    cur_depth = 0;
-                }
-            }
-            scope[k] = cur;
-            root_depth[k] = cur_depth;
-            k += 1;
-        }
-    }
+    // Imports can follow their uses. Remember only candidate paths
+    // and their enclosing crate, rather than a scope for every token.
+    let mut paths = Vec::new();
+    let mut root = usize::MAX;
     // (each crate root's `use std::..` imports of a lowercase name, a module: (crate, alias, path))
     let mut alias: Vec<(usize, Vec<u8>, Vec<u8>)> = vec![];
     let mut mods: Vec<&[u8]> = vec![];
@@ -3022,9 +2992,18 @@ fn qualify_crate_std_aliases_with_spans(
             depth += 1;
         } else if is_sym(k, b'}') {
             depth -= 1;
-        } else if is_id(k, b"mod") && ident(k + 1) && !(depth == 0 && is_sym(k + 2, b'{') && crates.iter().any(|c| c.as_bytes() == tok(k + 1))) {
-            mods.push(tok(k + 1));
-        } else if depth == root_depth[k] && is_id(k, b"use") && (is_id(k + 1, b"std") || is_id(k + 1, b"core") || is_id(k + 1, b"alloc")) && colons(k + 2) {
+            if depth == 0 {
+                root = usize::MAX;
+            }
+        } else if is_id(k, b"mod") && ident(k + 1) {
+            if depth == 0 && is_sym(k + 2, b'{') && crates.iter().any(|c| c.as_bytes() == tok(k + 1)) {
+                root = k;
+            } else {
+                mods.push(tok(k + 1));
+            }
+        } else if is_id(k, b"crate") && colons(k + 1) && ident(k + 3) && colons(k + 4) && !(k >= 2 && colons(k - 2)) {
+            paths.push((k, root));
+        } else if depth == i32::from(root != usize::MAX) && is_id(k, b"use") && (is_id(k + 1, b"std") || is_id(k + 1, b"core") || is_id(k + 1, b"alloc")) && colons(k + 2) {
             // (the prefix's segments, then either `name [as a];` or `{ a, b as c, .. };`)
             let mut prefix: Vec<&[u8]> = vec![tok(k + 1)];
             let mut j = k + 4;
@@ -3032,7 +3011,7 @@ fn qualify_crate_std_aliases_with_spans(
                 prefix.push(tok(j));
                 j += 3;
             }
-            let sc = scope[k];
+            let sc = root;
             // (`{self as sio, ..}`: the prefix itself under the alias)
             let mut add = |name: &[u8], a: &[u8], prefix: &[&[u8]]| {
                 if name.first().is_some_and(|c| c.is_ascii_lowercase()) && a != b"self" {
@@ -3086,11 +3065,9 @@ fn qualify_crate_std_aliases_with_spans(
     }
     // (`crate :: a ::`, not after `::` (a longer path's `crate`)): the span from `crate` to a, and its replacement
     let mut reps: Vec<(usize, usize, &[u8])> = vec![];
-    for k in 0..toks.len() {
-        if is_id(k, b"crate") && colons(k + 1) && ident(k + 3) && colons(k + 4) && !(k >= 2 && colons(k - 2)) {
-            if let Some((_, _, p)) = alias.iter().find(|(c, a, _)| *c == scope[k] && a.as_slice() == tok(k + 3)) {
-                reps.push((toks[k].1, toks[k + 3].2, p.as_slice()));
-            }
+    for (k, root) in paths {
+        if let Some((_, _, p)) = alias.iter().find(|(c, a, _)| *c == root && a.as_slice() == tok(k + 3)) {
+            reps.push((toks[k].1, toks[k + 3].2, p.as_slice()));
         }
     }
     if reps.is_empty() {
@@ -7508,6 +7485,12 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool>(
             } else {
                 module = scopes.iter().rev().copied().find(|&scope| scope < root_slot).unwrap_or(usize::MAX);
             }
+        } else if LEXICAL && *scopes.last().unwrap() > root_slot && k + 1 < toks.len() && toks[k + 1].0 == 0
+            && toks[k].0 == 0 && matches!(tok(k), b"struct" | b"enum" | b"union" | b"type")
+        {
+            // A type declared inside a block shadows a glob import in that
+            // block regardless of the order of the two declarations.
+            types.push((tok(k + 1).to_vec(), *scopes.last().unwrap(), false));
         } else if is_id(k, b"use") && (k + 1 == toks.len() || !is_sym(k + 1, b'<')) {
             let (scope, module) = if LEXICAL {
                 (*scopes.last().unwrap(), module)
