@@ -5726,6 +5726,16 @@ impl Program {
         }
         p.reread_assoc_values(&reread, items, sums, mixed_editions, edition);
         p.collect_layout_projections = true;
+        // A concrete associated type can normalize to an unsized tail only
+        // after impls are collected. Tag its owner before laying out references.
+        for (id, (_, name, shape, generics)) in sdefs.iter().enumerate() {
+            if generics.is_empty() && let AdtShape::Struct(fields) = shape
+                && let Some((_, tail @ TySyn::Assoc(..))) = fields.last()
+                && !p.unions.contains(name) && p.resolve(tail).is_ok_and(|t| t.is_unsized())
+            {
+                p.nongeneric_struct_ids[id] = Some(id as u32 | DST_TAG);
+            }
+        }
         for id in 0..sdefs.len() {
             if deferred.iter().any(|d| d.0 == id) {
                 continue;

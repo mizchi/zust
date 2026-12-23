@@ -15855,3 +15855,41 @@ fn main() {}
     let ds = check(&src.replace("Test<X>", "Test<Y>"));
     assert!(ds.is_empty(), "{ds:?}");
 }
+
+#[test]
+fn infer_vec_temporaries_before_slice_borrows_and_unsize_projected_tails() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+struct View<'a>(&'a [Box<u32>]);
+trait Storage { type Tail: ?Sized; }
+struct Bytes;
+impl Storage for Bytes { type Tail = [u8]; }
+struct Packet { data: <Bytes as Storage>::Tail }
+unsafe fn packet(bytes: &[u8]) -> &Packet { unsafe { std::mem::transmute(bytes) } }
+fn main() {
+    let view = View(&Vec::new());
+    let other = View(&Vec::with_capacity(2));
+}
+"#;
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&src.replace("type Tail = [u8]", "type Tail = [u8; 4]"));
+    assert!(ds.iter().any(|d| d.msg.contains("E0512")), "{ds:?}");
+    let ds = check(&src.replace("Vec::new()", "Vec::<u8>::new()"));
+    assert!(!ds.is_empty(), "a different element type cannot coerce");
+    let src = r#"
+use std::marker::PhantomData;
+trait Storage { type Tail<'a>: ?Sized where Self: 'a; }
+struct Buf<'a, T: Storage + 'a>(T::Tail<'a>);
+struct Holder<T: ?Sized>(PhantomData<T>);
+impl<T: ?Sized> Storage for Holder<T> { type Tail<'a> = T where Self: 'a; }
+fn main() {
+    let x = Buf::<'_, Holder<()>>(());
+    let y: &Buf<'_, Holder<dyn std::fmt::Debug>> = &x;
+}
+"#;
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&src.replace("dyn std::fmt::Debug", "[u32]"));
+    assert!(!ds.is_empty(), "a unit cannot unsize to a slice");
+}

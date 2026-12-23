@@ -4715,6 +4715,15 @@ impl Cx<'_> {
         }
         // A reference to a temporary: put it in a temporary area and take its address
         let inner_exp = match expected {
+            // Infer the element type before deref-coercing a borrowed Vec temporary to a slice.
+            Some(Ty::Ref(_, Ty::Slice(element))) if matches!(strip_paren(rexpr), Expr::Call(f, _)
+                if matches!(strip_paren(f), Expr::Path(None, p) if matches!(p.segs.as_slice(),
+                    [.., owner, method] if owner.name == "Vec" && owner.args.is_empty() && matches!(method.name.as_str(), "new" | "with_capacity"))))
+                && let Some(&base) = self.prog.struct_index.get("Vec")
+                && self.prog.is_prelude_struct(base) =>
+            {
+                Some(Ty::Struct(self.prog.instantiate(base, vec![**element])?))
+            }
             // (`f(&3)` with `f(x: *const isize)`: the pointee too, for the coercion to the raw pointer)
             // (not a pointer to a pointer: `&mut &mut x` is not `*mut *mut T`)
             Some(Ty::Ref(_, i)) => Some(*i),

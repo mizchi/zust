@@ -3226,7 +3226,13 @@ impl Cx<'_> {
         // (the arguments that make the tail ut: from the definition's last field (`Foo<T>` in `Outer<T>`))
         let bl = self.prog.structs[base as usize].fields.last()?.1;
         let mut sol = vec![None; d.args.len()];
-        if !self.prog.match_ty(bl, ut, &mut sol) {
+        if let Ty::Assoc(projection) = bl {
+            // A projection cannot be inverted. Use the requested argument and
+            // verify the instantiated tail and unchanged prefix below.
+            let Ty::Param(i) = projection.base else { return None };
+            let Ty::Struct(target) = want? else { return None };
+            *sol.get_mut(i as usize)? = Some(*self.prog.structs[target as usize].args.get(i as usize)?);
+        } else if !self.prog.match_ty(bl, ut, &mut sol) {
             return None;
         }
         let args: Vec<Ty> = d.args.iter().zip(&sol).map(|(&a, s)| s.unwrap_or(a)).collect();
