@@ -381,6 +381,15 @@ pub enum Only {
     Native,
 }
 
+/// A function imported from another zustscript module
+#[derive(Clone, Debug)]
+pub struct ZscFn {
+    /// the module's file (canonical)
+    pub file: std::path::PathBuf,
+    /// it runs in native code only
+    pub native: bool,
+}
+
 impl Item {
     pub fn only(&self) -> Option<Only> {
         if let Item::Fn { only, .. } = self { *only } else { None }
@@ -405,9 +414,9 @@ pub enum Item {
     /// (`only`: written `@js fn` / `@native fn`: it runs only there, see target.rs)
     Fn { name: String, public: bool, wasm: bool, simd: bool, only: Option<Only>, relaxed: bool, is_async: bool, generics: Vec<String>, bounds: Vec<(String, String)>, args: Vec<(String, TyS)>, ret: Option<TyS>, body: Expr, pos: Pos },
     /// `extern "react" fn useState<T>(init: T) -> (T, fn(T) -> ()) = "useState";`
-    /// (`zsc`: an `export fn` of another zustscript module (zscimport.rs): its values are zustscript's, not converted
+    /// (`zsc`: Some: an `export fn` of another zustscript module (zscimport.rs): its values are zustscript's, not converted
     /// as JS's are)
-    Extern { name: String, module: Option<String>, generics: Vec<String>, args: Vec<TyS>, ret: TyS, js: String, pos: Pos, zsc: bool },
+    Extern { name: String, module: Option<String>, generics: Vec<String>, args: Vec<TyS>, ret: TyS, js: String, pos: Pos, zsc: Option<ZscFn> },
     /// `extern type Response;` / `extern "react" type RefObject<T>;` / `extern type El = "HTMLElement" { .. }`: a JS
     /// value zustscript does not look inside, with the properties and methods declared for it. `ts`: its name in
     /// TS (and in JS, for a module's: the name imported)
@@ -418,10 +427,11 @@ pub enum Item {
     WasmFn { name: String, public: bool, args: Vec<(String, WTy)>, ret: WTy, text: String, pos: Pos, at: Pos },
     /// `wasm { .. }`: Rust items for the wasm side only (helpers, structs), and where the text starts
     WasmRaw(String, Pos),
-    /// `native fn f(p: &str) -> Result<String, String> { .. }`: Rust that only native code calls (it may use the OS)
-    NativeFn { name: String, public: bool, args: Vec<(String, NTy)>, ret: NTy, text: String, pos: Pos },
-    /// `native { .. }`: Rust items the `native fn`s use
-    NativeRaw(String),
+    /// `native fn f(p: &str) -> Result<String, String> { .. }`: Rust that only native code calls (it may use the OS).
+    /// The text starts at `at` (None: it is a standard module's, not the file's)
+    NativeFn { name: String, public: bool, args: Vec<(String, NTy)>, ret: NTy, text: String, pos: Pos, at: Option<Pos> },
+    /// `native { .. }`: Rust items the `native fn`s use, and where the text starts
+    NativeRaw(String, Pos),
 }
 
 /// The prelude's types, which a file uses without declaring them: `enum Option<T> { None, Some(T) }` and

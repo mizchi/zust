@@ -2595,7 +2595,7 @@ fn attributed_block_statement(mut body: String) -> String {
 
 /// The names a macro body binds with `let` (not from its variables): hygiene keeps them apart from the caller's names
 /// (`macro_rules! m { ($e:expr) => {{ let x = 9; $e }} }` with `m!(x)` uses the caller's x)
-fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &mut Vec<String>, functions: &mut HashMap<usize, LocalNames>) {
+fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &mut Vec<String>, functions: &mut HashMap<usize, LocalNames>, in_match: bool) {
     let arrow_at = |i| matches!((body.get(i), body.get(i + 1)), (Some(Pt::Tok(TokenTree::Punct(a))), Some(Pt::Tok(TokenTree::Punct(b)))) if a.as_char() == '=' && b.as_char() == '>');
     let mut i = 0;
     while i < body.len() {
@@ -2606,7 +2606,7 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
                     && let Some(start) = span_start(*span)
                 {
                     let mut local = LocalNames::default();
-                    body_lets(inner, &mut local.lets, &mut local.arms, &mut local.kept, functions);
+                    body_lets(inner, &mut local.lets, &mut local.arms, &mut local.kept, functions, false);
                     local.arms.retain(|name| !local.lets.contains(name));
                     functions.insert(start, local);
                     i = end + 1;
@@ -2656,10 +2656,19 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
                 && end.as_char() == '|' && param != "_" => {
                 arms.push(param.to_string());
             }
-            // (a match arm binding just a name, `_x => ..`)
+            // (a match arm binding just a name, `_x => ..` or `y if $e > 100 => ..`: in a match's body, not a macro
+            // call's arguments, enumflags2's `implement! { u8 => }` in the body of the `for_each_uint!` it calls,
+            // which binds no `u8`)
             Pt::Tok(TokenTree::Ident(n))
-                if arrow_at(i + 1)
-                    && !(i > 0 && matches!(&body[i - 1], Pt::Tok(TokenTree::Punct(c)) if c.as_char() == ':' || c.as_char() == '\'')) =>
+                if in_match
+                    && (arrow_at(i + 1) || matches!(body.get(i + 1), Some(Pt::Tok(TokenTree::Ident(k))) if k == "if")
+                        && (i + 2..body.len()).take_while(|&j| !matches!(&body[j], Pt::Tok(TokenTree::Punct(p)) if matches!(p.as_char(), ',' | ';'))).any(arrow_at))
+                    // (the arm's first token, or after `&`, `ref` or `mut`: not a path's last segment, nor a guard's
+                    // `flag` in `y if flag =>`)
+                    && (i == 0
+                        || matches!(&body[i - 1], Pt::Group(Delimiter::Brace, ..) | Pt::Rep(..))
+                        || matches!(&body[i - 1], Pt::Tok(TokenTree::Punct(c)) if matches!(c.as_char(), ',' | '&'))
+                        || matches!(&body[i - 1], Pt::Tok(TokenTree::Ident(k)) if k == "ref" || k == "mut")) =>
             {
                 let n = n.to_string();
                 // (nor a keyword: num-traits' `float_to_int_unchecked!(*self => $i)` in a body passes `self`, which no
@@ -2702,10 +2711,12 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
                         arms.push(n);
                     }
                 } else {
-                    body_lets(inner, out, arms, kept, functions);
+                    body_lets(inner, out, arms, kept, functions, false);
                 }
             }
-            Pt::Group(_, inner, _) | Pt::Rep(inner, _, _, _) => body_lets(inner, out, arms, kept, functions),
+            Pt::Group(delimiter, inner, _) => body_lets(inner, out, arms, kept, functions, *delimiter == Delimiter::Brace && is_match_body(body, i)),
+            // (a repetition of arms, `$($p => $e,)*`, in the match's body)
+            Pt::Rep(inner, _, _, _) => body_lets(inner, out, arms, kept, functions, in_match),
             _ => {}
         }
         i += 1;
@@ -2831,6 +2842,16 @@ fn tuple_pattern_names(inner: &[Pt]) -> Option<Vec<String>> {
         }
     }
     Some(names)
+}
+
+/// body[k], a braced group, is a `match`'s body: `match` before it in its statement, past the scrutinee's tokens and
+/// groups but no block, `,` or `;`
+fn is_match_body(body: &[Pt], k: usize) -> bool {
+    body[..k]
+        .iter()
+        .rev()
+        .take_while(|t| !matches!(t, Pt::Group(Delimiter::Brace, _, _)) && !matches!(t, Pt::Tok(TokenTree::Punct(p)) if matches!(p.as_char(), ',' | ';')))
+        .any(|t| matches!(t, Pt::Tok(TokenTree::Ident(m)) if m == "match"))
 }
 
 /// body[k] is the body of a module `mod m { .. }` (a module file put in a macro's body, serde_core's `crate_root!`):
@@ -3004,7 +3025,7 @@ fn transcribe_h(rule: &Rule, binds: &HashMap<String, Bind>, out: &mut String, ed
     let template = rule.lets.get_or_init(|| {
         let mut template = TemplateLocals::default();
         let LocalNames { lets, arms, kept } = &mut template.root;
-        body_lets(&rule.body, lets, arms, kept, &mut template.functions);
+        body_lets(&rule.body, lets, arms, kept, &mut template.functions, false);
         // Recursive rules can grow a tuple pattern one binding at a
         // time. Keep new bindings distinct from the forwarded pattern,
         // including their occurrences in the other macro arguments.
@@ -4572,8 +4593,13 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         };
         let mut names: Vec<(&[u8], &[u8])> = vec![];
         let mut twice = false;
-        for (k, _) in crate::lexer::match_indices_mm(text, "macro_rules!") {
-            let rest = crate::cfg::trim_trivia(&text[k + "macro_rules!".len()..]);
+        // (`macro_rules ! inner` too, as an expansion writes it)
+        for (k, _) in crate::lexer::match_indices_mm(text, "macro_rules") {
+            let bang = text.len() - crate::cfg::trim_trivia(&text[k + "macro_rules".len()..]).len();
+            if b.get(bang) != Some(&b'!') {
+                continue;
+            }
+            let rest = crate::cfg::trim_trivia(&text[bang + 1..]);
             let a = text.len() - rest.len();
             let mut e = a;
             while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'_') {
@@ -4776,11 +4802,22 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
     // produces the invocation by substituting a callback's name.
     let mut textual = Vec::new();
     dup.retain(|name, ds| {
-        if original.is_some() && builtin(name).is_none() { return false; }
         if builtin(name).is_some() {
             // Dependency macros were imported into the root and can be called before their appended definitions.
             ds.retain(|&d| !in_body[d] && toks[d].1 < dependency_start);
             return !ds.is_empty();
+        }
+        // (in a later round, a name that the expansions define again, each definition for the calls in its textual
+        // scope: wide's `impl_formatting_trait!`, which each `define_simd!` call defines and calls, or one in each of
+        // the modules the calls give. Bound by scope, under names the text does not have yet, as those of the first
+        // round may be)
+        if original.is_some() {
+            ds.retain(|&d| !in_body[d] && toks[d].1 < dependency_start);
+            if ds.len() > 1 {
+                textual.push(*name);
+                return true;
+            }
+            return false;
         }
         if ds.iter().any(|&d| toks[d].1 >= dependency_start) {
             // Retain the dependency's original name for its imports and qualified calls.
@@ -7467,11 +7504,16 @@ impl ExpansionOrigins {
     }
 
     fn rename_forwarded(&mut self, text: &mut String, src: &str, crate_module: Option<&str>) {
-        // The transcriber can supply the definition's name through a metavariable.
-        if memchr::memmem::find(text.as_bytes(), b"macro_rules").is_some() && self.names_builtin(text) {
-            if let Some(joined) = join_macro_rules_bang(text) { *text = joined; }
-            if let Some(renamed) = rename_shadowed_macros(text, self, Some(src), crate_module) { *text = renamed; }
+        if memchr::memmem::find(text.as_bytes(), b"macro_rules").is_none() {
+            return;
         }
+        // The transcriber can supply the definition's name through a metavariable.
+        if self.names_builtin(text) {
+            if let Some(joined) = join_macro_rules_bang(text) { *text = joined; }
+        }
+        // (and a name the expansions define more than once, each in its own textual scope: wide's
+        // `impl_formatting_trait!`, which each `define_simd!` call defines for its type and calls)
+        if let Some(renamed) = rename_shadowed_macros(text, self, Some(src), crate_module) { *text = renamed; }
     }
 
     fn has_macro(&self, text: &str, macros: &MacroRules) -> bool {
@@ -9451,6 +9493,37 @@ macro_rules! install { () => { macro_rules! example { () => {} } } }
     }
 
     #[test]
+    fn definitions_an_expansion_gives_again_keep_their_textual_scopes() {
+        // (wide's `define_simd!`: each call defines `impl_formatting_trait!` for its type and calls it; and one
+        // definition in each of the modules the calls give)
+        let src = r#"
+            macro_rules! define {
+                ($S:ident) => {
+                    pub struct $S(u8);
+                    macro_rules! inner { () => { impl $S { pub fn get(&self) -> u8 { self.0 } } }; }
+                    inner!();
+                };
+            }
+            define!(A);
+            define!(B);
+            define!(C);
+            macro_rules! define_mod {
+                ($m:ident, $v:expr) => { mod $m { macro_rules! val { () => { $v } } pub fn v() -> i32 { val!() } } };
+            }
+            define_mod!(ma, 17);
+            define_mod!(mb, 29);
+        "#;
+        let expanded = expand(src).unwrap().unwrap();
+        let compact = expanded.split_whitespace().collect::<Vec<_>>().join(" ");
+        for name in ["A", "B", "C"] {
+            assert_eq!(compact.matches(&format!("impl {name} {{")).count(), 1, "{expanded}");
+        }
+        for value in [17, 29] {
+            assert!(compact.contains(&format!("-> i32 {{{value} }}")) || compact.contains(&format!("-> i32 {{ {value} }}")), "{expanded}");
+        }
+    }
+
+    #[test]
     fn textual_macro_shadows_a_dependency_macro_used_through_an_alias() {
         let own = r#"
             mod caller {
@@ -9897,6 +9970,28 @@ fn main() {
         let out = expand_cfg(src, Some(&crate::cfg::CfgSet::default())).unwrap().unwrap();
         let norm: String = out.split_whitespace().collect();
         assert!(norm.contains("Err(e__mh)if!e__mh.is_empty()=>Err::<(),_>(e+e__mh.as_str())"), "{norm}");
+    }
+
+    #[test]
+    fn arrows_in_a_macro_calls_arguments_bind_no_names() {
+        // (enumflags2's `for_each_uint!`, whose body calls `implement! { u8 => }`: no match arm there binds `u8`; and an
+        // arm with a guard in a repetition, which binds the body's own `y`)
+        let src = r#"
+            macro_rules! for_each_uint {
+                ( $d:tt $tyvar:ident => $($input:tt)* ) => {
+                    macro_rules! implement { ( $d $tyvar:ty => ) => { $($input)* } }
+                    implement! { u8 => }
+                }
+            }
+            pub trait A { fn a(self) -> Self; }
+            for_each_uint! { $ty => impl A for $ty { fn a(self) -> Self { self } } }
+            macro_rules! r { ($($e:expr),*) => { match 3 { $( y if $e > 100 => y + $e, )* _ => 0 } } }
+            fn f(y: i32) -> i32 { r!(y) }
+        "#;
+        let expanded = expand(src).unwrap().unwrap();
+        let compact = expanded.split_whitespace().collect::<String>();
+        assert!(compact.contains("implAforu8{"), "{expanded}");
+        assert!(compact.contains("y__mhify>100=>y__mh+y,"), "{expanded}");
     }
 
     /// A call among the items of `impl .. for [T; N]` is an item there (the `;` in the head's brackets ends nothing):
