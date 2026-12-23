@@ -1438,6 +1438,8 @@ pub struct Program {
     /// `#![deny(unused_mut)]` (or `unused` / `warnings`), with no `allow` of it anywhere in the source: a `let mut`
     /// that nothing needs mutable is an error (the borrow check finds it)
     pub deny_unused_mut: bool,
+    /// Before Rust 2024, report changes in drop order at block tails.
+    pub deny_tail_expr_drop_order: bool,
     /// the source allows (or warns of) `overflowing_literals`, at the crate or an item: no "literal out of range"
     pub allow_overflowing_literals: bool,
     pub allow_arithmetic_overflow: bool,
@@ -4521,6 +4523,7 @@ impl Program {
             deny_unused_alloc: vec![],
             capture_migration_lints: vec![],
             deny_unused_mut: false,
+            deny_tail_expr_drop_order: false,
             allow_overflowing_literals,
             allow_arithmetic_overflow: false,
             use_prefixes: Vec::new(),

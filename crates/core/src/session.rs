@@ -3842,6 +3842,7 @@ impl Session {
         let mut forbid_must_use = false;
         let mut deny_bare = false;
         let mut deny_unused_mut = false;
+        let mut deny_tail_expr_drop_order = false;
         let mut deny_trivial_casts = (false, false);
         let mut deny_unused_lifetimes = (false, false);
         let mut deny_mismatched_lts = false;
@@ -4001,6 +4002,7 @@ impl Session {
                 Some("warn") | None => matches!(last_level(&["warnings"]), Some("forbid" | "deny")),
                 _ => false,
             };
+            deny_tail_expr_drop_order = lint("tail_expr_drop_order");
             deny_unused_mut = lint("unused_mut") || (!levels.contains(&"unused_mut") && levels.iter().any(|l| matches!(*l, "unused" | "warnings")) && !c.contains("#![allow(unused"));
             for (k, n) in ["non_snake_case", "non_camel_case_types", "non_upper_case_globals"].iter().enumerate() {
                 deny_style[k] = levels.iter().any(|l| l == n || *l == "nonstandard_style" || *l == "warnings") && !c.contains(&format!("#![allow({n}"));
@@ -5000,6 +5002,7 @@ impl Session {
                 list.split(',').any(|x| matches!(x.trim(), "unused_mut" | "unused" | "warnings"))
             })
         });
+        prog.deny_tail_expr_drop_order = deny_tail_expr_drop_order;
         prog.allow_implicit_autorefs = allow_implicit_autorefs;
         prog.deny_trivial_casts = deny_trivial_casts;
         if deny_trivial_casts != (false, false) && own_lines != 0 {
@@ -38027,6 +38030,7 @@ fn lint_bits_for_edition(p: &Program, edition: u16, cast_lints: (bool, bool)) ->
         | (p.deny_deprecated_safe as u16) << 11
         | (p.const_trait_impl as u16) << 12
         | (p.deny_future_prelude_collision as u16) << 13
+        | (p.deny_tail_expr_drop_order as u16) << 14
 }
 
 /// The attributes behind a feature gate, and the feature

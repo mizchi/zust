@@ -15346,3 +15346,21 @@ fn unit_receiver_traits_respect_lexical_imports_and_shadowing() {
         assert!(ds.iter().any(|d| d.msg.contains("no method")), "{body} {ds:?}");
     }
 }
+
+#[test]
+fn block_tail_drop_lint_observes_the_edition_and_borrowed_receivers() {
+    let check = |edition, body: &str| {
+        let src = format!("#![deny(tail_expr_drop_order)]\nstruct Guard; impl Drop for Guard {{ fn drop(&mut self) {{}} }}\nimpl Guard {{ fn len(&self) -> usize {{ 0 }} }}\nfn main() {{ let _ = {{ {body} }}; }}");
+        Session::new(Options { edition, jobs: 1, ..Options::default() }).check(&src)
+    };
+    for body in ["let g = Guard; g.len() + Guard.len()", "let g = Guard; Guard.len() + g.len()"] {
+        let ds = check(2021, body);
+        assert!(ds.iter().any(|d| d.line == 4 && d.msg.contains("relative drop order")), "{ds:?}");
+        let ds = check(2024, body);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    for body in ["let g = Guard; g.len()", "let g = Guard; drop(g); Guard.len()", "let g = Guard; (g.len(), Guard)"] {
+        let ds = check(2021, body);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}

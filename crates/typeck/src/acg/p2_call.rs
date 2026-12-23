@@ -8423,6 +8423,14 @@ impl Cx<'_> {
             (None, Some(bq)) => wanted.filter(|&w| w == bq || w == t || w == base),
             _ => wanted,
         };
+        // A local record without Deref or another Borrow impl has a
+        // unique target even if the next method supplies no expected type.
+        if let Ty::Struct(sid) = t && wanted.is_none() && bound.is_none()
+            && self.prog.borrow_imported && self.prog.struct_item[self.prog.base_of(sid) as usize] < self.prog.prelude_from
+            && !self.prog.has_deref(sid) && !self.prog.user_traits.contains("Borrow")
+        {
+            return self.borrow_as(recv, t, base, t);
+        }
         wanted.into_iter().chain(bound).find_map(|q| self.borrow_as(recv, t, base, q))
             .or_else(|| (!matches!(base, Ty::Struct(_)) && any_bound()).then(|| self.borrow_as(recv, t, base, t)).flatten())
             // (with std's Borrow imported, a receiver whose `Self` (the type under its one reference, or the receiver

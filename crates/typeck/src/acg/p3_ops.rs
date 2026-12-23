@@ -3644,13 +3644,19 @@ impl Cx<'_> {
     }
 
     pub(crate) fn indexable_as(&mut self, e: &Expr, expected_element: Option<Ty>) -> R<(Value, Value, Ty)> {
+        self.try_indexable_as(e, expected_element)?.ok_or_else(|| "cannot index into a value of type `!`".to_owned())
+    }
+
+    /// A diverging base has already transferred control, before evaluation
+    /// of either range bound. In particular an array element can break.
+    fn try_indexable_as(&mut self, e: &Expr, expected_element: Option<Ty>) -> R<Option<(Value, Value, Ty)>> {
         // (a range of a range, `v[a..][..n]` (aho-corasick's `dfa.trans[sid..][..stride]`): the inner range as the
         // slice it borrows, `&v[a..]` / `&mut v[a..]` in a place written through)
         if let Expr::Index(_, ix, _) = strip_paren(e) {
             let range = if matches!(&**ix, Expr::Range(..)) { Some(e.clone()) } else { self.range_value_index(e) };
             if let Some(index) = range {
                 let r = self.keep_expr(Expr::Ref(self.bk.place_mut, Box::new(index)));
-                return self.indexable(r);
+                return self.try_indexable_as(r, None);
             }
         }
         // (a place written or borrowed mutably through an Rc's / Arc's shared value, `&mut a[0]` of an `Rc<[u8]>`:
@@ -3681,7 +3687,7 @@ impl Cx<'_> {
             && self.prog.rc_receiver(self.strip_refs(*inner)).is_some()
         {
             let d = self.keep_expr(Expr::Unary("*".into(), Box::new(paren(e)), crate::parse::Span::default()));
-            return self.indexable_as(d, expected_element);
+            return self.try_indexable_as(d, expected_element);
         }
         let own = std::mem::take(&mut self.index_owns);
         // (`g[i]` (g: MutexGuard<Vec<T>> and so on): `(*g)[i]`)
@@ -3689,7 +3695,7 @@ impl Cx<'_> {
             let d = self.keep_expr(d);
             // (a read through `deref_mut` (a RefMut's) borrows the guard shared, as `*g` does: `let g = ..; g[0]`)
             self.deref_shared(d);
-            return self.indexable(d);
+            return self.try_indexable_as(d, None);
         }
         // (-O: what was read before the loop)
         if !self.hoisted.is_empty() {
@@ -3703,7 +3709,7 @@ impl Cx<'_> {
                     };
                     self.index_check(ok, len, i, sp);
                 }
-                return Ok((b, l, t));
+                return Ok(Some((b, l, t)));
             }
         }
         // (`c[0]` of a struct whose `Deref` is to a slice / str (`type Target = [T]`): `c.deref()[0]`, `deref_mut`
@@ -3719,13 +3725,13 @@ impl Cx<'_> {
                     let ret = self.prog.sigs[did as usize].ret;
                     if matches!(self.strip_refs(ret), Ty::Slice(_)) {
                         let d = self.keep_expr(self.deref_call(e, sid, m));
-                        return self.indexable(d);
+                        return self.try_indexable_as(d, None);
                     }
                     // (a generic `Deref` (`Arc<[T]>`'s `&T`): what it gives for this struct)
                     if self.prog.has_param(ret) {
                         let d = self.keep_expr(self.deref_call(e, sid, m));
                         if self.peek(d).is_some_and(|ty| matches!(self.strip_refs(ty), Ty::Slice(_))) {
-                            return self.indexable(d);
+                            return self.try_indexable_as(d, None);
                         }
                     }
                 }
@@ -3742,6 +3748,7 @@ impl Cx<'_> {
                 && matches!(strip_paren(e), Expr::Array(_) | Expr::Repeat(..) | Expr::Call(..) | Expr::MethodCall(..) | Expr::Macro(..) | Expr::Struct(..) | Expr::Tuple(_));
             let expected = expected_element.and_then(|element| self.indexed_method_result(e, element));
             match self.expr(e, expected)? {
+                (None, Ty::Never) => return Ok(None),
                 (Some(a), t) if t.is_agg() => {
                     if fresh {
                         self.own_temp(a, t);
@@ -3765,25 +3772,25 @@ impl Cx<'_> {
                 Place::Mem(a, o, Ty::Array(t, n)) => {
                     let base = self.addr_plus(a, o);
                     let len = self.b.ins().iconst(types::I64, n as i64);
-                    return Ok((base, len, *t));
+                    return Ok(Some((base, len, *t)));
                 }
                 // (`&[T]` / `Box<[T]>` in memory, or a slice place: the (pointer, length) pair)
                 Place::Mem(a, o, Ty::Ref(_, Ty::Slice(t)) | Ty::Box(Ty::Slice(t))) => {
                     let base = self.load_pointer_word(a, o);
                     let len = self.load_fat_metadata(a, o);
-                    return Ok((base, len, **t));
+                    return Ok(Some((base, len, **t)));
                 }
                 Place::Mem(a, o, Ty::Slice(t)) => {
                     let base = self.load_pointer_word(a, o);
                     let len = self.load_fat_metadata(a, o);
-                    return Ok((base, len, *t));
+                    return Ok(Some((base, len, *t)));
                 }
                 // Vec<T>: the (ptr, len) fields
                 Place::Mem(a, o, Ty::Struct(sid)) if self.vec_fields(sid).is_some() => {
                     let (po, lo, t) = self.vec_fields(sid).unwrap();
                     let base = self.load_pointer_word(a, o + po as i32);
                     let len = self.load_pointer_word(a, o + lo as i32);
-                    return Ok((base, len, t));
+                    return Ok(Some((base, len, t)));
                 }
                 Place::Mem(a, o, Ty::Ref(_, i) | Ty::Box(i)) => {
                     let ptr = self.load_pointer_word(a, o);
@@ -3946,7 +3953,11 @@ impl Cx<'_> {
             let fat = self.make_fat_v(start, n);
             return Ok((Some(fat), sref));
         }
-        let (ptr, len, elem) = self.indexable(base)?;
+        // The slice borrows a fresh array. Its elements remain owned by the enclosing statement.
+        if matches!(strip_paren(base), Expr::Array(_) | Expr::Repeat(..)) {
+            self.index_owns = true;
+        }
+        let Some((ptr, len, elem)) = self.try_indexable_as(base, None)? else { return Ok((None, Ty::Never)) };
         let Some((lo, hi)) = self.slice_index_bounds(rg, len)? else { return Ok((None, Ty::Never)) };
         let c1 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, lo, hi);
         self.panic_unless(c1);
@@ -4072,6 +4083,21 @@ impl Cx<'_> {
                 elem = Some(d);
             }
         }
+        // Until the array is fully initialized, an early exit drops the
+        // initialized prefix as separate temporaries in reverse order.
+        fn may_leave(e: &Expr) -> bool {
+            match e {
+                Expr::Break(..) | Expr::Continue(..) | Expr::Return(..) | Expr::Try(..) | Expr::Macro(..) => true,
+                Expr::Closure(..) => false,
+                _ => {
+                    let mut found = false;
+                    crate::ast_closure::each_child_pub(e, &mut |child| found = found || may_leave(child));
+                    found
+                }
+            }
+        }
+        let mut last_exit = None;
+        let mut prefix = vec![];
         let mut vals = vec![];
         // (an element type the context gives: each element is coerced to it by deref, as at a coercion site
         // (`[&x]` with x: `&[u8]` where `[&[u8]; 1]` is expected))
@@ -4097,7 +4123,20 @@ impl Cx<'_> {
                 None => elem = Some(t),
             }
             soft = false;
+            if k == 0 && elems.len() > 1 && self.needs_drop(t) {
+                last_exit = elems.iter().rposition(may_leave);
+            }
+            if last_exit.is_some_and(|last| k < last) && let Some(value) = v {
+                let index = self.temps.len();
+                if self.own_temp(value, t).is_some() {
+                    prefix.push(index);
+                }
+            }
             vals.push(v);
+        }
+        // On success the array takes ownership. Preserve unrelated temporaries.
+        for index in prefix.into_iter().rev() {
+            self.temps.remove(index);
         }
         // (an empty array nothing around it types: what inference gave it, from a bound that picks one impl (either's
         // `Left(io::Cursor::new([]))` read as a Read: a `[u8; 0]`))
