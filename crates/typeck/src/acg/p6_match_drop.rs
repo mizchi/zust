@@ -336,6 +336,9 @@ impl Cx<'_> {
                 if self.rg_on() {
                     self.rg.alias.insert(m as *const Expr as usize, m2);
                 }
+                if self.bk.stmt_block == m as *const Expr as usize {
+                    self.bk.stmt_block = m2 as *const Expr as usize;
+                }
                 return self.match_with_scrutinee(m2, expected, scrutinee);
             }
         }
@@ -749,7 +752,9 @@ impl Cx<'_> {
                 self.bk_give_hint_to(&hint, !typed);
             }
             let stmt_block = self.bk.stmt_block;
-            if stmt_block == m as *const Expr as usize {
+            // (a `match` in a later arm of a reference type is coerced to it, which uses the value, as in rustc)
+            let coerced = typed && matches!(result_ty, Some(Ty::Ref(..))) && matches!(strip_paren(&arm.body), Expr::Match(..) | Expr::If(..));
+            if stmt_block == m as *const Expr as usize && !coerced {
                 self.bk_discard(&arm.body);
             }
             let body = self.expr(&arm.body, result_ty.or(expected).or(arm_common));
@@ -914,6 +919,9 @@ impl Cx<'_> {
             let m = self.keep_expr(Expr::Match(lexpr.clone(), arms));
             let h = self.bk_take_hint();
             self.bk_give_hint(&h);
+            if self.bk.stmt_block == i as *const Expr as usize {
+                self.bk.stmt_block = m as *const Expr as usize;
+            }
             return self.expr(m, expected);
         }
         // (an unannotated `let`'s initializer: so is each branch's value (Bk::exp_hint), as for if_)

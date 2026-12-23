@@ -25,7 +25,23 @@ fn element<'a>(v: Vec<&'a str>) -> &'a str {
     x
 }
 
+enum Two {
+    A(String),
+    B(String),
+}
+
+fn or_pattern(first: bool, t: Two) {
+    match first {
+        true => match t {
+            Two::A(s) | Two::B(s) => s.as_str(),
+        },
+        false => "",
+    };
+}
+
 fn main() {
+    or_pattern(true, Two::A("a".into()));
+    or_pattern(true, Two::B("b".into()));
     println!("{} {} {}", through(Some(W("w"))), through(None), element(vec!["e"]));
     // a discarded value may borrow what the arm drops
     match Some(String::from("a")) {

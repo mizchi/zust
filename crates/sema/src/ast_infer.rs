@@ -1650,7 +1650,9 @@ impl Inf<'_> {
     fn written_owner_parameters(&self, id: u32, path: &Path) -> Option<Vec<Option<Ty>>> {
         let prog = self.prog;
         let sig = &prog.sigs[id as usize];
-        if sig.has_self || sig.impl_trait.is_some() || sig.trait_of.is_some() {
+        // (an impl's fn of a trait too, `W::<Uint<1>>::from(3)` of `impl<const N: usize> From<u64> for W<Uint<N>>`:
+        // the impl the call picked is matched against the written owner the same way)
+        if sig.has_self || sig.trait_of.is_some() {
             return None;
         }
         if let [.., owner, _] = path.segs.as_slice() && owner.args.is_empty()
@@ -9121,6 +9123,19 @@ impl Inf<'_> {
             let r = self.expr(recv);
             let rv = self.deref_expr(r);
             let root = self.find(rv);
+            // (a struct of several AsRef impls at the instance of a parameter whose bound is `AsRef<X>` (crypto-bigint's
+            // `other.as_ref()` of `Rhs: AsRef<UintRef>` at Rhs = Limb, which is AsRef<[Limb]> too): `&X`, as rustc takes
+            // the method from the bound)
+            if tf.is_empty()
+                && let Some(t @ Ty::Struct(sid)) = self.resolve(rv)
+                && let Some(id) = self.prog.method(sid, "as_ref")
+                && self.prog.overloads.get(self.prog.names[id as usize].split('#').next().unwrap_or("")).is_some_and(|g| g.len() > 1)
+                && let [(_, x)] = self.asref_of.iter().filter(|(p, _)| Self::strip_refs_ty(*p) == t).collect::<Vec<_>>().as_slice()
+                && let Ok(Expr::Cast(_, written)) = crate::parse::parse_expr(&format!("0 as {x}"))
+                && let Some(target) = self.parse_ty(&written).filter(|&target| !self.prog.has_param(target))
+            {
+                return self.known(Ty::Ref(false, intern(target)));
+            }
             if tf.is_empty() && let Some(Shape::Arr(element, 0)) = self.shape[root as usize] {
                 let slice = self.with(Shape::Slc(element));
                 return self.with(Shape::Ref(false, slice));
