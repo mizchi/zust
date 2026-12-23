@@ -1257,6 +1257,46 @@ pub unsafe fn __core_dealloc(ptr: *mut u8, _layout: Layout) {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct System;
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Global;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllocError;
+
+pub unsafe trait Allocator {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError>;
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout);
+}
+
+unsafe impl Allocator for System {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        // A zero-sized allocation still has a non-null aligned address.
+        let data = if layout.size() == 0 {
+            layout.align() as *mut u8
+        } else {
+            unsafe { __core_alloc(layout) }
+        };
+        match NonNull::new(data) {
+            Some(p) => Ok(NonNull::slice_from_raw_parts(p, layout.size())),
+            None => Err(AllocError),
+        }
+    }
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        if layout.size() != 0 {
+            unsafe { __core_dealloc(ptr.as_ptr(), layout) }
+        }
+    }
+}
+
+unsafe impl Allocator for Global {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        System.allocate(layout)
+    }
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        unsafe { System.deallocate(ptr, layout) }
+    }
+}
+
 pub unsafe trait GlobalAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8;
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout);
@@ -3804,6 +3844,51 @@ impl<T> Drop for Vec<T> {
 }
 
 // (`Box::new` / `Box::as_ref` / `Box::as_mut` as values, `.map(Box::new)`: Box's own fns are the compiler's)
+// The allocation and allocator outlive the payload, including a move
+// out of the box. The field's destructor releases the allocation.
+pub struct __AllocOwner<T, A: Allocator> {
+    ptr: *mut T,
+    allocator: A,
+}
+impl<T, A: Allocator> Drop for __AllocOwner<T, A> {
+    fn drop(&mut self) {
+        let layout = Layout::new::<T>();
+        if layout.size() != 0 {
+            unsafe { self.allocator.deallocate(NonNull::new_unchecked(self.ptr as *mut u8), layout) }
+        }
+    }
+}
+pub struct __AllocBox<T, A: Allocator> {
+    owner: __AllocOwner<T, A>,
+    live: bool,
+}
+impl<T, A: Allocator> Drop for __AllocBox<T, A> {
+    fn drop(&mut self) {
+        if self.live {
+            unsafe { __exr_drop_in_place(self.owner.ptr) }
+        }
+    }
+}
+impl<T, A: Allocator> Deref for __AllocBox<T, A> {
+    type Target = T;
+    fn deref(&self) -> &T { unsafe { &*self.owner.ptr } }
+}
+impl<T, A: Allocator> DerefMut for __AllocBox<T, A> {
+    fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.owner.ptr } }
+}
+pub fn __exr_box_new_in<T, A: Allocator>(value: T, allocator: A) -> __AllocBox<T, A> {
+    let layout = Layout::new::<T>();
+    let ptr = if layout.size() == 0 {
+        layout.align() as *mut T
+    } else {
+        match allocator.allocate(layout) {
+            Ok(p) => p.as_ptr() as *mut T,
+            Err(_) => __core_handle_alloc_error(layout),
+        }
+    };
+    unsafe { ptr.write(value) };
+    __AllocBox { owner: __AllocOwner { ptr, allocator }, live: true }
+}
 pub fn __exr_box_new<T>(x: T) -> Box<T> {
     Box::new(x)
 }

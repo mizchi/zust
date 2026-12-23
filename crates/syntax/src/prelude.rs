@@ -1178,7 +1178,7 @@ const SHADOWABLE: &[&str] = &[
     "NonZeroI8", "NonZeroI16", "NonZeroI32", "NonZeroI64", "NonZeroI128", "NonZeroIsize",
     "FromStr", "CString", "CStr", "NulError", "LinkedList", "Ipv4Addr", "Ipv6Addr", "IpAddr", "SocketAddrV4", "SocketAddrV6",
     "SocketAddr", "AddrParseError", "RwLock", "SystemTime", "SystemTimeError", "Bound", "Arguments", "Thread", "ThreadId",
-    "Once", "OnceState", "Layout", "LayoutError", "System", "GlobalAlloc", "Condvar", "WaitTimeoutResult", "RandomState", "ControlFlow", "Repeat",
+    "Once", "OnceState", "Layout", "LayoutError", "System", "GlobalAlloc", "Global", "Allocator", "AllocError", "Condvar", "WaitTimeoutResult", "RandomState", "ControlFlow", "Repeat",
     "File", "OpenOptions", "Metadata", "FileType", "FileTimes", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "OwnedFd", "BorrowedFd", "AsFd", "TcpStream", "TcpListener", "UdpSocket", "Shutdown", "ToSocketAddrs", "Incoming", "UnixStream", "UnixListener", "UnixDatagram", "SocketAddrExt", "CommandExt", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
     "DirBuilder", "DirBuilderExt", "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory", "JoinPathsError", "EscapeAscii",
     "Instant", "Any",
@@ -4066,6 +4066,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // a `write!` into a writer takes its write_fmt and write_all. `use std::io::{self, prelude::*}` too)
     if sc.has_text("prelude") && (sc.has("io::prelude") || (sc.has_text("prelude::*") && sc.has("io::{"))) {
         need.extend(["Read", "Write", "BufRead", "Seek"]);
+    }
+    if sc.has_text("new_in") && sc.has_text("Box") {
+        need.extend(["__exr_box_new_in", "__AllocBox", "Allocator", "Layout", "NonNull", "AllocError",
+            "allocate", "deallocate", "deref", "deref_mut", "__core_handle_alloc_error"]);
+    }
+    // A coercion to dyn Allocator also needs both vtable entries.
+    if sc.has_text("Allocator") && (need.contains("System") || need.contains("Global")) {
+        need.extend(["Allocator", "allocate", "deallocate", "Layout", "NonNull", "AllocError"]);
     }
     if need.contains("write") || need.contains("writeln") || need.contains("write_fmt") {
         if need.contains("Write") {

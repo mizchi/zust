@@ -3943,10 +3943,30 @@ impl Cx<'_> {
         }
     }
 
+    /// Only a direct move out of an owned allocator-backed box leaves
+    /// the allocation (and the allocator) in the original binding.
+    pub(super) fn alloc_box_payload(&self, expr: &Expr) -> Option<(Loc, i32)> {
+        let Expr::Unary(op, receiver, _) = strip_paren(expr) else { return None };
+        if op != "*" { return None; }
+        let Expr::Path(None, path) = strip_paren(receiver) else { return None };
+        let (loc, Ty::Struct(sid)) = self.lookup(ident_of(path)?)? else { return None };
+        let base = self.prog.base_of(sid);
+        if !self.prog.is_prelude_struct(base) || self.prog.structs[base as usize].name != "__AllocBox" { return None; }
+        let (_, offset) = self.prog.field(sid, "live")?;
+        Some((loc, offset as i32))
+    }
+
     /// A value was moved out of e (a local, or a field of one): the local is not dropped, or (a part of it moved out,
     /// split_moved) only its other parts are
     pub(crate) fn mark_moved(&mut self, e: &Expr) {
         let parts = self.rel_parts.take();
+        if let Some((loc, offset)) = self.alloc_box_payload(e)
+            && let Some(base) = self.loc_addr(loc)
+        {
+            let flag = self.addr_plus(base, offset);
+            self.zero(flag, Ty::Bool);
+            return;
+        }
         let e0 = e;
         let mut e = e;
         let mut via_field = false;
@@ -4628,7 +4648,7 @@ impl Cx<'_> {
             // (through references too: `r.value` with r: `&Rc<S>`)
             if let Some(Ty::Struct(sid)) = self.peek(b).map(|t| self.strip_refs(t)) {
                 let through = fname.is_none_or(|f| self.prog.field(sid, f).is_none());
-                if through && self.user_deref_sid(b, sid).is_some() {
+                if through && self.user_deref_sid(b, sid).is_some() && self.alloc_box_payload(e).is_none() {
                     let n = self.prog.structs[self.prog.base_of(sid) as usize].name.clone();
                     let msg = if matches!(n.as_str(), "Rc" | "Arc") {
                         format!("cannot move out of an `{n}` (E0507)")
@@ -4786,7 +4806,7 @@ impl Cx<'_> {
             }
             if let Some(Ty::Struct(sid)) = self.peek(x).map(|t| self.strip_refs(t)) {
                 let through = fname.is_none_or(|f| self.prog.field(sid, f).is_none());
-                if through && self.user_deref_sid(x, sid).is_some() {
+                if through && self.user_deref_sid(x, sid).is_some() && self.alloc_box_payload(e).is_none() {
                     let n = self.prog.structs[self.prog.base_of(sid) as usize].name.clone();
                     let what = if matches!(n.as_str(), "Rc" | "Arc") { format!("an `{n}`") } else { format!("dereference of `{}`", self.prog.tn(Ty::Struct(sid))) };
                     return err(expr_start(e), format!("cannot move out of {what} (E0507)"));

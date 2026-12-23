@@ -46,6 +46,7 @@ run-pass	abi/statics/static-mut-foreign.rs
 run-pass	abi/struct-enums/struct-return.rs
 run-pass	abi/union/union-c-interop.rs
 compile-fail	allocator/allocator-args.rs
+run-pass	allocator/dyn-compatible.rs
 run-pass	allocator/empty-alloc-nonnull-guarantee.rs
 compile-fail	allocator/function-allocator.rs
 compile-fail	allocator/not-an-allocator.rs
@@ -3001,6 +3002,7 @@ build-pass	coroutine/yielding-in-match-guards.rs
 compile-fail	crate-loading/missing-extern-crate-cascade-issue-154096.rs
 run-pass	cross-crate/address-insignificant.rs
 run-pass	cross-crate/cci_borrow.rs
+run-pass	cross-crate/cci_capture_clause.rs
 run-pass	cross-crate/cci_impl_exe.rs
 run-pass	cross-crate/cci_iter_exe.rs
 run-pass	cross-crate/cci_nested_exe.rs
@@ -3284,6 +3286,7 @@ compile-fail	dollar-crate/dollar-crate-is-keyword-2.rs
 compile-fail	dollar-crate/dollar-crate-is-keyword.rs
 run-pass	drop-bounds/drop-bounds-impl-drop.rs
 compile-fail	drop-bounds/drop-bounds.rs
+run-pass	drop/box-conditional-drop-allocator.rs
 run-pass	drop/box-drop-unused-value-statement-regression.rs
 run-pass	drop/conditional-drop-10734.rs
 run-pass	drop/destructor-run-for-expression-4734.rs
@@ -9063,6 +9066,7 @@ compile-fail	regions/regions-lifetime-of-struct-or-enum-variant.rs
 run-pass	regions/regions-lifetime-static-items-enclosing-scopes.rs
 run-pass	regions/regions-link-fn-args.rs
 run-pass	regions/regions-lub-ref-ref-rc.rs
+run-pass	regions/regions-mock-codegen.rs
 compile-fail	regions/regions-name-duplicated.rs
 compile-fail	regions/regions-name-static.rs
 compile-fail	regions/regions-name-undeclared.rs

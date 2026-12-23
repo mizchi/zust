@@ -29977,6 +29977,7 @@ impl Program {
         }
         let wrapper = match method.name.as_str() {
             "new" => "__exr_box_new",
+            "new_in" => "__exr_box_new_in",
             "as_ref" => "__exr_box_as_ref",
             "as_mut" => "__exr_box_as_mut",
             "into_raw" => "__exr_box_into_raw",
@@ -29987,6 +29988,11 @@ impl Program {
 
     pub fn fn_by_p(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {
         let resolved = self.fn_by_p_inner(p, self_sid);
+        if resolved.is_none() && let [owner, method] = p.segs.as_slice()
+            && owner.name == "Box" && method.name == "new_in" && !self.struct_index.contains_key("Box")
+        {
+            return self.index.get("__exr_box_new_in").copied();
+        }
         if resolved.is_none() && self.std_os_string_alias
             && let [prefix @ .., owner, method] = p.segs.as_slice()
             && owner.name == "OsString" && method.name == "from_vec" && !owner.args && !method.args

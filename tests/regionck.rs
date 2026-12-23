@@ -25750,3 +25750,23 @@ fn run() {
         (&source.replace("take(values).max(1)", "take(values)"), None, None),
     ]);
 }
+
+#[test]
+fn allocator_box_payload_moves_only_once() {
+    let source = r#"use std::alloc::Global;
+struct Value;
+impl Drop for Value { fn drop(&mut self) {} }
+fn run() {
+    let b = Box::new_in(Value, Global);
+    drop(*b);
+    drop(*b);
+}
+"#;
+    let moved = Some((7, "use of moved value"));
+    let borrowed = Some((6, "cannot move out"));
+    part118_cases(&[
+        (source, moved, moved),
+        (&source.replace("drop(*b);\n    drop(*b);", "let r = &b; drop(**r);"), borrowed, borrowed),
+        (&source.replace("Value, Global", "1u32, Global"), None, None),
+    ]);
+}

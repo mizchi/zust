@@ -10104,7 +10104,7 @@ impl Inf<'_> {
         // (`x.clone()`: struct で clone を持たない (derive の Copy など) か、整数・浮動小数点・bool・char・生ポインタ)
         // For a numeric literal that has not defaulted, the result of
         // Clone constrains the same inference variable as its receiver.
-        let prim = matches!(self.shape[rroot as usize], Some(Shape::Known(t)) if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Ptr(..)))
+        let prim = matches!(self.shape[rroot as usize], Some(Shape::Known(t)) if t.is_int() || t.is_float() || matches!(t, Ty::Unit | Ty::Bool | Ty::Char | Ty::Ptr(..)))
             || self.shape[rroot as usize].is_none() && (self.int_lit[rroot as usize] || self.float_lit[rroot as usize]);
         // (and a closure's, a fn item's or a fn pointer's, whose Clone gives the same type: not a scalar's method of the
         // name, `let c = h.clone(); c.call(req)` of a closure or an async fn implementing a program's trait)

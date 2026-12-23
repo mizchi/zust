@@ -2537,6 +2537,7 @@ impl Cx<'_> {
                 }
                 // (a `&mut` a `let` with no type written is initialized from (`let y = unsafe { *p };`): moved, not
                 // reborrowed)
+                let allocator_box = self.alloc_box_payload(e).is_some();
                 let mut_moved = self.bk.plain_init == e as *const Expr as usize && self.bk.level >= 2 && matches!(p.ty(), Ty::Ref(true, _));
                 if self.bk_on() && (!self.bk_ty(p.ty()).0 || mut_moved) {
                     // (`*x` with x a raw pointer: what it points to is not owned, E0507; also with x a reference that
@@ -2547,16 +2548,16 @@ impl Cx<'_> {
                     // (`*rc` with rc an Rc / a Deref type of the program's: its deref gives a reference, which cannot
                     // be moved out of (Box is the one type whose `*` moves))
                     if let Some(Ty::Struct(sid)) = self.peek(x).map(|t| self.strip_refs(t)) {
-                        if self.user_deref_sid(x, sid).is_some() && self.bk.level >= 1 {
+                        if self.user_deref_sid(x, sid).is_some() && self.bk.level >= 1 && !allocator_box {
                             let n = self.prog.structs[self.prog.base_of(sid) as usize].name.clone();
                             let what = if matches!(n.as_str(), "Rc" | "Arc") { format!("an `{n}`") } else { format!("dereference of `{}`", self.prog.tn(Ty::Struct(sid))) };
                             return err(expr_start(e), format!("cannot move out of {what} (E0507)"));
                         }
                     }
-                    self.bk_acc(e, borrowck::Acc::Move);
+                    self.bk_acc(if allocator_box { x } else { e }, borrowck::Acc::Move);
                 }
                 // `*b` (b: Box<T>, T needs drop): moves the contents. b is not dropped
-                let boxed = matches!(self.peek(x), Some(Ty::Box(_)));
+                let boxed = matches!(self.peek(x), Some(Ty::Box(_))) || allocator_box;
                 if boxed && self.needs_drop(p.ty()) {
                     self.mark_moved(e);
                 }
