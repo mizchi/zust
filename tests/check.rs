@@ -16292,3 +16292,31 @@ fn main() {{
         }
     }
 }
+
+#[test]
+fn implemented_trait_remains_in_scope_for_a_primitive_field() {
+    let source = r#"
+mod wire {
+    pub trait Encode { fn encode(self) -> u8; }
+    impl Encode for u8 { fn encode(self) -> u8 { self } }
+}
+mod other {
+    pub trait Encode { fn other(self) -> u8; }
+    impl Encode for u8 { fn other(self) -> u8 { self } }
+}
+struct Wrap(u8);
+impl wire::Encode for Wrap {
+    fn encode(self) -> u8 {
+        use wire::*;
+        use other::Encode;
+        self.0.encode()
+    }
+}
+fn main() { assert_eq!(wire::Encode::encode(Wrap(3)), 3); }
+"#;
+    let errors = Session::new(Options::default()).check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let unrelated = source.replace("impl wire::Encode for Wrap", "impl Wrap").replace("wire::Encode::encode(Wrap(3))", "Wrap(3).encode()");
+    let errors = Session::new(Options::default()).check(&unrelated);
+    assert!(errors.iter().any(|e| e.msg.contains("E0599")), "{errors:?}");
+}

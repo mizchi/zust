@@ -3021,7 +3021,14 @@ impl Cx<'_> {
             let position = self.prog.trait_import_position(line, column.saturating_sub(1));
             // A binding extracted from a generic container can still use the
             // parameter's bounds after instantiation with a primitive.
-            if self.prog.scalar_trait_shadowed(receiver, method, position, |name, ty| self.bound_names_trait(name, ty)) {
+            // The trait being implemented is also in scope in its method
+            // bodies, even when an import shadows its unqualified name.
+            if self.prog.scalar_trait_shadowed(receiver, method, position, |name, ty| {
+                self.prog.sigs.get(self.root as usize).is_some_and(|sig| {
+                    sig.impl_trait.as_deref().or(sig.trait_of.as_deref())
+                        .is_some_and(|current| current.split('<').next() == Some(name))
+                }) || self.bound_names_trait(name, ty)
+            }) {
                 return err(msp.at, format!("no method named `{method}` found for type `{}` in the current scope (E0599)", self.prog.tn(receiver)));
             }
             match self.prog.scoped_scalar_method(receiver, method, position) {
