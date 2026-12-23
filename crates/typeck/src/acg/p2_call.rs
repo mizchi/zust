@@ -9620,16 +9620,45 @@ impl Cx<'_> {
         // whose self is the receiver as it is)
         // (and `impl Tr for &mut [T]`'s, of the same name, at a receiver of type &mut [T]: there the slice's `&mut self`
         // method, `w.reverse()`, comes first, at the probe's by-value step, and a `&self` one, `w.len()`, after the trait's)
+        // (a receiver of type `&&[T]`: the program's `impl Tr for &[T]` method whose `&self` is it as it is, which
+        // rustc's probe takes at its by-value step, before the derefs reach the impl for `[T]`)
+        if let Ty::Ref(false, Ty::Ref(false, Ty::Slice(_))) = t
+            && gargs.is_empty()
+            && self.explicit_trait.as_ref().is_none_or(|(m, _)| m != method)
+        {
+            let f = format!("__slice::__ref_{method}");
+            if !self.prog.overloads.contains_key(&f)
+                && let Some(id) = self.prog.index.get(&f).copied()
+                && self.prog.item_of[id as usize].is_some_and(|item| item < self.prog.prelude_from)
+                && self.prog.sigs[id as usize].params.first() == Some(&t)
+            {
+                let args = std::iter::once(recv.clone()).chain(margs.iter().cloned()).collect();
+                let c = Expr::Call(Box::new(with_targs(&f, gargs, msp.at)), args);
+                return self.expr(&c, expected).map(Some);
+            }
+        }
         if let Ty::Ref(mutable, Ty::Slice(_)) = t {
             let f = format!("__slice::__ref_{method}");
             let st = self.strip_refs(t);
             let inherent_first = crate::program::Program::std_inherent(st, method) && mutable == crate::program::Program::mut_self_inherent(st, method);
             // (not one that takes the receiver by reference, `impl Read for &[u8]`'s `read(&mut self)`, when a trait's
             // default method for `&[T]` takes it as it is: object's `ReadRef::read(self)`, an earlier probe step)
+            // (nor one that takes the receiver by reference (`&self`, a `&&[T]`) when the program's impl for `[T]` has a
+            // method of the name whose self is the receiver as it is (`&self` of `[T]`, a `&[T]`): rustc's probe takes
+            // that one at its by-value step, before the autoref reaches the other (combine's `StrLike` for `[u8]` and
+            // `&[u8]`))
+            let slice_own_first = |id: u32| {
+                matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(_, Ty::Ref(..))))
+                    && self.prog.prim_self_method(st, method).is_some_and(|slice_id| {
+                        slice_id != id && self.prog.item_of[slice_id as usize].is_some_and(|item| item < self.prog.prelude_from)
+                            && matches!(self.prog.sigs[slice_id as usize].params.first(), Some(Ty::Ref(m, Ty::Slice(_))) if *m == mutable)
+                            && self.self_fits(slice_id, st)
+                    })
+            };
             let own = self.prog.index.get(&f).copied().filter(|_| !inherent_first).filter(|&id| {
                 !mutable || !self.prog.overloads.contains_key(&f)
                     && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(_, Ty::Ref(true, Ty::Slice(_))) | Ty::Ref(true, Ty::Slice(_))))
-            });
+            }).filter(|&id| !slice_own_first(id));
             let by_value_default = own
                 .filter(|&id| matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(_, Ty::Ref(..)))))
                 .filter(|_| self.explicit_trait.as_ref().is_none_or(|(m, _)| m != method))
@@ -10028,7 +10057,10 @@ impl Cx<'_> {
             {
                 return Ok(None);
             }
-            let recv = if t == Ty::Str && self.is_string_deref(recv) {
+            // (a deref to the unsized place, `*s` of a String, `**v` of a `&Vec<u8>` (combine's `impl StrLike for
+            // Vec<u8>`'s `(**self).from_utf8()`): borrowed as the method's self takes it, not read as a value)
+            let slice_deref = matches!(t, Ty::Slice(_)) && matches!(strip_paren(recv), Expr::Unary(op, _, _) if op == "*");
+            let recv = if t == Ty::Str && self.is_string_deref(recv) || slice_deref {
                 let mutable = matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _)));
                 self.keep_expr(Expr::Ref(mutable, Box::new(recv.clone())))
             } else {
