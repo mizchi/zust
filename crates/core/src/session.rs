@@ -23110,6 +23110,11 @@ impl Session {
         let item_spans = || spans_of(ii);
         let hash_lints = |h: &mut KeyHasher| {
             h.add(&lint);
+            // A caller elsewhere in the crate can introduce the first catch
+            // boundary. Recompile callees to publish their active drop flags.
+            if !check && ii < pf && a.prog.index.contains_key("__exr_cleanup_head") {
+                h.add(&"native unwind cleanups");
+            }
             hash_lexical_imports(ii, h);
             if let Some(key) = a.os_string_ext_scope_key && ii < pf
                 && a.src[a.items[ii].start..a.items[ii].end].contains("into_vec")

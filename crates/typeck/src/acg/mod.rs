@@ -1026,6 +1026,7 @@ impl<'p> Cx<'p> {
             hoisted: vec![],
             in_fmt_args: 0,
             late_flags: vec![],
+            cleanup_head: None,
             parts: vec![],
             pat_moved: vec![],
             pat_vars: vec![],
@@ -2801,6 +2802,8 @@ pub struct Cx<'p> {
     pub hoisted: Vec<(String, Value, Value, Ty, Option<(Value, Value, Value)>)>,
     pub in_fmt_args: u32,
     pub late_flags: Vec<StackSlot>,
+    /// The caller's cleanup list when a native panic boundary is available.
+    pub cleanup_head: Option<Value>,
     /// The parts of locals partly moved out of (split_moved): (the local's flag, offset, type, the part's flag)
     pub parts: Vec<(StackSlot, i32, Ty, StackSlot)>,
     /// What patterns bound by value that needs dropping: (the base address of the place, its offset, type). A release
@@ -4644,6 +4647,13 @@ impl Cx<'_> {
         let entry = self.b.create_block();
         self.b.switch_to_block(entry);
         let mut params = self.entry_params(sig);
+        if self.user_code && !self.prog.target.is_wasm()
+            && let Some(&id) = self.prog.index.get("__exr_cleanup_head")
+        {
+            let f = self.fref(id, &self.prog.sigs[id as usize]);
+            let call = self.b.ins().call(f, &[]);
+            self.cleanup_head = self.b.inst_results(call).first().copied();
+        }
         if is_sret(sig) {
             self.sret = Some(params.remove(0));
         }
@@ -5443,6 +5453,12 @@ impl Cx<'_> {
                 }
             }
             return;
+        }
+        if let Some(head) = self.cleanup_head
+            && let Some(&id) = self.prog.index.get("__exr_cleanup_restore")
+        {
+            let f = self.fref(id, &self.prog.sigs[id as usize]);
+            self.b.ins().call(f, &[head]);
         }
         if self.const_fn && self.bk_on() {
             self.bk_ev(borrowck::Ev::ConstExit);

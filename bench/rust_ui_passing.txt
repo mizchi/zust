@@ -3301,10 +3301,12 @@ compile-fail	drop/lint-tail-expr-drop-order-borrowck.rs
 check-pass	drop/lint-tail-expr-drop-order-gated.rs
 compile-fail	drop/lint-tail-expr-drop-order.rs
 compile-fail	drop/missing-drop-method.rs
+run-pass	drop/move-closure-drop-on-unwind.rs
 run-pass	drop/multiple-drop-safe-code-25549.rs
 run-pass	drop/nested-return-drop-order.rs
 run-pass	drop/no-drop-flag-size.rs
 run-pass	drop/nondrop-cycle.rs
+run-pass	drop/panic-during-drop-14875.rs
 run-pass	drop/panic-during-slice-init.rs
 run-pass	drop/rc-trait-object-double-drop.rs
 compile-fail	drop/repeat-drop-2.rs
@@ -4092,6 +4094,7 @@ compile-fail	fmt/format-args-capture-issue-93378.rs
 compile-fail	fmt/format-args-capture-issue-94010.rs
 run-pass	fmt/format-args-capture-macro-hygiene-pass.rs
 compile-fail	fmt/format-args-capture-missing-variables.rs
+run-pass	fmt/format-args-capture.rs
 compile-fail	fmt/format-args-non-identifier-diagnostics.rs
 run-pass	fmt/format-enum-with-recursive-variant.rs
 run-pass	fmt/format-macro-no-std.rs
@@ -6235,8 +6238,10 @@ compile-fail	macros/builtin-env-issue-114010.rs
 compile-fail	macros/builtin-prelude-no-accidents.rs
 compile-fail	macros/builtin-std-paths-fail.rs
 check-pass	macros/builtin-std-paths.rs
+run-pass	macros/cfg-expr.rs
 compile-fail	macros/cfg.rs
 compile-fail	macros/cfg_attr-expr.rs
+run-pass	macros/cfg_select-expr.rs
 compile-fail	macros/cfg_select_parse_error.rs
 run-pass	macros/colorful-write-macros.rs
 check-pass	macros/column-macro-collision.rs
@@ -7467,10 +7472,13 @@ run-pass	packed/packed-tuple-struct-layout.rs
 run-pass	packed/packed-tuple-struct-size.rs
 compile-fail	packed/packed-union-borrow-element.rs
 run-pass	packed/packed-with-inference-vars-issue-61402.rs
+run-pass	panic-handler/catch-unwind-during-unwind-68696.rs
 compile-fail	panic-handler/panic-handler-std.rs
 run-pass	panic-handler/weak-lang-item-2.rs
 compile-fail	panic-handler/weak-lang-item.rs
 compile-fail	panic-runtime/needs-gate.rs
+run-pass	panics/catch-unwind-bang.rs
+run-pass	panics/nested_panic_caught.rs
 compile-fail	panics/panic-2021.rs
 run-pass	panics/panic-handler-chain.rs
 check-pass	panics/panic-handler-closures.rs
@@ -8651,6 +8659,7 @@ run-pass	privacy/pub-priv-dep/std-pub.rs
 run-pass	privacy/pub-restricted-path-usage-55376.rs
 run-pass	privacy/pub-use-xcrate.rs
 run-pass	privacy/pub_use_mods_xcrate_exe.rs
+run-pass	privacy/reachable-unnameable-items.rs
 run-pass	privacy/required-pub-in-blocks.rs
 check-pass	privacy/restricted/private-in-public.rs
 compile-fail	privacy/restricted/relative-2018.rs
@@ -10511,6 +10520,7 @@ compile-fail	test-attrs/test-function-elided-no-main.rs
 compile-fail	test-attrs/test-function-signature.rs
 run-pass	test-attrs/test-main-not-dead.rs
 compile-fail	test-attrs/test-on-not-fn.rs
+run-pass	test-attrs/test-panic-while-printing.rs
 run-pass	test-attrs/test-passed.rs
 run-pass	test-attrs/test-runner-hides-main.rs
 run-pass	test-attrs/test-should-fail-good-message.rs
@@ -10688,6 +10698,7 @@ check-pass	traits/callback-trait-implementation-73229.rs
 compile-fail	traits/cast-as-dyn-trait-wo-assoc-type-issue-21950.rs
 compile-fail	traits/closure-capture-not-send.rs
 compile-fail	traits/closure-rc-not-send.rs
+run-pass	traits/coerce-diverging-through-from.rs
 compile-fail	traits/coercion-generic-bad.rs
 compile-fail	traits/coercion-generic-regions.rs
 run-pass	traits/coercion-generic.rs
@@ -11599,6 +11610,7 @@ compile-fail	uninhabited/missing-if-let-or-let-else.rs
 compile-fail	uninhabited/privately-uninhabited-mir-call.rs
 check-pass	uninhabited/uninhabited-enum-cast.rs
 compile-fail	uninhabited/uninhabited-matches-feature-gated.rs
+run-pass	uninhabited/uninhabited-transparent-return-abi.rs
 run-pass	uninhabited/uninhabited-unreachable-warning-149571.rs
 check-pass	uninhabited/unreachable.rs
 compile-fail	uninhabited/void-branch.rs

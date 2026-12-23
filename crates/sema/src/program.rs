@@ -29779,7 +29779,7 @@ impl Program {
                 ("future", "ready") if !self.index.contains_key("future::ready") => Some("__exr_future_ready"),
                 ("future", "pending") if !self.index.contains_key("future::pending") => Some("__exr_future_pending"),
                 ("future", "poll_fn") if !self.index.contains_key("future::poll_fn") => Some("__exr_future_poll_fn"),
-                ("panic", "catch_unwind") if !self.index.contains_key("panic::catch_unwind") => Some("__exr_panic_catch_unwind"),
+                ("panic", "catch_unwind") if !self.index.contains_key("panic::catch_unwind") => Some(if self.target.is_wasm() { "__exr_wasm_catch_unwind" } else { "__exr_panic_catch_unwind" }),
                 ("hint", "assert_unchecked")
                     if n == 3 && matches!(name(0), "std" | "core")
                         || n == 2 && !self.index.contains_key("hint::assert_unchecked")

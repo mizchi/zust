@@ -3332,6 +3332,32 @@ impl Cx<'_> {
         self.b.ins().stack_store(z, flag, 0);
     }
 
+    /// Link the drop glue and its flag into the current catch boundary.
+    /// All records in this function are detached together at return.
+    #[cold]
+    fn register_cleanup(&mut self, loc: Loc, ty: Ty, flag: StackSlot, off: i32) {
+        let Some(&id) = self.prog.index.get("__exr_cleanup_push") else { return };
+        let Some(&g) = self.prog.index.get(crate::prelude::DROP_GLUE) else { return };
+        let data = match loc {
+            Loc::Zst(_) => self.b.ins().iconst(PTR, self.prog.size_align(ty).1 as i64),
+            Loc::Slot(_) | Loc::Ptr(_) => {
+                let addr = self.loc_addr(loc).unwrap();
+                self.addr_plus(addr, off)
+            }
+            Loc::Var(_) | Loc::ForTail(_) => return,
+        };
+        let Ok(iid) = self.insts.lock().unwrap().request(self.prog, g, vec![ty]) else { return };
+        self.requested.push(iid);
+        let sig = self.insts.lock().unwrap().sig(self.prog, iid).clone();
+        let dropper = self.fref(iid, &sig);
+        let destroy = self.b.ins().func_addr(PTR, dropper);
+        let slot = self.b.create_stack_slot(32, 8);
+        let node = self.b.ins().stack_addr(PTR, slot, 0);
+        let active = self.b.ins().stack_addr(PTR, flag, 0);
+        let push = self.fref(id, &self.prog.sigs[id as usize]);
+        self.b.ins().call(push, &[node, active, data, destroy]);
+    }
+
     /// 今のスコープのローカル変数として所有する
     pub(crate) fn own_local(&mut self, loc: Loc, ty: Ty, initialized: bool) {
         if !self.needs_drop(ty) {
@@ -3340,6 +3366,7 @@ impl Cx<'_> {
         let flag = self.new_flag(initialized);
         let depth = self.scopes.len() - 1;
         self.owned.push(Owned { loc, ty, flag, depth, off: 0, extendable: true });
+        if self.cleanup_head.is_some() { self.register_cleanup(loc, ty, flag, 0); }
     }
 
     /// Own the unvisited elements until the current loop's scope exits.
@@ -3375,6 +3402,7 @@ impl Cx<'_> {
         };
         let flag = self.new_flag(true);
         self.temps.push(Owned { loc, ty, flag, depth: self.scopes.len(), off: 0, extendable: true });
+        if self.cleanup_head.is_some() { self.register_cleanup(loc, ty, flag, 0); }
         Some(flag)
     }
 
@@ -3670,6 +3698,7 @@ impl Cx<'_> {
         }
         let flag = self.new_flag(true);
         self.temps.push(Owned { loc: Loc::Ptr(a), ty, flag, depth: self.scopes.len(), off: 0, extendable: true });
+        if self.cleanup_head.is_some() { self.register_cleanup(Loc::Ptr(a), ty, flag, 0); }
     }
 
     /// Move a rendered string into the let's scope. Its address must also be available at joins.
@@ -4339,6 +4368,7 @@ impl Cx<'_> {
             }
             self.owned.insert(i, Owned { loc, ty: t, flag: ss, depth, off, extendable: true });
         }
+        if self.cleanup_head.is_some() { self.register_cleanup(loc, t, ss, off); }
         self.parts.push((f0, off, t, ss));
         ss
     }
