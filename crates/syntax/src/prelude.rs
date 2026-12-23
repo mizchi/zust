@@ -4491,7 +4491,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.extend(["__exr_cmp", "Vec", "insert", "remove", "next"]);
         // (a BTreeSet's borrowed-key helpers, as HashMap's above)
         if need.contains("BTreeSet") && borrow_impl(&mut sc, user_src) {
-            need.extend(["__find_by_borrow", "__get_by_borrow", "__get_mut_by_borrow", "__contains_key_by_borrow", "__contains_by_borrow", "__remove_by_borrow", "is_some"]);
+            need.extend(["__find_by_borrow", "__get_by_borrow", "__get_mut_by_borrow", "__contains_key_by_borrow", "__contains_by_borrow", "__remove_by_borrow", "__take_by_borrow", "is_some"]);
         }
         // (a `Cow<str>` key orders by its text)
         if need.contains("__CowStr") {

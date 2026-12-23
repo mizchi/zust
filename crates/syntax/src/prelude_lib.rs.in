@@ -24895,6 +24895,25 @@ impl<T> BTreeSet<T> {
     pub fn contains(&self, x: &T) -> bool {
         self.bs_find(x).1
     }
+    // (the element of the set equal to x, not x)
+    pub fn get(&self, x: &T) -> Option<&T> {
+        let (i, found) = self.bs_find(x);
+        if found { Some(unsafe { &*self.v.ptr.add(i) }) } else { None }
+    }
+    pub fn take(&mut self, x: &T) -> Option<T> {
+        let (i, found) = self.bs_find(x);
+        if found { Some(self.v.remove(i)) } else { None }
+    }
+    // (x in place of the element equal to it, which is returned)
+    pub fn replace(&mut self, x: T) -> Option<T> {
+        let (i, found) = self.bs_find(&x);
+        if found {
+            Some(unsafe { core::mem::replace(&mut *self.v.ptr.add(i), x) })
+        } else {
+            self.v.insert(i, x);
+            None
+        }
+    }
     pub fn remove(&mut self, x: &T) -> bool {
         let (i, found) = self.bs_find(x);
         if found {
@@ -24915,6 +24934,18 @@ impl<T> BTreeSet<T> {
     }
     pub fn __contains_by_borrow<Q: ?Sized + PartialEq, F: Fn(&T) -> &Q>(&self, q: &Q, f: F) -> bool {
         self.__find_by_borrow(q, f).is_some()
+    }
+    pub fn __get_by_borrow<Q: ?Sized + PartialEq, F: Fn(&T) -> &Q>(&self, q: &Q, f: F) -> Option<&T> {
+        match self.__find_by_borrow(q, f) {
+            Some(i) => Some(unsafe { &*self.v.ptr.add(i) }),
+            None => None,
+        }
+    }
+    pub fn __take_by_borrow<Q: ?Sized + PartialEq, F: Fn(&T) -> &Q>(&mut self, q: &Q, f: F) -> Option<T> {
+        match self.__find_by_borrow(q, f) {
+            Some(i) => Some(self.v.remove(i)),
+            None => None,
+        }
     }
     pub fn __remove_by_borrow<Q: ?Sized + PartialEq, F: Fn(&T) -> &Q>(&mut self, q: &Q, f: F) -> bool {
         match self.__find_by_borrow(q, f) {
