@@ -1,9 +1,10 @@
-//! `import type { User, Post } from "./model.ts";`: record types read from a TS file.
+//! `import type { User, Post } from "./model.ts";`: record types read from a TS file; and `import { label } from
+//! "./unit.ts";`: its functions, as `extern fn`s of the types it declares them with (tsfn.rs).
 //!
 //! zsc reads the subset of TS a zustscript record can be: an `interface` (or a `type X = { .. }`) without type
 //! parameters, `extends` or optional fields, whose fields are `string`, `number` (`f64`), `boolean`, `bigint`
 //! (`i64`), arrays of those (`T[]`, `readonly T[]`, `Array<T>`, `ReadonlyArray<T>`), and other such types of the
-//! same file. A type the import needs is read with it (and can be named in the zsc file too). Everything else in
+//! same file, or of one it imports them from. A type the import needs is read with it (and can be named in the zsc file too). Everything else in
 //! the file is skipped; a type the import needs that is not in the subset is an error at its place in the TS file.
 //!
 //! The JS output needs nothing (a record is a plain object); the `.d.ts` imports the TS type instead of declaring
@@ -13,6 +14,10 @@ use crate::analysis::{Expanded, Sources};
 use crate::ast::{Item, Pos, TsEnum, TsFrom, TyS};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+#[path = "tsfn.rs"]
+mod tsfn;
+use tsfn::FnDecl;
 
 /// An error in a TS file (or, with `file: None`, at an import of the zsc file)
 pub struct TsError {
@@ -304,6 +309,9 @@ struct TsFile {
     chars: Vec<char>,
     toks: Vec<Tok>,
     decls: HashMap<String, Decl>,
+    fns: HashMap<String, FnDecl>,
+    /// `import { A } from "./a"`: a name here, the module, its name there
+    imports: HashMap<String, (String, String)>,
 }
 
 impl TsFile {
@@ -364,6 +372,7 @@ impl TsFile {
             }
             k += 1;
         }
+        let mut listed = HashSet::new();
         // (`export { A, B }` / `export type { A }` at the top level: those declarations are exported too)
         let mut depth = 0i32;
         let mut k = 0;
@@ -389,6 +398,7 @@ impl TsFile {
                             if let T::Ident(n) = &toks[j].t {
                                 let renamed = matches!(&toks[j + 1].t, T::Ident(a) if a == "as");
                                 if !renamed && n != "type" {
+                                    listed.insert(n.clone());
                                     if let Some(d) = decls.get_mut(n) {
                                         let d: &mut Decl = d;
                                         d.exported = true;
@@ -409,11 +419,18 @@ impl TsFile {
             k += 1;
         }
         let chars = src.chars().collect();
-        Ok(TsFile { path: path.display().to_string(), src, chars, toks, decls })
+        let fns = tsfn::functions(&toks, &listed);
+        let imports = tsfn::imports(&toks);
+        Ok(TsFile { path: path.display().to_string(), src, chars, toks, decls, fns, imports })
     }
 
     fn err(&self, pos: Pos, msg: impl Into<String>) -> TsError {
         TsError { file: Some((self.path.clone(), self.src.clone())), pos, msg: msg.into() }
+    }
+
+    /// Is the name a type of this file, or one it imports from another
+    fn has_type(&self, n: &str) -> bool {
+        self.decls.contains_key(n) || self.imports.get(n).is_some_and(|(_, there)| there == n)
     }
 
     /// The checks every declaration passes: one declaration, no type parameters, no `extends`
@@ -696,12 +713,12 @@ impl TsFile {
                         k = next + 1;
                         TyS::Name("Array".into(), vec![e], pos)
                     }
-                    _ if self.decls.contains_key(n) && self.toks[k].t != T::P('<') => {
+                    _ if self.has_type(n) && self.toks[k].t != T::P('<') => {
                         uses.push((n.clone(), pos));
                         TyS::Name(n.clone(), vec![], pos)
                     }
                     _ if self.toks[k].t == T::P('<') || matches!(self.toks[k].t, T::P('.')) => return Err(bad(t)),
-                    _ => return Err(self.err(pos, format!("`{n}` (the type of `{rec}.{f}`) is not declared in this file: zsc reads the types of one TS file for now"))),
+                    _ => return Err(self.err(pos, format!("`{n}` (the type of `{rec}.{f}`) is not declared in this file, or imported by this name from another TS file"))),
                 }
             }
             T::P('(') => {
@@ -734,13 +751,79 @@ impl TsFile {
     }
 }
 
-/// Replaces each `import type` with the records it names (and the records they use), read from the TS files.
-/// `base`: the zsc file's directory (an import's path is relative to it). An import with an error brings what it can.
+/// The TS files read, each once
+struct Files<'a> {
+    files: HashMap<PathBuf, TsFile>,
+    sources: &'a Sources,
+}
+
+impl Files<'_> {
+    fn read(&mut self, path: &Path) -> Result<&TsFile, String> {
+        if !self.files.contains_key(path) {
+            self.files.insert(path.to_path_buf(), TsFile::read(path, self.sources)?);
+        }
+        Ok(&self.files[path])
+    }
+
+    /// The file that the TS file `from` means by `spec`
+    fn module(&self, from: &Path, spec: &str) -> Option<PathBuf> {
+        if !spec.starts_with("./") && !spec.starts_with("../") {
+            return None;
+        }
+        let at = from.parent().unwrap_or(Path::new("."));
+        // (as TS resolves it: `./a.js` is the JS of `./a.ts`; an extension may be left out)
+        let stem = spec.strip_suffix(".js").unwrap_or(spec);
+        let ends = [".ts", ".tsx", ".d.ts", "/index.ts", "/index.d.ts"];
+        let named = [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| spec.ends_with(e)).then(|| spec.to_string());
+        named.into_iter().chain(ends.iter().map(|e| format!("{stem}{e}"))).map(|f| at.join(f)).find(|p| self.sources.read(p).is_ok())
+    }
+}
+
+impl Files<'_> {
+    /// Can the type `name` of the module `spec` that `from` imports be read, with all it uses
+    fn readable(&mut self, from: &Path, spec: &str, name: &str) -> bool {
+        let mut todo = vec![(from.to_path_buf(), spec.to_string(), name.to_string())];
+        let mut seen = HashSet::new();
+        while let Some((from, spec, name)) = todo.pop() {
+            let Some(there) = self.module(&from, &spec) else { return false };
+            let Ok(f) = self.read(&there) else { return false };
+            if !f.decls.get(&name).is_some_and(|d| d.exported) {
+                return false;
+            }
+            let mut here = vec![name];
+            while let Some(n) = here.pop() {
+                if !seen.insert((there.clone(), n.clone())) {
+                    continue;
+                }
+                let Ok((_, uses)) = f.decl(&n) else { return false };
+                for (u, _) in uses {
+                    match f.decls.contains_key(&u) {
+                        true => here.push(u),
+                        false => todo.push((there.clone(), f.imports[&u].0.clone(), u)),
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+/// A type to read: the file, the name, where it is asked for, and whether the zsc file names it
+struct Ask {
+    file: PathBuf,
+    name: String,
+    pos: Pos,
+    named: bool,
+}
+
+/// Replaces each import from a TS file with the types it names (and those they use) and the functions, as `extern
+/// fn`s. `base`: the zsc file's directory (an import's path is relative to it). An import with an error brings what it
+/// can.
 pub fn expand(items: Vec<Item>, base: &Path, sources: &Sources) -> Expanded {
     let mut out = vec![];
     let mut errs: Vec<TsError> = vec![];
     let mut failed = vec![];
-    let mut files: HashMap<PathBuf, TsFile> = HashMap::new();
+    let mut files = Files { files: HashMap::new(), sources };
     // (a type read once even when two imports, or two records, need it)
     let mut done: HashSet<(PathBuf, String)> = HashSet::new();
     // (and a TS type already here, brought in with a function of another zustscript module: that file's type, once)
@@ -757,58 +840,84 @@ pub fn expand(items: Vec<Item>, base: &Path, sources: &Sources) -> Expanded {
             continue;
         };
         failed.push((pos, errs.len()));
-        if values {
-            errs.push(TsError { file: None, pos, msg: format!("`{from}`: a TS file gives types only: `import type {{ .. }} from \"{from}\";` (functions from JS come in as `extern fn`)") });
-            continue;
-        }
         let path = base.join(&from);
         if !from.starts_with("./") && !from.starts_with("../") {
             errs.push(TsError { file: None, pos, msg: format!("`{from}`: zsc reads TS files by a relative path for now (`./model.ts`), not packages") });
             continue;
         }
-        if !files.contains_key(&path) {
-            match TsFile::read(&path, sources) {
-                Ok(f) => {
-                    files.insert(path.clone(), f);
-                }
-                Err(m) => {
-                    errs.push(TsError { file: None, pos, msg: m });
-                    continue;
+        let f = match files.read(&path) {
+            Ok(f) => f,
+            Err(msg) => {
+                errs.push(TsError { file: None, pos, msg });
+                continue;
+            }
+        };
+        let mut todo: Vec<Ask> = vec![];
+        for (n, npos) in names {
+            let Some(d) = f.fns.get(&n).filter(|_| !f.decls.contains_key(&n)) else {
+                todo.push(Ask { file: path.clone(), name: n, pos: npos, named: true });
+                continue;
+            };
+            if !values {
+                errs.push(TsError { file: None, pos: npos, msg: format!("`{n}` is a function: `import {{ {n} }} from \"{from}\";` (`import type` brings types only)") });
+            } else if !d.exported {
+                errs.push(TsError { file: None, pos: npos, msg: format!("`{from}` does not export `{n}` (TS could not import it either)") });
+            } else {
+                match f.function(&n) {
+                    Ok(s) => {
+                        todo.extend(s.uses.into_iter().map(|(name, pos)| Ask { file: path.clone(), name, pos, named: false }));
+                        out.push(Item::Extern { name: n.clone(), module: Some(js_name(&from)), generics: s.generics, args: s.args, ret: s.ret, js: n, pos: npos, zsc: false });
+                    }
+                    Err(e) => errs.push(e),
                 }
             }
         }
-        let f = &files[&path];
-        let abs = sources.key(&path);
-        let mut todo: Vec<(String, Pos, bool)> = names.into_iter().map(|(n, p)| (n, p, true)).collect();
         let mut recs = vec![];
-        while let Some((n, p, named)) = todo.pop() {
-            if !f.decls.contains_key(&n) {
-                errs.push(if named {
-                    TsError { file: None, pos: p, msg: format!("`{from}` declares no type `{n}` (an `interface` or a `type`)") }
+        while let Some(Ask { file, name: n, pos: p, named }) = todo.pop() {
+            let f = &files.files[&file];
+            let Some(d) = f.decls.get(&n) else {
+                if named {
+                    errs.push(TsError { file: None, pos: p, msg: format!("`{from}` declares no type or function `{n}` (an `interface`, a `type`, a `function` or a `const` that is one)") });
+                    continue;
+                }
+                // (`has_type` said so: another file's)
+                let (spec, _) = f.imports[&n].clone();
+                let Some(there) = files.module(&file, &spec) else {
+                    errs.push(f.err(p, format!("`{n}` is imported from \"{spec}\": zsc reads types from TS files with a relative path, and this is not one that it finds")));
+                    continue;
+                };
+                let known = match files.read(&there) {
+                    Ok(t) => t.decls.get(&n).is_some_and(|d| d.exported),
+                    Err(_) => false,
+                };
+                if known {
+                    todo.push(Ask { file: there, name: n, pos: p, named: false });
                 } else {
-                    f.err(p, format!("`{n}` is not declared in this file"))
-                });
+                    errs.push(files.files[&file].err(p, format!("\"{spec}\" does not declare and export the type `{n}` itself (zsc does not follow a re-export)")));
+                }
                 continue;
-            }
-            if named && !f.decls[&n].exported {
+            };
+            if named && !d.exported {
                 errs.push(TsError { file: None, pos: p, msg: format!("`{from}` does not export `{n}` (TS could not import it either)") });
                 continue;
             }
+            let abs = sources.key(&file);
             if !done.insert((abs.clone(), n.clone())) {
                 continue;
             }
-            let exported = f.decls[&n].exported;
+            let exported = d.exported;
             // (a type read because another uses it is placed at the import, for errors in the zsc file)
             let at = if named { p } else { pos };
+            let more = |uses: Vec<(String, Pos)>| uses.into_iter().map(|(name, pos)| Ask { file: file.clone(), name, pos, named: false }).collect::<Vec<_>>();
             match f.decl(&n) {
                 Ok((Read::Record(fields, members), uses)) => {
-                    todo.extend(uses.into_iter().map(|(u, up)| (u, up, false)));
-                    recs.push(Item::Record { name: n, params: vec![], fields, pos: at, from: Some(TsFrom { path: abs.clone(), exported, members, text: String::new(), repr: None, zsc: None }) });
+                    todo.extend(more(uses));
+                    recs.push(Item::Record { name: n, params: vec![], fields, pos: at, from: Some(TsFrom { path: abs, exported, members, text: String::new(), repr: None, zsc: None }) });
                 }
                 Ok((Read::Enum(variants, repr, text), uses)) => {
-                    todo.extend(uses.into_iter().map(|(u, up)| (u, up, false)));
+                    todo.extend(more(uses));
                     let variants = variants.into_iter().map(|(v, ts)| (v, ts, None)).collect();
-                    recs.push(Item::Enum { name: n, params: vec![], variants, pos: at, from: Some(TsFrom { path: abs.clone(), exported, members: vec![], text, repr: Some(repr), zsc: None }) });
+                    recs.push(Item::Enum { name: n, params: vec![], variants, pos: at, from: Some(TsFrom { path: abs, exported, members: vec![], text, repr: Some(repr), zsc: None }) });
                 }
                 Err(e) => errs.push(e),
             }
@@ -818,12 +927,18 @@ pub fn expand(items: Vec<Item>, base: &Path, sources: &Sources) -> Expanded {
     Expanded::new(out, errs, failed)
 }
 
-/// The types a TS file declares that can be read, with all the types they use
+/// The types and functions a TS file declares that can be read, with all the types they use
 pub fn declared(path: &Path, sources: &Sources) -> Vec<String> {
     let Ok(f) = TsFile::read(path, sources) else { return vec![] };
     let mut good: HashMap<&String, Vec<String>> = f.decls.keys().filter_map(|n| Some((n, f.decl(n).ok()?.1.into_iter().map(|u| u.0).collect()))).collect();
+    let fns = f.fns.keys().filter(|n| !f.decls.contains_key(*n));
+    good.extend(fns.filter_map(|n| Some((n, f.function(n).ok()?.uses.into_iter().map(|u| u.0).collect::<Vec<_>>()))));
+    // (a type of another file: read with it)
+    let mut files = Files { files: HashMap::new(), sources };
+    let used: HashSet<&String> = good.values().flatten().filter(|u| !f.decls.contains_key(*u)).collect();
+    let foreign: HashSet<String> = used.into_iter().filter(|u| files.readable(path, &f.imports[*u].0, u)).cloned().collect();
     loop {
-        let bad: Vec<&String> = good.iter().filter(|(_, uses)| uses.iter().any(|u| !good.contains_key(u))).map(|(n, _)| *n).collect();
+        let bad: Vec<&String> = good.iter().filter(|(_, uses)| uses.iter().any(|u| !good.contains_key(u) && !foreign.contains(u))).map(|(n, _)| *n).collect();
         if bad.is_empty() {
             return good.into_keys().cloned().collect();
         }
@@ -831,10 +946,10 @@ pub fn declared(path: &Path, sources: &Sources) -> Vec<String> {
     }
 }
 
-/// A TS file's text, and where it declares the type `name`
+/// A TS file's text, and where it declares the type or function `name`
 pub fn declared_at(path: &Path, name: &str, sources: &Sources) -> Option<(String, Pos)> {
     let f = TsFile::read(path, sources).ok()?;
-    let pos = f.decls.get(name)?.pos;
+    let pos = f.decls.get(name).map(|d| d.pos).or(f.fns.get(name).map(|d| d.pos))?;
     Some((f.src, pos))
 }
 
@@ -851,12 +966,12 @@ pub fn specifier(dir: &Path, ts: &Path) -> String {
     let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     let mut parts: Vec<String> = vec!["..".into(); a.len() - common];
     parts.extend(b[common..].iter().map(|c| c.as_os_str().to_string_lossy().to_string()));
-    let mut s = parts.join("/");
-    for (from, to) in [(".d.ts", ".js"), (".d.mts", ".mjs"), (".d.cts", ".cjs"), (".tsx", ".js"), (".mts", ".mjs"), (".cts", ".cjs"), (".ts", ".js")] {
-        if let Some(stem) = s.strip_suffix(from) {
-            s = format!("{stem}{to}");
-            break;
-        }
-    }
+    let s = js_name(&parts.join("/"));
     if s.starts_with("..") { s } else { format!("./{s}") }
+}
+
+/// The JS that is made of a TS file: `./model.ts` → `./model.js`
+fn js_name(ts: &str) -> String {
+    let ends = [(".d.ts", ".js"), (".d.mts", ".mjs"), (".d.cts", ".cjs"), (".tsx", ".js"), (".mts", ".mjs"), (".cts", ".cjs"), (".ts", ".js")];
+    ends.iter().find_map(|(from, to)| ts.strip_suffix(from).map(|stem| format!("{stem}{to}"))).unwrap_or(ts.to_string())
 }
