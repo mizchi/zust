@@ -15445,6 +15445,51 @@ fn overlap_with_bounds_of_generic_traits_as_rustc_does() {
 }
 
 #[test]
+fn overlap_through_aliases_and_trait_objects_as_rustc_does() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (accepted)
+    for source in [
+        // (valuable's `impl Valuable for NonZeroU8`, std's alias of `NonZero<u8>`, is no impl for a slice; nor one for
+        // the program's alias of a struct)
+        "use std::rc::Rc;\nuse std::num::NonZeroU8;\ntrait Valuable {}\nimpl<T: ?Sized + Valuable> Valuable for Rc<T> {}\nimpl<T: Valuable> Valuable for Rc<[T]> {}\nimpl Valuable for NonZeroU8 {}\nfn main() {}\n",
+        "use std::rc::Rc;\ntrait Valuable {}\nstruct S;\ntype A = S;\nimpl<T: ?Sized + Valuable> Valuable for Rc<T> {}\nimpl<T: Valuable> Valuable for Rc<[T]> {}\nimpl Valuable for A {}\nfn main() {}\n",
+        // (metrics' `T: Into<SharedString>`, an alias of the program's with no parameters: the impls of From for the
+        // type it names decide)
+        "use std::sync::Arc;\nmod cow {\n    use std::sync::Arc;\n    pub struct Cow<'a, T: ?Sized + 'a>(&'a T);\n    impl<'a, T> From<&'a T> for Cow<'a, T> { fn from(t: &'a T) -> Self { Cow(t) } }\n    impl<'a, T> From<Arc<T>> for Cow<'a, T> { fn from(_: Arc<T>) -> Self { todo!() } }\n    impl From<String> for Cow<'_, str> { fn from(_: String) -> Self { todo!() } }\n}\npub type SharedString = cow::Cow<'static, str>;\npub struct KeyName(SharedString);\nimpl<T> From<T> for KeyName where T: Into<SharedString> { fn from(n: T) -> Self { KeyName(n.into()) } }\npub trait IntoLabels {}\npub struct Key;\nimpl<T> From<T> for Key where T: Into<KeyName> { fn from(_: T) -> Self { Key } }\nimpl<N, L> From<(N, L)> for Key where N: Into<KeyName>, L: IntoLabels { fn from(_: (N, L)) -> Self { Key } }\nfn main() { let _ = Arc::new(1); }\n",
+        // (a Box of a trait object of the program's trait meets no bound of the program's trait its trait and
+        // supertraits are not, and that no impl is one for: rmcp's `impl<R: ServiceRole> Service<R> for Box<dyn
+        // DynService<R>>` beside `impl<H: ClientHandler> Service<RoleClient> for H`)
+        "pub trait ServiceRole: 'static {}\npub struct RoleClient;\nimpl ServiceRole for RoleClient {}\npub trait Service<R: ServiceRole>: 'static { fn f(&self) {} }\npub trait DynService<R: ServiceRole> { fn g(&self) {} }\npub trait ClientHandler: 'static { fn h(&self) {} }\nimpl<T: ClientHandler + ?Sized> ClientHandler for Box<T> {}\nimpl<R: ServiceRole> Service<R> for Box<dyn DynService<R>> {}\nimpl<H: ClientHandler> Service<RoleClient> for H {}\nfn main() {}\n",
+        "pub trait DynService<R> { fn g(&self) {} }\npub trait Service<R> { fn f(&self) {} }\npub trait ClientHandler { fn h(&self) {} }\npub struct RoleClient;\nimpl<R> Service<R> for Box<dyn DynService<R>> {}\nimpl<H: ClientHandler> Service<RoleClient> for H {}\nfn main() {}\n",
+        "pub trait ClientHandler { fn h(&self) {} }\npub trait Mid {}\npub trait DynService: Mid + Send { fn g(&self) {} }\npub trait Service<R> { fn f(&self) {} }\nimpl<T: ClientHandler + ?Sized> ClientHandler for Box<T> {}\nimpl ClientHandler for dyn Mid {}\nimpl<R> Service<R> for Box<dyn DynService + Send + 'static> {}\nimpl<H: ClientHandler, R> Service<R> for H {}\nfn main() {}\n",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+    // (rejected, E0119)
+    for source in [
+        // (through an alias, of a slice or of a reference, or a std alias whose impls may be one)
+        "use std::rc::Rc;\ntrait Valuable {}\ntype Sl<T> = [T];\nimpl<T: ?Sized + Valuable> Valuable for Rc<T> {}\nimpl<T: Valuable> Valuable for Rc<[T]> {}\nimpl<T> Valuable for Sl<T> {}\nfn main() {}\n",
+        "use std::rc::Rc;\ntrait V {}\nimpl<T: ?Sized + V> V for Rc<T> {}\nimpl<T: V> V for Rc<[T]> {}\ntype A = [u8];\nimpl V for A {}\nimpl V for u8 {}\nfn main() {}\n",
+        "use std::rc::Rc;\ntrait V {}\nimpl<T: ?Sized + V> V for Rc<T> {}\nimpl<T: V> V for Rc<[T]> {}\ntype Sl<T> = [T];\nimpl<T: V> V for Sl<T> {}\nfn main() {}\n",
+        "trait V {}\nstruct W<T>(T);\nimpl<T: V> V for W<T> {}\nimpl V for W<[u8; 2]> {}\nimpl V for core::num::NonZeroU8 {}\nimpl<const N: usize> V for [u8; N] {}\nfn main() {}\n",
+        "trait V {}\nstruct W<T>(T);\nimpl<T: V> V for W<T> {}\nimpl V for W<&str> {}\ntype Txt<'a> = &'a str;\nimpl<'a> V for Txt<'a> {}\nfn main() {}\n",
+        "mod cow {\n    pub struct Cow<'a, T: ?Sized + 'a>(&'a T);\n    impl From<String> for Cow<'_, str> { fn from(_: String) -> Self { todo!() } }\n    impl<A, B> From<(A, B)> for Cow<'_, str> { fn from(_: (A, B)) -> Self { todo!() } }\n}\npub type SharedString = cow::Cow<'static, str>;\npub struct KeyName(SharedString);\nimpl<T> From<T> for KeyName where T: Into<SharedString> { fn from(n: T) -> Self { KeyName(n.into()) } }\npub trait IntoLabels {}\npub struct Key;\nimpl<T> From<T> for Key where T: Into<KeyName> { fn from(_: T) -> Self { Key } }\nimpl<N, L> From<(N, L)> for Key where N: Into<KeyName>, L: IntoLabels { fn from(_: (N, L)) -> Self { Key } }\nfn main() {}\n",
+        "mod cow { pub struct Cow<'a, T: ?Sized + 'a>(&'a T); }\npub type SharedString = std::borrow::Cow<'static, str>;\npub struct KeyName(SharedString);\nimpl<T> From<T> for KeyName where T: Into<SharedString> { fn from(n: T) -> Self { KeyName(n.into()) } }\npub trait IntoLabels {}\npub struct Key;\nimpl<T> From<T> for Key where T: Into<KeyName> { fn from(_: T) -> Self { Key } }\nimpl<N, L> From<(N, L)> for Key where N: Into<KeyName>, L: IntoLabels { fn from(_: (N, L)) -> Self { Key } }\nfn main() {}\n",
+        // (the trait object's supertrait, an impl for the object, or a blanket impl for a `?Sized` parameter its trait
+        // meets)
+        "pub trait ClientHandler { fn h(&self) {} }\npub trait DynService: ClientHandler { fn g(&self) {} }\npub trait Service { fn f(&self) {} }\nimpl<T: ClientHandler + ?Sized> ClientHandler for Box<T> {}\nimpl Service for Box<dyn DynService> {}\nimpl<H: ClientHandler> Service for H {}\nfn main() {}\n",
+        "pub trait ClientHandler { fn h(&self) {} }\npub trait DynService<R> { fn g(&self) {} }\npub trait Service<R> { fn f(&self) {} }\npub struct RoleClient;\nimpl ClientHandler for Box<dyn DynService<RoleClient>> {}\nimpl<R> Service<R> for Box<dyn DynService<R>> {}\nimpl<H: ClientHandler> Service<RoleClient> for H {}\nfn main() {}\n",
+        "pub trait ClientHandler { fn h(&self) {} }\npub trait DynService { fn g(&self) {} }\npub trait Service { fn f(&self) {} }\nimpl<T: ?Sized + DynService> ClientHandler for T {}\nimpl<T: ClientHandler + ?Sized> ClientHandler for Box<T> {}\nimpl Service for Box<dyn DynService> {}\nimpl<H: ClientHandler> Service for H {}\nfn main() {}\n",
+        "pub trait ClientHandler { fn h(&self) {} }\npub trait DynService { fn g(&self) {} }\npub trait Service { fn f(&self) {} }\nimpl ClientHandler for dyn DynService {}\nimpl<T: ClientHandler + ?Sized> ClientHandler for Box<T> {}\nimpl Service for Box<dyn DynService> {}\nimpl<H: ClientHandler> Service for H {}\nfn main() {}\n",
+        "pub trait ClientHandler { fn h(&self) {} }\npub trait Mid: ClientHandler {}\npub trait DynService: Mid + Send { fn g(&self) {} }\npub trait Service<R> { fn f(&self) {} }\nimpl<T: ClientHandler + ?Sized> ClientHandler for Box<T> {}\nimpl<R> Service<R> for Box<dyn DynService + Send + 'static> {}\nimpl<H: ClientHandler, R> Service<R> for H {}\nfn main() {}\n",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("conflicting implementations")), "{source}: {diagnostics:?}");
+    }
+}
+
+#[test]
 fn scoped_local_lints_follow_the_binding_and_its_reads() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     for (src, message, line) in [
