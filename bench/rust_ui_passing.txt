@@ -1094,6 +1094,7 @@ compile-fail	block-result/issue-22645.rs
 compile-fail	block-result/issue-5500.rs
 compile-fail	block-result/unexpected-return-on-unit.rs
 compile-fail	borrowck/access-mode-in-closures.rs
+compile-fail	borrowck/accidentally-cloning-ref-borrow-error.rs
 check-pass	borrowck/alias-liveness/escaping-bounds.rs
 check-pass	borrowck/alias-liveness/gat-static.rs
 check-pass	borrowck/alias-liveness/higher-ranked.rs
@@ -1327,11 +1328,13 @@ compile-fail	borrowck/cloning-in-async-block-121547.rs
 compile-fail	borrowck/closure-borrow-conflict-11192.rs
 compile-fail	borrowck/closure-upvar-named-lifetime.rs
 compile-fail	borrowck/const-fn-ptr-borrow-annotation.rs
+compile-fail	borrowck/copy-overflow.rs
 compile-fail	borrowck/copy-suggestion-region-vid.rs
 compile-fail	borrowck/dbg-issue-120327.rs
 compile-fail	borrowck/deref-and-mut-borrow-conflict.rs
 compile-fail	borrowck/deref-field-pattern-ref-suggestion-issue-146995.rs
 compile-fail	borrowck/deref-index-pattern-ref-suggestion.rs
+compile-fail	borrowck/derive-clone-implicit-bound.rs
 compile-fail	borrowck/disallow-possibly-uninitialized.rs
 compile-fail	borrowck/do-not-suggest-adding-move-when-closure-is-already-marked-as-move.rs
 compile-fail	borrowck/drop-in-loop.rs
@@ -1377,7 +1380,9 @@ run-pass	borrowck/issue-46095.rs
 compile-fail	borrowck/issue-46471.rs
 compile-fail	borrowck/issue-47646.rs
 compile-fail	borrowck/issue-51117.rs
+compile-fail	borrowck/issue-51301.rs
 run-pass	borrowck/issue-51348-multi-ref-mut-in-guard.rs
+compile-fail	borrowck/issue-51415.rs
 compile-fail	borrowck/issue-52713-bug.rs
 compile-fail	borrowck/issue-53432-nested-closure-outlives-borrowed-value.rs
 compile-fail	borrowck/issue-54499-field-mutation-marks-mut-as-used.rs
@@ -1438,6 +1443,7 @@ compile-fail	borrowck/move-in-pattern-mut-in-loop.rs
 compile-fail	borrowck/move-in-pattern-mut.rs
 compile-fail	borrowck/move-in-pattern.rs
 compile-fail	borrowck/move-in-static-initializer-issue-38520.rs
+compile-fail	borrowck/moved-into-question-mark.rs
 compile-fail	borrowck/moved-value-in-closure-suggestion-64559.rs
 compile-fail	borrowck/moved-value-suggest-reborrow-issue-127285.rs
 compile-fail	borrowck/multiple-mutable-borrows-error-65131.rs
@@ -1478,6 +1484,7 @@ compile-fail	borrowck/return-ref-to-temporary.rs
 compile-fail	borrowck/rvalue-borrow-scope-error.rs
 run-pass	borrowck/rvalue-lifetime-match-equivalence-7660.rs
 check-pass	borrowck/self-field-consume-with-drop-type.rs
+compile-fail	borrowck/slice-index-bounds-check-invalidation.rs
 compile-fail	borrowck/span-semicolon-issue-139049.rs
 check-pass	borrowck/static-trait-bound-lost.rs
 check-pass	borrowck/string-borrowing-pattern-matching-11869.rs
@@ -5514,6 +5521,7 @@ check-pass	lifetimes/issue-93911.rs
 compile-fail	lifetimes/issue-95023.rs
 compile-fail	lifetimes/issue-97193.rs
 compile-fail	lifetimes/issue-97194.rs
+compile-fail	lifetimes/iterator-trait-lifetime-error-13058.rs
 compile-fail	lifetimes/keyword-self-lifetime-error-10412.rs
 run-pass	lifetimes/late-bound-lifetime-arguments-warning-72278.rs
 check-pass	lifetimes/lifetime-bound-whitespace-13703.rs
@@ -6863,6 +6871,7 @@ compile-fail	moves/borrow-closures-instead-of-move.rs
 compile-fail	moves/do-not-suggest-removing-wrong-ref-pattern-issue-132806.rs
 compile-fail	moves/invalid-suggestions-destructuring-assignment-drop.rs
 run-pass	moves/issue-22536-copy-mustnt-zero.rs
+compile-fail	moves/issue-34721.rs
 compile-fail	moves/issue-46099-move-in-macro.rs
 compile-fail	moves/issue-72649-uninit-in-loop.rs
 compile-fail	moves/issue-75904-move-closure-loop.rs

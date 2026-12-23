@@ -994,6 +994,10 @@ fn copy_kind<const STRICT: bool>(prog: &Program, t: Ty, depth: u32) -> bool {
                 // (an instance the impl's where clause bindings exclude, `impl<T: Copy> Copy for S<T> where S<T>:
                 // Tr<Out = T>` of `S<u8>` whose `Out` is `S<u8>`: moved (issue-25700))
                 prog.impls.contains(&(base, "Copy".to_string())) && (base == sid || !prog.copy_impl_excluded(t))
+                    // A derived impl bounds its parameters even in PhantomData or behind references.
+                    && (sd.args.is_empty() || prog.is_prelude_struct(base)
+                        || !prog.derived.get(&base).is_some_and(|ds| ds.iter().any(|d| d == "Copy"))
+                        || sd.args.iter().copied().all(part))
                     || prog.structs[base as usize].name == "ManuallyDrop" && prog.is_prelude_struct(base)
             };
             has_copy && sd.fields.iter().all(|f| part(f.1))
@@ -1013,6 +1017,29 @@ pub fn static_copy(prog: &Program, t: Ty, depth: u32) -> u8 {
         Ty::Array(e, _) => static_copy(prog, *e, depth + 1),
         Ty::Struct(sid) if prog.is_tuple(sid) => prog.structs[sid as usize].fields.iter().map(|f| static_copy(prog, f.1, depth + 1)).max().unwrap_or(0),
         _ => 2 * has_refs(prog, t, 0) as u8,
+    }
+}
+
+/// A tuple pattern implicitly dereferences its argument. An explicit reference
+/// pattern inside it resets the binding mode and can move a non-Copy field.
+pub(crate) fn moves_through_ref(prog: &Program, pat: &Pat, mut ty: Ty, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match pat {
+        Pat::Ref(_, inner) => matches!(ty, Ty::Ref(_, t) if matches!(&**inner, Pat::Ident(false, ..)) && pat_moves(prog, inner, *t, 0)),
+        Pat::Tuple(parts) => {
+            while let Ty::Ref(_, inner) = ty {
+                ty = *inner;
+            }
+            let Ty::Struct(sid) = ty else { return false };
+            if !prog.is_tuple(sid) { return false; }
+            let fs = &prog.structs[sid as usize].fields;
+            Cx::tuple_fields(parts.iter(), fs.len(), super::SP).is_ok_and(|pairs| {
+                pairs.iter().any(|(i, sub)| moves_through_ref(prog, sub, fs[*i].1, depth + 1))
+            })
+        }
+        _ => false,
     }
 }
 
@@ -6932,13 +6959,13 @@ impl Cx<'_> {
         self.bk.call_temps.push(id);
     }
 
-    /// `IndexMut::index_mut(&mut b, ..)` of a place written: the `&mut b` loan, held until the index is evaluated
+    /// Keep a checked slice stable or hold the mutable IndexMut receiver while evaluating an index.
     /// (bk_call_temps_end)
-    pub(crate) fn bk_index_mut(&mut self, b: &Expr) -> bool {
+    pub(crate) fn bk_index_loan(&mut self, b: &Expr, mutable: bool) -> bool {
         let Some((p, _)) = self.bk_place(b) else { return false };
         let sp = err_pos(b);
         let ln = self.bk.loans.len() as u32;
-        self.bk.loans.push(Loan { place: p.clone(), mutable: true, sp, at: sp, quiet: false, capture: false });
+        self.bk.loans.push(Loan { place: p.clone(), mutable, sp, at: sp, quiet: false, capture: false });
         self.bk_ev(Ev::Acc(p, Acc::Borrow(ln), sp));
         self.bk_call_temp(&[Src::Loan(ln)], true);
         true

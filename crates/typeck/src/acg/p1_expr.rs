@@ -1103,11 +1103,22 @@ impl Cx<'_> {
                 // (a place written through `IndexMut` (`v[v.len() - 1] = 1` of a Vec): the `&mut v` is taken before
                 // the index is evaluated, with no two-phase borrow)
                 let t0 = self.bk.call_temps.len();
-                let held = self.bk_on()
+                let mut held = self.bk_on()
                     && self.bk.place_mut
                     && borrowck::root_local(b).is_some_and(|n| borrowck::mentions(index, n))
                     && matches!(self.peek(b).map(|t| self.strip_refs(t)), Some(Ty::Struct(_)))
-                    && self.bk_index_mut(b);
+                    && self.bk_index_loan(b, true);
+                // In x[i][j], changing a slice x while evaluating j can invalidate
+                // the bounds check for i. An array's length cannot change.
+                let mut base_expr = strip_paren(b);
+                while self.bk_on() && let Expr::Index(inner, _, _) = base_expr {
+                    if borrowck::root_local(inner).is_some_and(|n| borrowck::mentions(index, n))
+                        && matches!(self.peek(inner).map(|t| self.strip_refs(t)), Some(Ty::Slice(_)))
+                    {
+                        held |= self.bk_index_loan(inner, false);
+                    }
+                    base_expr = strip_paren(inner);
+                }
                 // (the index is a value, not the place `&raw` takes: reading a static in it still needs unsafe)
                 let raw = std::mem::take(&mut self.raw_ref);
                 let r = self.expr(index, Some(Ty::Usize));
@@ -5742,6 +5753,13 @@ impl Cx<'_> {
             }
             return err(SP, "cannot infer the return type of this closure; annotate it (`|..| -> T { .. }`)");
         };
+        if self.user_code && self.bk.level >= 1 {
+            for ((pat, _), &ty) in inputs.iter().zip(sig0.params.iter().skip(1)) {
+                if matches!(pat, Pat::Tuple(_) | Pat::Ref(..)) && borrowck::moves_through_ref(prog, pat, prog.subst(ty, &args), 0) {
+                    return err(closure_at(c), "cannot move out of a borrowed value in a closure parameter (E0507)");
+                }
+            }
+        }
         // (with captures too: the future's auto traits are then its inputs' and captures', TraitDb's discharge)
         if super::p2_call::nonsuspending_async_closure(c) {
             self.nonsuspending_closures.push(cd.sid);

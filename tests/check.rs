@@ -15614,3 +15614,29 @@ fn older_macro_tokens_and_forwarded_statements_keep_their_meaning() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn moves_across_try_closure_patterns_and_trait_calls() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, expected) in [
+        ("fn f(x: Option<String>) -> Option<()> { let _s = x?; let _t = x?; Some(()) } fn main() {}", "moved value"),
+        ("fn f(mut x: &[&[i32]]) -> i32 { x[0][{ x = &[]; 0 }] } fn main() {}", "cannot assign"),
+        ("fn main() { let a = vec![String::new()]; let _ = a.iter().enumerate().find(|(_, &s)| s.is_empty()); }", "cannot move out"),
+        ("trait T { fn take(self); } impl T for i32 { fn take(self) {} } fn twice<U: T>(x: U) { x.take(); x.take(); } fn main() { twice(1); }", "moved value"),
+        ("use std::marker::PhantomData; #[derive(Clone, Copy)] struct W<T>(PhantomData<T>); trait S { fn h<T>(&self, x: W<T>); fn f<T>(&self, x: W<T>) { self.h(x); self.h(x); } } fn main() {}", "moved value"),
+        ("struct S<T: 'static>(&'static T); impl<T> Copy for S<T> where S<T>: Copy {} impl<T> Clone for S<T> { fn clone(&self) -> Self { *self } } fn main() {}", "cannot move out"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    for src in [
+        "fn f(x: Option<u32>) -> Option<u32> { Some(x? + x?) } fn main() {}",
+        "fn f(mut x: &[&[i32]; 1]) -> i32 { x[0][{ x = &[&[0]]; 0 }] } fn main() {}",
+        "fn main() { let a = vec![1]; let _ = a.iter().enumerate().find(|(_, &s)| s == 1); }",
+        "use std::marker::PhantomData; #[derive(Clone, Copy)] struct W<T>(PhantomData<T>); trait S { fn h<T>(&self, x: W<T>); fn f<T: Copy>(&self, x: W<T>) { self.h(x); self.h(x); } } fn main() {}",
+        "struct X<T>(T); impl<T: Clone> Clone for X<T> { fn clone(&self) -> Self { X(self.0.clone()) } } struct Y; fn main() { let x = X(Y); let r = &x; let _: &X<Y> = r.clone(); }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

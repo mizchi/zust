@@ -3510,6 +3510,11 @@ impl Cx<'_> {
         for source in sources {
             self.bk.src(source);
         }
+        // Try::branch takes the operand by value, including on the success path.
+        if self.bk_on() && is_place_expr(texpr) {
+            let copy = borrowck::is_copy(prog, place.ty(), 0);
+            self.bk_acc(texpr, if copy { borrowck::Acc::Read } else { borrowck::Acc::Move });
+        }
         // `?` moves the contents out (Ok / Some value or Err value), so the temporary (or variable) is no longer dropped
         let sflag = self.last_scrut;
         // (a capture held by value, or a local's field, is emptied (zeroed) by the release, which assumes what a

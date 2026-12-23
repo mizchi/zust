@@ -19592,7 +19592,9 @@ impl Program {
         let b = self.base_of(sid);
         let own = self.struct_item.get(b as usize).is_some_and(|&ii| ii < self.prelude_from);
         // (a clone of the program's own; std's (`Vec<T>`) is Clone when its arguments are)
-        if depth > 4 || (own && !trait_only && self.method(sid, "clone").is_some()) {
+        if depth > 4 || (own && !trait_only && self.method(sid, "clone").is_some_and(|id| {
+            !self.impl_bounds_surely_fail(id, t)
+        })) {
             return false;
         }
         // (a closure is Clone when its captures are, whatever its signature: `|x: NotClone| -> NotClone {..}` is)

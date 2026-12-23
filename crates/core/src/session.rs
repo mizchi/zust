@@ -5647,6 +5647,18 @@ impl Session {
             if !comparisons.is_empty() {
                 impl_ref_eq_hr.insert(ii, comparisons);
             }
+            // A Copy impl that assumes exactly its own conclusion provides no evidence.
+            // Only discard the nominal entry when this is its sole instance.
+            if sm.impl_trait.as_deref() == Some("Copy") && !prog.tdb.user.contains("Copy")
+                && extra.iter().any(|pred| pred.tr == "Copy")
+                && let Some(Ok(ty @ Ty::Struct(id))) = sm.impl_self_ty.as_ref().map(|t| prog.resolve_g(t, &gn))
+                && extra.iter().any(|pred| pred.tr == "Copy" && pred.ty == ty)
+            {
+                let key = (prog.base_of(id), "Copy".to_string());
+                if prog.impl_selfs.get(&key).is_some_and(|impls| impls.len() == 1) {
+                    prog.impls.remove(&key);
+                }
+            }
             // (an impl of std's Copy or Clone whose where clauses bind an associated type of a type holding its
             // parameters: those clauses decide which instances it is for, issue-25700)
             if all && let Some(tr @ ("Copy" | "Clone")) = sm.impl_trait.as_deref()
@@ -30924,8 +30936,25 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 })
             })
         });
+        // A trait default method can pass a derived Copy wrapper to another method.
+        // The actual parameter bounds, including those on phantom arguments, decide moves.
+        let derived_parameter = || sig.trait_of.is_some() && sig.params.iter().any(|&ty| {
+            let Ty::Struct(sid) = ty else { return false };
+            p.structs[sid as usize].args.iter().any(|t| matches!(t, Ty::Param(_)))
+                && p.derived.get(&p.base_of(sid)).is_some_and(|ds| ds.iter().any(|d| d == "Copy"))
+        });
+        // A concrete Copy receiver can hide a move through a by-value trait method.
+        let consumes_receiver = || recheck && sig.generics.iter().flat_map(|(_, bounds)| bounds).any(|b| {
+            let tr = b.split('<').next().unwrap_or(b).trim();
+            p.traits.get(tr).is_some_and(|methods| methods.iter().any(|&method| {
+                let decl = &p.sigs[method as usize];
+                decl.has_self && matches!(decl.params.first(), Some(Ty::Param(_)))
+                    && p.names[method as usize].rsplit("::").next().is_some_and(calls_spaced_method)
+            }))
+        });
+        let check_moves = calls_bound && (consumes_receiver() || derived_parameter());
         if calls_bound && (skipped || !statics() && !calls_local_trait() && !checks_unsized_result && !checks_field
-            && !checks_projection_return() && !checks_bound_ambiguity())
+            && !checks_projection_return() && !checks_bound_ambiguity() && !check_moves)
         {
             if !skipped && !wanted() {
                 continue;
@@ -30970,7 +30999,7 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 g.record_only.insert(iid);
                 continue;
             }
-            if recheck {
+            if recheck || check_moves {
                 g.recheck.insert(iid);
             }
             if recheck_static {
