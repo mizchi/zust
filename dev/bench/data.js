@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798012409377,
+  "lastUpdate": 1798012418982,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -586722,6 +586722,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 7357,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ad9371b5a02f4151f03bf5ace2fdf4de0df20502",
+          "message": "Honor Termination at program entry and evaluate generic const arguments (#2441)\n\nPropagate process exit codes, check packed references and improve union and enum handling. Verify 15 additional Rust UI cases.",
+          "timestamp": "2026-12-23T16:27:44+09:00",
+          "tree_id": "bb7e0fdfa1a0c74918cd23da16d829adad0e8ba1",
+          "url": "https://github.com/mizchi/zust/commit/ad9371b5a02f4151f03bf5ace2fdf4de0df20502"
+        },
+        "date": 1798012417566,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 94.05,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2466,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 96.44,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1813,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 96.05,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 146,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 96.67,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7369,
             "unit": "tests"
           }
         ]
