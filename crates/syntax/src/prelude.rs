@@ -967,6 +967,14 @@ fn impls_cmp_trait(src: &str) -> bool {
 /// Select the types of open range expressions, including `..` itself.
 #[cold]
 fn add_range_value_types(src: &str, names: &mut Vec<&'static str>) {
+    // Ranges produced by a block in a for loop use the ordinary
+    // Iterator impl, unlike a direct range expression.
+    if memchr::memmem::find_iter(src.as_bytes(), b"in").any(|i|
+        src[..i].ends_with(char::is_whitespace) && src[i + 2..].trim_start().starts_with('{'))
+        && !names.contains(&"Iterator")
+    {
+        names.push("Iterator");
+    }
     let ident = |c: char| c.is_alphanumeric() || c == '_';
     for (i, _) in crate::lexer::match_indices_mm(src, "..") {
         let left = &src[..i];
@@ -3374,6 +3382,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // With an empty cache every item will be read. Rule out ranges once for the
     // whole source. On an edit only cache misses need to inspect their text.
     let may_have_range = !old.is_empty() || sc.has_text("..");
+    // Reuse the searcher across all the items of this crate.
+    let range_search = may_have_range.then(|| memchr::memmem::Finder::new(b".."));
     // (an item's names, and whether it chains an iterator: what it adds to the selection, read from its text)
     let item_names = |it: &SrcItem| -> (Vec<&'static str>, bool) {
         let mut names: Vec<&'static str> = vec![];
@@ -3491,17 +3501,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // An iterator chain appears only inside an item
     let c = !names.is_empty() && iter_chain(&user_src[it.start..it.end]);
     // A prefix range needs its type even when the source only spells the literal.
-    if may_have_range {
+    if let Some(finder) = &range_search {
         let source = &user_src[it.start..it.end];
-        if source.contains("..") {
+        if finder.find(source.as_bytes()).is_some() {
             add_range_value_types(source, &mut names);
-            // A range returned by a block needs its Iterator impl. A direct
-            // range expression in a for loop has separate lowering.
-            if source.contains("for") && crate::lexer::match_indices_mm(source, "in").any(|(i, _)|
-                source[..i].ends_with(char::is_whitespace) && source[i + 2..].trim_start().starts_with('{'))
-            {
-                names.push("Iterator");
-            }
         }
     }
         (names, c)
