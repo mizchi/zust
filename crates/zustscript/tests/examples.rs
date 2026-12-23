@@ -591,6 +591,11 @@ fn enum_shapes() {
     assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
     let out = node(&d, r#"const m = await import('./uses.js'); console.log(m.total(4), JSON.stringify(m.wider({ kind: "rect", w: 2, h: 5 })), m.width({ kind: "rect", w: 9, h: 2 }), m.width({ kind: "empty" }));"#);
     assert_eq!(out, "27 {\"kind\":\"rect\",\"w\":3,\"h\":5} 9 0\n");
+    // (and in native code made of the modules together)
+    let app = d.join("app");
+    let o = zsc(&root().join("tests/shape/app.zsc"), &app, &["--target", "native"]);
+    assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8(Command::new(&app).output().unwrap().stdout).unwrap(), "total\nwider\n");
     let dts = std::fs::read_to_string(d.join("shape.d.ts")).unwrap();
     for want in [
         r#"export type Shape = { readonly kind: "circle"; readonly r: f64 } | { readonly kind: "rect"; readonly w: f64; readonly h: f64 } | { readonly kind: "empty" };"#,
