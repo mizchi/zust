@@ -3908,6 +3908,16 @@ impl Cx<'_> {
         let str_fat = if is_string {
             let method = if m { "as_mut_str" } else { "as_str" };
             let ne = self.keep_expr(mcall(paren(base), method, vec![]));
+            // (inference keys are addresses: a block's locals keep their types in the copy, `&({ let t = f(); t })[..]`
+            // inside the block of another such range)
+            if !is_place_expr(base)
+                && let Expr::MethodCall(receiver, ..) = ne
+            {
+                let (mut original, mut copied) = (vec![], vec![]);
+                expr_type_keys(strip_paren(base), &mut original);
+                expr_type_keys(strip_paren(receiver), &mut copied);
+                copy_types(&mut self.lets, original, copied);
+            }
             Some(self.expr(ne, Some(sref))?)
         } else if let Some(ty) = base_ty && matches!(bt, Some(Ty::Box(Ty::Str))) {
             // Dereference any outer references, then the box, before borrowing its str.
