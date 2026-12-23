@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798017835142,
+  "lastUpdate": 1798017847610,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -361540,6 +361540,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 418.301,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "51e660d939f25f591d6ecfcf1d5b8eec2838a300",
+          "message": "Preserve macro diagnostic spans and validate mutability and const operations (#2444)\n\nRetain source positions across macro interpolation and catch shared borrows and non-const comparisons. Check Send and Sync for formatting arguments.",
+          "timestamp": "2026-12-23T17:52:20+09:00",
+          "tree_id": "cbc77785c1eaa1fdf4f70d1d9b8753163bf471e9",
+          "url": "https://github.com/mizchi/zust/commit/51e660d939f25f591d6ecfcf1d5b8eec2838a300"
+        },
+        "date": 1798017846247,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.093,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.283,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.883,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 100.466,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 4.244,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.408,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.144,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 660.299,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 453.273,
             "unit": "MiB"
           }
         ]
