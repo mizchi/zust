@@ -8163,17 +8163,21 @@ impl Inf<'_> {
                 None => crate::traits::iterator_supertraits(tr).unwrap_or_default().iter().map(|s| s.to_string()).collect(),
             }
         };
+        // (by depth, each trait once: crypto-bigint's `Integer` has some 70 supertraits, and `x.ct_lt(..)` of
+        // `x: C::Uint` with `Uint: FixedInteger` is the CtLt's of `trait FixedInteger: .. + Integer` with `trait Integer:
+        // .. + CtLt + ..`, elliptic-curve's scalar/value.rs)
         for b in &bs {
             let tr = b.split('<').next().unwrap_or(b).trim();
             let mut pending: Vec<String> = supers(tr);
-            let mut steps = 0;
-            while let Some(sup) = pending.pop() {
-                steps += 1;
-                if steps > 16 {
-                    break;
+            let mut seen: Vec<String> = vec![tr.to_string()];
+            let mut i = 0;
+            while i < pending.len() && i < 256 {
+                let sup = pending[i].split('<').next().unwrap_or(&pending[i]).trim().to_string();
+                i += 1;
+                if seen.contains(&sup) {
+                    continue;
                 }
-                let sup = sup.split('<').next().unwrap_or(&sup).trim();
-                if let Some(d) = self.prog.traits.get(sup).and_then(|ds| ds.iter().copied()
+                if let Some(d) = self.prog.traits.get(sup.as_str()).and_then(|ds| ds.iter().copied()
                     .find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(n) && self.prog.sigs[d as usize].has_self))
                 {
                     let mut sol: Vec<Option<Ty>> = vec![None; self.prog.sigs[d as usize].generics.len()];
@@ -8182,7 +8186,8 @@ impl Inf<'_> {
                     }
                     return Some((d, sol));
                 }
-                pending.extend(supers(sup));
+                pending.extend(supers(&sup));
+                seen.push(sup);
             }
         }
         None
