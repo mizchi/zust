@@ -27037,10 +27037,19 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32, var
     if matches!(c, TySyn::Named(n) if sums.iter().flat_map(|s| s.aliases.iter()).any(|a| a.0 == *n)) {
         return false;
     }
-    // (a type with the impls' parameters in it, from an impl's own bound one level down: any type where a downstream
-    // crate's may stand, `T: V` with T any type (`impl<T: V> V for [T]` beside `Rc<[T]>`); otherwise its parameters
-    // are variables for the impls, `Qux<T>: Bar` of no impl)
-    if !is_closure_bound(b) && downstream_local(c, vars) {
+    // (a type with the impls' parameters in it, from an impl's own bound one level down: a parameter, or a reference
+    // to, a Box or a Pin of one, where a downstream crate's type may stand, `T: V` with T any type (`impl<T: V> V for
+    // [T]` beside `Rc<[T]>`); otherwise its parameters are variables for the impls, `Qux<T>: Bar` of no impl. A trait
+    // object is none, `Box<dyn ToSql + Sync>` (postgres-types))
+    fn param_like(t: &TySyn, vars: &[String]) -> bool {
+        match t {
+            TySyn::Named(n) => vars.iter().any(|v| v.strip_prefix('?').unwrap_or(v) == n),
+            TySyn::Ref(_, i) => param_like(i, vars),
+            TySyn::App(n, a) if a.len() == 1 && matches!(n.path_tail().unwrap_or(n), "Box" | "Pin") => param_like(&a[0], vars),
+            _ => false,
+        }
+    }
+    if !is_closure_bound(b) && param_like(c, vars) {
         return false;
     }
     // (a closure bound, `F: FnMut(&mut I) -> Result<O, E>`: closures, fns, and references to and boxes of them meet

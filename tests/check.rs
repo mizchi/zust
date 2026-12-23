@@ -15405,6 +15405,9 @@ fn overlap_with_bounds_of_generic_traits_as_rustc_does() {
         // stand: `Vec<T>: Z` beside `impl<T: Z> V for Q<T>`, no impl for a tuple)
         "trait V {}\ntrait Tr {}\ntrait Z {}\nstruct W<X>(X);\nstruct Q<T>(T);\nimpl<X: V> Tr for W<X> {}\nimpl<T> Tr for W<Q<Vec<T>>> {}\nimpl<T: Z> V for Q<T> {}\nfn main() {}\n",
         "trait V {}\ntrait Tr {}\nstruct W<X>(X);\nimpl<X: V> Tr for W<X> {}\nimpl<T> Tr for W<(T, u8)> {}\nimpl V for (u8, u16) {}\nfn main() {}\n",
+        // (a trait object is no downstream crate's type: postgres-types' `impl<T: ToSql> Sealed for T` beside `impl Sealed
+        // for Box<dyn ToSql + Sync + '_>`, with `impl<T: ToSql> ToSql for Box<T>` for sized Ts only)
+        "pub trait ToSql {}\nmod sealed { pub trait Sealed {} }\nimpl<T: ToSql> ToSql for Box<T> {}\nimpl<T: ToSql> ToSql for Box<[T]> {}\nimpl<T> ToSql for &T where T: ToSql {}\nimpl ToSql for u8 {}\nimpl sealed::Sealed for &dyn ToSql {}\nimpl sealed::Sealed for Box<dyn ToSql + Sync + '_> {}\nimpl<T> sealed::Sealed for T where T: ToSql {}\nfn main() {}\n",
     ] {
         let diagnostics = check(source);
         assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
