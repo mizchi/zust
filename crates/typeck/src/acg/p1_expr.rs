@@ -9828,6 +9828,17 @@ impl Cx<'_> {
         {
             self.fallback_never_use(f)?;
         }
+        // Cloning a function item preserves its identity. An immediate call
+        // still supplies the inference context for the item's type parameters.
+        if let Expr::Call(f, args) = c
+            && let Expr::MethodCall(item, method, types, inputs, _) = strip_paren(f)
+            && method == "clone" && types.is_empty() && inputs.is_empty()
+            && let Expr::Path(..) = strip_paren(item)
+            && self.fn_item(strip_paren(item)).is_some_and(|id| self.prog.sigs[id as usize].is_generic())
+        {
+            let call = self.keep_expr(Expr::Call(Box::new(strip_paren(item).clone()), args.clone()));
+            return self.call(call, expected);
+        }
         // The prelude implements some slice methods on Vec for dot calls.
         // A type-qualified path does not perform receiver autoderef.
         if self.user_code && let Expr::Call(f, _) = c

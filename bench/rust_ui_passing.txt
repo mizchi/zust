@@ -1195,6 +1195,7 @@ compile-fail	borrowck/borrowck-if-elseif-else-uninitialezed.rs
 compile-fail	borrowck/borrowck-if-no-else.rs
 compile-fail	borrowck/borrowck-if-with-else.rs
 compile-fail	borrowck/borrowck-imm-ref-to-mut-rec-field-issue-3162-c.rs
+compile-fail	borrowck/borrowck-in-static.rs
 compile-fail	borrowck/borrowck-init-in-called-fn-expr.rs
 compile-fail	borrowck/borrowck-init-in-fn-expr.rs
 compile-fail	borrowck/borrowck-init-in-fru.rs
@@ -1436,6 +1437,7 @@ compile-fail	borrowck/issue-88434-minimal-example.rs
 compile-fail	borrowck/issue-88434-removal-index-should-be-less.rs
 compile-fail	borrowck/issue-91206.rs
 compile-fail	borrowck/issue-92015.rs
+compile-fail	borrowck/issue-93078.rs
 compile-fail	borrowck/issue-93093.rs
 compile-fail	borrowck/issue-95079-missing-move-in-nested-closure.rs
 run-pass	borrowck/lazy-init.rs
@@ -1444,6 +1446,7 @@ compile-fail	borrowck/many-mutable-borrows.rs
 compile-fail	borrowck/mismatched-pointer-type-in-self-7061.rs
 compile-fail	borrowck/move-error-in-promoted-2.rs
 compile-fail	borrowck/move-error-in-promoted.rs
+compile-fail	borrowck/move-error-suggest-clone-panic-issue-127915.rs
 compile-fail	borrowck/move-from-union-field-issue-66500.rs
 compile-fail	borrowck/move-in-pattern-mut-in-loop.rs
 compile-fail	borrowck/move-in-pattern-mut.rs
@@ -1823,6 +1826,7 @@ compile-fail	closures/closure-no-fn-4.rs
 compile-fail	closures/closure-no-fn-5.rs
 compile-fail	closures/closure-ref-fn-kind-mismatch-issue-161327.rs
 compile-fail	closures/closure-reform-bad.rs
+compile-fail	closures/closure-return-block-note-issue-155670.rs
 compile-fail	closures/closure-return-type-mismatch.rs
 compile-fail	closures/closure-to-fn-pointer-lifetime-error.rs
 run-pass	closures/closure-type-inference-in-context-9129.rs
@@ -6944,6 +6948,7 @@ compile-fail	moves/suggest-borrow-for-generic-arg.rs
 compile-fail	moves/suggest-clone-when-some-obligation-is-unmet.rs
 compile-fail	moves/suggest-clone.rs
 compile-fail	moves/unconstrained-impl-param-clone-suggestion.rs
+compile-fail	moves/use-correct-generic-args-in-borrow-suggest.rs
 compile-fail	moves/use_of_moved_value_clone_suggestions.rs
 compile-fail	moves/use_of_moved_value_copy_suggestions.rs
 compile-fail	mut/mut-cant-alias.rs

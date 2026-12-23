@@ -15893,3 +15893,90 @@ fn main() {
     let ds = check(&src.replace("dyn std::fmt::Debug", "[u32]"));
     assert!(!ds.is_empty(), "a unit cannot unsize to a slice");
 }
+
+#[test]
+fn c_variadic_arguments_consume_generic_and_mutable_reference_values() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+extern "C" { fn consume(n: i32, ...); }
+fn twice<T>(x: T) {
+    unsafe { consume(2, x, x) }
+}
+fn main() {}
+"#;
+    for bad in [src.to_owned(), src.replace("<T>(x: T)", "(x: &mut i32)")] {
+        let ds = check(&bad);
+        assert!(ds.iter().any(|d| d.line == 4 && d.msg.contains("use of moved value")), "{ds:?}");
+    }
+    for good in [src.replace("<T>", "<T: Copy>"), src.replace("<T>(x: T)", "(x: &i32)"),
+        src.replace("<T>(x: T)", "(x: &mut i32)").replace("2, x, x", "2, &mut *x as *mut i32, x")] {
+        let ds = check(&good);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn sized_blanket_method_borrows_the_reference_to_an_unsized_receiver() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+trait Modify { fn modify(&mut self); }
+impl<T> Modify for T { fn modify(&mut self) {} }
+trait Run { fn run(&mut self) { self.modify(); } }
+fn main() {}
+"#;
+    for bad in [src.to_owned(), src.replace("trait Run { fn run(&mut self) { self.modify(); } }",
+                                           "fn run<T: ?Sized>(x: &mut T) { x.modify(); }")] {
+        let ds = check(&bad);
+        assert!(ds.iter().any(|d| d.line == 4 && d.msg.contains("as mutable")), "{ds:?}");
+    }
+    for good in [src.replace("impl<T>", "impl<T: ?Sized>"), src.replace("trait Run", "trait Run: Sized"),
+        src.replace("fn run(&mut self)", "fn run(mut self: &mut Self)"),
+        src.replace("fn run(&mut self)", "fn run(&mut self) where Self: Sized")] {
+        let ds = check(&good);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn closures_in_static_and_const_initializers_report_errors_at_the_body() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+static MAKE: &'static (dyn Fn() -> Box<dyn Fn() -> Box<i32>> + Sync) = &|| {
+    let x = Box::new(1);
+    Box::new(|| x)
+};
+fn main() {}
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 4 && d.msg.contains("E0507")), "{ds:?}");
+    let ds = check(&src.replace("|| x", "move || Box::new(*x)"));
+    assert!(ds.is_empty(), "{ds:?}");
+    let src = r#"
+const _: fn(bool) = |done| {
+    if done { return; }
+    let _: String = 1;
+};
+fn main() {}
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 4 && d.msg.contains("mismatched types")), "{ds:?}");
+    let ds = check(&src.replace("String", "i32"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn cloned_function_items_infer_generics_from_the_immediate_call() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+fn take<A, B: Clone>(x: B, y: A) {}
+fn main() {
+    let x = String::new();
+    take.clone()(x, 0u32);
+    take(x, ());
+}
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 6 && d.msg.contains("use of moved value")), "{ds:?}");
+    let ds = check(&src.replace("String::new()", "0u8"));
+    assert!(ds.is_empty(), "{ds:?}");
+}

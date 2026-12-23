@@ -4525,6 +4525,19 @@ impl Cx<'_> {
             let bounds = bsig.trait_of.as_deref().or(bsig.impl_trait.as_deref()).and_then(|tr| self.prog.blanket_bounds.get(tr));
             let prog = self.prog;
             let holds = |t: Ty| bounds.is_none_or(|bs| blanket_impls_hold(prog, t, bs, &mut vec![], &mut vec![]));
+            // A Sized blanket impl cannot take a possibly unsized referent.
+            // Its &mut self borrows the reference binding itself instead.
+            if let Some(r @ Ty::Ref(true, inner)) = pt
+                && let Some(Ty::Ref(true, Ty::Param(k))) = bsig.params.first()
+                && bsig.self_ty == Some(Ty::Param(*k))
+                && prog.impl_sized_gens.get(&bid).is_some_and(|gs| gs.contains(&(*k as usize)))
+                && (prog.maybe_unsized(*inner) || self.unsized_self_placeholder(*inner))
+                && holds(r) && !own
+            {
+                let by_mut = Expr::Ref(true, Box::new(recv.clone()));
+                let args: Vec<&Expr> = std::iter::once(&by_mut).chain(margs).collect();
+                return self.call_fn(bid, None, &args, tf, expected, msp.at);
+            }
             // A reader implemented for &[u8] advances the reference, not the bytes.
             if matches!(pt, Some(Ty::Ref(false, Ty::Slice(Ty::U8))))
                 && matches!(bsig.params.first(), Some(Ty::Ref(true, Ty::Param(_))))
@@ -12236,6 +12249,13 @@ impl Cx<'_> {
         Some(Expr::MethodCall(source.clone(), adapter.clone(), vec![GArg::Ty(ty)], vec![], *span))
     }
 
+    fn unsized_self_placeholder(&self, t: Ty) -> bool {
+        let Ty::Struct(s) = t else { return false };
+        let Some(bounds) = self.prog.structs[s as usize].placeholder.as_ref() else { return false };
+        self.prog.placeholder_owner(s).is_some_and(|(f, k)| k == 0 && self.prog.sigs[f as usize].trait_of.is_some())
+            && !bounds.iter().any(|b| self.prog.bound_implies_sized(b))
+    }
+
     /// Complete the expected Vec type from Extend's item when only one standard impl can apply.
     #[cold]
     fn vec_type_from_extend_bound(&self, hint: Ty, sig: &FnSig, index: usize, sol: &[Option<Ty>]) -> Option<Ty> {
@@ -16343,12 +16363,6 @@ impl Cx<'_> {
         if let Some(ks) = self.prog.impl_sized_gens.get(&id) {
             // (a trait's `Self` in its default method's placeholder instance is not sized unless a bound says so: a
             // supertrait, or the method's `where Self: Sized`)
-            let unsized_self = |t: Ty| {
-                let Ty::Struct(s) = t else { return false };
-                let Some(bounds) = self.prog.structs[s as usize].placeholder.as_ref() else { return false };
-                self.prog.placeholder_owner(s).is_some_and(|(f, k)| k == 0 && self.prog.sigs[f as usize].trait_of.is_some())
-                    && !bounds.iter().any(|b| self.prog.bound_implies_sized(b))
-            };
             // (not an impl for the parameter itself or a reference to it, `impl<T> Modify for T`: rustc's probe takes
             // it for the receiver's reference then, `T = &mut Self` (borrowck/issue-93078.rs), which is sized)
             let own_self = self.prog.sigs[id as usize].self_ty.map(|t| self.strip_refs(t));
@@ -16357,7 +16371,7 @@ impl Cx<'_> {
                     continue;
                 }
                 if let Some(t) = sol0.get(k).copied().flatten()
-                    && (self.prog.maybe_unsized(t) || unsized_self(t))
+                    && (self.prog.maybe_unsized(t) || self.unsized_self_placeholder(t))
                 {
                     // (a method call: the probe leaves the impl out, rustc's E0599 at the receiver's type)
                     if let Some((_, rt)) = recv {
@@ -16734,6 +16748,16 @@ impl Cx<'_> {
             }
             let (v, t) = r?;
             let Some(v) = v else { return Ok(self.dead()) };
+            // There is no expected parameter type to reborrow a mutable reference.
+            // A rigid generic argument is also consumed, even though its C ABI
+            // can only be checked when the call is instantiated.
+            if self.bk_on() && matches!(t, Ty::Ref(true, _)) && is_place_expr(a) {
+                self.drop_move_check(a)?;
+                self.bk_acc(a, borrowck::Acc::Move);
+            }
+            if self.prog.is_placeholder_ty(t) {
+                continue;
+            }
             // (C's default promotions are rustc's to ask for: a value C would promote is E0617)
             if matches!(t, Ty::F32 | Ty::Bool | Ty::I8 | Ty::I16 | Ty::U8 | Ty::U16) || t.is_agg() || t.is_fat() {
                 let shown = crate::traits::display_ty(self.prog, t);

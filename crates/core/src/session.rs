@@ -709,7 +709,10 @@ fn const_check_item(src: &str, items: &[SrcItem], marks: &[(usize, usize)], own_
             !b[..i].chars().next_back().is_some_and(ident)
                 && !b[i + keyword.len()..].chars().next().is_some_and(ident)
         });
-        infer_cast || returns || items_inside.iter().any(|k| b.contains(k))
+        // A return inside a closure initializer exits that closure.
+        let closure = returns && b.contains('|')
+            && matches!(crate::parse::parse_expr(e), Ok(crate::parse::Expr::Closure(..)));
+        infer_cast || returns && !closure || items_inside.iter().any(|k| b.contains(k))
     };
     for it in items {
         if !matches!(it.kind, ItemKind::Normal) || own_lines > 0 && !own_line(marks, own_lines, it.line) {
@@ -29131,7 +29134,10 @@ impl Session {
                         Err(e) => {
                             // (a fn that reads a constant: its type errors are the constant's, at its line; what
                             // zustc cannot evaluate in a constant is not an error of the program)
-                            match body.strip_prefix(self.const_fn.as_str()).and_then(|k| k.parse::<usize>().ok()).filter(|_| !self.const_lines.is_empty()) {
+                            // A closure inside the probe has its own call body, but its
+                            // locations still refer to the same initializer.
+                            let probe = body.split_once("::{closure#").map_or(body.as_str(), |(parent, _)| parent);
+                            match probe.strip_prefix(self.const_fn.as_str()).and_then(|k| k.parse::<usize>().ok()).filter(|_| !self.const_lines.is_empty()) {
                                 Some(k) => {
                                     // (nor a mismatch zustc's coercions may make: of a raw pointer, or of a type
                                     // that has no size, which rustc rejects another way)
@@ -29139,6 +29145,7 @@ impl Session {
                                     // (a cycle of constants, E0391, is the constant's too)
                                     let cast_lint = e.find("trivial cast:").or_else(|| e.find("trivial numeric cast:"));
                                     let other_diagnostic = e.find("cycle detected when const-evaluating")
+                                        .or_else(|| e.find("cannot move out of ").filter(|_| e.ends_with("(E0507)") && e.contains("a captured variable in")))
                                         .or_else(|| e.find("destructor of ").filter(|_| e.ends_with("(E0493)")))
                                         .or_else(|| e.find("cannot call non-const "))
                                         .or_else(|| e.find(": ").filter(|_| e.ends_with("(E0133)")).map(|at| at + 2))
@@ -29167,7 +29174,7 @@ impl Session {
                                     // (a generic fn as a higher-ranked trait object: generic_fn_dyn_hr)
                                     .or_else(|| e.find("implementation of `").filter(|&m| e[m..].contains("is not general enough (the fn's type parameter")));
                                     // Workspace probes added for cast lints can report unrelated synthetic type errors.
-                                    let m = cast_lint.or(other_diagnostic.filter(|_| !a.is_ext(id)));
+                                    let m = cast_lint.or(other_diagnostic.filter(|_| a.prog.index.get(probe).is_some_and(|&parent| !a.is_ext(parent))));
                                     if let (Some(&l), Some(m)) = (self.const_lines.get(k), m) {
                                         let diagnostic = e[m..].replace(" in constant functions (E0015)", " in constants (E0015)")
                                             .replace("function pointer calls are not allowed in constant functions", "function pointer calls are not allowed in constant initializers");
