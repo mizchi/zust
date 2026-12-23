@@ -15689,6 +15689,12 @@ fn dbg_borrows_a_temporary_for_the_comparison_statement() {
     let ds = check(src);
     assert!(ds.is_empty(), "{ds:?}");
     assert!(!check(&src.replace("<_>::default()", "A")).is_empty());
+    for binding in ["s", "__exr_s", "__ufcs_o0"] {
+        let escaped = check(&format!("fn main() {{ let {binding} = dbg!(&String::new()); drop({binding}); }}"));
+        assert!(escaped.iter().any(|d| d.msg.contains("E0716")), "{binding} {escaped:?}");
+    }
+    let named = check("fn main() { let a = String::new(); let r = dbg!(&a); drop(r); }");
+    assert!(named.is_empty(), "{named:?}");
     let moved = check("fn main() { let val = String::new(); dbg!(val); drop(val); }");
     assert!(moved.iter().any(|d| d.msg.contains("moved")), "{moved:?}");
 }

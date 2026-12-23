@@ -2398,14 +2398,34 @@ impl Cx<'_> {
                 let blocks: Vec<Expr> = args.iter().enumerate().map(|(i, e)| one(e, texts.get(i).map(|s| s.as_str()).unwrap_or(""))).collect();
                 let ex = if blocks.len() == 1 { blocks.into_iter().next().unwrap() } else { Expr::Tuple(blocks) };
                 let ex: &Expr = self.keep_expr(ex);
-                if let Expr::Match(operand, arms) = ex && expected.is_some() {
+                // Cloning the operand into the expansion changes its address.
+                // Register temporary borrows on the expanded expressions so
+                // a result stored past this statement still gets E0716.
+                let mark = self.bk.direct.len();
+                let extended = self.bk.extended.len();
+                if self.bk_on() {
+                    let items = match ex { Expr::Tuple(items) => &items[..], _ => std::slice::from_ref(ex) };
+                    for item in items {
+                        if let Expr::Match(operand, _) = item {
+                            let temps = if self.bk.macro_let { &mut self.bk.extended } else { &mut self.bk.direct };
+                            borrowck::direct_ref(self.prog, operand, temps);
+                        }
+                    }
+                }
+                let result = if let Expr::Match(operand, arms) = ex && expected.is_some() {
                     self.bk_frame();
                     let place = self.scrut_place(operand, expected, &[&arms[0].pat]);
                     let sources = self.bk_frame_end_quiet();
-                    let Some(place) = place? else { return Ok((None, Ty::Never)) };
-                    return self.match_with_scrutinee(ex, expected, Some((place, sources)));
-                }
-                self.expr(ex, expected)
+                    place.and_then(|p| match p {
+                        Some(place) => self.match_with_scrutinee(ex, expected, Some((place, sources))),
+                        None => Ok((None, Ty::Never)),
+                    })
+                } else {
+                    self.expr(ex, expected)
+                };
+                self.bk.direct.truncate(mark);
+                self.bk.extended.truncate(extended);
+                result
             }
             "panic" | "unreachable" | "todo" | "unimplemented" => {
                 if self.prog.panic_handler.is_none() {
