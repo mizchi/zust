@@ -5667,7 +5667,8 @@ impl Session {
             return Err(e);
         }
         if (memchr::memmem::find(src0.as_bytes(), b"const ").is_some()
-            || memchr::memmem::find(src0.as_bytes(), b"-> Self").is_some()
+            || memchr::memmem::find_iter(src0.as_bytes(), b"-> Self")
+                .any(|at| !src0[at + 7..].trim_start().starts_with("::"))
             || memchr::memmem::find(src0.as_bytes(), b"IntoIterator").is_some()
             || memchr::memmem::find(src0.as_bytes(), b"or_else").is_some()
             || memchr::memmem::find(src0.as_bytes(), b"Deref").is_some())
@@ -26989,6 +26990,31 @@ fn generic_call_obligation(prog: &Program, sums: &[Summary], original: &str, src
         let Ok(Some(f)) = parse_fn(src, it) else { continue };
         let [Stmt::Expr(e, _)] = f.block.stmts.as_slice() else { continue };
         let at = |pos: crate::parse::Pos, msg: String| relocate(format!("{}:{}: {msg}", pos.line, pos.col+1), it, src);
+        // Const generics preclude checking the whole body with type
+        // placeholders. An explicit concrete argument can still be
+        // checked against bounds independent of the other arguments.
+        if constant && let Expr::Call(callee, _) = e
+            && let Expr::Path(None, p) = callee.as_ref()
+            && let [part] = p.segs.as_slice()
+            && !part.args.is_empty() && !pattern_shadows(&f, &part.name)
+            && let Some(&id) = prog.index.get(&part.name)
+            && let Some(target) = prog.sigs.get(id as usize)
+            && target.generics.len() == part.args.len()
+        {
+            let names: Vec<_> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+            for ((_, bounds), arg) in target.generics.iter().zip(&part.args) {
+                if const_parameter_bound(bounds) || bounds.is_empty() { continue; }
+                let crate::parse::GArg::Ty(ty) = arg else { continue };
+                let Ok(syn) = crate::ast_types::tysyn(ty, None) else { continue };
+                let Ok(t) = prog.resolve_g(&syn, &names) else { continue };
+                if prog.has_param(t) || prog.names_placeholder(t, 0) { continue; }
+                for tr in bounds {
+                    if prog.user_traits.contains(tr) && prog.tdb.holds(prog, t, tr) == crate::traits::Ans::No {
+                        return Some(at(p.pos, format!("the trait bound `{}: {tr}` is not satisfied (E0277)", prog.tn(t))));
+                    }
+                }
+            }
+        }
         // A method's own where-clause is a requirement on its caller,
         // even when a const parameter prevents placeholder substitution.
         if constant && let ItemKind::ImplMember(h) = it.kind

@@ -20177,7 +20177,10 @@ impl Program {
         if edition >= 2021 && matches!(ty, Ty::Ref(false, _)) && crate::ast_closure::deref_uses_only(closure, name) {
             return true;
         }
-        let moves_by_name = self.moved_by_name(ty);
+        // A slice pattern can move elements of an owned array. A
+        // pattern on a slice reference only reborrows its elements.
+        let moves_by_name = self.moved_by_name(ty)
+            || matches!(ty, Ty::Array(..)) && !self.implements(ty, "Copy");
         // IntoFuture::into_future takes its argument by value. In particular,
         // awaiting a named mutable reference consumes that reference.
         let moves_on_await = moves_by_name || matches!(ty, Ty::Ref(true, _));

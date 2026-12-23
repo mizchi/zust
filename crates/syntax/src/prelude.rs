@@ -5178,7 +5178,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     // (`iter::repeat(x).take(n)`: the iterator these return needs the trait, even with no `next` written; only
     // with `iter::` written: `is_empty` / `call_once` are not these)
-    if sc.has("iter::") && sc.has("Once") {
+    if sc.has("iter::") && (sc.has("Once") || sc.has("__I1")) {
+        if sc.has("__I1") { need.insert("__I1"); }
         need.extend(["__IterOnce", "Iterator", "next"]);
     }
     if sc.has("iter::") && (sc.has("repeat") || sc.has("once") || sc.has("empty") || sc.has("successors") || sc.has("from_fn")) {

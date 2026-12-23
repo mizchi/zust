@@ -1863,7 +1863,7 @@ impl Bk {
                         need_moves = true;
                     }
                     let lo = &self.locals[p.local as usize];
-                    if *a == Acc::Write && p.proj.is_empty() {
+                    if matches!(*a, Acc::Write | Acc::Modify) && p.proj.is_empty() {
                         need_inited |= lo.mutable == Some(false);
                     } else {
                         self.check_mut(&State::default(), p, *a, *sp, &mut errs);
@@ -2484,7 +2484,7 @@ impl Bk {
                 }
                 Ev::Acc(p, a, sp) => {
                     if let Some(errs) = errs.as_deref_mut() {
-                        if *a == Acc::Write && p.proj.is_empty() {
+                        if matches!(*a, Acc::Write | Acc::Modify) && p.proj.is_empty() {
                             self.check_mut(st, p, *a, *sp, errs);
                             // (unused_mut: a `let mut x;` assigned when it may have a value already needs the `mut`)
                             if st.inited.binary_search(&p.local).is_ok() && self.mut_flow.borrow().0.binary_search(&p.local).is_ok() {

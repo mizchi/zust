@@ -266,7 +266,7 @@ impl St<'_> {
     fn tok_text(&mut self, st: usize, en: usize, kind: u8, text: &[u8]) {
         if self.cur.is_none() {
             let ln = self.line_at(st);
-            self.cur = Some((st, ln, vec![]));
+            self.cur = Some((st, ln, Vec::with_capacity(12)));
         }
         let item = self.cur.as_mut().unwrap();
 
@@ -303,14 +303,18 @@ impl St<'_> {
         // (種類, 長さ, 本体) の列にする。長さを入れるので曖昧さがない
         let tag = kind << 1 | joint as u8;
         let text = if text.is_empty() { &self.s[st..en] } else { text };
-        // Punctuation and one-byte names fit in a single append.
-        // Keep the exact tag / little-endian length / bytes encoding.
-        if let [byte] = text {
-            self.buf.extend_from_slice(&[tag, 1, 0, 0, 0, *byte]);
-        } else {
-            let [a, b, c, d] = (text.len() as u32).to_le_bytes();
-            self.buf.extend_from_slice(&[tag, a, b, c, d]);
-            self.buf.extend_from_slice(text);
+        // A single append for punctuation and short identifiers avoids
+        // growing the buffer twice. Keep the token encoding unchanged.
+        match text {
+            [a] => self.buf.extend_from_slice(&[tag, 1, 0, 0, 0, *a]),
+            [a, b] => self.buf.extend_from_slice(&[tag, 2, 0, 0, 0, *a, *b]),
+            [a, b, c] => self.buf.extend_from_slice(&[tag, 3, 0, 0, 0, *a, *b, *c]),
+            [a, b, c, d] => self.buf.extend_from_slice(&[tag, 4, 0, 0, 0, *a, *b, *c, *d]),
+            _ => {
+                let [a, b, c, d] = (text.len() as u32).to_le_bytes();
+                self.buf.extend_from_slice(&[tag, a, b, c, d]);
+                self.buf.extend_from_slice(text);
+            }
         }
         self.last_tok = (at, self.buf.len());
         self.prev_punct = op;
@@ -8638,6 +8642,8 @@ pub(crate) const STD_RENAMES: &[(&str, &str, &str)] = &[
     ("btree_map", "Entry", "__BtE"),
     ("btree_map", "OccupiedEntry", "__BtOccupiedE"),
     ("btree_map", "VacantEntry", "__BtVacantE"),
+    // Keep iterator Once distinct from the synchronization primitive.
+    ("iter", "Once", "__I1"),
 ];
 
 /// The original name of a standard type whose path was lowered to a prelude name.

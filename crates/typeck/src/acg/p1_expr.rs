@@ -3278,6 +3278,25 @@ impl Cx<'_> {
                     };
                 }
                 if unsizing {
+                    // A cast unsizes an already constructed Box. Its
+                    // target cannot supply an expected return type to
+                    // a diverging closure inside Box::new.
+                    if let Ty::Box(Ty::Dyn(tr)) = to
+                        && super::p2_call::is_box_new(x)
+                        && let Expr::Call(_, args) = strip_paren(x)
+                        && let [Expr::Closure(_, params, None, body, _)] = args.as_slice()
+                        && panic_tail(body) && !has_explicit_return(body)
+                        && let Ok((inputs, Ty::Unit)) = self.dyn_fn_sig(tr)
+                        && params.len() == inputs.len()
+                    {
+                        let mut tail = strip_paren(body);
+                        while let Expr::Block(_, _, b) = tail
+                            && let Some(Stmt::Expr(e, _)) = b.stmts.last()
+                        {
+                            tail = strip_paren(e);
+                        }
+                        return Err(self.at(expr_start(tail), "expected closure to return `()`, but it returns `!` (E0271)".into()));
+                    }
                     let (v, t) = self.expr(x, Some(to))?;
                     self.same(SP, t, to)?;
                     return Ok((v, t));
@@ -12302,6 +12321,14 @@ fn c_body(c: &Expr) -> Expr {
         Expr::Closure(_, _, _, b, ..) => (**b).clone(),
         e => e.clone(),
     }
+}
+
+fn has_explicit_return(e: &Expr) -> bool {
+    if matches!(e, Expr::Return(..)) { return true; }
+    if matches!(e, Expr::Closure(..)) { return false; }
+    let mut found = false;
+    crate::ast_closure::each_child_pub(e, &mut |child| found |= has_explicit_return(child));
+    found
 }
 
 /// whether a closure body is (or ends with) a `panic!`-like macro

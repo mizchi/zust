@@ -16953,6 +16953,17 @@ impl Cx<'_> {
             self.b.ins().trap(TrapCode::unwrap_user(1));
             return Ok(self.dead());
         }
+        // Returning a value of a zero-variant enum is impossible.
+        // Cut the control-flow edge for borrow checking, preserving
+        // the nominal result type for type checking unreachable code.
+        if let Ty::Struct(sid) = sig.ret
+            && self.prog.structs[sid as usize].is_enum
+            && self.prog.structs[sid as usize].variants.is_empty()
+        {
+            self.b.ins().trap(TrapCode::unwrap_user(1));
+            self.dead();
+            return Ok(self.zero_of(result));
+        }
         if let Some(location) = previous {
             self.swap_custom_panic_caller(location);
         }

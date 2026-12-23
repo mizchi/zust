@@ -16628,3 +16628,37 @@ fn lifetime_dependent_self_predicates_and_private_uninhabited_fields() {
         assert!(ds.iter().any(|d| d.msg.contains(code)), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn forwarded_const_args_and_cast_closure_results() {
+    let check = |src: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(src);
+    let bound = "trait Needed{} fn take<T:Needed,const N:usize>(){} fn caller<const N:usize>(){take::<(),N>();} fn main(){}";
+    let cast = "fn main(){let _c = Box::new(||{panic!();}) as Box<dyn Fn()>;}";
+    let after = "enum E{A} fn make()->E{panic!()} fn f(){let x=1;let e=make();x+=1;drop(e);} fn main(){}";
+    for (src, msg) in [(bound, "(): Needed"), (cast, "but it returns `!`"), (after, "cannot assign twice")] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+    for src in [
+        bound.replace("trait Needed{}", "trait Needed{} impl Needed for (){}"),
+        cast.replace("||{", "|| -> () {"),
+        cast.replace("panic!();", "if true {return;} panic!();"),
+        after.replace("E{A}", "E{}"),
+        "use std::iter::Once; fn f(_:Once<u8>,_:std::sync::Once){} fn main(){}".into(),
+    ] {
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn owned_array_pattern_moves_non_copy_elements() {
+    let src = "fn twice<F:Fn()>(_:F){} fn main(){let xs=[String::new()];let c=||{let [v]=xs;};twice(c);}";
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.msg.contains("E0525")), "{ds:?}");
+    for ok in [src.replace("String::new()", "1"), src.replace("[v]", "[ref v]")] {
+        let ds = check(&ok);
+        assert!(ds.is_empty(), "{ok}: {ds:?}");
+    }
+}

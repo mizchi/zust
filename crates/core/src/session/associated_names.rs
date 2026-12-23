@@ -1092,6 +1092,9 @@ pub(super) fn check(
             .chain(sm.aliases.iter().flat_map(|(_, names, _)| names.iter().map(String::as_str)));
         let sees_self = owner.is_some() || sm.trait_decl.is_some();
         let shorthand = || {
+            // Both projection scans require a path separator. Most
+            // signatures and impl members contain none.
+            if !text.contains("::") { return false; }
             if !sees_self && parameters().next().is_none() {
                 return false;
             }
@@ -1107,7 +1110,7 @@ pub(super) fn check(
                 }
             };
             projected_parameter(text, relevant)
-                || text.contains("::") && (text.contains("/*") || text.contains("//"))
+                || (text.contains("/*") || text.contains("//"))
                     && projected_parameter(&super::blank_comments(text), relevant)
         };
         if !candidate(prog, text, owner, check) && !shorthand() {

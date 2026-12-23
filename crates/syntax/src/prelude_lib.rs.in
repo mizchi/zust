@@ -5171,6 +5171,7 @@ impl<T> ExactSizeIterator for __IterOnce<T> {
         self.v.is_some() as usize
     }
 }
+pub type __I1<T> = __IterOnce<T>;
 pub fn __core_once<T>(v: T) -> __IterOnce<T> {
     __IterOnce { v: Some(v) }
 }
