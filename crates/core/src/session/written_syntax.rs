@@ -31,7 +31,7 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool, has_
     {
         return true;
     }
-    if has(b"let self") || attrs && has(b"#![path")
+    if has_bang && (has(b"!let") || has(b"! let")) || has(b"let self") || attrs && has(b"#![path")
         || memchr::memchr(b'\'', b).is_some() && (has(b"break '") || has(b"continue '")) && has(b"fn ")
         || has_use && has(b"use ") && has(b"fn ") && memchr::memchr(b'<', b).is_some()
             && memchr::memmem::find_iter(b, b"use ").any(|i| b.get(i + 4).is_some_and(u8::is_ascii_uppercase))
@@ -533,6 +533,9 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
             if j > k + 3 && tokens.get(j).is_some_and(|t| t.0 == 0) && word(j) != "self" && matches!(word(j + 1), "," | ")") {
                 return error("expected one of `:`, `@`, or `|` after parameter name");
             }
+        }
+        if name == "let" && prev == "!" {
+            return error("expected expression, found `let` statement");
         }
         if name == "self" && prev == "let" && matches!(next, "=" | ";" | ":") && word(k + 2) != ":" {
             return error("expected unit struct, unit variant or constant, found local variable `self` (E0530)");

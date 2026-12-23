@@ -2975,6 +2975,12 @@ impl Insts {
                 if pn == "Self" && prog.prim_ref_only.contains(&(t, tr.clone())) {
                     continue;
                 }
+                if prog.recursion_limit < 128 && matches!(tr.as_str(), "Send" | "Sync")
+                    && !prog.tdb.user.contains(tr.as_str()) && !prog.has_param(t)
+                    && prog.auto_trait_overflows(t, tr == "Sync")
+                {
+                    return Err(format!("overflow evaluating the requirement `{}: {tr}` (E0275)", prog.tn(t)));
+                }
                 // (the bound needs a goal that needs itself: inductive, so it does not hold. Overflow stays
                 // accepted: the limit is not rustc's)
                 if !prog.has_param(t) && prog.evaluate(t, tr) == Certainty::Maybe(MaybeCause::Cycle) {
@@ -10928,6 +10934,36 @@ impl Program {
             }
             _ => true,
         }
+    }
+
+    /// With an explicitly small recursion limit, structural auto trait
+    /// obligations can overflow before reaching the innermost field.
+    /// A repeated goal along a path closes coinductively.
+    fn auto_trait_overflows(&self, t: Ty, sync: bool) -> bool {
+        fn visit(prog: &Program, t: Ty, sync: bool, path: &mut Vec<(Ty, bool)>, seen: &mut FxSet<(Ty, bool, usize)>) -> bool {
+            if path.contains(&(t, sync)) || !seen.insert((t, sync, path.len())) {
+                return false;
+            }
+            if path.len() >= prog.recursion_limit {
+                return true;
+            }
+            path.push((t, sync));
+            let overflow = match t {
+                Ty::Ref(m, inner) => visit(prog, *inner, sync || !m, path, seen),
+                Ty::Array(inner, _) | Ty::Slice(inner) | Ty::Box(inner) => visit(prog, *inner, sync, path, seen),
+                Ty::Struct(id) if !prog.is_prelude_struct(prog.base_of(id)) => {
+                    let base = prog.base_of(id);
+                    let sd = &prog.structs[id as usize];
+                    !prog.impls.contains(&(base, if sync { "Sync" } else { "Send" }.to_owned()))
+                        && sd.fields.iter().chain(sd.variants.iter().flat_map(|v| &v.fields))
+                            .any(|f| visit(prog, f.1, sync, path, seen))
+                }
+                _ => false,
+            };
+            path.pop();
+            overflow
+        }
+        visit(self, t, sync, &mut Vec::new(), &mut FxSet::default())
     }
 
     fn auto_trait(&self, t: Ty, sync: bool, d: u32) -> bool {

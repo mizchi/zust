@@ -3208,6 +3208,7 @@ compile-fail	did_you_mean/issue-56028-there-is-an-enum-variant.rs
 compile-fail	did_you_mean/issue-87830-try-brackets-for-arrays.rs
 compile-fail	did_you_mean/println-typo.rs
 compile-fail	did_you_mean/pub-macro-rules.rs
+compile-fail	did_you_mean/recursion_limit.rs
 compile-fail	did_you_mean/recursion_limit_macro.rs
 compile-fail	did_you_mean/replace-impl-infer-ty-from-trait.rs
 compile-fail	did_you_mean/sugg-stable-import-first-issue-140240.rs
@@ -6814,6 +6815,7 @@ compile-fail	mismatched_types/recovered-block.rs
 compile-fail	mismatched_types/ref-pat-suggestions.rs
 compile-fail	mismatched_types/show_module.rs
 compile-fail	mismatched_types/similar_paths.rs
+compile-fail	mismatched_types/similar_paths_primitive.rs
 compile-fail	mismatched_types/starts-with-stringify-type-mismatch-48364.rs
 compile-fail	mismatched_types/string-clone-mismatch-61106.rs
 compile-fail	mismatched_types/suggest-adding-or-removing-ref-for-binding-pattern.rs
@@ -8755,6 +8757,7 @@ build-pass	recursion/issue-86784.rs
 run-pass	recursion/recursion-tail-call-no-arg-leak.rs
 run-pass	recursion/recursion-tail-cps.rs
 compile-fail	recursion/recursion_limit/empty.rs
+compile-fail	recursion/recursion_limit/invalid-attribute-105700.rs
 compile-fail	recursion/recursion_limit/invalid_digit.rs
 compile-fail	recursion/recursion_limit/invalid_digit_type.rs
 compile-fail	recursion/recursion_limit/no-value.rs
@@ -9033,6 +9036,7 @@ compile-fail	resolve/builtin-attribute-not-value.rs
 compile-fail	resolve/cannot-find-value-in-scope-22811.rs
 compile-fail	resolve/change-ty-to-const-param-sugg-0.rs
 compile-fail	resolve/closure-suggestion-in-impl.rs
+check-pass	resolve/conflicting-primitive-names.rs
 run-pass	resolve/const-iter-no-conflict-for-loop.rs
 check-pass	resolve/const-with-typo-in-pattern-binding-ice-135289.rs
 compile-fail	resolve/const-with-typo-in-pattern-binding.rs
@@ -9429,6 +9433,7 @@ compile-fail	rfcs/rfc-2457-non-ascii-idents/no_mangle_nonascii_forbidden.rs
 check-pass	rfcs/rfc-2457-non-ascii-idents/utf8_idents.rs
 run-pass	rfcs/rfc-2497-if-let-chains/ast-lowering-does-not-wrap-let-chains.rs
 compile-fail	rfcs/rfc-2497-if-let-chains/ast-validate-guards.rs
+compile-fail	rfcs/rfc-2497-if-let-chains/avoid-invalid-mir.rs
 check-pass	rfcs/rfc-2497-if-let-chains/chains-without-let.rs
 compile-fail	rfcs/rfc-2497-if-let-chains/edition-gate.rs
 compile-fail	rfcs/rfc-2497-if-let-chains/ensure-that-let-else-does-not-interact-with-let-chains.rs

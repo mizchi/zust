@@ -15663,3 +15663,35 @@ fn bare_callable_objects_respect_edition_and_extension_traits_infer_float_receiv
     assert!(ds.is_empty(), "{ds:?}");
     assert!(!check(&source.replace("5.0", "5.0f64"), 2018).is_empty());
 }
+
+#[test]
+fn small_recursion_limits_cover_auto_traits_and_attribute_expansion() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"#![recursion_limit="2"]
+struct Inner(u8);
+struct Outer(Inner);
+fn need<T: Send>() {}
+fn main() { need::<Outer>(); }"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 5 && d.msg.contains("overflow evaluating")), "{ds:?}");
+    assert!(check(&src.replace("\"2\"", "\"3\"")).is_empty());
+    assert!(check(&src.replace("fn need", "unsafe impl Send for Outer {} fn need")).is_empty());
+    let ds = check("#![recursion_limit=\"1\"]\n#![unavailable]\n#![unavailable]\nfn main() {}");
+    assert!(ds.iter().any(|d| d.line == 3 && d.msg.contains("recursion limit")), "{ds:?}");
+    let ds = check("const N: usize = {\n !let x = 1; 0 };\nstruct S([u8; N]); fn main() {}");
+    assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("expected expression")), "{ds:?}");
+}
+
+#[test]
+fn a_struct_can_shadow_a_primitive_in_the_type_namespace() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check("struct bool; fn f(x: bool) {} fn main() { f(true); }");
+    assert!(ds.iter().any(|d| d.msg.contains("mismatched types")), "{ds:?}");
+    for src in [
+        "struct bool; fn f(x: std::primitive::bool) {} fn main() { f(true); }",
+        "mod m { struct f32 { value: u8 } fn f(x: f32) -> u8 { x.value } } fn main() { let _: f32 = 1.0; }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}

@@ -8768,7 +8768,14 @@ fn rename_module_collisions_pass(
     // (and a `use` that renames an item of the crate's root, `use Foo as Bar;` / `use crate::Foo as Bar;` / `use
     // self::Foo as Bar;`: without a module nothing else writes the name through the item)
     let root_aliases = has_use && !variant_aliases && renames_root_item(src);
-    if !has_mod && !std_renames && !variant_aliases && !root_aliases {
+    // A type declaration named after a primitive must be renamed before
+    // parsing type paths, even if it is the only item with that spelling.
+    let primitive_decl = || memchr::memmem::find_iter(src.as_bytes(), b"struct").any(|i| {
+        let tail = src[i + 6..].trim_start();
+        let n = tail.as_bytes().iter().take_while(|&&c| is_ident_cont(c)).count();
+        is_primitive_name(&tail.as_bytes()[..n])
+    });
+    if !has_mod && !std_renames && !variant_aliases && !root_aliases && !primitive_decl() {
         return None;
     }
     let s = src.as_bytes();
@@ -8818,7 +8825,7 @@ fn rename_module_collisions_pass(
         k += 1;
     }
     // (no module: only for a `use` that renames an item of std)
-    if mods.is_empty() && !std_renames && !variant_aliases && !root_aliases && !renames_std(src) {
+    if mods.is_empty() && !std_renames && !variant_aliases && !root_aliases && !renames_std(src) && !primitive_decl() {
         return None;
     }
     // トークン k のスコープ (いちばん内側のモジュール。なければ usize::MAX = ルート)。
@@ -9037,8 +9044,17 @@ fn rename_module_collisions_pass(
     for d in &defs {
         let entry = !entry_imports.is_empty() && d.1 != usize::MAX && is_id(d.2-1, b"fn")
             && entry_imports.contains(&(d.1, d.0.as_slice()));
+        let shadows_primitive = is_primitive_name(&d.0) && is_id(d.2 - 1, b"struct");
+        if shadows_primitive && d.1 == usize::MAX {
+            let mut nn = b"__zust_type_".to_vec();
+            nn.extend_from_slice(&d.0);
+            while def_set.contains(&(d.1, nn.as_slice())) { nn.push(b'_'); }
+            renamed_map.insert((d.1, d.0.as_slice()), nn.clone());
+            renamed.push((d.1, d.0.clone(), nn));
+            continue;
+        }
         if d.1 != usize::MAX && !renamed_map.contains_key(&(d.1, d.0.as_slice()))
-            && (in_crate(d.1) || entry || d.0 == b"main" && is_id(d.2-1, b"fn") || colliding(&d.0)
+            && (shadows_primitive || in_crate(d.1) || entry || d.0 == b"main" && is_id(d.2-1, b"fn") || colliding(&d.0)
                 // Flatten a qualified alias to its declaration even where another alias shadows its name.
                 || is_id(d.2 - 1, b"type")
                 // Preserve the distinction between a program's fs::copy and the prelude helper.

@@ -15451,6 +15451,17 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
         // (an inner attribute rustc does not know, `#![some_nonexistent_attribute]`; the crate-level ones of rustc's
         // that the list of item attributes leaves out are known)
         if standalone && unknown(name) && !matches!(name, "move_size_limit" | "pattern_complexity_limit" | "crate_id" | "no_start") {
+            // Unresolved inner attributes are successively expanded as
+            // attribute macros. Report exhaustion at the first excess one.
+            let limit = crate::macros::recursion_limit(head);
+            if limit < inner_at.len()
+                && let Some(&(where_, attr, _)) = inner_at.iter().filter(|(_, attr, _)| {
+                    unknown(attr) && !matches!(*attr, "move_size_limit" | "pattern_complexity_limit" | "crate_id" | "no_start")
+                }).nth(limit)
+            {
+                let n = head[..where_].matches('\n').count() + 1;
+                return Some(format!("{n}:1: recursion limit reached while expanding `{attr}`"));
+            }
             let n = head[..at].matches('\n').count() + 1;
             return Some(format!("{n}:1: cannot find attribute `{name}` in this scope"));
         }
