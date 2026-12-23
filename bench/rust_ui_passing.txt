@@ -2041,6 +2041,7 @@ compile-fail	coercion/non-primitive-cast-135412.rs
 compile-fail	coercion/pin-dyn-dispatch-sound.rs
 compile-fail	coercion/ptr-mutability-errors.rs
 compile-fail	coercion/retslot-cast.rs
+check-pass	coercion/struct-coerce-vec-to-slice.rs
 check-pass	coercion/struct-literal-field-type-coercion-to-expected-type.rs
 compile-fail	coercion/subtyping-inhibits-deref-coercion.rs
 run-pass	coercion/trait-object-arrays-11205.rs
@@ -2113,6 +2114,7 @@ check-pass	coherence/error-type-coherence-no-ice.rs
 compile-fail	coherence/fuzzing/best-obligation-ICE.rs
 compile-fail	coherence/illegal-copy-bad-projection.rs
 compile-fail	coherence/impl-coherence-error-for-undefined-type-18058.rs
+compile-fail	coherence/incoherent-even-though-we-fulfill.rs
 check-pass	coherence/inherent-impls-with-same-fn-ptr-return.rs
 compile-fail	coherence/inter-crate-ambiguity-causes-notes.rs
 compile-fail	coherence/normalize-for-errors.rs
@@ -2129,6 +2131,7 @@ check-pass	coherence/super-traits/super-trait-knowable-1.rs
 check-pass	coherence/super-traits/super-trait-knowable-2.rs
 check-pass	coherence/super-traits/super-trait-knowable-3.rs
 check-pass	coherence/trait-implementation-coherence-check-57162.rs
+compile-fail	coherence/warn-when-cycle-is-error-in-coherence.rs
 compile-fail	collections/btreemap/btreemap-index-mut-2.rs
 compile-fail	collections/btreemap/btreemap-index-mut.rs
 compile-fail	collections/btreemap/btreemap_dropck.rs
@@ -2151,6 +2154,7 @@ compile-fail	compare-method/region-unrelated.rs
 compile-fail	compare-method/reordered-type-param.rs
 compile-fail	compare-method/trait-bound-on-type-parameter.rs
 compile-fail	compare-method/traits-misc-mismatch-1.rs
+compile-fail	compare-method/traits-misc-mismatch-2.rs
 compile-fail	compile-flags/invalid/need-crate-arg-ignore-tidy$x.rs
 check-pass	compiletest-self-test/dir.with.dots/test.rs
 check-pass	compiletest-self-test/no-prefer-dynamic-means-no-so.rs
@@ -4441,6 +4445,7 @@ compile-fail	generics/issue-80512-param-reordering-with-defaults.rs
 compile-fail	generics/issue-83556.rs
 compile-fail	generics/issue-95208-ignore-qself.rs
 compile-fail	generics/issue-95208.rs
+compile-fail	generics/issue-98432.rs
 compile-fail	generics/lifetime-before-type-params.rs
 compile-fail	generics/missing-param-but-has-colon-144215.rs
 run-pass	generics/newtype-with-generics.rs
@@ -10959,6 +10964,7 @@ compile-fail	traits/similarly_named_trait.rs
 check-pass	traits/solver-cycles/100347-recursive-enum-cow-slice.rs
 check-pass	traits/solver-cycles/107481-self-referential-struct-cow-as-last-field.rs
 compile-fail	traits/solver-cycles/assoc-equality-cycle.rs
+compile-fail	traits/solver-cycles/cycle-via-builtin-auto-trait-impl.rs
 check-pass	traits/solver-cycles/inductive-canonical-cycle.rs
 compile-fail	traits/solver-cycles/self-item-cycle.rs
 compile-fail	traits/span-bug-issue-121414.rs
@@ -11666,7 +11672,9 @@ run-pass	unsized/issue-23649-1.rs
 run-pass	unsized/issue-23649-2.rs
 build-pass	unsized/issue-23649-3.rs
 check-pass	unsized/issue-40231-1.rs
+check-pass	unsized/issue-40231-2.rs
 compile-fail	unsized/issue-75707.rs
+check-pass	unsized/issue-75899-but-gats.rs
 compile-fail	unsized/issue-91801.rs
 compile-fail	unsized/issue-91803.rs
 check-pass	unsized/maybe-bounds-where-cpass.rs
