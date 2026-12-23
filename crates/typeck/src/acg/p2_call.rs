@@ -17000,6 +17000,17 @@ impl Cx<'_> {
         if sig.is_extern && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg())) {
             return self.c_call(CCall::Symbol(target), &sig, cv, sret, span).map(|(v, _)| (v, result));
         }
+        // Preserve item identity for inferred arguments before inlining.
+        // An explicit fn pointer type deliberately coerces the item.
+        if turbofish.is_none() && self.prog.type_name_crate.is_some() && result == Ty::Ref(false, &Ty::Str)
+            && let Some(dst) = sret && let Some(name) = self.reflected_argument(id, args, &sig.params)
+        {
+            let lit = Expr::Lit(format!("{name:?}"), Default::default());
+            if let (Some(ptr), _) = self.expr(&lit, Some(result))? {
+                self.copy(dst, ptr, result);
+                return Ok((Some(dst), result));
+            }
+        }
         // (-O: 小さい prelude の関数は呼ばずに本体を展開する)
         if let Some(r) = self.try_inline(target, &sig, &cv)? {
             if let Some(a) = sret {

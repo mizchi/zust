@@ -1833,6 +1833,12 @@ pub struct Program {
     pub panic_source: Option<PanicSource>,
     /// Crate path used by std::any::type_name when present.
     pub type_name_crate: Option<String>,
+    /// Lexical parent functions of hoisted local items, for reflection.
+    pub type_name_owners: Vec<(String, u32)>,
+    /// Generic functions that return type_name::<T>() for their one input.
+    pub type_name_wrappers: Vec<u32>,
+    /// Async closure definitions with a separate future body.
+    pub type_name_async: Vec<u32>,
     /// Consts and statics
     pub consts: Vec<ConstDef>,
     /// Anonymous values are checked at their declarations and have no name for lookup.
@@ -4714,6 +4720,9 @@ impl Program {
             panic_handler: None,
             panic_source: None,
             type_name_crate: None,
+            type_name_owners: vec![],
+            type_name_wrappers: vec![],
+            type_name_async: vec![],
             consts: vec![],
             anonymous_consts: vec![],
             const_index: FxMap::default(),

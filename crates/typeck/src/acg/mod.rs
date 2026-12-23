@@ -32,6 +32,7 @@ mod p6_match_drop;
 mod p7_fmt_hash_cmp;
 mod p8_misc;
 mod p9_inline;
+mod reflection;
 mod exhaust;
 mod held;
 mod simd;

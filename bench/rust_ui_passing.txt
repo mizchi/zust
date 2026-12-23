@@ -604,6 +604,7 @@ compile-fail	async-await/async-closures/suggest-impl-async-fn-issue-148493.rs
 compile-fail	async-await/async-closures/tainted-body-2.rs
 compile-fail	async-await/async-closures/tainted-body.rs
 check-pass	async-await/async-closures/truncated-fields-when-imm.rs
+run-pass	async-await/async-closures/type-name.rs
 check-pass	async-await/async-closures/unifying-function-types-involving-hrtb.rs
 check-pass	async-await/async-closures/validate-synthetic-body.rs
 compile-fail	async-await/async-closures/without-precise-captures-we-are-powerless.rs
@@ -6878,6 +6879,7 @@ run-pass	mir/mir_match_arm_guard.rs
 run-pass	mir/mir_match_test.rs
 run-pass	mir/mir_misc_casts.rs
 run-pass	mir/mir_raw_fat_ptr.rs
+run-pass	mir/mir_refs_correct.rs
 run-pass	mir/mir_small_agg_arg.rs
 run-pass	mir/mir_static_subtype.rs
 run-pass	mir/mir_struct_with_assoc_ty.rs
@@ -11442,6 +11444,7 @@ compile-fail	type/type-error-break-tail.rs
 compile-fail	type/type-mismatch-multiple.rs
 compile-fail	type/type-mismatch-same-crate-name.rs
 compile-fail	type/type-mismatch.rs
+run-pass	type/type-name-basic.rs
 compile-fail	type/type-parameter-defaults-referencing-Self-ppaux.rs
 compile-fail	type/type-parameter-defaults-referencing-Self.rs
 compile-fail	type/type-parameter-names.rs
@@ -11654,6 +11657,7 @@ compile-fail	typeck/terr-sorts.rs
 check-pass	typeck/tuple-ref-order-distinct-impls.rs
 compile-fail	typeck/type-arguments-on-local-variable-60989.rs
 compile-fail	typeck/type-inference-for-associated-types-69683.rs
+run-pass	typeck/type-name-intrinsic-usage-61894.rs
 compile-fail	typeck/type-placeholder-fn-in-const.rs
 compile-fail	typeck/typeck-builtin-bound-type-parameters.rs
 compile-fail	typeck/typeck-cast-pointer-to-float.rs

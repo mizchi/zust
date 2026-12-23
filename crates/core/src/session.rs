@@ -4586,6 +4586,7 @@ impl Session {
         }
         if memchr::memmem::find(src0.as_bytes(), b"type_name").is_some() {
             let stem = self.ctx.map.inputs.first().and_then(|path| path.file_stem()).and_then(|name| name.to_str());
+            reflection_paths(&mut prog, &src, &items[..user], &sums[..user]);
             prog.type_name_crate = Some(crate::macros::crate_name_attribute(src0).map(str::to_owned)
                 .unwrap_or_else(|| stem.unwrap_or("rust_out").replace('-', "_")));
         }
@@ -23375,6 +23376,9 @@ impl Session {
             }
             if let Some(root) = &a.prog.type_name_crate {
                 h.add(root);
+                h.add(&a.prog.type_name_owners);
+                h.add(&a.prog.type_name_wrappers);
+                h.add(&a.prog.type_name_async);
             }
             if let Some(source) = &a.prog.panic_source {
                 h.add(&source.cache_key);
@@ -41269,5 +41273,51 @@ impl CrateCtx {
     pub(crate) fn holds_little(&self) -> bool {
         self.map.segs.is_empty() && self.map.files.is_empty() && self.map.macro_spans.is_none() && self.deps.is_empty()
             && self.dep_ranges.is_empty() && self.dep_fns.is_empty() && self.body_record.is_none()
+    }
+}
+
+/// Recover lexical parents of local items hoisted by prep. Reflection
+/// uses the enclosing definition even when lookup uses the hoisted name.
+fn reflection_paths(prog: &mut Program, src: &str, items: &[SrcItem], sums: &[Summary]) {
+    let marks = crate::prep::hoist_marks(src);
+    let mut scopes = vec![];
+    for (id, &item) in prog.item_of.iter().enumerate() {
+        let Some(item) = item.and_then(|i| items.get(i as usize)) else { continue };
+        if prog.closures.contains_key(&(id as u32)) { continue; }
+        let start = crate::prep::hoisted_at(&marks, item.line).unwrap_or(item.line);
+        let text = &src[item.start..item.end];
+        let end = start + text.bytes().filter(|&b| b == b'\n').count();
+        scopes.push((start, end, id as u32));
+        if text.contains("async") && let Ok(Some(f)) = parse_fn(src, item) {
+            for (index, closure) in crate::ast_closure::closures_of(&f.block).iter().enumerate() {
+                if crate::ast_closure::async_closure_inner(closure).is_some()
+                    && let Some(&fid) = prog.closure_by.get(&(id as u32, index as u32))
+                {
+                    prog.type_name_async.push(fid);
+                }
+            }
+        }
+        if text.contains("type_name") && let Ok(Some(f)) = parse_fn(src, item)
+            && let [crate::parse::Stmt::Expr(crate::parse::Expr::Call(func, args), false)] = f.block.stmts.as_slice()
+            && args.is_empty() && let crate::parse::Expr::Path(None, p) = &**func
+            && (p.segs.len() == 1 && !prog.index.contains_key("type_name")
+                || p.segs.len() == 3 && matches!(p.segs[0].name.as_str(), "std" | "core") && p.segs[1].name == "any")
+            && let Some(seg) = p.segs.last().filter(|s| s.name == "type_name")
+            && let [crate::parse::GArg::Ty(crate::parse::Ty::Path(None, ty))] = seg.args.as_slice()
+            && let [arg] = ty.segs.as_slice()
+            && let sig = &prog.sigs[id]
+            && sig.params == [Ty::Param(0)] && sig.generics.len() == 1 && arg.name == sig.generics[0].0 && arg.args.is_empty()
+            && matches!(sig.ret, Ty::Ref(false, Ty::Str))
+        {
+            prog.type_name_wrappers.push(id as u32);
+        }
+    }
+    for (item, sm) in items.iter().zip(sums) {
+        let Some(line) = crate::prep::hoisted_at(&marks, item.line) else { continue };
+        let Some(&(_, _, owner)) = scopes.iter().filter(|&&(lo, hi, _)| lo < line && line <= hi)
+            .min_by_key(|&&(lo, hi, _)| hi - lo) else { continue };
+        for name in sm.structs.iter().map(|s| &s.0).chain(sm.enums.iter().map(|s| &s.0)).chain(sm.fns.iter().map(|s| &s.0)) {
+            prog.type_name_owners.push((name.clone(), owner));
+        }
     }
 }
