@@ -1385,11 +1385,13 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<M
             // (`pub(self)` is private too)
             let private = b == k || src[toks[b].1..toks[k].1].split_whitespace().collect::<String>() == "pub(self)";
             let (b2, cfg_test, path_attr, import_macros) = attrs_before(src, s, &toks, b, cfg);
-            // An imported macro can discard or relocate an item fragment.
-            // Keep its path and declaration together until the matcher runs.
-            // Local wrappers and cfg_if! already participate in file discovery.
+            // An item inside a delimited macro argument may be discarded or
+            // relocated. Keep its attributes through matching. A direct module
+            // item in a wrapper (including one defined in a parent file) still
+            // needs normal file discovery before expansion.
             if path_attr.is_some() && let Some(open) = enclosing_macro(s, &toks[..k])
-                && open >= 2 && is_sym(open - 1, b'!') && tok(open - 2) != b"cfg_if"
+                && open >= 2 && open + 1 < b2 && is_sym(open - 1, b'!') && tok(open - 2) != b"cfg_if"
+                && matches!(tok(open + 1), b"[" | b"(" | b"{")
                 && !(2..open - 2).any(|j| tok(j) == tok(open - 2) && is_sym(j - 1, b'!') && tok(j - 2) == b"macro_rules")
             {
                 k += 3;
@@ -1664,6 +1666,9 @@ fn main() {}
         let (text, files) = super::blank_mod_decls(input, &Default::default()).unwrap();
         assert!(files.is_empty());
         assert_eq!(text, input);
+        let direct = r#"enabled! { #[path = "native.rs"] mod imp; }"#;
+        let (_, files) = super::blank_mod_decls(direct, &Default::default()).unwrap();
+        assert_eq!(files[0].path_attr.as_deref(), Some("native.rs"));
         let active = r#"cfg_if! { if #[cfg(all())] { #[path="active.rs"] mod child; } }"#;
         let (_, files) = super::blank_mod_decls(active, &Default::default()).unwrap();
         assert_eq!(files[0].path_attr.as_deref(), Some("active.rs"));
