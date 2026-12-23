@@ -16757,3 +16757,14 @@ fn local_receiver_inference_and_borrow_scopes() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn uninitialized_alternatives_require_coverage_and_assignment() {
+    let check = |src: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(src);
+    let missing = check("fn main(){let (Some(x) | Some(x)): Option<u8>;}");
+    assert!(missing.iter().any(|d| d.msg.contains("refutable pattern")), "{missing:?}");
+    let early = check("fn main(){let (Ok(x) | Err(x)): Result<u8,u8>; let _n = x;}");
+    assert!(early.iter().any(|d| d.msg.contains("isn't initialized")), "{early:?}");
+    let ok = check("fn main(){let (Ok(x) | Err(x)): Result<u8,u8>; x = 1; let _n = x;}");
+    assert!(ok.is_empty(), "{ok:?}");
+}
