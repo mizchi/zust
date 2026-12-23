@@ -405,6 +405,18 @@ impl<'p> Solver<'p> {
                 _ => None,
             }
         };
+        // Comparing two references delegates to their referents'
+        // PartialEq impl. An array of literals can thus get its element
+        // type from a borrowed Vec even though the containers differ.
+        if let (Some(Shape::Ref(_, x)), Some(Shape::Ref(_, y))) = (self.shape[fa as usize], self.shape[fb as usize]) {
+            let (x, y) = (self.find(x), self.find(y));
+            if shape_tag(&self.shape[x as usize]) != shape_tag(&self.shape[y as usize])
+                && let (Some(left), Some(right)) = (elem(self, x), elem(self, y))
+            {
+                self.elem_hint(left, right);
+                return;
+            }
+        }
         let same_kind = shape_tag(&self.shape[fa as usize]) == shape_tag(&self.shape[fb as usize]);
         match (elem(self, fa), elem(self, fb)) {
             (Some(x), Some(y)) if !same_kind || matches!(self.shape[fa as usize], Some(Shape::Adt(..) | Shape::Known(Ty::Struct(_)))) => {
@@ -1221,7 +1233,21 @@ impl<'p> Solver<'p> {
                     f = self.adt_args[st as usize];
                 }
                 Some(Shape::Adt(b, st, l)) => {
-                    let cid = *self.prog.closure_of_struct.get(&b)?;
+                    let Some(&cid) = self.prog.closure_of_struct.get(&b) else {
+                        // A call through Deref<Target = dyn Fn(T)> constrains the
+                        // receiver's T even before its initializer has a concrete type.
+                        let d = self.prog.method(b, "deref")?;
+                        let sig = &self.prog.sigs[d as usize];
+                        let Ty::Ref(false, target @ Ty::Dyn(_)) = sig.ret else { return None };
+                        if sig.impl_trait.as_deref()?.rsplit("::").next()? != "Deref" { return None; }
+                        let vars = self.adt_vars_of(st, l);
+                        let mut pv = Vec::with_capacity(sig.generics.len());
+                        for i in 0..sig.generics.len() {
+                            pv.push(Some(*vars.get(self.deref_arg(d, i as u8)?)?));
+                        }
+                        f = self.known_g(*target, &mut pv);
+                        continue;
+                    };
                     let s0 = &self.prog.sigs[cid as usize];
                     if s0.params.len() != n + 1 {
                         return None;
@@ -4108,6 +4134,17 @@ impl<'p> Solver<'p> {
             if self.fits(r, st, 0) {
                 cands.push((st, i));
             }
+        }
+        // Marker impls and impls using only default methods have no
+        // method signature. A single concrete head can still fix the ADT.
+        if cands.is_empty() && prog.tdb.user.contains(tr)
+            && let Some([clause]) = prog.tdb.clauses.get(tr).map(Vec::as_slice)
+            && clause.n == 0 && clause.exact && clause.body.is_empty()
+            && let Some(st @ Ty::Struct(sid)) = clause.self_ty
+            && prog.base_of(sid) == base && self.fits(r, st, 0)
+        {
+            self.unify_pat(r, st, &mut Vec::new(), 0);
+            return true;
         }
         let [(st, i)] = cands[..] else { return callable_hint };
         let gs = &prog.sigs[i].generics;

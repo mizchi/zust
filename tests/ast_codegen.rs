@@ -73,9 +73,16 @@ fn acg_like_rustc(part: usize, parts: usize) {
         }
         let ours = std::process::Command::new(&exe).output().unwrap();
         let rexe = dir.join(format!("{name}.rustc"));
-        let st = std::process::Command::new("rustc")
-            .args(["-Awarnings", "--edition", "2024", "-C", "panic=abort", "-C", "link-arg=-lc", "-C", "link-arg=-Wl,--defsym=rust_eh_personality=0"])
-            .arg(p)
+        let mut rustc = std::process::Command::new("rustc");
+        rustc.args(["-Awarnings", "--edition", "2024", "-C", "link-arg=-lc"]);
+        // Catching a panic requires the unwinding runtime and its real
+        // personality function on the reference side of the comparison.
+        if src.contains("catch_unwind") || src.contains("resume_unwind") {
+            rustc.args(["-C", "panic=unwind"]);
+        } else {
+            rustc.args(["-C", "panic=abort", "-C", "link-arg=-Wl,--defsym=rust_eh_personality=0"]);
+        }
+        let st = rustc.arg(p)
             .arg("-o")
             .arg(&rexe)
             .status()

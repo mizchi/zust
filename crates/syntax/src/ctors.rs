@@ -40,9 +40,8 @@ fn arities(s: &[u8], toks: &[(u8, usize, usize)], defs: &mut Vec<(usize, usize)>
     let mut out = vec![];
     let mut k = 0;
     while k + 1 < toks.len() {
-        let kw = tok(k);
-        if toks[k].0 == 0 && (kw == b"enum".as_slice() || kw == b"struct".as_slice()) && toks[k + 1].0 == 0 {
-            let ty = name(k + 1);
+        if toks[k].0 == 0 && toks[k + 1].0 == 0 && matches!(tok(k), b"enum" | b"struct") {
+            let kw = tok(k);
             let mut j = k + 2;
             if is_sym(j, b'<') {
                 j = count(j).1 + 1;
@@ -50,7 +49,7 @@ fn arities(s: &[u8], toks: &[(u8, usize, usize)], defs: &mut Vec<(usize, usize)>
             if kw == b"struct".as_slice() {
                 if is_sym(j, b'(') {
                     let (n, close) = count(j);
-                    out.push((String::new(), ty, n));
+                    out.push((String::new(), name(k + 1), n));
                     defs.push((j, close));
                 }
                 k = j;
@@ -71,7 +70,7 @@ fn arities(s: &[u8], toks: &[(u8, usize, usize)], defs: &mut Vec<(usize, usize)>
                 if is_sym(m, b'(') || is_sym(m, b'[') || is_sym(m, b'{') {
                     if d == 0 && is_sym(m, b'(') && m >= 1 && toks[m - 1].0 == 0 {
                         let (n, close) = count(m);
-                        out.push((ty.clone(), name(m - 1), n));
+                        out.push((name(k + 1), name(m - 1), n));
                         m = close + 1;
                         continue;
                     }
@@ -242,8 +241,8 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                     j
                 }
                 b"use" => (k + 1..toks.len()).find(|&j| is_sym(j, b';')).unwrap_or(toks.len()),
-                b"impl" | b"trait" | b"struct" | b"enum" | b"union" => declaration_end(k + 1, toks.len(), is_sym),
-                b"fn" if toks.get(k + 1).is_some_and(|t| t.0 == 0) => declaration_end(k + 1, toks.len(), is_sym),
+                b"impl" | b"trait" | b"struct" | b"enum" | b"union" => declaration_end(k + 1, s, &toks),
+                b"fn" if toks.get(k + 1).is_some_and(|t| t.0 == 0) => declaration_end(k + 1, s, &toks),
                 _ => k,
             };
             skip[k..end].fill(true);
@@ -641,29 +640,29 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
 }
 
 /// End of an item header, skipping groups and braces in const arguments.
-fn declaration_end(start: usize, len: usize, is_sym: impl Fn(usize, u8) -> bool) -> usize {
+fn declaration_end(start: usize, src: &[u8], toks: &[(u8, usize, usize)]) -> usize {
     let (mut angles, mut groups) = (0usize, 0usize);
-    for i in start..len {
-        if groups == 0 {
-            if is_sym(i, b';') || is_sym(i, b'}') || (angles == 0 && is_sym(i, b'{')) {
-                return i;
-            }
-            if is_sym(i, b'<') {
-                angles += 1;
-            } else if is_sym(i, b'>') && !is_sym(i - 1, b'-') {
-                angles = angles.saturating_sub(1);
-            }
+    for (i, &(kind, lo, hi)) in toks.iter().enumerate().skip(start) {
+        if kind != 1 || hi != lo + 1 {
+            continue;
         }
-        if is_sym(i, b'(') || is_sym(i, b'[') || is_sym(i, b'{') {
-            groups += 1;
-        } else if is_sym(i, b')') || is_sym(i, b']') || is_sym(i, b'}') {
-            if groups == 0 {
-                return i;
+        match src[lo] {
+            b';' if groups == 0 => return i,
+            b'{' if groups == 0 && angles == 0 => return i,
+            b'<' if groups == 0 => angles += 1,
+            b'>' if groups == 0 => {
+                let (kind, begin, end) = toks[i - 1];
+                if kind != 1 || end != begin + 1 || src[begin] != b'-' {
+                    angles = angles.saturating_sub(1);
+                }
             }
-            groups -= 1;
+            b'(' | b'[' | b'{' => groups += 1,
+            b')' | b']' | b'}' if groups == 0 => return i,
+            b')' | b']' | b'}' => groups -= 1,
+            _ => {}
         }
     }
-    len
+    toks.len()
 }
 
 /// The impls' bodies (from their `{` to their `}`, by token) and the names of their types (`impl<T> Tr for W<T>`:

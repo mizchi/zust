@@ -85,6 +85,14 @@ impl<'p> Cx<'p> {
             (body, g.env(self.prog, target), instance.is_some_and(|i| i.fnptr), g.closure_param_bounds.get(&body).cloned())
         };
         let Some(f) = self.inl.bodies.get(&body_id) else { return Ok(None) };
+        // A user callback needs its own cleanup list when invoked from
+        // the runtime. Inlining into a function without a saved cleanup
+        // head would omit the callback's active locals during unwinding.
+        if self.cleanup_head.is_none() && self.inl.user_origins.contains_key(&body_id)
+            && self.prog.index.contains_key("__exr_cleanup_head") && !self.prog.target.is_wasm()
+        {
+            return Ok(None);
+        }
         // (a fn does not expand itself)
         if body_id == self.root || self.prog.track_caller.contains(&body_id) {
             return Ok(None);
