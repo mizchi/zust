@@ -3508,11 +3508,27 @@ impl Cx<'_> {
     /// The scrutinee of `match` / `if let` / `while let` / a destructuring `let`. A place is read only if a pattern
     /// looks at the value (`let (a, _) = t;` and `match x { _ => .. }` do not read t / x); what it holds flows into the
     /// bindings (see bind_srcs)
+    /// Borrowing part of a constant array in a pattern needs static storage
+    /// just as an explicit shared borrow of the same literal does.
+    fn pattern_place(&mut self, e: &Expr, expected: Option<Ty>, pats: &[&Pat]) -> super::R<(Option<super::Place>, bool)> {
+        let place = self.scrutinee_as(e, expected)?;
+        if let Some(super::Place::Mem(_, _, t @ Ty::Array(..))) = place
+            && let Some(literal) = self.array_literal(e)
+            && pats.iter().any(|p| pat_binds_ref(p)) && !pats.iter().any(|p| pat_binds_ref_mut(p))
+            && super::is_promotable(self, literal) && !self.needs_drop(t)
+            && let Some((Some(addr), Ty::Ref(false, ty))) = self.promote(literal, Some(t))
+            && *ty == t
+        {
+            return Ok((Some(super::Place::Mem(addr, 0, t)), true));
+        }
+        Ok((place, false))
+    }
+
     pub(crate) fn bk_scrutinee(&mut self, e: &Expr, expected: Option<Ty>, pats: &[&Pat]) -> super::R<Option<super::Place>> {
         // (read first: the scrutinee may hold matches of its own)
         let in_let = std::mem::take(&mut self.bk.let_scrut);
         if !self.bk_on() {
-            return self.scrutinee_as(e, expected);
+            return self.pattern_place(e, expected, pats).map(|(p, _)| p);
         }
         let st = if super::is_place_expr(e) { self.bk_place(e).and_then(|x| x.1) } else { None };
         let quiet = super::is_place_expr(e) && !pats.iter().any(|p| pat_reads_ty(self, p, st));
@@ -3526,7 +3542,9 @@ impl Cx<'_> {
             && !pats.iter().any(|pat| pat_binds_ref(pat));
         let enclosing_tuple = std::mem::replace(&mut self.bk.tuple_scrutinee,
             if track_fields { tuple as *const Expr as usize } else { 0 });
-        let r = self.scrutinee_as(e, expected);
+        let place = self.pattern_place(e, expected, pats);
+        let promoted = matches!(place, Ok((_, true)));
+        let r = place.map(|(p, _)| p);
         self.bk.tuple_scrutinee = enclosing_tuple;
         if !track_fields || !matches!(r, Ok(Some(_))) {
             self.bk.scrut_fields = None;
@@ -3580,7 +3598,7 @@ impl Cx<'_> {
         // lift_common_prefix): the pattern matches through it, and `ref xs` borrows what it points to, which outlives
         // the temporary)
         let through_ref = !of_temp && matches!(scrut_t, Some(Ty::Ref(..))) && !pats.iter().any(|p| binds_ref_mut(p));
-        if self.bk.level >= 2 && !in_let && !through_ref && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) && (pats.iter().any(|p| binds_ref_mut(p)) || made_temp(self.prog, e)) {
+        if self.bk.level >= 2 && !promoted && !in_let && !through_ref && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) && (pats.iter().any(|p| binds_ref_mut(p)) || made_temp(self.prog, e)) {
             let id = self.bk.locals.len() as u32;
             let (ty, refs) = match scrut_t {
                 Some(t) => (t, self.bk_ty(t).1),
@@ -3602,7 +3620,7 @@ impl Cx<'_> {
         }
         // (`let ref mut x = 5;` / `let ref x = f();`: a temporary the `let` extends, which goes away with the block's
         // locals (returning x is E0515). Not a constant one, as `let x = &5;` (`let ref x = 5;`))
-        if self.bk.level >= 2 && in_let && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) {
+        if self.bk.level >= 2 && !promoted && in_let && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) {
             let m = pats.iter().any(|p| binds_ref_mut(p));
             if m || made_temp(self.prog, e) {
                 let id = self.bk.locals.len() as u32;

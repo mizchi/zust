@@ -3229,8 +3229,10 @@ impl Cx<'_> {
                     (Ty::Ref(mutable, Ty::Slice(Ty::Param(crate::program::HOLE))), _) => {
                         // Later match arms or uses can determine an earlier `&[] as &[_]`.
                         let inferred = self.lets.get(&(e as *const Expr as usize)).copied();
-                        if let Some(Ty::Ref(_, elem @ Ty::Slice(_))) = inferred.or(expected) {
+                        if let Some(Ty::Ref(_, elem @ Ty::Slice(_))) = inferred.or(expected).filter(|&t| !has_hole(self.prog, t)) {
                             Ty::Ref(mutable, elem)
+                        } else if let Some(Ty::Ref(_, Ty::Array(item, _) | Ty::Slice(item))) = self.peek(x) {
+                            Ty::Ref(mutable, intern(Ty::Slice(item)))
                         } else {
                             to
                         }
@@ -4167,7 +4169,19 @@ impl Cx<'_> {
     }
 
     /// a constant expression's value as static data: a reference to it
-    fn promote(&mut self, rexpr: &Expr, inner_exp: Option<Ty>) -> Option<V> {
+    // Macro expansion can wrap an array literal in transparent blocks.
+    // Only peel a single tail expression, never locals or statements.
+    pub(super) fn array_literal<'a>(&self, mut x: &'a Expr) -> Option<&'a Expr> {
+        loop {
+            match strip_paren(x) {
+                Expr::Block(None, false, b) if let [crate::parse::Stmt::Expr(t, false)] = b.stmts.as_slice() => x = t,
+                a @ (Expr::Array(..) | Expr::Repeat(..)) => return Some(a),
+                _ => return None,
+            }
+        }
+    }
+
+    pub(super) fn promote(&mut self, rexpr: &Expr, inner_exp: Option<Ty>) -> Option<V> {
         let (dv, t) = self.promote_val(rexpr, inner_exp)?;
         let a = self.data_addr_val(dv).ok()?;
         Some((Some(a), Ty::Ref(false, intern(t))))
@@ -4833,7 +4847,8 @@ impl Cx<'_> {
         // Its elements must be evaluated into static data when the borrow escapes the block.
         let const_array = self.const_initializer && matches!(strip_paren(rexpr), Expr::Array(elements)
             if elements.iter().all(|element| self.const_array_element(element, 0)));
-        let mark = (!m && (const_array || is_promotable(self, rexpr))).then(|| self.lower_mark());
+        let literal = self.array_literal(rexpr).unwrap_or(rexpr);
+        let mark = (!m && (const_array || is_promotable(self, literal))).then(|| self.lower_mark());
         // (the instances of the generic fns it names by a turbofish, for the promoted data: `&Vtable { drop:
         // object_drop::<E> }` in a generic fn, anyhow's ErrorVTable)
         let promote_fns = if mark.is_some() { self.promoted_fn_instances(rexpr) } else { vec![] };
@@ -4854,7 +4869,7 @@ impl Cx<'_> {
         if let Some(mark) = mark {
             self.promote_fns = promote_fns;
             self.promote_consts = promote_consts;
-            let promoted = self.promote_val(rexpr, Some(t));
+            let promoted = self.promote_val(literal, Some(t));
             self.promote_fns.clear();
             self.promote_consts.clear();
             if let Some((dv, pt)) = promoted.or_else(|| self.promote_named_aggregate(rexpr, t)) {

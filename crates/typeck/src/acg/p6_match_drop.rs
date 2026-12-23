@@ -3191,7 +3191,7 @@ impl Cx<'_> {
                     // so partial moves can drop the remaining elements.
                     let q = match p {
                         Place::Mem(addr, off, Ty::Array(_, count)) if count as usize >= m
-                            && matches!(mode, BindMode::Move) && !matches!(rest, Some(Pat::Ident(false, ..))) => {
+                            && matches!(mode, BindMode::Move) => {
                             let index = if k < pre.len() { k } else { count as usize - m + k };
                             let step = self.prog.size_align(elem).0 as usize;
                             index.checked_mul(step).and_then(|n| i32::try_from(n).ok()).and_then(|n| off.checked_add(n))
@@ -3213,49 +3213,53 @@ impl Cx<'_> {
                     }
                 }
                 self.rg.pat = None;
-                // (`rest @ ..` by value of an array: it takes the elements between, one place for them all (`a[1..19]`), so
-                // the work does not grow with the array's length)
-                if let (Some(n), Some(Pat::Ident(false, _, _, _)), BindMode::Move) = (n, rest, mode) {
-                    if !self.bk_ty(elem).0 && pre.len() < n.saturating_sub(post.len()) {
-                        let saved = self.bk_pat_proj(borrowck::Proj::Field(format!("[{}..{}]", pre.len(), n - post.len())));
-                        self.bk_pat_move(elem, "");
-                        self.bk.pat_path = saved;
-                    }
-                }
-                // `rest @ ..`: 残りの部分スライス (`&[T]`)
                 if let Some(Pat::Ident(by_ref, mutable, rname, _)) = rest {
+                    let (es, _) = self.prog.size_align(elem);
+                    // An array rest has a statically known size. Bind its
+                    // place like a field, using a thin reference for ref
+                    // bindings and transferring ownership for moves.
+                    if let Ty::Array(_, count) = self.strip_refs(p.ty())
+                        && let Some(k) = count.checked_sub(m as u32)
+                    {
+                        let at = Ty::Array(intern(elem), k);
+                        let delta = pre.len() as i64 * es as i64;
+                        let place = match p {
+                            Place::Mem(a, off, Ty::Array(..)) if let Ok(offset) = i32::try_from(off as i64 + delta) => Place::Mem(a, offset, at),
+                            _ => Place::Mem(self.b.ins().iadd_imm_s(base, delta), 0, at),
+                        };
+                        let old = if k == 0 { self.bk.pat_path.take() } else {
+                            self.bk_pat_proj(borrowck::Proj::Field(format!("[{}..{}]", pre.len(), pre.len() + k as usize)))
+                        };
+                        self.rg.pat = self.rg.pat_elem.clone().map(|(_, tr)| (at, tr));
+                        let before = self.pat_moved.len();
+                        self.pat_bind(&Pat::Ident(*by_ref, *mutable, rname.clone(), None), place, mode)?;
+                        self.bk.pat_path = old;
+                        if self.pat_moved.len() > before && let Place::Mem(a, off, Ty::Array(..)) = p && k != count && es > 0 {
+                            self.pat_moved.truncate(before);
+                            // part_kids splits an array in halves. Record the
+                            // covered subtrees so the remainder drops once.
+                            let lo = pre.len() as u32;
+                            let hi = lo + k;
+                            let mut ranges = vec![(0, count)];
+                            while let Some((i, len)) = ranges.pop() {
+                                if i >= hi || i + len <= lo { continue; }
+                                if i >= lo && i + len <= hi {
+                                    let ty = if len == 1 { elem } else { Ty::Array(intern(elem), len) };
+                                    self.pat_moved.push((Some(a), off + (i * es) as i32, ty));
+                                } else {
+                                    let half = len / 2;
+                                    ranges.push((i + half, len - half));
+                                    ranges.push((i, half));
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
                     if *by_ref && *mutable && matches!(mode, BindMode::Ref(false)) {
                         return Err(self.ref_mut_through_shared());
                     }
-                    // (`rest @ ..` by value of a slice, not an array: the elements between are a `[T]` (E0277,
-                    // moves/move-out-of-slice-2), where through a reference they are a `&[T]`)
                     if !*by_ref && matches!(mode, BindMode::Move) && rmode.is_none() && self.user_code && matches!(p.ty(), Ty::Slice(_)) {
                         return Err(self.at(self.at_pat_pos(), unsized_value(self.prog, p.ty())));
-                    }
-                    let (es, _) = self.prog.size_align(elem);
-                    // (`mut rest @ ..` of an array where the default binding mode is by reference: by value again before
-                    // edition 2024, as an identifier's binding is: the elements between, copied into an array of
-                    // their own (`let [mut b @ ..] = &[1u8];` makes b a `[u8; 1]`). Of `Copy` elements: others would
-                    // move out of the reference)
-                    let arr_n = match p.ty() {
-                        Ty::Array(_, n) => Some(n as usize),
-                        Ty::Ref(_, Ty::Array(_, n)) => Some(*n as usize),
-                        _ => None,
-                    };
-                    if let (false, true, BindMode::Ref(_), true, Some(n)) = (*by_ref, *mutable, mode, self.edition() < 2024, arr_n) {
-                        if borrowck::is_copy(self.prog, elem, 0) && !holds_mut_ref(self.prog, elem, 0) && pre.len() + post.len() <= n {
-                            let k = n - pre.len() - post.len();
-                            let at = Ty::Array(intern(elem), k as _);
-                            let start = self.b.ins().iadd_imm_s(base, pre.len() as i64 * es as i64);
-                            let tmp = self.temp(at);
-                            self.copy(tmp, start, at);
-                            if let Some(top) = self.at_binds.last_mut() {
-                                top.push((AtBind::Copy, rname.clone()));
-                            }
-                            self.bk.mut_next = Some(true);
-                            self.bind(rname.clone(), at, Some(tmp));
-                            return Ok(());
-                        }
                     }
                     let start = self.b.ins().iadd_imm_s(base, pre.len() as i64 * es as i64);
                     let len_v = self.b.ins().iadd_imm_s(len, -((pre.len() + post.len()) as i64));

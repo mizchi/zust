@@ -3275,7 +3275,13 @@ impl Inf<'_> {
                     match p {
                         Pat::Rest => {}
                         Pat::Ident(_, _, _, Some(sub)) if matches!(&**sub, Pat::Rest) => {
-                            let sl = self.with(Shape::Slc(elem));
+                            // An array rest is another array, including when
+                            // it has zero elements. Keep the element variable.
+                            let count = match (t, self.shape[root as usize]) {
+                                (Some(Ty::Array(_, n)), _) | (_, Some(Shape::Arr(_, n))) => n.checked_sub(elems.len() as u32 - 1),
+                                _ => None,
+                            };
+                            let sl = self.with(count.map_or(Shape::Slc(elem), |n| Shape::Arr(elem, n)));
                             self.pat(p, sl, mode);
                         }
                         p => self.pat(p, elem, mode),
