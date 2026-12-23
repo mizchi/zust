@@ -210,7 +210,7 @@ pub fn select(items: &mut Vec<Item>, info: &Info, entries: &[String], rust: bool
             && (entries.is_empty() || entries.contains(name))
         {
             let (attr, out) = if rust { ("@js", "a Rust module (--emit-rust)") } else { (if matches!(it, Item::NativeFn { .. }) { "a `native fn`" } else { "@native" }, "a JavaScript module") };
-            let hint = if entries.is_empty() { ": choose what this build exports with --entry" } else { "" };
+            let hint = if entries.is_empty() { ": choose what this build exports with --entry, or leave these out with --no-native-exports" } else { "" };
             errors.push((*pos, format!("`{}` is {attr}: {out} cannot export it{hint}", shown(name))));
         }
     }

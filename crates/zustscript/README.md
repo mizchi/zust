@@ -8,6 +8,11 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
   - `x.js`: 読める ES module。JS 層の本体と、wasm 層のグルー
   - `x.d.ts`
   - `x.wasm.rs` と `x.wasm`: Rust 経由の Wasm 関数があるときに生成する。
+- `zsc src -o dist` は、`src` の下の `.zsc` をすべてコンパイルし、`dist` の同じ場所に出力する(`src/lib/a.zsc` は `dist/lib/a.js`)
+  - 共有ランタイム `zsc-runtime.js` は `dist` の直下に 1 つだけ置く。`node_modules`、`.` で始まるディレクトリ、出力先は読まない
+  - エラーは全ファイル分を表示する。エラーのないファイルは出力し、終了コードは 1
+  - TypeScript と混ぜる時は、同じ `rootDir` と `outDir` の `tsc` と続けて実行する(順序はどちらでもよい)。互いの import は出力先で `.js` としてつながる: `"build": "tsc --runExternalCode && zsc src -o dist"`。tsconfig には `rewriteRelativeImportExtensions` と `contentMappers`(下の「TypeScript 7.1 以降から」)が要る
+  - 出力が同じになる `a.ts` と `a.zsc` はエラー。手書きの `.js` は写さない(`tsc` の `allowJs` を使う)。`@native` の export を持つファイルがあるなら `--no-native-exports`
 - `zsc x.zsc --emit-rust -o out/` はモジュール全体を `out/x.rs` に変換する。属性のない関数も対象で、`export fn f` は `pub fn zs_f` になる。標準の Rust で使う例は [Rust プログラマー向けガイド](docs/for-rust-programmers.md) にある。
 - `--entry f`(複数指定できる)は、`export` した関数 `f` とそこから呼ばれるものだけを出力し、`f` だけを公開する。[`@js` と `@native`](#js-と-native-で動く場所を決める)
 - **zust の改善を妨げないように、独立させている**
@@ -79,7 +84,7 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
   - 使い方: `import { area } from "./shapes.zsc";` と拡張子まで書き、`tsc --runExternalCode` で検査する(外のコマンドを動かすので、この指定が要る)
     - エディタでは、TypeScript の LSP サーバーの初期化オプションに `runExternalCode: true` を渡す。定義へ移動と参照の検索が `.zsc` に届く
   - `.zsc` のエラーも `tsc` が表示する(警告と、`wasm fn` の中の Rust のエラーは出さない)
-  - 実行する JS は `zsc` で作る。`tsc` が出す JS と同じ配置のディレクトリに出力し、`rewriteRelativeImportExtensions` を付けると、`tsc` が import を `.js` に直す
+  - 実行する JS は `zsc src -o dist` で作る(`tsc` が出す JS と同じ配置になる)。`rewriteRelativeImportExtensions` を付けると、`tsc` が import を `.js` に直す
   - TS 側で名前を変えても、`.zsc` は書き換えない
   - エディタでは、`.zsc` が import する別のファイルだけを変えた時に、エラーと推論したエフェクトが古いまま残ることがある(TypeScript は、本文が変わったファイルだけを問い合わせる)。型の変更は届く。`tsc` を実行した時は、いつも最新の内容で検査する
 - TypeScript と `.zsc` を同じディレクトリに置き、ビルドせずに Node で動かす: `node --import zustscript/register app.ts`

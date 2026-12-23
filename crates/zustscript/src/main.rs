@@ -2,6 +2,8 @@
 //!
 //!   zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--entry NAME].. [--inline-runtime] [--check-externs]
 //!
+//!   zsc <src-dir> -o <out-dir> [the same options]    (every .zsc file of the directory, to the same places: src/tree.rs)
+//!
 //!   zsc <input.zsc> --target native [--entry main] [-o app] [-O] [--zustc PATH]    (an executable)
 //!
 //!   zsc lsp [--zustc PATH]    (a language server on stdin / stdout: src/lsp.rs)
@@ -38,6 +40,7 @@ mod complete;
 mod stdlib;
 mod symbols;
 mod target;
+mod tree;
 mod tsimport;
 mod zscimport;
 mod parse;
@@ -88,6 +91,7 @@ fn compile() {
     let mut check_externs = false;
     let mut no_native_exports = false;
     let mut entries: Vec<String> = vec![];
+    let mut root: Option<PathBuf> = None;
     let (mut native, mut opt) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -97,6 +101,8 @@ fn compile() {
                 Some("native") => native = true,
                 _ => die("--target takes `native` (a JavaScript package is the default, --all-js one without wasm, --emit-rust a Rust module)"),
             },
+            // (given by a directory's build to itself: tree.rs)
+            tree::FLAG => root = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
             "-O" => opt = true,
             "--zustc" => zustc = Some(PathBuf::from(it.next().expect("--zustc needs a path"))),
             "--jsx-runtime" => jsx_runtime = it.next().expect("--jsx-runtime needs a module").clone(),
@@ -126,9 +132,18 @@ fn compile() {
     if native && entries.is_empty() {
         entries.push("main".into());
     }
+    if input.is_dir() {
+        if emit_rust || native || !entries.is_empty() {
+            die(&format!("{}: a directory is built to JavaScript only: --emit-rust, --target native and --entry take one file", input.display()));
+        }
+        let Some(out) = out else { die(&format!("{}: a directory needs -o: where its JavaScript goes", input.display())) };
+        std::process::exit(tree::build(&input, &out, &args, inline_runtime));
+    }
     // (an executable is made of the Rust module)
     let emit_rust = emit_rust || native;
-    let out_dir = out.clone().unwrap_or_else(|| PathBuf::from("."));
+    let out_root = out.clone().unwrap_or_else(|| PathBuf::from("."));
+    let tree = root.map(|r| tree::Place::of(&r, &out_root, &input));
+    let out_dir = tree.as_ref().map_or(out_root.clone(), |t| t.out_dir.clone());
     let src = std::fs::read_to_string(&input).unwrap_or_else(|e| die(&format!("{}: {e}", input.display())));
     let file = input.display().to_string();
     let stem = input.file_stem().unwrap().to_string_lossy().to_string();
@@ -137,7 +152,7 @@ fn compile() {
     }
 
     // (the shared runtime and a module named like it must not overwrite each other in one directory)
-    let rt_path = out_dir.join(format!("{}.js", js::RUNTIME));
+    let rt_path = out_root.join(format!("{}.js", js::RUNTIME));
     if !emit_rust && let Ok(existing) = std::fs::read_to_string(&rt_path) {
         let is_runtime = existing.starts_with(js::RUNTIME_HEADER);
         if inline_runtime && stem == js::RUNTIME && is_runtime {
@@ -176,6 +191,9 @@ fn compile() {
     if !no_native_exports {
         errors.extend(left_out);
     }
+    if let Some(t) = &tree {
+        errors.extend(t.outside(&items));
+    }
     if !errors.is_empty() {
         report(&file, &src, &analysis::sorted(errors));
         std::process::exit(1);
@@ -211,9 +229,12 @@ fn compile() {
         report(&file, &src, &errors);
         std::process::exit(1)
     });
-    let header = j.header();
+    // (the runtime the modules share is at the root of what is written)
+    let shared = |text: String| tree.as_ref().map_or(text.clone(), |t| text.replace(&format!("from \"./{}.js\"", js::RUNTIME), &format!("from \"{}{}.js\"", t.up, js::RUNTIME)));
+    let header = shared(j.header());
     std::fs::create_dir_all(&out_dir).unwrap_or_else(|e| die(&format!("{}: {e}", out_dir.display())));
-    let (dts, brands) = js::dts(&items, &info, !inline_runtime, &|ts| tsimport::specifier(&out_dir, ts));
+    let (dts, brands) = js::dts(&items, &info, !inline_runtime, &|ts| tsimport::specifier(tree.as_ref().map_or(&out_dir, |t| t.like(ts)), ts));
+    let dts = shared(dts);
     let wasm_name = format!("{stem}.wasm");
     let w = wasm::generate(&items, lowered, &raw, &wasm_name);
     let t_front = t0.elapsed();
@@ -253,12 +274,20 @@ fn compile() {
     if inline_runtime {
         out.push_str(&js::brand_runtime(&brands));
     } else {
-        out.push_str(&js::brand_reexport(&brands));
-        publish_atomic(&out_dir.join(format!("{}.js", js::RUNTIME)), js::runtime_js());
-        publish_atomic(&out_dir.join(format!("{}.d.ts", js::RUNTIME)), js::runtime_dts());
+        out.push_str(&shared(js::brand_reexport(&brands)));
+        // (a directory's build wrote it)
+        if tree.is_none() {
+            write_runtime(&out_dir);
+        }
     }
     std::fs::write(out_dir.join(format!("{stem}.js")), out).unwrap();
     std::fs::write(out_dir.join(format!("{stem}.d.ts")), dts).unwrap();
+    if tree.is_some() {
+        if check_externs {
+            check_externs_with_tsrs(&items, &info, &stem, &out_dir, &file, &src);
+        }
+        return;
+    }
     eprint!("zsc: {} → {}/{stem}.js, .d.ts (front {:.1} ms", file, out_dir.display(), t_front.as_secs_f64() * 1e3);
     if let Some(t) = t_wasm {
         let size = std::fs::metadata(out_dir.join(&wasm_name)).map(|m| m.len()).unwrap_or(0);
@@ -268,6 +297,12 @@ fn compile() {
     if check_externs {
         check_externs_with_tsrs(&items, &info, &stem, &out_dir, &file, &src);
     }
+}
+
+/// The files the modules of `dir` share
+fn write_runtime(dir: &std::path::Path) {
+    publish_atomic(&dir.join(format!("{}.js", js::RUNTIME)), js::runtime_js());
+    publish_atomic(&dir.join(format!("{}.d.ts", js::RUNTIME)), js::runtime_dts());
 }
 
 /// Rust's `main`, which runs the entry
@@ -398,7 +433,7 @@ fn report_warnings(file: &str, src: &str, ws: &[(ast::Pos, String)]) {
 }
 
 fn usage() -> ! {
-    die("usage: zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--entry NAME].. [--inline-runtime] [--check-externs] [--no-native-exports]\n       zsc <input.zsc> --target native [--entry main] [-o app] [-O] [--zustc PATH]\n       zsc lsp [--zustc PATH]\n       zsc content-mapper")
+    die("usage: zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--entry NAME].. [--inline-runtime] [--check-externs] [--no-native-exports]\n       zsc <src-dir> -o <out-dir> [the same options but --emit-rust and --entry]\n       zsc <input.zsc> --target native [--entry main] [-o app] [-O] [--zustc PATH]\n       zsc lsp [--zustc PATH]\n       zsc content-mapper")
 }
 
 fn die(m: &str) -> ! {
