@@ -85,3 +85,62 @@ fn watch_sees_zsc_files() {
     p.wait().unwrap();
     assert_eq!((first.as_deref(), again.is_err(), changed.as_deref()), (Ok("6 px 42 14"), true, Ok("16 px 42 14")));
 }
+
+/// `import { greet } from "./ts/api.ts"`: a TS file's functions, with the types TS declares them with
+#[test]
+fn typescript_functions_are_imported() {
+    let (d, tmp) = project("node-register-ts");
+    let (ok, out, err) = run(&d, &tmp, "api.ts");
+    assert!(ok, "{err}");
+    assert_eq!(out, "hi ana, yo ana\nadmin\nnobody x-\neve nobody\na0\nb1\n9\n13 1\n8 2 12\n");
+    let zsc = |f: &Path| {
+        let o = Command::new(ZSC).arg(f).arg("-o").arg(d.join("out")).output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stderr).to_string())
+    };
+    // (the JS of the TS file, as tsc or a bundler makes it)
+    assert!(zsc(&d.join("api.zsc")).0);
+    assert!(std::fs::read_to_string(d.join("out/api.js")).unwrap().contains("from \"./ts/api.js\""));
+    let api = std::fs::read_to_string(d.join("ts/api.ts")).unwrap();
+    // (what is read fits what TS declares, as tsc sees it)
+    if let Ok(tsc) = std::env::var("TSC7") {
+        let good = &api[..api.find("// what is not read").unwrap()];
+        std::fs::create_dir_all(d.join("out/ts")).unwrap();
+        std::fs::write(d.join("out/ts/api.ts"), good).unwrap();
+        std::fs::copy(d.join("ts/types.ts"), d.join("out/ts/types.ts")).unwrap();
+        let o = Command::new(ZSC).env("TSRS", tsc).arg(d.join("api.zsc")).arg("--check-externs").arg("-o").arg(d.join("out")).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    let line = |what: &str| api.lines().position(|l| l.contains(what)).unwrap() + 1;
+    for (name, want, at) in [
+        ("untyped", "the parameter `n` of `untyped` has no type", Some("untyped(")),
+        ("inferred", "`inferred` does not say what it returns", Some("inferred(")),
+        ("mixed", "the parameter `n` of `mixed` is not a type zsc reads: a union has a name", Some("mixed(")),
+        ("over", "`over` is declared more than once", Some("over(n: any)")),
+        ("gen", "`gen` is a generator", Some("gen(")),
+        ("bound", "a type parameter of `bound` is not a plain name", Some("bound<")),
+        ("when", "the result of `when` is not a type zsc reads", Some("when(")),
+        ("onlyNull", "it takes `null` but not `undefined`", Some("onlyNull(")),
+        ("inner", "`null` and `undefined` are read in the whole of a parameter", Some("inner(")),
+        ("renamed", "the parameter `p` of `renamed` is not a type zsc reads", Some("renamed(")),
+        ("isUser", "the result of `isUser` is not a type zsc reads", Some("isUser(")),
+        ("bare", "`bare` has a `this` parameter", Some("bare(")),
+        ("cb", "an optional parameter of a function it takes", Some("cb(")),
+        ("listed", "the parameter 1 of `listed` is not a type zsc reads", Some("listed({")),
+        ("hidden", "does not export `hidden`", None),
+        ("LIMIT", "declares no type or function `LIMIT`", None),
+        ("nothing", "declares no type or function `nothing`", None),
+    ] {
+        let f = d.join("e.zsc");
+        std::fs::write(&f, format!("import {{ {name} }} from \"./ts/api.ts\";\n")).unwrap();
+        let (ok, err) = zsc(&f);
+        let place = at.map_or("e.zsc:1:".to_string(), |w| format!("api.ts:{}:", line(w)));
+        assert!(!ok && err.contains(want) && err.contains(&place), "{name} ({place}): {err}");
+    }
+    // `import type` of a function; a type the wrong way round is as before
+    std::fs::write(d.join("e.zsc"), "import type { greet } from \"./ts/api.ts\";\n").unwrap();
+    assert!(zsc(&d.join("e.zsc")).1.contains("`greet` is a function: `import { greet } from"));
+    // a call is checked against the TS types
+    std::fs::write(d.join("e.zsc"), "import { big } from \"./ts/api.ts\";\nexport fn f() -> i64 { big(\"x\", true) }\n").unwrap();
+    let (ok, err) = zsc(&d.join("e.zsc"));
+    assert!(!ok && err.contains("e.zsc:2:"), "{err}");
+}
