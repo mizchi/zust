@@ -14084,8 +14084,20 @@ impl Cx<'_> {
             _ => true,
         };
         if !fits {
-            // (std's Cow by the name written, not the prelude's form of it)
-            let shown = |t: Ty| self.prog.tn(t).replace("__CowStr", "Cow<str>").replace("__CowOsStr", "Cow<OsStr>").replace("__CowPath", "Cow<Path>");
+            // (std's Cow by the name written, not the prelude's form of it: the whole name only, not `My__CowStr`)
+            let shown = |t: Ty| {
+                let mut text = self.prog.tn(t);
+                for (form, written) in [("__CowStr", "Cow<str>"), ("__CowOsStr", "Cow<OsStr>"), ("__CowPath", "Cow<Path>")] {
+                    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+                    let at: Vec<usize> = text.match_indices(form).map(|(i, _)| i)
+                        .filter(|&i| !word(text[..i].chars().next_back()) && !word(text[i + form.len()..].chars().next()))
+                        .collect();
+                    for i in at.into_iter().rev() {
+                        text.replace_range(i..i + form.len(), written);
+                    }
+                }
+                text
+            };
             let result = shown(result);
             let item = shown(item);
             return err(span, format!("a value of type `{result}` cannot be built from an iterator over elements of type `{item}` (E0277)"));

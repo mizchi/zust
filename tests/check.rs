@@ -15254,4 +15254,8 @@ fn main() {
         let diagnostics = check(&source);
         assert!(diagnostics.iter().any(|d| d.msg.contains("cannot be built from an iterator") && d.msg.contains("E0277")), "{source}: {diagnostics:?}");
     }
+    // (a type of the program's whose name holds a prelude form's is shown as written)
+    let source = "struct My__CowStr;\nfn main() { let v: Vec<u8> = std::iter::once(My__CowStr).collect(); println!(\"{}\", v.len()); }\n";
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("elements of type `My__CowStr`")), "{diagnostics:?}");
 }
