@@ -69,6 +69,9 @@ pub struct Rg {
     /// With member_lts, bounds that name no lifetime, written or elided (`-> impl Tr`): the hidden type's regions are
     /// none the signature's elision gives, of `&self` (`fn f(&self, b: &u8) -> impl Tr { b }`)
     pub member_unwritten: bool,
+    /// Keep this flag outside the lazy region state. Every body sets it,
+    /// including functions with no regions to check.
+    pub erased_future: bool,
     /// The bounds of an `impl Trait` result that bind lifetimes of their own (`-> impl for<'a> MyTrait<&'a str>`), of a
     /// trait an impl of which relates regions (TraitDb::lt_traits): its hidden type must implement each for every such
     /// lifetime (rg_opaque_obligations)
@@ -274,9 +277,6 @@ pub struct RgSt {
     /// lifetimes its bounds name, and 'static
     pub members: Vec<u32>,
     pub member_choices: Vec<u32>,
-    /// `impl Future` lowered to __AsyncFut only retains the output type.
-    /// Collect the hidden lifetime from the returned value instead.
-    pub erased_future: bool,
     /// Where their errors are, if not at the latest flow into them: an `async fn`'s body (Rg::opaque_at)
     pub member_at: Option<Sp>,
     /// How deep rel is in fn pointer types (rel_fn)
