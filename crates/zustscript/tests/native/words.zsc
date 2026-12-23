@@ -1,0 +1,51 @@
+// A command-line program: `zsc words.zsc --target native -o words`, then `./words a.txt b.txt` (tests/examples.rs)
+type Stat = { name: String, words: i32 }
+
+native {
+  use std::fs;
+}
+
+native fn args() -> Vec<String> { std::env::args().skip(1).collect() }
+native fn print(line: &str) { println!("{line}") }
+native fn read_text(path: &str) -> Result<String, String> {
+  fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+}
+native fn var(name: &str) -> Option<String> { std::env::var(name).ok() }
+native fn joined(parts: &[String], sep: &str) -> String { parts.join(sep) }
+native fn sorted(mut xs: Vec<i32>) -> Vec<i32> { xs.sort(); xs }
+native fn number(s: String) -> Result<Option<i32>, String> {
+  if s.is_empty() { return Ok(None); }
+  s.trim().parse::<i32>().map(Some).map_err(|e| e.to_string())
+}
+
+fn count(name: String, text: String) -> Stat {
+  Stat { name, words: text.split(" ").filter((w) => w != "").len() }
+}
+
+@native fn limit() -> Result<i32, String> {
+  let n = number(var("WORDS_LIMIT").unwrap_or(""))?;
+  Ok(n.unwrap_or(100))
+}
+
+@native fn report(paths: Array<String>) -> Result<Array<i32>, String> {
+  let mut all: Array<i32> = [];
+  for p in paths {
+    let s = count(p, read_text(p)?);
+    print(`${s.name}: ${s.words}`);
+    all = all.push(s.words);
+  }
+  Ok(all)
+}
+
+@native export fn main() -> Result<(), String> {
+  let paths = args();
+  if paths.len() == 0 { return Err("usage: words FILE.."); }
+  let top = limit()?;
+  let all = report(paths)?;
+  let up = sorted(all);
+  print(joined(paths, " + ") + " = " + all.fold(0, (a, n) => a + n).to_string());
+  print(`${up.map((n) => n.to_string()).join(" ")} (${all.len()} files)`);
+  if all.any((n) => n > top) { Err("too many words") } else { Ok(()) }
+}
+
+export fn page(text: String) -> i32 { count("", text).words }

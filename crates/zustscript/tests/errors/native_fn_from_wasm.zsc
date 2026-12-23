@@ -1,0 +1,3 @@
+// expect: `n` is a `native fn`, and `f` is compiled to Wasm (f → n): only native code calls it
+native fn n() -> i32 { 1 }
+@wasm fn f() -> i32 { n() }

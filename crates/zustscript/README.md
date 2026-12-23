@@ -703,7 +703,46 @@ zsc app.zsc --emit-rust --entry report -o native
 - 違反は、呼び出しの位置と経路で報告する: ``calling `log`: it is a JavaScript function, and `report` is compiled to native code (run → report → log)``
 - 出力に入れられない `export` は、黙って消さずにエラーにする。上の例で `--entry` を省くと、JS の出力では `report` が、`--emit-rust` では `render` がエラーになる。エディタ(`zsc lsp`)と content mapper はどのビルドかを知らないので、これはエラーにしない
 - `--entry` を省いたビルドは、出力に入れない側の関数も検査する(JS のビルドでも `@native` を Rust に変換できるかを確かめる)。`--entry` を付けると、変換の検査はそこから呼ばれるものだけになる
-- 残り: OS の機能を呼ぶ `native fn`、実行ファイルを作る `--target native`、`@native` の関数を別の `.zsc` から `import` すること。`--emit-rust` の属性のない関数は、今までどおり `@simd` の関数をスカラーの Rust として呼べる
+- 残り: `@native` の関数を別の `.zsc` から `import` すること。`--emit-rust` の属性のない関数は、今までどおり `@simd` の関数をスカラーの Rust として呼べる
+
+### `native fn` と `--target native` で実行ファイルを作る
+
+```zsc
+native { use std::fs; }
+
+native fn args() -> Vec<String> { std::env::args().skip(1).collect() }
+native fn print(line: &str) { println!("{line}") }
+native fn read_text(path: &str) -> Result<String, String> {
+  fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+}
+
+fn words(s: String) -> i32 { s.split(" ").filter((w) => w != "").len() }
+
+@native export fn main() -> Result<(), String> {
+  for p in args() {
+    print(`${p}: ${words(read_text(p)?)}`);
+  }
+  Ok(())
+}
+```
+
+```bash
+zsc words.zsc --target native -o words
+./words a.txt
+```
+
+- `native fn` は本体を Rust で書く関数で、ネイティブコードだけが呼べる。OS の機能はここで使う。`native { .. }` には、それらが使う `use` や補助の Rust を書く(`wasm fn` / `wasm { .. }` と同じ形)
+- シグネチャは Rust の型で書く。境界を越えないので、値はそのまま渡る
+
+| | 書ける型 |
+|---|---|
+| 引数 | 数値、`bool`、`&str` / `String`、`&[T]` / `Vec<T>` |
+| 戻り値 | 数値、`bool`、`()`、`String`、`Vec<T>`、`Option<T>`、`Result<T, E>` |
+
+- 配列の要素は、数値、`bool`、`String`、それらの配列。std の `Option` / `Result` は、呼び出し側で zustscript の `Option` / `Result` になり、`?` や `match` で使える
+- `--target native` は、`--entry` の関数(省くと `main`)を実行ファイルにする。`-O` で zustc の最適化を使う。途中の Rust は `<出力名>.native.rs` に残る
+- 入口の関数は引数を取らない。戻り値は `()`、`i32`(終了コード)、`Result<(), String>`(`Err` は標準エラーに表示し、終了コードは 1)
+- 残り: `native fn` の本体の誤りを `.zsc` の位置で示すこと(今は `.native.rs` の位置で出る。エディタと `--entry` のない JS のビルドでは検査しない)、レコードや関数を `native fn` に渡すこと、よく使う OS の機能の標準モジュール、x86-64 Linux 以外への出力
 
 ### `@wasm fn` で Rust 経由の Wasm 実行を指定する
 
