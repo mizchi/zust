@@ -257,6 +257,9 @@ pub struct Bk {
     /// The copies of what a place receiver's references point to (bk_referent_copies) that a call's result holds in
     /// place of the receiver, by call address: bk_direct's sources for it (`{ let f = v.first(); f.map(|s| *s) }`)
     pub(crate) referent_copies: HashMap<usize, Vec<u32>>,
+    /// What a receiver, an index's base or an element read holds in place of the local reference it goes through, by its
+    /// address (bk_autoderef, bk_element_read)
+    autoderef: HashMap<usize, u32>,
     /// Closure captures evaluated by Result::map_err, which can flow only into Err.
     pub result_error_captures: HashMap<usize, Vec<u32>>,
     /// Confined callback loans of a standard FilterMap value, by the call that constructed it.
@@ -4627,6 +4630,78 @@ impl Cx<'_> {
         }
     }
 
+    /// How many sources the innermost frame has: where those of a receiver evaluated next begin (bk_autoderef)
+    pub(crate) fn bk_mark(&self) -> usize {
+        self.bk.frames.last().map_or(0, |f| f.len())
+    }
+
+    /// After a builtin method's receiver or an index's base x was evaluated, its sources being the frame's from `from`:
+    /// a str or a slice reached through references to a shared reference (`t.trim()`, `&t[1..]`, `(*t).first()` with
+    /// `t: &&'a str` or `&&'a [T]`) is what the innermost shared reference holds, not the loans the outer ones are, as
+    /// `(*t).trim()` copies it out
+    pub(crate) fn bk_autoderef(&mut self, x: &Expr, from: usize) {
+        if !self.bk_on() || self.bk.level < 2 {
+            return;
+        }
+        let mut x = super::strip_paren(x);
+        while let Expr::Unary(op, y, _) = x
+            && op == "*"
+        {
+            x = super::strip_paren(y);
+        }
+        let Some(mut t @ Ty::Ref(_, Ty::Ref(false, _))) = self.peek(x) else { return };
+        let local = match x {
+            Expr::Path(None, p) => super::ident_of(p).and_then(|n| self.bk_local_of(n)).filter(|&l| self.bk.locals[l as usize].ty == t),
+            _ => None,
+        };
+        if let Some(l) = local {
+            let mut c = l;
+            while let Ty::Ref(_, &u @ Ty::Ref(false, _)) = t {
+                c = self.bk_copy_out_of(c, u);
+                t = u;
+            }
+            self.bk.autoderef.insert(x as *const Expr as usize, c);
+            self.bk_replace_src(from, l, c);
+            return;
+        }
+        while let Ty::Ref(_, &u @ Ty::Ref(false, _)) = t {
+            let Some(srcs) = self.bk.frames.last_mut().filter(|f| f.len() > from).map(|f| f.split_off(from)) else { return };
+            self.bk_copy_out(&srcs, u);
+            t = u;
+        }
+    }
+
+    /// After an element of type u was read (`t[0]`), its sources being the frame's from `from`: one that is `Copy` and
+    /// holds references, read through a local reference (`t: &Vec<&'a str>`), is copied out of what that points to
+    pub(crate) fn bk_element_read(&mut self, e: &Expr, u: Ty, from: usize) {
+        if !self.bk_on() || self.bk.level < 2 || self.bk_ty(u) != (true, true) {
+            return;
+        }
+        let Some((p, _)) = self.bk_place(e) else { return };
+        let l = p.local;
+        let mut t = self.bk.locals[l as usize].ty;
+        if !matches!(t, Ty::Ref(..)) || self.bk.locals[l as usize].via_ref {
+            return;
+        }
+        let mut c = l;
+        while let Ty::Ref(_, &i @ Ty::Ref(..)) = t {
+            c = self.bk_copy_out_of(c, i);
+            t = i;
+        }
+        let c = self.bk_copy_out_of(c, u);
+        self.bk.autoderef.insert(e as *const Expr as usize, c);
+        self.bk_replace_src(from, l, c);
+    }
+
+    /// The innermost frame's sources from `from` hold local c in place of local l
+    fn bk_replace_src(&mut self, from: usize, l: u32, c: u32) {
+        for s in self.bk.frames.last_mut().and_then(|f| f.get_mut(from..)).into_iter().flatten() {
+            if *s == Src::Local(l) {
+                *s = Src::Local(c);
+            }
+        }
+    }
+
     /// The type of the place of local type t through proj (None where it is not followed: an index of a slice's type
     /// is its element's)
     pub(crate) fn place_ty(&self, t: Ty, proj: &[Proj]) -> Option<Ty> {
@@ -8281,6 +8356,10 @@ impl Cx<'_> {
     }
 
     fn bk_direct(&self, e: &Expr, out: &mut Vec<Src>) {
+        if let Some(&c) = self.bk.autoderef.get(&(e as *const Expr as usize)) {
+            out.push(Src::Local(c));
+            return;
+        }
         if let Some(source) = self.bk_project_call_field(e) {
             out.push(source);
             return;

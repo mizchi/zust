@@ -3759,6 +3759,7 @@ impl Cx<'_> {
             }
         }
         let is_const = matches!(e, Expr::Path(..)) && self.const_of(e).is_some();
+        let from = self.bk_mark();
         let p = if is_place_expr(e) && !is_const {
             self.place(e)?
         } else {
@@ -3794,6 +3795,7 @@ impl Cx<'_> {
                 }
             }
         };
+        self.bk_autoderef(e, from);
         self.indexed_place(p).map(Some)
     }
 
@@ -4002,7 +4004,9 @@ impl Cx<'_> {
                 let borrow = self.keep_expr(Expr::Ref(m, Box::new(base.clone())));
                 Some(self.expr(borrow, Some(sref))?)
             } else {
+                let from = self.bk_mark();
                 let (value, ty) = self.expr(base, None)?;
+                self.bk_autoderef(base, from);
                 Some(self.deref_coerce(value, ty, sref))
             }
         } else {
