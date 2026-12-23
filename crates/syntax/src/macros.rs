@@ -1318,7 +1318,7 @@ fn expanded_extern_error(body: &str, cfg: &crate::cfg::CfgSet, src: &str) -> Opt
     if cfg.extern_bindings.iter().any(|n| n == name) {
         return Some(format!("the name `{name}` is defined multiple times (E0259)"));
     }
-    if cfg.edition >= 2018 && name != word(original)
+    if name != word(original)
         && (name == "core" || name == "std" && !src.contains("#![no_std]")) && !src.contains("#![no_core]")
     {
         return Some("macro-expanded `extern crate` items cannot shadow names passed with `--extern`".into());
@@ -2486,6 +2486,19 @@ fn only_cfg_attrs(body: &str) -> bool {
 /// A spliced braced macro is already a statement. Keep an attributed
 /// block expression a statement when its fragment was wrapped in parentheses.
 fn attributed_block_statement(mut body: String) -> String {
+    // An invocation forwarded by a braced statement is still in statement
+    // position on the next expansion round. In particular, an empty
+    // expansion must leave no unit expression before the block's tail.
+    if body.trim_end().ends_with([')', ']']) && body.contains('!') && calls_only(&body) {
+        let tokens = crate::lexer::tokenize(body.as_bytes());
+        let (close, _) = bracket_tables::<false>(body.as_bytes(), &tokens);
+        if let Some(open) = close.iter().position(|&end| end == tokens.len() - 1) {
+            let end = tokens.last().unwrap().1;
+            body.replace_range(end..end + 1, "}");
+            body.replace_range(tokens[open].1..tokens[open].2, "{");
+        }
+        return body;
+    }
     if !body.trim_start().starts_with('#') || !body.trim_end().ends_with(')') {
         return body;
     }
@@ -4195,6 +4208,21 @@ fn collect_defs(
                         Err(e) => macro_lex_error(text, body_start, inner, e),
                         Ok(_) => msg,
                     })?;
+                // Only the follow set of `pat` changes in the 2021 edition.
+                // Reuse the matcher check so nested repetitions are covered too.
+                if edition < 2021 && !external && !appended && dependency.is_none()
+                    && lint_scopes.as_deref().is_some_and(|s| unused::Scope::or_patterns_denied(s, i))
+                    && let Some((_, location)) = &usage
+                {
+                    for rule in &rules {
+                        if let Err((fragment, _)) = check_follow(&rule.pat, &[], true)
+                            && fragment.ends_with(":pat") && check_follow(&rule.pat, &[], false).is_ok()
+                            && let Some((line, col)) = location(toks[i].1)
+                        {
+                            return Err(format!("{line}:{}: the meaning of the `pat` fragment specifier is changing in Rust 2021, which may affect this macro", col + 1));
+                        }
+                    }
+                }
                 let module_scope = !external && (depth[i] == 0 || item_scope(b, &toks, &close, &depth, i));
                 for rule in &mut rules {
                     rule.site = site.clone();
@@ -5557,6 +5585,86 @@ pub fn expand_with(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm
     expand_with_crate_root(src, cfg, pms, None)
 }
 
+/// Probe a macro call during source discovery, preserving the caller's
+/// macro state. A failed probe is left for ordinary expansion to diagnose.
+fn probe_expansion(prefix: &str, invocation: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {
+    // The isolated source has no enclosing module or workspace source map.
+    let probe_cfg = crate::cfg::CfgSet {
+        crate_name: None,
+        source_files: None,
+        source_lines: vec![],
+        builtin_reexports: vec![],
+        macro_editions: vec![],
+        macro_reexports: vec![],
+        ..cfg.clone()
+    };
+    let mut isolated = prefix.to_owned();
+    isolated.push('\n');
+    const MARKER: &str = "const __zust_file_module_marker: () = ();";
+    isolated.push_str(MARKER);
+    isolated.push('\n');
+    isolated.push_str(invocation);
+    let joined = join_macro_rules_bang(&isolated);
+    let exports = EXPORTED.with(|exports| std::mem::take(&mut *exports.borrow_mut()));
+    let bad_definition = BAD_DEF.with(|bad| bad.replace(false));
+    let bad_fragment = BAD_FRAGMENT.with(|bad| bad.take());
+    let bad_follow = BAD_FOLLOW.with(|bad| bad.take());
+    let expanded = expand_joined(joined.as_deref().unwrap_or(&isolated), Some(&probe_cfg), &[], None, false, false, None, None, Some(MARKER));
+    EXPORTED.with(|current| *current.borrow_mut() = exports);
+    BAD_DEF.with(|bad| bad.set(bad_definition));
+    BAD_FRAGMENT.with(|bad| bad.replace(bad_fragment));
+    BAD_FOLLOW.with(|bad| bad.replace(bad_follow));
+    let expanded = expanded.ok()?.0?;
+    let (_, replacement) = expanded.rsplit_once(MARKER)?;
+    Some(replacement.trim().to_owned())
+}
+
+/// Resolve macro arguments to file and environment builtins before reading
+/// their inputs, so overlays and cache dependencies use the actual paths.
+pub(crate) fn expand_input_arguments(src: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {
+    if (memchr::memmem::find(src.as_bytes(), b"include").is_none()
+        && memchr::memmem::find(src.as_bytes(), b"env!").is_none()) || !src.contains("macro_rules")
+    {
+        return None;
+    }
+    let tokens = crate::lexer::tokenize(src.as_bytes());
+    let (close, depth) = brackets(src.as_bytes(), &tokens);
+    let tok = |i| tokens.get(i).map_or("", |&(_, a, b): &(u8, usize, usize)| &src[a..b]);
+    let mut out = None::<String>;
+    let mut start = 0;
+    let mut calls = vec![];
+    let mut i = 0;
+    while i + 3 < tokens.len() {
+        if depth[i] == 0 && matches!(tok(i), ";" | "}") {
+            start = tokens[i].2;
+        }
+        if tok(i) == "macro_rules" && tok(i + 1) == "!" && close[i + 3] != usize::MAX {
+            i = close[i + 3];
+            if depth[i] == 0 { start = tokens[i].2; }
+        } else if tok(i) == "stringify" && tok(i + 1) == "!" && close[i + 2] != usize::MAX {
+            i = close[i + 2];
+        } else if matches!(tok(i), "include" | "include_str" | "include_bytes" | "env" | "option_env")
+            && tok(i + 1) == "!" && tok(i + 2) == "(" && close[i + 2] != usize::MAX
+            && tok(i + 4) == "!" && tok(i + 3) != "concat" && start > 0
+        {
+            let end = close[i + 2];
+            calls.push((start, tokens[i + 2].2, tokens[end].1));
+            i = end;
+        }
+        i += 1;
+    }
+    for (start, a, b) in calls.into_iter().rev() {
+        let arg = &src[a..b];
+        let Some(expanded) = probe_expansion(&src[..start], arg, cfg) else { continue };
+        if let Some(path) = crate::macro_text::literal_string(&expanded) {
+            let mut literal = str_literal(&path);
+            literal.extend(arg.chars().filter(|&ch| ch == '\n'));
+            out.get_or_insert_with(|| src.to_owned()).replace_range(a..b, &literal);
+        }
+    }
+    out
+}
+
 /// Expand file-level macro calls that can name an external module through a
 /// metavariable. Module loading needs the concrete declaration before the rest
 /// of the crate is expanded.
@@ -5619,16 +5727,6 @@ pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> O
             break;
         }
     }
-    // The isolated source has no enclosing module or workspace source map.
-    let probe_cfg = crate::cfg::CfgSet {
-        crate_name: None,
-        source_files: None,
-        source_lines: vec![],
-        builtin_reexports: vec![],
-        macro_editions: vec![],
-        macro_reexports: vec![],
-        ..cfg.clone()
-    };
     let mut output = None::<String>;
     for (name, start, end) in callers.into_iter().rev().filter(|(name, _, _)| names.contains(name)) {
         if macro_use_at.is_some_and(|at| at < start)
@@ -5638,22 +5736,8 @@ pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> O
         }
         // Replay the preceding items so invocations that define or shadow macros
         // establish the same textual scope. Only the selected invocation is replaced.
-        let mut isolated = src[..start].to_owned();
-        isolated.push('\n');
-        const MARKER: &str = "const __zust_file_module_marker: () = ();";
-        isolated.push_str(MARKER);
-        isolated.push('\n');
-        isolated.push_str(&src[start..end]);
-        let joined = join_macro_rules_bang(&isolated);
-        let exports = EXPORTED.with(|exports| std::mem::take(&mut *exports.borrow_mut()));
-        let bad_definition = BAD_DEF.with(|bad| bad.replace(false));
-        let expanded = expand_joined(joined.as_deref().unwrap_or(&isolated), Some(&probe_cfg), &[], None, false, false, None, None, Some(MARKER));
-        EXPORTED.with(|current| *current.borrow_mut() = exports);
-        BAD_DEF.with(|bad| bad.set(bad_definition));
-        let Ok((Some(expanded), _)) = expanded else { continue };
-        let Some((_, replacement)) = expanded.rsplit_once(MARKER) else { continue };
-        let replacement = replacement.trim_start().trim_end();
-        if !file_module_items(replacement) {
+        let Some(replacement) = probe_expansion(&src[..start], &src[start..end], cfg) else { continue };
+        if !file_module_items(&replacement) {
             continue;
         }
         let invocation = &src[start..end];
@@ -9207,6 +9291,37 @@ const VALUE: V = include!("value.rs");
         assert!(out.is_ok(), "{out:?}");
         let norm = out.unwrap().unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(!norm.contains("foo!"), "{norm}");
+    }
+
+    #[test]
+    fn input_arguments_use_the_macro_in_scope_and_skip_stringify() {
+        let src = r#"macro_rules! define { () => { macro_rules! path { () => { "a.rs" } } } }
+define!();
+fn f() { include!(path!()); }
+macro_rules! path { () => { "b.rs" } }
+fn g() { include_str!(path!()); env!(path!()); stringify!(include!(path!())); }
+"#;
+        let expanded = expand_input_arguments(src, &Default::default()).unwrap();
+        assert!(expanded.contains(r#"include!("a.rs")"#), "{expanded}");
+        assert!(expanded.contains(r#"include_str!("b.rs"); env!("b.rs")"#), "{expanded}");
+        assert!(expanded.contains("stringify!(include!(path!()))"), "{expanded}");
+    }
+
+    #[test]
+    fn denied_or_pattern_lint_checks_repetitions_but_allows_pat_param() {
+        let src = "#![deny(rust_2021_incompatible_or_patterns)]\nmacro_rules! m { ($($p:pat)+ | $q:pat) => {} }";
+        let cfg = crate::cfg::CfgSet { edition: 2018, ..Default::default() };
+        let error = expand_cfg(src, Some(&cfg)).unwrap_err();
+        assert!(error.starts_with("2:") && error.contains("meaning of the `pat`"), "{error}");
+        assert!(expand_cfg(&src.replace("$p:pat", "$p:pat_param"), Some(&cfg)).is_ok());
+        assert!(expand_cfg(&src.replace("deny", "allow"), Some(&cfg)).is_ok());
+    }
+
+    #[test]
+    fn empty_forwarded_statement_preserves_block_tail() {
+        let src = "macro_rules! empty { () => {} } macro_rules! fwd { () => { empty!() } } fn f() -> usize { fwd!{} 42 }";
+        let expanded = expand(src).unwrap().unwrap();
+        crate::parse::parse_file(&expanded).unwrap_or_else(|e| panic!("{e}: {expanded}"));
     }
 
     #[test]

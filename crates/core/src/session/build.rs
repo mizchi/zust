@@ -5388,6 +5388,17 @@ impl Session {
                                 if roots.is_empty() && !crates[i].aliases.iter().any(|(alias, _)| alias == &crates[j].name) {
                                     roots.push(crates[j].name.clone());
                                 }
+                                // A source-level extern alias is also a root for
+                                // paths to exported macros, even if named core.
+                                for declaration in &map.externs {
+                                    let mut names = extern_names(std::slice::from_ref(declaration));
+                                    if let (Some(original), Some(alias)) = (names.next(), names.next())
+                                        && alias != "_" && roots.iter().any(|r| r == original)
+                                        && !roots.iter().any(|r| r == alias)
+                                    {
+                                        roots.push(alias.to_owned());
+                                    }
+                                }
                                 macro_reexports.push(crate::macros::DependencyMacroReexports {
                                     roots, definitions: dep_offset + start..dep_offset + dd.len(), aliases: aliases.clone(),
                                 });

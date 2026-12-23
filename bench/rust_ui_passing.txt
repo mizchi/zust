@@ -2203,6 +2203,7 @@ compile-fail	const-generics/early/const-param-from-outer-fn.rs
 run-pass	const-generics/early/const-param-hygiene.rs
 compile-fail	const-generics/early/const-param-shadowing.rs
 compile-fail	const-generics/early/const_arg_trivial_macro_expansion-2.rs
+check-pass	const-generics/early/const_arg_trivial_macro_expansion-3-pass.rs
 compile-fail	const-generics/early/invalid-const-arguments.rs
 compile-fail	const-generics/early/macro_rules-braces.rs
 compile-fail	const-generics/early/trivial-const-arg-macro-braced-expansion.rs
@@ -4877,6 +4878,8 @@ check-pass	imports/extern-crate-self/extern-crate-self-pass.rs
 compile-fail	imports/extern-crate-used.rs
 check-pass	imports/extern-prelude-extern-crate-absolute-expanded.rs
 check-pass	imports/extern-prelude-extern-crate-pass.rs
+compile-fail	imports/extern-prelude-extern-crate-restricted-shadowing.rs
+check-pass	imports/extern-prelude-extern-crate-shadowing.rs
 run-pass	imports/extern-transmute.rs
 compile-fail	imports/extern-with-ambiguous-1.rs
 compile-fail	imports/extern-with-ambiguous-2.rs
@@ -6098,6 +6101,7 @@ check-pass	macros/dollar-crate-nested-encoding.rs
 run-pass	macros/edition-macro-pats.rs
 compile-fail	macros/empty-comment.rs
 compile-fail	macros/empty-trailing-stmt.rs
+check-pass	macros/expand-full-in-format-str.rs
 compile-fail	macros/expand-full-no-resolution.rs
 check-pass	macros/expr_2021.rs
 check-pass	macros/expr_2021_cargo_fix_edition.rs
@@ -6269,6 +6273,7 @@ run-pass	macros/macro-nested_stmt_macros.rs
 compile-fail	macros/macro-non-lifetime.rs
 check-pass	macros/macro-nt-list.rs
 run-pass	macros/macro-of-higher-order.rs
+compile-fail	macros/macro-or-patterns-back-compat.rs
 compile-fail	macros/macro-parameter-span.rs
 compile-fail	macros/macro-paren-span-diagnostic.rs
 check-pass	macros/macro-pat-follow-2018.rs
@@ -6341,6 +6346,7 @@ check-pass	macros/panic-temporaries-2018.rs
 check-pass	macros/panic-temporaries.rs
 compile-fail	macros/paren-or-brace-expected.rs
 check-pass	macros/parse-complex-macro-invoc-op.rs
+run-pass	macros/paths-in-macro-invocations.rs
 compile-fail	macros/println-percent-prefix-num-issue-125002.rs
 compile-fail	macros/private-struct-member-macro-access-25386.rs
 check-pass	macros/pub-item-inside-macro.rs
