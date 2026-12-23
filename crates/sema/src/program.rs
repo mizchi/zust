@@ -10101,6 +10101,12 @@ impl Program {
         if tr.starts_with("AsyncFn")
             && let Some((_, ps, _)) = crate::ast_summary::parse_async_fn_bound(tr)
         {
+            // References forward calls to the underlying callable. Its
+            // async closure kind is checked at the call site.
+            let mut t = t;
+            while let Ty::Ref(_, inner) = t {
+                t = *inner;
+            }
             match t {
                 Ty::Struct(sid) if self.closure_of_struct.contains_key(&self.base_of(sid)) => {
                     return self.structs[sid as usize].args.last().is_some_and(|&r| self.future_output(r).is_some());

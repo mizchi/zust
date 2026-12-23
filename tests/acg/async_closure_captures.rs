@@ -8,6 +8,7 @@ fn block_on<F: Future>(f: F) -> F::Output {
     loop { if let Poll::Ready(v) = f.as_mut().poll(&mut cx) { return v; } }
 }
 fn main() {
+    repeat_async_move();
     let mut n = 0;
     let mut v = Vec::new();
     {
@@ -37,4 +38,14 @@ fn more() {
     let mut c = 5;
     let mut m = async move || { c += 1; c };
     println!("{} {total} {log:?}", block_on(m()));
+}
+
+fn repeat_async_move() {
+    let mut prefix = String::from("prefix");
+    let mut append = async move |part: &str| {
+        prefix.push_str(part);
+        prefix.len()
+    };
+    assert_eq!(block_on(append("a")), 7);
+    assert_eq!(block_on(append("bc")), 9);
 }

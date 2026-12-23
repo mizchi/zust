@@ -538,6 +538,7 @@ run-pass	async-await/async-closures/await-inference-guidance.rs
 build-pass	async-await/async-closures/body-check-on-non-fnmut.rs
 run-pass	async-await/async-closures/box-deref-in-debuginfo.rs
 build-pass	async-await/async-closures/brand.rs
+run-pass	async-await/async-closures/captures.rs
 run-pass	async-await/async-closures/clone-closure.rs
 check-pass	async-await/async-closures/different-projection-lengths-for-different-upvars.rs
 compile-fail	async-await/async-closures/dont-ice-when-body-tainted-by-errors.rs
@@ -557,12 +558,15 @@ check-pass	async-await/async-closures/mac-body.rs
 check-pass	async-await/async-closures/moro-example.rs
 compile-fail	async-await/async-closures/move-consuming-capture.rs
 compile-fail	async-await/async-closures/move-from-async-fn-bound.rs
+run-pass	async-await/async-closures/mutate.rs
+check-pass	async-await/async-closures/no-borrow-from-env.rs
 build-pass	async-await/async-closures/non-copy-arg-does-not-force-inner-move.rs
 compile-fail	async-await/async-closures/not-clone-closure.rs
 compile-fail	async-await/async-closures/not-fn.rs
 compile-fail	async-await/async-closures/not-lending.rs
 run-pass	async-await/async-closures/overlapping-projs.rs
 compile-fail	async-await/async-closures/pretty-async-fn-opaque.rs
+build-pass	async-await/async-closures/refd.rs
 compile-fail	async-await/async-closures/return-type-mismatch.rs
 check-pass	async-await/async-closures/sig-from-bare-fn.rs
 build-pass	async-await/async-closures/signature-deduction.rs
@@ -1852,6 +1856,8 @@ compile-fail	closures/issue-84044-drop-non-mut.rs
 compile-fail	closures/issue-84128.rs
 run-pass	closures/issue-868.rs
 compile-fail	closures/issue-87461.rs
+check-pass	closures/issue-87814-1.rs
+check-pass	closures/issue-87814-2.rs
 check-pass	closures/issue-97607.rs
 compile-fail	closures/issue-99565.rs
 compile-fail	closures/labeled-break-inside-closure-62480.rs
@@ -8941,6 +8947,7 @@ compile-fail	resolve/editions-crate-root-2015.rs
 compile-fail	resolve/editions-crate-root-2018.rs
 compile-fail	resolve/empty-struct-braces-expr.rs
 compile-fail	resolve/empty-struct-braces-pat-1.rs
+compile-fail	resolve/empty-struct-braces-pat-2.rs
 compile-fail	resolve/empty-struct-braces-pat-3.rs
 compile-fail	resolve/empty-struct-tuple-pat.rs
 compile-fail	resolve/empty-struct-unit-expr.rs
@@ -8985,6 +8992,7 @@ compile-fail	resolve/issue-104700-inner_scope.rs
 compile-fail	resolve/issue-105069.rs
 compile-fail	resolve/issue-107563-ambiguous-glob-reexports.rs
 compile-fail	resolve/issue-108529.rs
+compile-fail	resolve/issue-109153.rs
 compile-fail	resolve/issue-109250.rs
 compile-fail	resolve/issue-111312.rs
 compile-fail	resolve/issue-111727.rs
@@ -10148,6 +10156,7 @@ compile-fail	suggestions/negative-literal-infered-to-unsigned.rs
 compile-fail	suggestions/nested-non-tuple-tuple-struct.rs
 compile-fail	suggestions/never-coercion-equality-suggestion.rs
 compile-fail	suggestions/never-coercion-suggestion-candidates.rs
+compile-fail	suggestions/no-extern-crate-in-type.rs
 compile-fail	suggestions/no-method-found-suggest-trait-args.rs
 compile-fail	suggestions/no-method-over-suggestion-on-elem-mismatch.rs
 compile-fail	suggestions/non-existent-field-present-in-subfield-recursion-limit.rs
@@ -10243,6 +10252,9 @@ compile-fail	suggestions/suggest-mut-method-for-loop-hashmap.rs
 compile-fail	suggestions/suggest-mut-method-for-loop.rs
 compile-fail	suggestions/suggest-null-ptr.rs
 compile-fail	suggestions/suggest-on-bare-closure-call.rs
+compile-fail	suggestions/suggest-path-through-direct-dep-crate/hidden-reexport-of-nested-transitive-dep-item.rs
+compile-fail	suggestions/suggest-path-through-direct-dep-crate/hidden-reexport-of-transitive-dep-item.rs
+compile-fail	suggestions/suggest-path-through-direct-dep-crate/use-shortest-hidden-reexport-path.rs
 compile-fail	suggestions/suggest-ref-mut.rs
 compile-fail	suggestions/suggest-remove-deref.rs
 compile-fail	suggestions/suggest-remove-reference-index.rs
@@ -11409,6 +11421,7 @@ compile-fail	uninhabited/privately-uninhabited-mir-call.rs
 check-pass	uninhabited/uninhabited-enum-cast.rs
 compile-fail	uninhabited/uninhabited-matches-feature-gated.rs
 run-pass	uninhabited/uninhabited-unreachable-warning-149571.rs
+check-pass	uninhabited/unreachable.rs
 compile-fail	uninhabited/void-branch.rs
 compile-fail	union/access_union_field.rs
 compile-fail	union/field_checks.rs
@@ -11616,6 +11629,7 @@ check-pass	variance/variance-use-contravariant-struct-2.rs
 compile-fail	variance/variance-use-covariant-struct-1.rs
 check-pass	variance/variance-use-covariant-struct-2.rs
 compile-fail	variance/variance-use-invariant-struct-1.rs
+compile-fail	variants/variant-namespacing.rs
 compile-fail	variants/variant-result-noresult-used-as-type.rs
 compile-fail	variants/variant-size-differences.rs
 compile-fail	variants/variant-used-as-type.rs
