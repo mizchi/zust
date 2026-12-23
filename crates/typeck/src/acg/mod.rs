@@ -8228,8 +8228,9 @@ impl Cx<'_> {
                 && sig.self_ty.is_some_and(|st| self.prog.match_ty_exact(st, t, &mut vec![None; sig.generics.len()]))
                 && (!blanket || self.prog.impl_bounds_hold(i, t))
         };
-        let n = self.prog.names.len() as u32;
-        (0..n).find(|&i| fits(i, false)).or_else(|| (0..n).find(|&i| fits(i, true)))
+        // (the fns of that name only, by the program's index of them)
+        let fns: Vec<u32> = self.prog.ref_fn_candidates(m).collect();
+        fns.iter().copied().find(|&i| fits(i, false)).or_else(|| fns.iter().copied().find(|&i| fits(i, true)))
     }
 
     /// A rigid parameter whose declared bounds supply a non-parameterized trait.

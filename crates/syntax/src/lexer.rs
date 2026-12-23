@@ -6516,25 +6516,48 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         }
         // (nor an enum's variant of the name, `enum ExprVerbatim { Become(Become), .. }` beside a nested `struct Become`
         // (prettyplease's `expr_verbatim`): a variant is no item, and its paths keep the name)
-        // (the enums of the blocks only, each range once: the names asked about are the blocks', an enum around one is
-        // in its block, and a crate's text has many enums elsewhere)
-        let mut variant_decl: Option<LSet<usize>> = None;
-        let mut variant_decl_at = |k: usize| {
-            k >= 1 && toks[k - 1].0 == 1 && matches!(tok(k - 1), b"{" | b"," | b"]")
-                && variant_decl.get_or_insert_with(|| {
-                    let mut spans: Vec<(usize, usize)> = blocks.iter().map(|b| (b.0, b.1)).collect();
-                    spans.sort_unstable();
-                    let (mut decls, mut done) = (LSet::default(), 0usize);
-                    for (open, close) in spans {
-                        let (lo, hi) = (open.max(done), (close + 1).min(toks.len()));
-                        if lo >= hi {
-                            continue;
-                        }
-                        decls.extend(enum_variant_decls(s, &toks[lo..hi]).into_iter().map(|(_, v)| v + lo));
-                        done = hi;
-                    }
-                    decls
-                }).contains(&k)
+        // (by the token's own place: the `{` that holds it, back over the groups before it, is an `enum`'s, as
+        // enum_variant_decls finds the enum after its name; then that enum's variants. A crate's text has many enums,
+        // and most blocks' names are at no `{` / `,` / `]` at the top level of an enum's braces)
+        let variant_decl_at = |k: usize| {
+            if k == 0 || toks[k - 1].0 != 1 || !matches!(tok(k - 1), b"{" | b"," | b"]") {
+                return false;
+            }
+            let (mut d, mut j) = (0i32, k);
+            let open = loop {
+                if j == 0 {
+                    return false;
+                }
+                j -= 1;
+                if toks[j].0 != 1 {
+                    continue;
+                }
+                match s[toks[j].1] {
+                    b')' | b']' | b'}' => d += 1,
+                    b'(' | b'[' if d == 0 => return false,
+                    b'{' if d == 0 => break j,
+                    b'(' | b'[' | b'{' => d -= 1,
+                    _ => {}
+                }
+            };
+            // (the `enum Name` whose first `{` / `;` after the name is that brace)
+            let mut e = open;
+            let header = loop {
+                if e == 0 {
+                    break None;
+                }
+                e -= 1;
+                if is_sym(e, b"{") || is_sym(e, b";") {
+                    break None;
+                }
+                if toks[e].0 == 0 && tok(e) == b"enum" && e + 2 <= open && toks[e + 1].0 == 0 {
+                    break Some(e);
+                }
+            };
+            header.is_some_and(|e| {
+                let close = brace_close(s, &toks, open);
+                enum_variant_decls(s, &toks[e..(close + 1).min(toks.len())]).iter().any(|&(_, v)| v + e == k)
+            })
         };
         for (open, close, names) in &blocks {
             let anon_local = lifted_anons.contains(open);
@@ -7089,11 +7112,12 @@ fn trait_names_may_collide(src: &str) -> bool {
 /// those modules, the part's own tokens find the modules. `outer`: the tokens of a text the part is in, and where the
 /// part starts in it (the crate's whole source, where another scan tokenized it): a crate's tokens are taken from them
 pub fn trait_scopes_for_deps(src: &str, starts: &[u32], outer: Option<(&[(u8, usize, usize)], usize)>) -> Vec<(u32, u32, Vec<String>)> {
-    if !trait_names_may_collide(src) {
-        return vec![];
-    }
+    // (by the crates' lines, each crate's text is looked at once: not the whole part's first)
     if let Some(scopes) = trait_scopes_by_crate_lines(src, starts, outer) {
         return scopes;
+    }
+    if !trait_names_may_collide(src) {
+        return vec![];
     }
     let b = src.as_bytes();
     let toks = tokenize(b);
@@ -7196,9 +7220,15 @@ fn trait_scopes_by_crate_lines(src: &str, starts: &[u32], outer: Option<(&[(u8, 
         }
         let module = &text[..toks[toks.len() - 1].2];
         let name = std::str::from_utf8(&t[toks[2].1..toks[2].2]).unwrap_or("");
-        let last = 1 + count_newlines(module.as_bytes()) as u32;
-        for (start, stop, traits) in trait_scopes_for_crate(module, true, Some(&toks), Some(name)) {
-            out.push((start + line, stop.min(last) + line, traits));
+        // (the module's lines: the text's, which the next crate's line gives, less the white space's after its `}`)
+        let lines = match starts.get(k + 1) {
+            Some(next) => next - line,
+            None => count_newlines(t) as u32,
+        };
+        let last = 1 + lines - count_newlines(&t[module.len()..]) as u32;
+        // (trait_scopes_for_crate's, whose look at the names was the one above)
+        for (start, stop, traits) in resolve_trait_scopes::<false>(module, Some(&toks), Some(name), &[], &[]) {
+            out.push((start.0 + line, stop.0.min(last) + line, traits));
         }
     }
     Some(out)
@@ -9485,7 +9515,12 @@ fn rename_module_collisions_pass(
         if base == ModTrie::ROOT && rest.is_empty() {
             return Some(usize::MAX);
         }
+        // (a crate root's extern crate: not from the source's root, which root_ext has none of, where the paths that
+        // are no module's end, std's among them)
         trie.get(base, rest).or_else(|| {
+            if base == ModTrie::ROOT || root_ext.is_empty() {
+                return None;
+            }
             let (first, tail) = rest.split_first()?;
             let &t = root_ext.get(&(base, first.as_slice()))?;
             trie.get(trie.node(t), tail)
@@ -9620,7 +9655,16 @@ fn rename_module_collisions_pass(
             }
         }
     }
-    let renamed_in = |m: usize, n: &[u8]| -> Option<Vec<u8>> { renamed_map.get(&(m, n)).cloned() };
+    // (block_mods' entries by (scope, name), by their block's start: resolve_mod_at looks for a path's first name
+    // there)
+    let mut block_mods_by: LMap<(usize, &[u8]), Vec<u32>> = LMap::default();
+    for (i, b) in block_mods.iter().enumerate() {
+        block_mods_by.entry((b.4, b.2.as_slice())).or_default().push(i as u32);
+    }
+    for ids in block_mods_by.values_mut() {
+        ids.sort_by_key(|&i| (block_mods[i as usize].0, i));
+    }
+    let renamed_in =|m: usize, n: &[u8]| -> Option<Vec<u8>> { renamed_map.get(&(m, n)).cloned() };
     // use 文で取り込んだ名前: (スコープ, 使う名前) → 新しい名前。use 文のトークン範囲は書き換えない
     let mut imports: Vec<(usize, Vec<u8>, Vec<u8>)> = vec![];
     // `use crate::m::*;` で取り込んだモジュール: (スコープ, モジュール)
@@ -9805,13 +9849,19 @@ fn rename_module_collisions_pass(
             return resolve_lead(from, segs);
         }
         let alias = segs.first().and_then(|f| {
-            // (the innermost block's alias or module of that name, then the module's alias)
-            names.block_alias
-                .iter()
-                .chain(block_mods.iter())
-                .filter(|b| b.0 < at && at < b.1 && b.2 == *f && b.4 == from)
-                .max_by_key(|b| b.0)
-                .map(|b| b.3)
+            // (the innermost block's alias or module of that name, then the module's alias. By the scope and the name
+            // first: a crate's text has many, a derive's `extern crate serde as _serde;` each. Of the innermost, the
+            // last, block_mods' after block_alias's)
+            let alias = names.block_alias_at(from, f, at);
+            let module = block_mods_by.get(&(from, f.as_slice())).and_then(|ids| {
+                let before = ids.partition_point(|&i| block_mods[i as usize].0 < at);
+                ids[..before].iter().rev().map(|&i| &block_mods[i as usize]).find(|b| at < b.1).map(|b| (b.0, b.3))
+            });
+            match (alias, module) {
+                (Some(a), Some(m)) => Some(if m.0 >= a.0 { m } else { a }),
+                (a, m) => a.or(m),
+            }
+                .map(|b| b.1)
                 .or_else(|| names.mod_alias.get(&(from, f.clone())).copied())
         });
         if let Some(m) = alias {
@@ -9898,6 +9948,7 @@ fn rename_module_collisions_pass(
                 active_items: Default::default(),
                 active_mods: Default::default(),
                 mod_names: Default::default(),
+                block_alias_by: Default::default(),
             }
         };
     }
@@ -12455,6 +12506,9 @@ struct Names<'a> {
     active_mods: std::cell::RefCell<LSet<(usize, usize, Vec<u8>)>>,
     /// the names of the modules and of the module aliases, made at the first may_name_module
     mod_names: std::cell::OnceCell<LSet<&'a [u8]>>,
+    /// block_alias's entries by (scope, name_hash(name)), by their block's start, made at the first block_alias_at;
+    /// with the names' lengths and first bytes, a look at which most names stop
+    block_alias_by: std::cell::OnceCell<(u64, [u64; 4], LMap<(usize, u64), Vec<u32>>)>,
 }
 
 /// What is written `pub` (rename_module_collisions), for Names
@@ -12489,6 +12543,34 @@ impl<'a> Names<'a> {
     /// in as modules (module_via_globs)
     fn may_name_module(&self, seg: &[u8]) -> bool {
         self.mod_names.get_or_init(|| self.trie.children.keys().map(|k| k.1).chain(self.mod_alias.keys().map(|k| k.1.as_slice())).collect()).contains(seg)
+    }
+
+    /// The innermost alias named name of scope sc's blocks around token at, the last of those of one block (as
+    /// max_by_key over block_alias in order): (its block's start, its module)
+    fn block_alias_at(&self, sc: usize, name: &[u8], at: usize) -> Option<(usize, usize)> {
+        let all = self.block_alias;
+        let (lens, firsts, by) = self.block_alias_by.get_or_init(|| {
+            let (mut lens, mut firsts) = (0u64, [0u64; 4]);
+            let mut by: LMap<(usize, u64), Vec<u32>> = LMap::default();
+            for (i, b) in all.iter().enumerate() {
+                lens |= 1 << (b.2.len() & 63);
+                if let Some(&c) = b.2.first() {
+                    firsts[usize::from(c >> 6)] |= 1 << (c & 63);
+                }
+                by.entry((b.4, name_hash(&b.2))).or_default().push(i as u32);
+            }
+            for ids in by.values_mut() {
+                ids.sort_by_key(|&i| (all[i as usize].0, i));
+            }
+            (lens, firsts, by)
+        });
+        let &c = name.first()?;
+        if lens >> (name.len() & 63) & 1 == 0 || firsts[usize::from(c >> 6)] >> (c & 63) & 1 == 0 {
+            return None;
+        }
+        let ids = by.get(&(sc, name_hash(name)))?;
+        let before = ids.partition_point(|&i| all[i as usize].0 < at);
+        ids[..before].iter().rev().map(|&i| &all[i as usize]).find(|b| at < b.1 && b.2 == name).map(|b| (b.0, b.3))
     }
 
     /// m's globs that viewer sees

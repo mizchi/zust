@@ -1793,6 +1793,9 @@ pub struct Program {
     /// type a body writes, rw-derive's serde visitors' `__A::Error` among hundreds of impls' `Error`), with the number of
     /// assocs, of the names indexed and the targ_traits_key they were made from
     pub targ_assoc_names: std::sync::OnceLock<(usize, usize, u64, FxSet<String>)>,
+    /// The fns named `<base>::__ref_<m>` (an impl's fn for a reference, typeck's ref_blanket_fn), by m, in order, of
+    /// the names there were when it was made (their number beside it): ref_blanket_fn read every name for each call
+    pub ref_fns: OnceLock<(usize, FxMap<String, Vec<u32>>)>,
     /// The program's impls of its own traits as clauses, for the trait solver (crate::traits)
     pub tdb: crate::traits::TraitDb,
     /// Syntactic overlaps that a trait argument projection may make disjoint.
@@ -4818,6 +4821,7 @@ impl Program {
             targ_traits: FxSet::default(),
             targ_traits_key: 0,
             targ_assoc_names: std::sync::OnceLock::new(),
+            ref_fns: OnceLock::new(),
             tdb: Default::default(),
             deferred_projection_conflicts: vec![],
             trait_decls: FxSet::default(),
@@ -25675,7 +25679,9 @@ impl Program {
         let targ_assoc = |name: &str| self.assoc_defs_named(name).any(|a| self.targ_traits.contains(&a.trait_name));
         let (n, indexed, key, targ) = self.targ_assoc_names.get_or_init(|| {
             let mut seen = FxSet::default();
-            let names = self.assocs.iter().map(|a| a.name.as_str()).filter(|&name| seen.insert(name) && targ_assoc(name)).map(str::to_owned).collect();
+            // (every name assoc_defs_named can find: the assocs' and the index's)
+            let all = self.assocs.iter().map(|a| a.name.as_str()).chain(self.assocs_by_name.keys().map(String::as_str));
+            let names = all.filter(|&name| seen.insert(name) && targ_assoc(name)).map(str::to_owned).collect();
             (self.assocs.len(), self.assocs_by_name.len(), self.targ_traits_key, names)
         });
         if *n == self.assocs.len() && *indexed == self.assocs_by_name.len() && *key == self.targ_traits_key {
@@ -25689,6 +25695,23 @@ impl Program {
         let mut qualified = t.clone();
         qualify_bound_projections(self, &mut qualified, generics, &names, None, false, 0);
         (qualified != *t).then_some(qualified)
+    }
+
+    /// The fns whose name (before a `#`) ends with `::__ref_{m}`, in order: those of the names ref_fns was made of,
+    /// then each name made since (which the caller's test of the name sees)
+    pub fn ref_fn_candidates(&self, m: &str) -> impl Iterator<Item = u32> + '_ {
+        let (made, by) = self.ref_fns.get_or_init(|| {
+            let mut by: FxMap<String, Vec<u32>> = FxMap::default();
+            for (i, name) in self.names.iter().enumerate() {
+                let base = name.split('#').next().unwrap_or(name);
+                if let Some(at) = base.rfind("::__ref_") {
+                    by.entry(base[at + "::__ref_".len()..].to_string()).or_default().push(i as u32);
+                }
+            }
+            (self.names.len(), by)
+        });
+        let since = (*made).min(self.names.len()) as u32..self.names.len() as u32;
+        by.get(m).into_iter().flatten().copied().chain(since)
     }
 
     pub fn resolve_env_edition(&self, t: &TySyn, env: &TyEnv, edition: u16) -> R<Ty> {
