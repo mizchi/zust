@@ -130,6 +130,18 @@ fn __exr_fnref2<F, A, B, R>(f: &F, a: A, b: B) -> R {
 fn __exr_fnref3<F, A, B, C, R>(f: &F, a: A, b: B, c: C) -> R {
     (*f)(a, b, c)
 }
+fn __exr_fnref_mut0<F, R>(f: &mut F) -> R {
+    (*f)()
+}
+fn __exr_fnref_mut1<F, A, R>(f: &mut F, a: A) -> R {
+    (*f)(a)
+}
+fn __exr_fnref_mut2<F, A, B, R>(f: &mut F, a: A, b: B) -> R {
+    (*f)(a, b)
+}
+fn __exr_fnref_mut3<F, A, B, C, R>(f: &mut F, a: A, b: B, c: C) -> R {
+    (*f)(a, b, c)
+}
 
 // core::cmp / core::mem / core::ptr の関数。ユーザが同じ名前の関数を定義してもぶつからないよう
 // `__core_` を付けて置き、`core::cmp::max` などのパス (と未定義の名前) からだけ引く

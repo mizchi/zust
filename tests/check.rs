@@ -15640,3 +15640,22 @@ fn moves_across_try_closure_patterns_and_trait_calls() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn bare_callable_objects_respect_edition_and_extension_traits_infer_float_receivers() {
+    let check = |src: &str, edition| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
+    let bare = "fn invoke(f: &mut FnMut(u32)) { f(5); } fn main() {}";
+    assert!(check(bare, 2018).is_empty());
+    assert!(!check(bare, 2021).is_empty());
+    assert!(check(&format!("#![deny(bare_trait_objects)]\n{bare}"), 2018).iter().any(|d| d.msg.contains("bare_trait_objects")));
+    assert!(check(&bare.replace("FnMut", "dyn FnMut"), 2021).is_empty());
+
+    let source = r#"
+        trait Read { fn try_into(self) -> Result<u32, ()>; }
+        impl Read for &f32 { fn try_into(self) -> Result<u32, ()> { Ok(*self as u32) } }
+        fn main() { let _: u32 = 5.0.try_into().unwrap(); }
+    "#;
+    let ds = check(source, 2018);
+    assert!(ds.is_empty(), "{ds:?}");
+    assert!(!check(&source.replace("5.0", "5.0f64"), 2018).is_empty());
+}

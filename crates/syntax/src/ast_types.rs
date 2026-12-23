@@ -923,6 +923,10 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
         return Ok(TySyn::App("Result".into(), vec![TySyn::Prim(Ty::Unit), err]));
     }
     if last.fn_args.is_some() {
+        // Resolve a bare callable object with its edition and lint settings.
+        if matches!(last.name.as_str(), "Fn" | "FnMut" | "FnOnce") {
+            return Ok(TySyn::Named(last.text.clone()));
+        }
         return Err("unsupported type path".to_string());
     }
     if !last.args.is_empty() && (n == 1 || p.segs[n - 2].name == "primitive") && (Ty::prim(&last.name).is_some() || last.name == "str") {

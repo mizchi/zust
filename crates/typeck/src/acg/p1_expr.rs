@@ -6752,15 +6752,21 @@ impl Cx<'_> {
             }
         }
         let owns_closure = callable.as_ref().is_some_and(|(kind, _, _)| *kind == "FnOnce");
-        if callable.as_ref().is_some_and(|(kind, _, _)| kind == "Fn")
-            && matches!(t, Ty::Ref(..))
-            && let Ty::Dyn(source) = self.strip_refs(t)
-            && self.dyn_coerces(source, tr)
+        if let Some((kind, _, _)) = &callable
+            && let Ty::Ref(mutable, inner) = t
+            && (kind == "Fn" || kind == "FnMut" && mutable)
+            && match self.strip_refs(t) {
+                Ty::Dyn(source) => self.dyn_coerces(source, tr),
+                Ty::Struct(sid) => self.prog.is_closure(self.prog.base_of(sid))
+                    && !self.bk.fnonce.contains(inner) && (kind == "FnMut" || !self.bk.fnmut.contains(inner)),
+                _ => false,
+            }
         {
             // The concrete value is the reference itself. The shim loads through it
             // when called, while the vtable keeps the reference's size and alignment.
             let (params, result) = self.dyn_fn_sig(tr).or_else(|e| err(span, e))?;
-            let Some(&shim) = self.prog.index.get(&format!("__exr_fnref{}", params.len())) else {
+            let prefix = if kind == "FnMut" { "__exr_fnref_mut" } else { "__exr_fnref" };
+            let Some(&shim) = self.prog.index.get(&format!("{prefix}{}", params.len())) else {
                 return err(span, "references to dyn Fn with more than 3 arguments cannot be used as `dyn Fn`");
             };
             let args = std::iter::once(t).chain(params).chain([result]).collect();
@@ -8900,6 +8906,19 @@ impl Cx<'_> {
         while let Ty::Ref(_, i) = t {
             t = *i;
             derefs += 1;
+        }
+        // Calling a user wrapper of a callable object borrows its target.
+        // A FnMut object needs the mutable dereference even for a zero-arg call.
+        if let Ty::Struct(sid) = t
+            && !self.prog.is_prelude_struct(self.prog.base_of(sid))
+            && let Some(Ty::Dyn(object)) = self.deref_target(sid)
+            && let Some((kind, ..)) = crate::ast_summary::parse_fn_bound(object)
+                .or_else(|| self.dyn_callable_super(object).and_then(|b| crate::ast_summary::parse_fn_bound(&b)))
+            && matches!(kind.as_str(), "Fn" | "FnMut")
+        {
+            let method = if kind == "FnMut" { "deref_mut" } else { "deref" };
+            self.deref_impl_method(sid, method)?;
+            return Some((self.deref_call(func, sid, method), None));
         }
         let inner = rc_arg(t)?;
         // (the first pointer on the way that gives only a shared reference of what it holds)

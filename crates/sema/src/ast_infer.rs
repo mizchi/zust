@@ -8480,6 +8480,18 @@ impl Inf<'_> {
                 }
                 false
             };
+            // An unsuffixed float can select a unique extension trait before
+            // defaulting to f64, including an impl for &f32 reached by autoref.
+            let root = self.find(r) as usize;
+            if self.float_lit[root] && self.shape[root].is_none() {
+                let mut matches = [Ty::F32, Ty::F64].into_iter().filter(|&ty| {
+                    matches!(self.prog.prim_probe(ty, n, named.as_deref()), Some(crate::program::PrimPick::Fn(..)))
+                });
+                if let Some(ty) = matches.next() && matches.next().is_none() {
+                    let receiver = self.known(ty);
+                    self.unify(r, receiver);
+                }
+            }
             if let Some(t) = if prim_like(&mut self.s) { self.resolve(r) } else { None }.filter(|t| !self.prog.has_param(*t)) {
                 match self.prog.prim_probe(t, n, named.as_deref()) {
                     Some(crate::program::PrimPick::Fn(f, derefs, autoref)) => {
@@ -10223,6 +10235,10 @@ impl Inf<'_> {
                 let mut hit = None;
                 for t in [Ty::F32, Ty::F64] {
                     let own = self.prog.prim_method(t, n).is_some_and(|id| self.prog.sigs[id as usize].impl_trait.as_deref().is_some_and(user))
+                        || self.prog.prim_method(t, &format!("__ref_{n}")).is_some_and(|id| {
+                            let sig = &self.prog.sigs[id as usize];
+                            sig.impl_trait.as_deref().is_some_and(user) && matches!(sig.self_ty, Some(Ty::Ref(false, i)) if *i == t)
+                        })
                         || self.prog.user_traits.iter().any(|tr| {
                             self.prog.traits.get(tr).is_some_and(|ds| ds.iter().any(|&d| self.prog.sigs[d as usize].has_body && self.prog.names[d as usize].rsplit("::").next() == Some(n)))
                                 && self.prog.prim_impls.contains(&(t, tr.clone()))
@@ -11300,7 +11316,14 @@ impl Inf<'_> {
             }
             "try_into" => match (self.prog.struct_index.get("Result").copied(), self.prog.struct_index.get("TryFromIntError").copied()) {
                 (Some(rb), Some(eb)) => {
-                    let t = self.var();
+                    // A generic conversion method provided by an extension trait can
+                    // specify its result even when the next method changes the error type.
+                    let t = match tf {
+                        [GArg::Ty(dst)] if self.prog.blanket_method("try_into").is_some() => {
+                            if let Some(ty) = self.parse_ty(dst) { self.known(ty) } else { self.var() }
+                        }
+                        _ => self.var(),
+                    };
                     // (into a type of the program's with its own `impl TryFrom<u32> for Even`: that impl's error, once
                     // the target is known, `let e: Result<Even, _> = 8u32.try_into()`)
                     let prog = self.prog;

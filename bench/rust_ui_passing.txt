@@ -3012,6 +3012,7 @@ check-pass	deref/deref-mut-method-through-box.rs
 run-pass	deref/deref-newtype-method-call.rs
 run-pass	deref/deref-newtype-slice-coercion.rs
 check-pass	deref/deref-target-in-fn-type.rs
+check-pass	deref/deref-to-dyn-fn-mut-callable.rs
 run-pass	deref/dereferenceable-type-behavior-22992.rs
 compile-fail	deref/option-result-as_deref.rs
 compile-fail	derived-errors/issue-30580.rs
@@ -5472,6 +5473,8 @@ compile-fail	lifetimes/E0106-trailing-comma-in-lifetime-suggestion.rs
 build-pass	lifetimes/anonymize-unnamed-bound-vars-in-binders.rs
 compile-fail	lifetimes/apit-not-targeted-by-lifetime-suggestion.rs
 check-pass	lifetimes/array-pattern-matching-10396.rs
+check-pass	lifetimes/bare-trait-object-borrowck.rs
+check-pass	lifetimes/bare-trait-object.rs
 compile-fail	lifetimes/borrowck-let-suggestion.rs
 compile-fail	lifetimes/closure-lifetime-bounds-10291.rs
 compile-fail	lifetimes/closure-must-return-bound-lifetime.rs
@@ -9478,7 +9481,9 @@ check-pass	rust-2021/future-prelude-collision-generic-trait.rs
 check-pass	rust-2021/future-prelude-collision-generic.rs
 check-pass	rust-2021/future-prelude-collision-imported.rs
 check-pass	rust-2021/future-prelude-collision-macros.rs
+check-pass	rust-2021/future-prelude-collision-turbofish.rs
 check-pass	rust-2021/future-prelude-collision-unneeded.rs
+check-pass	rust-2021/future-prelude-collision.rs
 check-pass	rust-2021/generic-type-collision.rs
 compile-fail	rust-2021/ice-return-unsized-can-impl-2.rs
 compile-fail	rust-2021/ice-return-unsized-can-impl.rs

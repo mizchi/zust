@@ -4028,6 +4028,24 @@ impl Cx<'_> {
             if let Some(result) = expected.and_then(|output| self.blanket_result_hint(recv, output)) {
                 self.lets.insert(strip_paren(recv) as *const Expr as usize, result);
             }
+            // For <_>::try_from(x).unwrap() the success type can select a
+            // user-defined conversion on a primitive before the 2021 prelude.
+            if self.edition() < 2021 && let Some(target) = expected
+                && target.is_int()
+                && let Expr::Call(f, args) = strip_paren(recv)
+                && let Expr::Path(Some(owner), path) = strip_paren(f)
+                && matches!(&**owner, PTy::Infer)
+                && matches!(path.segs.as_slice(), [m] if m.name == "try_from")
+                && let Some(id) = self.prog.prim_method(target, "try_from")
+                && self.prog.is_user_fn(id)
+            {
+                let mut qualified = path_of(&self.prog.tn(target));
+                qualified.segs.extend(path.segs.clone());
+                qualified.pos = path.pos;
+                let call = Expr::Call(Box::new(Expr::Path(None, qualified)), args.clone());
+                let full = self.keep_expr(Expr::MethodCall(Box::new(call), method.to_string(), gargs.clone(), margs.clone(), msp));
+                return self.expr(full, expected);
+            }
             // The outer unwrap supplies the success type for a slice conversion.
             if let Expr::Call(f, args) = strip_paren(recv)
                 && let (Expr::Path(None, p), [arg]) = (&**f, args.as_slice())

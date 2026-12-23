@@ -11647,6 +11647,9 @@ impl Program {
 
     /// Whether some primitive has a method m of its own (builtin_static) or of the prelude's inherent impls
     fn builtin_named(&self, m: &str) -> bool {
+        if m == "try_into" && self.edition < 2021 && !self.use_names.contains("TryInto") {
+            return true;
+        }
         let u8s = intern(Ty::U8);
         [Ty::I64, Ty::U8, Ty::F64, Ty::Bool, Ty::Char, Ty::Str, Ty::Slice(u8s), Ty::Array(u8s, 1)].into_iter().any(|t| {
             self.builtin_static(t, m).is_some() || {
@@ -11757,7 +11760,8 @@ impl Program {
         }
         let shared = |f: &dyn Fn(Ty) -> bool| matches!(r, Ty::Ref(false, x) if f(*x));
         match m {
-            "into" | "try_into" => true,
+            "into" => true,
+            "try_into" => self.edition >= 2021 || self.use_names.contains("TryInto"),
             "clone" => shared(&|x| scalar(x) || matches!(x, Ty::Ref(false, _) | Ty::Array(..)) || (matches!(x, Ty::Struct(_)) && self.implements(x, "Clone"))),
             "to_owned" => shared(&|x| scalar(x) || matches!(x, Ty::Ref(false, _) | Ty::Array(..) | Ty::Str | Ty::Slice(_)) || (matches!(x, Ty::Struct(_)) && self.implements(x, "Clone"))),
             "to_string" => shared(&|x| display(self, x)),
@@ -24109,6 +24113,9 @@ impl Program {
             return Some(Err(format!("trait objects without an explicit `dyn` are deprecated: `dyn {n}` (bare_trait_objects)")));
         }
         if args.is_empty() {
+            if n.contains('(') {
+                return Some(self.resolve_with_edition(&TySyn::Dyn(n.clone()), names, edition));
+            }
             return Some(Ok(Ty::Dyn(intern_str(n))));
         }
         let mut src = vec![];
@@ -24123,6 +24130,11 @@ impl Program {
     }
 
     fn is_bare_dyn_trait(&self, name: &str, names: &dyn Fn(&str) -> Option<Ty>) -> bool {
+        if let Some((head, _)) = name.split_once('(')
+            && matches!(head.trim(), "Fn" | "FnMut" | "FnOnce")
+        {
+            return true;
+        }
         !name.contains("__") && (self.traits.contains_key(name) || self.trait_decls.contains(name))
             && !self.struct_index.contains_key(name) && !self.aliases.contains_key(name) && names(name).is_none()
     }
