@@ -1,0 +1,22 @@
+abc
+5
+drop inner
+drop outer
+nc
+drop seen
+ab!
+[7] a
+b
+b
+drop seen
+cd!
+[7] c
+d
+d
+1
+drop first
+drop second
+1
+drop third
+1 kept
+drop third

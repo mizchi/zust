@@ -11,7 +11,7 @@
         { "name": "meta.embedded.zustscript", "begin": "\\$\\{", "end": "\\}", "beginCaptures": { "0": { "name": "punctuation.definition.template-expression.begin" } }, "endCaptures": { "0": { "name": "punctuation.definition.template-expression.end" } }, "patterns": [{ "include": "#braces" }, { "include": "#code" }] }
       ] },
       { "match": "\\b(fn)\\s+([A-Za-z_]\\w*)", "captures": { "1": { "name": "keyword.other.fn.zustscript" }, "2": { "name": "entity.name.function.zustscript" } } },
-      { "name": "keyword.other.zustscript", "match": "@(wasm|simd)\\b|\\b(let|mut|fn|type|enum|extern|import|from|export|pub|async|wasm|impl)\\b" },
+      { "name": "keyword.other.zustscript", "match": "@(js|native|wasm|simd)\\b|\\b(let|mut|fn|type|enum|extern|import|from|export|pub|async|wasm|impl)\\b" },
       { "name": "keyword.control.zustscript", "match": "\\b(if|else|match|for|in|while|loop|return|break|continue|await|perform|handle|as)\\b" },
       { "name": "constant.language.zustscript", "match": "\\b(true|false)\\b" },
       { "name": "variable.language.zustscript", "match": "\\b(self|Self)\\b" },

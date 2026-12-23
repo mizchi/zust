@@ -1,0 +1,3 @@
+// expect: `load` is async (JavaScript only), and `run` is compiled to native code (run → load)
+async fn load() -> i32 { 1 }
+@native fn run() -> () { load(); }

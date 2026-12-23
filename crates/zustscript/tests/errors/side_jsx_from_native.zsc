@@ -1,0 +1,3 @@
+// expect: JSX is JavaScript's, and `Page` is compiled to native code (run → Page → JSX)
+fn Page() -> Jsx { <p>hi</p> }
+@native fn run() -> () { Page(); }

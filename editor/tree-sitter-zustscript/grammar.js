@@ -45,7 +45,7 @@ export default grammar({
     impl_item: ($) =>
       seq('impl', optional($.type_parameters), field('type', $._type), '{', repeat($.function_item), '}'),
 
-    attribute: ($) => seq('@', field('name', alias(choice('wasm', 'simd'), $.attribute_name)), optional(seq('(', $.identifier, ')'))),
+    attribute: ($) => seq('@', field('name', alias(choice('js', 'native', 'wasm', 'simd'), $.attribute_name)), optional(seq('(', $.identifier, ')'))),
     visibility: (_) => choice('export', 'pub'),
 
     type_item: ($) =>

@@ -531,7 +531,7 @@ impl Parser {
                     self.self_ty = saved;
                     return Err((pos, format!("`{m}` in an `impl` cannot be exported yet: export a function that calls it")));
                 }
-                Item::Fn { name: m, public, wasm, simd, relaxed, is_async, generics: g, bounds: b, args, ret, body, pos } => {
+                Item::Fn { name: m, public, wasm, simd, only, relaxed, is_async, generics: g, bounds: b, args, ret, body, pos } => {
                     if let Some(n) = self.names.item.get_mut(&pos) {
                         n.params.splice(0..0, iparams.iter().copied());
                     }
@@ -539,7 +539,7 @@ impl Parser {
                     gs.extend(g);
                     let mut bs = bounds.clone();
                     bs.extend(b);
-                    out.push(Item::Fn { name: format!("{name}${m}"), public, wasm, simd, relaxed, is_async, generics: gs, bounds: bs, args, ret, body, pos });
+                    out.push(Item::Fn { name: format!("{name}${m}"), public, wasm, simd, only, relaxed, is_async, generics: gs, bounds: bs, args, ret, body, pos });
                 }
                 _ => {
                     self.self_ty = saved;
@@ -576,15 +576,18 @@ impl Parser {
     fn item(&mut self) -> PResult<Item> {
         // `@wasm fn ..`: a zustscript function that runs as wasm
         // `@simd fn ..`: an array kernel vectorized with v128
-        let (wasm, simd) = if self.eat("@")? {
+        // `@js fn ..` / `@native fn ..`: runs only there (see target.rs)
+        let (wasm, simd, only) = if self.eat("@")? {
             let (a, apos) = self.ident()?;
             match a.as_str() {
-                "wasm" => (true, false),
-                "simd" => (false, true),
-                _ => return Err((apos, format!("unknown attribute `@{a}` (there are `@wasm` and `@simd`)"))),
+                "wasm" => (true, false, None),
+                "simd" => (false, true, None),
+                "js" => (false, false, Some(Only::Js)),
+                "native" => (false, false, Some(Only::Native)),
+                _ => return Err((apos, format!("unknown attribute `@{a}` (there are `@js`, `@native`, `@wasm` and `@simd`)"))),
             }
         } else {
-            (false, false)
+            (false, false, None)
         };
         // `@simd(relaxed)`
         let relaxed = if simd && self.eat("(")? {
@@ -597,7 +600,11 @@ impl Parser {
         } else {
             false
         };
-        let wasm_attr = wasm || simd;
+        let attr = wasm || simd || only.is_some();
+        if attr && self.is("@")? {
+            let pos = self.peek()?.pos;
+            return Err((pos, "a function has one of `@js`, `@native`, `@wasm` and `@simd`: what both sides use has none".into()));
+        }
         let public = if self.is_kw("export")? || self.is_kw("pub")? {
             self.next()?;
             true
@@ -615,7 +622,7 @@ impl Parser {
         };
         let (kw, pos) = self.ident()?;
         match kw.as_str() {
-            _ if wasm_attr && kw != "fn" => Err((pos, "`@wasm` / `@simd` go on a `fn`".into())),
+            _ if attr && kw != "fn" => Err((pos, "`@js` / `@native` / `@wasm` / `@simd` go on a `fn`".into())),
             "type" => {
                 let (name, npos) = self.ident()?;
                 let params = self.generics()?;
@@ -683,7 +690,7 @@ impl Parser {
                 self.in_body = true;
                 let body = self.block()?;
                 self.in_body = false;
-                Ok(Item::Fn { name, public, wasm, simd, relaxed, is_async, generics, bounds, args, ret, body, pos })
+                Ok(Item::Fn { name, public, wasm, simd, only, relaxed, is_async, generics, bounds, args, ret, body, pos })
             }
             // `import type { User, Post } from "./model.ts";` / `import { greet, Shape } from "./lib.zsc";`
             "import" => {

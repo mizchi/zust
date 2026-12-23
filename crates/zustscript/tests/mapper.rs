@@ -161,6 +161,11 @@ fn the_types_are_the_compilers() {
         }
     }
     assert!(compared > 30, "{compared}");
+    // (an export of a native build: no error, as the build is not known here, and no type)
+    let src = "@native export fn run() -> i32 { 1 }\n@js export fn page() -> i32 { 2 }\n";
+    let r = m.transform(&root().join("tests/a.zsc"), src);
+    assert!(r["diagnostics"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!(m.names(&r, src).iter().map(|n| n.1.as_str()).collect::<Vec<_>>(), ["page"]);
     m.end();
 }
 
