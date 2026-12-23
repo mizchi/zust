@@ -3855,7 +3855,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         // (a raw pointer's `{:?}`, its address, and a fn pointer's, also of one no type the program writes names:
         // the pointer `[foo, bar]` / `if c { foo } else { bar }` coerces both fn items to, a slice's `as_ptr()`. The
         // helper is generic, so nothing more is built where nothing calls it)
-        if sc.has("?}") || sc.has("*const") || sc.has("*mut") || sc.has("fn(") || sc.has("AtomicPtr") {
+        if sc.has("?}") || sc.has("*const") || sc.has("*mut") || sc.has("fn(") || sc.has("fn (") || sc.has("AtomicPtr") {
             need.insert("__exr_fmt_ptr");
         }
         // (`{:p}`, `{pointer:p}`: a thin pointer's address, a slice's / dyn's `Pointer { addr, metadata }`)

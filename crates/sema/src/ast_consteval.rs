@@ -1608,14 +1608,14 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 }
             };
             let write_tag = |value: &mut DataVal, variant: usize| {
+                if prog.tagless_enum(sid) { return; }
                 let discr = sd.variants[variant].discr;
                 if sd.nullable_fn_pointer {
                     if discr == 0 {
                         put_int(value, off, prog.size_align(Ty::Usize).0, 0);
                     }
-                } else if let Some((at, scalar, none)) = sd.option_niche() {
-                    // (Some is its payload alone)
-                    if discr == 0 {
+                } else if let Some((at, scalar, none, empty)) = sd.discriminant_niche() {
+                    if discr == i64::from(empty) {
                         put_int(value, off + at, scalar.bits() / 8, none as i128);
                     }
                 } else {

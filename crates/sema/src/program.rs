@@ -240,10 +240,9 @@ pub struct StructDef {
     pub tag: Ty,
     /// The standard Option of a function pointer stores None as null and Some as the pointer.
     pub nullable_fn_pointer: bool,
-    /// The standard Option of a payload with a niche (bit patterns no payload takes: outside a fieldless enum's
-    /// discriminants or an enum's tags, 2 for a bool, past char::MAX) stores None as one of them, as rustc does: (the
-    /// scalar's offset, its bit width, None's bits). Some is the payload alone, at offset 0.
-    pub niche: Option<(u32, NonZeroU32, u64)>,
+    /// For a two-variant enum, the offset, bit width and invalid payload
+    /// value representing the empty variant, followed by its logical tag.
+    pub niche: Option<(u32, NonZeroU32, u64, u8)>,
     /// For a generic definition (`Option<T>`), its type parameter names. Field types hold Param; no layout
     pub generics: Vec<String>,
     /// For an instance (`Option<i64>`), the base definition and the type arguments
@@ -307,10 +306,10 @@ fn reserve_niche(bits: u32, start: u128, end: u128) -> Option<(u128, u128, u128)
 }
 
 impl StructDef {
-    /// The scalar that stores an Option's discriminant, with its offset and bit pattern for None.
-    pub fn option_niche(&self) -> Option<(u32, Ty, u64)> {
-        let (offset, bits, none) = self.niche?;
-        Some((offset, unsigned_of_bits(bits.get())?, none))
+    /// The scalar encoding a two-variant discriminant, and the tag it represents.
+    pub fn discriminant_niche(&self) -> Option<(u32, Ty, u64, u8)> {
+        let (offset, bits, value, empty) = self.niche?;
+        Some((offset, unsigned_of_bits(bits.get())?, value, empty))
     }
 
     fn blank(name: String, is_enum: bool) -> StructDef {
@@ -20944,51 +20943,100 @@ impl Program {
         (out, off.next_multiple_of(align), align)
     }
 
-    /// Lay out the discriminant and payload, or encode None in the payload: as the null function pointer, or as a
-    /// value of the payload's niche (StructDef::niche).
+    /// A Rust enum with just one variant has a logical discriminant
+    /// but stores only the fields. Explicit representations retain a tag.
+    pub fn tagless_enum(&self, id: u32) -> bool {
+        let sd = &self.structs[id as usize];
+        if sd.variants.len() != 1 { return false; }
+        let name = &self.structs[self.base_of(id) as usize].name;
+        !self.reprs.contains_key(name) && !self.repr_c.contains(name)
+    }
+
+    /// Lay out the discriminant and payload, using an invalid bit pattern
+    /// of one variant for the other when only one variant carries data.
     fn enum_layout(
         &self,
         name: &str,
         vs: Vec<(String, VariantKind, Vec<(String, Ty)>, i64)>,
         tag: Ty,
-    ) -> (Vec<VariantDef>, u32, u32, bool, Option<(u32, NonZeroU32, u64)>) {
+    ) -> (Vec<VariantDef>, u32, u32, bool, Option<(u32, NonZeroU32, u64, u8)>) {
         // (an enum of no variants has no values: no tag, size 0, as rustc lays it out)
         if vs.is_empty() {
             return (vec![], 0, self.min_align.get(name).copied().unwrap_or(1).max(1), false, None);
         }
-        if matches!(name, "Option" | "__p_Option")
-            && let [(absent, VariantKind::Unit, empty, 0), (present, VariantKind::Tuple, payload, 1)] = vs.as_slice()
-            && let [(_, ty)] = payload.as_slice()
-            && absent == "None" && present == "Some" && empty.is_empty()
-            && self.struct_index.get(name).and_then(|&id| self.struct_item.get(id as usize))
-                .is_some_and(|&item| item >= self.std_items_from)
-        {
-            let ty = *ty;
-            // A reference has a non-null data pointer, even in a fat pair.
-            // On wasm32 its null niche occupies the first 32-bit word.
-            let niche = if matches!(ty, Ty::Fn(_)) {
-                None
-            } else if self.target.is_wasm() && matches!(ty, Ty::Ref(..)) {
-                Some((0, NonZeroU32::new(32).unwrap(), 0))
-            } else {
-                match self.niche_range(ty, None).and_then(|(offset, scalar, start, end)| {
-                    let bits = NonZeroU32::new(scalar.bits())?;
-                    Some((offset, bits, reserve_niche(bits.get(), start, end)?.0 as u64))
-                }) {
-                    Some(niche) => Some(niche),
-                    None => return self.tagged_enum_layout(name, vs, tag),
-                }
-            };
-            let (size, align) = self.size_align(ty);
-            let variants = vs.into_iter().map(|(name, kind, fields, discr)| VariantDef {
-                name,
-                kind,
-                fields: fields.into_iter().map(|(name, ty)| (name, ty, 0)).collect(),
-                discr,
-            }).collect();
-            return (variants, size, align, niche.is_none(), niche);
+        let tag_size = tag.bits() / 8;
+        // (`#[repr(u8)]` and the like on an enum with fields (RFC 2195): each variant is laid out as a `#[repr(C)]`
+        // struct of the tag and its fields, the enum as their union)
+        if self.reprs.contains_key(name) && !self.repr_c.contains(name) && vs.iter().any(|v| !v.2.is_empty()) {
+            let (mut size, mut align) = (tag_size, tag_size.max(1).max(self.min_align.get(name).copied().unwrap_or(1)));
+            let mut out = vec![];
+            for (vn, kind, fs, discr) in vs {
+                let mut all = vec![("#tag".to_string(), tag)];
+                all.extend(fs);
+                let (f, sz, al) = self.struct_layout(all);
+                size = size.max(sz);
+                align = align.max(al);
+                out.push(VariantDef { name: vn, kind, fields: f.into_iter().skip(1).collect(), discr });
+            }
+            return (out, size.next_multiple_of(align), align, false, None);
         }
-        self.tagged_enum_layout(name, vs, tag)
+        // Lay out each payload once. Only a tagged enum needs an offset
+        // added to every field to make space for the discriminant.
+        let rust_repr = vs.len() <= 2 && !self.reprs.contains_key(name) && !self.repr_c.contains(name);
+        let mut can_use_niche = rust_repr && vs.len() == 2;
+        let (mut size, mut payload_align) = (0u32, 1u32);
+        let mut payload = None;
+        let mut variants = Vec::with_capacity(vs.len());
+        for (index, (vn, kind, fields, discr)) in vs.into_iter().enumerate() {
+            let (fields, sz, al) = self.struct_layout(fields);
+            if can_use_niche {
+                can_use_niche = discr == index as i64 && (sz == 0 || payload.replace(index).is_none());
+            }
+            payload_align = payload_align.max(al);
+            size = size.max(sz);
+            variants.push(VariantDef { name: vn, kind, fields, discr });
+        }
+        let align = payload_align.max(self.min_align.get(name).copied().unwrap_or(1));
+        if rust_repr && variants.len() == 1 {
+            return (variants, size.next_multiple_of(align), align, false, None);
+        }
+        if can_use_niche && let Some(i) = payload {
+            let size = size.next_multiple_of(align);
+            let fields = &variants[i].fields;
+            // Keep the dedicated function-pointer representation for the
+            // FFI path which passes an Option<fn> as a nullable pointer.
+            if i == 1 && matches!(name, "Option" | "__p_Option")
+                && matches!(fields.as_slice(), [(_, Ty::Fn(_), _)])
+                && self.struct_index.get(name).and_then(|&id| self.struct_item.get(id as usize))
+                    .is_some_and(|&item| item >= self.std_items_from)
+            {
+                return (variants, size, align, true, None);
+            }
+            if let Some((at, scalar, start, end)) = self.fields_niche(fields, None)
+                && let Some(bits) = NonZeroU32::new(scalar.bits())
+                && let Some((value, _, _)) = reserve_niche(bits.get(), start, end)
+            {
+                let niche = (at, bits, value as u64, (1 - i) as u8);
+                return (variants, size, align, false, Some(niche));
+            }
+        }
+        let offset = tag_size.next_multiple_of(payload_align);
+        for variant in &mut variants {
+            for (_, _, at) in &mut variant.fields {
+                *at += offset;
+            }
+        }
+        let align = align.max(tag_size);
+        (variants, (offset + size).next_multiple_of(align), align, false, None)
+    }
+
+    fn fields_niche(&self, fields: &[(String, Ty, u32)], parent: Option<&NicheVisit<'_>>) -> Option<(u32, Ty, u128, u128)> {
+        // rustc takes the field with the most values to spare, the first in memory of equals.
+        fields.iter().filter_map(|&(_, field, offset)| {
+            let (inner, scalar, start, end) = self.niche_range(field, parent)?;
+            Some((offset + inner, scalar, start, end))
+        }).filter(|&(_, scalar, start, end)| niche_available(scalar.bits(), start, end) > 0)
+            .max_by_key(|&(offset, scalar, start, end)| (niche_available(scalar.bits(), start, end), std::cmp::Reverse(offset)))
     }
 
     /// The scalar in a value of type ty that has bit patterns no value takes (rustc's largest niche): its offset, its
@@ -20997,6 +21045,11 @@ impl Program {
     /// packed struct or a cell (as std's UnsafeCell hides it)
     fn niche_range(&self, ty: Ty, parent: Option<&NicheVisit<'_>>) -> Option<(u32, Ty, u128, u128)> {
         match ty {
+            Ty::Ref(..) | Ty::Box(_) | Ty::Fn(_) => {
+                // A fat pointer also starts with a non-null data pointer.
+                let bits = self.pointer_size() * 8;
+                Some((0, unsigned_of_bits(bits)?, 1, bits_mask(bits)))
+            }
             Ty::Bool => Some((0, Ty::U8, 0, 1)),
             Ty::Char => Some((0, Ty::U32, 0, 0x10_FFFF)),
             Ty::Array(element, len) if len > 0 => self.niche_range(*element, parent),
@@ -21018,6 +21071,28 @@ impl Program {
                 {
                     return None;
                 }
+                // As in RawVec, a non-ZST allocation is at most isize::MAX
+                // bytes. Empty Vec uses a null pointer here, so use capacity.
+                if std_name == "Vec" && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+                    && sd.args.first().is_some_and(|&ty| self.size_align(ty).0 != 0)
+                    && let Some((_, _, offset)) = sd.fields.iter().find(|(field, ty, _)| field == "cap" && *ty == Ty::Usize)
+                {
+                    let bits = self.pointer_size() * 8;
+                    return Some((*offset, unsigned_of_bits(bits)?, 0, bits_mask(bits - 1)));
+                }
+                // A borrowed capture is stored as a pointer to a local.
+                // A raw pointer captured by value can itself be null.
+                if let Some(fid) = self.closure_of_struct.get(&base)
+                    && let Some(cd) = self.closures.get(fid)
+                    && !cd.by_move && cd.owning_fields.is_empty()
+                    && let Some((_, (_, _, offset))) = sd.fields.iter().enumerate().find(|(i, (_, t, _))| {
+                        matches!(t, Ty::Ptr(true, _)) && cd.moved.get(*i) == Some(&false)
+                            && !cd.consumed_params.contains(&(*i as u64))
+                    })
+                {
+                    let bits = self.pointer_size() * 8;
+                    return Some((*offset, unsigned_of_bits(bits)?, 1, bits_mask(bits)));
+                }
                 // Projections can resolve to a recursive type after the initial layout pass.
                 let mut ancestor = parent;
                 while let Some(visit) = ancestor {
@@ -21032,9 +21107,9 @@ impl Program {
                     [] => return None,
                     [variant] => &variant.fields,
                     variants => {
-                        if let Some((offset, bits, _)) = sd.niche {
-                            let payload = variants.iter().find(|variant| !variant.fields.is_empty())?.fields[0].1;
-                            let (_, _, start, end) = self.niche_range(payload, Some(&visit))?;
+                        if let Some((offset, bits, _, empty)) = sd.niche {
+                            let fields = &variants[1 - empty as usize].fields;
+                            let (_, _, start, end) = self.fields_niche(fields, Some(&visit))?;
                             let (_, start, end) = reserve_niche(bits.get(), start, end)?;
                             return Some((offset, unsigned_of_bits(bits.get())?, start, end));
                         }
@@ -21049,65 +21124,10 @@ impl Program {
                         return Some((0, scalar, min as i128 as u128 & mask, max as i128 as u128 & mask));
                     }
                 };
-                // (rustc takes the field with the most values to spare, the first in memory of equals)
-                fields
-                    .iter()
-                    .filter_map(|&(_, field, offset)| {
-                        let (inner, scalar, start, end) = self.niche_range(field, Some(&visit))?;
-                        Some((offset + inner, scalar, start, end))
-                    })
-                    .filter(|&(_, scalar, start, end)| niche_available(scalar.bits(), start, end) > 0)
-                    .max_by_key(|&(offset, scalar, start, end)| {
-                        (niche_available(scalar.bits(), start, end), std::cmp::Reverse(offset))
-                    })
+                self.fields_niche(fields, Some(&visit))
             }
             _ => None,
         }
-    }
-
-    fn tagged_enum_layout(
-        &self,
-        name: &str,
-        vs: Vec<(String, VariantKind, Vec<(String, Ty)>, i64)>,
-        tag: Ty,
-    ) -> (Vec<VariantDef>, u32, u32, bool, Option<(u32, NonZeroU32, u64)>) {
-        let tag_size = tag.bits() / 8;
-        // (`#[repr(u8)]` and the like on an enum with fields (RFC 2195): each variant is laid out as a `#[repr(C)]`
-        // struct of the tag and its fields, the enum as their union)
-        if self.reprs.contains_key(name) && !self.repr_c.contains(name) && vs.iter().any(|v| !v.2.is_empty()) {
-            let (mut size, mut align) = (tag_size, tag_size.max(1).max(self.min_align.get(name).copied().unwrap_or(1)));
-            let mut out = vec![];
-            for (vn, kind, fs, discr) in vs {
-                let mut all = vec![("#tag".to_string(), tag)];
-                all.extend(fs);
-                let (f, sz, al) = self.struct_layout(all);
-                size = size.max(sz);
-                align = align.max(al);
-                out.push(VariantDef { name: vn, kind, fields: f.into_iter().skip(1).collect(), discr });
-            }
-            return (out, size.next_multiple_of(align), align, false, None);
-        }
-        let mut laid = vec![];
-        let (mut pmax, mut palign) = (0u32, 1u32);
-        for (_, _, fs, _) in &vs {
-            let (f, sz, al) = self.struct_layout(fs.clone());
-            pmax = pmax.max(sz);
-            palign = palign.max(al);
-            laid.push(f);
-        }
-        let poff = tag_size.next_multiple_of(palign.max(1));
-        let align = palign.max(tag_size).max(1).max(self.min_align.get(name).copied().unwrap_or(1));
-        let out = vs
-            .into_iter()
-            .zip(laid)
-            .map(|((name, kind, _, discr), f)| VariantDef {
-                name,
-                kind,
-                fields: f.into_iter().map(|(n, t, o)| (n, t, o + poff)).collect(),
-                discr,
-            })
-            .collect();
-        (out, (poff + pmax).next_multiple_of(align), align, false, None)
     }
 
     /// Whether the result of fn id may hold a value of its type parameter k: the result names k, or another type
@@ -24421,6 +24441,16 @@ impl Program {
                 }
                 let mut discrs = vec![0; vs.len()];
                 let name = &sdefs[id].1;
+                // A single unit variant needs no tag, so size_of::<Self>()
+                // in its discriminant can use the final layout immediately.
+                if !generic && vs.len() == 1 && vs[0].kind == VariantKind::Unit && !vs[0].discr_src.is_empty()
+                    && !self.reprs.contains_key(name) && !self.repr_c.contains(name)
+                {
+                    let sd = self.structs.get_mut(id);
+                    sd.size = 0;
+                    sd.align = self.min_align.get(name).copied().unwrap_or(1).max(1);
+                    sd.laid = true;
+                }
                 let order = enum_discriminant_order(vs, name, line)?;
                 // (a discriminant is a value of the repr type, isize without one: `(1 << 63) >> 63` is -1)
                 let dt = self.reprs.get(&self.structs[id as u32 as usize].name).copied().unwrap_or(Ty::Isize);
