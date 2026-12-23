@@ -624,7 +624,8 @@ impl<'s> Check<'s> {
             && let Ok(ty) = self.prog.resolve(&crate::ast_types::tysyn(base, None).ok()?)
             && ty.is_int() && self.prog.tdb.excludes_rigid(self.prog, ty, &owner.name)
         {
-            return Some(Error::new(path.pos, &owner.name,
+            let Ty::Path(None, parameter) = base else { return None };
+            return Some(Error::new(parameter.pos, name,
                 format!("the trait bound `{}: {}` is not satisfied (E0277)", self.prog.tn(ty), owner.name)));
         }
         if !self.prog.gat_declared_of(&owner.name, &member.name) { return None; }
