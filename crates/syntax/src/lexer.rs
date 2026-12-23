@@ -1078,7 +1078,7 @@ fn doc_attr_text(s: &[u8], start: usize, end: usize) -> bool {
     s.get(j) == Some(&b']')
 }
 
-fn string_lit_at(s: &[u8], i: usize) -> Option<usize> {
+pub(crate) fn string_lit_at(s: &[u8], i: usize) -> Option<usize> {
     if matches!(s.get(i), Some(b'"' | b'b' | b'r' | b'c')) { string_lit(s, i) } else { None }
 }
 

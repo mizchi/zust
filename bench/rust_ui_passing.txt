@@ -3339,14 +3339,17 @@ compile-fail	editions/async-block-2015.rs
 compile-fail	editions/dyn-trait-sugg-2021.rs
 compile-fail	editions/edition-cstr-2015-2018.rs
 check-pass	editions/edition-extern-crate-allowed.rs
+compile-fail	editions/edition-imports-2018.rs
 check-pass	editions/edition-keywords-2015-2015-expansion.rs
 compile-fail	editions/edition-keywords-2015-2015-parsing.rs
 run-pass	editions/edition-keywords-2015-2015.rs
+compile-fail	editions/edition-keywords-2015-2018-expansion.rs
 compile-fail	editions/edition-keywords-2015-2018-parsing.rs
 run-pass	editions/edition-keywords-2015-2018.rs
 check-pass	editions/edition-keywords-2018-2015-expansion.rs
 compile-fail	editions/edition-keywords-2018-2015-parsing.rs
 run-pass	editions/edition-keywords-2018-2015.rs
+compile-fail	editions/edition-keywords-2018-2018-expansion.rs
 compile-fail	editions/edition-keywords-2018-2018-parsing.rs
 run-pass	editions/edition-keywords-2018-2018.rs
 compile-fail	editions/edition-raw-pointer-method-2015.rs
@@ -4896,6 +4899,7 @@ check-pass	imports/import-after-macro-expand-6.rs
 check-pass	imports/import-after-macro-expand-7.rs
 check-pass	imports/import-after-macro-expand-8.rs
 check-pass	imports/import-after-macro-expand-9.rs
+compile-fail	imports/import-crate-var.rs
 compile-fail	imports/import-from-missing-star-3.rs
 compile-fail	imports/import-from-missing-star.rs
 compile-fail	imports/import-from-missing.rs
@@ -4999,6 +5003,7 @@ check-pass	imports/local-modularized.rs
 compile-fail	imports/macro-export-nested-import-visibility-issue-141134.rs
 run-pass	imports/macro-use-as.rs
 compile-fail	imports/multiple-extern-by-macro-for-buitlin.rs
+compile-fail	imports/multiple-extern-by-macro-for-custom.rs
 compile-fail	imports/multiple-extern-by-macro-for-inexist.rs
 compile-fail	imports/nested-import-root-symbol-150103.rs
 check-pass	imports/no-ambiguous-trait-lint-on-redundant-import.rs
@@ -5659,6 +5664,7 @@ compile-fail	lint/deny-overflowing-literals.rs
 check-pass	lint/dropping_copy_types.rs
 check-pass	lint/dropping_references.rs
 check-pass	lint/empty-lint-attributes.rs
+check-pass	lint/expansion-time.rs
 check-pass	lint/expect-future_breakage-crash-issue-126521.rs
 check-pass	lint/expect-unused-imports.rs
 check-pass	lint/explicit-outlives-unsized-object-lifetime.rs
@@ -6351,6 +6357,7 @@ check-pass	macros/std-2024-macros.rs
 run-pass	macros/stmt_expr_attr_macro_parse.rs
 compile-fail	macros/suggest-enclosing-format-string.rs
 compile-fail	macros/syntax-error-recovery.rs
+run-pass	macros/syntax-extension-source-utils.rs
 compile-fail	macros/test-on-crate-root.rs
 compile-fail	macros/tokenstream-ice-issue-149954.rs
 check-pass	macros/trait-bound-not-parsed-as-matcher.rs
@@ -9285,6 +9292,7 @@ check-pass	rust-2018/issue-51008.rs
 compile-fail	rust-2018/issue-52202-use-suggestions.rs
 compile-fail	rust-2018/issue-54006.rs
 check-pass	rust-2018/macro-use-warned-against.rs
+compile-fail	rust-2018/removing-extern-crate-malformed-cfg.rs
 check-pass	rust-2018/removing-extern-crate.rs
 check-pass	rust-2018/try-ident.rs
 check-pass	rust-2018/try-macro.rs

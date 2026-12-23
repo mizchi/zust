@@ -5529,6 +5529,10 @@ impl Session {
                 rk.add(&self.cid);
                 // (the text by its key (text_keys): it is megabytes)
                 kh.add(&text_keys[i]);
+                if !map.externs.is_empty() {
+                    kh.add(&map.externs);
+                    rk.add(&map.externs);
+                }
                 kh.add(&dd);
                 rk.add(&dd);
                 if !macro_reexports.is_empty() {
@@ -5775,6 +5779,11 @@ impl Session {
                     full.push_str(marker);
                     full.push_str(&dd);
                     let mut cfg = workspace_cfg(&self.opts, &crates[i]);
+                    for declaration in &map.externs {
+                        if let Some(name) = extern_names(std::slice::from_ref(declaration)).last() {
+                            cfg.extern_bindings.push(name.to_owned());
+                        }
+                    }
                     cfg.source_files = source_files;
                     cfg.macro_reexports = macro_reexports;
                     if !builtin_reexports.is_empty() || expand_lines {

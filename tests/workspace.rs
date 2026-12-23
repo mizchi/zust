@@ -3366,3 +3366,35 @@ fn workspace_globs_use_the_exporting_crates_root() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn workspace_macro_keywords_follow_the_definition_edition() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_macro_editions_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    std::fs::write(&manifest, "lib dep dep.rs edition=2018\nbin app app.rs dep edition=2015\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), r#"
+#[macro_export]
+macro_rules! declare {
+    () => { pub fn async() {} };
+    (raw) => { pub fn r#async() {} };
+    ($name:ident) => { pub fn $name() {} };
+}
+"#).unwrap();
+    let app = dir.join("app.rs");
+    std::fs::write(&app, "fn main() {}").unwrap();
+    let crates = zustc::session::read_workspace(&manifest).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (arg, reserved) in [("", true), ("raw", false), ("async", false)] {
+        let src = format!("#[macro_use] extern crate dep;\ndeclare!({arg});\nfn main() {{}}");
+        let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &[(app.clone(), src)]).unwrap();
+        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+        if reserved {
+            assert!(errors.iter().any(|e| e.contains("app.rs:2:") && e.contains("keyword `async`")), "{errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{arg}: {errors:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1561,16 +1561,17 @@ pub(crate) fn valid_expr_fragment(src: &str) -> bool {
 
 /// The first comma following a closure expression in a list of struct fields.
 pub(crate) fn closure_field_separator(src: &str) -> Option<usize> {
+    let (expr, end) = expression_prefix(src)?;
+    (matches!(expr, Expr::Closure(..)) && (end == src.len() || src[end..].starts_with(','))).then_some(end)
+}
+
+/// The first expression and the offset of the following token, if any.
+/// An include in expression position can lint and discard the remainder.
+pub(crate) fn expression_prefix(src: &str) -> Option<(Expr, usize)> {
     let toks = tokenize_source(src, true).ok()?;
     let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: false, in_async: true, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
-    if !matches!(p.expr(true).ok()?, Expr::Closure(..)) {
-        return None;
-    }
-    match p.toks.get(p.i) {
-        Some(tok) if tok.text == "," => Some(tok.lo as usize),
-        None => Some(src.len()),
-        _ => None,
-    }
+    let e = p.expr(true).ok()?;
+    Some((e, p.toks.get(p.i).map_or(src.len(), |tok| tok.lo as usize)))
 }
 
 /// The iterator expression in a `for` header forbids unparenthesized struct literals.
