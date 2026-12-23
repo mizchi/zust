@@ -4969,13 +4969,13 @@ impl Session {
                 prog.tuple_field_priv = Some(fp);
             }
         }
-        // Named fields use the same original module coordinates as tuple fields.
-        if prog.tuple_field_priv.is_some() || deref_members && !marks.is_empty() {
+        // Private methods and fields use the same original module coordinates.
+        let scoped_methods = fpriv.as_deref().is_some_and(|privacy| !privacy.methods.is_empty());
+        if prog.tuple_field_priv.is_some() || (deref_members || scoped_methods) && !marks.is_empty() {
             prog.tuple_field_item_lines = items[..user_src].iter().map(|it| {
                 crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line) as u32
             }).collect();
         }
-        let scoped_methods = fpriv.as_deref().is_some_and(|privacy| !privacy.methods.is_empty());
         if scoped_methods {
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
         }

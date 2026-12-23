@@ -279,7 +279,8 @@ impl Cx<'_> {
         let base = self.prog.structs[sid as usize].base.unwrap_or(sid);
         let Some(ms) = fp.methods.get(self.prog.structs[base as usize].name.as_str()) else { return Ok(()) };
         let Some(&(_, scope)) = ms.iter().find(|f| f.0 == mname) else { return Ok(()) };
-        match fp.module_of(self.origin.line_base + at.line) {
+        let line = self.prog.method_scope_line(Some(self.origin.line_base + at.line));
+        match line.and_then(|line| fp.module_of(line)) {
             Some(site) if !fp.within(site, scope) => Err(self.at(at, format!("method `{mname}` is private (E0624)"))),
             _ => Ok(()),
         }

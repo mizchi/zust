@@ -26128,6 +26128,17 @@ impl Program {
         Some((kind, owner))
     }
 
+    /// A nested function is compiled as a separate item. Its private
+    /// method calls belong to the module containing its original definition.
+    pub fn method_scope_line(&self, call: Option<u32>) -> Option<u32> {
+        let Some(i) = SCOPE_ITEM.with(|item| item.get()).map(|i| i as usize) else { return call };
+        let line = self.item_lines.get(i).copied();
+        if let Some(&original) = self.tuple_field_item_lines.get(i) && Some(original) != line {
+            return Some(original);
+        }
+        call.or(line)
+    }
+
     /// Whether the inherent method is private at the item being compiled.
     pub fn inherent_method_hidden(&self, sid: u32, method: &str) -> bool {
         let Some(privacy) = self.field_priv.as_deref() else { return false };
@@ -26140,7 +26151,7 @@ impl Program {
             (line != 0 && line <= self.own_last_line).then(|| privacy.methods.get(short)).flatten()
         });
         let Some((_, scope)) = members.and_then(|members| members.iter().find(|(name, _)| name == method)) else { return false };
-        let Some(line) = SCOPE_ITEM.with(|item| item.get()).and_then(|item| self.item_lines.get(item as usize).copied()) else { return false };
+        let Some(line) = self.method_scope_line(None) else { return false };
         line != 0 && line <= self.own_last_line && privacy.module_of(line).is_some_and(|site| !privacy.within(site, *scope))
     }
 

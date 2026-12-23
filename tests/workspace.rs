@@ -3799,3 +3799,44 @@ fn qualified_impl_does_not_import_an_associated_function() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+
+#[test]
+fn nested_function_keeps_its_private_method_scope() {
+    let (got, want) = zustc_and_rustc(
+        "nested_method_scope",
+        &[
+            ("ws.txt", "lib dep dep.rs edition=2021\nbin app app.rs dep edition=2021\n"),
+            ("dep.rs", "pub fn public() {}"),
+            ("app.rs", r#"
+mod private {
+    pub struct Visitor;
+    impl Visitor {
+        fn visit(&self) -> u8 { 1 }
+        pub fn walk(&self) -> u8 {
+            fn inner(v: &Visitor) -> u8 {
+                v.visit()
+            }
+            inner(self)
+        }
+    }
+}
+mod other {
+    pub fn run() -> u8 { crate::private::Visitor.walk() }
+}
+fn main() { println!("{}", other::run()); }
+trait Other {
+    fn other(&self) -> u8;
+}
+impl Other for private::Visitor {
+    fn other(&self) -> u8 { 2 }
+}
+impl private::Visitor {
+    fn other(&self) -> u8 { 3 }
+}
+"#),
+        ],
+    );
+    assert_eq!(want, "1\n");
+    assert_eq!(got, want);
+}
