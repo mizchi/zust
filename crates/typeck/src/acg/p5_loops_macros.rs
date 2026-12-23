@@ -2371,22 +2371,40 @@ impl Cx<'_> {
                 let texts = macro_arg_texts(g);
                 let one = |e: &Expr, t: &str| {
                     let head = format!("[src/main.rs:{sl}:{sc}] {} = ", tokens_text(t));
-                    Expr::Block(
+                    let mut body = Expr::Block(
                         None,
                         false,
                         PBlock {
                             stmts: vec![
-                                let_stmt("__exr_dbg", e.clone()),
                                 Stmt::Expr(Expr::Macro(path_of("eprintln"), format!("(\"{{}}{{:#?}}\", {head:?}, &__exr_dbg)").into(), crate::parse::Span::default()), true),
                                 Stmt::Expr(path_expr("__exr_dbg"), false),
                             ],
                             spos: Default::default(),
                         },
-                    )
+                    );
+                    // A borrowed temporary must live until the surrounding
+                    // statement ends. Match on that borrow. For other values
+                    // keep the let binding, which records moves of places.
+                    if !matches!(strip_paren(e), Expr::Ref(..)) && let Expr::Block(_, _, b) = &mut body {
+                        b.stmts.insert(0, let_stmt("__exr_dbg", e.clone()));
+                        return body;
+                    }
+                    let arm = crate::parse::Arm {
+                        pat: Pat::Ident(false, false, "__exr_dbg".into(), None),
+                        pos: expr_start(e), guard: None, body,
+                    };
+                    Expr::Match(Box::new(e.clone()), vec![arm])
                 };
                 let blocks: Vec<Expr> = args.iter().enumerate().map(|(i, e)| one(e, texts.get(i).map(|s| s.as_str()).unwrap_or(""))).collect();
                 let ex = if blocks.len() == 1 { blocks.into_iter().next().unwrap() } else { Expr::Tuple(blocks) };
                 let ex: &Expr = self.keep_expr(ex);
+                if let Expr::Match(operand, arms) = ex && expected.is_some() {
+                    self.bk_frame();
+                    let place = self.scrut_place(operand, expected, &[&arms[0].pat]);
+                    let sources = self.bk_frame_end_quiet();
+                    let Some(place) = place? else { return Ok((None, Ty::Never)) };
+                    return self.match_with_scrutinee(ex, expected, Some((place, sources)));
+                }
                 self.expr(ex, expected)
             }
             "panic" | "unreachable" | "todo" | "unimplemented" => {

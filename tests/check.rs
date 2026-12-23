@@ -15654,6 +15654,46 @@ fn scoped_local_lints_follow_the_binding_and_its_reads() {
 }
 
 #[test]
+fn immediate_call_constrains_opaque_fn_supertrait_input() {
+    let base = r#"
+        trait Source { type Item; }
+        impl Source for () { type Item = u8; }
+        trait Map<I, O>: Fn(I) -> Option<O> {}
+        impl<I, O, F: Fn(I) -> Option<O>> Map<I, O> for F {}
+        fn make<T: Source>() -> impl Map<T, T::Item> { |_| None }
+        fn relay<I, O>(f: impl Map<I, O>) -> impl Map<I, O> { f }
+    "#;
+    for (call, ok) in [("relay(make())(())", true), ("relay(make::<()>())(false)", false)] {
+        let src = format!("{base} fn main() {{ let _ = {call}; }}");
+        let ds = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&src);
+        assert_eq!(ds.is_empty(), ok, "{call} {ds:?}");
+    }
+}
+
+#[test]
+fn dbg_borrows_a_temporary_for_the_comparison_statement() {
+    let src = r#"
+        struct A;
+        #[derive(Debug, Default)]
+        struct B;
+        impl PartialEq<B> for A {
+            fn eq(&self, _: &B) -> bool { true }
+        }
+        fn local() { impl AsRef<B> for () { fn as_ref(&self) -> &B { &B } } }
+        fn main() {
+            dbg!(().as_ref());
+            let _ = A::eq(&A, dbg!(&<_>::default()));
+        }
+    "#;
+    let check = |s: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(s);
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    assert!(!check(&src.replace("<_>::default()", "A")).is_empty());
+    let moved = check("fn main() { let val = String::new(); dbg!(val); drop(val); }");
+    assert!(moved.iter().any(|d| d.msg.contains("moved")), "{moved:?}");
+}
+
+#[test]
 fn unit_receiver_traits_respect_lexical_imports_and_shadowing() {
     let check = |body: &str| {
         let src = format!("mod a {{ pub trait Ping {{ fn ping(self); }} impl Ping for () {{ fn ping(self) {{}} }} }}\nfn main() {{ {body} }}");

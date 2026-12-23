@@ -6081,6 +6081,7 @@ check-pass	lint/non-local-defs/convoluted-locals-132427.rs
 check-pass	lint/non-local-defs/exhaustive-trait.rs
 check-pass	lint/non-local-defs/exhaustive.rs
 check-pass	lint/non-local-defs/from-local-for-global.rs
+check-pass	lint/non-local-defs/generics.rs
 check-pass	lint/non-local-defs/inside-macro_rules.rs
 check-pass	lint/non-local-defs/local.rs
 check-pass	lint/non-local-defs/module_as_local.rs
@@ -7299,6 +7300,7 @@ check-pass	nll/issue-61320-normalize.rs
 compile-fail	nll/issue-61424.rs
 compile-fail	nll/issue-62007-assign-const-index.rs
 compile-fail	nll/issue-62007-assign-differing-fields.rs
+check-pass	nll/issue-63154-normalize.rs
 compile-fail	nll/issue-67007-escaping-data.rs
 compile-fail	nll/issue-68550.rs
 compile-fail	nll/issue-69114-static-mut-ty.rs
