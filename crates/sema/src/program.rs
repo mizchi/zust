@@ -7224,7 +7224,10 @@ impl Program {
                 // (the self type must still name known types: `unsafe impl Send for Foo<T> {}` without `<T>`)
                 if let Some(st) = &sm.impl_self_ty {
                     let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
-                    p.resolve_g(st, &gn).map_err(|e| format!("{}:1: {e}", it.line))?;
+                    let head = p.resolve_g(st, &gn).map_err(|e| format!("{}:1: {e}", it.line))?;
+                    if matches!(tr.as_str(), "Send" | "Sync") && let Some(&sid) = p.struct_index.get(sn) {
+                        p.record_impl_head(sid, tr, sm, Some(head));
+                    }
                 }
                 if let Some(&sid) = p.struct_index.get(sn) {
                     p.impls.insert((sid, tr.clone()));
@@ -7477,13 +7480,7 @@ impl Program {
             {
                 let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
                 let resolved = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &gn).ok());
-                let inst = matches!(resolved, Some(Ty::Struct(s)) if p.structs[s as usize].base.is_some());
-                if inst || matches!(sm.impl_self_ty, Some(TySyn::App(..))) {
-                    let st = resolved.unwrap_or(Ty::Param(0));
-                    let bounds: Vec<(usize, String)> =
-                        sm.impl_generics.iter().enumerate().flat_map(|(i, (_, bs))| bs.iter().map(move |b| (i, b.split('<').next().unwrap_or(b).trim().to_string()))).collect();
-                    p.impl_selfs.entry((sid, tr.clone())).or_default().push((st, gn.len().max(1), bounds));
-                }
+                p.record_impl_head(sid, tr, sm, resolved);
             }
             // (all of its lifetimes 'static: `impl Copy for Foo<'static>`, `impl Copy for Foo<&'static u32>` (a path
             // written without lifetimes is no lifetime of its own). One with others (`impl<'b> Copy for Foo<'static,
@@ -9668,6 +9665,18 @@ impl Program {
             g.peak = g.peak.max(outer_peak);
         });
         r
+    }
+
+    // Keep a specialized impl's head and parameter bounds together.
+    // Marker impls have no methods, but still constrain the same slots.
+    fn record_impl_head(&mut self, sid: u32, tr: &str, sm: &Summary, resolved: Option<Ty>) {
+        let inst = matches!(resolved, Some(Ty::Struct(s)) if self.structs[s as usize].base.is_some());
+        if inst || matches!(sm.impl_self_ty, Some(TySyn::App(..))) {
+            let st = resolved.unwrap_or(Ty::Param(0));
+            let bounds = sm.impl_generics.iter().enumerate().flat_map(|(i, (_, bs))|
+                bs.iter().map(move |b| (i, b.split('<').next().unwrap_or(b).trim().to_string()))).collect();
+            self.impl_selfs.entry((sid, tr.to_owned())).or_default().push((st, sm.impl_generics.len().max(1), bounds));
+        }
     }
 
     /// An impl of tr for t's struct is for t itself: for an instance (`W<u8>`), an impl whose self type matches it, or

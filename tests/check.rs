@@ -16368,6 +16368,7 @@ fn auto_traits_and_projected_bounds_are_checked_at_the_use() {
         handler.replace("&1 as *const i32", "1u32"),
         copy.replace("impl<T> Copy", "impl<T:Copy> Copy"),
         send.replace("unsafe impl Send for S<u32>", "unsafe impl<T> Send for S<T>"),
+        "struct S<T>(T); unsafe impl Send for S<u32> {} struct Local(*const u8); unsafe impl Send for Local {} fn need<T:Send>(){} fn main(){need::<Local>();}".into(),
         "use std::borrow::Borrow; const F: fn(&String)->&str = <String as Borrow<str>>::borrow; fn main(){}".into(),
         "trait A{fn f(&self);} trait B where Self:A {} struct S(Box<dyn B>); fn main(){}".into(),
     ] {

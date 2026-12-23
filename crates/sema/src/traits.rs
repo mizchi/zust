@@ -925,7 +925,7 @@ impl TraitDb {
         let mut standard_impls = false;
         for s in &sums[..user.min(sums.len())] {
             standard_impls |= s.impl_trait.as_deref().is_some_and(|name| {
-                matches!(trait_name(name), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Future" | "Unpin" | "Send" | "Sync")
+                matches!(trait_name(name), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Future" | "Unpin")
             });
             if let Some(tr) = &s.trait_decl {
                 db.user.insert(tr.clone());
@@ -986,8 +986,7 @@ impl TraitDb {
                 && defs.get(&ii).is_some_and(|defs| defs.iter().any(|def| def.name == "Output")))
                 .then(|| future_static_parameters(s)).flatten();
             let future_binding = future_static.is_some();
-            let auto = matches!(tr.as_str(), "Send" | "Sync") && !db.user.contains(&tr);
-            if !(auto || matches!(tr.as_str(), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Unpin")
+            if !(matches!(tr.as_str(), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Unpin")
                 || layout_markers && matches!(tr.as_str(), "Clone" | "Default") || db.user.contains(&tr) || future_binding)
             {
                 continue;
@@ -1150,10 +1149,6 @@ impl TraitDb {
                     if !static_parameters.is_empty() {
                         db.future_static_parameters.insert(ii, static_parameters);
                     }
-                }
-            } else if auto {
-                if let Some(Ty::Struct(_)) = clause.self_ty {
-                    db.std_impl_wheres.entry(tr).or_default().push(clause);
                 }
             } else {
                 db.clauses.entry(tr).or_default().push(clause);
@@ -5712,21 +5707,26 @@ impl Cx<'_> {
                     return Ans::Yes;
                 }
                 let b = self.p.base_of(sid);
-                if self.p.impls.contains(&(b, tr.to_string())) && let Some(clauses) = self.db.std_impl_wheres.get(tr) {
+                // An explicit auto impl displaces the structural rule.
+                // Use the same nominal heads as method lookup. Resolving
+                // them again while building TraitDb can instantiate types
+                // before the database is ready.
+                let key = (b, tr.to_owned());
+                if self.p.impls.contains(&key) {
+                    let Some(impls) = self.p.impl_selfs.get(&key) else { return Ans::Yes };
                     let mut result = Ans::No;
-                    for clause in clauses {
-                        let Some(owner) = clause.self_ty else { continue };
-                        let mut sol = vec![None; clause.n];
-                        if !self.p.match_ty_exact(owner, t, &mut sol) { continue; }
-                        let mut applies = if clause.exact && clause.where_ok { Ans::Yes } else { Ans::Overflow };
+                    for (owner, n, bounds) in impls {
+                        let mut sol = vec![None; *n];
+                        if !self.p.match_ty_exact(*owner, t, &mut sol) { continue; }
+                        let mut applies = Ans::Yes;
                         stack.push((t, sync));
-                        for pred in &clause.body {
-                            let proof = match self.isubst(pred.ty, &sol, 0) {
-                                Some(a) if matches!(pred.tr.as_str(), "Send" | "Sync") =>
-                                    self.auto_rec(a, pred.tr == "Sync", predicates, stack, depth + 1),
-                                Some(a) if predicates.iter().any(|(ty, bounds)| *ty == a && bounds.contains(&pred.raw)) => Ans::Yes,
-                                Some(a) if ground(self.p, a, 0) && self.db.user.contains(&pred.tr)
-                                    && !self.db.clauses.contains_key(&pred.tr) => Ans::No,
+                        for (slot, bound) in bounds {
+                            let proof = match sol.get(*slot).copied().flatten() {
+                                Some(a) if matches!(bound.as_str(), "Send" | "Sync") =>
+                                    self.auto_rec(a, bound == "Sync", predicates, stack, depth + 1),
+                                Some(a) if predicates.iter().any(|(ty, bs)| *ty == a && bs.contains(bound)) => Ans::Yes,
+                                Some(a) if ground(self.p, a, 0) && self.db.user.contains(bound)
+                                    && !self.db.clauses.contains_key(bound) => Ans::No,
                                 _ => Ans::Overflow,
                             };
                             applies = applies.and(proof);
@@ -5736,10 +5736,6 @@ impl Cx<'_> {
                         if applies == Ans::Overflow { result = Ans::Overflow; }
                     }
                     return result;
-                }
-                // (a user's `unsafe impl Send for T`)
-                if self.p.impls.contains(&(b, tr.to_string())) {
-                    return Ans::Yes;
                 }
                 let prelude = self.p.struct_item.get(b as usize).is_some_and(|&i| i >= self.p.prelude_from);
                 let args: Vec<Ty> = sd.args.clone();
