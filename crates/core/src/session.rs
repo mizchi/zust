@@ -24613,7 +24613,9 @@ fn hoisted_err_holds(msg: &str) -> bool {
 /// E0164), an unsafe call outside `unsafe` (E0133). Not one naming `Self` (of an impl around the item, which the
 /// hoisting leaves behind), a name the hoisting made, or what zustc does not read
 fn hoisted_check_err_holds(msg: &str) -> bool {
-    const HOLDS: [&str; 6] = [
+    const HOLDS: [&str; 8] = [
+        "reference to field of packed ",
+        "the placeholder `_` is not allowed",
         "cannot find type `",
         "attempt to use a non-constant value in a constant",
         "this pattern has ",
@@ -28304,11 +28306,47 @@ fn place_in_expansion(src: &str, text: &str, spans: &crate::macro_spans::MacroSp
         1 => 0,
         _ => text.match_indices('\n').nth(line - 2)?.0 + 1,
     };
+    // A field's type is parsed at its hoisted position but the error
+    // may already carry its original line. Find the actual placeholder
+    // token, before the punctuation following the field type.
+    if msg.starts_with("the placeholder `_` is not allowed") {
+        let marker = format!("{}{line}*/", crate::prep::HOIST_MARK);
+        let expanded = text.match_indices(&marker).map(|(at, _)| at).chain(std::iter::once(start));
+        for offset in expanded {
+            let row = text[offset..].split('\n').next()?;
+            let end = row.char_indices().nth(col).map_or(row.len(), |(i, _)| i);
+            if let Some((_, token, _)) = crate::lexer::tokenize(row.as_bytes()).into_iter()
+                .take_while(|&(_, at, _)| at < end)
+                .filter(|&(_, at, end)| &row[at..end] == "_").last()
+                && let Some((l, c)) = spans.proc_location(offset + token)
+            {
+                return Some((l as usize, c as usize + 1));
+            }
+        }
+    }
     let row = &text[start..];
     let row = &row[..row.find('\n').unwrap_or(row.len())];
     let (mut byte, _) = row.char_indices().nth(col - 1)?;
-    // The message is user-written, so the normal message-based placement
-    // heuristics do not apply to this macro's diagnostic.
+    // Codegen's columns in hoisted bodies exclude the synthetic comment.
+    if msg.starts_with("mismatched types:") && row.starts_with(crate::prep::HOIST_MARK)
+        && let Some((head, body)) = row.split_once("*/")
+    {
+        byte = head.len() + 2 + body.char_indices().nth(col - 1)?.0;
+        // Only a template can establish an independent source location.
+        // Code passed in from the surrounding scope may depend on its bounds.
+        if !spans.from_template(start + byte) { return None; }
+    }
+    // A format_args! placeholder is an error in the format string,
+    // which may be built by a nested macro at a different source line.
+    if msg.starts_with("format string refers to argument") && row[byte..].starts_with("format_args")
+        && let Some(open) = row[byte..].find('(')
+    {
+        let arg = row[byte + open + 1..].trim_start();
+        if arg.strip_prefix("concat").is_some_and(|s| s.trim_start().starts_with('!')) {
+            byte = row.len() - arg.len();
+            return spans.proc_location(start + byte).map(|(l, c)| (l as usize, c as usize + 1));
+        }
+    }
     let spelling = row[byte..].trim_start_matches("r#");
     let name = spelling.strip_prefix("std").or_else(|| spelling.strip_prefix("core"))
         .and_then(|rest| rest.trim_start().strip_prefix("::"))
@@ -28319,7 +28357,21 @@ fn place_in_expansion(src: &str, text: &str, spans: &crate::macro_spans::MacroSp
         let (line, column) = spans.proc_location(start + byte)?;
         return Some((line as usize, column as usize + 1));
     }
-    // (E0601 is at the end of the crate as written already: no_main_at)
+    if msg == "missing condition for `if` expression" && let Some(after) = row[byte..].strip_prefix("if") {
+        let block = after.trim_start();
+        if block.starts_with('{') && let Some((l, c)) = spans.proc_location(start + row.len() - block.len()) {
+            return Some((l as usize, c as usize + 1));
+        }
+    }
+    // An item-level summary has no column for an unsupported member.
+    if col == 1 && let Some(kind) = msg.strip_suffix(" is not supported in `trait`s or `impl`s") {
+        let tokens = crate::lexer::tokenize(row.as_bytes());
+        let name = |k: usize| &row[tokens[k].1..tokens[k].2];
+        let i = (0..tokens.len()).find(|&i| name(i) == kind)?;
+        let (l, c) = spans.proc_location(start + tokens[i].1)?;
+        return Some((l as usize, c as usize + 1));
+    }
+    // E0601 already refers to the end of the crate as written.
     if col == 1 || msg.contains(" (found `") || msg.starts_with("cannot infer ") || msg.contains("that must be used") || msg.starts_with("no `main` function") {
         return None;
     }
@@ -28564,7 +28616,9 @@ impl Session {
             return vec![Diagnostic::parse(&error)];
         }
         let mut d: Vec<Diagnostic> = errs.iter().map(|e| Diagnostic::parse(e)).collect();
-        let placed = self.place_in_expansions(src, &mut d, &|m| acg::borrow_check_error(m) || hoisted_check_err_holds(m));
+        let placed = self.place_in_expansions(src, &mut d, &|m| {
+            acg::borrow_check_error(m) || hoisted_check_err_holds(m) || m.starts_with("mismatched types:")
+        });
         // (a name a macro call's argument writes, reported at the call (`foo!(\n    x\n)` of `($id:ident) => { $id }`):
         // at the argument, as rustc)
         for x in d.iter_mut().zip(&placed).filter(|&(_, &placed)| !placed).map(|(x, _)| x) {

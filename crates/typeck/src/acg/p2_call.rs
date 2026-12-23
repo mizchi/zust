@@ -7107,6 +7107,14 @@ impl Cx<'_> {
                 }
             }
             let bk_recv_ty = if self.bk.shared_recv == e as *const Expr as usize { Ty::Ref(false, intern(st)) } else { recv_ty };
+            // A literal shared borrow is a temporary with no place for
+            // bk_recv_ev. Dereferencing it still cannot yield &mut Self.
+            if let Ty::Ref(true, target) = bk_recv_ty
+                && !matches!(*target, Ty::Ref(..))
+                && matches!(strip_paren(recv), Expr::Ref(false, _))
+            {
+                return err(msp.start, "cannot borrow data in a `&` reference as mutable (E0596)");
+            }
             // The field reached through Pin's DerefMut borrows the pin itself, even if the field holds an &mut.
             let ev = if matches!(bk_recv_ty, Ty::Ref(true, _))
                 && let Expr::Field(base, field, _) = strip_paren(recv)

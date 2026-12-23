@@ -15280,3 +15280,21 @@ fn main() {
 "#);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+#[test]
+fn diagnostics_in_hoisted_macro_items_use_the_template_token() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, message, line) in [
+        ("macro_rules! field_ty { () => {\n_\n} }\nfn main() { struct Record(field_ty!()); }", "placeholder", 2),
+        ("macro_rules! generate { () => { fn f() {\nlet s: &str;\ns = String::new();\n} } }\nfn main() { generate!(); }", "mismatched types", 3),
+        ("macro_rules! inner { ($($a:tt)*) => { format_args!($($a)*) } }\nmacro_rules! outer { () => { inner!(concat!(\"{}\", \"!\")) } }\nfn main() { outer!(); }", "format string refers", 2),
+        ("struct Sink; impl Sink { fn put(&mut self) {} }\nfn main() { let mut s = Sink; (&s).put(); }", "as mutable", 2),
+        ("struct Key; impl PartialEq for Key { fn eq(&self, _: &Self) -> bool { true } }\nconst fn compare() -> bool { Key == Key } fn main() {}", "non-const comparison", 2),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(message)), "{src} {ds:?}");
+    }
+    // Caller-provided items can depend on bounds the hoisted check cannot reproduce.
+    let ds = check("fn main() { println!(\"{:?}\", { type T = (); fn f(x: &mut T) -> &mut T where for<'a> &'a mut T: Clone { x.clone() } }); }");
+    assert!(ds.is_empty(), "{ds:?}");
+}

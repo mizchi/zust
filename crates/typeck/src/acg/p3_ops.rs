@@ -1281,6 +1281,18 @@ impl Cx<'_> {
             return Ok((None, Ty::Never));
         };
 
+        // An explicit PartialEq implementation is still a method call
+        // in a constant expression, even when both operands are unit structs.
+        if self.user_code && (self.const_fn || self.const_initializer) && matches!(op, "==" | "!=")
+            && matches!(lt, Ty::Struct(_)) && self.prog.trait_fn_for("PartialEq", "eq", lt).is_some_and(|id| {
+                let sig = &self.prog.sigs[id as usize];
+                !sig.is_const && !sig.is_generic()
+                    && matches!(sig.params.as_slice(), [Ty::Ref(_, a), Ty::Ref(_, b)] if **a == lt && **b == rt)
+            })
+        {
+            return err(self.op_pos(e), NON_CONST_REF_EQ);
+        }
+
         // A placeholder check can assume a comparison from its where clause. Compare the full operand types
         // before the built-in string comparison follows any references or dereferences.
         if matches!(op, "==" | "!=")

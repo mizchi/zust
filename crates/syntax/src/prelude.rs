@@ -3838,7 +3838,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         .iter()
         .any(|n| need.contains(n))
         // (a `dyn ToString`, which the type check reads as a `dyn Display`)
-        || sc.has("dyn ToString") || sc.has("dyn std::string::ToString")
+        || sc.has("format_args") || sc.has("dyn ToString") || sc.has("dyn std::string::ToString")
         || sc.any_pre("nonliteral_to_string", &[".to_string()"], &nonliteral_to_string)
         // (and by a path, `ToString::to_string(&x)` / `.map(u8::to_string)`: a method call `x.to_string()` there too)
         || sc.has("::to_string")
