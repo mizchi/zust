@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798053509854,
+  "lastUpdate": 1798053525328,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -491069,6 +491069,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/6225f79fba192ed0e1ca71e2e9f694d59daf5589"
         },
         "date": 1798050304246,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.92,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 84.375,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 65.714,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 78.788,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 68.182,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 91.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 86.615,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cf1a3afe0e9578b4a6c7be4a2378c93971964a33",
+          "message": "zsc: run .zsc files in Node next to TypeScript, without a build (#2502)\n\n* zustscript: run .zsc files in Node next to TypeScript, without a build\n\n`node --import zustscript/register app.ts`: a resolve and load hook that has\nzsc compile each .zsc file as it is imported, in its own place. TypeScript and\nzustscript files of one directory import each other. `--no-native-exports`\nleaves out what a JavaScript module cannot export, for loaders.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: the hook's TODO line after the content mapper's\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T18:04:45Z",
+          "tree_id": "0bc5ef9f6a5210a2072467d52a51bd2a0c232658",
+          "url": "https://github.com/mizchi/zust/commit/cf1a3afe0e9578b4a6c7be4a2378c93971964a33"
+        },
+        "date": 1798053523416,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
