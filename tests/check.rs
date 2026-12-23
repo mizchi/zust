@@ -17570,3 +17570,26 @@ fn layout_of_an_opaque_return_preserves_function_pointer_types() {
         assert!(!check(&source.replace(from, to)).is_empty(), "{to}");
     }
 }
+
+#[test]
+fn impl_predicate_projection_uses_the_declaring_trait() {
+    let source = r#"
+trait Source<C> { type Item; }
+trait Valid { type Output; }
+trait Good {}
+impl<T: Valid<Output = u8>> Good for T {}
+trait Checked<C> { type Item; }
+impl<T, C> Checked<C> for T where T: Source<C>, T::Item: Good { type Item = T::Item; }
+struct Data;
+impl Valid for Data { type Output = bool; }
+struct Wrapper<C>(C);
+impl<C> Source<C> for Wrapper<C> { type Item = Data; }
+fn require<C>(_: C) where Wrapper<C>: Checked<C> {}
+fn main() { require(()); }
+"#;
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("Checked")), "{diagnostics:?}");
+    let diagnostics = check(&source.replace("Output = bool", "Output = u8"));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

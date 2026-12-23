@@ -11225,6 +11225,7 @@ run-pass	traits/superdefault-generics.rs
 compile-fail	traits/test-2.rs
 compile-fail	traits/test.rs
 run-pass	traits/to-str.rs
+compile-fail	traits/track-obligations.rs
 check-pass	traits/trait-associated-type-bounds-36839.rs
 compile-fail	traits/trait-bound-mismatch-14853.rs
 compile-fail	traits/trait-impl-missing-method.rs

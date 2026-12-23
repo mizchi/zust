@@ -13721,7 +13721,20 @@ impl Program {
         &self, ty: &TySyn, names: &[&str], generics: &[(String, Vec<String>)], self_ty: Option<&TySyn>,
     ) -> R<Ty> {
         let qualified = self.qualify_parameter_bound_type(ty, generics, self_ty);
-        self.resolve_g(qualified.as_ref().unwrap_or(ty), names)
+        let ty = qualified.as_ref().unwrap_or(ty);
+        // A blanket impl can redeclare the same associated name as the bound
+        // on its parameter. Looking up the member by Self alone would then
+        // try to prove this impl again while evaluating its own predicate.
+        if let TySyn::Assoc(parts, name) = ty
+            && let Some((owner, member)) = name.strip_prefix(crate::ast_types::TARGS_PREFIX).and_then(|n| n.split_once('#'))
+            && let TySyn::Tuple(args) = parts.as_ref()
+            && matches!(args.first(), Some(TySyn::Named(base)) if names.contains(&base.as_str()))
+            && self.assoc_bounds.keys().any(|(tr, item)| item == member && tr != owner)
+        {
+            let base = self.resolve_g(parts, names)?;
+            return Ok(Ty::Assoc(intern_assoc(AssocTy { base, name: name.clone() })));
+        }
+        self.resolve_g(ty, names)
     }
 
     /// The nominal type whose Future layout clause receives these predicates.
