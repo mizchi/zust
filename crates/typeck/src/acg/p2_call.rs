@@ -14675,7 +14675,7 @@ impl Cx<'_> {
         let mut sol = initial_types.clone();
         // A unique object coercion fixes trait arguments before an expected
         // result (including the default type of a numeric literal) fills them.
-        if sol.iter().any(Option::is_none) {
+        if expected.is_some() && matches!(sig0.ret, Ty::Param(_)) && sol.iter().any(Option::is_none) {
             for (&pt, arg) in sig0.params[skip..].iter().zip(args) {
                 if let Ty::Ref(_, Ty::Dyn(obj)) | Ty::Box(Ty::Dyn(obj)) = pt
                     && self.prog.has_param(pt) && obj.contains('<')
