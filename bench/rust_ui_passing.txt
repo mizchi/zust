@@ -3337,6 +3337,7 @@ run-pass	drop/panic-during-drop-14875.rs
 run-pass	drop/panic-during-slice-init.rs
 run-pass	drop/rc-trait-object-double-drop.rs
 compile-fail	drop/repeat-drop-2.rs
+run-pass	drop/repeat-drop.rs
 run-pass	drop/same-alloca-reassigned-match-binding-16151.rs
 run-pass	drop/static-issue-17302.rs
 build-pass	drop/static-variable-with-drop-trait-9243.rs
@@ -9508,6 +9509,7 @@ compile-fail	rfcs/rfc-2294-if-let-guard/bindings.rs
 check-pass	rfcs/rfc-2294-if-let-guard/drop-scope-let-chains.rs
 compile-fail	rfcs/rfc-2294-if-let-guard/exhaustive.rs
 compile-fail	rfcs/rfc-2294-if-let-guard/feature-gate-macro.rs
+compile-fail	rfcs/rfc-2294-if-let-guard/guard-lifetime-1.rs
 check-pass	rfcs/rfc-2294-if-let-guard/guard-lifetime-2.rs
 compile-fail	rfcs/rfc-2294-if-let-guard/guard-mutability-1.rs
 compile-fail	rfcs/rfc-2294-if-let-guard/guard-mutability-2.rs
@@ -9872,6 +9874,7 @@ compile-fail	span/regions-escape-loop-via-vec.rs
 compile-fail	span/regions-infer-borrow-scope-within-loop.rs
 compile-fail	span/send-is-not-static-ensures-scoping.rs
 compile-fail	span/send-is-not-static-std-sync-2.rs
+compile-fail	span/send-is-not-static-std-sync.rs
 compile-fail	span/slice-borrow.rs
 compile-fail	span/suggestion-non-ascii.rs
 compile-fail	span/suggestion-raw-68962.rs
@@ -10772,6 +10775,7 @@ run-pass	traits/bug-7295.rs
 run-pass	traits/cache-issue-18209.rs
 check-pass	traits/callback-trait-implementation-73229.rs
 compile-fail	traits/cast-as-dyn-trait-wo-assoc-type-issue-21950.rs
+run-pass	traits/clone-unwind-rc-cleanup.rs
 compile-fail	traits/closure-capture-not-send.rs
 compile-fail	traits/closure-rc-not-send.rs
 run-pass	traits/coerce-diverging-through-from.rs
