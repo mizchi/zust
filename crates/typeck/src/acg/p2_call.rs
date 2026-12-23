@@ -10301,7 +10301,11 @@ impl Cx<'_> {
                         }
                         let (v, mut vt) = self.expr(recv, Some(t))?;
                         let Some(mut v) = v else { return Ok(Some((None, Ty::Never))) };
+                        let receiver = self.prog.sigs[id as usize].params[0];
                         while let Ty::Box(Ty::Box(i)) = vt {
+                            // Self may itself be a Box. Keep all layers
+                            // required by the declared receiver.
+                            if vt == receiver { break; }
                             let next = self.load_pointer_word(v, 0);
                             self.free(v);
                             v = next;
@@ -16182,6 +16186,18 @@ impl Cx<'_> {
                 }
             }
             if t == Ty::Never {
+                // A local of type ! still has to meet the bound of
+                // an unconstrained argument-position impl Trait.
+                if self.user_code && let Ty::Param(i) = pt
+                    && let Some((name, bounds)) = sig0.generics.get(i as usize)
+                    && name.starts_with("__impl")
+                    && let Expr::Path(None, path) = strip_paren(a)
+                    && ident_of(path).is_some_and(|n| self.lookup(n).is_some_and(|(_, t)| t == Ty::Never))
+                    && let Some(bound) = bounds.iter().find(|b| self.prog.tdb.user.contains(*b)
+                        && self.prog.tdb.excludes_rigid(self.prog, Ty::Never, b))
+                {
+                    return Err(self.at(path.pos, format!("the trait bound `!: {bound}` is not satisfied (E0277)")));
+                }
                 // A diverging argument prevents execution, but the call
                 // still has its declared result type in a never context.
                 if self.user_code && expected == Some(Ty::Never) {

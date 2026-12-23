@@ -2884,6 +2884,10 @@ impl Cx<'_> {
             }
             Expr::Loop(label, lbody) => {
                 let hint = self.bk_take_hint();
+                let hint = match expected {
+                    Some(t @ Ty::Ref(_, Ty::Slice(_))) if !self.prog.has_param(t) => Some(Some(t)),
+                    _ => hint,
+                };
                 self.pending_label = label.as_deref().map(label_name);
                 let body = self.b.create_block();
                 let exit = self.b.create_block();
@@ -2973,7 +2977,15 @@ impl Cx<'_> {
                         }
                     }
                     self.bk_give_hint(&h);
-                    let r = self.expr(e, want);
+                    // Coerce the first array reference before recording the
+                    // type and ABI of the loop exit's block parameter.
+                    let slice = h.flatten().filter(|t| matches!(t, Ty::Ref(_, Ty::Slice(_))));
+                    let saved = self.break_if;
+                    if let conditional @ Expr::If(..) = strip_paren(e) {
+                        self.break_if = (conditional as *const Expr as usize, li);
+                    }
+                    let r = self.expr(e, want.or(slice));
+                    self.break_if = saved;
                     self.bk.direct.truncate(dr0);
                     let (v, t) = r?;
                     if t == Ty::Never {
@@ -2994,7 +3006,9 @@ impl Cx<'_> {
                             self.loop_hints.remove(i);
                         }
                     }
-                    match want {
+                    // Lowering the value can itself have added the
+                    // parameter for a nested break to this same block.
+                    match self.loops[li].val {
                         Some(w) => self.same(SP, t, w)?,
                         None => {
                             let brk = self.loops[li].brk;

@@ -534,6 +534,7 @@ struct Inf<'p> {
     /// result variable, which a later use decides (finish_result_overloads)
     result_overloads: Vec<(Vec<u32>, u32, Option<crate::parse::Pos>)>,
     array_receivers: Vec<(u32, String)>,
+    diverging_arguments: Vec<u32>,
     extend_map_items: Vec<(u32, u32)>,
     /// A Result's operand error and the surrounding function's error.
     try_errs: Vec<(u32, u32)>,
@@ -856,6 +857,7 @@ fn infer_block(
         adt_into_conversions: vec![],
         result_overloads: vec![],
         array_receivers: vec![],
+        diverging_arguments: vec![],
         extend_map_items: vec![],
         try_errs: vec![],
         try_ret_defaults: vec![],
@@ -1095,6 +1097,14 @@ fn infer_block(
     s.finish_try_errs();
     s.finish_gen_fns();
     s.finish_open_sums();
+    // An argument that never evaluates only supplies a fallback.
+    // Later uses of the aggregate have priority.
+    for elem in std::mem::take(&mut s.diverging_arguments) {
+        let root = s.find(elem) as usize;
+        if s.shape[root].is_none() && !s.int_lit[root] && !s.float_lit[root] {
+            s.shape[root] = Some(Shape::Known(Ty::Never));
+        }
+    }
     if let Some(unary) = s.unary_sum.take() {
         s.ambiguity = Some(unary);
     }
@@ -3317,6 +3327,16 @@ impl Inf<'_> {
             match st {
                 Stmt::Let(pat, ann_ty, init, otherwise, ..) => {
                     let ann_len = ann_ty.as_ref().and_then(|t| match t {
+                        // A loop can break with references to arrays of
+                        // different lengths. Keep the written slice target
+                        // while inferring its element across all exits.
+                        PTy::Ref(_, mutable, inner) if matches!(&**inner, PTy::Slice(t) if matches!(**t, PTy::Infer))
+                            && matches!(init, Some(Expr::Loop(..))) =>
+                        {
+                            let elem = self.var();
+                            let slice = self.with(Shape::Slc(elem));
+                            Some(self.with(Shape::Ref(*mutable, slice)))
+                        }
                         PTy::Array(_, n) if crate::ast_types::infer_array_len(n) => Some(self.ty_var(t)),
                         PTy::Array(inner, len) if matches!(**inner, PTy::Infer) => {
                             let Ty::Array(_, n) = self.parse_ty(&PTy::Array(Box::new(PTy::Tuple(vec![])), len.clone()))? else { return None };
@@ -4093,7 +4113,17 @@ impl Inf<'_> {
         let fields = self.constructor_fields(p, sid, vi, expected);
         args.iter().enumerate().map(|(i, e)| {
             let param = fields.get(i).map(|f| f.1);
-            (i.to_string(), self.expr_for_param(e, param))
+            let actual = self.expr_for_param(e, param);
+            // The constructor itself still has its declared result
+            // type when a field diverges, as in Some({ return; }).
+            let argument = if diverges(e) {
+                let coerced = self.var();
+                self.diverging_arguments.push(coerced);
+                coerced
+            } else {
+                actual
+            };
+            (i.to_string(), argument)
         }).collect()
     }
 
@@ -5413,7 +5443,14 @@ impl Inf<'_> {
                     self.brk[fi].3 = true;
                     let rv = self.brk[fi].1;
                     let v = v.unwrap_or_else(|| self.known(Ty::Unit));
-                    self.unify(rv, v);
+                    // A slice exit can receive arrays of different lengths.
+                    // Their elements still share the same inference variable.
+                    let mut agree = true;
+                    if let Some(slice) = self.branch_slice_meet(rv, v, &mut agree) {
+                        self.brk[fi].1 = slice;
+                    } else {
+                        self.unify(rv, v);
+                    }
                 }
                 self.known(Ty::Never)
             }
@@ -9158,6 +9195,33 @@ impl Inf<'_> {
         }
     }
 
+    /// An impl for Box<N> may take self: Box<Self>. If there is a
+    /// single concrete boxed receiver, an unsuffixed integer inside
+    /// the boxes takes its type from that impl before i32 fallback.
+    #[cold]
+    fn constrain_boxed_number(&mut self, r: u32, name: &str) {
+        let mut root = self.find(r);
+        let mut boxes = 0;
+        while let Some(Shape::Bx(i)) = self.shape[root as usize] {
+            root = self.find(i);
+            boxes += 1;
+        }
+        if boxes < 2 || self.shape[root as usize].is_some() || !self.int_lit[root as usize] { return; }
+        let Some(ids) = self.prog.fns_named(name) else { return };
+        let mut candidates = ids.iter().filter_map(|&id| {
+            let sig = &self.prog.sigs[id as usize];
+            if !sig.has_self || sig.impl_trait.is_none() { return None; }
+            let mut t = *sig.params.first()?;
+            let mut depth = 0;
+            while let Ty::Box(inner) = t { t = *inner; depth += 1; }
+            (depth >= 2 && depth <= boxes && t.is_int()).then_some(t)
+        });
+        if let (Some(t), None) = (candidates.next(), candidates.next()) {
+            let known = self.known(t);
+            self.unify(root, known);
+        }
+    }
+
     fn method_call_rest(
         &mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], expected: Option<u32>,
         io_position: Option<(u32, u32)>, named_trait: Option<&str>,
@@ -9419,6 +9483,18 @@ impl Inf<'_> {
             return result;
         }
         let mut root = self.find(rv);
+        if r != rv && self.shape[root as usize].is_none() && self.int_lit[root as usize] {
+            self.constrain_boxed_number(r, n);
+            root = self.find(rv);
+        }
+        if n == "push" && named_trait.is_none() && matches!(args, [arg] if diverges(arg)) {
+            if let Some(Shape::Adt(base, start, 1)) = self.shape[root as usize]
+                && self.is_vec(base) && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.std_items_from)
+            {
+                let element = self.adt_args[start as usize];
+                self.diverging_arguments.push(element);
+            }
+        }
         // (a `&mut dyn Iterator` receiver is the reference itself, not the object auto_deref reaches: `objs.peekable()`'s
         // Self, by std's `impl<I: Iterator + ?Sized> Iterator for &mut I` (cc))
         let boxed = matches!(self.shape[root as usize], Some(Shape::Known(Ty::Dyn(_) | Ty::Box(Ty::Dyn(_)))))

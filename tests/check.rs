@@ -16489,3 +16489,20 @@ fn loop_headers_updates_and_generic_obligations_keep_their_locations() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn diverging_arguments_keep_their_type_obligations() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let generic = "trait Marker{} impl Marker for (){} fn use_it(_:impl Marker){} fn main(){let x=return;\nuse_it(x);}";
+    let ds = check(generic);
+    assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("!: Marker") && d.msg.contains("E0277")), "{ds:?}");
+    for src in [
+        generic.replace("impl Marker for ()", "impl<T> Marker for T"),
+        generic.replace("let x=", "let x:()="),
+        "fn main(){let x=Some({return;}); x.unwrap();}".into(),
+        "fn main(){let x=Some({return;}); let _:Option<u16>=x;}".into(),
+    ] {
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

@@ -2711,6 +2711,13 @@ impl Cx<'_> {
         let kv_then = self.branch_facts(kv0.clone(), tt);
 
         self.b.switch_to_block(else_blk);
+        // In `break if c { break x } else { y }`, lowering x
+        // established the exit parameter that y must also supply.
+        let expected = if self.break_if.0 == e as *const Expr as usize {
+            self.loops[self.break_if.1].val.or(expected)
+        } else {
+            expected
+        };
         let (ev, et) = match else_branch {
             Some(e) => {
                 // (an annotation's holes the then branch filled: the else branch is checked against them)

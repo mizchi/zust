@@ -936,6 +936,7 @@ impl<'p> Cx<'p> {
             scopes: vec![vec![]],
             loops: vec![],
             loop_hints: vec![],
+            break_if: (0, 0),
             ret: Ty::Unit,
             is_main: false,
             user_code: true,
@@ -2600,6 +2601,9 @@ pub struct Cx<'p> {
     /// (`loop { break Some(v); }` moves v; after a `break Some(w)`, `break Some(v)` reborrows). Not in Loop: its size
     /// is that of the allocation of every fn's loops
     pub loop_hints: Vec<(Block, Option<Ty>)>,
+    /// The if-expression directly supplying a break value and the
+    /// destination loop. A nested break may determine its type.
+    pub break_if: (usize, usize),
     pub pending_label: Option<String>,
     pub ret: Ty,
     pub is_main: bool,
@@ -6510,7 +6514,7 @@ impl Cx<'_> {
                                 Some(body) => str_items(body),
                                 None => crate::ast_closure::vec_body_in(g, self.mbase).is_some_and(|body| str_items(&body)),
                             });
-                        !str_lit(e) && !str_vec
+                        !str_lit(e) && !str_items(e) && !str_vec
                     };
                     let other = match name.as_str() {
                         "__exr_r" => Some("__exr_l"),
@@ -6613,6 +6617,13 @@ impl Cx<'_> {
                                 ann = Some(Ty::Struct(self.prog.instantiate(self.prog.base_of(sid), args)?));
                             }
                         }
+                    }
+                    // Fill the pointee before lowering an unsizing
+                    // coercion to a raw slice or a struct with a slice tail.
+                    if let Some(t @ Ty::Ptr(..)) = ann && has_hole(self.prog, t)
+                        && let Some(actual @ Ty::Ref(..)) = self.peek(init)
+                    {
+                        ann = Some(fill_let_holes(self.prog, t, actual));
                     }
                     // (`let x: &[_] = &[1, 2];`: the slice of the array's element type)
                     let ann = match ann {
@@ -8587,7 +8598,7 @@ fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
         (Ty::Ptr(m, w), Ty::Ptr(_, i)) => Ty::Ptr(m, inner(w, i)),
         // A raw pointer annotation requests a coercion of the reference
         // initializer even when its pointee type was left for inference.
-        (Ty::Ptr(m, Ty::Param(crate::program::HOLE)), Ty::Ref(r, i)) if !m || r => Ty::Ptr(m, i),
+        (Ty::Ptr(m, w), Ty::Ref(r, i)) if !m || r => Ty::Ptr(m, inner(w, i)),
         (Ty::Box(w), Ty::Box(i)) => Ty::Box(inner(w, i)),
         (Ty::Array(w, n), Ty::Array(i, _)) => Ty::Array(inner(w, i), n),
         (Ty::Slice(w), Ty::Slice(i) | Ty::Array(i, _)) => Ty::Slice(inner(w, i)),

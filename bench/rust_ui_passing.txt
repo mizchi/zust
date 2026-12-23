@@ -931,6 +931,7 @@ run-pass	autoref-autoderef/autoderef-arc-boxed-closure-call.rs
 compile-fail	autoref-autoderef/autoderef-box-no-add.rs
 run-pass	autoref-autoderef/autoderef-method-on-trait.rs
 run-pass	autoref-autoderef/autoderef-method-priority.rs
+run-pass	autoref-autoderef/autoderef-method-twice-but-not-thrice.rs
 run-pass	autoref-autoderef/autoderef-method-twice.rs
 run-pass	autoref-autoderef/autoderef-method.rs
 run-pass	autoref-autoderef/autoderef-privacy.rs
@@ -3389,6 +3390,7 @@ run-pass	dst/dst-field-align.rs
 compile-fail	dst/dst-index-fail.rs
 run-pass	dst/dst-index-success.rs
 run-pass	dst/dst-irrefutable-bind.rs
+run-pass	dst/dst-raw.rs
 compile-fail	dst/dst-rvalue.rs
 compile-fail	dst/dst-sized-trait-param.rs
 run-pass	dst/dst-struct-sole.rs
@@ -4225,6 +4227,7 @@ run-pass	for-loop-while/foreach-put-structured.rs
 run-pass	for-loop-while/foreach-simple-outer-slot.rs
 run-pass	for-loop-while/issue-1257.rs
 run-pass	for-loop-while/issue-2216.rs
+run-pass	for-loop-while/issue-51345.rs
 run-pass	for-loop-while/issue-69841.rs
 compile-fail	for-loop-while/iter-from-mac-call.rs
 run-pass	for-loop-while/label_break_value.rs
@@ -4237,6 +4240,7 @@ run-pass	for-loop-while/liveness-move-in-loop.rs
 run-pass	for-loop-while/long-while.rs
 run-pass	for-loop-while/loop-break-cont-1.rs
 run-pass	for-loop-while/loop-break-cont.rs
+run-pass	for-loop-while/loop-break-value.rs
 run-pass	for-loop-while/loop-diverges.rs
 run-pass	for-loop-while/loop-label-shadowing.rs
 run-pass	for-loop-while/loop-labeled-break-value.rs
@@ -7037,6 +7041,7 @@ run-pass	never_type/basic/never_coercions.rs
 check-pass	never_type/basic/never_transmute_never.rs
 compile-fail	never_type/diverging-place-match.rs
 compile-fail	never_type/empty-never-array.rs
+compile-fail	never_type/fallback_change/defaulted-never-note.rs
 compile-fail	never_type/fallback_change/dependency-on-fallback-to-unit.rs
 compile-fail	never_type/fallback_change/diverging-fallback-unconstrained-return.rs
 compile-fail	never_type/fallback_change/fallback-closure-ret.rs
@@ -7055,6 +7060,7 @@ compile-fail	never_type/regress/malformed-range-to-never.rs
 run-pass	never_type/regress/never-as-function-argument.rs
 compile-fail	never_type/regress/never-deref.rs
 compile-fail	never_type/regress/never-in-range-pat.rs
+run-pass	never_type/regress/never-type-fallback-option.rs
 compile-fail	never_type/regress/never-type-method-call-15207.rs
 compile-fail	never_type/regress/span-bug-issue-121445.rs
 compile-fail	never_type/regress/suggestion-ice-132517.rs
