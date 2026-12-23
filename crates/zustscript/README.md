@@ -742,7 +742,8 @@ zsc words.zsc --target native -o words
 - 配列の要素は、数値、`bool`、`String`、それらの配列。std の `Option` / `Result` は、呼び出し側で zustscript の `Option` / `Result` になり、`?` や `match` で使える
 - `--target native` は、`--entry` の関数(省くと `main`)を実行ファイルにする。`-O` で zustc の最適化を使う。途中の Rust は `<出力名>.native.rs` に残る
 - 入口の関数は引数を取らない。戻り値は `()`、`i32`(終了コード)、`Result<(), String>`(`Err` は標準エラーに表示し、終了コードは 1)
-- 残り: `native fn` の本体の誤りを `.zsc` の位置で示すこと(今は `.native.rs` の位置で出る。エディタと `--entry` のない JS のビルドでは検査しない)、レコードや関数を `native fn` に渡すこと、小数を文字列にすること、x86-64 Linux 以外への出力
+- `native fn` の本体の誤りは、`.zsc` の位置で示す。エディタ(`zsc lsp`)も、開いているファイルの `native fn` と `@native` の関数を `zustc check` で検査する。JS のビルドでは、本体の Rust は検査しない
+- 残り: レコードや関数を `native fn` に渡すこと、小数を文字列にすること、x86-64 Linux 以外への出力
 
 ### 標準モジュールで OS の機能を使う
 

@@ -216,8 +216,8 @@ fn std_functions(names: &[(String, Pos)], from: &str, values: bool, pos: Pos, ou
             }
             Some(mut it) => {
                 // (not exported again; an error about it is at its name here)
-                if let Item::NativeFn { public, pos, .. } = &mut it {
-                    (*public, *pos) = (false, *npos);
+                if let Item::NativeFn { public, pos, at, .. } = &mut it {
+                    (*public, *pos, *at) = (false, *npos, None);
                 }
                 out.push(it);
             }
