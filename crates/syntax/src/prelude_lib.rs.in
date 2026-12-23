@@ -12333,8 +12333,9 @@ impl __PathExt for str {
         b
     }
     // (std's type: the text itself, a path being a str here, borrowed)
+    // (an environment variable's bytes may not be UTF-8)
     fn to_string_lossy(&self) -> Cow<'_, str> {
-        Cow::Borrowed(self)
+        String::from_utf8_lossy(self.as_bytes())
     }
     fn to_str(&self) -> Option<&str> {
         Some(self)
@@ -32548,6 +32549,10 @@ impl Debug for DirEntry {
 unsafe extern "C" {
     #[link_name = "mkdir"]
     fn __exr_mkdir(path: *const u8, mode: u32) -> i32;
+}
+
+// (a block of its own: a block comes by its first fn's name)
+unsafe extern "C" {
     #[link_name = "rmdir"]
     fn __exr_rmdir(path: *const u8) -> i32;
 }

@@ -4290,7 +4290,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
     let into_boxed_path = need.contains("into_boxed_path");
     if into_boxed_path || need.contains("current_exe") || need.contains("canonicalize") || need.contains(UNIX_ADDR) && sc.has("as_pathname")
-        || need.contains("__vros") && need.contains("to_str")
+        // (the methods of an OsString the program does not name: `env::var_os(k)?.to_string_lossy()`, whose `var_os` is
+        // `__vros` here already, and `env::args_os()`'s items)
+        || (need.contains("__vros") || need.contains("__vrsos") || sc.has("args_os"))
+            && ["to_str", "to_string_lossy", "as_encoded_bytes", "to_os_string", "as_os_str"].iter().any(|m| need.contains(m))
         || ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr", "read_link", "read_dir", "create_dir", "remove_dir", "temp_dir", "current_dir", "DirEntry", "ReadDir", "fs::rename", "DirBuilder"]
         .iter()
         .any(|n| sc.has(n))
