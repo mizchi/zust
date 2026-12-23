@@ -5727,14 +5727,17 @@ impl Program {
             // (FNV-1a over the names in order)
             p.targ_traits_key = names.iter().flat_map(|n| n.bytes().chain([0])).fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)) | 1;
         }
-        for (item, _, shape, _) in &mut sdefs {
+        for (item, owner, shape, generics) in &mut sdefs {
             let Some(bounds) = sums[*item].adt_field_bounds.as_deref() else { continue };
+            // A field C::Item under C: Factory<Self> uses the enclosing
+            // type with its current arguments as the trait argument.
+            let self_ty = TySyn::App(owner.clone(), generics.iter().cloned().map(TySyn::Named).collect());
             let mut qualify = |(_, ty): &mut (String, TySyn)| {
                 fn_bound_outputs(ty, &bounds.params, 0);
                 let mut names = FxSet::default();
                 param_projection_names(ty, &mut names);
                 if !names.is_empty() {
-                    qualify_bound_projections(&p, ty, &bounds.params, &names, None, true, 0);
+                    qualify_bound_projections(&p, ty, &bounds.params, &names, Some(&self_ty), true, 0);
                 }
             };
             match shape {

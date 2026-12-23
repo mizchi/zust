@@ -17518,3 +17518,19 @@ fn unused_alias_resolves_the_outer_type_before_its_const_argument() {
     let errors = check(&valid);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn recursive_capture_error_points_to_the_closure() {
+    let src = r#"use std::cell::{Cell, RefCell};
+struct State<F: Fn()> { callback: RefCell<Option<F>>, count: Cell<i32> }
+fn main() {
+    let state = State { callback: RefCell::new(None), count: Cell::new(0) };
+    let next = || state.count.set(1);
+    *state.callback.borrow_mut() = Some(next);
+}"#;
+    let check = |s: &str| Session::new(Options { edition: 2018, ..Options::default() }).check(s);
+    let errors = check(src);
+    assert!(errors.iter().any(|d| d.line == 5 && d.msg.contains("E0308")), "{errors:?}");
+    let errors = check(&src.replace("state.count.set(1)", "{}"));
+    assert!(errors.is_empty(), "{errors:?}");
+}

@@ -459,6 +459,7 @@ struct PendingClosure {
 }
 
 struct Inf<'p> {
+    whole_captures: Vec<(u32, u32, crate::parse::Pos)>,
     edition: u16,
     s: Solver<'p>,
     pending: Vec<PendingClosure>,
@@ -636,6 +637,9 @@ pub struct TextTypes {
     /// an error rustc gives at the end of the fn's type check, where no other error is (E0283 of a sum's S nothing
     /// gives: Inf::finish_open_sums): reported once the body's check passes
     pub ambiguity: Option<(crate::parse::Pos, String)>,
+    /// In editions with whole-variable captures, a closure cannot be
+    /// an argument of the type of a variable it captures.
+    pub recursive_closure: Option<crate::parse::Pos>,
     /// Generic call and marker field that left its return type undetermined.
     /// Only refine an existing inference diagnostic at that call.
     pub marker_origin: Option<(crate::parse::Pos, crate::parse::Pos)>,
@@ -805,6 +809,7 @@ fn infer_block(
         .filter(|r| !gen_params.is_empty() || (!prog.num_trait_methods.is_empty() && prog.sigs.get(r.0 as usize).is_some_and(|s| !s.generics.is_empty())))
         .map(|r| r.0);
     let mut s = Inf {
+        whole_captures: vec![],
         edition,
         s: Solver::new(prog, env),
         pending: vec![],
@@ -1144,6 +1149,17 @@ fn infer_block(
     for (element, _) in std::mem::take(&mut s.repeat_copy) {
         s.copy_hint(element);
     }
+    // Check after assignments have constrained the captured locals.
+    // A closure stored in a field of its own capture would recursively
+    // contain its type, even when the capture is by reference.
+    let recursive_closure = std::mem::take(&mut s.whole_captures).into_iter().find_map(|(v, start, pos)| {
+        let root = s.find(v);
+        let count = s.clo_info[&start].1.len();
+        (0..count).any(|k| {
+            let capture = s.clo_info[&start].1[k];
+            s.s.occurs(root, capture, 0)
+        }).then_some(pos)
+    });
     let marker_origin = std::mem::take(&mut s.marker_records).into_iter().find_map(|(v, pos)| {
         let root = s.find(v);
         if s.resolve(root).is_some() { return None; }
@@ -1219,6 +1235,7 @@ fn infer_block(
         opaque_call_types: s.opaque_call_types,
         closure_param_bounds: s.closure_param_bounds,
         ambiguity: s.ambiguity,
+        recursive_closure,
         marker_origin,
     };
     ((out, r, ps), margs, texts, s.ambiguous_numeric)
@@ -7968,7 +7985,13 @@ impl Inf<'_> {
         } else {
             self.closure_body(c, &vs, rv);
         }
-        self.with(Shape::Clo(st, n))
+        let v = self.with(Shape::Clo(st, n));
+        if captures_registered && self.edition < 2021 && !self.clo_info[&st].1.is_empty()
+            && let Expr::Closure(.., pos) = c
+        {
+            self.whole_captures.push((v, st, *pos));
+        }
+        v
     }
 
     /// Of the impls of one trait with different arguments for one type (`impl IpSub<Ipv4Addr> for Ipv4Addr` / `impl

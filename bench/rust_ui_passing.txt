@@ -1863,6 +1863,7 @@ compile-fail	closures/closure-no-fn-3.rs
 compile-fail	closures/closure-no-fn-4.rs
 compile-fail	closures/closure-no-fn-5.rs
 compile-fail	closures/closure-ref-fn-kind-mismatch-issue-161327.rs
+compile-fail	closures/closure-referencing-itself-issue-25954.rs
 compile-fail	closures/closure-reform-bad.rs
 compile-fail	closures/closure-return-block-note-issue-155670.rs
 compile-fail	closures/closure-return-type-mismatch.rs
@@ -9872,6 +9873,7 @@ check-pass	single-use-lifetime/two-uses-in-trait-impl.rs
 compile-fail	single-use-lifetime/zero-uses-in-fn.rs
 compile-fail	single-use-lifetime/zero-uses-in-impl.rs
 check-pass	sized/coinductive-1-gat.rs
+run-pass	sized/coinductive-2.rs
 compile-fail	sized/ensure-overriding-bindings-in-pattern-with-ty-err-doesnt-ice.rs
 compile-fail	sized/expr-type-error-plus-sized-obligation.rs
 compile-fail	sized/recursive-type-infinite-size.rs

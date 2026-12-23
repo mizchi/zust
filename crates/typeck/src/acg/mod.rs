@@ -1451,6 +1451,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         let (line, col) = origin.diagnostic_pos(pos);
         ((line, col), format!("{line}:{col}: {message}"))
     });
+    let recursive_closure = texts.recursive_closure.map(|pos| origin.diagnostic_pos(pos));
     let marker_origin = texts.marker_origin.map(|(call, marker)| (origin.diagnostic_pos(call), origin.diagnostic_pos(marker)));
     let ambiguity = texts.ambiguity.take().map(|(pos, message)| {
         let (line, col) = origin.diagnostic_pos(pos);
@@ -1588,6 +1589,14 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         (Err(e), Some((at, _))) if has_loc(&e) && before(&e, at) => Err(e),
         (_, Some((_, e0689))) => Err(e0689),
         (r, None) => r,
+    };
+    // The unification failure belongs to the cyclic capture, even when
+    // lowering first needs the unresolved type of an earlier initializer.
+    let r = match (r, recursive_closure) {
+        (Err(e), Some((line, col))) if infer_failure(&e) => {
+            Err(format!("{line}:{col}: mismatched types: closure captures a value containing its own type (E0308)"))
+        }
+        (r, _) => r,
     };
     // Report an unconstrained marker where it enters the inferred value.
     let r = match (r, marker_origin) {
