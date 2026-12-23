@@ -20629,6 +20629,11 @@ impl Cx<'_> {
                 receiver_move_site(body, &types, &|t, m| prog.method_takes_self(t, m, self.edition()), &mut site);
                 site
             });
+            let site = site.or_else(|| crate::ast_closure::field_move_site(c, &caps, &|name, path, pat| {
+                let Some((_, owner)) = types.iter().find(|(n, _)| n == name) else { return false };
+                prog.owning_capture_field(*owner, path, false)
+                    .is_some_and(|ty| pat.is_none_or(|pat| borrowck::pat_moves(prog, pat, ty, 0)))
+            }));
             if let Some((n, at)) = site {
                 let w = if kind("Fn") { "Fn" } else { "FnMut" };
                 return Err(self.at(at, format!("cannot move out of `{n}`, a captured variable in an `{w}` closure (E0507)")));

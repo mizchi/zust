@@ -1461,6 +1461,22 @@ pub fn move_site(c: &Expr, caps: &[String]) -> Option<(String, Pos)> {
     move_site_by(c, caps, &by_value)
 }
 
+/// Find a projected move for an Fn/FnMut diagnostic when the captured
+/// binding itself does not occur in a by-value position.
+pub fn field_move_site(c: &Expr, caps: &[String], moves: &dyn Fn(&str, &str, Option<&Pat>) -> bool) -> Option<(String, Pos)> {
+    let site = std::cell::Cell::new(None);
+    moves_capture_places(c, caps, &|expr, names, pat| {
+        if let Some((name, path, at)) = capture_field_path(expr, names)
+            && moves(name, &path, pat)
+        {
+            site.set(Some((format!("{name}.{path}"), at)));
+            return true;
+        }
+        false
+    });
+    site.into_inner()
+}
+
 /// move_site, with what a `let` that destructures a capture moves decided by `by` (see MovesBy)
 pub fn move_site_by(c: &Expr, caps: &[String], by: MovesBy) -> Option<(String, Pos)> {
     let Expr::Closure(_, ps, _, body, _) = c else { return None };
