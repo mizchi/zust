@@ -1,0 +1,1 @@
+10:24: method `first` has an incompatible type for trait `Store` (E0053)

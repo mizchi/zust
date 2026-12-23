@@ -2160,21 +2160,72 @@ pub fn drop_bound_lint(src: &str, it: &SrcItem, bounds: bool, dyns: bool) -> Opt
     None
 }
 
+/// The traits of std's prelude, which a program names with no import
+const PRELUDE_TRAITS: &[&str] = &[
+    "Copy", "Clone", "Send", "Sync", "Sized", "Unpin", "Drop", "Fn", "FnMut", "FnOnce", "AsRef", "AsMut", "Into", "From", "Default",
+    "Iterator", "Extend", "IntoIterator", "DoubleEndedIterator", "ExactSizeIterator", "Eq", "PartialEq", "Ord", "PartialOrd",
+    "ToOwned", "ToString", "TryFrom", "TryInto", "FromIterator", "Future", "IntoFuture",
+];
+
+/// Whether an item of the program can give the name: a `use` that has it (or any glob import), an `extern crate` of
+/// it, or a `mod` of the name. Not scoped: a name another module imports counts
+fn item_names(src: &str, name: &str) -> bool {
+    let word_char = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let b = src.as_bytes();
+    let has_word = |t: &str| {
+        t.match_indices(name).any(|(i, _)| {
+            !(i > 0 && word_char(t.as_bytes()[i - 1])) && !t.as_bytes().get(i + name.len()).is_some_and(|&c| word_char(c))
+        })
+    };
+    ["use", "extern", "mod"].into_iter().any(|k| {
+        src.match_indices(k).any(|(i, _)| {
+            if i > 0 && word_char(b[i - 1]) || !b.get(i + k.len()).is_some_and(|c| c.is_ascii_whitespace()) {
+                return false;
+            }
+            let rest = src[i + k.len()..].trim_start();
+            if k == "mod" {
+                return rest.strip_prefix(name).is_some_and(|r| !r.bytes().next().is_some_and(word_char));
+            }
+            // (the item's text to its `;`: a path, braces, commas, `*`, `as` and spaces only)
+            let Some(end) = rest.find(';') else { return false };
+            let t = &rest[..end];
+            let path = t.bytes().all(|c| word_char(c) || c.is_ascii_whitespace() || b":{},*".contains(&c));
+            path && if k == "use" { has_word(t) || t.contains('*') } else { t.starts_with("crate") && has_word(&t[5..]) }
+        })
+    })
+}
+
 /// An impl of one of std's traits whose self type is a type parameter not covered by a local type (`impl<T> Display
 /// for T`, `for &T`, E0210), or a `Drop` impl whose self type is not one of the crate's structs, enums or unions (E0120),
 /// with the error of the orphan rule rustc reports before it: E0210, a type with no local type in it (`for Vec<S>`,
 /// `for (S, S)`, `for u8`, E0117), or std's own impl (`for Box<S>`, E0119). std_trait: whether a trait's name is std's
 /// (and not the program's); local: whether a path's last name is one of the crate's types (Some(true)) or std's
-/// (Some(false)); one it does not know (an alias, an import's name) is not followed. (line in imp's text, column, message)
-pub fn foreign_impl_self_err(src: &str, imp: &SrcItem, std_trait: &dyn Fn(&str) -> bool, dep_trait: &dyn Fn(&str) -> bool, local: &dyn Fn(&str) -> Option<bool>) -> Option<(usize, usize, String)> {
+/// (Some(false)); one it does not know (an alias, an import's name) is not followed. user_text: the program's own text,
+/// where its `use` items are; is_crate: whether a name is a dependency crate's. (line in imp's text, column, message)
+pub fn foreign_impl_self_err(
+    src: &str, user_text: &str, imp: &SrcItem, std_trait: &dyn Fn(&str) -> bool, local: &dyn Fn(&str) -> Option<bool>, is_crate: &dyn Fn(&str) -> bool,
+) -> Option<(usize, usize, String)> {
     use crate::parse::{GArg, TokKind};
     let it = format!("{}}}", src.get(imp.start..imp.end)?);
     let f = parse_file(&it).ok()?;
     let ItemKind::Impl(ig, Some((false, tp)), st, _) = &f.items.first()?.kind else { return None };
     let tseg = tp.segs.last()?;
     // (`fmt::Display`, `std::ops::Drop`: a trait the program has none of by the name is std's)
-    let dependency = dep_trait(&tseg.name);
-    if !(dependency || std_trait(&tseg.name)) || tp.segs.first().is_some_and(|s| matches!(s.name.as_str(), "crate" | "self" | "super")) || tseg.fn_args.is_some() {
+    if !std_trait(&tseg.name) || tp.segs.first().is_some_and(|s| matches!(s.name.as_str(), "crate" | "self" | "super")) || tseg.fn_args.is_some() {
+        return None;
+    }
+    // (a trait the impl cannot name is rustc's E0405 or E0433 first: a name std's prelude has, or one a `use`, an
+    // `extern crate` or a `mod` item gives (or a glob import); a path's first name may also be a crate's. With no
+    // `use` the program names the trait with, the impl is left to those errors)
+    let nameable = match tp.segs.as_slice() {
+        _ if tp.global => true,
+        // (a dependency's item the workspace's flattening named `crate__Name`)
+        [one] => PRELUDE_TRAITS.contains(&one.name.as_str()) || one.name.match_indices("__").any(|(i, _)| is_crate(&one.name[..i]))
+            || item_names(user_text, &one.name),
+        [first, ..] => matches!(first.name.as_str(), "std" | "core" | "alloc") || is_crate(&first.name) || item_names(user_text, &first.name),
+        [] => false,
+    };
+    if !nameable {
         return None;
     }
     if tseg.name == "Copy" && matches!(st, PTy::Ref(_, true, _)) {
@@ -2206,38 +2257,57 @@ pub fn foreign_impl_self_err(src: &str, imp: &SrcItem, std_trait: &dyn Fn(&str) 
         Local,
         Foreign,
     }
-    let classify = |ty: &PTy| {
-        let mut under = ty.clone();
-        for _ in 0..=8 {
+    // (a type of the header: None where it is not known, a path of a name not known (an alias, an import's) or a
+    // trait object; a foreign type is a path std's or a dependency's, or a type no path names)
+    let classify = |t: &PTy| -> Option<Under<'_>> {
+        let mut under = t.clone();
+        let mut depth = 0;
+        loop {
             if let Some(n) = single(&under).filter(|s| s.args.is_empty()).and_then(|s| params.iter().find(|p| **p == s.name)) {
-                return Some(Under::Param(*n));
+                return Some(Under::Param(n));
             }
-            if let Some(inner) = wrapped(&under) {
-                under = inner;
-                continue;
+            if let PTy::Path(None, p) = &under
+                && let Some(s) = p.segs.last()
+                && local(&s.name) == Some(true)
+            {
+                return Some(Under::Local);
             }
-            return match &under {
-                PTy::Path(None, p) => local(&p.segs.last()?.name).map(|own| if own { Under::Local } else { Under::Foreign }),
-                PTy::Tuple(_) | PTy::Array(..) | PTy::Slice(_) | PTy::Ptr(..) | PTy::Fn(..) | PTy::Never => Some(Under::Foreign),
-                _ => None,
-            };
+            match wrapped(&under) {
+                Some(i) if depth < 8 => {
+                    under = i;
+                    depth += 1;
+                }
+                _ => break,
+            }
         }
-        None
+        match &under {
+            PTy::Path(None, p) => p.segs.last().is_some_and(|s| local(&s.name) == Some(false)),
+            PTy::Tuple(_) | PTy::Array(..) | PTy::Slice(_) | PTy::Ptr(..) | PTy::Fn(..) | PTy::Never => true,
+            _ => false,
+        }
+        .then_some(Under::Foreign)
     };
     let mut found = classify(st)?;
-    // For a foreign trait, inspect Self and then each type argument in
-    // order. Only fundamental types expose their parameter for this rule.
-    if dependency && matches!(found, Under::Foreign) {
-        for arg in &tseg.args {
-            if let GArg::Ty(ty) = arg {
-                found = classify(ty)?;
-                if !matches!(found, Under::Foreign) {
-                    break;
-                }
+    // (a foreign self type: the trait's type arguments in order (`impl<..> ForeignTrait<T1, .., Tn> for T0`). The
+    // first local one allows the impl, unless a type parameter not covered by a type comes before it (E0210, at that
+    // parameter); with neither, E0117)
+    if !drop && matches!(found, Under::Foreign) {
+        for a in &tseg.args {
+            match a {
+                GArg::Ty(t) => match classify(t)? {
+                    Under::Local => return None,
+                    Under::Param(n) => {
+                        found = Under::Param(n);
+                        break;
+                    }
+                    Under::Foreign => {}
+                },
+                GArg::Lifetime(_) => {}
+                _ => return None,
             }
         }
     }
-    if !drop && (matches!(found, Under::Local) || !dependency && matches!(found, Under::Foreign)) {
+    if !drop && matches!(found, Under::Local) {
         return None;
     }
     let toks = crate::parse::tokenize(&it).ok()?;
