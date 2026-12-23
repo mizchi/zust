@@ -16,6 +16,7 @@ use crate::key::{Key, KeyHasher};
 use crate::ast_summary::parse_fn_bound;
 
 mod trait_signatures;
+mod type_identity;
 
 pub type R<T> = Result<T, String>;
 
@@ -1507,6 +1508,8 @@ pub struct Program {
     /// The crate of each item, for resolving blanket and unit impls in dependency bodies.
     /// Uses dependency indices, u32::MAX - 1 for the current crate and u32::MAX for the prelude.
     pub item_crate: Vec<u32>,
+    /// Base ADT to the type (None) and variants marked #[non_exhaustive].
+    pub non_exhaustive: FxMap<u32, Vec<Option<u64>>>,
     /// A blanket impl's trait → the bounds of its self type's parameter, its where clauses' too
     /// (`impl<T: ?Sized> FutureExt for T where T: Future`: ?Sized, Future)
     pub blanket_bounds: FxMap<String, Vec<Vec<String>>>,
@@ -4271,6 +4274,7 @@ impl Program {
                 // the summary names one written `[U]`)
                 TySyn::Slice(_) => return Some("__slice".into()),
                 TySyn::Array(..) => return Some("__array".into()),
+                TySyn::Dyn(bound) => return Some(format!("__dyn_{}", bound.split(['<', '+']).next()?.trim())),
                 _ => return None,
             }
         }
@@ -4547,6 +4551,7 @@ impl Program {
             blanket: FxMap::default(),
             blanket_all: FxMap::default(),
             item_crate: vec![],
+            non_exhaustive: FxMap::default(),
             blanket_bounds: FxMap::default(),
             blanket_selfs: Default::default(),
             blanket_traits: Default::default(),
@@ -5407,6 +5412,12 @@ impl Program {
             }
         }
         p.struct_item = sdefs.iter().map(|d| d.0 as u32).collect();
+        for (sid, &item) in p.struct_item.iter().enumerate() {
+            let open = &sums[item as usize].non_exhaustive;
+            if !open.is_empty() {
+                p.non_exhaustive.insert(sid as u32, open.clone());
+            }
+        }
         // (the concrete types in where clauses: `where Missing: Trait`)
         for (it, sm) in items.iter().zip(sums) {
             // (and an impl's self type, at its header: `impl Tr for xyz::T`)
@@ -25947,17 +25958,6 @@ impl Program {
             }
             t => format!("{t:?}").to_lowercase(),
         }
-    }
-
-    /// The payload of `TypeId::of::<T>()`, based on the type's structural identity.
-    pub fn type_id_bits(&self, t: Ty) -> u64 {
-        let mut structural = KeyHasher::new();
-        self.hash_ty(t, &mut structural);
-        let mut bits = 0xcbf2_9ce4_8422_2325_u64;
-        for byte in format!("{:032x}", structural.finish()).bytes() {
-            bits = (bits ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-        }
-        bits
     }
 
     /// For cache keys: hashes a type (a struct by its deep hash)

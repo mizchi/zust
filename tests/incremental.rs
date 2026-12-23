@@ -683,3 +683,30 @@ fn indexed_references_agree_with_direct_lookup() {
         assert_eq!(index.lookup(&a.src, item), a.prog.refs_in(&a.src, item, None), "line {}", item.line);
     }
 }
+
+#[test]
+fn projected_impl_tracks_the_associated_type_across_cache_hits() {
+    let dir = std::env::temp_dir().join(format!("zust_projection_cache_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache = dir.join("p.cache");
+    let src = "trait Project { type Output; }
+        struct S;
+        impl Project for S { type Output = i32; }
+        trait Value { fn value(self) -> i32; }
+        impl Value for <S as Project>::Output { fn value(self) -> i32 { self } }
+        fn main() { assert_eq!(Value::value(42i32), 42); }";
+    for (output, ok) in [("i32", true), ("i32", true), ("u32", false), ("i32", true)] {
+        let mut session = Session::new(Options { jobs: 1, ..Default::default() });
+        session.load_cache(&cache);
+        let source = src.replace("Output = i32", &format!("Output = {output}"));
+        let result = session.build(&source, &dir.join("p"));
+        session.save_cache(&cache).unwrap();
+        if ok {
+            result.unwrap();
+        } else {
+            assert!(result.is_err(), "using the old implementation of Value for i32");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

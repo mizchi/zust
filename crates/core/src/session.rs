@@ -2385,12 +2385,16 @@ impl Session {
         if let Some(e) = item_decl_err(&src, &items[..user_src], self.ctx.deps.is_empty()) {
             return Err(e);
         }
+        // (the dependencies' items in a workspace crate's source: past its own lines, and not hoisted out of them. The
+        // checks of an item's own code skip them, their own builds having checked them)
+        let ext_items: Vec<bool> = {
+            let ol = self.ctx.own_lines as usize;
+            items.iter().enumerate().map(|(i, it)| ol > 0 && i < user && !own_line(&marks, ol, it.line)).collect()
+        };
         if has_await {
             let user_items = &items[..user_src];
-            // (the dependencies' items, as ext_items below has them)
-            let ol = self.ctx.own_lines as usize;
-            let ext: Vec<bool> = user_items.iter().map(|it| ol > 0 && !own_line(&marks, ol, it.line)).collect();
-            if let Some(e) = recursive_async_call(&src, user_items, &ext).or_else(|| recursive_async_method(&src, user_items, &ext)) {
+            let ext = &ext_items[..user_src];
+            if let Some(e) = recursive_async_call(&src, user_items, ext).or_else(|| recursive_async_method(&src, user_items, ext)) {
                 return Err(e);
             }
         }
@@ -2441,7 +2445,7 @@ impl Session {
             // (E0038: a `dyn` of a trait of the program's that is not dyn compatible. rustc's well-formedness check
             // reports it after the errors of resolution and the type check: as late_err below)
             dyn_err = dyncompat::check(&src, &items[..user_src], &mut self.dyn_memo);
-            if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, self.sel.prep.expanded_lint_source.as_deref(), &src, &items[..user_src], &self.ctx.map, &cfg, self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.edition(), &mut global_allocator, &externs)) {
+            if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, self.sel.prep.expanded_lint_source.as_deref(), &src, &items[..user_src], &ext_items, &self.ctx.map, &cfg, self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.edition(), &mut global_allocator, &externs)) {
                 return Err(e);
             }
             // (a `macro_rules!` matcher's fragment specifier rustc does not know, used or not: the expansion notes one when
@@ -2504,11 +2508,31 @@ impl Session {
                 }
             }
         }
+        // Workspace file checks skip malformed_attr. Layout constraints
+        // can refer to a dependency, so check them on the joined items.
+        if self.checking && !self.ctx.map.inputs.is_empty() && !self.ctx.dep_ranges.is_empty()
+            && has_attrs && memchr::memmem::find(src0.as_bytes(), b"repr").is_some()
+        {
+            for (it, &ext) in items[..user_src].iter().zip(&ext_items) {
+                if ext || src.as_bytes().get(it.start) != Some(&b'#') { continue; }
+                let text = &src[it.start..it.end];
+                let attrs = leading_attr_parts(text);
+                let Some(&(at, _, _)) = attrs.iter().find(|a| a.1 == "repr") else { continue };
+                let decl = item_text(text);
+                let Some(kw @ ("struct" | "enum" | "union")) = decl.split_whitespace().next() else { continue };
+                let line = crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line);
+                if let Some(e) = repr_error(&src, &items[..user_src], &ext_items, text, kw,
+                    line + text[..at].matches('\n').count(), line + text[..text.len() - decl.len()].matches('\n').count(), &attrs)
+                {
+                    return Err(e);
+                }
+            }
+        }
         // A file build normally skips the whole-source attribute pass.
         // Keep crate-only attribute diagnostics consistent with check.
         if !self.ctx.map.inputs.is_empty() && self.ctx.standalone_path && has_attrs && attr_denies(src0)
             && crate::cfg::has_outer_crate_attr(src0)
-            && let Some(e) = malformed_attr(src0, self.sel.prep.expanded_lint_source.as_deref(), &src, &items[..user_src],
+            && let Some(e) = malformed_attr(src0, self.sel.prep.expanded_lint_source.as_deref(), &src, &items[..user_src], &ext_items,
                 &self.ctx.map, &cfg, true, self.edition(), &mut global_allocator, &externs)
         {
             return Err(e);
@@ -2530,12 +2554,6 @@ impl Session {
         let mut sum_keys: Vec<Key> = if keep.is_some() { vec![0; items.len()] } else { vec![] };
         // (the fingerprints of the summaries read from the cache, by their bytes (iface_fp))
         let mut bytes_fp: Vec<Option<u64>> = vec![None; items.len()];
-        // (the dependencies' items in a workspace crate's source: past its own lines, and not hoisted out of them. The
-        // checks of an item's own code skip them, their own builds having checked them)
-        let ext_items: Vec<bool> = {
-            let ol = self.ctx.own_lines as usize;
-            items.iter().enumerate().map(|(i, it)| ol > 0 && i < user && !own_line(&marks, ol, it.line)).collect()
-        };
         let item_editions: Vec<_> = if source_editions.is_empty() { vec![] } else {
             items.iter().map(|it| {
                 let line = crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line);
@@ -2544,9 +2562,13 @@ impl Session {
             }).collect()
         };
         let item_edition = |i: usize| item_editions.get(i).copied().unwrap_or(edition);
+        let projections = crate::ast_summary::concrete_impl_projections(&src, &items[..user_src]);
         let summarize = |i: usize, owner: Option<&crate::types::Owner>| {
             if !item_editions.is_empty() {
                 crate::ast_closure::WILD_FAKE_READS.with(|c| c.set(item_edition(i) >= 2021));
+            }
+            if !projections.is_empty() && let Some((summary, ..)) = projections.get(&i) {
+                return Ok(summary.clone());
             }
             crate::ast_summary::parse_and_summarize(&src, &items[i], owner)
         };
@@ -2570,6 +2592,12 @@ impl Session {
                 .filter(|_| (item_edition(i) >= 2021) != modern_captures)
                 .unwrap_or(&seed)
                 .clone();
+            if !projections.is_empty() {
+                let header = match it.kind { ItemKind::ImplMember(parent) => parent as usize, _ => i };
+                if let Some(&(_, parent, member)) = projections.get(&header) {
+                    h.add(&(items[parent].hash, items[member].hash));
+                }
+            }
             h.add(&it.hash);
             h.finish()
         }).collect();
@@ -4076,7 +4104,7 @@ impl Session {
             let user_text = &src[..own_end];
             let user_items = &items[..user_src];
             if let Some(e) = first_unsupported_ffi_type(user_text, user_items, deny_ctypes)
-                .or_else(|| ffi::first_layout_error(user_text, user_items, deny_ctypes, warn_denied))
+                .or_else(|| ffi::first_layout_error(user_text, user_items, &ext_items, deny_ctypes, warn_denied))
             {
                 return Err(e);
             }
@@ -5135,7 +5163,7 @@ impl Session {
         }
         // (the crate of each item, where traits of two crates give a blanket method of one name: Program::blanket_method
         // takes the calling item's crate's (regex-automata's and aho-corasick's `IteratorIndexExt::with_pattern_ids`))
-        if !self.ctx.dep_ranges.is_empty() && (!prog.blanket_all.is_empty() || has_unit_impl) {
+        if !self.ctx.dep_ranges.is_empty() && (!prog.blanket_all.is_empty() || has_unit_impl || !prog.non_exhaustive.is_empty()) {
             let dr = &self.ctx.dep_ranges;
             prog.item_crate = items
                 .iter()
@@ -14959,7 +14987,7 @@ fn lint_override_forbidden(name: &str, forbidden: &[String]) -> bool {
         && forbidden.iter().any(|lint| lint == name || lint_forbid_group(lint) == Some(name))
 }
 
-fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: &[SrcItem], map: &crate::srcmap::SrcMap, cfg: &crate::cfg::CfgSet, standalone: bool, edition: u16, global_allocator: &mut Option<u32>, externs: &[(usize, String)]) -> Option<String> {
+fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: &[SrcItem], external: &[bool], map: &crate::srcmap::SrcMap, cfg: &crate::cfg::CfgSet, standalone: bool, edition: u16, global_allocator: &mut Option<u32>, externs: &[(usize, String)]) -> Option<String> {
     let lint_source = expanded_lints.unwrap_or(src0);
     // (a crate with no dependency (so no proc macro) knows only the built-in attributes and its tools' paths)
     // (both looked up only when such an attribute is there: not a search of every file)
@@ -15060,23 +15088,7 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             _ => true,
         }
     }
-    // (the attributes at the start of a text: `#[name input]` / `#![name input]`, with their offsets)
-    fn leading(t: &str) -> Vec<(usize, &str, &str)> {
-        let mut out = vec![];
-        let b = t.as_bytes();
-        let mut i = 0;
-        loop {
-            let at = skip_space(b, i);
-            let Some((open, _)) = attribute_open(b, at) else { break };
-            let Some(close) = attr_close(b, open) else { break };
-            let body = crate::cfg::trim_trivia(&t[open + 1..close]);
-            let body = body.strip_prefix("r#").unwrap_or(body);
-            let n_end = body.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).unwrap_or(body.len());
-            out.push((at, &body[..n_end], &body[n_end..]));
-            i = close + 1;
-        }
-        out
-    }
+    use self::leading_attr_parts as leading;
     fn doc_value_error(text: &str, base_line: usize, name: &str, input: &str) -> Option<String> {
         if name != "doc" {
             return None;
@@ -15877,7 +15889,7 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             }
         };
         if matches!(kw, "struct" | "enum" | "union") && let Some(&(at, _, _)) = attrs.iter().find(|a| a.1 == "repr")
-            && let Some(e) = repr_error(split, items, text, kw, it.line + text[..at].matches('\n').count(),
+            && let Some(e) = repr_error(split, items, external, text, kw, it.line + text[..at].matches('\n').count(),
                 it.line + text[..text.len() - after.len()].matches('\n').count(), &attrs)
         {
             return Some(e);
@@ -15987,11 +15999,29 @@ fn has_byte(b: &[u8], x: u8) -> bool {
     chunks.remainder().contains(&x)
 }
 
+// (the attributes at the start of a text: `#[name input]` / `#![name input]`, with their offsets)
+fn leading_attr_parts(t: &str) -> Vec<(usize, &str, &str)> {
+    let mut out = vec![];
+    let b = t.as_bytes();
+    let mut i = 0;
+    loop {
+        let at = skip_space(b, i);
+        let Some((open, _)) = attribute_open(b, at) else { break };
+        let Some(close) = attr_close(b, open) else { break };
+        let body = crate::cfg::trim_trivia(&t[open + 1..close]);
+        let body = body.strip_prefix("r#").unwrap_or(body);
+        let n_end = body.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).unwrap_or(body.len());
+        out.push((at, &body[..n_end], &body[n_end..]));
+        i = close + 1;
+    }
+    out
+}
+
 /// Validate representation combinations before the layout pass loses the
 /// locations of individual attributes. Only follow by-value fields: a pointer
 /// to an aligned value does not impose that alignment on its container.
 #[cold]
-fn repr_error(src: &str, items: &[SrcItem], text: &str, kw: &str, attr_line: usize, line: usize, attrs: &[(usize, &str, &str)]) -> Option<String> {
+fn repr_error(src: &str, items: &[SrcItem], external: &[bool], text: &str, kw: &str, attr_line: usize, line: usize, attrs: &[(usize, &str, &str)]) -> Option<String> {
     use crate::parse::{Fields, ItemKind, Ty};
     let mut transparent = false;
     let mut packed = false;
@@ -16047,17 +16077,17 @@ fn repr_error(src: &str, items: &[SrcItem], text: &str, kw: &str, attr_line: usi
     if packed && types.iter().all(|t| matches!(t, Ty::Ptr(..) | Ty::Ref(..) | Ty::Fn(..))
         || matches!(t, Ty::Path(None,p) if p.segs.last().is_some_and(|s| int_repr(&s.name)))) { return None; }
     let mut defs = crate::fxhash::FxMap::default();
-    for it in items {
+    for (it, &ext) in items.iter().zip(external) {
         let decl = &src[it.start..it.end];
-        if !matches!(it.kind, crate::lexer::ItemKind::Normal) || !(decl.contains("struct ") || decl.contains("union ") || decl.contains("type ")) { continue; }
+        if !matches!(it.kind, crate::lexer::ItemKind::Normal) || !(decl.contains("struct ") || decl.contains("union ") || decl.contains("type ") || decl.contains("enum ")) { continue; }
         let Ok(file) = crate::parse::parse_file(decl) else { continue };
         for d in file.items {
-            if let ItemKind::Struct(n, ..) | ItemKind::Union(n, ..) | ItemKind::Type(n, ..) = &d.kind {
-                defs.insert(n.clone(), d);
+            if let ItemKind::Struct(n, ..) | ItemKind::Enum(n, ..) | ItemKind::Union(n, ..) | ItemKind::Type(n, ..) = &d.kind {
+                defs.insert(n.clone(), (d, ext));
             }
         }
     }
-    fn significant(ty: &Ty, packed: bool, defs: &crate::fxhash::FxMap<String, crate::parse::Item>, seen: &mut crate::fxhash::FxSet<String>) -> bool {
+    fn significant(ty: &Ty, packed: bool, defs: &crate::fxhash::FxMap<String, (crate::parse::Item, bool)>, seen: &mut crate::fxhash::FxSet<String>) -> bool {
         match ty {
             Ty::Ref(..) | Ty::Ptr(..) | Ty::Fn(..) => !packed,
             Ty::Tuple(ts) => ts.iter().any(|t| significant(t, packed, defs, seen)),
@@ -16066,8 +16096,12 @@ fn repr_error(src: &str, items: &[SrcItem], text: &str, kw: &str, attr_line: usi
                 let Some(seg) = p.segs.last() else { return false };
                 let n = &seg.name;
                 if !packed && (int_repr(n) || matches!(n.as_str(), "f32" | "f64" | "char" | "bool")) { return true; }
-                let Some(d) = defs.get(n) else { return false };
+                let Some((d, ext)) = defs.get(n) else { return false };
                 if seen.len() >= 128 || !seen.insert(n.clone()) { return false; }
+                // A foreign non-exhaustive field can gain size or alignment.
+                if !packed && *ext && (!d.open_variants.is_empty() || d.attrs.iter().any(|a| a == "#[ non_exhaustive ]")) {
+                    return true;
+                }
                 let attr = d.attrs.iter().any(|a| {
                     let attr = a.split_whitespace().collect::<String>();
                     attr.strip_prefix("#[repr(").and_then(|a| a.strip_suffix(")]")).is_some_and(|a|

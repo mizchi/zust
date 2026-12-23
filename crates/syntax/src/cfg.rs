@@ -2041,6 +2041,12 @@ pub fn trim_trivia(v: &str) -> &str {
 fn cfg_attr_check<'a>(entries: &[&'a str], c: &CfgSet) -> Result<(), (&'static str, String, Option<&'a str>)> {
     let Some(p) = entries.first() else { return Err(("cfg_attr", String::new(), None)) };
     cfg_check(p).map_err(|e| ("cfg_attr", e, None))?;
+    // The nested attribute paths are parsed even for a false predicate.
+    for &attr in &entries[1..] {
+        if trim_trivia(attr).starts_with('"') {
+            return Err(("cfg_attr", "expected identifier, found string literal".into(), Some(attr)));
+        }
+    }
     if !cfg_holds(p, c) {
         return Ok(());
     }
