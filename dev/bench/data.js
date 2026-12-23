@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798045223986,
+  "lastUpdate": 1798047064628,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -253922,6 +253922,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 62.47,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a46da5bc3e45930e0d9e5fadd4e1854e86fa1110",
+          "message": "zsc: standard modules for OS functions (#2478)\n\n* zustscript: @js / @native, the calls between sides checked, and --entry\n\n`@js fn` runs only as JavaScript and `@native fn` only as native code (now the\nRust of --emit-rust); a function without an attribute runs where its caller\ndoes. What a function reaches must compile for its side, except JS calling\nwasm through the glue: a call that leaves its side is an error at the call,\nwith the way there.\n\n`--entry f` builds the exports named and what they reach. An export the output\ncannot hold is an error, not left out.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* A `str` range of a block inside another such range keeps its locals' types\n\n`&({ let s = ..; s.push_str(&({ let t = f(); t })[..]); s })[..]` is E0608\nno more: the outer range is written as a method call on a copy of the block,\nwhose expressions had lost the types inference found for them.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* A range of a new value: blocks in a `for`'s body, and its elements are dropped\n\n`&({ let t = f(); t })[..]` in a loop's body has no type from inference: the\nblock is evaluated once, for the type it has. `&f()[..]` and `&({ .. })[..]`\nof a Vec or a box now drop it with the statement's temporaries: it leaked.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: `native fn`, and executables with `--target native`\n\nA `native fn`'s body is Rust that only native code calls: the way to the OS.\nIts results may be std's Option / Result, which become the file's own.\n`zsc app.zsc --target native -o app` builds the entry (`main`) with zustc.\nA `wasm fn` that takes a `&str` can be called from lowered code too.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* A block's value a range owns is copied out of the variable it was moved from\n\n`f(&({ xs })[..], &({ xs = g(); h() })[..])`: the first range read the new\n`xs`, and once the range owned its value, both dropped it.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* Bring the methods of an OsString the program does not name, and rmdir without mkdir\n\n`env::var_os(k)?.to_string_lossy()` and `env::args_os()`'s items failed (\"no method named\") unless the program\nalso wrote `OsString` or `to_str`; `fs::remove_dir` failed without `fs::create_dir`.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zsc: standard modules for OS functions (std:env, std:fs, std:process, std:time)\n\nThey are native functions built into zsc; the output holds the ones a program imports. i64 is allowed in the\nsignature of a native fn, as its error message said.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* Borrow check: a match's or an if let's value that borrows what an arm's binding owns\n\n`let a = match v { Some(s) => s.trim(), None => return };` was accepted when `a` was not read after. The value is\nnow held by a hidden local, as a block's is. rustc's match/issue-74050-end-span.rs had passed only because\n`to_str` of an `args_os` item was not found.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T16:42:54Z",
+          "tree_id": "45190a02f1582e1daddd4d1d1c1a3dad05cedd9f",
+          "url": "https://github.com/mizchi/zust/commit/a46da5bc3e45930e0d9e5fadd4e1854e86fa1110"
+        },
+        "date": 1798047062443,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 91.952,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.653,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 12.604,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 11.198,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 44.477,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.375,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.5,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.542,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 131.25,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 769.421,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 362.341,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.673,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 45.995,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 52.301,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 95.262,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.719,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2014.969,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.542,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 557.46,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3833.328,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 52.255,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 83.396,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 39.298,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 50.378,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 92.263,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 117.773,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 35.416,
             "unit": "ms"
           }
         ]
