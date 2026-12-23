@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798025251386,
+  "lastUpdate": 1798025261535,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -362224,6 +362224,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 464.699,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bcd9dfab8fa51c70745c7bed6f288120ee428007",
+          "message": "Improve UI compatibility for scoped lints, drop order, obligations, macros and static initialization (#2451)\n\nIntegrate the changes from #2445 through #2449 and #2451 as tested together, including the incremental cache optimization and ELF startup callbacks. All required CI jobs and the KPI report passed on the combined head.",
+          "timestamp": "2026-12-23T19:12:29+09:00",
+          "tree_id": "da7c9994016c5f00c74f44f5d0e89f9796c859af",
+          "url": "https://github.com/mizchi/zust/commit/bcd9dfab8fa51c70745c7bed6f288120ee428007"
+        },
+        "date": 1798025260285,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.221,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.071,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.743,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 39.346,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.506,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.254,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 3.587,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 584.384,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 452.41,
             "unit": "MiB"
           }
         ]
