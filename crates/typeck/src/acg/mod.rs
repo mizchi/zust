@@ -183,6 +183,7 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String], letter
         // (a generic fn passed where a bound gives its parameter a type of every lifetime (`f(data, identity)` with
         // `impl Fn(&T) -> S`): its own type parameter is one type, whatever the caller's are)
         || e.contains("is not general enough (the fn's type parameter is one type for one lifetime")
+        || e.contains("is not general enough (the callback requires a fixed lifetime")
     {
         return true;
     }
@@ -5106,6 +5107,9 @@ impl Cx<'_> {
         // checked against what it does (Rg::member_lts). Not where a bound elides a lifetime (a path to a type with
         // lifetimes it does not write, `impl Iterator<Item = Ref<u8>>`))
         self.rg.member_lts = None;
+        self.rg.erased_future = self.user_code && self.rg.closure.is_none()
+            && (rpitit || self.edition() >= 2024) && use_list.is_none()
+            && f.sig.quals.iter().any(|q| q == crate::parse::OPAQUE_FUTURE);
         self.rg.member_unwritten = false;
         // (an `impl Trait` result's bounds that bind lifetimes of their own (`-> impl for<'a> MyTrait<&'a str>`), of a
         // trait an impl of which relates regions: obligations of its hidden type, checked after rg_begin)

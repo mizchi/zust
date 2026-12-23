@@ -1318,6 +1318,8 @@ pub struct Program {
     /// A struct / enum of the program's: its type parameters' bounds that name a trait alone (`struct S<T: Tr>`), by
     /// the parameter's place, for the well-formedness of the types a body writes or a closure's parameters get
     pub adt_trait_bounds: FxMap<u32, Vec<(usize, String)>>,
+    /// Plain `where Self: Trait` constraints on a struct or enum.
+    pub adt_self_bounds: FxMap<u32, Vec<String>>,
     /// Callable signatures and associated type equations on a struct or
     /// enum's type arguments, indexed by the input parameter's position.
     pub adt_signature_bounds: FxMap<u32, Vec<(usize, String)>>,
@@ -4723,6 +4725,7 @@ impl Program {
             alias_const_param_tys: FxMap::default(),
             copy_params: FxMap::default(),
             adt_trait_bounds: FxMap::default(),
+            adt_self_bounds: FxMap::default(),
             adt_signature_bounds: FxMap::default(),
             unsized_params: FxMap::default(),
             fn_sized_gens: FxMap::default(),
@@ -5458,6 +5461,10 @@ impl Program {
                 }
                 // The declared types of its const parameters, by the parameter's place.
                 for (pn, bs) in &sm.adt_bounds {
+                    if ii < user && pn == "Self" {
+                        p.adt_self_bounds.entry(sdefs.len() as u32).or_default().extend(bs.iter().cloned());
+                        continue;
+                    }
                     let decl = bs.iter().find_map(|b| b.strip_prefix(CONST_GENERIC)?.strip_prefix(':'));
                     if let (Some(d), Some(k)) = (decl, sm.adt_generics.iter().position(|g| g == pn)) {
                         p.const_param_tys.entry(sdefs.len() as u32).or_default().push((k, d.to_string()));

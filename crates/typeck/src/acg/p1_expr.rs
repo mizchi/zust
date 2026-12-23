@@ -198,6 +198,32 @@ impl Cx<'_> {
         }
     }
 
+    /// A unique impl for the constructor's Self bound may determine
+    /// another argument by projection, e.g. `Wrapper<I, I::Item>`.
+    #[cold]
+    pub(crate) fn infer_from_self_bound(&self, base: u32, tr: &str, sol: &[Option<Ty>]) -> Option<Vec<Ty>> {
+        let prog = self.prog;
+        let mut candidates = prog.tdb.clauses.get(tr)?.iter().filter(|c| match c.self_ty {
+            Some(Ty::Struct(id)) => prog.base_of(id) == base,
+            None | Some(Ty::Param(_)) => true,
+            _ => false,
+        });
+        let clause = candidates.next()?;
+        let Ty::Struct(id) = clause.self_ty? else { return None };
+        if candidates.next().is_some() { return None; }
+        let pattern = &prog.structs[id as usize].args;
+        if pattern.len() != sol.len() { return None; }
+        let mut bindings = vec![None; clause.n];
+        for (&ty, &value) in pattern.iter().zip(sol) {
+            if let Some(value) = value && !prog.match_ty_exact(ty, value, &mut bindings) { return None; }
+        }
+        let bindings = bindings.into_iter().collect::<Option<Vec<_>>>()?;
+        let args: Vec<_> = pattern.iter().map(|&t| prog.subst(t, &bindings)).collect();
+        if args.iter().zip(sol).any(|(&t, known)| prog.has_param(t) || known.is_some_and(|k| k != t)) { return None; }
+        let resolved = Ty::Struct(prog.instantiate(base, args.clone()).ok()?);
+        (prog.tdb.holds(prog, resolved, tr) == crate::traits::Ans::Yes).then_some(args)
+    }
+
     /// Whether a, the argument of a struct's or enum's parameter bounded by tr (adt_trait_bounds'), surely does not meet
     /// it: of a type parameter's placeholder by its bounds, of a type without parameters or placeholders by the trait
     /// solver, or for std's marker traits by what the type is made of
@@ -489,7 +515,7 @@ impl Cx<'_> {
     /// are builtins); X known (no parameter left). None otherwise
     #[cold]
     #[inline(never)]
-    pub(crate) fn assoc_path_func(&self, q: Option<&crate::parse::Ty>, p: &crate::parse::Path) -> Option<Expr> {
+    pub(crate) fn assoc_path_owner(&self, q: Option<&crate::parse::Ty>, p: &crate::parse::Path) -> Option<Ty> {
         let (m, pre) = p.segs.split_last()?;
         let ty = match q {
             None if pre.len() == 2 && pre.iter().all(|s| s.args.is_empty()) && self.env.params.iter().any(|(n, _)| *n == pre[0].name) => {
@@ -499,8 +525,15 @@ impl Cx<'_> {
             Some(q) if pre.len() == 1 && matches!((pre[0].name.as_str(), m.name.as_str()), ("From", "from") | ("TryFrom", "try_from")) => q.clone(),
             _ => return None,
         };
-        let t = self.bound_projection(q.is_some(), pre)
-            .or_else(|| self.parse_ty(&ty).ok().filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)))?;
+        self.bound_projection(q.is_some(), pre)
+            .or_else(|| self.parse_ty(&ty).ok().filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn assoc_path_func(&self, q: Option<&crate::parse::Ty>, p: &crate::parse::Path) -> Option<Expr> {
+        let m = p.segs.last()?;
+        let t = self.assoc_path_owner(q, p)?;
         // (`<u16>::from` parses as `u16::from`)
         let Ok(Expr::Path(qt, mut qp)) = crate::parse::parse_expr(&format!("<{}>::{}", self.prog.tn(t), m.name)) else { return None };
         // (the method's own arguments: `<T as Foo>::U::gm::<f64>()`)
@@ -8434,6 +8467,26 @@ impl Cx<'_> {
         }
     }
 
+    /// `Fn(&mut View<'a, T>)` only accepts one inner lifetime. The elided
+    /// `Fn(&mut View<T>)` requires every lifetime and &mut is invariant.
+    pub(crate) fn fixed_callback_input(&self, bound: &str, wanted: &[Ty], lts: &[String]) -> bool {
+        use crate::parse::{GArg, Ty as PTy};
+        if !bound.contains('\'') { return false; }
+        let Ok(f) = crate::parse::parse_file(&format!("type __B = dyn {bound};")) else { return false };
+        let Some(crate::parse::ItemKind::Type(_, _, _, Some(PTy::Dyn(bs)))) = f.items.first().map(|i| &i.kind) else { return false };
+        let Some(crate::parse::Bound::Trait(_, path)) = bs.first() else { return false };
+        let Some(seg) = path.segs.last().filter(|s| matches!(s.name.as_str(), "Fn" | "FnOnce" | "FnMut")) else { return false };
+        let Some((params, _)) = &seg.fn_args else { return false };
+        params.iter().zip(wanted).any(|(written, expected)| {
+            let (PTy::Ref(_, true, inner), Ty::Ref(true, Ty::Struct(id))) = (written, expected) else { return false };
+            let PTy::Path(None, path) = &**inner else { return false };
+            let base = self.prog.base_of(*id);
+            path.segs.last().is_some_and(|s| s.name == self.prog.structs[base as usize].name
+                && self.prog.adt_regions.get(&base).is_some_and(|r| !r.lts.is_empty())
+                && s.args.iter().any(|a| matches!(a, GArg::Lifetime(l) if l == "'static" || lts.contains(l))))
+        })
+    }
+
     /// If the callee's parameter type pt is `F` / `&F` / `&mut F` with a bound `Fn(A) -> B` on F: (A, B) and
     /// the bound's text (with the callee signature's type parameters as Param)
     /// `w(take)`: the generic fn of the program's that a names, passed where the bound `text` of a callee of the
@@ -12385,6 +12438,11 @@ impl Cx<'_> {
         self.rg.call_fn_lts = outer_fn;
         if r.is_ok() {
             self.bk_arg_flows(id, &args);
+            if self.rg_on() && let Expr::Path(None, path) = &**func
+                && let [owner, _] = path.segs.as_slice()
+            {
+                self.rg_bound_projection_inputs(chosen, &owner.name, &args);
+            }
         }
         self.rg_took_call(c);
         self.seg_self = None;

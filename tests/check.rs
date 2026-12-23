@@ -17169,3 +17169,22 @@ fn main() {}";
     let ds = check(&src.replace("&'static u32", "*const u32"));
     assert!(ds.is_empty(), "{ds:?}");
 }
+
+#[test]
+fn self_bound_infers_a_projected_constructor_argument() {
+    let src = r#"
+trait Source { type Item; }
+struct Input;
+impl Source for Input { type Item = u16; }
+struct Wrap<I, V>(I, std::marker::PhantomData<fn() -> <Self as Source>::Item>) where Self: Source;
+impl<I: Source> Source for Wrap<I, I::Item> { type Item = (); }
+fn main() {
+    let _w = Wrap::<Input, _>(Input, std::marker::PhantomData);
+}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&src.replace("impl<I: Source> Source for Wrap<I, I::Item>", "impl<I, V> Source for Wrap<I, V>"));
+    assert!(ds.iter().any(|d| d.msg.contains("type annotations needed")), "{ds:?}");
+}

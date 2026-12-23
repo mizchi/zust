@@ -274,6 +274,9 @@ pub struct RgSt {
     /// lifetimes its bounds name, and 'static
     pub members: Vec<u32>,
     pub member_choices: Vec<u32>,
+    /// `impl Future` lowered to __AsyncFut only retains the output type.
+    /// Collect the hidden lifetime from the returned value instead.
+    pub erased_future: bool,
     /// Where their errors are, if not at the latest flow into them: an `async fn`'s body (Rg::opaque_at)
     pub member_at: Option<Sp>,
     /// How deep rel is in fn pointer types (rel_fn)
@@ -808,6 +811,16 @@ fn params_in_fn(prog: &Program, t: Ty, inside: bool, out: &mut [bool], depth: u3
         }
         _ => {}
     }
+}
+
+pub(crate) fn has_dyn_reference_binding(args: &[GArg]) -> bool {
+    args.iter().any(|a| {
+        let GArg::Ty(PTy::Dyn(bounds)) = a else { return false };
+        bounds.iter().any(|b| {
+            let crate::parse::Bound::Trait(_, path) = b else { return false };
+            path.segs.last().is_some_and(|t| t.args.iter().any(|arg| matches!(arg, GArg::Bind(_, PTy::Ref(..)))))
+        })
+    })
 }
 
 /// A bound's trait, by its last name (`a::Foo<&'x u8>`: `Foo`)
@@ -5905,6 +5918,19 @@ impl Cx<'_> {
         self.rg_constrain_dyn_local(e, t, sp);
         // (an `async fn`'s body's result, its `impl Trait` hidden type: at the fn's body (Rg::opaque_at))
         let fsp = self.rg.opaque_at.unwrap_or(sp);
+        if self.rg.erased_future && rt.is_empty() && !tr.is_empty()
+            && let Ty::Struct(id) = et
+            && prog.structs[prog.base_of(id) as usize].name == "Pin"
+            && matches!(prog.structs[id as usize].args.first(), Some(Ty::Box(Ty::Dyn(_))))
+        {
+            if self.rg.members.is_empty() {
+                self.rg.member_choices = self.rg.univ.iter().filter(|u| u.1.starts_with('\'')).map(|u| u.0).collect();
+                self.rg.member_choices.push(STATIC);
+                self.rg.members = (0..tr.len()).map(|_| self.rg.var()).collect();
+            }
+            let members = self.rg.members.clone();
+            self.rg.flow(prog, et, et, &tr, &members, fsp);
+        }
         self.rg.flow(prog, et, t, &tr, &rt, fsp);
         for k in 0..self.rg.opaque_lt_r.len() {
             let a = self.rg.opaque_lt_r[k];
@@ -6003,6 +6029,73 @@ impl Cx<'_> {
             let actual = self.rg_dyn_inferred_slot(loc, slot);
             self.rg.edge(named, actual, sp);
             self.rg.edge(actual, named, sp);
+        }
+    }
+
+    /// For a dyn binding to a shared primitive reference, From<&'a str>
+    /// and Into<&'static str> can only both use identity conversion if
+    /// the trait lifetime outlives 'static.
+    fn dyn_conversion_regions(&mut self, sig: &crate::program::FnSig, args: &[GArg], lts: &[u32]) {
+        let Some(rs) = &sig.regions else { return };
+        for (arg, (_, bounds)) in args.iter().filter(|a| matches!(a, GArg::Ty(_))).zip(&sig.generics) {
+            let GArg::Ty(PTy::Dyn(bs)) = arg else { continue };
+            for b in bs {
+                let crate::parse::Bound::Trait(_, p) = b else { continue };
+                let Some(tr) = p.segs.last() else { continue };
+                for binding in &tr.args {
+                    let GArg::Bind(member, PTy::Ref(_, false, inner)) = binding else { continue };
+                    let Ok(pointee) = crate::ast_types::tysyn(inner, None) else { continue };
+                    if !matches!(pointee, crate::types::TySyn::Str | crate::types::TySyn::Prim(_)) { continue; }
+                    let Some(reqs) = self.prog.assoc_bounds_of(&tr.name, member) else { continue };
+                    let mut from = false;
+                    let mut into_static = false;
+                    for req in reqs {
+                        let Some((name, args)) = crate::ast_summary::bound_args(req) else { continue };
+                        if !matches!(args.as_slice(), [crate::types::TySyn::Ref(false, t)] if **t == pointee) { continue; }
+                        if self.prog.user_traits.contains(&name) { continue; }
+                        from |= name == "From" && req.contains('\'') && !req.contains("'static");
+                        into_static |= name == "Into" && req.contains("'static");
+                    }
+                    if !from || !into_static { continue; }
+                    for bound in bounds.iter().filter(|b| bound_trait(b) == tr.name) {
+                        let [name] = &bound_lts(bound)[..] else { continue };
+                        if let Some(i) = rs.lts.iter().position(|l| l == name) && let Some(&lt) = lts.get(i) {
+                            self.rg.edge(lt, STATIC, p.pos);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// In `T::take(&v)` with `take<'x>(_: &'x Self::Item<'x>)`, using
+    /// `T: Family<Item<'a> = [u8]>` to normalize the pointee fixes the
+    /// input borrow to 'a, even though the slice has no regions left.
+    pub(crate) fn rg_bound_projection_inputs(&mut self, id: u32, owner: &str, args: &[&Expr]) {
+        let sig = &self.prog.sigs[id as usize];
+        let (Some(tr), Some(rs)) = (&sig.trait_of, &sig.regions) else { return };
+        let Some(caller) = self.prog.sigs.get(self.rg.base as usize) else { return };
+        let Some((_, bounds)) = caller.generics.iter().find(|(n, _)| n == owner) else { return };
+        for ((ty, slots), arg) in sig.params.iter().zip(&rs.slots).zip(args) {
+            let (Ty::Ref(_, Ty::Assoc(proj)), [borrow, input]) = (ty, slots.as_slice()) else { continue };
+            if borrow != input || *borrow as usize >= rs.lts.len() || proj.base != Ty::Param(0) { continue; }
+            let (member, _) = crate::ast_types::split_trait_assoc(&proj.name);
+            let mut bindings = bounds.iter().filter_map(|bound| {
+                if !bound.contains('=') || bound.split('<').next()?.trim() != tr { return None; }
+                let tokens = crate::parse::tokenize(bound).ok()?;
+                let binding = tokens.windows(5).find(|w| w[0].text == member && w[1].text == "<"
+                    && w[2].text.starts_with('\'') && w[3].text == ">" && w[4].text == "=")?;
+                let lt = &binding[2].text;
+                if lt == "'static" { return Some(STATIC); }
+                let i = self.rg.lt_names.iter().position(|l| l == lt)?;
+                self.rg.lts.get(i).copied()
+            });
+            if let Some(region) = bindings.next() && bindings.next().is_none()
+                && let Some((Ty::Ref(..), tree)) = self.rt_expr(arg)
+                && let Some(&r) = tree.first()
+            {
+                self.rg.edge(r, region, super::borrowck::pos(arg));
+            }
         }
     }
 
@@ -6438,6 +6531,9 @@ impl Cx<'_> {
                 self.rg_reborrow_arg(a, &mut t);
             }
             atrees.push((t.map(|x| (Some(x.0), x.1)), super::borrowck::pos(a)));
+        }
+        if let Some(tf) = turbofish && sig0.trait_of.is_none() && sig0.impl_of.is_none() && !lts.is_empty() {
+            self.dyn_conversion_regions(sig0, tf, &lts);
         }
         self.dyn_result_inputs(sig0, args, has_recv as usize, &atrees, &lts);
         if defer_obligations {

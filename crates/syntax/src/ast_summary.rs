@@ -569,6 +569,15 @@ fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
             continue;
         }
         let n = &tp.segs[0].name;
+        if n == "Self" {
+            let traits: Vec<_> = bs.iter().filter_map(|b| {
+                let Bound::Trait(false, path) = b else { return None };
+                let [seg] = path.segs.as_slice() else { return None };
+                (seg.args.is_empty() && seg.fn_args.is_none()).then(|| seg.name.clone())
+            }).collect();
+            if !traits.is_empty() { v.push((n.clone(), traits)); }
+            continue;
+        }
         if !g.params.iter().any(|p| matches!(p, GParam::Ty(pn, ..) if pn == n)) {
             continue;
         }

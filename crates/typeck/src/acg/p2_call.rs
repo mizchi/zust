@@ -4910,6 +4910,14 @@ impl Cx<'_> {
             let rt = self.peek(recv);
             let recv_own = rt.is_some_and(|ty| self.inherent_into_on(ty));
             let target = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied());
+            // A constructor on an associated type may only become
+            // concrete in this instance. Its From result is the owner.
+            let rt = rt.or_else(|| {
+                let Expr::Call(f, _) = strip_paren(recv) else { return None };
+                let Expr::Path(q, path) = &**f else { return None };
+                if path.segs.last()?.name != "from" || !matches!(target, Some(Ty::Ref(..))) { return None; }
+                self.assoc_path_owner(q.as_deref(), path).filter(|&ty| Some(ty) == target)
+            });
             // (into its own type, std's `impl<T> From<T> for T`: the value itself. `true.into()` as the `bool` a
             // `T: Into<u64>` fn returns stays a bool, which the bound below must not make a u64)
             if let (Some(t), Some(r), false) = (target, rt, recv_own) {
@@ -14608,7 +14616,8 @@ impl Cx<'_> {
         // (or whose result's type has a struct or an enum that bounds a type parameter by 'static: what it requires of
         // the result's regions is the caller's to prove, rg_call)
         let ret_static = || self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from) && super::regionck::has_static_bound_adt(self.prog, sig0.ret, 0);
-        if !self.rg.on && self.rg.eligible && self.inline_depth == 0 && (sig0.regions.as_deref().is_some_and(|r| Self::callee_needs_static(r) || Self::callee_ties_place(r)) || sig0.params.iter().any(|&p| Self::static_object(self.prog, p)) || lt_bound() || ret_static()) {
+        if !self.rg.on && self.rg.eligible && self.inline_depth == 0 && (sig0.regions.as_deref().is_some_and(|r| Self::callee_needs_static(r) || Self::callee_ties_place(r)) || sig0.params.iter().any(|&p| Self::static_object(self.prog, p)) || lt_bound() || ret_static()
+            || turbofish.is_some_and(super::regionck::has_dyn_reference_binding)) {
             self.rg_late_on();
         }
         let skip = recv.is_some() as usize;
@@ -15538,6 +15547,16 @@ impl Cx<'_> {
             // u8) -> &'a u8`): the type parameter is one type, of one region, which the bound's is not)
             if let (Some(x), Expr::Path(None, ap)) = (&fbt, strip_paren(a)) {
                 if ap.segs.len() == 1 && (x.2.contains('&') || x.2.contains('\'')) {
+                    if self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from)
+                        && !x.2.contains('\'') && x.0.iter().any(|t| matches!(t, Ty::Ref(true, Ty::Struct(_))))
+                        && let Some(Ty::Struct(id)) = self.peek(a)
+                        && let Some(bounds) = &self.prog.structs[id as usize].placeholder
+                        && let Some(regions) = self.prog.sigs[self.root as usize].regions.as_ref()
+                        && bounds.iter().any(|bound| self.fixed_callback_input(bound, &x.0, &regions.lts))
+                    {
+                        let kind = x.2.split('(').next().unwrap_or("FnOnce").trim();
+                        return Err(self.at(super::borrowck::pos(a), format!("implementation of `{kind}` is not general enough (the callback requires a fixed lifetime for the mutable input, but the bound requires every lifetime) (E0277)")));
+                    }
                     if let Some(k) = self.generic_fn_hr(id, a, &sig0, x.2, &x.0) {
                         return Err(self.at(super::borrowck::pos(a), format!("implementation of `{k}` is not general enough (the fn's type parameter is one type for one lifetime; the bound's parameter is of every lifetime)")));
                     }
