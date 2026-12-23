@@ -6016,6 +6016,18 @@ impl Cx<'_> {
                     // (`let Some(a) = i.next() else { .. }` of `i: I` with `I: Iterator`: a is an `I::Item`, found before
                     // the pattern binds, which may shadow i)
                     let next_item = if ann_ty.is_none() && (self.prog.gen_tracked() || !self.gen_params.is_empty()) { self.next_item(pat, init) } else { None };
+                    // Resolve the initializer before any binding can shadow its path.
+                    let mut fn_items = vec![];
+                    if ann_ty.is_none() && self.user_code && !assignment
+                        && let (Pat::Tuple(ps), Expr::Tuple(es)) = (pat, strip_paren(init))
+                        && ps.len() == es.len()
+                    {
+                        for (p, e) in ps.iter().zip(es) {
+                            if let Pat::Ident(_, _, name, None) = p && let Some(f) = self.fn_item_value(e) {
+                                fn_items.push((name, f));
+                            }
+                        }
+                    }
                     let r = self.pat_bind(pat, place, BindMode::Move);
                     self.bk.tuple_first_receiver = None;
                     self.in_destructuring_assignment = assignment;
@@ -6026,6 +6038,11 @@ impl Cx<'_> {
                         self.record_concrete_pattern(start);
                     }
                     self.bind_next_item(pat, next_item);
+                    for (name, f) in fn_items {
+                        if let Some((loc, Ty::Fn(_))) = self.lookup(name) {
+                            self.rg.fn_item_locals.push((loc, f, true));
+                        }
+                    }
                     let binding_owners = self.owned.len() - owned_before_pattern;
                     if self.owned_binds > ob || self.bk.pat_moves > pm {
                         self.deref_move_check(init)?;
@@ -6470,7 +6487,15 @@ impl Cx<'_> {
                         _ => 0,
                     };
                     let lit0 = std::mem::replace(&mut self.bk.lit_fields_for, lit);
-                    let r = self.expr(init, ann.or(hint));
+                    let r = self.expr(init, ann.or(hint)).map_err(|e| {
+                        // With a single arm and no expected type, the type
+                        // variable belongs to the binding of the whole match.
+                        if ann.is_none() && hint.is_none() && matches!(strip_paren(init), Expr::Match(_, arms) if arms.len() == 1)
+                            && e.contains("cannot infer type parameter")
+                        {
+                            self.at(*let_at, format!("type annotations needed for `{name}` (E0282)"))
+                        } else { e }
+                    });
                     self.bk.lit_fields_for = lit0;
                     self.ann_init = ai0;
                     self.hint_args = ha0;

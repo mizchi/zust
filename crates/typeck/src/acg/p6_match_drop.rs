@@ -382,6 +382,23 @@ impl Cx<'_> {
             {
                 self.result_of(t, "Infallible")
             }
+            // A unit variant has no fields to infer its type from. A
+            // pattern of the same enum may spell out all its arguments.
+            Expr::Path(None, path) if path.segs.iter().all(|s| s.args.is_empty())
+                && pats.iter().any(|p| matches!(p, Pat::Path(pa) | Pat::TupleStruct(pa, _) | Pat::Struct(pa, ..)
+                    if pa.segs.iter().any(|s| !s.args.is_empty())))
+                && let Some((sid, _)) = self.prog.variant_by_p(&crate::program::PPath::of(path), self.self_sid)
+                && !self.prog.structs[sid as usize].generics.is_empty() =>
+            {
+                pats.iter().find_map(|p| {
+                    let (Pat::Path(pa) | Pat::TupleStruct(pa, _) | Pat::Struct(pa, ..)) = p else { return None };
+                    let args = &pa.segs.iter().find(|s| !s.args.is_empty())?.args;
+                    let (other, _) = self.prog.variant_by_p(&crate::program::PPath::of(pa), self.self_sid)?;
+                    if self.prog.base_of(other) != self.prog.base_of(sid) { return None; }
+                    let ts = self.turbofish_targs(sid, args).ok()?.into_iter().collect::<Option<Vec<_>>>()?;
+                    self.prog.instantiate(self.prog.base_of(sid), ts).ok().map(Ty::Struct)
+                }).or(self.bare_none_ty(scrut, &pats)?)
+            }
             e @ (Expr::Call(..) | Expr::MethodCall(..) | Expr::Tuple(..)) => self.inferred_scrutinee_type(e),
             _ => self.bare_none_ty(scrut, &pats)?,
         };

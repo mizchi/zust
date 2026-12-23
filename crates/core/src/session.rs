@@ -37869,13 +37869,30 @@ fn gated_declarations(
         };
         enabled_features(&original[..end])
     });
+    let const_adts = std::cell::OnceCell::new();
+    let has_const_slots = |name: &str| {
+        let names = const_adts.get_or_init(|| {
+            let mut names = crate::fxhash::FxSet::default();
+            for sm in sums {
+                if sm.adt_bounds.iter().any(|(_, bs)| const_parameter_bound(bs)) {
+                    names.extend(sm.structs.iter().map(|s| s.0.as_str()));
+                    names.extend(sm.enums.iter().map(|s| s.0.as_str()));
+                }
+            }
+            names
+        });
+        names.contains(name)
+    };
     let mut const_items = Vec::new();
     for (i, item) in items.iter().enumerate() {
         if imported[i] {
             continue;
         }
         let text = &src[item.start..item.end];
-        if has_const_argument_parameters(i, item, sums, text) {
+        if has_const_argument_parameters(i, item, sums, text)
+            || matches!(item.kind, ItemKind::ImplHeader) && !sums[i].impl_generics.is_empty()
+                && sums[i].impl_self.as_deref().is_some_and(has_const_slots)
+        {
             const_items.push((i, false));
         }
         let (feature, message) = match item.kind {
@@ -38201,6 +38218,22 @@ fn check_const_arguments_and_patterns(
         let parsed = if in_trait { crate::parse::parse_trait_member(text) } else { crate::parse::parse_file(text) };
         let Ok(file) = parsed else { continue };
         let Some(parsed) = file.items.first() else { continue };
+        // A type parameter in an impl header cannot occupy an ADT's
+        // const slot, even if the name would also parse as a value path.
+        if !types.is_empty() && let Parsed::Impl(_, _, crate::parse::Ty::Path(None, path), _) = &parsed.kind
+            && let [ty] = path.segs.as_slice() && !ty.args.is_empty()
+            && let Some(def) = sums.iter().find(|s| s.structs.iter().any(|st| st.0 == ty.name) || s.enums.iter().any(|en| en.0 == ty.name))
+        {
+            let args = ty.args.iter().filter(|arg| !matches!(arg, crate::parse::GArg::Lifetime(_)));
+            for (arg, param) in args.zip(&def.adt_generics) {
+                if def.adt_bounds.iter().any(|(name, bounds)| name == param && const_parameter_bound(bounds))
+                    && let crate::parse::GArg::Ty(crate::parse::Ty::Path(None, arg)) = arg
+                    && let [id] = arg.segs.as_slice() && types.contains(&id.name.as_str())
+                {
+                    return Some(relocate(format!("{}:{}: type provided when a constant was expected (E0747)", arg.pos.line, arg.pos.col + 1), item, src));
+                }
+            }
+        }
         // Const parameters introduce values, not types. In field types
         // continue to accept an independently defined type of the same name.
         if !values.is_empty() && let Parsed::Struct(_, _, fields) | Parsed::Union(_, _, fields) = &parsed.kind {

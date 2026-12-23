@@ -1966,6 +1966,7 @@ run-pass	coercion/coerce-reborrow-mut-vec-arg.rs
 run-pass	coercion/coerce-reborrow-mut-vec-rcvr.rs
 compile-fail	coercion/coerce-to-bang-cast.rs
 run-pass	coercion/coerce-unify-return.rs
+run-pass	coercion/coerce-unify.rs
 run-pass	coercion/coerce-unsize-subtype.rs
 compile-fail	coercion/coercion-missing-tail-expected-type.rs
 compile-fail	coercion/coercion-slice.rs
@@ -2137,6 +2138,7 @@ compile-fail	confuse-field-and-method/issue-33784.rs
 compile-fail	confuse-field-and-method/private-field.rs
 compile-fail	const-generics/adt_const_params/const_param_ty_trait_no_gate.rs
 check-pass	const-generics/apit-with-const-param.rs
+check-pass	const-generics/arg-in-pat-1.rs
 check-pass	const-generics/arg-in-pat-2.rs
 compile-fail	const-generics/argument_order.rs
 check-pass	const-generics/array-impls/alloc-traits-impls-length-32.rs
@@ -2230,6 +2232,7 @@ run-pass	const-generics/generic_arg_infer/array-repeat-expr.rs
 run-pass	const-generics/generic_arg_infer/dont-use-defaults.rs
 compile-fail	const-generics/generic_arg_infer/in-signature.rs
 compile-fail	const-generics/generic_arg_infer/infer-arg-test.rs
+check-pass	const-generics/generic_arg_infer/infer_arg_and_const_arg.rs
 check-pass	const-generics/generic_arg_infer/paren_infer.rs
 check-pass	const-generics/generic_const_exprs/associated-const.rs
 compile-fail	const-generics/generic_const_exprs/bad-multiply.rs
@@ -2287,6 +2290,7 @@ compile-fail	const-generics/issues/issue-83466.rs
 compile-fail	const-generics/issues/issue-86820.rs
 compile-fail	const-generics/issues/issue-87493.rs
 build-pass	const-generics/issues/issue-97634.rs
+compile-fail	const-generics/kind_mismatch.rs
 compile-fail	const-generics/lifetime-in-const-param.rs
 compile-fail	const-generics/lookup-method.rs
 compile-fail	const-generics/mgca/double-wrapped-path-not-accidentally-stabilized.rs
@@ -4172,6 +4176,7 @@ compile-fail	functions-closures/fn-help-with-err-generic-is-not-function.rs
 compile-fail	functions-closures/fn-help-with-err.rs
 run-pass	functions-closures/fn-item-type-cast.rs
 run-pass	functions-closures/fn-item-type-coerce.rs
+run-pass	functions-closures/fn-item-type-zero-sized.rs
 run-pass	functions-closures/fn-lval.rs
 run-pass	functions-closures/fn-type-infer.rs
 run-pass	functions-closures/implied-bounds-closure-arg-outlives.rs
@@ -5099,6 +5104,7 @@ compile-fail	inference/cannot-infer-async.rs
 compile-fail	inference/cannot-infer-closure-circular.rs
 compile-fail	inference/cannot-infer-closure.rs
 compile-fail	inference/cannot-infer-iterator-sum-return-type.rs
+compile-fail	inference/cannot-infer-partial-try-return.rs
 compile-fail	inference/char-as-str-multi.rs
 compile-fail	inference/char-as-str-single.rs
 check-pass	inference/closure-arg-lifetime-by-ref.rs
@@ -5148,6 +5154,7 @@ compile-fail	inference/need_type_info/expr-struct-type-relative-enum.rs
 compile-fail	inference/need_type_info/expr-struct-type-relative-gat.rs
 compile-fail	inference/need_type_info/expr-struct-type-relative.rs
 compile-fail	inference/need_type_info/for-loop-nested-array-inference.rs
+compile-fail	inference/need_type_info/for-loop-ref-pattern-inference.rs
 compile-fail	inference/need_type_info/infer-var-for-self-param.rs
 compile-fail	inference/need_type_info/issue-103053.rs
 compile-fail	inference/need_type_info/issue-107745-avoid-expr-from-macro-expansion.rs
@@ -5168,6 +5175,7 @@ run-pass	inference/projection-cache-registers-obligations.rs
 compile-fail	inference/question-mark-type-infer.rs
 compile-fail	inference/question-mark-type-inference-in-chain.rs
 run-pass	inference/range-type-infer.rs
+compile-fail	inference/return-block-type-inference-15965.rs
 run-pass	inference/simple-infer.rs
 compile-fail	inference/stmts-as-exp-105431.rs
 compile-fail	inference/str-as-char-butchered.rs
@@ -6459,6 +6467,7 @@ compile-fail	match/match-tag-nullary.rs
 compile-fail	match/match-tag-unary.rs
 run-pass	match/match-tuple-slice.rs
 compile-fail	match/match-type-err-first-arm.rs
+compile-fail	match/match-unresolved-one-arm.rs
 run-pass	match/match-usize-min-max-pattern.rs
 compile-fail	match/match-vec-mismatch-2.rs
 compile-fail	match/match_non_exhaustive.rs
@@ -11031,8 +11040,10 @@ compile-fail	type/type-check/issue-41314.rs
 compile-fail	type/type-check/issue-67273-assignment-match-prior-arm-bool-expected-unit.rs
 compile-fail	type/type-check/issue-88577-check-fn-with-more-than-65535-arguments.rs
 compile-fail	type/type-check/missing_trait_impl.rs
+compile-fail	type/type-check/point-at-inference-2.rs
 compile-fail	type/type-check/point-at-inference-3.rs
 compile-fail	type/type-check/point-at-inference-issue-116155.rs
+compile-fail	type/type-check/point-at-inference.rs
 compile-fail	type/type-check/unknown_type_for_closure.rs
 compile-fail	type/type-dependent-def-issue-49241.rs
 compile-fail	type/type-error-break-tail.rs

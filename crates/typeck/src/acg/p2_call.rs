@@ -16286,6 +16286,15 @@ impl Cx<'_> {
         if matches!(self.prog.names[id as usize].as_str(), "__core_size_of_val" | "__core_align_of_val") && vals.len() == 1 {
             // (a reference only: `size_of_val(p)` of a raw pointer is E0308)
             if let Ty::Ref(_, t) = vals[0].1 {
+                // Uncoerced fn items have no storage. Their code address
+                // only affects layout after coercion to a fn pointer.
+                if matches!(t, Ty::Fn(_)) && turbofish.is_none()
+                    && let [arg] = args && let Expr::Ref(_, e) = strip_paren(arg)
+                    && self.fn_item_value(e).is_some()
+                {
+                    let align = self.prog.names[id as usize] == "__core_align_of_val";
+                    return Ok((Some(self.b.ins().iconst(types::I64, align as i64)), Ty::Usize));
+                }
                 if t.is_unsized() && tf_ok(*t, self) {
                     let meta = self.load_fat_metadata(vals[0].0, 0);
                     let (size, align) = self.unsized_size_align(meta, *t);
