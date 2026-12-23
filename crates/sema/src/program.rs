@@ -26827,6 +26827,19 @@ fn bound_args(b: &str) -> Option<(&str, Vec<&str>)> {
 /// bindings (`sub`; `side` is the impl whose bound it is, `c_side` c's). Only when no downstream crate could write
 /// such an impl: none of the arguments, nor c, is a parameter, or a reference to or a Box or Pin of one (a downstream
 /// crate's type there would be its own, `impl Foo<Mine> for Q<X>`); otherwise the bound may hold
+/// Whether a downstream crate's type may stand at t, a type of the overlap of two impls with their parameters vars: a
+/// parameter, or a reference to, a Box or a Pin of one (where the downstream crate's impls are its own), or a type
+/// not read here
+fn downstream_local(t: &TySyn, vars: &[String]) -> bool {
+    match t {
+        TySyn::Named(n) => vars.iter().any(|v| v.strip_prefix('?').unwrap_or(v) == n),
+        TySyn::Ref(_, i) => downstream_local(i, vars),
+        TySyn::App(n, a) if a.len() == 1 && matches!(n.path_tail().unwrap_or(n), "Box" | "Pin") => downstream_local(&a[0], vars),
+        TySyn::Infer | TySyn::Assoc(..) | TySyn::Dyn(_) => true,
+        _ => false,
+    }
+}
+
 fn args_bound_unmet(b: &str, c: &TySyn, side: bool, c_side: bool, sub: &[((bool, String), (bool, TySyn))], g: [&[String]; 2], sums: &[Summary], user: usize) -> bool {
     let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
     // (or a trait with no arguments, `T: Listable`, for a type the other checks do not read: valuable's
@@ -26858,15 +26871,6 @@ fn args_bound_unmet(b: &str, c: &TySyn, side: bool, c_side: bool, sub: &[((bool,
     }
     // (every parameter name of the two impls is a variable here: a name of both is one of either)
     let vars: Vec<String> = g[0].iter().chain(g[1].iter()).map(|x| x.strip_prefix('?').unwrap_or(x).to_string()).collect();
-    fn downstream_local(t: &TySyn, vars: &[String]) -> bool {
-        match t {
-            TySyn::Named(n) => vars.iter().any(|v| v == n),
-            TySyn::Ref(_, i) => downstream_local(i, vars),
-            TySyn::App(n, a) if a.len() == 1 && matches!(n.path_tail().unwrap_or(n), "Box" | "Pin") => downstream_local(&a[0], vars),
-            TySyn::Infer | TySyn::Assoc(..) | TySyn::Dyn(_) => true,
-            _ => false,
-        }
-    }
     let c = subst(c, c_side, sub, g, 0);
     let mut want = vec![c];
     for a in positional {
@@ -26949,6 +26953,12 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32, var
     if matches!(c, TySyn::Named(n) if sums.iter().flat_map(|s| s.aliases.iter()).any(|a| a.0 == *n)) {
         return false;
     }
+    // (a type with the impls' parameters in it, from an impl's own bound one level down: any type where a downstream
+    // crate's may stand, `T: V` with T any type (`impl<T: V> V for [T]` beside `Rc<[T]>`); otherwise its parameters
+    // are variables for the impls, `Qux<T>: Bar` of no impl)
+    if !is_closure_bound(b) && downstream_local(c, vars) {
+        return false;
+    }
     // (a closure bound, `F: FnMut(&mut I) -> Result<O, E>`: closures, fns, and references to and boxes of them meet
     // it. Not a number, a tuple, a struct or enum of the program's, nor a `Box<dyn Tr>` of a trait of the program's
     // with no supertrait: winnow's `impl Parser for Box<dyn Parser + '_>` beside `impl<F: FnMut(..)> Parser for F`)
@@ -26964,7 +26974,7 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32, var
     let applies = |s: &Summary, st: &TySyn| {
         let gs = impl_unification_generics(s);
         let mut sub = vec![];
-        syn_unify(st, &gs, c, &[], &mut sub)
+        syn_unify(st, &gs, c, vars, &mut sub)
             && (d >= 3
                 || !sub.iter().any(|((side, n), (_, t))| {
                     !*side && s.impl_generics.iter().find(|g| g.0 == *n).is_some_and(|g| g.1.iter().any(|b2| bound_unmet_at(b2, t, sums, user, d + 1, vars)))

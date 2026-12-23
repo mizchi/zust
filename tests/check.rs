@@ -15401,6 +15401,10 @@ fn overlap_with_bounds_of_generic_traits_as_rustc_does() {
         "pub struct L;\npub struct W<T>(T);\npub trait Show {}\nimpl<T: Into<String>> Show for W<T> {}\nimpl<T: std::ops::Add<Output = T>> Show for Option<T> {}\nimpl Show for W<L> {}\nimpl Show for Option<L> {}\nfn main() {}\n",
         // (ptr_meta's Pointee for every sized T and for std's unsized types)
         "pub unsafe trait Pointee {}\nunsafe impl<T> Pointee for T {}\nunsafe impl<T> Pointee for [T] {}\nunsafe impl Pointee for str {}\nunsafe impl Pointee for std::ffi::CStr {}\nunsafe impl Pointee for std::ffi::OsStr {}\nfn main() {}\n",
+        // (an impl's own bound for a type with the other impl's parameter in it, where no downstream crate's type can
+        // stand: `Vec<T>: Z` beside `impl<T: Z> V for Q<T>`, no impl for a tuple)
+        "trait V {}\ntrait Tr {}\ntrait Z {}\nstruct W<X>(X);\nstruct Q<T>(T);\nimpl<X: V> Tr for W<X> {}\nimpl<T> Tr for W<Q<Vec<T>>> {}\nimpl<T: Z> V for Q<T> {}\nfn main() {}\n",
+        "trait V {}\ntrait Tr {}\nstruct W<X>(X);\nimpl<X: V> Tr for W<X> {}\nimpl<T> Tr for W<(T, u8)> {}\nimpl V for (u8, u16) {}\nfn main() {}\n",
     ] {
         let diagnostics = check(source);
         assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
@@ -15417,6 +15421,11 @@ fn overlap_with_bounds_of_generic_traits_as_rustc_does() {
         "#[derive(Debug)]\npub struct L;\npub struct W<T>(T);\npub trait Show {}\nimpl<T: std::fmt::Debug> Show for W<T> {}\nimpl Show for W<L> {}\nfn main() {}\n",
         "pub struct L;\npub struct W<T>(T);\npub trait Show {}\nimpl<T: Into<String>> Show for W<T> {}\nimpl Show for W<L> {}\nimpl From<L> for String { fn from(_: L) -> String { String::new() } }\nfn main() {}\n",
         "pub struct W<T>(T);\npub trait Show {}\nimpl<T: std::fmt::Display> Show for W<T> {}\nimpl Show for W<Vec<u8>> {}\nfn main() {}\n",
+        // (an impl that may be one for the type, its parameter being any type: `impl<T: V> V for [T]` beside valuable's pair,
+        // `impl V for Vec<u8>` for `Vec<T>`, `impl<T: Z> V for Q<T>` with T a downstream crate's type)
+        "use std::rc::Rc;\ntrait V {}\nimpl<T: ?Sized + V> V for Rc<T> {}\nimpl<T: V> V for Rc<[T]> {}\nimpl<T: V> V for [T] {}\nfn main() {}\n",
+        "trait V {}\ntrait Tr {}\nstruct W<X>(X);\nimpl<X: V> Tr for W<X> {}\nimpl<T> Tr for W<Vec<T>> {}\nimpl V for Vec<u8> {}\nfn main() {}\n",
+        "trait V {}\ntrait Tr {}\ntrait Z {}\nstruct W<X>(X);\nstruct Q<T>(T);\nimpl<X: V> Tr for W<X> {}\nimpl<T> Tr for W<Q<T>> {}\nimpl<T: Z> V for Q<T> {}\nfn main() {}\n",
     ] {
         let diagnostics = check(source);
         assert!(diagnostics.iter().any(|d| d.msg.contains("conflicting implementations")), "{source}: {diagnostics:?}");
