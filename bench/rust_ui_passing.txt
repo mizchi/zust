@@ -1710,6 +1710,7 @@ compile-fail	closure_context/issue-42065.rs
 compile-fail	closures/2229_closure_analysis/array_subslice.rs
 compile-fail	closures/2229_closure_analysis/bad-pattern.rs
 run-pass	closures/2229_closure_analysis/capture-enum-field.rs
+check-pass	closures/2229_closure_analysis/deref-mut-in-pattern.rs
 compile-fail	closures/2229_closure_analysis/diagnostics/arrays.rs
 compile-fail	closures/2229_closure_analysis/diagnostics/borrowck/borrowck-1.rs
 compile-fail	closures/2229_closure_analysis/diagnostics/borrowck/borrowck-2.rs
@@ -1745,6 +1746,8 @@ compile-fail	closures/2229_closure_analysis/match/issue-88331.rs
 run-pass	closures/2229_closure_analysis/match/match-edge-cases_1.rs
 compile-fail	closures/2229_closure_analysis/match/match-edge-cases_2.rs
 compile-fail	closures/2229_closure_analysis/match/non-exhaustive-match.rs
+run-pass	closures/2229_closure_analysis/match/partial-move-drop-order.rs
+compile-fail	closures/2229_closure_analysis/match/partial-move.rs
 compile-fail	closures/2229_closure_analysis/match/pattern-matching-should-fail.rs
 compile-fail	closures/2229_closure_analysis/migrations/auto_traits.rs
 check-pass	closures/2229_closure_analysis/migrations/closure-body-macro-fragment.rs
@@ -1773,6 +1776,7 @@ run-pass	closures/2229_closure_analysis/run_pass/disjoint-capture-in-same-closur
 run-pass	closures/2229_closure_analysis/run_pass/edition.rs
 run-pass	closures/2229_closure_analysis/run_pass/filter-on-struct-member.rs
 run-pass	closures/2229_closure_analysis/run_pass/fru_syntax.rs
+run-pass	closures/2229_closure_analysis/run_pass/if-let-capture.rs
 check-pass	closures/2229_closure_analysis/run_pass/issue-87378.rs
 run-pass	closures/2229_closure_analysis/run_pass/issue-88372.rs
 check-pass	closures/2229_closure_analysis/run_pass/issue-88431.rs
@@ -1919,6 +1923,7 @@ run-pass	closures/old-closure-iter-2.rs
 run-pass	closures/once-move-out-on-heap.rs
 check-pass	closures/or-patterns-issue-137467.rs
 run-pass	closures/pass-lifetime-fn-to-generic-fnonce.rs
+compile-fail	closures/print/closure-print-generic-1.rs
 compile-fail	closures/print/closure-print-generic-2.rs
 run-pass	closures/region-obligations-closure-and-projection.rs
 compile-fail	closures/return-in-closure-with-fn-bound.rs
