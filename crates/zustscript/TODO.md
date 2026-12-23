@@ -149,6 +149,7 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
     - **済**: `.d.ts` と同じ型を、名前の位置の対応表とエラーと一緒に返す。`.d.ts` を作る時に名前へ印を付け、最後に外して対応表にする(js.rs の `dts_mapped`)
     - 名前の対応は Alias にする。Verbatim にすると、TS 側の名前の変更が `.zsc` の宣言だけを書き換える
     - 次の候補: npm への公開、import 先だけが変わった時の更新、宣言の前のコメントを TS の hover に出す
+  - Node の読み込みフック: `node --import zustscript/register app.ts`(node/)。続き: TS の関数の `import`、ディレクトリ単位のビルド、Vite などのプラグイン
   - テストの書き方(`#[test]` 相当か、TS のテストから呼ぶか)
 - プレイグラウンド: 複数ファイルと、`import type` で読む TS ファイルのタブ
 

@@ -87,6 +87,7 @@ fn compile() {
     let mut no_simd = false;
     let mut inline_runtime = false;
     let mut check_externs = false;
+    let mut no_native_exports = false;
     let mut entries: Vec<String> = vec![];
     let (mut native, mut opt) = (false, false);
     let mut it = args.iter();
@@ -102,6 +103,8 @@ fn compile() {
             "--jsx-runtime" => jsx_runtime = it.next().expect("--jsx-runtime needs a module").clone(),
             "--wasm-O" => wasm_opt = true,
             "--emit-rust" => emit_rust = true,
+            // (a loader takes what the module gives JavaScript, as an editor does)
+            "--no-native-exports" => no_native_exports = true,
             "--all-js" => all_js = true,
             "--no-simd" => no_simd = true,
             "--inline-runtime" => inline_runtime = true,
@@ -112,10 +115,10 @@ fn compile() {
         }
     }
     let Some(input) = input else { usage() };
-    if emit_rust && (all_js || check_externs) {
-        die("--emit-rust cannot be combined with --all-js or --check-externs");
+    if emit_rust && (all_js || check_externs || no_native_exports) {
+        die("--emit-rust cannot be combined with --all-js, --check-externs or --no-native-exports");
     }
-    if native && (emit_rust || all_js || check_externs || wasm_opt || no_simd || inline_runtime) {
+    if native && (emit_rust || all_js || check_externs || wasm_opt || no_simd || inline_runtime || no_native_exports) {
         die("--target native goes with --entry, -o, -O and --zustc only");
     }
     if opt && !native {
@@ -200,7 +203,10 @@ fn compile() {
         return;
     }
     let mut errors = if entries.is_empty() { target::native_errors(linked.as_ref()) } else { vec![] };
-    errors.extend(target::select(&mut items, &info, &entries, false, None));
+    let left_out = target::select(&mut items, &info, &entries, false, None);
+    if !no_native_exports {
+        errors.extend(left_out);
+    }
     if !errors.is_empty() {
         report(&file, &src, &analysis::sorted(errors));
         std::process::exit(1);
@@ -428,7 +434,7 @@ fn report_warnings(file: &str, src: &str, ws: &[(ast::Pos, String)]) {
 }
 
 fn usage() -> ! {
-    die("usage: zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--entry NAME].. [--inline-runtime] [--check-externs]\n       zsc <input.zsc> --target native [--entry main] [-o app] [-O] [--zustc PATH]\n       zsc lsp [--zustc PATH]\n       zsc content-mapper")
+    die("usage: zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--entry NAME].. [--inline-runtime] [--check-externs] [--no-native-exports]\n       zsc <input.zsc> --target native [--entry main] [-o app] [-O] [--zustc PATH]\n       zsc lsp [--zustc PATH]\n       zsc content-mapper")
 }
 
 fn die(m: &str) -> ! {
