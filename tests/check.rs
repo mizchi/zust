@@ -16834,3 +16834,21 @@ fn slice_method_auto_borrow_checks_static_place() {
         assert!(ds.is_empty(), "{ds:?}");
     }
 }
+
+#[test]
+fn associated_constant_checks_the_owner_projection() {
+    let src = r#"
+trait Key { type Value; }
+impl<T> Key for T { type Value = T; }
+struct Entry<K: Key<Value=V>, V>(K);
+impl Entry<u8, u8> { const ID: usize = 0; }
+fn main() { let _ = Entry::<u8, u16>::ID; }
+"#;
+    for bad in [src.to_string(), src.replace("Entry::<u8, u16>", "<Entry<u8, u16>>")] {
+        let check = |src: &str| Session::new(Options::default()).check(src);
+        let ds = check(&bad);
+        assert!(ds.iter().any(|d| d.line == 6 && d.msg.contains("E0271")), "{ds:?}");
+        let ds = check(&bad.replace("u16", "u8"));
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}

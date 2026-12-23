@@ -3654,7 +3654,7 @@ impl Cx<'_> {
                 self.rt_branches(&vs)
             }
             // (a block's value (an `unsafe` one's too): its tail's, kept while the block's locals were in scope)
-            Expr::Block(None, _, b) => match b.stmts.last() {
+            Expr::Block(None, _, b) | Expr::Const(b) => match b.stmts.last() {
                 Some(Stmt::Expr(t, false)) => self.rt_expr(t),
                 _ => None,
             },

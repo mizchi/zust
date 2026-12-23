@@ -7200,7 +7200,9 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
         None => n.clone(),
     };
     // (an impl's whose type names the impl's lifetimes: its codes against them)
-    if let Some(r) = owner.and_then(|o| o.regions.as_deref()).filter(|r| !r.lts.is_empty() && crate::regions::names_lt(t)) {
+    // Self carries the impl's lifetime arguments even without a lifetime token in the declaration.
+    if let Some(r) = owner.and_then(|o| o.regions.as_deref()).filter(|r| !r.lts.is_empty()
+        && (crate::regions::names_lt(t) || crate::regions::mentions_ty(t, "Self"))) {
         let tps: Vec<&str> = owner.map(|o| o.generics.iter().map(|g| g.0.as_str()).collect()).unwrap_or_default();
         let mut s = crate::regions::Slots { lts: r.lts.clone(), tparams: tps, self_slots: &r.self_slots, self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
         let mut v = vec![];

@@ -25606,3 +25606,27 @@ fn main() {
     let ds = check(&src.replace("Empty<'static>", "Empty<'_>"));
     assert!(ds.is_empty(), "{ds:?}");
 }
+
+#[test]
+fn inline_const_keeps_the_lifetime_of_self() {
+    let src = r#"
+use std::marker::PhantomData;
+struct Token<'a>(&'a (), PhantomData<&'a mut &'a ()>);
+impl<'a> Token<'a> {
+    const EMPTY: Self = Token(&(), PhantomData);
+    fn new(x: &'a ()) -> Self { Token(x, PhantomData) }
+}
+fn same<T>(x: T, y: T) {}
+fn run<'a>() {
+    let local = ();
+    same(Token::new(&local), const { Token::<'a>::EMPTY });
+}
+fn main() {}
+"#;
+    for bad in [src.to_string(), src.replace("const { Token::<'a>::EMPTY }", "Token::<'a>::EMPTY")] {
+        let ds = check(&bad);
+        assert!(ds.iter().any(|(l, m)| *l == 11 && m.contains("does not live long enough")), "{ds:?}");
+        let ds = check(&bad.replace("Token::<'a>::EMPTY", "Token::EMPTY"));
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}

@@ -1385,6 +1385,18 @@ impl Cx<'_> {
     }
 
     fn const_value_in(&mut self, p: &Expr, ci: u32, hint: Option<Ty>) -> R<V> {
+        // An associated constant must have a well-formed owner even when
+        // the constant's type is independent of its type arguments.
+        if self.user_code && let Expr::Path(q, path) = p
+            && (q.is_some() || path.segs.iter().rev().nth(1).is_some_and(|s| !s.args.is_empty()))
+            && let Some(Ty::Struct(sid)) = match q {
+                Some(q) => self.parse_ty(q).ok(),
+                None => self.path_owner_ty(path),
+            }
+            && let Some((_, want, got)) = self.adt_output_mismatch(sid)
+        {
+            return Err(self.at(path.pos, format!("type mismatch resolving associated type: expected `{}`, found `{}` (E0271)", self.prog.tn(want), self.prog.tn(got))));
+        }
         if !self.prog.static_self_consts.is_empty() {
             self.rg_static_self_const(p, ci);
         }
