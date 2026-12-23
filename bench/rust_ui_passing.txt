@@ -8450,6 +8450,7 @@ compile-fail	privacy/privacy-ufcs.rs
 run-pass	privacy/privacy1-rpass.rs
 compile-fail	privacy/privacy5.rs
 run-pass	privacy/private-class-field.rs
+compile-fail	privacy/private-extern-fn-visibility.rs
 compile-fail	privacy/private-field-access-in-mutex-54062.rs
 compile-fail	privacy/private-field-access-violation-3763.rs
 compile-fail	privacy/private-field-struct-construction-76077.rs
@@ -8461,6 +8462,7 @@ compile-fail	privacy/private-item-simple.rs
 compile-fail	privacy/private-method-inherited.rs
 run-pass	privacy/private-method-rpass.rs
 compile-fail	privacy/private-method.rs
+compile-fail	privacy/private-struct-field-cross-crate.rs
 compile-fail	privacy/private-struct-field-ctor.rs
 compile-fail	privacy/private-struct-field-in-module.rs
 compile-fail	privacy/private-struct-field-pattern.rs
@@ -8480,6 +8482,7 @@ check-pass	privacy/restricted/private-in-public.rs
 compile-fail	privacy/restricted/relative-2018.rs
 compile-fail	privacy/restricted/struct-literal-field.rs
 compile-fail	privacy/sealed-traits/false-sealed-traits-note.rs
+compile-fail	privacy/sealed-traits/private-trait-non-local.rs
 compile-fail	privacy/sealed-traits/private-trait.rs
 compile-fail	privacy/sealed-traits/re-exported-trait.rs
 compile-fail	privacy/sealed-traits/sealed-trait-local.rs
