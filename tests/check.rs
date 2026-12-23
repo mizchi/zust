@@ -16108,3 +16108,35 @@ fn source_locations_for_declaration_and_statement_errors() {
     let diagnostics = Session::new(Options::default()).check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+#[test]
+fn dyn_obligations_distinguish_sized_bounds_and_object_lifetimes() {
+    let mut session = Session::new(Options::default());
+    let mut check = |source: &str, expected: Option<&str>| {
+        let ds = session.check(source);
+        match expected {
+            None => assert!(ds.is_empty(), "{source} {ds:?}"),
+            Some(code) => assert!(ds.iter().any(|d| d.msg.contains(code)), "{source} {ds:?}"),
+        }
+    };
+    let decl = "trait Foo<T> { type Assoc where Self: Foo<()>; }\nfn f(_: &dyn Foo<u8>) {}\nfn main() {}";
+    check(decl, Some("E0191"));
+    check(&decl.replace("Self: Foo<()>", "Self: Sized"), None);
+    check(&decl.replace("Foo<u8>", "Foo<u8, Assoc = u8>"), None);
+    let lifetimes = "trait L<'a>: 'a {}\ntrait R<'b>: 'b {}\ntrait Both<'a, 'b>: L<'a> + R<'b> {}\nstruct S<'a, 'b> { value: dyn Both<'a, 'b> }\nfn main() {}";
+    check(lifetimes, Some("E0227"));
+    check(&lifetimes.replace("Both<'a, 'b> }", "Both<'a, 'b> + 'a }"), None);
+    let overlap = "trait Pair<A, B> {} trait Tag {}\nimpl Tag for dyn Pair<(), ()> {}\nimpl<A, B> Tag for dyn Pair<A, B> {}\nfn main() {}";
+    check(overlap, Some("E0119"));
+    check(&overlap.replace("impl<A, B> Tag for dyn Pair<A, B>", "impl Tag for dyn Pair<u8, ()>"), None);
+}
+
+#[test]
+fn dyn_inference_combines_complementary_object_arguments() {
+    let source = "trait Pair<T, U> {} impl<T, U> Pair<T, U> for () {}\nfn main() { let x: &dyn Pair<u32, _> = &(); let y: &dyn Pair<_, bool> = x; }";
+    let mut session = Session::new(Options::default());
+    let ds = session.check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = session.check(&source.replace("Pair<_, bool>", "Pair<u8, bool>"));
+    assert!(ds.iter().any(|d| d.msg.contains("mismatched types")), "{ds:?}");
+}

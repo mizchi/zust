@@ -6426,7 +6426,27 @@ impl Cx<'_> {
                     let ann = match ann_ty {
                         // (`let v: Vec<Box<_>> = Vec::new();`: the holes are what inference found, when it did)
                         Some(t) => {
-                            let a = self.parse_let_ty(t, st)?;
+                            let mut a = self.parse_let_ty(t, st)?;
+                            if let Ty::Ref(_, Ty::Dyn(text)) = a && text.contains('_') {
+                                if let Some(Expr::Path(None, p)) = init.as_ref().map(strip_paren)
+                                    && let Some((_, source)) = ident_of(p).and_then(|n| self.lookup(n))
+                                {
+                                    a = fill_object_arguments(a, source);
+                                }
+                                // A subsequent annotation on the same binding can
+                                // constrain the arguments of the unsizing coercion.
+                                for stmt in &blk.stmts[i + 1..] {
+                                    let Stmt::Let(pat, annotation, value, ..) = stmt else { continue };
+                                    if let Some(Expr::Path(None, p)) = value.as_ref().map(strip_paren)
+                                        && ident_of(p) == Some(name.as_str())
+                                        && let Some(t) = annotation
+                                        && let Ok(target) = self.parse_let_ty(t, stmt)
+                                    {
+                                        a = fill_object_arguments(a, target);
+                                    }
+                                    if crate::ast_closure::pat_binds_name_pub(pat, &name) { break; }
+                                }
+                            }
                             if self.bk_on() && has_hole(self.prog, a) {
                                 holed = Some(a);
                             }
@@ -8503,6 +8523,22 @@ pub(crate) fn raw_ptr_coerces(t: Ty, want: Ty) -> bool {
     }
 }
 
+/// Fill positional inference variables in a reference to the same trait
+/// object. Leave explicit arguments for the ordinary coercion check.
+fn fill_object_arguments(target: Ty, source: Ty) -> Ty {
+    let (Ty::Ref(m, Ty::Dyn(a)), Ty::Ref(_, Ty::Dyn(b))) = (target, source) else { return target };
+    let (Some((left, mut args)), Some((right, values))) = (dyn_type_arguments(a), dyn_type_arguments(b)) else { return target };
+    if left != right || args.len() != values.len() { return target; }
+    for (arg, val) in args.iter_mut().zip(values) {
+        if val.contains('=') || val.starts_with('\'') { return target; }
+        if *arg == "_" { *arg = val; }
+        else if val != "_" && *arg != val { return target; }
+    }
+    if args.is_empty() { return target; }
+    let Some(text) = crate::parse::norm_tokens(&format!("{left}<{}>", args.join(", "))) else { return target };
+    Ty::Ref(m, intern(Ty::Dyn(crate::types::intern_str(&text))))
+}
+
 /// Fill each written underscore from the corresponding part of the initializer, preserving
 /// concrete types and mutability even when the initializer disagrees with them.
 fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
@@ -8840,7 +8876,7 @@ pub(crate) fn elided_dyn_lifetimes_fit(prog: &crate::program::Program, mut want:
 }
 
 /// The outer trait arguments. Groups and nested angle brackets keep their commas.
-fn dyn_type_arguments(text: &str) -> Option<(&str, Vec<&str>)> {
+pub fn dyn_type_arguments(text: &str) -> Option<(&str, Vec<&str>)> {
     let Some((name, rest)) = text.split_once('<') else { return Some((text.trim(), Vec::new())) };
     let inner = rest.trim().strip_suffix('>')?;
     let mut args = Vec::new();

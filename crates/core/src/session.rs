@@ -2452,7 +2452,7 @@ impl Session {
             }
             // (E0038: a `dyn` of a trait of the program's that is not dyn compatible. rustc's well-formedness check
             // reports it after the errors of resolution and the type check: as late_err below)
-            dyn_err = dyncompat::check(&src, &items[..user_src], &mut self.dyn_memo);
+            dyn_err = dyncompat::check(&src, &items[..user_src], &ext_items, &mut self.dyn_memo);
             if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, self.sel.prep.expanded_lint_source.as_deref(), &src, &items[..user_src], &ext_items, &self.ctx.map, &cfg, self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.edition(), &mut global_allocator, &externs)) {
                 return Err(e);
             }
@@ -3559,6 +3559,11 @@ impl Session {
         // then, which leaves the parameters' use unjudged)
         let mut deferred_unused: Option<String> = None;
         for (it, sm) in items[..user_src].iter().zip(&sums[..user_src]) {
+            if self.edition() < 2021 && self.ctx.deps.is_empty() && !sm.structs.is_empty()
+                && let Some(error) = dyncompat::bare_projection_error(&src, it)
+            {
+                return Err(error);
+            }
             if let Some(e) = &sm.adt_err {
                 if let Some(name) = e.strip_prefix("parameter `").and_then(|s| s.strip_suffix("` is never used"))
                     && sm.adt_generics.iter().any(|parameter| parameter == name)
@@ -4603,6 +4608,30 @@ impl Session {
         prog.has_dyn = has_dyn;
         if let Some(e) = has_dyn.then(|| first_dyn_unspecified_assoc(&src, src0, &items[..user]).or_else(|| dyncompat::async_fn_object(&src, src0, &items[..user]))).flatten() {
             return Err(e);
+        }
+        if has_dyn && let Some(error) = dyncompat::overlapping_object_impl(&prog, &src, &items[..user_src], &sums, &ext_items) {
+            return Err(error);
+        }
+        // A cast to an incompatible object has no vtable. Report the
+        // object error at the target before checking the source's bindings.
+        if has_dyn && let Some(error) = &late_err && error.ends_with("is not dyn compatible (E0038)") {
+            let diagnostic = Diagnostic::parse(error);
+            if let Some(line) = src.lines().nth(diagnostic.line.saturating_sub(1))
+                && line.get(..diagnostic.col.saturating_sub(1)).is_some_and(|prefix| {
+                    let prefix = prefix.trim_end().trim_end_matches('&').trim_end();
+                    prefix == "as" || prefix.ends_with(" as")
+                })
+            {
+                return Err(error.clone());
+            }
+        }
+        // A workspace can construct a trait object from a dependency
+        // even when its vtable is never built (a diverging initializer).
+        if has_dyn && !self.ctx.map.inputs.is_empty() && !self.ctx.deps.is_empty()
+            && items[..user_src].iter().zip(&ext_items).any(|(it, ext)| !ext && src[it.start..it.end].contains("dyn "))
+            && let Some(error) = dyncompat::check(&src, &items[..user_src], &ext_items, &mut self.dyn_memo)
+        {
+            return Err(error);
         }
         // (in a check (zustc check, the LSP): a build stays as fast as it was, and reports it when it makes the vtable)
         if let Some(e) = (self.checking && has_dyn).then(|| dyn_in_signature(&prog, &src, &items)).flatten() {
@@ -14642,10 +14671,31 @@ fn first_dyn_unspecified_assoc(src: &str, orig: &str, items: &[SrcItem]) -> Opti
             traits.insert(tr, None);
             continue;
         }
-        // (`where Self: Sized`, or a bound that implies it (`where Self: Other` with `trait Other: Sized`): one that
-        // bounds `Self` at all is left alone)
-        if rest.find("where").is_some_and(|w| rest[w..].contains("Self")) {
-            continue;
+        // An associated type is exempt only when its predicate
+        // excludes unsized implementors. An ordinary bound on Self can
+        // also hold for a trait object.
+        if let Some((_, predicates)) = rest.split_once("where") {
+            let toks = crate::lexer::tokenize(predicates.as_bytes());
+            let word = |i: usize| toks.get(i).map_or("", |&(_, a, b)| &predicates[a..b]);
+            let sized = |name: &str| {
+                let mut stack = vec![name];
+                let mut seen = Vec::new();
+                while let Some(n) = stack.pop() {
+                    if n == "Sized" || matches!(n, "Copy" | "Clone" | "Default") { return true; }
+                    if seen.contains(&n) { continue; }
+                    seen.push(n);
+                    if let Some(Some((_, supers, ..))) = traits.get(n) {
+                        stack.extend(supers.iter().map(|s| s.0));
+                    }
+                }
+                false
+            };
+            if (0..toks.len()).any(|k| word(k) == "Self" && word(k + 1) == ":" && word(k + 2) != ":"
+                && (k + 2..toks.len()).take_while(|&i| !matches!(word(i), "," | ";"))
+                    .any(|i| matches!(word(i - 1), ":" | "+") && sized(word(i))))
+            {
+                continue;
+            }
         }
         if let Some(Some(entry)) = traits.get_mut(tr) {
             entry.0.push(id(&it.idents[k + 1]));

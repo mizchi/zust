@@ -69,7 +69,14 @@ fn own_reason(g: &Generics, supers: &[Bound], members: &[crate::parse::Item], si
         let n = last(p);
         // (std's comparison traits name `Self` only by default: `PartialEq<Foo>` is dyn compatible, traits/issue-26339.rs)
         let rhs = matches!(n, "PartialEq" | "PartialOrd") && p.segs.last().is_some_and(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(_))));
-        if STD_INCOMPATIBLE.contains(&n) && !rhs || path_names_self(p) {
+        // Supertrait *arguments* must not depend on a projection of Self.
+        // Associated bindings and method signatures can use that projection.
+        let projected_self = p.segs.iter().any(|seg| seg.args.iter().any(|arg| match arg {
+            GArg::Ty(Ty::Path(Some(owner), _)) => matches!(&**owner, Ty::Path(None, path) if last(path) == "Self"),
+            GArg::Ty(Ty::Path(None, path)) => path.segs.first().is_some_and(|seg| seg.name == "Self"),
+            _ => false,
+        }));
+        if STD_INCOMPATIBLE.contains(&n) && !rhs || path_names_self(p) || projected_self {
             return (true, named);
         }
         named.push(n.to_string());
@@ -121,7 +128,7 @@ pub(crate) struct DynMemo {
 
 /// The first `dyn Trait` of a trait of the program's that is not dyn compatible: `line:1: msg`. `src` is the
 /// prepared text, `items` the program's own items. memo: what the last check found of the same traits' texts
-pub(super) fn check(src: &str, items: &[crate::lexer::SrcItem], memo: &mut DynMemo) -> Option<String> {
+pub(super) fn check(src: &str, items: &[crate::lexer::SrcItem], external: &[bool], memo: &mut DynMemo) -> Option<String> {
     use crate::lexer::ItemKind as K;
     // (a program with no trait of its own, or no `dyn` in its own items, has nothing to judge: the prepared text holds
     // the prelude too, which is not read)
@@ -231,11 +238,14 @@ pub(super) fn check(src: &str, items: &[crate::lexer::SrcItem], memo: &mut DynMe
             break;
         }
     }
-    if bad.is_empty() {
+    let lifetime_bounds = texts.iter().any(|(_, t)| t.contains('\'') && t.contains(':'));
+    if bad.is_empty() && !lifetime_bounds {
         return None;
     }
-    // (a `dyn` and the path after it, in the program's items)
-    for it in items {
+    // Read trait declarations across the workspace, but only diagnose
+    // uses in the crate currently being checked.
+    for (it, ext) in items.iter().zip(external) {
+        if *ext { continue; }
         let Some(text) = src.get(it.start..it.end) else { continue };
         if !text.contains("dyn") {
             continue;
@@ -274,6 +284,22 @@ pub(super) fn check(src: &str, items: &[crate::lexer::SrcItem], memo: &mut DynMe
                 }
             }
             let Some((n, npos)) = name else { continue };
+            // A bare field object has no containing reference from
+            // which to inherit a lifetime. Explicit bounds take precedence.
+            let j = j + 1;
+            if lifetime_bounds && k > 0 && tk(k - 1) == ":" && j < toks.len() && tk(j) == "<"
+                && matches!(it.kind, K::Normal)
+                && (0..k).any(|i| tk(i) == "struct")
+                && let Some(end) = (j+1..toks.len()).find(|&i| tk(i) == ">")
+                && (end + 1 == toks.len() || matches!(tk(end + 1), "," | "}"))
+            {
+                let args: Vec<_> = (j + 1..end).filter(|&i| toks[i].0 == 0 && b[toks[i].1 - 1] == b'\'')
+                    .map(|i| format!("'{}", tk(i))).collect();
+                if args.len() > 1 && ambiguous_object_lifetime(n, args, &texts) {
+                    let line = it.line + text[..toks[k].1].matches('\n').count();
+                    return Some(format!("{line}:1: ambiguous lifetime bound, explicit lifetime bound required (E0227)"));
+                }
+            }
             if let Some(c) = bad.get(n) {
                 // An unused free type alias does not require its RHS to be
                 // well formed. Keep checking associated types and uses.
@@ -289,7 +315,8 @@ pub(super) fn check(src: &str, items: &[crate::lexer::SrcItem], memo: &mut DynMe
                 // (at the `dyn`, as rustc; at the trait's name when a supertrait is the one that is not)
                 let at = it.start + if *c == n { toks[k].1 } else { npos };
                 let col = at - src[..at].rfind('\n').map_or(0, |p| p + 1) + 1;
-                return Some(format!("{line}:{col}: the trait `{c}` is not dyn compatible (E0038)"));
+                let name = crate::program::trait_short_name(c);
+                return Some(format!("{line}:{col}: the trait `{name}` is not dyn compatible (E0038)"));
             }
         }
     }
@@ -399,7 +426,8 @@ pub(super) fn async_fn_object(src: &str, orig: &str, items: &[crate::lexer::SrcI
                                 return Some(format!("{line}:{col}: the value of the associated type `CallOnceFuture` in `{shown}` must be specified (E0191)"));
                             }
                             let c = if body.is_some_and(|q| k > q) { n } else { "AsyncFnMut" };
-                            return Some(format!("{line}:{col}: the trait `{c}` is not dyn compatible (E0038)"));
+                            let name = crate::program::trait_short_name(c);
+                return Some(format!("{line}:{col}: the trait `{name}` is not dyn compatible (E0038)"));
                         }
                         j = shut + 1;
                         // (`-> T`: to the next `+`, or where the object's type ends)
@@ -539,4 +567,126 @@ fn shown_async_once(text: &str, t: &[(u8, usize, usize)], binder: Option<(usize,
     let args: Vec<String> = args.into_iter().map(|a| a.trim().replace("  ", " ")).collect();
     let binder = if names.is_empty() { String::new() } else { format!("for<{}> ", names.join(", ")) };
     format!("{binder}AsyncFnOnce({})", args.join(", "))
+}
+
+/// In editions accepting bare trait objects a bound on an associated
+/// type does not give that type a value for a qualified projection.
+pub(super) fn bare_projection_error(src: &str, it: &crate::lexer::SrcItem) -> Option<String> {
+    let text = &src[it.start..it.end];
+    if !text.contains("::") || !text.contains('<') || !text.contains("as ") { return None; }
+    let ts = crate::lexer::tokenize(text.as_bytes());
+    let word = |i: usize| ts.get(i).map_or("", |&(_, a, b)| &text[a..b]);
+    for i in 1..ts.len() {
+        let required: &[&str] = match word(i) {
+            "IntoIterator" => &["Item", "IntoIter"],
+            "Iterator" => &["Item"],
+            "Deref" => &["Target"],
+            "Future" => &["Output"],
+            _ => continue,
+        };
+        if word(i - 1) != "<" || word(i + 1) != "<" { continue; }
+        let mut depth = 1;
+        let mut bound = Vec::new();
+        let mut j = i + 2;
+        while j < ts.len() && depth > 0 {
+            match word(j) {
+                "<" => depth += 1,
+                ">" => depth -= 1,
+                "=" if depth == 1 => bound.push(word(j - 1)),
+                _ => {}
+            }
+            j += 1;
+        }
+        if word(j) != ":" || word(j + 1) != ":" || word(j + 3) != "as" { continue; }
+        if let Some(name) = required.iter().find(|name| !bound.contains(name)) {
+            let line = it.line + text[..ts[i].1].matches('\n').count();
+            let col = src[..it.start + ts[i].1].rsplit('\n').next()?.chars().count() + 1;
+            return Some(format!("{line}:{col}: the value of the associated type `{name}` in `{}` must be specified (E0191)", word(i)));
+        }
+    }
+    None
+}
+
+/// Determine the object lifetime defaults supplied by the trait and its
+/// supertraits. Carry the actual lifetime arguments through each edge.
+fn ambiguous_object_lifetime(
+    name: &str, args: Vec<String>, texts: &[(crate::key::Key, String)],
+) -> bool {
+    let mut pending = vec![(name.to_string(), args)];
+    let mut visited = Vec::new();
+    let mut bounds = Vec::new();
+    while let Some((name, args)) = pending.pop() {
+        if visited.len() > 256 { return false; }
+        if visited.iter().any(|(n, a)| n == &name && a == &args) { continue; }
+        visited.push((name.clone(), args.clone()));
+        for (_, text) in texts.iter().filter(|(_, text)| text.contains(&name)) {
+            let Some(item) = crate::parse::parse_file(text).ok().and_then(|f| f.items.into_iter().next()) else { continue };
+            let ItemKind::Trait(n, params, supers, _) = item.kind else { continue };
+            if n != name { continue; }
+            let map: Vec<_> = params.params.iter().filter_map(|p| match p {
+                GParam::Lifetime(l) => Some(l), _ => None,
+            }).zip(&args).collect();
+            let resolve = |l: &String| {
+                if l.trim_start_matches('\'') == "static" { Some(l.clone()) }
+                else { map.iter().find(|(key, _)| *key == l).map(|(_, arg)| (*arg).clone()) }
+            };
+            for bound in supers {
+                match bound {
+                    Bound::Lifetime(l) => {
+                        if let Some(value) = resolve(&l) {
+                            if value.trim_start_matches('\'') == "static" { return false; }
+                            if !bounds.contains(&value) { bounds.push(value); }
+                        }
+                    }
+                    Bound::Trait(_, p) => {
+                        if let Some(seg) = p.segs.last() {
+                            let values = seg.args.iter().filter_map(|a| match a {
+                                GArg::Lifetime(l) => resolve(l), _ => None,
+                            }).collect();
+                            pending.push((seg.name.clone(), values));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bounds.len() > 1
+}
+
+/// A completely generic object impl covers every sized instantiation
+/// of the principal trait. Do not compare erased lifetime arguments or
+/// conditional impls, which need the full solver.
+pub(super) fn overlapping_object_impl(
+    prog: &crate::program::Program, src: &str, items: &[crate::lexer::SrcItem],
+    sums: &[crate::types::Summary], ext: &[bool],
+) -> Option<String> {
+    let mut heads = HashMap::new();
+    for ((it, sm), &external) in items.iter().zip(sums).zip(ext) {
+        let Some(crate::types::TySyn::Dyn(object)) = &sm.impl_self_ty else { continue };
+        let Some(tr) = &sm.impl_trait else { continue };
+        if external || sm.impl_head.is_some() || sm.impl_trait_lts || !sm.impl_trait_args.is_empty()
+            || object.contains(['\'', '+', '=']) || src[it.start..it.end].contains("where")
+        {
+            continue;
+        }
+        let Some((principal, args)) = crate::acg::dyn_type_arguments(object) else { continue };
+        if args.is_empty() { continue; }
+        let generic = !sm.impl_generics.is_empty();
+        if generic {
+            if args.len() != sm.impl_generics.len() || !sm.impl_generics.iter().all(|(name, bounds)| {
+                bounds.is_empty() && args.contains(&name.as_str())
+            }) {
+                continue;
+            }
+        } else {
+            let types = prog.dyn_arg_types(object);
+            if types.len() != args.len() || types.iter().any(|t| t.is_unsized()) { continue; }
+        }
+        let key = (tr, principal, args.len());
+        if let Some(&prev) = heads.get(&key) && (generic || prev) {
+            return Some(format!("{}:1: conflicting implementations of trait `{tr}` for type `dyn {principal}` (E0119)", it.line));
+        }
+        heads.insert(key, generic);
+    }
+    None
 }
