@@ -173,6 +173,9 @@ pub struct Analysis {
     imported_variant_keys: FxMap<String, Key>,
     /// Each fn's references to fns: the groups of the names it refers to (Program::ref_groups), sorted
     pub refs: Vec<Vec<u32>>,
+    /// Associated functions whose visibility depends on imports, by name
+    /// group. Materialize a group's candidates only once per analysis.
+    scoped_associated: std::sync::OnceLock<Vec<std::sync::OnceLock<Vec<u32>>>>,
     /// Each group's part of a cache key (Session::group_key), once per analysis: of the keys that keep every fn and of
     /// those that leave out the fns before the prelude's (the program's own). A hit for a common group
     /// does not take the lock used by closed crates and checks with different inline locations.
@@ -973,6 +976,35 @@ impl Analysis {
         }
         self.prog.io_scope_key(Some((line_base, first, last)), &mut h);
         Some(h.finish())
+    }
+
+    // The Type::function visibility check looks up the owner in
+    // struct_index. Both the owner and the function name must occur in
+    // this item. refs stores name groups, not indices into sigs.
+    fn hash_associated_imports(&self, id: usize, h: &mut KeyHasher) {
+        let p = &self.prog;
+        let groups = self.scoped_associated.get_or_init(|| {
+            p.ref_groups.iter().map(|_| std::sync::OnceLock::new()).collect()
+        });
+        for &g in &self.refs[id] {
+            let candidates = groups[g as usize].get_or_init(|| {
+                p.ref_groups[g as usize].iter().copied().filter(|&target| {
+                    let sig = &p.sigs[target as usize];
+                    !sig.has_self && sig.impl_trait.as_ref().is_some_and(|tr| tr.contains("__"))
+                }).collect()
+            });
+            for &target in candidates {
+                let sig = &p.sigs[target as usize];
+                if let Some(Ty::Struct(owner)) = sig.self_ty
+                    && !self.srefs[id].iter().any(|&sid| p.base_of(sid) == p.base_of(owner))
+                {
+                    continue;
+                }
+                let _scope = p.scope_guard(id as u32);
+                let tr = sig.impl_trait.as_deref().unwrap().split('<').next().unwrap().trim_end();
+                h.add(&p.struct_trait_hidden(tr));
+            }
+        }
     }
 
     /// The fns fn id refers to (the fns of the names it refers to), ascending and once each
@@ -2868,8 +2900,12 @@ impl Session {
         if has_await && let Some(e) = recursive_async_method(&src, &items[..user_src], &ext_items[..user_src], &sums[..user_src]) {
             return Err(e);
         }
-        if (memchr::memmem::find(src0.as_bytes(), b"as f").is_some()
-            || memchr::memmem::find(src0.as_bytes(), b"bool").is_some())
+        // Skip whole-source searches when the summaries rule out every
+        // relevant declaration. Only a block binding can need the &bool
+        // diagnostic outside an impl.
+        let has_impl = items[..user_src].iter().any(|it| it.kind == ItemKind::ImplHeader);
+        if (sums[..user_src].iter().any(|sm| !sm.enums.is_empty()) && memchr::memmem::find(src0.as_bytes(), b"as f").is_some()
+            || (has_impl || memchr::memchr(b'&', src.as_bytes()).is_some()) && memchr::memmem::find(src0.as_bytes(), b"bool").is_some())
             && let Some(error) = early_scalar_mismatch(&src, &items[..user_src], &sums[..user_src], &ext_items)
         {
             return Err(error);
@@ -2895,7 +2931,8 @@ impl Session {
                         && !bounds.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC))))
             };
         // An item in an associated constant's initializer stays in place.
-        let nested_const = standalone && memchr::memmem::find(src0.as_bytes(), b"const ").is_some()
+        let nested_const = standalone && (has_impl || items[..user_src].iter().any(|it| it.kind == ItemKind::TraitHeader))
+            && memchr::memmem::find(src0.as_bytes(), b"const ").is_some()
             && items[..user_src].iter().any(|it| matches!(it.kind, lexer::ItemKind::ImplMember(_) | lexer::ItemKind::TraitMember(_))
                 && it.idents.iter().any(|&(a, b)| matches!(&src[a as usize..b as usize], "struct" | "enum" | "union" | "trait")));
         if self.ctx.map.inputs.is_empty() && (crate::prep::has_hoist_mark(&src) || shadow_record || nested_const) {
@@ -4657,8 +4694,8 @@ impl Session {
         {
             return Err(error);
         }
-        if !prog.tdb.user.is_empty() || memchr::memmem::find(src0.as_bytes(), b"Iterator").is_some()
-            || memchr::memmem::find(src0.as_bytes(), b"Deref").is_some()
+        if !prog.tdb.user.is_empty() || has_impl && (memchr::memmem::find(src0.as_bytes(), b"Iterator").is_some()
+            || memchr::memmem::find(src0.as_bytes(), b"Deref").is_some())
         {
             check_required_trait_members(Some(&prog), &src, &items[..user_src], &sums[..user_src], &ext_items)?;
         }
@@ -4812,7 +4849,13 @@ impl Session {
         if !imported_traits.is_empty() {
             imported_traits.sort_unstable();
             imported_traits.dedup();
-            if disambiguate_numeric_from {
+            // In a workspace the same dependency suffix is reused across
+            // edits. Use the scope skeleton when an item names a candidate
+            // method, so even computing a cache key does not have to tokenize
+            // all dependency sources again.
+            let reuse_scopes = dep_part_of().is_some() && prog.scalar_extension_traits().next().is_some()
+                && prog.may_call_scoped_scalar_method(&src[..items[..user_src].last().map_or(0, |it| it.end)]);
+            if disambiguate_numeric_from || reuse_scopes {
                 prog.trait_import_scopes = self.trait_scopes_by_skeleton(src0, Some(src0_all_toks()), dep_part_of(), &crates, &imported_traits);
             } else {
                 // A program may import competing extension methods without calling one
@@ -5481,6 +5524,9 @@ impl Session {
             i < deref_at.len() && deref_at[i] < end
         };
         let any_use = has_use && (self.checking || float_paths || legacy_try_into) && src.match_indices("use").any(|(i, _)| sb.get(i + 3).is_some_and(|c| c.is_ascii_whitespace()));
+        // If we already visit every item for use_names, the declaration
+        // ranges collected here are exactly the ones use_decls would find.
+        let mut all_decls = Vec::new();
         for it in items[..user].iter().filter(|it| any_use || !deref_at.is_empty() && deref_item(it.start, it.end)) {
             for &(a, b) in &it.idents {
                 let (a, b) = (a as usize, b as usize);
@@ -5488,6 +5534,7 @@ impl Session {
                     continue;
                 }
                 let end = use_end(sb, b, it.end.min(sb.len()));
+                if any_use { all_decls.push((b, end)); }
                 // (its identifier tokens: not the words of a comment in it)
                 let words = it.idents.iter().map(|&(x, y)| (x as usize, y as usize)).filter(|&(x, y)| x > b && y <= end).filter_map(|(x, y)| src.get(x..y));
                 if self.checking {
@@ -5519,8 +5566,7 @@ impl Session {
         // (the fmt traits the program's `use` declarations import, for `x.fmt(f)` of a type with both (#256): only when
         // the program calls a `fmt` method)
         let user_end = items[..user].last().map_or(0, |it| it.end.min(src.len()));
-        // (the program's `use` declarations, found once for the scans below)
-        let decls = std::cell::OnceCell::new();
+        let decls = if any_use { std::cell::OnceCell::from(all_decls) } else { std::cell::OnceCell::new() };
         let decls = || -> &[(usize, usize)] { decls.get_or_init(|| use_decls(&src, &items[..user])) };
         prog.fmt_write_scopes.clear();
         if has_bang && memchr::memmem::find_iter(src0.as_bytes(), b"write").any(|at| {
@@ -5545,18 +5591,20 @@ impl Session {
                 prog.fmt_write_scopes.push(((1, 0), (u32::MAX, u32::MAX), 0));
             }
         }
-        let has_user_text = |needle: &[u8]| memchr::memmem::find(&src.as_bytes()[..user_end], needle).is_some();
-        if has_user_text(b".fmt") {
+        // These bits come exclusively from use_decls. In a source without
+        // imports all four masks stay empty, even if a method name occurs.
+        let may_use = |needle: &[u8]| has_use && memchr::memmem::find(&sb[..user_end], needle).is_some();
+        if may_use(b".fmt") {
             prog.fmt_imports = fmt_imports(&src, decls());
             if prog.fmt_imports != 0 {
                 prog.fmt_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "fmt trait scopes", lexer::fmt_trait_scopes);
             }
         }
-        if has_user_text(b"_assign") {
+        if may_use(b"_assign") {
             prog.op_assign_imports = use_imports(&src, decls(), "ops", crate::program::op_assign_trait_bit);
         }
         // (and the other operator traits: `x.add(1)` may then be `Add::add` beside an inherent `add`)
-        if has_user_text(b"ops") {
+        if may_use(b"ops") {
             // (one pass for both: the operators' bits, and Index / IndexMut's above them)
             let bits = use_imports(&src, decls(), "ops", |n| crate::program::op_trait_bit(n) | crate::program::index_trait_bit(n) << 12);
             prog.op_imports = bits & 0x0fff;
@@ -5564,10 +5612,10 @@ impl Session {
         }
         // (and whether they bring std's Borrow into scope, for `x.borrow()` by std's impls: only when the program
         // calls a `borrow`)
-        if has_user_text(b"borrow") {
+        if may_use(b"borrow") {
             let imports = borrow_imports(&src, decls());
             prog.borrow_imported = imports & 1 != 0;
-            if imports & 2 != 0 && has_user_text(b"borrow_mut") {
+            if imports & 2 != 0 && may_use(b"borrow_mut") {
                 prog.borrow_mut_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "borrow_mut scopes", lexer::borrow_mut_scopes);
                 prog.trait_import_hoists.clone_from(&marks);
             }
@@ -5670,7 +5718,8 @@ impl Session {
         if let Some(e) = fnptr_lub_error(&sums, &src, &items, user) {
             return Err(e);
         }
-        if (memchr::memmem::find(src0.as_bytes(), b"const ").is_some()
+        if sums[..user_src].iter().any(|sm| matches!(sm.fns.as_slice(), [(_, sig)] if sig.has_body && !sig.generics.is_empty()))
+            && (memchr::memmem::find(src0.as_bytes(), b"const ").is_some()
             || memchr::memmem::find_iter(src0.as_bytes(), b"-> Self")
                 .any(|at| !src0[at + 7..].trim_start().starts_with("::"))
             || memchr::memmem::find(src0.as_bytes(), b"IntoIterator").is_some()
@@ -6862,7 +6911,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         #[cfg(feature = "build")]
         if !self.opts.opt && !self.checking && self.opts.module_writer.is_none() && self.ctx.lib.is_none()
@@ -23241,14 +23290,10 @@ impl Session {
         let hash_item_imports = |id: usize, h: &mut KeyHasher| {
             let item = a.prog.item_of[id].unwrap() as usize;
             if item >= pf { return; }
-            if !a.prog.own_src.is_empty() && a.items[item].line <= a.prog.own_last_line as usize {
-                for &target in &a.refs[id] {
-                    let sig = &a.prog.sigs[target as usize];
-                    if !sig.has_self && let Some(tr) = sig.impl_trait.as_deref().filter(|tr| tr.contains("__")) {
-                        let _guard = a.prog.scope_guard(id as u32);
-                        h.add(&a.prog.struct_trait_hidden(tr));
-                    }
-                }
+            if !a.prog.own_src.is_empty() && a.items[item].line <= a.prog.own_last_line as usize
+                && !a.srefs[id].is_empty() && !a.refs[id].is_empty()
+            {
+                a.hash_associated_imports(id, h);
             }
             if a.imported_variant_keys.is_empty() { return; }
             let idents = |item: usize| a.items[item].idents.iter()

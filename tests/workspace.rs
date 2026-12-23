@@ -3754,6 +3754,8 @@ impl Remote for usize { fn pick(&self) -> u32 { 1 } }
     for (imports, expr, ambiguous) in [
         ("", "1usize.pick()", false),
         ("use dep::Remote;", "1usize.pick()", true),
+        // The same imports and lexical scopes, with a different body.
+        ("use dep::Remote;", "23usize.pick()", true),
         ("use dep::Remote;", "Remote::pick(&1usize)", false),
         ("", "1usize.pick()", false),
     ] {
@@ -3782,6 +3784,11 @@ fn qualified_impl_does_not_import_an_associated_function() {
     let crates = zustc::session::read_workspace(&manifest).unwrap();
     let mut session = zustc::session::Session::new(zustc::session::Options::default());
     for (imports, call, visible) in [
+        // Two implementations in the same reference group. The import
+        // only changes resolution on A. Keep the line layout unchanged.
+        ("struct B; impl B { fn make() -> u32 { 2 } } use dep::Build;", "A::make()", true),
+        ("struct B; impl B { fn make() -> u32 { 2 } }", "A::make()", false),
+        ("struct B; impl B { fn make() -> u32 { 2 } }", "B::make()", true),
         ("", "A::make()", false),
         ("use dep::Build;", "A::make()", true),
         ("use dep::Build as _;", "A::make()", true),
