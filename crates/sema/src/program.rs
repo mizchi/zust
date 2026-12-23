@@ -2597,6 +2597,9 @@ pub struct Inst {
 /// The instance table. Fn IDs continue after the Program's fns.
 /// What codegen requests (in parallel) is pushed on pending, and the driver processes it to a fixpoint
 pub struct Insts {
+    /// Already resolved type arguments of cached calls, keyed by their exact
+    /// encoded TySyn. Type IDs and placeholder names are local to this Program.
+    pub decoded_args: FxMap<Vec<u8>, Ty>,
     pub n_fns: u32,
     pub list: Vec<Inst>,
     map: HashMap<(u32, Vec<Ty>), u32>,
@@ -2911,6 +2914,7 @@ thread_local! {
 impl Insts {
     pub fn new(prog: &Program) -> Insts {
         Insts {
+            decoded_args: FxMap::default(),
             n_fns: prog.names.len() as u32,
             list: vec![],
             map: HashMap::default(),
