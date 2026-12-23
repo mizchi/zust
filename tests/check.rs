@@ -16506,3 +16506,31 @@ fn diverging_arguments_keep_their_type_obligations() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn associated_types_are_checked_before_normalization() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let gat = "trait Family { type Member<T: FnMut()>; } impl Family for () { type Member<T: FnMut()> = T; } struct S<U> {\nf: <() as Family>::Member<U> } fn main(){}";
+    let nested = "trait A{type X;} trait B{type Y;} trait C{ type Z<'a>: B;\nfn f<'a>(_: &<<Self::Z<'a> as B>::Y as A>::X); } fn main(){}";
+    let union = "trait Id{type Out;} trait Mark{} impl<T:Mark> Id for T{type Out=Self;} type Byte=u8; union U {\nx:<Byte as Id>::Out, y:u8} fn main(){}";
+    let object = "trait Trait<T>{} struct Store{\nf: Box<dyn Trait<dyn Trait<()>>>} fn main(){}";
+    let dst = "struct Bytes([u8]); static DATA:&Bytes = { const D:&[u8]=b\"\";\n&Bytes(*D) }; fn main(){}";
+    for (src, msg) in [(gat, "FnMut"), (nested, "as B>::Y: A"), (union, "u8: Id"), (object, "size for values"), (dst, "size for values")] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg) && d.msg.contains("E0277")), "{src}: {ds:?}");
+    }
+    let hidden = "trait Res<'a> {} struct View<'a,R:'a+Res<'a>>(&'a R); trait Buf<'a,R:Res<'a>> {\nfn m(&self)->View<R>; } fn main(){}";
+    let ds = check(hidden);
+    assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("lifetime mismatch")), "{ds:?}");
+    for src in [
+        hidden.replace("->View<R>", "->View<'a,R>"),
+        gat.replace("S<U>", "S<U:FnMut()>"),
+        nested.replace("type Y;", "type Y:A;"),
+        union.replace("type Byte", "impl Mark for u8 {} type Byte"),
+        object.replace("Trait<T>", "Trait<T:?Sized>"),
+        "struct Bytes([u8]); fn view(x:&Bytes)->&[u8]{ &x.0 } fn main(){}".into(),
+    ] {
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

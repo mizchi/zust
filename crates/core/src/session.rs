@@ -35485,6 +35485,54 @@ fn hidden_lt_elision_error(sums: &[Summary], src: &str, items: &[SrcItem], user:
     if adts.is_empty() {
         return None;
     }
+    // The hidden lifetime in a method's return type belongs to
+    // the receiver. A bound at the enclosing trait's lifetime does
+    // not imply the same bound for this fresh borrow.
+    fn return_bound(
+        sums: &[Summary], items: &[SrcItem], src: &str, owner: usize, item: &SrcItem,
+        adts: &crate::fxhash::FxMap<&str, usize>,
+    ) -> Option<String> {
+        use crate::parse::{Bound, GParam, ItemKind as K};
+        let only_lifetime = |bounds: &[Bound]| bounds.iter().find_map(|b| {
+            let Bound::Trait(false, path) = b else { return None };
+            let [tr] = path.segs.as_slice() else { return None };
+            let [GArg::Lifetime(lt)] = tr.args.as_slice() else { return None };
+            Some((tr.name.clone(), lt.clone()))
+        });
+        let method = crate::parse::parse_trait_member(&src[item.start..item.end]).ok()?;
+        let K::Fn(sig, _) = &method.items.first()?.kind else { return None };
+        if !matches!(&sig.recv_ty, Some(PTy::Ref(None, ..))) || !sig.generics.params.is_empty() || !sig.generics.preds.is_empty() { return None; }
+        let PTy::Path(None, result) = sig.ret.as_ref()? else { return None };
+        let [target] = result.segs.as_slice() else { return None };
+        if adts.get(target.name.as_str()) != Some(&1) { return None; }
+        let [GArg::Ty(PTy::Path(None, param))] = target.args.as_slice() else { return None };
+        let [param] = param.segs.as_slice() else { return None };
+        let adt = &items[sums.iter().position(|s| s.structs.iter().any(|(n, _)| n == &target.name))?];
+        let decl = crate::parse::parse_file(&src[adt.start..adt.end]).ok()?;
+        let K::Struct(_, generics, _) = &decl.items.first()?.kind else { return None };
+        let [GParam::Lifetime(lt), GParam::Ty(_, required, _)] = generics.params.as_slice() else { return None };
+        let (tr, expected) = only_lifetime(required)?;
+        if *lt != expected || sums.iter().any(|s| s.impl_trait.as_ref() == Some(&tr)) { return None; }
+        let header = &items[owner];
+        let enclosing = crate::parse::parse_file(&format!("{}}}", &src[header.start..header.end])).ok()?;
+        let K::Trait(_, g, supers, _) = &enclosing.items.first()?.kind else { return None };
+        let [GParam::Lifetime(actual), GParam::Ty(n, bounds, _)] = g.params.as_slice() else { return None };
+        if !supers.is_empty() || !g.preds.is_empty() || param.name != *n || bounds.len() != 1
+            || only_lifetime(bounds) != Some((tr.clone(), actual.clone()))
+        {
+            return None;
+        }
+        Some(relocate(format!("{}:{}: mismatched types: expected `{tr}<'_>`, found `{tr}<{actual}>` (lifetime mismatch, E0308)", result.pos.line, result.pos.col + 1), item, src))
+    }
+    for (i, it) in items.iter().enumerate().take(user) {
+        if let ItemKind::TraitMember(owner) = it.kind
+            && ext.get(i) != Some(&true)
+            && sums[i].fns.iter().any(|(_, sig)| matches!(&sig.ret, crate::types::TySyn::App(n, _) if adts.contains_key(n.as_str())))
+            && let Some(error) = return_bound(sums, items, src, owner as usize, it, &adts)
+        {
+            return Some(error);
+        }
+    }
     // (the lifetimes a type writes or hides: (named, elided, hidden ADT ones), a nested fn pointer or trait object
     // binding its own. A name the item's type parameters take is theirs, not the struct's: `fn f<Frame>(..)`)
     struct Lts {
@@ -36518,7 +36566,9 @@ fn sized_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize, ext:
                         TySyn::Named(n) => sm.adt_unsized.iter().any(|u| u == n),
                         TySyn::Dyn(_) | TySyn::Slice(_) => true,
                         _ => false,
-                    })) && text_of(ii).contains("packed"))
+                    })) && text_of(ii).contains("packed")
+                    || sm.structs.iter().any(|(_, fs)| fs.last().is_some_and(|(n, t)|
+                        n.starts_with(|c: char| c.is_ascii_digit()) && unsized_ty(t))))
         })
         .collect();
     if cands.is_empty() {
@@ -36600,7 +36650,34 @@ fn sized_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize, ext:
                 }
             }
         }
-        for (_, fs) in &sm.structs {
+        for (name, fs) in &sm.structs {
+            // A reference can point to a DST, but a tuple constructor
+            // still has to pass its tail by value. Constant initializers
+            // may not be lowered through the normal argument checker.
+            if let Some((field, tail)) = fs.last()
+                && field.starts_with(|c: char| c.is_ascii_digit()) && unsized_ty(tail)
+            {
+                for (index, candidate) in user_sums.iter().enumerate() {
+                    let values = candidate.statics.iter().map(|s| &s.1).chain(candidate.consts.iter().map(|c| &c.1));
+                    if ext.get(index) == Some(&true) || !values.into_iter().any(|ty|
+                        matches!(ty, TySyn::Ref(_, inner) if matches!(&**inner, TySyn::Named(n) if n == name)))
+                    {
+                        continue;
+                    }
+                    let Ok(file) = crate::parse::parse_file(text_of(index)) else { continue };
+                    let Some(crate::parse::ItemKind::Static(_, _, _, init) | crate::parse::ItemKind::Const(_, _, Some(init))) =
+                        file.items.first().map(|it| &it.kind) else { continue };
+                    let Expr::Ref(_, value) = acg::borrowck::value_tail(init) else { continue };
+                    let Expr::Call(callee, args) = acg::strip_paren(value) else { continue };
+                    if let Expr::Path(None, path) = &**callee
+                        && matches!(path.segs.as_slice(), [part] if &part.name == name)
+                        && args.len() == fs.len() && let Some(arg) = args.last()
+                    {
+                        let pos = acg::expr_start(arg);
+                        return Some(relocate(format!("{}:{}: {}", pos.line, pos.col + 1, msg(tail)), &items[index], src));
+                    }
+                }
+            }
             // (a packed struct's last field too, where its type may need dropping: a `T: ?Sized` not bounded by Copy, a
             // slice of one or of a std type that owns memory, a trait object; not `str` or `[u8]`
             // (packed/issue-27060-2))

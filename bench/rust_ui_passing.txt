@@ -504,6 +504,7 @@ run-pass	associated-types/nested-fnonce-output-projection.rs
 build-pass	associated-types/normalization-debruijn-1.rs
 build-pass	associated-types/normalization-debruijn-2.rs
 build-pass	associated-types/normalization-debruijn-3.rs
+compile-fail	associated-types/normalization-ice-issue-149746.rs
 check-pass	associated-types/normalization-probe-cycle.rs
 run-pass	associated-types/normalize-assoc-types.rs
 check-pass	associated-types/normalize-cycle-in-eval-no-region.rs
@@ -5649,6 +5650,7 @@ compile-fail	lifetimes/lifetime-errors/issue_74400.rs
 compile-fail	lifetimes/lifetime-errors/iterator-next-extra-named-lifetime.rs
 compile-fail	lifetimes/lifetime-errors/liveness-assign-imm-local-notes.rs
 compile-fail	lifetimes/lifetime-errors/mut-slice-struct-lifetime-transmute.rs
+compile-fail	lifetimes/lifetime-errors/trait-method-return-lifetime-mismatch.rs
 check-pass	lifetimes/lifetime-in-unit-struct-pattern.rs
 run-pass	lifetimes/lifetime-inference-across-mods.rs
 check-pass	lifetimes/lifetime-inference-miss-15735.rs
@@ -11674,6 +11676,7 @@ compile-fail	union/field_checks.rs
 compile-fail	union/issue-41073.rs
 compile-fail	union/issue-81199.rs
 check-pass	union/issue-99375.rs
+compile-fail	union/projection-as-union-type-error-2.rs
 compile-fail	union/projection-as-union-type-error.rs
 check-pass	union/projection-as-union-type.rs
 run-pass	union/union-align.rs
@@ -11780,6 +11783,7 @@ run-pass	unsized/enum-struct-optimization.rs
 run-pass	unsized/issue-23649-1.rs
 run-pass	unsized/issue-23649-2.rs
 build-pass	unsized/issue-23649-3.rs
+compile-fail	unsized/issue-30355.rs
 check-pass	unsized/issue-40231-1.rs
 check-pass	unsized/issue-40231-2.rs
 compile-fail	unsized/issue-75707.rs
@@ -11884,10 +11888,12 @@ compile-fail	variants/variant-used-as-type.rs
 run-pass	view-types/regression-156016.rs
 compile-fail	wf/closure-wf.rs
 compile-fail	wf/conflicting-impls.rs
+compile-fail	wf/hir-wf-canonicalized.rs
 compile-fail	wf/ice-hir-wf-check-anon-const-issue-122199.rs
 compile-fail	wf/ice-hir-wf-check-anon-const-issue-122989.rs
 compile-fail	wf/ice-hir-wf-issue-135341.rs
 compile-fail	wf/ice-wf-missing-span-in-error-130012.rs
+compile-fail	wf/issue-103573.rs
 compile-fail	wf/issue-110157.rs
 check-pass	wf/issue-48638.rs
 compile-fail	wf/issue-87495.rs

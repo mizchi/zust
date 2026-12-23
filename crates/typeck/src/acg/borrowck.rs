@@ -3109,7 +3109,7 @@ pub enum CapMode {
 }
 
 /// The expression whose value e is: through parentheses and the tails of blocks (`unsafe { *p }`)
-pub(crate) fn value_tail(e: &Expr) -> &Expr {
+pub fn value_tail(e: &Expr) -> &Expr {
     match e {
         Expr::Paren(x) => value_tail(x),
         Expr::Block(None, _, b) => match b.stmts.last() {
