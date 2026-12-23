@@ -1,0 +1,22 @@
+import { Pair, swap } from "../shapes.zsc";
+import { load } from "../a/lib.zsc";
+
+type State = { n: i32 }
+impl State {
+  fn new(n: i32) -> State { State { n: n } }
+  fn help(self) -> i32 { self.n + 100 }
+}
+native {
+  use std::fs;
+  const NAME: &str = "b";
+  fn helper(p: &str) -> String { format!("{NAME}:{}", fs::metadata(p).is_ok()) }
+}
+native fn read(p: &str) -> String { helper(p) }
+fn help(x: i32) -> i32 { State::new(x).help() }
+
+export fn count(s: String) -> i32 { help(s.len()) }
+@native export fn both(p: String) -> Result<String, String> {
+  let l = swap(load(p)?);
+  Ok(`${l.left} ${l.right} ${read(p)}`)
+}
+export native fn pick(xs: &[String], at: i32) -> Option<String> { xs.get(at as usize).map(|s| format!("{NAME}:{s}")) }
