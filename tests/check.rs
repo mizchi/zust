@@ -15498,3 +15498,25 @@ fn const_byte_writes_are_checked_when_the_pointer_is_read() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn pin_projection_and_unwind_safety_follow_the_stored_value() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, expected) in [
+        ("use std::pin::{Pin, pin}; fn f<T>(x: &mut T, call: impl FnOnce(Pin<&mut T>)) { call(pin!(x)); } fn main() {}", "mismatched types"),
+        ("use std::pin::Pin; use std::marker::PhantomPinned; fn main() { let mut x = PhantomPinned; let p = unsafe { Pin::new_unchecked(&mut x) }; p.get_mut(); }", "cannot be unpinned"),
+        ("fn need(_: impl std::panic::UnwindSafe) {} fn main() { need(async { let mut a = 0; let x = &mut a; async {}.await; *x += 1; }); }", "unwind boundary"),
+        ("use std::fs::File; fn main() { let x: Option<&str> = None; let _ = File::open(x); }", "AsRef<Path>"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    for src in [
+        "use std::pin::{Pin, pin}; fn f<T>(x: &mut T, call: impl FnOnce(Pin<&mut &mut T>)) { call(pin!(x)); } fn main() {}",
+        "use std::pin::Pin; fn main() { let mut x = 42; let p = Pin::new(&mut x); *p.get_mut() += 1; }",
+        "fn need(_: impl std::panic::UnwindSafe) {} fn main() { need(async { let mut a = 0; let x = &mut a; *x += 1; async {}.await; }); }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
