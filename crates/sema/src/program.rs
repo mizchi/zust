@@ -8210,6 +8210,7 @@ impl Program {
                 .filter(|(t, tr)| scalar_extension_receiver(*t) && p.user_traits.contains(tr))
                 .map(|(_, tr)| tr.as_str())
                 .collect();
+            let cross_crate = dependency_items.contains(&true);
             let mut amb: FxMap<String, Vec<Ty>> = FxMap::default();
             for (n, trs) in &declaring {
                 let mut seen: FxMap<Ty, u32> = FxMap::default();
@@ -8229,7 +8230,7 @@ impl Program {
                         && trs.iter().any(|tr| p.blanket_traits.contains(*tr) && p.user_traits.contains(*tr))
                         // Two concrete impls in different crates also compete
                         // when both traits are in scope at the call.
-                        || seen.iter().any(|(&ty, &count)| count > 1 && scalar_extension_receiver(ty)))
+                        || cross_crate && seen.iter().any(|(&ty, &count)| count > 1 && scalar_extension_receiver(ty)))
                     && !p.builtin_named(n)
                 {
                     let mut methods = Vec::new();
@@ -11847,11 +11848,6 @@ impl Program {
             return Ok(None);
         }
         let Some(traits) = self.scalar_extension_methods.get(method) else { return Ok(None) };
-        // In one module concrete impls are all in scope. Keep the ordinary
-        // lookup, which also compares default methods on the current Self.
-        if !self.has_mods && self.item_crate.is_empty() && !self.blanket.contains_key(method) {
-            return Ok(None);
-        }
         let Some(visible) = self.traits_imported_at(position) else { return Ok(None) };
         let mut current = receiver;
         let mut derefs = 0;
