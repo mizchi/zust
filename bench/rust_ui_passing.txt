@@ -538,6 +538,7 @@ run-pass	async-await/async-closures/await-inference-guidance.rs
 build-pass	async-await/async-closures/body-check-on-non-fnmut.rs
 run-pass	async-await/async-closures/box-deref-in-debuginfo.rs
 build-pass	async-await/async-closures/brand.rs
+run-pass	async-await/async-closures/captures.rs
 run-pass	async-await/async-closures/clone-closure.rs
 check-pass	async-await/async-closures/different-projection-lengths-for-different-upvars.rs
 compile-fail	async-await/async-closures/dont-ice-when-body-tainted-by-errors.rs
@@ -557,12 +558,15 @@ check-pass	async-await/async-closures/mac-body.rs
 check-pass	async-await/async-closures/moro-example.rs
 compile-fail	async-await/async-closures/move-consuming-capture.rs
 compile-fail	async-await/async-closures/move-from-async-fn-bound.rs
+run-pass	async-await/async-closures/mutate.rs
+check-pass	async-await/async-closures/no-borrow-from-env.rs
 build-pass	async-await/async-closures/non-copy-arg-does-not-force-inner-move.rs
 compile-fail	async-await/async-closures/not-clone-closure.rs
 compile-fail	async-await/async-closures/not-fn.rs
 compile-fail	async-await/async-closures/not-lending.rs
 run-pass	async-await/async-closures/overlapping-projs.rs
 compile-fail	async-await/async-closures/pretty-async-fn-opaque.rs
+build-pass	async-await/async-closures/refd.rs
 compile-fail	async-await/async-closures/return-type-mismatch.rs
 check-pass	async-await/async-closures/sig-from-bare-fn.rs
 build-pass	async-await/async-closures/signature-deduction.rs
@@ -1852,6 +1856,8 @@ compile-fail	closures/issue-84044-drop-non-mut.rs
 compile-fail	closures/issue-84128.rs
 run-pass	closures/issue-868.rs
 compile-fail	closures/issue-87461.rs
+check-pass	closures/issue-87814-1.rs
+check-pass	closures/issue-87814-2.rs
 check-pass	closures/issue-97607.rs
 compile-fail	closures/issue-99565.rs
 compile-fail	closures/labeled-break-inside-closure-62480.rs
@@ -11409,6 +11415,7 @@ compile-fail	uninhabited/privately-uninhabited-mir-call.rs
 check-pass	uninhabited/uninhabited-enum-cast.rs
 compile-fail	uninhabited/uninhabited-matches-feature-gated.rs
 run-pass	uninhabited/uninhabited-unreachable-warning-149571.rs
+check-pass	uninhabited/unreachable.rs
 compile-fail	uninhabited/void-branch.rs
 compile-fail	union/access_union_field.rs
 compile-fail	union/field_checks.rs

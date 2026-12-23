@@ -1699,7 +1699,7 @@ pub fn deref_uses_only_by(c: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&st
         return false;
     }
     let (mut ok, mut seen) = (true, false);
-    deref_walk(body, n, derefs_receiver, &mut ok, &mut seen, 0);
+    deref_walk(body, n, derefs_receiver, false, &mut ok, &mut seen, 0);
     ok && seen
 }
 
@@ -2133,7 +2133,19 @@ fn is_name(e: &Expr, n: &str) -> bool {
     }
 }
 
-fn deref_walk(e: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&str) -> bool>, ok: &mut bool, seen: &mut bool, d: u32) {
+/// Uses of the fields of a record of shared references that need
+/// only the pointees. A bare use of the record or field does not qualify.
+pub fn deref_fields_only(c: &Expr, name: &str) -> bool {
+    let Expr::Closure(_, ps, _, body, _) = c else { return false };
+    if ps.iter().any(|(p, _)| pat_binds_name(p, name)) || binds_name(body, name, 0) {
+        return false;
+    }
+    let (mut ok, mut seen) = (true, false);
+    deref_walk(body, name, None, true, &mut ok, &mut seen, 0);
+    ok && seen
+}
+
+fn deref_walk(e: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&str) -> bool>, fields: bool, ok: &mut bool, seen: &mut bool, d: u32) {
     if !*ok {
         return;
     }
@@ -2142,16 +2154,16 @@ fn deref_walk(e: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&str) -> bool>,
         return;
     }
     let slot = |x: &Expr, ok: &mut bool, seen: &mut bool| {
-        if is_name(x, n) {
+        if !fields && is_name(x, n) || fields && matches!(unparen(x), Expr::Field(base, ..) if is_name(base, n)) {
             *seen = true;
         } else {
-            deref_walk(x, n, derefs_receiver, ok, seen, d + 1);
+            deref_walk(x, n, derefs_receiver, fields, ok, seen, d + 1);
         }
     };
     // A bare mutable reference passed as an argument can be moved into a generic parameter.
     let call_operand = |x: &Expr, ok: &mut bool, seen: &mut bool| {
-        if derefs_receiver.is_some() {
-            deref_walk(x, n, derefs_receiver, ok, seen, d + 1);
+        if fields || derefs_receiver.is_some() {
+            deref_walk(x, n, derefs_receiver, fields, ok, seen, d + 1);
         } else {
             slot(x, ok, seen);
         }
@@ -2176,7 +2188,7 @@ fn deref_walk(e: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&str) -> bool>,
         Expr::Field(b, _, _) => slot(b, ok, seen),
         Expr::Index(b, i, _) => {
             slot(b, ok, seen);
-            deref_walk(i, n, derefs_receiver, ok, seen, d + 1);
+            deref_walk(i, n, derefs_receiver, fields, ok, seen, d + 1);
         }
         Expr::Unary(op, x, _) if op == "*" => slot(x, ok, seen),
         // A standard assertion with just a condition evaluates the expression as written.
@@ -2188,7 +2200,7 @@ fn deref_walk(e: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&str) -> bool>,
             if let Some(args) = macro_args_in(args, pos.at)
                 && let [condition] = args.as_slice()
             {
-                deref_walk(condition, n, derefs_receiver, ok, seen, d + 1);
+                deref_walk(condition, n, derefs_receiver, fields, ok, seen, d + 1);
             } else if args.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
                 *ok = false;
             }
@@ -2214,7 +2226,7 @@ fn deref_walk(e: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&str) -> bool>,
                         }
                     }
                     x if is_name(x, n) => *ok = false,
-                    x => deref_walk(x, n, derefs_receiver, ok, seen, d + 1),
+                    x => deref_walk(x, n, derefs_receiver, fields, ok, seen, d + 1),
                 }
             }
         }
@@ -2225,7 +2237,7 @@ fn deref_walk(e: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&str) -> bool>,
             }
         }
         x if is_name(x, n) => *ok = false,
-        _ => each_child(e, &mut |c| deref_walk(c, n, derefs_receiver, ok, seen, d + 1)),
+        _ => each_child(e, &mut |c| deref_walk(c, n, derefs_receiver, fields, ok, seen, d + 1)),
     }
 }
 

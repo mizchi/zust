@@ -22105,7 +22105,11 @@ pub fn synth_closure(c: &Expr, in_unsafe: bool) -> ItemFn {
         ret: None,
         quals: vec![],
     };
-    ItemFn { attrs: vec![], sig, block: Block { stmts, spos }, declaration: acg::SP }
+    let declaration = match crate::ast_closure::async_closure_inner(c) {
+        Some(Expr::Closure(.., at)) if matches!(c, Expr::Closure(true, ..)) => *at,
+        _ => acg::SP,
+    };
+    ItemFn { attrs: vec![], sig, block: Block { stmts, spos }, declaration }
 }
 
 /// The text of an item after its attributes and comments, and the number of lines skipped to get there

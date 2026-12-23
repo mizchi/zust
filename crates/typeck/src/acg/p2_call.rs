@@ -15309,6 +15309,22 @@ impl Cx<'_> {
                     }
                 }
             }
+            // An explicit outlives bound on the argument cannot be
+            // satisfied by a future borrowing a local closure environment.
+            if !self.bk.async_lends.is_empty() && let Ty::Param(index) = pt
+                && let Some((param, _)) = sig0.generics.get(index as usize)
+                && let Some(regions) = sig0.regions.as_deref()
+                && regions.ty_outlives.iter().any(|(name, region)| name == param && (*region == crate::types::R_STATIC
+                    || region.checked_sub(regions.outer).is_some_and(|i| {
+                        matches!(turbofish.and_then(|args| args.get(i as usize)), Some(GArg::Lifetime(lt)) if lt != "'_")
+                    })))
+                && let Expr::Call(callee, _) = strip_paren(a)
+                && let Expr::Path(None, path) = strip_paren(callee)
+                && let Some(name) = ident_of(path)
+                && let Some((_, ty)) = self.lookup(name) && self.bk.async_lends.contains(&ty)
+            {
+                return Err(self.at(path.pos, format!("`{name}` does not live long enough (E0597)")));
+            }
             // (an async closure passed by name where a bound wants `AsyncFn` / `AsyncFnMut`: by its kind, E0525)
             if fbt.is_none()
                 && let Some(a) = named.filter(|_| by_ref.is_none() && self.bk_on())

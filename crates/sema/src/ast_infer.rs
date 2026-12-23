@@ -5477,6 +5477,11 @@ impl Inf<'_> {
                 }
                 match self.parse_ty(t) {
                     Some(t) => {
+                        if matches!(t, Ty::Struct(_)) && self.prog.has_param(t) && params_are_holes(self.prog, t) {
+                            let target = self.known(t);
+                            self.unify(xv, target);
+                            return target;
+                        }
                         // An inferred slice cast and its operand have the same element type.
                         if let Ty::Ref(mutable, Ty::Slice(Ty::Param(crate::program::HOLE))) = t {
                             let element = self.elem_of(xv).unwrap_or_else(|| self.var());

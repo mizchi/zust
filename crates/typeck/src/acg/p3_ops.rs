@@ -2893,6 +2893,18 @@ impl Cx<'_> {
         };
         let written = self.adt_targs.take().filter(|t| t.len() == n_gen);
         let mut sol = written.unwrap_or_else(|| vec![None; record_alias.map_or(n_gen, |(_, arity)| arity)]);
+        // A partially specified variant type still fixes arguments
+        // absent from the fields of this particular variant.
+        if inst.is_none() && alias_pattern.is_none() && vi.is_some()
+            && let Some(Ty::Struct(s)) = expected && self.prog.base_of(s) == self.prog.base_of(base)
+            && has_hole(self.prog, Ty::Struct(s))
+        {
+            for (slot, &arg) in sol.iter_mut().zip(&self.prog.structs[s as usize].args) {
+                if slot.is_none() && !self.prog.has_param(arg) {
+                    *slot = Some(arg);
+                }
+            }
+        }
         if let (Some(pattern), Some(instance)) = (alias_pattern, inst) {
             let mut inferred = sol.clone();
             if !self.prog.match_ty_exact(pattern, Ty::Struct(instance), &mut inferred) {
