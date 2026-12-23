@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798062787684,
+  "lastUpdate": 1798062798336,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -365416,6 +365416,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 526.488,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "320eae557e6dc9089d85681c06d6f63a0deb97ab",
+          "message": "zsc: native code calls the functions of other modules (#2499)\n\n* zustscript: the errors of a `native fn`'s Rust at their places in the .zsc file\n\n`--target native` reports zustc's errors, all of them, where they are in the\nsource instead of in `.native.rs`. `zsc lsp` checks the Rust of the native side\n(the `native fn`s, the `@native` functions and what they reach) as it does the\nwasm layer's, for the host.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: native code calls the functions of other modules\n\nA file with a native side is linked with the modules it imports: what the\n`@native` functions reach becomes one Rust module, with each file's names and\n`native { }` Rust kept apart. `@native export fn` and `export native fn` can be\nimported, `--emit-rust` takes imports, and an error in another file is shown\nthere (in an editor, at the import too). A private generic function without a\nbound no longer makes Rust that names its own parameter.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T21:00:49Z",
+          "tree_id": "49e35d8993420ec9106f43d029a7ad752c0c5f2a",
+          "url": "https://github.com/mizchi/zust/commit/320eae557e6dc9089d85681c06d6f63a0deb97ab"
+        },
+        "date": 1798062796916,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.28,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.038,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.486,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 57.924,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.475,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.364,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 3.239,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 621.665,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 523.965,
             "unit": "MiB"
           }
         ]
