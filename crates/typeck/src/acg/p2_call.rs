@@ -8177,6 +8177,11 @@ impl Cx<'_> {
             return None;
         }
         let bounds = self.prog.structs[sid as usize].placeholder.as_ref()?;
+        if self.user_code && self.prog.multi_trait_methods.contains(name) && self.prog.assoc_placeholder_of(sid).is_some()
+            && let Some(id) = self.projection_scoped_method(bounds, name)
+        {
+            return Some(id);
+        }
         // (else a supertrait's: `t.eat()` of `T: B` with `trait B: A {}` and A's `fn eat(self)`)
         self.method_in_bounds(bounds, name).or_else(|| self.bound_trait_methods(bounds, name).first().copied()).or_else(|| {
             self.prog.blanket_method(name)?;
@@ -8184,6 +8189,58 @@ impl Cx<'_> {
             let (id, _) = candidates.next()?;
             candidates.all(|(other, _)| other == id).then_some(id)
         })
+    }
+
+    /// Of the methods `name` that an associated type's bounds, and their supertraits, give from two traits or more: the
+    /// one of the only trait of them in scope. rustc's probe takes an associated type's methods from the traits in
+    /// scope, not from its bounds as it does a type parameter's (elliptic-curve's `self.scalar.ct_eq(..)` of
+    /// `C::Scalar: CtEq + PrimeField` is subtle's ConstantTimeEq's, by PrimeField's supertraits, where ctutils' CtEq is
+    /// not imported). None where one trait gives it, or not one trait of them is surely out of scope
+    fn projection_scoped_method(&self, bounds: &[String], name: &str) -> Option<u32> {
+        let decls = |tr: &str| -> Option<&Vec<u32>> {
+            self.prog.traits.get(tr).or_else(|| {
+                let tail = format!("::{tr}");
+                self.prog.traits.iter().find(|(k, _)| k.ends_with(&tail)).map(|(_, v)| v)
+            })
+        };
+        // (the bounds and supertraits, by depth, as bound_trait_methods walks them, and also those written with
+        // bindings only, `ff::PrimeField<Repr = FieldBytes<Self>>`: the bindings are of the trait's own associated
+        // types, which a supertrait's method does not name. Not those written with type arguments, whose signature
+        // the trait's is not)
+        let with_args = |b: &str| b.contains('<') && crate::ast_summary::bound_args(b).is_none_or(|(_, args)| !args.is_empty());
+        let mut seen: Vec<String> = bounds.iter().map(|b| b.trim()).filter(|b| !b.starts_with(['&', '?', '\'']) && !with_args(b))
+            .map(|b| b.split('<').next().unwrap_or(b).trim().to_string()).collect();
+        let mut found: Vec<u32> = vec![];
+        let mut i = 0;
+        while i < seen.len() && i < 256 {
+            if let Some(d) = decls(&seen[i]).and_then(|ds| ds.iter().copied().find(|&d| self.prog.sigs[d as usize].has_self && self.prog.names[d as usize].path_tail() == Some(name)))
+                && !found.contains(&d)
+            {
+                found.push(d);
+            }
+            let written_with_args: Vec<String> =
+                self.prog.trait_super_args.get(seen[i].as_str()).map(|(_, w)| w.clone()).unwrap_or_default();
+            for sup in self.prog.trait_supers.get(seen[i].as_str()).cloned().unwrap_or_default() {
+                let sup = sup.trim();
+                if sup.contains('<') || written_with_args.iter().any(|w| w.split('<').next().unwrap_or(w).trim() == sup) {
+                    continue;
+                }
+                if !seen.iter().any(|s| s == sup) {
+                    seen.push(sup.to_string());
+                }
+            }
+            i += 1;
+        }
+        let owner = |d: u32| self.prog.sigs[d as usize].trait_of.as_deref();
+        let first = owner(*found.first()?)?;
+        if found.iter().all(|&d| owner(d) == Some(first)) {
+            return None;
+        }
+        // (std's traits are taken as in scope: the prelude's are, and the scopes are of the program's own names)
+        let mut visible = found.iter().copied()
+            .filter(|&d| owner(d).is_some_and(|tr| !self.prog.tdb.user.contains(tr) || !self.prog.projection_trait_hidden(tr)));
+        let one = visible.next()?;
+        visible.all(|d| owner(d) == owner(one)).then_some(one)
     }
 
     /// Whether a bound of placeholder `receiver`, or a supertrait of one, may give a method `name`: rustc's probe takes
@@ -14246,6 +14303,28 @@ impl Cx<'_> {
         let inherent = cands.iter().any(|&c| self.prog.sigs[c as usize].impl_trait.is_none() && fits(c, at));
         if let Some(vis) = self.traits_in_scope().filter(|_| !inherent) {
             if let Some(c) = first_fit(&|c| base(c).is_some_and(|t| vis.iter().any(|v| v == t))) {
+                return c;
+            }
+        }
+        // (a method call, the method of two traits of the program's of other names that the receiver's type implements:
+        // not one of a trait the module of the call surely does not have in scope (projection_trait_hidden), which
+        // rustc's probe passes over, where a trait of the program's in scope gives it. `x.ct_eq(&y)` of an `x: i8` where
+        // the module imports ctutils' `CtEq` only, beside the crate's `impl subtle::ConstantTimeEq for W` elsewhere, is
+        // CtEq's (crypto-bigint's jacobi.rs). The trait of the impl around the call is in scope in it, whatever the
+        // module names: `SocketAddr::V4(*self).to_socket_addrs(sealed::Internal)` in tokio's `impl
+        // sealed::ToSocketAddrsPriv for SocketAddrV4` is that trait's, not std's ToSocketAddrs')
+        if recv.is_some() && self.explicit_trait.is_none() && self.user_code && !inherent
+            && gname.split('#').next().and_then(|g| g.rsplit("::").next()).is_some_and(|m| self.prog.multi_trait_methods.contains(m))
+        {
+            use crate::program::trait_short_name;
+            let around = self.prog.sigs.get(self.root as usize)
+                .and_then(|sig| sig.impl_trait.as_deref().or(sig.trait_of.as_deref()))
+                .map(|t| trait_short_name(t.split('<').next().unwrap_or(t).trim()));
+            let user = |t: &str| self.prog.tdb.user.contains(t);
+            let hidden = |t: &str| user(t) && around != Some(trait_short_name(t)) && self.prog.projection_trait_hidden(t);
+            if cands.iter().any(|&c| base(c).is_some_and(hidden))
+                && let Some(c) = first_fit(&|c| base(c).is_some_and(|t| user(t) && !hidden(t)))
+            {
                 return c;
             }
         }
