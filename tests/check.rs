@@ -15364,3 +15364,26 @@ fn block_tail_drop_lint_observes_the_edition_and_borrowed_receivers() {
         assert!(ds.is_empty(), "{ds:?}");
     }
 }
+
+#[test]
+fn projections_obey_the_assumptions_of_their_declaration() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!("{src} fn main() {{}}"));
+    for src in [
+        "struct S; trait Read { type Out; } enum E<'a> where &'a S: Read { V(<&'a S as Read>::Out) }",
+        "trait Base { type Out; } trait Ext: Base { const K: Self::Out; } impl<T: Base<Out=u8>> Ext for T { const K: u8 = 1; }",
+        "trait Base { type Out; } trait Ext: Base { const K: Self::Out; } impl<T: Base> Ext for T { const K: T::Out = panic!(); }",
+        "trait A {} trait B: A {} trait C {} impl A for &dyn C {} impl B for &dyn C {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+    for (src, msg) in [
+        ("struct S; trait Read { type Out; } enum E<'a> { V(<&'a S as Read>::Out) }", "E0277"),
+        ("trait Base { type Out; } trait Ext: Base { const K: Self::Out; } impl<T: Base> Ext for T { const K: u8 = 1; }", "E0326"),
+        ("trait A {} trait B: A {} trait C {} impl<'a> A for &'a (dyn C + 'static) {} impl B for &dyn C {}", "E0308"),
+        ("trait A { const N: usize; } impl A<N\n = 3> for () {}", "associated const equality"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 1 && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+}

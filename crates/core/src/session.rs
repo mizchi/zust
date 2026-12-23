@@ -6292,7 +6292,7 @@ impl Session {
         let heads: Vec<&SrcItem> = head_at.iter().map(|&i| &items[i]).collect();
         // (whether each is a dependency's)
         let heads_ext: Vec<bool> = head_at.iter().map(|&i| ext_items.get(i) == Some(&true)).collect();
-        if let Some(e) = supertrait_lifetime_error(&src, &heads, &heads_ext) {
+        if let Some(e) = supertrait_lifetime_error(&prog, &src, &heads, &heads_ext) {
             return Err(e);
         }
         if let Some(e) = where_projection_outlives_error(&src, &heads, &items, user, &ext_items) {
@@ -28919,7 +28919,14 @@ impl Session {
                                         let diagnostic = e[m..].replace(" in constant functions (E0015)", " in constants (E0015)")
                                             .replace("function pointer calls are not allowed in constant functions", "function pointer calls are not allowed in constant initializers");
                                         // (at its place in the initializer, where the check's error has one in it)
-                                        match self.const_places.get(k).copied().flatten().and_then(|p| p.place(&e)) {
+                                        // A cycle reported while probing another initializer starts
+                                        // at the associated constant that was entered twice.
+                                        let cycle = diagnostic.strip_prefix("cycle detected when const-evaluating `")
+                                            .and_then(|s| s.split_once('`')).and_then(|(name, _)| a.prog.const_index.get(name))
+                                            .and_then(|&index| a.items.get(a.prog.consts[index as usize].item as usize))
+                                            .filter(|it| matches!(it.kind, crate::lexer::ItemKind::TraitMember(_)))
+                                            .map(|it| (it.line, 1));
+                                        match cycle.or_else(|| self.const_places.get(k).copied().flatten().and_then(|p| p.place(&e))) {
                                             Some((pl, pc)) => errs.push(format!("{pl}:{pc}: {diagnostic}")),
                                             None => errs.push(format!("{l}:1: {diagnostic}")),
                                         }
@@ -31513,6 +31520,48 @@ fn where_projection_outlives_error(src: &str, heads: &[&SrcItem], items: &[SrcIt
     None
 }
 
+/// A supertrait impl restricted to a static trait object does not
+/// cover every object lifetime admitted by an impl on `&dyn Trait`.
+fn object_supertrait_lifetime(prog: &Program, src: &str, heads: &[&SrcItem], ext: &[bool]) -> Option<String> {
+    use crate::parse::{Bound, ItemKind, Ty};
+    let mut impls = vec![];
+    for (it, &dep) in heads.iter().zip(ext) {
+        let head = src.get(it.start..it.end)?.split('{').next()?;
+        if !head.contains("dyn") || !head.contains('&') { continue; }
+        let Ok(file) = crate::parse::parse_file(&format!("{head}{{}}")) else { continue };
+        let Some(ItemKind::Impl(g, Some((false, tr)), Ty::Ref(region, mutable, inner), _)) =
+            file.items.into_iter().next().map(|it| it.kind) else { continue };
+        let Ty::Dyn(bounds) = *inner else { continue };
+        let [trait_seg] = tr.segs.as_slice() else { continue };
+        if !trait_seg.args.is_empty() || !g.preds.is_empty() { continue; }
+        let mut object = None;
+        let mut static_obj = false;
+        for b in bounds {
+            match b {
+                Bound::Trait(false, p) if object.is_none() => object = Some(crate::parse::path_text(&p)),
+                Bound::Lifetime(lt) if lt == "'static" => static_obj = true,
+                _ => { object = None; break; }
+            }
+        }
+        if let Some(obj) = object {
+            impls.push((&**it, dep, trait_seg.name.clone(), obj, mutable, region, static_obj));
+        }
+    }
+    for (item, dep, tr, obj, mutable, region, restricted) in &impls {
+        if *dep || *restricted || region.as_deref() == Some("'static") || obj == "Any"
+            || prog.trait_self_outlives.get(obj).is_some_and(|lts| lts.iter().any(|l| l == "'static")) { continue; }
+        for (_, _, parent, other, m, _, is_static) in &impls {
+            if !*is_static || obj != other || mutable != m { continue; }
+            let requires = (tr == "Eq" && parent == "PartialEq" && !prog.user_traits.contains("Eq"))
+                || prog.trait_supers.get(tr).is_some_and(|parents| parents.contains(parent));
+            if requires && !impls.iter().any(|(_, _, name, target, mt, _, st)| name == parent && target == obj && mt == mutable && !*st) {
+                return Some(format!("{}:1: mismatched types: `{parent}` requires a `'static` trait object (E0308)", item.line));
+            }
+        }
+    }
+    None
+}
+
 /// E0803: an impl of a trait whose supertrait takes the trait's lifetimes (`trait T2<'x, 'y>: T1<'x>`), for a type of
 /// which the program's impls of the supertrait give it only with other lifetimes (`impl<'a, 'b> T2<'a, 'b> for S<'a,
 /// 'b>` asks `S<'a, 'b>: T1<'a>`, and `impl<'a, 'b> T1<'b> for S<'a, 'b>` gives T1 for the type's second lifetime): the
@@ -31522,7 +31571,7 @@ fn where_projection_outlives_error(src: &str, heads: &[&SrcItem], items: &[SrcIt
 ///
 /// (the impls of a dependency (heads_ext) are not looked at: they were checked when it was; its traits and impls are
 /// read as the supertraits' and their impls)
-fn supertrait_lifetime_error(src: &str, heads: &[&SrcItem], heads_ext: &[bool]) -> Option<String> {
+fn supertrait_lifetime_error(prog: &Program, src: &str, heads: &[&SrcItem], heads_ext: &[bool]) -> Option<String> {
     // (an impl of the crate's with a lifetime: none, and nothing is read)
     let lifetimes = |it: &SrcItem| {
         let raw = src.get(it.start..it.end).unwrap_or("");
@@ -31530,6 +31579,12 @@ fn supertrait_lifetime_error(src: &str, heads: &[&SrcItem], heads_ext: &[bool]) 
     };
     if !heads.iter().zip(heads_ext).any(|(it, &dep)| !dep && lifetimes(it)) {
         return None;
+    }
+    if heads.iter().any(|it| {
+        let head = src.get(it.start..it.end).unwrap_or("");
+        head.contains("dyn") && head.contains("'static")
+    }) && let Some(error) = object_supertrait_lifetime(prog, src, heads, heads_ext) {
+        return Some(error);
     }
     // (a header's text without whitespace but between two identifier characters, comments blanked)
     fn norm(t: &str) -> String {

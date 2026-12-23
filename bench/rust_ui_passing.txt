@@ -165,6 +165,7 @@ run-pass	associated-consts/associated-const-cross-crate-const-eval.rs
 run-pass	associated-consts/associated-const-cross-crate-defaults.rs
 run-pass	associated-consts/associated-const-cross-crate.rs
 compile-fail	associated-consts/associated-const-dead-code.rs
+compile-fail	associated-consts/associated-const-generic-obligations.rs
 compile-fail	associated-consts/associated-const-impl-wrong-lifetime.rs
 compile-fail	associated-consts/associated-const-impl-wrong-type.rs
 compile-fail	associated-consts/associated-const-in-enum-discriminant.rs
@@ -181,6 +182,7 @@ run-pass	associated-consts/associated-const-public-impl.rs
 run-pass	associated-consts/associated-const-range-match-patterns.rs
 run-pass	associated-consts/associated-const-resolution-order.rs
 run-pass	associated-consts/associated-const-self-type.rs
+check-pass	associated-consts/associated-const-trait-bound.rs
 compile-fail	associated-consts/associated-const-type-parameter-arrays-2.rs
 compile-fail	associated-consts/associated-const-type-parameter-arrays.rs
 compile-fail	associated-consts/associated-const-type-parameter-pattern.rs
@@ -195,6 +197,7 @@ run-pass	associated-consts/defaults-not-assumed-pass.rs
 check-pass	associated-consts/double-elided.rs
 compile-fail	associated-consts/infer-placeholder-in-non-suggestable-pos.rs
 compile-fail	associated-consts/issue-24949-assoc-const-static-recursion-impl.rs
+compile-fail	associated-consts/issue-24949-assoc-const-static-recursion-trait-default.rs
 compile-fail	associated-consts/issue-24949-assoc-const-static-recursion-trait.rs
 compile-fail	associated-consts/issue-47814.rs
 compile-fail	associated-consts/issue-58022.rs
@@ -326,6 +329,7 @@ run-pass	associated-types/associated-types-duplicate-binding-in-env.rs
 run-pass	associated-types/associated-types-enum-field-named.rs
 run-pass	associated-types/associated-types-enum-field-numbered.rs
 compile-fail	associated-types/associated-types-eq-1.rs
+compile-fail	associated-types/associated-types-eq-2.rs
 compile-fail	associated-types/associated-types-eq-3.rs
 compile-fail	associated-types/associated-types-eq-expr-path.rs
 compile-fail	associated-types/associated-types-eq-hr.rs
@@ -474,9 +478,11 @@ check-pass	associated-types/issue-71113.rs
 compile-fail	associated-types/issue-72806.rs
 compile-fail	associated-types/issue-87261.rs
 check-pass	associated-types/issue-91069.rs
+check-pass	associated-types/issue-91234.rs
 run-pass	associated-types/method-on-impl-with-assoc-type-projection.rs
 compile-fail	associated-types/mismatch-two-relevant-impls.rs
 compile-fail	associated-types/mismatched-types-in-associated-type-87490.rs
+compile-fail	associated-types/mismatched-types-in-trait-impl-65230.rs
 compile-fail	associated-types/missing-associated-types.rs
 compile-fail	associated-types/missing-default-associated-type-72076.rs
 compile-fail	associated-types/nested-assoc-type-projection-ice-109864.rs
@@ -515,6 +521,7 @@ run-pass	associated-types/sized-recursive-type-via-associated-type.rs
 compile-fail	associated-types/suggest-assoc-type-from-bounds.rs
 check-pass	associated-types/supertrait-bound-references-own-associated-type.rs
 compile-fail	associated-types/trait-with-supertraits-needing-sized-self.rs
+compile-fail	associated-types/type-const-inherent-impl-normalize.rs
 compile-fail	associated-types/unconstrained-dyn-assoc-type-lifetime.rs
 compile-fail	associated-types/unconstrained-lifetime-assoc-type.rs
 compile-fail	associated-types/unconstrained-lifetime-in-projection.rs
@@ -3580,6 +3587,7 @@ compile-fail	error-codes/E0277.rs
 compile-fail	error-codes/E0282.rs
 compile-fail	error-codes/E0283.rs
 compile-fail	error-codes/E0297.rs
+compile-fail	error-codes/E0308-2.rs
 compile-fail	error-codes/E0308-4.rs
 compile-fail	error-codes/E0311.rs
 compile-fail	error-codes/E0365.rs
@@ -4222,6 +4230,7 @@ run-pass	generic-associated-types/const-generics-gat-in-trait-return-type-3.rs
 compile-fail	generic-associated-types/const_params_have_right_type.rs
 compile-fail	generic-associated-types/constraint-assoc-type-suggestion.rs
 check-pass	generic-associated-types/construct_with_other_type.rs
+compile-fail	generic-associated-types/cross-crate-bounds.rs
 compile-fail	generic-associated-types/elided-in-expr-position.rs
 compile-fail	generic-associated-types/empty_generics.rs
 check-pass	generic-associated-types/gat-bound-mismatch-106832.rs

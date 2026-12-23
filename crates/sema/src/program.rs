@@ -5906,7 +5906,13 @@ impl Program {
                 let on_self = header.and_then(|h| h.impl_self_ty.as_ref()).is_some_and(|owner| {
                     t == owner || matches!(t, TySyn::Assoc(base, _) if base.as_ref() == owner)
                 });
-                let names_param = (hole_ok || on_self) && !gn.is_empty() && {
+                // A projection on an impl parameter is resolved in its own
+                // environment when its bounds declare the associated type.
+                let on_param = matches!(t, TySyn::Assoc(base, member)
+                    if matches!(base.as_ref(), TySyn::Named(n) if header.is_some_and(|h|
+                        h.impl_generics.iter().any(|(name, bounds)| name == n && !bounds.is_empty()
+                            && p.bounds_declare_assoc(bounds, member)))));
+                let names_param = (hole_ok || on_self || on_param) && !gn.is_empty() && {
                     let syntax = format!("{t:?}");
                     gn.iter().any(|name| names_word(&syntax, name))
                 };
@@ -7819,6 +7825,21 @@ impl Program {
                     let Ok(v) = p.resolve_g(&a.value, &[]) else { continue };
                     for bnd in bs {
                         let name = bnd.split('<').next().unwrap_or(bnd).trim();
+                        // Standard reference conversions are parameterized. Check the
+                        // whole bound for primitive source and target types where
+                        // there cannot be additional local implementations.
+                        if matches!(name, "AsRef" | "AsMut") && !user_traits.contains(name)
+                            && !p.has_param(v) && !p.opaque_to_impls(v)
+                            && (scalar_extension_receiver(v) || v == Ty::Unit)
+                        {
+                            if let Some(target) = bnd.split_once('<').and_then(|(_, tail)| tail.strip_suffix('>'))
+                                && crate::ast_summary::ty_of_text(target, None).and_then(|t| p.resolve(&t).ok())
+                                    .is_some_and(|ty| scalar_extension_receiver(ty) || matches!(ty, Ty::Unit | Ty::Str))
+                                && !p.implements(v, bnd)
+                            {
+                                return Err(format!("{}:1: the trait bound `{}: {bnd}` is not satisfied (E0277)", items[ii].line, p.tn(v)));
+                            }
+                        }
                         if bnd.contains('<') || !user_traits.contains(name) || holds(&p, v, name) {
                             continue;
                         }
@@ -13256,6 +13277,15 @@ impl Program {
                     return Ok(Ty::Assoc(intern_assoc(AssocTy { base: tup, name: n.clone() })));
                 }
                 return by_self;
+            }
+            TySyn::Assoc(b, n) if let Some(member) = n.strip_prefix("#where:") => {
+                let base = r(b)?;
+                let (name, tr) = crate::ast_types::split_trait_assoc(member);
+                let resolved = r(&TySyn::Assoc(b.clone(), member.to_string()));
+                if resolved.is_err() && tr.is_some_and(|tr| self.assoc_bounds.contains_key(&(tr.to_owned(), name.to_owned()))) {
+                    return Ok(Ty::Assoc(intern_assoc(AssocTy { base, name: member.to_string() })));
+                }
+                return resolved;
             }
             TySyn::Assoc(b, n) => {
                 let bt = r(b)?;
@@ -24803,7 +24833,13 @@ impl Program {
                     params: params.into_iter().zip(&args).map(|((name, _), &ty)| (name.clone(), ty)).collect(),
                 };
                 let (Ok(expected_ty), Ok(actual_ty)) = (self.resolve_env(decl, &expected), self.resolve_env(ty, &actual)) else { continue };
-                if expected_ty != actual_ty && !self.has_param(expected_ty) && !self.has_param(actual_ty) {
+                // In a blanket impl an unconstrained associated type of the
+                // receiver is rigid. A concrete constant cannot implement it.
+                let rigid = matches!(expected_ty, Ty::Assoc(projection)
+                    if projection.base == self_ty && matches!(self_ty, Ty::Param(_))
+                        && implementation.impl_generics.iter().all(|(_, bounds)| bounds.iter().all(|b| !b.contains('=')))
+                        && self.trait_super_binds.get(&trait_name).is_none_or(|(_, bounds)| bounds.iter().all(|b| !b.contains('='))));
+                if expected_ty != actual_ty && (!self.has_param(expected_ty) || rigid) && !self.has_param(actual_ty) {
                     return Err(format!("{}:1: implemented const `{name}` has an incompatible type for trait (E0326)", item.line));
                 }
                 // (E0308: the impl's type with other lifetimes than the trait's, `&'a str` for `&'static str`)

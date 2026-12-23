@@ -2012,6 +2012,11 @@ impl Parser<'_> {
                     return Err(self.err_plain(&format!("the value of the associated type `{n}` is already specified (E0719)")));
                 }
                 self.expect_punct("=")?;
+                if self.tok(0).is_some_and(|t| t.kind == TokKind::Lit) || self.is_punct("-") {
+                    // Point at the associated item even when the literal is on another line.
+                    self.i = start;
+                    return Err(self.err_plain("associated const equality is incomplete (E0658)"));
+                }
                 v.push(GArg::Bind(n, self.ty()?));
             } else if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) && self.punct_at(1, ":") && !self.punct_at(1, "::") {
                 // (an associated type bound `Iterator<Item: Debug>`: `Item = impl Debug`)
@@ -4167,6 +4172,9 @@ impl Parser<'_> {
             }
             let at = self.pos();
             let g = self.group_text_laid_out()?;
+            if matches!(p.segs.as_slice(), [module, name] if matches!(module.name.as_str(), "core" | "std") && name.name == "gca") {
+                return Err(format!("{}:{}: expected expression, found `gca!()` constant", start.line, start.col + 1));
+            }
             return Ok(Expr::Macro(p, g, Span { start, at }));
         }
         if ss && self.is_open("{") && self.struct_lit_follows() {
