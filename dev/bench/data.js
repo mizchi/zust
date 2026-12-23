@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798020634549,
+  "lastUpdate": 1798023238839,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -252332,6 +252332,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 58.552,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ebae618195b7f576acaeb84c3dad72b3133f31b7",
+          "message": "Survey fixes for combine: long impl heads, stringify! const lens, StrLike impls (#2448)\n\ncombine's `zago check` now finishes. It failed in five places:\n\n- An item macro call (`parse_mode_choice!(Input);`) in an impl whose head\n  is longer than 256 tokens (`tuple_choice_parser!` of 19 or more types,\n  each bound in the where clause) was not read as an impl item, so its\n  `;` stayed behind (\"expected an item (found `;`)\"). item_scope now reads\n  back to the head's start however long it is; the `;` / `{` / `}` before\n  the head still ends the scan.\n- `[stringify!(a), ..].len()` in a const: a literal builtin is a constant\n  element. Inside a generic impl, `[$(stringify!($id)),+].len()` over its\n  type parameters no longer counts as a use of them.\n- `(**self).from_utf8()` in `impl StrLike for Vec<u8>`: a deref to an\n  unsized slice place as the receiver of a trait method for `[T]` is\n  borrowed as the method's self, as `*s` of a String already was.\n- A `&[u8]` receiver takes the `[u8]` impl's `&self` method before the\n  `&[u8]` impl's (rustc's by-value step), and a `&&[u8]` receiver the\n  `&[u8]` impl's: `s.from_utf8()` crashed calling the wrong one.\n- `str::from_utf8(b)` beside the program's `impl StrLike for str` is\n  std's (the module's fn, or the primitive's inherent one), not the\n  trait's method.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T18:28:55+09:00",
+          "tree_id": "55b5f9c9afeacd7eda292d5256164928feba2d66",
+          "url": "https://github.com/mizchi/zust/commit/ebae618195b7f576acaeb84c3dad72b3133f31b7"
+        },
+        "date": 1798023235877,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 139.979,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.139,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 20.644,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 17.414,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 42.926,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.359,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.5,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.545,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 131.864,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 768.446,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 577.69,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.944,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 63.443,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 72.771,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 92.293,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.703,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2014.969,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.545,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 560.143,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3827.93,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 73.196,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 111.18,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 44.154,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 83.654,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 83.682,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 216.275,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 67.797,
             "unit": "ms"
           }
         ]
