@@ -3227,3 +3227,39 @@ fn extension_impl_in_raw_named_library_module_is_visible() {
     ]);
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn workspace_orphans_and_extern_bindings() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_foreign_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    std::fs::write(&manifest, "lib dep dep.rs edition=2015\nbin app app.rs dep edition=2015\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), "pub trait Trait<T> {} pub struct Pair<T>(pub T);").unwrap();
+    let app = dir.join("app.rs");
+    std::fs::write(&app, "fn main() {}").unwrap();
+    let crates = zustc::session::read_workspace(&manifest).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (item, code) in [
+        ("impl<T> Trait<Local> for T {}", "E0210"),
+        ("impl<T> Trait<T> for u32 {}", "E0210"),
+        ("impl Trait<dep::Pair<Local>> for u32 {}", "E0117"),
+        ("impl Trait<i32> for Vec<Local> {}", "E0117"),
+        ("extern crate dep as dep;", "E0259"),
+        ("use std as dep;", "E0254"),
+        ("impl Trait<Local> for u32 {}", ""),
+        ("impl<T> Trait<T> for &Local {}", ""),
+        ("impl<T> Trait<Local> for Vec<T> {}", ""),
+        ("#[cfg(any())] extern crate dep; extern crate dep as _;", ""),
+    ] {
+        let src = format!("extern crate dep; use dep::Trait; struct Local;\n{item}\nfn main() {{}}");
+        let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &[(app.clone(), src)]).unwrap();
+        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+        if code.is_empty() {
+            assert!(errors.is_empty(), "{item}: {errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.contains("app.rs:2:") && e.contains(code)), "{item}: {errors:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
