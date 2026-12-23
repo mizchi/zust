@@ -6274,6 +6274,7 @@ pub fn mtch(p: &Program, pt: Ty, t: Ty, sol: &mut [Option<Ty>], lenient: bool, d
                 _ => false,
             }
         }
+        (Ty::Dyn(a), Ty::Dyn(b)) if Program::dyn_impl_elided(a, b) => true,
         (Ty::Dyn(a), Ty::Dyn(b)) if a != b && p.has_param(pt) => {
             let mut inferred = sol.to_vec();
             if !p.match_ty_exact(pt, t, &mut inferred) || !p.same_dyn_alias_type(p.partial_subst(pt, &inferred), t) {

@@ -7148,28 +7148,36 @@ impl Cx<'_> {
                     // (`let p = foo;` / `let v = vec![foo];` with no type written: p's type is foo's own, `fn() {foo}`,
                     // which has no Debug, PartialEq and so on, not the fn pointer zustc gives it)
                     let fn_item_init = if ann_ty.is_none() && self.user_code && self.ty_holds_fn(ty) {
-                        // Pushing into an empty unannotated vector
-                        // fixes its element to the first fn item's type.
-                        // Later pushes are not a common coercion site.
-                        if matches!(ty, Ty::Struct(s) if self.std_struct_name(s) == "Vec")
-                            && matches!(strip_paren(init), Expr::Macro(p, g, _) if is_ident(p,"vec")
-                                && matches!(g.text.trim(), "" | "[]" | "{}" | "()"))
-                        {
-                            let mut first = None;
+                        // In an unannotated collection, the first mutation
+                        // fixes the type of the stored item. Later uses cannot
+                        // turn the whole collection into one of fn pointers.
+                        let mutation = match (ty, strip_paren(init)) {
+                            (Ty::Struct(s), Expr::Macro(p, g, _)) if self.std_struct_name(s) == "Vec"
+                                && is_ident(p, "vec") && matches!(g.text.trim(), "" | "[]" | "{}" | "()") => Some(("push", 0)),
+                            (Ty::Struct(s), Expr::Call(callee, args)) if args.is_empty()
+                                && matches!(self.std_struct_name(s), "Vec" | "HashMap" | "BTreeMap")
+                                && matches!(&**callee, Expr::Path(None, p) if p.segs.iter().all(|s| s.args.is_empty())
+                                    && p.segs.last().is_some_and(|s| s.name == "new")
+                                    && p.segs.iter().rev().nth(1).is_some_and(|t| t.name == self.std_struct_name(s))) =>
+                                Some(if self.std_struct_name(s) == "Vec" { ("push", 0) } else { ("insert", 1) }),
+                            _ => None,
+                        };
+                        let mut stored = None;
+                        if let Some((operation, index)) = mutation {
                             for next in &blk.stmts[i+1..] {
                                 let Stmt::Expr(Expr::MethodCall(receiver, method, _, args, span), _) = next else { break };
-                                if method != "push" || !matches!(&**receiver, Expr::Path(None, p) if ident_of(p) == Some(&name)) { break; }
-                                let [argument] = args.as_slice() else { break };
-                                let Some(item) = self.fn_item(strip_paren(argument)) else { break };
-                                if first.is_some_and(|f| f != item) {
+                                if method != operation || !matches!(&**receiver, Expr::Path(None, p) if ident_of(p) == Some(&name)) { break; }
+                                let Some(argument) = args.get(index) else { break };
+                                let Some(item) = self.fn_item_value(argument) else { break };
+                                if stored.is_some_and(|f| f != item) {
                                     return Err(self.at(span.at, "mismatched types: different fn items have unique types (E0308)".to_string()));
                                 }
-                                first = Some(item);
+                                stored = Some(item);
                             }
                         }
                         match self.fn_item_value(init) {
                             Some(f) => Some((f, true)),
-                            None => self.fn_item_within(init, 0).map(|f| (f, false)),
+                            None => stored.or_else(|| self.fn_item_within(init, 0)).map(|f| (f, false)),
                         }
                         .filter(|&(f, _)| !self.prog.sigs[f as usize].is_generic())
                     } else { None };

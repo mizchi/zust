@@ -17188,3 +17188,47 @@ fn main() {
     let ds = check(&src.replace("impl<I: Source> Source for Wrap<I, I::Item>", "impl<I, V> Source for Wrap<I, V>"));
     assert!(ds.iter().any(|d| d.msg.contains("type annotations needed")), "{ds:?}");
 }
+
+#[test]
+fn collection_of_function_items_does_not_coerce_at_a_record_field() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (collection, insert, args) in [
+        ("HashMap", "insert(1, f)", "u8, fn()"),
+        ("BTreeMap", "insert(1, f)", "u8, fn()"),
+        ("Vec", "push(f)", "fn()"),
+    ] {
+        let src = format!("use std::collections::{{HashMap, BTreeMap}};\nfn f() {{}}\nstruct Store {{ items: {collection}<{args}> }}\nfn main() {{\n    let mut items = {collection}::new();\n    items.{insert};\n    let _ = Store {{ items }};\n}}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|d| d.line == 7 && d.msg.contains("fn item") && d.msg.contains("E0308")), "{src}: {ds:?}");
+        for ok in [
+            src.replace("(f)", "(f as fn())").replace("1, f)", "1, f as fn())"),
+            src.replace("mut items =", &format!("mut items: {collection}<{args}> =")),
+            src.replace("::new()", &format!("::<{args}>::new()")),
+        ] {
+            let ds = check(&ok);
+            assert!(ds.is_empty(), "{ok}: {ds:?}");
+        }
+    }
+}
+
+#[test]
+fn object_coercions_keep_explicit_lifetimes_and_cast_fallback() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for lifetime in ["'b", "'static"] {
+        let src = format!("trait View<'a> {{}}\nfn convert<'a, 'b>(x: &'a dyn View<'a>) -> &'a dyn View<{lifetime}> {{ x }}\nfn main() {{}}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("mismatched types")), "{ds:?}");
+    }
+    let src = r#"
+trait Pair { fn n(&self) -> isize; }
+impl Pair for (isize, isize) { fn n(&self) -> isize { self.0 } }
+fn main() {
+    let pair = (1, 2);
+    let _v = &pair as &dyn Pair;
+}
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 6 && d.msg.contains("i32")), "{ds:?}");
+    let ds = check(&src.replace("(1, 2)", "(1isize, 2isize)"));
+    assert!(ds.is_empty(), "{ds:?}");
+}

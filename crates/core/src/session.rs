@@ -7884,6 +7884,24 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
             }
             let env = TyEnv { self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty };
             record_opaque_bounds(prog, id, &f.sig.ret);
+            // Returning the function itself is different from calling it.
+            // Non-callable bounds need only the item's identity and layout.
+            if !sig.is_generic() && sig.impl_of.is_none() && sig.self_ty.is_none()
+                && f.sig.params.is_empty()
+                && let Some(crate::parse::Ty::Impl(bounds)) = &f.sig.ret
+                && let [crate::parse::Stmt::Expr(crate::parse::Expr::Path(None, path), false)] = f.block.stmts.as_slice()
+                && let [segment] = path.segs.as_slice()
+                && segment.name == prog.names[id as usize] && segment.args.is_empty()
+                && crate::ast_summary::bound_names(bounds).is_ok_and(|names| names.iter().all(|name|
+                    matches!(name.as_str(), "Sized" | "Copy" | "Clone" | "Send" | "Sync" | "Unpin")
+                        && !prog.tdb.user.contains(name)))
+            {
+                let item = prog.opaque_fn_item(id);
+                prog.sigs[id as usize].ret = item;
+                done[k] = true;
+                progress = true;
+                continue;
+            }
             let deref_bound = opaque_deref_bound(prog, f.sig.ret.as_ref());
             // (a generic fn: each instance's return type comes from its body with the instance's arguments, when
             // the instance is made (Insts::request); calls before that see a new type variable)

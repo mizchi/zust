@@ -1973,6 +1973,14 @@ impl Inf<'_> {
                             && let [inner] = self.prog.structs[sid as usize].args.as_slice()
                         {
                             self.literal_target(var, *inner, 0);
+                        } else if let Ty::Struct(sid) = target && self.prog.is_tuple(sid)
+                            && let Some(Shape::Adt(base, _, _)) = self.shape[root as usize]
+                            && base == self.prog.base_of(sid) && !self.known_in_full(var, 0)
+                        {
+                            // For a tuple of known arity, the identity conversion
+                            // constrains each unknown component of the hidden type.
+                            let expected = self.known(target);
+                            self.unify(var, expected);
                         } else if !target.is_int() && !target.is_float() {
                             // (not a number's own: several numbers convert into one, `impl Into<u64>` of a literal
                             // is its fallback i32 (session's tail_number))
@@ -1997,7 +2005,19 @@ impl Inf<'_> {
                         if let Some(assoc) = assoc {
                             let expected = self.ty_var(ty);
                             self.unify(assoc, expected);
+                            if matches!(ty, PTy::Tuple(_) | PTy::Impl(_)) {
+                                self.constrain_opaque_return(assoc, ty);
+                            }
                         }
+                    }
+                }
+            }
+            PTy::Tuple(types) => {
+                if let Some(Shape::Adt(base, start, len)) = self.shape[root as usize]
+                    && self.prog.is_tuple(base)
+                {
+                    for (ty, item) in types.iter().zip(self.adt_vars_of(start, len)) {
+                        self.constrain_opaque_return(item, ty);
                     }
                 }
             }
@@ -2059,7 +2079,43 @@ impl Inf<'_> {
         self.apply_with(callee, args, skip, None, Vec::new())
     }
 
+    /// A function argument is a coercion site. A unique tuple impl
+    /// can determine the types of its numeric literals before fallback.
+    fn tuple_argument(&mut self, sig: &FnSig, param: Ty, arg: u32) {
+        let root = self.find(arg);
+        let Some(Shape::Ref(_, inner)) = self.shape[root as usize] else { return };
+        let value = self.find(inner);
+        let Some(Shape::Adt(base, ..)) = self.shape[value as usize] else { return };
+        if !self.prog.is_tuple(base) { return; }
+        let tr = match param {
+            Ty::Ref(_, Ty::Dyn(tr)) => crate::types::dyn_autos(tr).0,
+            Ty::Ref(_, Ty::Param(i)) => {
+                let Some((_, bounds)) = sig.generics.get(*i as usize) else { return };
+                let [bound] = bounds.as_slice() else { return };
+                bound.split('<').next().unwrap_or(bound).trim()
+            }
+            _ => return,
+        };
+        let Some(clauses) = self.prog.tdb.clauses.get(tr) else { return };
+        let mut candidates = clauses.iter().filter(|c| {
+            !matches!(c.self_ty, Some(Ty::Struct(s)) if self.prog.base_of(s) != base)
+        });
+        if let (Some(c), None) = (candidates.next(), candidates.next())
+            && let Some(target @ Ty::Struct(_)) = c.self_ty && !self.prog.has_param(target)
+        {
+            self.literal_target(inner, target, 0);
+        }
+    }
+
     fn apply_with(&mut self, callee: Option<u32>, args: Vec<u32>, skip: usize, self_ty: Option<Ty>, pre: Vec<Option<u32>>) -> u32 {
+        if let Some(id) = callee && skip == 0 && !args.is_empty() {
+            let sig = &self.prog.sigs[id as usize];
+            for (&param, &arg) in sig.params.iter().zip(&args) {
+                if let Ty::Ref(_, Ty::Dyn(_) | Ty::Param(_)) = param {
+                    self.tuple_argument(sig, param, arg);
+                }
+            }
+        }
         let result = self.s.apply_with(callee, args, skip, self_ty, pre);
         if let Some(id) = callee {
             self.record_os_text_result(id, result);

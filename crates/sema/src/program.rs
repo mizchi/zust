@@ -20187,6 +20187,21 @@ impl Program {
         Ty::Assoc(intern_assoc(AssocTy { base: tup, name: format!("{}SliceIndex#Output", crate::ast_types::TARGS_PREFIX) }))
     }
 
+    /// A function's identity is independent of its signature. In particular
+    /// the item can be returned without recursively constructing its result.
+    pub fn opaque_fn_item(&mut self, id: u32) -> Ty {
+        let mut def = StructDef::blank(format!("#fn_item:{}", self.names[id as usize]), false);
+        def.laid = true;
+        let mut h = KeyHasher::new();
+        h.add(&def.name);
+        def.deep = h.finish();
+        let sid = self.structs.push(def);
+        let traits = vec![String::from("Clone"), String::from("Copy")];
+        self.impls.extend(traits.iter().map(|t| (sid, t.clone())));
+        self.derived.insert(sid, traits);
+        Ty::Struct(sid)
+    }
+
     pub fn tuple_base(&self, n: usize) -> u32 {
         if let Some(&id) = self.structs.tuples.lock().unwrap().get(&n) {
             return id;
@@ -24229,6 +24244,7 @@ impl Program {
             // (`dyn A<T>` against `dyn A<i32>`: their type arguments)
             // (or the same with its parameters' names, the ones known given: a value coerced to the type with them
             // (dyn_unmarked), `Fn(i32) -> U` for `Fn(T) -> U` with T = i32)
+            (Ty::Dyn(p), Ty::Dyn(a)) if Self::dyn_impl_elided(p, a) => true,
             (Ty::Dyn(p), Ty::Dyn(a)) if p != a && p.contains(PMARK) && self.dyn_named_as(p, a, sol) => true,
             (Ty::Dyn(p), Ty::Dyn(a)) if p != a && p.contains(PMARK) => match (self.dyn_parts(p), self.dyn_parts(a)) {
                 // (a trait object's arguments are no coercion site: their references' mutabilities agree)
@@ -26057,6 +26073,17 @@ impl Program {
         let base = crate::types::dyn_autos(d).0.trim();
         let base = base.split('<').next()?.trim();
         base.split('+').next()?.trim().path_tail()
+    }
+
+    /// A single generic lifetime on the impl's trait object can match
+    /// an elided argument. Preserve the principal and both auto traits.
+    pub(crate) fn dyn_impl_elided(pattern: &str, actual: &str) -> bool {
+        let (p, ps, py) = crate::types::dyn_autos(pattern);
+        let (a, send, sync) = crate::types::dyn_autos(actual);
+        ps == send && py == sync && p.strip_prefix(a)
+            .and_then(|s| s.trim().strip_prefix('<')?.strip_suffix('>'))
+            .and_then(|s| s.trim().strip_prefix('\''))
+            .is_some_and(|arg| !arg.is_empty() && arg != "static" && arg.chars().all(|c| c.is_alphanumeric() || c == '_'))
     }
 
     /// Whether two types `&..&dyn Tr` are one: the same references to the same principal, the object's lifetime and

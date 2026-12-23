@@ -4887,6 +4887,13 @@ impl Cx<'_> {
 
     /// Fn item to fn pointer value. Generic: type arguments from the turbofish or expected type (`fn(i64) -> i64`)
     pub(crate) fn fn_value(&mut self, e: &Expr, id: u32, expected: Option<Ty>) -> R<V> {
+        if let Some(Ty::Struct(sid)) = expected
+            && self.prog.sigs[id as usize].ret == Ty::Struct(sid)
+            && self.prog.structs[sid as usize].name.strip_prefix("#fn_item:") == Some(self.prog.names[id as usize].as_str())
+        {
+            let ty = Ty::Struct(sid);
+            return Ok((Some(self.temp(ty)), ty));
+        }
         let expected = expected.or_else(|| {
             if !self.prog.sigs[id as usize].is_generic() {
                 return None;
