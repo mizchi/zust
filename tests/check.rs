@@ -13813,6 +13813,7 @@ fn main() {}
 fn expression_fragments_in_patterns_keep_input_spans_and_allow_guards() {
     let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
     for (src, line, msg) in [
+        ("macro_rules! p { ($e:expr) => { $e } }\nmacro_rules! bad { () => { p!(1 + 2) } }\nfn main(){let _ = matches!(Some(1), Some(bad!()));}", 2, "arbitrary expressions"),
         ("macro_rules! p { ($e:expr) => { if let $e = Some(1) {} } }\nfn main() { p!(Some(2)); }", 2, "arbitrary expressions"),
         ("macro_rules! p { ($($e:expr),*) => { match 3 { $($e => {},)* _ => {} } } }\nfn main() { p!(1,\n 2 + 3); }", 3, "arbitrary expressions"),
         ("fn main() { match 1 { x if x == 1 {\nself.f();\n} } }", 2, "expected identifier"),
@@ -13824,6 +13825,8 @@ fn expression_fragments_in_patterns_keep_input_spans_and_allow_guards() {
         assert!(errors.iter().any(|e| e.line == line && e.msg.contains(msg)), "{src}: {errors:?}");
     }
     let errors = check("macro_rules! g { ($p:pat if $e:expr) => { match 2 { $p if $e => {}, _ => {} } } } fn main() { g!(x if x > 1); }");
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check("macro_rules! p { ($e:expr) => { $e } } fn main() { let _ = matches!(p!(1+2), 3 if p!(true)); }");
     assert!(errors.is_empty(), "{errors:?}");
 }
 
@@ -16319,4 +16322,27 @@ fn main() { assert_eq!(wire::Encode::encode(Wrap(3)), 3); }
     let unrelated = source.replace("impl wire::Encode for Wrap", "impl Wrap").replace("wire::Encode::encode(Wrap(3))", "Wrap(3).encode()");
     let errors = Session::new(Options::default()).check(&unrelated);
     assert!(errors.iter().any(|e| e.msg.contains("E0599")), "{errors:?}");
+}
+
+#[test]
+fn imports_respect_block_type_bindings_and_builtin_aliases() {
+    let check = |src: &str| Session::new(Options { edition: 2018, jobs: 1, ..Options::default() }).check(src);
+    for (src, line, message) in [
+        ("mod m {pub struct T;} fn main(){struct T;\nuse m::T;}", 2, "E0255"),
+        ("trait A {fn new() -> Self;}\nuse A::{new};\nfn main(){}", 2, "E0658"),
+        ("use inline as attr;\n#[attr] fn main(){}", 2, "built-in attribute"),
+        ("use clippy as tool;\n#[tool::skip] fn main(){}", 2, "tool module"),
+        ("type A = dyn;\ntype B = dyn::dyn; fn main(){}", 2, "found keyword"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(message)), "{src}: {ds:?}");
+    }
+    for src in [
+        "mod m {pub struct T;} fn main(){struct T; use m::T as Other;}",
+        "mod m {pub struct T;} fn main(){ {struct T;} {use m::T;} }",
+        "mod m {pub fn f(){}} use m::{f}; #[inline] fn main(){f();}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
 }

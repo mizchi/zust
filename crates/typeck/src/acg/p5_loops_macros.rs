@@ -2719,6 +2719,9 @@ impl Cx<'_> {
             }
             // `try!(e)` (2015): `e?`
             "r#try" | "try" => {
+                if let Some(args) = self.macro_args_of(g) && let [e @ Expr::Try(_)] = args.as_slice() {
+                    return self.expr(e, expected);
+                }
                 let args = self.macro_args(p, g)?;
                 let Some(x) = args.into_iter().next() else {
                     return err(SP, "`try!` takes an expression");

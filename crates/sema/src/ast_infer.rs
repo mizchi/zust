@@ -5657,21 +5657,17 @@ impl Inf<'_> {
             self.pos_record -= 1;
             return v;
         }
-        // (`try!(e)` (2015): `e?`, its value the Ok's (`try!(path.file_stem().ok_or_else(..)).to_string_lossy()`,
-        // `for e in try!(path.read_dir().map_err(..))`: vcpkg), recorded by position for the code generator, which
-        // lowers it as `e?`)
-        if matches!(name, "try" | "r#try") {
-            let Some(x) = ast_closure::macro_args_in(g, self.mbase).and_then(|xs| xs.into_iter().next()) else { return self.var() };
-            self.pos_record += 1;
-            let v = self.expr_kept(Expr::Try(Box::new(x)), false);
-            self.pos_record -= 1;
-            return v;
-        }
-        // (`ready!(e)` (std::task): the match it stands for, kept for the code generator as matches!'s parts are)
-        if name == "ready" {
+        // Keep both desugarings for codegen. In particular, the operand
+        // of try!(s.parse()) needs the inference entry for that exact tree.
+        if matches!(name, "try" | "r#try" | "ready") {
             let k = g.as_ptr() as usize;
             if !self.margs.contains_key(&k) {
-                if let Some(m) = ast_closure::ready_match_in(g, self.mbase) {
+                let lowered = if name == "ready" {
+                    ast_closure::ready_match_in(g, self.mbase)
+                } else {
+                    ast_closure::macro_args_in(g, self.mbase).and_then(|xs| xs.into_iter().next()).map(|x| Expr::Try(Box::new(x)))
+                };
+                if let Some(m) = lowered {
                     let ki = self.keep.len();
                     self.keep.push(vec![m]);
                     self.margs.insert(k, ki);

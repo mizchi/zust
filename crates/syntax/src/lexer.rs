@@ -6388,6 +6388,9 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             {
                 root -= 3;
             }
+            // The import binds the final name locally, but its path names
+            // an item of the source module, even with a local homonym.
+            if root < k && root > 0 && tok(root - 1) == b"use" { return true; }
             if root < k && matches!(tok(root), b"super" | b"crate" | b"self") {
                 return true;
             }

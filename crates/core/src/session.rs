@@ -2352,6 +2352,8 @@ impl Session {
         let src0_shared = ((self.ctx.map.inputs.is_empty() || standalone_privacy || workspace_privacy)
             && ((modules || aliased_modules) && (src0.contains("::") || has_use && src0.contains("use self")) || has_restricted_visibility(src0)
                 || workspace_privacy && src0.contains("type ")
+                || standalone && !modules && has_use && memchr::memmem::find(src0.as_bytes(), b"trait ").is_some()
+                    && memchr::memmem::find_iter(src0.as_bytes(), b"use ").any(|at| src0.as_bytes().get(at + 4).is_some_and(u8::is_ascii_uppercase))
                 || standalone && modules && has_mod && (src0.contains("struct ") || src0.contains("enum ") || src0.contains("trait ") || src0.contains("const "))
                 || standalone && memchr::memmem::find(src0.as_bytes(), b"crate::").is_some()
                     && memchr::memmem::find(src0.as_bytes(), b"type ").is_some()
@@ -2757,7 +2759,7 @@ impl Session {
                             }
                             // Unsupported projections need not hide a name resolution
                             // error in the same crate.
-                            if e == "unsupported impl self type"
+                            if (e == "unsupported impl self type" || e.contains("only available in impls"))
                                 && let Some(toks) = src0_toks
                                 && let Some(d) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut None, &mut None, None, None, PrivacyScan::Full, None, source_delimiters.as_deref())
                             {
@@ -17863,8 +17865,16 @@ fn private_path(
         {
             return Some(unresolved(segs, 0));
         }
-        // An import may stop at a trait or its associated item, but the
-        // item cannot act as another module in the import path.
+        // A trait can be imported, but importing its associated items
+        // directly requires the import_trait_associated_functions feature.
+        if standalone && in_use && s + 2 == segs.len() && glob == 0
+            && items[cur].iter().any(|it| it.name == t(segs[s]) && it.kind == "trait")
+            && !items[cur].iter().any(|it| it.name == t(segs[s]) && it.child != usize::MAX)
+            && !(src.contains("import_trait_associated_functions") && enabled_features(src).iter().any(|f| f == "import_trait_associated_functions"))
+        {
+            return Some((segs[s + 1], "`use` associated items of traits is unstable (E0658)".into()));
+        }
+        // An associated item cannot act as another module in the import path.
         if standalone && in_use && s == 0 && !unknown_mods && !open_ended[cur] {
             if segs.len() > 2 && items[cur].iter().any(|it| it.name == first && it.kind == "trait")
                 && !items[cur].iter().any(|it| it.name == first && it.child != usize::MAX)
@@ -18496,6 +18506,28 @@ fn private_path(
                             && !extern_names(externs).any(|name| name.as_bytes() == t(f))
                         {
                             keep(Some(unresolved(l, 0)));
+                        }
+                    }
+                }
+                // Resolve type namespace conflicts before hoisting can rename
+                // the local item or the final segment of an imported path.
+                if standalone && !imp_at.contains_key(&k) && !lead {
+                    for leaf in &leaves {
+                        let [module, member] = leaf.segs.as_slice() else { continue };
+                        let Some(child) = items[if injected { 0 } else { m }].iter()
+                            .find(|it| it.name == t(*module) && it.child != usize::MAX).map(|it| it.child) else { continue };
+                        if leaf.glob != 0 || !items[child].iter().any(|it| it.name == t(*member)
+                            && matches!(it.kind, "struct" | "unit struct" | "tuple struct" | "enum" | "type alias" | "trait" | "module")) { continue; }
+                        let name = if t(*member + 1) == b"as" { t(*member + 2) } else { t(*member) };
+                        let Some(open) = (lo..k).rev().find(|&o| t(o) == b"{" && close[o] > k) else { continue };
+                        let mut q = open + 1;
+                        while q < close[open].min(n) {
+                            if matches!(t(q), b"struct" | b"enum" | b"type" | b"trait" | b"mod") && t(q+1) == name {
+                                let name = String::from_utf8_lossy(name);
+                                keep(Some(((*member).max(q + 1), format!("the name `{name}` is defined multiple times (E0255)"))));
+                                break;
+                            }
+                            q = if matches!(t(q), b"{" | b"[" | b"(") { close[q].saturating_add(1) } else { q + 1 };
                         }
                     }
                 }

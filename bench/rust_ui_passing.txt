@@ -1091,6 +1091,7 @@ compile-fail	binop/shift-various-bad-types.rs
 compile-fail	binop/spaceship.rs
 compile-fail	binop/struct-field-generic-type-binary-assignment-error-6738.rs
 run-pass	binop/structured-compare.rs
+compile-fail	blind/blind-item-block-item-shadow.rs
 compile-fail	blind/blind-item-block-middle.rs
 compile-fail	blind/blind-item-item-shadow.rs
 compile-fail	block-result/block-must-not-have-result-do.rs
@@ -3978,6 +3979,7 @@ compile-fail	feature-gates/feature-gate-guard-patterns.rs
 compile-fail	feature-gates/feature-gate-impl-trait-in-bindings.rs
 compile-fail	feature-gates/feature-gate-impl_trait_in_assoc_type.rs
 compile-fail	feature-gates/feature-gate-impl_trait_in_fn_trait_return.rs
+compile-fail	feature-gates/feature-gate-import-trait-associated-functions.rs
 check-pass	feature-gates/feature-gate-ineffective_unstable_reexports.rs
 compile-fail	feature-gates/feature-gate-inherent_associated_types.rs
 compile-fail	feature-gates/feature-gate-intrinsics.rs
@@ -4624,6 +4626,7 @@ compile-fail	hygiene/hygienic-label-4.rs
 run-pass	hygiene/hygienic-labels-in-let.rs
 run-pass	hygiene/hygienic-labels.rs
 run-pass	hygiene/issue-15221.rs
+run-pass	hygiene/issue-29746.rs
 check-pass	hygiene/issue-32922.rs
 run-pass	hygiene/issue-40847.rs
 check-pass	hygiene/issue-61574-const-parameters.rs
@@ -6546,6 +6549,7 @@ run-pass	macros/syntax-extension-source-utils.rs
 compile-fail	macros/test-on-crate-root.rs
 compile-fail	macros/tokenstream-ice-issue-149954.rs
 check-pass	macros/trait-bound-not-parsed-as-matcher.rs
+run-pass	macros/try-macro.rs
 check-pass	macros/two-macro-use.rs
 check-pass	macros/type-macros-simple.rs
 run-pass	macros/typeck-macro-interaction-issue-8852.rs
@@ -8433,6 +8437,7 @@ run-pass	pattern/issue-8351-1.rs
 run-pass	pattern/issue-8351-2.rs
 compile-fail	pattern/issue-88074-pat-range-type-inference-err.rs
 check-pass	pattern/issue-88074-pat-range-type-inference.rs
+compile-fail	pattern/issue-92074-macro-ice.rs
 compile-fail	pattern/issue-94866.rs
 compile-fail	pattern/issue-95878.rs
 compile-fail	pattern/manually-drop-dangling-ref.rs
@@ -9525,6 +9530,7 @@ run-pass	runtime/stdout-before-main.rs
 compile-fail	rust-2018/async-ident-allowed.rs
 compile-fail	rust-2018/async-ident.rs
 compile-fail	rust-2018/dyn-keyword.rs
+compile-fail	rust-2018/dyn-trait-compatibility.rs
 compile-fail	rust-2018/edition-lint-fully-qualified-paths.rs
 compile-fail	rust-2018/edition-lint-inter-outlives/edition-lint-infer-outlives-multispan.rs
 compile-fail	rust-2018/edition-lint-inter-outlives/edition-lint-infer-outlives.rs
@@ -9555,6 +9561,7 @@ check-pass	rust-2018/uniform-paths/block-scoped-shadow.rs
 compile-fail	rust-2018/uniform-paths/issue-54253.rs
 check-pass	rust-2018/uniform-paths/issue-55779.rs
 compile-fail	rust-2018/uniform-paths/issue-87932.rs
+compile-fail	rust-2018/uniform-paths/prelude-fail-2.rs
 compile-fail	rust-2018/uniform-paths/prelude-fail.rs
 run-pass	rust-2018/uniform-paths/redundant.rs
 compile-fail	rust-2018/unresolved-asterisk-imports.rs
