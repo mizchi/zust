@@ -971,7 +971,8 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
         }
         if paths && (prev == "use" || prev == ":" && before == ":" && matches!(word(k.wrapping_sub(3)), "<" | "as" | "=" | "use" | "("))
             && tokens[k].0 == 0 && !matches!(name, "crate" | "super" | "self")
-            && tokens.windows(2).any(|w| &src.as_bytes()[w[0].1..w[0].2] == b"mod" && &src.as_bytes()[w[1].1..w[1].2] == name.as_bytes())
+            && (tokens.windows(2).any(|w| &src.as_bytes()[w[0].1..w[0].2] == b"mod" && &src.as_bytes()[w[1].1..w[1].2] == name.as_bytes())
+                || externs.iter().any(|(_, decl)| decl.trim_end_matches(';').split_whitespace().rev().take(2).eq([name, "as"])))
             && denied(src, pos, "absolute_paths_not_starting_with_crate", "rust_2018_compatibility")
         {
             return error("absolute paths must start with `self`, `super`, `crate`, or an external crate name in the 2018 edition");
