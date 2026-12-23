@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798050283114,
+  "lastUpdate": 1798050294516,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -364504,6 +364504,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 461.836,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6225f79fba192ed0e1ca71e2e9f694d59daf5589",
+          "message": "zustscript: the errors of a `native fn`'s Rust at their places in the .zsc file (#2498)\n\n`--target native` reports zustc's errors, all of them, where they are in the\nsource instead of in `.native.rs`. `zsc lsp` checks the Rust of the native side\n(the `native fn`s, the `@native` functions and what they reach) as it does the\nwasm layer's, for the host.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T17:19:57Z",
+          "tree_id": "c07d190b62139bd522543b0843b1842282c1bd62",
+          "url": "https://github.com/mizchi/zust/commit/6225f79fba192ed0e1ca71e2e9f694d59daf5589"
+        },
+        "date": 1798050292690,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.509,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.632,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 4.567,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 88.002,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.63,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.706,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.57,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 810.498,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 490.02,
             "unit": "MiB"
           }
         ]
