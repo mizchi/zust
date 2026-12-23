@@ -136,6 +136,8 @@ run-pass	array-slice-vec/slice.rs
 run-pass	array-slice-vec/slice_binary_search.rs
 check-pass	array-slice-vec/slice_is_sorted_by_borrow.rs
 compile-fail	array-slice-vec/subslice-only-once-semantic-restriction.rs
+run-pass	array-slice-vec/subslice-patterns-const-eval-match.rs
+run-pass	array-slice-vec/subslice-patterns-const-eval.rs
 check-pass	array-slice-vec/subslice-range-return-ref.rs
 compile-fail	array-slice-vec/suggest-array-length.rs
 run-pass	array-slice-vec/variance-vec-covariant.rs
