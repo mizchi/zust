@@ -4727,15 +4727,23 @@ impl Inf<'_> {
                     None => l,
                 }
             }
-            "<<=" | ">>=" => self.known(Ty::Unit),
+            "<<=" | ">>=" if !adt => self.known(Ty::Unit),
             // (a struct's with impls for two right operands, `AddAssign<Saturating<u8>>` and `AddAssign<u8>` (std's
-            // Saturating, #304): the one the right operand's type picks, an integer literal the one for a number; the
-            // operands are not unified)
-            "+=" | "-=" | "*=" => {
+            // Saturating, #304), or four (std's Wrapping's `BitAndAssign<&u32>` and the others): the one the right
+            // operand's type picks, an integer literal the one for a number; the operands are not unified, nor a
+            // shift's at all)
+            "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "&=" | "|=" | "<<=" | ">>=" => {
                 let m = match op {
                     "+=" => "add_assign",
                     "-=" => "sub_assign",
-                    _ => "mul_assign",
+                    "*=" => "mul_assign",
+                    "/=" => "div_assign",
+                    "%=" => "rem_assign",
+                    "^=" => "bitxor_assign",
+                    "&=" => "bitand_assign",
+                    "|=" => "bitor_assign",
+                    "<<=" => "shl_assign",
+                    _ => "shr_assign",
                 };
                 let found = match self.resolve(l) {
                     Some(Ty::Struct(sid)) if adt => self.prog.method(sid, m),
@@ -4746,7 +4754,7 @@ impl Inf<'_> {
                     if g.len() > 1 {
                         let g = g.clone();
                         let rt = self.resolve(r);
-                        let pick: Vec<u32> = g
+                        let mut pick: Vec<u32> = g
                             .iter()
                             .copied()
                             .filter(|&c| {
@@ -4758,17 +4766,41 @@ impl Inf<'_> {
                                 }
                             })
                             .collect();
+                        // (of none or two or more, a right operand with a literal in it, `&2` / `&Wrapping(2)` (whose
+                        // resolved type has the literal's default i32, which `T` and `&T` both take, and `&usize` not): the
+                        // one whose right side, with the impl's parameters the receiver's (`&u32` / `&Wrapping<u32>`), the
+                        // operand may be)
+                        if pick.len() != 1 && let Some(lt) = self.resolve(l) {
+                            let concrete: Vec<(u32, Ty)> = (if pick.is_empty() { &g } else { &pick })
+                                .iter()
+                                .filter_map(|&c| {
+                                    let sig = &self.prog.sigs[c as usize];
+                                    let recv = match *sig.params.first()? {
+                                        Ty::Ref(_, s) => *s,
+                                        p0 => p0,
+                                    };
+                                    let mut sol = vec![None; sig.generics.len()];
+                                    if !self.prog.match_ty(recv, lt, &mut sol) {
+                                        return None;
+                                    }
+                                    let args = sol.into_iter().collect::<Option<Vec<Ty>>>()?;
+                                    Some((c, self.prog.subst(*sig.params.get(1)?, &args)))
+                                })
+                                .collect();
+                            let fitting: Vec<u32> = concrete.into_iter().filter(|&(_, pt)| self.fits(r, pt, 0)).map(|(c, _)| c).collect();
+                            if let [c] = fitting.as_slice() {
+                                pick = vec![*c];
+                            }
+                        }
                         if let [c] = pick.as_slice() {
                             self.apply_recv(Some(*c), vec![r], l);
                             return self.known(Ty::Unit);
                         }
                     }
                 }
-                self.unify(l, r);
-                self.known(Ty::Unit)
-            }
-            "/=" | "%=" | "^=" | "&=" | "|=" => {
-                self.unify(l, r);
+                if !matches!(op, "<<=" | ">>=") {
+                    self.unify(l, r);
+                }
                 self.known(Ty::Unit)
             }
             _ => {
@@ -4814,28 +4846,51 @@ impl Inf<'_> {
     #[cold]
     #[inline(never)]
     fn pick_binop_overload(&mut self, id: u32, lt: Option<Ty>, r: u32) -> u32 {
-        let Some(g) = self.prog.overloads.get(self.prog.names[id as usize].split('#').next().unwrap_or("")).filter(|g| g.len() > 1) else {
+        let prog = self.prog;
+        let Some(g) = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or("")).filter(|g| g.len() > 1) else {
             return id;
         };
-        let (Some(lt), Some(rt)) = (lt, self.resolve(r)) else { return id };
-        if self.prog.has_param(lt) || self.prog.has_param(rt) {
+        let Some(lt) = lt else { return id };
+        if prog.has_param(lt) {
             return id;
         }
-        let prog = self.prog;
-        let pick: Vec<u32> = g
+        let bounds_hold = |sig: &crate::program::FnSig, sol: &[Option<Ty>]| {
+            sig.generics.iter().zip(sol).all(|((_, bs), a)| a.is_none_or(|a| prog.has_param(a) || bs.iter().all(|b| prog.implements(a, b))))
+        };
+        if let Some(rt) = self.resolve(r) && !prog.has_param(rt) {
+            let pick: Vec<u32> = g
+                .iter()
+                .copied()
+                .filter(|&c| {
+                    let sig = &prog.sigs[c as usize];
+                    let [p0, p1] = sig.params[..] else { return false };
+                    let mut sol = vec![None; sig.generics.len()];
+                    // (Self exactly: a `*const T` impl is not one for `&T`)
+                    prog.match_ty_exact(p0, lt, &mut sol) && prog.match_ty(p1, rt, &mut sol) && bounds_hold(sig, &sol)
+                })
+                .collect();
+            if let [c] = pick[..] {
+                return c;
+            }
+        }
+        // (none or two or more, a right operand with a literal in it, `w + &Wrapping(9)` (whose resolved type has the
+        // literal's default i32): the one whose right side, with the impl's parameters the left operand's
+        // (`&Wrapping<u8>`), the operand may be)
+        let concrete: Vec<(u32, Ty)> = g
             .iter()
-            .copied()
-            .filter(|&c| {
+            .filter_map(|&c| {
                 let sig = &prog.sigs[c as usize];
-                let [p0, p1] = sig.params[..] else { return false };
+                let [p0, p1] = sig.params[..] else { return None };
                 let mut sol = vec![None; sig.generics.len()];
-                // (Self exactly: a `*const T` impl is not one for `&T`)
-                prog.match_ty_exact(p0, lt, &mut sol)
-                    && prog.match_ty(p1, rt, &mut sol)
-                    && sig.generics.iter().zip(&sol).all(|((_, bs), a)| a.is_none_or(|a| prog.has_param(a) || bs.iter().all(|b| prog.implements(a, b))))
+                if !prog.match_ty_exact(p0, lt, &mut sol) || !bounds_hold(sig, &sol) {
+                    return None;
+                }
+                let args = sol.into_iter().collect::<Option<Vec<Ty>>>()?;
+                Some((c, prog.subst(p1, &args)))
             })
             .collect();
-        match pick[..] {
+        let fitting: Vec<u32> = concrete.into_iter().filter(|&(_, pt)| self.fits(r, pt, 0)).map(|(c, _)| c).collect();
+        match fitting[..] {
             [c] => c,
             _ => id,
         }
@@ -5600,6 +5655,52 @@ impl Inf<'_> {
                         self.ambiguous_numeric = Some((sp.at, format!("can't call method `{name}` on ambiguous numeric type `{{float}}` (E0689)")));
                     }
                     self.pre_recv = Some((recv.as_ref() as *const Expr as usize, r));
+                }
+                // (Read's `take` of a reader, `file.take(5)` / `r.by_ref().take(5)`: the prelude's __IoTake of it, as the
+                // call's type check makes it (p2_call), so a buffer the Take reads into is typed through it)
+                // (a receiver of a type parameter (under references) reads by its written bounds, which implements
+                // does not ask, and is not evaluated here when they name no Read, as method_call's of_param: quinn's
+                // `r.take(len)` of an `r: &mut R` with `R: Buf` is Buf's, whose Self is `&mut R`)
+                let param_reads = (name == "take").then(|| {
+                    let mut g = self.gen_ty(recv, 0);
+                    while let Some(Ty::Ref(_, inner)) = g {
+                        g = Some(*inner);
+                    }
+                    match g {
+                        Some(Ty::Param(k)) => Some(self.gen_root.and_then(|root| self.prog.sigs.get(root as usize)?.generics.get(k as usize)).is_some_and(|(_, bounds)| {
+                            bounds.iter().any(|b| matches!(b.split('<').next().unwrap_or(b).trim().rsplit("::").next(), Some("Read" | "BufRead")))
+                        })),
+                        _ => None,
+                    }
+                }).flatten();
+                if name == "take" && tf.is_empty() && self.named_trait.is_none() && param_reads != Some(false)
+                    && let [limit] = args.as_slice()
+                    && self.prog.index.contains_key("__exr_read_take")
+                    && let Some(&base) = self.prog.struct_index.get("__IoTake")
+                {
+                    let receiver = self.expr(recv);
+                    let reader = param_reads.unwrap_or(false) || self.resolve(receiver).is_some_and(|t| {
+                        let prog = self.prog;
+                        let mut own = t;
+                        while let Ty::Ref(_, inner) = own {
+                            own = *inner;
+                        }
+                        // (a `&mut R` reads when R does: implements takes std's `impl<R: Read> Read for &mut R` to hold
+                        // of any R, and bytes' `Buf::take(self, usize)` of a `&mut BufList<T>` is no Read's)
+                        let mut reader = t;
+                        while let Ty::Ref(true, inner) = reader {
+                            reader = *inner;
+                        }
+                        prog.implements(reader, "Read") && !prog.implements(t, "Iterator")
+                            && !matches!(own, Ty::Struct(sid) if prog.self_method(sid, "take").is_some())
+                    });
+                    if reader {
+                        let l = self.expr(limit);
+                        let u = self.known(Ty::U64);
+                        self.unify(l, u);
+                        return self.adt(base, vec![receiver]);
+                    }
+                    self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
                 }
                 if let Some(push) = self.prog.os_string_push && self.named_trait.is_none() {
                     use crate::program::OsText;
@@ -7015,6 +7116,24 @@ impl Inf<'_> {
                 }
                 self.no_record -= 1;
                 let vb = self.prog.struct_index["Vec"];
+                let vv = self.adt(vb, vec![el]);
+                let callee = self.fn_by(p);
+                return self.apply(callee, vec![vv], 0);
+            }
+        }
+        // (and through a type parameter that is one of them, `X::from(a)` with `X: From<[T; N]>` and X a VecDeque<T>:
+        // the array as a Vec of its elements, as the code generator moves it into one)
+        if let (Expr::Path(None, p), [x]) = (f, args)
+            && let [owner, m] = p.segs.as_slice()
+            && m.name == "from"
+            && let Some(&(_, Ty::Struct(sid))) = self.env.params.iter().find(|(g, _)| *g == owner.name)
+            && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&i| i >= self.prog.prelude_from)
+            && matches!(self.prog.structs[self.prog.base_of(sid) as usize].name.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap" | "LinkedList")
+            && let Some(&vb) = self.prog.struct_index.get("Vec")
+        {
+            let v = self.expr(x);
+            if let Some(Ty::Array(e, _)) = self.resolve(v) {
+                let el = self.known(*e);
                 let vv = self.adt(vb, vec![el]);
                 let callee = self.fn_by(p);
                 return self.apply(callee, vec![vv], 0);
@@ -12088,6 +12207,15 @@ impl Inf<'_> {
                 self.char_try_into.push((dst, error));
                 self.adt(rb, vec![dst, error])
             }
+            // (a bool's, into a number: std's blanket TryInto of a lossless From, whose error is Infallible)
+            "try_into" if recv_ty == Some(Ty::Bool) => match (self.prog.struct_index.get("Result").copied(), self.prog.struct_index.get("Infallible").copied()) {
+                (Some(rb), Some(eb)) => {
+                    let t = self.var();
+                    let e = self.known(Ty::Struct(eb));
+                    self.adt(rb, vec![t, e])
+                }
+                _ => self.var(),
+            },
             "try_into" => match (self.prog.struct_index.get("Result").copied(), self.prog.struct_index.get("TryFromIntError").copied()) {
                 (Some(rb), Some(eb)) => {
                     // A generic conversion method provided by an extension trait can

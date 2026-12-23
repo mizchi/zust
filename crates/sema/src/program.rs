@@ -4348,6 +4348,20 @@ pub fn written_lifetimes(bound: &str) -> Vec<&str> {
 /// bit operator traits of integers
 const INT_OPS: &[&str] = &["BitAnd", "BitOr", "BitXor", "Shl", "Shr", "Not", "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign"];
 
+/// The operator traits core gives a shared reference to a scalar of this type (its forward_ref_binop and
+/// forward_ref_unop impls): the arithmetic ones of a number, the bit ones of an integer and of a bool, Neg of a signed
+/// integer and of a float
+fn scalar_ref_operator(scalar: Ty, tr: &str) -> bool {
+    let arithmetic = matches!(tr, "Add" | "Sub" | "Mul" | "Div" | "Rem");
+    if scalar.is_int() {
+        arithmetic || matches!(tr, "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr" | "Not") || (tr == "Neg" && scalar.signed())
+    } else if scalar.is_float() {
+        arithmetic || tr == "Neg"
+    } else {
+        scalar == Ty::Bool && matches!(tr, "BitAnd" | "BitOr" | "BitXor" | "Not")
+    }
+}
+
 /// The prelude's types that std gives Clone and the prelude leaves to the code generator's field-by-field clone
 /// (implements_std): collections over a Vec or a HashMap, ranges, cells and the iterators that hold only their source
 fn fieldwise_clone(name: &str) -> bool {
@@ -8991,6 +9005,28 @@ impl Program {
                 name == "Error" && self.resolve(&ty) == Ok(error)
             }));
         }
+        // (std's fallible conversions of a char: `u8::try_from(c)` (and u16's, usize's) with TryFromCharError,
+        // `char::try_from(n)` of a u32 with CharTryFromError, which acg lowers itself. Their errors by name, when the
+        // program has them)
+        if (tr.starts_with("Try") || tr.starts_with("std::convert::Try") || tr.starts_with("core::convert::Try"))
+            && !self.user_traits.contains("TryFrom") && !self.user_traits.contains("TryInto")
+            && let Some(head) = tr.split_once('<').map(|(head, _)| head.trim().path_tail().unwrap_or(head))
+            && matches!(head, "TryFrom" | "TryInto")
+            && let Some((_, args)) = crate::ast_summary::bound_args(tr)
+            && let [other] = args.as_slice()
+            && let Ok(other) = self.resolve(other)
+            && let (source, target) = if head == "TryFrom" { (other, t) } else { (t, other) }
+            && let Some(error) = match (source, target) {
+                (Ty::Char, Ty::U8 | Ty::U16 | Ty::Usize) => Some("TryFromCharError"),
+                (Ty::U32, Ty::Char) => Some("CharTryFromError"),
+                _ => None,
+            }
+        {
+            let error = self.struct_index.get(error).map(|&id| Ty::Struct(id));
+            return Some(crate::ast_summary::assoc_bindings(tr).into_iter().all(|(name, ty)| {
+                name == "Error" && error.is_some_and(|e| self.resolve(&ty) == Ok(e))
+            }));
+        }
         // Slice-to-array conversions are lowered by acg. A generic caller can also require their std trait bound.
         if let Ty::Array(element, _) = t
             && let Some(source) = tr.strip_prefix("TryFrom").and_then(|r| r.trim().strip_prefix('<')).and_then(|r| r.strip_suffix('>'))
@@ -9029,6 +9065,16 @@ impl Program {
                 if range || (seq && arg == "usize") {
                     return Some(true);
                 }
+            }
+            // (and of a VecDeque by its position, and Index of a map by a borrowed key, `m[&k]`, which zustc indexes
+            // itself too)
+            let arg = || rest.split([',', '>']).next().unwrap_or("").trim().to_string();
+            let prelude = matches!(t, Ty::Struct(sid) if self.is_prelude_struct(sid));
+            if prelude && base_name(t) == Some("VecDeque") && arg() == "usize" {
+                return Some(true);
+            }
+            if prelude && !tr.starts_with("IndexMut") && matches!(base_name(t), Some("HashMap" | "BTreeMap")) && arg().starts_with('&') {
+                return Some(true);
             }
         }
         match (t, tr) {
@@ -9076,11 +9122,33 @@ impl Program {
                 Some(parse_fn_bound(tr).is_some_and(|(k, ps, _)| k == "FnOnce" && ps.is_empty()) && self.implements(self.unwind_safe_inner(t)?, tr))
             }
             (Ty::Box(_), "Deref" | "DerefMut") => Some(true),
+            // (std's `impl FromIterator<..> for Box<str>` (of chars, strs, Strings, Cows and boxed strs) and `for Box<[T]>`,
+            // which a collect makes itself; its AsMut, and an Rc's and an Arc's AsRef, of the value; and the iterator traits
+            // of a box of an iterator that has them)
+            (Ty::Box(Ty::Str | Ty::Slice(_)), "FromIterator") | (Ty::Box(_), "AsMut") => Some(true),
+            (Ty::Struct(sid), "AsRef") if self.is_prelude_rc(self.base_of(sid)) => Some(true),
+            (Ty::Box(i), "FusedIterator" | "ExactSizeIterator" | "DoubleEndedIterator") if !matches!(i, Ty::Dyn(_)) => Some(self.implements(*i, tr)),
+            // (std's Sum and Product of its numeric wrappers, of Duration and of Option and Result, whose sums acg lowers
+            // itself (`__exr_sum_wrapping` and the others), so the prelude's Sum and Product have no impls for them: of
+            // every Wrapping, of a Saturating of an unsigned integer (std's saturating_integer_sum_product), Duration's
+            // Sum, and Option's and Result's of a type that has the trait)
+            (Ty::Struct(sid), "Sum" | "Product")
+                if !self.user_traits.contains(tr) && self.is_prelude_struct(self.base_of(sid))
+                    && matches!(base_name(t), Some("Wrapping" | "Saturating" | "Duration" | "Option" | "Result")) =>
+            {
+                let arg = self.structs[sid as usize].args.first().copied();
+                Some(match base_name(t) {
+                    Some("Wrapping") => arg.is_some_and(|a| a.is_int()),
+                    Some("Saturating") => arg.is_some_and(|a| a.is_int() && !a.signed()),
+                    Some("Duration") => tr == "Sum",
+                    _ => arg.is_some_and(|a| self.implements(a, tr)),
+                })
+            }
             // (std's ExactSizeIterator of Copied: of one over an iterator that is one, as its impl's `I:
             // ExactSizeIterator` says, a bound of std's trait that impl_applies does not check. `iter().filter(p).copied()`
-            // is none)
+            // is none. Also Fuse's, Inspect's, Skip's and StepBy's)
             (Ty::Struct(sid), "ExactSizeIterator")
-                if matches!(base_name(t), Some("Copied" | "Map" | "Cloned" | "Rev" | "Enumerate" | "Take" | "Peekable")) && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) =>
+                if matches!(base_name(t), Some("Copied" | "Map" | "Cloned" | "Rev" | "Enumerate" | "Take" | "Peekable" | "Fuse" | "Inspect" | "Skip" | "StepBy")) && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) =>
             {
                 Some(self.structs[sid as usize].args.first().is_some_and(|&i| self.implements(i, tr)))
             }
@@ -9115,25 +9183,39 @@ impl Program {
             // (std's FusedIterator of the prelude's iterators that std makes one, which the prelude does not write out:
             // the collections' and strings' own iterators, ranges, Empty / Once; Fuse always; and the adapters std makes
             // one over an iterator that is one (their first argument). `vec.into_iter()` for a `T: FusedIterator`)
+            // (the prelude's own names of std's iterators count too: HashMap's HmIter, VecDeque's DqIter, a str's
+            // Split; and an iterator whose `next` is not taken, of a program that only bounds it, is one by its Iterator)
             (Ty::Struct(sid), "FusedIterator")
                 if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
                     && !self.impls.contains(&(self.base_of(sid), tr.to_string()))
-                    && self.method(sid, "next").is_some() =>
+                    && (self.method(sid, "next").is_some() || self.implements(t, "Iterator")) =>
             {
                 const LEAVES: &[&str] = &[
                     "IntoIter", "Iter", "IterMut", "Drain", "Chars", "CharIndices", "Bytes", "Keys", "Values", "ValuesMut",
                     "IntoKeys", "IntoValues", "Range", "RangeInclusive", "RangeFrom", "Empty", "Once", "OptIter", "Lines",
                     "SplitWhitespace", "Windows", "Chunks", "Fuse",
+                    "DqIntoIter", "DqIter", "DqIterMut", "BtIter", "BtIterMut", "HmIter", "HmIterMut", "HmKeys", "HmValues",
+                    "HmValuesMut", "HmIntoIter", "HmIntoKeys", "HmIntoValues", "HmSetIter", "SetIntoIter", "__SetHeapIter",
+                    "__LinkedListIter", "__VecDrain", "StrDrain", "Split", "SplitTerminator", "SplitNStr", "RSplitStr",
+                    "__RSplitNStr", "__SplitInclusiveStr", "__SliceSplit", "__SliceSplitMut", "__SliceSplitInclusive",
+                    "__SliceRSplit", "SliceSplitN", "Matches", "MatchIndices", "ChunksMut", "ChunksExact", "ChunksExactMut",
+                    "RChunks", "RChunksMut", "RChunksExact", "RChunksExactMut", "EscapeDefault", "EscapeDebug",
+                    "EncodeUtf16", "Utf8Chunks", "__IterEmpty", "__IterOnce", "__IterRepeat", "__IterSuccessors",
+                    "RepeatN", "__ResultIter", "__PathIter", "Components", "Ancestors", "BoxedArrayIntoIter", "Incoming",
+                    "EscapeAscii",
                 ];
                 const ADAPTERS: &[&str] = &[
                     "Map", "Filter", "FilterMap", "Enumerate", "Rev", "Skip", "Take", "Peekable", "Copied", "Cloned",
-                    "Inspect", "SkipWhile", "TakeWhile",
+                    "Inspect", "SkipWhile", "TakeWhile", "FlatMap", "Cycle",
                 ];
                 let name = base_name(t)?;
                 if LEAVES.contains(&name) {
                     Some(true)
                 } else if ADAPTERS.contains(&name) {
                     self.structs[sid as usize].args.first().map(|&inner| self.implements(inner, tr))
+                } else if matches!(name, "Zip" | "Chain") {
+                    // (of two iterators that are both one)
+                    Some(matches!(self.structs[sid as usize].args.as_slice(), [a, b, ..] if self.implements(*a, tr) && self.implements(*b, tr)))
                 } else {
                     None
                 }
@@ -9145,7 +9227,10 @@ impl Program {
             (Ty::Ref(..), "Deref") | (Ty::Ref(true, _), "DerefMut") => Some(true),
             (Ty::Struct(sid), "Deref" | "DerefMut") if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) => {
                 match base_name(t)? {
-                    "String" | "Vec" | "RefMut" | "ManuallyDrop" | "MutexGuard" | "RwLockWriteGuard" | "PathBuf" => Some(true),
+                    "String" | "Vec" | "RefMut" | "ManuallyDrop" | "MutexGuard" | "RwLockWriteGuard" | "PathBuf" | "PeekMut" | "LazyCell"
+                    | "AssertUnwindSafe" | "DropGuard" => Some(true),
+                    // (`Pin<Ptr>`: Deref where Ptr is, DerefMut where Ptr is DerefMut)
+                    "Pin" => Some(self.structs[sid as usize].args.first().is_some_and(|&p| self.implements(p, tr))),
                     "Rc" | "Arc" | "Ref" | "CString" | "RwLockReadGuard" | "Cow" | "__CowStr" if tr == "Deref" => Some(true),
                     _ => None,
                 }
@@ -9930,6 +10015,42 @@ impl Program {
             // std's for `Rc<str>` and `Rc<[T]>`)
             "Rc" | "Arc" if tr == "Default" => first(tr) || matches!(args.first(), Some(Ty::Str | Ty::Slice(_))),
             "__CowStr" | "CString" if tr == "Default" => true,
+            // (std's Default of its iterators, an empty one: a slice's, a Vec's (and so a BinaryHeap's and a
+            // LinkedList's IntoIter), the maps', sets' and VecDeque's, iter::Empty; and of Condvar, Once, ExitStatus and
+            // BuildHasherDefault. The prelude's all-zero value is each (default_into): null pointers with no length, an
+            // empty map, a zero state)
+            // (the trait asked first: most calls ask another, and the names are many)
+            n if tr == "Default"
+                && matches!(n, "Iter" | "IterMut" | "IntoIter" | "HmIter" | "HmIterMut" | "HmKeys" | "HmValues" | "HmValuesMut" | "HmIntoIter"
+                    | "HmIntoKeys" | "HmIntoValues" | "HmSetIter" | "SetIntoIter" | "BtIter" | "BtIterMut" | "BtIntoIter"
+                    | "__BtIntoKeys" | "__BtIntoValues" | "__SetHeapIter" | "__LinkedListIter" | "DqIter" | "DqIterMut"
+                    | "__IterEmpty" | "Condvar" | "Once" | "__ExitStatus" | "BuildHasherDefault") => true,
+            // (and of the adapters and holders whose zero is a default when what they hold is: `impl<I: Default> Default
+            // for Rev<I>`, Enumerate's, Cursor's)
+            n if tr == "Default" && matches!(n, "Rev" | "Enumerate" | "Cursor") => first(tr),
+            // (an io::Cursor's derived Clone, PartialEq and Eq: of what it holds and its position, field by field)
+            "Cursor" if matches!(tr, "Clone" | "PartialEq" | "Eq") => self.fields_implement(sid, tr),
+            // (Chain's and Fuse's zero is none (Chain's `first`, Fuse's None): by their own `default`, which the prelude
+            // keeps for a program that names them with Default; DefaultHasher's by its keys)
+            "Chain" | "Fuse" if tr == "Default" => args.iter().all(|&a| self.implements(a, tr)) && self.method(sid, "default").is_some(),
+            "DefaultHasher" if tr == "Default" => self.method(sid, "default").is_some(),
+            // (std's Clone of these is their fields', which the code generator's clone of a type with no `clone` of its
+            // own is (clone_into): an Inspect of a Clone iterator and closure, a str's split iterators (of a char or a
+            // str), a slice's chunks (of any element), future::Ready / Pending, Successors, the hashers, a VecDeque's
+            // IntoIter (its VecDeque of what is left))
+            n if tr == "Clone"
+                && matches!(n, "Inspect" | "__FutReady" | "__FutPending" | "__IterSuccessors" | "ChunksExact" | "RChunks" | "RChunksExact"
+                    | "DefaultHasher" | "SipHasher" | "DqIntoIter" | "Split" | "SplitStr" | "SplitNStr" | "RSplitStr"
+                    | "__RSplitNStr" | "__SplitInclusiveStr" | "SplitTerminator" | "Matches" | "MatchIndices") => self.fields_implement(sid, tr),
+            // (a BuildHasherDefault equals any other, whatever its hasher; a RangeFrom compares and hashes by its start,
+            // field by field (hashes_by_fields))
+            "BuildHasherDefault" if matches!(tr, "PartialEq" | "Eq") => true,
+            "RangeFrom" if matches!(tr, "PartialEq" | "Eq" | "Hash") => first(tr),
+            // (a OnceLock's is of what it holds: its Once's state is a number, copied)
+            "OnceLock" if tr == "Clone" => first(tr),
+            // (vec::IntoIter's clones what is left to come, by its own `clone`, which the prelude keeps for a program
+            // that writes Clone as a bound: without it, the clone of its fields would clone the elements taken too)
+            "IntoIter" if tr == "Clone" => first(tr) && self.method(sid, "clone").is_some(),
             _ => return None,
         };
         // (Hash with the prelude's impl, which it keeps only for a program that names the type: a `.hash()` needs it.
@@ -9950,11 +10071,22 @@ impl Program {
     }
 
     /// Whether the struct is one of the prelude's std types whose Hash std derives and the prelude has no impl for:
-    /// Range / RangeInclusive (by their bounds, and RangeInclusive's exhaustion) and fmt::Error (by nothing). acg
-    /// hashes one's fields in order at a `.hash()`, as a tuple's
+    /// Range / RangeInclusive (by their bounds, and RangeInclusive's exhaustion), RangeFrom (by its start) and fmt::Error
+    /// (by nothing). acg hashes one's fields in order at a `.hash()`, as a tuple's
     pub fn hashes_by_fields(&self, sid: u32) -> bool {
         let base = self.base_of(sid);
-        self.is_prelude_struct(base) && matches!(self.structs[base as usize].name.as_str(), "Range" | "RangeInclusive" | "__FmtError")
+        self.is_prelude_struct(base) && matches!(self.structs[base as usize].name.as_str(), "Range" | "RangeInclusive" | "RangeFrom" | "__FmtError")
+    }
+
+    /// Whether every field of the struct (every variant's, of an enum) implements tr: a derive's bound, which std's
+    /// Clone of the prelude's types std_holder_impl lists is
+    fn fields_implement(&self, sid: u32, tr: &str) -> bool {
+        let sd = &self.structs[sid as usize];
+        if sd.is_enum {
+            sd.variants.iter().all(|v| v.fields.iter().all(|f| self.implements(f.1, tr)))
+        } else {
+            sd.fields.iter().all(|f| self.implements(f.1, tr))
+        }
     }
 
     /// implements, not counting a blanket impl of tr (`impl<T: Marker> Other for T`): an impl for t's type itself
@@ -9999,6 +10131,15 @@ impl Program {
                     return true;
                 }
             }
+        }
+        // (std's From impls for a Box, which code generation makes itself (`Box::from(v)`, `v.into()`), told apart by the
+        // argument: see std_box_from)
+        if let Ty::Box(inner) = t && tr.starts_with("From")
+            && let Some((name, args)) = crate::ast_summary::bound_args(tr) && name == "From" && let [arg] = args.as_slice()
+            && let Ok(src) = self.resolve(arg)
+            && self.std_box_from(*inner, src)
+        {
+            return true;
         }
         if let Some(r) = self.implements_std(t, tr) {
             return r;
@@ -10099,6 +10240,16 @@ impl Program {
             if (text && (inner == "<str>" || inner == "<[u8]>")) || (cow_str && inner == "<str>") || (seq && inner.starts_with("<[")) {
                 return true;
             }
+            // (std's `impl<T> AsRef<Vec<T>> for Vec<T>`: a Vec as itself)
+            if name == "Vec" && !self.user_traits.contains("AsRef") {
+                let want = inner.strip_prefix('<').and_then(|w| w.strip_suffix('>')).unwrap_or("");
+                let want = want.strip_prefix("std::vec::").or_else(|| want.strip_prefix("alloc::vec::")).unwrap_or(want);
+                if want.starts_with("Vec<")
+                    && crate::ast_summary::ty_of_text(want, None).and_then(|w| self.resolve(&w).ok()).is_none_or(|w| w == b)
+                {
+                    return true;
+                }
+            }
             // (std's AsRef<Path> / AsRef<OsStr> of str, String, Cow<str> and PathBuf: the prelude's Path and OsStr are
             // str, a PathBuf its String)
             let os = inner.strip_prefix('<').and_then(|r| r.strip_suffix('>')).is_some_and(|i| self.std_text_alias(i));
@@ -10149,6 +10300,19 @@ impl Program {
                 return true;
             }
         }
+        // (std's `impl Add<&str> for String` and `impl AddAssign<&str> for String`, which code generation does itself)
+        if let Ty::Struct(sid) = t
+            && tr.starts_with("Add")
+            && self.structs[self.base_of(sid) as usize].name == "String"
+            && self.is_prelude_struct(sid)
+            && !self.user_traits.contains("Add") && !self.user_traits.contains("AddAssign")
+        {
+            let tr2: String = tr.split('\'').enumerate().map(|(i, p)| if i == 0 { p } else { p.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_') })
+                .collect::<String>().split_whitespace().collect();
+            if matches!(tr2.as_str(), "Add<&str>" | "AddAssign<&str>" | "Add<&str,Output=String>") {
+                return true;
+            }
+        }
         // std's Extend of Vec<T> (`Extend<T>`, and `Extend<&T>` of a Copy T) and of String (`char`, `&char`, `&str`,
         // `String`), whose own `extend` takes any of them; a program's own impls by their argument (a type with none is
         // asked below, by the trait's name)
@@ -10176,7 +10340,7 @@ impl Program {
                     };
                     match (name, args) {
                         // (a set's or a map's hasher, after its elements, is not one)
-                        ("Vec" | "VecDeque" | "BinaryHeap" | "HashSet" | "BTreeSet", &[e]) | ("HashSet", &[e, _]) if valid_key(e) => {
+                        ("Vec" | "VecDeque" | "LinkedList" | "BinaryHeap" | "HashSet" | "BTreeSet", &[e]) | ("HashSet", &[e, _]) if valid_key(e) => {
                             let item = item_name(e);
                             if x2 == item || (x2 == format!("&{item}") && self.implements(e, "Copy")) { return true; }
                         }
@@ -10186,6 +10350,11 @@ impl Program {
                                 && self.implements(k, "Copy") && self.implements(v, "Copy") { return true; }
                         }
                         ("String", _) if matches!(x2.as_str(), "char" | "&char" | "&str" | "String") => return true,
+                        // (and of boxed strs and Cows of str, as std's, written with or without their paths)
+                        ("String", _) if matches!(x2.replace("<,", "<").trim_start_matches("std::boxed::").trim_start_matches("alloc::boxed::")
+                            .trim_start_matches("std::borrow::").trim_start_matches("alloc::borrow::"), "Box<str>" | "Cow<str>") => return true,
+                        // (a PathBuf pushes each path, the prelude's `extend`: of anything AsRef<Path>)
+                        ("PathBuf", _) => return true,
                         _ => {}
                     }
                 }
@@ -10228,11 +10397,43 @@ impl Program {
                 return true;
             }
         }
+        // (std's FromIterator / Extend of `()`, from units, and of a tuple of collections from tuples of their items,
+        // each a Default that extends by its item: `(Vec<A>, String): FromIterator<(A, char)>`)
+        if (tr.starts_with("FromIterator") || tr.starts_with("Extend"))
+            && (matches!(t, Ty::Unit) || matches!(t, Ty::Struct(s) if self.is_tuple(s)))
+            && let Some((n, x)) = ["FromIterator", "Extend"].into_iter().find_map(|n| {
+                tr.strip_prefix(n).map(str::trim).and_then(|r| r.strip_prefix('<')).and_then(|r| r.strip_suffix('>')).map(|x| (n, x))
+            })
+            && let Some((_, inputs)) = crate::ast_summary::bound_args(&format!("{n}<{x}>"))
+            && let [input] = inputs.as_slice()
+            && let Ok(item) = self.resolve(input)
+        {
+            match (t, item) {
+                (Ty::Unit, Ty::Unit) => return true,
+                (Ty::Struct(s), Ty::Struct(i)) if self.is_tuple(s) && self.is_tuple(i) => {
+                    let (es, is) = (&self.structs[s as usize].args, &self.structs[i as usize].args);
+                    if es.len() == is.len()
+                        && es.iter().zip(is).all(|(&e, &a)| self.implements(e, "Default") && self.implements(e, &format!("Extend<{}>", self.tn(a))))
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
         // The targets of collect (built-in): String / Vec / HashMap and so on
         if tr.starts_with("FromIterator") {
             if let Ty::Struct(sid) = t {
                 let n = self.structs[self.base_of(sid) as usize].name.as_str();
                 if matches!(n, "String" | "Vec" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap" | "Option" | "Result") {
+                    return true;
+                }
+                // (and std's LinkedList, PathBuf (of anything AsRef<Path>), `Rc<[T]>` and `Arc<[T]>`, whose collect the
+                // prelude's `__FromIter` impls are)
+                let prelude = self.is_prelude_struct(sid);
+                if prelude && (matches!(n, "LinkedList" | "PathBuf")
+                    || matches!(n, "Rc" | "Arc") && matches!(self.structs[sid as usize].args.first(), Some(Ty::Slice(_))))
+                {
                     return true;
                 }
             }
@@ -10248,13 +10449,35 @@ impl Program {
                     let en = plain(&self.tn(e));
                     let u8s = e == Ty::U8;
                     // (the borrowed forms clone the elements: std has them for `E: Clone` only)
-                    let borrowed = [format!("&[{en}]"), format!("&mut[{en}]"), format!("Cow<[{en}]>"), format!("Cow<{en}>")].iter().any(|f| *f == x) || x.starts_with(&format!("&[{en};"));
+                    let borrowed = [format!("&[{en}]"), format!("&mut[{en}]"), format!("Cow<[{en}]>"), format!("Cow<{en}>")].iter().any(|f| *f == x) || x.starts_with(&format!("&[{en};")) || x.starts_with(&format!("&mut[{en};"));
                     let owned = [format!("Box<[{en}]>"), format!("VecDeque<{en}>"), format!("BinaryHeap<{en}>"), format!("Vec<{en}>")].iter().any(|f| *f == x) || x.starts_with(&format!("[{en};"));
                     let fits = owned || (borrowed && self.implements(e, "Clone")) || (u8s && matches!(x.as_str(), "&str" | "String" | "CString"));
                     if fits {
                         return true;
                     }
                 }
+            }
+        }
+        // (and std's `From<[T; N]>` of the other collections, which code generation builds by the array's type too
+        // (`VecDeque::from([1, 2])`, `HashMap::from([(1, 2)])`), with their bounds on the elements / keys)
+        if let (Ty::Struct(sid), Some(x)) = (t, tr.strip_prefix("From").and_then(|r| r.trim().strip_prefix('<')).and_then(|r| r.strip_suffix('>')))
+            && self.is_prelude_struct(sid)
+            && let Some((_, inputs)) = crate::ast_summary::bound_args(&format!("From<{x}>"))
+            && let [input] = inputs.as_slice()
+            && let Ok(Ty::Array(e, _)) = self.resolve(input)
+        {
+            let args = &self.structs[sid as usize].args;
+            let pair = |k: Ty, v: Ty| matches!(e, Ty::Struct(s) if self.is_tuple(*s) && self.structs[*s as usize].args == [k, v]);
+            let fits = match (self.structs[self.base_of(sid) as usize].name.as_str(), args.as_slice()) {
+                ("VecDeque" | "LinkedList", [a]) => a == e,
+                ("BTreeSet" | "BinaryHeap", [a]) => a == e && self.implements(*a, "Ord"),
+                ("HashSet", [a, ..]) => a == e && self.implements(*a, "Eq") && self.implements(*a, "Hash"),
+                ("BTreeMap", [k, v]) => pair(*k, *v) && self.implements(*k, "Ord"),
+                ("HashMap", [k, v, ..]) => pair(*k, *v) && self.implements(*k, "Eq") && self.implements(*k, "Hash"),
+                _ => false,
+            };
+            if fits {
+                return true;
             }
         }
         // (`t: Into<X>` for a type X of the program's: std's `impl<T, U: From<T>> Into<U> for T`, so X's `From<t>`, X
@@ -10569,10 +10792,17 @@ impl Program {
             // (std's blanket impls for `&mut T` of the traits whose methods take `&mut self`: `impl<W: Write + ?Sized>
             // Write for &mut W` and the like, so a `&mut Formatter` is a `W: fmt::Write` (regex-syntax's printer))
             Ty::Ref(true, i) if matches!(tr, "__FWr" | "Write" | "Read" | "BufRead" | "Seek" | "Iterator" | "Hasher") => self.implements(*i, tr),
-            Ty::Box(i) if matches!(tr, "Write" | "Read" | "BufRead" | "Seek") && !self.user_traits.contains(tr) => self.implements(*i, tr),
+            Ty::Box(i) if matches!(tr, "Write" | "Read" | "BufRead" | "Seek" | "Hasher") && !self.user_traits.contains(tr) => self.implements(*i, tr),
+            // (std's `impl<T: Error + ?Sized> Error for &T` and `impl<T: Error> Error for Box<T>`, not of a `Box<dyn Error>`)
+            Ty::Ref(false, i) if tr == "Error" && !self.user_traits.contains(tr) && !matches!(i, Ty::Dyn(_)) => self.implements(*i, tr),
+            Ty::Box(i) if tr == "Error" && !self.user_traits.contains(tr) && !matches!(i, Ty::Dyn(_)) => self.implements(*i, tr),
             // (`&T` / `&mut T` write a number in a radix or as an exponent as T does: core's `impl<T: ?Sized + LowerHex>
             // LowerHex for &T` and the five others, `__p_LowerHex` where the program has a LowerHex of its own)
             Ty::Ref(_, i) if self.std_radix_trait(tr) => self.implements(*i, tr),
+            // (core's forward_ref impls: a shared reference to a number or a bool has the value's operators, with the
+            // value or a reference to it on the right, `&i32: Add<i32>` and `Add<&i32>`, `&f64: Neg`, `&bool: Not`. Not
+            // the assignment operators, nor `&mut`)
+            Ty::Ref(false, i) if scalar_ref_operator(*i, tr) => true,
             // Built-in types: marker traits, comparison, defaults and so on (what core implements)
             Ty::Ref(true, _) => tr == "Sized",
             Ty::Box(_) => matches!(tr, "Sized" | "Drop") || self.prim_has(t, tr),
@@ -10595,7 +10825,7 @@ impl Program {
             ) || NUM_OPS.contains(&tr) || matches!(tr, "FromStr" | "ToString") || self.prim_has(t, tr),
             // (the operators core implements for integers: `T: Add<Output = T>` with T = i32)
             t if t.is_int() && (NUM_OPS.contains(&tr) || INT_OPS.contains(&tr) || matches!(tr, "FromStr" | "ToString")) => true,
-            Ty::Bool | Ty::Char if matches!(tr, "FromStr" | "ToString") || (t == Ty::Bool && matches!(tr, "Not" | "BitAnd" | "BitOr" | "BitXor")) => true,
+            Ty::Bool | Ty::Char if matches!(tr, "FromStr" | "ToString") || (t == Ty::Bool && matches!(tr, "Not" | "BitAnd" | "BitOr" | "BitXor" | "BitAndAssign" | "BitOrAssign" | "BitXorAssign")) => true,
             // (`()` compares, orders, hashes, defaults and formats as core's impls for it do)
             Ty::Unit if matches!(tr, "Debug" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Default") => true,
             t if t.is_int() || matches!(t, Ty::Bool | Ty::Char) => {
@@ -13438,8 +13668,13 @@ impl Program {
     }
 
     fn default_method_inner(&self, sid: u32, name: &str, self_only: bool, mut allowed: impl FnMut(u32) -> bool) -> Option<u32> {
+        let instance = sid;
         let sid = self.base_of(sid);
         let mut found = None;
+        // (the earlier finds of another trait: of two traits' default methods of the name, the one whose trait the
+        // receiver's own arguments implement, as rustc's probe takes it (`input.by_ref()` of a `Cursor<&[u8]>`, Read's,
+        // beside Write's of `Cursor<&mut [u8]>`); else the last found, as the scan meets them)
+        let mut others: Vec<(u32, &str)> = vec![];
         // (the type's traits, in the order the scan of `impls` meets them: the last default method found wins)
         let scanned;
         let traits: &[String] = match &self.impls_by_type {
@@ -13459,8 +13694,16 @@ impl Program {
                     && self.names[d as usize].path_tail() == Some(name)
                     && allowed(d)
                 {
+                    others.push((d, tr.as_str()));
                     found = Some(d);
                 }
+            }
+        }
+        if others.len() > 1 && instance != sid && others.iter().any(|&(_, tr)| tr != others[0].1) {
+            let receiver = Ty::Struct(instance);
+            let mut held = others.iter().filter(|&&(_, tr)| self.implements(receiver, tr));
+            if let (Some(&(d, _)), None) = (held.next(), held.next()) {
+                return Some(d);
             }
         }
         found
@@ -20004,10 +20247,13 @@ impl Program {
         // (a type parameter's placeholder: Clone when a bound is, or has Clone among its supertraits (`trait Dup:
         // Clone`, also through others); a trait with supertraits may imply it. `(&x).clone()` of `fn f<T>(x: T)` is the
         // reference's copy)
+        // (not std's subtraits of Iterator, whose supertraits implies_clone knows, as the prelude declares them when a
+        // program bounds by one: `x.clone()` of `T: DoubleEndedIterator` is rustc's E0599)
         if let Some(bs) = &self.structs[sid as usize].placeholder {
             return !bs.iter().any(|b| {
                 let n = b.split('<').next().unwrap_or(b).trim();
-                self.implies_clone(b, 0) || n.ends_with("Clone") || n.ends_with("Copy") || self.trait_supers.get(n).is_some_and(|s| !s.is_empty())
+                let std_iterator = || crate::traits::iterator_supertraits(n.path_tail().unwrap_or(n)).is_some() && !self.user_traits.contains(n);
+                self.implies_clone(b, 0) || n.ends_with("Clone") || n.ends_with("Copy") || self.trait_supers.get(n).is_some_and(|s| !s.is_empty()) && !std_iterator()
             });
         }
         let b = self.base_of(sid);
@@ -26186,6 +26432,35 @@ impl Program {
         self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
     }
 
+    /// Whether std has `impl From<src> for Box<inner>`, of the ones code generation makes itself: `From<T> for Box<T>`;
+    /// a str's from a `&str` / `&mut str`, a String or a `Cow<str>`; a slice's from a reference to one (of a Clone
+    /// element), a Vec or an array; and a `dyn Error`'s (with or without both of Send and Sync) from a str, a String, a
+    /// `Cow<str>` or a sized error (that is Send and Sync for one that is). Not `Cow<[T]>`'s, nor `Box<str>` to
+    /// `Box<[u8]>`, which code generation does not make
+    pub fn std_box_from(&self, inner: Ty, src: Ty) -> bool {
+        let named = |t: Ty, n: &str| matches!(t, Ty::Struct(s) if self.structs[self.base_of(s) as usize].name == n && self.is_prelude_struct(s));
+        let cow_str = |t: Ty| named(t, "__CowStr") || matches!(t, Ty::Struct(s) if named(t, "Cow") && self.structs[s as usize].args.first() == Some(&Ty::Str));
+        let text = |t: Ty| matches!(t, Ty::Ref(_, Ty::Str)) || named(t, "String") || cow_str(t);
+        match inner {
+            _ if src == inner && !self.maybe_unsized(inner) => true,
+            Ty::Str => text(src),
+            Ty::Slice(e) => match src {
+                Ty::Ref(_, Ty::Slice(x)) => *x == e && self.implements(*e, "Clone"),
+                Ty::Array(x, _) => x == e,
+                Ty::Struct(s) if named(src, "Vec") => self.structs[s as usize].args.first() == Some(e),
+                _ => false,
+            },
+            Ty::Dyn(object) => {
+                let (principal, send, sync) = crate::types::dyn_autos(object);
+                principal == "Error" && send == sync
+                    && (matches!(src, Ty::Ref(false, Ty::Str)) || named(src, "String") || cow_str(src)
+                        || (!self.maybe_unsized(src) && !matches!(src, Ty::Ref(..) | Ty::Box(_)) && self.implements(src, "Error")
+                            && (!send || self.implements(src, "Send") && self.implements(src, "Sync"))))
+            }
+            _ => false,
+        }
+    }
+
     /// Whether the struct base is the prelude's `Rc` / `Arc` (not a program's own of the name)
     pub fn is_prelude_rc(&self, base: u32) -> bool {
         matches!(self.structs[base as usize].name.as_str(), "Rc" | "Arc") && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from)
@@ -31018,7 +31293,7 @@ pub fn prim_from(a: Ty, b: Ty) -> bool {
         return true;
     }
     match a {
-        Bool => b.is_int(),
+        Bool => b.is_int() || b.is_float(),
         Char => matches!(b, U32 | U64 | U128),
         U8 => matches!(b, U16 | U32 | U64 | U128 | Usize | I16 | I32 | I64 | I128 | Isize | F32 | F64 | Char),
         U16 => matches!(b, U32 | U64 | U128 | Usize | I32 | I64 | I128 | F32 | F64),
