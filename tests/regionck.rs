@@ -25630,3 +25630,19 @@ fn main() {}
         assert!(ds.is_empty(), "{ds:?}");
     }
 }
+
+#[test]
+fn inline_const_borrow_is_local_to_const_evaluation() {
+    let src = r#"use std::any::TypeId;
+struct Record { id: TypeId }
+fn record<T>() -> &'static Record {
+    const { &Record {
+        id: TypeId::of::<T>(),
+    }}
+}
+fn main() {}"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|(l, m)| *l == 5 && m.contains("E0310")), "{ds:?}");
+    let ds = check(&src.replace("record<T>", "record<T: 'static>"));
+    assert!(ds.is_empty(), "{ds:?}");
+}

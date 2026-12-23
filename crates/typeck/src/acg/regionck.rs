@@ -3653,8 +3653,15 @@ impl Cx<'_> {
                 let vs: Vec<&Expr> = arms.iter().map(|a| &a.body).collect();
                 self.rt_branches(&vs)
             }
+            // An inline const is checked independently. Reuse the tree
+            // of a named constant but never borrow temporaries from the block
+            // again in the surrounding function.
+            Expr::Const(b) => match b.stmts.last() {
+                Some(Stmt::Expr(t, false)) if matches!(strip(t), Expr::Path(..)) => self.rg.calls.get(&(strip(t) as *const Expr as usize)).cloned(),
+                _ => None,
+            },
             // (a block's value (an `unsafe` one's too): its tail's, kept while the block's locals were in scope)
-            Expr::Block(None, _, b) | Expr::Const(b) => match b.stmts.last() {
+            Expr::Block(None, _, b) => match b.stmts.last() {
                 Some(Stmt::Expr(t, false)) => self.rt_expr(t),
                 _ => None,
             },
