@@ -1,0 +1,5 @@
+Some("42") Some("42") Some("42") None
+Some("7") Some("8") Some("9")
+Some(42) Some(42) Some(13) None
+20 21 40
+Ok("ok") true

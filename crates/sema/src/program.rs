@@ -5938,7 +5938,10 @@ impl Program {
                         let value_ty = if p.consts[k].ty == Ty::Param(HOLE) {
                             scoped_value_ty.or_else(|| p.resolve_g(t, &gn).ok())
                         } else { None };
-                        let init_uses_params = gn.iter().chain(&["Self"]).any(|w| names_word(e, w));
+                        // (not a name within a literal's builtin, `stringify!(A)`, which is text: combine's
+                        //  `[$(stringify!($id)),+].len()` over an impl's type parameters is no use of them)
+                        let scanned = without_literal_macro_args(e);
+                        let init_uses_params = gn.iter().chain(&["Self"]).any(|w| names_word(&scanned, w));
                         if (value_ty.is_some() || init_uses_params)
                             && let Some(self_ty) = hs.impl_self_ty.as_ref().and_then(|st| p.resolve_g(st, &gn).ok())
                         {
@@ -14357,6 +14360,10 @@ impl Program {
         use crate::parse::Expr;
         match strip_parens(element) {
             Expr::Lit(..) | Expr::Path(None, _) => true,
+            // (a literal's builtin, `stringify!(A)` / `concat!(..)`, read where its text is: combine's
+            // `[$(stringify!($id)),+].len()`)
+            Expr::Macro(path, group, _) if path.literal_macro_name()
+                .is_some_and(|name| crate::macro_text::lit_macro_text(name, group).is_ok()) => true,
             Expr::Unary(op, operand, _) if op == "-" && matches!(strip_parens(operand), Expr::Lit(..)) => true,
             Expr::Tuple(parts) | Expr::Array(parts) => parts.iter().all(|part| self.const_element_runs(part, depth)),
             Expr::Struct(_, fields, None) => fields.iter().all(|(_, field)| self.const_element_runs(field, depth)),
@@ -28293,6 +28300,77 @@ impl PathTail for str {
 }
 
 /// Whether the text e has the word w (`Self` in `size_of::<Self>()`, not in `SelfRef`)
+/// The text with the arguments of its `stringify!(..)` / `concat!(..)` calls blanked (`stringify!()`): their tokens
+/// are a literal's text, no names (string and char literals inside are stepped over, their brackets none)
+fn without_literal_macro_args(e: &str) -> std::borrow::Cow<'_, str> {
+    if !e.contains("stringify") && !e.contains("concat") {
+        return std::borrow::Cow::Borrowed(e);
+    }
+    let b = e.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let skip_ws = |mut i: usize| {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let mut out = String::with_capacity(e.len());
+    let mut i = 0;
+    let mut copied = 0;
+    while i < b.len() {
+        let name = [&b"stringify"[..], &b"concat"[..]].into_iter().find(|n| b[i..].starts_with(n));
+        let (Some(name), true) = (name, i == 0 || !word(b[i - 1])) else {
+            i += 1;
+            continue;
+        };
+        let bang = skip_ws(i + name.len());
+        let open = skip_ws(bang + 1);
+        if bang >= b.len() || b[bang] != b'!' || open >= b.len() || !matches!(b[open], b'(' | b'[' | b'{') {
+            i += name.len();
+            continue;
+        }
+        // (to the group's close, over the literals inside)
+        let mut depth = 0usize;
+        let mut k = open;
+        let mut close = None;
+        while k < b.len() {
+            match b[k] {
+                b'"' => {
+                    k += 1;
+                    while k < b.len() && b[k] != b'"' {
+                        k += if b[k] == b'\\' { 2 } else { 1 };
+                    }
+                }
+                b'\'' if k + 2 < b.len() && (b[k + 2] == b'\'' || b[k + 1] == b'\\') => {
+                    k += 1;
+                    while k < b.len() && b[k] != b'\'' {
+                        k += if b[k] == b'\\' { 2 } else { 1 };
+                    }
+                }
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(k);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        let Some(close) = close else { break };
+        out.push_str(&e[copied..=open]);
+        copied = close;
+        i = close + 1;
+    }
+    if copied == 0 {
+        return std::borrow::Cow::Borrowed(e);
+    }
+    out.push_str(&e[copied..]);
+    std::borrow::Cow::Owned(out)
+}
+
 pub fn names_word(e: &str, w: &str) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     e.match_indices(w).any(|(i, _)| !e[..i].ends_with(word) && !e[i + w.len()..].starts_with(word))
@@ -29033,7 +29111,14 @@ impl Program {
                 return Some(id);
             }
         }
-        if let Some(r) = resolved {
+        // (`str::from_utf8(b)` beside the program's `impl StrLike for str { fn from_utf8(&self) .. }` (combine): std's,
+        // the module's fn with `use core::str;` and the primitive's inherent one (since 1.87) without, both before a
+        // trait's method)
+        let std_str_fn = || p.segs.len() == 2 && !p.global && p.segs[0].name == "str" && !p.segs[0].args
+            && matches!(p.segs[1].name.as_str(), "from_utf8" | "from_utf8_mut" | "from_utf8_unchecked" | "from_utf8_unchecked_mut");
+        if let Some(r) = resolved
+            && !(self.sigs[r as usize].has_self && std_str_fn())
+        {
             return Some(r);
         }
         // (`str::from_utf8` with `use core::str;`: the module's fn, as `std::str::from_utf8`)
@@ -29044,6 +29129,10 @@ impl Program {
             if let Some(r) = self.fn_by_p_inner(&q, self_sid).or_else(|| self.strip_mods_p(&q).and_then(|q| self.fn_by_p_inner(&q, self_sid))) {
                 return Some(r);
             }
+        }
+        // (std's not found: the program's method after all)
+        if resolved.is_some() {
+            return resolved;
         }
         // (`mpsc::channel()` / `mem::swap(..)` in a program with a fn of that name of its own: std's, the prelude's
         // `__core_*`, as rustc resolves the module's path. Not in a program with modules: their paths are its own)
