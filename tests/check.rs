@@ -16201,3 +16201,38 @@ fn main() {{}}
         }
     }
 }
+
+#[test]
+fn patterns_report_the_binding_or_branch_imposing_the_constraint() {
+    for (src, line, message) in [
+        ("enum E { A, B }\nfn check(x: &E) { match x { &\nA if true => (), _ => () } }\nfn main() {}", 3, "E0170"),
+        ("fn main() {\nlet v;\nmatch v { (..) => (), _ => () }\nv = 1; }", 2, "E0282"),
+        ("fn stop() -> ! { loop {} }\nfn main() { match false { true => 1, false => {\nstop() } } }", 3, "match` arms have incompatible types"),
+        ("#![deny(unreachable_patterns)]\nfn main() { match Box::new(1) { Box { .. } => (),\n_ => () } }", 3, "unreachable pattern"),
+        ("fn main() {\nlet v = Some(vec![1u8]);\nlet Some(ref x): Option<&[u8]> = v else { return }; }", 3, "mismatched types"),
+    ] {
+        let errors = Session::new(Options { edition: 2021, ..Default::default() }).check(src);
+        assert!(errors.iter().any(|e| e.line == line && e.msg.contains(message)), "{src}\n{errors:?}");
+    }
+}
+
+#[test]
+fn a_variant_pattern_moves_only_when_the_binding_moves_its_payload() {
+    for (variant, ok) in [("Count", true), ("Text", false)] {
+        let src = format!(r#"
+enum Data {{ Count(usize), Text(String) }}
+fn main() {{
+    let data = Data::Count(42);
+    let read = || {{ let Data::{variant}(value) = data else {{ return }}; drop(value); }};
+    read();
+    drop(data);
+}}
+"#);
+        let errors = Session::new(Options { edition: 2021, ..Default::default() }).check(&src);
+        if ok {
+            assert!(errors.is_empty(), "{errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.msg.contains("use of moved value")), "{errors:?}");
+        }
+    }
+}

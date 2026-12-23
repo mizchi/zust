@@ -387,6 +387,8 @@ impl Cx<'_> {
                 let ci = if cs.len() == 1 && self.variant_index(path, t0).is_none() { 0 } else { self.variant_index(path, t0).ok_or(Unknown)? };
                 self.fields_positional(v, &cs[ci].1, ci, depth)?
             }
+            Pat::Struct(path, fs, true) if matches!(t0, Ty::Box(_)) && fs.is_empty()
+                && path.segs.last().is_some_and(|s| s.name == "Box") => N::Wild,
             Pat::Struct(path, fs, _) => {
                 let Some(cs) = self.ctors(t0) else { return Err(Unknown) };
                 let ci = if cs.len() == 1 && self.variant_index(path, t0).is_none() { 0 } else { self.variant_index(path, t0).ok_or(Unknown)? };

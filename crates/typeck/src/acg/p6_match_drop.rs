@@ -129,7 +129,21 @@ impl Cx<'_> {
     }
 
     fn let_scrutinee(&mut self, pat: &Pat, expr: &Expr) -> R<Option<Place>> {
-        let expected = self.bare_none_ty(expr, &[pat])?.or_else(|| self.inferred_scrutinee_type(expr));
+        // An explicitly typed variant pattern constrains the constructor
+        // on the right before an integer literal there defaults to i32.
+        let from_pattern = (|| {
+            let (Pat::Path(path) | Pat::TupleStruct(path, _) | Pat::Struct(path, ..)) = pat else { return None };
+            let args = &path.segs.iter().find(|seg| !seg.args.is_empty())?.args;
+            let Expr::Call(f, _) = strip_paren(expr) else { return None };
+            let Expr::Path(None, ctor) = strip_paren(f) else { return None };
+            if ctor.segs.iter().any(|s| !s.args.is_empty()) { return None; }
+            let (sid, _) = self.prog.variant_by_p(&PPath::of(ctor), self.self_sid)?;
+            let (owner, _) = self.prog.variant_by_p(&PPath::of(path), self.self_sid)?;
+            if self.prog.base_of(owner) != self.prog.base_of(sid) { return None; }
+            let args = self.turbofish_targs(sid, args).ok()?.into_iter().collect::<Option<Vec<_>>>()?;
+            self.prog.instantiate(self.prog.base_of(sid), args).ok().map(Ty::Struct)
+        })();
+        let expected = from_pattern.or(self.bare_none_ty(expr, &[pat])?).or_else(|| self.inferred_scrutinee_type(expr));
         self.scrut_place(expr, expected, &[pat])
     }
 
@@ -786,6 +800,14 @@ impl Cx<'_> {
             // (an arm whose type is not that of the arms before it: at its body's tail, as rustc points; an empty
             // block's, `None => {}`, at the arm)
             let at = Some(branch_pos(&arm.body)).filter(|p| p.line != 0).unwrap_or(arm.pos);
+            // A diverging tail in a block with a unit expectation
+            // coerces to unit before the arm types are joined.
+            if t == Ty::Never && expected == Some(Ty::Unit)
+                && result_ty.is_some_and(|ty| ty != Ty::Unit) && matches!(&arm.body, Expr::Block(_, _, block)
+                    if matches!(block.stmts.last(), Some(Stmt::Expr(Expr::Call(..) | Expr::MethodCall(..), false))))
+            {
+                return Err(self.at(at, "`match` arms have incompatible types (E0308)".to_owned()));
+            }
             self.finish_arm(v, t, merge, &mut result_ty, &mut param, at)?;
             self.b.switch_to_block(next);
         }
@@ -2486,6 +2508,9 @@ impl Cx<'_> {
         };
         if matches!(p.ty(), Ty::Box(_)) {
             self.check_box_pattern_fields(path, pfields)?;
+            if *has_rest && pfields.is_empty() && path.segs.last().is_some_and(|s| s.name == "Box") {
+                return Ok(vec![]);
+            }
         }
         let mut variant = false;
         let fields: Vec<(String, Ty, u32)> = if let Some((sid, vi)) = self.variant_on_record(path, p.ty()) {
@@ -3034,6 +3059,18 @@ impl Cx<'_> {
                 let slice = matches!(p.ty(), Ty::Slice(_)) && self.bk.pat_path.is_some();
                 let m = pre.len() + post.len();
                 for (k, (q, sub)) in self.slice_elems(base, len, elem, &pre, &post).into_iter().enumerate() {
+                    // Preserve the original allocation and constant offsets
+                    // so partial moves can drop the remaining elements.
+                    let q = match p {
+                        Place::Mem(addr, off, Ty::Array(_, count)) if count as usize >= m
+                            && matches!(mode, BindMode::Move) && !matches!(rest, Some(Pat::Ident(false, ..))) => {
+                            let index = if k < pre.len() { k } else { count as usize - m + k };
+                            let step = self.prog.size_align(elem).0 as usize;
+                            index.checked_mul(step).and_then(|n| i32::try_from(n).ok()).and_then(|n| off.checked_add(n))
+                                .map_or(q, |offset| Place::Mem(addr, offset, elem))
+                        }
+                        _ => q,
+                    };
                     self.rg.pat = self.rg.pat_elem.clone();
                     let name = match n {
                         Some(n) => Some(format!("[{}]", if k < pre.len() { k } else { n.wrapping_sub(m).wrapping_add(k) })),
@@ -3268,7 +3305,7 @@ fn binds_ref_mut(p: &Pat) -> bool {
 //   `owned` / `temps` に drop フラグ (スタック上の 1 byte) と一緒に登録する。
 // - ムーブ (値としての読み出し・値で受ける self・move キャプチャ・値で束縛するパターン) でフラグを 0 にする。
 //   A move out of a part of a local (a partial move) splits its flag into flags of its other parts, which are
-//   dropped in its place (split_moved); what zustc does not split (an array's element, what a Box holds) leaks.
+//   dropped in its place (split_moved); what zustc does not split (such as what a Box holds) leaks.
 // - スコープの終わり・return / break / continue / `?` で、フラグが 1 のものを登録と逆順に drop する。
 // - drop 本体は `__exr_drop_in_place::<T>` のインスタンス (drop glue)。codegen が型ごとに
 //   1 段だけ展開した本体を作り、入れ子の型は呼び出しにする (再帰的な型でも展開が止まる)。
@@ -3851,6 +3888,13 @@ impl Cx<'_> {
             return false;
         }
         self.split_part((f, loc, depth), f, 0, t, &moved, true);
+        if matches!(t, Ty::Array(..)) && let Some(pos) = self.owned.iter().rposition(|o| o.flag == f) {
+            let parts = &mut self.owned[pos + 1..];
+            let len = parts.iter().take_while(|o| self.parts.iter().any(|p| p.0 == f && p.3 == o.flag)).count();
+            // Scope exit pops these in reverse. Drop the remaining array
+            // ranges from right to left, each range in index order.
+            parts[..len].sort_by_key(|o| (moved.iter().filter(|(at, _)| *at < o.off).count(), std::cmp::Reverse(o.off)));
+        }
         self.part_vars.clear();
         true
     }
@@ -4235,6 +4279,17 @@ impl Cx<'_> {
     /// The fields (offset, type) of the part (off, t) that need dropping, when t is a struct or tuple without a `Drop`
     /// of its own, or an enum of which one variant holds every part in moved (that variant's)
     fn part_kids(&self, t: Ty, off: i32, moved: &[(i32, Ty)]) -> Option<Vec<(i32, Ty)>> {
+        // Split by halves, so a pattern moving a few elements out of
+        // a large array does not allocate a flag for every element.
+        if let Ty::Array(elem, count) = t {
+            let size = self.prog.size_align(*elem).0;
+            if count == 0 || size == 0 || !self.needs_drop(*elem) { return None; }
+            if count == 1 { return Some(vec![(off, *elem)]); }
+            let half = count / 2;
+            let mid = off.checked_add(i32::try_from(size.checked_mul(half)?).ok()?)?;
+            let range = |len| if len == 1 { *elem } else { Ty::Array(elem, len) };
+            return Some(vec![(off, range(half)), (mid, range(count - half))]);
+        }
         let Ty::Struct(sid) = t else { return None };
         let base = self.prog.base_of(sid);
         if self.prog.drop_impls.contains(&base) || self.prog.unions.contains(&self.prog.structs[base as usize].name) || t.is_dst_struct() {
@@ -4626,6 +4681,9 @@ impl Cx<'_> {
             return false;
         }
         let depth = self.scopes.len();
+        if matches!(ty, Ty::Array(..)) {
+            rest.sort_by_key(|(off, _)| std::cmp::Reverse(moved.iter().filter(|(at, _)| at < off).count()));
+        }
         // (the last pushed is dropped first: the fields in their order)
         for &(off, k) in rest.iter().rev() {
             let flag = self.new_flag(true);

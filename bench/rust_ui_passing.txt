@@ -5455,6 +5455,7 @@ compile-fail	let-else/let-else-binding-explicit-mut-borrow.rs
 check-pass	let-else/let-else-binding-explicit-mut-pass.rs
 compile-fail	let-else/let-else-binding-explicit-mut.rs
 compile-fail	let-else/let-else-binding-immutable.rs
+run-pass	let-else/let-else-bindings.rs
 compile-fail	let-else/let-else-bool-binop-init.rs
 compile-fail	let-else/let-else-brace-before-else.rs
 compile-fail	let-else/let-else-break-help-issue-142602.rs
@@ -5471,6 +5472,7 @@ compile-fail	let-else/let-else-no-double-error.rs
 run-pass	let-else/let-else-non-copy.rs
 compile-fail	let-else/let-else-non-diverging.rs
 check-pass	let-else/let-else-ref-bindings-pass.rs
+compile-fail	let-else/let-else-ref-bindings.rs
 run-pass	let-else/let-else-run-pass.rs
 compile-fail	let-else/let-else-scope.rs
 compile-fail	let-else/let-else-slicing-error.rs
@@ -6613,6 +6615,7 @@ run-pass	match/match-string-slice.rs
 compile-fail	match/match-struct.rs
 compile-fail	match/match-tag-nullary.rs
 compile-fail	match/match-tag-unary.rs
+compile-fail	match/match-tail-expr-never-type-error.rs
 run-pass	match/match-tuple-slice.rs
 compile-fail	match/match-type-err-first-arm.rs
 compile-fail	match/match-unresolved-one-arm.rs
@@ -6634,6 +6637,7 @@ run-pass	match/struct-reference-patterns-12285.rs
 run-pass	match/tuple-usize-pattern-14393.rs
 compile-fail	match/uninhabited-granular-moves.rs
 compile-fail	match/unit-pattern-error-on-tuple-and-struct-variants-63983.rs
+compile-fail	match/unreachable-pattern-if-variant-not-imported-19100.rs
 compile-fail	match/validate-range-endpoints.rs
 compile-fail	methods/ambig-method-call-in-trait-impl.rs
 compile-fail	methods/assc-func-issue-149038.rs
@@ -8390,6 +8394,7 @@ run-pass	pattern/issue-12582.rs
 compile-fail	pattern/issue-14221.rs
 run-pass	pattern/issue-15080.rs
 compile-fail	pattern/issue-17718-patterns.rs
+run-pass	pattern/issue-22546.rs
 run-pass	pattern/issue-27320.rs
 compile-fail	pattern/issue-28992-empty.rs
 compile-fail	pattern/issue-52240.rs
@@ -8427,6 +8432,7 @@ check-pass	pattern/move-ref-patterns/move-ref-patterns-closure-captures-pass.rs
 compile-fail	pattern/move-ref-patterns/move-ref-patterns-closure-captures.rs
 compile-fail	pattern/move-ref-patterns/move-ref-patterns-default-binding-modes-fixable.rs
 compile-fail	pattern/move-ref-patterns/move-ref-patterns-default-binding-modes.rs
+run-pass	pattern/move-ref-patterns/move-ref-patterns-dynamic-semantics.rs
 compile-fail	pattern/move-ref-patterns/pattern-ref-bindings-reassignment.rs
 compile-fail	pattern/multiple-bindings-on-var.rs
 compile-fail	pattern/mut-pattern-of-immutable-borrow.rs
@@ -8437,6 +8443,7 @@ compile-fail	pattern/or-pattern-binding-mismatch.rs
 compile-fail	pattern/or-pattern-mismatched-variable-and-variant.rs
 compile-fail	pattern/pat-shadow-in-nested-binding.rs
 compile-fail	pattern/pat-struct-field-expr-has-type.rs
+compile-fail	pattern/pat-tuple-bad-type.rs
 compile-fail	pattern/pat-tuple-field-count-cross.rs
 compile-fail	pattern/pat-tuple-overfield.rs
 compile-fail	pattern/pat-tuple-underfield.rs
@@ -8774,6 +8781,7 @@ run-pass	reachable/issue-11225-1.rs
 run-pass	reachable/issue-11225-2.rs
 run-pass	reachable/issue-11225-3.rs
 check-pass	reachable/never-assign-dead-code.rs
+compile-fail	reachable/unreachable-arm.rs
 compile-fail	reachable/unreachable-bool-read-7246.rs
 check-pass	reachable/unreachable-by-call-arguments-issue-139627.rs
 run-pass	reachable/unreachable-code-diverging-expressions.rs

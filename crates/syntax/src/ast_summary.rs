@@ -5249,7 +5249,10 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
         let mut deref: Vec<bool> = Vec::new();
         let mutated: Vec<bool> = caps.iter().map(|n| ast_closure::mutates_capture(c, n)).collect();
         for (i, n) in caps.iter().enumerate() {
-            let takes = !*mv && !assigns && ast_closure::moves_capture(c, std::slice::from_ref(n));
+            // Tuple constructors can bind only Copy fields of an aggregate
+            // that itself moves. Defer that decision to the typed capture.
+            let takes = !*mv && !assigns && ast_closure::moves_capture_by(c, std::slice::from_ref(n), &|pat, _|
+                !matches!(pat, Pat::TupleStruct(..)) && ast_closure::binds_by_value(pat));
             let capture = if !*mv && fn_params[i] { callable_capture(c, n, sig_ast, takes) } else { CallableCapture::None };
             moved.push(*mv || takes || capture != CallableCapture::None);
             if capture == CallableCapture::ByValue {

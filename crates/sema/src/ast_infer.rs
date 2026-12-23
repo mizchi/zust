@@ -3337,10 +3337,16 @@ impl Inf<'_> {
                     let v = match ann {
                         Some(t) => {
                             let k = self.known(t);
-                            if matches!(t, Ty::Ref(_, Ty::Dyn(_))) {
-                                self.unify_assigned(k, v);
-                            } else {
-                                self.unify(v, k);
+                            // Keep a concrete scrutinee's type. A mismatch belongs
+                            // to the let-else statement, not the preceding binding.
+                            let conflict = otherwise.is_some() && matches!(init, Some(Expr::Path(None, _)))
+                                && !self.prog.has_param(t) && self.resolve(v).is_some_and(|ty| ty != t && !self.prog.has_param(ty));
+                            if !conflict {
+                                if matches!(t, Ty::Ref(_, Ty::Dyn(_))) {
+                                    self.unify_assigned(k, v);
+                                } else {
+                                    self.unify(v, k);
+                                }
                             }
                             // A slice binding keeps the written slice shape even when its element type is inferred
                             // from an initializer that borrows an array or Vec.

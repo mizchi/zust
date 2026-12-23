@@ -4023,8 +4023,20 @@ impl Parser<'_> {
                 while !self.is_close() {
                     self.attrs()?;
                     let start = self.i;
-                    let apos = self.pos();
+                    let mut apos = self.pos();
                     let pat = self.pat()?;
+                    // A variant-name binding is diagnosed at its identifier,
+                    // which can start on another line than the reference.
+                    if let Pat::Ref(..) = &pat {
+                        let mut inner = &pat;
+                        while let Pat::Ref(_, sub) = inner { inner = sub; }
+                        if let Pat::Ident(false, false, name, None) = inner
+                            && let Some(token) = self.toks[start..self.i].last()
+                            && token.text == *name
+                        {
+                            apos = self.shift(token.line, token.col);
+                        }
+                    }
                     let guard = if self.eat_ident("if") { Some(self.expr(true)?) } else { None };
                     if let Err(error) = self.expect_punct("=>") {
                         // In a guard a path followed by a brace can start a

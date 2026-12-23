@@ -405,6 +405,18 @@ impl<'p> Solver<'p> {
                 _ => None,
             }
         };
+        // Comparing two references delegates to their referents'
+        // PartialEq impl. An array of literals can thus get its element
+        // type from a borrowed Vec even though the containers differ.
+        if let (Some(Shape::Ref(_, x)), Some(Shape::Ref(_, y))) = (self.shape[fa as usize], self.shape[fb as usize]) {
+            let (x, y) = (self.find(x), self.find(y));
+            if shape_tag(&self.shape[x as usize]) != shape_tag(&self.shape[y as usize])
+                && let (Some(left), Some(right)) = (elem(self, x), elem(self, y))
+            {
+                self.elem_hint(left, right);
+                return;
+            }
+        }
         let same_kind = shape_tag(&self.shape[fa as usize]) == shape_tag(&self.shape[fb as usize]);
         match (elem(self, fa), elem(self, fb)) {
             (Some(x), Some(y)) if !same_kind || matches!(self.shape[fa as usize], Some(Shape::Adt(..) | Shape::Known(Ty::Struct(_)))) => {

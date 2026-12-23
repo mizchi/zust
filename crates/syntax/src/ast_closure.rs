@@ -1097,6 +1097,7 @@ pub fn gives_away(
     moves_by_name: bool,
     moves_on_await: bool,
     moves_box_contents: bool,
+    pattern_moves: MovesBy,
     by_value: &dyn Fn(Option<&str>, Option<&str>) -> bool,
     update_moves: &dyn Fn(Option<&str>, &[(String, Expr)]) -> bool,
 ) -> bool {
@@ -1108,7 +1109,7 @@ pub fn gives_away(
         moves_box_contents && matches!(unparen(expr), Expr::Unary(op, inner, _)
             if op == "*" && is_cap(unparen(inner), names))
     };
-    moves_by_name && moves_capture(c, &caps)
+    moves_by_name && moves_capture_by(c, &caps, pattern_moves)
         || moves_capture_places(c, &caps, &|e, names, pat| {
             if names.is_empty() {
                 return false;

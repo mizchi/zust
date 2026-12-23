@@ -20078,7 +20078,25 @@ impl Program {
         let moves_on_await = moves_by_name || matches!(ty, Ty::Ref(true, _));
         let moves_box_contents = matches!(ty, Ty::Box(inner)
             if self.moved_by_name(*inner) || matches!(*inner, Ty::Array(..)) && !self.implements(*inner, "Copy"));
-        crate::ast_closure::gives_away(closure, name, moves_by_name, moves_on_await, moves_box_contents, &|field, method| {
+        let pattern_moves = |pat: &crate::parse::Pat, _: &str| {
+            use crate::parse::Pat;
+            let binds = crate::ast_closure::binds_by_value;
+            if let (Ty::Struct(sid), Pat::TupleStruct(path, parts)) = (ty, pat) {
+                let def = &self.structs[sid as usize];
+                let fields = if def.is_enum {
+                    let Some(variant) = def.variants.iter().find(|v| path.segs.last().is_some_and(|s| s.name == v.name)) else {
+                        return binds(pat);
+                    };
+                    &variant.fields
+                } else { &def.fields };
+                if fields.len() == parts.len() && !parts.iter().any(|p| matches!(p, Pat::Rest)) {
+                    return parts.iter().zip(fields).any(|(p, &(_, t, _))| binds(p)
+                        && (matches!(t, Ty::Ref(true, _)) || !self.implements(t, "Copy")));
+                }
+            }
+            binds(pat)
+        };
+        crate::ast_closure::gives_away(closure, name, moves_by_name, moves_on_await, moves_box_contents, &pattern_moves, &|field, method| {
             let receiver = match field {
                 Some(field) => self.owning_capture_field(ty, field, false),
                 None => Some(ty),

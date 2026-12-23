@@ -2993,6 +2993,7 @@ pub fn names_std_path(t: &crate::parse::Ty) -> bool {
 pub fn has_hole(prog: &Program, t: Ty) -> bool {
     match t {
         Ty::Param(i) => i == crate::program::HOLE,
+        Ty::Assoc(a) => has_hole(prog, a.base),
         Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => has_hole(prog, *i),
         // (`_` は型パラメータなので、型パラメータの残らないインスタンス (symbolic でない) には無い: 辿らない)
         Ty::Struct(sid) => prog.structs[sid as usize].symbolic && prog.structs[sid as usize].args.iter().any(|&a| has_hole(prog, a)),
@@ -6361,6 +6362,15 @@ impl Cx<'_> {
                 }
                 Stmt::Let(pat, ann_ty, init, _, let_at) => {
                     let name = pat_name(pat)?;
+                    // A rest pattern cannot infer an unknown tuple's arity
+                    // from assignments following the match.
+                    if init.is_none() && ann_ty.is_none()
+                        && let Some(Stmt::Expr(Expr::Match(value, arms), _)) = blk.stmts.get(i + 1)
+                        && matches!(strip_paren(value), Expr::Path(None, p) if ident_of(p) == Some(name.as_str()))
+                        && arms.first().is_some_and(|arm| matches!(&arm.pat, Pat::Tuple(parts) if parts.iter().any(|p| matches!(p, Pat::Rest))))
+                    {
+                        return Err(self.at(*let_at, format!("type annotations needed for `{name}` (E0282)")));
+                    }
                     // The call fixes the arity even when its closure has
                     // untyped parameters that cannot yet be inferred.
                     if self.user_code && ann_ty.is_none()
