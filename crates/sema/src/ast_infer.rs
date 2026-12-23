@@ -2495,6 +2495,17 @@ impl Inf<'_> {
         self.scopes.push(vec![]);
         for (i, ((p, annotation), &v)) in ps.iter().zip(vs).enumerate() {
             let start = self.scopes.last().unwrap().len();
+            // A concrete alias in an unannotated closure parameter fixes
+            // its input, before a call can default its integer literals.
+            if annotation.is_none()
+                && let Pat::Struct(path, ..) = p
+                && let [segment] = path.segs.as_slice()
+                && segment.args.is_empty() && self.resolve(v).is_none()
+                && self.prog.aliases.get(&segment.name).is_some_and(|(params, _)| params.is_empty())
+                && let Some(ty @ Ty::Struct(_)) = self.parse_ty(&crate::parse::Ty::Path(None, path.clone()))
+            {
+                self.unify_written(v, ty);
+            }
             self.pat(p, v, None);
             let inferred = || self.closure_param_bounds.get(&(c as *const Expr as usize))?
                 .iter().find(|&&(input, _)| (input & crate::program::CLOSURE_INPUT) as usize == i).copied();
