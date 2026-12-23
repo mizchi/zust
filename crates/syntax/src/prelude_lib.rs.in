@@ -22806,6 +22806,14 @@ fn __exr_ordering<G>(c: i32) -> Ordering {
     }
 }
 
+// (`Id::to_string` as a value, std's `ToString` of a Display type, which has no fn: what `{}` writes)
+fn __exr_to_string<T>(x: &T) -> String {
+    let mut s = String::new();
+    let mut f = __exr_formatter::<()>(&mut s);
+    __exr_display::<T>(x, &mut f);
+    s
+}
+
 fn __exr_cmp_m<T>(a: &T, b: &T) -> Ordering {
     __exr_ordering::<()>(__exr_cmp::<T>(a, b))
 }

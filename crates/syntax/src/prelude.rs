@@ -3863,6 +3863,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             need.extend(["__exr_fmt_ptr", "__exr_fmt_fat_ptr", "__exr_fmt_dyn_ptr"]);
         }
     }
+    // (`Id::to_string` / `<Id as ToString>::to_string` as a value (Program::to_string_value_owner))
+    if sc.has("::to_string") {
+        need.insert("__exr_to_string");
+    }
     // `vec![..]` becomes Vec::with_capacity + push, and `"..".to_string()` becomes String::from
     if need.contains("vec") {
         need.extend(["Vec", "with_capacity", "push", "__exr_memset"]);

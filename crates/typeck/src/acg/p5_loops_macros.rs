@@ -5055,6 +5055,35 @@ impl Cx<'_> {
         })
     }
 
+    /// `Id::to_string` / `<Id as ToString>::to_string` as a value, of a Display type: the prelude's
+    /// `__exr_to_string::<Id>`
+    #[cold]
+    fn to_string_fn_value(&mut self, q: Option<&crate::parse::Ty>, path: &Path, expected: Option<Ty>) -> Option<R<V>> {
+        let owner = self.prog.to_string_value_owner(q, path)?;
+        let &id = self.prog.index.get("__exr_to_string")?;
+        let ty = self.parse_ty(&owner).ok()?;
+        // (a type parameter's by its own bounds, not by those of the type this instance gives it)
+        let caller = &self.prog.sigs[self.root as usize];
+        if caller.is_generic() {
+            let written = crate::ast_types::tysyn(&owner, Some(&crate::types::TySyn::Named("Self".into()))).ok()?;
+            let names: Vec<_> = caller.generics.iter().map(|(name, _)| name.as_str()).collect();
+            if let Ok(Ty::Param(index)) = self.prog.resolve_g(&written, &names) {
+                let (_, bounds) = caller.generics.get(index as usize)?;
+                if !bounds.iter().any(|bound| self.prog.bound_implies(bound, &["Display", "ToString"], false, 0)) {
+                    return None;
+                }
+            }
+        }
+        if !self.prog.implements(ty, "Display") {
+            return None;
+        }
+        let mut helper = path_of("__exr_to_string");
+        helper.pos = path.pos;
+        helper.segs[0].args.push(GArg::Ty(owner));
+        let helper = self.keep_expr(Expr::Path(None, helper));
+        Some(self.fn_value(helper, id, expected))
+    }
+
     /// Built-in ordering methods without a written impl can use comparison glue as a function value.
     /// (Also PartialEq's `eq` / `ne`, PartialOrd's `partial_cmp` and Ord's `max` / `min`, of std's impls and the
     /// derives', which have no fn either: `v.sort_by(<X as Ord>::cmp)`, `let f = <X as PartialEq>::eq;`,
@@ -5250,6 +5279,11 @@ impl Cx<'_> {
         }
         if p.global && p.segs.first().is_some_and(|s| s.name == "crate") {
             return err(SP, "global paths cannot start with `crate` (E0433)");
+        }
+        // (`<O as ToString>::to_string`: std's, also of a type with an inherent `to_string`, which the readings below
+        // would answer)
+        if q.is_some() && let Some(result) = self.to_string_fn_value(q.as_deref(), p, _expected) {
+            return result;
         }
         if q.is_none() && let Some(ci) = self.prog.root_const(p) {
             return self.const_value(e, ci, _expected);
@@ -5801,6 +5835,9 @@ impl Cx<'_> {
                 let ne: &Expr = self.keep_expr(Expr::Path(None, np));
                 return self.fn_value(ne, id, _expected);
             }
+        }
+        if q.is_none() && let Some(result) = self.to_string_fn_value(None, p, _expected) {
+            return result;
         }
         // (`<S as Tr>::m` as a value: the impl's method, as for a call; asked only here, past every other reading)
         if let Some(q) = q {

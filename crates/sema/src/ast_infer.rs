@@ -1596,8 +1596,26 @@ impl Inf<'_> {
             // (`PI` of `use std::f64::consts::PI;` (or of a glob of the module), a name nothing of the program's is: std's
             // f64, as acg reads it (float_const_name), so `(PI / 6.0).sin()` is an f64's method, not a `{float}`'s (E0689))
             None if p.segs.len() == 1 && !p.global && p.segs[0].args.is_empty() && std_float_const(&p.segs[0].name) => self.known(Ty::F64),
-            None => self.var(),
+            None => self.to_string_value(None, p).unwrap_or_else(|| self.var()),
         }
+    }
+
+    /// `Id::to_string` as a value (Program::to_string_value_owner): a `fn(&Id) -> String`, as acg takes it
+    fn to_string_value(&mut self, q: Option<&PTy>, p: &Path) -> Option<u32> {
+        let prog = self.prog;
+        let owner = prog.to_string_value_owner(q, p)?;
+        let &string = prog.struct_index.get("String")?;
+        let ty = self.parse_ty(&owner)?;
+        if !prog.has_param(ty) {
+            let (params, ret) = (vec![Ty::Ref(false, intern(ty))], Ty::Struct(string));
+            return prog.implements(ty, "Display").then(|| self.known(Ty::Fn(intern_fn(FnTy { foreign_abi: false, is_unsafe: false, params, ret }))));
+        }
+        // (a type parameter's: its bounds are acg's to ask)
+        let own = self.ty_var(&owner);
+        let (param, ret) = (self.with(Shape::Ref(false, own)), self.known(Ty::Struct(string)));
+        let start = self.adt_args.len() as u32;
+        self.adt_args.extend([param, ret]);
+        Some(self.with(Shape::Fnp(start, 1, Default::default())))
     }
 
     /// A generic fn named as a value with no type arguments written (`map(Path::new)`): a variable that a call through
@@ -5163,6 +5181,7 @@ impl Inf<'_> {
             // (a trait's associated constant through a qualified path, `<() as Foo<'static>>::C`, as a value or a
             // pattern: the type its impls give it, when they all give one with no parameters)
             Expr::Path(Some(_), p) if let Some(t) = self.qualified_const_ty(p) => self.known(t),
+            Expr::Path(Some(q), p) if let Some(v) = self.to_string_value(Some(q), p) => v,
             Expr::Path(None, p) => match ident(p).and_then(|id| self.lookup(id)) {
                 Some(v) => v,
                 None if let Some(id) = ident(p) && crate::program::const_generic_value(self.env, id).is_some() => {

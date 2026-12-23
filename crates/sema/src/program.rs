@@ -19509,6 +19509,28 @@ impl Program {
         }
     }
 
+    /// The type a path names std's `ToString::to_string` of, `Id::to_string` / `<Id as ToString>::to_string`. No fn
+    /// has the name (std's impl is a blanket one over Display); the prelude's `__exr_to_string::<Id>` stands for it as
+    /// a value. Whether the type is Display is the caller's to ask, past a fn of the program's the path may name
+    pub fn to_string_value_owner(&self, q: Option<&crate::parse::Ty>, p: &crate::parse::Path) -> Option<crate::parse::Ty> {
+        let (member, owner) = p.segs.split_last()?;
+        if member.name != "to_string" || !member.args.is_empty() || self.user_traits.contains("ToString") {
+            return None;
+        }
+        match (q, owner) {
+            (Some(q), [modules @ .., tr]) => {
+                let std_path = match modules {
+                    [] => true,
+                    [root, module] => matches!(root.name.as_str(), "std" | "alloc") && module.name == "string",
+                    _ => false,
+                };
+                (std_path && tr.name == "ToString" && tr.args.is_empty()).then(|| q.clone())
+            }
+            (None, [_, ..]) => Some(crate::parse::Ty::Path(None, crate::parse::Path { call_origin: None, global: p.global, segs: owner.to_vec(), pos: p.pos })),
+            _ => None,
+        }
+    }
+
     /// Whether a bound requires its subject to be Sized.
     pub fn bound_implies_sized(&self, bound: &str) -> bool {
         let name = bound.split('<').next().unwrap_or(bound).trim();

@@ -5537,6 +5537,29 @@ fn main() {
 }
 
 #[test]
+fn to_string_is_a_value_of_a_display_type_alone() {
+    // (rustc's E0599 / E0277 of a type with no Display, and E0308 of a use its `fn(&Id) -> String` does not take)
+    let items = r##"struct Id(String); struct N;
+impl std::fmt::Display for Id { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str(&self.0) } }
+"##;
+    let check = |body: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        s.check(&format!("{items}{body}")).first().map(|d| d.msg.clone())
+    };
+    assert_eq!(check("fn main() { let f = Id::to_string; let s: String = f(&Id(String::new())); drop(s) }"), None);
+    for (body, want) in [
+        ("fn main() { let f = N::to_string; f(&N); }", "`N::to_string`"),
+        ("fn main() { let f = <N as ToString>::to_string; f(&N); }", "`<N as ToString>::to_string`"),
+        ("fn g<T>(v: Option<&T>) -> Option<String> { v.map(T::to_string) } fn main() { g(Some(&2)); }", "`T::to_string`"),
+        ("fn main() { let f = Id::to_string; let n: u32 = f(&Id(String::new())); drop(n) }", "expected `u32`, found `String`"),
+        ("fn main() { let f = Id::to_string; f(&3u8); }", "expected `&Id`, found `&u8`"),
+    ] {
+        let msg = check(body);
+        assert!(msg.as_ref().is_some_and(|msg| msg.contains(want)), "{body}: {msg:?}");
+    }
+}
+
+#[test]
 fn a_borrow_that_ends_in_a_closure_is_not_in_its_result() {
     // (rustc accepts the first of each and rejects the second)
     let check = |src: &str| {
