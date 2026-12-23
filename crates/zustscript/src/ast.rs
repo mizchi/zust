@@ -324,6 +324,19 @@ pub struct TsEnum {
     pub fields: Vec<Vec<String>>,
 }
 
+/// `@js` / `@native`: the one side a function runs on
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Only {
+    Js,
+    Native,
+}
+
+impl Item {
+    pub fn only(&self) -> Option<Only> {
+        if let Item::Fn { only, .. } = self { *only } else { None }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Item {
     /// (`from`: read from a TS file by an `import type`, see tsimport.rs)
@@ -339,7 +352,8 @@ pub enum Item {
     /// (`simd`: written `@simd fn`: an array kernel vectorized with v128, see simd.rs)
     /// (`relaxed`: `@simd(relaxed)`: relaxed SIMD allowed: fused multiply-add, relaxed min / max)
     /// (`is_async`: written `async fn`: its callers get a `Promise<T>` of its result `T`, and its body may `await`)
-    Fn { name: String, public: bool, wasm: bool, simd: bool, relaxed: bool, is_async: bool, generics: Vec<String>, bounds: Vec<(String, String)>, args: Vec<(String, TyS)>, ret: Option<TyS>, body: Expr, pos: Pos },
+    /// (`only`: written `@js fn` / `@native fn`: it runs only there, see target.rs)
+    Fn { name: String, public: bool, wasm: bool, simd: bool, only: Option<Only>, relaxed: bool, is_async: bool, generics: Vec<String>, bounds: Vec<(String, String)>, args: Vec<(String, TyS)>, ret: Option<TyS>, body: Expr, pos: Pos },
     /// `extern "react" fn useState<T>(init: T) -> (T, fn(T) -> ()) = "useState";`
     /// (`zsc`: an `export fn` of another zustscript module (zscimport.rs): its values are zustscript's, not converted
     /// as JS's are)

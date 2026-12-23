@@ -1,0 +1,7 @@
+// expect: `now` is @js, and `Clock::read` is compiled to native code (tick → Clock::read → now): only JavaScript calls it
+@js fn now() -> i32 { 1 }
+type Clock = { start: i32 }
+impl Clock {
+  fn read(self) -> i32 { now() - self.start }
+}
+@native fn tick(c: Clock) -> i32 { c.read() }

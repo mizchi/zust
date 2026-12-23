@@ -1,0 +1,4 @@
+// expect: `arg` is @native, and `path` is compiled to JavaScript (load → path → arg): only native code calls it
+@native fn arg() -> String { "a" }
+fn path() -> String { arg() }
+export fn load() -> String { path() }

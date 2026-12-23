@@ -1,0 +1,36 @@
+// One file for a page and a native program: tests/examples.rs builds each with --entry
+extern fn log(s: String) = "console.log";
+
+type Stat = { name: String, words: i32 }
+
+impl Stat {
+  fn line(self) -> String { self.name + ": " + self.words.to_string() }
+}
+
+// (no attribute: runs where its caller does)
+fn stat(name: String, text: String) -> Stat {
+  Stat { name, words: text.split(" ").filter((w) => w != "").len() }
+}
+
+@simd fn energy(xs: F64Array) -> f64 { xs.fold(0.0, (sum, x) => sum + x * x) }
+
+@wasm fn twice(n: i32) -> i32 { n * 2 }
+
+@js fn show(s: String) -> () { log(s) }
+
+@js export fn render(text: String) -> f64 {
+  show(stat("page", text).line());
+  energy(F64Array::from([3.0, 4.0]))
+}
+
+@native fn shout(s: String) -> String { s + "!" }
+
+// (only native code calls it: the JS leaves it out)
+fn loud(s: Stat) -> String { shout(s.line()) }
+
+@native export fn report(name: String, text: String) -> String {
+  let s = stat(name, text);
+  loud(Stat { words: twice(s.words), ..s })
+}
+
+export fn count(text: String) -> i32 { stat("", text).words }

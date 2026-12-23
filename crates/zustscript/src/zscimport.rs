@@ -13,7 +13,7 @@
 //! directory tree that mirrors the sources.
 
 use crate::analysis::{Expanded, Sources};
-use crate::ast::{Item, Member, Pos, TsFrom, TyS};
+use crate::ast::{Item, Member, Only, Pos, TsFrom, TyS};
 use crate::tsimport::TsError;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -94,6 +94,9 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, modules: &
                 }
                 Some(Item::Fn { .. }) | Some(Item::WasmFn { .. }) if !values => {
                     errs.push(TsError { file: None, pos: *npos, msg: format!("`{n}` is a function: `import {{ {n} }} from \"{from}\";` (`import type` brings types only)") });
+                }
+                Some(Item::Fn { only: Some(Only::Native), .. }) => {
+                    errs.push(TsError { file: None, pos: *npos, msg: format!("`{n}` is @native: it cannot be imported yet (imports are called through JavaScript)") });
                 }
                 Some(Item::Fn { bounds, .. }) if !bounds.is_empty() => {
                     errs.push(TsError { file: None, pos: *npos, msg: format!("`{n}` has a numeric bound (one JS function per numeric type): it cannot be imported yet") });

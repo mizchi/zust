@@ -979,7 +979,7 @@ impl Checker {
     // ------------------------------------------------------------ items
 
     pub fn check_file(&mut self, items: &[Item], rust_output: bool) {
-        self.record_types = rust_output || items.iter().any(|it| matches!(it, Item::Fn { wasm: true, .. } | Item::Fn { simd: true, .. }));
+        self.record_types = rust_output || items.iter().any(|it| matches!(it, Item::Fn { wasm: true, .. } | Item::Fn { simd: true, .. } | Item::Fn { only: Some(Only::Native), .. }));
         // Types first (records and enums may refer to each other). Signatures and bodies
         // are indexed by name, so gather duplicate-name diagnostics before checking either.
         let mut names = HashMap::new();
@@ -1064,7 +1064,7 @@ impl Checker {
                     e.ops = ops;
                     e.ts = from.as_ref().and_then(|f| f.repr.clone());
                 }
-                Item::Fn { name, generics, bounds, args, ret, pos, is_async, wasm, simd, public, .. } => {
+                Item::Fn { name, generics, bounds, args, ret, pos, is_async, wasm, simd, only, public, .. } => {
                     if name.contains('$') && args.first().is_some_and(|a| a.0 == "self") {
                         self.info.self_methods.insert(name.clone());
                     }
@@ -1075,6 +1075,9 @@ impl Checker {
                     }
                     if *is_async && (*wasm || *simd) {
                         self.err(*pos, format!("`{name}` cannot be both async and @wasm / @simd (a Promise does not cross into wasm)"));
+                    }
+                    if *is_async && *only == Some(Only::Native) {
+                        self.err(*pos, format!("`{name}` cannot be both async and @native (a Promise is JavaScript's)"));
                     }
                     self.prelude_name(name, *pos);
                     for (_, b) in bounds {
@@ -1156,8 +1159,8 @@ impl Checker {
             }
         }
         for it in items {
-            if let Item::Fn { generics, args, body, pos, name, wasm, simd, is_async, .. } = it {
-                self.in_wasm = rust_output || *wasm || *simd;
+            if let Item::Fn { generics, args, body, pos, name, wasm, simd, only, is_async, .. } = it {
+                self.in_wasm = rust_output || *wasm || *simd || *only == Some(Only::Native);
                 self.in_async = *is_async;
                 self.generics = generics.clone();
                 self.note_item(it);
