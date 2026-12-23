@@ -918,6 +918,7 @@ check-pass	auto-traits/auto-trait-projection-recursion.rs
 run-pass	auto-traits/auto-traits-type-parameter.rs
 compile-fail	auto-traits/hashmap-send-requires-send-contents.rs
 compile-fail	auto-traits/issue-117789.rs
+compile-fail	auto-traits/issue-83857-ub.rs
 check-pass	autoref-autoderef/auto-deref-on-cow-regression-91489.rs
 run-pass	autoref-autoderef/auto-ref-bounded-ty-param.rs
 run-pass	autoref-autoderef/auto-ref-sliceable.rs
@@ -10303,6 +10304,7 @@ compile-fail	suggestions/issue-94171.rs
 compile-fail	suggestions/issue-96555.rs
 compile-fail	suggestions/issue-97677.rs
 compile-fail	suggestions/issue-97704.rs
+compile-fail	suggestions/issue-98500.rs
 compile-fail	suggestions/issue-98562.rs
 compile-fail	suggestions/issue-99080.rs
 compile-fail	suggestions/issue-99240-2.rs
@@ -10337,6 +10339,7 @@ check-pass	suggestions/missing-assoc-type-bound-restriction.rs
 compile-fail	suggestions/missing-bound-in-derive-copy-impl-2.rs
 compile-fail	suggestions/missing-bound-in-derive-copy-impl-3.rs
 compile-fail	suggestions/missing-bound-in-derive-copy-impl.rs
+compile-fail	suggestions/missing-bound-in-manual-copy-impl-2.rs
 compile-fail	suggestions/missing-bound-in-manual-copy-impl.rs
 compile-fail	suggestions/missing-format-specifiers-issue-68293.rs
 compile-fail	suggestions/missing-impl-trait-block-but-not-ascii.rs
@@ -11060,6 +11063,7 @@ compile-fail	traits/suggest-dereferences/suggest-dereferencing-receiver-argument
 compile-fail	traits/suggest-fully-qualified-path-with-adjustment.rs
 compile-fail	traits/suggest-fully-qualified-path-without-adjustment.rs
 compile-fail	traits/suggest-remove-deref-issue-140166.rs
+compile-fail	traits/suggest-remove-reference-in-where-clause.rs
 compile-fail	traits/suggest-where-clause.rs
 run-pass	traits/superdefault-generics.rs
 compile-fail	traits/test-2.rs
@@ -11118,6 +11122,7 @@ run-pass	traits/typeclasses-eq-example-static.rs
 run-pass	traits/typeclasses-eq-example.rs
 run-pass	traits/ufcs-object.rs
 compile-fail	traits/unhandled-crate-mod-issue-144888.rs
+compile-fail	traits/unsend-future.rs
 compile-fail	traits/unspecified-self-in-trait-ref.rs
 run-pass	traits/upcast_reorder.rs
 check-pass	traits/use-before-def.rs

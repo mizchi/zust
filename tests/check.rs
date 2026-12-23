@@ -16346,3 +16346,32 @@ fn imports_respect_block_type_bindings_and_builtin_aliases() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn auto_traits_and_projected_bounds_are_checked_at_the_use() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let handler = "trait H {} impl<F, R> H for F where F: FnOnce() -> R, R: Send {} fn take<T:H>(_:T){}\nasync fn task(){ let p = &1 as *const i32; async{}.await; let _q = p; }\nfn main(){take(task)}";
+    let send = "struct S<T>(T); unsafe impl Send for S<u32> {} trait A {type Out;} impl<T:Send> A for T {type Out=();}\nfn f<T>(_: <S<T> as A>::Out) {} fn main(){}";
+    let copy = "#[derive(Clone)] struct W<T>(T); struct X<T>(std::marker::PhantomData<T>); impl<T: Copy> Clone for X<T>{fn clone(&self)->Self{*self}} impl<T:Copy> Copy for X<T>{}\nimpl<T> Copy for W<X<T>>{} fn main(){}";
+    for (src, line, msg) in [
+        (handler, 3, "future cannot be sent"),
+        (send, 2, "cannot be sent"),
+        (copy, 2, "E0204"),
+        ("use std::borrow::Borrow;\nconst F: for<'a> fn(&'a &'static String)->&'a str = <&'static String as Borrow<str>>::borrow; fn main(){}", 2, "E0277"),
+        ("trait A{fn f();} trait B where Self:A {}\nstruct S(Box<dyn B>); fn main(){}", 2, "E0038"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+    for src in [
+        handler.replace("R: Send", "R: Sized"),
+        handler.replace("&1 as *const i32", "1u32"),
+        copy.replace("impl<T> Copy", "impl<T:Copy> Copy"),
+        send.replace("unsafe impl Send for S<u32>", "unsafe impl<T> Send for S<T>"),
+        "use std::borrow::Borrow; const F: fn(&String)->&str = <String as Borrow<str>>::borrow; fn main(){}".into(),
+        "trait A{fn f(&self);} trait B where Self:A {} struct S(Box<dyn B>); fn main(){}".into(),
+    ] {
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

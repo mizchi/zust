@@ -64,7 +64,12 @@ fn own_reason(g: &Generics, supers: &[Bound], members: &[crate::parse::Item], si
     if self_sized(g, sized) {
         return (true, named);
     }
-    for b in supers {
+    // A where predicate on Self declares the same supertrait edges
+    // as the list following the trait name.
+    let predicates = g.preds.iter().filter(|(t, _)| {
+        matches!(t, Ty::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "Self")
+    }).flat_map(|(_, bs)| bs);
+    for b in supers.iter().chain(predicates) {
         let Bound::Trait(_, p) = b else { continue };
         let n = last(p);
         // (std's comparison traits name `Self` only by default: `PartialEq<Foo>` is dyn compatible, traits/issue-26339.rs)

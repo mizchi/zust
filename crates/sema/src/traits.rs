@@ -925,7 +925,7 @@ impl TraitDb {
         let mut standard_impls = false;
         for s in &sums[..user.min(sums.len())] {
             standard_impls |= s.impl_trait.as_deref().is_some_and(|name| {
-                matches!(trait_name(name), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Future" | "Unpin")
+                matches!(trait_name(name), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Future" | "Unpin" | "Send" | "Sync")
             });
             if let Some(tr) = &s.trait_decl {
                 db.user.insert(tr.clone());
@@ -986,7 +986,8 @@ impl TraitDb {
                 && defs.get(&ii).is_some_and(|defs| defs.iter().any(|def| def.name == "Output")))
                 .then(|| future_static_parameters(s)).flatten();
             let future_binding = future_static.is_some();
-            if !(matches!(tr.as_str(), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Unpin")
+            let auto = matches!(tr.as_str(), "Send" | "Sync") && !db.user.contains(&tr);
+            if !(auto || matches!(tr.as_str(), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Unpin")
                 || layout_markers && matches!(tr.as_str(), "Clone" | "Default") || db.user.contains(&tr) || future_binding)
             {
                 continue;
@@ -1149,6 +1150,10 @@ impl TraitDb {
                     if !static_parameters.is_empty() {
                         db.future_static_parameters.insert(ii, static_parameters);
                     }
+                }
+            } else if auto {
+                if let Some(Ty::Struct(_)) = clause.self_ty {
+                    db.std_impl_wheres.entry(tr).or_default().push(clause);
                 }
             } else {
                 db.clauses.entry(tr).or_default().push(clause);
@@ -2797,6 +2802,16 @@ impl TraitDb {
         });
         let (Some(clause), None) = (candidates.next(), candidates.next()) else { return None };
         (clause.exact && clause.where_ok).then_some(clause)
+    }
+
+    /// A blanket impl for a nullary callable can require Send on its
+    /// return type. The fn item itself is always Send.
+    pub fn requires_send_output(&self, tr: &str) -> bool {
+        let Some(c) = self.callable_blanket(tr, 0) else { return false };
+        let Some(sig) = self.callable_signatures.get(&c.item) else { return false };
+        sig.params.is_empty() && matches!(sig.ret, Ty::Param(_)) && Some(sig.ret) != c.self_ty
+            && c.body.iter().any(|p| Some(p.ty) == c.self_ty && matches!(p.tr.as_str(), "FnOnce" | "Fn" | "FnMut"))
+            && c.body.iter().any(|p| p.ty == sig.ret && p.tr == "Send")
     }
 
     /// An anonymous closure's return can supply the associated type of an impl
@@ -5697,6 +5712,31 @@ impl Cx<'_> {
                     return Ans::Yes;
                 }
                 let b = self.p.base_of(sid);
+                if self.p.impls.contains(&(b, tr.to_string())) && let Some(clauses) = self.db.std_impl_wheres.get(tr) {
+                    let mut result = Ans::No;
+                    for clause in clauses {
+                        let Some(owner) = clause.self_ty else { continue };
+                        let mut sol = vec![None; clause.n];
+                        if !self.p.match_ty_exact(owner, t, &mut sol) { continue; }
+                        let mut applies = if clause.exact && clause.where_ok { Ans::Yes } else { Ans::Overflow };
+                        stack.push((t, sync));
+                        for pred in &clause.body {
+                            let proof = match self.isubst(pred.ty, &sol, 0) {
+                                Some(a) if matches!(pred.tr.as_str(), "Send" | "Sync") =>
+                                    self.auto_rec(a, pred.tr == "Sync", predicates, stack, depth + 1),
+                                Some(a) if predicates.iter().any(|(ty, bounds)| *ty == a && bounds.contains(&pred.raw)) => Ans::Yes,
+                                Some(a) if ground(self.p, a, 0) && self.db.user.contains(&pred.tr)
+                                    && !self.db.clauses.contains_key(&pred.tr) => Ans::No,
+                                _ => Ans::Overflow,
+                            };
+                            applies = applies.and(proof);
+                        }
+                        stack.pop();
+                        if applies == Ans::Yes { return Ans::Yes; }
+                        if applies == Ans::Overflow { result = Ans::Overflow; }
+                    }
+                    return result;
+                }
                 // (a user's `unsafe impl Send for T`)
                 if self.p.impls.contains(&(b, tr.to_string())) {
                     return Ans::Yes;

@@ -10110,7 +10110,9 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
     let user_item = |id: u32| prog.item_of.get(id as usize).copied().flatten().filter(|&ii| ii < prog.prelude_from).map(|ii| ii as usize);
     // (the program's free fns by name, and the parameters of each whose type is a type parameter bounded by Send)
     let mut free: FxMap<&str, u32> = FxMap::default();
-    let mut sends: FxMap<&str, Vec<(usize, bool)>> = FxMap::default();
+    #[derive(Clone, Copy)]
+    enum Requirement { Send, UnwindSafe, OutputSend }
+    let mut sends: FxMap<&str, Vec<(usize, Requirement)>> = FxMap::default();
     for id in 0..prog.sigs.len() as u32 {
         let sig = &prog.sigs[id as usize];
         if sig.impl_of.is_some() || sig.self_ty.is_some() || sig.trait_of.is_some() || prog.closures.contains_key(&id) || user_item(id).is_none() {
@@ -10124,9 +10126,12 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
         for (i, &t) in sig.params.iter().enumerate() {
             let Ty::Param(k) = t else { continue };
             let Some((_, bounds)) = sig.generics.get(k as usize) else { continue };
-            if bounds.iter().any(|b| b.trim() == "Send") { v.push((i, false)); }
+            if bounds.iter().any(|b| b.trim() == "Send") { v.push((i, Requirement::Send)); }
+            if bounds.iter().any(|b| prog.tdb.requires_send_output(b.trim())) {
+                v.push((i, Requirement::OutputSend));
+            }
             if !prog.user_traits.contains("UnwindSafe") && bounds.iter().any(|b| b.trim().rsplit("::").next() == Some("UnwindSafe")) {
-                v.push((i, true));
+                v.push((i, Requirement::UnwindSafe));
             }
         }
         if !v.is_empty() {
@@ -10863,13 +10868,13 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
         }
         // (arguments of calls of `sends`)
         if found.is_none() {
-            fn calls<'b>(e: &'b Expr, sends: &FxMap<&str, Vec<(usize, bool)>>, f: &ItemFn, out: &mut Vec<(&'b Expr, bool)>) {
+            fn calls<'b>(e: &'b Expr, sends: &FxMap<&str, Vec<(usize, Requirement)>>, f: &ItemFn, out: &mut Vec<(&'b Expr, Requirement)>) {
                 if let Expr::Call(callee, args) = e
                     && let Expr::Path(None, p) = &**callee
                     && p.segs.len() == 1
                     && let Some(ks) = sends.get(p.segs[0].name.as_str()).filter(|_| !pattern_shadows(f, &p.segs[0].name))
                 {
-                    out.extend(ks.iter().filter_map(|&(k, unwind)| args.get(k).map(|e| (e, unwind))));
+                    out.extend(ks.iter().filter_map(|&(k, req)| args.get(k).map(|e| (e, req))));
                 }
                 let mut v = vec![];
                 children(e, &mut v);
@@ -10896,8 +10901,18 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
                     Stmt::Item(_) => {}
                 }
             }
-            for (a, unwind) in args {
-                if unwind {
+            for (a, req) in args {
+                if matches!(req, Requirement::OutputSend) {
+                    // Apply the existing suspension analysis to the future
+                    // the handler will construct when called.
+                    if let Expr::Path(None, path) = strip(a) {
+                        let call = Expr::Call(Box::new(Expr::Path(None, path.clone())), vec![]);
+                        if let Some(m) = cx.not_send(id, &b, &call) {
+                            found = Some((crate::parse::expr_pos(a), m));
+                            break;
+                        }
+                    }
+                } else if matches!(req, Requirement::UnwindSafe) {
                     if let Some(w) = cx.witness(id, &b, a, 0)
                         && let Some(t) = w.iter().find_map(|x| match *x {
                             W::Held(t, 0) if !prog.has_param(t) && !prog.implements(t, "UnwindSafe") => Some(t),
@@ -33363,6 +33378,14 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
     // of std's types, whose impls the program's table does not list)
     fn std_trait_unmet(prog: &Program, generics: &[(String, Vec<String>)], q: &PTy, tr: &Seg) -> Option<String> {
         let name = tr.name.as_str();
+        if name == "Borrow" && let [GArg::Ty(target)] = tr.args.as_slice() {
+            let gn = generics.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>();
+            let resolve = |ty| prog.resolve_g(&crate::ast_types::tysyn(ty, None).ok()?, &gn).ok();
+            let (receiver, query) = (resolve(q)?, resolve(target)?);
+            if prog.tdb.excludes_standard_borrow(prog, receiver, query) {
+                return Some(format!("the trait bound `{}: Borrow<{}>` is not satisfied (E0277)", crate::parse::ty_text(q), crate::parse::ty_text(target)));
+            }
+        }
         if !tr.args.is_empty() || !matches!(name, "Clone" | "Debug" | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash") {
             return None;
         }
@@ -33504,6 +33527,30 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
     }
     // (the bound of the trait seg for the type parameter q, or the error)
     type Defaults<'d> = &'d dyn Fn(&str) -> Option<Vec<(String, Option<String>)>>;
+    fn unmet_auto_projection(prog: &Program, generics: &[(String, Vec<String>)], q: &PTy, tr: &Seg) -> Option<String> {
+        // A concrete impl beside a blanket impl doesn't satisfy a
+        // projection on an arbitrary instantiation of its owner.
+        if tr.args.is_empty() && !generics.is_empty()
+            && let Some(clauses) = prog.tdb.clauses.get(&tr.name)
+            && let Some(c) = clauses.iter().find(|c| matches!(c.self_ty, Some(Ty::Param(_))))
+            && let [bound] = c.body.as_slice()
+            && Some(bound.ty) == c.self_ty && matches!(bound.tr.as_str(), "Send" | "Sync")
+            && c.exact && c.where_ok
+        {
+            let gn = generics.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>();
+            let t = prog.resolve_g(&crate::ast_types::tysyn(q, None).ok()?, &gn).ok()?;
+            if let Ty::Struct(sid) = t && prog.has_param(t)
+                && prog.impls.contains(&(prog.base_of(sid), bound.tr.clone()))
+                && clauses.iter().all(|other| other.item == c.item || other.self_ty.is_some_and(|ty|
+                    !prog.match_ty_exact(ty, t, &mut vec![None; other.n])))
+                && prog.tdb.holds_auto_with(prog, t, &bound.tr, &[]) == crate::traits::Ans::No
+            {
+                let issue = if bound.tr == "Send" { "sent" } else { "shared" };
+                return Some(format!("`{}` cannot be {issue} between threads safely (E0277)", crate::parse::ty_text(q)));
+            }
+        }
+        None
+    }
     fn check(prog: &Program, generics: &[(String, Vec<String>)], where_traits: &[&str], defaults: Defaults, q: &PTy, tr: &Seg) -> Option<String> {
         if !prog.user_traits.contains(&tr.name) {
             return std_trait_unmet(prog, generics, q, tr);
@@ -33875,6 +33922,23 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
             }
             continue;
         }
+        if !sm.consts.is_empty() {
+            let text = src.get(it.start..it.end).unwrap_or("");
+            if text.contains(" as ") && text.contains(">::")
+                && let Ok(file) = crate::parse::parse_file(text)
+                && let Some(crate::parse::ItemKind::Const(_, _, Some(value))) = file.items.first().map(|i| &i.kind)
+            {
+                let mut found = None;
+                in_expr(value, &mut |q, tr, pos| {
+                    if found.is_none() {
+                        found = std_trait_unmet(prog, &[], q, tr).map(|m| (pos, m));
+                    }
+                });
+                if let Some((pos, msg)) = found {
+                    return Some(format!("{}:{}: {msg}", it.line + (pos.line as usize).max(1) - 1, pos.col + 1));
+                }
+            }
+        }
         let Some((_, sig)) = sm.fns.first() else { continue };
         let text = src.get(it.start..it.end).unwrap_or("");
         let fn_qself = fnptr_impls && (text.contains("<fn") || text.contains("<for<"));
@@ -33886,7 +33950,10 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
         let mut found: Option<(Pos, String)> = None;
         let mut f = |q: &PTy, tr: &Seg, pos: Pos| {
             if found.is_none() {
-                found = check(prog, &sig.generics, &where_traits, &defaults, q, tr).map(|m| (pos, m));
+                found = check(prog, &sig.generics, &where_traits, &defaults, q, tr).or_else(|| {
+                    if !fsig.generics.preds.is_empty() || !prog.blanket_traits.contains(&tr.name) { return None; }
+                    unmet_auto_projection(prog, &sig.generics, q, tr)
+                }).map(|m| (pos, m));
             }
         };
         for t in fsig.params.iter().map(|p| &p.1).chain(fsig.ret.iter()) {

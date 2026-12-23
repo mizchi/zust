@@ -7582,7 +7582,26 @@ impl Program {
                     }
                 }
                 fields.into_iter().any(|t| match t {
-                    Ty::Param(k) => args.and_then(|a| a.get(k as usize)).is_some_and(|a| matches!(a, TySyn::Named(n) if own_gen.iter().any(|g| g.0 == *n && g.1.is_empty()))),
+                    Ty::Param(k) => args.and_then(|a| a.get(k as usize)).is_some_and(|a| {
+                        let unconstrained = |n: &str| own_gen.iter().any(|g| g.0 == n && g.1.is_empty());
+                        if let TySyn::Named(n) = a { return unconstrained(n); }
+                        // For a specialized wrapper, the field may itself have
+                        // a conditional Copy impl. Substitute its parameters.
+                        let TySyn::App(name, actual) = a else { return false };
+                        if own_gen.is_empty() { return false; }
+                        let mut candidates = sums.iter().take(user).filter(|s| s.impl_trait.as_deref() == Some("Copy")
+                            && s.impl_self.as_ref() == Some(name));
+                        let (Some(inner), None) = (candidates.next(), candidates.next()) else { return false };
+                        let Some(TySyn::App(_, formal)) = &inner.impl_self_ty else { return false };
+                        formal.len() == actual.len() && formal.iter().zip(actual).any(|(f, a)| {
+                            matches!((f, a), (TySyn::Named(f), TySyn::Named(a)) if unconstrained(a)
+                                && inner.impl_generics.iter().any(|(n, bounds)| n == f && bounds.iter().any(|b| {
+                                    let bound = b.path_tail().unwrap_or(b);
+                                    matches!(bound, "Copy" | "Clone" | "Display" | "Debug" | "Default" | "Send" | "Sync" | "Eq" | "Ord" | "Hash")
+                                        || p.user_traits.contains(bound) && !p.blanket_traits.contains(bound)
+                                })))
+                        })
+                    }),
                     t => !p.has_param(t) && !copy(p, t),
                 })
             };

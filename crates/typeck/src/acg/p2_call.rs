@@ -20349,7 +20349,8 @@ fn auto_trait_fails_of(prog: &Program, t: Ty, sync: bool, seen: &mut AutoSeen, d
             }
             let base = prog.base_of(sid);
             if prog.impls.contains(&(base, if sync { "Sync" } else { "Send" }.to_string())) {
-                return false;
+                let tr = if sync { "Sync" } else { "Send" };
+                return !prog.has_param(t) && prog.tdb.holds_auto_with(prog, t, tr, &[]) == crate::traits::Ans::No;
             }
             if seen.open.contains(&(sid, sync)) {
                 return false;
