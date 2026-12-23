@@ -1,0 +1,15 @@
+Some(K(2, 2)) None
+Some(K(1, 1)) None {K(1, 7), K(2, 2), K(3, 3), K(5, 5)}
+Some(K(2, 2)) None {K(1, 7), K(3, 3), K(5, 5)}
+{K(2, 2)}
+Some("a") Some("b") None
+Some("a") {"b"}
+Some("y")
+Some(2)
+Some(Name("q")) None
+Some(Name("p")) None
+drop p
+Some(Name("q"))
+drop q
+1
+drop q
