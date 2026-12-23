@@ -4897,11 +4897,12 @@ impl Session {
             if let Some(fp) = self.tuple_field_priv_by_part(src0, src0_all_toks(), &externs, self.edition() < 2018, dep_part_of()) {
                 prog.tuple_field_priv = Some(fp);
             }
-            if prog.tuple_field_priv.is_some() {
-                prog.tuple_field_item_lines = items[..user_src].iter().map(|it| {
-                    crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line) as u32
-                }).collect();
-            }
+        }
+        // Named fields use the same original module coordinates as tuple fields.
+        if prog.tuple_field_priv.is_some() || deref_members && !marks.is_empty() {
+            prog.tuple_field_item_lines = items[..user_src].iter().map(|it| {
+                crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line) as u32
+            }).collect();
         }
         let scoped_methods = fpriv.as_deref().is_some_and(|privacy| !privacy.methods.is_empty());
         if scoped_methods {
