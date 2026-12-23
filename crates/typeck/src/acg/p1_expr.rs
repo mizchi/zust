@@ -3467,6 +3467,14 @@ impl Cx<'_> {
                 }
                 // (a cast to the same type: `f as fn()` with f: fn(); under `#![deny(trivial_casts)]` a reference's is
                 // one, as `r as &u8` with r: &u8)
+                // An explicit reference cast may use the same deref
+                // coercion as an annotated binding. Evaluate the operand once.
+                if let (Ty::Ref(_, Ty::Struct(sid)), Ty::Ref(false, Ty::Str)) = (from, to)
+                    && self.std_struct_name(*sid) == "String"
+                {
+                    let (value, coerced) = self.deref_coerce(v, from, to);
+                    if coerced == to { return Ok((value, to)); }
+                }
                 if from == to && !from.is_int() && !from.is_float() {
                     if tc && matches!(from, Ty::Ref(..)) {
                         let n = self.prog.tn(from);
