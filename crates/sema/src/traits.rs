@@ -5766,7 +5766,7 @@ impl Cx<'_> {
                     return match name {
                         // (std's atomics, AtomicPtr<T> too, are Send and Sync whatever they point to)
                         n if n.starts_with("Atomic") => Ans::Yes,
-                        "Rc" | "__RcWeak" => Ans::No,
+                        "Rc" | "__RcWeak" | "Arguments" => Ans::No,
                         "Cell" | "RefCell" | "OnceCell" if sync => Ans::No,
                         // (std's stdout guard holds a reentrant lock owned by its thread: not Send)
                         "StdoutLock" | "StderrLock" if !sync => Ans::No,

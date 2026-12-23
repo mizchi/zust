@@ -3777,14 +3777,13 @@ fn item_scope(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], depth: &[u
         return false;
     }
     let mut k = o;
-    let mut n = 0;
     // (inside `<..>` of the head, `=` binds an associated type: `where I: Iterator<Item = T>`)
     let mut angle = 0i32;
-    // (a head can be long: combine's `impl<Input, Output, A, .., T> ChoiceParser<Input> for (A, .., T) where A:
-    // Parser<Input, Output = Output>, ..` of 20 parsers, whose `parse_mode_choice!(Input);` is an impl item)
-    while k > 0 && n < 4096 {
+    // (back to the head's start however long it is, a `;` / `{` / `}` before it at the latest: combine's
+    // `impl<Input, Output, A, .., T> ChoiceParser<Input> for (A, .., T) where A: Parser<Input, Output = Output>, ..`
+    // is some 300 tokens, its `parse_mode_choice!(Input);` an impl item whose `;` goes with it)
+    while k > 0 {
         k -= 1;
-        n += 1;
         let t = tk(k);
         // (a braced const argument inside the head's `<..>`, `impl C<{ m!() * 3 }> {`: stepped over, back to its `{`)
         if toks[k].0 == 1 && t == b"}" && angle > 0 {

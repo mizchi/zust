@@ -3849,6 +3849,7 @@ compile-fail	feature-gates/feature-gate-decl_macro.rs
 compile-fail	feature-gates/feature-gate-deref_patterns.rs
 compile-fail	feature-gates/feature-gate-derive-coerce-pointee.rs
 compile-fail	feature-gates/feature-gate-derive-from.rs
+compile-fail	feature-gates/feature-gate-diagnostic-on-const.rs
 compile-fail	feature-gates/feature-gate-diagnostic-on-move.rs
 check-pass	feature-gates/feature-gate-diagnostic-on-type-error-malformed-args.rs
 compile-fail	feature-gates/feature-gate-diagnostic-on-type-error.rs
@@ -5939,6 +5940,7 @@ check-pass	lint/trivial-casts-dyn-any-issue-148219.rs
 compile-fail	lint/trivial-casts.rs
 compile-fail	lint/trivial_casts.rs
 check-pass	lint/type-overflow.rs
+compile-fail	lint/unaligned_references_external_macro.rs
 check-pass	lint/unaligned_references_fake_borrow.rs
 check-pass	lint/unknown-lints/allow-in-other-module.rs
 check-pass	lint/unknown-lints/allow-unknown-unstable-lint-inline.rs
@@ -6184,6 +6186,7 @@ compile-fail	macros/issue-11692-1.rs
 compile-fail	macros/issue-11692-2.rs
 compile-fail	macros/issue-118048.rs
 compile-fail	macros/issue-16098.rs
+compile-fail	macros/issue-19163.rs
 compile-fail	macros/issue-21356.rs
 check-pass	macros/issue-22463.rs
 run-pass	macros/issue-25274.rs
@@ -6262,6 +6265,7 @@ compile-fail	macros/macro-attribute.rs
 check-pass	macros/macro-attributes.rs
 compile-fail	macros/macro-backtrace-invalid-internals.rs
 compile-fail	macros/macro-backtrace-nested.rs
+compile-fail	macros/macro-backtrace-println.rs
 run-pass	macros/macro-block-nonterminal.rs
 compile-fail	macros/macro-comma-support.rs
 check-pass	macros/macro-const-stringify.rs
@@ -6347,6 +6351,7 @@ run-pass	macros/macro-rules-def-in-block-expr.rs
 run-pass	macros/macro-self-mutability-7911.rs
 check-pass	macros/macro-seq-followed-by-seq.rs
 compile-fail	macros/macro-shadowing.rs
+compile-fail	macros/macro-span-issue-116502.rs
 check-pass	macros/macro-stmt-2.rs
 run-pass	macros/macro-stmt.rs
 run-pass	macros/macro-stmt_macro_in_expr_macro.rs
@@ -7674,6 +7679,7 @@ compile-fail	parser/issues/issue-44021.rs
 compile-fail	parser/issues/issue-44406.rs
 compile-fail	parser/issues/issue-45296.rs
 compile-fail	parser/issues/issue-46186.rs
+compile-fail	parser/issues/issue-48137-macros-cannot-interpolate-impl-items-bad-variants.rs
 check-pass	parser/issues/issue-48137-macros-cannot-interpolate-impl-items.rs
 compile-fail	parser/issues/issue-48636.rs
 compile-fail	parser/issues/issue-49040.rs
@@ -7719,6 +7725,7 @@ compile-fail	parser/issues/issue-66473.rs
 compile-fail	parser/issues/issue-67146-negative-outlives-bound-syntactic-fail.rs
 compile-fail	parser/issues/issue-67377-invalid-syntax-in-enum-discriminant.rs
 compile-fail	parser/issues/issue-68000-unicode-ident-after-missing-comma.rs
+compile-fail	parser/issues/issue-68091-unicode-ident-after-if.rs
 compile-fail	parser/issues/issue-68092-unicode-ident-after-incomplete-expr.rs
 compile-fail	parser/issues/issue-68629.rs
 compile-fail	parser/issues/issue-68730.rs
@@ -9620,6 +9627,7 @@ compile-fail	span/issue28498-reject-passed-to-fn.rs
 compile-fail	span/issue28498-reject-trait-bound.rs
 check-pass	span/let-offset-of.rs
 compile-fail	span/lint-unused-unsafe.rs
+compile-fail	span/macro-span-caller-replacement.rs
 check-pass	span/macro-span-replacement.rs
 compile-fail	span/macro-ty-params.rs
 compile-fail	span/method-and-field-eager-resolution.rs
