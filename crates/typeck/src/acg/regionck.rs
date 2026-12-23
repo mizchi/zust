@@ -8021,7 +8021,18 @@ impl Cx<'_> {
     /// The constant value must be usable at the scrutinee's type. A
     /// qualified path can supply lifetimes shorter than the scrutinee's.
     pub(crate) fn rg_const_pattern(&mut self, e: &Expr) {
-        if !self.rg_on() { return; }
+        if !self.rg_on() {
+            // A qualified constant may be the first explicit region in the
+            // function. Its scrutinee has already been lowered, so collect
+            // the loan and its variance edges from the start of the body.
+            if self.rg.eligible && !self.rg.force && self.inline_depth == 0
+                && let Expr::Path(Some(_), path) = e
+                && path.segs.iter().flat_map(|s| &s.args).any(|arg| matches!(arg, GArg::Lifetime(l) if l != "'_"))
+            {
+                self.rg.rerun = true;
+            }
+            return;
+        }
         let Some((ty, scrut)) = self.rg.pat.clone() else { return };
         let Some((ct, value)) = self.rt_expr(e) else { return };
         if ct == ty {

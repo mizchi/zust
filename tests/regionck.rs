@@ -25567,3 +25567,42 @@ fn shared_stores_keep_the_argument_loan_while_the_container_is_used() {
         assert!(ds.is_empty(), "{valid}: {ds:?}");
     }
 }
+
+#[test]
+fn adapter_input_borrows_must_satisfy_captured_method_regions() {
+    let src = r#"
+struct View<'a>(&'a str);
+impl<'a> View<'a> {
+    fn choose(&self, _: &'a String) -> Option<&str> { Some(self.0) }
+    fn run(&self) {
+        let items = vec![String::new()].into_iter().filter_map(|ref s| self.choose(s));
+        for item in items { println!("{}", item); }
+    }
+}
+fn main() { View("hi").run(); }
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|(line, msg)| *line == 6 && msg.contains("referencing function parameter")), "{ds:?}");
+    let ds = check(&src.replace("_: &'a String", "_: &String"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn associated_constant_pattern_constrains_the_scrutinee() {
+    let src = r#"use std::cell::Cell;
+trait Empty<'x> { const NONE: Option<Cell<&'x i32>>; }
+impl<'x> Empty<'x> for () { const NONE: Option<Cell<&'x i32>> = None; }
+fn main() {
+    let key = 9;
+    let item = Some(Cell::new(&key));
+    match item {
+        <() as Empty<'static>>::NONE => (),
+        _ => (),
+    }
+}
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|(line, msg)| *line == 6 && msg.contains("does not live long enough")), "{ds:?}");
+    let ds = check(&src.replace("Empty<'static>", "Empty<'_>"));
+    assert!(ds.is_empty(), "{ds:?}");
+}

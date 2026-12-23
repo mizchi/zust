@@ -6194,9 +6194,13 @@ impl Cx<'_> {
         // parameters)
         // (or an `async fn`'s body, which `__exr_async` of the prelude takes: its result is the fn's output)
         let async_body = self.rg.async_body != 0 && self.rg.async_body == c as *const Expr as usize && self.rg_on();
-        if self.user_code && self.bk.level >= 2 && (!to_prelude || async_body) && (bound.is_some() || inputs.iter().any(|x| x.1.is_some()) || (self.rg_on() && (!cd.captures.is_empty() || writes_lt))) && regionck::enabled() {
+        // An adapter consumes its item by value. A ref pattern borrows that
+        // local, so relate the call arguments to any captured lifetime even
+        // though the adapter's own prelude signature elides these regions.
+        let borrowed_input = to_prelude && inputs.iter().any(|(pat, _)| borrowck::pat_binds_ref(pat));
+        if self.user_code && self.bk.level >= 2 && (!to_prelude || async_body || borrowed_input) && (bound.is_some() || inputs.iter().any(|x| x.1.is_some()) || (self.rg_on() && (!cd.captures.is_empty() || writes_lt))) && regionck::enabled() {
             if let Some((ps, r)) = self.closure_sig(Ty::Struct(sid)) {
-                self.rg_closure_sig(c, cid, &ps, r, bound.map(|b| *b));
+                self.rg_closure_sig(c, cid, &ps, r, if borrowed_input { None } else { bound.map(|b| *b) });
             }
         }
         // The body is checked and compiled even if it is never called (--gc-sections removes it when unused)
