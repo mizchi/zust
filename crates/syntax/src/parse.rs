@@ -3685,12 +3685,11 @@ impl Parser<'_> {
                     Expr::Block(None, false, b) => b,
                     e => Block { stmts: vec![Stmt::Expr(e, false)], spos: Spos::default() },
                 };
-                // (the inner closure at the `async`, a position of its own. Only an `async move` closure's future
-                //  moves what the closure captures; a plain one's uses the captured variables themselves (`n += 1`
-                //  in it changes the caller's `n`), so its future is not `move` and takes the call's arguments as its
-                //  own: `|a, b| __exr_async_args((a, b), |(a, b)| body)`)
-                let (ps, inner) = if mv || ps.is_empty() {
-                    (ps, async_expr(mv, b, async_at))
+                // The outer closure owns any move captures. An ordinary
+                // call lends them to its future. The call arguments always
+                // belong to the future, including on an AsyncFnMut call.
+                let (ps, inner) = if ps.is_empty() {
+                    (ps, async_expr(false, b, async_at))
                 } else {
                     let arg = |i: usize| format!("__exr_a{i}");
                     let tuple_ty = ps.iter().map(|(_, t)| t.clone()).collect::<Option<Vec<Ty>>>().map(Ty::Tuple);

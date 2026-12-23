@@ -1106,6 +1106,7 @@ impl<'p> Cx<'p> {
             addr_taken: Default::default(),
             caps: vec![],
             once_env: false,
+            async_move_future: None,
             fake_reads: vec![],
             root: u32::MAX,
             instance: u32::MAX,
@@ -2817,6 +2818,7 @@ pub struct Cx<'p> {
     /// A closure's body that owns its environment (the instance an `FnOnce` call by value runs): the captures held
     /// by value are its locals, each with its drop flag
     pub once_env: bool,
+    pub async_move_future: Option<Sp>,
     /// A closure's body: the variables it reads only by `let _ = place;`, which it does not capture
     pub fake_reads: Vec<String>,
     /// The body being lowered is a closure's (its parameters may be of inferred types: an opaque type's values)
@@ -5416,6 +5418,9 @@ impl Cx<'_> {
             let first_capture = self.owned.len();
             let owns_env = sig.symbol.ends_with("#once");
             self.once_env = owns_env;
+            if self.closure_body && f.declaration != SP {
+                self.async_move_future = Some(f.declaration);
+            }
             let mut offs: Vec<u32> = vec![];
             for (ci, (n, t, by_ref, off)) in self.caps.clone().into_iter().enumerate() {
                 // (captures of size 0 held by value share an offset, and their addresses are distinct values: each is a
@@ -5435,7 +5440,7 @@ impl Cx<'_> {
                 let loc = if clif_ty(t).is_none() && !t.is_agg() { Loc::Zst(self.bk.fresh_zst()) } else { Loc::Ptr(a) };
                 // (a capture held by value is a local of the body for the borrow checker: moving it twice, or in a
                 // loop, is a use of a moved value)
-                if !by_ref {
+                if !by_ref && (owns_env || self.async_move_future.is_none()) {
                     if owns_env { self.own_local(loc, t, true); }
                     let id = self.bk.locals.len() as u32;
                     self.bk_local(loc, &n, t);

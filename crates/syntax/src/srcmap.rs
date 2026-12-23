@@ -34,9 +34,9 @@ pub struct SrcMap {
     /// The root file's `extern crate x;` items, which the configuring blanks: (byte offset, text)
     /// (cfg::strip_noting). Kept for single-file checks and workspace roots
     pub externs: Vec<(usize, String)>,
-    /// The root file's `extern crate name as alias;` items outside any block: (alias, name), and `extern crate name;` as
-    /// (name, name). As in rustc's extern prelude, every module of the crate sees the alias (`extern crate serde_core
-    /// as serde;`, then `use serde::de;` in a module's file)
+    /// The root file's `extern crate` items outside any block: (alias, name). As in rustc's extern
+    /// prelude, every module of the crate sees the alias (`extern crate serde_core as serde;`, then `use serde::de;`
+    /// in a module's file)
     pub crate_aliases: Vec<(String, String)>,
     /// Whether the loading keeps `externs`
     pub keep_externs: bool,
@@ -471,9 +471,8 @@ pub fn load_crate(root: &Path, display: &str, cfg: &crate::cfg::CfgSet) -> Resul
     load_crate_in(root, display, cfg, SrcMap::default())
 }
 
-/// The `extern crate name as alias;` items among `externs` (byte ranges of `src`) that stand outside any block:
-/// (alias, name), and `extern crate name;` as (name, name): the root's item that `crate::name` / `super::name` names
-/// in edition 2015 too. `self`, the standard crates and `as _` name no dependency under another name.
+/// The `extern crate` items among `externs` (byte ranges of `src`) that stand outside any block:
+/// (alias, name). `self`, the standard crates and `as _` do not introduce a dependency binding.
 fn crate_aliases(src: &str, externs: &[(usize, usize)]) -> Vec<(String, String)> {
     let mut out = vec![];
     for &(a, b) in externs {

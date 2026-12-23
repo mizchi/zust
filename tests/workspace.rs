@@ -4239,3 +4239,34 @@ fn workspace_macro_semicolon_lint_is_scoped_at_the_invocation() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn crate_relative_glob_reexports_preserve_the_original_type() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_root_extern_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    std::fs::write(&manifest, "lib leaf leaf.rs edition=2015\nlib facade facade.rs leaf edition=2015\nbin app app.rs facade edition=2015\n").unwrap();
+    std::fs::write(dir.join("leaf.rs"), "pub struct Token;").unwrap();
+    let facade = dir.join("facade.rs");
+    let app = dir.join("app.rs");
+    std::fs::write(&facade, "").unwrap();
+    std::fs::write(&app, "").unwrap();
+    let crates = zustc::session::read_workspace(&manifest).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (declaration, path) in [("leaf", "leaf"), ("leaf as upstream", "upstream")] {
+        let lib = format!("extern crate {declaration};\nmod inner {{ pub use crate::{path}::Token; }}\npub mod api {{ pub use crate::inner::*; }}");
+        for (value, mismatch) in [("Token", true), ("facade::api::Token", false)] {
+            let src = format!("extern crate facade;\nstruct Token;\nfn main() {{ let _: facade::api::Token = {value}; }}");
+            let overlays = [(app.clone(), src), (facade.clone(), lib.clone())];
+            let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &overlays).unwrap();
+            let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+            if mismatch {
+                assert!(errors.iter().any(|e| e.contains("app.rs:3:") && e.contains("mismatched types")), "{declaration}: {errors:?}");
+            } else {
+                assert!(errors.is_empty(), "{declaration}: {errors:?}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
