@@ -604,6 +604,7 @@ compile-fail	async-await/async-fn/recurse-ice-129215.rs
 build-pass	async-await/async-fn/simple.rs
 compile-fail	async-await/async-fn/suggest-constrain.rs
 compile-fail	async-await/async-fn/trait-bounds-in-macro.rs
+compile-fail	async-await/async-is-unwindsafe.rs
 compile-fail	async-await/async-outside-of-await-issue-121096.rs
 check-pass	async-await/async-trait-fn.rs
 compile-fail	async-await/async-unsafe-fn-call-in-safe.rs
@@ -706,6 +707,8 @@ compile-fail	async-await/issue-68523.rs
 compile-fail	async-await/issue-69446-fnmut-capture.rs
 compile-fail	async-await/issue-70594.rs
 compile-fail	async-await/issue-70818.rs
+compile-fail	async-await/issue-70935-complex-spans.rs
+compile-fail	async-await/issue-72442.rs
 compile-fail	async-await/issue-72590-type-error-sized.rs
 check-pass	async-await/issue-73050.rs
 run-pass	async-await/issue-73137.rs
@@ -757,6 +760,7 @@ check-pass	async-await/issues/issue-65436-raw-ptr-not-send.rs
 build-pass	async-await/issues/issue-66695-static-refs.rs
 compile-fail	async-await/issues/issue-66958-non-copy-infered-type-arg.rs
 build-pass	async-await/issues/issue-67611-static-mut-refs.rs
+compile-fail	async-await/issues/issue-67893.rs
 check-pass	async-await/issues/issue-69307-nested.rs
 check-pass	async-await/issues/issue-69307.rs
 compile-fail	async-await/issues/issue-72312.rs
@@ -784,6 +788,7 @@ check-pass	async-await/no-std.rs
 compile-fail	async-await/no-unsafe-async.rs
 compile-fail	async-await/partial-initialization-across-await.rs
 compile-fail	async-await/pin-needed-to-poll-2.rs
+compile-fail	async-await/pin-needed-to-poll-3.rs
 compile-fail	async-await/pin-needed-to-poll.rs
 compile-fail	async-await/proper-span-for-type-error.rs
 check-pass	async-await/recursive-async-auto-trait-overflow-only-parent-args.rs
@@ -8501,6 +8506,7 @@ check-pass	pattern/usefulness/uninhabited.rs
 compile-fail	pattern/usefulness/unions.rs
 compile-fail	pin-ergonomics/raw-ident.rs
 compile-fail	pin-macro/lifetime_errors_on_promotion_misusage.rs
+compile-fail	pin/dont-deref-coerce-pinned-value.rs
 compile-fail	pin/pin-deref-target-partial-eq-67039.rs
 compile-fail	privacy/crate-private-reexport.rs
 compile-fail	privacy/ctor-not-accessible-due-to-inaccessible-field-in-reexport.rs
@@ -10333,6 +10339,7 @@ compile-fail	suggestions/suggest-on-bare-closure-call.rs
 compile-fail	suggestions/suggest-path-through-direct-dep-crate/hidden-reexport-of-nested-transitive-dep-item.rs
 compile-fail	suggestions/suggest-path-through-direct-dep-crate/hidden-reexport-of-transitive-dep-item.rs
 compile-fail	suggestions/suggest-path-through-direct-dep-crate/use-shortest-hidden-reexport-path.rs
+compile-fail	suggestions/suggest-pin-macro.rs
 compile-fail	suggestions/suggest-ref-mut.rs
 compile-fail	suggestions/suggest-remove-deref.rs
 compile-fail	suggestions/suggest-remove-reference-index.rs
