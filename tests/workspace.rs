@@ -3880,3 +3880,38 @@ macro_rules! forward { ($e:expr) => { $e }; }
         }
     }
 }
+
+#[test]
+fn reexported_extension_traits_reach_impls_for_type_aliases() {
+    let (actual, expected) = zustc_and_rustc(
+        "extension_aliases",
+        &[
+            ("ws.txt", "lib ext ext.rs edition=2021\nbin app app.rs ext edition=2021\n"),
+            ("ext.rs", r#"
+mod inner {
+    type Handle = Box<()>;
+    pub trait Inspect { fn code(&self) -> u8; }
+    impl Inspect for Handle { fn code(&self) -> u8 { 11 } }
+}
+pub use inner::Inspect;
+pub struct Rows<T>(pub Vec<T>);
+impl<T> Rows<T> {
+    pub fn prepare(&mut self) {
+        let _read = self.0.iter();
+        let _write = self.0.iter_mut();
+    }
+}
+"#),
+            ("app.rs", r#"
+use ext::Inspect;
+fn main() {
+    let handle = Box::new(());
+    ext::Rows(vec![1]).prepare();
+    println!("{}", handle.code());
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "11\n");
+}

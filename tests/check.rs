@@ -16811,3 +16811,14 @@ fn main() {{ let _: Entry<_, u32> = Entry(1u8, 2u32); }}
         assert!(ds.is_empty(), "{ds:?}");
     }
 }
+
+#[test]
+fn standalone_iterator_construction_does_not_require_a_consumer() {
+    for receiver in ["&mut [i32]", "&mut Vec<i32>"] {
+        for method in ["iter", "iter_mut"] {
+            let source = format!("fn inspect(xs: {receiver}) {{ xs.{method}(); }} fn main() {{}}");
+            let diagnostics = Session::new(Options::default()).check(&source);
+            assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+        }
+    }
+}

@@ -3208,7 +3208,11 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
             // (an item no other crate can name: by its own crate's words)
             let via = if it.is_pub || it.is_impl { Via::Scoped } else { Via::Own };
             match &it.gate {
-                Some(gate) if keys.iter().any(|w| defined_any.contains(w.as_str())) => {
+                // A type alias with no named dependency target (unit,
+                // Box<()>, primitives) need never appear at the call site.
+                // Reach its impl through the trait just as for the target.
+                Some(gate) if keys.iter().any(|w| defined_any.contains(w.as_str())
+                    && !alias_targets.get(w.as_str()).is_some_and(Vec::is_empty)) => {
                     if markers.contains(&(p, gate.as_str())) {
                         by_name.entry(gate.as_str()).or_default().push((p, k, Via::Scoped));
                     }
@@ -3583,7 +3587,7 @@ fn reach_by_any_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], dep_item
 fn reach_key(cid: &impl std::hash::Hash, deps: &[usize], crates: &[CrateSpec], item_keys: &[Option<String>], bodies: Option<&[u8]>, trait_fns: bool) -> String {
     let mut h = KeyHasher::new();
     h.add(cid);
-    h.add("reach by name 5");
+    h.add("reach by name 6");
     h.add(&trait_fns);
     for &j in deps {
         h.add(&crates[j].name);
