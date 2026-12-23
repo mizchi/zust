@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798025271453,
+  "lastUpdate": 1798025281114,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -588948,6 +588948,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 7384,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bcd9dfab8fa51c70745c7bed6f288120ee428007",
+          "message": "Improve UI compatibility for scoped lints, drop order, obligations, macros and static initialization (#2451)\n\nIntegrate the changes from #2445 through #2449 and #2451 as tested together, including the incremental cache optimization and ELF startup callbacks. All required CI jobs and the KPI report passed on the combined head.",
+          "timestamp": "2026-12-23T19:12:29+09:00",
+          "tree_id": "da7c9994016c5f00c74f44f5d0e89f9796c859af",
+          "url": "https://github.com/mizchi/zust/commit/bcd9dfab8fa51c70745c7bed6f288120ee428007"
+        },
+        "date": 1798025279735,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 94.66,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2482,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 97.18,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1827,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 96.71,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 147,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 97.11,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7403,
             "unit": "tests"
           }
         ]
