@@ -43,17 +43,19 @@ jobs:
       # (the wasm layer is compiled by zustc: the binary from this checkout)
       - name: Build zustc
         run: cargo build --release --bin zustc
-      - name: Install tsc (the .d.ts check), tsrs (the --check-externs check) and TypeScript 7.1 (zsc content-mapper)
+      - name: Install tsc (the .d.ts check), tsrs (the --check-externs check) TypeScript 7.1 (zsc content-mapper) and bundlers (the plugins)
         run: |
           npm install --prefix "$RUNNER_TEMP/tsc" --no-audit --no-fund typescript@5.6.3
           npm install --prefix "$RUNNER_TEMP/tsrs" --no-audit --no-fund tsrs@7.1.0-beta.tsrs4
           npm install --prefix "$RUNNER_TEMP/tsc7" --no-audit --no-fund typescript@7.1.2
+          npm install --prefix "$RUNNER_TEMP/bundlers" --no-audit --no-fund vite@8.4.5 esbuild@0.28.2
       - name: Test
         working-directory: crates/zustscript
         env:
           TSC: ${{ runner.temp }}/tsc/node_modules/.bin/tsc
           TSRS: ${{ runner.temp }}/tsrs/node_modules/.bin/tsrs
           TSC7: ${{ runner.temp }}/tsc7/node_modules/.bin/tsc
+          BUNDLERS: ${{ runner.temp }}/bundlers
         run: |
           node --version
           cargo test --release

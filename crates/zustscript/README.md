@@ -93,6 +93,18 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
   - `.zsc` の JS はその `.zsc` の場所にあるものとして動く。ファイルは残さない。横に古いビルドの `lib.js` があっても、`.zsc` の方を使う
   - `@wasm` / `@simd` も使える(`@wasm` は起動のたびに zustc を動かす)。`@native` の export は JS からは見えない
   - `require`、worker、`node --watch` でも使える。コンパイルエラーは import のエラーになる
+- Vite、Rollup、Rolldown、esbuild で `.zsc` を直接 import する: 同じ [node/](node/package.json) のプラグイン
+
+    ```js
+    // vite.config.js(Vite 6 以降)
+    import zustscript from "zustscript/vite";   // Rollup は "zustscript/rollup"、Rolldown は "zustscript/rolldown"、esbuild は "zustscript/esbuild"
+    export default { plugins: [zustscript()] };
+    ```
+  - import の解決は Node の時と同じ(`.zsc` からの `./dom.js` は `./dom.ts` でもよい)
+  - Vite の開発サーバーは、`.zsc` か、それが読む `.zsc` / `.ts`(型だけでも)を保存するとコンパイルし直し、ページを読み込み直す。エラーは `.zsc` の位置で画面に出る。コンポーネントの状態は保たない
+  - `@wasm` の `.wasm` は、ビルドでは別のファイルになる。開発サーバー、サーバー向けのビルド、esbuild では JS に埋め込む(約 1.33 倍の大きさ)
+  - zsc のオプション: `zustscript({ args: ["--jsx-runtime", "hono/jsx/jsx-runtime"] })`
+  - ソースマップはまだない
 - テスト: `cargo test --release`
   - **Node 26** を使う(PATH 上の `node`。計測も Node 26.13.1。relaxed SIMD はフラグなしで動く)
   - app の例は zust 側の `target/release/zustc` を使う

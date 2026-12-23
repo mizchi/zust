@@ -14,6 +14,7 @@
 //! `--emit-rust` writes a Rust module instead of a JS/Wasm package.
 //! `--all-js` runs SIMD kernels as JS and rejects Rust-only `@wasm fn`s.
 //! `--entry NAME` (any number of them) builds these exports and what they reach, and exports nothing else.
+//! `--deps` prints the other files that were read, one in a line (also when there are errors).
 //! `--target native` compiles the entry (`main` if none is named) and what it reaches to an executable, through the
 //! Rust it writes next to it (`<app>.native.rs`). `-O` has zustc optimize it.
 //! `--wasm-O` passes -O to zustc: faster code, but zustc's inlining makes the module larger, so the default is
@@ -92,6 +93,7 @@ fn compile() {
     let mut no_native_exports = false;
     let mut entries: Vec<String> = vec![];
     let mut root: Option<PathBuf> = None;
+    let mut deps = false;
     let (mut native, mut opt) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -110,6 +112,8 @@ fn compile() {
             "--emit-rust" => emit_rust = true,
             // (a loader takes what the module gives JavaScript, as an editor does)
             "--no-native-exports" => no_native_exports = true,
+            // (for what compiles again when a file changes)
+            "--deps" => deps = true,
             "--all-js" => all_js = true,
             "--no-simd" => no_simd = true,
             "--inline-runtime" => inline_runtime = true,
@@ -133,8 +137,8 @@ fn compile() {
         entries.push("main".into());
     }
     if input.is_dir() {
-        if emit_rust || native || !entries.is_empty() {
-            die(&format!("{}: a directory is built to JavaScript only: --emit-rust, --target native and --entry take one file", input.display()));
+        if emit_rust || native || deps || !entries.is_empty() {
+            die(&format!("{}: a directory is built to JavaScript only: --emit-rust, --target native, --deps and --entry take one file", input.display()));
         }
         let Some(out) = out else { die(&format!("{}: a directory needs -o: where its JavaScript goes", input.display())) };
         std::process::exit(tree::build(&input, &out, &args, inline_runtime));
@@ -165,7 +169,11 @@ fn compile() {
 
     let t0 = std::time::Instant::now();
     let target = analysis::Target { rust: emit_rust, js_only: all_js, entries: &entries, index: false };
-    let a = analysis::analyze(&src, &input, &analysis::Sources::default(), target);
+    let sources = analysis::Sources::default();
+    let a = analysis::analyze(&src, &input, &sources, target);
+    if deps {
+        sources.seen.lock().unwrap().iter().for_each(|f| println!("{}", f.display()));
+    }
     if !a.ok() {
         if !a.errors.is_empty() {
             report(&file, &src, &a.errors);
@@ -458,7 +466,7 @@ fn report_warnings(file: &str, src: &str, ws: &[(ast::Pos, String)]) {
 }
 
 fn usage() -> ! {
-    die("usage: zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--entry NAME].. [--inline-runtime] [--check-externs] [--no-native-exports]\n       zsc <src-dir> -o <out-dir> [the same options but --emit-rust and --entry]\n       zsc <input.zsc> --target native [--entry main] [-o app] [-O] [--zustc PATH]\n       zsc lsp [--zustc PATH]\n       zsc content-mapper")
+    die("usage: zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--entry NAME].. [--inline-runtime] [--check-externs] [--no-native-exports] [--deps]\n       zsc <src-dir> -o <out-dir> [the same options but --emit-rust, --entry and --deps]\n       zsc <input.zsc> --target native [--entry main] [-o app] [-O] [--zustc PATH]\n       zsc lsp [--zustc PATH]\n       zsc content-mapper")
 }
 
 fn die(m: &str) -> ! {

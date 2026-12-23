@@ -1,46 +1,77 @@
 // Compiles a .zsc file for a loader: its JS stands in the file's own place, so what it imports is found from there.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 /** The module of helpers the JS of every .zsc file imports (one for the program) */
 export const RUNTIME = "./zsc-runtime.js";
 
-let dir;
-let count = 0;
 let shared;
 
-/** (the .wasm files are read when their module starts, which may be long after it was compiled) */
-function output() {
-  if (!dir) {
-    dir = mkdtempSync(join(tmpdir(), "zsc-"));
-    process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
-  }
-  return dir;
-}
+const output = () => mkdtempSync(join(tmpdir(), "zsc-"));
+const remove = (out) => rmSync(out, { recursive: true, force: true });
+const zsc = () => process.env.ZSC || "zsc";
+const args = (file, out, more) => [file, "-o", out, "--no-native-exports", "--deps", ...more];
 
-/** The JS of a .zsc file. `file`: its path. Throws zsc's errors */
-export function compile(file) {
-  const zsc = process.env.ZSC || "zsc";
-  const out = join(output(), `${count++}`);
-  const r = spawnSync(zsc, [file, "-o", out, "--no-native-exports"], { encoding: "utf8" });
+/**
+ * What zsc made: `js`, and `deps` (the files it read). Throws zsc's errors. `url`: the JS expression for the URL of a
+ * .wasm file, which it reads (what zsc wrote is removed then)
+ */
+function result(file, out, r, url) {
   if (r.error) {
-    throw new Error(`${file}: running ${zsc}: ${r.error.message} (put zsc on PATH, or set ZSC)`);
+    throw new Error(`${file}: running ${zsc()}: ${r.error.message} (put zsc on PATH, or set ZSC)`);
   }
+  const deps = r.stdout.split("\n").filter((l) => l);
   // (`zsc: a.zsc → a.js` is for a build)
   const said = r.stderr.split("\n").filter((l) => r.status !== 0 || !l.startsWith("zsc: ")).join("\n").trimEnd();
   if (r.status !== 0) {
-    throw new SyntaxError(`${file} does not compile\n${said}`);
+    const e = new SyntaxError(`${file} does not compile\n${said}`);
+    const at = /^ {2}--> (.*):(\d+):(\d+)$/m.exec(said);
+    // (as the bundlers show it; the column from 0)
+    throw Object.assign(e, { deps, said, loc: at ? { file: at[1], line: Number(at[2]), column: Number(at[3]) - 1 } : undefined });
   }
   if (said) {
     process.stderr.write(`${said}\n`);
   }
   shared ??= readFileSync(join(out, RUNTIME), "utf8");
   const js = readFileSync(join(out, `${basename(file, ".zsc")}.js`), "utf8");
-  return js.replace(/new URL\("(\.\/[^"\n]*\.wasm)", import\.meta\.url\)/g, (_, f) => `new URL(${JSON.stringify(pathToFileURL(join(out, f)).href)})`);
+  return { js: js.replace(/new URL\("(\.\/[^"\n]*\.wasm)", import\.meta\.url\)/g, (_, f) => `new URL(${url(join(out, f))}, import.meta.url)`), deps };
 }
+
+/** The JS of the .zsc file at the path `file` */
+export function compile(file) {
+  const out = output();
+  try {
+    return result(file, out, spawnSync(zsc(), args(file, out, []), { encoding: "utf8", maxBuffer: Infinity }), inline).js;
+  } finally {
+    remove(out);
+  }
+}
+
+/** The same, while other files are compiled: `js` and `deps` */
+export async function compileAsync(file, url, more = []) {
+  const out = output();
+  try {
+    const r = await new Promise((done) => {
+      const p = spawn(zsc(), args(file, out, more), { stdio: ["ignore", "pipe", "pipe"] });
+      const r = { stdout: "", stderr: "" };
+      for (const k of ["stdout", "stderr"]) {
+        p[k].setEncoding("utf8").on("data", (t) => (r[k] += t));
+      }
+      p.on("error", (error) => done({ ...r, error })).on("close", (status) => done({ ...r, status }));
+    });
+    const { js, deps } = result(file, out, r, url);
+    // (a bundle for browsers must not hold `node:fs`)
+    return { js: js.replace('(await import("node:fs"))', 'process.getBuiltinModule("node:fs")'), deps };
+  } finally {
+    remove(out);
+  }
+}
+
+/** The .wasm file in the JS itself */
+export const inline = (wasm) => JSON.stringify(`data:application/wasm;base64,${readFileSync(wasm, "base64")}`);
 
 /** The JS of the shared runtime. (A .zsc file was compiled before anything asks) */
 export function runtime() {
