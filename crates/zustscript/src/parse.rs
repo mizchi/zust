@@ -757,7 +757,7 @@ impl Parser {
                     name.clone()
                 };
                 self.expect(";")?;
-                Ok(Item::Extern { name, module, generics, args, ret, js, pos, zsc: false })
+                Ok(Item::Extern { name, module, generics, args, ret, js, pos, zsc: None })
             }
             "wasm" => {
                 if self.is("{")? {

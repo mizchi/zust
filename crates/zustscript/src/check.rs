@@ -102,11 +102,13 @@ pub enum On {
     Set,
 }
 
+#[derive(Clone)]
 pub struct RecordDef {
     pub params: Vec<String>,
     pub fields: Vec<(String, Ty)>,
 }
 
+#[derive(Clone)]
 pub struct EnumDef {
     pub params: Vec<String>,
     pub variants: Vec<(String, Vec<Ty>)>,
@@ -127,6 +129,7 @@ impl EnumDef {
 }
 
 /// An `extern type`: a JS value, its TS name, and the members declared for it
+#[derive(Clone)]
 pub struct ExtType {
     pub params: Vec<String>,
     /// (name, type, JS name)
@@ -135,6 +138,7 @@ pub struct ExtType {
     pub methods: Vec<(String, Vec<Ty>, Ty, String)>,
 }
 
+#[derive(Clone)]
 pub struct FnSig {
     pub generics: Vec<String>,
     /// numeric bounds of generic parameters (`T: Num`): the function is monomorphized
@@ -143,7 +147,7 @@ pub struct FnSig {
     pub ret: Ty,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Info {
     pub callee: HashMap<Id, Callee>,
     pub builtin: HashMap<Id, Builtin>,
@@ -172,8 +176,8 @@ pub struct Info {
     pub variant_of: HashMap<String, String>,
     pub fns: HashMap<String, FnSig>,
     pub ext_types: HashMap<String, ExtType>,
-    /// the externs that are another zustscript module's functions (no conversion at the call)
-    pub zsc_externs: HashSet<String>,
+    /// the externs that are another zustscript module's functions (no conversion at the call), and whether each is native
+    pub zsc_externs: HashMap<String, bool>,
     /// each property read and method call of an extern type: (the type, the member)
     pub member: HashMap<Id, (String, String)>,
     pub externs: HashMap<String, (FnSig, Option<String>, String)>,
@@ -723,7 +727,7 @@ impl Checker {
         let (pos, params, foreign) = match it {
             Item::Record { params, pos, from, .. } | Item::Enum { params, pos, from, .. } => (pos, params, from.is_some() || is_prelude(*pos)),
             Item::Fn { generics, pos, .. } => (pos, generics, false),
-            Item::Extern { generics, pos, zsc, .. } => (pos, generics, *zsc),
+            Item::Extern { generics, pos, zsc, .. } => (pos, generics, zsc.is_some()),
             Item::ExternType { params, pos, origin, .. } => (pos, params, origin.is_some()),
             _ => return,
         };
@@ -1119,8 +1123,8 @@ impl Checker {
                     self.prelude_name(name, *pos);
                     let a = args.iter().map(|t| self.ty_of(t, generics)).collect();
                     let r = self.ty_of(ret, generics);
-                    if *zsc {
-                        self.info.zsc_externs.insert(name.clone());
+                    if let Some(z) = zsc {
+                        self.info.zsc_externs.insert(name.clone(), z.native);
                     } else {
                         self.extern_result(&r, *pos);
                     }
@@ -1819,8 +1823,15 @@ impl Checker {
                 if let Some((s, _, js)) = self.info.externs.get(n) {
                     let (g, mut ts, js) = (s.generics.clone(), s.args.clone(), js.clone());
                     ts.push(s.ret.clone());
+                    let nts = ts.len();
+                    ts.extend(g.iter().map(|p| Ty::Param(p.clone())));
                     let mut inst = self.instantiate(&g, &ts);
+                    let targs = inst.split_off(nts);
                     let r = inst.pop().unwrap();
+                    // (a function of another module is one of this program in native code)
+                    if !g.is_empty() && self.record_types && self.info.zsc_externs.contains_key(n) {
+                        self.rust_insts.push((e.id, targs));
+                    }
                     self.info.callee.insert(e.id, Callee::Extern(js));
                     let t = Ty::Fn(inst, Box::new(r));
                     self.note(Some(pos), n, || What::Fn(n.clone(), t.clone()));

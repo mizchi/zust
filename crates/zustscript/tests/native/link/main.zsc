@@ -1,0 +1,22 @@
+// A program of several modules: `zsc main.zsc --target native`. In the page (`--entry page`) they are modules of JS.
+import { Step, Pair, walk, swap } from "./shapes.zsc";
+import { next, urgent } from "./a/lib.zsc";
+import { both, count, pick } from "./b/lib.zsc";
+import type { Job, Level } from "./model.ts";
+import { print } from "std:env";
+
+type State = { idle: bool }
+fn help(s: String) -> String { `<${s}>` }
+fn read(s: String) -> State { State { idle: s.len() == 0 } }
+
+@native export fn main() -> Result<(), String> {
+  print(help(both("no such file")?));
+  print(help(`${count("abc")} ${walk(next(3))} ${walk(Stop)} ${walk(Go(4))}`));
+  print(help(`${swap(Pair { left: "l", right: "r" }).left} ${swap(Pair { left: 1, right: 2 }).left} ${read("").idle}`));
+  print(help(`${urgent(Job { name: "j", level: High })} ${urgent(Job { name: "j", level: Low })}`));
+  let xs = ["x", "y"];
+  print(help(`${pick(xs, 1).unwrap_or("none")} ${pick(xs, 2).unwrap_or("none")} ${xs.len()}`));
+  Ok(())
+}
+
+export fn page(s: String) -> i32 { count(s) + walk(next(3)) }

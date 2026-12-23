@@ -156,6 +156,8 @@ export fn total(shapes: Array<Shape>) -> f64 { shapes.fold(0.0, (acc, s) => acc 
 - 取り込めるもの
   - レコード型と enum。取り込んだ型が使う型(`Shape` の `Point`)も一緒に入る
   - `export fn`。コンポーネントも、`@wasm export fn` も(その JS の export を呼ぶ)
+  - `@native export fn` と `export native fn`。呼べるのはネイティブコードだけ
+- ネイティブコード(`--target native` と `--emit-rust`)では、取り込んだ関数も含めて 1 つの Rust にまとめる。共通の `export fn` は、`@native` の関数からは Rust、JS からは相手の JS を呼ぶ。同じ名前の型・関数・補助の Rust が別のファイルにあってもぶつからない
 - 出力
   - JS は `import { area, Badge } from "./shapes.js";`。`.d.ts` は `import type { Shape } from "./shapes.js";` で、型を宣言し直さない(TS からは同じ型)
   - 取り込んだ関数は、そのモジュールの JS を指す `extern fn` と同じ扱い
@@ -163,7 +165,7 @@ export fn total(shapes: Array<Shape>) -> f64 { shapes.fold(0.0, (acc, s) => acc 
 - まだできないこと
   - 数値の bound を持つ総称関数(数値の型ごとに別の JS 関数になる)、effect を perform する関数(JS では generator)、Rust の `wasm fn`
   - `@wasm fn` から、取り込んだ関数を呼ぶこと(この wasm の中にはない: JS の関数になる)。取り込んだ型は `@wasm fn` でも使える
-  - `--emit-rust` での取り込み、パッケージ(`"lib"`)からの取り込み、プレイグラウンドでの複数ファイル
+  - パッケージ(`"lib"`)からの取り込み、プレイグラウンドでの複数ファイル
 
 ### TS の型の取り込み: `import type`
 
@@ -703,7 +705,7 @@ zsc app.zsc --emit-rust --entry report -o native
 - 違反は、呼び出しの位置と経路で報告する: ``calling `log`: it is a JavaScript function, and `report` is compiled to native code (run → report → log)``
 - 出力に入れられない `export` は、黙って消さずにエラーにする。上の例で `--entry` を省くと、JS の出力では `report` が、`--emit-rust` では `render` がエラーになる。エディタ(`zsc lsp`)と content mapper はどのビルドかを知らないので、これはエラーにしない
 - `--entry` を省いたビルドは、出力に入れない側の関数も検査する(JS のビルドでも `@native` を Rust に変換できるかを確かめる)。`--entry` を付けると、変換の検査はそこから呼ばれるものだけになる
-- 残り: `@native` の関数を別の `.zsc` から `import` すること。`--emit-rust` の属性のない関数は、今までどおり `@simd` の関数をスカラーの Rust として呼べる
+- `--emit-rust` の属性のない関数は、今までどおり `@simd` の関数をスカラーの Rust として呼べる
 
 ### `native fn` と `--target native` で実行ファイルを作る
 

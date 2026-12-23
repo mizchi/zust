@@ -23,7 +23,7 @@
 
 ## ターゲットと JS 相互運用
 
-- [ ] [ターゲット属性とビルドの設計方針](docs/target-spec.md)を実装する。済: `@js` / `@native`、呼び出しの検査、`--entry`。`native fn` と実行ファイルを作る `--target native`。よく使う OS の機能の標準モジュール(`std:fs` など)。`native fn` の本体の誤りを `.zsc` の位置で示すこと(ビルドとエディタ)。残り: `@native` の関数を別の `.zsc` から取り込むこと、`@simd` の Wasm 固定、`@js` の DOM ラッパー、`@rust` の Rust モジュール取り込みを、同一ソースの web・JS 単独・Rust ビルドで検証する。
+- [ ] [ターゲット属性とビルドの設計方針](docs/target-spec.md)を実装する。済: `@js` / `@native`、呼び出しの検査、`--entry`。`native fn` と実行ファイルを作る `--target native`。よく使う OS の機能の標準モジュール(`std:fs` など)。`native fn` の本体の誤りを `.zsc` の位置で示すこと(ビルドとエディタ)。`@native` の関数と `native fn` を別の `.zsc` から取り込むこと。残り: `@simd` の Wasm 固定、`@js` の DOM ラッパー、`@rust` の Rust モジュール取り込みを、同一ソースの web・JS 単独・Rust ビルドで検証する。
 - [ ] 手書き `wasm fn` の `&[u8]` / `Vec<u8>` を JS の `Uint8Array` につなぐ。部分ビューと所有権を生成ラッパー経由で検証し、未使用時の増分 0 B と、使用時の JS・Wasm サイズを測る。[JS ヘルパー試作と基準値](docs/target-spec.md#配布サイズと採用範囲)
 
 ## 文法の提案の状態
