@@ -215,7 +215,7 @@ impl Session {
             let s = &a.prog.sigs[id as usize];
             s.is_main || s.export || a.archive_fn(id as usize)
         }).collect();
-        let used_statics = wasm_used_statics(a);
+        let used_statics = used_static_roots(a);
         let mut static_roots = if a.archive {
             a.prog.consts.iter().enumerate().filter_map(|(id, c)| {
                 (c.stat.is_some() && a.archive_export(c.item)).then_some(id as u32)
@@ -1447,7 +1447,26 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         }
         None => {
             let machine = if a.target.is_aarch64() { crate::minclif::Machine::Aarch64 } else { crate::minclif::Machine::X86_64 };
-            let object = if split_library {
+            let object = if !used_statics.is_empty() && !a.target.is_wasm() {
+                let mut init = Vec::new();
+                for &id in used_statics {
+                    let symbol = static_name(id);
+                    if let Some(i) = datas.iter().position(|data| data.0 == symbol) {
+                        if datas[i].1.len() % 8 != 0 {
+                            return Err(format!("invalid size for `.init_array` static `{}`", prog.consts[id as usize].name));
+                        }
+                        init.push(i);
+                    }
+                }
+                let mut offsets = Vec::new();
+                trap_functions.resize(funcs.len(), false);
+                let obj = crate::minclif::write_elf(machine, &funcs, &datas, &shared_thread_statics,
+                    split_library.then_some(trap_functions.as_slice()), (!slots.is_empty()).then_some(&mut offsets), &init);
+                if !slots.is_empty() {
+                    *a.inl.message_offsets.lock().unwrap() = slots.into_iter().map(|(line, index)| (line, offsets[index])).collect();
+                }
+                obj
+            } else if split_library {
                 trap_functions.resize(funcs.len(), false);
                 crate::minclif::write_library_object_for(machine, &funcs, &datas, &shared_thread_statics, &trap_functions)
             } else if !slots.is_empty() {
@@ -1642,16 +1661,19 @@ mod data_key_tests {
 
 type WasmSection = (String, Vec<u8>);
 
-fn wasm_used_statics(a: &Analysis) -> Vec<u32> {
-    if !a.target.is_wasm() || !a.src.contains("used") {
-        return vec![];
-    }
+fn used_static_roots(a: &Analysis) -> Vec<u32> {
+    // Only inspect user statics. Searching the entire expanded source here
+    // would rescan every dependency on an incremental build.
     a.prog.consts.iter().enumerate().filter_map(|(id, c)| {
         if c.stat.is_none() || c.item >= a.prog.prelude_from || a.is_ext_static(id as u32) {
             return None;
         }
         let item = &a.items[c.item as usize];
-        let attrs = leading_attrs(&a.src[item.start..item.end]);
+        let text = &a.src[item.start..item.end];
+        if !a.target.is_wasm() && !link_sections(text).iter().any(|section| section == ".init_array") {
+            return None;
+        }
+        let attrs = leading_attrs(text);
         let mut cursor = 0;
         while let Some((open, false)) = attribute_open(attrs.as_bytes(), cursor) {
             let close = attr_close(attrs.as_bytes(), open)?;
@@ -1832,6 +1854,33 @@ fn wasm_c_wrapper(prog: &Program, sig: &crate::program::FnSig, backend: Backend,
     Ok(Some((symbol, code, relocs, exported)))
 }
 
+fn link_sections(text: &str) -> Vec<String> {
+    let mut sections = vec![];
+    if !text.contains("link_section") {
+        return vec![];
+    }
+    let attrs = leading_attrs(text).as_bytes();
+    let mut cursor = skip_space(attrs, 0);
+    while let Some((open, _)) = attribute_open(attrs, cursor) {
+        let Some(close) = attr_close(attrs, open) else { break };
+        let contents = &text[open + 1..close];
+        for attr in crate::cfg::attr_entries(contents) {
+            let attr = crate::cfg::blank_comments(attr);
+            let attr = attr.trim();
+            let attr = attr.strip_prefix("unsafe").and_then(|tail| tail.trim_start().strip_prefix('('))
+                .and_then(|tail| tail.strip_suffix(')')).unwrap_or(attr);
+            let Some((name, section)) = attr.split_once('=') else { continue };
+            if name.trim() != "link_section" {
+                continue;
+            }
+            let Some(section) = crate::macro_text::literal_string(section) else { continue };
+            sections.push(section);
+        }
+        cursor = skip_space(attrs, close + 1);
+    }
+    sections
+}
+
 fn wasm_static_sections(a: &Analysis) -> R<Vec<WasmSection>> {
     let mut sections = vec![];
     for (id, c) in a.prog.consts.iter().enumerate() {
@@ -1840,32 +1889,13 @@ fn wasm_static_sections(a: &Analysis) -> R<Vec<WasmSection>> {
         }
         let item = &a.items[c.item as usize];
         let text = &a.src[item.start..item.end];
-        if !text.contains("link_section") {
-            continue;
-        }
-        let attrs = leading_attrs(text).as_bytes();
-        let mut cursor = skip_space(attrs, 0);
-        while let Some((open, _)) = attribute_open(attrs, cursor) {
-            let Some(close) = attr_close(attrs, open) else { break };
-            let contents = &text[open + 1..close];
-            for attr in crate::cfg::attr_entries(contents) {
-                let attr = crate::cfg::blank_comments(attr);
-                let attr = attr.trim();
-                let attr = attr.strip_prefix("unsafe").and_then(|tail| tail.trim_start().strip_prefix('('))
-                    .and_then(|tail| tail.strip_suffix(')')).unwrap_or(attr);
-                let Some((name, section)) = attr.split_once('=') else { continue };
-                if name.trim() != "link_section" {
-                    continue;
-                }
-                let Some(section) = crate::macro_text::literal_string(section) else { continue };
-                let data = crate::ast_consteval::eval_src(&a.prog, &c.expr, c.ty)
-                    .map_err(|error| format!("in static `{}`: {error}", c.name))?;
-                if !data.relocs.is_empty() {
-                    return Err(format!("in static `{}`: statics with a custom link_section on Wasm must contain only bytes", c.name));
-                }
-                sections.push((section, data.bytes));
+        for section in link_sections(text) {
+            let data = crate::ast_consteval::eval_src(&a.prog, &c.expr, c.ty)
+                .map_err(|error| format!("in static `{}`: {error}", c.name))?;
+            if !data.relocs.is_empty() {
+                return Err(format!("in static `{}`: statics with a custom link_section on Wasm must contain only bytes", c.name));
             }
-            cursor = skip_space(attrs, close + 1);
+            sections.push((section, data.bytes));
         }
     }
     Ok(sections)
@@ -3604,7 +3634,7 @@ const PATH_ENV: [&str; 3] = ["OUT_DIR", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PA
 
 /// The lints a crate's text or its dependencies' macros name that ask for its macro spans (the editions of the macros'
 /// definitions)
-const LINT_CONTEXT: [&str; 2] = ["deprecated_safe_2024", "rust_2024_compatibility"];
+const LINT_CONTEXT: [&str; 4] = ["deprecated_safe_2024", "rust_2024_compatibility", "trivial_casts", "trivial_numeric_casts"];
 
 /// Look for an allocator in configured source. Skip macro definitions and
 /// arguments, which can contain arbitrary tokens resembling an attribute.
@@ -3642,21 +3672,23 @@ struct TextFacts {
     path_env: bool,
     file_macro: bool,
     allocator: bool,
-    lints: [bool; 2],
+    lints: [bool; LINT_CONTEXT.len()],
 }
 
 impl TextFacts {
     /// As a word of the load cache's first line (cached_load): the key's hex, `:`, the flags in hex
     fn to_word(self) -> String {
-        let bits = self.path_env as u8 | (self.file_macro as u8) << 1 | (self.lints[0] as u8) << 2 | (self.lints[1] as u8) << 3 | (self.allocator as u8) << 4;
+        let bits = self.path_env as u8 | (self.file_macro as u8) << 1 | (self.lints[0] as u8) << 2 | (self.lints[1] as u8) << 3 | (self.allocator as u8) << 4
+            | (self.lints[2] as u8) << 5 | (self.lints[3] as u8) << 6 | 0x80;
         format!("{}:{bits:x}", key_hex(self.key))
     }
 
     fn of_word(w: &str) -> Option<TextFacts> {
         let (k, b) = w.split_once(':')?;
-        let bits = u8::from_str_radix(b, 16).ok().filter(|&b| b < 32)?;
+        // Older load records lack the two cast lint flags.
+        let bits = u8::from_str_radix(b, 16).ok().filter(|&b| b & 0x80 != 0)?;
         let key = parse_hex(k).filter(|_| k.len() == 32)?;
-        Some(TextFacts { key, path_env: bits & 1 != 0, file_macro: bits & 2 != 0, allocator: bits & 16 != 0, lints: [bits & 4 != 0, bits & 8 != 0] })
+        Some(TextFacts { key, path_env: bits & 1 != 0, file_macro: bits & 2 != 0, allocator: bits & 16 != 0, lints: [bits & 4 != 0, bits & 8 != 0, bits & 32 != 0, bits & 64 != 0] })
     }
 
     fn of(text: &str) -> TextFacts {

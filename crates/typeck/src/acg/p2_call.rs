@@ -8424,6 +8424,15 @@ impl Cx<'_> {
             (None, Some(bq)) => wanted.filter(|&w| w == bq || w == t || w == base),
             _ => wanted,
         };
+        // A local record without Deref or another Borrow impl has a
+        // unique target even if the next method supplies no expected type.
+        if let Ty::Struct(sid) = t && wanted.is_none() && bound.is_none()
+            && self.prog.borrow_imported
+            && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&i| i < self.prog.prelude_from)
+            && !self.prog.has_deref(sid) && !self.prog.user_traits.contains("Borrow")
+        {
+            return self.borrow_as(recv, t, base, t);
+        }
         wanted.into_iter().chain(bound).find_map(|q| self.borrow_as(recv, t, base, q))
             .or_else(|| (!matches!(base, Ty::Struct(_)) && any_bound()).then(|| self.borrow_as(recv, t, base, t)).flatten())
             // (with std's Borrow imported, a receiver whose `Self` (the type under its one reference, or the receiver
@@ -9189,6 +9198,15 @@ impl Cx<'_> {
         };
         let visible = |id| trait_name(id).is_some_and(|tr| enclosing_trait == Some(tr)
             || caller_dependency.is_some_and(|caller| dependency(id) == Some(caller))
+            // A unit impl can come from a module imported at the call site,
+            // including a dependency re-exported by an anonymous import.
+            || (self.prog.user_traits.contains(tr) && (one_impl(tr) || !bound_on_unit(tr)) && {
+                let (line, column) = self.origin.diagnostic_pos(msp.at);
+                let position = self.prog.trait_import_position(line, column.saturating_sub(1));
+                self.prog.traits_imported_at(position).is_some_and(|visible| {
+                    visible.iter().any(|name| name == tr.strip_prefix("__u_").unwrap_or(tr))
+                })
+            })
             || (self.prog.unit_traits.iter().any(|t| t == tr) && !self.prog.struct_index.contains_key(tr)
                 && !(several && (self.prog.unit_trait_hidden(tr) || (!one_impl(tr) && bound_on_unit(tr))))));
         let ordinary = self.prog.prim_self_method(Ty::Unit, method).unwrap_or(pm);
