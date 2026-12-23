@@ -5669,8 +5669,9 @@ impl Session {
         if (memchr::memmem::find(src0.as_bytes(), b"const ").is_some()
             || memchr::memmem::find(src0.as_bytes(), b"-> Self").is_some()
             || memchr::memmem::find(src0.as_bytes(), b"IntoIterator").is_some()
-            || memchr::memmem::find(src0.as_bytes(), b"or_else").is_some())
-            && let Some(e) = generic_call_obligation(&prog, &sums[..user_src], &src, &items[..user_src], &ext_items)
+            || memchr::memmem::find(src0.as_bytes(), b"or_else").is_some()
+            || memchr::memmem::find(src0.as_bytes(), b"Deref").is_some())
+            && let Some(e) = generic_call_obligation(&prog, &sums[..user_src], src0, &src, &items[..user_src], &ext_items)
         {
             return Err(e);
         }
@@ -26969,7 +26970,7 @@ fn children<'b>(e: &'b Expr, out: &mut Vec<&'b Expr>) {
 
 // A generic body may have no concrete instantiations. Check direct
 // calls whose obligations follow from its signature alone.
-fn generic_call_obligation(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
+fn generic_call_obligation(prog: &Program, sums: &[Summary], original: &str, src: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
     use crate::parse::{Pat, Ty as P};
     use crate::types::TySyn;
     fn name(e: &Expr) -> Option<&str> {
@@ -26984,7 +26985,7 @@ fn generic_call_obligation(prog: &Program, sums: &[Summary], src: &str, items: &
         let text = &src[it.start..it.end];
         let constant = sig.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC)));
         let generic_self = matches!(it.kind, ItemKind::TraitMember(_)) && matches!(&sig.ret, TySyn::Named(n) if n == "Self");
-        if !constant && !generic_self && !text.contains("into_iter") && !text.contains("or_else") { continue; }
+        if !constant && !generic_self && !text.contains("into_iter") && !text.contains("Deref") && !text.contains("or_else") { continue; }
         let Ok(Some(f)) = parse_fn(src, it) else { continue };
         let [Stmt::Expr(e, _)] = f.block.stmts.as_slice() else { continue };
         let at = |pos: crate::parse::Pos, msg: String| relocate(format!("{}:{}: {msg}", pos.line, pos.col+1), it, src);
@@ -27017,6 +27018,43 @@ fn generic_call_obligation(prog: &Program, sums: &[Summary], src: &str, items: &
         }
         let [(Pat::Ident(false, _, arg, None), _)] = f.sig.params.as_slice() else { continue };
         let [input] = sig.params.as_slice() else { continue };
+        // A bound on the target of Deref is not an inherent
+        // method candidate. Probe the original receiver first, then
+        // consider only traits visible at the call on the target.
+        if let Expr::MethodCall(recv, method, _, args, span) = e
+            && name(recv) == Some(arg) && args.is_empty()
+            && let TySyn::Named(t) = input
+            && let Some((_, bounds)) = sig.generics.iter().find(|(n, _)| n == t)
+            && matches!(bounds.as_slice(), [b] if b.starts_with("Deref ") && b.contains("Target"))
+            && !prog.user_traits.contains("Deref")
+        {
+            let candidates: Vec<_> = items.iter().zip(sums)
+                .filter(|(item, _)| matches!(item.kind, ItemKind::TraitMember(_)))
+                .flat_map(|(_, sm)| sm.fns.iter())
+                .filter(|(n, sig)| sig.has_self && n.rsplit("::").next() == Some(method))
+                .filter_map(|(_, sig)| sig.trait_of.as_deref()).collect();
+            if candidates.is_empty() { continue; }
+            let source_names: Vec<_> = candidates.iter().map(|n| n.trim_start_matches("__u_")).collect();
+            let scopes = crate::lexer::selected_trait_scopes(original, None, None, &[], &source_names);
+            let site = (it.line as u32 + span.at.line - 1, span.at.col + 1);
+            let Some((_, _, visible)) = scopes.iter().rev().find(|(lo, hi, _)| *lo <= site && site <= *hi) else { continue };
+            let blanket = candidates.iter().filter(|&&tr| visible.iter().any(|n| n == tr.trim_start_matches("__u_"))
+                && sums.iter().any(|s| s.impl_trait.as_deref() == Some(tr)
+                    && matches!(s.impl_generics.as_slice(), [(p, bs)] if bs.is_empty() && s.impl_self.as_ref() == Some(p))
+                    && s.where_types.is_empty())).count();
+            if blanket > 1 {
+                return Some(at(span.at, "multiple applicable items in scope (E0034)".into()));
+            }
+            if let [tr] = candidates.as_slice()
+                && !visible.iter().any(|n| n == tr.trim_start_matches("__u_"))
+                && let [(_, P::Impl(bs))] = f.sig.params.as_slice()
+                && let [crate::parse::Bound::Trait(false, deref)] = bs.as_slice()
+                && let [crate::parse::GArg::Bind(_, P::Impl(target))] = deref.segs.last()?.args.as_slice()
+                && matches!(target.as_slice(), [crate::parse::Bound::Trait(false, p)] if p.segs.len()>1 && p.segs.last()?.name == *tr)
+            {
+                return Some(at(span.at, format!("no method named `{method}` found for type parameter in the current scope (E0599)")));
+            }
+        }
         // A supertrait on Self does not quantify over the method's
         // fresh type parameters. The argument to Tr::make fixes Tr<T>.
         if generic_self && let TySyn::Named(t) = input

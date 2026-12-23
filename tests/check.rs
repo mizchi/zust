@@ -16597,3 +16597,18 @@ fn generic_calls_keep_their_definition_site_obligations() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn deref_target_traits_require_ordinary_method_lookup() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let scope = "mod m {pub trait Read {fn read(&self);}}\nuse std::ops::Deref; fn run(x:impl Deref<Target: m::Read>){\nx.read();} fn main(){}";
+    let conflict = "trait A{fn get(&self){}} impl<T> A for T{} trait B{fn get(&self){}} impl<T> B for T{}\nuse std::ops::Deref; fn run<T,U>(x:T) where T:Deref<Target=U>, U:A {\nx.get();} fn main(){}";
+    for (src, code) in [(scope,"E0599"),(conflict,"E0034")] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 3 && d.msg.contains(code)), "{src}: {ds:?}");
+    }
+    for src in [scope.replace("use std", "use m::Read; use std"), conflict.replace("impl<T> B for T{}", "")] {
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
