@@ -25567,3 +25567,276 @@ fn shared_stores_keep_the_argument_loan_while_the_container_is_used() {
         assert!(ds.is_empty(), "{valid}: {ds:?}");
     }
 }
+
+#[test]
+fn adapter_input_borrows_must_satisfy_captured_method_regions() {
+    let src = r#"
+struct View<'a>(&'a str);
+impl<'a> View<'a> {
+    fn choose(&self, _: &'a String) -> Option<&str> { Some(self.0) }
+    fn run(&self) {
+        let items = vec![String::new()].into_iter().filter_map(|ref s| self.choose(s));
+        for item in items { println!("{}", item); }
+    }
+}
+fn main() { View("hi").run(); }
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|(line, msg)| *line == 6 && msg.contains("referencing function parameter")), "{ds:?}");
+    let ds = check(&src.replace("_: &'a String", "_: &String"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn associated_constant_pattern_constrains_the_scrutinee() {
+    let src = r#"use std::cell::Cell;
+trait Empty<'x> { const NONE: Option<Cell<&'x i32>>; }
+impl<'x> Empty<'x> for () { const NONE: Option<Cell<&'x i32>> = None; }
+fn main() {
+    let key = 9;
+    let item = Some(Cell::new(&key));
+    match item {
+        <() as Empty<'static>>::NONE => (),
+        _ => (),
+    }
+}
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|(line, msg)| *line == 6 && msg.contains("does not live long enough")), "{ds:?}");
+    let ds = check(&src.replace("Empty<'static>", "Empty<'_>"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn inline_const_keeps_the_lifetime_of_self() {
+    let src = r#"
+use std::marker::PhantomData;
+struct Token<'a>(&'a (), PhantomData<&'a mut &'a ()>);
+impl<'a> Token<'a> {
+    const EMPTY: Self = Token(&(), PhantomData);
+    fn new(x: &'a ()) -> Self { Token(x, PhantomData) }
+}
+fn same<T>(x: T, y: T) {}
+fn run<'a>() {
+    let local = ();
+    same(Token::new(&local), const { Token::<'a>::EMPTY });
+}
+fn main() {}
+"#;
+    for bad in [src.to_string(), src.replace("const { Token::<'a>::EMPTY }", "Token::<'a>::EMPTY")] {
+        let ds = check(&bad);
+        assert!(ds.iter().any(|(l, m)| *l == 11 && m.contains("does not live long enough")), "{ds:?}");
+        let ds = check(&bad.replace("Token::<'a>::EMPTY", "Token::EMPTY"));
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn inline_const_borrow_is_local_to_const_evaluation() {
+    let src = r#"use std::any::TypeId;
+struct Record { id: TypeId }
+fn record<T>() -> &'static Record {
+    const { &Record {
+        id: TypeId::of::<T>(),
+    }}
+}
+fn main() {}"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|(l, m)| *l == 5 && m.contains("E0310")), "{ds:?}");
+    let ds = check(&src.replace("record<T>", "record<T: 'static>"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn projected_callback_arguments_retain_invariant_loans() {
+    let src = r#"trait View { type Part<'a>; }
+fn make<'a, T: View>(_: &'a String) -> fn(T::Part<'a>) { loop {} }
+fn test<T: View>() {
+    let f = make::<T>(&String::new());
+    drop(f);
+}
+fn main() {}"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|(l, m)| *l == 4 && m.contains("E0716")), "{ds:?}");
+    let ds = check(&src.replace("T::Part<'a>", "&'a String"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn const_fn_pointer_arguments_keep_static_bounds() {
+    for (declaration, callee) in [
+        ("const F: fn(&'static u32) = |_| ();", "F"),
+        ("struct A; impl A { const F: fn(&'static u32) = |_| (); }", "A::F"),
+        ("trait Visit: 'static { const F: fn(&'static Self) = |_| (); } impl Visit for u32 {}", "<_>::F"),
+    ] {
+        let src = format!("{declaration}\nfn main() {{\n    let x: u32 = 0;\n    {callee}(&x);\n}}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|(l, m)| *l == 4 && m.contains("does not live long enough")), "{ds:?}");
+        let ds = check(&src.replace("let x: u32", "static x: u32"));
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn qualified_method_as_a_value_keeps_the_written_receiver_lifetime() {
+    let src = r#"trait Apply<T>: Sized { fn run<U>(self, _: T, _: U) {} }
+impl<T, U> Apply<U> for T {}
+fn main() {
+    let a = 22;
+    let call = <&'static u32 as Apply<_>>::run;
+    call(&a, 4, false);
+}"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|(l, m)| *l == 6 && m.contains("does not live long enough")), "{ds:?}");
+    let ds = check(&src.replace("&'static u32", "&u32"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn projected_values_require_copy_for_reuse() {
+    let source = r#"trait Read { type Value; fn read(&self) -> Self::Value; }
+fn take<T>(_: T) {}
+fn twice<T>(input: &T)
+where
+    for<'a> &'a T: Read,
+    for<'a> <&'a T as Read>::Value: Clone,
+{
+    let value = input.read();
+    take(value);
+    take(value);
+}
+"#;
+    let moved = Some((10, "use of moved value: `value`"));
+    part118_cases(&[
+        (source, moved, moved),
+        (&source.replace(": Clone", ": Copy"), None, None),
+        (&source.replace("type Value;", "type Value: Copy;"), None, None),
+        (&source.replace("take(value);", "take(value.clone());"), None, None),
+    ]);
+}
+
+#[test]
+fn method_cannot_infer_trait_input_from_associated_output() {
+    let source = r#"trait Source { type Value; }
+trait Consume<S: Source> { fn consume(&self, x: &S::Value); }
+impl<S: Source> Consume<S> for u8 { fn consume(&self, _: &S::Value) {} }
+fn invoke<S: Source>(x: &S::Value) {
+    1u8.consume(x);
+}
+"#;
+    let ambiguity = Some((5, "type annotations needed"));
+    part118_cases(&[
+        (source, ambiguity, ambiguity),
+        (&source.replace("1u8.consume(x)", "<u8 as Consume<S>>::consume(&1, x)"), None, None),
+    ]);
+}
+
+#[test]
+fn repeat_copy_inference_waits_until_after_method_lookup() {
+    let source = r#"use std::marker::PhantomData;
+struct Marker<T>(PhantomData<T>);
+impl Clone for Marker<u8> { fn clone(&self) -> Self { *self } }
+impl Copy for Marker<u8> {}
+fn take<T>(_: [Marker<T>; 3]) -> T { loop {} }
+fn run() {
+    let values = [Marker(PhantomData); 3];
+    let _ = take(values).max(1);
+}
+"#;
+    let ambiguity = Some((7, "type annotations needed"));
+    part118_cases(&[
+        (source, ambiguity, ambiguity),
+        (&source.replace("let values =", "let values: [Marker<u8>; 3] ="), None, None),
+        (&source.replace("take(values).max(1)", "take(values)"), None, None),
+    ]);
+}
+
+#[test]
+fn allocator_box_payload_moves_only_once() {
+    let source = r#"use std::alloc::Global;
+struct Value;
+impl Drop for Value { fn drop(&mut self) {} }
+fn run() {
+    let b = Box::new_in(Value, Global);
+    drop(*b);
+    drop(*b);
+}
+"#;
+    let moved = Some((7, "use of moved value"));
+    let borrowed = Some((6, "cannot move out"));
+    part118_cases(&[
+        (source, moved, moved),
+        (&source.replace("drop(*b);\n    drop(*b);", "let r = &b; drop(**r);"), borrowed, borrowed),
+        (&source.replace("Value, Global", "1u32, Global"), None, None),
+    ]);
+}
+
+#[test]
+fn invariant_assignment_points_to_parameter_reborrow() {
+    let source = "fn write(&mut (ref mut field, _): &mut (&u8, &u8), other: &u8) {\n    *field = other;\n}\n";
+    let lifetime = Some((1, "lifetime may not live long enough"));
+    part118_cases(&[(source, lifetime, lifetime)]);
+}
+
+#[test]
+fn projected_inputs_keep_their_named_lifetime() {
+    let src = r#"trait Family {
+    type Item<'x>: ?Sized;
+    fn take<'x>(v: &'x Self::Item<'x>) -> &'x Self::Item<'x> { v }
+}
+impl<T> Family for T { type Item<'x> = [u8]; }
+fn test<'a, T: ?Sized + Family<Item<'a> = [u8]>>(_: Box<T>) -> &'static T::Item<'a> {
+    let bytes = [0; 1];
+    let _v = T::take(&bytes);
+    todo!()
+}
+fn run() { test(Box::new(0)); }
+"#;
+    let bad = Some((8, "does not live long enough"));
+    part118_cases(&[(src, bad, bad), (&src.replace("let bytes", "static bytes: [u8; 1]"), None, None)]);
+}
+
+#[test]
+fn projected_inputs_require_a_general_callback() {
+    let src = r#"struct View<'a, T>(&'a mut T);
+fn all<T, F: FnOnce(&mut View<T>)>(f: F) {}
+fn forward<'a, T: 'a, F: FnOnce(&mut View<'a, T>)>(f: F) {
+    all(f)
+}
+"#;
+    let bad = Some((4, "closure, found `F`"));
+    part118_cases(&[(src, bad, bad), (&src.replace("View<'a, T>)", "View<T>)"), None, None)]);
+}
+
+#[test]
+fn projected_inputs_in_dyn_conversion_bounds() {
+    let src = r#"trait Convert<'a> { type Item: Into<&'static str> + From<&'a str>; }
+fn get<'a, T: Convert<'a> + ?Sized>(s: &'a str) -> &'static str { T::Item::from(s).into() }
+fn run() {
+    let s = String::from("text");
+    let _x = get::<dyn Convert<Item = &str>>(&s);
+}
+"#;
+    let bad = Some((5, "does not live long enough"));
+    part118_cases(&[(src, bad, bad), (&src.replace("(&s)", "(\"ok\")"), None, None)]);
+}
+
+#[test]
+fn projected_inputs_in_returned_boxed_future() {
+    let src = r#"use std::pin::Pin;
+use std::future::Future;
+trait Api { fn get<'a, 'b>(&'a self, x: &'b i32) -> impl Future<Output = i32>; }
+trait Erased {
+    fn query<'a, 'b, 'c>(&'a self, x: &'b i32) -> Pin<Box<dyn Future<Output = i32> + 'c>>
+    where 'a: 'c, 'b: 'c;
+}
+struct Wrapper<T>(T);
+impl<T: Erased> Api for Wrapper<T> {
+    fn get<'a, 'b>(&'a self, x: &'b i32) -> impl Future<Output = i32> {
+        self.0.query(x)
+    }
+}
+"#;
+    let bad = Some((11, "captures lifetime"));
+    part118_cases(&[(src, bad, bad), (&src.replace("get<'a, 'b>", "get<'a: 'b, 'b>"), None, None)]);
+}

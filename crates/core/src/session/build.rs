@@ -3208,7 +3208,11 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
             // (an item no other crate can name: by its own crate's words)
             let via = if it.is_pub || it.is_impl { Via::Scoped } else { Via::Own };
             match &it.gate {
-                Some(gate) if keys.iter().any(|w| defined_any.contains(w.as_str())) => {
+                // A type alias with no named dependency target (unit,
+                // Box<()>, primitives) need never appear at the call site.
+                // Reach its impl through the trait just as for the target.
+                Some(gate) if keys.iter().any(|w| defined_any.contains(w.as_str())
+                    && !alias_targets.get(w.as_str()).is_some_and(Vec::is_empty)) => {
                     if markers.contains(&(p, gate.as_str())) {
                         by_name.entry(gate.as_str()).or_default().push((p, k, Via::Scoped));
                     }
@@ -3583,7 +3587,7 @@ fn reach_by_any_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], dep_item
 fn reach_key(cid: &impl std::hash::Hash, deps: &[usize], crates: &[CrateSpec], item_keys: &[Option<String>], bodies: Option<&[u8]>, trait_fns: bool) -> String {
     let mut h = KeyHasher::new();
     h.add(cid);
-    h.add("reach by name 5");
+    h.add("reach by name 6");
     h.add(&trait_fns);
     for &j in deps {
         h.add(&crates[j].name);
@@ -4036,6 +4040,34 @@ impl Session {
         }
         let Some(key) = self.ws_stamp_key(crates, order, out_dir, wasm, &inputs) else { return };
         inputs.write_stamp(&out_dir.join(WS_STAMP), key_hex(key));
+    }
+}
+
+impl Options {
+    /// In a command-line workspace earlier libraries are also available to
+    /// explicit Rust 2015 extern crate items, as with rustc's -L directory.
+    /// Cargo's resolved CrateSpec graph does not use this lookup.
+    pub fn read_workspace(&self, path: &std::path::Path) -> R<Vec<CrateSpec>> {
+        let mut crates = read_workspace(path)?;
+        let mut available = std::collections::HashSet::new();
+        for c in &mut crates {
+            if c.edition.unwrap_or(self.edition) == 2015 && !available.is_empty()
+                && let Ok(src) = std::fs::read_to_string(&c.root)
+                && src.contains("extern")
+            {
+                let mut items = vec![];
+                crate::cfg::strip_noting(&src, &workspace_cfg(self, c), &mut None, &mut items);
+                for (_, name) in crate::srcmap::crate_aliases(&src, &items) {
+                    if available.contains(&name) && !c.deps.contains(&name) && !c.aliases.iter().any(|(a, _)| a == &name) {
+                        c.deps.push(name);
+                    }
+                }
+            }
+            if c.lib {
+                available.insert(c.name.clone());
+            }
+        }
+        Ok(crates)
     }
 }
 

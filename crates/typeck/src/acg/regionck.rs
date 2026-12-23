@@ -69,6 +69,9 @@ pub struct Rg {
     /// With member_lts, bounds that name no lifetime, written or elided (`-> impl Tr`): the hidden type's regions are
     /// none the signature's elision gives, of `&self` (`fn f(&self, b: &u8) -> impl Tr { b }`)
     pub member_unwritten: bool,
+    /// Keep this flag outside the lazy region state. Every body sets it,
+    /// including functions with no regions to check.
+    pub erased_future: bool,
     /// The bounds of an `impl Trait` result that bind lifetimes of their own (`-> impl for<'a> MyTrait<&'a str>`), of a
     /// trait an impl of which relates regions (TraitDb::lt_traits): its hidden type must implement each for every such
     /// lifetime (rg_opaque_obligations)
@@ -212,6 +215,8 @@ pub struct RgSt {
     /// Constraints a: b, with where they come from
     pub edges: Vec<(u32, u32, Sp)>,
     pub locals: HashMap<Loc, RT>,
+    /// Invariant reborrows from parameter patterns, keyed by binding.
+    pub ref_mut_params: Vec<(Loc, Sp)>,
     /// The trees of call results (by the address of the call expression)
     pub calls: HashMap<usize, (Ty, RT)>,
     /// The result of the last call lowered (at the depth of call_fn it was made at)
@@ -806,6 +811,16 @@ fn params_in_fn(prog: &Program, t: Ty, inside: bool, out: &mut [bool], depth: u3
         }
         _ => {}
     }
+}
+
+pub(crate) fn has_dyn_reference_binding(args: &[GArg]) -> bool {
+    args.iter().any(|a| {
+        let GArg::Ty(PTy::Dyn(bounds)) = a else { return false };
+        bounds.iter().any(|b| {
+            let crate::parse::Bound::Trait(_, path) = b else { return false };
+            path.segs.last().is_some_and(|t| t.args.iter().any(|arg| matches!(arg, GArg::Bind(_, PTy::Ref(..)))))
+        })
+    })
 }
 
 /// A bound's trait, by its last name (`a::Foo<&'x u8>`: `Foo`)
@@ -3653,6 +3668,13 @@ impl Cx<'_> {
                 let vs: Vec<&Expr> = arms.iter().map(|a| &a.body).collect();
                 self.rt_branches(&vs)
             }
+            // An inline const is checked independently. Reuse the tree
+            // of a named constant but never borrow temporaries from the block
+            // again in the surrounding function.
+            Expr::Const(b) => match b.stmts.last() {
+                Some(Stmt::Expr(t, false)) if matches!(strip(t), Expr::Path(..)) => self.rg.calls.get(&(strip(t) as *const Expr as usize)).cloned(),
+                _ => None,
+            },
             // (a block's value (an `unsafe` one's too): its tail's, kept while the block's locals were in scope)
             Expr::Block(None, _, b) => match b.stmts.last() {
                 Some(Stmt::Expr(t, false)) => self.rt_expr(t),
@@ -3967,6 +3989,9 @@ impl Cx<'_> {
 
     /// `let name[: ann] = init;` (after name is bound)
     pub(crate) fn rg_let(&mut self, name: &str, ann: Option<&PTy>, init: &Expr, init_tree: Option<(Ty, RT)>) {
+        let qualified = matches!(strip(init), Expr::Path(Some(q), p) if p.segs.len() == 2
+            && (crate::regions::names_lt(q) || p.segs[0].args.iter().any(|a| matches!(a, GArg::Ty(t) if crate::regions::names_lt(t)))));
+        if qualified { self.rg_late_on(); }
         if !self.rg_on() {
             return;
         }
@@ -3975,7 +4000,9 @@ impl Cx<'_> {
             self.rg_constrain_dyn_local(init, t, epos(init));
         }
         let prog = self.prog;
-        let fn_item_init = self.fn_item(super::strip_paren(init)).is_some();
+        let item = if qualified { self.rt_fn_item_as(init, t) } else { None };
+        let fn_item_init = item.is_some() || self.fn_item(super::strip_paren(init)).is_some();
+        let init_tree = item.or(init_tree);
         let mut ann_codes: Option<Vec<u8>> = None;
         // (an annotation names the function's lifetimes; its elided ones are fresh)
         let tree = match ann {
@@ -4155,11 +4182,18 @@ impl Cx<'_> {
     /// The tree of a generic fn item's instance whose type is want (a fn pointer type it is coerced to): its type
     /// arguments solved from want, their regions fresh
     fn rt_fn_item_as(&mut self, e: &Expr, want: Ty) -> Option<(Ty, RT)> {
-        let id = self.fn_item(strip(e))?;
+        let Ty::Fn(ft) = want else { return None };
+        let (id, written) = match strip(e) {
+            Expr::Path(Some(owner), p) if p.segs.len() == 2 => {
+                let (id, _) = self.callee(strip(e))?;
+                let args = p.segs[0].args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None });
+                (id, std::iter::once(&**owner).chain(args).collect::<Vec<_>>())
+            }
+            other => (self.fn_item(other)?, vec![]),
+        };
         let prog = self.prog;
         let sig = &prog.sigs[id as usize];
-        let Ty::Fn(ft) = want else { return None };
-        if sig.generics.is_empty() || sig.trait_of.is_some() || sig.params.len() != ft.params.len() {
+        if sig.generics.is_empty() || sig.trait_of.is_none() != written.is_empty() || sig.params.len() != ft.params.len() {
             return None;
         }
         let mut sol = vec![None; sig.generics.len()];
@@ -4169,7 +4203,15 @@ impl Cx<'_> {
             }
         }
         let sol: Vec<Ty> = sol.into_iter().collect::<Option<Vec<Ty>>>()?;
-        let targs: Vec<Option<RT>> = sol.iter().map(|&t| self.rg.fresh(prog, t)).collect();
+        let mut targs: Vec<Option<RT>> = sol.iter().map(|&t| self.rg.fresh(prog, t)).collect();
+        for (i, pt) in written.into_iter().take(sol.len()).enumerate() {
+            if !crate::regions::names_lt(pt) { continue; }
+            let mut slots = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+            let mut codes = vec![];
+            slots.slots(pt, false, &mut codes);
+            let lts = self.rg.lts.clone();
+            targs[i] = self.rg.instantiate(prog, sol[i], Some(&codes), &lts, &[], &mut |me| me.var());
+        }
         self.rt_fn_sig(id, &sol, &targs, super::borrowck::pos(e))
     }
 
@@ -5804,7 +5846,16 @@ impl Cx<'_> {
         }
         let (Some((t, ptr, _)), Some((vt, vtr))) = (self.rt_place(place), self.rt_expr(value)) else { return };
         let prog = self.prog;
-        self.rg.flow(prog, vt, t, &vtr, &ptr, super::borrowck::pos(value));
+        // For a write through a destructured ref mut parameter, it was the
+        // binding that required an invariant lifetime for the referent.
+        let binding = if !self.rg.ref_mut_params.is_empty()
+            && let Expr::Unary(op, target, _) = strip(place) && op == "*"
+            && let Expr::Path(None, path) = strip(target) && path.segs.len() == 1
+            && let Some((loc, _)) = self.lookup(&path.segs[0].name)
+        {
+            self.rg.ref_mut_params.iter().find(|p| p.0 == loc).map(|p| p.1)
+        } else { None };
+        self.rg.flow(prog, vt, t, &vtr, &ptr, binding.unwrap_or_else(|| super::borrowck::pos(value)));
     }
 
     /// The value e is returned
@@ -5867,6 +5918,19 @@ impl Cx<'_> {
         self.rg_constrain_dyn_local(e, t, sp);
         // (an `async fn`'s body's result, its `impl Trait` hidden type: at the fn's body (Rg::opaque_at))
         let fsp = self.rg.opaque_at.unwrap_or(sp);
+        if self.rg.erased_future && rt.is_empty() && !tr.is_empty()
+            && let Ty::Struct(id) = et
+            && prog.structs[prog.base_of(id) as usize].name == "Pin"
+            && matches!(prog.structs[id as usize].args.first(), Some(Ty::Box(Ty::Dyn(_))))
+        {
+            if self.rg.members.is_empty() {
+                self.rg.member_choices = self.rg.univ.iter().filter(|u| u.1.starts_with('\'')).map(|u| u.0).collect();
+                self.rg.member_choices.push(STATIC);
+                self.rg.members = (0..tr.len()).map(|_| self.rg.var()).collect();
+            }
+            let members = self.rg.members.clone();
+            self.rg.flow(prog, et, et, &tr, &members, fsp);
+        }
         self.rg.flow(prog, et, t, &tr, &rt, fsp);
         for k in 0..self.rg.opaque_lt_r.len() {
             let a = self.rg.opaque_lt_r[k];
@@ -5965,6 +6029,73 @@ impl Cx<'_> {
             let actual = self.rg_dyn_inferred_slot(loc, slot);
             self.rg.edge(named, actual, sp);
             self.rg.edge(actual, named, sp);
+        }
+    }
+
+    /// For a dyn binding to a shared primitive reference, From<&'a str>
+    /// and Into<&'static str> can only both use identity conversion if
+    /// the trait lifetime outlives 'static.
+    fn dyn_conversion_regions(&mut self, sig: &crate::program::FnSig, args: &[GArg], lts: &[u32]) {
+        let Some(rs) = &sig.regions else { return };
+        for (arg, (_, bounds)) in args.iter().filter(|a| matches!(a, GArg::Ty(_))).zip(&sig.generics) {
+            let GArg::Ty(PTy::Dyn(bs)) = arg else { continue };
+            for b in bs {
+                let crate::parse::Bound::Trait(_, p) = b else { continue };
+                let Some(tr) = p.segs.last() else { continue };
+                for binding in &tr.args {
+                    let GArg::Bind(member, PTy::Ref(_, false, inner)) = binding else { continue };
+                    let Ok(pointee) = crate::ast_types::tysyn(inner, None) else { continue };
+                    if !matches!(pointee, crate::types::TySyn::Str | crate::types::TySyn::Prim(_)) { continue; }
+                    let Some(reqs) = self.prog.assoc_bounds_of(&tr.name, member) else { continue };
+                    let mut from = false;
+                    let mut into_static = false;
+                    for req in reqs {
+                        let Some((name, args)) = crate::ast_summary::bound_args(req) else { continue };
+                        if !matches!(args.as_slice(), [crate::types::TySyn::Ref(false, t)] if **t == pointee) { continue; }
+                        if self.prog.user_traits.contains(&name) { continue; }
+                        from |= name == "From" && req.contains('\'') && !req.contains("'static");
+                        into_static |= name == "Into" && req.contains("'static");
+                    }
+                    if !from || !into_static { continue; }
+                    for bound in bounds.iter().filter(|b| bound_trait(b) == tr.name) {
+                        let [name] = &bound_lts(bound)[..] else { continue };
+                        if let Some(i) = rs.lts.iter().position(|l| l == name) && let Some(&lt) = lts.get(i) {
+                            self.rg.edge(lt, STATIC, p.pos);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// In `T::take(&v)` with `take<'x>(_: &'x Self::Item<'x>)`, using
+    /// `T: Family<Item<'a> = [u8]>` to normalize the pointee fixes the
+    /// input borrow to 'a, even though the slice has no regions left.
+    pub(crate) fn rg_bound_projection_inputs(&mut self, id: u32, owner: &str, args: &[&Expr]) {
+        let sig = &self.prog.sigs[id as usize];
+        let (Some(tr), Some(rs)) = (&sig.trait_of, &sig.regions) else { return };
+        let Some(caller) = self.prog.sigs.get(self.rg.base as usize) else { return };
+        let Some((_, bounds)) = caller.generics.iter().find(|(n, _)| n == owner) else { return };
+        for ((ty, slots), arg) in sig.params.iter().zip(&rs.slots).zip(args) {
+            let (Ty::Ref(_, Ty::Assoc(proj)), [borrow, input]) = (ty, slots.as_slice()) else { continue };
+            if borrow != input || *borrow as usize >= rs.lts.len() || proj.base != Ty::Param(0) { continue; }
+            let (member, _) = crate::ast_types::split_trait_assoc(&proj.name);
+            let mut bindings = bounds.iter().filter_map(|bound| {
+                if !bound.contains('=') || bound.split('<').next()?.trim() != tr { return None; }
+                let tokens = crate::parse::tokenize(bound).ok()?;
+                let binding = tokens.windows(5).find(|w| w[0].text == member && w[1].text == "<"
+                    && w[2].text.starts_with('\'') && w[3].text == ">" && w[4].text == "=")?;
+                let lt = &binding[2].text;
+                if lt == "'static" { return Some(STATIC); }
+                let i = self.rg.lt_names.iter().position(|l| l == lt)?;
+                self.rg.lts.get(i).copied()
+            });
+            if let Some(region) = bindings.next() && bindings.next().is_none()
+                && let Some((Ty::Ref(..), tree)) = self.rt_expr(arg)
+                && let Some(&r) = tree.first()
+            {
+                self.rg.edge(r, region, super::borrowck::pos(arg));
+            }
         }
     }
 
@@ -6400,6 +6531,9 @@ impl Cx<'_> {
                 self.rg_reborrow_arg(a, &mut t);
             }
             atrees.push((t.map(|x| (Some(x.0), x.1)), super::borrowck::pos(a)));
+        }
+        if let Some(tf) = turbofish && sig0.trait_of.is_none() && sig0.impl_of.is_none() && !lts.is_empty() {
+            self.dyn_conversion_regions(sig0, tf, &lts);
         }
         self.dyn_result_inputs(sig0, args, has_recv as usize, &atrees, &lts);
         if defer_obligations {
@@ -7474,8 +7608,9 @@ impl Cx<'_> {
     /// A use of an impl's constant whose type names the impl's lifetimes (`<Foo<'a>>::C` with `impl<'a> Foo<'a> {
     /// const C: &'a u32 = &22; }`): its value is of the regions the path writes on the self type for them, a fresh one
     /// where it writes none (returned as `&'static u32`: "lifetime may not live long enough")
-    pub(crate) fn rg_const_regions(&mut self, e: &Expr, ci: u32) {
+    pub(crate) fn rg_const_regions(&mut self, e: &Expr, ci: u32, t: Ty) {
         let Some((codes, self_slots, trait_lts)) = self.prog.const_regions.get(&ci) else { return };
+        if codes.contains(&R_STATIC) && codes.first() == Some(&R_FN) { self.rg_late_on(); }
         if !self.rg_on() {
             return;
         }
@@ -7536,7 +7671,6 @@ impl Cx<'_> {
             };
             lts.push(v);
         }
-        let t = prog.consts[ci as usize].ty;
         let codes = codes.clone();
         if let Some(tree) = self.rg.instantiate(prog, t, Some(&codes), &lts, &[], &mut |me| me.var()) {
             self.rg.calls.insert(e as *const Expr as usize, (t, tree));
@@ -8021,7 +8155,18 @@ impl Cx<'_> {
     /// The constant value must be usable at the scrutinee's type. A
     /// qualified path can supply lifetimes shorter than the scrutinee's.
     pub(crate) fn rg_const_pattern(&mut self, e: &Expr) {
-        if !self.rg_on() { return; }
+        if !self.rg_on() {
+            // A qualified constant may be the first explicit region in the
+            // function. Its scrutinee has already been lowered, so collect
+            // the loan and its variance edges from the start of the body.
+            if self.rg.eligible && !self.rg.force && self.inline_depth == 0
+                && let Expr::Path(Some(_), path) = e
+                && path.segs.iter().flat_map(|s| &s.args).any(|arg| matches!(arg, GArg::Lifetime(l) if l != "'_"))
+            {
+                self.rg.rerun = true;
+            }
+            return;
+        }
         let Some((ty, scrut)) = self.rg.pat.clone() else { return };
         let Some((ct, value)) = self.rt_expr(e) else { return };
         if ct == ty {
@@ -8092,6 +8237,14 @@ impl Cx<'_> {
     pub(crate) fn rg_pat_bind(&mut self, name: &str, by_ref: bool) {
         let Some((_, tr)) = self.rg.pat.clone() else { return };
         let Some((loc, t)) = self.lookup(name) else { return };
+        if by_ref && matches!(t, Ty::Ref(true, _)) && self.rg.pat_ref.is_none()
+            && let Some(path) = &self.bk.pat_path
+            && self.bk.params.contains(&path.local)
+            && self.bk.locals[path.local as usize].name.starts_with("__exr_arg")
+            && let Some(at) = self.at_pat_at
+        {
+            self.rg.ref_mut_params.push((loc, at));
+        }
         let tree = if by_ref {
             // (by the reference matched through, or a `ref` binding's own borrow: a region of its own, a loan of the
             // place matched when the function owns it (`|ref line: String| ..`, `let ref r = s;`))

@@ -697,6 +697,10 @@ impl Cx<'_> {
             } else {
                 None
             };
+            // A failed guard leaves before the normal pop_scope. Chain
+            // cleanups so each failure drops only the values already made.
+            let mut guard_exits = Vec::new();
+            let mut guard_scopes = 0;
             if let Some(g) = &arm.guard {
                 // (`P if let Q = e && c => ..`: each `let` of the guard tests and binds in the arm's scope, each other
                 // condition must hold; a failure goes to the next arm)
@@ -715,17 +719,50 @@ impl Cx<'_> {
                 if !cs.iter().any(|c| matches!(c, Expr::Let(..))) {
                     cs = vec![g];
                 }
-                for c in cs {
+                let mut failure = next;
+                for (index, c) in cs.iter().enumerate() {
                     if let Expr::Let(lpat, lexpr) = c {
+                        let temps = self.temps.len();
                         let Some(lplace) = self.let_scrutinee(lpat, lexpr)? else {
                             break;
                         };
-                        // (a pattern that is not of the value's type: at the pattern, `Ok(x) if let Err(_) = x`)
-                        self.pat_test(lpat, lplace, next).map_err(|m| self.at(crate::parse::pat_pos(lpat), m))?;
+                        let flag = self.last_scrut;
+                        let miss = if self.temps.len() > temps {
+                            let block = self.b.create_block();
+                            guard_exits.push((block, failure, self.temps[temps..].to_vec()));
+                            block
+                        } else { failure };
+                        self.pat_test(lpat, lplace, miss).map_err(|m| self.at(crate::parse::pat_pos(lpat), m))?;
+                        // A later scrutinee may move an earlier binding, even
+                        // when the new pattern shadows it. release_outer must
+                        // only set aside the bindings of this clause.
+                        self.scopes.push(vec![]);
+                        guard_scopes += 1;
+                        let owners = self.owned.len();
+                        let bound = self.owned_binds;
+                        let moved = (self.pat_moved.len(), self.pat_vars.len());
                         self.bk_bind_begin();
                         let r = self.pat_bind(lpat, lplace, BindMode::Move);
                         self.bk_bind_end();
                         r?;
+                        let bindings = self.owned.len() - owners;
+                        if self.owned_binds > bound {
+                            self.rel_parts = self.pat_parts(lplace, moved);
+                            let r = self.release_outer(lexpr, flag);
+                            self.rel_parts = None;
+                            r?;
+                        }
+                        // The binding can borrow the scrutinee. Keep it until
+                        // after the binding drops, interleaved for each let.
+                        let first = self.owned.len() - bindings;
+                        let depth = self.scopes.len() - 1;
+                        self.owned.extend(self.temps.drain(temps..).map(|mut o| { o.depth = depth; o }));
+                        self.owned[first..].rotate_left(bindings);
+                        if index + 1 < cs.len() && first < self.owned.len() {
+                            let block = self.b.create_block();
+                            guard_exits.push((block, failure, self.owned[first..].to_vec()));
+                            failure = block;
+                        }
                         continue;
                     }
                     // (a guard is a terminating scope: its temporaries go away before the arm or the next one runs, also
@@ -743,7 +780,7 @@ impl Cx<'_> {
                     }
                     self.bk_temps_end(bk0);
                     if let Some(c) = c {
-                        self.require(c, next);
+                        self.require(c, failure);
                     }
                 }
             }
@@ -833,10 +870,18 @@ impl Cx<'_> {
                 self.bk_branch_value(value, &arm.body);
             }
             self.drop_tail_temps(t0, (v, t));
+            for _ in 0..guard_scopes { self.pop_scope(); }
             self.pop_scope();
             // (an arm whose type is not that of the arms before it: at its body's tail, as rustc points; an empty
             // block's, `None => {}`, at the arm)
             let at = Some(branch_pos(&arm.body)).filter(|p| p.line != 0).unwrap_or(arm.pos);
+            // A closed projection in the first arm may already contradict the
+            // declared return type. Do not use it to infer the remaining arms.
+            if result_ty.is_none() && self.projections_rigid && self.prog.any_placeholder()
+                && let Some(want) = expected && want == self.ret && self.rigid_associated_mismatch(t, want, 0)
+            {
+                self.same(at, t, want)?;
+            }
             // A diverging tail in a block with a unit expectation
             // coerces to unit before the arm types are joined.
             if t == Ty::Never && expected == Some(Ty::Unit)
@@ -846,6 +891,11 @@ impl Cx<'_> {
                 return Err(self.at(at, "`match` arms have incompatible types (E0308)".to_owned()));
             }
             self.finish_arm(v, t, merge, &mut result_ty, &mut param, at)?;
+            for (block, target, values) in guard_exits {
+                self.b.switch_to_block(block);
+                for owner in values.into_iter().rev() { self.emit_owned_drop(owner); }
+                self.b.ins().jump(target, &[]);
+            }
             self.b.switch_to_block(next);
         }
         // どの arm にも合わない (rustc が網羅性を保証するので到達しない)
@@ -1637,6 +1687,15 @@ impl Cx<'_> {
     /// Drops n elements of type e from ptr
     fn drop_elems(&mut self, ptr: Value, n: Value, e: Ty) {
         let (size, _) = self.prog.size_align(e);
+        // A single slice record tracks the unvisited tail, even for large arrays.
+        let guard = if self.needs_drop(e) {
+            self.save_cleanup_head().map(|head| {
+                let tail = self.make_fat_v(ptr, n);
+                let flag = self.new_flag(true);
+                self.register_cleanup(Loc::Ptr(tail), Ty::Slice(intern(e)), flag, 0);
+                (head, tail)
+            })
+        } else { None };
         let i = self.b.declare_var(types::I64);
         let z = self.b.ins().iconst(types::I64, 0);
         self.b.def_var(i, z);
@@ -1651,11 +1710,17 @@ impl Cx<'_> {
         self.b.switch_to_block(body);
         let off = self.b.ins().imul_imm_s(iv, size as i64);
         let a = self.b.ins().iadd(ptr, off);
-        self.drop_in_place(a, e);
         let next = self.b.ins().iadd_imm_s(iv, 1);
+        if let Some((_, tail)) = guard {
+            let start = self.b.ins().iadd_imm_s(a, size as i64);
+            let left = self.b.ins().isub(n, next);
+            self.store_fat_parts(tail, start, left);
+        }
+        self.drop_in_place(a, e);
         self.b.def_var(i, next);
         self.b.ins().jump(head, &[]);
         self.b.switch_to_block(done);
+        if let Some((head, _)) = guard { self.restore_cleanup_head(head); }
     }
 
     /// The alignment of an unsized tail t that is (or ends in) `dyn Tr`, from the vtable vt; None for a slice tail
@@ -3030,15 +3095,35 @@ impl Cx<'_> {
                 // どの選択肢に合ったかを判定し直し、その選択肢で束縛した値を merge の引数で渡す
                 let mut names = vec![];
                 crate::ast_closure::pat_idents(&cases[0], &mut names);
+                // A nested alternative may mention each binding many times.
+                let mut unique = std::collections::HashSet::new();
+                names.retain(|name| unique.insert(name.clone()));
                 let merge = self.b.create_block();
                 let mut tys: Option<Vec<(String, Ty)>> = None;
+                let mut covered = false;
                 for (k, case) in cases.iter().enumerate() {
                     let next = self.b.create_block();
                     self.pat_test(case, p, next)?;
                     let o0 = self.owned.len();
                     let ob = self.owned_binds;
                     self.scopes.push(vec![]);
-                    self.pat_bind(case, p, mode)?;
+                    // These locals only carry values to the merge block.
+                    // Register drops there, once, for the actual bindings.
+                    let before = (self.pat_moved.len(), self.pat_vars.len());
+                    let param = self.parameter_owner.take();
+                    let cleanup = self.cleanup_head.take();
+                    let bound = self.pat_bind(case, p, mode);
+                    self.cleanup_head = cleanup;
+                    self.parameter_owner = param;
+                    bound?;
+                    // Still type-check unreachable alternatives, but their moves
+                    // cannot affect which fields of the scrutinee survive.
+                    if covered {
+                        self.pat_moved.truncate(before.0);
+                        self.pat_vars.truncate(before.1);
+                    } else if k + 1 < cases.len() && self.pat_moved.len() > before.0 {
+                        covered = self.coverage(&[case], p.ty()) == Some(None);
+                    }
                     let mut vals = vec![];
                     let mut tl = vec![];
                     for n in &names {
@@ -3128,7 +3213,7 @@ impl Cx<'_> {
                     // so partial moves can drop the remaining elements.
                     let q = match p {
                         Place::Mem(addr, off, Ty::Array(_, count)) if count as usize >= m
-                            && matches!(mode, BindMode::Move) && !matches!(rest, Some(Pat::Ident(false, ..))) => {
+                            && matches!(mode, BindMode::Move) => {
                             let index = if k < pre.len() { k } else { count as usize - m + k };
                             let step = self.prog.size_align(elem).0 as usize;
                             index.checked_mul(step).and_then(|n| i32::try_from(n).ok()).and_then(|n| off.checked_add(n))
@@ -3150,49 +3235,53 @@ impl Cx<'_> {
                     }
                 }
                 self.rg.pat = None;
-                // (`rest @ ..` by value of an array: it takes the elements between, one place for them all (`a[1..19]`), so
-                // the work does not grow with the array's length)
-                if let (Some(n), Some(Pat::Ident(false, _, _, _)), BindMode::Move) = (n, rest, mode) {
-                    if !self.bk_ty(elem).0 && pre.len() < n.saturating_sub(post.len()) {
-                        let saved = self.bk_pat_proj(borrowck::Proj::Field(format!("[{}..{}]", pre.len(), n - post.len())));
-                        self.bk_pat_move(elem, "");
-                        self.bk.pat_path = saved;
-                    }
-                }
-                // `rest @ ..`: 残りの部分スライス (`&[T]`)
                 if let Some(Pat::Ident(by_ref, mutable, rname, _)) = rest {
+                    let (es, _) = self.prog.size_align(elem);
+                    // An array rest has a statically known size. Bind its
+                    // place like a field, using a thin reference for ref
+                    // bindings and transferring ownership for moves.
+                    if let Ty::Array(_, count) = self.strip_refs(p.ty())
+                        && let Some(k) = count.checked_sub(m as u32)
+                    {
+                        let at = Ty::Array(intern(elem), k);
+                        let delta = pre.len() as i64 * es as i64;
+                        let place = match p {
+                            Place::Mem(a, off, Ty::Array(..)) if let Ok(offset) = i32::try_from(off as i64 + delta) => Place::Mem(a, offset, at),
+                            _ => Place::Mem(self.b.ins().iadd_imm_s(base, delta), 0, at),
+                        };
+                        let old = if k == 0 { self.bk.pat_path.take() } else {
+                            self.bk_pat_proj(borrowck::Proj::Field(format!("[{}..{}]", pre.len(), pre.len() + k as usize)))
+                        };
+                        self.rg.pat = self.rg.pat_elem.clone().map(|(_, tr)| (at, tr));
+                        let before = self.pat_moved.len();
+                        self.pat_bind(&Pat::Ident(*by_ref, *mutable, rname.clone(), None), place, mode)?;
+                        self.bk.pat_path = old;
+                        if self.pat_moved.len() > before && let Place::Mem(a, off, Ty::Array(..)) = p && k != count && es > 0 {
+                            self.pat_moved.truncate(before);
+                            // part_kids splits an array in halves. Record the
+                            // covered subtrees so the remainder drops once.
+                            let lo = pre.len() as u32;
+                            let hi = lo + k;
+                            let mut ranges = vec![(0, count)];
+                            while let Some((i, len)) = ranges.pop() {
+                                if i >= hi || i + len <= lo { continue; }
+                                if i >= lo && i + len <= hi {
+                                    let ty = if len == 1 { elem } else { Ty::Array(intern(elem), len) };
+                                    self.pat_moved.push((Some(a), off + (i * es) as i32, ty));
+                                } else {
+                                    let half = len / 2;
+                                    ranges.push((i + half, len - half));
+                                    ranges.push((i, half));
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
                     if *by_ref && *mutable && matches!(mode, BindMode::Ref(false)) {
                         return Err(self.ref_mut_through_shared());
                     }
-                    // (`rest @ ..` by value of a slice, not an array: the elements between are a `[T]` (E0277,
-                    // moves/move-out-of-slice-2), where through a reference they are a `&[T]`)
                     if !*by_ref && matches!(mode, BindMode::Move) && rmode.is_none() && self.user_code && matches!(p.ty(), Ty::Slice(_)) {
                         return Err(self.at(self.at_pat_pos(), unsized_value(self.prog, p.ty())));
-                    }
-                    let (es, _) = self.prog.size_align(elem);
-                    // (`mut rest @ ..` of an array where the default binding mode is by reference: by value again before
-                    // edition 2024, as an identifier's binding is: the elements between, copied into an array of
-                    // their own (`let [mut b @ ..] = &[1u8];` makes b a `[u8; 1]`). Of `Copy` elements: others would
-                    // move out of the reference)
-                    let arr_n = match p.ty() {
-                        Ty::Array(_, n) => Some(n as usize),
-                        Ty::Ref(_, Ty::Array(_, n)) => Some(*n as usize),
-                        _ => None,
-                    };
-                    if let (false, true, BindMode::Ref(_), true, Some(n)) = (*by_ref, *mutable, mode, self.edition() < 2024, arr_n) {
-                        if borrowck::is_copy(self.prog, elem, 0) && !holds_mut_ref(self.prog, elem, 0) && pre.len() + post.len() <= n {
-                            let k = n - pre.len() - post.len();
-                            let at = Ty::Array(intern(elem), k as _);
-                            let start = self.b.ins().iadd_imm_s(base, pre.len() as i64 * es as i64);
-                            let tmp = self.temp(at);
-                            self.copy(tmp, start, at);
-                            if let Some(top) = self.at_binds.last_mut() {
-                                top.push((AtBind::Copy, rname.clone()));
-                            }
-                            self.bk.mut_next = Some(true);
-                            self.bind(rname.clone(), at, Some(tmp));
-                            return Ok(());
-                        }
                     }
                     let start = self.b.ins().iadd_imm_s(base, pre.len() as i64 * es as i64);
                     let len_v = self.b.ins().iadd_imm_s(len, -((pre.len() + post.len()) as i64));
@@ -3420,7 +3509,12 @@ impl Cx<'_> {
     /// All records in this function are detached together at return.
     #[cold]
     pub(super) fn register_cleanup(&mut self, loc: Loc, ty: Ty, flag: StackSlot, off: i32) {
-        let Some(&id) = self.prog.index.get("__exr_cleanup_push") else { return };
+        self.register_cleanup_before(loc, ty, flag, off, None);
+    }
+
+    /// Partial moves create flags after the original local was initialized.
+    /// Place their unwind records in the same order as normal scope exit.
+    fn register_cleanup_before(&mut self, loc: Loc, ty: Ty, flag: StackSlot, off: i32, before: Option<StackSlot>) {
         let Some(&g) = self.prog.index.get(crate::prelude::DROP_GLUE) else { return };
         let data = match loc {
             Loc::Zst(_) => self.b.ins().iconst(PTR, self.prog.size_align(ty).1 as i64),
@@ -3430,16 +3524,39 @@ impl Cx<'_> {
             }
             Loc::Var(_) | Loc::ForTail(_) => return,
         };
+        let (g, ty) = match ty {
+            Ty::Slice(e) => {
+                let Some(&helper) = self.prog.index.get("__exr_cleanup_slice") else { return };
+                (helper, *e)
+            }
+            _ => (g, ty),
+        };
+        self.register_cleanup_callback(data, flag, before, g, ty);
+    }
+
+    fn register_cleanup_callback(&mut self, data: Value, flag: StackSlot, before: Option<StackSlot>, g: u32, ty: Ty) {
+        let Some(&id) = self.prog.index.get("__exr_cleanup_push") else { return };
         let Ok(iid) = self.insts.lock().unwrap().request(self.prog, g, vec![ty]) else { return };
         self.requested.push(iid);
         let sig = self.insts.lock().unwrap().sig(self.prog, iid).clone();
         let dropper = self.fref(iid, &sig);
         let destroy = self.b.ins().func_addr(PTR, dropper);
-        let slot = self.b.create_stack_slot(32, 8);
+        let slot = if before.is_some() {
+            if let Some(&(_, slot)) = self.part_cleanups.iter().find(|&&(f, _)| f == flag) { slot }
+            else {
+                let slot = self.b.create_stack_slot(32, 8);
+                self.part_cleanups.push((flag, slot));
+                slot
+            }
+        } else { self.b.create_stack_slot(32, 8) };
         let node = self.b.ins().stack_addr(PTR, slot, 0);
         let active = self.b.ins().stack_addr(PTR, flag, 0);
         let push = self.fref(id, &self.prog.sigs[id as usize]);
-        self.b.ins().call(push, &[node, active, data, destroy]);
+        let next = match before {
+            Some(slot) => self.b.ins().stack_addr(PTR, slot, 0),
+            None => self.b.ins().iconst(PTR, 0),
+        };
+        self.b.ins().call(push, &[node, active, data, destroy, next]);
     }
 
     /// 今のスコープのローカル変数として所有する
@@ -3448,6 +3565,15 @@ impl Cx<'_> {
             return;
         }
         let flag = self.new_flag(initialized);
+        if let Some(previous) = self.parameter_owner
+            && let Some(index) = self.owned.iter().rposition(|o| o.flag == previous)
+        {
+            let depth = self.owned[index].depth;
+            self.owned.insert(index + 1, Owned { loc, ty, flag, depth, off: 0, extendable: true });
+            self.parameter_owner = Some(flag);
+            if self.cleanup_head.is_some() { self.register_cleanup_before(loc, ty, flag, 0, Some(previous)); }
+            return;
+        }
         let depth = self.scopes.len() - 1;
         self.owned.push(Owned { loc, ty, flag, depth, off: 0, extendable: true });
         if self.cleanup_head.is_some() { self.register_cleanup(loc, ty, flag, 0); }
@@ -3824,10 +3950,30 @@ impl Cx<'_> {
         }
     }
 
+    /// Only a direct move out of an owned allocator-backed box leaves
+    /// the allocation (and the allocator) in the original binding.
+    pub(super) fn alloc_box_payload(&self, expr: &Expr) -> Option<(Loc, i32)> {
+        let Expr::Unary(op, receiver, _) = strip_paren(expr) else { return None };
+        if op != "*" { return None; }
+        let Expr::Path(None, path) = strip_paren(receiver) else { return None };
+        let (loc, Ty::Struct(sid)) = self.lookup(ident_of(path)?)? else { return None };
+        let base = self.prog.base_of(sid);
+        if !self.prog.is_prelude_struct(base) || self.prog.structs[base as usize].name != "__AllocBox" { return None; }
+        let (_, offset) = self.prog.field(sid, "live")?;
+        Some((loc, offset as i32))
+    }
+
     /// A value was moved out of e (a local, or a field of one): the local is not dropped, or (a part of it moved out,
     /// split_moved) only its other parts are
     pub(crate) fn mark_moved(&mut self, e: &Expr) {
         let parts = self.rel_parts.take();
+        if let Some((loc, offset)) = self.alloc_box_payload(e)
+            && let Some(base) = self.loc_addr(loc)
+        {
+            let flag = self.addr_plus(base, offset);
+            self.zero(flag, Ty::Bool);
+            return;
+        }
         let e0 = e;
         let mut e = e;
         let mut via_field = false;
@@ -4008,6 +4154,7 @@ impl Cx<'_> {
             // ranges from right to left, each range in index order.
             parts[..len].sort_by_key(|o| (moved.iter().filter(|(at, _)| *at < o.off).count(), std::cmp::Reverse(o.off)));
         }
+        self.link_part_cleanups(f);
         self.part_vars.clear();
         true
     }
@@ -4452,12 +4599,25 @@ impl Cx<'_> {
             }
             self.owned.insert(i, Owned { loc, ty: t, flag: ss, depth, off, extendable: true });
         }
-        if self.cleanup_head.is_some() { self.register_cleanup(loc, t, ss, off); }
         self.parts.push((f0, off, t, ss));
         ss
     }
 
     /// パターンが match 対象 e から値でムーブした (flag は e が一時値のときのフラグ)
+    // The same flags can be shared by several match arms. Link them on the
+    // path that actually splits the value, in the final order of scope exit.
+    fn link_part_cleanups(&mut self, root: StackSlot) {
+        if self.cleanup_head.is_none() { return; }
+        let Some(pos) = self.owned.iter().rposition(|o| o.flag == root) else { return };
+        let mut before = root;
+        for i in pos + 1..self.owned.len() {
+            let part = self.owned[i];
+            if !self.parts.iter().any(|p| p.0 == root && p.3 == part.flag) { break; }
+            self.register_cleanup_before(part.loc, part.ty, part.flag, part.off, Some(before));
+            before = part.flag;
+        }
+    }
+
     pub(crate) fn release(&mut self, e: &Expr, flag: Option<StackSlot>) -> R<()> {
         self.deref_move_check(e)?;
         self.release_inner(e, flag)
@@ -4495,7 +4655,7 @@ impl Cx<'_> {
             // (through references too: `r.value` with r: `&Rc<S>`)
             if let Some(Ty::Struct(sid)) = self.peek(b).map(|t| self.strip_refs(t)) {
                 let through = fname.is_none_or(|f| self.prog.field(sid, f).is_none());
-                if through && self.user_deref_sid(b, sid).is_some() {
+                if through && self.user_deref_sid(b, sid).is_some() && self.alloc_box_payload(e).is_none() {
                     let n = self.prog.structs[self.prog.base_of(sid) as usize].name.clone();
                     let msg = if matches!(n.as_str(), "Rc" | "Arc") {
                         format!("cannot move out of an `{n}` (E0507)")
@@ -4653,7 +4813,7 @@ impl Cx<'_> {
             }
             if let Some(Ty::Struct(sid)) = self.peek(x).map(|t| self.strip_refs(t)) {
                 let through = fname.is_none_or(|f| self.prog.field(sid, f).is_none());
-                if through && self.user_deref_sid(x, sid).is_some() {
+                if through && self.user_deref_sid(x, sid).is_some() && self.alloc_box_payload(e).is_none() {
                     let n = self.prog.structs[self.prog.base_of(sid) as usize].name.clone();
                     let what = if matches!(n.as_str(), "Rc" | "Arc") { format!("an `{n}`") } else { format!("dereference of `{}`", self.prog.tn(Ty::Struct(sid))) };
                     return err(expr_start(e), format!("cannot move out of {what} (E0507)"));
@@ -4837,7 +4997,7 @@ impl Cx<'_> {
     }
 
     /// 代入で上書きする前に古い値を drop する。ローカル変数ならフラグを見て、代入後に立て直すフラグを返す
-    pub(crate) fn drop_before_assign(&mut self, left: &Expr, p: Place) -> Option<StackSlot> {
+    pub(crate) fn drop_before_assign(&mut self, left: &Expr, p: Place, value: Option<Value>) -> Option<StackSlot> {
         if let Expr::Path(_, pp) = strip_paren(left) {
             if let Some(id) = ident_of(pp) {
                 if let Some((loc, ty)) = self.lookup(id) {
@@ -4897,7 +5057,7 @@ impl Cx<'_> {
                     let done = self.b.create_block();
                     self.b.ins().brif(x, yes, &[], done, &[]);
                     self.b.switch_to_block(yes);
-                    self.drop_in_place(addr, t);
+                    self.drop_for_replace(addr, t, value);
                     self.b.ins().jump(done, &[]);
                     self.b.switch_to_block(done);
                 }
@@ -4915,8 +5075,30 @@ impl Cx<'_> {
             }
             Place::Zst(_) => return None,
         };
-        self.drop_in_place(addr, p.ty());
+        self.drop_for_replace(addr, p.ty(), value);
         None
+    }
+
+    // The enclosing owner remains live while a field or pointee is dropped. On
+    // unwind, write the RHS before the owner can observe the destroyed value.
+    fn drop_for_replace(&mut self, addr: Value, ty: Ty, value: Option<Value>) {
+        let mut guard = None;
+        if self.cleanup_head.is_some() && let Some(v) = value
+            && let Some(&helper) = self.prog.index.get("__exr_cleanup_replace")
+            && let Some(head) = self.save_cleanup_head()
+        {
+            let src = if ty.is_agg() { v } else {
+                let slot = self.slot(ty);
+                self.b.ins().stack_store(v, slot, 0);
+                self.b.ins().stack_addr(PTR, slot, 0)
+            };
+            let pair = self.make_fat_v(addr, src);
+            let flag = self.new_flag(true);
+            self.register_cleanup_callback(pair, flag, None, helper, ty);
+            guard = Some(head);
+        }
+        self.drop_in_place(addr, ty);
+        if let Some(head) = guard { self.restore_cleanup_head(head); }
     }
 
     /// `x.a = v` with x a local split by a partial move (split_moved): x.a's own flag, split out of x's, after its old
@@ -4964,6 +5146,7 @@ impl Cx<'_> {
             return None;
         }
         self.split_part((f, loc, depth), f, 0, t, &[(off, pt)], false);
+        self.link_part_cleanups(f);
         let pf = self.parts.iter().find(|p| p.0 == f && p.1 == off && p.2 == pt)?.3;
         // (the parts of x.a an earlier move split out: those still there are dropped, in order, and their flags
         // cleared, so that the new value has x.a's flag alone)
@@ -5255,6 +5438,27 @@ impl Cx<'_> {
         Some(head)
     }
 
+    // As each field starts dropping, leave only its successors armed for unwinding.
+    fn drop_fields(&mut self, p: Value, fields: &[(Ty, u32)]) {
+        let head = if fields.len() > 1 { self.save_cleanup_head() } else { None };
+        let mut flags = Vec::new();
+        if head.is_some() {
+            for &(ty, off) in fields.iter().skip(1).rev() {
+                let flag = self.new_flag(true);
+                self.register_cleanup(Loc::Ptr(p), ty, flag, off as i32);
+                flags.push(flag);
+            }
+        }
+        for (index, &(ty, off)) in fields.iter().enumerate() {
+            if index > 0 && let Some(flag) = flags.pop() {
+                self.clear_flag(flag);
+            }
+            let addr = self.addr_plus(p, off as i32);
+            self.drop_in_place(addr, ty);
+        }
+        if let Some(head) = head { self.restore_cleanup_head(head); }
+    }
+
     /// `__exr_drop_in_place::<T>(p: *mut T)` の本体
     pub(crate) fn drop_glue_body(&mut self, sig: &FnSig) -> R<()> {
         let entry = self.b.create_block();
@@ -5320,6 +5524,13 @@ impl Cx<'_> {
                     self.b.ins().jump(head, &[]);
                     self.b.switch_to_block(done);
                 }
+                // Default for Box<[T]> uses an aligned dangling pointer.
+                // Other empty boxes can still own a real allocation.
+                let align = self.prog.size_align(**e).1;
+                let allocated = self.b.ins().icmp_imm(IntCC::NotEqual, ptr, i64::from(align));
+                let release = self.b.create_block();
+                self.b.ins().brif(allocated, release, &[], out, &[]);
+                self.b.switch_to_block(release);
                 self.free(ptr);
                 self.b.ins().jump(out, &[]);
                 self.b.switch_to_block(out);
@@ -5349,27 +5560,8 @@ impl Cx<'_> {
                 self.b.switch_to_block(out);
             }
             Ty::Array(e, n) => {
-                let (size, _) = self.prog.size_align(*e);
-                // 要素ごとに drop (長さは静的に分かるので展開しないループ)
-                let i = self.b.declare_var(types::I64);
-                let z = self.b.ins().iconst(types::I64, 0);
-                self.b.def_var(i, z);
-                let head = self.b.create_block();
-                let body = self.b.create_block();
-                let done = self.b.create_block();
-                self.b.ins().jump(head, &[]);
-                self.b.switch_to_block(head);
-                let iv = self.b.use_var(i);
-                let more = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, iv, n as i64);
-                self.b.ins().brif(more, body, &[], done, &[]);
-                self.b.switch_to_block(body);
-                let off = self.b.ins().imul_imm_s(iv, size as i64);
-                let a = self.b.ins().iadd(p, off);
-                self.drop_in_place(a, *e);
-                let next = self.b.ins().iadd_imm_s(iv, 1);
-                self.b.def_var(i, next);
-                self.b.ins().jump(head, &[]);
-                self.b.switch_to_block(done);
+                let n = self.b.ins().iconst(types::I64, n as i64);
+                self.drop_elems(p, n, *e);
             }
             // (`drop_in_place::<dyn Tr>(p)` / `::<[T]>(p)`, an Rc's or Arc's value: p is the address of the (data,
             // metadata) pair; the value is dropped where it is, its memory is not freed)
@@ -5431,19 +5623,13 @@ impl Cx<'_> {
                         let c = self.b.ins().icmp_imm_s(IntCC::Equal, tag, d);
                         self.b.ins().brif(c, yes, &[], next, &[]);
                         self.b.switch_to_block(yes);
-                        for (ft, off) in fs {
-                            let a = self.addr_plus(p, off as i32);
-                            self.drop_in_place(a, ft);
-                        }
+                        self.drop_fields(p, &fs);
                         self.b.ins().jump(next, &[]);
                         self.b.switch_to_block(next);
                     }
                 } else {
                     let fs: Vec<(Ty, u32)> = sd.fields.iter().filter(|f| self.needs_drop(f.1)).map(|f| (f.1, f.2)).collect();
-                    for (ft, off) in fs {
-                        let a = self.addr_plus(p, off as i32);
-                        self.drop_in_place(a, ft);
-                    }
+                    self.drop_fields(p, &fs);
                 }
             }
             _ => {}

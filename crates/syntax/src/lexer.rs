@@ -8655,6 +8655,8 @@ pub(crate) const STD_RENAMES: &[(&str, &str, &str)] = &[
     ("btree_map", "VacantEntry", "__BtVacantE"),
     // Keep iterator Once distinct from the synchronization primitive.
     ("iter", "Once", "__I1"),
+    ("btree_map", "IterMut", "__BtIMu"),
+    ("btree_map", "RangeMut", "__BtRMut"),
 ];
 
 /// The original name of a standard type whose path was lowered to a prelude name.

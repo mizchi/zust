@@ -838,6 +838,28 @@ pub fn invalid_const_storage(prog: &Program, e: &Expr, target: Ty) -> Option<Str
     {
         return Some("expected a vtable pointer for a trait object (E0080)".into());
     }
+    // In const evaluation, a vtable pointer carries metadata provenance.
+    // Reinterpreting it as a reference cannot provide storage for a
+    // nonempty pointee. Use the byte offset, independent of field order.
+    if let Ty::Struct(id) = target
+        && !prog.unions.is_empty()
+        && let Expr::Field(union, read, _) = const_tail(e)
+        && let Expr::Struct(path, fields, None) = strip_parens(union)
+        && path.segs.last().is_some_and(|s| prog.unions.contains(&s.name))
+        && let [(written, source)] = fields.as_slice() && written != read
+        && let Expr::Path(None, object) = strip_parens(source)
+        && let [name] = object.segs.as_slice()
+        && let Some(&index) = prog.const_index.get(&name.name)
+        && matches!(prog.consts[index as usize].ty, Ty::Ref(_, Ty::Dyn(_)) | Ty::Ptr(_, Ty::Dyn(_)))
+        && let record = &prog.structs[id as usize]
+        && !record.is_enum && !prog.unions.contains(&prog.structs[prog.base_of(id) as usize].name)
+        && let Some((field, _, _)) = record.fields.iter().find(|(_, ty, offset)| {
+            *offset == prog.size_align(Ty::Usize).0 && matches!(ty, Ty::Ref(_, inner)
+                if prog.known_size_align(**inner, 0).is_some_and(|(size, _)| size > 0))
+        })
+    {
+        return Some(format!("constructing invalid value of type `{}`: dangling reference at .{field} (E0080)", prog.tn(target)));
+    }
     // A two-word union representation of a slice still has to satisfy
     // the target's object size bound, even if nobody indexes the slice.
     if let Ty::Ref(_, Ty::Slice(element)) = target
@@ -1534,7 +1556,20 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
             let x = if t == Ty::Bool && let Some(ty) = needs_drop_type(prog, e) {
                 i128::from(prog.needs_drop(ty))
             } else {
-                prog.eval_const_as(e, t)?
+                match prog.eval_const_as(e, t) {
+                    // A scalar can come from destructuring an aggregate.
+                    // Reuse the aggregate interpreter for such a body.
+                    Err(error) if error.starts_with("unsupported statement in a const fn")
+                        && let Expr::Call(f, args) = e
+                        && let Expr::Path(None, path) = strip_parens(f)
+                        && let Some(name) = prog.const_fn_name(path)
+                        && let Some((ps, body)) = prog.const_fns.get(name)
+                        && let Ok(tail) = inline_const_fn(prog, ps, body, args) =>
+                    {
+                        prog.eval_const_as(&tail, t)?
+                    }
+                    result => result?,
+                }
             };
             let x = if t == Ty::Bool { bool_from_bits(x) as i128 } else { x };
             put_int(v, off, prog.size_align(t).0, x);
@@ -1614,6 +1649,12 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 put_int(v, off + word, word, len as i128);
                 return Ok(());
             }
+            if !mutable && matches!(inner, Ty::Dyn(_))
+                && let Expr::Cast(source, written) = e
+                && crate::ast_types::tysyn(written, None).and_then(|t| prog.resolve(&t)) == Ok(ty)
+            {
+                return write(prog, source, ty, v, off, depth + 1);
+            }
             // A borrow of a named reference can coerce back to that reference.
             if !mutable && let Expr::Ref(false, value) = e
                 && let Expr::Path(None, path) = strip_parens(value)
@@ -1662,6 +1703,12 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     if let Ty::Dyn(tr) = t {
                         let concrete = match named {
                             Some((_, ty, _)) => ty,
+                            None if matches!(x, Expr::Macro(path, _, _) if ident(path) == Some(crate::ast_summary::STATIC_CALLBACK_MACRO))
+                                && let Some((_, inputs, result)) = crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(tr).0) => {
+                                let params = inputs.iter().map(|t| prog.resolve(t)).collect::<Result<Vec<_>, _>>()?;
+                                let ret = prog.resolve(&result)?;
+                                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params, ret, foreign_abi: false, is_unsafe: false }))
+                            }
                             None => crate::ast_infer::const_pointee(prog, x).ok_or_else(|| format!("cannot infer the concrete type for `dyn {tr}`"))?,
                         };
                         let data = match named {
@@ -3180,16 +3227,8 @@ fn inline_const_stmts(prog: &Program, stmts: &[crate::parse::Stmt], mut env: Vec
             }
             Stmt::Let(Pat::Slice(patterns), _, Some(init), None, _) if i + 1 < n => {
                 let value = subst(prog, init, &env)?;
-                let fields = const_destructured_array(prog, &value, 0)?;
-                if fields.len() != patterns.len() {
+                if !bind_const_array(prog, patterns, &value, &mut env)? {
                     return Err("array pattern length does not match the constant".into());
-                }
-                for (pattern, value) in patterns.iter().zip(fields) {
-                    match pattern {
-                        Pat::Ident(false, _, name, None) => env.push((name.clone(), Expr::Paren(Box::new(value)))),
-                        Pat::Wild => {}
-                        _ => return Err("unsupported array pattern in a constant".into()),
-                    }
                 }
             }
             Stmt::Item(item) if matches!(item.kind, crate::parse::ItemKind::Use(_)) => {}
@@ -3202,6 +3241,58 @@ fn inline_const_stmts(prog: &Program, stmts: &[crate::parse::Stmt], mut env: Vec
         }
     }
     Ok(Expr::Tuple(Vec::new()))
+}
+
+/// Match a known array from both ends. Borrowing an array (including
+/// coercion to a shared slice) changes the default mode of every binding.
+fn bind_const_array(prog: &Program, pats: &[crate::parse::Pat], value: &Expr, env: &mut Vec<(String, Expr)>) -> R<bool> {
+    use crate::parse::{Pat, Ty as PTy};
+    fn bind(pat: &Pat, value: &Expr, borrowed: bool, env: &mut Vec<(String, Expr)>) -> R<()> {
+        match pat {
+            Pat::Wild | Pat::Rest => Ok(()),
+            Pat::Ident(by_ref, _, name, sub) if sub.as_deref().is_none_or(|p| matches!(p, Pat::Rest)) => {
+                let value = Box::new(value.clone());
+                let expr = if *by_ref || borrowed { Expr::Ref(false, value) } else { Expr::Paren(value) };
+                env.push((name.clone(), expr));
+                Ok(())
+            }
+            Pat::TupleStruct(path, parts) if let Expr::Call(f, fields) = strip_parens(value)
+                && let Expr::Path(None, ctor) = strip_parens(f)
+                && path.segs.iter().map(|s| &s.name).eq(ctor.segs.iter().map(|s| &s.name))
+                && parts.len() == fields.len() =>
+            {
+                for (part, field) in parts.iter().zip(fields) { bind(part, field, borrowed, env)?; }
+                Ok(())
+            }
+            _ => Err("unsupported array pattern in a constant".into()),
+        }
+    }
+    let value = match strip_parens(value) {
+        Expr::Cast(x, to) if matches!(&**to, PTy::Ref(_, false, t) if matches!(&**t, PTy::Slice(_))) => strip_parens(x),
+        x => x,
+    };
+    let (value, borrowed) = match value {
+        Expr::Ref(false, x) => (x.as_ref(), true),
+        _ => (value, false),
+    };
+    let fields = const_destructured_array(prog, value, 0)?;
+    let rest = pats.iter().position(|p| matches!(p, Pat::Rest)
+        || matches!(p, Pat::Ident(_, _, _, Some(s)) if matches!(&**s, Pat::Rest)));
+    let required = pats.len() - usize::from(rest.is_some());
+    if fields.len() < required || rest.is_none() && fields.len() != required { return Ok(false); }
+    for (i, pat) in pats.iter().enumerate() {
+        match rest {
+            Some(r) if i == r => {
+                if !matches!(pat, Pat::Rest) {
+                    let end = r + (fields.len() - required);
+                    bind(pat, &Expr::Array(fields[r..end].to_vec()), borrowed, env)?;
+                }
+            }
+            Some(r) if i > r => bind(pat, &fields[fields.len() - (pats.len() - i)], borrowed, env)?,
+            _ => bind(pat, &fields[i], borrowed, env)?,
+        }
+    }
+    Ok(true)
 }
 
 fn unit_array_pattern_len(pat: &crate::parse::Pat) -> Option<usize> {
@@ -3334,6 +3425,30 @@ fn subst(prog: &Program, e: &Expr, env: &[(String, Expr)]) -> R<Expr> {
         Expr::Index(x, i, sp) => Expr::Index(r(x)?, r(i)?, *sp),
         Expr::Struct(p, fs, None) => Expr::Struct(p.clone(), fs.iter().map(|(n, x)| subst(prog, x, env).map(|x| (n.clone(), x))).collect::<R<Vec<_>>>()?, None),
         Expr::Block(None, _, b) => inline_const_block(prog, b, env.to_vec())?,
+        Expr::If(condition, yes, Some(no)) if let Expr::Let(pat, init) = &**condition
+            && let crate::parse::Pat::Slice(parts) = &**pat =>
+        {
+            let mut scope = env.to_vec();
+            if bind_const_array(prog, parts, &subst(prog, init, env)?, &mut scope)? {
+                inline_const_block(prog, yes, scope)?
+            } else {
+                subst(prog, no, env)?
+            }
+        }
+        Expr::Match(scrutinee, arms) if arms.first().is_some_and(|a| matches!(a.pat, crate::parse::Pat::Slice(_))) => {
+            let value = subst(prog, scrutinee, env)?;
+            for arm in arms {
+                let mut scope = env.to_vec();
+                if arm.guard.is_some() { return Err("unsupported guard in a constant array match".into()); }
+                let selected = match &arm.pat {
+                    crate::parse::Pat::Slice(parts) => bind_const_array(prog, parts, &value, &mut scope)?,
+                    crate::parse::Pat::Wild => true,
+                    _ => return Err("unsupported constant array pattern".into()),
+                };
+                if selected { return subst(prog, &arm.body, &scope); }
+            }
+            return Err("no matching constant array pattern".into());
+        }
         Expr::If(condition, yes, no) => {
             let yes = crate::parse::Block {
                 stmts: vec![crate::parse::Stmt::Expr(inline_const_block(prog, yes, env.to_vec())?, false)],

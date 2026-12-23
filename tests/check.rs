@@ -16985,3 +16985,386 @@ fn local_receiver_inference_and_borrow_scopes() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn uninitialized_alternatives_require_coverage_and_assignment() {
+    let check = |src: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(src);
+    let missing = check("fn main(){let (Some(x) | Some(x)): Option<u8>;}");
+    assert!(missing.iter().any(|d| d.msg.contains("refutable pattern")), "{missing:?}");
+    let early = check("fn main(){let (Ok(x) | Err(x)): Result<u8,u8>; let _n = x;}");
+    assert!(early.iter().any(|d| d.msg.contains("isn't initialized")), "{early:?}");
+    let ok = check("fn main(){let (Ok(x) | Err(x)): Result<u8,u8>; x = 1; let _n = x;}");
+    assert!(ok.is_empty(), "{ok:?}");
+}
+
+#[test]
+fn statement_vec_propagates_types_through_unwind_safe_deref() {
+    let check = |src: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"use std::panic::AssertUnwindSafe;
+use std::rc::Rc;
+use std::cell::RefCell;
+fn append(x: Rc<RefCell<Vec<u16>>>) { x.borrow_mut().push(12); }
+fn main() {
+    let held = Rc::new(RefCell::new(Vec::new()));
+    let wrapped = AssertUnwindSafe(held.clone());
+    vec![append(wrapped.clone())];
+    assert_eq!(held.borrow()[0], 12);
+}
+"#;
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    for tr in ["Clone", "Copy"] {
+        let src = format!("use std::panic::AssertUnwindSafe; fn bound<T: {tr}>() {{}} fn main() {{ bound::<AssertUnwindSafe<u32>>(); }}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|d| d.msg.contains(tr) && d.msg.contains("not satisfied")), "{tr}: {ds:?}");
+    }
+}
+
+#[test]
+fn constructor_checks_associated_output_after_filling_holes() {
+    let check = |src: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(src);
+    for definition in [
+        "struct Entry<K: Key<Value=V>, V>(K, V);",
+        "struct Entry<K, V>(K, V) where K: Key<Value=V>;",
+    ] {
+        let bad = format!(r#"
+trait Key {{ type Value; }}
+impl Key for u8 {{ type Value = u16; }}
+{definition}
+fn main() {{ let _: Entry<_, u32> = Entry(1u8, 2u32); }}
+"#);
+        let ds = check(&bad);
+        assert!(ds.iter().any(|d| d.msg.contains("expected `u16`, found `u32`")), "{ds:?}");
+        let ds = check(&bad.replace("u32", "u16"));
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn standalone_iterator_construction_does_not_require_a_consumer() {
+    for receiver in ["&mut [i32]", "&mut Vec<i32>"] {
+        for method in ["iter", "iter_mut"] {
+            let source = format!("fn inspect(xs: {receiver}) {{ xs.{method}(); }} fn main() {{}}");
+            let diagnostics = Session::new(Options::default()).check(&source);
+            assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+        }
+    }
+}
+
+#[test]
+fn slice_method_auto_borrow_checks_static_place() {
+    let src = "static TABLE: [&mut [u8]; 0] = []; fn main() { TABLE[0].iter_mut(); }";
+    let check = |src: &str| Session::new(Options::default()).check(src);
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.msg.contains("immutable static item") && d.msg.contains("E0596")), "{ds:?}");
+    for ok in [src.replace("iter_mut", "iter"), src.replace("TABLE[0].iter", "let mut table = [[0]]; table[0].iter")] {
+        let ds = check(&ok);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn associated_constant_checks_the_owner_projection() {
+    let src = r#"
+trait Key { type Value; }
+impl<T> Key for T { type Value = T; }
+struct Entry<K: Key<Value=V>, V>(K);
+impl Entry<u8, u8> { const ID: usize = 0; }
+fn main() { let _ = Entry::<u8, u16>::ID; }
+"#;
+    for bad in [src.to_string(), src.replace("Entry::<u8, u16>", "<Entry<u8, u16>>")] {
+        let check = |src: &str| Session::new(Options::default()).check(src);
+        let ds = check(&bad);
+        assert!(ds.iter().any(|d| d.line == 6 && d.msg.contains("E0271")), "{ds:?}");
+        let ds = check(&bad.replace("u16", "u8"));
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn deferred_trait_receiver_keeps_assignment_inputs_distinct() {
+    let src = r#"
+trait Store<A, B>: Sized { fn put(self, a: Option<A>, b: Option<B>) {} }
+struct Left;
+struct Right;
+impl Store<Left, Right> for () {}
+impl Store<u32, u32> for bool {}
+fn main() {
+    let mut a = None;
+    let b = None;
+    let mut key = None;
+    Store::put(key.unwrap(), a, b);
+    a = b;
+    key = Some(());
+}
+"#;
+    let check = |src: &str| Session::new(Options::default()).check(src);
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 12 && d.msg.contains("Option<Left>") && d.msg.contains("Option<Right>")), "{ds:?}");
+    for ok in [src.replace("Some(())", "Some(true)"), src.replace("a = b;", "")] {
+        let ds = check(&ok);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn marker_record_points_to_the_unsolved_field() {
+    let src = r#"
+use std::sync::mpsc::channel;
+use std::marker::PhantomData;
+struct Tag<T> { marker: PhantomData<T> }
+fn main() {
+    let (tx, rx) = channel();
+    tx.send(Tag { marker: PhantomData });
+}
+"#;
+    let check = |src: &str| Session::new(Options::default()).check(src);
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 7 && d.msg.contains("type annotations needed")), "{ds:?}");
+    let ds = check(&src.replace("channel()", "channel::<Tag<i32>>()"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn manual_drop_union_mutation_requires_explicit_dereference() {
+    for (ty, place) in [("ManuallyDrop<(T,)>", "u.f"), ("(ManuallyDrop<(T,)>,)", "u.f.0")] {
+        for expr in ["FIELD.0 = Vec::new()", "&mut FIELD.0", "FIELD.0.push(0)"] {
+            let src = format!(r#"
+use std::mem::ManuallyDrop;
+union U<T> {{ f: {ty} }}
+fn change(mut u: U<Vec<i32>>) {{
+    unsafe {{ {expr} }};
+}}
+fn main() {{}}
+"#);
+            let check = |src: &str| Session::new(Options::default()).check(src);
+            let ds = check(&src.replace("FIELD", place));
+            assert!(ds.iter().any(|d| d.line == 5 && d.msg.contains("not automatically applying `DerefMut`")), "{src} {ds:?}");
+            let ds = check(&src.replace("FIELD", &format!("(*{place})")));
+            assert!(ds.is_empty(), "{src} {ds:?}");
+        }
+    }
+}
+
+#[test]
+fn captured_parentheses_and_hidden_lifetimes_use_their_source_spans() {
+    let calls = r#"#![deny(unused_parens)]
+macro_rules! apply { ($f:ident $arg:expr) => { $f($arg) }; }
+fn consume(_: u32) {}
+fn main() {
+    apply!(consume (42));
+}
+"#;
+    let result = Session::new(Options::default()).check(calls);
+    assert!(result.iter().any(|d| d.line == 5 && d.col == 20 && d.msg.contains("unnecessary parentheses")), "{result:?}");
+    let generated = calls.replace("$f($arg)", "$f(($arg))").replace("(42)", "42");
+    let result = Session::new(Options::default()).check(&generated);
+    assert!(result.is_empty(), "{result:?}");
+
+    let lifetime = r#"#![deny(mismatched_lifetime_syntaxes)]
+struct RefView<'a>(&'a u8);
+macro_rules! pair {
+    ($t:ident) => { ($t, $t) };
+}
+fn wrap<'a>(x: &'a u8) -> pair!(RefView) {
+    (RefView(x), RefView(x))
+}
+fn main() {}
+"#;
+    let result = Session::new(Options::default()).check(lifetime);
+    assert!(result.iter().any(|d| d.line == 4 && d.msg.contains("hiding a lifetime")), "{result:?}");
+}
+
+#[test]
+fn explicit_type_arguments_fix_inherent_impl_defaults() {
+    let source = r#"struct Slot<T, U = bool>(T, U);
+impl<T> Slot<T, u8> {
+    fn with_byte(x: T) -> Self { Slot(x, 1) }
+}
+fn main() {
+    let _ = Slot::<u32>::with_byte(2);
+}
+"#;
+    let result = Session::new(Options::default()).check(source);
+    assert!(result.iter().any(|d| d.line == 6 && d.msg.contains("no associated function")), "{result:?}");
+    for path in ["Slot", "Slot::<u32, u8>"] {
+        let result = Session::new(Options::default()).check(&source.replace("Slot::<u32>", path));
+        assert!(result.is_empty(), "{result:?}");
+    }
+}
+
+#[test]
+fn layout_follows_normalized_projections_only_by_value() {
+    let source = r#"trait Identity { type Out; }
+impl<T> Identity for T { type Out = Self; }
+struct Node(Option<<Node as Identity>::Out>);
+fn main() {}
+"#;
+    let errors = Session::new(Options::default()).check(source);
+    assert!(errors.iter().any(|d| d.line == 3 && d.msg.contains("cycle detected when computing layout")), "{errors:?}");
+    let boxed = source.replace("Option<<Node as Identity>::Out>", "Option<Box<<Node as Identity>::Out>>");
+    let errors = Session::new(Options::default()).check(&boxed);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn dyn_supertrait_precedes_deref_in_inference() {
+    let source = r#"trait Get<T> {}
+trait Sub: Get<i32> {}
+impl<T, U> Get<U> for T {}
+impl Sub for () {}
+impl<'a> std::ops::Deref for dyn Sub + 'a {
+    type Target = dyn Get<u32> + 'a;
+    fn deref(&self) -> &Self::Target { panic!() }
+}
+fn get<T>(_: &dyn Get<T>) -> T { panic!() }
+fn main() {
+    let obj: &dyn Sub = &();
+    let x = get(obj);
+    let _: u32 = x;
+}
+"#;
+    let errors = Session::new(Options::default()).check(source);
+    assert!(errors.iter().any(|d| d.line == 13 && d.msg.contains("found `i32`")), "{errors:?}");
+    let good = source.replace("let _: u32", "let _: i32");
+    let errors = Session::new(Options::default()).check(&good);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn associated_type_sized_proofs_retain_the_receiver_region() {
+    let source = r#"trait View { type Target: ?Sized; }
+fn take<'a, T: 'static>(x: Box<<&'a T as View>::Target>)
+where for<'b> &'b T: View, <&'static T as View>::Target: Sized {
+    let _owned = *x;
+}
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options::default()).check(src);
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|d| d.line == 4 && d.msg.contains("must outlive")), "{diagnostics:?}");
+    for good in [source.replace("&'static T", "&'a T"), source.replace("let _owned = *x", "let _borrow = &*x")] {
+        let diagnostics = check(&good);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn mutable_tree_views_preserve_key_and_value_types() {
+    for kind in ["IterMut", "RangeMut", "OccupiedEntry", "VacantEntry"] {
+        let src = format!("use std::collections::btree_map::{kind};
+fn narrow<'a>(x: {kind}<'static, u8, u8>) -> {kind}<'a, u8, u8> {{ x }}
+fn convert<'a, 'b>(x: {kind}<'a, &'static u8, u8>) -> {kind}<'a, &'b u8, u8> {{
+    x
+}}
+fn main() {{}}");
+        let diagnostics = Session::new(Options::default()).check(&src);
+        assert!(diagnostics.iter().any(|d| d.line == 4 && d.msg.contains("lifetime may not live long enough")), "{kind} {diagnostics:?}");
+        let good = src.replace("&'b u8", "&'static u8");
+        let diagnostics = Session::new(Options::default()).check(&good);
+        assert!(diagnostics.is_empty(), "{kind} {diagnostics:?}");
+    }
+}
+
+#[test]
+fn recursive_opaque_results_distinguish_defining_uses() {
+    let check = |src: &str| Session::new(Options::default()).check(src);
+    let source = r#"fn nested<T>(x: T) -> Option<&'static T> { None }
+fn recurse<T>(x: &'static T) -> &'static impl Sized {
+    if let Some(y) = nested(x) { return recurse(y); }
+    panic!()
+}
+fn main() {}
+"#;
+    let ds = check(source);
+    assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("cannot resolve opaque type")), "{ds:?}");
+    let ds = check(&source.replace("Option<&'static T>", "Option<T>"));
+    assert!(ds.is_empty(), "{ds:?}");
+
+    let source = r#"fn collect(x: impl AsRef<str>) -> impl IntoIterator<Item = u8> {
+    let _: Vec<u8> = collect(x.as_ref());
+    Vec::new()
+}
+fn main() {}
+"#;
+    let ds = check(source);
+    assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("E0792")), "{ds:?}");
+    let ds = check(&source.replace("_: Vec<u8>", "_"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn object_binding_uses_the_impl_lifetime() {
+    let source = r#"trait Sink { type Value; }
+trait Source<'a> {
+    type Item;
+    fn attach(&mut self, sink: Box<dyn Sink<Value=Self::Item> + 'a>);
+}
+struct Outlet<'a>(Box<dyn Sink<Value=u64> + 'a>);
+impl<'a> Source<'a> for Outlet<'a> {
+    type Item = u64;
+    fn attach(&mut self, sink: Box<dyn Sink<Value=<Self as Source>::Item> + 'a>) {
+        self.0 = sink;
+    }
+}
+fn main() {}
+"#;
+    let ds = Session::new(Options::default()).check(source);
+    assert!(ds.iter().any(|d| d.line == 9 && d.msg.contains("E0803")), "{ds:?}");
+    let ds = Session::new(Options::default()).check(&source.replace("as Source>", "as Source<'a>>"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn const_trait_tuple_projection_checks_the_whole_temporary() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = "trait Source<T> { const VALUE: T; }
+trait Pick<T, S: Source<T>> {
+    const N: usize = (10, S::VALUE).0;
+}
+fn main() {}";
+    for bad in [src.to_owned(), src.replace("N: usize", "N: T").replace(").0", ").1")] {
+        let ds = check(&bad);
+        assert!(ds.iter().any(|d| d.line == 3 && d.msg.contains("E0493")), "{bad} {ds:?}");
+    }
+    for ok in [src.replace("Pick<T,", "Pick<T: Copy,"), src.replace("S: Source<T>", "S: Source<u8>")] {
+        let ds = check(&ok);
+        assert!(ds.is_empty(), "{ok} {ds:?}");
+    }
+}
+
+#[test]
+fn const_union_cannot_borrow_data_from_vtable_metadata() {
+    let src = "trait Marker {}
+impl Marker for u8 {}
+const OBJECT: &dyn Marker = &5u8;
+#[derive(Copy, Clone)]
+struct Parts(&'static u8, &'static u32);
+union View { object: &'static dyn Marker, parts: Parts }
+const P: Parts = unsafe { View { object: OBJECT }.parts };
+fn main() {}";
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 7 && d.msg.contains("dangling reference")), "{ds:?}");
+    let ds = check(&src.replace("&'static u32", "*const u32"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn self_bound_infers_a_projected_constructor_argument() {
+    let src = r#"
+trait Source { type Item; }
+struct Input;
+impl Source for Input { type Item = u16; }
+struct Wrap<I, V>(I, std::marker::PhantomData<fn() -> <Self as Source>::Item>) where Self: Source;
+impl<I: Source> Source for Wrap<I, I::Item> { type Item = (); }
+fn main() {
+    let _w = Wrap::<Input, _>(Input, std::marker::PhantomData);
+}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&src.replace("impl<I: Source> Source for Wrap<I, I::Item>", "impl<I, V> Source for Wrap<I, V>"));
+    assert!(ds.iter().any(|d| d.msg.contains("type annotations needed")), "{ds:?}");
+}

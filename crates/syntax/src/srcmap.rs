@@ -473,7 +473,7 @@ pub fn load_crate(root: &Path, display: &str, cfg: &crate::cfg::CfgSet) -> Resul
 
 /// The `extern crate` items among `externs` (byte ranges of `src`) that stand outside any block:
 /// (alias, name). `self`, the standard crates and `as _` do not introduce a dependency binding.
-fn crate_aliases(src: &str, externs: &[(usize, usize)]) -> Vec<(String, String)> {
+pub fn crate_aliases(src: &str, externs: &[(usize, usize)]) -> Vec<(String, String)> {
     let mut out = vec![];
     for &(a, b) in externs {
         let code = &src[a..b];

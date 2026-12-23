@@ -360,6 +360,18 @@ impl Cx<'_> {
         {
             self.fallback_never_use(r)?;
         }
+        // Auto-borrowing a projected field for a method can also
+        // implicitly dereference ManuallyDrop inside a union.
+        if !self.prog.unions.is_empty() && let Expr::MethodCall(recv, method, ..) = e
+            && let Expr::Field(base, field, sp) = strip_paren(recv)
+            && let Some(Ty::Struct(sid)) = self.peek(base)
+            && self.is_union_manually_drop(base, sid)
+            && let Some(&Ty::Struct(inner)) = self.prog.structs[sid as usize].args.first()
+            && let Some((t, _)) = self.prog.field(inner, field)
+            && self.takes_mut_self(t, method)
+        {
+            return err(sp.start, "not automatically applying `DerefMut` on `ManuallyDrop` union field");
+        }
         // An array of units has no storage or element effects. Keep
         // its length as usize for a direct query, before Ty::Array would
         // narrow it or interpret its high values as const parameters.
@@ -3781,7 +3793,7 @@ impl Cx<'_> {
             if method == "try_into" && margs.is_empty() {
                 if let Some(Ty::Struct(rs)) = self.lets.get(&(e as *const Expr as usize)).copied().or(expected) {
                     if let Some(&Ty::Box(Ty::Array(_, n))) = self.prog.structs[rs as usize].args.first() {
-                        return self.box_slice_try_into(recv, rs, *n);
+                        return self.owned_slice_try_into(recv, rs, *n);
                     }
                 }
             }
@@ -4946,6 +4958,14 @@ impl Cx<'_> {
             let rt = self.peek(recv);
             let recv_own = rt.is_some_and(|ty| self.inherent_into_on(ty));
             let target = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied());
+            // A constructor on an associated type may only become
+            // concrete in this instance. Its From result is the owner.
+            let rt = rt.or_else(|| {
+                let Expr::Call(f, _) = strip_paren(recv) else { return None };
+                let Expr::Path(q, path) = &**f else { return None };
+                if path.segs.last()?.name != "from" || !matches!(target, Some(Ty::Ref(..))) { return None; }
+                self.assoc_path_owner(q.as_deref(), path).filter(|&ty| Some(ty) == target)
+            });
             // (into its own type, std's `impl<T> From<T> for T`: the value itself. `true.into()` as the `bool` a
             // `T: Into<u64>` fn returns stays a bool, which the bound below must not make a u64)
             if let (Some(t), Some(r), false) = (target, rt, recv_own) {
@@ -12617,7 +12637,6 @@ impl Cx<'_> {
                 // (a value coerced to a trait object whose trait's arguments are the callee's parameters, `a(&S(1u8))`
                 // with `fn a<T>(x: &dyn Foo<T>)`: the parameters from the value's impl of the trait)
                 if let (Ty::Ref(_, Ty::Dyn(object)), Ty::Ref(_, x)) | (Ty::Box(Ty::Dyn(object)), Ty::Box(x)) = (pt, at)
-                    && !matches!(x, Ty::Dyn(_))
                     && self.prog.has_param(pt)
                     && self.prog.dyn_coerced_args(object, *x, &mut sol)
                 {
@@ -14761,7 +14780,8 @@ impl Cx<'_> {
         // (or whose result's type has a struct or an enum that bounds a type parameter by 'static: what it requires of
         // the result's regions is the caller's to prove, rg_call)
         let ret_static = || self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from) && super::regionck::has_static_bound_adt(self.prog, sig0.ret, 0);
-        if !self.rg.on && self.rg.eligible && self.inline_depth == 0 && (sig0.regions.as_deref().is_some_and(|r| Self::callee_needs_static(r) || Self::callee_ties_place(r)) || sig0.params.iter().any(|&p| Self::static_object(self.prog, p)) || lt_bound() || ret_static()) {
+        if !self.rg.on && self.rg.eligible && self.inline_depth == 0 && (sig0.regions.as_deref().is_some_and(|r| Self::callee_needs_static(r) || Self::callee_ties_place(r)) || sig0.params.iter().any(|&p| Self::static_object(self.prog, p)) || lt_bound() || ret_static()
+            || turbofish.is_some_and(super::regionck::has_dyn_reference_binding)) {
             self.rg_late_on();
         }
         let skip = recv.is_some() as usize;
@@ -14821,10 +14841,33 @@ impl Cx<'_> {
                 *slot = slot.or(ty);
             }
         }
+        // Associated types are not injective. An impl parameter used only
+        // through a projection in the input cannot be recovered by matching
+        // that projection against another projection of the same trait.
+        if skip == 1 && self.user_code && self.seg_targs.is_none() && sig0.generics.len() == 1
+            && initial_types == [None] && sig0.self_ty.is_some_and(|t| !self.prog.has_param(t))
+            && !self.prog.has_param(sig0.ret) && sig0.params.len() == 2
+            && matches!(sig0.params[1], Ty::Ref(_, Ty::Assoc(a)) if a.base == Ty::Param(0))
+            && self.prog.generic_impl_fn_targs.get(&id).is_some_and(|ts| ts == &[Ty::Param(0)])
+        {
+            return err(value_pos(args[0]), format!("type annotations needed for projected trait parameter `{}` (E0284)", sig0.generics[0].0));
+        }
         // A qualified path applies only to its callee, including when lowering nested argument calls.
         self.seg_self = None;
         self.seg_targs = None;
         let mut sol = initial_types.clone();
+        // A unique object coercion fixes trait arguments before an expected
+        // result (including the default type of a numeric literal) fills them.
+        if expected.is_some() && matches!(sig0.ret, Ty::Param(_)) && sol.iter().any(Option::is_none) {
+            for (&pt, arg) in sig0.params[skip..].iter().zip(args) {
+                if let Ty::Ref(_, Ty::Dyn(obj)) | Ty::Box(Ty::Dyn(obj)) = pt
+                    && self.prog.has_param(pt) && obj.contains('<')
+                    && let Some(Ty::Ref(_, actual) | Ty::Box(actual)) = self.peek(arg)
+                {
+                    self.prog.dyn_coerced_args(obj, *actual, &mut sol);
+                }
+            }
+        }
         let box_pin = self.prog.names[id as usize] == "__exr_box_pin";
         // A pinned slice provides the literal's element type. Box::pin
         // still needs the sized array before its result can be unsized.
@@ -16174,6 +16217,25 @@ impl Cx<'_> {
             self.closure_bound = None;
             self.closure_prelude = false;
             self.closure_fn_only = false;
+            // A callback passed through a generic body can supply the
+            // callee's missing type arguments. Resolve its inputs in the
+            // caller's environment before checking higher-ranked bounds.
+            if let (Some((inputs, _, _)), Ty::Struct(sid)) = (&fbt, t)
+                && sol.iter().any(Option::is_none)
+                && inputs.iter().any(|t| matches!(t, Ty::Ref(_, Ty::Struct(_))) && self.prog.has_param(*t))
+                && let Some(bounds) = &self.prog.structs[sid as usize].placeholder
+                && self.prog.placeholder_owner(sid).is_some_and(|(owner, _)| owner == self.rg.base)
+            {
+                let mut callbacks = bounds.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b));
+                if let Some((_, available, _)) = callbacks.next() && callbacks.next().is_none() && inputs.len() == available.len() {
+                    let mut trial = sol.clone();
+                    if inputs.iter().zip(&available).all(|(&pattern, supplied)| {
+                        self.resolve_body_ty(supplied).is_ok_and(|ty| !self.prog.has_param(ty) && self.prog.match_ty_exact(pattern, ty, &mut trial))
+                    }) {
+                        sol = trial;
+                    }
+                }
+            }
             // (a `Box` of a closure, or a reference to one, where the bound wants more than the closure is: the Box
             // is what its closure is (std's impls), so E0525 as for the closure passed by name.
             // A closure behind nested shared references must also be callable by shared borrow.)
@@ -16371,6 +16433,13 @@ impl Cx<'_> {
                     return Err(self.at(at, format!("mismatched types: expected `{}`, found `{}` (E0308)", self.prog.tn(want), self.prog.tn(out))));
                 }
                 self.prog.match_ty(bret, out, &mut sol);
+            }
+            // Lowering may have resolved a callback body that was still
+            // open when we first looked at the trait object argument.
+            if matches!(pt, Ty::Box(Ty::Dyn(_)) | Ty::Ref(_, Ty::Dyn(_)))
+                && self.prog.has_param(pt) && sol.iter().any(Option::is_none)
+            {
+                self.args_from_fn_objects(&[pt], &[a], &mut sol);
             }
             // クロージャの実際の引数・戻り値の型から境界の型パラメータを解く (`map<U, F: FnOnce(T) -> U>`)
             if let Some((bps, bret)) = &fb {
@@ -16612,7 +16681,7 @@ impl Cx<'_> {
             // impl of the trait gives (dyn_coerced_args), before the later arguments are lowered with them)
             if !self.prog.match_ty(pt, t, &mut sol) && deferred_dyn.last() == Some(&(i + skip))
                 && let (Ty::Ref(_, Ty::Dyn(object)), Ty::Ref(_, x)) | (Ty::Box(Ty::Dyn(object)), Ty::Box(x)) = (self.prog.partial_subst(pt, &sol), t)
-                && !matches!(x, Ty::Dyn(_)) && self.prog.has_param(pt)
+                && self.prog.has_param(pt)
             {
                 self.prog.dyn_coerced_args(object, *x, &mut sol);
             }
@@ -17022,6 +17091,15 @@ impl Cx<'_> {
             // impl decided (dyn_coerced_args, `a(&S(1u8))` with `fn a<T>(x: &dyn Foo<T>)`): coerced here, as the
             // argument was lowered before they were known)
             let (v, t) = match (t, pt) {
+                (Ty::Ref(_, Ty::Dyn(g)), Ty::Ref(_, Ty::Dyn(w))) | (Ty::Box(Ty::Dyn(g)), Ty::Box(Ty::Dyn(w))) if t != pt
+                    && !matches!((t, pt), (Ty::Ref(false, _), Ty::Ref(true, _)))
+                    && sig0.params.get(k).is_some_and(|&g| self.prog.has_param(g)) =>
+                {
+                    match self.dyn_upcast(v, g, w) {
+                        Some(fat) => (fat, pt),
+                        None => (v, t),
+                    }
+                }
                 (Ty::Ref(_, x), Ty::Ref(_, Ty::Dyn(tr))) | (Ty::Box(x), Ty::Box(Ty::Dyn(tr))) if t != pt
                     && !matches!((t, pt), (Ty::Ref(false, _), Ty::Ref(true, _)))
                     && !matches!(x, Ty::Dyn(_)) && !x.is_unsized()
@@ -17085,6 +17163,17 @@ impl Cx<'_> {
         // (a foreign fn that takes or returns a struct by value: the C calling convention)
         if sig.is_extern && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg())) {
             return self.c_call(CCall::Symbol(target), &sig, cv, sret, span).map(|(v, _)| (v, result));
+        }
+        // Preserve item identity for inferred arguments before inlining.
+        // An explicit fn pointer type deliberately coerces the item.
+        if turbofish.is_none() && self.prog.type_name_crate.is_some() && result == Ty::Ref(false, &Ty::Str)
+            && let Some(dst) = sret && let Some(name) = self.reflected_argument(id, args, &sig.params)
+        {
+            let lit = Expr::Lit(format!("{name:?}"), Default::default());
+            if let (Some(ptr), _) = self.expr(&lit, Some(result))? {
+                self.copy(dst, ptr, result);
+                return Ok((Some(dst), result));
+            }
         }
         // (-O: 小さい prelude の関数は呼ばずに本体を展開する)
         if let Some(r) = self.try_inline(target, &sig, &cv)? {

@@ -611,7 +611,7 @@ impl Cx<'_> {
                 let lazy = matches!(self.prog.structs[b as usize].name.as_str(), "LazyLock" | "LazyCell") && self.prog.struct_item.get(b as usize).is_some_and(|&ii| ii >= self.prog.prelude_from);
                 if let Some(target) = self.deref_target(sid).or_else(|| self.deref_target(b))
                     && !user_clone(sid)
-                    && (lazy || self.not_clone(pt, 0))
+                    && (lazy || self.prog.unwind_safe == Some(b) || self.not_clone(pt, 0))
                 {
                     // (a target with no Clone either: the probe goes on through the target's own Deref, `W: Deref<Target
                     // = U>`, `U: Deref<Target = String>`, to the first step that has a clone, `(**w).clone()`; with none,
@@ -1187,7 +1187,7 @@ impl Cx<'_> {
 
     /// Writes the default value of t to dst
     pub(crate) fn default_into(&mut self, dst: Value, t: Ty) -> R<()> {
-        if let Ty::Ref(_, Ty::Slice(element)) = t {
+        if let Ty::Ref(_, Ty::Slice(element)) | Ty::Box(Ty::Slice(element)) = t {
             // An empty slice still has a non-null pointer aligned for its element.
             let (_, align) = self.prog.size_align(**element);
             let data = self.b.ins().iconst(PTR, i64::from(align));
@@ -1385,15 +1385,34 @@ impl Cx<'_> {
     }
 
     fn const_value_in(&mut self, p: &Expr, ci: u32, hint: Option<Ty>) -> R<V> {
+        // An associated constant must have a well-formed owner even when
+        // the constant's type is independent of its type arguments.
+        if self.user_code && let Expr::Path(q, path) = p
+            && (q.is_some() || path.segs.iter().rev().nth(1).is_some_and(|s| !s.args.is_empty()))
+            && let Some(Ty::Struct(sid)) = match q {
+                Some(q) => self.parse_ty(q).ok(),
+                None => self.path_owner_ty(path),
+            }
+            && let Some((_, want, got)) = self.adt_output_mismatch(sid)
+        {
+            return Err(self.at(path.pos, format!("type mismatch resolving associated type: expected `{}`, found `{}` (E0271)", self.prog.tn(want), self.prog.tn(got))));
+        }
         if !self.prog.static_self_consts.is_empty() {
             self.rg_static_self_const(p, ci);
         }
-        if !self.prog.const_regions.is_empty() {
-            self.rg_const_regions(p, ci);
-        }
         let prog = self.prog;
         let c = &prog.consts[ci as usize];
-        let (t, src) = (c.ty, c.expr.clone());
+        let (mut t, src) = (c.ty, c.expr.clone());
+        if matches!(t, Ty::Fn(_)) && prog.has_param(t)
+            && c.name.rsplit_once("::").is_some_and(|(tr, _)| prog.trait_decls.contains(tr))
+        {
+            if let Expr::Path(Some(q), _) = p && !matches!(**q, crate::parse::Ty::Infer) {
+                t = prog.subst(t, &[self.parse_ty(q)?]);
+            } else if let Some(h @ Ty::Fn(_)) = hint {
+                t = h;
+            }
+        }
+        if !prog.const_regions.is_empty() { self.rg_const_regions(p, ci, t); }
         if matches!(t, Ty::Ref(false, Ty::Struct(_)))
             && !has_hole(prog, t) && !prog.has_param(t)
             && !prog.const_generics.contains_key(&ci)
@@ -1457,7 +1476,6 @@ impl Cx<'_> {
             Expr::Path(None, path) => prog.path_self(path, &this.env),
             _ => None,
         };
-        let mut t = t;
         let inst = self.generic_const_inst(p, ci, hint);
         // Different instances of a generic associated constant can refer to each other without forming a cycle.
         thread_local! {

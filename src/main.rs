@@ -167,7 +167,7 @@ fn main() {
     // its errors as `error: file:line:col: message`, the file as the workspace file writes its root. A crate's errors do
     // not stop the check of the crates that use it)
     if mode == "check" && workspace {
-        let crates = zustc::session::read_workspace(&input).unwrap_or_else(|e| die(e));
+        let crates = o.read_workspace(&input).unwrap_or_else(|e| die(e));
         let out_dir = if output.as_os_str().is_empty() { input.parent().map(|d| d.join("target")).unwrap_or("target".into()) } else { output };
         let mut s = Session::new(o);
         let checks = s.check_workspace(&crates, &out_dir, vec![]);
@@ -187,7 +187,7 @@ fn main() {
         std::process::exit(if errors == 0 { 0 } else { 1 });
     }
     if mode == "workspace" {
-        let crates = zustc::session::read_workspace(&input).unwrap_or_else(|e| die(e));
+        let crates = o.read_workspace(&input).unwrap_or_else(|e| die(e));
         let out_dir = if output.as_os_str().is_empty() { input.parent().map(|d| d.join("target")).unwrap_or("target".into()) } else { output };
         // (The cache is out_dir/<name>.cache per crate)
         match Session::new(o).build_workspace(&crates, &out_dir) {

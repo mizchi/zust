@@ -3929,3 +3929,108 @@ macro_rules! forward { ($e:expr) => { $e }; }
         }
     }
 }
+
+#[test]
+fn reexported_extension_traits_reach_impls_for_type_aliases() {
+    let (actual, expected) = zustc_and_rustc(
+        "extension_aliases",
+        &[
+            ("ws.txt", "lib ext ext.rs edition=2021\nbin app app.rs ext edition=2021\n"),
+            ("ext.rs", r#"
+mod inner {
+    type Handle = Box<()>;
+    pub trait Inspect { fn code(&self) -> u8; }
+    impl Inspect for Handle { fn code(&self) -> u8 { 11 } }
+}
+pub use inner::Inspect;
+pub struct Rows<T>(pub Vec<T>);
+impl<T> Rows<T> {
+    pub fn prepare(&mut self) {
+        let _read = self.0.iter();
+        let _write = self.0.iter_mut();
+    }
+}
+"#),
+            ("app.rs", r#"
+use ext::Inspect;
+fn main() {
+    let handle = Box::new(());
+    ext::Rows(vec![1]).prepare();
+    println!("{}", handle.code());
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "11\n");
+}
+
+#[test]
+fn explicit_2015_extern_uses_prior_workspace_library() {
+    use zustc::session::{Options, Session};
+    let dir = std::env::temp_dir().join(format!("zustc_2015_lookup_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("workspace.txt");
+    std::fs::write(&ws, "lib unused unused.rs edition=2015\nlib source source.rs edition=2015\nlib middle middle.rs edition=2015\nbin app app.rs middle edition=2015\n").unwrap();
+    std::fs::write(dir.join("unused.rs"), "pub fn unused() {}").unwrap();
+    std::fs::write(dir.join("source.rs"), r#"
+        pub trait Read<'a, T> { fn read(&'a self) -> T; }
+        pub fn read<'a, T>(v: &'a dyn Read<'a, T>) -> T { v.read() }
+        pub trait Label<'a>: 'a {}
+        impl<'a> dyn Label<'a> { pub fn label(&self) -> usize { 9 } }
+    "#).unwrap();
+    std::fs::write(dir.join("middle.rs"), r#"
+        extern crate source as api;
+        #[cfg(any())] extern crate unused;
+        struct Value;
+        impl<'a> api::Read<'a, usize> for Value { fn read(&self) -> usize { 7 } }
+        impl<'a> api::Label<'a> for Value {}
+        pub fn check() {
+            assert_eq!(api::read(&Value), 7);
+            let v: &dyn api::Label = &Value;
+            assert_eq!(v.label(), 9);
+        }
+    "#).unwrap();
+    std::fs::write(dir.join("app.rs"), "extern crate middle; fn main() { middle::check(); }").unwrap();
+    let opts = Options { no_cache: true, ..Options::default() };
+    let crates = opts.read_workspace(&ws).unwrap();
+    assert_eq!(crates[2].deps, ["source"]);
+    assert_eq!(crates[3].deps, ["middle"]);
+    let target = dir.join("target");
+    Session::new(opts).build_workspace(&crates, &target).unwrap();
+    assert!(Command::new(target.join("app")).status().unwrap().success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn global_allocation_is_independent_of_other_allocator_traits_on_system() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("global_and_system_allocators");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "bin app app.rs edition=2024\n").unwrap();
+    std::fs::write(dir.join("app.rs"), r#"
+use std::alloc::{Allocator, Global, Layout, System};
+use std::ptr::NonNull;
+
+struct LocalError;
+unsafe trait LocalAllocator {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, LocalError>;
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout);
+}
+unsafe impl LocalAllocator for System {
+    fn allocate(&self, _: Layout) -> Result<NonNull<[u8]>, LocalError> { Err(LocalError) }
+    unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) { panic!("wrong allocator") }
+}
+fn main() {
+    let layout = Layout::new::<u64>();
+    let block = Global.allocate(layout).unwrap();
+    unsafe { Global.deallocate(block.cast::<u8>(), layout); }
+}
+"#).unwrap();
+    let crates = zustc::session::read_workspace(&ws).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, no_cache: true, ..Default::default() });
+    let target = dir.join("target");
+    session.build_workspace(&crates, &target).unwrap();
+    let (_, err, code) = run(&target.join("app"), &dir, 0);
+    assert_eq!(code, Some(0), "{err}");
+}

@@ -464,7 +464,7 @@ impl<'p> Solver<'p> {
 
     /// 型変数 v が t の形の中に現れるか (単一化で無限の型を作らないため)。形は共有された部分を持つ (DAG) ので、
     /// 見た型変数に印を付けて 1 度だけ辿る (印は世代の番号で、毎回消さない)
-    fn occurs(&mut self, v: u32, t: u32, _depth: u32) -> bool {
+    pub(crate) fn occurs(&mut self, v: u32, t: u32, _depth: u32) -> bool {
         self.occ_gen = self.occ_gen.wrapping_add(1);
         if self.occ_gen == 0 {
             self.occ_mark.iter_mut().for_each(|m| *m = 0);

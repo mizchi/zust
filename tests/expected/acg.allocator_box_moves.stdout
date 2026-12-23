@@ -1,0 +1,13 @@
+alloc 4
+8
+label 8
+after
+free 4
+pool
+alloc 4
+8
+label 8
+free 4
+pool
+after
+pool
