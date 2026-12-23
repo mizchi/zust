@@ -399,6 +399,8 @@ pub struct Bk {
     /// reference (`m.a` of `m: &MyStruct<'b>` with `a: &'static Int`), by the parameter's local. A closure with no
     /// `move` that uses the parameter only through one holds a copy of the field, not the parameter (bk_capture)
     pub static_fields: Vec<(u32, String)>,
+    /// The inner shared reference of a parameter outlives the callable result.
+    pub inner_outlives: Vec<u32>,
     /// The result is an `impl Trait`: a closure that borrows a local and is returned from a local holding it is
     /// rustc's E0597 at the use in its body (one returned itself, or in a `Box<dyn ..>`, is E0373)
     pub ret_impl: bool,
@@ -6123,6 +6125,11 @@ impl Cx<'_> {
         let move_kw = matches!(c, Expr::Closure(true, ..)) || self.once_env && self.async_move_future == Some(sp);
         // (a parameter the closure uses only through `&'static` fields of what it points to (bk_static_capture): not
         // a source of the closure's value)
+        if let Some(("**", _)) = field && self.bk.inner_outlives.contains(&l) {
+            let proj = vec![ref_deref(matches!(t, Ty::Ref(true, _)))];
+            self.bk_acc_place(BPlace { local: l, proj }, Acc::Read, sp);
+            return false;
+        }
         let had_src = static_rooted && self.bk.frames.last().is_some_and(|f| f.contains(&Src::Local(l)));
         if (by_move || move_kw || consumes_param) && field.map_or(self.bk.locals[l as usize].refs, |(_, ty)| self.bk_ty(ty).1) && !static_rooted {
             self.bk.cap_held.entry(c as *const Expr as usize).or_default().push(l);
@@ -6289,14 +6296,20 @@ impl Cx<'_> {
         if let Some((field, ty)) = field {
             let at = paths.iter().map(|x| x.3).find(|pos| pos.line != 0).unwrap_or(super::SP);
             // (a dotted path, `inner.zone`, is a field of each field before it)
-            let proj = field.split('.').map(|part| Proj::Field(part.to_owned())).collect();
-            paths = vec![(BPlace { local: l, proj }, Some(ty), CapMode::Val, at)];
+            let (proj, mode) = match field {
+                "*" => (vec![Proj::Deref(false)], CapMode::Ref),
+                "**" => (vec![ref_deref(matches!(t, Ty::Ref(true, _))), Proj::Shr], CapMode::Ref),
+                _ => (field.split('.').map(|part| Proj::Field(part.to_owned())).collect(), CapMode::Val),
+            };
+            paths = vec![(BPlace { local: l, proj }, Some(ty), mode, at)];
         } else if (by_move || move_kw) && !self.bk_ty(t).0 && self.needs_drop(t) {
             let used: Vec<&(BPlace, Option<Ty>, CapMode, Sp)> = paths.iter().filter(|x| x.0.local == l).collect();
             let parts = !used.is_empty() && used.iter().all(|x| !x.0.proj.is_empty() && x.0.proj.iter().all(|p| matches!(p, Proj::Field(_))) && x.1.is_some_and(|pt| self.bk_ty(pt).0));
             if parts && self.zeroable(t) {
                 copy_cap = true;
-            } else if !parts {
+            // Preserve a mixed pattern's borrows alongside its moves so
+            // returning the closure still checks the borrowed fields.
+            } else if !parts && (move_kw || !used.iter().any(|x| x.2 == CapMode::Ref && !x.0.proj.is_empty())) {
                 let at = paths.iter().map(|x| x.3).find(|a| a.line != 0).unwrap_or(super::SP);
                 paths = vec![(BPlace { local: l, proj: vec![] }, Some(t), CapMode::Val, at)];
             }
@@ -6486,7 +6499,7 @@ impl Cx<'_> {
                     };
                     self.bk_pat_cap(p, &field(base, name), Some(f.1), sp, &mut sub);
                 }
-                if sd.is_enum && sd.variants.len() > 1 {
+                if sd.is_enum && (sd.variants.len() > 1 || self.prog.non_exhaustive.get(&self.prog.base_of(sid)).is_some_and(|attrs| attrs.contains(&None))) {
                     // (the discriminant is read: the whole place, as strongly as its parts are used)
                     let mode = sub.iter().map(|x| x.2).max().unwrap_or(CapMode::Ref).max(CapMode::Ref);
                     out.push((base.clone(), t, mode, sp));

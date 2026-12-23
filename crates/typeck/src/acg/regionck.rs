@@ -7687,8 +7687,12 @@ impl Cx<'_> {
             let p = Expr::Path(None, crate::parse::Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
             let field = cd.projected_field(args, i);
             // (a dotted path, `inner.zone`: a field of each field before it)
-            let p = field.into_iter().flat_map(|field| field.split('.'))
-                .fold(p, |p, part| Expr::Field(Box::new(p), part.to_owned(), Default::default()));
+            let p = match field {
+                Some("*") => p,
+                Some("**") => Expr::Unary("*".into(), Box::new(p), Default::default()),
+                _ => field.into_iter().flat_map(|field| field.split('.'))
+                    .fold(p, |p, part| Expr::Field(Box::new(p), part.to_owned(), Default::default())),
+            };
             let Some((_, tr, derefs)) = self.rt_place(&p) else { return };
             // (one the instance holds by value where the summary did not say so (typed_capture_move): its type's
             // regions, not a loan of the local)

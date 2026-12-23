@@ -4908,6 +4908,11 @@ impl Cx<'_> {
                 let Some(&local) = self.bk.params.get(j) else { continue };
                 let region = r.and_then(|r| r.slots.get(j)).and_then(|s| s.iter().copied().find(|&c| c != crate::types::R_ELIDED_ADT));
                 if matches!(t, Ty::Ref(..)) && !region.is_some_and(outlives) {
+                    if matches!(t, Ty::Ref(_, Ty::Ref(false, _))) && r.and_then(|r| r.slots.get(j))
+                        .and_then(|codes| codes.get(1)).is_some_and(|&inner| outlives(inner))
+                    {
+                        self.bk.inner_outlives.push(local);
+                    }
                     callable_refs = true;
                 } else {
                     self.bk.static_params.push(local);
@@ -6770,7 +6775,7 @@ impl Cx<'_> {
                     }
                     self.bk.mut_next = pat_mut(pat);
                     let rg_init = if self.rg_on() { self.rt_expr(init) } else { None };
-                    let opaque_once = ty.is_agg() && self.opaque_once_expr(init);
+                    let opaque_once = ty.is_agg() && (self.opaque_once_expr(init) || self.inferred_once_result(init, ty));
                     let coercion = stable_dyn.then(|| self.dyn_coercion_lifetimes(init, ty)).flatten();
                     let ty = coercion.as_ref().map_or(ty, |c| c.ty);
                     let origin = if stable_dyn {

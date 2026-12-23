@@ -6198,6 +6198,26 @@ impl Cx<'_> {
             if field_captures.peek().is_some_and(|(index, _)| *index == i) {
                 let (_, field) = field_captures.next().unwrap();
                 let name = &cd.captures[i];
+                if matches!(field, "*" | "**") {
+                    // Reborrow the original pointee now, before the binding can be reassigned.
+                    let place = match loc {
+                        Loc::Var(v) => Place::Var(v, t),
+                        l => Place::Mem(self.loc_addr(l).unwrap(), 0, t),
+                    };
+                    let (mut value, _) = self.read(place);
+                    if field == "**" { value = self.read(Place::Mem(value.unwrap(), 0, ft)).0; }
+                    self.write(Place::Mem(a, off as i32, ft), value);
+                    continue;
+                }
+                if let Ty::Struct(sid) = t && prog.structs[sid as usize].is_enum {
+                    // A Copy field of the sole variant, selected by pattern_capture.
+                    let index = field.parse::<usize>().unwrap();
+                    let offset = prog.structs[sid as usize].variants[0].fields[index].2;
+                    let addr = self.loc_addr(loc).unwrap();
+                    let (value, _) = self.read(Place::Mem(addr, offset as i32, ft));
+                    self.write(Place::Mem(a, off as i32, ft), value);
+                    continue;
+                }
                 // (a dotted path, `inner.zone` of `self.inner.zone`: each field of the one before it)
                 let mut path = path_expr(name);
                 let mut owner = t;
@@ -8975,8 +8995,34 @@ impl Cx<'_> {
         Some((e, shared))
     }
 
+    /// A closure given directly for F in `fn wrap<F: FnOnce()>(f: F) -> F`
+    /// is inferred with the expected call kind. Calling a non-Copy result
+    /// consumes the binding, even if this monomorphization copies a capture.
+    pub(crate) fn inferred_once_result(&self, init: &Expr, ty: Ty) -> bool {
+        let Ty::Struct(sid) = ty else { return false };
+        let Expr::Call(f, args) = strip_paren(init) else { return false };
+        let Some(cid) = self.prog.closure_of_struct.get(&self.prog.base_of(sid)) else { return false };
+        let Some((_, sig)) = self.callee(f) else { return false };
+        let Ty::Param(index) = sig.ret else { return false };
+        if !args.iter().zip(&sig.params).any(|(arg, &t)| t == sig.ret && matches!(strip_paren(arg), Expr::Closure(..))) {
+            return false;
+        }
+        let Some((_, bounds)) = sig.generics.get(index as usize) else { return false };
+        let mut kinds = bounds.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b).map(|(k, _, _)| k));
+        if kinds.next().as_deref() != Some("FnOnce") || kinds.any(|k| k != "FnOnce") { return false; }
+        if !borrowck::is_copy(self.prog, ty, 0) { return true; }
+        let cd = &self.prog.closures[cid];
+        let parent = &self.prog.sigs[cd.parent as usize];
+        cd.by_move && cd.param_caps.iter().any(|pc| {
+            let Some(Ty::Param(i)) = pc.checked_sub(1).and_then(|p| parent.params.get(p as usize)) else { return false };
+            parent.generics.get(*i as usize).is_some_and(|(_, bounds)| {
+                !bounds.iter().any(|b| self.prog.bound_implies(b, &["Copy"], false, 0))
+            })
+        })
+    }
+
     pub(crate) fn opaque_once_expr(&self, expr: &Expr) -> bool {
-        if self.prog.opaque_binds.is_empty() { return false; }
+        if self.prog.opaque_binds.is_empty() && self.bk.opaque_once.is_empty() { return false; }
         let id = match strip_paren(expr) {
             Expr::Path(None, p) => return !self.bk.opaque_once.is_empty() && ident_of(p).and_then(|n| self.lookup(n)).is_some_and(|(loc, _)| self.bk.opaque_once.contains(&loc)),
             Expr::Call(f, _) => self.callee(f).map(|p| p.0),

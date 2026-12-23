@@ -20167,6 +20167,37 @@ impl Program {
         explicit_move: bool,
         edition: u16,
     ) -> Option<Ty> {
+        if edition >= 2021 && !explicit_move {
+            match (field, owner) {
+                ("*", Ty::Ref(true, inner)) => return Some(Ty::Ref(false, inner)),
+                ("**", Ty::Ref(_, inner @ Ty::Ref(false, _))) => return Some(*inner),
+                _ => {}
+            }
+        }
+        if let Ok(index) = field.parse::<usize>()
+            && let crate::parse::Expr::Closure(_, _, _, body, _) = closure
+            && let Some((path, arity, i)) = crate::ast_closure::pattern_capture(body, name)
+        {
+            let Ty::Struct(sid) = owner else { return None };
+            let base = self.base_of(sid);
+            let sd = &self.structs[sid as usize];
+            let constructor = &path.segs.last()?.name;
+            if i != index || edition < 2021 || self.drop_impls.contains(&base) { return None; }
+            if !sd.is_enum {
+                if sd.fields.len() != arity || self.structs[base as usize].name != *constructor { return None; }
+                return self.owning_capture_field(owner, field, explicit_move);
+            }
+            // Even in its defining crate a non-exhaustive enum captures the discriminant.
+            let [variant] = sd.variants.as_slice() else { return None };
+            if !explicit_move || variant.name != *constructor || variant.fields.len() != arity
+                || self.non_exhaustive.get(&base).is_some_and(|attrs| attrs.contains(&None))
+                || self.variant_by_p(&PPath::of(path), None).is_none_or(|(id, _)| self.base_of(id) != base)
+            {
+                return None;
+            }
+            let ty = variant.fields.get(i)?.1;
+            return (self.implements(ty, "Copy") && !matches!(ty, Ty::Ref(true, _))).then_some(ty);
+        }
         let ty = self.owning_capture_field(owner, field, explicit_move)?;
         // (a use of the field, or of a field within it (`f(s.inner.zone)` of `inner`), moves it where its own type
         // moves by name or the method it is the receiver of takes it by value)

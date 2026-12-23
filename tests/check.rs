@@ -16162,3 +16162,42 @@ fn main() { assert_eq!(read(Some(4u32)), 5); }
     let errors = Session::new(Options::default()).check(source);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn a_closure_inferred_as_fn_once_can_be_reused_only_when_copy() {
+    for (constraint, expected) in [("", true), ("Copy + ", false)] {
+        let source = format!(r#"
+fn wrap<F: FnOnce()>(f: F) -> F {{ f }}
+fn show<T: {constraint}std::fmt::Display>(x: T) {{
+    let call = wrap(move || println!("{{}}", x));
+    call();
+    call();
+}}
+fn main() {{ show(7); }}
+"#);
+        let errors = Session::new(Options::default()).check(&source);
+        if expected {
+            assert!(errors.iter().any(|e| e.line == 6 && e.msg.contains("use of moved value")), "{errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+}
+
+#[test]
+fn returning_a_pattern_capture_requires_the_inner_reference_to_outlive_the_closure() {
+    for (lt, ok) in [("'long", true), ("'short", false)] {
+        let source = format!(r#"
+fn make<'long: 'short, 'short>(x: &'short mut &{lt} [u8]) -> impl Fn() -> bool + 'long {{
+    || match *x {{ &[] => true, _ => false }}
+}}
+fn main() {{}}
+"#);
+        let errors = Session::new(Options { edition: 2021, ..Default::default() }).check(&source);
+        if ok {
+            assert!(errors.is_empty(), "{errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.msg.contains("lifetime")), "{errors:?}");
+        }
+    }
+}
