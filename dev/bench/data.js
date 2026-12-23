@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798023238839,
+  "lastUpdate": 1798023250703,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -361996,6 +361996,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 483.004,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ebae618195b7f576acaeb84c3dad72b3133f31b7",
+          "message": "Survey fixes for combine: long impl heads, stringify! const lens, StrLike impls (#2448)\n\ncombine's `zago check` now finishes. It failed in five places:\n\n- An item macro call (`parse_mode_choice!(Input);`) in an impl whose head\n  is longer than 256 tokens (`tuple_choice_parser!` of 19 or more types,\n  each bound in the where clause) was not read as an impl item, so its\n  `;` stayed behind (\"expected an item (found `;`)\"). item_scope now reads\n  back to the head's start however long it is; the `;` / `{` / `}` before\n  the head still ends the scan.\n- `[stringify!(a), ..].len()` in a const: a literal builtin is a constant\n  element. Inside a generic impl, `[$(stringify!($id)),+].len()` over its\n  type parameters no longer counts as a use of them.\n- `(**self).from_utf8()` in `impl StrLike for Vec<u8>`: a deref to an\n  unsized slice place as the receiver of a trait method for `[T]` is\n  borrowed as the method's self, as `*s` of a String already was.\n- A `&[u8]` receiver takes the `[u8]` impl's `&self` method before the\n  `&[u8]` impl's (rustc's by-value step), and a `&&[u8]` receiver the\n  `&[u8]` impl's: `s.from_utf8()` crashed calling the wrong one.\n- `str::from_utf8(b)` beside the program's `impl StrLike for str` is\n  std's (the module's fn, or the primitive's inherent one), not the\n  trait's method.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T18:28:55+09:00",
+          "tree_id": "55b5f9c9afeacd7eda292d5256164928feba2d66",
+          "url": "https://github.com/mizchi/zust/commit/ebae618195b7f576acaeb84c3dad72b3133f31b7"
+        },
+        "date": 1798023248729,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.341,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.16,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 4.133,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 23.025,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.576,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.52,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.027,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 719.515,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 464.699,
             "unit": "MiB"
           }
         ]
