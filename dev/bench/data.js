@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798053499503,
+  "lastUpdate": 1798053509854,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -364732,6 +364732,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 490.02,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cf1a3afe0e9578b4a6c7be4a2378c93971964a33",
+          "message": "zsc: run .zsc files in Node next to TypeScript, without a build (#2502)\n\n* zustscript: run .zsc files in Node next to TypeScript, without a build\n\n`node --import zustscript/register app.ts`: a resolve and load hook that has\nzsc compile each .zsc file as it is imported, in its own place. TypeScript and\nzustscript files of one directory import each other. `--no-native-exports`\nleaves out what a JavaScript module cannot export, for loaders.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: the hook's TODO line after the content mapper's\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T18:04:45Z",
+          "tree_id": "0bc5ef9f6a5210a2072467d52a51bd2a0c232658",
+          "url": "https://github.com/mizchi/zust/commit/cf1a3afe0e9578b4a6c7be4a2378c93971964a33"
+        },
+        "date": 1798053507944,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.416,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.288,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.611,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 64.726,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.388,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.418,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 3.412,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 643.003,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 466.715,
             "unit": "MiB"
           }
         ]
