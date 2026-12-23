@@ -4501,6 +4501,14 @@ impl Cx<'_> {
             self.rg_repeat_copy(x);
         }
         let t = Ty::Array(intern(elem), n);
+        // A zero-length repeat still consumes the operand once. No element
+        // takes ownership, so its destructor runs before the next expression.
+        // Constants are instantiated per element, hence never for length zero.
+        if n == 0 && !constant && let Some(value) = v && self.needs_drop(elem) {
+            let start = self.temps.len();
+            self.own_temp(value, elem);
+            self.drop_temps(start);
+        }
         // The operand has been evaluated and type checked. A discarded repeat with no drop glue needs no storage.
         if discard && !self.needs_drop(elem) {
             return Ok((None, t));
