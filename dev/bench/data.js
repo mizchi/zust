@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798026844292,
+  "lastUpdate": 1798026855551,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -362452,6 +362452,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 452.41,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8b0a63db643013da96e5ec5fa3f68a2f3bc159bd",
+          "message": "Reuse common group keys and skip unused constructor scans (#2445)\n\nThe lint changes already landed via #2451. This merges the performance follow-up after 19 checks passed.",
+          "timestamp": "2026-12-23T20:18:55+09:00",
+          "tree_id": "1ae5daae61228ededb6798783213f951d48ebff6",
+          "url": "https://github.com/mizchi/zust/commit/8b0a63db643013da96e5ec5fa3f68a2f3bc159bd"
+        },
+        "date": 1798026854077,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 0.859,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.091,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.701,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 54.183,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 4.44,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.012,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 6.04,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 510.53,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 470.34,
             "unit": "MiB"
           }
         ]
