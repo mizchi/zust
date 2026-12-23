@@ -2371,23 +2371,61 @@ impl Cx<'_> {
                 let texts = macro_arg_texts(g);
                 let one = |e: &Expr, t: &str| {
                     let head = format!("[src/main.rs:{sl}:{sc}] {} = ", tokens_text(t));
-                    Expr::Block(
+                    let mut body = Expr::Block(
                         None,
                         false,
                         PBlock {
                             stmts: vec![
-                                let_stmt("__exr_dbg", e.clone()),
                                 Stmt::Expr(Expr::Macro(path_of("eprintln"), format!("(\"{{}}{{:#?}}\", {head:?}, &__exr_dbg)").into(), crate::parse::Span::default()), true),
                                 Stmt::Expr(path_expr("__exr_dbg"), false),
                             ],
                             spos: Default::default(),
                         },
-                    )
+                    );
+                    // A borrowed temporary must live until the surrounding
+                    // statement ends. Match on that borrow. For other values
+                    // keep the let binding, which records moves of places.
+                    if !matches!(strip_paren(e), Expr::Ref(..)) && let Expr::Block(_, _, b) = &mut body {
+                        b.stmts.insert(0, let_stmt("__exr_dbg", e.clone()));
+                        return body;
+                    }
+                    let arm = crate::parse::Arm {
+                        pat: Pat::Ident(false, false, "__exr_dbg".into(), None),
+                        pos: expr_start(e), guard: None, body,
+                    };
+                    Expr::Match(Box::new(e.clone()), vec![arm])
                 };
                 let blocks: Vec<Expr> = args.iter().enumerate().map(|(i, e)| one(e, texts.get(i).map(|s| s.as_str()).unwrap_or(""))).collect();
                 let ex = if blocks.len() == 1 { blocks.into_iter().next().unwrap() } else { Expr::Tuple(blocks) };
                 let ex: &Expr = self.keep_expr(ex);
-                self.expr(ex, expected)
+                // Cloning the operand into the expansion changes its address.
+                // Register temporary borrows on the expanded expressions so
+                // a result stored past this statement still gets E0716.
+                let mark = self.bk.direct.len();
+                let extended = self.bk.extended.len();
+                if self.bk_on() {
+                    let items = match ex { Expr::Tuple(items) => &items[..], _ => std::slice::from_ref(ex) };
+                    for item in items {
+                        if let Expr::Match(operand, _) = item {
+                            let temps = if self.bk.macro_let { &mut self.bk.extended } else { &mut self.bk.direct };
+                            borrowck::direct_ref(self.prog, operand, temps);
+                        }
+                    }
+                }
+                let result = if let Expr::Match(operand, arms) = ex && expected.is_some() {
+                    self.bk_frame();
+                    let place = self.scrut_place(operand, expected, &[&arms[0].pat]);
+                    let sources = self.bk_frame_end_quiet();
+                    place.and_then(|p| match p {
+                        Some(place) => self.match_with_scrutinee(ex, expected, Some((place, sources))),
+                        None => Ok((None, Ty::Never)),
+                    })
+                } else {
+                    self.expr(ex, expected)
+                };
+                self.bk.direct.truncate(mark);
+                self.bk.extended.truncate(extended);
+                result
             }
             "panic" | "unreachable" | "todo" | "unimplemented" => {
                 if self.prog.panic_handler.is_none() {

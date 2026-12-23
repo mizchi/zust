@@ -9558,6 +9558,9 @@ impl Cx<'_> {
             })
         };
         let visible = |id| trait_name(id).is_some_and(|tr| enclosing_trait == Some(tr)
+            // The standard conversion traits are in the prelude even when
+            // their impl for () was declared inside an unrelated function.
+            || (matches!(tr, "AsRef" | "AsMut") && !self.prog.user_traits.contains(tr) && one_impl(tr))
             || caller_dependency.is_some_and(|caller| dependency(id) == Some(caller))
             // A unit impl can come from a module imported at the call site,
             // including a dependency re-exported by an anonymous import.
@@ -9837,7 +9840,11 @@ impl Cx<'_> {
         let tf: Option<&[GArg]> = (!gargs.is_empty()).then_some(&gargs[..]);
         // (接尾辞のない整数リテラル `5.d()` は i32)
         let lit_int = matches!(strip_paren(recv), Expr::Lit(t, _) if matches!(lit::lit(t), Some(Lit::Int(i)) if i.suffix().is_empty()));
-        let Some(mut t) = self.peek(recv).or(lit_int.then_some(Ty::I32)) else {
+        // A unit literal has a known receiver type even when a surrounding
+        // macro did not retain the expression's inference entry.
+        let Some(mut t) = self.peek(recv).or(lit_int.then_some(Ty::I32))
+            .or_else(|| matches!(strip_paren(recv), Expr::Tuple(items) if items.is_empty()).then_some(Ty::Unit))
+        else {
             return Ok(None);
         };
         // (`4.f()` with `impl U for isize`: the literal takes the one integer type that has the method)
@@ -12651,6 +12658,26 @@ impl Cx<'_> {
         }
     }
 
+    #[cold]
+    fn infer_projected_tuple(&self, id: u32, sig: &FnSig, sol: &mut [Option<Ty>]) {
+        let Some(preds) = self.prog.fn_preds.get(&id) else { return };
+        for (subject, _, bounds) in preds {
+            let crate::types::TySyn::Tuple(_) = subject else { continue };
+            let names: Vec<_> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+            let Ok(formal @ Ty::Struct(tuple)) = self.prog.resolve_g(subject, &names) else { continue };
+            let fields: Vec<_> = self.prog.structs[tuple as usize].args.iter().map(|&t| self.prog.partial_subst(t, sol)).collect();
+            for bound in bounds {
+                let Some((tr, args)) = crate::ast_summary::bound_args(bound) else { continue };
+                if args.is_empty() && let Some(actual) = self.prog.tdb.projected_tuple_subject(self.prog, &tr, &fields) {
+                    let mut trial = sol.to_vec();
+                    if self.prog.match_ty_exact(formal, actual, &mut trial) {
+                        sol.copy_from_slice(&trial);
+                    }
+                }
+            }
+        }
+    }
+
     /// An array predicate on the enclosing impl can fix a const
     /// parameter even if no argument mentions it. Only a unique,
     /// fixed-length array impl constrains the length.
@@ -12987,6 +13014,7 @@ impl Cx<'_> {
         // B is the inner closure and U what it returns)
         if sol.contains(&None) && !sig.has_self {
             self.solve_from_fn_bounds(&sig, &mut sol);
+            if sol.contains(&None) { self.infer_projected_tuple(id, &sig, &mut sol); }
         }
         if sol.contains(&None) && sig.generics.iter().any(|(_, bs)| bs.iter().any(|b| b == "__const")) {
             self.infer_array_predicate(id, &sig, &mut sol);
@@ -15566,6 +15594,11 @@ impl Cx<'_> {
                 _ => false,
             };
         for (i, (a, &pt)) in args.iter().zip(&sig0.params[skip..]).enumerate() {
+            if self.user_code && matches!(pt, Ty::Ref(_, Ty::Dyn(_)))
+                && let Some(name) = self.boxed_object_cycle(&sig0, i + skip, a)
+            {
+                return Err(self.at(value_pos(a), format!("`*{name}` does not live long enough: the borrow may be used when `{name}` is dropped (E0597)")));
+            }
             // (a `dyn` type's parameters not known yet: by their names, as written (`Box<dyn Fn(T) -> T>`))
             let given = self.prog.partial_subst(pt, &sol);
             let um = self.prog.dyn_unmarked(given);
@@ -19901,6 +19934,44 @@ impl Cx<'_> {
         Some((self.ufcs_block(q, tr, m, p.pos, first, rest), declaration))
     }
 
+    /// A dyn trait's arguments are invariant. Passing an owned box's
+    /// contents as &'a dyn Trait<'a> keeps the borrow alive as long as the
+    /// object, including when the box runs its destructor. A separate
+    /// object lifetime bound (+ 'a) does not impose this equality.
+    #[cold]
+    fn boxed_object_cycle<'e>(&self, sig: &FnSig, slot: usize, arg: &'e Expr) -> Option<&'e str> {
+        let Ty::Ref(_, Ty::Dyn(object)) = *sig.params.get(slot)? else { return None };
+        let regions = sig.regions.as_deref()?;
+        let outer = *regions.slots.get(slot)?.first()?;
+        let lifetime = regions.lts.get(outer as usize)?;
+        let (principal, args) = dyn_type_arguments(crate::types::dyn_autos(object).0)?;
+        if !args.contains(&lifetime.as_str()) { return None; }
+        let Expr::Ref(_, inner) = strip_paren(arg) else { return None };
+        let Expr::Unary(op, owner, _) = strip_paren(inner) else { return None };
+        if op != "*" { return None; }
+        let Expr::Path(None, path) = strip_paren(owner) else { return None };
+        let name = ident_of(path)?;
+        let (_, Ty::Box(Ty::Dyn(actual))) = self.lookup(name)? else { return None };
+        let (actual, _) = dyn_type_arguments(crate::types::dyn_autos(actual).0)?;
+        (actual == principal).then_some(name)
+    }
+
+    #[cold]
+    fn comparison_rhs(&self, tr: &str, lhs: Ty) -> Option<Ty> {
+        let Ty::Struct(sid) = lhs else { return None };
+        let base = self.prog.base_of(sid);
+        if self.prog.derived.get(&base).is_some_and(|ds| ds.iter().any(|d| d == tr)) { return None; }
+        let method = if tr == "PartialEq" { "eq" } else { "partial_cmp" };
+        let mut candidates = self.prog.impl_fn_targs.keys().filter_map(|&id| {
+            let sig = &self.prog.sigs[id as usize];
+            let [Ty::Ref(false, a), Ty::Ref(false, b)] = sig.params.as_slice() else { return None };
+            (**a == lhs && sig.impl_trait.as_deref()?.split('<').next()?.trim() == tr
+                && self.prog.names[id as usize].rsplit("::").next()? == method).then_some(**b)
+        });
+        let rhs = candidates.next()?;
+        (rhs != lhs && candidates.next().is_none()).then_some(rhs)
+    }
+
     /// `S::clone(&guard)` / `S::eq(&a, &b)` of a trait S derives (no fn of that name, which a derive does not make):
     /// as `<S as Clone>::clone(..)`, the method call on the argument as a `&S`, so a guard or Box derefs to S (#265)
     pub(crate) fn derived_ufcs(&self, func: &Expr, p: &Path, first: &Expr, rest: &[Expr]) -> Option<Expr> {
@@ -19921,7 +19992,20 @@ impl Cx<'_> {
             return None;
         }
         let q = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![ty.clone()], pos: p.pos });
-        let tr = crate::parse::Seg { name: tr.to_string(), args: vec![], fn_args: None, text: tr.to_string() };
+        // Type::eq does not specify a trait argument. A unique heterogeneous
+        // impl supplies Rhs even when the argument itself needs that hint.
+        let mut args = vec![];
+        if matches!(tr, "PartialEq" | "PartialOrd") && rest.len() == 1
+            && let Ok(lhs) = self.parse_ty(&q)
+            && !self.prog.has_param(lhs)
+            && let Some(rhs @ Ty::Struct(id)) = self.comparison_rhs(tr, lhs)
+            && self.prog.structs[id as usize].args.is_empty()
+            && let t = ty_named(&self.prog.structs[id as usize].name)
+            && self.parse_ty(&t).ok() == Some(rhs)
+        {
+            args.push(GArg::Ty(*t));
+        }
+        let tr = crate::parse::Seg { name: tr.to_string(), args, fn_args: None, text: tr.to_string() };
         Some(self.ufcs_block(&q, &tr, m, p.pos, first, rest))
     }
 

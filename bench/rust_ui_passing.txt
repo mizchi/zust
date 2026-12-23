@@ -2737,6 +2737,7 @@ compile-fail	consts/const-unsized.rs
 run-pass	consts/const-vec-of-fns.rs
 run-pass	consts/const-vec-syntax.rs
 run-pass	consts/const-vecs-and-slices.rs
+run-pass	consts/const_constructor/const-construct-call.rs
 run-pass	consts/const_constructor/const_constructor_qpath.rs
 run-pass	consts/const_discriminant.rs
 run-pass	consts/const_fn_unsize.rs
@@ -6080,6 +6081,7 @@ check-pass	lint/non-local-defs/convoluted-locals-132427.rs
 check-pass	lint/non-local-defs/exhaustive-trait.rs
 check-pass	lint/non-local-defs/exhaustive.rs
 check-pass	lint/non-local-defs/from-local-for-global.rs
+check-pass	lint/non-local-defs/generics.rs
 check-pass	lint/non-local-defs/inside-macro_rules.rs
 check-pass	lint/non-local-defs/local.rs
 check-pass	lint/non-local-defs/module_as_local.rs
@@ -7298,6 +7300,7 @@ check-pass	nll/issue-61320-normalize.rs
 compile-fail	nll/issue-61424.rs
 compile-fail	nll/issue-62007-assign-const-index.rs
 compile-fail	nll/issue-62007-assign-differing-fields.rs
+check-pass	nll/issue-63154-normalize.rs
 compile-fail	nll/issue-67007-escaping-data.rs
 compile-fail	nll/issue-68550.rs
 compile-fail	nll/issue-69114-static-mut-ty.rs
@@ -9901,6 +9904,7 @@ compile-fail	span/borrowck-ref-into-rvalue.rs
 compile-fail	span/coerce-suggestions.rs
 compile-fail	span/destructor-restrictions.rs
 compile-fail	span/drop-location-span-error-rust-2021-incompatible-closure-captures-96258.rs
+compile-fail	span/dropck-object-cycle.rs
 compile-fail	span/dropck_arr_cycle_checked.rs
 compile-fail	span/dropck_direct_cycle_with_drop.rs
 compile-fail	span/dropck_misc_variants.rs
@@ -9976,6 +9980,7 @@ compile-fail	span/visibility-ty-params.rs
 compile-fail	span/wf-method-late-bound-regions.rs
 check-pass	specialization/anyid-repro-125197.rs
 compile-fail	specialization/feature-gate-specialization.rs
+run-pass	specialization/soundness/partial_eq_range_inclusive.rs
 run-pass	specialization/soundness/partial_ord_slice.rs
 compile-fail	specialization/specialization-feature-gate-overlap.rs
 compile-fail	stability-attribute/accidental-stable-in-unstable.rs
@@ -11112,6 +11117,7 @@ compile-fail	traits/nested-mod-trait-method-lookup-leak-10465.rs
 compile-fail	traits/next-solver/coherence/issue-102048.rs
 compile-fail	traits/next-solver/cycles/unproductive-in-coherence.rs
 compile-fail	traits/next-solver/diagnostics/where-clause-doesnt-apply.rs
+check-pass	traits/next-solver/generalize/constrain-inference-during-normalize.rs
 check-pass	traits/next-solver/normalize/normalize-type-outlives.rs
 check-pass	traits/next-solver/opaques/revealing-use-in-nested-body.rs
 compile-fail	traits/next-solver/well-formed-in-relate.rs

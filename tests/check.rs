@@ -15740,6 +15740,52 @@ fn scoped_local_lints_follow_the_binding_and_its_reads() {
 }
 
 #[test]
+fn immediate_call_constrains_opaque_fn_supertrait_input() {
+    let base = r#"
+        trait Source { type Item; }
+        impl Source for () { type Item = u8; }
+        trait Map<I, O>: Fn(I) -> Option<O> {}
+        impl<I, O, F: Fn(I) -> Option<O>> Map<I, O> for F {}
+        fn make<T: Source>() -> impl Map<T, T::Item> { |_| None }
+        fn relay<I, O>(f: impl Map<I, O>) -> impl Map<I, O> { f }
+    "#;
+    for (call, ok) in [("relay(make())(())", true), ("relay(make::<()>())(false)", false)] {
+        let src = format!("{base} fn main() {{ let _ = {call}; }}");
+        let ds = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&src);
+        assert_eq!(ds.is_empty(), ok, "{call} {ds:?}");
+    }
+}
+
+#[test]
+fn dbg_borrows_a_temporary_for_the_comparison_statement() {
+    let src = r#"
+        struct A;
+        #[derive(Debug, Default)]
+        struct B;
+        impl PartialEq<B> for A {
+            fn eq(&self, _: &B) -> bool { true }
+        }
+        fn local() { impl AsRef<B> for () { fn as_ref(&self) -> &B { &B } } }
+        fn main() {
+            dbg!(().as_ref());
+            let _ = A::eq(&A, dbg!(&<_>::default()));
+        }
+    "#;
+    let check = |s: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(s);
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    assert!(!check(&src.replace("<_>::default()", "A")).is_empty());
+    for binding in ["s", "__exr_s", "__ufcs_o0"] {
+        let escaped = check(&format!("fn main() {{ let {binding} = dbg!(&String::new()); drop({binding}); }}"));
+        assert!(escaped.iter().any(|d| d.msg.contains("E0716")), "{binding} {escaped:?}");
+    }
+    let named = check("fn main() { let a = String::new(); let r = dbg!(&a); drop(r); }");
+    assert!(named.is_empty(), "{named:?}");
+    let moved = check("fn main() { let val = String::new(); dbg!(val); drop(val); }");
+    assert!(moved.iter().any(|d| d.msg.contains("moved")), "{moved:?}");
+}
+
+#[test]
 fn unit_receiver_traits_respect_lexical_imports_and_shadowing() {
     let check = |body: &str| {
         let src = format!("mod a {{ pub trait Ping {{ fn ping(self); }} impl Ping for () {{ fn ping(self) {{}} }} }}\nfn main() {{ {body} }}");
@@ -17716,4 +17762,24 @@ fn main() {}"#;
     assert!(diagnostics.iter().any(|d| d.line == 5 && d.msg.contains("E0308")), "{diagnostics:?}");
     let diagnostics = check(&source.replace("dyn Marker<T>", "(T, ())"));
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn tuple_projection_inference_requires_one_consistent_solution() {
+    let source = r#"trait Project<T> { type Out; }
+impl Project<u32> for () { type Out = u32; }
+trait Check {}
+impl<C: Project<T>, T> Check for (C, T, <C as Project<T>>::Out) {}
+fn require<A>() where ((), A, A): Check {}
+fn main() { require::<_>(); }"#;
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        source.replace("Out = u32", "Out = u8"),
+        format!("{source}\nimpl Project<u8> for () {{ type Out = u8; }}"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(!diagnostics.is_empty(), "{invalid}");
+    }
 }

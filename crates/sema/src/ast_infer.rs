@@ -6846,7 +6846,45 @@ impl Inf<'_> {
         selected
     }
 
+    /// In `factory(x)(y)`, y constrains the input of the returned Fn.
+    /// Use only the public bound (including Fn supertraits), never the
+    /// concrete closure hidden by the opaque return.
+    #[cold]
+    fn invoked_factory(&mut self, func: &Expr, args: &[Expr]) -> Option<OpaqueCallTypes> {
+        let Expr::Call(head, _) = crate::program::strip_parens(func) else { return None };
+        let Expr::Path(None, path) = head.as_ref() else { return None };
+        if !path.segs.last()?.args.is_empty() { return None; }
+        let callee = self.fn_by(path)?;
+        let sig = &self.prog.sigs[callee as usize];
+        let site = head.as_ref() as *const Expr as usize;
+        if sig.generics.is_empty() || self.opaque_call_types.as_deref().is_some_and(|cs| cs.iter().any(|c| c.site == site)) {
+            return None;
+        }
+        let mut bounds = self.prog.opaque_return_bounds.get(&callee)?.iter().filter_map(|b| {
+            crate::ast_summary::parse_fn_bound(b)
+                .or_else(|| self.prog.callable_super_text(b).and_then(|s| crate::ast_summary::parse_fn_bound(&s)))
+        });
+        let (_, params, _) = bounds.next()?;
+        if params.len() != args.len() || bounds.next().is_some() { return None; }
+        let names = sig.generics.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>();
+        let mut arguments = vec![None; names.len()];
+        for (param, arg) in params.iter().zip(args) {
+            let formal = self.prog.resolve_bound_g(param, &names, sig.self_ty).ok()?;
+            let actual = match arg {
+                Expr::Tuple(items) if items.is_empty() => Ty::Unit,
+                _ => self.opaque_method_argument(arg, 0)?,
+            };
+            if self.prog.has_param(actual) || actual == Ty::Never || !self.prog.match_ty_exact(formal, actual, &mut arguments) {
+                return None;
+            }
+        }
+        arguments.iter().any(Option::is_some).then_some(OpaqueCallTypes { site, callee, arguments })
+    }
+
     fn call(&mut self, f: &Expr, args: &[Expr], expected: Option<u32>) -> u32 {
+        if matches!(f, Expr::Call(..)) && let Some(hint) = self.invoked_factory(f, args) {
+            self.record_opaque_call_types(hint);
+        }
         // A length annotation can select the unique element type of
         // a trait method's array receiver, even after the method call.
         if !self.prog.slice_impls.is_empty() && let Expr::Path(None, path) = f
@@ -7864,6 +7902,12 @@ impl Inf<'_> {
         }
         if let Some(pre) = callee.and_then(|id| self.written_call_args(id, generics, false)) {
             self.pre_pv = pre;
+        } else if let Some(id) = callee
+            && let Some(hint) = self.opaque_call_types.as_deref().and_then(|cs| cs.iter().rev().find(|c|
+                c.callee == id && c.site == f as *const Expr as usize))
+        {
+            let types = hint.arguments.clone();
+            self.pre_pv = types.into_iter().enumerate().filter_map(|(i, t)| Some((i, self.known(t?)))).collect();
         }
         // (a parameter that is a fn pointer over the callee's type parameters, `f: fn(T) -> T`, and an argument that
         // is a fn item that is not generic: its signature gives them, `spawn(1 + 40, double)` with `fn double(isize)`)

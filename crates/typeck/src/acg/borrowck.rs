@@ -7732,15 +7732,26 @@ impl Cx<'_> {
                 if !direct.is_empty() {
                     self.bk_ev(Ev::Keep(l, direct));
                 }
-                self.bk_lit_shadows(l, init);
+                self.bk_lit_shadows(l, init, false);
             }
+        }
+    }
+
+    /// A delayed initializer can be in a narrower scope than its binding.
+    /// Only track groups with no loans, so exiting that scope cannot lose
+    /// a field's sources. A later write still invalidates the projection.
+    pub(crate) fn bk_delayed_lit(&mut self, left: &Expr, init: &Expr) {
+        let Expr::Path(None, p) = strip_paren(left) else { return };
+        let Some(l) = ident_of(p).and_then(|n| self.bk_local_of(n)) else { return };
+        if self.bk.locals[l as usize].mutable == Some(false) {
+            self.bk_lit_shadows(l, init, true);
         }
     }
 
     /// A local bound from a struct literal of a struct whose fields each name at most one of its lifetimes (and no
     /// type parameter, no outlives bound relates them): a hidden local per lifetime holds what the fields of that
     /// lifetime hold, and a copy read out of one (`p.inp`) holds that, not what the other fields borrow (Bk::shadows)
-    fn bk_lit_shadows(&mut self, l: u32, init: &Expr) {
+    fn bk_lit_shadows(&mut self, l: u32, init: &Expr, delayed: bool) {
         let lit = strip_paren(init) as *const Expr as usize;
         let Some((addr, order, sources)) = self.bk.lit_fields.take() else { return };
         let local = &self.bk.locals[l as usize];
@@ -7794,8 +7805,10 @@ impl Cx<'_> {
         let mut made: Vec<(u8, u32)> = vec![];
         for (i, &(_, ty, _)) in def.fields.iter().enumerate() {
             let Some(Some(code)) = lts[i] else { continue };
-            if !super::borrowck::is_copy(self.prog, ty, 0) {
-                continue;
+            if delayed || !super::borrowck::is_copy(self.prog, ty, 0) {
+                if !wild.is_empty() || !groups.iter().any(|(c, srcs)| *c == code && srcs.is_empty()) {
+                    continue;
+                }
             }
             let hidden = match made.iter().find(|m| m.0 == code) {
                 Some(m) => m.1,
