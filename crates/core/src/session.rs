@@ -23502,7 +23502,7 @@ impl Session {
             let names_word = |item: usize, word: &str| a.src.get(a.items[item].start..a.items[item].end).is_none_or(|t| t.contains(word));
             let item_names = |word: &str| names_word(ii, word);
             // (a constant's initializer is compiled into the fn that uses it, and those it names in turn)
-            let consts_transmute = || {
+            let consts_name = |word: &str| {
                 let mut pending = a.crefs[id].clone();
                 let mut seen = FxSet::default();
                 while let Some(c) = pending.pop() {
@@ -23510,7 +23510,7 @@ impl Session {
                     if !seen.insert(c) {
                         continue;
                     }
-                    if names_word(item, "transmute") {
+                    if names_word(item, word) {
                         return true;
                     }
                     for &(start, end) in &a.items[item].idents {
@@ -23542,10 +23542,10 @@ impl Session {
             if ii < pf && !a.prog.unsafe_op_lints.is_empty() {
                 h.add(&a.prog.unsafe_op_lints);
             }
-            if ii < pf && !a.prog.unnecessary_transmute_lints.is_empty() && (inlines || item_names("transmute") || consts_transmute()) {
+            if ii < pf && !a.prog.unnecessary_transmute_lints.is_empty() && (inlines || item_names("transmute") || consts_name("transmute")) {
                 h.add(&a.prog.unnecessary_transmute_lints);
             }
-            if ii < pf && !a.prog.const_transmute_lints.is_empty() && (inlines || item_names("transmute") || consts_transmute()) {
+            if ii < pf && !a.prog.const_transmute_lints.is_empty() && (inlines || item_names("transmute") || consts_name("transmute")) {
                 h.add(&a.prog.const_transmute_lints);
             }
             if ii < pf && let Some(key) = a.must_use_key {
@@ -23557,7 +23557,9 @@ impl Session {
                 // build can change even after a one-line edit. Only a
                 // reflection intrinsic or wrapper observes lexical owners.
                 // Also cover calls brought in by inlining and constants.
-                if inlines || !a.crefs[id].is_empty() || !a.prog.type_name_wrappers.is_empty() || item_names("type_name") {
+                if inlines || !a.prog.type_name_wrappers.is_empty() || item_names("type_name")
+                    || !a.crefs[id].is_empty() && consts_name("type_name")
+                {
                     h.add(a.reflection_key.get_or_init(|| {
                         let mut key = KeyHasher::new();
                         key.add(&a.prog.type_name_owners);
@@ -41546,7 +41548,13 @@ impl CrateCtx {
 /// Recover lexical parents of local items hoisted by prep. Reflection
 /// uses the enclosing definition even when lookup uses the hoisted name.
 fn reflection_paths(prog: &mut Program, src: &str, items: &[SrcItem], sums: &[Summary], marks: &[(usize, usize)]) {
-    let mut scopes = vec![];
+    // A hoisted local belongs to the narrowest function spanning its
+    // original line. Index just those lines, so a dependency with many
+    // local types never scans all its functions for each one.
+    let mut lines: Vec<_> = items.iter().filter_map(|item| crate::prep::hoisted_at(marks, item.line)).collect();
+    lines.sort_unstable();
+    lines.dedup();
+    let mut owners = vec![None::<(usize, u32)>; lines.len()];
     for (id, &item) in prog.item_of.iter().enumerate() {
         let Some(item) = item.and_then(|i| items.get(i as usize)) else { continue };
         if prog.closures.contains_key(&(id as u32)) { continue; }
@@ -41554,9 +41562,19 @@ fn reflection_paths(prog: &mut Program, src: &str, items: &[SrcItem], sums: &[Su
         if !marks.is_empty() {
             let start = crate::prep::hoisted_at(marks, item.line).unwrap_or(item.line);
             let end = start + memchr::memchr_iter(b'\n', text.as_bytes()).count();
-            scopes.push((start, end, id as u32));
+            if end > start {
+                let first = lines.partition_point(|&line| line <= start);
+                for (i, &line) in lines.iter().enumerate().skip(first) {
+                    if line > end { break; }
+                    if owners[i].is_none_or(|(width, _)| width > end - start) {
+                        owners[i] = Some((end - start, id as u32));
+                    }
+                }
+            }
         }
-        if memchr::memmem::find(text.as_bytes(), b"async").is_some() && let Ok(Some(f)) = parse_fn(src, item) {
+        if prog.closure_by.contains_key(&(id as u32, 0))
+            && memchr::memmem::find(text.as_bytes(), b"async").is_some() && let Ok(Some(f)) = parse_fn(src, item)
+        {
             for (index, closure) in crate::ast_closure::closures_of(&f.block).iter().enumerate() {
                 if crate::ast_closure::async_closure_inner(closure).is_some()
                     && let Some(&fid) = prog.closure_by.get(&(id as u32, index as u32))
@@ -41583,8 +41601,7 @@ fn reflection_paths(prog: &mut Program, src: &str, items: &[SrcItem], sums: &[Su
     for (item, sm) in items.iter().zip(sums) {
         if sm.structs.is_empty() && sm.enums.is_empty() && sm.fns.is_empty() { continue; }
         let Some(line) = crate::prep::hoisted_at(marks, item.line) else { continue };
-        let Some(&(_, _, owner)) = scopes.iter().filter(|&&(lo, hi, _)| lo < line && line <= hi)
-            .min_by_key(|&&(lo, hi, _)| hi - lo) else { continue };
+        let Some((_, owner)) = lines.binary_search(&line).ok().and_then(|i| owners[i]) else { continue };
         for name in sm.structs.iter().map(|s| &s.0).chain(sm.enums.iter().map(|s| &s.0)).chain(sm.fns.iter().map(|s| &s.0)) {
             prog.type_name_owners.push((name.clone(), owner));
         }
