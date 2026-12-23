@@ -750,6 +750,12 @@ impl Cx<'_> {
             }
             _ => return Ok(None),
         };
+        // Auto-borrow of an array or slice element is still a borrow of its static.
+        if self.prog.any_immutable_static && self.takes_mut_self(rt, &name)
+            && let Some((n, _)) = self.immutable_static_place(mc_recv)
+        {
+            return err(expr_start(mc_recv), format!("cannot borrow as mutable, as `{n}` is an immutable static item (E0596)"));
+        }
         let args: Vec<&Expr> = mc_args.iter().collect();
         let opt = |this: &Self, t: Ty| -> R<Ty> {
             let ob = *this

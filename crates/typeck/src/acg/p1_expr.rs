@@ -9772,6 +9772,11 @@ impl Cx<'_> {
 
     /// An assignment to (a field or element of) a static not declared `mut` (E0594)
     pub(crate) fn immutable_static(&self, left: &Expr) -> Option<String> {
+        let (n, whole) = self.immutable_static_place(left)?;
+        Some(if whole { format!("cannot assign to immutable static item `{n}` (E0594)") } else { format!("cannot assign to a part of `{n}`, as `{n}` is an immutable static item (E0594)") })
+    }
+
+    pub(crate) fn immutable_static_place(&self, left: &Expr) -> Option<(String, bool)> {
         if !self.prog.any_immutable_static {
             return None;
         }
@@ -9801,8 +9806,8 @@ impl Cx<'_> {
         if c.stat != Some(false) || crate::parse::extern_static(&c.expr).is_some() {
             return None;
         }
-        let n = &p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
-        Some(if whole { format!("cannot assign to immutable static item `{n}` (E0594)") } else { format!("cannot assign to a part of `{n}`, as `{n}` is an immutable static item (E0594)") })
+        let name = p.segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
+        Some((name, whole))
     }
 
     /// Why reading static ci needs `unsafe` (E0133): a `static mut`, or an extern block's static (foreign memory)

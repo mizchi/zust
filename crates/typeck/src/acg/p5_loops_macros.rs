@@ -1262,7 +1262,13 @@ impl Cx<'_> {
             self.bind("__exr_it".into(), t, v);
             self.bk_def_named("__exr_it", &srcs, src_e);
             self.bk_iter_items("__exr_it", &srcs);
-            let call: &Expr = self.keep_expr(mcall(path_expr("__exr_it"), "next", vec![]));
+            // Give diagnostics on the synthesized next call the loop
+            // pattern's position, with the iterable as a fallback.
+            let mut iter = path_expr("__exr_it");
+            if let Expr::Path(_, p) = &mut iter {
+                p.pos = fbody.spos.for_header().map_or_else(|| expr_start(fexpr), |(pattern, _)| pattern);
+            }
+            let call: &Expr = self.keep_expr(mcall(iter, "next", vec![]));
             // (the loop takes Iterator's `next`, not an inherent one of the iterator's type beside it: object's
             // `for node in &mut self.node_iter` with `NodeIterator::next(&mut self) -> Result<Option<..>>`)
             if let Ty::Struct(s) | Ty::Ref(true, &Ty::Struct(s)) = t

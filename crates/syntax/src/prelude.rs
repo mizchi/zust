@@ -5573,6 +5573,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     let into_iter_bound = need.contains("into_iter") && sc.has("IntoIterator");
     let iter_lib = need.contains("Iterator")
+        // Even unused iterators need the constructor, and for loops need next.
+        || need.contains("iter") || need.contains("iter_mut")
         || need.contains("HashMap")
         || need.contains("BTreeMap")
         || need.contains("BTreeSet")
@@ -5588,10 +5590,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             && ITER_NAMES.iter().any(|n| *n != "Iterator" && need.contains(n))
         // (and that one, whose `iter.into_iter()` of a `&[T]` is the slice's Iter; or `I::IntoIter: ExactSizeIterator`)
         || into_iter_bound
-        || need.contains("ExactSizeIterator")
-        // (a type of the program's that derefs to a slice, `impl Deref for BigDigits { type Target = [u64]; .. }`
-        // (num-bigint): its `x.iter_mut()` is the slice's, through deref_mut)
-        || (need.contains("iter") || need.contains("iter_mut")) && sc.has_text("Target = [");
+        || need.contains("ExactSizeIterator");
     // Ordering: `<` is no identifier, so names that suggest comparison (Ord / sort / cmp and so on) add the glue
     // (an iterator's max / min use `>=` inside too)
     const ORD_NAMES: &[&str] = &[
@@ -5883,17 +5882,15 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if into_iter_bound {
             need.insert("iter_mut");
         }
+        if need.contains("iter") || need.contains("into_iter") {
+            need.insert("__exr_slice_iter");
+        }
+        if need.contains("iter_mut") {
+            need.insert("__exr_slice_iter_mut");
+        }
         if need.contains("chars") {
             need.insert("__exr_str_chars");
         }
-    }
-    // Creating a slice iterator requires its constructor even when
-    // nothing calls next or any other Iterator method on the result.
-    if need.contains("iter") || iter_lib && need.contains("into_iter") {
-        need.insert("__exr_slice_iter");
-    }
-    if need.contains("iter_mut") {
-        need.insert("__exr_slice_iter_mut");
     }
     let mut chosen = vec![false; all.len()];
     // (cross-type comparisons of arrays / slices and Vec: `v == [1, 2]`; in a no_std crate too where it uses std
@@ -6438,7 +6435,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             if let ItemKind::ImplMember(h) = it.kind {
                 if !iter_lib
                     && (is_iterator_trait(h as usize)
-                        || matches!(name.as_deref(), Some("into_iter" | "chars" | "bytes")))
+                        || matches!(name.as_deref(), Some("iter" | "iter_mut" | "into_iter" | "chars" | "bytes")))
                 {
                     continue;
                 }

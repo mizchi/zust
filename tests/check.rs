@@ -16822,3 +16822,15 @@ fn standalone_iterator_construction_does_not_require_a_consumer() {
         }
     }
 }
+
+#[test]
+fn slice_method_auto_borrow_checks_static_place() {
+    let src = "static TABLE: [&mut [u8]; 0] = []; fn main() { TABLE[0].iter_mut(); }";
+    let check = |src: &str| Session::new(Options::default()).check(src);
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.msg.contains("immutable static item") && d.msg.contains("E0596")), "{ds:?}");
+    for ok in [src.replace("iter_mut", "iter"), src.replace("TABLE[0].iter", "let mut table = [[0]]; table[0].iter")] {
+        let ds = check(&ok);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
