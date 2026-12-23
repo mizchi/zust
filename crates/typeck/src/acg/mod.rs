@@ -8458,6 +8458,9 @@ fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
         (Ty::Param(crate::program::HOLE), t) => t,
         (Ty::Ref(m, w), Ty::Ref(_, i)) => Ty::Ref(m, inner(w, i)),
         (Ty::Ptr(m, w), Ty::Ptr(_, i)) => Ty::Ptr(m, inner(w, i)),
+        // A raw pointer annotation requests a coercion of the reference
+        // initializer even when its pointee type was left for inference.
+        (Ty::Ptr(m, Ty::Param(crate::program::HOLE)), Ty::Ref(r, i)) if !m || r => Ty::Ptr(m, i),
         (Ty::Box(w), Ty::Box(i)) => Ty::Box(inner(w, i)),
         (Ty::Array(w, n), Ty::Array(i, _)) => Ty::Array(inner(w, i), n),
         (Ty::Slice(w), Ty::Slice(i) | Ty::Array(i, _)) => Ty::Slice(inner(w, i)),

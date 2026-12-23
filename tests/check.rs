@@ -15481,3 +15481,20 @@ fn coherence_checks_substitutions_and_reports_unresolved_pointees() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn const_byte_writes_are_checked_when_the_pointer_is_read() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let setup = "const C: () = unsafe { let mut r = &42; let p: *mut _ = &mut r;\n*(p as *mut u8) = 0;\n";
+    let ds = check(&format!("{setup}let x = *r; }}; fn main() {{}}"));
+    assert_eq!(ds.len(), 1, "{ds:?}");
+    assert!(ds[0].line == 3 && ds[0].msg.contains("parts of a pointer"), "{ds:?}");
+    for src in [
+        format!("{setup}}}; fn main() {{}}"),
+        "fn f() -> impl Copy { const _: () = (); 0u8 } fn main() {}".into(),
+        "const C: () = unsafe { let r = &42; let p = &r as *const _ as *const &i32; let x = p.read(); }; fn main() {}".into(),
+    ] {
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

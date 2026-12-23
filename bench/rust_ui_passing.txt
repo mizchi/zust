@@ -2530,7 +2530,10 @@ compile-fail	consts/const-eval/promoted_const_fn_fail_deny_const_err.rs
 compile-fail	consts/const-eval/promoted_raw_ptr_ops.rs
 compile-fail	consts/const-eval/ptr-to-int-transmute-in-consts-issue-87525.rs
 run-pass	consts/const-eval/ptr_fragments.rs
+compile-fail	consts/const-eval/ptr_fragments_in_final.rs
+compile-fail	consts/const-eval/ptr_fragments_mixed.rs
 compile-fail	consts/const-eval/raw-pointer-ub.rs
+compile-fail	consts/const-eval/read_partial_ptr.rs
 compile-fail	consts/const-eval/ref_to_int_match.rs
 compile-fail	consts/const-eval/shift_overflow.rs
 check-pass	consts/const-eval/simple_with_undef.rs
@@ -2540,6 +2543,7 @@ check-pass	consts/const-eval/static-promotion-issue-101363.rs
 run-pass	consts/const-eval/strlen.rs
 compile-fail	consts/const-eval/transmute-const-promotion.rs
 compile-fail	consts/const-eval/transmute-const.rs
+compile-fail	consts/const-eval/ub-enum-overwrite.rs
 compile-fail	consts/const-eval/ub-enum.rs
 compile-fail	consts/const-eval/ub-incorrect-vtable.rs
 compile-fail	consts/const-eval/ub-int-array.rs
@@ -2803,6 +2807,7 @@ compile-fail	consts/issue-91434.rs
 compile-fail	consts/issue-91560.rs
 check-pass	consts/issue-94371.rs
 run-pass	consts/issue-broken-mir.rs
+compile-fail	consts/issue-miri-1910.rs
 build-pass	consts/large-zst-array-77062.rs
 compile-fail	consts/large_const_alloc.rs
 check-pass	consts/let-irrefutable-pattern-ice-120337.rs
