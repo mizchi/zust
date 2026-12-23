@@ -14,11 +14,11 @@ use crate::symbols;
 use crate::link::{self, Linked};
 use crate::tsimport::TsError;
 use crate::zscimport::Module;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The stack the front end and the emitters need for the deepest source the parser accepts: run them in a thread
 /// of this size (the memory is only reserved)
@@ -33,6 +33,8 @@ pub struct Sources {
     given: Vec<(PathBuf, Arc<str>)>,
     /// `given` by [`Sources::key`]: made when first read, as the disk it asks may be slow
     open: OnceLock<HashMap<PathBuf, (PathBuf, Arc<str>)>>,
+    /// the files read from the disk (`--deps`), those of its clones too
+    pub seen: Arc<Mutex<BTreeSet<PathBuf>>>,
 }
 
 impl Sources {
@@ -76,6 +78,7 @@ impl Sources {
         regular(std::fs::metadata(path)?)?;
         let f = std::fs::File::open(path)?;
         regular(f.metadata()?)?;
+        self.seen.lock().unwrap().insert(self.key(path));
         let mut b = vec![];
         f.take(MAX_FILE + 1).read_to_end(&mut b)?;
         if b.len() as u64 > MAX_FILE {
