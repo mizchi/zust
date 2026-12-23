@@ -1627,6 +1627,12 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 put_int(v, off + word, word, len as i128);
                 return Ok(());
             }
+            if !mutable && matches!(inner, Ty::Dyn(_))
+                && let Expr::Cast(source, written) = e
+                && crate::ast_types::tysyn(written, None).and_then(|t| prog.resolve(&t)) == Ok(ty)
+            {
+                return write(prog, source, ty, v, off, depth + 1);
+            }
             // A borrow of a named reference can coerce back to that reference.
             if !mutable && let Expr::Ref(false, value) = e
                 && let Expr::Path(None, path) = strip_parens(value)
@@ -1675,6 +1681,12 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     if let Ty::Dyn(tr) = t {
                         let concrete = match named {
                             Some((_, ty, _)) => ty,
+                            None if matches!(x, Expr::Macro(path, _, _) if ident(path) == Some(crate::ast_summary::STATIC_CALLBACK_MACRO))
+                                && let Some((_, inputs, result)) = crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(tr).0) => {
+                                let params = inputs.iter().map(|t| prog.resolve(t)).collect::<Result<Vec<_>, _>>()?;
+                                let ret = prog.resolve(&result)?;
+                                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params, ret, foreign_abi: false, is_unsafe: false }))
+                            }
                             None => crate::ast_infer::const_pointee(prog, x).ok_or_else(|| format!("cannot infer the concrete type for `dyn {tr}`"))?,
                         };
                         let data = match named {

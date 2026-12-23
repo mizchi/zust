@@ -265,6 +265,14 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         }
         // Before: `(` / `,` / `=` (not `==` etc.)
         let p = k - 1;
+        // A borrowed constructor can be the initializer or a call argument.
+        // Keep the reference outside the closure and leave field types alone.
+        let borrowed = p >= 2 && is_sym(p, b'&') && first_of("", &String::from_utf8_lossy(tok(k))).is_some()
+            && (is_sym(p - 1, b'=') && !alias_value(p - 1)
+                || is_sym(p - 1, b'(') && toks[p - 2].0 == 0
+                    && !matches!(tok(p - 2), b"fn" | b"Fn" | b"FnMut" | b"FnOnce" | b"for")
+                    && !(p >= 3 && matches!(tok(p - 3), b"struct" | b"fn" | b"type" | b"trait")));
+        let p = if borrowed { p - 1 } else { p };
         // (none of the symbols the forms below follow, `(` `,` `=` `:` `>`: nothing to look at, the common case)
         if !(toks[p].0 == 1 && toks[p].2 == toks[p].1 + 1 && matches!(s[toks[p].1], b'(' | b',' | b'=' | b':' | b'>' | b'[' | b'{')) {
             k += 1;
@@ -570,7 +578,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 // (or the value of a `let` / `const` / assignment: `let f: fn(isize) -> Foo = Foo;`, not `type A = Foo;`)
                 // Type positions include fn pointers, Fn bounds, and the tuple type in `impl Trait for (Foo,)`.
                 .filter(|_| call_argument
-                    || (eq && is_sym(last + 1, b';') && !alias_value(p) && (after_ret || !(p >= 1 && is_sym(p - 1, b'>'))))
+                    || (eq && is_sym(last + 1, b';') && !alias_value(p) && (borrowed || after_ret || !(p >= 1 && is_sym(p - 1, b'>'))))
                     || (block && is_sym(last + 1, b'}'))
                     || (is_sym(p, b'(') && p > 0 && is_sym(p - 1, b'=') && fn_context(p) && is_sym(last + 1, b')'))
                     || field)
@@ -617,7 +625,8 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         let xs: Vec<String> = (0..n).map(|i| format!("__c{i}")).collect();
         let path = String::from_utf8_lossy(&s[toks[start].1..toks[last].2]).into_owned();
         let end = if inferred_cast { last + 2 } else { last };
-        repl.push((toks[start].1, toks[end].2, format!("|{}| {path}({})", xs.join(", "), xs.join(", "))));
+        let body = format!("|{}| {path}({})", xs.join(", "), xs.join(", "));
+        repl.push((toks[start].1, toks[end].2, if borrowed { format!("({body})") } else { body }));
         k = end + 1;
     }
     if repl.is_empty() {

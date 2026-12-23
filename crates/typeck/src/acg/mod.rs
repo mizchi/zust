@@ -5778,6 +5778,30 @@ impl Cx<'_> {
         }
     }
 
+    // A closure coerced to &dyn Fn(_) can get its inputs from its body.
+    // For a generic tuple constructor the result also fixes the field types.
+    fn closure_input_types(&self, text: &str, expr: &Expr) -> Option<String> {
+        let Expr::Closure(_, params, _, body, _) = expr else { return None };
+        let (kind, rest) = text.split_once('(')?;
+        let (args, suffix) = rest.split_once(')')?;
+        if !matches!(kind.trim(), "Fn" | "FnMut" | "FnOnce") || !args.split(',').all(|s| s.trim() == "_") { return None; }
+        let (inputs, output) = self.dyn_fn_sig(text).ok()?;
+        if params.len() != inputs.len() { return None; }
+        let fields = match (output, strip_paren(body)) {
+            (Ty::Struct(sid), Expr::Call(f, args)) if args.len() == params.len()
+                && matches!(strip_paren(f), Expr::Path(None, p) if ident_of(p) == Some(self.prog.structs[self.prog.base_of(sid) as usize].name.as_str()))
+                && params.iter().zip(args).all(|((pat, _), arg)| matches!((pat, strip_paren(arg)),
+                    (Pat::Ident(false, _, n, None), Expr::Path(None, p)) if is_ident(p, n))) => Some(&self.prog.structs[sid as usize].fields),
+            _ => None,
+        };
+        let args = params.iter().enumerate().map(|(i, (pat, _))| {
+            let ty = fields.and_then(|fs| fs.get(i)).map(|f| f.1)
+                .or_else(|| self.lets.get(&(pat as *const Pat as usize)).copied())?;
+            (!self.prog.has_param(ty) && !has_hole(self.prog, ty)).then(|| self.prog.tn(ty))
+        }).collect::<Option<Vec<_>>>()?;
+        crate::parse::norm_tokens(&format!("{kind}({}){suffix}", args.join(", ")))
+    }
+
     // A pointer may unsize through a wrapper around the closure. Supply
     // the written call signature without making the closure itself unsized.
     fn hint_unsized_callback(&mut self, mut e: &Expr, mut t: Ty) {
@@ -6605,7 +6629,12 @@ impl Cx<'_> {
                         // (`let v: Vec<Box<_>> = Vec::new();`: the holes are what inference found, when it did)
                         Some(t) => {
                             let mut a = self.parse_let_ty(t, st)?;
-                            if let Ty::Ref(_, Ty::Dyn(text)) = a && text.contains('_') {
+                            if let Ty::Ref(mutable, Ty::Dyn(text)) = a && text.contains('_') {
+                                if let Some(Expr::Ref(_, expr)) = init.as_ref().map(strip_paren)
+                                    && let Some(bound) = self.closure_input_types(text, strip_paren(expr))
+                                {
+                                    a = Ty::Ref(mutable, intern(Ty::Dyn(crate::types::intern_str(&bound))));
+                                }
                                 if let Some(Expr::Path(None, p)) = init.as_ref().map(strip_paren)
                                     && let Some((_, source)) = ident_of(p).and_then(|n| self.lookup(n))
                                 {

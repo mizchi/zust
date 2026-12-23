@@ -2067,6 +2067,7 @@ compile-fail	coercion/issue-32122-1.rs
 compile-fail	coercion/issue-32122-2.rs
 check-pass	coercion/issue-37655.rs
 run-pass	coercion/issue-3794.rs
+run-pass	coercion/issue-39823.rs
 compile-fail	coercion/issue-73886.rs
 check-pass	coercion/leak_check_fndef_lub.rs
 compile-fail	coercion/leak_check_fndef_lub_deadcode_breakage.rs
@@ -2825,6 +2826,7 @@ run-pass	consts/issue-21721.rs
 run-pass	consts/issue-23833.rs
 run-pass	consts/issue-23968-const-not-overflow.rs
 compile-fail	consts/issue-25826.rs
+run-pass	consts/issue-27890.rs
 compile-fail	consts/issue-28113.rs
 check-pass	consts/issue-28822.rs
 run-pass	consts/issue-29914-2.rs
@@ -2911,6 +2913,7 @@ compile-fail	consts/missing-larger-array-impl.rs
 compile-fail	consts/missing_assoc_const_type.rs
 compile-fail	consts/missing_assoc_const_type2.rs
 run-pass	consts/module-const-array-size-13763.rs
+run-pass	consts/mozjs-error.rs
 compile-fail	consts/nested_erroneous_ctfe.rs
 compile-fail	consts/no-ice-from-static-in-const-issue-52060.rs
 compile-fail	consts/non-const-value-in-const-pat-binding.rs
@@ -3930,6 +3933,7 @@ compile-fail	extern/issue-36122-accessing-externed-dst.rs
 compile-fail	extern/issue-47725.rs
 compile-fail	extern/issue-95829.rs
 run-pass	extern/lgamma-linkage.rs
+run-pass	extern/no-mangle-associated-fn.rs
 compile-fail	extern/not-in-block.rs
 run-pass	extern/windows-tcb-trash-13259.rs
 compile-fail	feature-gates/bench.rs
@@ -10598,6 +10602,7 @@ compile-fail	suggestions/wrap-function-local-constructors.rs
 run-pass	supertrait-shadowing/trivially-false-subtrait.rs
 build-pass	symbol-names/issue-53912.rs
 run-pass	symbol-names/same-symbol-name-for-inner-statics-9188.rs
+run-pass	symbol-names/struct-constructor-mangling.rs
 compile-fail	sync/atomic-types-not-copyable.rs
 compile-fail	sync/mutexguard-sync.rs
 compile-fail	sync/suggest-cell.rs

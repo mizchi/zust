@@ -6401,7 +6401,10 @@ impl Cx<'_> {
     /// Select a constant for an impl indexed under a synthetic type name.
     #[cold]
     fn unnamed_owner_const(&self, ty: Ty, name: &str, qualifier: Option<&crate::parse::Seg>, bounds: Option<(&[String], &TyEnv)>) -> Option<u32> {
-        if !matches!(self.strip_refs(ty), Ty::Slice(_) | Ty::Array(..) | Ty::Dyn(_)) {
+        let base = self.strip_refs(ty);
+        if !matches!(base, Ty::Unit | Ty::Slice(_) | Ty::Array(..) | Ty::Dyn(_))
+            && !matches!(base, Ty::Struct(sid) if self.prog.is_tuple(sid))
+        {
             return None;
         }
         let candidates = self.prog.const_by_last.get(name)?;
@@ -6424,8 +6427,19 @@ impl Cx<'_> {
             self.prog.const_impl_matches(ci, Some(ty), None, None).then_some(())
         };
         let mut matching = candidates.iter().copied().filter(|&ci| matches(ci).is_some());
-        let one = matching.next()?;
-        matching.next().is_none().then_some(one)
+        if let Some(one) = matching.next() {
+            return matching.next().is_none().then_some(one);
+        }
+        // An impl can inherit a trait constant without defining its own item.
+        // Only resolve an unqualified default if exactly one trait provides it.
+        if qualifier.is_some() || bounds.is_some() { return None; }
+        let mut defaults = candidates.iter().copied().filter(|&ci| {
+            self.prog.consts[ci as usize].name.rsplit_once("::").is_some_and(|(tr, _)| {
+                self.prog.trait_decls.contains(tr) && self.prog.implements(ty, tr)
+            })
+        });
+        let one = defaults.next()?;
+        defaults.next().is_none().then_some(one)
     }
 
     /// The bounds of the associated type that a qualified type alias names.

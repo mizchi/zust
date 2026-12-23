@@ -6136,6 +6136,12 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
     sig.target_features = target_features(&item.attrs);
     sig.async_no_suspend = fs.quals.iter().any(|qualifier| qualifier == "async") && !crate::ast_closure::may_suspend(body);
     check_exported_generics(item, &sig)?;
+    // Associated functions keep their qualified lookup key, but their
+    // exported symbol is the unqualified Rust name unless explicitly renamed.
+    if let Some(symbol) = export_name(&item.attrs).or_else(|| has_attr(&item.attrs, "no_mangle").then(|| fs.name.clone())) {
+        sig.export = true;
+        sig.symbol = symbol;
+    }
     // (E0106: a method with no receiver elides as a free fn; the program's, not the prelude's, which writes no
     // lifetimes: the driver reports it of the program's items)
     if fs.recv_ty.is_none() && !fs.name.starts_with("__") {
