@@ -4903,6 +4903,68 @@ impl Cx<'_> {
         self.bk.scope_temps.push((self.scopes.len().saturating_sub(2), id));
     }
 
+    /// A `match` or an `if let` (e, of type t if known) whose value may hold what a binding of an arm owns: a hidden
+    /// local of the enclosing scope for the value (bk_branch_value), empty before the arms. None where the value is not
+    /// used after it: a statement discards it (Bk::stmt_block), or the fn returns it (bk_ret at each arm)
+    pub(crate) fn bk_branches(&mut self, e: &Expr, t: Option<Ty>) -> Option<u32> {
+        let key = e as *const Expr as usize;
+        if !self.bk_on() || self.bk.level < 2 || !self.user_code || self.bk.stmt_block == key || self.bk.tail == key {
+            return None;
+        }
+        let t = t.or_else(|| self.peek(e)).filter(|&t| self.bk_ty(t).1)?;
+        let id = self.bk.locals.len() as u32;
+        let (copy, refs) = self.bk_ty(t);
+        self.bk.locals.push(Local { name: TEMP.to_string(), ty: t, copy, refs, mutable: Some(true), decl: super::SP, via_ref: false });
+        self.bk_ev(Ev::Bind(id, true));
+        self.bk_ev(Ev::Def(id, vec![]));
+        self.bk.block_val.insert(key, id);
+        self.bk.scope_temps.push((self.scopes.len().saturating_sub(1), id));
+        Some(id)
+    }
+
+    /// An arm's value, while the arm's bindings (the innermost scope) live: what it holds through them, or through a
+    /// block's or an inner `match`'s value. `let a = match v { Some(s) => s.trim(), None => return };` is E0597
+    pub(crate) fn bk_branch_value(&mut self, id: Option<u32>, value: &Expr) {
+        let Some(id) = id else { return };
+        let mut d = vec![];
+        self.bk_direct_through(value, &mut d);
+        self.bk_branch_holds(id, d);
+    }
+
+    /// As bk_branch_value, for the then block of an `if let`
+    pub(crate) fn bk_branch_block_value(&mut self, id: Option<u32>, b: &crate::parse::Block) {
+        let Some(id) = id else { return };
+        let d = self.bk.block_val.get(&(b as *const crate::parse::Block as usize)).map(|&l| Src::Local(l)).into_iter().collect();
+        self.bk_branch_holds(id, d);
+    }
+
+    fn bk_branch_holds(&mut self, id: u32, mut d: Vec<Src>) {
+        let bound: Vec<u32> = self.scopes.last().into_iter().flatten().filter_map(|(_, l, _)| self.bk.by_loc.get(l).copied()).collect();
+        d.retain(|s| match s {
+            Src::Loan(l) => bound.contains(&self.bk.loans[*l as usize].place.local),
+            Src::Local(l) => bound.contains(l) || self.bk.locals[*l as usize].name == TEMP,
+        });
+        if !d.is_empty() {
+            self.bk_ev(Ev::Def(id, d));
+        }
+    }
+
+    /// After the arms: the value is stored, or used
+    pub(crate) fn bk_use_branches(&mut self, id: Option<u32>, sp: Sp) {
+        if let Some(local) = id {
+            self.bk_ev(Ev::Acc(BPlace { local, proj: vec![] }, Acc::Read, sp));
+        }
+    }
+
+    /// The value of the expression e is that of a statement which discards it (Bk::stmt_block)
+    pub(crate) fn bk_discard(&mut self, e: &Expr) {
+        match super::strip_paren(e) {
+            Expr::Block(_, _, b) | Expr::Loop(_, b) => self.bk.stmt_block = b as *const crate::parse::Block as usize,
+            m @ (Expr::Match(..) | Expr::If(..)) => self.bk.stmt_block = m as *const Expr as usize,
+            _ => {}
+        }
+    }
+
     /// A `break e` out of the loop or labeled block whose exit is brk and whose scopes start at depth: what e
     /// borrows directly is held by a hidden local of the enclosing scope until the value is stored (Bk::brk_vals)
     pub(crate) fn bk_break_value(&mut self, brk: Block, depth: usize, e: &Expr, t: Ty) {
@@ -8507,6 +8569,9 @@ impl Cx<'_> {
                 }
             }
             Expr::If(_, b, els) => {
+                if let Some(&t) = self.bk.block_val.get(&(e as *const Expr as usize)) {
+                    out.push(Src::Local(t));
+                }
                 if let Some(crate::parse::Stmt::Expr(t, false)) = b.stmts.last() {
                     self.bk_direct(t, out);
                 }
@@ -8515,6 +8580,9 @@ impl Cx<'_> {
                 }
             }
             Expr::Match(_, arms) => {
+                if let Some(&t) = self.bk.block_val.get(&(e as *const Expr as usize)) {
+                    out.push(Src::Local(t));
+                }
                 for a in arms {
                     self.bk_direct(&a.body, out);
                 }
