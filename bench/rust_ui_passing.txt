@@ -1472,6 +1472,7 @@ compile-fail	borrowck/many-mutable-borrows.rs
 compile-fail	borrowck/mismatched-pointer-type-in-self-7061.rs
 compile-fail	borrowck/move-error-in-promoted-2.rs
 compile-fail	borrowck/move-error-in-promoted.rs
+compile-fail	borrowck/move-error-snippets.rs
 compile-fail	borrowck/move-error-suggest-clone-panic-issue-127915.rs
 compile-fail	borrowck/move-from-union-field-issue-66500.rs
 compile-fail	borrowck/move-in-pattern-mut-in-loop.rs
@@ -3055,6 +3056,7 @@ run-pass	cross-crate/trait-lifetime-param.rs
 run-pass	cross-crate/trait-object-projection-bounds-with-interning-order.rs
 run-pass	cross-crate/transitive-crate-dependency-with-trait-impl.rs
 run-pass	cross-crate/tuple-struct-cross-crate-7899.rs
+compile-fail	cross-crate/type-default-applied-in-cross-crate-method-lookup.rs
 compile-fail	cross-crate/unexported-type-error-message.rs
 run-pass	cross-crate/unit-struct-2.rs
 compile-fail	cross-crate/unit-struct.rs
@@ -5670,6 +5672,7 @@ compile-fail	lifetimes/lifetime-errors/ex2b-push-no-existing-names.rs
 compile-fail	lifetimes/lifetime-errors/ex2c-push-inference-variable.rs
 compile-fail	lifetimes/lifetime-errors/ex2d-push-inference-variable-2.rs
 compile-fail	lifetimes/lifetime-errors/ex2e-push-inference-variable-3.rs
+compile-fail	lifetimes/lifetime-errors/ex3-both-anon-regions-2.rs
 compile-fail	lifetimes/lifetime-errors/ex3-both-anon-regions-3.rs
 compile-fail	lifetimes/lifetime-errors/ex3-both-anon-regions-both-are-structs-2.rs
 compile-fail	lifetimes/lifetime-errors/ex3-both-anon-regions-both-are-structs-3.rs
@@ -5700,6 +5703,7 @@ compile-fail	lifetimes/lifetime-no-keyword.rs
 run-pass	lifetimes/lifetime-param-in-fn-coercion.rs
 run-pass	lifetimes/matcher-trait-equality-13323.rs
 compile-fail	lifetimes/mismatched-lifetime-syntaxes-details/example-from-issue48686.rs
+compile-fail	lifetimes/mismatched-lifetime-syntaxes-details/macro.rs
 compile-fail	lifetimes/mismatched-lifetime-syntaxes-details/mismatched-lifetime-syntaxes.rs
 compile-fail	lifetimes/mismatched-lifetime-syntaxes-details/missing-lifetime-kind.rs
 compile-fail	lifetimes/mismatched-lifetime-syntaxes-details/not-tied-to-crate.rs
@@ -6221,6 +6225,7 @@ check-pass	lint/unused_braces_borrow.rs
 build-pass	lint/unused_braces_macro.rs
 check-pass	lint/unused_import_warning_issue_45268.rs
 check-pass	lint/unused_labels.rs
+compile-fail	lint/unused_parens_follow_ident.rs
 compile-fail	lint/unused_parens_multibyte_recovery.rs
 compile-fail	lint/unused_variables-issue-82488.rs
 check-pass	lint/use-redundant/issue-92904.rs

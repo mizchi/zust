@@ -309,7 +309,9 @@ pub(super) fn apply_surrounding(at: &mut Levels, around: &[ScopedLevel], pos: us
 /// consts' and statics' values, where the lint is denied: by the crate's levels, then those of the modules, impls and
 /// traits around (levels_around: original byte ranges), then the attributes in the item's text. `line:col: unnecessary
 /// parentheses around ..`, at the `(`
-pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], marks: &[(usize, usize)], own_lines: usize, crate_levels: Levels, around: &[ScopedLevel]) -> Option<String> {
+pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], marks: &[(usize, usize)], own_lines: usize, crate_levels: Levels, around: &[ScopedLevel],
+    locations: &impl Fn() -> Option<crate::macro_spans::MacroSpans>) -> Option<String> {
+    let spans = std::cell::OnceCell::new();
     // (the starts of the lines of the source as written, read once something is found: the crate's own (the items
     // looked at are on them), not its dependencies' megabytes after them)
     let mut lines0: Option<Vec<usize>> = None;
@@ -443,7 +445,19 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], marks: &[(u
             let from = ls.max(start);
             let to = le.min(end);
             let original = ls0 + (abs - ls);
-            if src0.get(ls0 + (from - ls)..ls0 + (to - ls)) == Some(&src[from..to]) && denied_at(original) {
+            if src0.get(ls0 + (from - ls)..ls0 + (to - ls)) == Some(&src[from..to]) {
+                if denied_at(original) {
+                    *first = Some((o, what));
+                }
+            } else if what == At::FnArg.what()
+                && let Some(map) = spans.get_or_init(locations)
+                && let Some((l, c)) = map.proc_location(abs)
+                && l as usize == line && !map.from_template(abs)
+                && let Some((offset, '(')) = src0[ls0..].split('\n').next().and_then(|row| row.char_indices().nth(c as usize))
+                && denied_at(ls0 + offset)
+            {
+                // A captured argument retains its own parentheses. The
+                // expansion may have inserted spaces and call delimiters.
                 *first = Some((o, what));
             }
         };

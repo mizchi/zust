@@ -212,6 +212,8 @@ pub struct RgSt {
     /// Constraints a: b, with where they come from
     pub edges: Vec<(u32, u32, Sp)>,
     pub locals: HashMap<Loc, RT>,
+    /// Invariant reborrows from parameter patterns, keyed by binding.
+    pub ref_mut_params: Vec<(Loc, Sp)>,
     /// The trees of call results (by the address of the call expression)
     pub calls: HashMap<usize, (Ty, RT)>,
     /// The result of the last call lowered (at the depth of call_fn it was made at)
@@ -5831,7 +5833,16 @@ impl Cx<'_> {
         }
         let (Some((t, ptr, _)), Some((vt, vtr))) = (self.rt_place(place), self.rt_expr(value)) else { return };
         let prog = self.prog;
-        self.rg.flow(prog, vt, t, &vtr, &ptr, super::borrowck::pos(value));
+        // For a write through a destructured ref mut parameter, it was the
+        // binding that required an invariant lifetime for the referent.
+        let binding = if !self.rg.ref_mut_params.is_empty()
+            && let Expr::Unary(op, target, _) = strip(place) && op == "*"
+            && let Expr::Path(None, path) = strip(target) && path.segs.len() == 1
+            && let Some((loc, _)) = self.lookup(&path.segs[0].name)
+        {
+            self.rg.ref_mut_params.iter().find(|p| p.0 == loc).map(|p| p.1)
+        } else { None };
+        self.rg.flow(prog, vt, t, &vtr, &ptr, binding.unwrap_or_else(|| super::borrowck::pos(value)));
     }
 
     /// The value e is returned
@@ -8130,6 +8141,14 @@ impl Cx<'_> {
     pub(crate) fn rg_pat_bind(&mut self, name: &str, by_ref: bool) {
         let Some((_, tr)) = self.rg.pat.clone() else { return };
         let Some((loc, t)) = self.lookup(name) else { return };
+        if by_ref && matches!(t, Ty::Ref(true, _)) && self.rg.pat_ref.is_none()
+            && let Some(path) = &self.bk.pat_path
+            && self.bk.params.contains(&path.local)
+            && self.bk.locals[path.local as usize].name.starts_with("__exr_arg")
+            && let Some(at) = self.at_pat_at
+        {
+            self.rg.ref_mut_params.push((loc, at));
+        }
         let tree = if by_ref {
             // (by the reference matched through, or a `ref` binding's own borrow: a region of its own, a loan of the
             // place matched when the function owns it (`|ref line: String| ..`, `let ref r = s;`))

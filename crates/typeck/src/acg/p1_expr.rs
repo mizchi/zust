@@ -12138,12 +12138,23 @@ impl Cx<'_> {
                 self.seg_self = Some(st);
                 // (`<Box<[u8]>>::from_abi(js)` / `Box::<[u8]>::from_abi`: among impls for instances of the type, the one
                 // for this one)
-                let group = self.prog.names[id as usize].split('#').next().unwrap_or("").to_string();
-                if let Some(cs) = self.prog.overloads.get(&group).filter(|_| !self.prog.has_param(st)) {
+                if !self.prog.has_param(st) && !has_hole(self.prog, st) {
+                    let group = self.prog.names[id as usize].split('#').next().unwrap_or("");
                     let own = |c: u32| self.prog.sigs[c as usize].self_ty.is_some_and(|t| self.prog.match_ty_exact(t, st, &mut vec![None; self.prog.sigs[c as usize].generics.len()]));
                     if !own(id) {
-                        if let Some(&c) = cs.iter().find(|&&c| own(c)) {
+                        if let Some(&c) = self.prog.overloads.get(group).and_then(|cs| cs.iter().find(|&&c| own(c))) {
                             id = c;
+                        } else if self.user_code && let Ty::Struct(sid) = st
+                            && let sig = &self.prog.sigs[id as usize] && sig.impl_trait.is_none()
+                            && let Some(Ty::Struct(owner)) = sig.self_ty
+                            && self.prog.base_of(sid) == self.prog.base_of(owner)
+                            && !self.prog.is_prelude_struct(self.prog.base_of(sid))
+                            && !self.prog.holds_placeholder(st, 0)
+                        {
+                            // A type segment with explicit arguments fixes all
+                            // remaining defaults, even for a generic impl.
+                            let name = &p.segs[n - 1].name;
+                            return err(p.pos, format!("no associated function or constant named `{name}` found for type `{}` (E0599)", self.prog.tn(st)));
                         }
                     }
                 }

@@ -25770,3 +25770,10 @@ fn run() {
         (&source.replace("Value, Global", "1u32, Global"), None, None),
     ]);
 }
+
+#[test]
+fn invariant_assignment_points_to_parameter_reborrow() {
+    let source = "fn write(&mut (ref mut field, _): &mut (&u8, &u8), other: &u8) {\n    *field = other;\n}\n";
+    let lifetime = Some((1, "lifetime may not live long enough"));
+    part118_cases(&[(source, lifetime, lifetime)]);
+}

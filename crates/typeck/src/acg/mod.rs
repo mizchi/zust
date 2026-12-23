@@ -6304,7 +6304,10 @@ impl Cx<'_> {
                     let pv0 = (self.pat_moved.len(), self.pat_vars.len());
                     self.bk_bind_begin();
                     // (the pattern's position, after the `let`, where an error of a `x @ sub` in it is reported)
-                    let ap0 = std::mem::replace(&mut self.at_pat_at, Some(Sp { line: let_at.line, col: let_at.col + 4 }).filter(|s| s.line != 0));
+                    let parameter = matches!(init, Expr::Path(None, path) if path.pos.line == 0
+                        && ident_of(path).is_some_and(|n| borrowck::synthetic_param(n) || n.starts_with("__exr_arg")));
+                    let pat_at = if parameter { *let_at } else { Sp { line: let_at.line, col: let_at.col + 4 } };
+                    let ap0 = std::mem::replace(&mut self.at_pat_at, (pat_at.line != 0).then_some(pat_at));
                     let owned_before_pattern = self.owned.len();
                     let assignment = std::mem::replace(&mut self.in_destructuring_assignment, blk.spos.is_assignment(i));
                     self.bk.tuple_first_receiver = self.bk.tuple_call_receiver.take()
@@ -6330,12 +6333,7 @@ impl Cx<'_> {
                     // Parameter patterns lower to leading lets over synthetic
                     // places. Keep each binding next to its parameter, so later
                     // arguments (including their remaining fields) drop first.
-                    if let Some((_, _, flag)) = pre
-                        && let Expr::Path(None, path) = init
-                        && path.pos.line == 0
-                        && let Some(name) = ident_of(path)
-                        && (borrowck::synthetic_param(name) || name.starts_with("__exr_arg"))
-                    {
+                    if parameter && let Some((_, _, flag)) = pre {
                         self.parameter_owner = Some(flag);
                     }
                     let r = self.pat_bind(pat, place, BindMode::Move);

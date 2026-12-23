@@ -16917,3 +16917,50 @@ fn main() {{}}
         }
     }
 }
+
+#[test]
+fn captured_parentheses_and_hidden_lifetimes_use_their_source_spans() {
+    let calls = r#"#![deny(unused_parens)]
+macro_rules! apply { ($f:ident $arg:expr) => { $f($arg) }; }
+fn consume(_: u32) {}
+fn main() {
+    apply!(consume (42));
+}
+"#;
+    let result = Session::new(Options::default()).check(calls);
+    assert!(result.iter().any(|d| d.line == 5 && d.col == 20 && d.msg.contains("unnecessary parentheses")), "{result:?}");
+    let generated = calls.replace("$f($arg)", "$f(($arg))").replace("(42)", "42");
+    let result = Session::new(Options::default()).check(&generated);
+    assert!(result.is_empty(), "{result:?}");
+
+    let lifetime = r#"#![deny(mismatched_lifetime_syntaxes)]
+struct RefView<'a>(&'a u8);
+macro_rules! pair {
+    ($t:ident) => { ($t, $t) };
+}
+fn wrap<'a>(x: &'a u8) -> pair!(RefView) {
+    (RefView(x), RefView(x))
+}
+fn main() {}
+"#;
+    let result = Session::new(Options::default()).check(lifetime);
+    assert!(result.iter().any(|d| d.line == 4 && d.msg.contains("hiding a lifetime")), "{result:?}");
+}
+
+#[test]
+fn explicit_type_arguments_fix_inherent_impl_defaults() {
+    let source = r#"struct Slot<T, U = bool>(T, U);
+impl<T> Slot<T, u8> {
+    fn with_byte(x: T) -> Self { Slot(x, 1) }
+}
+fn main() {
+    let _ = Slot::<u32>::with_byte(2);
+}
+"#;
+    let result = Session::new(Options::default()).check(source);
+    assert!(result.iter().any(|d| d.line == 6 && d.msg.contains("no associated function")), "{result:?}");
+    for path in ["Slot", "Slot::<u32, u8>"] {
+        let result = Session::new(Options::default()).check(&source.replace("Slot::<u32>", path));
+        assert!(result.is_empty(), "{result:?}");
+    }
+}

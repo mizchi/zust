@@ -1837,15 +1837,16 @@ impl Session {
             return placed;
         }
         let Some((text, spans)) = self.expansion_locations(src0) else { return placed };
+        let local = |line: usize| self.file_segs.iter().rfind(|&&(first, ..)| first as usize <= line).is_none_or(|&(_, file, _)| file == 0);
         for (d, placed) in diags.iter_mut().zip(&mut placed) {
             if candidate(d)
-                && let Some((line, col)) = place_in_expansion(src0, &text, &spans, d.line, d.col, &d.msg)
-                && self.file_segs.iter().rfind(|&&(first, ..)| first as usize <= line).is_none_or(|&(_, file, _)| file == 0)
+                && let Some((line, col)) = place_in_expansion(src0, &text, &spans, d.line, d.col, &d.msg, &local)
+                && local(line)
             {
                 // (an item moved out of a fn body: the places its message names, `(at 17:62)` of the first borrow,
                 // past the source's lines too, placed so as well)
                 if d.line > user_lines {
-                    d.msg = msg_places(&d.msg, user_lines, |l, c| place_in_expansion(src0, &text, &spans, l, c, &d.msg));
+                    d.msg = msg_places(&d.msg, user_lines, |l, c| place_in_expansion(src0, &text, &spans, l, c, &d.msg, &local));
                 }
                 d.line = line;
                 d.col = col;
@@ -4141,7 +4142,8 @@ impl Session {
                 return Err(e);
             }
             if let Some(around) = parens::levels_around(own0, offset, "unused_parens", true) {
-                if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], &marks, ol, parens::crate_levels(own0), &around) {
+                if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], &marks, ol, parens::crate_levels(own0), &around,
+                    &|| self.expansion_locations(src0).map(|(_, spans)| spans)) {
                     return Err(e);
                 }
             }
@@ -4243,7 +4245,8 @@ impl Session {
                     }
                 }
             }
-            if let Some(e) = first_mismatched_lifetime_syntax(&src, &items[..user_src], &adts, marked_mls, &ext_items) {
+            if let Some(e) = first_mismatched_lifetime_syntax(&src, &items[..user_src], &adts, marked_mls, &ext_items,
+                &|| self.expansion_locations(src0).map(|(_, spans)| spans)) {
                 return Err(e);
             }
         }
@@ -22254,7 +22257,8 @@ fn lt_syntaxes(t: &crate::parse::Ty, adts: &crate::fxhash::FxMap<&str, usize>, o
 /// The output's elided lifetimes are the receiver's, else the inputs' only one. `line:1: msg` at the output's line
 /// (marked: only the items with a `#[deny(mismatched_lifetime_syntaxes)]` of their own. ext: the dependencies' items
 /// (ext_items), whose lints their own builds read)
-fn first_mismatched_lifetime_syntax(src: &str, items: &[SrcItem], adts: &crate::fxhash::FxMap<&str, usize>, marked: bool, ext: &[bool]) -> Option<String> {
+fn first_mismatched_lifetime_syntax(src: &str, items: &[SrcItem], adts: &crate::fxhash::FxMap<&str, usize>, marked: bool, ext: &[bool],
+    locations: &impl Fn() -> Option<crate::macro_spans::MacroSpans>) -> Option<String> {
     use crate::parse::{ItemKind, Ty as PTy};
     for (i, it) in items.iter().enumerate() {
         if ext.get(i) == Some(&true) {
@@ -22323,6 +22327,22 @@ fn first_mismatched_lifetime_syntax(src: &str, items: &[SrcItem], adts: &crate::
             } else {
                 continue;
             };
+            // Report the template occurrence of a captured type that
+            // hides the lifetime, including repetitions in the result.
+            if oc.contains(&LtSyntax::Hidden) && let Some(arrow) = text.find("->")
+                && let Some(spans) = locations()
+            {
+                let output = text[arrow..].split('{').next().unwrap_or("");
+                let tokens = crate::lexer::tokenize(output.as_bytes());
+                for (k, &(_, a, b)) in tokens.iter().enumerate() {
+                    if adts.contains_key(&output[a..b])
+                        && !tokens.get(k + 1).is_some_and(|&(_, x, _)| output.as_bytes()[x] == b'<')
+                        && let Some((line, col)) = spans.occurrence(it.start + arrow + a)
+                    {
+                        return Some(format!("{line}:{}: {msg}", col + 1));
+                    }
+                }
+            }
             let at = text.find("->").map_or(0, |i| text[..i].matches('\n').count());
             return Some(format!("{}:1: {msg}", it.line + at));
         }
@@ -22551,7 +22571,7 @@ fn parse_fn_with_spans(src: &str, it: &SrcItem, spans: Option<&crate::macro_span
     let Some(item) = f.items.into_iter().next() else { return Ok(None) };
     let crate::parse::ItemKind::Fn(mut sig, Some(mut block)) = item.kind else { return Ok(None) };
     let mut lets = vec![];
-    for (k, (p, _)) in sig.params.iter_mut().enumerate() {
+    for (k, (p, ty)) in sig.params.iter_mut().enumerate() {
         // (a binding by reference or with a subpattern (`ref a @ b: U`) binds through a `let` too)
         if matches!(p, Pat::Ident(false, _, _, None) | Pat::Wild) {
             continue;
@@ -22561,7 +22581,18 @@ fn parse_fn_with_spans(src: &str, it: &SrcItem, spans: Option<&crate::macro_span
         // parameter mutably, which rustc allows: the parameter the lowering makes is `mut` then)
         let m = binds_ref_mut_of_place(p);
         let pat = std::mem::replace(p, Pat::Ident(false, m, name.clone(), None));
-        let at = crate::parse::pat_pos(&pat);
+        // A tuple of identifiers carries no span. Keep the parameter's
+        // source location for region constraints introduced by its pattern.
+        let mut at = crate::parse::pat_pos(&pat);
+        if at.line == 0 && let Pat::Ref(true, inner) = &pat && binds_ref_mut_of_place(inner)
+            && let Some(end) = crate::wf::pos_of(ty)
+        {
+            // Keep the last explicit reborrow before this parameter's type.
+            let tokens = crate::lexer::tokenize(text.as_bytes());
+            at = tokens.windows(2).filter(|w| &text[w[0].1..w[0].2] == "ref" && &text[w[1].1..w[1].2] == "mut")
+                .map(|w| crate::parse::pos_at(text, w[0].1, acg::Sp { line: 1, col: 0 }))
+                .take_while(|pos| (pos.line, pos.col) < (end.line, end.col)).last().unwrap_or(end);
+        }
         lets.push(Stmt::Let(pat, None, Some(acg::path_expr(&name)), None, at));
     }
     if !lets.is_empty() {
@@ -29270,7 +29301,7 @@ fn macro_body_at(src: &str, line: usize, col: usize, t: &str, edition: u16) -> O
 /// A borrow check error at a receiver or a place (a borrow, a move out of a reference, a use of a moved value) is at
 /// the fragment itself in rustc, not at an expression it begins: at the `$x` for an ident or path fragment (src, the
 /// program as the check read it, has the macro's matcher), at the argument for an expression
-fn place_in_expansion(src: &str, text: &str, spans: &crate::macro_spans::MacroSpans, line: usize, col: usize, msg: &str) -> Option<(usize, usize)> {
+fn place_in_expansion(src: &str, text: &str, spans: &crate::macro_spans::MacroSpans, line: usize, col: usize, msg: &str, local: &impl Fn(usize) -> bool) -> Option<(usize, usize)> {
     if col == 0 {
         return None;
     }
@@ -29364,6 +29395,9 @@ fn place_in_expansion(src: &str, text: &str, spans: &crate::macro_spans::MacroSp
     let at_place = ["cannot borrow", "cannot move out", "use of moved", "borrow of moved"].iter().any(|m| msg.starts_with(m));
     let occurrence = spans
         .occurrence(offset)
+        // For a static passed to an external macro, the editable use
+        // is its argument, not the metavariable in the external definition.
+        .filter(|&(line, _)| !at_place || local(line as usize))
         .filter(|_| !unresolved)
         .filter(|&(line, col)| !at_place || fragment_spec_at(src, line, col).is_none_or(|spec| matches!(spec, "ident" | "path")));
     if let Some((line, col)) = occurrence.or_else(|| spans.proc_location(offset)) {
