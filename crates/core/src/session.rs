@@ -13923,6 +13923,21 @@ fn first_gat_use_error(prog: &Program, src: &str, orig: &str, items: &[SrcItem],
             if next.is_some_and(|q| sym(q, b'(')) {
                 continue;
             }
+            // (a GAT of lifetimes only, named without them before an associated fn's call, `<U::MontyForm as
+            // MontyForm>::Multiplier::from(params)` of crypto-bigint, or `..::Multiplier::make::<u8>(p)`: an expression's
+            // path, whose lifetimes are inferred; not a type's path, `Self::A::Output`, which names the GAT without its
+            // lifetimes)
+            let call = || {
+                let q = if sym(k + 4, b':') && sym(k + 5, b':') && sym(k + 6, b'<') {
+                    angle_parts(&t, b, k + 6).map(|(_, c)| c + 1)
+                } else {
+                    Some(k + 4)
+                };
+                !w(k + 3).is_empty() && q.is_some_and(|q| sym(q, b'('))
+            };
+            if args.is_none() && tys == 0 && sym(k + 1, b':') && sym(k + 2, b':') && call() {
+                continue;
+            }
             let (glts, type_args) = if let Some(open) = args {
                 let Some((mut parts, _)) = angle_parts(&t, b, open) else { continue };
                 let lifetime = |q: usize| lifetime_arg(b, t[q]);
