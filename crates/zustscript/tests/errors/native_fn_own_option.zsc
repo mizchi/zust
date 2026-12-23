@@ -1,0 +1,3 @@
+// expect: `n` gives Rust's `Option`, and this file has its own `Option`, `None` or `Some`
+enum Option { Some(i32), Nothing }
+native fn n() -> Option<i32> { None }

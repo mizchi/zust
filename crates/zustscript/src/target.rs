@@ -47,6 +47,8 @@ enum Use {
     Extern(String),
     /// a `wasm fn`
     Raw(String),
+    /// a `native fn`
+    Native(String),
     Jsx,
 }
 
@@ -57,6 +59,7 @@ fn uses(e: &Expr, info: &Info, out: &mut Vec<(Pos, Use)>) {
             Some(Callee::Fn) => out.push((e.pos, Use::Fn(n.clone()))),
             Some(Callee::Extern(_)) => out.push((e.pos, Use::Extern(n.clone()))),
             Some(Callee::Wasm) => out.push((e.pos, Use::Raw(n.clone()))),
+            Some(Callee::Native) => out.push((e.pos, Use::Native(n.clone()))),
             _ => {}
         },
         EK::Path(t, f) if matches!(info.callee.get(&e.id), Some(Callee::Fn)) => out.push((e.pos, Use::Fn(format!("{t}${f}")))),
@@ -109,7 +112,7 @@ impl<'a> Graph<'a> {
             }
             for (_, u) in self.uses.get(n).into_iter().flatten() {
                 match u {
-                    Use::Fn(f) | Use::Extern(f) | Use::Raw(f) => todo.push(f),
+                    Use::Fn(f) | Use::Extern(f) | Use::Raw(f) | Use::Native(f) => todo.push(f),
                     Use::Jsx => {}
                 }
             }
@@ -159,6 +162,7 @@ pub fn check(items: &[Item], info: &Info, target: Target) -> Vec<Diag> {
                     let what = if info.zsc_externs.contains(&n) { format!("`{n}` (imported from another module, so it is JS here):") } else { format!("`{n}`: it is a JavaScript function, and") };
                     errors.push((*pos, format!("calling {what} `{me}` {on} ({})", way(&n))));
                 }
+                Use::Native(n) if matches!(side, Side::Js | Side::Wasm) => errors.push((*pos, format!("`{n}` is a `native fn`, and `{me}` {on} ({}): only native code calls it", way(n)))),
                 Use::Jsx if side != Side::Js => errors.push((*pos, format!("JSX is JavaScript's, and `{me}` {on} ({})", way("JSX")))),
                 Use::Fn(n) => {
                     let Some((f, it)) = g.fns.get_key_value(n.as_str()) else { continue };
@@ -198,22 +202,22 @@ pub fn check(items: &[Item], info: &Info, target: Target) -> Vec<Diag> {
 /// a build refuses these, an editor does not ask
 pub fn select(items: &mut Vec<Item>, info: &Info, entries: &[String], rust: bool) -> Vec<Diag> {
     let g = Graph::new(items, info);
-    let other = |it: &Item| it.only() == Some(if rust { Only::Js } else { Only::Native });
+    let other = |it: &Item| it.only() == Some(if rust { Only::Js } else { Only::Native }) || !rust && matches!(it, Item::NativeFn { .. });
     let mut errors = vec![];
     for it in items.iter() {
-        if let Item::Fn { name, public: true, pos, .. } = it
+        if let Item::Fn { name, public: true, pos, .. } | Item::NativeFn { name, public: true, pos, .. } = it
             && other(it)
             && (entries.is_empty() || entries.contains(name))
         {
-            let (attr, out) = if rust { ("@js", "a Rust module (--emit-rust)") } else { ("@native", "a JavaScript module") };
+            let (attr, out) = if rust { ("@js", "a Rust module (--emit-rust)") } else { (if matches!(it, Item::NativeFn { .. }) { "a `native fn`" } else { "@native" }, "a JavaScript module") };
             let hint = if entries.is_empty() { ": choose what this build exports with --entry" } else { "" };
             errors.push((*pos, format!("`{}` is {attr}: {out} cannot export it{hint}", shown(name))));
         }
     }
     let mut drop: HashSet<String> = HashSet::new();
-    let mut raw = true;
+    let (mut raw, mut native) = (true, rust);
     if entries.is_empty() {
-        let others: Vec<&str> = g.fns.iter().filter(|(_, it)| other(it)).map(|x| *x.0).collect();
+        let others: Vec<&str> = items.iter().filter(|it| other(it)).filter_map(|it| if let Item::Fn { name, .. } | Item::NativeFn { name, .. } = it { Some(name.as_str()) } else { None }).collect();
         if !others.is_empty() {
             let here = |it: &&Item| !other(it) && (Side::of(it).is_some() || matches!(it, Item::Fn { public: true, .. }));
             let kept = g.reach(g.fns.iter().filter(|(_, it)| here(it)).map(|x| *x.0));
@@ -229,6 +233,7 @@ pub fn select(items: &mut Vec<Item>, info: &Info, entries: &[String], rust: bool
         let kept = g.reach(entries.iter().map(|s| s.as_str()));
         // (the Rust of a `wasm fn` may use the file's other Rust items: all of them or none)
         raw = items.iter().any(|it| matches!(it, Item::WasmFn { name, .. } if kept.contains(name.as_str())));
+        native &= items.iter().any(|it| matches!(it, Item::NativeFn { name, .. } if kept.contains(name.as_str())));
         for it in items.iter() {
             if let Item::Fn { name, .. } | Item::Extern { name, .. } = it
                 && !kept.contains(name.as_str())
@@ -246,6 +251,11 @@ pub fn select(items: &mut Vec<Item>, info: &Info, entries: &[String], rust: bool
             *public &= entries.is_empty() || entries.contains(name);
             raw
         }
+        Item::NativeFn { name, public, .. } => {
+            *public &= entries.is_empty() || entries.contains(name);
+            native
+        }
+        Item::NativeRaw(_) => native,
         Item::Extern { name, .. } => !drop.contains(name),
         Item::WasmRaw(..) => raw,
         _ => true,

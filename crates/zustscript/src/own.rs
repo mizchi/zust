@@ -1386,7 +1386,7 @@ impl Flow<'_> {
                 };
                 match self.info.callee.get(&f.id) {
                     // (they copy it, or read it)
-                    Some(Callee::TypedCtor(..) | Callee::Coll(..) | Callee::Json(_) | Callee::Wasm | Callee::Range) => self.call(&args, |_| true, &none, escapes),
+                    Some(Callee::TypedCtor(..) | Callee::Coll(..) | Callee::Json(_) | Callee::Wasm | Callee::Native | Callee::Range) => self.call(&args, |_| true, &none, escapes),
                     Some(Callee::Fn) => {
                         let read = self.only_read.get(&name);
                         self.call(&args, |k| read.is_some_and(|r| r.get(k) == Some(&true)), &none, escapes)

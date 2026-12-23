@@ -168,6 +168,8 @@ const STR_HELPERS: &[(&str, &[&str], &str)] = &[
 
 /// The standard library's string helpers (JS's meaning: UTF-16 indices, JS's white space); see [`STR_HELPERS`]
 const STD_STR_HELPERS: &[(&str, &[&str], &str)] = &[
+    ("zs_from_option", &[], "fn zs_from_option<T>(o: Option<T>) -> ZsOption<T> {\n    match o {\n        Some(v) => ZsOption::Some(v),\n        None => ZsOption::None,\n    }\n}"),
+    ("zs_from_result", &[], "fn zs_from_result<T, E>(r: Result<T, E>) -> ZsResult<T, E> {\n    match r {\n        Ok(v) => ZsResult::Ok(v),\n        Err(e) => ZsResult::Err(e),\n    }\n}"),
     (
         "zs_trim_start",
         &["zs_ws"],
@@ -346,7 +348,13 @@ pub fn rust_module(items: &[Item], info: &Info) -> Result<String, Vec<(Pos, Stri
                 }
                 rust.push_str(text);
             }
-            Item::WasmRaw(text, _) => rust.push_str(text),
+            Item::NativeFn { text, public, .. } => {
+                if *public {
+                    rust.push_str("pub ");
+                }
+                rust.push_str(text);
+            }
+            Item::WasmRaw(text, _) | Item::NativeRaw(text) => rust.push_str(text),
             _ => continue,
         }
         rust.push_str("\n\n");
@@ -1324,6 +1332,29 @@ impl<'a> Lower<'a> {
         if matches!(x.kind, EK::Var(_) | EK::Field(..) | EK::Index(..)) { s } else { format!("({s})") }
     }
 
+    /// A result of a `native fn`, with std's `Option` / `Result` as the file's own (`ZsOption` / `ZsResult`)
+    fn from_std(&mut self, s: String, t: &NTy, pos: Pos) -> LResult<String> {
+        let inner = |l: &mut Self, t: &NTy, map: &str| -> LResult<String> {
+            let v = l.from_std("v".into(), t, pos)?;
+            Ok(if v == "v" { String::new() } else { format!(".{map}(|v| {v})") })
+        };
+        Ok(match t {
+            NTy::Option(t) => {
+                let m = inner(self, t, "map")?;
+                self.used.insert("Option".into());
+                self.str_helpers.insert("zs_from_option");
+                format!("zs_from_option({s}{m})")
+            }
+            NTy::Result(t, e) => {
+                let m = inner(self, t, "map")? + &inner(self, e, "map_err")?;
+                self.used.insert("Result".into());
+                self.str_helpers.insert("zs_from_result");
+                format!("zs_from_result({s}{m})")
+            }
+            _ => s,
+        })
+    }
+
     /// An expression and the form of its value
     fn ex(&mut self, e: &Expr) -> LResult<(String, Form)> {
         let pos = e.pos;
@@ -1430,13 +1461,20 @@ impl<'a> Lower<'a> {
                     Some(Callee::Fn) => Err((pos, format!("`{n}` is a SIMD kernel: use --no-simd to lower this SIMD kernel to scalar Rust"))),
                     Some(Callee::Wasm) => {
                         let (wargs, _) = &self.info.wasm[n];
-                        let arrs: Vec<bool> = wargs.iter().map(|(_, w)| matches!(w, WTy::Slice(_))).collect();
-                        if wargs.iter().any(|(_, w)| matches!(w, WTy::Str | WTy::Callback(..))) {
-                            return not_in_subset(pos, "calling a `wasm fn` that takes a string or a callback");
+                        let arrs: Vec<bool> = wargs.iter().map(|(_, w)| matches!(w, WTy::Slice(_) | WTy::Str)).collect();
+                        if wargs.iter().any(|(_, w)| matches!(w, WTy::Callback(..))) {
+                            return not_in_subset(pos, "calling a `wasm fn` that takes a callback");
                         }
                         let ptys: Vec<Ty> = args.iter().map(|x| self.ty(x.id)).collect();
                         let (a, _) = self.args_as(args, &arrs, &ptys)?;
                         val(format!("{n}({})", a.join(", ")))
+                    }
+                    Some(Callee::Native) => {
+                        let (nargs, ret) = self.info.native[n].clone();
+                        let borrow: Vec<bool> = nargs.iter().map(|a| a.1.borrowed()).collect();
+                        let ptys: Vec<Ty> = nargs.iter().map(|a| crate::check::nty_to_ty(&a.1)).collect();
+                        let (a, _) = self.args_as(args, &borrow, &ptys)?;
+                        val(self.from_std(format!("{n}({})", a.join(", ")), &ret, pos)?)
                     }
                     Some(Callee::Local) => not_in_subset(pos, "calling a function value"),
                     // (an `extern`, or a function imported from another module, which is one: JS, not in this wasm)

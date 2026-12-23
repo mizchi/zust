@@ -115,12 +115,12 @@ export default grammar({
     import_item: ($) =>
       seq('import', optional('type'), '{', commaSep(alias($.identifier, $.import_name)), '}', 'from', field('path', $.string), ';'),
 
-    // ---- the wasm layer: Rust, as tokens
-    wasm_block: ($) => seq('wasm', alias($.rust_braces, $.rust_block)),
+    // ---- the wasm layer and native code: Rust, as tokens
+    wasm_block: ($) => seq(choice('wasm', 'native'), alias($.rust_braces, $.rust_block)),
     wasm_function_item: ($) =>
       seq(
         optional($.visibility),
-        'wasm',
+        choice('wasm', 'native'),
         'fn',
         field('name', $.function_identifier),
         alias($.rust_parens, $.rust_parameters),
