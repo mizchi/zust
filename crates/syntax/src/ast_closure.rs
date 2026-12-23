@@ -897,7 +897,7 @@ fn moves_in(e: &Expr, caps: &[String], takes: TakesPlace) -> bool {
         Expr::Call(_, a) if takes(e, caps, None) || a.iter().any(|x| takes(x, caps, None)) => return true,
         // (an element of a tuple, an array or a struct literal, as an argument is: `.map(|v| (v, visitor))` (serde))
         Expr::Tuple(xs) | Expr::Array(xs) if xs.iter().any(|x| takes(x, caps, None)) => return true,
-        Expr::Struct(_, fs, _) if fs.iter().any(|(_, x)| takes(x, caps, None)) => return true,
+        Expr::Struct(_, fs, base) if base.is_some() && takes(e, caps, None) || fs.iter().any(|(_, x)| takes(x, caps, None)) => return true,
         Expr::Macro(path, args, pos) if path.segs.last().is_some_and(|s| matches!(s.name.as_str(), "print" | "println" | "eprint" | "eprintln" | "format" | "format_args" | "write" | "writeln" | "assert" | "assert_eq" | "assert_ne")) => {
             return macro_args_in(args, pos.at).is_some_and(|args| args.iter().any(|arg| moves_in(arg, caps, takes)));
         }
@@ -1097,7 +1097,8 @@ pub fn gives_away(
     moves_by_name: bool,
     moves_on_await: bool,
     moves_box_contents: bool,
-    by_value: &dyn Fn(Option<&str>, &str) -> bool,
+    by_value: &dyn Fn(Option<&str>, Option<&str>) -> bool,
+    update_moves: &dyn Fn(Option<&str>, &[(String, Expr)]) -> bool,
 ) -> bool {
     if !moves_by_name && !moves_on_await {
         return false;
@@ -1119,11 +1120,18 @@ pub fn gives_away(
             match unparen(e) {
                 Expr::Unary(op, future, _) if op == "await" => moves_on_await && named_or_boxed(future),
                 _ if !moves_by_name => false,
+                Expr::Field(..) if pat.is_none_or(binds_by_value) => {
+                    capture_field_path(e, names).is_some_and(|(_, path, _)| by_value(Some(&path), None))
+                }
+                Expr::Struct(_, fields, Some(base)) => {
+                    is_cap(unparen(base), names) && update_moves(None, fields)
+                        || capture_field_path(base, names).is_some_and(|(_, path, _)| update_moves(Some(&path), fields))
+                }
                 Expr::Assign(_, v, _) => named_or_boxed(v),
                 Expr::MethodCall(recv, m, _, args, _) => {
                     args.iter().any(named_or_boxed)
-                        || named_or_boxed(recv) && by_value(None, m)
-                        || direct_capture_field(recv, names).is_some_and(|(_, field, _)| by_value(Some(field), m))
+                        || named_or_boxed(recv) && by_value(None, Some(m))
+                        || direct_capture_field(recv, names).is_some_and(|(_, field, _)| by_value(Some(field), Some(m)))
                 }
                 Expr::For(_, _, iterable, _) => named_or_boxed(iterable),
                 _ => false,

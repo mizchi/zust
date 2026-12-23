@@ -6820,7 +6820,20 @@ impl Cx<'_> {
                     // (a statement's value is discarded: what it holds is no part of the enclosing value
                     // (`{ *v += 1; f(&format!("{v}")); (x, y) }`), but what a `break` in it gives the loop)
                     let stmt_mark = if *semi && self.bk_on() && !breaks_value(e, 0) { self.bk.frames.last().map(|f| (self.bk.frames.len(), f.len())) } else { None };
-                    let r = self.expr(e, exp);
+                    // An unused repeat of a scalar literal only evaluates the
+                    // operand. Its length may exceed the compiler's u32 layout.
+                    let r = if *semi && let Expr::Repeat(item, length) = strip_paren(e)
+                        && matches!(strip_paren(item), Expr::Lit(..))
+                        && let Some(n) = self.prog.wide_array_len(length)
+                    {
+                        let (_, ty) = self.expr(item, None)?;
+                        if n > i64::MAX as u64 / u64::from(self.prog.size_align(ty).0.max(1)) {
+                            return Err(self.at(err_pos(e), "array is too big for the target architecture".into()));
+                        }
+                        Ok((None, Ty::Unit))
+                    } else {
+                        self.expr(e, exp)
+                    };
                     if self.user_code && *semi && let Expr::Index(_, _, at) = strip_paren(e)
                         && let Ok((_, ty)) = &r && ty.is_unsized()
                     {

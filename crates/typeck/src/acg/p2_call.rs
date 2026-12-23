@@ -353,6 +353,19 @@ impl Cx<'_> {
         {
             self.fallback_never_use(r)?;
         }
+        // An array of units has no storage or element effects. Keep
+        // its length as usize for a direct query, before Ty::Array would
+        // narrow it or interpret its high values as const parameters.
+        if let Expr::MethodCall(recv, name, targs, args, _) = e
+            && matches!(name.as_str(), "len" | "is_empty") && targs.is_empty() && args.is_empty()
+            && let Expr::Repeat(value, length) = strip_paren(recv)
+            && matches!(strip_paren(value), Expr::Tuple(items) if items.is_empty())
+            && !self.explicit_traits.contains_key(&(e as *const Expr as usize))
+            && let Some(n) = self.prog.wide_array_len(length)
+        {
+            let (ty, value) = if name == "len" { (Ty::Usize, n as i128) } else { (Ty::Bool, 0) };
+            return Ok((Some(self.int_const(ty, value)), ty));
+        }
         // (E0261: a method call's lifetime arguments are the function's)
         if let Expr::MethodCall(_, _, targs, ..) = e
             && targs.iter().any(|a| matches!(a, crate::parse::GArg::Lifetime(_)))

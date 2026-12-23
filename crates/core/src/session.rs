@@ -22297,7 +22297,9 @@ fn check_required_trait_members(prog: Option<&Program>, src: &str, items: &[SrcI
         if ext.get(owner as usize) == Some(&true) || declaration(&sums[owner as usize]).is_none() {
             continue;
         }
-        let member = if !summary.fns.is_empty() {
+        // A closure in an associated constant can add synthetic
+        // callbacks. They do not turn the constant into a method.
+        let member = if summary.fns.iter().any(|(name, _)| !name.starts_with(crate::ast_summary::STATIC_CALLBACK_PREFIX)) {
             method_name(src, item).map(Member::Method)
         } else if let Some(ty) = summary.assocs.first() {
             Some(Member::Type(ty.name.trim_start_matches("r#")))

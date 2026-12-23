@@ -100,6 +100,7 @@ run-pass	array-slice-vec/issue-15730.rs
 run-pass	array-slice-vec/issue-18425.rs
 compile-fail	array-slice-vec/issue-69103-extra-binding-subslice.rs
 run-pass	array-slice-vec/ivec-pass-by-value.rs
+build-pass	array-slice-vec/large-zst-array-compilation-time-68010.rs
 compile-fail	array-slice-vec/match_arr_unknown_len.rs
 run-pass	array-slice-vec/mut-vstore-expr.rs
 run-pass	array-slice-vec/mutability-inherits-through-fixed-length-vec.rs
@@ -197,6 +198,8 @@ compile-fail	associated-consts/issue-24949-assoc-const-static-recursion-trait.rs
 compile-fail	associated-consts/issue-47814.rs
 compile-fail	associated-consts/issue-58022.rs
 compile-fail	associated-consts/issue-63496.rs
+run-pass	associated-consts/mismatched_impl_ty_2.rs
+run-pass	associated-consts/mismatched_impl_ty_3.rs
 compile-fail	associated-consts/no-assoc-item-bytes-on-usize.rs
 compile-fail	associated-consts/shadowed-const.rs
 check-pass	associated-consts/trait-associated-const-usage-43483.rs
@@ -1705,6 +1708,7 @@ compile-fail	closures/2229_closure_analysis/match/match-edge-cases_2.rs
 compile-fail	closures/2229_closure_analysis/match/non-exhaustive-match.rs
 compile-fail	closures/2229_closure_analysis/match/pattern-matching-should-fail.rs
 compile-fail	closures/2229_closure_analysis/migrations/auto_traits.rs
+check-pass	closures/2229_closure_analysis/migrations/closure-body-macro-fragment.rs
 run-pass	closures/2229_closure_analysis/migrations/insignificant_drop.rs
 check-pass	closures/2229_closure_analysis/migrations/issue-86753.rs
 check-pass	closures/2229_closure_analysis/migrations/issue-90024-adt-correct-subst.rs
@@ -1715,6 +1719,7 @@ run-pass	closures/2229_closure_analysis/migrations/nested-copy-drops-83176.rs
 run-pass	closures/2229_closure_analysis/migrations/no_migrations.rs
 check-pass	closures/2229_closure_analysis/migrations/old_name.rs
 compile-fail	closures/2229_closure_analysis/migrations/precise.rs
+run-pass	closures/2229_closure_analysis/migrations/precise_no_migrations.rs
 compile-fail	closures/2229_closure_analysis/migrations/significant_drop.rs
 run-pass	closures/2229_closure_analysis/migrations/unpin_no_migration.rs
 compile-fail	closures/2229_closure_analysis/only-inhabited-variant-stable.rs
@@ -1728,6 +1733,7 @@ check-pass	closures/2229_closure_analysis/run_pass/destructure_patterns.rs
 run-pass	closures/2229_closure_analysis/run_pass/disjoint-capture-in-same-closure.rs
 run-pass	closures/2229_closure_analysis/run_pass/edition.rs
 run-pass	closures/2229_closure_analysis/run_pass/filter-on-struct-member.rs
+run-pass	closures/2229_closure_analysis/run_pass/fru_syntax.rs
 check-pass	closures/2229_closure_analysis/run_pass/issue-87378.rs
 run-pass	closures/2229_closure_analysis/run_pass/issue-88372.rs
 check-pass	closures/2229_closure_analysis/run_pass/issue-88431.rs
@@ -2653,6 +2659,7 @@ compile-fail	consts/const_unsafe_unreachable_ub.rs
 run-pass	consts/consts-in-patterns.rs
 compile-fail	consts/control-flow/assert.rs
 run-pass	consts/control-flow/basics.rs
+build-pass	consts/control-flow/dead_branches_dont_eval.rs
 check-pass	consts/control-flow/exhaustive-c-like-enum-match.rs
 check-pass	consts/control-flow/feature-gate-const-if-match.rs
 compile-fail	consts/control-flow/interior-mutability.rs
@@ -2741,6 +2748,7 @@ compile-fail	consts/issue-63952.rs
 compile-fail	consts/issue-64662.rs
 check-pass	consts/issue-65348.rs
 check-pass	consts/issue-66342.rs
+check-pass	consts/issue-66397.rs
 compile-fail	consts/issue-66693-panic-in-array-len.rs
 compile-fail	consts/issue-66693.rs
 compile-fail	consts/issue-68542-closure-in-array-len.rs
@@ -2771,6 +2779,7 @@ compile-fail	consts/large_const_alloc.rs
 check-pass	consts/let-irrefutable-pattern-ice-120337.rs
 run-pass	consts/load-preserves-partial-init.rs
 compile-fail	consts/local-var-in-associated-const.rs
+run-pass	consts/locals-in-const-fn.rs
 compile-fail	consts/long-constant-evaluation-cause-dead-code.rs
 compile-fail	consts/long-constant-evaluation-cause-ice-in-sty.rs
 check-pass	consts/manually_drop_structural_eq.rs
@@ -2814,6 +2823,7 @@ run-pass	consts/promoted_const_call4.rs
 compile-fail	consts/promoted_running_out_of_memory_issue-130687.rs
 compile-fail	consts/promoted_size_overflow.rs
 check-pass	consts/promotion-drop-type-static-lifetime-86672.rs
+run-pass	consts/promotion-mutable-ref.rs
 compile-fail	consts/qualif-union.rs
 compile-fail	consts/qualif_overwrite.rs
 compile-fail	consts/qualif_overwrite_2.rs
@@ -11346,6 +11356,7 @@ run-pass	unboxed-closures/unboxed-closures-infer-fnonce.rs
 run-pass	unboxed-closures/unboxed-closures-infer-kind.rs
 run-pass	unboxed-closures/unboxed-closures-infer-upvar.rs
 run-pass	unboxed-closures/unboxed-closures-monomorphization.rs
+run-pass	unboxed-closures/unboxed-closures-move-from-projection-issue-30046.rs
 run-pass	unboxed-closures/unboxed-closures-move-mutable.rs
 run-pass	unboxed-closures/unboxed-closures-move-some-upvars-in-by-ref-closure.rs
 compile-fail	unboxed-closures/unboxed-closures-mutated-upvar-from-fn-closure.rs
