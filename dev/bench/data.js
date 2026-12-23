@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798035159895,
+  "lastUpdate": 1798035171208,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -363364,6 +363364,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 474.055,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ed8c2dd15ed39bd0d314052d794bcd2da34e832d",
+          "message": "zustscript: `native fn`, and executables with `--target native` (#2464)\n\n* zustscript: @js / @native, the calls between sides checked, and --entry\n\n`@js fn` runs only as JavaScript and `@native fn` only as native code (now the\nRust of --emit-rust); a function without an attribute runs where its caller\ndoes. What a function reaches must compile for its side, except JS calling\nwasm through the glue: a call that leaves its side is an error at the call,\nwith the way there.\n\n`--entry f` builds the exports named and what they reach. An export the output\ncannot hold is an error, not left out.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* A `str` range of a block inside another such range keeps its locals' types\n\n`&({ let s = ..; s.push_str(&({ let t = f(); t })[..]); s })[..]` is E0608\nno more: the outer range is written as a method call on a copy of the block,\nwhose expressions had lost the types inference found for them.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* A range of a new value: blocks in a `for`'s body, and its elements are dropped\n\n`&({ let t = f(); t })[..]` in a loop's body has no type from inference: the\nblock is evaluated once, for the type it has. `&f()[..]` and `&({ .. })[..]`\nof a Vec or a box now drop it with the statement's temporaries: it leaked.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: `native fn`, and executables with `--target native`\n\nA `native fn`'s body is Rust that only native code calls: the way to the OS.\nIts results may be std's Option / Result, which become the file's own.\n`zsc app.zsc --target native -o app` builds the entry (`main`) with zustc.\nA `wasm fn` that takes a `&str` can be called from lowered code too.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* A block's value a range owns is copied out of the variable it was moved from\n\n`f(&({ xs })[..], &({ xs = g(); h() })[..])`: the first range read the new\n`xs`, and once the range owned its value, both dropped it.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T13:08:46Z",
+          "tree_id": "f2d49cebf6aafc588d4595a010dcfc1ecf17329b",
+          "url": "https://github.com/mizchi/zust/commit/ed8c2dd15ed39bd0d314052d794bcd2da34e832d"
+        },
+        "date": 1798035169731,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.01,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.122,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.926,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 54.41,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 4.588,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 0.997,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.963,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 505.833,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 480.609,
             "unit": "MiB"
           }
         ]
