@@ -3661,14 +3661,15 @@ impl Cx<'_> {
             }
         }
         let is_const = matches!(e, Expr::Path(..)) && self.const_of(e).is_some();
-        let mut p = if is_place_expr(e) && !is_const {
+        let p = if is_place_expr(e) && !is_const {
             self.place(e)?
         } else {
             // (a new value an index expression indexes (`[A(1)][0]`, `f()[0]`, `Box::new([..])[0]`, `vec![..][1]`) is a
             // temporary of the statement: dropped with them. Not for the other callers (a `for` loop owns its array, or
             // moves its elements out))
             let fresh = own
-                && matches!(strip_paren(e), Expr::Array(_) | Expr::Repeat(..) | Expr::Call(..) | Expr::MethodCall(..) | Expr::Macro(..) | Expr::Struct(..) | Expr::Tuple(_));
+                && matches!(strip_paren(e), Expr::Array(_) | Expr::Repeat(..) | Expr::Call(..) | Expr::MethodCall(..) | Expr::Macro(..) | Expr::Struct(..) | Expr::Tuple(_)
+                    | Expr::Block(None, ..) | Expr::If(..) | Expr::Match(..));
             let expected = expected_element.and_then(|element| self.indexed_method_result(e, element));
             match self.expr(e, expected)? {
                 (Some(a), t) if t.is_agg() => {
@@ -3689,6 +3690,12 @@ impl Cx<'_> {
                 }
             }
         };
+        self.indexed_place(p)
+    }
+
+    /// The elements of a place that is an array, a slice or a Vec, through references and boxes: (pointer, length,
+    /// element type)
+    fn indexed_place(&mut self, mut p: Place) -> R<(Value, Value, Ty)> {
         loop {
             p = match p {
                 Place::Mem(a, o, Ty::Array(t, n)) => {
@@ -3834,7 +3841,26 @@ impl Cx<'_> {
             }
         }
         let sref = Ty::Ref(m, intern(Ty::Str));
-        let str_fat = if is_string {
+        // (a block whose type inference has no record of, `&({ let t = f(); t })[..]` in a copied body (a `for`'s):
+        // evaluated here, once, for the type it has)
+        let mut value = None;
+        if base_ty.is_none() && matches!(strip_paren(base), Expr::Block(None, ..) | Expr::If(..) | Expr::Match(..)) {
+            let (v, ty) = self.expr(base, None)?;
+            let Some(v) = v else { return Ok((None, Ty::Never)) };
+            // (a temporary of the statement; a box of a sized value is that value's address)
+            self.own_temp(v, ty);
+            value = Some((v, match ty {
+                Ty::Box(inner @ Ty::Struct(_)) => *inner,
+                ty => ty,
+            }));
+        }
+        let evaluated_string = value.is_some_and(|(_, ty)| matches!(self.strip_refs(ty), Ty::Str)
+            || matches!(self.strip_refs(ty), Ty::Struct(sid) if self.prog.structs[sid as usize].base.is_none() && self.prog.structs[sid as usize].name == "String"));
+        let str_fat = if let (true, Some((v, ty))) = (evaluated_string, value) {
+            // (a String is its address, as a reference to it)
+            let borrowed = if matches!(ty, Ty::Ref(..)) { ty } else { Ty::Ref(m, intern(ty)) };
+            Some(self.deref_coerce(Some(v), borrowed, sref))
+        } else if is_string {
             let method = if m { "as_mut_str" } else { "as_str" };
             let ne = self.keep_expr(mcall(paren(base), method, vec![]));
             // (inference keys are addresses: a block's locals keep their types in the copy, `&({ let t = f(); t })[..]`
@@ -3885,7 +3911,17 @@ impl Cx<'_> {
             let fat = self.make_fat_v(start, n);
             return Ok((Some(fat), sref));
         }
-        let (ptr, len, elem) = self.indexable(base)?;
+        let (ptr, len, elem) = match value {
+            Some((v, Ty::Ref(_, i))) => self.indexed_place(Place::Mem(v, 0, *i))?,
+            Some((v, Ty::Box(i))) => self.indexed_place(Place::Mem(v, 0, *i))?,
+            Some((v, ty)) if ty.is_agg() => self.indexed_place(Place::Mem(v, 0, ty))?,
+            Some((_, ty)) => return err(SP, format!("cannot index into a value of type `{}`", self.prog.tn(ty))),
+            None => {
+                // (a new value is a temporary of the statement, `&f()[..]`: a range only borrows)
+                self.index_owns = true;
+                self.indexable(base)?
+            }
+        };
         let Some((lo, hi)) = self.slice_index_bounds(rg, len)? else { return Ok((None, Ty::Never)) };
         let c1 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, lo, hi);
         self.panic_unless(c1);
