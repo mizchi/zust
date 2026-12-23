@@ -41,6 +41,7 @@
 use crate::ast::*;
 use crate::check::{Builtin, Callee, Info, On, Ty};
 use crate::js::inst_name;
+use crate::link::Files;
 use crate::own::{self, Live};
 use crate::wasm::{From, Piece, WFn, block, push_piece};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -354,12 +355,14 @@ impl Module {
 }
 
 /// Emit a Rust module with native signatures and any embedded Rust definitions.
-pub fn rust_module(items: &[Item], info: &Info) -> Result<Module, Vec<(Pos, String)>> {
+/// (`files`: the Rust of an imported file goes in a `mod` of its own)
+pub fn rust_module(items: &[Item], info: &Info, files: &Files) -> Result<Module, Vec<(Pos, String)>> {
     let (_, mut text, fns) = lower_apart(items, info, &[], Target::Rust)?;
     let mut pieces = vec![];
     for (name, t) in fns {
         push_piece(&mut text, &mut pieces, &t, From::Fn(name));
     }
+    let mut texts = vec![];
     for item in items {
         let (t, public, from) = match item {
             Item::WasmFn { text, public, at, .. } => (text.as_str(), *public, From::Text(*at)),
@@ -370,12 +373,30 @@ pub fn rust_module(items: &[Item], info: &Info) -> Result<Module, Vec<(Pos, Stri
             }
             _ => continue,
         };
+        let (Item::WasmFn { pos, .. } | Item::NativeFn { pos, .. } | Item::WasmRaw(_, pos) | Item::NativeRaw(_, pos)) = item else { unreachable!() };
+        let f = matches!(item, Item::WasmFn { .. } | Item::NativeFn { .. });
+        let module = files.module(*pos);
+        texts.push((module, t, public || f && !module.is_empty(), from));
+    }
+    // (sorted: a file's are together)
+    let mut open = "";
+    for (module, t, public, from) in texts {
+        if module != open {
+            if !open.is_empty() {
+                push_piece(&mut text, &mut pieces, "}", From::Fn(String::new()));
+            }
+            push_piece(&mut text, &mut pieces, &format!("mod {module} {{"), From::Fn(String::new()));
+            open = module;
+        }
         match (public, from) {
             // (the first line's columns count from before the `pub`)
             (true, From::Text(at)) => push_piece(&mut text, &mut pieces, &format!("pub {t}"), From::Text(Pos { col: at.col.saturating_sub(4), ..at })),
             (true, from) => push_piece(&mut text, &mut pieces, &format!("pub {t}"), from),
             (false, from) => push_piece(&mut text, &mut pieces, t, from),
         }
+    }
+    if !open.is_empty() {
+        push_piece(&mut text, &mut pieces, "}", From::Fn(String::new()));
     }
     Ok(Module { text, pieces })
 }
@@ -435,8 +456,10 @@ fn lower_apart(items: &[Item], info: &Info, wanted: &[(String, Vec<Ty>)], target
     // Even a private @wasm definition that has no callers must be valid Rust.
     // Only instances reached from JS need a boundary adapter.
     for item in items {
-        if let Item::Fn { name, generics, bounds, wasm, .. } = item
+        if let Item::Fn { name, public, generics, bounds, wasm, .. } = item
             && (target == Target::Rust || *wasm)
+            // (one for any type has the instances its callers need)
+            && (*public || generics.iter().all(|g| bounds.iter().any(|b| b.0 == *g)))
         {
             for types in crate::js::all_instances(generics, bounds) {
                 l.want(name, types);
@@ -1263,8 +1286,8 @@ impl<'a> Lower<'a> {
             }
             Pat::Lit(Lit::Int(n), _) => n.to_string(),
             Pat::Lit(Lit::Bool(b), _) => b.to_string(),
-            Pat::Variant(_, v, subs, _) => {
-                let en = self.info.variant_of[v].clone();
+            Pat::Variant(en, v, subs, _) => {
+                let en = en.clone().unwrap_or_else(|| self.info.variant_of[v].clone());
                 self.used.insert(en.clone());
                 // (the payload's types, in this instance)
                 let fts: Vec<Ty> = match t {

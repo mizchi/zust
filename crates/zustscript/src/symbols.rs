@@ -327,7 +327,7 @@ pub fn finder<'a>(here: &'a Decls, items: &'a [Item], base: &'a Path, sources: &
         _ => None,
     });
     let ts_fns = items.iter().filter_map(|it| match it {
-        Item::Extern { name, zsc: false, .. } if !here.fns.contains_key(name) => Some((name.as_str(), it)),
+        Item::Extern { name, zsc: None, .. } if !here.fns.contains_key(name) => Some((name.as_str(), it)),
         _ => None,
     });
     Finder { here, ts_fns: ts_fns.collect(), files: Files { base, sources, zsc: HashMap::new() }, items: foreign.collect(), memo: HashMap::new() }

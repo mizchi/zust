@@ -83,7 +83,7 @@ fn answer(src: &str, items: Vec<Item>, p: &Parser, path: &Path, sources: &Source
         }
     }
     let decls = symbols::decls(&items, &p.names, src);
-    let zsc = crate::zscimport::expand(items, &base, &mut vec![sources.key(path)], sources).items;
+    let zsc = crate::zscimport::expand(items, &base, &mut vec![sources.key(path)], sources, false).items;
     let items = ast::with_prelude(crate::tsimport::expand(zsc, &base, sources).items);
     let mut ck = Checker::new();
     ck.want = Some(Want::default());
@@ -303,7 +303,7 @@ fn importable(names: &[(String, Pos)], from: &str, values: bool, path: &Path, ba
     // (each at a line of its own, which its error names)
     let asked = all.iter().enumerate().map(|(k, n)| (n.clone(), Pos { line: k as u32 + 2, col: 0 })).collect();
     let import = Item::ImportType { names: asked, from: from.to_string(), values, pos: Pos { line: 1, col: 0 } };
-    let got = crate::zscimport::expand(vec![import], base, &mut vec![sources.key(path)], sources);
+    let got = crate::zscimport::expand(vec![import], base, &mut vec![sources.key(path)], sources, false);
     let got = if zsc { got } else { crate::tsimport::expand(got.items, base, sources) };
     let bad: Vec<u32> = got.errors.iter().filter(|e| e.1.file.is_none()).map(|e| e.1.pos.line).collect();
     if bad.contains(&1) {
