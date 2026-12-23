@@ -10863,6 +10863,20 @@ impl Cx<'_> {
                     return self.expr(ne, expected);
                 }
             }
+            // (`core::num::NonZeroU64::try_from(x)`: a standard numeric alias through std::num / core::num is the alias,
+            // `NonZeroU64::try_from(x)`, which keeps its argument (u64's impl, not `TryFrom<NonZero<u128>>`'s), as
+            // inference reads it)
+            if let [root, module, owner, member] = p.segs.as_slice()
+                && matches!(root.name.as_str(), "std" | "core") && module.name == "num"
+                && root.args.is_empty() && module.args.is_empty()
+                && self.prog.aliases.contains_key(&owner.name)
+                && let Some(Ty::Struct(id)) = self.prog.path_self(p, &self.env)
+                && self.prog.is_prelude_ty(Ty::Struct(id))
+            {
+                let np = Path { global: false, segs: vec![owner.clone(), member.clone()], ..p.clone() };
+                let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, np)), cargs.clone()));
+                return self.expr(ne, expected);
+            }
         }
         // (`core::ffi::c_int::try_from(x)` / `std::os::raw::c_uint::from(x)`: a function of a primitive named by one of
         // core::ffi's C types through std's modules is the primitive's, as `c_int::try_from(x)` under a `use` is. The
