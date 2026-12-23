@@ -105,6 +105,17 @@ impl FnSig {
         self.is_unsafe || self.target_features.is_some()
     }
 
+    /// Preserve the same static return lifetime on a function item as
+    /// on a pointer with its written signature.
+    pub fn static_adt_output(&self) -> bool {
+        matches!(self.ret, Ty::Struct(_)) && self.regions.as_ref().is_some_and(|r| {
+            let Some((output, inputs)) = r.slots.split_last() else { return false };
+            !output.is_empty() && output.iter().all(|&code| code == crate::types::R_STATIC)
+                && self.params.iter().zip(inputs).any(|(t, slots)| matches!(t, Ty::Ref(..))
+                    && slots.first().is_some_and(|&c| c != crate::types::R_STATIC))
+        })
+    }
+
     /// Whether it needs monomorphization (it is not compiled directly)
     pub fn is_generic(&self) -> bool {
         !self.generics.is_empty()
@@ -5716,14 +5727,17 @@ impl Program {
             // (FNV-1a over the names in order)
             p.targ_traits_key = names.iter().flat_map(|n| n.bytes().chain([0])).fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)) | 1;
         }
-        for (item, _, shape, _) in &mut sdefs {
+        for (item, owner, shape, generics) in &mut sdefs {
             let Some(bounds) = sums[*item].adt_field_bounds.as_deref() else { continue };
+            // A field C::Item under C: Factory<Self> uses the enclosing
+            // type with its current arguments as the trait argument.
+            let self_ty = TySyn::App(owner.clone(), generics.iter().cloned().map(TySyn::Named).collect());
             let mut qualify = |(_, ty): &mut (String, TySyn)| {
                 fn_bound_outputs(ty, &bounds.params, 0);
                 let mut names = FxSet::default();
                 param_projection_names(ty, &mut names);
                 if !names.is_empty() {
-                    qualify_bound_projections(&p, ty, &bounds.params, &names, None, true, 0);
+                    qualify_bound_projections(&p, ty, &bounds.params, &names, Some(&self_ty), true, 0);
                 }
             };
             match shape {
@@ -14045,7 +14059,7 @@ impl Program {
             TySyn::FnPtr(v, abi) => {
                 let mut ts = v.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 let ret = ts.pop().unwrap_or(Ty::Unit);
-                Ty::Fn(intern_fn(FnTy { foreign_abi: abi.foreign_abi, is_unsafe: abi.is_unsafe, params: ts, ret }))
+                Ty::Fn(intern_fn(FnTy { static_adt_output: abi.static_adt_output, foreign_abi: abi.foreign_abi, is_unsafe: abi.is_unsafe, params: ts, ret }))
             }
             TySyn::Array(inner, len) => {
                 let n = match len {
@@ -17229,7 +17243,7 @@ impl Program {
         if item.regions.is_some() && static_return.is_none() {
             return None;
         }
-        let callback = Ty::Fn(intern_fn(FnTy { foreign_abi: false, is_unsafe: false, params, ret }));
+        let callback = Ty::Fn(intern_fn(FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
         if self.has_param(callback) || ret.is_unsized() {
             return None;
         }
@@ -17528,7 +17542,7 @@ impl Program {
         let expected = self.resolve_g(&layout.signature.params[0], &names).ok()?;
         let params = item.params.iter().map(|ty| self.resolve(ty)).collect::<R<Vec<_>>>().ok()?;
         let ret = self.resolve(&item.ret).ok()?;
-        let actual = Ty::Fn(intern_fn(FnTy { foreign_abi: item.foreign_abi, is_unsafe: item.is_unsafe || item.target_features.is_some(), params, ret }));
+        let actual = Ty::Fn(intern_fn(FnTy { static_adt_output: false, foreign_abi: item.foreign_abi, is_unsafe: item.is_unsafe || item.target_features.is_some(), params, ret }));
         let mut solved = [None; 2];
         solved[layout.count] = Some(Ty::Array(intern(Ty::Unit), count));
         if self.has_param(actual) || ret.is_unsized() || !self.match_ty_exact(expected, actual, &mut solved) {
@@ -19256,17 +19270,39 @@ impl Program {
             return s;
         }
         let mut d = StructDef::blank(format!("{name}#"), false);
-        d.placeholder = Some(bounds.to_vec());
+        // Default methods can rely on a higher-ranked GAT equality
+        // declared on Self. A binding at one specific lifetime cannot
+        // be used for all instantiations of that associated type.
+        let mut effective = bounds.to_vec();
+        if name == "Self" && !self.gat_declared.is_empty()
+            && let Some(owner) = self.sigs.get(id as usize).and_then(|s| s.trait_of.as_ref())
+            && let Some((params, supers)) = self.trait_lt_supers.get(owner)
+        {
+            for bound in supers {
+                let Some((lhs, _)) = bound.split_once('=') else { continue };
+                let Some((_, arg)) = lhs.rsplit_once('<') else { continue };
+                let Some(lt) = arg.trim().strip_suffix('>').map(str::trim) else { continue };
+                if lt.starts_with('\'') && lt != "'static" && lt != "'_"
+                    && lt[1..].chars().all(|c| c.is_alphanumeric() || c == '_')
+                    && !params.iter().any(|p| p == lt) && !effective.contains(bound)
+                    && let [(member, _)] = crate::ast_summary::assoc_bindings(bound).as_slice()
+                    && self.gat_declared_of(bound, member)
+                {
+                    effective.push(bound.clone());
+                }
+            }
+        }
         d.placeholder_of = Some((id, k));
         d.maybe_unsized = self.fn_unsized_gens.get(&id).is_some_and(|v| v.contains(&(k as usize)));
         // (by the fn's name, not its number, which another build of the program may give another fn: an instance's
         // check is cached by the key this makes (placeholder_named reads the name back))
         let mut h = KeyHasher::new();
         match self.names.get(id as usize) {
-            Some(owner) => h.add(&("placeholder", owner.as_str(), k, bounds)),
+            Some(owner) => h.add(&("placeholder", owner.as_str(), k, effective.as_slice())),
             None => h.add(&("placeholder", id, k)),
         }
         d.deep = h.finish();
+        d.placeholder = Some(effective);
         let mut g = self.structs.placeholders.lock().unwrap();
         if let Some(&s) = g.get(&(id, k)) {
             return s;
@@ -20502,6 +20538,21 @@ impl Program {
         Ty::Assoc(intern_assoc(AssocTy { base: tup, name: format!("{}SliceIndex#Output", crate::ast_types::TARGS_PREFIX) }))
     }
 
+    /// A function's identity is independent of its signature. In particular
+    /// the item can be returned without recursively constructing its result.
+    pub fn opaque_fn_item(&mut self, id: u32) -> Ty {
+        let mut def = StructDef::blank(format!("#fn_item:{}", self.names[id as usize]), false);
+        def.laid = true;
+        let mut h = KeyHasher::new();
+        h.add(&def.name);
+        def.deep = h.finish();
+        let sid = self.structs.push(def);
+        let traits = vec![String::from("Clone"), String::from("Copy")];
+        self.impls.extend(traits.iter().map(|t| (sid, t.clone())));
+        self.derived.insert(sid, traits);
+        Ty::Struct(sid)
+    }
+
     pub fn tuple_base(&self, n: usize) -> u32 {
         if let Some(&id) = self.structs.tuples.lock().unwrap().get(&n) {
             return id;
@@ -21367,6 +21418,21 @@ impl Program {
             }
             _ => None,
         }
+    }
+
+    /// Use the same specialized From impls for qualified and imported Cow.
+    pub fn qualified_cow_from(&self, path: &crate::parse::Path) -> Option<crate::parse::Path> {
+        let [root, module, cow, method] = path.segs.as_slice() else { return None };
+        if !matches!(root.name.as_str(), "std" | "alloc") || module.name != "borrow" || cow.name != "Cow"
+            || method.name != "from" || !self.is_prelude_cow_slice(*self.struct_index.get("Cow")?)
+            || path.segs.iter().any(|seg| !seg.args.is_empty())
+        {
+            return None;
+        }
+        let mut short = path.clone();
+        short.global = false;
+        short.segs.drain(..2);
+        Some(short)
     }
 
     pub(crate) fn is_prelude_cow_slice(&self, base: u32) -> bool {
@@ -23904,7 +23970,7 @@ impl Program {
             if params.iter().chain([&ret]).any(|&ty| self.has_param(ty)) {
                 continue;
             }
-            let candidate = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params, ret }));
+            let candidate = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
             if inferred.is_some_and(|previous| previous != candidate) {
                 return None;
             }
@@ -24033,7 +24099,7 @@ impl Program {
         let syn = crate::ast_types::tysyn(&written, None).ok()?;
         let Ty::Fn(expected) = self.resolve_env(&syn, env).ok()? else { return None };
         if params != expected.params {
-            let got = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params, ret: output }));
+            let got = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret: output }));
             return Some(format!("type mismatch in closure arguments: expected `{}`, found `{}` (E0631)", self.tn(Ty::Fn(expected)), self.tn(got)));
         }
         (output != expected.ret).then(|| format!(
@@ -24338,6 +24404,7 @@ impl Program {
                 }
             }
             Ty::Fn(f) if self.has_param(t) => Ty::Fn(intern_fn(FnTy {
+                static_adt_output: f.static_adt_output,
                 foreign_abi: f.foreign_abi,
                 is_unsafe: f.is_unsafe,
                 params: f.params.iter().map(|&p| self.subst(p, args)).collect(),
@@ -24530,6 +24597,7 @@ impl Program {
             // (`dyn A<T>` against `dyn A<i32>`: their type arguments)
             // (or the same with its parameters' names, the ones known given: a value coerced to the type with them
             // (dyn_unmarked), `Fn(i32) -> U` for `Fn(T) -> U` with T = i32)
+            (Ty::Dyn(p), Ty::Dyn(a)) if Self::dyn_impl_elided(p, a) => true,
             (Ty::Dyn(p), Ty::Dyn(a)) if p != a && p.contains(PMARK) && self.dyn_named_as(p, a, sol) => true,
             (Ty::Dyn(p), Ty::Dyn(a)) if p != a && p.contains(PMARK) => match (self.dyn_parts(p), self.dyn_parts(a)) {
                 // (a trait object's arguments are no coercion site: their references' mutabilities agree)
@@ -24579,7 +24647,7 @@ impl Program {
             Ty::Box(i) => Ty::Box(intern(self.dyn_unmarked(*i))),
             Ty::Slice(i) => Ty::Slice(intern(self.dyn_unmarked(*i))),
             Ty::Array(i, n) => Ty::Array(intern(self.dyn_unmarked(*i)), n),
-            Ty::Fn(f) => Ty::Fn(intern_fn(FnTy { foreign_abi: f.foreign_abi, is_unsafe: f.is_unsafe, params: f.params.iter().map(|&p| self.dyn_unmarked(p)).collect(), ret: self.dyn_unmarked(f.ret) })),
+            Ty::Fn(f) => Ty::Fn(intern_fn(FnTy { static_adt_output: f.static_adt_output, foreign_abi: f.foreign_abi, is_unsafe: f.is_unsafe, params: f.params.iter().map(|&p| self.dyn_unmarked(p)).collect(), ret: self.dyn_unmarked(f.ret) })),
             Ty::Struct(sid) => match self.structs[sid as usize].base {
                 Some(b) => {
                     let args: Vec<Ty> = self.structs[sid as usize].args.iter().map(|&a| self.dyn_unmarked(a)).collect();
@@ -26389,6 +26457,17 @@ impl Program {
         base.split('+').next()?.trim().path_tail()
     }
 
+    /// A single generic lifetime on the impl's trait object can match
+    /// an elided argument. Preserve the principal and both auto traits.
+    pub(crate) fn dyn_impl_elided(pattern: &str, actual: &str) -> bool {
+        let (p, ps, py) = crate::types::dyn_autos(pattern);
+        let (a, send, sync) = crate::types::dyn_autos(actual);
+        ps == send && py == sync && p.strip_prefix(a)
+            .and_then(|s| s.trim().strip_prefix('<')?.strip_suffix('>'))
+            .and_then(|s| s.trim().strip_prefix('\''))
+            .is_some_and(|arg| !arg.is_empty() && arg != "static" && arg.chars().all(|c| c.is_alphanumeric() || c == '_'))
+    }
+
     /// Whether two types `&..&dyn Tr` are one: the same references to the same principal, the object's lifetime and
     /// written form apart (`&'a (dyn Tr + 'a)`)
     pub fn same_dyn_ref(a: Ty, b: Ty) -> bool {
@@ -27096,6 +27175,9 @@ impl Program {
                 let prefix = f.qualifiers().prefix();
                 match f.ret {
                     Ty::Unit => format!("{prefix}fn({})", ps.join(", ")),
+                    // Instance symbols also use tn. Distinct pointer types
+                    // must retain distinct symbols for generic TypeId calls.
+                    r if f.static_adt_output => format!("{prefix}fn({}) -> {}<'static>", ps.join(", "), self.tn(r)),
                     r => format!("{prefix}fn({}) -> {}", ps.join(", "), self.tn(r)),
                 }
             }
@@ -27172,6 +27254,7 @@ impl Program {
                 self.hash_ty(a.base, h);
             }
             Ty::Fn(f) => {
+                if f.static_adt_output { h.add(&113u8); }
                 h.add(&(109u8, f.params.len()));
                 for &p in f.params.iter().chain([&f.ret]) {
                     self.hash_ty(p, h);

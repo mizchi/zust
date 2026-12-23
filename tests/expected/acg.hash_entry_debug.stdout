@@ -1,0 +1,2 @@
+Entry(VacantEntry("new"))
+Entry(OccupiedEntry { key: "existing", value: 7, .. })

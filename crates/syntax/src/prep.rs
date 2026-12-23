@@ -288,7 +288,7 @@ pub(crate) fn prep_to_flatten(
         let _ = std::fs::write(p, s2);
     }
     // (`mod r#ref` (zerocopy, #374): its raw name as a plain one throughout, which the modules' flattening can prefix)
-    let unraw = if has_raw_mod(s2) { lexer::rename_raw_mods_with_spans(s2, spans.as_deref_mut()) } else { None };
+    let unraw = if has_raw_mod(s2) { lexer::rename_raw_mods_with_spans(s2, spans.as_deref_mut(), cfg.is_some_and(|cfg| cfg.edition == 2015)) } else { None };
     let s2: &str = unraw.as_deref().unwrap_or(s2);
     lap.lap("raw mods");
     // (a block's glob of an enum, whose variant another enum shares: hoisting moves the `use` out of the block)

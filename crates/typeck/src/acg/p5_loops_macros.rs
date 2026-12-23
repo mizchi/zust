@@ -951,6 +951,18 @@ impl Cx<'_> {
                 }
             }
         }
+        // Moving a Vec into a loop transfers borrows stored in its
+        // elements. The iterator does not borrow the Vec itself.
+        if self.bk_on() && items.is_none() && let Expr::For(_, _, expr, _) = f
+            && let Expr::Path(None, _) = strip_paren(expr)
+            && let Some(Ty::Struct(sid)) = self.peek(expr)
+            && let Some((_, _, elem)) = self.vec_fields(sid)
+            && self.bk_ty(elem).1
+        {
+            let mut srcs = vec![];
+            self.bk_direct_pub(expr, &mut srcs);
+            items = Some(srcs);
+        }
         // (an entry for every loop, empty for one over a value: its items hold nothing of an enclosing loop's)
         self.bk.for_items.push(items.unwrap_or_default());
         self.bk.for_temps.push(temp);
@@ -4786,7 +4798,7 @@ impl Cx<'_> {
     /// `fn() {foo}`, the type of a fn item as rustc writes it
     pub(crate) fn fn_item_ty_shown(&self, item: u32) -> String {
         let sig = &self.prog.sigs[item as usize];
-        let ptr = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
+        let ptr = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
         format!("{} {{{}}}", self.prog.tn(ptr), self.fn_item_shown(item))
     }
 
@@ -4875,6 +4887,13 @@ impl Cx<'_> {
 
     /// Fn item to fn pointer value. Generic: type arguments from the turbofish or expected type (`fn(i64) -> i64`)
     pub(crate) fn fn_value(&mut self, e: &Expr, id: u32, expected: Option<Ty>) -> R<V> {
+        if let Some(Ty::Struct(sid)) = expected
+            && self.prog.sigs[id as usize].ret == Ty::Struct(sid)
+            && self.prog.structs[sid as usize].name.strip_prefix("#fn_item:") == Some(self.prog.names[id as usize].as_str())
+        {
+            let ty = Ty::Struct(sid);
+            return Ok((Some(self.temp(ty)), ty));
+        }
         let expected = expected.or_else(|| {
             if !self.prog.sigs[id as usize].is_generic() {
                 return None;
@@ -5043,7 +5062,7 @@ impl Cx<'_> {
         } else {
             sig.pointer_is_unsafe()
         };
-        let pointer = crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, is_unsafe, params: sig.params.clone(), ret: sig.ret });
+        let pointer = crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe, params: sig.params.clone(), ret: sig.ret });
         let t = match expected {
             Some(Ty::Fn(want)) if pointer.coerces_to(want) => Ty::Fn(want),
             _ => Ty::Fn(pointer),
@@ -5064,7 +5083,7 @@ impl Cx<'_> {
             return None;
         }
         let &identity = self.prog.index.get("__core_identity")?;
-        let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params: vec![source], ret: source }));
+        let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![source], ret: source }));
         let expression = self.keep_expr(path_expr("__core_identity"));
         Some(self.fn_value_with_owner(expression, identity, Some(signature), None))
     }
@@ -5401,6 +5420,7 @@ impl Cx<'_> {
             };
             if let Some(id) = function {
                 let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy {
+                    static_adt_output: false,
                     foreign_abi: false,
                     is_unsafe: false,
                     params: vec![source], ret: target,
@@ -5800,6 +5820,7 @@ impl Cx<'_> {
                 glue.pos = p.pos;
                 let expected = if inferred.is_some() {
                     Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy {
+                        static_adt_output: false,
                         foreign_abi: false, is_unsafe: false, params: vec![Ty::Ref(false, intern(ty))], ret: ty,
                     })))
                 } else {

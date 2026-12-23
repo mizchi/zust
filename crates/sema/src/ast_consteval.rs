@@ -1707,7 +1707,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                                 && let Some((_, inputs, result)) = crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(tr).0) => {
                                 let params = inputs.iter().map(|t| prog.resolve(t)).collect::<Result<Vec<_>, _>>()?;
                                 let ret = prog.resolve(&result)?;
-                                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { params, ret, foreign_abi: false, is_unsafe: false }))
+                                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, params, ret, foreign_abi: false, is_unsafe: false }))
                             }
                             None => crate::ast_infer::const_pointee(prog, x).ok_or_else(|| format!("cannot infer the concrete type for `dyn {tr}`"))?,
                         };

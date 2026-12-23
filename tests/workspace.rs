@@ -3492,6 +3492,46 @@ fn workspace_globs_use_the_exporting_crates_root() {
 }
 
 #[test]
+fn workspace_imports_and_bounds_use_the_expanded_tokens_origin() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("macro_token_origins");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    std::fs::write(dir.join("dep.rs"), r#"
+#[macro_export]
+macro_rules! imports { () => { fn check() { enum Choice { A } use Choice::*; } }; }
+#[macro_export]
+macro_rules! lifetime { ($name:ident) => { $name! { 'a } }; }
+"#).unwrap();
+    let app = dir.join("app.rs");
+    std::fs::write(&app, "fn main() {}").unwrap();
+    for edition in [2015, 2018] {
+        std::fs::write(&manifest, format!("lib dep dep.rs edition={edition}\nbin app app.rs dep edition=2018\n")).unwrap();
+        let crates = zustc::session::read_workspace(&manifest).unwrap();
+        let mut session = zustc::session::Session::new(zustc::session::Options::default());
+        let mut check = |source: &str| {
+            let result = session.check_workspace_with(&crates, &dir.join(format!("target-{edition}")), vec![], None, &[(app.clone(), source.to_owned())]).unwrap();
+            assert!(result[0].errors.is_empty() && result[1].blocked_by.is_none(), "{result:?}");
+            result[1].errors.clone()
+        };
+        let errors = check("#[macro_use] extern crate dep;\nmod inner { imports!(); }\nfn main() {}");
+        if edition == 2015 {
+            assert!(errors.iter().any(|e| e.contains("app.rs:2:") && e.contains("unresolved import `Choice`")), "{errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+        let src = r#"#![deny(explicit_outlives_requirements)]
+#[macro_use] extern crate dep;
+macro_rules! make { ($a:lifetime) => { struct Record<$a, 'b: $a> { x: &$a &'b () } }; }
+lifetime!(make);
+fn main() {}"#;
+        let errors = check(src);
+        assert!(errors.is_empty(), "{errors:?}");
+        let errors = check(&src.replace("lifetime!(make)", "make!('a)"));
+        assert!(errors.iter().any(|e| e.contains("outlives requirements can be inferred")), "{errors:?}");
+    }
+}
+
+#[test]
 fn workspace_macro_keywords_follow_the_definition_edition() {
     let dir = std::env::temp_dir().join(format!("zustc_ws_macro_editions_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

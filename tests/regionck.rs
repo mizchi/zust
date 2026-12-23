@@ -25840,3 +25840,102 @@ impl<T: Erased> Api for Wrapper<T> {
     let bad = Some((11, "captures lifetime"));
     part118_cases(&[(src, bad, bad), (&src.replace("get<'a, 'b>", "get<'a: 'b, 'b>"), None, None)]);
 }
+
+#[test]
+fn cloning_a_cow_preserves_its_input_borrow() {
+    for (init, borrowed, name) in [
+        ("let s = String::from(\"hello\");", "std::borrow::Cow::from(&s)", "s"),
+        ("let bytes = b\"hello\".to_owned();", "std::borrow::Cow::from(&bytes[..])", "bytes[..]"),
+        ("let os = std::ffi::OsString::from(\"hello\");", "os.to_string_lossy()", "os"),
+    ] {
+        let src = format!("fn run() {{ let _ = || {{\n    {init}\n    let cow = {borrowed};\n    cow.to_owned()\n}}; }}");
+        let bad = format!("`{name}` is dropped when the function returns (E0515)");
+        let err = Some((4, bad.as_str()));
+        let direct = src.replace(&format!("let cow = {borrowed};\n    cow."), &format!("\n    {borrowed}."));
+        part118_cases(&[
+            (&src, err, err),
+            (&src.replace("cow.to_owned()", "cow.into_owned()"), None, None),
+            (&direct, err, err),
+        ]);
+    }
+    let ok = r#"fn run() { let _ = || {
+        let cow = std::borrow::Cow::from("static");
+        cow.to_owned()
+    }; }"#;
+    part118_cases(&[(ok, None, None)]);
+}
+
+#[test]
+fn named_reference_argument_can_capture_the_binding() {
+    let src = r#"fn take<T>(_: T) {}
+fn make<'a>(r: &'a u8) -> impl Fn() + 'a {
+    || take::<&'a u8>(r)
+}
+"#;
+    let err = Some((3, "closure may outlive"));
+    part118_cases(&[
+        (src, err, err),
+        (&src.replace("||", "move ||"), None, None),
+        (&src.replace("::<&'a u8>", "::<&u8>"), None, None),
+    ]);
+}
+
+#[test]
+fn callback_output_slot_requires_the_captured_borrow_to_live_long_enough() {
+    let src = r#"fn invoke<T, F: FnOnce(T)>(f: F, dst: T) { f(dst) }
+fn run() {
+    let a = [1, 2];
+    let mut dst: &'static [i32] = &[];
+    invoke(|out: &mut &[i32]| *out = &a, &mut dst);
+}
+"#;
+    let err = Some((5, "does not live long enough"));
+    part118_cases(&[
+        (src, err, err),
+        (&src.replace("'static ", ""), None, None),
+        (&src.replace("*out = &a", "*out = &[1, 2]"), None, None),
+    ]);
+}
+
+#[test]
+fn compound_assignment_retains_borrows_from_moved_vec_elements() {
+    let src = r#"use std::ops::AddAssign;
+struct Saved<'a>(Vec<&'a str>);
+impl<'a> AddAssign for Saved<'a> {
+    fn add_assign(&mut self, rhs: Saved<'a>) { self.0 = rhs.0; }
+}
+fn run() {
+    let mut acc = Saved(Vec::new());
+    for line in vec![String::from("one"), String::from("two")] {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let mut selected = Vec::new();
+        for word in words { selected.push(word); }
+        let next = Saved(selected);
+        acc += next;
+    }
+}
+"#;
+    let err = Some((9, "does not live long enough"));
+    part118_cases(&[
+        (src, err, err),
+        (&src.replace("selected.push(word)", "selected.push(\"owned\")"), None, None),
+    ]);
+}
+
+#[test]
+fn elided_method_result_cannot_outlive_the_receiver_borrow() {
+    let src = r#"use std::marker::PhantomData;
+struct Wrapper<'a, T>(PhantomData<&'a T>);
+struct Owner<'a>(&'a u8);
+trait Get<'a> { fn get(&self) -> Wrapper<&u8>; }
+impl<'a> Get<'a> for Owner<'a> {
+    fn get(&self) -> Wrapper<'a, &u8> { todo!() }
+}
+"#;
+    let err = Some((6, "conflicting requirements (E0803)"));
+    part118_cases(&[
+        (src, err, err),
+        (&src.replace("Wrapper<&u8>", "Wrapper<'a, &u8>"), None, None),
+        (&src.replace("Wrapper<'a, &u8>", "Wrapper<'a, &'a u8>"), None, None),
+    ]);
+}

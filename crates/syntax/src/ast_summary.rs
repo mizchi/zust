@@ -5911,6 +5911,10 @@ fn projection_error(item: &Item) -> Option<String> {
 
 /// The summary of one item (front.rs's summarize)
 pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
+    summarize_with_projection(item, owner, false)
+}
+
+fn summarize_with_projection(item: &Item, owner: Option<&Owner>, projected_self: bool) -> R<Summary> {
     if item_elision_err(item) {
         return err("missing lifetime specifier (E0106)");
     }
@@ -5945,7 +5949,7 @@ pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
         ItemKind::Type(_, _, _, Some(PTy::Impl(_))) => return err("`impl Trait` in type aliases is unstable (E0658)"),
         ItemKind::Type(n, g, _, Some(t)) => summarize_type_alias(&mut sm, n, g, t)?,
         ItemKind::Trait(n, g, supers, _) => summarize_trait(&mut sm, n, g, supers)?,
-        ItemKind::Impl(g, tr, self_ty, _) => summarize_impl(&mut sm, g, tr, self_ty)?,
+        ItemKind::Impl(g, tr, self_ty, _) => summarize_impl(&mut sm, g, tr, self_ty, projected_self)?,
         ItemKind::Fn(fs, Some(body)) => summarize_fn(item, &mut sm, fs, body)?,
         ItemKind::Fn(_, None) if has_attr(&item.attrs, "rustc_intrinsic") => {
             return err("the `rustc_intrinsic` attribute is used to declare intrinsics as function items (E0658)");
@@ -6709,7 +6713,7 @@ pub fn concrete_impl_projections(src: &str, items: &[SrcItem]) -> crate::fxhash:
         }
         let (normalized, parent, index) = selected?;
         *ty = normalized;
-        Some((summarize(&item, None).ok()?, parent, index))
+        Some((summarize_with_projection(&item, None, true).ok()?, parent, index))
     }
     fn type_mentions(ty: &PTy, name: &str) -> bool {
         crate::parse::ty_text(ty).split(|c: char| !c.is_alphanumeric() && c != '_').any(|s| s == name || s == "Self")
@@ -6797,14 +6801,14 @@ fn projected_impl_self(generics: &Generics, ty: &PTy) -> Option<(Generics, PTy)>
 }
 
 /// [`summarize`] of an impl: inherent or of a trait, with the checks its header needs (E0207, coherence's inputs)
-fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, self_ty: &PTy) -> R<()> {
+fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, self_ty: &PTy, projected_self: bool) -> R<()> {
     if has_infer(self_ty) {
         return err("the placeholder `_` is not allowed within types on item signatures for implementations (E0121)");
     }
     if tr.is_some() && (matches!(self_ty, PTy::Path(Some(_), _)) || matches!(self_ty, PTy::Path(None, path) if path.segs.len() == 2))
         && let Some((generics, self_ty)) = projected_impl_self(g, self_ty)
     {
-        return summarize_impl(sm, &generics, tr, &self_ty);
+        return summarize_impl(sm, &generics, tr, &self_ty, true);
     }
     sm.hdr_regions = crate::regions::hdr_regions(g, Some(self_ty));
     // (the lifetimes the trait path writes as its arguments, as codes of the header's)
@@ -6955,7 +6959,9 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
         }
         if let (Some(t), Some(p)) = (sm.impl_trait.as_deref(), principal.as_deref()) {
             // (the object type itself, not a reference to it: `impl Tr for &mut (dyn Tr + 'a)` is an impl of its own)
-            if t == p && std::ptr::eq(self_path, self_ty) {
+            // E0371 checks the written object self type. A projection
+            // that normalizes to it still uses ordinary vtable dispatch.
+            if !projected_self && t == p && std::ptr::eq(self_path, self_ty) {
                 return Err(format!("the object type `{}` automatically implements the trait `{t}` (E0371)", object_type_display(p, bs)));
             }
             if t == "Drop" {

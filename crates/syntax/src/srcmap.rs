@@ -1260,6 +1260,10 @@ pub(crate) const BLOCK_FILE_MODULE: &str = "cannot declare a file module inside 
 /// Module declarations in unexpanded macro tokens are interpreted at their expansion site.
 #[cold]
 fn inside_macro_tokens(src: &[u8], tokens: &[(u8, usize, usize)]) -> bool {
+    enclosing_macro(src, tokens).is_some()
+}
+
+fn enclosing_macro(src: &[u8], tokens: &[(u8, usize, usize)]) -> Option<usize> {
     let token = |i: usize| &src[tokens[i].1..tokens[i].2];
     let mut closed = 0;
     for (i, &(kind, start, end)) in tokens.iter().enumerate().rev() {
@@ -1273,13 +1277,13 @@ fn inside_macro_tokens(src: &[u8], tokens: &[(u8, usize, usize)]) -> bool {
                 let invocation = i >= 1 && token(i - 1) == b"!";
                 let definition = i >= 3 && token(i - 2) == b"!" && token(i - 3) == b"macro_rules";
                 if invocation || definition {
-                    return true;
+                    return Some(i);
                 }
             }
             _ => {}
         }
     }
-    false
+    None
 }
 
 #[inline(never)]
@@ -1381,6 +1385,18 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<M
             // (`pub(self)` is private too)
             let private = b == k || src[toks[b].1..toks[k].1].split_whitespace().collect::<String>() == "pub(self)";
             let (b2, cfg_test, path_attr, import_macros) = attrs_before(src, s, &toks, b, cfg);
+            // An item inside a delimited macro argument may be discarded or
+            // relocated. Keep its attributes through matching. A direct module
+            // item in a wrapper (including one defined in a parent file) still
+            // needs normal file discovery before expansion.
+            if path_attr.is_some() && let Some(open) = enclosing_macro(s, &toks[..k])
+                && open >= 2 && open + 1 < b2 && is_sym(open - 1, b'!') && tok(open - 2) != b"cfg_if"
+                && matches!(tok(open + 1), b"[" | b"(" | b"{")
+                && !(2..open - 2).any(|j| tok(j) == tok(open - 2) && is_sym(j - 1, b'!') && tok(j - 2) == b"macro_rules")
+            {
+                k += 3;
+                continue;
+            }
             b = b2;
             // (`#[macro_use] mod m;`: m's macros are usable right after the declaration, so its file goes in at that
             // place, not after the file's end: serde_core's `#[macro_use] mod crate_root; crate_root!();`)
@@ -1642,6 +1658,20 @@ fn main() {}
             &cfg,
         ).unwrap();
         assert!(modules.is_empty());
+    }
+
+    #[test]
+    fn path_in_macro_input_is_available_to_the_matcher() {
+        let input = r#"mod inner { discard!([#[path="absent.rs"] mod child;]); }"#;
+        let (text, files) = super::blank_mod_decls(input, &Default::default()).unwrap();
+        assert!(files.is_empty());
+        assert_eq!(text, input);
+        let direct = r#"enabled! { #[path = "native.rs"] mod imp; }"#;
+        let (_, files) = super::blank_mod_decls(direct, &Default::default()).unwrap();
+        assert_eq!(files[0].path_attr.as_deref(), Some("native.rs"));
+        let active = r#"cfg_if! { if #[cfg(all())] { #[path="active.rs"] mod child; } }"#;
+        let (_, files) = super::blank_mod_decls(active, &Default::default()).unwrap();
+        assert_eq!(files[0].path_attr.as_deref(), Some("active.rs"));
     }
 
     #[test]

@@ -1278,7 +1278,7 @@ fn std_debug_names(owner: &str) -> Option<(&'static [&'static str], &'static [&'
         "__SetHeapIter" => (&["btree_set", "binary_heap"], &["Iter"]),
         "DqIntoIter" => (&["vec_deque"], &["IntoIter"]),
         "__LinkedListIter" => (&["linked_list"], &["Iter"]),
-        "Entry" => (NO, &["Entry"]),
+        "Entry" => (NO, &["Entry", "entry"]),
         "MaybeUninit" => (NO, &["MaybeUninit"]),
         "PanicHookInfo" => (NO, &["PanicHookInfo", "set_hook", "update_hook"]),
         "ChunksMut" => (NO, &["ChunksMut"]),

@@ -212,6 +212,14 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String], letter
     let tys: Vec<&str> = e[m..].split('`').skip(1).step_by(2).take(2).collect();
     // A reference cannot be unit, regardless of the inferred pointee.
     if matches!(tys.as_slice(), ["()", found] if found.starts_with("&mut ")) { return true; }
+    // No finite type parameter can equal a reference to itself,
+    // even in a context with associated type equalities.
+    if let [expected, found] = tys.as_slice()
+        && expected.strip_prefix('&') == Some(*found)
+        && found.strip_suffix('#').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_'))
+    {
+        return true;
+    }
     // (the result of a trait's method `fn create() -> impl Form;` through a type parameter (ast_summary's
     // RPITIT_PREFIX): no bound can name it and no impl's type is it in a generic body, so it is another type than
     // any other, whatever the parameters are (`T::create()` and `U::create()` as two arms,
@@ -1443,6 +1451,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         let (line, col) = origin.diagnostic_pos(pos);
         ((line, col), format!("{line}:{col}: {message}"))
     });
+    let recursive_closure = texts.recursive_closure.map(|pos| origin.diagnostic_pos(pos));
     let marker_origin = texts.marker_origin.map(|(call, marker)| (origin.diagnostic_pos(call), origin.diagnostic_pos(marker)));
     let ambiguity = texts.ambiguity.take().map(|(pos, message)| {
         let (line, col) = origin.diagnostic_pos(pos);
@@ -1580,6 +1589,14 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         (Err(e), Some((at, _))) if has_loc(&e) && before(&e, at) => Err(e),
         (_, Some((_, e0689))) => Err(e0689),
         (r, None) => r,
+    };
+    // The unification failure belongs to the cyclic capture, even when
+    // lowering first needs the unresolved type of an earlier initializer.
+    let r = match (r, recursive_closure) {
+        (Err(e), Some((line, col))) if infer_failure(&e) => {
+            Err(format!("{line}:{col}: mismatched types: closure captures a value containing its own type (E0308)"))
+        }
+        (r, _) => r,
     };
     // Report an unconstrained marker where it enters the inferred value.
     let r = match (r, marker_origin) {
@@ -7148,28 +7165,36 @@ impl Cx<'_> {
                     // (`let p = foo;` / `let v = vec![foo];` with no type written: p's type is foo's own, `fn() {foo}`,
                     // which has no Debug, PartialEq and so on, not the fn pointer zustc gives it)
                     let fn_item_init = if ann_ty.is_none() && self.user_code && self.ty_holds_fn(ty) {
-                        // Pushing into an empty unannotated vector
-                        // fixes its element to the first fn item's type.
-                        // Later pushes are not a common coercion site.
-                        if matches!(ty, Ty::Struct(s) if self.std_struct_name(s) == "Vec")
-                            && matches!(strip_paren(init), Expr::Macro(p, g, _) if is_ident(p,"vec")
-                                && matches!(g.text.trim(), "" | "[]" | "{}" | "()"))
-                        {
-                            let mut first = None;
+                        // In an unannotated collection, the first mutation
+                        // fixes the type of the stored item. Later uses cannot
+                        // turn the whole collection into one of fn pointers.
+                        let mutation = match (ty, strip_paren(init)) {
+                            (Ty::Struct(s), Expr::Macro(p, g, _)) if self.std_struct_name(s) == "Vec"
+                                && is_ident(p, "vec") && matches!(g.text.trim(), "" | "[]" | "{}" | "()") => Some(("push", 0)),
+                            (Ty::Struct(s), Expr::Call(callee, args)) if args.is_empty()
+                                && matches!(self.std_struct_name(s), "Vec" | "HashMap" | "BTreeMap")
+                                && matches!(&**callee, Expr::Path(None, p) if p.segs.iter().all(|s| s.args.is_empty())
+                                    && p.segs.last().is_some_and(|s| s.name == "new")
+                                    && p.segs.iter().rev().nth(1).is_some_and(|t| t.name == self.std_struct_name(s))) =>
+                                Some(if self.std_struct_name(s) == "Vec" { ("push", 0) } else { ("insert", 1) }),
+                            _ => None,
+                        };
+                        let mut stored = None;
+                        if let Some((operation, index)) = mutation {
                             for next in &blk.stmts[i+1..] {
                                 let Stmt::Expr(Expr::MethodCall(receiver, method, _, args, span), _) = next else { break };
-                                if method != "push" || !matches!(&**receiver, Expr::Path(None, p) if ident_of(p) == Some(&name)) { break; }
-                                let [argument] = args.as_slice() else { break };
-                                let Some(item) = self.fn_item(strip_paren(argument)) else { break };
-                                if first.is_some_and(|f| f != item) {
+                                if method != operation || !matches!(&**receiver, Expr::Path(None, p) if ident_of(p) == Some(&name)) { break; }
+                                let Some(argument) = args.get(index) else { break };
+                                let Some(item) = self.fn_item_value(argument) else { break };
+                                if stored.is_some_and(|f| f != item) {
                                     return Err(self.at(span.at, "mismatched types: different fn items have unique types (E0308)".to_string()));
                                 }
-                                first = Some(item);
+                                stored = Some(item);
                             }
                         }
                         match self.fn_item_value(init) {
                             Some(f) => Some((f, true)),
-                            None => self.fn_item_within(init, 0).map(|f| (f, false)),
+                            None => stored.or_else(|| self.fn_item_within(init, 0)).map(|f| (f, false)),
                         }
                         .filter(|&(f, _)| !self.prog.sigs[f as usize].is_generic())
                     } else { None };
@@ -8948,7 +8973,7 @@ fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
         }
         (Ty::Fn(w), Ty::Fn(i)) if w.qualifiers() == i.qualifiers() && w.params.len() == i.params.len() => {
             let params = w.params.iter().zip(&i.params).map(|(&w, &i)| fill_let_holes(prog, w, i)).collect();
-            Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: w.foreign_abi, is_unsafe: w.is_unsafe, params, ret: fill_let_holes(prog, w.ret, i.ret) }))
+            Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: w.static_adt_output, foreign_abi: w.foreign_abi, is_unsafe: w.is_unsafe, params, ret: fill_let_holes(prog, w.ret, i.ret) }))
         }
         _ => written,
     }

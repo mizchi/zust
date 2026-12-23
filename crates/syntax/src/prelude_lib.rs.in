@@ -26956,10 +26956,10 @@ impl<K, V, S> HashMap<K, V, S> {
             i: 0,
         }
     }
-    pub fn keys(&self) -> HmKeys<K, V> {
+    pub fn keys(&self) -> HmKeys<'_, K, V> {
         HmKeys { it: self.iter() }
     }
-    pub fn values(&self) -> HmValues<K, V> {
+    pub fn values(&self) -> HmValues<'_, K, V> {
         HmValues { it: self.iter() }
     }
     pub fn values_mut(&mut self) -> HmValuesMut<K, V> {
@@ -27246,22 +27246,22 @@ impl<K, V> Iterator for HmIterMut<K, V> {
     }
 }
 
-pub struct HmKeys<K, V> {
+pub struct HmKeys<'a, K: 'a, V: 'a> {
     it: HmIter<K, V>,
 }
 
-impl<K, V> HmKeys<K, V> {
+impl<'a, K, V> HmKeys<'a, K, V> {
     pub fn clone(&self) -> Self {
         HmKeys { it: self.it.clone() }
     }
 }
 
-impl<K, V> Iterator for HmKeys<K, V> {
-    type Item = &K;
+impl<'a, K: 'a, V: 'a> Iterator for HmKeys<'a, K, V> {
+    type Item = &'a K;
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.it.size_hint()
     }
-    fn next(&mut self) -> Option<&K> {
+    fn next(&mut self) -> Option<&'a K> {
         match self.it.next() {
             Some((k, _)) => Some(k),
             None => None,
@@ -27269,22 +27269,22 @@ impl<K, V> Iterator for HmKeys<K, V> {
     }
 }
 
-pub struct HmValues<K, V> {
+pub struct HmValues<'a, K: 'a, V: 'a> {
     it: HmIter<K, V>,
 }
 
-impl<K, V> HmValues<K, V> {
+impl<'a, K, V> HmValues<'a, K, V> {
     pub fn clone(&self) -> Self {
         HmValues { it: self.it.clone() }
     }
 }
 
-impl<K, V> Iterator for HmValues<K, V> {
-    type Item = &V;
+impl<'a, K: 'a, V: 'a> Iterator for HmValues<'a, K, V> {
+    type Item = &'a V;
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.it.size_hint()
     }
-    fn next(&mut self) -> Option<&V> {
+    fn next(&mut self) -> Option<&'a V> {
         match self.it.next() {
             Some((_, v)) => Some(v),
             None => None,

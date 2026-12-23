@@ -17368,3 +17368,255 @@ fn main() {
     let ds = check(&src.replace("impl<I: Source> Source for Wrap<I, I::Item>", "impl<I, V> Source for Wrap<I, V>"));
     assert!(ds.iter().any(|d| d.msg.contains("type annotations needed")), "{ds:?}");
 }
+
+#[test]
+fn collection_of_function_items_does_not_coerce_at_a_record_field() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (collection, insert, args) in [
+        ("HashMap", "insert(1, f)", "u8, fn()"),
+        ("BTreeMap", "insert(1, f)", "u8, fn()"),
+        ("Vec", "push(f)", "fn()"),
+    ] {
+        let src = format!("use std::collections::{{HashMap, BTreeMap}};\nfn f() {{}}\nstruct Store {{ items: {collection}<{args}> }}\nfn main() {{\n    let mut items = {collection}::new();\n    items.{insert};\n    let _ = Store {{ items }};\n}}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|d| d.line == 7 && d.msg.contains("fn item") && d.msg.contains("E0308")), "{src}: {ds:?}");
+        for ok in [
+            src.replace("(f)", "(f as fn())").replace("1, f)", "1, f as fn())"),
+            src.replace("mut items =", &format!("mut items: {collection}<{args}> =")),
+            src.replace("::new()", &format!("::<{args}>::new()")),
+        ] {
+            let ds = check(&ok);
+            assert!(ds.is_empty(), "{ok}: {ds:?}");
+        }
+    }
+}
+
+#[test]
+fn object_coercions_keep_explicit_lifetimes_and_cast_fallback() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for lifetime in ["'b", "'static"] {
+        let src = format!("trait View<'a> {{}}\nfn convert<'a, 'b>(x: &'a dyn View<'a>) -> &'a dyn View<{lifetime}> {{ x }}\nfn main() {{}}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("mismatched types")), "{ds:?}");
+    }
+    let src = r#"
+trait Pair { fn n(&self) -> isize; }
+impl Pair for (isize, isize) { fn n(&self) -> isize { self.0 } }
+fn main() {
+    let pair = (1, 2);
+    let _v = &pair as &dyn Pair;
+}
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 6 && d.msg.contains("i32")), "{ds:?}");
+    let ds = check(&src.replace("(1, 2)", "(1isize, 2isize)"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn higher_ranked_gat_equality_in_default_method() {
+    let src = r#"
+trait Source {
+    type Item<'a> where Self: 'a;
+    fn get(&self) -> Self::Item<'_>;
+}
+trait View<T> where Self: 'static, for<'a> Self: Source<Item<'a> = &'a T> {
+    fn view(&self) -> Self::Item<'_> where T: Copy {
+        *self.get()
+    }
+}
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 8 && d.msg.contains("expected `&T`, found `T`")), "{ds:?}");
+    let ds = check(&src.replace("*self.get()", "self.get()"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn chained_gat_methods_require_the_result_bound() {
+    let src = r#"
+trait Family { type Item<B>; }
+trait Map<A>: Family {
+    fn map<B>(self, f: impl Fn(A) -> B) -> Self::Item<B> where Self::Item<B>: Map<B>;
+}
+fn apply<T, A, B, C>(t: T, f: impl Fn(A) -> B, g: impl Fn(B) -> C) -> T::Item<C>
+where T: Map<A>, T::Item<B>: Map<B, Item<C> = T::Item<C>> {
+    t.map(f).map(g)
+}
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 8 && d.msg.contains("<T as Family>::Item<C>: Map<C>")), "{ds:?}");
+    for valid in [src.replace("where T:", "where T::Item<C>: Map<C>, T:"), src.replace("type Item<B>;", "type Item<B>: Map<B>;")] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn projection_in_adt_where_clause_requires_blanket_impl_prerequisite() {
+    let src = r#"
+trait Known {}
+trait Convert { type Out; }
+impl<X: Known> Convert for X { type Out = X; }
+impl Convert for u8 { type Out = u8; }
+trait Input { type Item; }
+trait Column: Input {}
+struct Pair<T, U> where T: Column,
+    U: Input<Item = <T::Item as Convert>::Out> { a: T, b: U }
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 9 && d.msg.contains("<T as Input>::Item: Convert") && d.msg.contains("Known")), "{ds:?}");
+    for valid in [src.replace("T: Column,", "T: Column, T::Item: Known,"), src.replace("type Item;", "type Item: Known;")] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn borrowing_await_result_respects_sized_expectation() {
+    let src = r#"
+fn take<T: ?Sized>(_: &T) {}
+async fn read() {
+    take::<i32>(&Box::new(1i32));
+    take::<[i32]>(&async { vec![1i32] }.await);
+    take::<i32>(&async { Box::new(1i32) }.await);
+}
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 6 && d.msg.contains("expected `i32`, found `Box<i32>`")), "{ds:?}");
+    let ds = check(&src.replace("&async { Box", "&*async { Box"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn send_at_box_coercions_checks_suspended_locals() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+async fn make() -> Box<dyn Send> {
+    Box::new(async {
+        let p = std::ptr::null::<()>();
+        let _ = &p;
+        async {}.await
+    })
+}
+fn main() {}
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 3 && d.msg.contains("future cannot be sent")), "{ds:?}");
+    for valid in [src.replace("let p", "{ let p").replace(" = &p;", " = &p; }"), src.replace("let _ = &p;", "")] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    let src = r#"
+trait Local {}
+fn resource() -> Box<dyn Local> { loop {} }
+fn queue() {
+    async {
+        let pending = async { let _value = resource(); async {}.await; };
+        let _: Box<dyn Send> = Box::new(pending);
+    };
+}
+fn main() {}
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 7 && d.msg.contains("future cannot be sent")), "{ds:?}");
+    let ds = check(&src.replace("dyn Local", "dyn Local + Send"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn send_distinguishes_awaited_projection_impl_lifetimes() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+use std::future::{Future, Ready};
+trait Load<'a>: Sized {
+    type Task: Future;
+    fn start(self) -> Self::Task { loop {} }
+}
+impl<'a> Load<'a> for &'a u8 { type Task = Ready<()>; }
+fn load<'a, T: Load<'a>>(x: T) -> impl Future {
+    async { x.start().await; }
+}
+fn send<T: Send>(_: T) {}
+fn main() { send(load(&0u8)); }
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 12 && d.msg.contains("implementation of `Load` is not general enough")), "{ds:?}");
+    for valid in [src.replace("impl<'a> Load<'a> for &'a", "impl<'a, 'b> Load<'a> for &'b"), src.replace(".await", "")] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn nested_send_obligation_uses_the_awaited_gat_binder() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+trait Project { type Item<'a> where Self: 'a; }
+impl<T> Project for T { type Item<'a> = () where Self: 'a; }
+async fn inner<'a, T: Project + 'a>(_: T, x: T::Item<'a>) -> T::Item<'a> { x }
+async fn outer() { let n = 1u32; inner(&n, ()).await; }
+fn send<T: Send>(_: T) {}
+fn main() { send(outer()); }
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 7 && d.msg.contains("implementation of `Send` is not general enough")), "{ds:?}");
+    for valid in [src.replace("inner(&n,", "inner(n,"), src.replace("send(outer())", "send(inner(&1u32, ()))")] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn nested_impl_overlap_requires_a_consistent_concrete_witness() {
+    let source = r#"trait Source<X> {}
+trait Convert<X> {}
+trait Target<X> {}
+impl<T: ?Sized, U> Convert<U> for &T where T: Source<U> {}
+impl<T, U> Target<T> for U where T: Convert<U> {}
+struct Wrap<T>(T);
+impl<T> Target<&[T]> for Wrap<T> {}
+impl Source<Wrap<u8>> for [u8] {}
+fn main() {}"#;
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 7 && d.msg.contains("E0119")), "{errors:?}");
+    let disjoint = source.replace("for [u8]", "for [u16]");
+    let errors = check(&disjoint);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn unused_alias_resolves_the_outer_type_before_its_const_argument() {
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let source = "fn main() {\n    type Local = Outer<{ type Outer = u8; 1 }>;\n}";
+    let errors = check(source);
+    assert!(errors.iter().any(|e| e.line == 2 && e.msg.contains("cannot find type `Outer`")), "{errors:?}");
+    let valid = format!("struct Outer<const N: usize>;\n{source}");
+    let errors = check(&valid);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn recursive_capture_error_points_to_the_closure() {
+    let src = r#"use std::cell::{Cell, RefCell};
+struct State<F: Fn()> { callback: RefCell<Option<F>>, count: Cell<i32> }
+fn main() {
+    let state = State { callback: RefCell::new(None), count: Cell::new(0) };
+    let next = || state.count.set(1);
+    *state.callback.borrow_mut() = Some(next);
+}"#;
+    let check = |s: &str| Session::new(Options { edition: 2018, ..Options::default() }).check(s);
+    let errors = check(src);
+    assert!(errors.iter().any(|d| d.line == 5 && d.msg.contains("E0308")), "{errors:?}");
+    let errors = check(&src.replace("state.count.set(1)", "{}"));
+    assert!(errors.is_empty(), "{errors:?}");
+}

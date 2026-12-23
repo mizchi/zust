@@ -1069,7 +1069,7 @@ impl TraitDb {
                     && let Some(params) = params.iter().map(|ty| p.resolve_g(ty, &gn).ok()).collect()
                     && let Ok(ret) = p.resolve_g(&ret, &gn)
                 {
-                    db.callable_signatures.insert(ii, crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params, ret }));
+                    db.callable_signatures.insert(ii, crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
                 }
             }
             if matches!(self_ty, Some(Ty::Struct(_))) && args.is_some() {
@@ -1082,7 +1082,7 @@ impl TraitDb {
                     let resolve = |ty| p.resolve_callable_bound_type(ty, &gn, &s.impl_generics, self_ty).ok();
                     let params = params.iter().map(resolve).collect::<Option<Vec<_>>>()?;
                     let ret = resolve(&ret)?;
-                    Some((index, crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params, ret })))
+                    Some((index, crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret })))
                 }).collect();
                 if !signatures.is_empty() {
                     db.nominal_callable_bounds.entry(tr.clone()).or_default().insert(ii, signatures);
@@ -3312,11 +3312,78 @@ impl TraitDb {
         if g != p.subst(sb, &fin) || aa.iter().zip(ba.iter()).any(|(&x, &y)| p.subst(x, &fin) != p.subst(y, &fin)) {
             return None;
         }
-        let sub_b: Vec<Ty> = (0..b.n).map(|i| fin[a.n + i]).collect();
-        // (an unsized type for a parameter: the implicit `T: Sized` may be what tells the impls apart, which the
-        // clauses do not hold, so only a goal proved counts there)
+        if let Some(shared) = self.overlap_at(p, a, b, &fin, g) {
+            return Some(shared);
+        }
+        // Head unification can leave an existential variable. A blanket
+        // conversion may apply only at a concrete impl of a nested bound.
+        // Find candidate substitutions there, then prove *both* original
+        // impls with the same substitution, including associated equalities.
+        if a.exact && b.exact && fin.iter().any(|t| matches!(t, Ty::Param(i) if *i >= FREE)) {
+            return self.overlap_witness(p, a, b, &fin);
+        }
+        None
+    }
+
+    #[cold]
+    fn overlap_witness(&self, p: &Program, a: &Clause, b: &Clause, fin: &[Ty]) -> Option<Option<Ty>> {
+        // Matching types here erases regions. Do not instantiate a
+        // universally bound lifetime as an existential witness.
+        if a.body.iter().chain(&b.body).any(|w| w.hr.is_some() || w.raw.contains("for<") || w.raw.contains("for <")) {
+            return None;
+        }
+        let mut goals = Vec::new();
+        let enqueue = |c: &Clause, sub: &[Ty], goals: &mut Vec<(Ty, String, Vec<Ty>)>| {
+            for w in &c.body {
+                let Some(args) = &w.args else { continue };
+                let t = p.subst(w.ty, sub);
+                let args: Vec<_> = args.iter().map(|&x| p.subst(x, sub)).collect();
+                if !ground(p, t, 0) || args.iter().any(|&x| !ground(p, x, 0)) {
+                    goals.push((t, w.tr.clone(), args));
+                }
+            }
+        };
+        enqueue(a, &fin[..a.n], &mut goals);
+        enqueue(b, &fin[a.n..], &mut goals);
+        let mut seen = FxSet::default();
+        let mut fuel = FUEL;
+        while let Some((t, tr, args)) = goals.pop() {
+            if !seen.insert((t, tr.clone(), args.clone())) { continue; }
+            let Some(clauses) = self.clauses.get(&tr) else { continue };
+            for c in clauses {
+                let (Some(subject), Some(params)) = (c.self_ty, &c.args) else { continue };
+                if !c.exact || args.len() != params.len() { continue; }
+                fuel = fuel.checked_sub(1)?;
+                if c.n != 0 {
+                    let mut sol = vec![None; c.n];
+                    if mtch(p, subject, t, &mut sol, false, 0)
+                        && params.iter().zip(&args).all(|(&x, &y)| mtch(p, x, y, &mut sol, false, 0))
+                        && let Some(sub) = sol.into_iter().collect::<Option<Vec<_>>>()
+                    {
+                        enqueue(c, &sub, &mut goals);
+                    }
+                    continue;
+                }
+                let mut sol = vec![None; FREE as usize + fin.len()];
+                if !mtch(p, t, subject, &mut sol, false, 0)
+                    || !args.iter().zip(params).all(|(&x, &y)| mtch(p, x, y, &mut sol, false, 0))
+                { continue; }
+                if sol.iter().flatten().any(|&ty| has_ref(p, ty, 0)) { continue; }
+                let sub: Vec<_> = sol.into_iter().enumerate().map(|(i, x)| x.unwrap_or(Ty::Param(i as u8))).collect();
+                let concrete: Vec<_> = fin.iter().map(|&x| p.subst(x, &sub)).collect();
+                if concrete.iter().all(|&x| ground(p, x, 0) && !matches!(x, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)))
+                    && let Some(shared) = self.overlap_at(p, a, b, &concrete, p.subst(a.self_ty?, &concrete))
+                {
+                    return Some(shared);
+                }
+            }
+        }
+        None
+    }
+
+    fn overlap_at(&self, p: &Program, a: &Clause, b: &Clause, fin: &[Ty], g: Ty) -> Option<Option<Ty>> {
         let sized = fin.iter().all(|t| !matches!(t, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)));
-        for (c, sub) in [(a, &fin[..a.n]), (b, &sub_b[..])] {
+        for (c, sub) in [(a, &fin[..a.n]), (b, &fin[a.n..])] {
             for w in &c.body {
                 let t = p.subst(w.ty, sub);
                 let args: Option<Vec<Ty>> = w.args.as_ref().map(|v| v.iter().map(|&x| p.subst(x, sub)).collect());
@@ -5584,7 +5651,7 @@ impl Cx<'_> {
                     ps.push(self.isubst(x, sol, depth + 1)?);
                 }
                 let ret = self.isubst(f.ret, sol, depth + 1)?;
-                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: f.foreign_abi, is_unsafe: f.is_unsafe, params: ps, ret }))
+                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: f.static_adt_output, foreign_abi: f.foreign_abi, is_unsafe: f.is_unsafe, params: ps, ret }))
             }
             Ty::Struct(sid) if self.p.has_param(t) || has_assoc(self.p, t, 0) => {
                 let sd = &self.p.structs[sid as usize];
@@ -6303,6 +6370,7 @@ pub fn mtch(p: &Program, pt: Ty, t: Ty, sol: &mut [Option<Ty>], lenient: bool, d
                 _ => false,
             }
         }
+        (Ty::Dyn(a), Ty::Dyn(b)) if Program::dyn_impl_elided(a, b) => true,
         (Ty::Dyn(a), Ty::Dyn(b)) if a != b && p.has_param(pt) => {
             let mut inferred = sol.to_vec();
             if !p.match_ty_exact(pt, t, &mut inferred) || !p.same_dyn_alias_type(p.partial_subst(pt, &inferred), t) {
@@ -6372,7 +6440,7 @@ mod tests {
     #[test]
     fn default_call_exclusion_requires_concrete_function_pointer_types() {
         let p = program("trait Choose<T> {} impl Choose<u8> for fn(u16) {} impl Choose<fn(u16)> for () {}");
-        let callback = |param| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params: vec![param], ret: Ty::Unit }));
+        let callback = |param| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![param], ret: Ty::Unit }));
         let generic = callback(Ty::Struct(p.placeholder(0, 0, "T", &[])));
         assert!(!p.tdb.excludes_default_call(&p, generic, "Choose", &[Ty::U8], true));
         assert!(!p.tdb.excludes_default_call(&p, Ty::Unit, "Choose", &[generic], true));

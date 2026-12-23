@@ -522,7 +522,11 @@ impl Cx<'_> {
                 } else {
                     &*mc_recv
                 };
-                if str_method != name || matches!(name.as_str(), "char_indices" | "encode_utf16" | "escape_debug" | "escape_default") {
+                // OsString is stored as String. The prelude's OsStr conversion
+                // may return a borrowed Cow pointing at that storage.
+                let borrowed_cow = name == "to_string_lossy" && self.prog.prim_method(Ty::Str, &name)
+                    .is_some_and(|id| self.prog.item_of[id as usize].is_some_and(|i| i >= self.prog.prelude_from));
+                if borrowed_cow || str_method != name || matches!(name.as_str(), "char_indices" | "encode_utf16" | "escape_debug" | "escape_default") {
                     self.bk_builtin_recv(mc, r, false, true);
                 }
                 // These iterators retain the loan of the String and of an explicitly borrowed temporary.

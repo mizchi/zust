@@ -459,6 +459,7 @@ struct PendingClosure {
 }
 
 struct Inf<'p> {
+    whole_captures: Vec<(u32, u32, crate::parse::Pos)>,
     edition: u16,
     s: Solver<'p>,
     pending: Vec<PendingClosure>,
@@ -636,6 +637,9 @@ pub struct TextTypes {
     /// an error rustc gives at the end of the fn's type check, where no other error is (E0283 of a sum's S nothing
     /// gives: Inf::finish_open_sums): reported once the body's check passes
     pub ambiguity: Option<(crate::parse::Pos, String)>,
+    /// In editions with whole-variable captures, a closure cannot be
+    /// an argument of the type of a variable it captures.
+    pub recursive_closure: Option<crate::parse::Pos>,
     /// Generic call and marker field that left its return type undetermined.
     /// Only refine an existing inference diagnostic at that call.
     pub marker_origin: Option<(crate::parse::Pos, crate::parse::Pos)>,
@@ -805,6 +809,7 @@ fn infer_block(
         .filter(|r| !gen_params.is_empty() || (!prog.num_trait_methods.is_empty() && prog.sigs.get(r.0 as usize).is_some_and(|s| !s.generics.is_empty())))
         .map(|r| r.0);
     let mut s = Inf {
+        whole_captures: vec![],
         edition,
         s: Solver::new(prog, env),
         pending: vec![],
@@ -1144,6 +1149,17 @@ fn infer_block(
     for (element, _) in std::mem::take(&mut s.repeat_copy) {
         s.copy_hint(element);
     }
+    // Check after assignments have constrained the captured locals.
+    // A closure stored in a field of its own capture would recursively
+    // contain its type, even when the capture is by reference.
+    let recursive_closure = std::mem::take(&mut s.whole_captures).into_iter().find_map(|(v, start, pos)| {
+        let root = s.find(v);
+        let count = s.clo_info[&start].1.len();
+        (0..count).any(|k| {
+            let capture = s.clo_info[&start].1[k];
+            s.s.occurs(root, capture, 0)
+        }).then_some(pos)
+    });
     let marker_origin = std::mem::take(&mut s.marker_records).into_iter().find_map(|(v, pos)| {
         let root = s.find(v);
         if s.resolve(root).is_some() { return None; }
@@ -1219,6 +1235,7 @@ fn infer_block(
         opaque_call_types: s.opaque_call_types,
         closure_param_bounds: s.closure_param_bounds,
         ambiguity: s.ambiguity,
+        recursive_closure,
         marker_origin,
     };
     ((out, r, ps), margs, texts, s.ambiguous_numeric)
@@ -1584,13 +1601,13 @@ impl Inf<'_> {
             let sig = &self.prog.sigs[id as usize];
             let params = sig.params.iter().map(|&ty| self.prog.subst(ty, &types)).collect();
             let ret = self.prog.subst(sig.ret, &types);
-            return self.known(Ty::Fn(intern_fn(FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params, ret })));
+            return self.known(Ty::Fn(intern_fn(FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params, ret })));
         }
         if let Some(id) = id
             && let Some(mut variables) = self.alias_owner_parameters(id, p, &[])
         {
             let sig = &self.prog.sigs[id as usize];
-            let pointer = intern_fn(FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret });
+            let pointer = intern_fn(FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret });
             return self.known_g(Ty::Fn(pointer), &mut variables);
         }
         // (`T::from` as a value, a From impl's fn: which impl, or std's reflexive `From<T> for T`, is the one its
@@ -1625,7 +1642,7 @@ impl Inf<'_> {
             }
             let mut variables = vec![Some(owner)];
             let sig = &self.prog.sigs[decl as usize];
-            let pointer = FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret };
+            let pointer = FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret };
             return self.known_g(Ty::Fn(intern_fn(pointer)), &mut variables);
         }
         match id {
@@ -1638,7 +1655,7 @@ impl Inf<'_> {
                 } =>
             {
                 let s = &self.prog.sigs[id as usize];
-                let f = intern_fn(FnTy { foreign_abi: s.foreign_abi, is_unsafe: s.pointer_is_unsafe(), params: s.params.clone(), ret: s.ret });
+                let f = intern_fn(FnTy { static_adt_output: s.static_adt_output(), foreign_abi: s.foreign_abi, is_unsafe: s.pointer_is_unsafe(), params: s.params.clone(), ret: s.ret });
                 self.known(Ty::Fn(f))
             }
             // (a free generic fn with every type argument written (`id::<&'static u32>`): its instance's
@@ -1649,7 +1666,7 @@ impl Inf<'_> {
                 match ts.filter(|ts| ts.len() == ng && ng > 0 && ts.iter().all(|&t| !self.prog.has_param(t))) {
                     Some(ts) => {
                         let s = &self.prog.sigs[id as usize];
-                        let f = intern_fn(FnTy { foreign_abi: s.foreign_abi, is_unsafe: s.pointer_is_unsafe(), params: s.params.iter().map(|&t| self.prog.subst(t, &ts)).collect(), ret: self.prog.subst(s.ret, &ts) });
+                        let f = intern_fn(FnTy { static_adt_output: s.static_adt_output(), foreign_abi: s.foreign_abi, is_unsafe: s.pointer_is_unsafe(), params: s.params.iter().map(|&t| self.prog.subst(t, &ts)).collect(), ret: self.prog.subst(s.ret, &ts) });
                         self.known(Ty::Fn(f))
                     }
                     None => self.gen_fn_value(id, p),
@@ -1661,7 +1678,7 @@ impl Inf<'_> {
             None if p.segs.len() == 2 && p.segs[1].name == "default" && p.segs[1].args.is_empty() => {
                 let syn = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: p.segs[..1].to_vec(), pos: p.pos });
                 match self.parse_ty(&syn).filter(|&t| !self.prog.has_param(t) && self.prog.implements(t, "Default")) {
-                    Some(t) => self.known(Ty::Fn(intern_fn(FnTy { foreign_abi: false, is_unsafe: false, params: vec![], ret: t }))),
+                    Some(t) => self.known(Ty::Fn(intern_fn(FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![], ret: t }))),
                     None => self.var(),
                 }
             }
@@ -1973,6 +1990,14 @@ impl Inf<'_> {
                             && let [inner] = self.prog.structs[sid as usize].args.as_slice()
                         {
                             self.literal_target(var, *inner, 0);
+                        } else if let Ty::Struct(sid) = target && self.prog.is_tuple(sid)
+                            && let Some(Shape::Adt(base, _, _)) = self.shape[root as usize]
+                            && base == self.prog.base_of(sid) && !self.known_in_full(var, 0)
+                        {
+                            // For a tuple of known arity, the identity conversion
+                            // constrains each unknown component of the hidden type.
+                            let expected = self.known(target);
+                            self.unify(var, expected);
                         } else if !target.is_int() && !target.is_float() {
                             // (not a number's own: several numbers convert into one, `impl Into<u64>` of a literal
                             // is its fallback i32 (session's tail_number))
@@ -1997,7 +2022,19 @@ impl Inf<'_> {
                         if let Some(assoc) = assoc {
                             let expected = self.ty_var(ty);
                             self.unify(assoc, expected);
+                            if matches!(ty, PTy::Tuple(_) | PTy::Impl(_)) {
+                                self.constrain_opaque_return(assoc, ty);
+                            }
                         }
+                    }
+                }
+            }
+            PTy::Tuple(types) => {
+                if let Some(Shape::Adt(base, start, len)) = self.shape[root as usize]
+                    && self.prog.is_tuple(base)
+                {
+                    for (ty, item) in types.iter().zip(self.adt_vars_of(start, len)) {
+                        self.constrain_opaque_return(item, ty);
                     }
                 }
             }
@@ -2059,7 +2096,43 @@ impl Inf<'_> {
         self.apply_with(callee, args, skip, None, Vec::new())
     }
 
+    /// A function argument is a coercion site. A unique tuple impl
+    /// can determine the types of its numeric literals before fallback.
+    fn tuple_argument(&mut self, sig: &FnSig, param: Ty, arg: u32) {
+        let root = self.find(arg);
+        let Some(Shape::Ref(_, inner)) = self.shape[root as usize] else { return };
+        let value = self.find(inner);
+        let Some(Shape::Adt(base, ..)) = self.shape[value as usize] else { return };
+        if !self.prog.is_tuple(base) { return; }
+        let tr = match param {
+            Ty::Ref(_, Ty::Dyn(tr)) => crate::types::dyn_autos(tr).0,
+            Ty::Ref(_, Ty::Param(i)) => {
+                let Some((_, bounds)) = sig.generics.get(*i as usize) else { return };
+                let [bound] = bounds.as_slice() else { return };
+                bound.split('<').next().unwrap_or(bound).trim()
+            }
+            _ => return,
+        };
+        let Some(clauses) = self.prog.tdb.clauses.get(tr) else { return };
+        let mut candidates = clauses.iter().filter(|c| {
+            !matches!(c.self_ty, Some(Ty::Struct(s)) if self.prog.base_of(s) != base)
+        });
+        if let (Some(c), None) = (candidates.next(), candidates.next())
+            && let Some(target @ Ty::Struct(_)) = c.self_ty && !self.prog.has_param(target)
+        {
+            self.literal_target(inner, target, 0);
+        }
+    }
+
     fn apply_with(&mut self, callee: Option<u32>, args: Vec<u32>, skip: usize, self_ty: Option<Ty>, pre: Vec<Option<u32>>) -> u32 {
+        if let Some(id) = callee && skip == 0 && !args.is_empty() {
+            let sig = &self.prog.sigs[id as usize];
+            for (&param, &arg) in sig.params.iter().zip(&args) {
+                if let Ty::Ref(_, Ty::Dyn(_) | Ty::Param(_)) = param {
+                    self.tuple_argument(sig, param, arg);
+                }
+            }
+        }
         let result = self.s.apply_with(callee, args, skip, self_ty, pre);
         if let Some(id) = callee {
             self.record_os_text_result(id, result);
@@ -3414,7 +3487,7 @@ impl Inf<'_> {
                             && let sig = &self.prog.sigs[id as usize]
                             && sig.has_self && !sig.generics.is_empty()
                         => {
-                            let pointer = intern_fn(FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret });
+                            let pointer = intern_fn(FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret });
                             let mut variables = vec![None; sig.generics.len()];
                             let args = tr.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None });
                             for (v, pt) in variables.iter_mut().zip(std::iter::once(&**owner).chain(args)) {
@@ -5206,7 +5279,7 @@ impl Inf<'_> {
                             Some(t) if t.is_int() && p.segs.len() == 2 && second == "saturating_add"
                                 && p.segs.iter().all(|seg| seg.args.is_empty()) && self.fn_by(p).is_none() =>
                             {
-                                self.known(Ty::Fn(intern_fn(FnTy { foreign_abi: false, is_unsafe: false, params: vec![t, t], ret: t })))
+                                self.known(Ty::Fn(intern_fn(FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![t, t], ret: t })))
                             }
                             Some(_) if path.len() == 2 && second == "BITS" => self.known(Ty::U32),
                             // (`char::UNICODE_VERSION`: a `(u8, u8, u8)`)
@@ -7037,6 +7110,11 @@ impl Inf<'_> {
                 return self.apply(callee, vec![vv], 0);
             }
         }
+        if let (Expr::Path(None, p), [_]) = (f, args)
+            && let Some(path) = self.prog.qualified_cow_from(p)
+        {
+            return self.expr_kept(Expr::Call(Box::new(Expr::Path(None, path)), args.to_vec()), false);
+        }
         // (and through a type parameter that is one of them, `X::from(a)` with `X: From<[T; N]>` and X a VecDeque<T>:
         // the array as a Vec of its elements, as the code generator moves it into one)
         if let (Expr::Path(None, p), [x]) = (f, args)
@@ -7790,7 +7868,7 @@ impl Inf<'_> {
                 if !fs.generics.is_empty() {
                     continue;
                 }
-                let ft = Ty::Fn(intern_fn(crate::types::FnTy { foreign_abi: fs.foreign_abi, is_unsafe: fs.pointer_is_unsafe(), params: fs.params.clone(), ret: fs.ret }));
+                let ft = Ty::Fn(intern_fn(crate::types::FnTy { static_adt_output: fs.static_adt_output(), foreign_abi: fs.foreign_abi, is_unsafe: fs.pointer_is_unsafe(), params: fs.params.clone(), ret: fs.ret }));
                 any |= self.prog.match_ty(pt, ft, &mut sol);
             }
             if any {
@@ -7972,7 +8050,13 @@ impl Inf<'_> {
         } else {
             self.closure_body(c, &vs, rv);
         }
-        self.with(Shape::Clo(st, n))
+        let v = self.with(Shape::Clo(st, n));
+        if captures_registered && self.edition < 2021 && !self.clo_info[&st].1.is_empty()
+            && let Expr::Closure(.., pos) = c
+        {
+            self.whole_captures.push((v, st, *pos));
+        }
+        v
     }
 
     /// Of the impls of one trait with different arguments for one type (`impl IpSub<Ipv4Addr> for Ipv4Addr` / `impl
@@ -9930,6 +10014,14 @@ impl Inf<'_> {
         // X`, whose `&mut X` is not Clone, the impl at the receiver itself, by autoref: a copy of it, as `r.clone()`. Not of
         // a `&mut &X`, which the probe takes through the deref to X's ToOwned (`s.to_owned()` of an `iter_mut()`'s `&mut
         // &str` is a String))
+        // ToOwned on an array copies the array before any slice unsizing.
+        if n == "to_owned" && args.is_empty() && tf.is_empty() && self.named_trait.is_none()
+            && self.prog.user_trait_methods(n).is_empty()
+            && let Some(t @ Ty::Array(..) | Ty::Ref(_, &t @ Ty::Array(..))) = self.resolve(r)
+            && !self.prog.has_param(t) && self.prog.implements(t, "Clone")
+        {
+            return self.known(t);
+        }
         if n == "to_owned" && args.is_empty() && tf.is_empty() && self.named_trait.is_none()
             && self.prog.user_trait_methods(n).is_empty()
             && let Some(receiver @ Ty::Ref(false, inner @ Ty::Ref(mutable, _))) = self.resolve(r)

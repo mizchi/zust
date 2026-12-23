@@ -1308,7 +1308,7 @@ impl<'p> Solver<'p> {
                     params = sig.params.clone();
                 }
             }
-            let f = self.known(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params, ret })));
+            let f = self.known(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params, ret })));
             self.unify(v, f);
         }
     }
@@ -2792,7 +2792,7 @@ impl<'p> Solver<'p> {
                     ps.push(self.resolve(self.adt_args[(st + i) as usize])?);
                 }
                 let ret = self.resolve(self.adt_args[(st + n) as usize])?;
-                Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: abi.foreign_abi, is_unsafe: abi.is_unsafe, params: ps, ret })))
+                Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: abi.static_adt_output, foreign_abi: abi.foreign_abi, is_unsafe: abi.is_unsafe, params: ps, ret })))
             }
             Some(Shape::Clo(st, n)) => {
                 // クロージャの struct: 親の型引数 + キャプチャ + 注釈のない引数 + 戻り値

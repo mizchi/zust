@@ -1894,6 +1894,15 @@ impl Cx<'_> {
         // (`Box<dyn Tr + Send>` → `Box<dyn Tr>`, also behind `&` / `*const`: an object that drops auto traits is the
         // same value)
         if let (Some(want), Some(v)) = (expected, v) {
+            // A nullary factory has no input whose lifetime the result
+            // could carry. Its impl's generic lifetime can instantiate the
+            // elided argument of the expected boxed object.
+            if let (Ty::Box(Ty::Dyn(_)), Ty::Box(Ty::Dyn(g))) = (want, t)
+                && matches!(e, Expr::Call(_, args) if args.is_empty()) && !g.contains("'static")
+                && super::elided_dyn_lifetimes_fit(self.prog, want, t)
+            {
+                return Ok((Some(v), want));
+            }
             let upcast = match (want, t) {
                 (Ty::Box(Ty::Dyn(w)), Ty::Box(Ty::Dyn(g))) if w != g => self.dyn_upcast(v, g, w),
                 (Ty::Ref(m2, Ty::Dyn(w)), Ty::Ref(m1, Ty::Dyn(g)))
@@ -3444,7 +3453,7 @@ impl Cx<'_> {
                             self.requested.push(iid);
                             let fr = self.fref(iid, &sig);
                             let v = self.b.ins().func_addr(PTR, fr);
-                            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
+                            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
                             self.same(SP, t, to)?;
                             return Ok((Some(v), t));
                         }
@@ -4916,7 +4925,21 @@ impl Cx<'_> {
         // (and the values of the generic constants it names, as this instance binds their parameters: `&Vtable {
         // trailer_offset: OffsetHelper::<T, S>::TRAILER_OFFSET }`, tokio's task vtable)
         let promote_consts = if mark.is_some() && !self.prog.const_generics.is_empty() { self.promoted_const_values(rexpr) } else { vec![] };
+        let inferred = self.bk.exp_hint;
         let (v, t) = self.expr(rexpr, inner_exp)?;
+        // An await desugars to a block. A sized expectation on a
+        // borrowed block applies to its result before borrowing, so a
+        // deref coercion of the outer reference cannot rescue the tail.
+        // Unsized pointees still allow &Vec<T> to coerce to &[T].
+        if self.user_code && !inferred
+            && let Some(Ty::Ref(_, want)) = expected
+            && !self.prog.maybe_unsized(*want) && !self.prog.has_param(*want)
+            && matches!(t, Ty::Box(inner) | Ty::Ref(_, inner) if inner == want)
+            && (matches!(strip_paren(rexpr), Expr::Unary(op, ..) if op == "await")
+                || matches!(strip_paren(rexpr), Expr::Block(..)))
+        {
+            return err(expr_start(rexpr), format!("mismatched types: expected `{}`, found `{}` (E0308)", self.prog.tn(*want), self.prog.tn(t)));
+        }
         if t == Ty::Never {
             if self.user_code && expected == Some(Ty::Unit) {
                 return err(expr_start(rexpr), "mismatched types: expected `()`, found `&_` (E0308)");
@@ -5361,6 +5384,15 @@ impl Cx<'_> {
             };
             if args.iter().any(|&(i, _)| i == fi) {
                 return Err(self.at(err_pos(fe), format!("field `{name}` specified more than once")));
+            }
+            if !self.rg.fn_item_locals.is_empty() && matches!(strip_paren(fe), Expr::Path(None, _))
+                && let Ty::Struct(collection) = fields[fi].1
+                && matches!(self.std_struct_name(collection), "Vec" | "HashMap" | "BTreeMap")
+                && self.prog.structs[collection as usize].args.get(usize::from(self.std_struct_name(collection) != "Vec")).is_some_and(|a| matches!(a, Ty::Fn(_)))
+                && let Some(item) = self.fn_item_within(fe, 0)
+            {
+                return Err(self.at(err_pos(fe), format!("mismatched types: expected `{}`, found a collection of fn item `{}` (E0308)",
+                    self.prog.tn(fields[fi].1), self.fn_item_ty_shown(item))));
             }
             args.push((fi, fe));
         }
@@ -6039,7 +6071,7 @@ impl Cx<'_> {
             self.requested.push(iid);
             let fr = self.fref(iid, &sig);
             let v = self.b.ins().func_addr(PTR, fr);
-            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
+            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
             return Ok((Some(v), t));
         }
         let sid = prog.instantiate(cd.sid, args.clone()).or_else(|e| err(SP, e))?;
@@ -6059,6 +6091,15 @@ impl Cx<'_> {
                         }
                     }
                 } else if let Some(ls) = self.bk.cap_loans.get(&(c as *const Expr as usize)).cloned() {
+                    // A function pointer returning a static view cannot
+                    // carry the loan of its argument into an eager map result.
+                    let static_call = match (c, pslots.as_slice()) {
+                        (Expr::Closure(_, ps, _, body, _), [(0, slot)]) => match ps.as_slice() {
+                            [(Pat::Ident(false, _, name, None), _)] => self.static_output_argument(body, name, args[*slot]),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
                     let predicate = match (c, pslots.as_slice()) {
                         (Expr::Closure(_, inputs, _, body, _), [(0, slot)]) => match inputs.as_slice() {
                             [(Pat::Ident(false, _, name, None), _)] => self.closure_borrowed_predicate(body, name, args[*slot]),
@@ -6107,7 +6148,7 @@ impl Cx<'_> {
                         let Some(lt) = self.place_ty(lt, &lo.place.proj) else { continue };
                         let local = lo.place.local;
                         let mutable = lo.mutable;
-                        if self.bk_captureless_callable_receiver(c, &name, &fs) {
+                        if (fs.is_empty() && static_call == Some(name.as_str())) || self.bk_captureless_callable_receiver(c, &name, &fs) {
                             self.bk.eager_callback_loans.push(ln);
                             continue;
                         }
@@ -6746,6 +6787,20 @@ impl Cx<'_> {
         let (gb, wb) = (dyn_binding_texts(g), dyn_binding_texts(w));
         let covered = |own: &[(String, String)], other: &[(String, String)]| own.iter().all(|b| other.contains(b) || implied.contains(b));
         covered(&gb, &wb) && covered(&wb, &gb)
+    }
+
+    fn static_output_argument<'a>(&self, body: &'a Expr, parameter: &str, ty: Ty) -> Option<&'a str> {
+        let Ty::Fn(pointer) = self.strip_refs(ty) else { return None };
+        if !pointer.static_adt_output { return None; }
+        let mut call = strip_paren(body);
+        while let Expr::Field(base, _, _) = call {
+            call = strip_paren(base);
+        }
+        let Expr::Call(f, args) = call else { return None };
+        if !matches!(strip_paren(f), Expr::Path(None, p) if ident_of(p) == Some(parameter)) { return None; }
+        let [Expr::Ref(_, captured)] = args.as_slice() else { return None };
+        let Expr::Path(None, captured) = strip_paren(captured) else { return None };
+        ident_of(captured)
     }
 
     /// A captured predicate used only as a method argument cannot be borrowed by the
@@ -8797,7 +8852,7 @@ impl Cx<'_> {
         if !any_closure && !kinds.iter().any(|k| matches!(k, Some(Ty::Param(_)))) {
             return None;
         }
-        distinct_closures.then(|| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe, params, ret })))
+        distinct_closures.then(|| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe, params, ret })))
     }
 
     /// If t is a closure type (a struct instance), its argument and return types
@@ -10673,6 +10728,18 @@ impl Cx<'_> {
         self.dyn_method_call_on(value, name, method, Some(ty), temp, expected, Some(recv_mark)).map(Some)
     }
 
+    /// A rewritten From call borrows a copy of the argument expression.
+    /// Keep the loan of that argument on the original node for bk_direct.
+    fn cow_conversion(&mut self, original: &Expr, call: &Expr, expected: Option<Ty>) -> R<V> {
+        self.bk_frame();
+        let result = self.expr(call, expected);
+        let sources = self.bk_frame_end();
+        if let [borrowck::Src::Loan(loan)] = sources.as_slice() {
+            self.bk.loan_of.insert(original as *const Expr as usize, *loan);
+        }
+        result
+    }
+
     /// A unit variant is a value. When its Deref target is a function
     /// pointer the arguments constrain the enum parameters via that target.
     fn call_unit_variant(&mut self, sid: u32, vi: usize, args: &[Expr], at: Sp, expected: Option<Ty>) -> R<Option<V>> {
@@ -11471,6 +11538,12 @@ impl Cx<'_> {
                 }
             }
         }
+        if let (Expr::Path(None, p), [_]) = (&**func, cargs.as_slice())
+            && let Some(path) = self.prog.qualified_cow_from(p)
+        {
+            let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path)), cargs.clone()));
+            return self.cow_conversion(c, call, expected);
+        }
         // (`Cow::from(c)` with c a Cow, a prelude type written without its arguments: std's `impl<T> From<T> for T`, the
         // value itself, not one of the type's other `From` impls)
         if let (Expr::Path(None, p), [x]) = (&**func, cargs.as_slice()) {
@@ -11507,7 +11580,7 @@ impl Cx<'_> {
                             path.segs[0].name = target.into();
                             path.segs[0].text = target.into();
                             let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path)), cargs.clone()));
-                            return self.expr(call, expected);
+                            return self.cow_conversion(c, call, expected);
                         }
                     }
                 }

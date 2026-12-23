@@ -2469,6 +2469,11 @@ impl Session {
         }
         let mut global_allocator = None;
         let mut import_conflict = None;
+        if let Some(spans) = macro_spans.as_ref()
+            && let Some(e) = legacy_block_import(&src, &items[..user_src], spans)
+        {
+            return Err(e);
+        }
         if self.ctx.map.inputs.is_empty() {
             if let Some(e) = unresolved_import(src0, &src, &items[..user_src], &self.ctx.deps, self.edition(), &externs) {
                 return Err(e);
@@ -4263,7 +4268,7 @@ impl Session {
             let ol = self.ctx.own_lines as usize;
             let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
             let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
-            if let Some(e) = lifetimes::first(&src, src0, own0, src0.len() - own_src0.len(), &items[..user_src], ol, self.edition()) {
+            if let Some(e) = lifetimes::first(&src, src0, own0, src0.len() - own_src0.len(), &items[..user_src], ol, self.edition(), macro_spans.as_ref()) {
                 return Err(e);
             }
         }
@@ -6696,7 +6701,7 @@ impl Session {
                 return Err(format!("{}:1: conflicting implementations of trait `{tr}` for `{subject}` (E0119)", items[later].line));
             }
         }
-        if let Some((later, _, tr, g)) = prog.tdb.conflict(&prog, &read_all, &|a, b| sums.get(a).zip(sums.get(b)).is_some_and(|(x, y)| crate::types::fn_quals_differ(x, y) || crate::types::written_args_differ(x, y, &sums))) {
+        if let Some((later, earlier, tr, g)) = prog.tdb.conflict(&prog, &read_all, &|a, b| sums.get(a).zip(sums.get(b)).is_some_and(|(x, y)| crate::types::fn_quals_differ(x, y) || crate::types::written_args_differ(x, y, &sums))) {
             // (an impl of a std trait that is not in scope, `impl Error for str::Utf8Error` with no import of Error, is
             // not std's trait: rustc's E0405 (resolve/issue-102946))
             if self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty()
@@ -6704,6 +6709,11 @@ impl Session {
             {
                 return Err(e);
             }
+            // Dependency stubs follow the crate's own items in the combined
+            // source. Report a cross-crate overlap on the local impl.
+            let later = if ext_items.get(later) == Some(&true) && ext_items.get(earlier) == Some(&false) {
+                earlier
+            } else { later };
             let line = items.get(later).map_or(1, |it| it.line);
             // (a self type written as a std type the prelude makes an alias of another: as written, `OsString`)
             let written = prog.tdb.clauses.get(&tr).and_then(|cs| cs.iter().find(|c| c.item == later && c.self_ty == g)).and_then(|c| c.alias.as_ref()?.first());
@@ -7880,6 +7890,24 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
             }
             let env = TyEnv { self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty };
             record_opaque_bounds(prog, id, &f.sig.ret);
+            // Returning the function itself is different from calling it.
+            // Non-callable bounds need only the item's identity and layout.
+            if !sig.is_generic() && sig.impl_of.is_none() && sig.self_ty.is_none()
+                && f.sig.params.is_empty()
+                && let Some(crate::parse::Ty::Impl(bounds)) = &f.sig.ret
+                && let [crate::parse::Stmt::Expr(crate::parse::Expr::Path(None, path), false)] = f.block.stmts.as_slice()
+                && let [segment] = path.segs.as_slice()
+                && segment.name == prog.names[id as usize] && segment.args.is_empty()
+                && crate::ast_summary::bound_names(bounds).is_ok_and(|names| names.iter().all(|name|
+                    matches!(name.as_str(), "Sized" | "Copy" | "Clone" | "Send" | "Sync" | "Unpin")
+                        && !prog.tdb.user.contains(name)))
+            {
+                let item = prog.opaque_fn_item(id);
+                prog.sigs[id as usize].ret = item;
+                done[k] = true;
+                progress = true;
+                continue;
+            }
             let deref_bound = opaque_deref_bound(prog, f.sig.ret.as_ref());
             // (a generic fn: each instance's return type comes from its body with the instance's arguments, when
             // the instance is made (Insts::request); calls before that see a new type variable)
@@ -10333,6 +10361,22 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
     }
     // (the fns that may ask Send of a future: a call of one of `sends`, or a result written with Send)
     // Only bounds on the written return type constrain its hidden future.
+    fn boxed_send(mut ty: &WrittenTy) -> bool {
+        while let WrittenTy::Path(None, path) = ty {
+            let Some(last) = path.segs.last() else { return false };
+            let [GArg::Ty(inner)] = last.args.as_slice() else { return false };
+            if !matches!(last.name.as_str(), "Pin" | "Box") { return false; }
+            ty = inner;
+        }
+        matches!(ty, WrittenTy::Dyn(bs) if bs.iter().any(|b|
+            matches!(b, Bound::Trait(false, p) if p.segs.last().is_some_and(|s| s.name == "Send"))))
+    }
+    fn boxed_operand(e: &Expr) -> Option<&Expr> {
+        let Expr::Call(callee, args) = strip(e) else { return None };
+        let [value] = args.as_slice() else { return None };
+        matches!(&**callee, Expr::Path(None, p) if p.segs.len() == 2 && p.segs[0].name == "Box"
+            && matches!(p.segs[1].name.as_str(), "pin" | "new")).then_some(value)
+    }
     let ret_send = |text: &str| -> Option<(usize, bool)> {
         let head = &text[..head_end(text)];
         if !head.contains("Send") || !(head.contains("impl") || head.contains("dyn")) {
@@ -10364,23 +10408,14 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
         }
         let arrow = arrow?;
         let parsed = crate::parse::parse_file(&format!("type __Return = {};", &head[arrow + 2..end])).ok()?;
-        let crate::parse::ItemKind::Type(_, _, _, Some(mut ty)) = parsed.items.into_iter().next()?.kind else { return None };
+        let crate::parse::ItemKind::Type(_, _, _, Some(ty)) = parsed.items.into_iter().next()?.kind else { return None };
         let has_bound = |bounds: &[Bound], name: &str| bounds.iter().any(|bound| {
             matches!(bound, Bound::Trait(false, path) if path.segs.last().is_some_and(|seg| seg.name == name))
         });
         if let WrittenTy::Impl(bounds) = &ty {
             return has_bound(bounds, "Send").then_some((arrow, false));
         }
-        while let WrittenTy::Path(None, path) = ty {
-            let last = path.segs.into_iter().last()?;
-            if !matches!(last.name.as_str(), "Pin" | "Box") || last.args.len() != 1 {
-                return None;
-            }
-            let GArg::Ty(inner) = last.args.into_iter().next()? else { return None };
-            ty = inner;
-        }
-        let WrittenTy::Dyn(bounds) = ty else { return None };
-        (has_bound(&bounds, "Future") && has_bound(&bounds, "Send")).then_some((arrow, true))
+        boxed_send(&ty).then_some((arrow, true))
     };
     let mut sites_in: Vec<(u32, usize)> = vec![];
     for id in 0..prog.sigs.len() as u32 {
@@ -10404,6 +10439,7 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
         Held(Ty, u8),
         // (a trait's `async fn`'s future, as rustc names it)
         Opaque(String),
+        NotGeneral(String),
     }
     struct Body {
         f: ItemFn,
@@ -10482,6 +10518,76 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
             _ => None,
         }
     }
+    // For a future awaiting x.method(), the associated future must
+    // exist for every lifetime of the trait in the coroutine witness.
+    // An impl tying the trait lifetime to the receiver's borrow only
+    // proves one such lifetime.
+    fn restricted_await(prog: &Program, g: u32, f: &ItemFn, args: &[Expr], caller: &Body) -> Option<String> {
+        fn awaits_method(e: &Expr, name: &str, method: &str) -> bool {
+            if let Expr::Unary(op, call, _) = e && op == "await"
+                && let Expr::MethodCall(receiver, m, _, _, _) = strip(call)
+                && m == method && matches!(strip(receiver), Expr::Path(None, p) if matches!(p.segs.as_slice(), [seg] if seg.name == name))
+            {
+                return true;
+            }
+            if matches!(e, Expr::Closure(..)) { return false; }
+            let mut kids = vec![];
+            children(e, &mut kids);
+            kids.into_iter().any(|child| awaits_method(child, name, method))
+        }
+        let sig = &prog.sigs[g as usize];
+        if !f.sig.quals.iter().any(|q| q == "async")
+            && !matches!(&f.sig.ret, Some(WrittenTy::Impl(bs)) if matches!(bs.as_slice(), [Bound::Trait(false, path)] if path.segs.last()?.name == "Future"))
+        { return None; }
+        let Stmt::Expr(tail, false) = f.block.stmts.last()? else { return None };
+        let Expr::Closure(_, _, _, body, _) = async_block(tail)? else { return None };
+        for ((arg, &param), (pat, _)) in args.iter().zip(&sig.params).zip(&f.sig.params) {
+            let (Ty::Param(k), Pat::Ident(false, _, name, None)) = (param, pat) else { continue };
+            let Some(Some(ty @ Ty::Ref(..))) = caller.texts.get(&crate::ast_closure::expr_hash(arg)) else { continue };
+            for bound in &sig.generics[k as usize].1 {
+                let Some((tr, lt)) = bound.split_once('<') else { continue };
+                let tr = tr.trim();
+                if !lt.trim().strip_suffix('>').is_some_and(|lt| sig.regions.as_ref().is_some_and(|r| r.lts.iter().any(|l| l == lt.trim()))) { continue; }
+                let Some([clause]) = prog.tdb.clauses.get(tr).map(Vec::as_slice) else { continue };
+                if clause.self_ty != Some(*ty) || !clause.exact || !clause.where_ok
+                    || !clause.head.as_ref().is_some_and(|h| h.trait_lts.len() == 1 && h.trait_lts == h.self_slots && h.trait_lts[0] < crate::types::R_STATIC)
+                { continue; }
+                for &id in prog.traits.get(tr).into_iter().flatten() {
+                    let Ty::Assoc(ret) = prog.sigs[id as usize].ret else { continue };
+                    if ret.base == Ty::Param(0)
+                        && let Some(method) = prog.names[id as usize].path_tail()
+                        && awaits_method(body, name, method)
+                    {
+                        return Some(tr.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    // Only a nested await introduces the outer coroutine's binder.
+    // A direct Send check on the concrete inner future has no such binder.
+    fn held_gat_borrow(prog: &Program, b: &Body, f: u32, args: &[Expr]) -> bool {
+        let sig = &prog.sigs[f as usize];
+        let Some(r) = &sig.regions else { return false };
+        if !matches!(sig.ret, Ty::Struct(s) if prog.is_async_fut(s)) { return false; }
+        for (&param, arg) in sig.params.iter().zip(args) {
+            let Ty::Param(k) = param else { continue };
+            if !matches!(b.texts.get(&crate::ast_closure::expr_hash(arg)), Some(Some(Ty::Ref(..)))) { continue; }
+            let (name, bounds) = &sig.generics[k as usize];
+            for (t, slots) in sig.params.iter().zip(&r.slots) {
+                if let Ty::Assoc(a) = t && a.base == param
+                    && let [lt] = slots.as_slice()
+                    && r.ty_outlives.iter().any(|(p, l)| p == name && l == lt)
+                    && bounds.iter().any(|bound| prog.gat_declared_of(bound, &a.name))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
     // (what a body keeps across its `.await`s: Hold's walk)
     struct Hold<'b> {
         prog: &'b Program,
@@ -10491,6 +10597,7 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
         scopes: Vec<Vec<(&'b str, Ty, Pos)>>,
         loops: Vec<Pos>,
         dup: Vec<&'b str>,
+        borrowed: Vec<&'b str>,
         held: Vec<W>,
         awaited: Vec<&'b Expr>,
         seen: FxMap<&'b str, Vec<Pos>>,
@@ -10540,7 +10647,9 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
                 let uses = self.uses(n);
                 let after = uses.iter().any(|&u| pos_lt(at, u)) || self.loops.iter().any(|&l| pos_lt(decl, l) && uses.iter().any(|&u| pos_lt(l, u)));
                 let unnamed = self.prog.needs_drop(t) && !uses.iter().any(|&u| pos_lt(decl, u) && pos_lt(u, at));
-                if after || unnamed {
+                // Address-taken raw pointer locals remain in the
+                // coroutine's storage until their scope ends.
+                if after || unnamed || (matches!(t, Ty::Ptr(..)) && self.borrowed.contains(&n)) {
                     self.held.push(W::Held(t, 0));
                 }
             }
@@ -10560,6 +10669,11 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
         fn expr(&mut self, e: &'b Expr) {
             match e {
                 Expr::Closure(..) => {}
+                Expr::Ref(_, base) if matches!(strip(base), Expr::Path(None, _)) => {
+                    if let Expr::Path(None, path) = strip(base) && let [seg] = path.segs.as_slice() {
+                        self.borrowed.push(&seg.name);
+                    }
+                }
                 Expr::Unary(op, x, sp) if op == "await" => {
                     self.expr(x);
                     // A temporary dereferenced in a call argument lives
@@ -10788,6 +10902,16 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
                         }
                         let &g = self.free.get(name).filter(|_| !pattern_shadows(&b.f, name))?;
                         let gs = &prog.sigs[g as usize];
+                        // Checking Send for an opaque future quantifies
+                        // over the lifetimes in its suspended projections.
+                        if args.iter().any(|a| matches!(strip(a), Expr::Ref(..)))
+                            && gs.regions.as_ref().is_some_and(|r| !r.lts.is_empty())
+                            && !gs.generics.is_empty()
+                            && let Some(def) = self.body(g)
+                            && let Some(tr) = restricted_await(prog, g, &def.f, args, b)
+                        {
+                            return Some(vec![W::NotGeneral(tr)]);
+                        }
                         if !matches!(gs.ret, Ty::Struct(s) if prog.is_async_fut(s)) {
                             return None;
                         }
@@ -10922,10 +11046,20 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
                 }
             }
             binds(body, &mut names, &mut dup);
-            let mut h = Hold { prog: self.prog, lets: &b.lets, texts: &b.texts, root: body, scopes: vec![], loops: vec![], dup, held: vec![], awaited: vec![], seen: FxMap::default() };
+            let mut h = Hold { prog: self.prog, lets: &b.lets, texts: &b.texts, root: body, scopes: vec![], loops: vec![], dup, borrowed: vec![], held: vec![], awaited: vec![], seen: FxMap::default() };
             h.expr(body);
             let (mut held, awaited) = (h.held, h.awaited);
             for x in awaited {
+                if !self.prog.gat_declared.is_empty()
+                    && let Expr::Call(callee, args) = strip(x)
+                    && let Expr::Path(None, path) = strip(callee)
+                    && let [seg] = path.segs.as_slice()
+                    && let Some(&f) = self.free.get(seg.name.as_str())
+                    && !pattern_shadows(&b.f, &seg.name)
+                    && held_gat_borrow(self.prog, b, f, args)
+                {
+                    held.push(W::NotGeneral("Send".to_string()));
+                }
                 if let Some(w) = self.witness(c, b, x, d + 1) {
                     held.extend(w);
                 } else if let Some(t) = b.texts.get(&crate::ast_closure::expr_hash(x)).copied().flatten()
@@ -10949,6 +11083,7 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
                     W::Held(t, 1) => crate::acg::auto_fails_with_params(prog, t, true, &params),
                     W::Held(t, _) => crate::acg::auto_fails_with_params(prog, t, false, &params) && crate::acg::auto_fails_with_params(prog, t, true, &params),
                     W::Opaque(_) => true,
+                    W::NotGeneral(ref tr) => return Some(format!("implementation of `{tr}` is not general enough")),
                 };
                 if fails {
                     return Some(match x {
@@ -10968,11 +11103,14 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
         let mut found: Option<(Pos, String)> = None;
         // (the tail of a fn whose result is written with Send, at the result's line; one of `Box::pin(..)` there)
         if let Some((a, dynamic)) = ret_send(text) && let Some(Stmt::Expr(tail, false)) = b.f.block.stmts.last() {
-            let boxed = match strip(tail) {
-                Expr::Call(callee, args) if args.len() == 1 && matches!(&**callee, Expr::Path(None, p) if p.segs.len() == 2 && p.segs[0].name == "Box" && matches!(p.segs[1].name.as_str(), "pin" | "new")) => Some(&args[0]),
-                _ => None,
-            };
-            if let Some(x) = boxed {
+            // The return annotation of an async fn describes the
+            // output inside the generated future.
+            let tail = if b.f.sig.quals.iter().any(|q| q == "async")
+                && let Some(Expr::Closure(_, _, _, body, _)) = async_block(tail)
+                && let Expr::Block(_, _, block) = strip(body)
+                && let Some(Stmt::Expr(value, false)) = block.stmts.last()
+            { value } else { tail };
+            if let Some(x) = boxed_operand(tail) {
                 if dynamic && let Some(m) = cx.not_send(id, &b, x) {
                     found = Some((crate::parse::expr_pos(tail), m));
                 }
@@ -10985,6 +11123,15 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
         // (arguments of calls of `sends`)
         if found.is_none() {
             fn calls<'b>(e: &'b Expr, sends: &FxMap<&str, Vec<(usize, Requirement)>>, f: &ItemFn, out: &mut Vec<(&'b Expr, Requirement)>) {
+                if let Expr::Block(_, _, block) = e {
+                    for stmt in &block.stmts {
+                        if let Stmt::Let(_, Some(ty), Some(init), ..) = stmt
+                            && boxed_send(ty) && let Some(value) = boxed_operand(init)
+                        {
+                            out.push((value, Requirement::Send));
+                        }
+                    }
+                }
                 if let Expr::Call(callee, args) = e
                     && let Expr::Path(None, p) = &**callee
                     && p.segs.len() == 1
@@ -11001,8 +11148,11 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
             let mut args = vec![];
             for s in &b.f.block.stmts {
                 match s {
-                    Stmt::Let(_, _, init, els, _) => {
+                    Stmt::Let(_, ty, init, els, _) => {
                         if let Some(x) = init {
+                            if ty.as_ref().is_some_and(boxed_send) && let Some(value) = boxed_operand(x) {
+                                args.push((value, Requirement::Send));
+                            }
                             calls(x, &sends, &b.f, &mut args);
                         }
                         if let Some(bl) = els {
@@ -21488,6 +21638,32 @@ fn undeclared_std_collection(src: &str) -> Option<String> {
     None
 }
 
+/// In 2015 a bare import starts at the crate root. A block-local enum
+/// cannot supply its variants, even if a newer crate invokes the macro.
+fn legacy_block_import(src: &str, items: &[SrcItem], spans: &crate::macro_spans::MacroSpans) -> Option<String> {
+    for it in items {
+        let text = &src[it.start..it.end];
+        let Some(path) = text.strip_prefix("use ").filter(|path| path.contains("__h")) else { continue };
+        let Some((head, _)) = path.trim_start().split_once("::") else { continue };
+        let head = head.trim_end();
+        let Some((name, suffix)) = head.rsplit_once("__h") else { continue };
+        if suffix.trim_end_matches('_').parse::<usize>().is_err()
+            || spans.token_origin(it.start + text.len() - path.trim_start().len()).edition != 2015
+        {
+            continue;
+        }
+        let marks = crate::prep::hoist_marks(src);
+        if crate::prep::hoisted_at(&marks, it.line).is_none() { continue; }
+        let enum_name = |item: &SrcItem| src[item.start..item.end].strip_prefix("enum ")?.split(|c: char| !(c.is_alphanumeric() || c == '_')).next();
+        if items.iter().any(|item| enum_name(item) == Some(head) && crate::prep::hoisted_at(&marks, item.line).is_some())
+            && !items.iter().any(|item| enum_name(item) == Some(name))
+        {
+            return Some(format!("{}:5: unresolved import `{name}` (E0432)", it.line));
+        }
+    }
+    None
+}
+
 fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String], edition: u16, externs: &[(usize, String)]) -> Option<String> {
     // (edition 2015's paths of a `use` start at the crate root, where the compiler puts `std` alone: not `core`, but
     // in a `#![no_std]` crate, which has `core` there instead)
@@ -28289,6 +28465,27 @@ fn unknown_item_type(prog: &Program, src: &str, src0: &str, items: &[SrcItem], s
     // Anonymous const items inside blocks do not enter the named
     // constant table. A library type selected for lowering a range or
     // another expression still needs an import when written as a type.
+    // A type alias may be unused, in which case no later normalization
+    // resolves its RHS. Look up the leading generic type in the alias's
+    // enclosing scope. Declarations in a const argument are local to it.
+    if memchr::memmem::find(src0.as_bytes(), b"type").is_some() {
+        for it in &items[..user.min(items.len())] {
+            let Some(alias) = alias_name(src, it) else { continue };
+            let text = &src[it.start..it.end];
+            let Some((lhs, rhs)) = text.split_once('=') else { continue };
+            if lhs.contains('<') || !rhs.contains('<') { continue; }
+            let rhs = rhs.trim_start();
+            let Some((name, _)) = rhs.split_once('<') else { continue };
+            let name = name.trim_end();
+            if name == alias || !name.starts_with(|c: char| c.is_ascii_uppercase())
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || known(name) || imported(name) || used.get_or_init(|| written_use_names(src0)).0
+                || items[..user.min(items.len())].iter().any(|item| alias_name(src, item) == Some(name))
+            { continue; }
+            let (line, col) = item_pos(src, src0, &crate::prep::hoist_marks(src), it, text.len() - rhs.len());
+            return Some(format!("{line}:{col}: cannot find type `{name}` in this scope (E0412)"));
+        }
+    }
     if memchr::memmem::find(src0.as_bytes(), b"const _").is_some() {
         let tokens = crate::lexer::tokenize_shared(src0.as_bytes());
         let word = |i: usize| tokens.get(i).map_or("", |t| &src0[t.1..t.2]);
@@ -34088,6 +34285,35 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
     }
     // (the bound of the trait seg for the type parameter q, or the error)
     type Defaults<'d> = &'d dyn Fn(&str) -> Option<Vec<(String, Option<String>)>>;
+    // In a bound like Expr: Expression<Output = <T::Item as Convert>::Out>,
+    // T::Item is rigid. Only a blanket impl can prove Convert without
+    // further information about Item. Check its prerequisite where the
+    // projection is written, even when the ADT is never instantiated.
+    fn unmet_projection_impl(prog: &Program, params: &[(String, Vec<String>)], q: &PTy, tr: &Seg) -> Option<String> {
+        let PTy::Path(None, path) = q else { return None };
+        let [base, member] = path.segs.as_slice() else { return None };
+        if !tr.args.is_empty() || !member.args.is_empty() || !base.args.is_empty() { return None; }
+        let bounds = &params.iter().find(|(p, _)| p == &base.name)?.1;
+        if bounds.iter().any(|b| b.contains(['<', '='])) { return None; }
+        let mut sources = prog.assoc_bounds.iter().filter(|((owner, key), _)| {
+            key == &member.name && bounds.iter().any(|b| prog.bound_implies(b, &[owner], false, 0))
+        });
+        let ((owner, _), declared) = sources.next()?;
+        if sources.next().is_some() || declared.iter().any(|b| b != "Sized") { return None; }
+        let mut blanket = prog.tdb.clauses.get(&tr.name)?.iter().filter(|c| {
+            c.self_ty.is_none_or(|t| matches!(t, Ty::Param(_) | Ty::Assoc(_)))
+        });
+        let c = blanket.next()?;
+        let [need] = c.body.as_slice() else { return None };
+        if blanket.next().is_some() || !c.exact || !c.where_ok || c.self_ty != Some(Ty::Param(0))
+            || need.ty != Ty::Param(0) || !prog.user_traits.contains(&need.tr)
+            || need.raw != need.tr || prog.blanket_traits.contains(&need.tr)
+        {
+            return None;
+        }
+        let target = format!("<{} as {owner}>::{}", base.name, member.name);
+        Some(format!("the trait bound `{target}: {}` is not satisfied (E0277); requires `{target}: {}`", tr.name, need.tr))
+    }
     fn unmet_auto_projection(prog: &Program, generics: &[(String, Vec<String>)], q: &PTy, tr: &Seg) -> Option<String> {
         // A concrete impl beside a blanket impl doesn't satisfy a
         // projection on an arbitrary instantiation of its owner.
@@ -34482,6 +34708,31 @@ fn qpath_bound_error(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIt
                 }
             }
             continue;
+        }
+        if !sm.adt_generics.is_empty() && (!sm.structs.is_empty() || !sm.enums.is_empty()) {
+            let text = src.get(it.start..it.end).unwrap_or("");
+            if text.contains(" as ") && text.contains("::") && text.contains('=')
+                && let Ok(file) = crate::parse::parse_file(text)
+                && let Some(crate::parse::ItemKind::Struct(_, g, _) | crate::parse::ItemKind::Enum(_, g, _)) = file.items.first().map(|i| &i.kind)
+                && g.preds.iter().all(|(t, _)| matches!(t, PTy::Path(None, p) if p.segs.len() == 1))
+                && let Some(params) = adt_bounds_of_generics(g)
+            {
+                let mut missing = None;
+                for (_, bounds) in &g.preds {
+                    for b in bounds {
+                        if let crate::parse::Bound::Trait(false, path) = b {
+                            in_path(path, &mut |q, tr, pos| {
+                                if missing.is_none() {
+                                    missing = unmet_projection_impl(prog, &params, q, tr).map(|m| (pos, m));
+                                }
+                            });
+                        }
+                    }
+                }
+                if let Some((pos, message)) = missing {
+                    return Some(format!("{}:{}: {message}", it.line + (pos.line as usize).max(1) - 1, pos.col + 1));
+                }
+            }
         }
         if !sm.consts.is_empty() {
             let text = src.get(it.start..it.end).unwrap_or("");
@@ -36877,12 +37128,17 @@ fn adt_shorthand_param(sm: &Summary) -> bool {
 /// The bounds of a struct's or an enum's type parameters as written (text: the item's), its where clauses' on them
 /// too: (parameter, bounds), as a signature's generics hold them
 fn adt_generic_bounds(text: &str) -> Option<Vec<(String, Vec<String>)>> {
-    use crate::parse::{GParam, ItemKind, Ty as PTy};
+    use crate::parse::ItemKind;
     let f = crate::parse::parse_file(text).ok()?;
     let g = match &f.items.first()?.kind {
         ItemKind::Struct(_, g, _) | ItemKind::Enum(_, g, _) | ItemKind::Union(_, g, _) => g,
         _ => return None,
     };
+    adt_bounds_of_generics(g)
+}
+
+fn adt_bounds_of_generics(g: &crate::parse::Generics) -> Option<Vec<(String, Vec<String>)>> {
+    use crate::parse::{GParam, Ty as PTy};
     let mut out: Vec<(String, Vec<String>)> = vec![];
     for p in &g.params {
         if let GParam::Ty(n, bs, _) = p {

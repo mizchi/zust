@@ -3195,7 +3195,13 @@ impl Cx<'_> {
             };
             // (`V(x)` with x: &&T into a &T field: deref coercion)
             let (v, vt) = self.deref_coerce(v, vt, fty);
-            self.same(sp, vt, fty)?;
+            // A lifetime parameter in the field type belongs to the
+            // ADT. Its instantiation is inferred from the initializer.
+            let inferred = vt != fty && matches!(vt, Ty::Ref(_, Ty::Dyn(_)))
+                && inferred_object_field_lifetime(self.prog, inst, vt, fty);
+            if !inferred {
+                self.same(sp, vt, fty)?;
+            }
             self.write(Place::Mem(a, off as i32, fty), v);
         }
         Ok((Some(a), t))
@@ -4639,4 +4645,12 @@ fn names_param(p: &Program, t: Ty, k: u32, depth: u32) -> bool {
         Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&a| names_param(p, a, k, depth + 1)),
         _ => false,
     }
+}
+
+fn inferred_object_field_lifetime(prog: &Program, inst: u32, value: Ty, field: Ty) -> bool {
+    let Ty::Ref(_, Ty::Dyn(target)) = field else { return false };
+    let Some(regions) = prog.adt_regions.get(&prog.base_of(inst)) else { return false };
+    let Some((_, args)) = super::dyn_type_arguments(crate::types::dyn_autos(target).0) else { return false };
+    matches!(args.as_slice(), [arg] if regions.lts.iter().any(|name| name == arg))
+        && super::elided_dyn_lifetimes_fit(prog, value, field)
 }
