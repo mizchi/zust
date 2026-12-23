@@ -2476,10 +2476,17 @@ impl Cx<'_> {
                     self.expr(e, None)?;
                     return Ok((None, Ty::Unit));
                 }
-                let c: &Expr = self.keep_expr(c.clone());
+                // The condition in assert! is negated before it is tested.
+                // An overloaded Not may itself produce the required bool.
+                let overloaded = self.prog.impld_traits.contains("Not");
+                let negate = overloaded && matches!(self.peek(c), Some(Ty::Struct(sid)) if self.prog.method(sid, "not").is_some());
+                let c: &Expr = self.keep_expr(if negate {
+                    Expr::Unary("!".into(), Box::new(c.clone()), crate::parse::Span::default())
+                } else { c.clone() });
                 let (cv, ct) = self.expr(c, Some(Ty::Bool))?;
                 self.same(SP, ct, Ty::Bool)?;
                 if let Some(cv) = cv {
+                    let cv = if negate { self.b.ins().icmp_imm_u(IntCC::Equal, cv, 0) } else { cv };
                     let text = tokens_text(texts.first().map(|s| s.as_str()).unwrap_or(""));
                     let msg = match args.get(1).and_then(str_lit) {
                         Some(s) if args.len() == 2 => s,

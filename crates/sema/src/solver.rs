@@ -3650,6 +3650,19 @@ impl<'p> Solver<'p> {
         }
     }
 
+    /// A single concrete Copy impl can fix the type arguments of a
+    /// generic ADT. A blanket or a second candidate leaves them open.
+    pub(crate) fn copy_hint(&mut self, v: u32) {
+        let root = self.find(v);
+        let Some(Shape::Adt(base, _, _)) = self.shape[root as usize] else { return };
+        if self.known_in_full(root, 0) { return; }
+        let Some([(ty, _, _)]) = self.prog.impl_selfs.get(&(base, "Copy".to_owned())).map(Vec::as_slice) else { return };
+        if !self.prog.has_param(*ty) {
+            let known = self.known(*ty);
+            self.unify(v, known);
+        }
+    }
+
     /// The trait bounds of the calls' generics on a type not known yet: where one impl of the trait alone fits it, its
     /// self type, as rustc selects it (`L: Read` of an `Either<Cursor<[_; 0]>, ..>`: the `Cursor<[u8; N]>` impl, so
     /// the empty array is a `[u8; 0]`), and that impl's own bounds after it
@@ -3667,6 +3680,7 @@ impl<'p> Solver<'p> {
             for (g, (_, bounds)) in generics.iter().enumerate() {
                 let Some(Some(v)) = pv.get(g).copied() else { continue };
                 for b in bounds {
+                    if b == "Copy" { self.copy_hint(v); }
                     if !self.hint_as_ref_slice(v, b) {
                         let tr = b.split('<').next().unwrap_or(b).trim();
                         let args = if g == 0 && b == tr && signature.trait_of.as_deref() == Some(tr)
