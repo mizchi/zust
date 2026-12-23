@@ -4108,15 +4108,18 @@ impl Session {
             dead::private_module_exports(src0)
         } else { Default::default() };
         let check_public = deny_dead_pub && !lib_attr;
+        // Dead-code lints run after name resolution and type checking.
+        // In particular, denying warnings must not hide errors in an
+        // unused generic body.
         if self.ctx.lib.is_none() && (deny_dead_code || check_public) {
             if let Some((line, msg)) = first_dead_item(&src, &items[..user_src], &sums[..user_src], deny_dead_code, check_public, warn_denied, &private_exports) {
-                return Err(format!("{line}:1: {msg}"));
+                late_err.get_or_insert_with(|| format!("{}:1: {msg}", crate::prep::hoisted_at(&marks, line).unwrap_or(line)));
             }
         }
         // Fields, variants and inherent members can set their own lint level.
-        if self.ctx.lib.is_none() && (deny_dead_code || scoped_dead_code) {
+        if late_err.is_none() && self.ctx.lib.is_none() && (deny_dead_code || scoped_dead_code) {
             if let Some((line, msg)) = dead::first_dead_part(&src, &items[..user_src], deny_dead_code, warn_denied, &private_exports) {
-                return Err(format!("{line}:1: {msg}"));
+                late_err.get_or_insert_with(|| format!("{}:1: {msg}", crate::prep::hoisted_at(&marks, line).unwrap_or(line)));
             }
         }
         // (unused_imports: a top-level `use` whose name nothing else mentions)
@@ -25100,6 +25103,14 @@ fn hoisted_err_holds(msg: &str) -> bool {
 /// E0164), an unsafe call outside `unsafe` (E0133). Not one naming `Self` (of an impl around the item, which the
 /// hoisting leaves behind), a name the hoisting made, or what zustc does not read
 fn hoisted_check_err_holds(msg: &str) -> bool {
+    // A non-trailing statement without a semicolon must have type ().
+    // Resolving local imports at the original position cannot coerce
+    // a scalar result to unit.
+    if let Some(found) = msg.strip_prefix("mismatched types: expected `()`, found `").and_then(|m| m.strip_suffix('`'))
+        && (Ty::from_suffix(found).is_some() || matches!(found, "bool" | "char" | "f32" | "f64"))
+    {
+        return true;
+    }
     const HOLDS: [&str; 8] = [
         "reference to field of packed ",
         "the placeholder `_` is not allowed",
@@ -26637,6 +26648,21 @@ fn impl_projection_cycle(src: &str, items: &[SrcItem], index: usize, text: &str)
         });
         if unconstrained {
             continue;
+        }
+        // A higher-ranked predicate can ask for this same
+        // implementation at every lifetime, including the anonymous
+        // lifetime in the impl header. Its binder has a different name.
+        if g.predicate_subjects.iter().any(|&(i, _, higher)| higher && i == predicate)
+            && let Ty::Path(Some(base), path) = subject
+            && has_path(base, "Self") && own.global == path.global
+            && let [owner] = own.segs.as_slice()
+            && let [tr, member] = path.segs.as_slice()
+            && owner.name == tr.name && names.contains(member.name.as_str())
+            && matches!(owner.args.as_slice(), [GArg::Lifetime(l)] if l == "'_")
+            && matches!(tr.args.as_slice(), [GArg::Lifetime(_)])
+        {
+            let line = items[index].line;
+            return Some(format!("{line}:1: overflow evaluating the requirement `{self_text}: {}` (E0275)", tr.text));
         }
         let direct = projection(subject, own, &names, shorthand);
         let nested = bounds.iter().find_map(|bound| match bound {

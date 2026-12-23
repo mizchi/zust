@@ -1020,6 +1020,8 @@ enum BlockSource {
     // Retain tokens of complex anonymous constants that have to cross
     // the item-summary boundary before their names can be resolved.
     ArrayLength(Box<(Vec<(u32, Pos)>, Option<u16>, String)>),
+    // A reference pattern or expression has no span on the & itself.
+    ForHeader { body: Spos, pattern: Pos, iterator: Pos },
 }
 
 impl Spos {
@@ -1035,8 +1037,15 @@ impl Spos {
             _ => None,
         }
     }
+    pub fn for_header(&self) -> Option<(Pos, Pos)> {
+        match self.0.as_deref()? {
+            BlockSource::ForHeader { pattern, iterator, .. } => Some((*pattern, *iterator)),
+            _ => None,
+        }
+    }
     pub fn edition(&self) -> Option<u16> {
         match self.0.as_deref() {
+            Some(BlockSource::ForHeader { body, .. }) => body.edition(),
             Some(BlockSource::ArrayLength(length)) => length.1,
             Some(BlockSource::Positions { edition, .. }) => *edition,
             _ => None,
@@ -1056,6 +1065,7 @@ impl Spos {
     }
     pub fn entries(&self) -> &[(u32, Pos)] {
         match self.0.as_deref() {
+            Some(BlockSource::ForHeader { body, .. }) => body.entries(),
             Some(BlockSource::ArrayLength(length)) => &length.0,
             Some(BlockSource::Positions { entries, .. }) => entries,
             _ => &[],
@@ -4173,15 +4183,20 @@ impl Parser<'_> {
 
     fn for_rest(&mut self, l: Option<String>) -> R<Expr> {
         let kw = self.i.saturating_sub(1);
+        let pattern = self.pos();
         let p = self.pat()?;
         if !self.eat_ident("in") {
             return Err(self.err("expected `in`"));
         }
+        let iterator = self.pos();
         let e = self.expr(false)?;
         if let Some(m) = self.swallowed_block(kw, &e, "missing expression to iterate on in `for` loop", None) {
             return Err(m);
         }
-        let b = self.block()?;
+        let mut b = self.block()?;
+        if matches!(p, Pat::Ref(..)) || matches!(e, Expr::Ref(..)) {
+            b.spos = Spos(Some(Box::new(BlockSource::ForHeader { body: b.spos, pattern, iterator })));
+        }
         self.loop_else("for")?;
         Ok(Expr::For(l, Box::new(p), Box::new(e), b))
     }

@@ -436,6 +436,23 @@ impl Cx<'_> {
             self.bk_frame();
             let place = self.scrut_place(scrut, scrut_exp, &pats);
             let sources = self.bk_frame_end_quiet();
+            // A guard binding is local to its arm. Missing names
+            // take precedence over unresolved scrutinee parameters.
+            if place.as_ref().is_err_and(|e| e.contains("type annotations needed"))
+                && arms.iter().any(|arm| matches!(arm.guard, Some(Expr::Let(..))))
+            {
+                for arm in arms.iter().filter(|arm| arm.guard.is_none()) {
+                    let Expr::Path(None, path) = strip_paren(&arm.body) else { continue };
+                    let Some(n) = ident_of(path) else { continue };
+                    if !super::borrowck::pat_binds(&arm.pat, n)
+                        && self.lookup(n).is_none() && !self.prog.index.contains_key(n)
+                        && !self.prog.const_index.contains_key(n) && !self.prog.variant_names.contains_key(n)
+                        && arms.iter().any(|a| matches!(&a.guard, Some(Expr::Let(pat, _)) if super::borrowck::pat_binds(pat, n)))
+                    {
+                        return Err(self.at(path.pos, format!("cannot find value `{n}` in this scope (E0425)")));
+                    }
+                }
+            }
             let Some(place) = place? else {
                 return Ok((None, Ty::Never));
             };

@@ -5031,6 +5031,19 @@ impl Cx<'_> {
             matches!(r, Expr::Path(..)) && is_place_expr(b) && self.const_of(r).is_none()
         }) {
             if let Some(Ty::Struct(bsid)) = self.peek(base).filter(|&t| !self.prog.has_param(t)) {
+                // A concrete expected instantiation constrains the
+                // entire update. Report a different instantiation at
+                // the base before expanding its implicit field reads.
+                if let Some(want @ Ty::Struct(target)) = expected
+                    && target != bsid && self.prog.base_of(target) == self.prog.base_of(bsid)
+                    && found.is_some_and(|s| self.prog.base_of(s) == self.prog.base_of(target))
+                    && !self.prog.has_param(want) && !self.prog.names_placeholder(want, 0)
+                    && !self.prog.names_placeholder(Ty::Struct(bsid), 0)
+                    && self.prog.structs[target as usize].args.iter().zip(&self.prog.structs[bsid as usize].args)
+                        .any(|(&a, &b)| matches!((a, b), (Ty::Struct(x), Ty::Struct(y)) if self.prog.base_of(x) != self.prog.base_of(y)))
+                {
+                    return Err(self.at(expr_start(base), format!("mismatched types: expected `{}`, found `{}` (E0308)", self.prog.tn(want), self.prog.tn(Ty::Struct(bsid)))));
+                }
                 let all: Vec<String> = self.prog.structs[bsid as usize].fields.iter().map(|f| f.0.clone()).collect();
                 let mut nfields = sfields.clone();
                 for f in all {

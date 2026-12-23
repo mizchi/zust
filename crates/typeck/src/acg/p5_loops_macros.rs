@@ -956,6 +956,12 @@ impl Cx<'_> {
         self.bk.for_temps.push(temp);
         let st0 = self.bk.stmt_temps.len();
         let r = self.for_inner(f, subslice_loan).map_err(|error| {
+            if let Expr::For(_, pat, _, body) = f
+                && matches!(&**pat, Pat::Ref(..)) && error.starts_with("the size for values of type")
+                && let Some((pattern, _)) = body.spos.for_header()
+            {
+                return self.at(pattern, error);
+            }
             // An empty iterator supplies no element type. Point at the
             // method lookup that needs the loop binding's concrete type.
             if error.contains("type annotations needed for an empty array")
@@ -1186,7 +1192,7 @@ impl Cx<'_> {
                 let user = self.prog.struct_item.get(s as usize).is_some_and(|&i| i < self.prog.prelude_from);
                 if user && has_next && !user_into && !matches!(strip_paren(fexpr), Expr::MethodCall(..)) && !self.prog.implements(Ty::Struct(s), "Iterator") {
                     let n = self.prog.tn(Ty::Struct(s)).replace('#', "");
-                    return Err(self.at(expr_start(fexpr), format!("`{n}` is not an iterator (E0277)")));
+                    return Err(self.at(fbody.spos.for_header().map_or_else(|| expr_start(fexpr), |(_, pos)| pos), format!("`{n}` is not an iterator (E0277)")));
                 }
             }
             // (`for x in &it` of an iterator, `&v.iter().enumerate()`: a shared reference is none, std's blanket impl
@@ -1199,7 +1205,7 @@ impl Cx<'_> {
                 && self.strip_refs(it) == Ty::Struct(s)
             {
                 let n = self.prog.tn(it).replace('#', "");
-                return Err(self.at(expr_start(fexpr), format!("`{n}` is not an iterator (E0277)")));
+                return Err(self.at(fbody.spos.for_header().map_or_else(|| expr_start(fexpr), |(_, pos)| pos), format!("`{n}` is not an iterator (E0277)")));
             }
             let paren = |x: &Expr| Expr::Paren(Box::new(x.clone()));
             let via: Option<Expr> = if has_next {

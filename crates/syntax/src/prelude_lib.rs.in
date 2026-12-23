@@ -9343,7 +9343,7 @@ pub struct BufReader<R> {
     filled: usize,
 }
 
-impl<R> BufReader<R> {
+impl<R: Read> BufReader<R> {
     pub fn new(inner: R) -> BufReader<R> {
         BufReader::with_capacity(8192, inner)
     }
@@ -9356,6 +9356,9 @@ impl<R> BufReader<R> {
         }
         BufReader { inner: inner, buf: buf, pos: 0, filled: 0 }
     }
+}
+
+impl<R> BufReader<R> {
     pub fn get_ref(&self) -> &R {
         &self.inner
     }

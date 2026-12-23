@@ -2261,6 +2261,7 @@ pub fn unit_stmt_pos(e: &Expr) -> Sp {
             _ => els.as_deref().map_or(SP, unit_stmt_pos),
         },
         Expr::Match(_, arms) => arms.iter().find_map(|a| match &a.body {
+            Expr::Macro(..) if arms.len() == 1 => Some(expr_start(&a.body)),
             Expr::Block(_, _, b) => Some(tail(b)).filter(|p| p.line != 0),
             _ => None,
         }).unwrap_or(SP),

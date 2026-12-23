@@ -12452,6 +12452,14 @@ impl Cx<'_> {
                 if let (Ty::Ptr(true, b), Ty::Ptr(false, a)) = (at, self.prog.partial_subst(pt, &sol)) && a == b {
                     continue;
                 }
+                // A borrowed key may be unrelated to the stored key,
+                // but a by-value closed projection cannot supply the
+                // reference, regardless of which pointee is inferred.
+                if matches!(pt, Ty::Ref(..)) && self.projections_rigid
+                    && matches!(at, Ty::Struct(sid) if self.prog.is_placeholder(sid) && self.prog.assoc_placeholder_rigid(sid))
+                {
+                    return err(span, format!("mismatched types: expected a reference, found `{}` {}", self.prog.tn(at), super::RIGID_ASSOC_MISMATCH));
+                }
                 // (the parameter's type with what the arguments before it decided (`i32` of `v.push(x)` with `v:
                 // Vec<i32>`), `_` for what they did not, as rustc prints it; not a placeholder's (a generic body's
                 // instance), whose error names the parameter as it is)

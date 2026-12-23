@@ -16425,3 +16425,67 @@ fn bindings_and_generic_diagnostics_survive_lowering() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn associated_type_obligations_and_scoped_diagnostics() {
+    let check = |src: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(src);
+    let projection = "trait Trait {type Out;} struct S<T>(T); impl<T> Trait for S<T> {\ntype Out = <S<T> as Trait>::Out; } fn main(){}";
+    let gat = "trait Alloc { const N: u32; } trait Family { type Member<X>: Alloc; } fn count<T: Family>() -> u32 {\nT::Member::N } fn main(){}";
+    let key = "trait Identify {type Id; fn identify(&self)->Self::Id;} fn need<Q>(_: &Q){} fn f(x: &impl Identify){\nneed(x.identify()); } fn main(){}";
+    let reader = "use std::io::{Read,BufReader}; fn f<R: Read>(mut r:R){\nlet _reader = BufReader::new(&r); } fn main(){}";
+    let nested = "fn main() { fn inner() {match 1 {\nx => dbg!(x) } todo!() } }";
+    let guard = "fn main(){ match Some(None) { Some(x) if let Some(y)=x => (x,y),\n_ => y, } }";
+    for (src, msg) in [
+        (projection, "E0275"),
+        (gat, "type annotations needed"),
+        (key, "mismatched types"),
+        (reader, "Read"),
+        (nested, "mismatched types"),
+        (guard, "cannot find value"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+    for src in [
+        "trait Tr{type Out;} impl<T> Tr for T where T:Tr {type Out=<T as Tr>::Out;} fn main(){}".to_string(),
+        gat.replace("Member::N", "Member::<u8>::N"),
+        key.replace("need(x", "need(&x"),
+        reader.replace("new(&r)", "new(&mut r)"),
+        reader.replace("r:R){", "r:R) where for<'a> &'a R: Read {"),
+        nested.replace(" } todo!", " }; todo!"),
+        "fn main(){ let y=2; match Some(Some(1)) { Some(x) if let Some(y)=x => y, _ => y, }; }".into(),
+    ] {
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn loop_headers_updates_and_generic_obligations_keep_their_locations() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let lifetime = "#![deny(warnings)] struct S {} impl S {fn f(&self){}} fn unused<T>(s:&S){\ns.f::<'_,T>(); } fn main(){}";
+    let update = "struct S<T>{a:T, b:i32} struct A; struct B; fn main(){ let x=S{a:A,b:2}; let _:S<B> = S{a:B,\n..x}; }";
+    let chunks = "use std::slice::ChunksMut; fn f<T>(xs:ChunksMut<'_,T>) {for\n&mut part\nin xs {} } fn main(){}";
+    let borrow = "fn main(){let v=vec![1,2]; for _ in\n&\nv.iter().enumerate() {} }";
+    let cycle = "trait X<'a>{type U;}\nimpl X<'_> for u32 where for<'b> <Self as X<'b>>::U: Clone {type U=u32;} fn main(){}";
+    for (src, msg) in [
+        (lifetime, "late bound lifetime"),
+        (update, "mismatched types"),
+        (chunks, "size for values"),
+        (borrow, "not an iterator"),
+        (cycle, "overflow evaluating"),
+        ("#![deny(dead_code)] fn main(){\n fn unused(){}\n }", "never used"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+    for src in [
+        update.replace("S<B> = S{a:B", "S<A> = S{a:A"),
+        chunks.replace("&mut part", "part"),
+        borrow.replace("&\n", ""),
+        cycle.replace("where for<'b> <Self as X<'b>>::U: Clone", ""),
+    ] {
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

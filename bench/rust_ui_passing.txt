@@ -245,6 +245,7 @@ check-pass	associated-type-bounds/bounds-on-assoc-in-trait.rs
 compile-fail	associated-type-bounds/cant-see-copy-bound-from-child-rigid-2.rs
 compile-fail	associated-type-bounds/consts.rs
 check-pass	associated-type-bounds/dedup-normalized-1.rs
+compile-fail	associated-type-bounds/do-not-look-at-parent-item-in-suggestion-for-type-param-of-current-assoc-item.rs
 check-pass	associated-type-bounds/entails-sized-dyn-compatibility.rs
 run-pass	associated-type-bounds/enum-bounds.rs
 run-pass	associated-type-bounds/fn-apit.rs
@@ -418,6 +419,7 @@ compile-fail	associated-types/dyn-impl-missing-assoc-type-ice-152668.rs
 check-pass	associated-types/enum-variant-with-assoc-type-and-lifetimes.rs
 compile-fail	associated-types/fn-ptr-coercion-normalize-ice-132767.rs
 compile-fail	associated-types/hr-associated-type-bound-1.rs
+compile-fail	associated-types/hr-associated-type-bound-2.rs
 compile-fail	associated-types/hr-associated-type-bound-object.rs
 compile-fail	associated-types/hr-associated-type-bound-param-1.rs
 compile-fail	associated-types/hr-associated-type-bound-param-2.rs
@@ -5370,6 +5372,7 @@ compile-fail	iterators/bound.rs
 run-pass	iterators/bytes-iterator-clone-12677.rs
 compile-fail	iterators/collect-into-array.rs
 compile-fail	iterators/collect-into-slice.rs
+compile-fail	iterators/explicit-deref-non-deref-type-15756.rs
 compile-fail	iterators/float_iterator_hint.rs
 compile-fail	iterators/fold-iterator-error-23966.rs
 run-pass	iterators/for-loop-over-mut-iterator-21655.rs
@@ -5595,6 +5598,7 @@ compile-fail	lifetimes/issue-97194.rs
 compile-fail	lifetimes/iterator-trait-lifetime-error-13058.rs
 compile-fail	lifetimes/keyword-self-lifetime-error-10412.rs
 run-pass	lifetimes/late-bound-lifetime-arguments-warning-72278.rs
+compile-fail	lifetimes/late-bound-lifetime-parameters-60622.rs
 check-pass	lifetimes/lifetime-bound-whitespace-13703.rs
 compile-fail	lifetimes/lifetime-bound-will-change-warning.rs
 compile-fail	lifetimes/lifetime-doesnt-live-long-enough.rs
@@ -6869,6 +6873,7 @@ compile-fail	mismatched_types/mismatch-args-vargs-issue-130372.rs
 compile-fail	mismatched_types/mismatch-sugg-for-shorthand-field.rs
 compile-fail	mismatched_types/mismatch-ty-dont-suggest.rs
 compile-fail	mismatched_types/mismatch-ty-unwrap-expect.rs
+compile-fail	mismatched_types/mismatched-types-issue-126222.rs
 compile-fail	mismatched_types/never-option-unwrap-suggestion-issue-162241.rs
 compile-fail	mismatched_types/newlines-in-diagnostic-fix-suggestions-92741.rs
 compile-fail	mismatched_types/non_zero_assigned_something.rs
@@ -8827,6 +8832,7 @@ compile-fail	reachable/unreachable-variant.rs
 compile-fail	reachable/unwarned-match-on-never.rs
 run-pass	reborrow/reborrow-mutable-reference.rs
 run-pass	recursion/instantiable.rs
+compile-fail	recursion/issue-23122-1.rs
 compile-fail	recursion/issue-23302-1.rs
 compile-fail	recursion/issue-23302-2.rs
 compile-fail	recursion/issue-23302-3.rs
@@ -9474,6 +9480,7 @@ run-pass	rfcs/rfc-2151-raw-identifiers/attr.rs
 run-pass	rfcs/rfc-2151-raw-identifiers/basic.rs
 run-pass	rfcs/rfc-2151-raw-identifiers/items.rs
 run-pass	rfcs/rfc-2175-or-if-while-let/basic.rs
+compile-fail	rfcs/rfc-2294-if-let-guard/bindings.rs
 check-pass	rfcs/rfc-2294-if-let-guard/drop-scope-let-chains.rs
 compile-fail	rfcs/rfc-2294-if-let-guard/exhaustive.rs
 compile-fail	rfcs/rfc-2294-if-let-guard/feature-gate-macro.rs
@@ -9526,6 +9533,7 @@ check-pass	rfcs/rfc-2497-if-let-chains/issue-92145.rs
 check-pass	rfcs/rfc-2497-if-let-chains/no-double-assigments.rs
 run-pass	rfcs/rfc-2497-if-let-chains/protect-precedences.rs
 run-pass	rfcs/rfc-2497-if-let-chains/then-else-blocks.rs
+compile-fail	rfcs/rfc-2528-type-changing-struct-update/feature-gate.rs
 compile-fail	rfcs/rfc-2528-type-changing-struct-update/issue-92010-trait-bound-not-satisfied.rs
 compile-fail	rfcs/rfc-2565-param-attrs/attr-without-param.rs
 compile-fail	rfcs/rfc-2565-param-attrs/param-attrs-2018.rs
@@ -10437,6 +10445,7 @@ compile-fail	suggestions/suggest-boxed-empty-block.rs
 compile-fail	suggestions/suggest-call-on-pat-mismatch.rs
 compile-fail	suggestions/suggest-calling-fn-in-deref-issue-161564.rs
 compile-fail	suggestions/suggest-calling-fn-in-for-loop-issue-161564.rs
+compile-fail	suggestions/suggest-change-mut.rs
 compile-fail	suggestions/suggest-closure-return-type-1.rs
 compile-fail	suggestions/suggest-closure-return-type-2.rs
 compile-fail	suggestions/suggest-closure-return-type-3.rs
@@ -10471,6 +10480,7 @@ compile-fail	suggestions/suggest-remove-deref.rs
 compile-fail	suggestions/suggest-remove-reference-index.rs
 compile-fail	suggestions/suggest-remove-refs-1.rs
 compile-fail	suggestions/suggest-remove-refs-2.rs
+compile-fail	suggestions/suggest-remove-refs-3.rs
 compile-fail	suggestions/suggest-remove-refs-4.rs
 compile-fail	suggestions/suggest-remove-refs-5.rs
 compile-fail	suggestions/suggest-remove-refs-6.rs
@@ -11032,6 +11042,7 @@ run-pass	traits/parameterized-with-bounds.rs
 compile-fail	traits/partialeq-ref-mismatch-diagnostic.rs
 check-pass	traits/polymorphic-trait-creation-7673.rs
 run-pass	traits/principal-less-objects.rs
+compile-fail	traits/projection-no-progress-cycle-issue-157516.rs
 compile-fail	traits/projection-no-progress-cycle-issue-159750.rs
 compile-fail	traits/question-mark-span-144304.rs
 compile-fail	traits/rc-not-send.rs

@@ -454,7 +454,8 @@ impl<'s> Check<'s> {
         let tr = root.split(['<', '(']).next().unwrap_or(root).trim();
         // (one whose trait has no associated type of the name, or is one of std's without any (`T: Clone`):
         // missing_member's)
-        if self.has_member(tr, member, true, &mut FxSet::default()) == Some(false)
+        if self.prog.gat_declared_of(tr, member)
+            || self.has_member(tr, member, true, &mut FxSet::default()) == Some(false)
             || self.no_assoc_std_trait(tr.strip_prefix("std::").unwrap_or(tr))
         {
             return true;
@@ -697,6 +698,49 @@ impl<'s> Check<'s> {
         })
     }
 
+    /// `T::Family::CONST` is missing the argument of Family<X>. A
+    /// constant whose type is independent of X cannot constrain it.
+    fn unconstrained_gat(&self, path: &Path, scope: Scope<'_>) -> Found {
+        let [base, family, value] = path.segs.as_slice() else { return None };
+        if path.global || path.segs.iter().any(|s| !s.args.is_empty()) {
+            return None;
+        }
+        let g = scope.generics?;
+        let bounds = g.params.iter().find_map(|p| match p {
+            GParam::Ty(n, bounds, _) if n == &base.name => Some(bounds),
+            _ => None,
+        })?;
+        let [Bound::Trait(false, owner)] = bounds.as_slice() else { return None };
+        let tr = &owner.segs.last()?.name;
+        if !unqualified(owner) || !self.prog.gat_declared_of(tr, &family.name) {
+            return None;
+        }
+        let decl = self.traits.get(tr.as_str())?.as_ref()?;
+        let parse_member = |i: usize| {
+            let item = &self.items[i];
+            Some(parse::parse_trait_member(&self.src[item.start..item.end]).ok()?.items.into_iter().next()?.kind)
+        };
+        for &i in &decl.members_at {
+            let Some(ItemKind::Type(n, params, traits, _)) = parse_member(i) else { continue };
+            if n != family.name || !params.params.iter().any(|p| matches!(p, GParam::Ty(_, _, None))) {
+                continue;
+            }
+            for bound in &traits {
+                let Bound::Trait(false, target) = bound else { continue };
+                let [seg] = target.segs.as_slice() else { continue };
+                let decl = self.traits.get(seg.name.as_str())?.as_ref()?;
+                for &j in &decl.members_at {
+                    if let Some(ItemKind::Const(n, Some(ty), _)) = parse_member(j)
+                        && n == value.name && parameter_name(&ty).is_some_and(|t| ResolvedTy::from_suffix(t).is_some())
+                    {
+                        return Some(Error::new(path.pos, &family.name, format!("type annotations needed for `{}::{}` (E0282)", base.name, family.name)));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn expr(&self, expr: &Expr, scope: Scope<'_>) -> Found {
         match expr {
             Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => return self.block(b, scope),
@@ -711,6 +755,11 @@ impl<'s> Check<'s> {
             }
             Expr::Cast(_, ty) if let Some(found) = self.ty(ty, scope.without_self_diagnostic()) => return Some(found),
             Expr::Path(base, path) => {
+                if base.is_none() && !self.prog.gat_declared.is_empty()
+                    && let Some(error) = self.unconstrained_gat(path, scope)
+                {
+                    return Some(error);
+                }
                 let scope = scope.without_self_diagnostic();
                 return base.as_ref().and_then(|ty| self.ty(ty, scope)).or_else(|| self.path_args(path, scope));
             }
@@ -979,6 +1028,33 @@ pub(super) fn check(
             _ => parse::parse_file(text),
         };
         let Ok(file) = file else { continue };
+        // An associated type defined as the very projection being
+        // normalized cannot make progress, even in an unused impl.
+        if let SourceKind::ImplMember(header) = item.kind
+            && let Some(ItemKind::Type(n, g, _, Some(Ty::Path(Some(subject), path)))) = file.items.first().map(|i| &i.kind)
+            && g.params.is_empty() && path.segs.last().is_some_and(|seg| seg.name == *n && seg.args.is_empty())
+        {
+            let header = &items[header as usize];
+            let raw = &src[header.start..header.end];
+            if let Ok(imp) = parse::parse_file(&format!("{raw}}}"))
+                && let Some(ItemKind::Impl(generics, Some((false, tr)), ty, _)) = imp.items.first().map(|i| &i.kind)
+                && (self_path(subject) || parse::ty_text(subject) == parse::ty_text(ty))
+                && path.global == tr.global && path.segs.len() == tr.segs.len() + 1
+                && path.segs.iter().zip(&tr.segs).all(|(a,b)| a.text == b.text)
+            {
+                // A where clause may already supply the projection
+                // independently of this impl (e.g. impl<T: Tr> Tr for T).
+                let assumes = |bounds: &[Bound]| bounds.iter().any(|b|
+                    matches!(b, Bound::Trait(false, p) if p.segs.last().map(|s| &s.name) == tr.segs.last().map(|s| &s.name)));
+                if generics.params.iter().any(|p| matches!(p, GParam::Ty(n, bs, _) if parameter_name(ty) == Some(n) && assumes(bs)))
+                    || generics.preds.iter().any(|(t, bs)| (self_path(t) || parse::ty_text(t) == parse::ty_text(ty)) && assumes(bs))
+                {
+                    continue;
+                }
+                let (line, col) = super::item_pos(src, original, marks, item, 0);
+                return Some(format!("{line}:{col}: overflow evaluating the requirement `<{} as {}>::{n}` (E0275)", parse::ty_text(ty), parse::path_text(tr)));
+            }
+        }
         if let Some(error) = file.items.iter().find_map(|item| check().item(&item.kind, owner, enclosing)) {
             let (line, col) = super::item_pos(src, original, marks, item, error.offset(text));
             return Some(format!("{line}:{col}: {}", error.message));

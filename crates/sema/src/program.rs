@@ -2997,6 +2997,19 @@ impl Insts {
                 // (zustc check's last round: a type with a placeholder in it (`&G#`) may meet the bound by a where clause
                 // of the generic fn the request comes from (`&'max G: Get`), which is not known here)
                 if self.lenient && prog.holds_placeholder(t, 0) && !prog.is_placeholder_ty(t) {
+                    // Read and Write forward through &mut T, not
+                    // through &T. Concrete shared handles such as &File
+                    // implement them separately. Check only a caller's
+                    // own free parameters without reference predicates.
+                    if matches!(tr.as_str(), "Read" | "Write" | "BufRead") && !prog.user_traits.contains(tr)
+                        && let Ty::Ref(false, Ty::Struct(s)) = t
+                        && let Some((owner, _)) = prog.placeholder_owner(*s)
+                        && !prog.fn_preds.contains_key(&owner)
+                        && prog.sigs.get(owner as usize).is_some_and(|sig| sig.trait_of.is_none() && sig.impl_of.is_none())
+                        && prog.structs[*s as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| b == tr))
+                    {
+                        return Err(format!("{} {}", crate::traits::not_held(&crate::traits::display_ty(prog, t), tr), crate::traits::SOLVED_NO));
+                    }
                     // (but a reference to a placeholder whose impl's where clauses ask of the placeholder a higher-ranked
                     // bound its bounds give for some lifetime only: `&mut T: for<'a> Foo<&'a isize>` with `impl<'a, X, F>
                     // Foo<X> for &'a mut F where F: Foo<X> + Bar<X>` and `T: Bar<&'b isize>`
