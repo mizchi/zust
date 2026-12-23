@@ -7927,6 +7927,9 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
                 where_types(item, Some(ow), &mut sm.where_types);
                 return Ok(sm);
             }
+            ItemKind::Struct(..) => return err("struct is not supported in `trait`s or `impl`s"),
+            ItemKind::Enum(..) => return err("enum is not supported in `trait`s or `impl`s"),
+            ItemKind::Union(..) => return err("union is not supported in `trait`s or `impl`s"),
             _ => return err("unsupported trait member"),
         }
     }

@@ -736,6 +736,12 @@ impl MacroSpans {
             .collect()
     }
 
+    /// A token written in a macro body, excluding substituted caller tokens.
+    pub fn from_template(&self, offset: usize) -> bool {
+        let origin = self.at(offset);
+        origin.context.expansion != 0 && origin.metavariable.is_none()
+    }
+
     pub(crate) fn at(&self, offset: usize) -> TokenOrigin {
         let end = self.changes.partition_point(|&(at, _)| at <= offset);
         end.checked_sub(1).map_or(self.root, |i| self.changes[i].1)

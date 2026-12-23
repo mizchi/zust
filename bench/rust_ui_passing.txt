@@ -538,6 +538,7 @@ run-pass	async-await/async-closures/await-inference-guidance.rs
 build-pass	async-await/async-closures/body-check-on-non-fnmut.rs
 run-pass	async-await/async-closures/box-deref-in-debuginfo.rs
 build-pass	async-await/async-closures/brand.rs
+run-pass	async-await/async-closures/captures.rs
 run-pass	async-await/async-closures/clone-closure.rs
 check-pass	async-await/async-closures/different-projection-lengths-for-different-upvars.rs
 compile-fail	async-await/async-closures/dont-ice-when-body-tainted-by-errors.rs
@@ -557,12 +558,15 @@ check-pass	async-await/async-closures/mac-body.rs
 check-pass	async-await/async-closures/moro-example.rs
 compile-fail	async-await/async-closures/move-consuming-capture.rs
 compile-fail	async-await/async-closures/move-from-async-fn-bound.rs
+run-pass	async-await/async-closures/mutate.rs
+check-pass	async-await/async-closures/no-borrow-from-env.rs
 build-pass	async-await/async-closures/non-copy-arg-does-not-force-inner-move.rs
 compile-fail	async-await/async-closures/not-clone-closure.rs
 compile-fail	async-await/async-closures/not-fn.rs
 compile-fail	async-await/async-closures/not-lending.rs
 run-pass	async-await/async-closures/overlapping-projs.rs
 compile-fail	async-await/async-closures/pretty-async-fn-opaque.rs
+build-pass	async-await/async-closures/refd.rs
 compile-fail	async-await/async-closures/return-type-mismatch.rs
 check-pass	async-await/async-closures/sig-from-bare-fn.rs
 build-pass	async-await/async-closures/signature-deduction.rs
@@ -1852,6 +1856,8 @@ compile-fail	closures/issue-84044-drop-non-mut.rs
 compile-fail	closures/issue-84128.rs
 run-pass	closures/issue-868.rs
 compile-fail	closures/issue-87461.rs
+check-pass	closures/issue-87814-1.rs
+check-pass	closures/issue-87814-2.rs
 check-pass	closures/issue-97607.rs
 compile-fail	closures/issue-99565.rs
 compile-fail	closures/labeled-break-inside-closure-62480.rs
@@ -2406,6 +2412,7 @@ run-pass	consts/const-block-cross-crate-fn.rs
 run-pass	consts/const-block-non-item-statement-3.rs
 run-pass	consts/const-block-non-item-statement-rpass.rs
 check-pass	consts/const-block-non-item-statement.rs
+run-pass	consts/const-block.rs
 check-pass	consts/const-blocks/const-block-in-array-size.rs
 run-pass	consts/const-blocks/const-repeat.rs
 run-pass	consts/const-blocks/fn-call-in-const.rs
@@ -3415,6 +3422,7 @@ run-pass	enum-discriminant/niche-prefer-zero.rs
 run-pass	enum-discriminant/niche.rs
 compile-fail	enum-discriminant/non-int-discriminant-promoted-ice-138660.rs
 run-pass	enum-discriminant/repr-u64-enum-discriminant-cast.rs
+check-pass	enum-discriminant/size-of-discriminant-no-cycle.rs
 compile-fail	enum/assoc-fn-call-on-variant.rs
 compile-fail	enum/closure-in-enum-issue-48838.rs
 check-pass	enum/dead-code-associated-function.rs
@@ -3838,6 +3846,7 @@ compile-fail	feature-gates/feature-gate-decl_macro.rs
 compile-fail	feature-gates/feature-gate-deref_patterns.rs
 compile-fail	feature-gates/feature-gate-derive-coerce-pointee.rs
 compile-fail	feature-gates/feature-gate-derive-from.rs
+compile-fail	feature-gates/feature-gate-diagnostic-on-const.rs
 compile-fail	feature-gates/feature-gate-diagnostic-on-move.rs
 check-pass	feature-gates/feature-gate-diagnostic-on-type-error-malformed-args.rs
 compile-fail	feature-gates/feature-gate-diagnostic-on-type-error.rs
@@ -4196,6 +4205,7 @@ run-pass	functions-closures/fn-item-type-zero-sized.rs
 run-pass	functions-closures/fn-lval.rs
 run-pass	functions-closures/fn-type-infer.rs
 run-pass	functions-closures/implied-bounds-closure-arg-outlives.rs
+run-pass	functions-closures/nullable-pointer-opt-closures.rs
 run-pass	functions-closures/return-from-closure.rs
 check-pass	generic-associated-types/anonymize-bound-vars.rs
 compile-fail	generic-associated-types/bugs/hrtb-implied-3.rs
@@ -5330,6 +5340,8 @@ run-pass	layout/issue-112048-unsizing-niche.rs
 run-pass	layout/issue-60431-unsized-tail-behind-projection.rs
 compile-fail	layout/issue-unsized-tail-restatic-ice-122488.rs
 compile-fail	layout/malformed-unsized-type-in-union.rs
+run-pass	layout/null-pointer-optimization-sizes.rs
+run-pass	layout/null-pointer-optimization.rs
 run-pass	layout/opt-repr-i32-min.rs
 compile-fail	layout/thaw-transmute-invalid-enum.rs
 compile-fail	layout/transmute-to-tail-with-err.rs
@@ -5925,6 +5937,7 @@ check-pass	lint/trivial-casts-dyn-any-issue-148219.rs
 compile-fail	lint/trivial-casts.rs
 compile-fail	lint/trivial_casts.rs
 check-pass	lint/type-overflow.rs
+compile-fail	lint/unaligned_references_external_macro.rs
 check-pass	lint/unaligned_references_fake_borrow.rs
 check-pass	lint/unknown-lints/allow-in-other-module.rs
 check-pass	lint/unknown-lints/allow-unknown-unstable-lint-inline.rs
@@ -6170,6 +6183,7 @@ compile-fail	macros/issue-11692-1.rs
 compile-fail	macros/issue-11692-2.rs
 compile-fail	macros/issue-118048.rs
 compile-fail	macros/issue-16098.rs
+compile-fail	macros/issue-19163.rs
 compile-fail	macros/issue-21356.rs
 check-pass	macros/issue-22463.rs
 run-pass	macros/issue-25274.rs
@@ -6248,6 +6262,7 @@ compile-fail	macros/macro-attribute.rs
 check-pass	macros/macro-attributes.rs
 compile-fail	macros/macro-backtrace-invalid-internals.rs
 compile-fail	macros/macro-backtrace-nested.rs
+compile-fail	macros/macro-backtrace-println.rs
 run-pass	macros/macro-block-nonterminal.rs
 compile-fail	macros/macro-comma-support.rs
 check-pass	macros/macro-const-stringify.rs
@@ -6333,6 +6348,7 @@ run-pass	macros/macro-rules-def-in-block-expr.rs
 run-pass	macros/macro-self-mutability-7911.rs
 check-pass	macros/macro-seq-followed-by-seq.rs
 compile-fail	macros/macro-shadowing.rs
+compile-fail	macros/macro-span-issue-116502.rs
 check-pass	macros/macro-stmt-2.rs
 run-pass	macros/macro-stmt.rs
 run-pass	macros/macro-stmt_macro_in_expr_macro.rs
@@ -7660,6 +7676,7 @@ compile-fail	parser/issues/issue-44021.rs
 compile-fail	parser/issues/issue-44406.rs
 compile-fail	parser/issues/issue-45296.rs
 compile-fail	parser/issues/issue-46186.rs
+compile-fail	parser/issues/issue-48137-macros-cannot-interpolate-impl-items-bad-variants.rs
 check-pass	parser/issues/issue-48137-macros-cannot-interpolate-impl-items.rs
 compile-fail	parser/issues/issue-48636.rs
 compile-fail	parser/issues/issue-49040.rs
@@ -7705,6 +7722,7 @@ compile-fail	parser/issues/issue-66473.rs
 compile-fail	parser/issues/issue-67146-negative-outlives-bound-syntactic-fail.rs
 compile-fail	parser/issues/issue-67377-invalid-syntax-in-enum-discriminant.rs
 compile-fail	parser/issues/issue-68000-unicode-ident-after-missing-comma.rs
+compile-fail	parser/issues/issue-68091-unicode-ident-after-if.rs
 compile-fail	parser/issues/issue-68092-unicode-ident-after-incomplete-expr.rs
 compile-fail	parser/issues/issue-68629.rs
 compile-fail	parser/issues/issue-68730.rs
@@ -8941,6 +8959,7 @@ compile-fail	resolve/editions-crate-root-2015.rs
 compile-fail	resolve/editions-crate-root-2018.rs
 compile-fail	resolve/empty-struct-braces-expr.rs
 compile-fail	resolve/empty-struct-braces-pat-1.rs
+compile-fail	resolve/empty-struct-braces-pat-2.rs
 compile-fail	resolve/empty-struct-braces-pat-3.rs
 compile-fail	resolve/empty-struct-tuple-pat.rs
 compile-fail	resolve/empty-struct-unit-expr.rs
@@ -8985,6 +9004,7 @@ compile-fail	resolve/issue-104700-inner_scope.rs
 compile-fail	resolve/issue-105069.rs
 compile-fail	resolve/issue-107563-ambiguous-glob-reexports.rs
 compile-fail	resolve/issue-108529.rs
+compile-fail	resolve/issue-109153.rs
 compile-fail	resolve/issue-109250.rs
 compile-fail	resolve/issue-111312.rs
 compile-fail	resolve/issue-111727.rs
@@ -9603,6 +9623,7 @@ compile-fail	span/issue28498-reject-passed-to-fn.rs
 compile-fail	span/issue28498-reject-trait-bound.rs
 check-pass	span/let-offset-of.rs
 compile-fail	span/lint-unused-unsafe.rs
+compile-fail	span/macro-span-caller-replacement.rs
 check-pass	span/macro-span-replacement.rs
 compile-fail	span/macro-ty-params.rs
 compile-fail	span/method-and-field-eager-resolution.rs
@@ -9752,6 +9773,7 @@ compile-fail	str/str-idx.rs
 compile-fail	str/str-lit-type-mismatch.rs
 compile-fail	str/str-mut-idx.rs
 run-pass	str/str-static-literal.rs
+run-pass	structs-enums/align-enum.rs
 run-pass	structs-enums/align-struct.rs
 run-pass	structs-enums/borrow-tuple-fields.rs
 run-pass	structs-enums/call-tuple-struct-ctor-as-fn.rs
@@ -9771,6 +9793,7 @@ run-pass	structs-enums/enum-alignment.rs
 run-pass	structs-enums/enum-discr.rs
 run-pass	structs-enums/enum-discrim-autosizing.rs
 run-pass	structs-enums/enum-export-inheritance.rs
+run-pass	structs-enums/enum-layout-optimization.rs
 run-pass	structs-enums/enum-non-c-like-repr-c-and-int.rs
 run-pass	structs-enums/enum-non-c-like-repr-c.rs
 run-pass	structs-enums/enum-non-c-like-repr-int.rs
@@ -9794,6 +9817,7 @@ run-pass	structs-enums/issue-50731.rs
 run-pass	structs-enums/ivec-tag.rs
 run-pass	structs-enums/multiple-reprs.rs
 check-pass	structs-enums/nested-enum-same-names.rs
+run-pass	structs-enums/nonzero-enum.rs
 run-pass	structs-enums/numeric-fields.rs
 run-pass	structs-enums/rec-extend.rs
 run-pass	structs-enums/rec-tup.rs
@@ -10148,6 +10172,7 @@ compile-fail	suggestions/negative-literal-infered-to-unsigned.rs
 compile-fail	suggestions/nested-non-tuple-tuple-struct.rs
 compile-fail	suggestions/never-coercion-equality-suggestion.rs
 compile-fail	suggestions/never-coercion-suggestion-candidates.rs
+compile-fail	suggestions/no-extern-crate-in-type.rs
 compile-fail	suggestions/no-method-found-suggest-trait-args.rs
 compile-fail	suggestions/no-method-over-suggestion-on-elem-mismatch.rs
 compile-fail	suggestions/non-existent-field-present-in-subfield-recursion-limit.rs
@@ -10243,6 +10268,9 @@ compile-fail	suggestions/suggest-mut-method-for-loop-hashmap.rs
 compile-fail	suggestions/suggest-mut-method-for-loop.rs
 compile-fail	suggestions/suggest-null-ptr.rs
 compile-fail	suggestions/suggest-on-bare-closure-call.rs
+compile-fail	suggestions/suggest-path-through-direct-dep-crate/hidden-reexport-of-nested-transitive-dep-item.rs
+compile-fail	suggestions/suggest-path-through-direct-dep-crate/hidden-reexport-of-transitive-dep-item.rs
+compile-fail	suggestions/suggest-path-through-direct-dep-crate/use-shortest-hidden-reexport-path.rs
 compile-fail	suggestions/suggest-ref-mut.rs
 compile-fail	suggestions/suggest-remove-deref.rs
 compile-fail	suggestions/suggest-remove-reference-index.rs
@@ -11409,6 +11437,7 @@ compile-fail	uninhabited/privately-uninhabited-mir-call.rs
 check-pass	uninhabited/uninhabited-enum-cast.rs
 compile-fail	uninhabited/uninhabited-matches-feature-gated.rs
 run-pass	uninhabited/uninhabited-unreachable-warning-149571.rs
+check-pass	uninhabited/unreachable.rs
 compile-fail	uninhabited/void-branch.rs
 compile-fail	union/access_union_field.rs
 compile-fail	union/field_checks.rs
@@ -11616,6 +11645,7 @@ check-pass	variance/variance-use-contravariant-struct-2.rs
 compile-fail	variance/variance-use-covariant-struct-1.rs
 check-pass	variance/variance-use-covariant-struct-2.rs
 compile-fail	variance/variance-use-invariant-struct-1.rs
+compile-fail	variants/variant-namespacing.rs
 compile-fail	variants/variant-result-noresult-used-as-type.rs
 compile-fail	variants/variant-size-differences.rs
 compile-fail	variants/variant-used-as-type.rs

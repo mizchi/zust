@@ -12,7 +12,13 @@ fn table_mixed() -> &'static VT {
     let vt = &VT { name: name_of::<u8>, size: plain };
     vt
 }
+fn identity<T>(item: T) -> T { item }
+static ID: fn(usize) -> usize = { identity::<usize> };
+static WRAP: fn(usize) -> Option<usize> = { Some };
+fn wrap() -> fn(usize) -> Option<usize> { Some }
 fn main() {
+    assert_eq!(WRAP(ID(12)), Some(12));
+    assert_eq!(wrap()(13), Some(13));
     let a = table::<u32>();
     let b = table::<(u8, u64)>();
     let c = table_mixed();

@@ -6090,7 +6090,7 @@ impl Cx<'_> {
         if paths.is_empty() {
             paths.push((BPlace { local: l, proj: vec![] }, Some(t), CapMode::Use, super::SP));
         }
-        let move_kw = matches!(c, Expr::Closure(true, ..));
+        let move_kw = matches!(c, Expr::Closure(true, ..)) || self.once_env && self.async_move_future == Some(sp);
         // (a parameter the closure uses only through `&'static` fields of what it points to (bk_static_capture): not
         // a source of the closure's value)
         let had_src = static_rooted && self.bk.frames.last().is_some_and(|f| f.contains(&Src::Local(l)));
@@ -6161,12 +6161,16 @@ impl Cx<'_> {
                 pat.map_or_else(|| !self.bk.ty_info.get(&pt).map_or_else(|| is_copy(prog, pt, 0), |i| i.0), |pat| pat_moves(prog, pat, pt, 0))
             };
             let moves = crate::ast_closure::moves_capture_places(c, &[n.to_string()], &takes);
-            // (an `async move` closure: rustc's lends its captures to the future it makes, so it is `AsyncFnOnce` only
-            // where that future's body moves one. Its kind for the calls zustc makes stays fnonce_sure's: the inner
-            // `move ||` takes the capture by value)
-            let async_moves = crate::ast_closure::async_closure_inner(c).is_some_and(|inner| {
-                if move_kw { matches!(inner, Expr::Closure(true, ..)) && crate::ast_closure::moves_capture_places(inner, &[n.to_string()], &takes) } else { moves }
-            });
+            // Moving the environment into an async closure does not
+            // by itself make a call consume that environment. Only a
+            // move within the generated future makes it AsyncFnOnce.
+            let inner = crate::ast_closure::async_closure_inner(c);
+            let moves = if let Some(inner) = inner.filter(|_| move_kw) {
+                crate::ast_closure::moves_capture_places(inner, &[n.to_string()], &takes)
+            } else {
+                moves
+            };
+            let async_moves = inner.is_some() && moves;
             if !self.bk.fnonce_exprs.contains(&ca) && (moves || self.bk_may_consume(body, n)) { self.bk.fnonce_exprs.push(ca); }
             if moves && !self.bk.fnonce_sure.contains(&ca) { self.bk.fnonce_sure.push(ca); }
             if async_moves && !self.bk.async_once.iter().any(|x| x.0 == ca && x.1 == n) { self.bk.async_once.push((ca, n.to_string())); }

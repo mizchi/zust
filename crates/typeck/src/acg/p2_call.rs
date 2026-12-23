@@ -7107,6 +7107,15 @@ impl Cx<'_> {
                 }
             }
             let bk_recv_ty = if self.bk.shared_recv == e as *const Expr as usize { Ty::Ref(false, intern(st)) } else { recv_ty };
+            // A literal shared borrow is a temporary with no place for
+            // bk_recv_ev. Dereferencing it still cannot yield &mut Self.
+            if let Ty::Ref(true, target) = bk_recv_ty
+                && !matches!(*target, Ty::Ref(..))
+                && let Expr::Ref(false, inner) = strip_paren(recv)
+                && self.peek(inner) == Some(*target)
+            {
+                return err(msp.start, "cannot borrow data in a `&` reference as mutable (E0596)");
+            }
             // The field reached through Pin's DerefMut borrows the pin itself, even if the field holds an &mut.
             let ev = if matches!(bk_recv_ty, Ty::Ref(true, _))
                 && let Expr::Field(base, field, _) = strip_paren(recv)
@@ -15309,6 +15318,22 @@ impl Cx<'_> {
                     }
                 }
             }
+            // An explicit outlives bound on the argument cannot be
+            // satisfied by a future borrowing a local closure environment.
+            if !self.bk.async_lends.is_empty() && let Ty::Param(index) = pt
+                && let Some((param, _)) = sig0.generics.get(index as usize)
+                && let Some(regions) = sig0.regions.as_deref()
+                && regions.ty_outlives.iter().any(|(name, region)| name == param && (*region == crate::types::R_STATIC
+                    || region.checked_sub(regions.outer).is_some_and(|i| {
+                        matches!(turbofish.and_then(|args| args.get(i as usize)), Some(GArg::Lifetime(lt)) if lt != "'_")
+                    })))
+                && let Expr::Call(callee, _) = strip_paren(a)
+                && let Expr::Path(None, path) = strip_paren(callee)
+                && let Some(name) = ident_of(path)
+                && let Some((_, ty)) = self.lookup(name) && self.bk.async_lends.contains(&ty)
+            {
+                return Err(self.at(path.pos, format!("`{name}` does not live long enough (E0597)")));
+            }
             // (an async closure passed by name where a bound wants `AsyncFn` / `AsyncFnMut`: by its kind, E0525)
             if fbt.is_none()
                 && let Some(a) = named.filter(|_| by_ref.is_none() && self.bk_on())
@@ -20089,7 +20114,7 @@ fn auto_trait_fails_of(prog: &Program, t: Ty, sync: bool, seen: &mut AutoSeen, d
                     // whatever its T)
                     (n, _) if n.starts_with("Atomic") => false,
                     ("__IterEmpty" | "LocalKey" | "__p_LocalKey", _) => false,
-                    ("Rc" | "__RcWeak", _) | ("MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" | "StderrLock", false) => true,
+                    ("Rc" | "__RcWeak" | "Arguments", _) | ("MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" | "StderrLock", false) => true,
                     // (a RefCell's guards share the cell's non-atomic borrow flag: neither Send nor Sync, as in std)
                     ("Ref" | "RefMut", _) => true,
                     ("Cell" | "RefCell" | "UnsafeCell" | "LazyCell" | "OnceCell" | "__Rcvr__", true) => true,

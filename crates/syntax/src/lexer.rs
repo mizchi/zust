@@ -9091,11 +9091,16 @@ fn rename_module_collisions_pass(
     }).collect();
     let crate_root = |m: usize| -> usize { if m == usize::MAX { usize::MAX } else { croot_v[m].0 } };
     let mut ext_alias: LMap<(usize, &[u8]), usize> = LMap::default();
+    let mut root_externs = LMap::default();
     for e in crates {
         let Some((owner, rest)) = e.split_once(':') else { continue };
         let Some((alias, target)) = rest.split_once('=') else { continue };
         let root = if owner.is_empty() { Some(usize::MAX) } else { mod_of_path.get(&vec![owner.as_bytes().to_vec()]).copied() };
         if let (Some(root), Some(&t)) = (root, mod_of_path.get(&vec![target.as_bytes().to_vec()])) {
+            if let Some(name) = alias.strip_prefix("crate::") {
+                root_externs.insert((root, name.as_bytes()), t);
+                continue;
+            }
             // An unrenamed dependency already resolves at the source root.
             // Keep it here when a same-named module at the crate root would
             // otherwise capture the path from a nested module.
@@ -9158,6 +9163,12 @@ fn rename_module_collisions_pass(
         if rest.first().is_some_and(|x| x.as_slice() == b"crate") {
             base = croot.unwrap_or(ModTrie::ROOT);
             rest = &rest[1..];
+            // Root extern crate items were removed during configuration.
+            if !root_externs.is_empty() && let Some(name) = rest.first()
+                && let Some(&target) = root_externs.get(&(crate_root(from), name.as_slice()))
+            {
+                return trie.get(trie.node(target), &rest[1..]);
+            }
         } else if rest.first().is_some_and(|x| x.as_slice() == b"self") {
             rest = &rest[1..];
             while rest.first().is_some_and(|x| x.as_slice() == b"super") {

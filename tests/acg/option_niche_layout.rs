@@ -118,7 +118,24 @@ fn bits<T: Copy, const N: usize>(value: T) -> [u8; N] {
     unsafe { std::mem::transmute_copy(&value) }
 }
 
+// The empty variant can come last and may itself contain zero-sized fields.
+enum Slot<T> { Occupied(usize, T), Vacant((), [u8; 0]) }
+enum Only { Value(u32) }
+static EMPTY_SLOT: Slot<&'static i32> = Slot::Vacant((), []);
+static FULL_SLOT: Slot<&'static i32> = Slot::Occupied(9, &42);
+static SINGLE: Only = Only::Value(781);
 fn main() {
+    assert_eq!(std::mem::size_of::<Slot<&i32>>(), std::mem::size_of::<(usize, &i32)>());
+    assert_eq!(std::mem::size_of::<Only>(), 4);
+    assert!(matches!(EMPTY_SLOT, Slot::Vacant(..)));
+    assert!(matches!(FULL_SLOT, Slot::Occupied(9, &42)));
+    assert!(matches!(SINGLE, Only::Value(781)));
+    let mut slot = Slot::Occupied(3, Box::new(42));
+    assert_eq!(std::mem::size_of_val(&slot), 2 * std::mem::size_of::<usize>());
+    if let Slot::Occupied(n, ref b) = slot { assert_eq!(n + **b, 45); } else { panic!() }
+    slot = Slot::Vacant((), []);
+    assert!(matches!(slot, Slot::Vacant(..)));
+
     // sizes
     println!("{} {} {}", size_of::<Option<LevelInner>>(), size_of::<Option<Level>>(), size_of::<LevelFilter>());
     println!(

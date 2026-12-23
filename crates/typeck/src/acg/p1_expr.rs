@@ -3353,6 +3353,10 @@ impl Cx<'_> {
                 } else if matches!(to, Ty::Ptr(..)) && matches!(strip_paren(x), Expr::Ref(_, inner) if self.fn_item(strip_paren(inner)).is_some()) {
                     // A pointer cast supplies no expected fn pointer for a borrowed item.
                     None
+                } else if matches!(to, Ty::Struct(_)) && has_hole(self.prog, to) {
+                    // An identity cast such as Err(()) as Result<(), _>
+                    // supplies the missing variant argument to its operand.
+                    Some(self.peek(x).map_or(to, |inferred| super::fill_let_holes(self.prog, to, inferred)))
                 } else {
                     self.peek(x).or(match &**x {
                         Expr::Lit(l, _) if matches!(lit::lit(l), Some(Lit::Float(_))) => Some(Ty::F64),
@@ -3372,6 +3376,7 @@ impl Cx<'_> {
                 // `x as _` (the expected type, else the same type) / `&x as *const _` (the pointee of the expected
                 // pointer, else the source's)
                 let to = match to {
+                    Ty::Struct(_) if has_hole(self.prog, to) => super::fill_let_holes(self.prog, to, from),
                     Ty::Param(h) if h == crate::program::HOLE => expected.filter(|&e| !has_hole(self.prog, e)).unwrap_or(from),
                     Ty::Ptr(m, i) if has_hole(self.prog, *i) => match (expected, from) {
                         // (`buf.as_mut_ptr() as *mut _` for a `*mut c_char` parameter: rustc unifies the cast's type
@@ -5291,6 +5296,23 @@ impl Cx<'_> {
     }
 
 
+    // Copying these shared references into the generated future keeps
+    // the borrow tied to their pointees, independently of the closure.
+    fn async_copies_references(&self, c: &Expr, name: &str, ty: Ty) -> bool {
+        if self.edition() < 2021 { return false; }
+        match ty {
+            Ty::Ref(false, _) => crate::ast_closure::deref_uses_only(c, name),
+            Ty::Struct(id) => {
+                let sd = &self.prog.structs[id as usize];
+                !sd.is_enum && !sd.fields.is_empty()
+                    && sd.fields.iter().all(|(_, t, _)| matches!(t, Ty::Ref(false, _)))
+                    && !self.prog.drop_impls.contains(&self.prog.base_of(id))
+                    && crate::ast_closure::deref_fields_only(c, name)
+            }
+            _ => false,
+        }
+    }
+
     /// `|..| ..`: the captures packed in a struct. Its type arguments (capture, argument, return types) are set here
     pub(crate) fn closure_value(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Closure(by_move, inputs, _, body, pos) = c else { return err(SP, "internal: expected a closure") };
@@ -5405,6 +5427,10 @@ impl Cx<'_> {
             let Some((loc, t)) = self.lookup(n) else {
                 return err(SP, format!("cannot capture `{n}` here"));
             };
+            // An AsyncFnOnce call transfers the environment owned by
+            // an async move closure into the generated future.
+            let transfer = self.async_move_future == Some(*pos) && self.caps.iter().any(|cap| cap.0 == *n)
+                && (self.once_env || self.async_copies_references(c, n, t));
             let consumes_param = cd.consumed_params.contains(&(i as u64)) || consumes_receiver && n == "self";
             let field = if projected.peek().is_some_and(|(_, (index, _))| *index == i) {
                 let (marker, (_, field)) = projected.next().unwrap();
@@ -5426,7 +5452,7 @@ impl Cx<'_> {
             // (a value the body gives away by its name where only its type tells that it is moved (`*slot = n`,
             // `core.store(n)`, `n.run()` of a `fn run(self)`): the closure holds it by value, as the inference's
             // type of the closure says too)
-            let by_move = field.is_some() || consumes_param || cd.moved.get(i).copied().unwrap_or(false)
+            let by_move = transfer || field.is_some() || consumes_param || cd.moved.get(i).copied().unwrap_or(false)
                 || self.typed_capture_move(c, n, t);
             capture_modes.push(by_move);
             let ct = field.map_or_else(|| if by_move { t } else { Ty::Ptr(true, intern(t)) }, |(_, ty)| ty);
@@ -6081,6 +6107,18 @@ impl Cx<'_> {
         // (an async closure's kind as rustc's: `AsyncFnOnce` where its future's body moves a capture (fnonce_sure's
         // for one without `move`), `AsyncFnMut` where it mutates one)
         if async_closure && self.bk_on() {
+            // A future may borrow the environment while polling, but its
+            // output cannot expose a reference to the owned environment.
+            if *by_move && let Some(Expr::Closure(_, _, _, future, _)) = crate::ast_closure::async_closure_inner(c)
+                && let Expr::Block(_, _, block) = future.as_ref()
+                && let Some(crate::parse::Stmt::Expr(tail, false)) = block.stmts.last()
+                && let Expr::Ref(_, value) = strip_paren(tail)
+                && let Expr::Path(None, path) = strip_paren(value)
+                && let Some(name) = ident_of(path)
+                && cd.captures.iter().any(|n| n == name)
+            {
+                return Err(self.at(path.pos, format!("lifetime may not live long enough: a reference to captured `{name}` escapes the async closure")));
+            }
             let ca = c as *const Expr as usize;
             let once = self.bk.async_once.iter().any(|x| x.0 == ca);
             let kind = if once { "AsyncFnOnce" } else if self.bk.fnmut_exprs.contains(&ca) { "AsyncFnMut" } else { "AsyncFn" };
@@ -6093,7 +6131,7 @@ impl Cx<'_> {
             // borrows the capture itself)
             let lends = if *by_move {
                 cd.captures.iter().zip(&caps).any(|(n, &(_, t))| !self.bk.async_once.iter().any(|x| x.0 == ca && x.1 == *n)
-                    && !(matches!(t, Ty::Ref(false, _)) && crate::ast_closure::deref_uses_only(c, n)))
+                    && !self.async_copies_references(c, n, t))
             } else {
                 kind == "AsyncFnMut"
             };
@@ -8901,7 +8939,7 @@ impl Cx<'_> {
         // A generic body chooses the call trait from its bounds, even if the concrete closure implements Fn.
         if let Some(Ty::Param(i)) = self.gen_ty(func, 0) {
             if let Some((_, bounds)) = self.prog.sigs[self.root as usize].generics.get(i as usize) {
-                let mut kinds = bounds.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b).map(|(kind, _, _)| kind));
+                let mut kinds = bounds.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b.strip_prefix("Async").unwrap_or(b)).map(|(kind, _, _)| kind));
                 if let Some(first) = kinds.next() {
                     return first == "FnOnce" && kinds.all(|k| k == "FnOnce");
                 }
