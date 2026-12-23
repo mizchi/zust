@@ -4531,7 +4531,10 @@ impl Cx<'_> {
                 && let Some(Ty::Ref(true, Ty::Param(k))) = bsig.params.first()
                 && bsig.self_ty == Some(Ty::Param(*k))
                 && prog.impl_sized_gens.get(&bid).is_some_and(|gs| gs.contains(&(*k as usize)))
+                && let Ty::Struct(sid) = *inner
+                && prog.is_placeholder(sid)
                 && (prog.maybe_unsized(*inner) || self.unsized_self_placeholder(*inner))
+                && self.placeholder_method(sid, method).is_none()
                 && holds(r) && !own
             {
                 let by_mut = Expr::Ref(true, Box::new(recv.clone()));

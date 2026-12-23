@@ -15931,6 +15931,7 @@ fn main() {}
     }
     for good in [src.replace("impl<T>", "impl<T: ?Sized>"), src.replace("trait Run", "trait Run: Sized"),
         src.replace("fn run(&mut self)", "fn run(mut self: &mut Self)"),
+        src.replace("trait Run", "trait Run: Modify"),
         src.replace("fn run(&mut self)", "fn run(&mut self) where Self: Sized")] {
         let ds = check(&good);
         assert!(ds.is_empty(), "{ds:?}");
