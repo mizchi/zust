@@ -501,7 +501,7 @@ pub fn generate(items: &[Item], lowered: Vec<WFn>, raw: &str, wasm_file: &str) -
     let mut head = String::from("// ---- the wasm layer (compiled by zustc), and its glue\n");
     let _ = writeln!(head, "const $wasmUrl = new URL({:?}, import.meta.url);", format!("./{wasm_file}"));
     head.push_str(
-        "const $wasmBytes = typeof process !== \"undefined\" && process.versions?.node\n  ? (await import(\"node:fs\")).readFileSync($wasmUrl)\n  : await (await fetch($wasmUrl)).arrayBuffer();\n",
+        "const $wasmBytes = typeof process !== \"undefined\" && process.versions?.node && $wasmUrl.protocol === \"file:\"\n  ? (await import(\"node:fs\")).readFileSync($wasmUrl)\n  : await (await fetch($wasmUrl)).arrayBuffer();\n",
     );
     head.push_str("const $mod = await WebAssembly.compile($wasmBytes);\n");
     if !schemas.is_empty() {
