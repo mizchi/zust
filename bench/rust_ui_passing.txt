@@ -221,6 +221,7 @@ compile-fail	associated-consts/shadowed-const.rs
 check-pass	associated-consts/trait-associated-const-usage-43483.rs
 check-pass	associated-consts/trait-const-with-phantom-data-lifetime.rs
 compile-fail	associated-consts/wrong-projection-self-ty-invalid-bivariant-arg.rs
+compile-fail	associated-consts/wrong-projection-self-ty-invalid-bivariant-arg2.rs
 compile-fail	associated-inherent-types/dont-select-if-disabled.rs
 compile-fail	associated-inherent-types/issue-109768.rs
 compile-fail	associated-item/ambiguous-associated-type-with-generics.rs
@@ -5368,6 +5369,7 @@ run-pass	inline-const/const-expr-basic.rs
 compile-fail	inline-const/const-expr-generic-err2.rs
 check-pass	inline-const/const-expr-generic.rs
 check-pass	inline-const/const-expr-inference.rs
+compile-fail	inline-const/const-expr-lifetime-err.rs
 run-pass	inline-const/const-expr-lifetime.rs
 run-pass	inline-const/const-expr-macro.rs
 run-pass	inline-const/const-expr-reference.rs
@@ -11318,9 +11320,11 @@ check-pass	type-inference/generalize-subtyped-variables.rs
 compile-fail	type-inference/index-expr-ambiguous-type.rs
 compile-fail	type-inference/infinite-type-occurs-check.rs
 run-pass	type-inference/issue-113283-alllocator-trait-eq.rs
+compile-fail	type-inference/issue-30225.rs
 compile-fail	type-inference/or_else-multiple-type-params.rs
 compile-fail	type-inference/panic-with-unspecified-type.rs
 run-pass	type-inference/partial-type-hint-12909.rs
+compile-fail	type-inference/send-with-unspecified-type.rs
 compile-fail	type-inference/sort_by_key.rs
 compile-fail	type-inference/swap-with-unspecified-type.rs
 compile-fail	type-inference/type-inference-none-in-generic-ref.rs
