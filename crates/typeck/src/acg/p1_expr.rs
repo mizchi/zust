@@ -896,6 +896,20 @@ impl Cx<'_> {
                     let call = Box::new(mcall(Expr::Paren(x.clone()), method, vec![]));
                     self.explicit_traits.insert((&*call as *const Expr) as usize, tr.to_string());
                     Some(Expr::Unary("*".into(), call, Default::default()))
+                } else if let Expr::Unary(op, inner, _) = strip_paren(x)
+                    && op == "*"
+                    && let Some(Ty::Ref(_, Ty::Dyn(tr)) | Ty::Box(Ty::Dyn(tr))) = self.peek(inner)
+                    && self.prog.dyn_methods(dyn_base(crate::types::dyn_autos(tr).0)).iter()
+                        .any(|&id| self.prog.names[id as usize] == "Deref::deref")
+                {
+                    // Borrow the unsized place before dispatching through its vtable.
+                    // Reading the place by value would lose its metadata.
+                    if self.bk.place_mut {
+                        return err(sp.start, "cannot borrow data as mutable through a type without `DerefMut` (E0596)");
+                    }
+                    let call = Box::new(mcall(Expr::Ref(false, x.clone()), "deref", vec![]));
+                    self.explicit_traits.insert((&*call as *const Expr) as usize, "Deref".to_string());
+                    Some(Expr::Unary("*".into(), call, Default::default()))
                 } else if self.peek(x).is_some_and(|t| self.builtin_string(t)) {
                     let method = if self.bk.place_mut { "as_mut_str" } else { "as_str" };
                     let call = Box::new(mcall(Expr::Paren(x.clone()), method, vec![]));
@@ -6761,7 +6775,7 @@ impl Cx<'_> {
     }
 
     /// Change the metadata to the selected supertrait table, preserving the data pointer.
-    fn dyn_upcast(&mut self, fat: Value, got: &str, want: &str) -> Option<Value> {
+    pub(crate) fn dyn_upcast(&mut self, fat: Value, got: &str, want: &str) -> Option<Value> {
         if self.dyn_coerces(got, want) {
             return Some(fat);
         }

@@ -16964,3 +16964,41 @@ fn main() {
         assert!(result.is_empty(), "{result:?}");
     }
 }
+
+#[test]
+fn layout_follows_normalized_projections_only_by_value() {
+    let source = r#"trait Identity { type Out; }
+impl<T> Identity for T { type Out = Self; }
+struct Node(Option<<Node as Identity>::Out>);
+fn main() {}
+"#;
+    let errors = Session::new(Options::default()).check(source);
+    assert!(errors.iter().any(|d| d.line == 3 && d.msg.contains("cycle detected when computing layout")), "{errors:?}");
+    let boxed = source.replace("Option<<Node as Identity>::Out>", "Option<Box<<Node as Identity>::Out>>");
+    let errors = Session::new(Options::default()).check(&boxed);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn dyn_supertrait_precedes_deref_in_inference() {
+    let source = r#"trait Get<T> {}
+trait Sub: Get<i32> {}
+impl<T, U> Get<U> for T {}
+impl Sub for () {}
+impl<'a> std::ops::Deref for dyn Sub + 'a {
+    type Target = dyn Get<u32> + 'a;
+    fn deref(&self) -> &Self::Target { panic!() }
+}
+fn get<T>(_: &dyn Get<T>) -> T { panic!() }
+fn main() {
+    let obj: &dyn Sub = &();
+    let x = get(obj);
+    let _: u32 = x;
+}
+"#;
+    let errors = Session::new(Options::default()).check(source);
+    assert!(errors.iter().any(|d| d.line == 13 && d.msg.contains("found `i32`")), "{errors:?}");
+    let good = source.replace("let _: u32", "let _: i32");
+    let errors = Session::new(Options::default()).check(&good);
+    assert!(errors.is_empty(), "{errors:?}");
+}

@@ -12487,7 +12487,6 @@ impl Cx<'_> {
                 // (a value coerced to a trait object whose trait's arguments are the callee's parameters, `a(&S(1u8))`
                 // with `fn a<T>(x: &dyn Foo<T>)`: the parameters from the value's impl of the trait)
                 if let (Ty::Ref(_, Ty::Dyn(object)), Ty::Ref(_, x)) | (Ty::Box(Ty::Dyn(object)), Ty::Box(x)) = (pt, at)
-                    && !matches!(x, Ty::Dyn(_))
                     && self.prog.has_param(pt)
                     && self.prog.dyn_coerced_args(object, *x, &mut sol)
                 {
@@ -14691,7 +14690,6 @@ impl Cx<'_> {
                 if let Ty::Ref(_, Ty::Dyn(obj)) | Ty::Box(Ty::Dyn(obj)) = pt
                     && self.prog.has_param(pt) && obj.contains('<')
                     && let Some(Ty::Ref(_, actual) | Ty::Box(actual)) = self.peek(arg)
-                    && !matches!(actual, Ty::Dyn(_))
                 {
                     self.prog.dyn_coerced_args(obj, *actual, &mut sol);
                 }
@@ -16491,7 +16489,7 @@ impl Cx<'_> {
             // impl of the trait gives (dyn_coerced_args), before the later arguments are lowered with them)
             if !self.prog.match_ty(pt, t, &mut sol) && deferred_dyn.last() == Some(&(i + skip))
                 && let (Ty::Ref(_, Ty::Dyn(object)), Ty::Ref(_, x)) | (Ty::Box(Ty::Dyn(object)), Ty::Box(x)) = (self.prog.partial_subst(pt, &sol), t)
-                && !matches!(x, Ty::Dyn(_)) && self.prog.has_param(pt)
+                && self.prog.has_param(pt)
             {
                 self.prog.dyn_coerced_args(object, *x, &mut sol);
             }
@@ -16901,6 +16899,15 @@ impl Cx<'_> {
             // impl decided (dyn_coerced_args, `a(&S(1u8))` with `fn a<T>(x: &dyn Foo<T>)`): coerced here, as the
             // argument was lowered before they were known)
             let (v, t) = match (t, pt) {
+                (Ty::Ref(_, Ty::Dyn(g)), Ty::Ref(_, Ty::Dyn(w))) | (Ty::Box(Ty::Dyn(g)), Ty::Box(Ty::Dyn(w))) if t != pt
+                    && !matches!((t, pt), (Ty::Ref(false, _), Ty::Ref(true, _)))
+                    && sig0.params.get(k).is_some_and(|&g| self.prog.has_param(g)) =>
+                {
+                    match self.dyn_upcast(v, g, w) {
+                        Some(fat) => (fat, pt),
+                        None => (v, t),
+                    }
+                }
                 (Ty::Ref(_, x), Ty::Ref(_, Ty::Dyn(tr))) | (Ty::Box(x), Ty::Box(Ty::Dyn(tr))) if t != pt
                     && !matches!((t, pt), (Ty::Ref(false, _), Ty::Ref(true, _)))
                     && !matches!(x, Ty::Dyn(_)) && !x.is_unsized()

@@ -5918,6 +5918,29 @@ impl Cx<'_> {
         Some(self.at(expr_start(callee), format!("mismatched types: expected `{}`, found `{owner}` (E0308)", self.prog.tn(expected))))
     }
 
+    // A generic constructor can leave the owner open until a method
+    // needs its Deref target. A field access on the returned element
+    // cannot constrain the associated type backwards (E0282).
+    fn deferred_field_error(&self, name: &str, init: &Expr, next: &Stmt) -> Option<String> {
+        let Expr::Call(callee, args) = strip_paren(init) else { return None };
+        let Expr::Path(None, p) = callee.as_ref() else { return None };
+        let [owner, method] = p.segs.as_slice() else { return None };
+        if !args.is_empty() || !owner.args.is_empty() || !method.args.is_empty() { return None; }
+        let sid = *self.prog.struct_index.get(&owner.name)?;
+        if !self.prog.has_deref(sid) { return None; }
+        let id = *self.prog.index.get(&format!("{}::{}", owner.name, method.name))?;
+        let sig = &self.prog.sigs[id as usize];
+        if sig.self_ty != Some(sig.ret) || !self.prog.has_param(sig.ret) { return None; }
+        let (Stmt::Let(_, _, Some(expr), _, _) | Stmt::Expr(expr, _)) = next else { return None };
+        let mut receiver = strip_paren(expr);
+        while let Expr::MethodCall(r, ..) = receiver { receiver = strip_paren(r); }
+        let Expr::Field(r, field, span) = receiver else { return None };
+        receiver = strip_paren(r);
+        while let Expr::MethodCall(r, ..) = receiver { receiver = strip_paren(r); }
+        if !matches!(receiver, Expr::Path(None, p) if is_ident(p, name)) { return None; }
+        Some(self.at(span.at, format!("type annotations needed to access field `{field}` (E0282)")))
+    }
+
     // An inherent method's arity is fixed even when some generic
     // parameters of a tuple struct receiver are still unknown.
     fn deferred_arity_error(&self, name: &str, init: &Expr, next: &Stmt) -> Option<String> {
@@ -6859,6 +6882,11 @@ impl Cx<'_> {
                     let r = self.expr(init, ann.or(hint)).map_err(|e| {
                         if e.contains("type annotations needed") && let Some(error) = blk.stmts.get(i + 1)
                             .and_then(|st| self.deferred_arity_error(&name, init, st))
+                        {
+                            return error;
+                        }
+                        if ann.is_none() && hint.is_none() && e.contains("cannot infer type parameter")
+                            && let Some(error) = blk.stmts.get(i + 1).and_then(|st| self.deferred_field_error(&name, init, st))
                         {
                             return error;
                         }

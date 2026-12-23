@@ -8904,6 +8904,7 @@ compile-fail	recursion/issue-23122-1.rs
 compile-fail	recursion/issue-23302-1.rs
 compile-fail	recursion/issue-23302-2.rs
 compile-fail	recursion/issue-23302-3.rs
+compile-fail	recursion/issue-26548-recursion-via-normalize.rs
 build-pass	recursion/issue-86784.rs
 run-pass	recursion/recursion-tail-call-no-arg-leak.rs
 run-pass	recursion/recursion-tail-cps.rs
@@ -10729,6 +10730,7 @@ compile-fail	tool-attributes/unknown-tool-name.rs
 check-pass	trait-bounds/anonymous-parameters-13775.rs
 compile-fail	trait-bounds/apit-unsized.rs
 compile-fail	trait-bounds/argument-with-unnecessary-method-call.rs
+compile-fail	trait-bounds/associated-error-bound-issue-145586.rs
 compile-fail	trait-bounds/deep-level-send-bound-check-issue-40827.rs
 compile-fail	trait-bounds/duplicate-relaxed-bounds.rs
 compile-fail	trait-bounds/enum-unit-variant-trait-bound.rs
@@ -11204,6 +11206,7 @@ run-pass	traits/trait-upcasting/correct-supertrait-substitution.rs
 compile-fail	traits/trait-upcasting/cyclic-trait-resolution.rs
 check-pass	traits/trait-upcasting/deref-upcast-shadowing-lint.rs
 run-pass	traits/trait-upcasting/diamond.rs
+compile-fail	traits/trait-upcasting/inference-behavior-change-deref.rs
 compile-fail	traits/trait-upcasting/invalid-upcast.rs
 run-pass	traits/trait-upcasting/issue-11515-upcast-fn_mut-fn.rs
 run-pass	traits/trait-upcasting/lifetime.rs
@@ -11237,6 +11240,7 @@ check-pass	traits/use-before-def.rs
 run-pass	traits/virtual-call-parameter-handling.rs
 compile-fail	traits/vtable-res-trait-param.rs
 check-pass	traits/vtable/issue-91807.rs
+compile-fail	traits/vtable/issue-97381.rs
 compile-fail	traits/well-formed-recursion-limit.rs
 compile-fail	traits/wf-object/no-duplicates.rs
 check-pass	traits/wf-object/reverse-order.rs
@@ -11528,6 +11532,7 @@ compile-fail	typeck/issue-52082-type-param-shadows-existing-type.rs
 compile-fail	typeck/issue-53712.rs
 check-pass	typeck/issue-55810-must-typeck-match-pats-before-guards.rs
 compile-fail	typeck/issue-57673-ice-on-deref-of-boxed-trait.rs
+compile-fail	typeck/issue-65611.rs
 compile-fail	typeck/issue-67971.rs
 check-pass	typeck/issue-68590-reborrow-through-derefmut.rs
 compile-fail	typeck/issue-69378-ice-on-invalid-type-node-after-recovery.rs

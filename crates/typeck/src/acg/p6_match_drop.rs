@@ -875,6 +875,13 @@ impl Cx<'_> {
             // (an arm whose type is not that of the arms before it: at its body's tail, as rustc points; an empty
             // block's, `None => {}`, at the arm)
             let at = Some(branch_pos(&arm.body)).filter(|p| p.line != 0).unwrap_or(arm.pos);
+            // A closed projection in the first arm may already contradict the
+            // declared return type. Do not use it to infer the remaining arms.
+            if result_ty.is_none() && self.projections_rigid && self.prog.any_placeholder()
+                && let Some(want) = expected && want == self.ret && self.rigid_associated_mismatch(t, want, 0)
+            {
+                self.same(at, t, want)?;
+            }
             // A diverging tail in a block with a unit expectation
             // coerces to unit before the arm types are joined.
             if t == Ty::Never && expected == Some(Ty::Unit)

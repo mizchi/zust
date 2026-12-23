@@ -24230,6 +24230,17 @@ impl Program {
         if self.fill_trait_type_defaults(&tr, Ty::Dyn(intern_str(object)), &mut positional).is_err() {
             return false;
         }
+        // The vtable already determines a unique supertrait's arguments. This
+        // upcast takes precedence over an unrelated Deref target of the object.
+        if let Ty::Dyn(source) = x {
+            let Ok(Some((args, _))) = self.object_trait_reference(x, crate::types::dyn_autos(source).0, &tr) else { return false };
+            let mut next = sol.to_vec();
+            if args.len() != positional.len() || !positional.iter().zip(args).all(|(&p, a)| self.match_ty(p, a, &mut next)) {
+                return false;
+            }
+            sol.copy_from_slice(&next);
+            return true;
+        }
         let Some(impls) = self.impl_targs.get(&tr) else { return false };
         let mut found: Option<Vec<Ty>> = None;
         for (st, args, n) in impls {
@@ -24782,6 +24793,15 @@ impl Program {
         let mut visited_aliases = HashSet::default();
         while let Some((t, gs, alias_depth)) = todo.pop() {
             match t {
+                // A concrete projection held by value needs its normalized layout
+                // too. In particular, a blanket identity impl can hide a cycle.
+                TySyn::Assoc(..) if gs.is_empty() && alias_depth < 64 => {
+                    if let Ok(ty) = self.resolve_g_edition(&t, &[], self.edition_of_item(*ii, self.edition))
+                        && !matches!(ty, Ty::Assoc(..)) && !self.has_param(ty)
+                    {
+                        todo.push((self.ty_syn(ty), gs, alias_depth + 1));
+                    }
+                }
                 TySyn::Named(n) if !gs.contains(&n) => {
                     if let Some(&sid) = self.struct_index.get(&n) {
                         if sdefs[sid as usize].3.is_empty() {
@@ -24846,6 +24866,23 @@ impl Program {
                         if visited_bases.insert(sid) {
                             todo.extend(fs.into_iter().map(|t| (t, bg.clone(), alias_depth)));
                         }
+                    }
+                    // For a cycle through a projection, report the normalized
+                    // container whose layout requested this field in turn.
+                    if gs.is_empty() && args.iter().zip(&by_value).any(|(a, &held)| {
+                        held && matches!(a, TySyn::Assoc(..))
+                            && self.resolve_g(a, &[]).ok() == Some(Ty::Struct(id as u32))
+                    }) {
+                        let mut path = n.clone();
+                        if self.struct_index.get(&n).is_some_and(|&sid| self.struct_item[sid as usize] >= self.std_items_from) {
+                            match n.as_str() {
+                                "Option" => path = "core::option::Option".into(),
+                                "Result" => path = "core::result::Result".into(),
+                                _ => {}
+                            }
+                        }
+                        let args = args.iter().map(|a| self.resolve_g(a, &[]).map(|t| self.tn(t)).unwrap_or_else(|_| "_".into())).collect::<Vec<_>>();
+                        return Err(format!("{line}:1: cycle detected when computing layout of `{path}<{}>`", args.join(", ")));
                     }
                     todo.extend(args.into_iter().zip(by_value).filter(|(_, v)| *v).map(|(a, _)| (a, gs.clone(), alias_depth)));
                 }
