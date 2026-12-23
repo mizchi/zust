@@ -2658,6 +2658,20 @@ impl Cx<'_> {
             Expr::Binary(..) => self.binary(e, expected, false),
             Expr::AssignOp(_, left, _, _) => self.assign_op(e, left, expected, false),
             Expr::Assign(left, right, asp) => {
+                // Unit variants in a destructuring assignment are patterns,
+                // not storage locations. A sole variant always matches.
+                if let Expr::Path(None, path) = strip_paren(left)
+                    && path.segs.len() >= 2
+                    && let Some((sid, vi)) = self.prog.variant_by_p(&crate::program::PPath::of(path), self.self_sid)
+                    && self.prog.structs[sid as usize].variants.len() == 1
+                    && self.prog.structs[sid as usize].variants[vi].kind == crate::types::VariantKind::Unit
+                {
+                    let (v, ty) = self.expr(right, Some(Ty::Struct(sid)))?;
+                    if ty == Ty::Never { return Ok((None, ty)); }
+                    self.same(expr_start(right), ty, Ty::Struct(sid))?;
+                    if let Some(v) = v { self.own_temp(v, ty); }
+                    return Ok((None, Ty::Unit));
+                }
                 if let Some(m) = self.prog.any_immutable_static.then(|| self.immutable_static(left)).flatten() {
                     return err(expr_start(left), m);
                 }
@@ -7267,6 +7281,15 @@ impl Cx<'_> {
                 None
             }
         } else {
+            // A plain fn pointer or untracked vtable slot carries no caller
+            // location. A tracked implementation falls back to its declaration.
+            if !self.prog.track_caller.is_empty() && self.prog.panic_handler.is_none()
+                && let Some(&ci) = self.prog.const_index.get("__EXR_CALLER")
+            {
+                let address = self.static_sym(ci);
+                let zero = self.b.ins().iconst(types::I64, 0);
+                self.b.ins().store(mf(), zero, address, 0);
+            }
             None
         };
         if let Indirect::Vtable { receiver_drop: Some(flag), .. } = callee {
@@ -8344,7 +8367,7 @@ impl Cx<'_> {
         for e in es {
             let c = strip_paren(e);
             match c {
-                Expr::Macro(p, _, _) if matches!(p.segs.last().map(|s| s.name.as_str()), Some("panic" | "todo" | "unimplemented" | "unreachable")) => continue,
+                _ if super::diverges(c) => continue,
                 Expr::Closure(_, ps, ret_ann, _, _) => {
                     let k = self.closure_ix.get(&format!("@{}", c as *const Expr as usize)).or_else(|| self.closure_ix.get(&crate::ast_closure::closure_key(c)));
                     match k.and_then(|k| self.prog.closure_by.get(&(self.root, *k))) {

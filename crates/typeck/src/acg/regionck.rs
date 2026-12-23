@@ -7975,6 +7975,17 @@ impl Cx<'_> {
         self.rg.pat = Some((pt, tr));
     }
 
+    /// The constant value must be usable at the scrutinee's type. A
+    /// qualified path can supply lifetimes shorter than the scrutinee's.
+    pub(crate) fn rg_const_pattern(&mut self, e: &Expr) {
+        if !self.rg_on() { return; }
+        let Some((ty, scrut)) = self.rg.pat.clone() else { return };
+        let Some((ct, value)) = self.rt_expr(e) else { return };
+        if ct == ty {
+            self.rg.relate(self.prog, ty, &value, &scrut, epos(e));
+        }
+    }
+
     /// A pattern's path writes lifetimes (`Foo::Bar::<'static> { .. }`, a type annotation): the value it matches is
     /// of that type, its regions outlive them
     pub(crate) fn rg_pat_lifetimes(&mut self, path: &crate::parse::Path) {

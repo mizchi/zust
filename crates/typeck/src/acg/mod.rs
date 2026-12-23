@@ -2920,7 +2920,7 @@ fn promotable_int_const(p: &Path) -> Option<Ty> {
 pub(crate) fn const_len(cx: &Cx, len: &Expr) -> bool {
     match strip_paren(len) {
         Expr::Lit(l, _) => matches!(lit::lit(l), Some(Lit::Int(_))),
-        e @ Expr::Path(..) => cx.const_of(e).is_some(),
+        e @ Expr::Path(..) => cx.const_of(e).is_some() || cx.const_generic(e).is_some(),
         _ => false,
     }
 }
@@ -5246,6 +5246,17 @@ impl Cx<'_> {
                 let v = self.b.ins().load(types::I64, mf(), a, 0);
                 let a = self.static_sym(ti);
                 let t = self.b.ins().load(types::I64, mf(), a, 0);
+                // Calls through untracked slots use the definition site, as
+                // the reification shim does for a tracked function pointer.
+                let (v, t) = if f.declaration != SP && let Some(&tt) = self.prog.const_index.get("__EXR_TRAP_TABLE") {
+                    let sig = &self.prog.sigs[self.rg.base as usize];
+                    let (line, col) = self.prog.tracked_extern_sites.get(&sig.symbol).copied()
+                        .unwrap_or_else(|| self.loc(f.declaration));
+                    let fallback = self.b.ins().iconst(types::I64, i64::MIN | ((line as i64) << 16) | col as i64);
+                    let table = self.static_sym(tt);
+                    let erased = self.b.ins().icmp_imm_u(IntCC::Equal, v, 0);
+                    (self.b.ins().select(erased, fallback, v), self.b.ins().select(erased, table, t))
+                } else { (v, t) };
                 self.caller_in = Some((v, t));
             }
         } else if self.prog.track_caller.contains(&self.rg.base) && self.custom_panic_caller_helper().is_some() {
@@ -5981,6 +5992,9 @@ impl Cx<'_> {
                         borrowck::extended_refs(self.prog, init, &mut self.bk.extended);
                     }
                     let args_start = self.mark_format_args_scopes(init);
+                    let ann = ann.or_else(|| if els.is_none() {
+                        self.slice_conversion_target(pat, init, ann_ty.as_ref())
+                    } else { None });
                     let sc = self.scrut_place(init, ann, &[pat]);
                     self.format_args_scopes.truncate(args_start);
                     self.bk.extended.truncate(ext1);
@@ -8444,6 +8458,9 @@ fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
         (Ty::Param(crate::program::HOLE), t) => t,
         (Ty::Ref(m, w), Ty::Ref(_, i)) => Ty::Ref(m, inner(w, i)),
         (Ty::Ptr(m, w), Ty::Ptr(_, i)) => Ty::Ptr(m, inner(w, i)),
+        // A raw pointer annotation requests a coercion of the reference
+        // initializer even when its pointee type was left for inference.
+        (Ty::Ptr(m, Ty::Param(crate::program::HOLE)), Ty::Ref(r, i)) if !m || r => Ty::Ptr(m, i),
         (Ty::Box(w), Ty::Box(i)) => Ty::Box(inner(w, i)),
         (Ty::Array(w, n), Ty::Array(i, _)) => Ty::Array(inner(w, i), n),
         (Ty::Slice(w), Ty::Slice(i) | Ty::Array(i, _)) => Ty::Slice(inner(w, i)),
