@@ -1967,6 +1967,16 @@ pub enum TextTarget {
     OsStr,
 }
 
+/// A projection somewhere in t, at any depth (`Option<T::N>`, `&[T::N]`), on a parameter `n` with `on(n, member)`
+fn projects_param(t: &TySyn, on: &dyn Fn(&str, &str) -> bool) -> bool {
+    match t {
+        TySyn::Assoc(base, member) => matches!(&**base, TySyn::Named(n) if on(n, member)) || projects_param(base, on),
+        TySyn::App(_, xs) | TySyn::Tuple(xs) | TySyn::FnPtr(xs, _) => xs.iter().any(|x| projects_param(x, on)),
+        TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => projects_param(i, on),
+        _ => false,
+    }
+}
+
 /// An impl of std's `From<X>` / `TryFrom<X>` for S that std's `impl<T> From<T> for T` (and the `impl<T, U: Into<T>>
 /// TryFrom<U> for T` it gives) already covers where X is S (E0119): X a parameter of the impl's that no bound
 /// constrains (lifetimes and `?Sized` aside) and S does not name (`impl<X> From<X> for AppErr`, not `impl<T> From<T>
@@ -6009,11 +6019,11 @@ impl Program {
                     t == owner || matches!(t, TySyn::Assoc(base, _) if base.as_ref() == owner)
                 });
                 // A projection on an impl parameter is resolved in its own
-                // environment when its bounds declare the associated type.
-                let on_param = matches!(t, TySyn::Assoc(base, member)
-                    if matches!(base.as_ref(), TySyn::Named(n) if header.is_some_and(|h|
-                        h.impl_generics.iter().any(|(name, bounds)| name == n && !bounds.is_empty()
-                            && p.bounds_declare_assoc(bounds, member)))));
+                // environment when its bounds declare the associated type, also
+                // within the type, `Option<T::N>` (enumflags2's `ConstToken<T, T::Numeric>`).
+                let on_param = projects_param(t, &|n, member| header.is_some_and(|h|
+                    h.impl_generics.iter().any(|(name, bounds)| name == n && !bounds.is_empty()
+                        && p.bounds_declare_assoc(bounds, member))));
                 let names_param = (hole_ok || on_self || on_param) && !gn.is_empty() && {
                     let syntax = format!("{t:?}");
                     gn.iter().any(|name| names_word(&syntax, name))

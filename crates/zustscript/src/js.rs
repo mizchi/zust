@@ -2470,7 +2470,14 @@ fn ts_plain_def(n: &str, items: &[Item], info: &Info, named: &mut BTreeSet<Strin
                 let alts: Vec<String> = e
                     .variants
                     .iter()
-                    .map(|(v, fs)| {
+                    .enumerate()
+                    .map(|(n, (v, fs))| {
+                        // (a union of a TS file: its own values)
+                        if let Some(r) = &e.ts {
+                            let Some(key) = &r.key else { return js_str(&r.tags[n]) };
+                            let fs = r.fields[n].iter().zip(fs).map(|(f, t)| format!("; readonly {f}: {}", ts_plain(t, named)));
+                            return format!("{{ readonly {key}: {}{} }}", js_str(&r.tags[n]), fs.collect::<String>());
+                        }
                         if e.unit_only() && !e.is_effect() {
                             js_str(v)
                         } else {
