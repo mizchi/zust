@@ -2382,6 +2382,22 @@ impl Cx<'_> {
                     {
                         return err(path.pos, "type annotations needed for the panic payload (E0283)");
                     }
+                    // In the 2015/2018 panic macro, a lone argument is a
+                    // payload. Non-string payloads do not require Display.
+                    if self.edition() < 2021 && name == "panic"
+                        && let [arg] = args.as_slice() && str_lit(arg).is_none()
+                        && !matches!(arg, Expr::Macro(..))
+                        && self.peek(arg).is_some_and(|t| !matches!(t, Ty::Ref(_, Ty::Str)) && !matches!(t, Ty::Struct(s) if self.std_struct_name(s) == "String"))
+                    {
+                        let (v, ty) = self.expr(arg, None)?;
+                        if ty == Ty::Never { return Ok(self.dead()); }
+                        if let Some(v) = v && self.prog.index.contains_key("__core_panic_any") {
+                            self.call_named("__core_panic_any", vec![ty], &[(v, ty)], p.pos)?;
+                        }
+                        let code = self.trap_site(12, self.mstart, Some("Box<dyn Any>".into()));
+                        self.b.ins().trap(code);
+                        return Ok(self.dead());
+                    }
                     let head = match name.as_str() {
                         "unreachable" => "internal error: entered unreachable code",
                         "todo" => "not yet implemented",
@@ -2389,7 +2405,8 @@ impl Cx<'_> {
                         _ => "",
                     };
                     let lit = match args.first().and_then(str_lit) {
-                        Some(s) if args.len() == 1 && !s.contains('{') => Some(s),
+                        Some(s) if args.len() == 1 && (!s.contains('{')
+                            || self.edition() < 2021 && matches!(name.as_str(), "panic" | "unreachable")) => Some(s),
                         _ => None,
                     };
                     // (a program without the formatting parts (using no formatting) prints only the format string's fixed part)

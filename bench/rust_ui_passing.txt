@@ -604,6 +604,7 @@ compile-fail	async-await/async-fn/recurse-ice-129215.rs
 build-pass	async-await/async-fn/simple.rs
 compile-fail	async-await/async-fn/suggest-constrain.rs
 compile-fail	async-await/async-fn/trait-bounds-in-macro.rs
+compile-fail	async-await/async-is-unwindsafe.rs
 compile-fail	async-await/async-outside-of-await-issue-121096.rs
 check-pass	async-await/async-trait-fn.rs
 compile-fail	async-await/async-unsafe-fn-call-in-safe.rs
@@ -706,6 +707,8 @@ compile-fail	async-await/issue-68523.rs
 compile-fail	async-await/issue-69446-fnmut-capture.rs
 compile-fail	async-await/issue-70594.rs
 compile-fail	async-await/issue-70818.rs
+compile-fail	async-await/issue-70935-complex-spans.rs
+compile-fail	async-await/issue-72442.rs
 compile-fail	async-await/issue-72590-type-error-sized.rs
 check-pass	async-await/issue-73050.rs
 run-pass	async-await/issue-73137.rs
@@ -757,6 +760,7 @@ check-pass	async-await/issues/issue-65436-raw-ptr-not-send.rs
 build-pass	async-await/issues/issue-66695-static-refs.rs
 compile-fail	async-await/issues/issue-66958-non-copy-infered-type-arg.rs
 build-pass	async-await/issues/issue-67611-static-mut-refs.rs
+compile-fail	async-await/issues/issue-67893.rs
 check-pass	async-await/issues/issue-69307-nested.rs
 check-pass	async-await/issues/issue-69307.rs
 compile-fail	async-await/issues/issue-72312.rs
@@ -784,6 +788,7 @@ check-pass	async-await/no-std.rs
 compile-fail	async-await/no-unsafe-async.rs
 compile-fail	async-await/partial-initialization-across-await.rs
 compile-fail	async-await/pin-needed-to-poll-2.rs
+compile-fail	async-await/pin-needed-to-poll-3.rs
 compile-fail	async-await/pin-needed-to-poll.rs
 compile-fail	async-await/proper-span-for-type-error.rs
 check-pass	async-await/recursive-async-auto-trait-overflow-only-parent-args.rs
@@ -835,6 +840,7 @@ compile-fail	attributes/doc-attr-compile-error.rs
 compile-fail	attributes/doc-attr.rs
 compile-fail	attributes/doc-test-literal.rs
 compile-fail	attributes/dont-allow-inline-and-repr-at-invalid-positions.rs
+check-pass	attributes/dont-dup-expr-attrs.rs
 compile-fail	attributes/expected-word.rs
 compile-fail	attributes/export/crate-type.rs
 compile-fail	attributes/extented-attribute-macro-error.rs
@@ -1655,6 +1661,7 @@ run-pass	cfg/cfg_attr.rs
 check-pass	cfg/cfg_false_no_std-1.rs
 check-pass	cfg/cfg_false_no_std.rs
 run-pass	cfg/cfg_inner_static.rs
+run-pass	cfg/cfg_stmt_expr.rs
 compile-fail	cfg/cmdline-false.rs
 run-pass	cfg/conditional-compilation-struct-11085.rs
 run-pass	cfg/conditional-compile-arch.rs
@@ -4561,6 +4568,7 @@ run-pass	hygiene/issue-15221.rs
 check-pass	hygiene/issue-32922.rs
 run-pass	hygiene/issue-40847.rs
 check-pass	hygiene/issue-61574-const-parameters.rs
+run-pass	hygiene/lambda-var-hygiene.rs
 check-pass	hygiene/local_inner_macros.rs
 compile-fail	hygiene/missing-self-diag.rs
 run-pass	hygiene/nested-dollar-crate.rs
@@ -5591,6 +5599,7 @@ check-pass	lifetimes/raw/prim-lt.rs
 compile-fail	lifetimes/raw/raw-lt-invalid-raw-id.rs
 check-pass	lifetimes/raw/simple.rs
 check-pass	lifetimes/raw/static-lt.rs
+check-pass	lifetimes/raw/three-tokens.rs
 compile-fail	lifetimes/raw/use-of-undeclared-raw-lifetimes.rs
 compile-fail	lifetimes/re-empty-in-error.rs
 check-pass	lifetimes/reader-wrapper-trait-14901.rs
@@ -8501,6 +8510,7 @@ check-pass	pattern/usefulness/uninhabited.rs
 compile-fail	pattern/usefulness/unions.rs
 compile-fail	pin-ergonomics/raw-ident.rs
 compile-fail	pin-macro/lifetime_errors_on_promotion_misusage.rs
+compile-fail	pin/dont-deref-coerce-pinned-value.rs
 compile-fail	pin/pin-deref-target-partial-eq-67039.rs
 compile-fail	privacy/crate-private-reexport.rs
 compile-fail	privacy/ctor-not-accessible-due-to-inaccessible-field-in-reexport.rs
@@ -9413,6 +9423,7 @@ compile-fail	rfcs/rfc-2565-param-attrs/param-attrs-builtin-attrs.rs
 run-pass	rfcs/rfc-3348-c-string-literals/basic.rs
 compile-fail	rfcs/rfc-3348-c-string-literals/no-nuls.rs
 run-pass	rfcs/rfc-3348-c-string-literals/non-ascii.rs
+check-pass	rfcs/rfc-3348-c-string-literals/pre-2021-lexing.rs
 run-pass	runtime/deep_recursion.rs
 run-pass	runtime/stdout-before-main.rs
 compile-fail	rust-2018/async-ident-allowed.rs
@@ -10333,6 +10344,7 @@ compile-fail	suggestions/suggest-on-bare-closure-call.rs
 compile-fail	suggestions/suggest-path-through-direct-dep-crate/hidden-reexport-of-nested-transitive-dep-item.rs
 compile-fail	suggestions/suggest-path-through-direct-dep-crate/hidden-reexport-of-transitive-dep-item.rs
 compile-fail	suggestions/suggest-path-through-direct-dep-crate/use-shortest-hidden-reexport-path.rs
+compile-fail	suggestions/suggest-pin-macro.rs
 compile-fail	suggestions/suggest-ref-mut.rs
 compile-fail	suggestions/suggest-remove-deref.rs
 compile-fail	suggestions/suggest-remove-reference-index.rs

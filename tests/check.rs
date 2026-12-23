@@ -15568,3 +15568,49 @@ fn const_byte_writes_are_checked_when_the_pointer_is_read() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn pin_projection_and_unwind_safety_follow_the_stored_value() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, expected) in [
+        ("use std::pin::{Pin, pin}; fn f<T>(x: &mut T, call: impl FnOnce(Pin<&mut T>)) { call(pin!(x)); } fn main() {}", "mismatched types"),
+        ("use std::pin::Pin; use std::marker::PhantomPinned; fn main() { let mut x = PhantomPinned; let p = unsafe { Pin::new_unchecked(&mut x) }; p.get_mut(); }", "cannot be unpinned"),
+        ("fn need(_: impl std::panic::UnwindSafe) {} fn main() { need(async { let mut a = 0; let x = &mut a; async {}.await; *x += 1; }); }", "unwind boundary"),
+        ("use std::fs::File; fn main() { let x: Option<&str> = None; let _ = File::open(x); }", "AsRef<Path>"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains(expected)), "{src}: {ds:?}");
+    }
+    for src in [
+        "use std::pin::{Pin, pin}; fn f<T>(x: &mut T, call: impl FnOnce(Pin<&mut &mut T>)) { call(pin!(x)); } fn main() {}",
+        "use std::pin::Pin; fn main() { let mut x = 42; let p = Pin::new(&mut x); *p.get_mut() += 1; }",
+        "fn need(_: impl std::panic::UnwindSafe) {} fn main() { need(async { let mut a = 0; let x = &mut a; *x += 1; async {}.await; }); }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn older_macro_tokens_and_forwarded_statements_keep_their_meaning() {
+    let check = |edition, src: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
+    let lifetime = "macro_rules! m { ('r # name) => {}; ($l:lifetime) => {compile_error!(\"new lifetime\")}; } m!('r#name); fn main() {}";
+    let string = r#"macro_rules! m { (c $s:literal) => {}; ($s:literal) => {compile_error!("new literal")}; } m!(c"ok"); fn main() {}"#;
+    for src in [lifetime, string] {
+        for edition in [2015, 2018] {
+            let ds = check(edition, src);
+            assert!(ds.is_empty(), "{src}: {ds:?}");
+        }
+        assert!(check(2021, src).iter().any(|d| d.msg.contains("new ")), "{src}");
+    }
+    for src in [
+        "macro_rules! m { ($s:stmt) => {{ $s }}; } fn main() { m!(#[allow(unused)] let t = 7); }",
+        "macro_rules! m { ($e:expr) => {{ (|x| $e)(9u8) }}; } fn main() { let x = false; let _: bool = m!(x); }",
+        "fn main() { let x = 9; let _: u64 = x.clone(); let _: (u64,) = (#[cfg(any())] false, x); }",
+        "fn main() { let _: () = (#[cfg(any())] 1, #[cfg(any())] 2); }",
+        "fn f<T: Send + 'static>(x: T) { panic!(x) } fn main() { panic!(\"{\") }",
+    ] {
+        let ds = check(2018, src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

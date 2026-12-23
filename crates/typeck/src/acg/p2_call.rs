@@ -2782,6 +2782,12 @@ impl Cx<'_> {
         //  &[u8]>` (tokio's `impl AsyncRead for &[u8]`), called on `*self`, the `&[u8]`. Not Pin's own, nor a method
         //  that takes the pin, `self: Pin<&mut Self>`)
         let mut receiver_type = self.peek(recv);
+        if self.user_code && method == "get_mut" && margs.is_empty()
+            && let Some((true, target)) = receiver_type.and_then(|t| self.prog.pinned_reference(t))
+            && let Some(bad) = self.prog.not_unpin(target, 0)
+        {
+            return err(msp.at, format!("`{}` cannot be unpinned (E0277)", self.prog.tn(bad)));
+        }
         if let Some(Ty::Struct(sid)) = receiver_type {
             // The Pin itself is the receiver of an inherent method with
             // `self: Pin<&mut Self>`. The object's vtable and Deref do not

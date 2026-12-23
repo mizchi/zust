@@ -4821,6 +4821,19 @@ impl Cx<'_> {
 
     pub(crate) fn struct_lit(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         if let Expr::Struct(path, ..) = e {
+            // pin!(expr) stores expr itself. An expected Pin<&mut T> must
+            // not cause an implicit dereference of an &mut T operand.
+            if let Some((true, target)) = expected.and_then(|t| self.prog.pinned_reference(t))
+                && matches!(path.segs.as_slice(), [root, module, pin] if root.name == "core" && module.name == "pin" && pin.name == "Pin")
+                && let Expr::Struct(_, fields, None) = e
+                && let [(name, Expr::Ref(true, tmp))] = fields.as_slice() && name == "pointer"
+                && let Expr::Block(None, _, body) = &**tmp
+                && let [Stmt::Expr(operand, false)] = body.stmts.as_slice()
+                && let Some(actual @ Ty::Ref(_, inner)) = self.peek(operand)
+                && *inner == target && !has_hole(self.prog, target)
+            {
+                return err(path.pos, format!("mismatched types: expected `Pin<&mut {}>`, found `Pin<&mut {}>` (E0308)", self.prog.tn(target), self.prog.tn(actual)));
+            }
             self.check_record_name(path)?;
             self.rg_written_on(path);
         }
@@ -9149,6 +9162,16 @@ impl Cx<'_> {
             let p = self.place(func)?;
             self.read(p)
         } else {
+            // An immediately called closure has argument types even if a
+            // parameter never occurs in its body.
+            if let Expr::Closure(_, params, _, _, _) = strip_paren(func)
+                && !params.is_empty() && params.len() == cargs.len()
+                && self.closure_hint.is_none()
+                && params.iter().all(|(_, t)| t.is_none())
+                && let Some(inputs) = cargs.iter().map(|arg| self.peek(arg)).collect::<Option<Vec<_>>>()
+            {
+                self.closure_hint = Some((inputs, expected));
+            }
             let r = self.expr(func, None)?;
             if let (Some(v), t) = r {
                 temporary = self.own_temp(v, t).and_then(|_| self.temps.last().copied());
@@ -10285,6 +10308,15 @@ impl Cx<'_> {
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
+        if self.user_code && let [arg] = cargs.as_slice()
+            && let Expr::Path(None, path) = strip_paren(func)
+            && matches!(path.segs.as_slice(), [.., owner, method] if owner.name == "File" && method.name == "open")
+            && self.prog.struct_index.get("File").is_some_and(|&id| self.prog.is_prelude_ty(Ty::Struct(id)))
+            && let Some(Ty::Struct(id)) = self.peek(arg)
+            && self.std_struct_name(id) == "Option"
+        {
+            return err(expr_start(arg), format!("the trait bound `{}: AsRef<Path>` is not satisfied (E0277)", self.prog.tn(Ty::Struct(id))));
+        }
         // Pin::new requires the dereference target to implement Unpin.
         // A reference itself is Unpin even when its referent is not.
         if self.user_code && let [Expr::Ref(_, place)] = cargs.as_slice()
