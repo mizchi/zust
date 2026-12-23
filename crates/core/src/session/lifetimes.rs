@@ -667,7 +667,7 @@ fn field_tys(f: &Fields) -> Vec<&Ty> {
 
 /// explicit_outlives_requirements for an ADT: where rustc's first span of its lint starts (the bounds' spans, a
 /// predicate's, or the where clause's when all of it goes; ExplicitOutlivesRequirements::check_item)
-fn explicit_outlives(i: usize, a: &Adt) -> Option<usize> {
+fn explicit_outlives(i: usize, a: &Adt, external: impl Fn(usize) -> bool) -> Option<usize> {
     if a.inferred.is_empty() {
         return None;
     }
@@ -685,7 +685,8 @@ fn explicit_outlives(i: usize, a: &Adt) -> Option<usize> {
             continue;
         }
         let inferable: Vec<usize> = (0..p.bounds.len())
-            .filter(|&j| p.bounds[j].0.as_deref().is_some_and(|l| l != "'static" && relevant.contains(&l) && a.h.params.iter().any(|q| q.1 == 0 && q.0 == l)))
+            // A bound can come from a dependency even in a local template.
+            .filter(|&j| !external(p.bounds[j].1) && p.bounds[j].0.as_deref().is_some_and(|l| l != "'static" && relevant.contains(&l) && a.h.params.iter().any(|q| q.1 == 0 && q.0 == l)))
             .collect();
         if inferable.len() == p.bounds.len() {
             if p.inline {
@@ -1307,7 +1308,7 @@ fn written_at(src: &str, src0: &str, l0: &[usize], it: &SrcItem, o: usize) -> Op
 
 /// The first of the lints where it is denied, in the crate's own items: `line:col: message`. `own0`: the crate's own
 /// text as written, at `offset` in src0
-pub(super) fn first(src: &str, src0: &str, own0: &str, offset: usize, items: &[SrcItem], own_lines: usize, edition: u16) -> Option<String> {
+pub(super) fn first(src: &str, src0: &str, own0: &str, offset: usize, items: &[SrcItem], own_lines: usize, edition: u16, spans: Option<&crate::macro_spans::MacroSpans>) -> Option<String> {
     let scopes: Vec<Option<Scope>> = LINTS.iter().map(|&l| Scope::new(own0, offset, l)).collect();
     if scopes.iter().all(Option::is_none) {
         return None;
@@ -1413,7 +1414,8 @@ pub(super) fn first(src: &str, src0: &str, own0: &str, offset: usize, items: &[S
         // explicit_outlives_requirements
         if denied[k][OUTLIVES] {
             if let Some(&i) = adt_at.get(&k) {
-                if let Some(o) = explicit_outlives(i, &m.adts[i]) {
+                let external = |offset| spans.is_some_and(|spans| spans.token_origin(it.start + offset).external);
+                if let Some(o) = explicit_outlives(i, &m.adts[i], external) {
                     return Some(report(it, o, "outlives requirements can be inferred"));
                 }
             }

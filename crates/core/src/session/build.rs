@@ -3684,7 +3684,7 @@ const PATH_ENV: [&str; 3] = ["OUT_DIR", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PA
 
 /// The lints a crate's text or its dependencies' macros name that ask for its macro spans (the editions of the macros'
 /// definitions)
-const LINT_CONTEXT: [&str; 5] = ["deprecated_safe_2024", "rust_2024_compatibility", "trivial_casts", "trivial_numeric_casts", "unsafe_op_in_unsafe_fn"];
+const LINT_CONTEXT: [&str; 6] = ["deprecated_safe_2024", "rust_2024_compatibility", "trivial_casts", "trivial_numeric_casts", "unsafe_op_in_unsafe_fn", "explicit_outlives_requirements"];
 
 /// Look for an allocator in configured source. Skip macro definitions and
 /// arguments, which can contain arbitrary tokens resembling an attribute.

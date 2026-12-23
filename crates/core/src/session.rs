@@ -2468,6 +2468,11 @@ impl Session {
         }
         let mut global_allocator = None;
         let mut import_conflict = None;
+        if let Some(spans) = macro_spans.as_ref()
+            && let Some(e) = legacy_block_import(&src, &items[..user_src], spans)
+        {
+            return Err(e);
+        }
         if self.ctx.map.inputs.is_empty() {
             if let Some(e) = unresolved_import(src0, &src, &items[..user_src], &self.ctx.deps, self.edition(), &externs) {
                 return Err(e);
@@ -4262,7 +4267,7 @@ impl Session {
             let ol = self.ctx.own_lines as usize;
             let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
             let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
-            if let Some(e) = lifetimes::first(&src, src0, own0, src0.len() - own_src0.len(), &items[..user_src], ol, self.edition()) {
+            if let Some(e) = lifetimes::first(&src, src0, own0, src0.len() - own_src0.len(), &items[..user_src], ol, self.edition(), macro_spans.as_ref()) {
                 return Err(e);
             }
         }
@@ -21482,6 +21487,32 @@ fn undeclared_std_collection(src: &str) -> Option<String> {
         }
         if matches!(text(i + 1), "<" | ";" | ">" | "," | ")" | "=") {
             return Some(format!("{}:{}: cannot find type `{}` in this scope (E0412)", t.line, t.col + 1, t.text));
+        }
+    }
+    None
+}
+
+/// In 2015 a bare import starts at the crate root. A block-local enum
+/// cannot supply its variants, even if a newer crate invokes the macro.
+fn legacy_block_import(src: &str, items: &[SrcItem], spans: &crate::macro_spans::MacroSpans) -> Option<String> {
+    for it in items {
+        let text = &src[it.start..it.end];
+        let Some(path) = text.strip_prefix("use ").filter(|path| path.contains("__h")) else { continue };
+        let Some((head, _)) = path.trim_start().split_once("::") else { continue };
+        let head = head.trim_end();
+        let Some((name, suffix)) = head.rsplit_once("__h") else { continue };
+        if suffix.trim_end_matches('_').parse::<usize>().is_err()
+            || spans.token_origin(it.start + text.len() - path.trim_start().len()).edition != 2015
+        {
+            continue;
+        }
+        let marks = crate::prep::hoist_marks(src);
+        if crate::prep::hoisted_at(&marks, it.line).is_none() { continue; }
+        let enum_name = |item: &SrcItem| src[item.start..item.end].strip_prefix("enum ")?.split(|c: char| !(c.is_alphanumeric() || c == '_')).next();
+        if items.iter().any(|item| enum_name(item) == Some(head) && crate::prep::hoisted_at(&marks, item.line).is_some())
+            && !items.iter().any(|item| enum_name(item) == Some(name))
+        {
+            return Some(format!("{}:5: unresolved import `{name}` (E0432)", it.line));
         }
     }
     None
