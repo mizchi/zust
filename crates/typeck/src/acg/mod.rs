@@ -5785,6 +5785,20 @@ impl Cx<'_> {
                 out.push((n.clone(), Some(!*by_ref && *m), bt));
                 sub.as_deref().is_none_or(|s| self.uninit_parts(s, t, out))
             }
+            // Alternatives introduce the same locals. The first one
+            // determines declaration order, even if a later one swaps them.
+            Pat::Or(cases, _) => {
+                let start = out.len();
+                let Some((first, rest)) = cases.split_first() else { return false };
+                if !self.uninit_parts(first, t, out) { return false; }
+                let primary = &out[start..];
+                rest.iter().all(|case| {
+                    let mut bindings = vec![];
+                    self.uninit_parts(case, t, &mut bindings) && bindings.len() == primary.len()
+                        && bindings.iter().all(|b| primary.contains(b))
+                })
+            }
+            Pat::Lit(e) if t == Ty::Bool => matches!(&**e, Expr::Lit(v, _) if matches!(v.as_str(), "true" | "false")),
             Pat::Tuple(ps) => match t {
                 Ty::Struct(sid) if prog.is_tuple(sid) && prog.structs[sid as usize].fields.len() == ps.len() => {
                     let fs: Vec<Ty> = prog.structs[sid as usize].fields.iter().map(|f| f.1).collect();
@@ -5800,6 +5814,11 @@ impl Cx<'_> {
             Pat::TupleStruct(path, ps) => {
                 let Ty::Struct(sid) = t else { return false };
                 let sd = &prog.structs[sid as usize];
+                if sd.is_enum && let Some((_, vi)) = self.variant_on(path, t) {
+                    let fields = &sd.variants[vi].fields;
+                    return fields.len() == ps.len()
+                        && ps.iter().zip(fields).all(|(p, field)| self.uninit_parts(p, field.1, out));
+                }
                 let named = prog.struct_by_p(&PPath::of(path), self.self_sid).is_some_and(|s| prog.base_of(s) == prog.base_of(sid));
                 if sd.is_enum || prog.is_tuple(sid) || !named || sd.fields.len() != ps.len() || prog.unions.contains(&prog.structs[prog.base_of(sid) as usize].name) {
                     return false;
@@ -6088,6 +6107,12 @@ impl Cx<'_> {
                         if let Some(t) = whole.filter(|&t| !has_hole(self.prog, t) && !self.prog.has_param(t))
                             && self.uninit_parts(pat, t, &mut parts)
                         {
+                            if !plainly_irrefutable(pat) {
+                                self.or_pat_names(pat, &mut vec![])?;
+                                if let Some(missing) = self.non_exhaustive_pats(&[pat], t) {
+                                    return Err(self.at(*let_at, format!("refutable pattern in local binding: {missing} not covered (E0005)")));
+                                }
+                            }
                             for (name, is_mut, ty) in parts {
                                 self.declare_uninit(name, ty, is_mut, *let_at);
                             }

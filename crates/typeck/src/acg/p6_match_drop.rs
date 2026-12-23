@@ -3073,15 +3073,35 @@ impl Cx<'_> {
                 // どの選択肢に合ったかを判定し直し、その選択肢で束縛した値を merge の引数で渡す
                 let mut names = vec![];
                 crate::ast_closure::pat_idents(&cases[0], &mut names);
+                // A nested alternative may mention each binding many times.
+                let mut unique = std::collections::HashSet::new();
+                names.retain(|name| unique.insert(name.clone()));
                 let merge = self.b.create_block();
                 let mut tys: Option<Vec<(String, Ty)>> = None;
+                let mut covered = false;
                 for (k, case) in cases.iter().enumerate() {
                     let next = self.b.create_block();
                     self.pat_test(case, p, next)?;
                     let o0 = self.owned.len();
                     let ob = self.owned_binds;
                     self.scopes.push(vec![]);
-                    self.pat_bind(case, p, mode)?;
+                    // These locals only carry values to the merge block.
+                    // Register drops there, once, for the actual bindings.
+                    let before = (self.pat_moved.len(), self.pat_vars.len());
+                    let param = self.parameter_owner.take();
+                    let cleanup = self.cleanup_head.take();
+                    let bound = self.pat_bind(case, p, mode);
+                    self.cleanup_head = cleanup;
+                    self.parameter_owner = param;
+                    bound?;
+                    // Still type-check unreachable alternatives, but their moves
+                    // cannot affect which fields of the scrutinee survive.
+                    if covered {
+                        self.pat_moved.truncate(before.0);
+                        self.pat_vars.truncate(before.1);
+                    } else if k + 1 < cases.len() && self.pat_moved.len() > before.0 {
+                        covered = self.coverage(&[case], p.ty()) == Some(None);
+                    }
                     let mut vals = vec![];
                     let mut tl = vec![];
                     for n in &names {
