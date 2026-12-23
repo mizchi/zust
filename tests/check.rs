@@ -7035,7 +7035,7 @@ fn link_names_and_members_rustc_rejects() {
     assert_eq!(first("#[link(name = \"  \")]\nextern \"C\" {}\n#[export_name = \"  \"]\npub fn bar() {}\nfn main() {}\n"), None, "names of spaces");
     assert_eq!(first("trait Foo {}\nimpl Foo for i32 {\n    type Bar = bool;\n}\nfn main() {}\n"), e(3, "type `Bar` is not a member of trait `Foo` (E0437)"), "a type the trait does not declare");
     assert_eq!(first("trait Bar {}\nimpl Bar for i32 {\n    const BAR: bool = true;\n}\nfn main() {}\n"), e(3, "const `BAR` is not a member of trait `Bar` (E0438)"), "a const the trait does not declare");
-    assert_eq!(first("trait Tr {\n    type A;\n    const C: u8;\n}\nimpl Tr for i32 {\n    type A = u8;\n    const C: u8 = 1;\n}\nimpl Iterator for Box<u8> {\n    type Item = u8;\n    fn next(&mut self) -> Option<u8> { None }\n}\nfn main() {}\n").map(|d| d.1.contains("not a member")), None, "declared members, a std trait");
+    assert_eq!(first("trait Tr {\n    type A;\n    const C: u8;\n}\nimpl Tr for i32 {\n    type A = u8;\n    const C: u8 = 1;\n}\nstruct Counter;\nimpl Iterator for Counter {\n    type Item = u8;\n    fn next(&mut self) -> Option<u8> { None }\n}\nfn main() {}\n").map(|d| d.1.contains("not a member")), None, "declared members, a std trait");
     assert_eq!(first("trait Sealed {\n    #[doc(hidden)]\n    type Buffer: Copy;\n}\nimpl Sealed for u8 {\n    type Buffer = u8;\n}\nfn main() {}\n"), None, "a member with an attribute");
     assert_eq!(first("#[link(kind = \"wonderful_unicorn\")]\nextern \"C\" {}\nfn main() {}\n"), e(1, "malformed `link` attribute input"), "a kind rustc does not know, before the name");
     // (E0197, E0084, E0777, E0184)
@@ -15258,4 +15258,74 @@ fn main() {
     let source = "struct My__CowStr;\nfn main() { let v: Vec<u8> = std::iter::once(My__CowStr).collect(); println!(\"{}\", v.len()); }\n";
     let diagnostics = check(source);
     assert!(diagnostics.iter().any(|d| d.msg.contains("elements of type `My__CowStr`")), "{diagnostics:?}");
+}
+
+#[test]
+fn orphan_rule_and_projections_of_own_associated_types_as_rustc_does() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (accepted: std's traits for std's types where a local type comes first among the trait's arguments, and
+    // signatures that write an associated type's value where the trait writes `Self::X`)
+    let accepted = r#"
+use std::borrow::Cow;
+use std::fmt;
+use std::ops::{Add, Index};
+struct L(i32);
+struct W<T>(T);
+#[derive(PartialEq)]
+enum E { A, B }
+impl From<L> for i32 { fn from(l: L) -> i32 { l.0 } }
+impl<'a> From<&'a L> for Vec<u8> { fn from(l: &L) -> Vec<u8> { vec![l.0 as u8] } }
+impl<T> From<W<T>> for Vec<T> { fn from(w: W<T>) -> Vec<T> { vec![w.0] } }
+impl From<E> for Cow<'static, str> { fn from(e: E) -> Self { Cow::Borrowed(if e == E::A { "a" } else { "b" }) } }
+impl PartialEq<L> for i32 { fn eq(&self, o: &L) -> bool { *self == o.0 } }
+impl Add<L> for f64 { type Output = f64; fn add(self, o: L) -> f64 { self + o.0 as f64 } }
+impl Index<E> for Vec<u8> { type Output = u8; fn index(&self, e: E) -> &u8 { &self[if e == E::A { 0 } else { 1 }] } }
+impl fmt::Display for L { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "L{}", self.0) } }
+trait Shape { type Unit: Copy; fn area(&self) -> Self::Unit; fn scale(&self, by: Self::Unit) -> Self; fn pair(&self) -> (Self::Unit, Self::Unit); }
+struct Sq(f64);
+impl Shape for Sq { type Unit = f64; fn area(&self) -> f64 { self.0 * self.0 } fn scale(&self, by: f64) -> Sq { Sq(self.0 * by) } fn pair(&self) -> (f64, f64) { (self.0, self.0) } }
+struct G<T>(T);
+impl<T: Copy + std::ops::Mul<Output = T>> Shape for G<T> { type Unit = T; fn area(&self) -> T { self.0 * self.0 } fn scale(&self, by: T) -> G<T> { G(self.0 * by) } fn pair(&self) -> (T, T) { (self.0, self.0) } }
+trait Gat { type Item<'a> where Self: 'a; fn first<'a>(&'a self) -> Option<Self::Item<'a>>; }
+struct Vs(Vec<String>);
+impl Gat for Vs { type Item<'a> = &'a str; fn first<'a>(&'a self) -> Option<&'a str> { self.0.first().map(|s| s.as_str()) } }
+trait Sup { type X; }
+trait Sub: Sup { fn x(&self) -> Self::X; }
+impl Sup for L { type X = i32; }
+impl Sub for L { fn x(&self) -> i32 { self.0 } }
+trait Conv<T> { type Out; fn conv(&self, t: T) -> Self::Out; }
+impl Conv<u8> for L { type Out = u16; fn conv(&self, t: u8) -> u16 { t as u16 } }
+impl Conv<u16> for L { type Out = u32; fn conv(&self, t: u16) -> u32 { t as u32 } }
+fn main() {
+    let n: i32 = L(8).into();
+    let v: Vec<u8> = Vec::from(&L(7));
+    let w: Vec<i32> = W(1).into();
+    let c: Cow<str> = E::B.into();
+    println!("{n} {v:?} {w:?} {c} {} {} {} {}", 4 == L(4), 2.0 + L(3), vec![5u8, 6][E::B], L(1));
+    println!("{} {} {:?} {} {}", Sq(2.0).area(), G(3).scale(2).0, Vs(vec!["hi".into()]).first(), L(5).x(), L(1).conv(2u8) as u32 + L(1).conv(3u16));
+}
+"#;
+    let diagnostics = check(accepted);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // (rejected: std's trait for a foreign type with no local type before a type parameter, E0117 / E0210)
+    for (header, code) in [
+        ("impl fmt::Display for Vec<i32>", "E0117"),
+        ("impl fmt::Display for Vec<L>", "E0117"),
+        ("impl fmt::Display for (L, L)", "E0117"),
+        ("impl fmt::Display for Box<i32>", "E0117"),
+        ("impl<T> fmt::Display for Option<T>", "E0117"),
+        ("impl From<u8> for Vec<L>", "E0117"),
+        ("impl<T> PartialEq<T> for Vec<L>", "E0210"),
+    ] {
+        let body = if header.contains("PartialEq") { "fn eq(&self, _: &T) -> bool { true }" } else if header.contains("From") { "fn from(_: u8) -> Self { Vec::new() }" } else { "fn fmt(&self, _: &mut fmt::Formatter) -> fmt::Result { Ok(()) }" };
+        let source = format!("use std::fmt;\nstruct L;\n{header} {{ {body} }}\nfn main() {{}}\n");
+        let diagnostics = check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(code)), "{source}: {diagnostics:?}");
+    }
+    // (rejected: an impl's method whose type is not the impl's value of the trait's `Self::X`, E0053)
+    for method in ["fn a(&self) -> u8 { 1 }", "fn b(&self, _: u8) {}", "fn c(&self) -> Option<u8> { None }"] {
+        let source = format!("trait T {{ type A; fn a(&self) -> Self::A {{ todo!() }} fn b(&self, _: Self::A) {{}} fn c(&self) -> Option<Self::A> {{ None }} }}\nstruct S;\nimpl T for S {{ type A = i32; {method} }}\nfn main() {{}}\n");
+        let diagnostics = check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("E0053")), "{source}: {diagnostics:?}");
+    }
 }

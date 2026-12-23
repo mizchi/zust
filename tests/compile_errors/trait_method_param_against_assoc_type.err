@@ -1,0 +1,1 @@
+8:26: method `put` has an incompatible type for trait `Store` (E0053)
