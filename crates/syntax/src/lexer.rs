@@ -6475,10 +6475,25 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         }
         // (nor an enum's variant of the name, `enum ExprVerbatim { Become(Become), .. }` beside a nested `struct Become`
         // (prettyplease's `expr_verbatim`): a variant is no item, and its paths keep the name)
+        // (the enums of the blocks only, each range once: the names asked about are the blocks', an enum around one is
+        // in its block, and a crate's text has many enums elsewhere)
         let mut variant_decl: Option<LSet<usize>> = None;
         let mut variant_decl_at = |k: usize| {
             k >= 1 && toks[k - 1].0 == 1 && matches!(tok(k - 1), b"{" | b"," | b"]")
-                && variant_decl.get_or_insert_with(|| enum_variant_decls(s, &toks).into_iter().map(|(_, v)| v).collect()).contains(&k)
+                && variant_decl.get_or_insert_with(|| {
+                    let mut spans: Vec<(usize, usize)> = blocks.iter().map(|b| (b.0, b.1)).collect();
+                    spans.sort_unstable();
+                    let (mut decls, mut done) = (LSet::default(), 0usize);
+                    for (open, close) in spans {
+                        let (lo, hi) = (open.max(done), (close + 1).min(toks.len()));
+                        if lo >= hi {
+                            continue;
+                        }
+                        decls.extend(enum_variant_decls(s, &toks[lo..hi]).into_iter().map(|(_, v)| v + lo));
+                        done = hi;
+                    }
+                    decls
+                }).contains(&k)
         };
         for (open, close, names) in &blocks {
             let anon_local = lifted_anons.contains(open);
@@ -9647,8 +9662,10 @@ fn rename_module_collisions_pass(
         // (a module a glob of the scope brings in comes before the crate root's and the source root's (the crates'):
         //  prost's `mod string { use super::*; .. bytes::merge_one_copy(..) }` is its sibling `encoding::bytes`, with
         //  the crate `bytes` a dependency)
+        // (a scope with no glob first: most have none, and the lookups below are each path's)
         if let Some(f) = segs.first().filter(|f| !matches!(f.as_slice(), b"crate" | b"self" | b"super"))
             && from != usize::MAX
+            && names.adj.contains_key(&from)
             && trie.get(trie.node(from), &segs[..1]).is_none()
             && !ty_defs.contains(&(from, f.as_slice()))
             && let ModHit::One(m) = names.module_via_globs(from, from, f)

@@ -411,6 +411,10 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "From", .., "for", "String"] => Some("__string_from"),
         // (`io::Error::from(ErrorKind::..)`: only for a program that names ErrorKind with a conversion)
         ["impl", "From", "ErrorKind", "for", "IoError"] => Some("__io_from_kind"),
+        // (`?` of a failed reservation and of a BufWriter's into_inner error in an io::Result: only with those types,
+        // which a `try_reserve` and an `into_inner` of a BufWriter name, not with every program that has io errors)
+        ["impl", "From", "TryReserveError", "for", "IoError"] => Some("TryReserveError"),
+        ["impl", "W", "From", "IntoInnerError", "W", "for", "IoError"] => Some("IntoInnerError"),
         // (the payload of `io::Error::new` as a `dyn Error`: only for a program that asks for it, `e.get_ref()`)
         ["impl", "Display" | "Debug" | "Error", "for", "__IoCustom"] => Some("get_ref"),
         // (an Rc's / Arc's From (of a str, a String, a slice, a Vec) and AsRef, and an Option of one's

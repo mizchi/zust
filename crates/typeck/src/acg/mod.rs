@@ -626,8 +626,15 @@ pub(crate) fn c_classes_x86(prog: &Program, t: Ty) -> Option<Vec<Type>> {
 /// A fn of the program's with the C calling convention that takes a C struct by value, on System V x86-64: its
 /// machine parameters are C's (c_entry_layout), as a pointer to it is called from C (clang's `clang_visitChildren`
 /// with bindgen's `visit_children::<Visitor>`), and its calls go through Cx::c_call. Not one returning a struct
+/// (the first test in line: clif_sig asks it of every signature, and few are C's)
+#[inline]
 pub(crate) fn c_entry(prog: &Program, s: &FnSig) -> bool {
-    s.foreign_abi && !s.is_extern && !s.extern_rust && !s.is_main && !s.variadic
+    s.foreign_abi && c_entry_of_foreign(prog, s)
+}
+
+#[inline(never)]
+fn c_entry_of_foreign(prog: &Program, s: &FnSig) -> bool {
+    !s.is_extern && !s.extern_rust && !s.is_main && !s.variadic
         && !prog.target.is_wasm() && !prog.target.is_aarch64()
         && !s.ret.is_agg() && !s.ret.is_fat()
         && s.params.iter().any(|p| p.is_agg())
@@ -714,9 +721,7 @@ pub fn clif_sig(prog: &Program, s: &FnSig) -> Signature {
     let ret_fat = !s.is_main && s.ret.is_fat();
     let wasm_scalar = wasm_c_result(prog, s);
     if c_entry(prog, s) {
-        sig.params = c_entry_layout(prog, s).iter().map(|p| AbiParam::new(p.ty)).collect();
-        sig.returns = abi_rets(s, ret_fat, wasm_scalar);
-        return sig;
+        return c_entry_clif_sig(prog, s, ret_fat, wasm_scalar);
     }
     if abi_sret(s, wasm_scalar) {
         sig.params.push(AbiParam::new(PTR));
@@ -732,7 +737,18 @@ pub fn clif_sig(prog: &Program, s: &FnSig) -> Signature {
     sig
 }
 
+/// clif_sig of a c_entry fn: its parameters by c_entry_layout (out of line: few signatures are C's)
+#[cold]
+#[inline(never)]
+fn c_entry_clif_sig(prog: &Program, s: &FnSig, ret_fat: bool, wasm_scalar: Option<Type>) -> Signature {
+    let mut sig = Signature::default();
+    sig.params = c_entry_layout(prog, s).iter().map(|p| AbiParam::new(p.ty)).collect();
+    sig.returns = abi_rets(s, ret_fat, wasm_scalar);
+    sig
+}
+
 /// The machine results of a fn by s (clif_sig's returns): ret_fat is whether s returns a fat pointer
+#[inline]
 fn abi_rets(s: &FnSig, ret_fat: bool, wasm_scalar: Option<Type>) -> Vec<AbiParam> {
     if s.is_main {
         vec![AbiParam::new(types::I32)]

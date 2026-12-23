@@ -2525,6 +2525,8 @@ struct PreludeScan<'a> {
     /// The dependencies' part of a workspace crate's source (front::DepMemo): has_text looks in the rest, and keeps
     /// what it finds in the part by the part's text
     part: Option<ScanPart<'a>>,
+    /// has_text's answers by pattern: a selection asks some patterns several times (`io`, `iter::`), each a search
+    found: crate::fxhash::FxMap<Box<str>, bool>,
 }
 
 /// The dependencies' part of PreludeScan's source: its range, its text's key and the memo that keeps what it has
@@ -2635,7 +2637,7 @@ impl<'a> PreludeScan<'a> {
         if memo.len() > 1 << 20 {
             memo.clear();
         }
-        PreludeScan { src, spans, gaps, memo, idx: None, spaced: None, spaced_one: None, part: None }
+        PreludeScan { src, spans, gaps, memo, idx: None, spaced: None, spaced_one: None, part: None, found: Default::default() }
     }
 
     /// Looks for a text by part: the dependencies' part (deps.range) by what was kept for it
@@ -2939,6 +2941,16 @@ impl<'a> PreludeScan<'a> {
     }
 
     fn has_text(&mut self, pat: &str) -> bool {
+        if let Some(&found) = self.found.get(pat) {
+            return found;
+        }
+        let found = self.search_text(pat);
+        self.found.insert(pat.into(), found);
+        found
+    }
+
+    /// has_text's search, of the source or by part
+    fn search_text(&mut self, pat: &str) -> bool {
         if let Some(found) = self.has_text_by_part(pat) {
             if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && found != self.src.contains(pat) {
                 panic!("internal: the prelude scan by part differs from the whole text's for {pat:?}");
@@ -4277,7 +4289,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.insert("__intoiter_debug");
     }
     // (and for a call by the trait's path, `OsStringExt::from_vec(bytes)` (dirs-sys's), which takes String's impl)
-    if ["OsStringExt>", ": OsStringExt", "+ OsStringExt", "OsStringExt::"].iter().any(|p| sc.has(p)) {
+    if sc.has("OsStringExt") && ["OsStringExt>", ": OsStringExt", "+ OsStringExt", "OsStringExt::"].iter().any(|p| sc.has(p)) {
         need.insert("__os_string_ext_impl");
     }
     if need.contains("into_vec") && need.contains("OsString") {
@@ -5284,8 +5296,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
         need.insert("IoBytes");
     }
-    // (Read's `take(limit)` and the __IoTake it makes: only beside a `take`, which Iterator's and Option's are too)
-    if need.contains("Read") && need.contains("take") {
+    // (Read's `take(limit)` and the __IoTake it makes: only beside a `take`, which Iterator's and Option's are too,
+    // and an io path, which std's Read is named through: not for a `Perm::Read` variant beside an iterator's take)
+    if need.contains("Read") && need.contains("take") && sc.has("io::") {
         need.insert("__IoTake");
     }
     // `thread::Result<T>`'s boxed payload is implicit in the source.
@@ -5744,9 +5757,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.insert("__rc_from_value");
     }
     // (std's `From<Box<T>>` of an Rc / Arc, a trait object's too: for a program that names Box beside them with a
-    // conversion, tonic's `Some(err.into())` of a `Box<dyn Error + Send + Sync>` for an `Arc<dyn Error + Send + Sync>`)
+    // conversion, tonic's `Some(err.into())` of a `Box<dyn Error + Send + Sync>` for an `Arc<dyn Error + Send + Sync>`;
+    // a `from` by the Rc's own path, not a `String::from` or an `impl From` beside an `Rc<RefCell<T>>`)
     if (need.contains("Rc") || need.contains("Arc")) && need.contains("Box")
-        && ["From", "Into", "from", "into"].iter().any(|name| need.contains(name))
+        && (need.contains("into") || need.contains("Into")
+            || ["Rc::from", "Arc::from", "Rc::<", "Arc::<", "From::from"].iter().any(|p| sc.has(p)))
     {
         op_impls.push("From");
         need.insert("__rc_from_boxed");
