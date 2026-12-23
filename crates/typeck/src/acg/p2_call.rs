@@ -19723,7 +19723,12 @@ impl Cx<'_> {
                                 // (and one whose impl of a program's trait leaves the method to the trait's default, beside
                                 // a method of its own of the name: `Size::len(&v)` with `impl<T> Size for Vec<T> {}` is
                                 // Size's `len`, which `v.len()` would not reach)
-                                if self.prog.user_traits.contains(&tr) && self.trait_candidate(&key, &tr).is_none()
+                                // (also a std trait's default, where the method of the name is the program's own:
+                                // `FileExt::read_exact_at(self, ..)` in jiff's `impl Read for File`, whose own
+                                // `read_exact_at` `self.read_exact_at(..)` would reach)
+                                let own = |i: u32| self.prog.item_of[i as usize].is_some_and(|item| item < self.prog.prelude_from);
+                                if (self.prog.user_traits.contains(&tr) || self.prog.method(sid, &ms).is_some_and(own))
+                                    && self.trait_candidate(&key, &tr).is_none()
                                     && self.prog.method(sid, &ms).is_some() && self.trait_default(&tr, &ms, t).is_some()
                                 {
                                     return None;
