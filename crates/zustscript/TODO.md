@@ -150,7 +150,9 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
     - 名前の対応は Alias にする。Verbatim にすると、TS 側の名前の変更が `.zsc` の宣言だけを書き換える
     - 次の候補: npm への公開、import 先だけが変わった時の更新、宣言の前のコメントを TS の hover に出す
   - Node の読み込みフック: `node --import zustscript/register app.ts`(node/)
-  - TS の関数の `import`: `import { label } from "./unit.ts"`(src/tsfn.rs)。TS との相互 import の続き: ディレクトリ単位のビルド、Vite などのプラグイン
+  - TS の関数の `import`: `import { label } from "./unit.ts"`(src/tsfn.rs)
+  - ディレクトリ単位のビルド: `zsc src -o dist`(src/tree.rs)。続き: `--watch`、変わったファイルだけのビルド
+  - Vite、Rollup、Rolldown、esbuild のプラグイン(node/)。続き: ソースマップ、React Fast Refresh、npm への公開
   - テストの書き方(`#[test]` 相当か、TS のテストから呼ぶか)
 - プレイグラウンド: 複数ファイルと、`import type` で読む TS ファイルのタブ
 
