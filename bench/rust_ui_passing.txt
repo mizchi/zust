@@ -87,6 +87,8 @@ compile-fail	array-slice-vec/array-not-vector.rs
 compile-fail	array-slice-vec/array_const_index-0.rs
 compile-fail	array-slice-vec/array_const_index-1.rs
 run-pass	array-slice-vec/array_const_index-2.rs
+run-pass	array-slice-vec/box-of-array-of-drop-1.rs
+run-pass	array-slice-vec/box-of-array-of-drop-2.rs
 run-pass	array-slice-vec/byte-literals.rs
 run-pass	array-slice-vec/cast-in-array-size.rs
 run-pass	array-slice-vec/check-static-slice.rs
@@ -113,6 +115,7 @@ run-pass	array-slice-vec/mutability-inherits-through-fixed-length-vec.rs
 run-pass	array-slice-vec/mutable-alias-vec.rs
 run-pass	array-slice-vec/nested-vec-1.rs
 run-pass	array-slice-vec/nested-vec-2.rs
+run-pass	array-slice-vec/nested-vec-3.rs
 run-pass	array-slice-vec/new-style-fixed-length-vec.rs
 run-pass	array-slice-vec/rcvr-borrowed-to-slice.rs
 compile-fail	array-slice-vec/repeat_empty_ok.rs
@@ -123,6 +126,8 @@ compile-fail	array-slice-vec/slice-2.rs
 compile-fail	array-slice-vec/slice-mut-2.rs
 compile-fail	array-slice-vec/slice-mut.rs
 run-pass	array-slice-vec/slice-of-multi-ref.rs
+run-pass	array-slice-vec/slice-panic-1.rs
+run-pass	array-slice-vec/slice-panic-2.rs
 compile-fail	array-slice-vec/slice-pat-type-mismatches.rs
 check-pass	array-slice-vec/slice-subslice-ref-lifetime.rs
 compile-fail	array-slice-vec/slice-to-vec-comparison.rs
@@ -3261,6 +3266,7 @@ run-pass	drop/drop-once-on-move.rs
 run-pass	drop/drop-once-on-panic.rs
 run-pass	drop/drop-scope-exit.rs
 run-pass	drop/drop-struct-as-object.rs
+run-pass	drop/drop-trait-enum.rs
 run-pass	drop/drop-trait-generic.rs
 run-pass	drop/drop-trait.rs
 run-pass	drop/drop-uninhabited-enum.rs
@@ -3273,6 +3279,7 @@ compile-fail	drop/drop_elaboration_with_errors3.rs
 run-pass	drop/dropck_legal_cycles.rs
 run-pass	drop/dropflag-reinit-in-loop.rs
 run-pass	drop/dst-coerce-unsized-drop.rs
+run-pass	drop/enum-destructor-on-unwind.rs
 run-pass	drop/enum-drop-impl-15063.rs
 compile-fail	drop/explicit-call-to-dtor.rs
 compile-fail	drop/explicit-call-to-supertrait-dtor.rs
@@ -7484,6 +7491,8 @@ run-pass	panics/panic-handler-chain.rs
 check-pass	panics/panic-handler-closures.rs
 run-pass	panics/panic-handler-flail-wildly.rs
 run-pass	panics/panic-handler-set-twice.rs
+run-pass	panics/panic-in-dtor-drops-fields.rs
+run-pass	panics/panic-recover-propagate.rs
 run-pass	panics/rvalue-cleanup-during-box-panic.rs
 build-pass	parallel-rustc/assert-found_cycle-issue-115223.rs
 compile-fail	parallel-rustc/cycle_crash-issue-135870.rs
@@ -10097,6 +10106,7 @@ run-pass	structs/trie-node-structure-usage-3389.rs
 compile-fail	structs/tuple-struct-field-naming-47073.rs
 compile-fail	structs/tuple-struct-init-with-named-field.rs
 check-pass	structs/uninstantiable-struct.rs
+run-pass	structs/unit-like-struct-drop-run.rs
 run-pass	structs/unit-like-struct.rs
 compile-fail	structs/unresolved-struct-with-fru.rs
 check-pass	structs/variant-structs-trivial.rs
@@ -10586,6 +10596,7 @@ run-pass	threads-sendsync/tls-dtors-are-run-in-a-static-binary.rs
 run-pass	threads-sendsync/tls-init-on-init.rs
 run-pass	threads-sendsync/tls-try-with.rs
 run-pass	threads-sendsync/trivial-message.rs
+run-pass	threads-sendsync/unwind-resource.rs
 run-pass	threads-sendsync/yield.rs
 run-pass	threads-sendsync/yield1.rs
 run-pass	threads-sendsync/yield2.rs
