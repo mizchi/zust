@@ -3176,6 +3176,16 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
     // (the dependencies' traits by name: their crate, members' names and where a member's name is in its scope)
     let mut traits: FxMap<&str, Vec<(usize, &[String], u128)>> = FxMap::default();
     let open: FxSet<&str> = (0..n).flat_map(|p| items(p).iter()).filter_map(|it| it.open_trait.as_deref()).collect();
+    // A bound on a marker trait can infer an otherwise unnamed type
+    // from its impl, e.g. Option<Private> from a call taking None. There
+    // are no method names to reach that impl through.
+    let markers: FxSet<_> = (0..n).flat_map(|p| items(p).iter().filter_map(move |it| {
+        if it.trait_members.as_deref() == Some(&[]) {
+            Some((p, it.names.first()?.as_str()))
+        } else {
+            None
+        }
+    })).collect();
     let mut by_member: FxMap<&str, Vec<(usize, usize, u128)>> = FxMap::default();
     // (an inherent impl's members (StubItem::parent) by their names, read anywhere: `x.len()` names its fn)
     let mut by_method: FxMap<&str, Vec<(usize, usize)>> = FxMap::default();
@@ -3199,6 +3209,9 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
             let via = if it.is_pub || it.is_impl { Via::Scoped } else { Via::Own };
             match &it.gate {
                 Some(gate) if keys.iter().any(|w| defined_any.contains(w.as_str())) => {
+                    if markers.contains(&(p, gate.as_str())) {
+                        by_name.entry(gate.as_str()).or_default().push((p, k, Via::Scoped));
+                    }
                     for w in keys {
                         by_name.entry(w.as_str()).or_default().push((p, k, Via::Gated(defined[p].contains(w.as_str()))));
                         for &t in alias_targets.get(w.as_str()).map_or(&[][..], Vec::as_slice) {
@@ -3570,7 +3583,7 @@ fn reach_by_any_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], dep_item
 fn reach_key(cid: &impl std::hash::Hash, deps: &[usize], crates: &[CrateSpec], item_keys: &[Option<String>], bodies: Option<&[u8]>, trait_fns: bool) -> String {
     let mut h = KeyHasher::new();
     h.add(cid);
-    h.add("reach by name 4");
+    h.add("reach by name 5");
     h.add(&trait_fns);
     for &j in deps {
         h.add(&crates[j].name);

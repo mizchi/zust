@@ -2960,7 +2960,27 @@ impl Cx<'_> {
         for &(fi, e) in args {
             let exp = match inst {
                 Some(i) => Some(fields_of(self, i)[fi].1),
-                None => Some(self.prog.dyn_unmarked(self.prog.partial_subst(gen_fields[fi].1, &sol))).filter(|&t| !self.prog.has_param(t)),
+                None => {
+                    // Resolve a field's trait parameters before lowering the
+                    // unsizing coercion, while its source type is still known.
+                    let field = gen_fields[fi].1;
+                    if let Ty::Ref(_, Ty::Dyn(object)) | Ty::Box(Ty::Dyn(object)) = field
+                        && self.prog.has_param(field) && sol.iter().any(Option::is_none)
+                    {
+                        let inner = match (field, strip_paren(e)) {
+                            (Ty::Box(_), Expr::Call(_, args)) if super::p2_call::is_box_new(e) && args.len() == 1 => self.peek(&args[0]),
+                            (Ty::Ref(..), Expr::Ref(_, value)) => self.peek(value),
+                            _ => match (field, self.peek(e)) {
+                                (Ty::Ref(..), Some(Ty::Ref(_, x))) | (Ty::Box(_), Some(Ty::Box(x))) => Some(*x),
+                                _ => None,
+                            },
+                        };
+                        if let Some(x) = inner && !matches!(x, Ty::Dyn(_)) {
+                            self.prog.dyn_coerced_args(object, x, &mut sol);
+                        }
+                    }
+                    Some(self.prog.dyn_unmarked(self.prog.partial_subst(field, &sol))).filter(|&t| !self.prog.has_param(t))
+                }
             };
             // (a field whose type is a type parameter not known yet (`P(v)`, `Some(v)`, `(v, 1)`, `P { t: v }` with
             // v: `&mut T`): no coercion site, so a `&mut` place there is moved, not reborrowed (E0382 when it is used

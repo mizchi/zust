@@ -15720,3 +15720,55 @@ fn main() {}
         assert!(ds.iter().any(|d| d.msg.contains("cannot move out")), "{ds:?}");
     }
 }
+
+#[test]
+fn method_items_and_trait_results_need_enough_type_information() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let source = r#"
+struct Wrap<T>(T);
+trait Read { fn get(&self); }
+impl Read for Wrap<u16> { fn get(&self) {} }
+impl Read for Wrap<u32> { fn get(&self) {} }
+trait Convert<T> { fn convert(self, n: usize) -> T; }
+impl<U> Convert<u8> for Wrap<U> { fn convert(self, n: usize) -> u8 { 1 } }
+impl<U> Convert<u16> for Wrap<U> { fn convert(self, n: usize) -> u16 { 2 } }
+fn main() {
+    let _: fn(&Wrap<u32>) = <Wrap<_>>::get;
+    let v = Wrap(false).convert(1);
+    let _: u16 = v;
+}
+"#;
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    for constraint in [": fn(&Wrap<u32>)", "let _: u16 = v;"] {
+        let ds = check(&source.replace(constraint, ""));
+        assert!(ds.iter().any(|d| d.msg.contains("type annotations needed")), "{ds:?}");
+    }
+    let source = r#"
+use std::marker::PhantomData;
+struct Wrap<T>(PhantomData<T>);
+trait Read { type Out; fn get(&self) -> Self::Out { panic!() } }
+impl<T> Read for Wrap<T> { type Out = T; }
+fn main() { Wrap(PhantomData).get(); }
+"#;
+    let ds = check(source);
+    assert!(ds.iter().any(|d| d.msg.contains("E0282")), "{ds:?}");
+    let ds = check(&source.replace("Wrap(PhantomData).get()", "let _: u16 = Wrap(PhantomData).get()"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn object_field_coercion_infers_the_trait_argument() {
+    let source = r#"
+trait Read<T> {}
+struct Reader;
+impl Read<u16> for Reader {}
+struct Holder<T> { reader: Box<dyn Read<T>> }
+fn main() { Holder { reader: Box::new(Reader) }; }
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&source.replace("struct Holder", "impl Read<u32> for Reader {} struct Holder"));
+    assert!(!ds.is_empty());
+}

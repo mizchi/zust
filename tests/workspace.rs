@@ -3712,3 +3712,26 @@ fn main() {
     assert_eq!(want, "true\ntrue\ntrue\n");
     assert_eq!(got, want);
 }
+
+#[test]
+fn a_marker_bound_infers_an_unnamed_dependency_type() {
+    let (actual, expected) = zustc_and_rustc("marker_bound", &[
+        ("ws.txt", "lib widget lib.rs edition=2021\nbin app main.rs widget edition=2021\n"),
+        ("lib.rs", r#"
+mod inner {
+    pub struct Token;
+    impl Token { pub fn number(self) -> u32 { 1 } }
+}
+pub trait Marker {}
+impl Marker for Option<inner::Token> {}
+"#),
+        ("main.rs", r#"
+fn infer<T: widget::Marker>(x: T) -> T { x }
+fn main() {
+    let x = infer(None);
+    if let Some(t) = x { println!("{}", t.number()); } else { println!("empty"); }
+}
+"#),
+    ]);
+    assert_eq!(actual, expected);
+}

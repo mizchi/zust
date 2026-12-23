@@ -532,7 +532,7 @@ struct Inf<'p> {
     /// Method calls of one trait's impls for one Self that differ only in the trait's arguments and the result
     /// (`x.as_()` of num-traits' `AsPrimitive<u8> for u32`, `AsPrimitive<f32> for u32`, ..): the candidates and the
     /// result variable, which a later use decides (finish_result_overloads)
-    result_overloads: Vec<(Vec<u32>, u32)>,
+    result_overloads: Vec<(Vec<u32>, u32, Option<crate::parse::Pos>)>,
     extend_map_items: Vec<(u32, u32)>,
     /// A Result's operand error and the surrounding function's error.
     try_errs: Vec<(u32, u32)>,
@@ -1554,10 +1554,13 @@ impl Inf<'_> {
             return v;
         }
         if !self.prog.self_ty_groups.is_empty() && let Some(id) = id
-            && self.prog.sigs[id as usize].impl_trait.is_some() && !self.prog.sigs[id as usize].has_self
-            && let Some((base, decl, _)) = self.prog.static_trait_overloads(id, p)
+            && self.prog.sigs[id as usize].impl_trait.is_some()
+            && let Some((base, decl, _)) = self.prog.trait_item_overloads(id, p)
         {
             let owner = self.open_static_owner(base);
+            if self.user && self.prog.sigs[id as usize].has_self {
+                self.open_constructors.push((owner, p.pos));
+            }
             let mut variables = vec![Some(owner)];
             let sig = &self.prog.sigs[decl as usize];
             let pointer = FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret };
@@ -2608,7 +2611,7 @@ impl Inf<'_> {
         // read once)
         type Bound = (Ty, String, Vec<Option<Ty>>, Vec<(String, Option<Ty>)>);
         let mut bounds: Option<Vec<Bound>> = None;
-        for (mut cands, result) in std::mem::take(&mut self.result_overloads) {
+        for (mut cands, result, at) in std::mem::take(&mut self.result_overloads) {
             let root = self.find(result) as usize;
             let shape = self.shape[root];
             match shape {
@@ -2661,7 +2664,12 @@ impl Inf<'_> {
             let mut by_bound = cands.iter().filter(|c| named(c));
             let pick = match (by_bound.next(), by_bound.next()) {
                 (Some(&one), None) => one,
-                _ => cands[0],
+                _ => {
+                    if cands.len() > 1 && let Some(pos) = at {
+                        self.ambiguity.get_or_insert_with(|| (pos, "type annotations needed (E0283)".into()));
+                    }
+                    cands[0]
+                }
             };
             let ret = prog.sigs[pick as usize].ret;
             let known = self.known(ret);
@@ -7760,7 +7768,7 @@ impl Inf<'_> {
         // Keep the constructor shared by the candidates so that consumers such
         // as `?` can constrain the result's arguments before picking an impl.
         let result = self.overloaded_result_shape(&cands).unwrap_or_else(|| self.var());
-        self.result_overloads.push((cands, result));
+        self.result_overloads.push((cands, result, None));
         result
     }
 
@@ -7795,7 +7803,7 @@ impl Inf<'_> {
         let prog = self.prog;
         let s0 = &prog.sigs[id as usize];
         let tr = s0.impl_trait.as_deref()?;
-        if !s0.has_self || !s0.generics.is_empty() || prog.has_param(s0.ret) {
+        if !s0.has_self || prog.has_param(s0.ret) {
             return None;
         }
         let group = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or(""));
@@ -7806,7 +7814,7 @@ impl Inf<'_> {
             .copied()
             .filter(|&c| {
                 let s = &prog.sigs[c as usize];
-                s.has_self && s.generics.is_empty() && s.self_ty == s0.self_ty && s.params == s0.params
+                s.has_self && s.generics == s0.generics && s.self_ty == s0.self_ty && s.params == s0.params
                     && s.impl_trait.as_deref().is_some_and(|t| base(t) == base(tr)) && !prog.has_param(s.ret)
             })
             .collect();
@@ -8520,6 +8528,17 @@ impl Inf<'_> {
             return r;
         }
         let result = self.method_call_rest(recv, n, tf, args, expected, io_position, named.as_deref());
+        // In a concrete body no generic bound can select between results.
+        // Defer reporting until all uses of the call have been inferred.
+        let prog = self.prog;
+        if self.user && self.env.params.is_empty() && named.is_none()
+            && let Some((candidates, var, pos)) = self.result_overloads.last_mut()
+            && *var == result
+            && prog.sigs[candidates[0] as usize].impl_trait.as_deref()
+                .is_some_and(|tr| prog.user_traits.contains(tr.split('<').next().unwrap_or(tr).trim()))
+        {
+            *pos = Some(at);
+        }
         if self.prog.track_path_values && n == "as_ref" && args.is_empty() && tf.is_empty()
             && named.as_deref().is_none_or(|trait_name| trait_name == "AsRef")
             && self.path_as_ref_bound(recv)
@@ -9318,6 +9337,16 @@ impl Inf<'_> {
             None
         };
         let r = receiver.unwrap_or_else(|| self.expr(recv));
+        if self.user && self.no_record == 0
+            && let Expr::Call(f, fields) = recv
+            && let Expr::Path(None, path) = &**f
+            && let [Expr::Path(None, field)] = fields.as_slice()
+            && field.segs.last().is_some_and(|s| s.name == "PhantomData" && s.args.is_empty())
+            && let Some(sid) = self.struct_by(path)
+            && !self.prog.structs[sid as usize].generics.is_empty()
+        {
+            self.open_constructors.push((r, path.pos));
+        }
         // Box<[T]>::into_vec preserves T for the rest of an iterator chain.
         if n == "into_vec" && args.is_empty() && tf.is_empty()
             && let Some(item) = self.box_slice_item(r)

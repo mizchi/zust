@@ -4847,8 +4847,8 @@ impl Cx<'_> {
             return r;
         }
         let sig = &self.prog.sigs[id as usize];
-        let overloads = if q.is_none() && !self.prog.self_ty_groups.is_empty() && !sig.has_self && sig.impl_trait.is_some() {
-            self.prog.static_trait_overloads(id, p)
+        let overloads = if q.is_none() && !self.prog.self_ty_groups.is_empty() && sig.impl_trait.is_some() {
+            self.prog.trait_item_overloads(id, p)
         } else {
             None
         };

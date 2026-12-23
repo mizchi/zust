@@ -13024,8 +13024,21 @@ impl Program {
     /// inference while the individual impls have concrete signatures.
     #[cold]
     pub fn static_trait_overloads(&self, id: u32, path: &crate::parse::Path) -> Option<(u32, u32, &[u32])> {
+        if self.sigs[id as usize].has_self {
+            return None;
+        }
+        self.trait_item_overloads(id, path)
+    }
+
+    /// A method item like `<S<_>>::get` can also infer its owner from
+    /// the first parameter of the expected function pointer.
+    #[cold]
+    pub fn trait_item_overloads(&self, id: u32, path: &crate::parse::Path) -> Option<(u32, u32, &[u32])> {
         let [.., owner, method] = path.segs.as_slice() else { return None };
-        if !owner.args.is_empty() || !method.args.is_empty() {
+        let receiver = self.sigs[id as usize].has_self;
+        if !method.args.is_empty() || receiver != !owner.args.is_empty()
+            || owner.args.iter().any(|a| !matches!(a, crate::parse::GArg::Ty(crate::parse::Ty::Infer)))
+        {
             return None;
         }
         let &base = self.struct_index.get(&owner.name)?;
@@ -13044,7 +13057,7 @@ impl Program {
         let candidates = self.overloads.get(key)?;
         let applies = |&candidate: &u32| {
             let candidate = &self.sigs[candidate as usize];
-            !candidate.has_self && candidate.generics.is_empty() && candidate.params.len() == sig.params.len()
+            candidate.has_self == receiver && candidate.generics.is_empty() && candidate.params.len() == sig.params.len()
                 && candidate.impl_trait.as_deref().is_some_and(|name| name[..head(name)].trim_end() == trait_name)
                 && matches!(candidate.self_ty, Some(Ty::Struct(sid)) if self.base_of(sid) == base)
                 && !self.has_param(candidate.ret)
@@ -13054,8 +13067,8 @@ impl Program {
         }
         let decl = self.traits.get(trait_name)?.iter().copied().find(|&decl| {
             let sig = &self.sigs[decl as usize];
-            !sig.has_self && sig.params.len() == self.sigs[id as usize].params.len()
-                && self.has_param(sig.ret) && Self::method_name(&self.names[decl as usize]) == method.name
+            sig.has_self == receiver && sig.params.len() == self.sigs[id as usize].params.len()
+                && (receiver || self.has_param(sig.ret)) && Self::method_name(&self.names[decl as usize]) == method.name
         })?;
         Some((base, decl, candidates))
     }

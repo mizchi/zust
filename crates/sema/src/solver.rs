@@ -4109,6 +4109,17 @@ impl<'p> Solver<'p> {
                 cands.push((st, i));
             }
         }
+        // Marker impls and impls using only default methods have no
+        // method signature. A single concrete head can still fix the ADT.
+        if cands.is_empty() && prog.tdb.user.contains(tr)
+            && let Some([clause]) = prog.tdb.clauses.get(tr).map(Vec::as_slice)
+            && clause.n == 0 && clause.exact && clause.body.is_empty()
+            && let Some(st @ Ty::Struct(sid)) = clause.self_ty
+            && prog.base_of(sid) == base && self.fits(r, st, 0)
+        {
+            self.unify_pat(r, st, &mut Vec::new(), 0);
+            return true;
+        }
         let [(st, i)] = cands[..] else { return callable_hint };
         let gs = &prog.sigs[i].generics;
         let mut pv: Vec<Option<u32>> = vec![None; gs.len()];
