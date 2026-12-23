@@ -5854,6 +5854,19 @@ impl Cx<'_> {
                                 continue;
                             }
                         }
+                        // (or of a type that holds no reference, borrowed only for calls that cannot keep it, also
+                        // by names bound to what it holds (`if let Some(all) = &o.all { v = Some(all.clone()); }`))
+                        // (or a shared reference to one: what the result holds of it is what the local holds)
+                        let plain = !refs || matches!(lt, Ty::Ref(false, target) if !borrowck::has_refs(self.prog, *target, 0));
+                        if !mutable && plain && crate::ast_closure::borrows_end_in_body(c, &name, &fs, &|e, behind| {
+                            self.peek(e).is_some_and(|t| !borrowck::has_refs(self.prog, if behind { self.strip_refs(t) } else { t }, 0))
+                        }, &|call| self.bk_takes_any_borrow(call)) {
+                            self.bk.confined.insert(ln, sid);
+                            if refs {
+                                self.bk.confined_as.insert(ln, local);
+                            }
+                            continue;
+                        }
                         // (one of a Copy type that holds references (`|x| (e, x)` with `e: &'static str`): what the
                         // result holds of it is what the local holds (Bk::confined_as))
                         // (or a local that is a shared reference, used through derefs of it only (`|&(a, b)|

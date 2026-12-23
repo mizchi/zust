@@ -5537,6 +5537,80 @@ fn main() {
 }
 
 #[test]
+fn a_borrow_that_ends_in_a_closure_is_not_in_its_result() {
+    // (rustc accepts the first of each and rejects the second)
+    let check = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        s.check(src).first().map(|d| d.msg.clone())
+    };
+    let outlives = |msg: Option<String>| msg.is_some_and(|msg| msg.contains("closure may outlive the current function"));
+    let main = "fn main() {}";
+    // (a borrow named by a pattern, `if let Some(all) = &options.rename_all`: pyo3's FromPyObject derive)
+    let items = r##"struct Con<'a>(&'a str, Option<String>);
+struct O { r: Option<String>, v: Vec<String>, c: std::cell::RefCell<Vec<String>> }
+fn mk<'a>(s: &'a str, o: Option<String>) -> Con<'a> { Con(s, o) }
+fn own(o: &Option<String>) -> Option<String> { o.clone() }
+fn both<'a>(s: &'a str, o: &'a str) -> &'a str { if s.is_empty() { o } else { s } }
+fn stat(o: &'static Option<String>) -> usize { o.iter().count() }
+fn put<'a>(v: &mut Vec<&'a str>, o: &'a str) { v.push(o) }
+"##;
+    let map = |items: &str, owner: &str, body: &str| {
+        format!("{items}fn f<'a>(d: &'a Vec<String>, o: {owner}) -> Vec<Con<'a>> {{ d.iter().map(|x| {{ {body} }}).collect() }}\n{main}")
+    };
+    for body in [
+        r##"let s = o.r.as_deref().unwrap_or("q").to_string(); mk(x, Some(s))"##,
+        r##"let mut t = String::new(); for s in &o.v { t.push_str(s); if s == x { t.clear(); } } mk(x, Some(t))"##,
+        r##"let r = &o.r; mk(x, Some(format!("{:?} {}", r, x)))"##,
+        r##"let r = &o.r; mk(x, own(r))"##,
+        r##"let v = &o.v; if v.len() > 1 && v[0] == *x { return mk(x, Some(v[0].clone())); } mk(x, None)"##,
+        r##"let Some(r) = &o.r else { return mk(x, None) }; mk(x, Some(r.clone()))"##,
+        r##"let n = o.v.len(); let m = n + 1; mk(x, Some(m.to_string()))"##,
+        r##"let mut v = O { r: None, v: vec![], c: Default::default() }; if let Some(r) = &o.r { v.r = Some(r.clone()); } mk(x, v.r)"##,
+        r##"match &o.r { Some(r) => mk(x, Some(r.clone())), None => mk(x, None) }"##,
+    ] {
+        assert_eq!(check(&map(items, "O", body)), None, "{body}");
+    }
+    for body in [
+        r##"let r = &o.v; if r.len() > 1 { return Con(&r[0], None); } mk(x, None)"##,
+        r##"let s = o.r.as_deref().unwrap_or(x); mk(s, None)"##,
+        r##"let mut c = mk(x, None); for s in &o.v { c.0 = s; } c"##,
+        r##"let r = &o.v; mk(both(x, &r[0]), None)"##,
+        r##"let mut p = vec![x.as_str()]; for s in &o.v { p.push(s); } mk(p[0], None)"##,
+        r##"let mut p = vec![x.as_str()]; for s in &o.v { put(&mut p, s); } mk(p[0], None)"##,
+        r##"let s = match &o.r { Some(r) => r, None => x }; mk(s, None)"##,
+        r##"let r = &o.r; let g = || r.as_deref(); mk(g().unwrap_or(x), None)"##,
+        r##"let s = std::cell::Cell::new(x.as_str()); let r = &o.v; s.set(&r[0]); mk(s.get(), None)"##,
+        r##"let r = &o.r; mk(x, Some(stat(r).to_string()))"##,
+    ] {
+        assert!(outlives(check(&map(items, "O", body))), "{body}");
+    }
+    // (a borrow given to a trait's fn by its path, `ToTokens::to_tokens(&ident, &mut tokens)`, also of a reference)
+    let items = r##"struct Id(String); struct Ts(Vec<String>); struct Con<'a>(&'a str, Ts);
+trait Tk { fn tt(&self, s: &mut Ts); }
+impl Tk for Id { fn tt(&self, s: &mut Ts) { s.0.push(self.0.clone()) } }
+impl<'a, T: ?Sized + Tk> Tk for &'a T { fn tt(&self, s: &mut Ts) { (**self).tt(s) } }
+fn put<T: Tk>(t: &T, s: &mut Ts) { t.tt(s) }
+fn st<T: Tk + 'static>(t: T) -> usize { 1 }
+"##;
+    for owner in ["Id", "&'a Id"] {
+        assert_eq!(check(&map(items, owner, "let mut s = Ts(vec![]); Tk::tt(&o, &mut s); Con(x, s)")), None);
+        assert_eq!(check(&map(items, owner, "let mut s = Ts(vec![]); put(&o, &mut s); Con(x, s)")), None);
+    }
+    assert!(outlives(check(&map(items, "Id", "let r = &o; let n = st(r); let mut s = Ts(vec![]); s.0.push(n.to_string()); Con(x, s)"))));
+    // (an impl's fn of a trait whose result has no region of the call's, `Self::from_serde(&ctxt, serde)`: schemars)
+    let items = r##"struct Ct(std::cell::RefCell<Vec<String>>);
+struct Con<'a>(&'a str);
+trait From2: Sized { type S; fn fs(c: &Ct, s: Self::S) -> Self; fn tied<'x>(c: &'x Ct, s: Self::S) -> (&'x str, Self); }
+impl<'a> From2 for Con<'a> { type S = &'a str; fn fs(c: &Ct, s: &'a str) -> Self { Con(s) } fn tied<'x>(c: &'x Ct, s: &'a str) -> (&'x str, Self) { ("", Con(s)) } }
+"##;
+    let call = |ret: &str, call: &str| {
+        format!("{items}fn f<'a>(d: &'a str) -> Option<{ret}> {{ let c = Ct(Default::default()); Some(d).map(|s| {call}) }}\n{main}")
+    };
+    assert_eq!(check(&call("Con<'a>", "Con::fs(&c, s)")), None);
+    assert!(outlives(check(&call("(&'a str, Con<'a>)", "Con::tied(&c, s)"))));
+}
+
+#[test]
 fn review106_third_round() {
     // (each expected line and message is rustc 1.100's on the same source; None where rustc accepts it)
     let check = |edition: u16, src: &str| {

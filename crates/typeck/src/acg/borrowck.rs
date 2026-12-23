@@ -5978,7 +5978,22 @@ impl Cx<'_> {
         };
         let Some(id) = self.fn_item(callee) else { return false };
         let sig = &self.prog.sigs[id as usize];
-        if sig.has_self || sig.is_extern || sig.is_unsafe || sig.impl_trait.is_some() || sig.trait_of.is_some()
+        // (an impl's fn of a trait whose declaration gives the result no region, `fn from_ast(cx: &Ctxt, ast: Self::Ast)
+        // -> Self`: a call through the trait has that signature, which the impl's may only loosen)
+        use crate::program::PathTail;
+        let of_trait = |tr: &str| {
+            let tr = tr.split('<').next().unwrap_or(tr).trim_end();
+            let name = self.prog.names[id as usize].path_tail().map(|name| name.split('#').next().unwrap_or(name));
+            self.prog.traits.get(tr).into_iter().flatten().any(|&declared| {
+                let declared = (self.prog.names[declared as usize].path_tail(), &self.prog.sigs[declared as usize]);
+                // (a type parameter, `Self`; a declaration that names no lifetime has no `regions`)
+                declared.0 == name && (matches!(declared.1.ret, Ty::Param(_)) || declared.1.regions.as_deref().is_some_and(|regions| {
+                    regions.slots.len() == declared.1.params.len() + 1 && regions.slots.last().is_some_and(Vec::is_empty)
+                }))
+            })
+        };
+        if sig.has_self || sig.is_extern || sig.is_unsafe || !sig.impl_trait.as_deref().is_none_or(of_trait)
+            || sig.impl_trait.is_none() && sig.trait_of.is_some()
             || sig.is_generic() || self.prog.overloads.contains_key(self.prog.names[id as usize].as_str())
             || self.prog.item_of[id as usize].is_none_or(|i| i >= self.prog.prelude_from)
             || sig.ret_from >> 63 != 1 || self.bk_ret_from(id, arg)
@@ -6018,6 +6033,39 @@ impl Cx<'_> {
     /// The receiver's access loan cannot reach a result whose regions are static.
     pub(crate) fn bk_static_method_receiver(&self, call: &Expr) -> bool {
         self.bk_capture_direct_method(call).is_some_and(|id| self.static_result(&self.prog.sigs[id as usize]))
+    }
+
+    /// A call of a fn item, or of a method, whose signature asks no argument to be `'static`: a borrow given to it need
+    /// not outlive the call but for what its result holds
+    pub(crate) fn bk_takes_any_borrow(&self, call: &Expr) -> bool {
+        let id = match call {
+            // (a trait's own fn too, `ToTokens::to_tokens(&name, &mut tokens)`)
+            Expr::Call(callee, _) => {
+                let Expr::Path(None, path) = strip_paren(callee) else { return false };
+                if ident_of(path).is_some_and(|name| self.lookup(name).is_some()) {
+                    return false;
+                }
+                match self.fn_item(strip_paren(callee)).or_else(|| self.prog.fn_by_p(&crate::program::PPath::of(path), self.self_sid)) {
+                    Some(id) => id,
+                    None => return false,
+                }
+            }
+            Expr::MethodCall(receiver, name, ..) => match self.peek(receiver).map(|t| self.strip_refs(t)) {
+                Some(Ty::Struct(sid)) => match self.prog.self_method(sid, name) {
+                    Some(id) => id,
+                    None => return true,
+                },
+                _ => return true,
+            },
+            _ => return false,
+        };
+        let sig = &self.prog.sigs[id as usize];
+        !sig.generics.iter().any(|(_, bounds)| bounds.iter().any(|b| b.contains("'static") || crate::program::trait_short_name(b) == "Any"))
+            && sig.regions.as_deref().is_none_or(|regions| {
+                !regions.slots.iter().take(sig.params.len()).any(|codes| codes.contains(&crate::types::R_STATIC))
+                    && !regions.ty_outlives.iter().any(|x| x.1 == crate::types::R_STATIC)
+                    && !regions.outlives.iter().any(|x| x.1 == crate::types::R_STATIC)
+            })
     }
 
     fn bk_capture_direct_method(&self, call: &Expr) -> Option<u32> {

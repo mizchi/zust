@@ -1916,6 +1916,212 @@ pub fn capture_uses_only(c: &Expr, n: &str, fs: &[String], by_value: bool, short
     ok && seen
 }
 
+/// Whether every borrow of the capture n.fs that closure c's body makes ends in the body, also one that a `let`, an
+/// `if let`, a `match` or a `for` gives names (`if let Some(all) = &o.all { v = Some(all.clone()); }`): the borrow and
+/// those names go only to calls that cannot keep it, by the types. `free` tells that an expression's type holds no
+/// reference, with true not counting those it is itself behind (`&T`: nothing can be stored in the T); and `takes_any`
+/// that a call is one of a fn item or a method that asks for no `'static`. For a capture whose own type holds no
+/// reference, or is a shared reference to such a one: a copy of that goes anywhere
+pub fn borrows_end_in_body(c: &Expr, n: &str, fs: &[String], free: &dyn Fn(&Expr, bool) -> bool, takes_any: &dyn Fn(&Expr) -> bool) -> bool {
+    let Expr::Closure(_, ps, _, body, _) = c else { return false };
+    if ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name(body, n, 0) {
+        return false;
+    }
+    // (a callee resolved outside the closure must still name the same fn in it)
+    let takes_any = |call: &Expr| {
+        let shadowed = |name: &str| ps.iter().any(|(p, _)| pat_binds_name(p, name)) || binds_name_or_item(body, name, 0, true);
+        let named = |callee: &Expr| matches!(unparen(callee), Expr::Path(None, p) if p.global || p.segs.first().is_some_and(|seg| !shadowed(&seg.name)));
+        !matches!(call, Expr::Call(callee, _) if !named(callee)) && takes_any(call)
+    };
+    let mut ends = BorrowEnds { n, fs, free, takes_any: &takes_any, names: vec![] };
+    // (a name is one of the borrow's anywhere in the body, also where another binding has it: that only asks for more)
+    loop {
+        let before = ends.names.len();
+        let mut names = std::mem::take(&mut ends.names);
+        ends.collect(body, &mut names, 0);
+        names.sort_unstable();
+        names.dedup();
+        ends.names = names;
+        if ends.names.len() == before {
+            break;
+        }
+    }
+    ends.value(body, 0)
+}
+
+/// borrows_end_in_body: the capture, and the names bound to what is borrowed of it
+struct BorrowEnds<'a> {
+    n: &'a str,
+    fs: &'a [String],
+    free: &'a dyn Fn(&Expr, bool) -> bool,
+    takes_any: &'a dyn Fn(&Expr) -> bool,
+    names: Vec<String>,
+}
+
+impl BorrowEnds<'_> {
+    fn is_borrowed_name(&self, e: &Expr) -> bool {
+        self.names.iter().any(|name| is_name(e, name))
+    }
+
+    /// e is the capture, a borrowed name, or a part of one
+    fn place(&self, e: &Expr) -> bool {
+        is_path(e, self.n, self.fs) || self.is_borrowed_name(e) || match e {
+            Expr::Paren(x) | Expr::Field(x, _, _) | Expr::Index(x, _, _) => self.place(x),
+            Expr::Unary(op, x, _) if op == "*" => self.place(x),
+            _ => false,
+        }
+    }
+
+    /// e is a place, a reference to one, or what a chain of calls on one gives (`o.all.as_ref()`), which may borrow it
+    /// where its type can (not `o.names.len()`)
+    fn borrowed(&self, e: &Expr) -> bool {
+        match unparen(e) {
+            Expr::Ref(_, x) => self.place(x),
+            x @ Expr::MethodCall(receiver, ..) => self.borrowed(receiver) && !(self.free)(x, false),
+            x => self.place(x),
+        }
+    }
+
+    /// The names that the patterns of e's parts give to something borrowed
+    fn collect(&self, e: &Expr, names: &mut Vec<String>, d: u32) {
+        if d > 64 {
+            return;
+        }
+        let mut bind = |x: &Expr, pats: &mut dyn Iterator<Item = &Pat>| {
+            if self.borrowed(x) {
+                pats.for_each(|p| pat_idents(p, names));
+            }
+        };
+        match e {
+            Expr::Let(p, x) | Expr::For(_, p, x, _) => bind(x, &mut std::iter::once(&**p)),
+            Expr::Match(x, arms) => bind(x, &mut arms.iter().map(|arm| &arm.pat)),
+            _ => {}
+        }
+        if let Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) | Expr::If(_, b, _) | Expr::While(_, _, b) | Expr::For(_, _, _, b) = e {
+            self.collect_lets(b, &mut bind);
+        }
+        each_child(e, &mut |x| self.collect(x, names, d + 1));
+    }
+
+    fn collect_lets(&self, b: &Block, bind: &mut dyn FnMut(&Expr, &mut dyn Iterator<Item = &Pat>)) {
+        for s in &b.stmts {
+            if let Stmt::Let(p, _, init, els, ..) = s {
+                if let Some(x) = init {
+                    bind(x, &mut std::iter::once(p));
+                }
+                if let Some(b) = els {
+                    self.collect_lets(b, bind);
+                }
+            }
+        }
+    }
+
+    /// Whether e's value, which goes anywhere, holds none of the borrow, and its parts let none of it out
+    fn value(&self, e: &Expr, d: u32) -> bool {
+        if d > 64 {
+            return false;
+        }
+        match e {
+            Expr::Paren(x) => self.value(x, d + 1),
+            Expr::Ref(_, x) | Expr::RawRef(_, x) if self.place(x) => false,
+            // (a part read by value: a type with no reference in it has none in its parts)
+            x if self.place(x) => !self.is_borrowed_name(x) && self.indices(x, d + 1),
+            Expr::Field(..) if disjoint_field(e, self.n, self.fs) => true,
+            Expr::MethodCall(..) | Expr::Call(..) => self.call(e, false, d + 1),
+            Expr::Binary(op, l, r, _) => {
+                let borrows = self.borrowed(l) || self.borrowed(r);
+                (!borrows || matches!(op.as_str(), "==" | "!=" | "<" | ">" | "<=" | ">=") || (self.free)(e, false))
+                    && self.operand(l, d + 1) && self.operand(r, d + 1)
+            }
+            Expr::Unary(_, x, _) if self.borrowed(x) => (self.free)(e, false) && self.operand(x, d + 1),
+            Expr::Let(_, x) => self.operand(x, d + 1),
+            Expr::Match(x, arms) => {
+                self.operand(x, d + 1)
+                    && arms.iter().all(|arm| arm.guard.as_ref().is_none_or(|g| self.value(g, d + 1)) && self.value(&arm.body, d + 1))
+            }
+            Expr::For(_, _, x, b) => self.operand(x, d + 1) && self.block(b, d + 1),
+            Expr::While(_, c, b) => self.value(c, d + 1) && self.block(b, d + 1),
+            Expr::If(c, t, els) => {
+                self.value(c, d + 1) && self.block(t, d + 1) && els.as_ref().is_none_or(|x| self.value(x, d + 1))
+            }
+            Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => self.block(b, d + 1),
+            Expr::Macro(path, args, pos) => {
+                let named = |w: &str| w == self.n || self.names.iter().any(|name| name == w);
+                if !args.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(named) {
+                    return true;
+                }
+                // (a formatting macro takes its arguments by reference and keeps none)
+                format_string_at(path).is_some() && !path.segs.last().is_some_and(|s| s.name.starts_with("format_args"))
+                    && macro_args_in(args, pos.at).is_some_and(|es| {
+                        es.iter().all(|x| self.operand(format_named_arg(x).map_or(x, |(_, value)| value), d + 1))
+                    })
+            }
+            Expr::Closure(..) => {
+                let mut found = false;
+                for name in self.names.iter().map(String::as_str).chain([self.n]) {
+                    value_walk_any(e, name, &mut found, d + 1);
+                }
+                !found
+            }
+            x if is_name(x, self.n) => false,
+            _ => {
+                let mut ok = true;
+                each_child(e, &mut |x| ok = ok && self.value(x, d + 1));
+                ok
+            }
+        }
+    }
+
+    fn block(&self, b: &Block, d: u32) -> bool {
+        b.stmts.iter().all(|s| match s {
+            Stmt::Let(_, _, init, els, ..) => {
+                init.as_ref().is_none_or(|x| self.operand(x, d)) && els.as_ref().is_none_or(|b| self.block(b, d))
+            }
+            Stmt::Expr(x, _) => self.value(x, d),
+            Stmt::Item(_) => true,
+        })
+    }
+
+    /// The indices written in a place
+    fn indices(&self, e: &Expr, d: u32) -> bool {
+        match e {
+            Expr::Paren(x) | Expr::Field(x, _, _) | Expr::Unary(_, x, _) => self.indices(x, d),
+            Expr::Index(x, i, _) => self.indices(x, d) && self.value(i, d),
+            _ => true,
+        }
+    }
+
+    /// e where a borrow may go: a call's receiver or argument, or the value a pattern takes apart, whose names are
+    /// followed
+    fn operand(&self, e: &Expr, d: u32) -> bool {
+        match unparen(e) {
+            x if !self.borrowed(x) => self.value(x, d),
+            Expr::Ref(_, x) => self.indices(x, d),
+            x @ Expr::MethodCall(..) => self.call(x, true, d + 1),
+            x => self.indices(x, d),
+        }
+    }
+
+    /// A call: one given the borrow keeps it nowhere, as no other operand's type can hold it, nor its value's where
+    /// that is not an operand itself (`chained`)
+    fn call(&self, e: &Expr, chained: bool, d: u32) -> bool {
+        let (receiver, args) = match e {
+            Expr::Call(callee, args) => (None, (callee, args)),
+            Expr::MethodCall(receiver, _, _, args, _) => (Some(receiver), (receiver, args)),
+            _ => return false,
+        };
+        let (callee, args) = args;
+        let operands = || receiver.into_iter().map(|x| &**x).chain(args);
+        if d > 64 || !operands().all(|x| self.operand(x, d)) || receiver.is_none() && !self.value(callee, d) {
+            return false;
+        }
+        !operands().any(|x| self.borrowed(x))
+            || (self.takes_any)(e)
+                && (chained || (self.free)(e, false))
+                && operands().all(|x| self.borrowed(x) || (self.free)(x, true))
+    }
+}
+
 /// Whether a block in e has a `let` that binds by `ref` / `ref mut` whose value is n or a part of it
 fn let_ref_of(e: &Expr, n: &str, fs: &[String], d: u32) -> bool {
     if d > 64 {
