@@ -3019,6 +3019,7 @@ check-pass	cross-crate/cross-crate-static-reference-and-field-access.rs
 run-pass	cross-crate/cross-crate-trait-inheritance-on-default-method.rs
 run-pass	cross-crate/cross-crate-type-alias-with-nested-destructors.rs
 run-pass	cross-crate/cross-crate-unit-struct-reexport.rs
+run-pass	cross-crate/dyn-trait-lifetime-infer-metadata.rs
 run-pass	cross-crate/exporting-impl-from-root-causes-ice-2472.rs
 run-pass	cross-crate/extern-crate-and-impl-inside-method-body.rs
 run-pass	cross-crate/extern-generic-tuple-struct-construction.rs
@@ -5056,6 +5057,7 @@ run-pass	imports/enum-variant-import-path-15774.rs
 run-pass	imports/export-glob-imports-target.rs
 run-pass	imports/export-multi.rs
 run-pass	imports/extern-crate-alias-impl-method.rs
+run-pass	imports/extern-crate-indirect-fn-ptr.rs
 run-pass	imports/extern-crate-no-prefer-dynamic.rs
 compile-fail	imports/extern-crate-self/extern-crate-self-fail.rs
 run-pass	imports/extern-crate-self/extern-crate-self-macro-alias.rs
@@ -6962,6 +6964,7 @@ compile-fail	missing/missing-return.rs
 compile-fail	missing/undeclared-generic-parameter.rs
 check-pass	modules/circular-module-imports-32797.rs
 run-pass	modules/impl-cross-module.rs
+run-pass	modules/issue-13872.rs
 compile-fail	modules/issue-1920-2.rs
 check-pass	modules/issue-56411-aux.rs
 compile-fail	modules/missing_non_modrs_mod.rs
@@ -10600,6 +10603,7 @@ compile-fail	suggestions/while-let-typo.rs
 compile-fail	suggestions/wrap-dyn-in-suggestion-issue-120223.rs
 compile-fail	suggestions/wrap-function-local-constructors.rs
 run-pass	supertrait-shadowing/trivially-false-subtrait.rs
+run-pass	svh/svh-no-api-change-no-recompile.rs
 build-pass	symbol-names/issue-53912.rs
 run-pass	symbol-names/same-symbol-name-for-inner-statics-9188.rs
 run-pass	symbol-names/struct-constructor-mangling.rs
@@ -10908,6 +10912,7 @@ compile-fail	traits/impl-method-mismatch.rs
 run-pass	traits/impl-object-overlap-issue-23853.rs
 compile-fail	traits/impl-of-supertrait-has-wrong-lifetime-parameters.rs
 run-pass	traits/impl-trait-chain-14229.rs
+run-pass	traits/impl.rs
 check-pass	traits/impl_trait_as_trait_return_position.rs
 compile-fail	traits/incoherent-impl-ambiguity.rs
 compile-fail	traits/inductive-overflow/lifetime.rs

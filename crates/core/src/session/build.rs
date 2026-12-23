@@ -4043,6 +4043,34 @@ impl Session {
     }
 }
 
+impl Options {
+    /// In a command-line workspace earlier libraries are also available to
+    /// explicit Rust 2015 extern crate items, as with rustc's -L directory.
+    /// Cargo's resolved CrateSpec graph does not use this lookup.
+    pub fn read_workspace(&self, path: &std::path::Path) -> R<Vec<CrateSpec>> {
+        let mut crates = read_workspace(path)?;
+        let mut available = std::collections::HashSet::new();
+        for c in &mut crates {
+            if c.edition.unwrap_or(self.edition) == 2015 && !available.is_empty()
+                && let Ok(src) = std::fs::read_to_string(&c.root)
+                && src.contains("extern")
+            {
+                let mut items = vec![];
+                crate::cfg::strip_noting(&src, &workspace_cfg(self, c), &mut None, &mut items);
+                for (_, name) in crate::srcmap::crate_aliases(&src, &items) {
+                    if available.contains(&name) && !c.deps.contains(&name) && !c.aliases.iter().any(|(a, _)| a == &name) {
+                        c.deps.push(name);
+                    }
+                }
+            }
+            if c.lib {
+                available.insert(c.name.clone());
+            }
+        }
+        Ok(crates)
+    }
+}
+
 fn workspace_cfg(opts: &Options, c: &CrateSpec) -> crate::cfg::CfgSet {
     crate::cfg::CfgSet {
         edition: c.edition.unwrap_or(opts.edition),

@@ -3915,3 +3915,40 @@ fn main() {
     assert_eq!(actual, expected);
     assert_eq!(actual, "11\n");
 }
+
+#[test]
+fn explicit_2015_extern_uses_prior_workspace_library() {
+    use zustc::session::{Options, Session};
+    let dir = std::env::temp_dir().join(format!("zustc_2015_lookup_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("workspace.txt");
+    std::fs::write(&ws, "lib unused unused.rs edition=2015\nlib source source.rs edition=2015\nlib middle middle.rs edition=2015\nbin app app.rs middle edition=2015\n").unwrap();
+    std::fs::write(dir.join("unused.rs"), "pub fn unused() {}").unwrap();
+    std::fs::write(dir.join("source.rs"), r#"
+        pub trait Read<'a, T> { fn read(&'a self) -> T; }
+        pub fn read<'a, T>(v: &'a dyn Read<'a, T>) -> T { v.read() }
+        pub trait Label<'a>: 'a {}
+        impl<'a> dyn Label<'a> { pub fn label(&self) -> usize { 9 } }
+    "#).unwrap();
+    std::fs::write(dir.join("middle.rs"), r#"
+        extern crate source as api;
+        #[cfg(any())] extern crate unused;
+        struct Value;
+        impl<'a> api::Read<'a, usize> for Value { fn read(&self) -> usize { 7 } }
+        impl<'a> api::Label<'a> for Value {}
+        pub fn check() {
+            assert_eq!(api::read(&Value), 7);
+            let v: &dyn api::Label = &Value;
+            assert_eq!(v.label(), 9);
+        }
+    "#).unwrap();
+    std::fs::write(dir.join("app.rs"), "extern crate middle; fn main() { middle::check(); }").unwrap();
+    let opts = Options { no_cache: true, ..Options::default() };
+    let crates = opts.read_workspace(&ws).unwrap();
+    assert_eq!(crates[2].deps, ["source"]);
+    assert_eq!(crates[3].deps, ["middle"]);
+    let target = dir.join("target");
+    Session::new(opts).build_workspace(&crates, &target).unwrap();
+    assert!(Command::new(target.join("app")).status().unwrap().success());
+    std::fs::remove_dir_all(dir).unwrap();
+}

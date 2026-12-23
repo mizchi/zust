@@ -9135,8 +9135,14 @@ pub fn dyn_type_arguments(text: &str) -> Option<(&str, Vec<&str>)> {
 /// callee parameter. Repeated uses must refer to the same input value.
 fn elided_call_lifetime(cx: &Cx<'_>, sig: &crate::program::FnSig, r: &crate::types::RSigSyn, code: u8, position: usize, args: &[&Expr], slot: usize, skip: usize) -> bool {
     if r.ty_outlives.iter().any(|(_, b)| *b == code) || r.derived.iter().any(|(_, a, b)| *a == code || *b == code)
-        || r.derived_ty.iter().any(|(_, _, b)| *b == code) || r.self_slots.contains(&code) { return false; }
+        || r.derived_ty.iter().any(|(_, _, b)| *b == code) { return false; }
     let bounded = r.outlives.iter().any(|&(a, b)| a == code || b == code);
+    if r.self_slots.contains(&code) {
+        // An inherent impl on dyn Trait<'a> can instantiate 'a from the
+        // receiver alone if it has no other input, output or bound to satisfy.
+        return slot == 0 && skip == 1 && sig.has_self && matches!(sig.self_ty, Some(Ty::Dyn(_)))
+            && !bounded && !r.slots.iter().skip(1).any(|slots| slots.contains(&code));
+    }
     if bounded && !cx.rg_on() { return false; }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FixedSlot {

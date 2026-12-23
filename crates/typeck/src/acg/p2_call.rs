@@ -14673,6 +14673,19 @@ impl Cx<'_> {
         self.seg_self = None;
         self.seg_targs = None;
         let mut sol = initial_types.clone();
+        // A unique object coercion fixes trait arguments before an expected
+        // result (including the default type of a numeric literal) fills them.
+        if sol.iter().any(Option::is_none) {
+            for (&pt, arg) in sig0.params[skip..].iter().zip(args) {
+                if let Ty::Ref(_, Ty::Dyn(obj)) | Ty::Box(Ty::Dyn(obj)) = pt
+                    && self.prog.has_param(pt) && obj.contains('<')
+                    && let Some(Ty::Ref(_, actual) | Ty::Box(actual)) = self.peek(arg)
+                    && !matches!(actual, Ty::Dyn(_))
+                {
+                    self.prog.dyn_coerced_args(obj, *actual, &mut sol);
+                }
+            }
+        }
         let box_pin = self.prog.names[id as usize] == "__exr_box_pin";
         // A pinned slice provides the literal's element type. Box::pin
         // still needs the sized array before its result can be unsized.
