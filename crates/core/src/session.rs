@@ -174,9 +174,10 @@ pub struct Analysis {
     /// Each fn's references to fns: the groups of the names it refers to (Program::ref_groups), sorted
     pub refs: Vec<Vec<u32>>,
     /// Each group's part of a cache key (Session::group_key), once per analysis: of the keys that keep every fn and of
-    /// those that leave out the fns before the prelude's (the program's own), by group (0: not yet), and of a closed
-    /// crate's (by group and universe)
-    pub group_keys: Mutex<(Vec<[Key; 2]>, FxMap<(u32, u64), Key>)>,
+    /// those that leave out the fns before the prelude's (the program's own). A hit for a common group
+    /// does not take the lock used by closed crates and checks with different inline locations.
+    group_keys: std::sync::OnceLock<Vec<[std::sync::OnceLock<Option<Key>>; 2]>>,
+    scoped_group_keys: Mutex<FxMap<(u32, u64), Key>>,
     /// 関数ごとの、名前で現れる struct と const / static (キャッシュのキー用)
     pub srefs: Vec<Vec<u32>>,
     pub crefs: Vec<Vec<u32>>,
@@ -6694,7 +6695,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         #[cfg(feature = "build")]
         if !self.opts.opt && !self.checking && self.opts.module_writer.is_none() && self.ctx.lib.is_none()
@@ -23312,32 +23313,27 @@ impl Session {
     /// made once per analysis and `kind` (which fns `each` keeps: 0 for a key that keeps every fn, 1 for one that leaves
     /// out the fns before the prelude's (the program's own), a universe's hash with the top bit for a closed crate's)
     fn group_key(&self, a: &Analysis, g: u32, kind: u64, each: &dyn Fn(u32, &mut KeyHasher) -> bool) -> Option<Key> {
-        // (0: not made yet; a made key is never 0, see below)
-        let got = {
-            let ks = a.group_keys.lock().unwrap();
-            if kind < 2 { ks.0.get(g as usize).map_or(0, |k| k[kind as usize]) } else { ks.1.get(&(g, kind)).copied().unwrap_or(0) }
-        };
-        if got != 0 {
-            return (got != 1).then_some(got);
-        }
-        // (made outside the lock: each takes the sig keys' own)
-        let mut h = KeyHasher::new();
-        let mut any = false;
-        for &r in &a.prog.ref_groups[g as usize] {
-            any |= each(r, &mut h);
-        }
-        // (kept as 1 when nothing was added, and as a key that is neither 0 nor 1 otherwise)
-        let k = if any { h.finish().max(2) } else { 1 };
-        let mut ks = a.group_keys.lock().unwrap();
-        if kind < 2 {
-            if ks.0.is_empty() {
-                ks.0.resize(a.prog.ref_groups.len(), [0; 2]);
+        let make = || {
+            let mut h = KeyHasher::new();
+            let mut any = false;
+            for &r in &a.prog.ref_groups[g as usize] {
+                any |= each(r, &mut h);
             }
-            ks.0[g as usize][kind as usize] = k;
-        } else {
-            ks.1.insert((g, kind), k);
+            any.then(|| h.finish().max(2))
+        };
+        if kind < 2 {
+            let keys = a.group_keys.get_or_init(|| {
+                (0..a.prog.ref_groups.len()).map(|_| Default::default()).collect()
+            });
+            return *keys[g as usize][kind as usize].get_or_init(make);
         }
-        any.then_some(k)
+        if let Some(&k) = a.scoped_group_keys.lock().unwrap().get(&(g, kind)) {
+            return (k != 1).then_some(k);
+        }
+        // Compute outside the lock. A group with no visible function is stored as 1.
+        let result = make();
+        a.scoped_group_keys.lock().unwrap().insert((g, kind), result.unwrap_or(1));
+        result
     }
 
     /// Share the prefix for instances of the same body with the same
