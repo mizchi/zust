@@ -258,6 +258,12 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
     let mut type_param: crate::fxhash::FxMap<String, bool> = Default::default();
     let mut k = 1;
     while k < toks.len() {
+        // Skip item headers before testing their punctuation and path context.
+        // Only a name or a qualified path can start a constructor value.
+        if skip[k] || (toks[k].0 != 0 && !is_sym(k, b'<')) {
+            k += 1;
+            continue;
+        }
         // Before: `(` / `,` / `=` (not `==` etc.)
         let p = k - 1;
         // (none of the symbols the forms below follow, `(` `,` `=` `:` `>`: nothing to look at, the common case)
@@ -275,7 +281,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         }
         // A qualified slice or str method used as a value needs its receiver
         // type even in a binding without an expected fn type.
-        if is_sym(k, b'<') && !skip[k] && matches!(s[toks[p].1], b'(' | b',' | b'=')
+        if is_sym(k, b'<') && matches!(s[toks[p].1], b'(' | b',' | b'=')
             && k + 5 < toks.len() && (is_sym(k + 1, b'[') || tok(k + 1) == b"str")
         {
             let mut end = k + 2;
@@ -300,7 +306,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 continue;
             }
         }
-        if toks[k].0 != 0 || skip[k] {
+        if toks[k].0 != 0 {
             k += 1;
             continue;
         }
