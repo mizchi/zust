@@ -243,7 +243,7 @@ impl Offer<'_> {
     /// The functions `keep` takes: those of the file, or (`within`: `Point$`) of the type's `impl`s
     fn functions(&mut self, within: &str, keep: impl Fn(&str, &Checker) -> bool) {
         let i = &self.ck.info;
-        let mut ns: Vec<String> = i.fns.keys().chain(i.externs.keys()).chain(i.wasm.keys()).filter(|n| n.strip_prefix(within).is_some_and(|n| !n.contains('$')) && keep(n, &self.ck)).cloned().collect();
+        let mut ns: Vec<String> = i.fns.keys().chain(i.externs.keys()).chain(i.wasm.keys()).chain(i.native.keys()).filter(|n| n.strip_prefix(within).is_some_and(|n| !n.contains('$')) && keep(n, &self.ck)).cloned().collect();
         ns.sort();
         for n in ns {
             self.declared(&n[within.len()..], Kind::Function, (false, &n, ""), String::new, 1);
@@ -291,8 +291,12 @@ fn split_doc(text: &str) -> (String, String) {
 /// without an error
 fn importable(names: &[(String, Pos)], from: &str, values: bool, path: &Path, base: &Path, sources: &Sources) -> Vec<Completion> {
     let file = base.join(from);
-    let zsc = from.ends_with(".zsc");
-    let mut all = if zsc { symbols::declared_in(&file, sources) } else { crate::tsimport::declared(&file, sources) };
+    let std = crate::stdlib::is_std(from);
+    let zsc = std || from.ends_with(".zsc");
+    let mut all: Vec<String> = if std {
+        let items = crate::stdlib::items(from).unwrap_or_default();
+        items.into_iter().filter_map(|it| if let Item::NativeFn { name, .. } = it { Some(name) } else { None }).collect()
+    } else if zsc { symbols::declared_in(&file, sources) } else { crate::tsimport::declared(&file, sources) };
     all.retain(|n| !names.iter().any(|x| x.0 == *n));
     all.sort();
     all.dedup();
@@ -307,12 +311,12 @@ fn importable(names: &[(String, Pos)], from: &str, values: bool, path: &Path, ba
     }
     let mut out = vec![];
     for (k, n) in all.iter().enumerate() {
-        let item = got.items.iter().find(|it| matches!(it, Item::Record { name, .. } | Item::Enum { name, .. } | Item::ExternType { name, .. } | Item::Extern { name, .. } if name == n));
+        let item = got.items.iter().find(|it| matches!(it, Item::Record { name, .. } | Item::Enum { name, .. } | Item::ExternType { name, .. } | Item::Extern { name, .. } | Item::NativeFn { name, .. } if name == n));
         let Some(item) = item.filter(|_| !bad.contains(&(k as u32 + 2))) else { continue };
         let kind = match item {
             Item::Record { .. } => Kind::Record,
             Item::Enum { .. } => Kind::Enum,
-            Item::Extern { .. } => Kind::Function,
+            Item::Extern { .. } | Item::NativeFn { .. } => Kind::Function,
             _ => Kind::Type,
         };
         let detail = match item {
@@ -429,6 +433,10 @@ fn Card(p: Props) -> Jsx { <p>{p.title}</p> }
         let got = show("import { area } from \"./lib.zsc\";\nfn f(d: i32) -> f64 { ar\n                        ^\n");
         assert!(got.contains(&"area|export fn area(d: D) -> f64|// The area".to_string()), "{got:?}");
         assert_eq!(show("import { D } from \"./lib.zsc\";\nfn f(d: D) -> f64 { d.\n                      ^\n"), ["k|k: f64|"]);
+        assert_eq!(show("import { now_ms, s } from \"std:time\";\n                  ^\n"), ["clock_ms|native fn clock_ms() -> i64|", "sleep_ms|native fn sleep_ms(ms: i64)|"]);
+        assert_eq!(show("import {  } from \"std:none\";\n         ^\n"), [""; 0]);
+        let got = show("import { now_ms } from \"std:time\";\n@native fn f() -> i64 { no\n                          ^\n");
+        assert!(got.contains(&"now_ms|export native fn now_ms() -> i64|// The time since 1970".to_string()), "{got:?}");
         let m = at_mark("fn f(xs: Array<i32>) -> i32 { xs.\n                                 ^\n", &s);
         assert_eq!(m.iter().find(|c| c.label == "map").unwrap().detail, "fn map(fn(i32) -> _) -> Array<_>");
     }

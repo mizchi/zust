@@ -742,7 +742,34 @@ zsc words.zsc --target native -o words
 - 配列の要素は、数値、`bool`、`String`、それらの配列。std の `Option` / `Result` は、呼び出し側で zustscript の `Option` / `Result` になり、`?` や `match` で使える
 - `--target native` は、`--entry` の関数(省くと `main`)を実行ファイルにする。`-O` で zustc の最適化を使う。途中の Rust は `<出力名>.native.rs` に残る
 - 入口の関数は引数を取らない。戻り値は `()`、`i32`(終了コード)、`Result<(), String>`(`Err` は標準エラーに表示し、終了コードは 1)
-- 残り: `native fn` の本体の誤りを `.zsc` の位置で示すこと(今は `.native.rs` の位置で出る。エディタと `--entry` のない JS のビルドでは検査しない)、レコードや関数を `native fn` に渡すこと、よく使う OS の機能の標準モジュール、x86-64 Linux 以外への出力
+- 残り: `native fn` の本体の誤りを `.zsc` の位置で示すこと(今は `.native.rs` の位置で出る。エディタと `--entry` のない JS のビルドでは検査しない)、レコードや関数を `native fn` に渡すこと、小数を文字列にすること、x86-64 Linux 以外への出力
+
+### 標準モジュールで OS の機能を使う
+
+```zsc
+import { args, print } from "std:env";
+import { read_text } from "std:fs";
+
+@native export fn main() -> Result<(), String> {
+  for p in args() { print(read_text(p)?); }
+  Ok(())
+}
+```
+
+よく使う機能は、`native fn` を書かなくても `"std:.."` から `import` できる。zsc に内蔵されていて、`import` した関数の Rust だけが出力に入る。
+
+| モジュール | 関数 |
+|---|---|
+| `std:env` | `args()`、`env_var(name)`、`current_dir()`、`print(line)`、`print_text(text)`(改行なし)、`print_error(line)`、`read_line()`(終わりは `None`)、`read_input()`(標準入力の残り全部)、`exit(code)` |
+| `std:fs` | `read_text(path)`、`write_text(path, text)`、`append_text(path, text)`、`list_dir(path)`(名前順)、`create_dir(path)`(途中のディレクトリも作る)、`remove_file(path)`、`remove_dir(path)`(空のもの)、`remove_dir_all(path)`(中身ごと)、`copy_file(from, to)`、`rename(from, to)`、`exists(path)`、`is_file(path)`、`is_dir(path)`、`file_size(path)`、`modified_ms(path)` |
+| `std:process` | `run(program, args)`(標準出力を返す。終了コードが 0 でなければ `Err`)、`run_code(program, args)`(入出力を引き継ぎ、終了コードを返す) |
+| `std:time` | `now_ms()`、`clock_ms()`(経過時間を測る時計)、`sleep_ms(ms)` |
+
+- 失敗しうる関数は `Result<T, String>` を返す。文面は `パス: 理由` の形
+- 大きさと時刻(ミリ秒)は `i64`
+- `run` はシェルを通さない。引数は分割も展開もされずに渡る
+- ネイティブ専用で、JS や Wasm になる関数から呼ぶとエラーになる
+- 残り: Node で動く JS からの利用、バイト列の読み書き、関数の別名(`as`)
 
 ### `@wasm fn` で Rust 経由の Wasm 実行を指定する
 

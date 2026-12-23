@@ -1028,6 +1028,7 @@ impl Parser {
                 self.expect(">")?;
                 t
             }
+            "i64" => NTy::Scalar(WTy::I64),
             _ => match scalar_wty(&n) {
                 Some(w) => NTy::Scalar(w),
                 None => return Err((pos, format!("`{n}` in a `native fn`'s signature: zustscript has i32 u32 i64 f32 f64 bool (), String (`&str`), arrays (`&[T]`, `Vec<T>`), and Option / Result as results (convert in the body)"))),

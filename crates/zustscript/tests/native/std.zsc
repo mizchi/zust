@@ -1,0 +1,63 @@
+// Every function of the standard modules (tests/examples.rs runs it in an empty directory)
+import { args, current_dir, env_var, exit, print, print_error, print_text, read_input, read_line } from "std:env";
+import { append_text, copy_file, create_dir, exists, file_size, is_dir, is_file, list_dir, modified_ms, read_text, remove_dir, remove_dir_all, remove_file, rename, write_text } from "std:fs";
+import { run, run_code } from "std:process";
+import { clock_ms, now_ms, sleep_ms } from "std:time";
+
+fn shown(r: Result<String, String>) -> String {
+  match r { Ok(v) => `ok ${v}`, Err(e) => `error ${e}` }
+}
+
+@native fn files() -> Result<(), String> {
+  create_dir("d/sub/deep")?;
+  create_dir("d/sub/deep")?;
+  write_text("d/a.txt", "old text")?;
+  write_text("d/a.txt", "é\n")?;
+  append_text("d/a.txt", "two\n")?;
+  append_text("d/new.txt", "made")?;
+  print(read_text("d/a.txt")?);
+  print(`${file_size("d/a.txt")?} ${exists("d/a.txt")} ${is_file("d/a.txt")} ${is_dir("d/a.txt")} ${is_dir("d")} ${exists("d/none")}`);
+  let age = now_ms() - modified_ms("d/a.txt")?;
+  print(`written just now: ${age > -5000 && age < 60000}`);
+  copy_file("d/a.txt", "d/b.txt")?;
+  rename("d/b.txt", "d/c.txt")?;
+  print((list_dir("d")?).join(" "));
+  remove_file("d/c.txt")?;
+  remove_dir("d/sub/deep")?;
+  print((list_dir("d/sub")?).len().to_string());
+  // (each error names its path)
+  print(shown(read_text("d/none")));
+  print(match remove_dir("d") { Ok(_) => "removed", Err(e) => if e.starts_with("d: ") { "not empty" } else { e } });
+  print(match copy_file("d/none", "d/x") { Ok(_) => "copied", Err(e) => e });
+  remove_dir_all("d")?;
+  print(exists("d").to_string());
+  Ok(())
+}
+
+@native export fn main() -> Result<(), String> {
+  print(args().join("|"));
+  print(`${env_var("ZSC_STD_TEST").unwrap_or("unset")} ${env_var("ZSC_STD_NONE").is_none()} ${(current_dir()?).len() > 0}`);
+  files()?;
+  print_text("no ");
+  print_text("end\n");
+  let mut n = 0;
+  loop {
+    let line = match read_line()? { Some(l) => l, None => break };
+    n += 1;
+    print(`${n}: [${line}]`);
+    if line == "--" { break; }
+  }
+  print(`rest [${read_input()?}] ${(read_line()?).is_none()}`);
+  print(shown(run("sh", ["-c", "echo \"$1\"; echo quiet >&2", "sh", "a  b; $HOME"])));
+  print(shown(run("sh", ["-c", "echo why >&2; exit 3"])));
+  print(shown(run("no-such-program", [])));
+  print((run_code("sh", ["-c", "echo through; exit 4"])?).to_string());
+  let t = clock_ms();
+  sleep_ms(20);
+  sleep_ms(-1);
+  let dt = clock_ms() - t;
+  print(`slept ${dt >= 19 && dt < 5000}`);
+  print_error("to stderr");
+  exit(7);
+  Ok(())
+}
