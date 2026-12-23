@@ -27129,6 +27129,7 @@ fn early_scalar_mismatch(src: &str, items: &[SrcItem], sums: &[Summary], ext: &[
             for st in &block.stmts {
                 if let Stmt::Let(_, Some(P::Ref(_, _, t)), Some(init), ..) = st
                     && matches!(t.as_ref(), P::Path(None, p) if matches!(p.segs.as_slice(), [t] if t.name == "bool"))
+                    && matches!(acg::strip_paren(init), Expr::Block(..))
                     && let Expr::Ref(_, x) = acg::borrowck::value_tail(init)
                     && let Expr::Lit(lit, pos) = acg::strip_paren(x)
                     && lit.as_bytes().first().is_some_and(u8::is_ascii_digit)

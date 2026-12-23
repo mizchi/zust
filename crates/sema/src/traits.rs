@@ -894,6 +894,7 @@ struct FutureLayoutSearch {
     fuel: Cell<u32>,
     outputs: RefCell<FxMap<Ty, Ty>>,
     auto_fuel: Cell<u32>,
+    auto_cycles: Cell<u32>,
     auto_proofs: RefCell<FxSet<(Ty, bool)>>,
 }
 
@@ -1367,6 +1368,7 @@ impl TraitDb {
             fuel: Cell::new(FUTURE_LAYOUT_FUEL),
             outputs: RefCell::new(FxMap::default()),
             auto_fuel: Cell::new(FUTURE_LAYOUT_AUTO_FUEL),
+            auto_cycles: Cell::new(0),
             auto_proofs: RefCell::new(FxSet::default()),
         });
         let search = Search { region_free: true, future_layout: layout.as_ref(), ..Search::default() };
@@ -5637,21 +5639,31 @@ impl Cx<'_> {
     fn auto_goal(&self, t: Ty, tr: &str, predicates: &[(Ty, Vec<String>)]) -> Ans {
         let mut stack = vec![];
         let sync = tr == "Sync";
-        let answer = self.auto_rec(t, sync, predicates, &mut stack, 0);
-        // A complete proof closes any coinductive cycles it uses. An individual
-        // field checked under that proof's active assumptions cannot be cached.
-        if answer == Ans::Yes && predicates.is_empty() && let Some(layout) = self.search.future_layout {
+        self.auto_rec(t, sync, predicates, &mut stack, 0)
+    }
+
+    fn auto_rec(&self, t: Ty, sync: bool, predicates: &[(Ty, Vec<String>)], stack: &mut Vec<(Ty, bool)>, depth: u32) -> Ans {
+        let Some(layout) = self.search.future_layout.filter(|_| predicates.is_empty()) else {
+            return self.auto_step(t, sync, predicates, stack, depth);
+        };
+        if layout.auto_proofs.borrow().contains(&(t, sync)) {
+            return Ans::Yes;
+        }
+        // Repeated fields of a future can otherwise exhaust the search
+        // budget exponentially. Cache only closed proofs. The root closes
+        // its cycles, but a field using an active assumption may depend on
+        // another field of the enclosing type that later fails.
+        let before = layout.auto_cycles.get();
+        let answer = self.auto_step(t, sync, predicates, stack, depth);
+        if answer == Ans::Yes && (depth == 0 || layout.auto_cycles.get() == before) {
             layout.auto_proofs.borrow_mut().insert((t, sync));
         }
         answer
     }
 
-    fn auto_rec(&self, t: Ty, sync: bool, predicates: &[(Ty, Vec<String>)], stack: &mut Vec<(Ty, bool)>, depth: u32) -> Ans {
+    fn auto_step(&self, t: Ty, sync: bool, predicates: &[(Ty, Vec<String>)], stack: &mut Vec<(Ty, bool)>, depth: u32) -> Ans {
         let tr = if sync { "Sync" } else { "Send" };
         let layout = self.search.future_layout.filter(|_| predicates.is_empty());
-        if let Some(layout) = layout && layout.auto_proofs.borrow().contains(&(t, sync)) {
-            return Ans::Yes;
-        }
         if depth > AUTO_TRAIT_DEPTH {
             let Some(layout) = layout.filter(|layout| depth <= FUTURE_LAYOUT_AUTO_DEPTH && layout.auto_fuel.get() > 0) else {
                 return Ans::Overflow;
@@ -5704,6 +5716,9 @@ impl Cx<'_> {
                 }
                 // (a type that comes back round: the set being built assumes it)
                 if stack.contains(&(t, sync)) {
+                    if let Some(layout) = layout {
+                        layout.auto_cycles.set(layout.auto_cycles.get() + 1);
+                    }
                     return Ans::Yes;
                 }
                 let b = self.p.base_of(sid);
@@ -5725,8 +5740,18 @@ impl Cx<'_> {
                                 Some(a) if matches!(bound.as_str(), "Send" | "Sync") =>
                                     self.auto_rec(a, bound == "Sync", predicates, stack, depth + 1),
                                 Some(a) if predicates.iter().any(|(ty, bs)| *ty == a && bs.contains(bound)) => Ans::Yes,
-                                Some(a) if ground(self.p, a, 0) && self.db.user.contains(bound)
-                                    && !self.db.clauses.contains_key(bound) => Ans::No,
+                                // A concrete impl with no obligations is a proof even
+                                // when the bound is not itself an auto trait. Avoid
+                                // starting an independent, unbounded solver here.
+                                Some(a) if ground(self.p, a, 0) && self.db.user.contains(bound) => {
+                                    match self.db.clauses.get(bound) {
+                                        None => Ans::No,
+                                        Some(cs) if cs.iter().any(|c| c.exact && c.n == 0
+                                            && c.self_ty == Some(a) && c.body.is_empty()
+                                            && c.args.as_ref().is_some_and(Vec::is_empty)) => Ans::Yes,
+                                        _ => Ans::Overflow,
+                                    }
+                                }
                                 _ => Ans::Overflow,
                             };
                             applies = applies.and(proof);
@@ -6413,6 +6438,18 @@ mod tests {
         assert_eq!(p.tdb.holds(&p, array, "Output<Value = bool>"), Ans::No);
         assert!(p.tdb.select(&p, array, "Reject", None).is_none());
         assert!(p.tdb.select(&p, array, "Output", None).is_some());
+    }
+
+    #[test]
+    fn explicit_auto_impl_needs_its_parameter_bounds() {
+        use super::TySyn;
+        let p = program("trait Allowed {} struct A; struct B; impl Allowed for A {}
+            trait Missing {} struct Table<T>(T); unsafe impl<T: Allowed + Send> Send for Table<T> {}
+            struct Blocked<T>(T); unsafe impl<T: Missing> Sync for Blocked<T> {}");
+        let wrap = |name: &str, arg: &str| p.resolve_g(&TySyn::App(name.into(), vec![TySyn::Named(arg.into())]), &[]).unwrap();
+        assert_eq!(p.tdb.holds_auto_with(&p, wrap("Table", "A"), "Send", &[]), Ans::Yes);
+        assert_ne!(p.tdb.holds_auto_with(&p, wrap("Table", "B"), "Send", &[]), Ans::Yes);
+        assert_eq!(p.tdb.holds_auto_with(&p, wrap("Blocked", "A"), "Sync", &[]), Ans::No);
     }
 
     #[test]
