@@ -1017,7 +1017,15 @@ impl Cx<'_> {
             if matches!(&**q, crate::parse::Ty::Infer) && path.segs.len() == 1 {
                 exp
             } else {
-                self.parse_ty(q).ok()
+                // A borrowed array is constructed before it unsizes.
+                // Carry the expected element through that coercion,
+                // keeping the length written on the qualified path.
+                match (self.parse_ty(q).ok(), exp) {
+                    (Some(Ty::Array(item, n)), Some(Ty::Slice(want) | Ty::Array(want, _)))
+                        if has_hole(self.prog, *item) && !has_hole(self.prog, *want)
+                            && self.prog.fits_holes(*item, *want, 0) => Some(Ty::Array(want, n)),
+                    (given, _) => given,
+                }
             }
         } else if let Some((pattern, arity)) = self.prog.inferred_alias_self(path, &self.env, self.edition()) {
             exp.filter(|&ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty)

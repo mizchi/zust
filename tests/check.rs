@@ -16612,3 +16612,19 @@ fn deref_target_traits_require_ordinary_method_lookup() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn lifetime_dependent_self_predicates_and_private_uninhabited_fields() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let stream = "trait Source{type Err;} trait Read:Source {fn read(&self)->Result<(),Self::Err>;} impl<'a> Read for &'a str where Self:Source {fn read(&self)->Result<(),Self::Err>{Ok(())}} fn main(){}";
+    let hidden = "enum Empty{}\nmod m {\npub struct Secret(super::Empty);\n}\nfn f(x:m::Secret){match x{}}\nfn main(){}";
+    let pin = "use std::pin::Pin; enum Void {} fn f(x:Pin<Void>){match x{}} fn main(){}";
+    for src in [stream.to_owned(), hidden.replace("Secret(super", "Secret(pub super"), pin.replace("match x{}", "match x{_=>()}")] {
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+    for (src, code) in [(stream.replace("where Self:Source", ""), "cannot find associated type"), (hidden.to_owned(),"E0004"), (pin.to_owned(),"E0004")] {
+        let ds = check(&src);
+        assert!(ds.iter().any(|d| d.msg.contains(code)), "{src}: {ds:?}");
+    }
+}

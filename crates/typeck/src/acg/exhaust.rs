@@ -238,6 +238,20 @@ impl Cx<'_> {
         t
     }
 
+    // An inaccessible field cannot prove a constructor empty from
+    // outside its module. Preserve its position for struct patterns,
+    // but give it a single opaque inhabited value. The prelude lives
+    // outside the source scope table, including Pin's private pointer.
+    fn visible_field_type(&self, sid: u32, field: &str, ty: Ty) -> Ty {
+        if field == "pointer" && self.std_struct_name(sid) == "Pin"
+            || self.prog.inaccessible_field(sid, field, None).is_some()
+        {
+            Ty::Unit
+        } else {
+            ty
+        }
+    }
+
     /// The constructors of t: (name, field types) each, or None when it has no finite set
     fn ctors(&self, t: Ty) -> Option<Vec<(String, Vec<Ty>)>> {
         match Self::strip_ref(t) {
@@ -263,7 +277,7 @@ impl Cx<'_> {
                     None
                 } else {
                     let name = if self.prog.is_tuple(sid) { String::new() } else { self.prog.structs[self.prog.base_of(sid) as usize].name.clone() };
-                    Some(vec![(name, sd.fields.iter().map(|f| f.1).collect())])
+                    Some(vec![(name, sd.fields.iter().map(|f| self.visible_field_type(sid, &f.0, f.1)).collect())])
                 }
             }
             _ => None,
@@ -286,7 +300,7 @@ impl Cx<'_> {
                     self.foreign_non_exhaustive(sid).contains(&None)
                         || sd.variants.iter().any(|v| v.fields.iter().all(|f| self.inhabited(f.1, depth + 1)))
                 } else {
-                    sd.fields.iter().all(|f| self.inhabited(f.1, depth + 1))
+                    sd.fields.iter().all(|f| self.inhabited(self.visible_field_type(sid, &f.0, f.1), depth + 1))
                 }
             }
             // (a reference to an empty type is still a value for the check, as in rustc's patterns)

@@ -6436,7 +6436,24 @@ impl Program {
                                     continue;
                                 }
                                 let projected = if args.is_empty() {
-                                    TySyn::Assoc(Box::new(st.clone()), format!("{}{owner}:{name}", crate::ast_types::TRAIT_ASSOC))
+                                    let key = format!("{}{owner}:{name}", crate::ast_types::TRAIT_ASSOC);
+                                    // A where-clause on Self is an assumption inside
+                                    // this body. A reference with only a lifetime
+                                    // parameter looks concrete after erasure. Keep
+                                    // its projection symbolic if it cannot normalize.
+                                    if let TySyn::Ref(_, _) = st
+                                        && let Ok(base) = p.resolve_g(st, &gnames)
+                                        && !p.has_param(base)
+                                        && p.assoc_of_qualified(base, name, Some(owner), true).is_none()
+                                    {
+                                        let this = p.placeholder(p.names.len() as u32, gnames.len() as u32, "Self", bounds);
+                                        match p.assoc_placeholder(this, name) {
+                                            Some(assoc) => TySyn::Prim(Ty::Struct(assoc)),
+                                            None => TySyn::Assoc(Box::new(st.clone()), key),
+                                        }
+                                    } else {
+                                        TySyn::Assoc(Box::new(st.clone()), key)
+                                    }
                                 } else {
                                     let parts = std::iter::once(st.clone()).chain(args.iter().cloned()).collect();
                                     TySyn::Assoc(Box::new(TySyn::Tuple(parts)), format!("{}{owner}#{name}", crate::ast_types::TARGS_PREFIX))
@@ -7960,6 +7977,16 @@ impl Program {
                 for s in sup {
                     let name = s.split('<').next().unwrap_or(s).trim();
                     if s.contains('<') || !user_traits.contains(name) || holds(&p, t, name) {
+                        continue;
+                    }
+                    // A lifetime-parametric receiver may have this very
+                    // supertrait as a precondition. Its erased reference
+                    // type is not a concrete obligation on every lifetime.
+                    if matches!(st, TySyn::Ref(..))
+                        && sm.hdr_regions.as_ref().is_some_and(|r| !r.lts.is_empty() && !r.self_slots.contains(&R_STATIC))
+                        && crate::ast_summary::hdr_preds_of(sm).iter().any(|(subject, tr, bounds)|
+                            subject == st && tr.is_empty() && bounds.iter().any(|b| b.trim() == name))
+                    {
                         continue;
                     }
                     return Err(format!("{}:1: the trait bound `{}: {name}` is not satisfied (E0277)", items[ii].line, p.tn(t)));
@@ -20159,6 +20186,9 @@ impl Program {
         let pattern_moves = |pat: &crate::parse::Pat, _: &str| {
             use crate::parse::Pat;
             let binds = crate::ast_closure::binds_by_value;
+            if matches!(pat, Pat::Slice(_)) && matches!(ty, Ty::Ref(..)) {
+                return false;
+            }
             if let (Ty::Struct(sid), Pat::TupleStruct(path, parts)) = (ty, pat) {
                 let def = &self.structs[sid as usize];
                 let fields = if def.is_enum {
