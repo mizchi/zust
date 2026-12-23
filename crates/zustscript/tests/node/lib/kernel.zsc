@@ -1,0 +1,2 @@
+@wasm export fn twice(x: i32) -> i32 { x * 2 }
+@simd export fn squares(xs: F32Array) -> f32 { xs.fold(0.0, (a, x) => a + x * x) }

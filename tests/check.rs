@@ -15767,6 +15767,54 @@ fn overlap_through_aliases_and_trait_objects_as_rustc_does() {
 }
 
 #[test]
+fn macro_rules_an_expansion_defines_again_as_rustc_does() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (each call's definition for the calls after it: wide's `impl_formatting_trait!` in each `define_simd!` call,
+    // which gave the last type's impls for every call, E0119)
+    for source in [
+        "macro_rules! define {\n    ($S:ident) => {\n        pub struct $S(u8);\n        macro_rules! fmt_impl {\n            ($Trait:path) => {\n                impl $Trait for $S {\n                    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result { write!(f, \"{}\", self.0) }\n                }\n            };\n        }\n        fmt_impl!(core::fmt::Debug);\n        fmt_impl!(core::fmt::Display);\n    };\n}\ndefine!(A);\ndefine!(B);\ndefine!(C);\nfn main() { println!(\"{:?} {} {:?}\", A(1), B(2), C(3)); }\n",
+        "macro_rules! define {\n    ($S:ident) => {\n        pub struct $S(u8);\n        macro_rules! inner { () => { impl $S { pub fn get(&self) -> u8 { self.0 } } }; }\n        inner!();\n    };\n}\ndefine!(A);\ndefine!(B);\nfn main() { let _ = (A(1).get(), B(2).get()); }\n",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn arrows_in_macro_calls_a_body_makes_bind_nothing_as_rustc_does() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (enumflags2's `for_each_uint!`, whose body calls `implement! { u8 => }`: no match arm binds `u8` there, and hygiene
+    // made it `u8__mh`)
+    for source in [
+        "macro_rules! for_each_uint {\n    ( $d:tt $tyvar:ident $dd:tt $docattr:ident => $($input:tt)* ) => {\n        macro_rules! implement {\n            ( $d $tyvar:ty => $d($d $docattr:meta)? ) => { $($input)* }\n        }\n        implement! { u8 => }\n        implement! { u16 => doc(hidden) }\n    }\n}\npub trait A { fn a(self) -> Self; }\nfor_each_uint! { $ty $hide_docs => impl A for $ty { fn a(self) -> Self { self } } }\nfn main() { println!(\"{}\", 3u8.a()); }\n",
+        "macro_rules! pick { (u8 => $v:expr) => { $v as u8 }; (u16 => $v:expr) => { $v as u16 } }\nmacro_rules! both { ($e:expr) => {{\n    let a: u8 = pick!(u8 => 1);\n    let b: u16 = pick!(u16 => 2);\n    let c = match (a, b).0.checked_add(1) { Some(k) => k as i32, None => 0 };\n    let d = match [a, 3][1] { k => k as i32 + $e };\n    (a, b, c, d)\n}} }\nfn main() { let k = 50; println!(\"{:?}\", both!(k)); }\n",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn a_consts_type_projects_the_impls_parameter_inside_it_as_rustc_does() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (enumflags2's `pub const CONST_TOKEN: ConstToken<T, T::Numeric>` in `impl<T> BitFlags<T> where T: BitFlag`, and
+    // elliptic-curve's `Odd<C::Uint>`: the projection is not the whole type, and `T` was not found)
+    for source in [
+        "pub trait B { type N; }\npub struct W<T>(T);\nimpl<T> W<T> where T: B {\n    pub const NONE: Option<T::N> = None;\n}\nfn main() {}\n",
+        "pub trait B { type N; }\npub struct W<T>(T);\nimpl<T> W<T> where T: B {\n    pub const NONE: Option<<T as B>::N> = None;\n}\nfn main() {}\n",
+        "pub trait B { type N; }\npub struct Tok<T, N>(Option<T>, Option<N>);\npub struct W<T>(T);\nimpl<T> W<T> where T: B {\n    pub const NONE: Tok<T, Option<T::N>> = Tok(None, None);\n}\nimpl B for u8 { type N = u16; }\nfn main() { let _t = W::<u8>::NONE; }\n",
+        "pub trait B { type N: Default + std::fmt::Debug + 'static; fn n() -> Self::N; }\npub struct W<T>(T);\nimpl<T> W<T> where T: B {\n    pub const NONE: Option<T::N> = None;\n    pub const EMPTY: &'static [T::N] = &[];\n    pub const PAIR: (Option<T::N>, u8) = (None, 7);\n    pub fn get() -> Option<T::N> { Self::NONE }\n}\nimpl B for u8 { type N = u16; fn n() -> u16 { 3 } }\nimpl B for i8 { type N = String; fn n() -> String { \"s\".into() } }\nfn main() {\n    let a = W::<u8>::NONE;\n    let b: Option<u16> = W::<u8>::get();\n    println!(\"{:?} {:?} {} {:?}\", a, b, W::<i8>::EMPTY.len(), W::<u8>::PAIR);\n    let c: Option<String> = W::<i8>::NONE;\n    println!(\"{:?} {:?}\", c.unwrap_or_default(), u8::n());\n}\n",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+    // (a use still compares the type the impl selects, `u8`'s `N` = `u16`, E0308)
+    let source = "pub trait B { type N; }\npub struct W<T>(T);\nimpl<T: B> W<T> {\n    pub const X: Option<T::N> = None;\n}\nimpl B for u8 { type N = u16; }\nfn main() { let x: Option<u32> = W::<u8>::X; }\n";
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|d| d.line == 7 && d.msg.contains("mismatched types")), "{diagnostics:?}");
+}
+
+#[test]
 fn scoped_local_lints_follow_the_binding_and_its_reads() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     for (src, message, line) in [

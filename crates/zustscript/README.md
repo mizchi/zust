@@ -82,6 +82,12 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
   - 実行する JS は `zsc` で作る。`tsc` が出す JS と同じ配置のディレクトリに出力し、`rewriteRelativeImportExtensions` を付けると、`tsc` が import を `.js` に直す
   - TS 側で名前を変えても、`.zsc` は書き換えない
   - エディタでは、`.zsc` が import する別のファイルだけを変えた時に、エラーと推論したエフェクトが古いまま残ることがある(TypeScript は、本文が変わったファイルだけを問い合わせる)。型の変更は届く。`tsc` を実行した時は、いつも最新の内容で検査する
+- TypeScript と `.zsc` を同じディレクトリに置き、ビルドせずに Node で動かす: `node --import zustscript/register app.ts`
+  - 用意: `zsc` を PATH に置き(または環境変数 `ZSC`)、[node/](node/package.json) をプロジェクトに入れる(未公開。`npm i -D <zust>/crates/zustscript/node`)。Node 22.15 以降。`.ts` をそのまま動かすには、型を取り除く機能がある Node 22.18 以降
+  - `.ts` からは `import { area } from "./shapes.zsc";`、`.zsc` からは `import { label } from "./unit.ts";`、`import .. from "./lib.zsc"`、`extern "./dom.js" fn ..` で読む。`./dom.js` がなければ `./dom.ts` を使う。import の書き方は `zsc` でビルドする時と同じ
+  - `.zsc` の JS はその `.zsc` の場所にあるものとして動く。ファイルは残さない。横に古いビルドの `lib.js` があっても、`.zsc` の方を使う
+  - `@wasm` / `@simd` も使える(`@wasm` は起動のたびに zustc を動かす)。`@native` の export は JS からは見えない
+  - `require`、worker、`node --watch` でも使える。コンパイルエラーは import のエラーになる
 - テスト: `cargo test --release`
   - **Node 26** を使う(PATH 上の `node`。計測も Node 26.13.1。relaxed SIMD はフラグなしで動く)
   - app の例は zust 側の `target/release/zustc` を使う
@@ -197,7 +203,7 @@ export fn display(u: User) -> String { u.name + " #" + (u.id as i32).to_string()
 - **レコード型** (src/tsimport.rs): `interface X { .. }` か `type X = { .. }` で、型引数、`extends`、任意のフィールド(`?`)がないもの
   - フィールドの型: `string` は `String`、`number` は `f64`(JS の number は倍精度。整数にするときは `as i32`)、`boolean` は `bool`、`bigint` は `i64`。配列(`T[]`、`readonly T[]`、`Array<T>`、`ReadonlyArray<T>`)と、同じファイルの別のレコード型
   - 読み込む型が使う型(`Post` の `author: User`)も一緒に読む。export されていない型でもよい
-  - ファイルの残り(関数、union、総称型など)は、import しない限り読まない。import した型が部分集合の外なら、TS のファイルのその位置でエラーになる(`` `Opt.name` is optional ``、tests/errors/ts_*.zsc)
+  - ファイルの残り(union、総称型など)は、import しない限り読まない。import した型が部分集合の外なら、TS のファイルのその位置でエラーになる(`` `Opt.name` is optional ``、tests/errors/ts_*.zsc)
   - パスは zsc のファイルからの相対パス。パッケージ(`"react"`)からはまだ読まない
 - **union は enum として読む**(JS では TS の値そのまま)
   - 文字列リテラルの union `type Status = "draft" | "published"`: データのない enum。バリアントはタグの先頭を大文字にした名前(`Draft`、`Published`)で、JS の値は TS の文字列そのもの(`"draft"`)
@@ -207,6 +213,33 @@ export fn display(u: User) -> String { u.name + " #" + (u.id as i32).to_string()
 - 読み込んだ型は、zustscript のレコードと同じに使える(フィールドの読み出し、`{ ..u }` の更新、`==`、`@wasm` との境界)
 - JS の出力には何も足さない(レコードは素のオブジェクト)。`.d.ts` は自分で interface を書かず、`import type { User } from "./model.js"` で TS の型そのものを使う。TS 側は自分の値をそのまま渡せる(tests/ts/consumer.ts を tsc で検査)
   - export されていない型が `.d.ts` に出るときだけ、TS と同じ形(数値は素の `number`)の interface を書く。TS は構造で型を比べるので、同じ型として扱われる
+
+### TS の関数の取り込み: `import { f } from "./f.ts"`
+
+```ts
+// unit.ts
+export function label(n: number, unit?: string): string { return `${n}${unit ?? ""}`; }
+```
+
+```zsc
+import { label } from "./unit.ts";
+
+export fn show(n: f64) -> String { label(n, Some("px")) }   // 省略するときは None
+```
+
+- 引数と戻り値の型を TS の宣言から読み、同じ型の `extern "./unit.js" fn` を書いたのと同じに扱う(src/tsfn.rs)。型は 1 か所に書けばよい
+- 読むもの: `export function f(..): T`、`export const f = (..): T => ..`、`export const f: (..) => T = ..`、`export { f }`。`async` と型引数(`<T>`)も使える
+- 型は `import type` と同じものに加えて次のもの
+  - 省略できる引数(`x?: T`、`x: T = 1`)と `x: T | undefined` は `Option<T>`。zustscript の呼び出しでは省略せず `None` を渡す
+  - 戻り値の `T | null`、`T | undefined` は `Option<T>`、`void` は `()`、`Promise<T>` は `Promise<T>`
+  - 関数 `(x: T) => U`、タプル `[T, U]`、`Float64Array` / `Float32Array` / `Int32Array`
+  - 別の TS ファイルから import した型も、そのファイルまで読む(相対パスで、名前を変えていないもの)
+- `...rest` は渡さない
+- 配列の引数は、TS 側が `readonly T[]` でも `T[]` でも渡せる。zustscript の値は変わらない前提なので、受け取った配列を書き換える TS の関数には渡さない。`--check-externs` は `T[]` をエラーにするので、`readonly T[]` と書くと確かめられる
+- 読めないものは、TS のファイルのその位置でエラーになる。引数や戻り値の型が書いていない関数(zsc は TS の型推論をしない)、オーバーロード、`extends` のある型引数、`T | null` だけを受ける引数、名前のない union やオブジェクト型など。その関数は `extern "./unit.js" fn ..` で宣言する
+- TS の関数が投げた例外はそのまま伝わる。`Result` で受けたい時は `extern` で宣言する
+- JS の出力は `./unit.js` を import する。TS のファイルは tsc かバンドラで JS にする。`node --import zustscript/register` なら要らない
+- エディタの補完、hover、定義への移動は TS の関数にも効く
 
 ### 数値(AssemblyScript と同じ程度の表現力)
 
@@ -742,7 +775,34 @@ zsc words.zsc --target native -o words
 - 配列の要素は、数値、`bool`、`String`、それらの配列。std の `Option` / `Result` は、呼び出し側で zustscript の `Option` / `Result` になり、`?` や `match` で使える
 - `--target native` は、`--entry` の関数(省くと `main`)を実行ファイルにする。`-O` で zustc の最適化を使う。途中の Rust は `<出力名>.native.rs` に残る
 - 入口の関数は引数を取らない。戻り値は `()`、`i32`(終了コード)、`Result<(), String>`(`Err` は標準エラーに表示し、終了コードは 1)
-- 残り: `native fn` の本体の誤りを `.zsc` の位置で示すこと(今は `.native.rs` の位置で出る。エディタと `--entry` のない JS のビルドでは検査しない)、レコードや関数を `native fn` に渡すこと、よく使う OS の機能の標準モジュール、x86-64 Linux 以外への出力
+- 残り: `native fn` の本体の誤りを `.zsc` の位置で示すこと(今は `.native.rs` の位置で出る。エディタと `--entry` のない JS のビルドでは検査しない)、レコードや関数を `native fn` に渡すこと、小数を文字列にすること、x86-64 Linux 以外への出力
+
+### 標準モジュールで OS の機能を使う
+
+```zsc
+import { args, print } from "std:env";
+import { read_text } from "std:fs";
+
+@native export fn main() -> Result<(), String> {
+  for p in args() { print(read_text(p)?); }
+  Ok(())
+}
+```
+
+よく使う機能は、`native fn` を書かなくても `"std:.."` から `import` できる。zsc に内蔵されていて、`import` した関数の Rust だけが出力に入る。
+
+| モジュール | 関数 |
+|---|---|
+| `std:env` | `args()`、`env_var(name)`、`current_dir()`、`print(line)`、`print_text(text)`(改行なし)、`print_error(line)`、`read_line()`(終わりは `None`)、`read_input()`(標準入力の残り全部)、`exit(code)` |
+| `std:fs` | `read_text(path)`、`write_text(path, text)`、`append_text(path, text)`、`list_dir(path)`(名前順)、`create_dir(path)`(途中のディレクトリも作る)、`remove_file(path)`、`remove_dir(path)`(空のもの)、`remove_dir_all(path)`(中身ごと)、`copy_file(from, to)`、`rename(from, to)`、`exists(path)`、`is_file(path)`、`is_dir(path)`、`file_size(path)`、`modified_ms(path)` |
+| `std:process` | `run(program, args)`(標準出力を返す。終了コードが 0 でなければ `Err`)、`run_code(program, args)`(入出力を引き継ぎ、終了コードを返す) |
+| `std:time` | `now_ms()`、`clock_ms()`(経過時間を測る時計)、`sleep_ms(ms)` |
+
+- 失敗しうる関数は `Result<T, String>` を返す。文面は `パス: 理由` の形
+- 大きさと時刻(ミリ秒)は `i64`
+- `run` はシェルを通さない。引数は分割も展開もされずに渡る
+- ネイティブ専用で、JS や Wasm になる関数から呼ぶとエラーになる
+- 残り: Node で動く JS からの利用、バイト列の読み書き、関数の別名(`as`)
 
 ### `@wasm fn` で Rust 経由の Wasm 実行を指定する
 

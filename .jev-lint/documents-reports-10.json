@@ -96,6 +96,30 @@
     "docs_reports_2026-12-23-04-trait-check-268.ja": {
       "path": "docs/ja/reports/2026-12-23-04-trait-check-268.md",
       "role": "historical"
+    },
+    "docs_reports_2026-12-23-05-macros-269.en": {
+      "path": "docs/reports/2026-12-23-05-macros-269.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-23-05-macros-269.ja": {
+      "path": "docs/ja/reports/2026-12-23-05-macros-269.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-23-06-macros-270.en": {
+      "path": "docs/reports/2026-12-23-06-macros-270.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-23-06-macros-270.ja": {
+      "path": "docs/ja/reports/2026-12-23-06-macros-270.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-23-07-assoc-consts-271.en": {
+      "path": "docs/reports/2026-12-23-07-assoc-consts-271.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-23-07-assoc-consts-271.ja": {
+      "path": "docs/ja/reports/2026-12-23-07-assoc-consts-271.md",
+      "role": "historical"
     }
   },
   "comparisons": [
@@ -229,6 +253,39 @@
       },
       "target": {
         "source": "docs_reports_2026-12-23-04-trait-check-268.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-23-05-macros-269",
+      "topic": "The Japanese file docs/ja/reports/2026-12-23-05-macros-269.md is a faithful translation of docs/reports/2026-12-23-05-macros-269.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-23-05-macros-269.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-23-05-macros-269.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-23-06-macros-270",
+      "topic": "The Japanese file docs/ja/reports/2026-12-23-06-macros-270.md is a faithful translation of docs/reports/2026-12-23-06-macros-270.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-23-06-macros-270.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-23-06-macros-270.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-23-07-assoc-consts-271",
+      "topic": "The Japanese file docs/ja/reports/2026-12-23-07-assoc-consts-271.md is a faithful translation of docs/reports/2026-12-23-07-assoc-consts-271.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-23-07-assoc-consts-271.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-23-07-assoc-consts-271.ja"
       }
     }
   ]

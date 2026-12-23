@@ -1,0 +1,3 @@
+// expect: `read_text` is a function: `import { read_text } from "std:fs";`
+import type { read_text } from "std:fs";
+export fn f() -> i32 { 1 }

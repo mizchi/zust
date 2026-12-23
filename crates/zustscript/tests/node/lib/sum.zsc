@@ -1,0 +1,1 @@
+export fn sum(xs: Array<f64>) -> f64 { xs.fold(0.0, (a, x) => a + x) }

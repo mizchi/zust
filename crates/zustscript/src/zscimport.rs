@@ -9,7 +9,8 @@
 //!
 //! Not yet: a function with a numeric bound (one JS function per numeric type), one that performs an effect (a
 //! generator), a raw Rust `wasm fn`, and calling an imported function from an `@wasm fn` (an `extern` there is an
-//! error already). The specifier is the file's with `.zsc` replaced by `.js`: the modules are compiled into one
+//! error already). A standard module (`"std:fs"`, stdlib.rs) is no file: its `native fn`s come in whole.
+//! The specifier is the file's with `.zsc` replaced by `.js`: the modules are compiled into one
 //! directory tree that mirrors the sources.
 
 use crate::analysis::{Expanded, Sources};
@@ -44,6 +45,11 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, modules: &
             out.push(it);
             continue;
         };
+        if crate::stdlib::is_std(from) {
+            failed.push((*pos, errs.len()));
+            std_functions(names, from, *values, *pos, &mut out, &mut errs);
+            continue;
+        }
         if !from.ends_with(".zsc") {
             out.push(it);
             continue;
@@ -193,6 +199,30 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, modules: &
         }
     }
     Expanded::new(out, errs, failed)
+}
+
+/// `import { read_text } from "std:fs"`: the functions named, as this file's own
+fn std_functions(names: &[(String, Pos)], from: &str, values: bool, pos: Pos, out: &mut Vec<Item>, errs: &mut Vec<TsError>) {
+    let items = match crate::stdlib::items(from) {
+        Ok(items) => items,
+        Err(msg) => return errs.push(TsError { file: None, pos, msg }),
+    };
+    for (n, npos) in names {
+        let found = items.iter().find(|it| matches!(it, Item::NativeFn { name, .. } if name == n));
+        match found.cloned() {
+            None => errs.push(TsError { file: None, pos: *npos, msg: format!("`{from}` has no function `{n}`") }),
+            Some(_) if !values => {
+                errs.push(TsError { file: None, pos: *npos, msg: format!("`{n}` is a function: `import {{ {n} }} from \"{from}\";` (`import type` brings types only)") });
+            }
+            Some(mut it) => {
+                // (not exported again; an error about it is at its name here)
+                if let Item::NativeFn { public, pos, at, .. } = &mut it {
+                    (*public, *pos, *at) = (false, *npos, None);
+                }
+                out.push(it);
+            }
+        }
+    }
 }
 
 /// The mark of a type of the zustscript module `file`, used from the directory `here`: exported there (every type

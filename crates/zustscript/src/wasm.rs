@@ -166,12 +166,19 @@ pub struct Piece {
 pub enum From {
     /// The .zsc file's own text, from there on, as it is
     Text(Pos),
-    /// What the `@wasm fn` of this JS name was lowered to
+    /// What the function of this JS name was lowered to (or a standard module's, of that name)
     Fn(String),
 }
 
+/// The text of a `wasm { .. }` or `native { .. }` without the lines that are empty around it, and where it starts
+pub fn block(text: &str, at: Pos) -> (&str, Pos) {
+    let start = text.trim_start_matches('\n');
+    let skipped = (text.len() - start.len()) as u32;
+    (start.trim_end_matches('\n'), if skipped > 0 { Pos { line: at.line + skipped, col: 0 } } else { at })
+}
+
 /// Appends a text to the Rust, and records where it comes from
-fn push_piece(rs: &mut String, pieces: &mut Vec<Piece>, text: &str, from: From) {
+pub fn push_piece(rs: &mut String, pieces: &mut Vec<Piece>, text: &str, from: From) {
     // (the pieces follow each other, an empty line between them: only the text before the first is counted)
     let line = pieces.last().map_or_else(|| rs.matches('\n').count() as u32 + 1, |p| p.line + p.lines + 1);
     pieces.push(Piece { line, lines: text.matches('\n').count() as u32 + 1, from });
@@ -201,10 +208,8 @@ pub fn generate(items: &[Item], lowered: Vec<WFn>, raw: &str, wasm_file: &str) -
     let mut pieces = vec![];
     for it in items {
         if let Item::WasmRaw(t, at) = it {
-            let start = t.trim_start_matches('\n');
-            let skipped = (t.len() - start.len()) as u32;
-            let at = if skipped > 0 { Pos { line: at.line + skipped, col: 0 } } else { *at };
-            push_piece(&mut rs, &mut pieces, start.trim_end_matches('\n'), From::Text(at));
+            let (text, at) = block(t, *at);
+            push_piece(&mut rs, &mut pieces, text, From::Text(at));
         }
     }
     for f in &wfns {

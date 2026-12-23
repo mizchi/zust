@@ -3456,7 +3456,12 @@ impl Cx<'_> {
             if let Some(ty) = self.lets.get(&(e as *const Expr as usize)).copied() {
                 self.lets.insert(ne as *const Expr as usize, ty);
             }
-            return self.expr(ne, expected);
+            let result = self.expr(ne, expected);
+            self.rg_alias_call(ne, e);
+            if let Ok((_, t)) = result {
+                self.rg_slice_deref_result(e, recv, receiver_ty, sid, t);
+            }
+            return result;
         }
         // When a struct dereferences to a sequence, lower its methods on that sequence after a single Deref call.
         // (not a derived `clone`, which is the struct's own: `pb.clone()` of a PathBuf (`Deref<Target = str>`) is a PathBuf)
@@ -3591,7 +3596,12 @@ impl Cx<'_> {
                         if let Some(ty) = self.lets.get(&(e as *const Expr as usize)).copied() {
                             self.lets.insert(ne as *const Expr as usize, ty);
                         }
-                        return self.expr(ne, expected);
+                        let result = self.expr(ne, expected);
+                        self.rg_alias_call(ne, e);
+                        if let Ok((_, t)) = result {
+                            self.rg_slice_deref_result(e, recv, receiver_ty, sid, t);
+                        }
+                        return result;
                     }
                 }
             }
@@ -7628,8 +7638,8 @@ impl Cx<'_> {
         // it borrows, the cell holds, as rustc's `Cell<T>` is invariant in T)
         // (also one reached through a deref (`c.set(Some(&x))` with c: `Rc<Cell<..>>`): the local the receiver is
         // rooted at holds it)
-        let cell_deref = self.bk_on() && via_deref && matches!(recv_ty, Ty::Ref(false, _)) && self.bk_ty(st).1 && self.cell_store(id, st);
-        if (shared_holder && stores.is_empty() && self.cell_store(id, st)) || cell_deref {
+        let cell_deref = self.bk_on() && via_deref && matches!(recv_ty, Ty::Ref(false, _)) && self.bk_ty(st).1 && self.prelude_shared_store(id, st);
+        if (shared_holder && stores.is_empty() && self.prelude_shared_store(id, st)) || cell_deref {
             stores = vec![1];
         }
         // (not into a type with no lifetime and no type parameter, which can hold no borrow an argument makes but a
@@ -21430,16 +21440,17 @@ impl Cx<'_> {
     /// A `&self` method whose self type is invariant in a lifetime another parameter's type names, or one that
     /// outlives such a lifetime (`'f: 'c`): what that argument borrows is held by the receiver (rustc: its region is
     /// the receiver's, which lives as long as the receiver is used)
-    /// id is `set` or `replace` of the prelude's Cell, RefCell or OnceCell, whose value of type st it stores its
-    /// argument in
-    fn cell_store(&self, id: u32, st: Ty) -> bool {
+    /// A prelude cell or channel can keep its argument through a shared receiver.
+    fn prelude_shared_store(&self, id: u32, st: Ty) -> bool {
         let Ty::Struct(sid) = st else { return false };
         let b = self.prog.base_of(sid);
         let prelude = self.prog.struct_item.get(b as usize).is_some_and(|&i| i >= self.prog.prelude_from);
         let m = self.prog.names[id as usize].path_tail().unwrap_or("").split('#').next().unwrap_or("");
         // (the prelude's own method, not a program's trait method of the name)
         let own = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prog.prelude_from);
-        prelude && own && matches!(self.prog.structs[b as usize].name.as_str(), "Cell" | "RefCell" | "OnceCell") && matches!(m, "set" | "replace")
+        prelude && own && matches!((self.prog.structs[b as usize].name.as_str(), m),
+            ("Cell" | "RefCell" | "OnceCell", "set" | "replace")
+            | ("__Sndr" | "__SyncSndr", "send") | ("__SyncSndr", "try_send"))
     }
 
     pub(crate) fn shared_recv_stores(&mut self, id: u32) -> Vec<usize> {

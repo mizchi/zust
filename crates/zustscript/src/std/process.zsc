@@ -1,0 +1,24 @@
+// Other programs. They are started as they are, with no shell: an argument is never split or expanded.
+
+// Runs a program to its end and gives what it wrote to its standard output. A failure (an exit code that is not 0) is
+// an error, with what it wrote to its standard error
+export native fn run(program: &str, args: &[String]) -> Result<String, String> {
+  let out = std::process::Command::new(program).args(args).output().map_err(|e| format!("{program}: {e}"))?;
+  if !out.status.success() {
+    let how = match out.status.code() {
+      Some(code) => format!("exit code {code}"),
+      None => "ended by a signal".to_string(),
+    };
+    let text = String::from_utf8_lossy(&out.stderr).trim_end().to_string();
+    return Err(if text.is_empty() { format!("{program}: {how}") } else { format!("{program}: {how}: {text}") });
+  }
+  String::from_utf8(out.stdout).map_err(|_| format!("{program}: its output is not UTF-8"))
+}
+
+// Runs a program to its end with this program's input and output, and gives its exit code
+export native fn run_code(program: &str, args: &[String]) -> Result<i32, String> {
+  // (what this program wrote comes before what the other writes)
+  let _ = std::io::Write::flush(&mut std::io::stdout());
+  let status = std::process::Command::new(program).args(args).status().map_err(|e| format!("{program}: {e}"))?;
+  status.code().ok_or_else(|| format!("{program}: ended by a signal"))
+}

@@ -1,0 +1,86 @@
+// Files and directories. An error's text begins with the path.
+
+// The text of a file (UTF-8)
+export native fn read_text(path: &str) -> Result<String, String> {
+  std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+}
+
+// Writes a file, in place of what it held
+export native fn write_text(path: &str, text: &str) -> Result<(), String> {
+  std::fs::write(path, text).map_err(|e| format!("{path}: {e}"))
+}
+
+// Writes at the end of a file, which is made if there is none
+export native fn append_text(path: &str, text: &str) -> Result<(), String> {
+  use std::io::Write;
+  let file = std::fs::OpenOptions::new().append(true).create(true).open(path);
+  file.and_then(|mut f| f.write_all(text.as_bytes())).map_err(|e| format!("{path}: {e}"))
+}
+
+// The names in a directory, sorted
+export native fn list_dir(path: &str) -> Result<Vec<String>, String> {
+  let mut names = Vec::new();
+  for entry in std::fs::read_dir(path).map_err(|e| format!("{path}: {e}"))? {
+    let entry = entry.map_err(|e| format!("{path}: {e}"))?;
+    names.push(entry.file_name().to_string_lossy().to_string());
+  }
+  names.sort();
+  Ok(names)
+}
+
+// Makes a directory, and those above it. One that is there already is no error
+export native fn create_dir(path: &str) -> Result<(), String> {
+  std::fs::create_dir_all(path).map_err(|e| format!("{path}: {e}"))
+}
+
+// Removes a file
+export native fn remove_file(path: &str) -> Result<(), String> {
+  std::fs::remove_file(path).map_err(|e| format!("{path}: {e}"))
+}
+
+// Removes an empty directory
+export native fn remove_dir(path: &str) -> Result<(), String> {
+  std::fs::remove_dir(path).map_err(|e| format!("{path}: {e}"))
+}
+
+// Removes a directory and everything in it
+export native fn remove_dir_all(path: &str) -> Result<(), String> {
+  std::fs::remove_dir_all(path).map_err(|e| format!("{path}: {e}"))
+}
+
+// Copies a file, in place of what `to` held
+export native fn copy_file(from: &str, to: &str) -> Result<(), String> {
+  std::fs::copy(from, to).map(|_| ()).map_err(|e| format!("{from} -> {to}: {e}"))
+}
+
+// Moves a file or a directory, in place of the file `to`
+export native fn rename(from: &str, to: &str) -> Result<(), String> {
+  std::fs::rename(from, to).map_err(|e| format!("{from} -> {to}: {e}"))
+}
+
+// Is there anything at the path (`false` too if it cannot be looked at)
+export native fn exists(path: &str) -> bool {
+  std::path::Path::new(path).exists()
+}
+
+export native fn is_file(path: &str) -> bool {
+  std::path::Path::new(path).is_file()
+}
+
+export native fn is_dir(path: &str) -> bool {
+  std::path::Path::new(path).is_dir()
+}
+
+// The size of a file in bytes
+export native fn file_size(path: &str) -> Result<i64, String> {
+  std::fs::metadata(path).map(|m| m.len() as i64).map_err(|e| format!("{path}: {e}"))
+}
+
+// When a file was last written, in milliseconds since 1970 (as `now_ms` of "std:time")
+export native fn modified_ms(path: &str) -> Result<i64, String> {
+  let time = std::fs::metadata(path).and_then(|m| m.modified()).map_err(|e| format!("{path}: {e}"))?;
+  Ok(match time.duration_since(std::time::UNIX_EPOCH) {
+    Ok(d) => d.as_millis() as i64,
+    Err(e) => -(e.duration().as_millis() as i64),
+  })
+}

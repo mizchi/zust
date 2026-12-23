@@ -773,6 +773,27 @@ impl Cx<'_> {
         Ok(())
     }
 
+    /// If a field panics, drop the fields that finished cloning in reverse
+    /// order. The aggregate owns them all as soon as initialization succeeds.
+    fn clone_fields(&mut self, src: Value, dst: Value, fields: Vec<(String, Ty, u32)>) -> R<()> {
+        let mut head = None;
+        let n = fields.len();
+        for (i, (_, ty, offset)) in fields.into_iter().enumerate() {
+            let from = self.addr_plus(src, offset as i32);
+            let to = self.addr_plus(dst, offset as i32);
+            self.clone_elem(from, to, ty)?;
+            if i + 1 < n && self.needs_drop(ty) {
+                if head.is_none() { head = self.save_cleanup_head(); }
+                if head.is_some() {
+                    let flag = self.new_flag(true);
+                    self.register_cleanup(Loc::Ptr(to), ty, flag, 0);
+                }
+            }
+        }
+        if let Some(head) = head { self.restore_cleanup_head(head); }
+        Ok(())
+    }
+
     /// Writes the clone of the value of t at src to dst
     pub(crate) fn clone_into(&mut self, src: Value, dst: Value, t: Ty) -> R<()> {
         if self.clone_trivial(t, 0) {
@@ -812,10 +833,7 @@ impl Cx<'_> {
                 let sd = &self.prog.structs[sid as usize];
                 if !sd.is_enum {
                     let fields = sd.fields.clone();
-                    for (_, ft, off) in fields {
-                        let (s2, d2) = (self.addr_plus(src, off as i32), self.addr_plus(dst, off as i32));
-                        self.clone_elem(s2, d2, ft)?;
-                    }
+                    self.clone_fields(src, dst, fields)?;
                     return Ok(());
                 }
                 // enum: copy the discriminant and clone that variant's fields
@@ -835,10 +853,7 @@ impl Cx<'_> {
                     let c = self.b.ins().icmp_imm_s(IntCC::Equal, tag, d);
                     self.b.ins().brif(c, yes, &[], next, &[]);
                     self.b.switch_to_block(yes);
-                    for (_, ft, off) in fs {
-                        let (s2, d2) = (self.addr_plus(src, off as i32), self.addr_plus(dst, off as i32));
-                        self.clone_elem(s2, d2, ft)?;
-                    }
+                    self.clone_fields(src, dst, fs)?;
                     self.b.ins().jump(done, &[]);
                     self.b.switch_to_block(next);
                 }
@@ -848,10 +863,26 @@ impl Cx<'_> {
             }
             Ty::Array(e, n) => {
                 let (es, _) = self.prog.size_align(*e);
+                // Array Clone drops the initialized prefix in index order.
+                // Link its flags in reverse and arm each only after success.
+                let head = if n > 1 && self.needs_drop(*e) { self.save_cleanup_head() } else { None };
+                let mut flags = Vec::new();
+                if head.is_some() {
+                    for i in (0..n - 1).rev() {
+                        let flag = self.new_flag(false);
+                        self.register_cleanup(Loc::Ptr(dst), *e, flag, (i * es) as i32);
+                        flags.push(flag);
+                    }
+                }
                 for i in 0..n {
                     let (s2, d2) = (self.addr_plus(src, (i * es) as i32), self.addr_plus(dst, (i * es) as i32));
                     self.clone_elem(s2, d2, *e)?;
+                    if let Some(flag) = flags.pop() {
+                        let one = self.b.ins().iconst(types::I8, 1);
+                        self.b.ins().stack_store(one, flag, 0);
+                    }
                 }
+                if let Some(head) = head { self.restore_cleanup_head(head); }
                 Ok(())
             }
             // (`Box<str>` / `Box<[T]>`: the (pointer, length) pair's elements into a new allocation of that length (#315))

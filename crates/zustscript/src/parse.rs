@@ -811,8 +811,9 @@ impl Parser {
             }
             "native" => {
                 if self.is("{")? {
+                    let brace = self.peek()?.pos;
                     let text = self.raw_braces()?;
-                    return Ok(Item::NativeRaw(text[1..text.len() - 1].to_string()));
+                    return Ok(Item::NativeRaw(text[1..text.len() - 1].to_string(), Pos { line: brace.line, col: brace.col + 1 }));
                 }
                 let fstart = self.peek()?.start;
                 let (f, fpos) = self.ident()?;
@@ -854,7 +855,7 @@ impl Parser {
                 self.names.item.insert(pos, at);
                 let body = self.raw_braces()?;
                 let head: String = self.src[fstart..self.i - body.chars().count()].iter().collect();
-                Ok(Item::NativeFn { name, public, args, ret, text: format!("{head}{body}"), pos })
+                Ok(Item::NativeFn { name, public, args, ret, text: format!("{head}{body}"), pos, at: Some(fpos) })
             }
             _ => Err((pos, format!("expected an item (`type`, `enum`, `fn`, `extern`, `wasm`, `native`), found `{kw}`"))),
         }
@@ -1028,6 +1029,7 @@ impl Parser {
                 self.expect(">")?;
                 t
             }
+            "i64" => NTy::Scalar(WTy::I64),
             _ => match scalar_wty(&n) {
                 Some(w) => NTy::Scalar(w),
                 None => return Err((pos, format!("`{n}` in a `native fn`'s signature: zustscript has i32 u32 i64 f32 f64 bool (), String (`&str`), arrays (`&[T]`, `Vec<T>`), and Option / Result as results (convert in the body)"))),
@@ -1948,7 +1950,7 @@ fn declared(it: &Item) -> Vec<String> {
         Item::Fn { name, .. } => vec![name.rsplit('$').next().unwrap().to_string()],
         Item::Enum { name, variants, .. } => std::iter::once(name).chain(variants.iter().map(|v| &v.0)).cloned().collect(),
         Item::ImportType { names, .. } => names.iter().map(|n| n.0.clone()).collect(),
-        Item::WasmRaw(..) | Item::NativeRaw(_) => vec![],
+        Item::WasmRaw(..) | Item::NativeRaw(..) => vec![],
     }
 }
 

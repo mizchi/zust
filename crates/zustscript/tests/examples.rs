@@ -600,7 +600,7 @@ fn modules_import_types_and_functions() {
         ("import { helper } from \"./shapes.zsc\";", "does not export `helper` (write `export fn helper` there)"),
         ("import { nothing } from \"./shapes.zsc\";", "declares no type or function `nothing`"),
         ("import type { area } from \"./shapes.zsc\";", "`area` is a function: `import { area } from"),
-        ("import { area } from \"./shapes.ts\";", "a TS file gives types only"),
+        ("import { area } from \"./shapes.ts\";", "shapes.ts: "),
         ("import { a } from \"./cycle_a.zsc\";", "an import cycle"),
         (include_str!("modules/wasm_calls_import.zsc"), "calling `area` (imported from another module, so it is JS here)"),
     ] {
@@ -1428,6 +1428,14 @@ fn native_program() {
             Err(m) => assert!(!o.status.success() && err.contains(m), "{text}: {err}"),
         }
     }
+    // zustc's errors are at their places in the .zsc file, all of them
+    std::fs::write(&f, "native {\n  fn two() -> i32 { \"2\" }\n}\nexport native fn one() -> i32 {\n  let v = vec![1];\n  drop(v);\n  v.len() as i32\n}\nexport fn main() -> i32 { one() }").unwrap();
+    let o = zsc(&f, &out, &["--target", "native"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    for part in ["e.zsc:2:21\n", "`v` (moved at 6:8)\n", "e.zsc:7:3\n   |   v.len()", "2 error(s)"] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
     // (the executable never takes the source's place)
     std::fs::write(&f, "export fn main() -> () {}").unwrap();
     assert!(!zsc(&f, &f, &["--target", "native"]).status.success());
@@ -1443,4 +1451,77 @@ fn wasm_fn_takes_a_string_in_wasm() {
     let o = zsc(&f, &d, &[]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(node(&d, "const m = await import('./s.js'); console.log(m.both('é', 'a'));"), "5\n");
+}
+
+/// tests/native/std.zsc: every function of the standard modules
+#[test]
+fn std_modules() {
+    use std::io::Write;
+    let src = root().join("tests/native/std.zsc");
+    let text = std::fs::read_to_string(&src).unwrap();
+    for f in std::fs::read_dir(root().join("src/std")).unwrap().map(|f| f.unwrap().path()) {
+        for l in std::fs::read_to_string(&f).unwrap().lines() {
+            if let Some(name) = l.strip_prefix("export native fn ").map(|l| l.split('(').next().unwrap()) {
+                assert!(text.contains(&format!("{name}(")), "{}: `{name}` is not in the test", f.display());
+                assert!(std::fs::read_to_string(root().join("README.md")).unwrap().contains(&format!("`{name}(")), "README: `{name}` is missing");
+            }
+        }
+    }
+    let d = out_dir("std-modules");
+    let run = |app: &Path| {
+        let cwd = d.join("cwd");
+        let _ = std::fs::remove_dir_all(&cwd);
+        std::fs::create_dir(&cwd).unwrap();
+        let mut c = Command::new(app);
+        c.current_dir(&cwd).args(["p", "q r"]).env("ZSC_STD_TEST", "v").env_remove("ZSC_STD_NONE");
+        c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        let mut c = c.spawn().unwrap();
+        c.stdin.take().unwrap().write_all(b"one\r\n\n--\nx\ny").unwrap();
+        let o = c.wait_with_output().unwrap();
+        (o.status.code(), String::from_utf8(o.stdout).unwrap(), String::from_utf8(o.stderr).unwrap())
+    };
+    let want = "p|q r\nv true true\né\ntwo\n\n7 true true false true false\nwritten just now: true\na.txt c.txt new.txt sub\n0\n\
+        error d/none: No such file or directory (os error 2)\nnot empty\nd/none -> d/x: No such file or directory (os error 2)\nfalse\n\
+        no end\n1: [one]\n2: []\n3: [--]\nrest [x\ny] true\nok a  b; $HOME\n\nerror sh: exit code 3: why\n\
+        error no-such-program: No such file or directory (os error 2)\nthrough\n4\nslept true\n";
+    for flags in [&[][..], &["-O"][..]] {
+        let o = zsc(&src, &d.join("app"), &[&["--target", "native"], flags].concat());
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(run(&d.join("app")), (Some(7), want.into(), "to stderr\n".into()), "{flags:?}");
+    }
+    // the same with rustc
+    let o = Command::new("rustc").arg("--edition=2024").arg(d.join("app.native.rs")).arg("-o").arg(d.join("by-rustc")).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(run(&d.join("by-rustc")), (Some(7), want.into(), "to stderr\n".into()));
+
+    // each function compiles by itself: a program may import only that one
+    std::thread::scope(|sc| {
+        for f in std::fs::read_dir(root().join("src/std")).unwrap().map(|f| f.unwrap().path()) {
+            let (d, module) = (&d, f.file_stem().unwrap().to_str().unwrap().to_string());
+            sc.spawn(move || {
+                let text = std::fs::read_to_string(&f).unwrap();
+                for l in text.lines() {
+                    let Some(name) = l.strip_prefix("export native fn ").map(|l| l.split('(').next().unwrap()) else { continue };
+                    let one = d.join(format!("{module}-{name}.zsc"));
+                    let src = format!("import {{ {name} }} from \"std:{module}\";\nnative fn refer() -> () {{ let _ = {name} as usize; }}\n@native export fn main() -> () {{ refer() }}\n");
+                    std::fs::write(&one, src).unwrap();
+                    let o = zsc(&one, &d.join(format!("{module}-{name}")), &["--target", "native"]);
+                    assert!(o.status.success(), "{module}: {name}: {}", String::from_utf8_lossy(&o.stderr));
+                }
+            });
+        }
+    });
+
+    // only what is imported is in the Rust, and none of it in the JavaScript of the same file
+    let f = d.join("two.zsc");
+    std::fs::write(&f, "import { print } from \"std:env\";\nexport fn twice(n: i32) -> i32 { n * 2 }\n@native export fn main() -> () { print(twice(4).to_string()) }").unwrap();
+    let o = zsc(&f, &d.join("two"), &["--target", "native"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(Command::new(d.join("two")).output().unwrap().stdout, b"8\n");
+    let rs = std::fs::read_to_string(d.join("two.native.rs")).unwrap();
+    assert!(rs.contains("fn print(") && !rs.contains("args_os"), "{rs}");
+    let o = zsc(&f, &d, &["--entry", "twice"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(node(&d, "const m = await import('./two.js'); console.log(m.twice(4), 'main' in m);"), "8 false\n");
+    assert!(!std::fs::read_to_string(d.join("two.js")).unwrap().contains("print"));
 }

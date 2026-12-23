@@ -162,13 +162,20 @@ fn decl(it: &Item) -> (bool, String, Decl) {
             let args: Vec<String> = args.iter().map(|(a, t)| format!("{a}: {t}")).collect();
             (false, name, format!("{}native fn {name}({}){}", if *public { "export " } else { "" }, args.join(", "), ret(r.to_string())), false)
         }
-        Item::ImportType { .. } | Item::WasmRaw(..) | Item::NativeRaw(_) => unreachable!("not a declaration of a name"),
+        Item::ImportType { .. } | Item::WasmRaw(..) | Item::NativeRaw(..) => unreachable!("not a declaration of a name"),
     };
     (is_type, name.clone(), Decl { pos: p0, code, doc: String::new(), generic, members })
 }
 
 fn tys(ts: &[TyS]) -> String {
     ts.iter().map(ty).collect::<Vec<_>>().join(", ")
+}
+
+/// A function that is only known by its type: `fn area(D) -> f64`
+pub fn ts_fn(it: &Item) -> Option<String> {
+    let Item::Extern { name, generics, args, ret, .. } = it else { return None };
+    let of = if generics.is_empty() { String::new() } else { format!("<{}>", generics.join(", ")) };
+    Some(ty(&TyS::Fn(args.clone(), Box::new(ret.clone()))).replacen("fn", &format!("fn {name}{of}"), 1))
 }
 
 pub fn ty(t: &TyS) -> String {
@@ -213,7 +220,8 @@ struct Files<'a> {
 
 impl Files<'_> {
     fn key(&self, from: &str) -> PathBuf {
-        self.sources.key(&self.base.join(from))
+        // (a standard module is no file)
+        if crate::stdlib::is_std(from) { PathBuf::from(from) } else { self.sources.key(&self.base.join(from)) }
     }
 
     fn zsc(&mut self, path: &Path) -> Option<&(Arc<str>, Decls)> {
@@ -221,7 +229,10 @@ impl Files<'_> {
         self.zsc
             .entry(path.to_path_buf())
             .or_insert_with(|| {
-                let src = sources.read(path).ok()?;
+                let src = match crate::stdlib::source_at(path) {
+                    Some(src) => src.to_string(),
+                    None => sources.read(path).ok()?,
+                };
                 let mut p = Parser::new(&src);
                 let items = p.file_recovering().0;
                 let ds = decls(&items, &p.names, &src);
@@ -240,6 +251,8 @@ pub struct Finder<'a> {
     files: Files<'a>,
     /// the types that came from other files, and the prelude's
     items: HashMap<&'a str, &'a Item>,
+    /// the functions that came from TS files
+    ts_fns: HashMap<&'a str, &'a Item>,
     memo: HashMap<(bool, String, String), Option<Found>>,
 }
 
@@ -285,12 +298,20 @@ impl Finder<'_> {
             }
             _ => {
                 let from = &self.here.imports.iter().find(|i| i.0 == name)?.2;
+                if !from.ends_with(".zsc") && !crate::stdlib::is_std(from) {
+                    let it = self.ts_fns.get(name).filter(|_| !is_type && member.is_empty())?;
+                    let path = self.files.key(from);
+                    let def = crate::tsimport::declared_at(&path, name, self.files.sources).map(|(src, pos)| Def::There(path, src.into(), pos));
+                    return Some((ts_fn(it)?, def));
+                }
                 self.files.key(from)
             }
         };
         let (src, ds) = self.files.zsc(&file)?;
         let d = if is_type { &ds.types } else { &ds.fns }.get(name)?;
-        found(d, member, |p| Def::There(file.clone(), src.clone(), p))
+        let f = found(d, member, |p| Def::There(file.clone(), src.clone(), p))?;
+        // (no editor can open a standard module)
+        Some(if crate::stdlib::source_at(&file).is_some() { (f.0, None) } else { f })
     }
 
     /// Is an imported name a type or a function: what the file it is imported from declares
@@ -305,7 +326,11 @@ pub fn finder<'a>(here: &'a Decls, items: &'a [Item], base: &'a Path, sources: &
         Item::Record { name, .. } | Item::Enum { name, .. } | Item::ExternType { name, .. } => Some((name.as_str(), it)),
         _ => None,
     });
-    Finder { here, files: Files { base, sources, zsc: HashMap::new() }, items: foreign.collect(), memo: HashMap::new() }
+    let ts_fns = items.iter().filter_map(|it| match it {
+        Item::Extern { name, zsc: false, .. } if !here.fns.contains_key(name) => Some((name.as_str(), it)),
+        _ => None,
+    });
+    Finder { here, ts_fns: ts_fns.collect(), files: Files { base, sources, zsc: HashMap::new() }, items: foreign.collect(), memo: HashMap::new() }
 }
 
 /// The types and functions a `.zsc` file declares
@@ -576,6 +601,24 @@ fn b(s: String) -> i32 { let n = a(); let m = n; s.len() }
         assert_eq!((at(1, 9), at(3, 23)), (area.into(), area.into()));
         assert_eq!((at(3, 28), at(3, 35)), ("type Deep = { k: f64 } @deep.zsc:2:5".into(), "Deep.k: f64 @deep.zsc:2:14".into()));
         assert_eq!((at(2, 14), at(4, 28)), ("type User = { name: String } @m.ts:2:17".into(), "User.name: String @m.ts:2:17".into()));
+        // a TS file's function
+        s.open(Path::new("/nonexistent/f.ts"), "export const pick = <T>(xs: T[], n?: number): T | null => null;\n".into());
+        let got = names("import { pick } from \"./f.ts\";\nfn f() -> Option<i32> { pick([1], None) }\n", Path::new("/nonexistent/main.zsc"), &s);
+        let found: Vec<_> = got.iter().filter(|n| n.text.starts_with("fn pick")).map(|n| (n.pos.line, n.text.as_str(), matches!(&n.def, Some(Def::There(p, _, Pos { line: 1, col: 13 })) if p.ends_with("f.ts")))).collect();
+        let text = "fn pick<T>(Array<T>, Option<f64>) -> Option<T>";
+        let called = format!("{text}\n// here: fn(Array<i32>, Option<f64>) -> Option<i32>");
+        assert_eq!(found, [(1, text, true), (2, called.as_str(), true)]);
+    }
+
+    /// A standard module's function: its text and comment, and no place to go to
+    #[test]
+    fn standard_names() {
+        let src = "import { now_ms } from \"std:time\";\n@native fn f() -> i64 { now_ms() }\n";
+        let got = names(src, Path::new("/nonexistent/main.zsc"), &Sources::default());
+        for (line, col) in [(1, 9), (2, 24)] {
+            let n = got.iter().find(|n| n.pos == Pos { line, col }).unwrap_or_else(|| panic!("{line}:{col}: {got:?}"));
+            assert_eq!((n.text.as_str(), &n.def), ("// The time since 1970\nexport native fn now_ms() -> i64", &None));
+        }
     }
 
     fn identifiers(src: &str) -> Vec<(Pos, String)> {
