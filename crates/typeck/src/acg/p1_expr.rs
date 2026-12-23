@@ -198,6 +198,32 @@ impl Cx<'_> {
         }
     }
 
+    /// A unique impl for the constructor's Self bound may determine
+    /// another argument by projection, e.g. `Wrapper<I, I::Item>`.
+    #[cold]
+    pub(crate) fn infer_from_self_bound(&self, base: u32, tr: &str, sol: &[Option<Ty>]) -> Option<Vec<Ty>> {
+        let prog = self.prog;
+        let mut candidates = prog.tdb.clauses.get(tr)?.iter().filter(|c| match c.self_ty {
+            Some(Ty::Struct(id)) => prog.base_of(id) == base,
+            None | Some(Ty::Param(_)) => true,
+            _ => false,
+        });
+        let clause = candidates.next()?;
+        let Ty::Struct(id) = clause.self_ty? else { return None };
+        if candidates.next().is_some() { return None; }
+        let pattern = &prog.structs[id as usize].args;
+        if pattern.len() != sol.len() { return None; }
+        let mut bindings = vec![None; clause.n];
+        for (&ty, &value) in pattern.iter().zip(sol) {
+            if let Some(value) = value && !prog.match_ty_exact(ty, value, &mut bindings) { return None; }
+        }
+        let bindings = bindings.into_iter().collect::<Option<Vec<_>>>()?;
+        let args: Vec<_> = pattern.iter().map(|&t| prog.subst(t, &bindings)).collect();
+        if args.iter().zip(sol).any(|(&t, known)| prog.has_param(t) || known.is_some_and(|k| k != t)) { return None; }
+        let resolved = Ty::Struct(prog.instantiate(base, args.clone()).ok()?);
+        (prog.tdb.holds(prog, resolved, tr) == crate::traits::Ans::Yes).then_some(args)
+    }
+
     /// Whether a, the argument of a struct's or enum's parameter bounded by tr (adt_trait_bounds'), surely does not meet
     /// it: of a type parameter's placeholder by its bounds, of a type without parameters or placeholders by the trait
     /// solver, or for std's marker traits by what the type is made of
@@ -489,7 +515,7 @@ impl Cx<'_> {
     /// are builtins); X known (no parameter left). None otherwise
     #[cold]
     #[inline(never)]
-    pub(crate) fn assoc_path_func(&self, q: Option<&crate::parse::Ty>, p: &crate::parse::Path) -> Option<Expr> {
+    pub(crate) fn assoc_path_owner(&self, q: Option<&crate::parse::Ty>, p: &crate::parse::Path) -> Option<Ty> {
         let (m, pre) = p.segs.split_last()?;
         let ty = match q {
             None if pre.len() == 2 && pre.iter().all(|s| s.args.is_empty()) && self.env.params.iter().any(|(n, _)| *n == pre[0].name) => {
@@ -499,8 +525,15 @@ impl Cx<'_> {
             Some(q) if pre.len() == 1 && matches!((pre[0].name.as_str(), m.name.as_str()), ("From", "from") | ("TryFrom", "try_from")) => q.clone(),
             _ => return None,
         };
-        let t = self.bound_projection(q.is_some(), pre)
-            .or_else(|| self.parse_ty(&ty).ok().filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)))?;
+        self.bound_projection(q.is_some(), pre)
+            .or_else(|| self.parse_ty(&ty).ok().filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn assoc_path_func(&self, q: Option<&crate::parse::Ty>, p: &crate::parse::Path) -> Option<Expr> {
+        let m = p.segs.last()?;
+        let t = self.assoc_path_owner(q, p)?;
         // (`<u16>::from` parses as `u16::from`)
         let Ok(Expr::Path(qt, mut qp)) = crate::parse::parse_expr(&format!("<{}>::{}", self.prog.tn(t), m.name)) else { return None };
         // (the method's own arguments: `<T as Foo>::U::gm::<f64>()`)
@@ -4724,7 +4757,8 @@ impl Cx<'_> {
             Expr::Paren(p) => &**p,
             e => e,
         };
-        if is_place_expr(rexpr) && !fn_item && !not_var(inner) {
+        let nonlocal_path = not_var(inner);
+        if is_place_expr(rexpr) && !fn_item && !nonlocal_path {
             // (`&**s` with `s: &&T`, or a place through both derefs (`&s.f`, `&(**s).f[0]`): what the reborrow holds
             // is what bk_borrow copies out of `*s`, not all s holds, which reading s gives)
             let shr_root = if self.bk_on() && self.bk.level >= 2 {
@@ -4888,6 +4922,24 @@ impl Cx<'_> {
                 return err(expr_start(rexpr), "mismatched types: expected `()`, found `&_` (E0308)");
             }
             return Ok((None, Ty::Never));
+        }
+        // Promoted zero-sized literals have no storage. Use the alignment
+        // as their non-null address, including when constant pointer arithmetic
+        // later wraps that address. A named static keeps its own symbol.
+        if !m && match (strip_paren(rexpr), t) {
+            (Expr::Tuple(xs), Ty::Unit) => xs.is_empty(),
+            (Expr::Array(xs), Ty::Array(_, 0)) => xs.is_empty(),
+            (Expr::Path(_, path), Ty::Struct(sid)) if nonlocal_path => {
+                let base = self.prog.base_of(sid);
+                self.prog.structs[base as usize].fields.is_empty() && !self.prog.structs[base as usize].is_enum
+                    && path.segs.last().is_some_and(|seg| seg.name == self.prog.structs[base as usize].name)
+            }
+            _ => false,
+        } && let (0, align) = self.prog.size_align(t) && !self.needs_drop(t)
+        {
+            let ty = Ty::Ref(false, intern(t));
+            self.rg_promoted_ref(e, ty);
+            return Ok((Some(self.b.ins().iconst(PTR, i64::from(align))), ty));
         }
         // A shared reference to a const expression is promoted to static data (`fn f() -> &'static S { &S { x: 1 } }`).
         // Only after the expression is lowered as any other: its errors are the lowering's (a part of another type
@@ -12366,6 +12418,11 @@ impl Cx<'_> {
         self.rg.call_fn_lts = outer_fn;
         if r.is_ok() {
             self.bk_arg_flows(id, &args);
+            if self.rg_on() && let Expr::Path(None, path) = &**func
+                && let [owner, _] = path.segs.as_slice()
+            {
+                self.rg_bound_projection_inputs(chosen, &owner.name, &args);
+            }
         }
         self.rg_took_call(c);
         self.seg_self = None;

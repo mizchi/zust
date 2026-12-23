@@ -5524,6 +5524,13 @@ impl Cx<'_> {
                     self.b.ins().jump(head, &[]);
                     self.b.switch_to_block(done);
                 }
+                // Default for Box<[T]> uses an aligned dangling pointer.
+                // Other empty boxes can still own a real allocation.
+                let align = self.prog.size_align(**e).1;
+                let allocated = self.b.ins().icmp_imm(IntCC::NotEqual, ptr, i64::from(align));
+                let release = self.b.create_block();
+                self.b.ins().brif(allocated, release, &[], out, &[]);
+                self.b.switch_to_block(release);
                 self.free(ptr);
                 self.b.ins().jump(out, &[]);
                 self.b.switch_to_block(out);

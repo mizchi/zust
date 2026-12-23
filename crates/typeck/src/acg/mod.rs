@@ -32,6 +32,7 @@ mod p6_match_drop;
 mod p7_fmt_hash_cmp;
 mod p8_misc;
 mod p9_inline;
+mod reflection;
 mod exhaust;
 mod held;
 mod simd;
@@ -1638,6 +1639,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 || e.contains(RIGID_OPERATOR)
                 || e.contains(RIGID_CALLABLE) || e.contains(RIGID_FN_ARITY)
                 || e.ends_with(UNSIZED_ASSOC_LOCAL)
+                || e.contains("proving this value is `Sized` requires")
                 || non_const_ref_eq(e)
                 // (a formatting trait a type parameter surely lacks: whatever the parameter is)
                 || e.ends_with(RIGID_FMT_BOUND)
@@ -4035,6 +4037,15 @@ impl Cx<'_> {
     }
 
     pub fn parse_ty(&self, t: &crate::parse::Ty) -> R<Ty> {
+        // A type parameter shadows an unqualified primitive of the
+        // same name. Qualified paths still resolve to the primitive.
+        if let crate::parse::Ty::Path(None, path) = t && !path.global
+            && let Some(name) = ident_of(path)
+            && !self.env.params.is_empty() && Ty::prim(name).is_some()
+            && let Some((_, ty)) = self.env.params.iter().find(|(n, _)| n == name)
+        {
+            return Ok(*ty);
+        }
         // (a plain name, the most common, writes no arguments)
         if self.user_code && !matches!(t, crate::parse::Ty::Path(None, p) if p.segs.iter().all(|s| s.args.is_empty())) {
             self.lifetime_args_order(t, 0)?;
@@ -4648,7 +4659,97 @@ impl Cx<'_> {
         Err(self.at(expr_start(init), format!("the trait bound `{unsafety}fn({}){ret} {{{name}}}: {tr}` is not satisfied {}", params.join(", "), crate::traits::SOLVED_NO)))
     }
 
+    // Match a projection on a borrowed parameter without erasing the
+    // lifetime of the receiver. <&'static T as A>::X: Sized does not prove
+    // Sized for an arbitrary <&'a T as A>::X moved out of a box.
+    fn check_sized_projection_regions(&self, f: &ItemFn) -> R<()> {
+        use crate::parse::{Ty as P, Bound, GArg};
+        fn projection(t: &P) -> Option<(&str, bool, &str, &str, &str)> {
+            let P::Path(Some(base), p) = t else { return None };
+            let P::Ref(Some(lt), m, inner) = base.as_ref() else { return None };
+            let P::Path(None, ty) = inner.as_ref() else { return None };
+            let [tr, member] = p.segs.as_slice() else { return None };
+            if !tr.args.is_empty() || !member.args.is_empty() { return None; }
+            Some((lt, *m, ident_of(ty)?, &tr.name, &member.name))
+        }
+        if self.prog.struct_index.contains_key("Box") { return Ok(()); }
+        let preds = &f.sig.generics.preds;
+        for (pat, ty) in &f.sig.params {
+            let (Pat::Ident(false, _, name, None), P::Path(None, p)) = (pat, ty) else { continue };
+            let Some(seg) = p.segs.last().filter(|s| s.name == "Box") else { continue };
+            let [GArg::Ty(inner)] = seg.args.as_slice() else { continue };
+            let Some((lt, m, base, tr, member)) = projection(inner) else { continue };
+            if lt == "'static" || lt == "'_" || !self.prog.assoc_bounds_of(tr, member)
+                .is_some_and(|bs| self.prog.tdb.assoc_may_be_unsized(bs)) { continue; }
+            let mut needs_static = false;
+            for (subject, bounds) in preds {
+                if let Some((bound_lt, bm, bt, btr, bmember)) = projection(subject)
+                    && (bm, bt, btr, bmember) == (m, base, tr, member)
+                    && bounds.iter().any(|b| matches!(b, Bound::Trait(false, path) if ident_of(path) == Some("Sized")))
+                {
+                    needs_static = bound_lt == "'static";
+                    if !needs_static { break; }
+                }
+            }
+            if !needs_static || preds.iter().any(|(t, bs)| matches!(t, P::Path(None, p) if ident_of(p) == Some(lt))
+                && bs.iter().any(|b| matches!(b, Bound::Lifetime(_)))) { continue; }
+            for stmt in &f.block.stmts {
+                let Stmt::Let(binding, _, init, _, _) = stmt else { continue };
+                if let Some(Expr::Unary(op, x, span)) = init.as_ref().map(strip_paren)
+                    && op == "*" && matches!(strip_paren(x), Expr::Path(None, path) if is_ident(path, name))
+                    && matches!(binding, Pat::Ident(false, _, _, None))
+                {
+                    return Err(self.at(span.start, format!("lifetime may not live long enough: proving this value is `Sized` requires that `{lt}` must outlive `'static`")));
+                }
+                if crate::ast_closure::pat_binds_name_pub(binding, name) { break; }
+            }
+        }
+        Ok(())
+    }
+
+    // In a trait method's parameter, the omitted argument of
+    // <Self as Trait>::Assoc is fresh. It cannot stand for the impl's
+    // early-bound lifetime in an invariant object type binding.
+    fn check_object_projection_regions(&self, f: &ItemFn, sig: &FnSig) -> R<()> {
+        use crate::parse::{Bound, GArg, Ty as P};
+        let Some(tr) = &sig.impl_trait else { return Ok(()) };
+        let Some(regions) = &sig.regions else { return Ok(()) };
+        if regions.outer == 0 || regions.self_slots.is_empty() { return Ok(()); }
+        let Some(decl) = self.prog.traits.get(tr).and_then(|methods| methods.iter()
+            .find(|&&id| self.prog.names[id as usize].rsplit("::").next() == Some(f.sig.name.as_str())))
+            .map(|&id| &self.prog.sigs[id as usize]) else { return Ok(()) };
+        if !decl.regions.as_ref().is_some_and(|s| s.outer > 0) { return Ok(()); }
+        for (i, (_, param)) in f.sig.params.iter().enumerate() {
+            let P::Path(None, p) = param else { continue };
+            let Some(seg) = p.segs.last().filter(|seg| seg.name == "Box") else { continue };
+            let [GArg::Ty(P::Dyn(bounds))] = seg.args.as_slice() else { continue };
+            let Some(Ty::Box(Ty::Dyn(expected))) = decl.params.get(i + usize::from(decl.has_self)) else { continue };
+            for bound in bounds {
+                let Bound::Trait(false, path) = bound else { continue };
+                let Some(object) = path.segs.last() else { continue };
+                for arg in &object.args {
+                    let GArg::Bind(key, P::Path(Some(base), assoc)) = arg else { continue };
+                    let [owner, item] = assoc.segs.as_slice() else { continue };
+                    if &owner.name == tr && owner.args.is_empty() && matches!(base.as_ref(), P::Path(None, p) if is_ident(p, "Self"))
+                        && assoc_constraints(expected).iter().any(|(name, ty)| name == key
+                            && matches!(ty, crate::types::TySyn::Assoc(base, member) if member == &item.name
+                                && matches!(base.as_ref(), crate::types::TySyn::Named(n) if n == "Self")))
+                    {
+                        return Err(self.at(assoc.pos, format!("cannot infer an appropriate lifetime for `{tr}` due to conflicting requirements (E0803)")));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn body(&mut self, f: &ItemFn, sig: &FnSig) -> R<()> {
+        if self.inline_depth == 0 && self.user_code {
+            self.check_object_projection_regions(f, sig)?;
+            if self.check_unsized_assoc_locals && !f.sig.generics.preds.is_empty() {
+                self.check_sized_projection_regions(f)?;
+            }
+        }
         // (E0107: a struct or enum of the signature written with another number of lifetime arguments than it has:
         // `Foo<'_, '_, 'a>` for `struct Foo<'c, 'd>`)
         if self.user_code && self.inline_depth == 0 {
@@ -5006,6 +5107,9 @@ impl Cx<'_> {
         // checked against what it does (Rg::member_lts). Not where a bound elides a lifetime (a path to a type with
         // lifetimes it does not write, `impl Iterator<Item = Ref<u8>>`))
         self.rg.member_lts = None;
+        self.rg.erased_future = self.user_code && self.rg.closure.is_none()
+            && (rpitit || self.edition() >= 2024) && use_list.is_none()
+            && f.sig.quals.iter().any(|q| q == crate::parse::OPAQUE_FUTURE);
         self.rg.member_unwritten = false;
         // (an `impl Trait` result's bounds that bind lifetimes of their own (`-> impl for<'a> MyTrait<&'a str>`), of a
         // trait an impl of which relates regions: obligations of its hidden type, checked after rg_begin)

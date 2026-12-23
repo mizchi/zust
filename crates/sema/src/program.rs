@@ -1318,6 +1318,8 @@ pub struct Program {
     /// A struct / enum of the program's: its type parameters' bounds that name a trait alone (`struct S<T: Tr>`), by
     /// the parameter's place, for the well-formedness of the types a body writes or a closure's parameters get
     pub adt_trait_bounds: FxMap<u32, Vec<(usize, String)>>,
+    /// Plain `where Self: Trait` constraints on a struct or enum.
+    pub adt_self_bounds: FxMap<u32, Vec<String>>,
     /// Callable signatures and associated type equations on a struct or
     /// enum's type arguments, indexed by the input parameter's position.
     pub adt_signature_bounds: FxMap<u32, Vec<(usize, String)>>,
@@ -1831,6 +1833,12 @@ pub struct Program {
     pub panic_source: Option<PanicSource>,
     /// Crate path used by std::any::type_name when present.
     pub type_name_crate: Option<String>,
+    /// Lexical parent functions of hoisted local items, for reflection.
+    pub type_name_owners: Vec<(String, u32)>,
+    /// Generic functions that return type_name::<T>() for their one input.
+    pub type_name_wrappers: Vec<u32>,
+    /// Async closure definitions with a separate future body.
+    pub type_name_async: Vec<u32>,
     /// Consts and statics
     pub consts: Vec<ConstDef>,
     /// Anonymous values are checked at their declarations and have no name for lookup.
@@ -1878,6 +1886,9 @@ pub struct Program {
     pub has_drop: bool,
     /// The definitions of impls' associated types
     pub assocs: Vec<AssocDef>,
+    /// Concrete array impls that only need projection, indexed separately so
+    /// their length never aliases a u32 length or a const parameter marker.
+    wide_array_assocs: Vec<WideArrayAssoc>,
     /// (trait, associated type) -> the bounds of its declaration (`type Y: Clone;`)
     pub assoc_bounds: HashMap<(String, String), Vec<String>>,
     /// The associated types of the program's traits that a where clause of their trait names with arguments (`trait
@@ -4709,6 +4720,9 @@ impl Program {
             panic_handler: None,
             panic_source: None,
             type_name_crate: None,
+            type_name_owners: vec![],
+            type_name_wrappers: vec![],
+            type_name_async: vec![],
             consts: vec![],
             anonymous_consts: vec![],
             const_index: FxMap::default(),
@@ -4720,6 +4734,7 @@ impl Program {
             alias_const_param_tys: FxMap::default(),
             copy_params: FxMap::default(),
             adt_trait_bounds: FxMap::default(),
+            adt_self_bounds: FxMap::default(),
             adt_signature_bounds: FxMap::default(),
             unsized_params: FxMap::default(),
             fn_sized_gens: FxMap::default(),
@@ -4786,6 +4801,7 @@ impl Program {
             track_caller: Default::default(),
             tracked_extern_sites: Default::default(),
             assocs: vec![],
+            wide_array_assocs: vec![],
             assoc_bounds: Default::default(),
             assoc_where_unread: Default::default(),
             gat_declared: Default::default(),
@@ -5443,18 +5459,21 @@ impl Program {
                             p.direct_ref_fields.insert(id, mask);
                         }
                     }
-                } else if ii >= user && crate::prelude::unrenamed(name) == "Iter" {
-                    // The prelude's slice iterator uses a raw pointer. Its public type
-                    // carries the slice borrow, so the element must outlive that region.
+                } else if ii >= user && matches!(crate::prelude::unrenamed(name), "Iter" | "BtIterMut" | "__BtRMut") {
+                    // Raw-pointer iterators still carry the lifetime of the collection.
                     p.adt_regions.insert(sdefs.len() as u32, std::sync::Arc::new(crate::types::RAdtSyn {
                         lts: vec!["'slice".to_owned()],
                         fields: vec![],
                         outlives: vec![],
-                        ty_outlives: vec![("T".to_owned(), 0)],
+                        ty_outlives: sm.adt_generics.iter().map(|g| (g.clone(), 0)).collect(),
                     }));
                 }
                 // The declared types of its const parameters, by the parameter's place.
                 for (pn, bs) in &sm.adt_bounds {
+                    if ii < user && pn == "Self" {
+                        p.adt_self_bounds.entry(sdefs.len() as u32).or_default().extend(bs.iter().cloned());
+                        continue;
+                    }
                     let decl = bs.iter().find_map(|b| b.strip_prefix(CONST_GENERIC)?.strip_prefix(':'));
                     if let (Some(d), Some(k)) = (decl, sm.adt_generics.iter().position(|g| g == pn)) {
                         p.const_param_tys.entry(sdefs.len() as u32).or_default().push((k, d.to_string()));
@@ -5682,6 +5701,18 @@ impl Program {
                 p.edition = p.edition_of_item(ii, edition);
             }
             for (k, a) in sm.assocs.iter().enumerate() {
+                if a.generics.is_empty() && let TySyn::Array(element, len) = &a.self_ty
+                    && let Some(n) = p.wide_array_syn_len(len)
+                {
+                    if let (Ok(element), Ok(value)) = (p.resolve_g(element, &[]), p.resolve_assoc_value(&a.value, &[], items, ii)) {
+                        let (tr, args) = impl_trait_of(&p, items, sums, ii, &[]);
+                        if args.as_ref().is_none_or(Vec::is_empty) {
+                            p.wide_array_assocs.push(WideArrayAssoc { element, len: n, tr, name: a.name.clone(), value });
+                            early.push((ii, k));
+                            continue;
+                        }
+                    }
+                }
                 if syn_has_app(&a.self_ty, &p.aliases) || syn_has_app(&a.value, &p.aliases) {
                     continue;
                 }
@@ -6030,6 +6061,12 @@ impl Program {
                 };
                 // Resolve the declaration in the impl's scope before validating const
                 // arguments. Its own parameters can shadow constants from the program.
+                if ii < user && !p.const_trait_impl && e.contains('.') && e.contains("::")
+                    && let crate::lexer::ItemKind::TraitMember(owner) = it.kind
+                    && let Some(error) = p.trait_tuple_drop(e, &sums[owner as usize], sums)
+                {
+                    return Err(format!("{}:1: {error}", it.line));
+                }
                 let resolved = if names_param { p.resolve_g(t, &gn) }
                 else if matches!(t, TySyn::FnPtr(..)) && matches!(it.kind, crate::lexer::ItemKind::TraitMember(_)) { p.resolve_g(t, &["Self"]) }
                 else { p.resolve(t) };
@@ -13628,8 +13665,17 @@ impl Program {
                 return resolved;
             }
             TySyn::Assoc(b, n) => {
-                let bt = r(b)?;
                 let (n, tr) = crate::ast_types::split_trait_assoc(n);
+                if let TySyn::Array(element, len) = &**b && let Some(count) = self.wide_array_syn_len(len) {
+                    let element = r(element)?;
+                    let mut values = self.wide_array_assocs.iter().filter(|a|
+                        a.element == element && a.len == count && a.name == n && tr.is_none_or(|tr| tr == a.tr));
+                    if let Some(def) = values.next() && values.next().is_none() {
+                        return Ok(def.value);
+                    }
+                    return Err(format!("cannot resolve associated type `{n}` for `[{}; {count}]`", self.tn(element)));
+                }
+                let bt = r(b)?;
                 let (n, std_impls) = match n.strip_prefix(crate::ast_types::NO_STD_ASSOC) {
                     Some(x) => (x, false),
                     None => (n, true),
@@ -14017,6 +14063,14 @@ impl Program {
             }
         }
         format!("{line}:1: {error}")
+    }
+
+    fn wide_array_syn_len(&self, len: &ArrLen) -> Option<u64> {
+        let n = match len {
+            ArrLen::Lit(n) => *n,
+            ArrLen::Const(c) => self.const_array_size(c).ok()?,
+        };
+        (n >= u64::from(CONST_LEN_BASE)).then_some(n)
     }
 
     fn const_array_size(&self, name: &str) -> R<u64> {
@@ -24385,7 +24439,10 @@ impl Program {
 
     fn same_closed_dyn_arguments(&self, a: &str, b: &str, depth: u32) -> bool {
         use crate::parse::{Bound, ItemKind, Ty as PTy};
-        if depth > 24 || [a, b].iter().any(|s| s.contains('\'') || s.contains(PMARK)) {
+        // A lifetime written solely on a qualified projection may
+        // disappear during normalization. Its result still has to pass
+        // the region-free comparison below.
+        if depth > 24 || [a, b].iter().any(|s| s.contains(PMARK) || s.contains('\'') && !s.contains(" as ")) {
             return false;
         }
         let ((a, a_send, a_sync), (b, b_send, b_sync)) = (crate::types::dyn_autos(a), crate::types::dyn_autos(b));
@@ -24393,7 +24450,7 @@ impl Program {
             return false;
         }
 
-        let parse = |text| {
+        let parse = |text: &str| {
             let file = crate::parse::parse_file(&format!("type __B = dyn {text};")).ok()?;
             let ItemKind::Type(_, _, _, Some(PTy::Dyn(mut bounds))) = file.items.into_iter().next()?.kind else { return None };
             let Bound::Trait(false, path) = bounds.pop()? else { return None };
@@ -24401,6 +24458,11 @@ impl Program {
                 return None;
             }
             if path.segs[..path.segs.len() - 1].iter().any(|seg| !seg.args.is_empty()) {
+                return None;
+            }
+            if text.contains('\'') && !path.segs.last()?.args.iter().all(|a| {
+                matches!(a, crate::parse::GArg::Bind(_, PTy::Path(Some(_), _)))
+            }) {
                 return None;
             }
             Some(path)
@@ -25267,6 +25329,32 @@ impl Program {
             let header = headers[side as usize];
             !unsized_binding(&u, other, ty, 0) || header.impl_generics.get(i as usize).is_some_and(|g| header.adt_unsized.contains(&g.0))
         })
+    }
+
+    /// Const qualification checks the entire tuple temporary, even if its
+    /// projected field is the only one used. An unconstrained parameter
+    /// can have drop glue regardless of the types used by existing impls.
+    fn trait_tuple_drop(&self, body: &str, header: &Summary, sums: &[Summary]) -> Option<String> {
+        use crate::parse::Expr;
+        let Expr::Field(base, field, _) = crate::parse::parse_expr(body).ok()? else { return None };
+        let Expr::Tuple(parts) = strip_parens(&base) else { return None };
+        parts.get(field.parse::<usize>().ok()?)?;
+        for part in parts {
+            let Expr::Path(None, path) = strip_parens(part) else { continue };
+            let [subject, member] = path.segs.as_slice() else { continue };
+            let Some((_, bounds)) = header.trait_generics.iter().find(|(p, _)| p == &subject.name) else { continue };
+            for bound in bounds {
+                let Some((tr, args)) = crate::ast_summary::bound_args(bound) else { continue };
+                let Some(TySyn::Named(result)) = self.trait_const_types.get(&format!("{tr}::{}", member.name)) else { continue };
+                let Some(decl) = sums.iter().find(|s| s.trait_decl.as_ref() == Some(&tr)) else { continue };
+                let Some(slot) = decl.trait_generics.iter().filter(|(p, _)| !p.starts_with('#')).position(|(p, _)| p == result) else { continue };
+                let Some(TySyn::Named(ty)) = args.get(slot) else { continue };
+                if header.trait_generics.iter().any(|(p, bounds)| p == ty && bounds.is_empty()) {
+                    return Some(format!("destructor of tuple containing `{ty}` cannot be evaluated at compile-time (E0493)"));
+                }
+            }
+        }
+        None
     }
 
     /// Compare an impl's associated constant with the trait declaration using that impl's type arguments.
@@ -28086,6 +28174,16 @@ pub fn syn_long_len(t: &TySyn) -> bool {
     }
 }
 
+#[derive(Clone, Debug)]
+struct WideArrayAssoc {
+    element: Ty,
+    len: u64,
+    tr: String,
+    name: String,
+    value: Ty,
+}
+
+
 /// t names n: the type parameter, a path's first segment or an associated type's base
 fn syn_names(t: &TySyn, n: &str) -> bool {
     match t {
@@ -28325,7 +28423,13 @@ impl VarianceCache {
         // (the prelude's types stand for std's: raw pointers in them are as `NonNull` (covariant); its cells are
         // invariant)
         if let Some(covariant) = prog.prelude_adt_covariant(base, self.prelude_from.unwrap_or(prog.prelude_from)) {
-            let v: std::sync::Arc<[Var]> = vec![if covariant { Var::Co } else { Var::Inv }; nl + ng].into();
+            // Mutable BTreeMap views borrow the map covariantly, but both
+            // key and value types must remain invariant.
+            let mut slots = vec![if covariant { Var::Co } else { Var::Inv }; nl + ng];
+            if matches!(prog.structs[base as usize].name.as_str(), "BtIterMut" | "__BtRMut" | "__BtOccupiedE" | "__BtVacantE" | "__BtE") {
+                slots[nl..].fill(Var::Inv);
+            }
+            let v: std::sync::Arc<[Var]> = slots.into();
             self.variance.insert(base, v.clone());
             return v;
         }

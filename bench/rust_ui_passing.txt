@@ -604,6 +604,7 @@ compile-fail	async-await/async-closures/suggest-impl-async-fn-issue-148493.rs
 compile-fail	async-await/async-closures/tainted-body-2.rs
 compile-fail	async-await/async-closures/tainted-body.rs
 check-pass	async-await/async-closures/truncated-fields-when-imm.rs
+run-pass	async-await/async-closures/type-name.rs
 check-pass	async-await/async-closures/unifying-function-types-involving-hrtb.rs
 check-pass	async-await/async-closures/validate-synthetic-body.rs
 compile-fail	async-await/async-closures/without-precise-captures-we-are-powerless.rs
@@ -1140,6 +1141,7 @@ compile-fail	borrowck/assign-imm-local-twice.rs
 check-pass	borrowck/assign-never-type.rs
 compile-fail	borrowck/assign_mutable_fields.rs
 compile-fail	borrowck/assignment-to-immutable-ref.rs
+check-pass	borrowck/async-reference-generality.rs
 compile-fail	borrowck/async-trait-proposes-let-binding.rs
 compile-fail	borrowck/augmented-assignments.rs
 compile-fail	borrowck/bad-drop-side-effects.rs
@@ -2877,6 +2879,7 @@ compile-fail	consts/issue-70942-trait-vs-impl-mismatch.rs
 compile-fail	consts/issue-76064.rs
 compile-fail	consts/issue-78655.rs
 check-pass	consts/issue-79152-const-array-index.rs
+compile-fail	consts/issue-79690.rs
 compile-fail	consts/issue-87046.rs
 check-pass	consts/issue-88071.rs
 check-pass	consts/issue-88649.rs
@@ -2911,6 +2914,7 @@ check-pass	consts/min_const_fn/min_const_fn_dyn.rs
 check-pass	consts/min_const_fn/min_const_fn_unsafe_ok.rs
 compile-fail	consts/min_const_fn/promotion.rs
 compile-fail	consts/mir_check_nonconst.rs
+compile-fail	consts/miri_unleashed/feature-gate-unleash_the_miri_inside_of_you.rs
 compile-fail	consts/missing-larger-array-impl.rs
 compile-fail	consts/missing_assoc_const_type.rs
 compile-fail	consts/missing_assoc_const_type2.rs
@@ -2991,6 +2995,7 @@ compile-fail	consts/value-suggestion-ice-123906.rs
 compile-fail	consts/write-to-static-mut-in-static.rs
 run-pass	consts/write_to_mut_ref_dest.rs
 compile-fail	consts/write_to_static_via_mut_ref.rs
+run-pass	consts/zst_no_llvm_alloc.rs
 compile-fail	contracts/internal_machinery/internal-feature-gating.rs
 compile-fail	coroutine/coroutine-in-orphaned-anon-const.rs
 check-pass	coroutine/issue-53548-1.rs
@@ -4401,6 +4406,7 @@ compile-fail	generic-associated-types/issue-68656-unsized-values.rs
 check-pass	generic-associated-types/issue-70303.rs
 compile-fail	generic-associated-types/issue-70304.rs
 compile-fail	generic-associated-types/issue-71176.rs
+compile-fail	generic-associated-types/issue-74684-1.rs
 check-pass	generic-associated-types/issue-76407.rs
 compile-fail	generic-associated-types/issue-76535.rs
 run-pass	generic-associated-types/issue-76826.rs
@@ -4764,6 +4770,7 @@ compile-fail	impl-trait/in-trait/bad-item-bound-within-rpitit-2.rs
 compile-fail	impl-trait/in-trait/bad-item-bound-within-rpitit.rs
 compile-fail	impl-trait/in-trait/bad-projection-from-opaque.rs
 check-pass	impl-trait/in-trait/box-coerce-span-in-default.rs
+compile-fail	impl-trait/in-trait/cannot-capture-intersection.rs
 compile-fail	impl-trait/in-trait/check-wf-on-non-defaulted-rpitit.rs
 check-pass	impl-trait/in-trait/deep-match-works.rs
 compile-fail	impl-trait/in-trait/deep-match.rs
@@ -4830,6 +4837,7 @@ check-pass	impl-trait/inside-item-nested-in-anon-const.rs
 compile-fail	impl-trait/issues/fuzzer-ice-issue-112201.rs
 compile-fail	impl-trait/issues/infinite-impl-trait-issue-38064.rs
 compile-fail	impl-trait/issues/issue-100075-2.rs
+compile-fail	impl-trait/issues/issue-100075.rs
 check-pass	impl-trait/issues/issue-100187.rs
 compile-fail	impl-trait/issues/issue-102605.rs
 compile-fail	impl-trait/issues/issue-103181-2.rs
@@ -4936,6 +4944,7 @@ compile-fail	impl-trait/projection-mismatch-in-impl-where-clause.rs
 build-pass	impl-trait/projection.rs
 check-pass	impl-trait/question_mark.rs
 check-pass	impl-trait/recursive-auto-trait.rs
+compile-fail	impl-trait/recursive-ice-101862.rs
 check-pass	impl-trait/recursive-impl-trait-type-direct.rs
 compile-fail	impl-trait/recursive-impl-trait-type-through-non-recursive.rs
 check-pass	impl-trait/recursive-parent-trait-method-call.rs
@@ -5003,6 +5012,7 @@ check-pass	implied-bounds/implied-bounds-unconstrained-1.rs
 check-pass	implied-bounds/implied-bounds-unconstrained-2.rs
 check-pass	implied-bounds/implied_bounds_entailment_alias_var.rs
 check-pass	implied-bounds/implied_bounds_entailment_skip_non_outlives.rs
+compile-fail	implied-bounds/issue-100690.rs
 check-pass	implied-bounds/issue-101951.rs
 check-pass	implied-bounds/normalization.rs
 compile-fail	implied-bounds/overflow.rs
@@ -5494,6 +5504,7 @@ run-pass	layout/aggregate-lang/union-align.rs
 run-pass	layout/aggregate-lang/union-offsets.rs
 run-pass	layout/aggregate-lang/union-size.rs
 compile-fail	layout/base-layout-is-sized-ice-123078.rs
+run-pass	layout/big-type-no-err.rs
 compile-fail	layout/cannot-transmute-unnormalizable-type.rs
 compile-fail	layout/failed-to-get-layout-for-type-error-ice-92979.rs
 compile-fail	layout/ice-non-last-unsized-field-issue-121473.rs
@@ -5614,6 +5625,7 @@ check-pass	lifetimes/field-borrow-lifetime-inference.rs
 run-pass	lifetimes/for-loop-region-links.rs
 compile-fail	lifetimes/fullwidth-ampersand.rs
 check-pass	lifetimes/if-else-branches-lifetime-coercion.rs
+compile-fail	lifetimes/implicit-lifetime-in-assoc-type-projection.rs
 compile-fail	lifetimes/issue-103582-hint-for-missing-lifetime-bound-on-trait-object-using-type-alias.rs
 check-pass	lifetimes/issue-104432-unused-lifetimes-in-expansion.rs
 compile-fail	lifetimes/issue-105227.rs
@@ -6867,6 +6879,7 @@ run-pass	mir/mir_match_arm_guard.rs
 run-pass	mir/mir_match_test.rs
 run-pass	mir/mir_misc_casts.rs
 run-pass	mir/mir_raw_fat_ptr.rs
+run-pass	mir/mir_refs_correct.rs
 run-pass	mir/mir_small_agg_arg.rs
 run-pass	mir/mir_static_subtype.rs
 run-pass	mir/mir_struct_with_assoc_ty.rs
@@ -7203,6 +7216,7 @@ compile-fail	nll/issue-48803.rs
 run-pass	nll/issue-50343.rs
 run-pass	nll/issue-50461-used-mut-from-moves.rs
 check-pass	nll/issue-50716-1.rs
+compile-fail	nll/issue-50716.rs
 compile-fail	nll/issue-51191.rs
 compile-fail	nll/issue-51244.rs
 compile-fail	nll/issue-51268.rs
@@ -9369,6 +9383,7 @@ compile-fail	resolve/resolve-type-param-in-item-in-trait.rs
 compile-fail	resolve/resolve-unknown-trait.rs
 compile-fail	resolve/resolve-variant-assoc-item.rs
 compile-fail	resolve/shadow-const-param.rs
+run-pass	resolve/shadow-primitives.rs
 check-pass	resolve/slice-as-slice.rs
 run-pass	resolve/struct-function-same-name-2445.rs
 build-pass	resolve/struct-function-same-name-2487.rs
@@ -10783,6 +10798,7 @@ compile-fail	traits/associated_type_bound/assoc_type_bound_with_struct.rs
 compile-fail	traits/associated_type_bound/check-trait-object-bounds-1.rs
 run-pass	traits/associated_type_bound/check-trait-object-bounds-2-ok.rs
 compile-fail	traits/associated_type_bound/check-trait-object-bounds-2.rs
+compile-fail	traits/associated_type_bound/check-trait-object-bounds-3.rs
 compile-fail	traits/associated_type_bound/check-trait-object-bounds-4.rs
 compile-fail	traits/associated_type_bound/check-trait-object-bounds-5.rs
 compile-fail	traits/associated_type_bound/check-trait-object-bounds-6.rs
@@ -11428,6 +11444,7 @@ compile-fail	type/type-error-break-tail.rs
 compile-fail	type/type-mismatch-multiple.rs
 compile-fail	type/type-mismatch-same-crate-name.rs
 compile-fail	type/type-mismatch.rs
+run-pass	type/type-name-basic.rs
 compile-fail	type/type-parameter-defaults-referencing-Self-ppaux.rs
 compile-fail	type/type-parameter-defaults-referencing-Self.rs
 compile-fail	type/type-parameter-names.rs
@@ -11640,6 +11657,7 @@ compile-fail	typeck/terr-sorts.rs
 check-pass	typeck/tuple-ref-order-distinct-impls.rs
 compile-fail	typeck/type-arguments-on-local-variable-60989.rs
 compile-fail	typeck/type-inference-for-associated-types-69683.rs
+run-pass	typeck/type-name-intrinsic-usage-61894.rs
 compile-fail	typeck/type-placeholder-fn-in-const.rs
 compile-fail	typeck/typeck-builtin-bound-type-parameters.rs
 compile-fail	typeck/typeck-cast-pointer-to-float.rs
@@ -11954,6 +11972,7 @@ compile-fail	variance/leaking-unnameables.rs
 check-pass	variance/smart-pointers-covariant.rs
 compile-fail	variance/type-resolve-error-two-structs-deep.rs
 compile-fail	variance/variance-associated-types2.rs
+compile-fail	variance/variance-btree-invariant-types.rs
 compile-fail	variance/variance-cell-is-invariant.rs
 compile-fail	variance/variance-contravariant-arg-object.rs
 compile-fail	variance/variance-contravariant-arg-trait-match.rs

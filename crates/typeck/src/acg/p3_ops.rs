@@ -2972,6 +2972,16 @@ impl Cx<'_> {
                 }
             }
         }
+        if inst.is_none() && alias_pattern.is_none() && sol.iter().any(Option::is_none)
+            && let Some(bounds) = self.prog.adt_self_bounds.get(&self.prog.base_of(base))
+        {
+            for tr in bounds {
+                if let Some(args) = self.infer_from_self_bound(self.prog.base_of(base), tr, &sol) {
+                    sol.iter_mut().zip(args).for_each(|(param, t)| *param = Some(t));
+                    break;
+                }
+            }
+        }
         // Before the aggregate exists, each initialized field is an
         // independent temporary. Keep it live across later early exits.
         let mut prefix = Vec::new();

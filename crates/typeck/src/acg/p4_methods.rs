@@ -119,6 +119,16 @@ impl Cx<'_> {
         let mc_recv: &Expr = mc_recv;
         let _ = (mc_name, mc_tf, mc_args);
         let name = mc_name.to_string();
+        // `(&[]).as_ptr()` gets its otherwise unconstrained element
+        // from the expected pointer, just as an empty array argument does.
+        if name == "as_ptr" && mc_args.is_empty() && mc_tf.is_empty()
+            && let Some(Ty::Ptr(false, element)) = expected
+            && let Expr::Ref(false, array) = strip_paren(mc_recv)
+            && let literal @ Expr::Array(xs) = strip_paren(array) && xs.is_empty()
+            && !element.is_unsized() && !has_hole(self.prog, *element)
+        {
+            self.lets.insert(literal as *const Expr as usize, Ty::Array(element, 0));
+        }
         // (an array's `map(f)`: the prelude's `__exr_array_map(a, f)`, which moves the array in)
         if name == "map" && mc_args.len() == 1 && self.prog.index.contains_key("__exr_array_map")
             && (matches!(self.peek(mc_recv).map(|t| self.strip_refs(t)), Some(Ty::Array(..)))

@@ -25777,3 +25777,66 @@ fn invariant_assignment_points_to_parameter_reborrow() {
     let lifetime = Some((1, "lifetime may not live long enough"));
     part118_cases(&[(source, lifetime, lifetime)]);
 }
+
+#[test]
+fn projected_inputs_keep_their_named_lifetime() {
+    let src = r#"trait Family {
+    type Item<'x>: ?Sized;
+    fn take<'x>(v: &'x Self::Item<'x>) -> &'x Self::Item<'x> { v }
+}
+impl<T> Family for T { type Item<'x> = [u8]; }
+fn test<'a, T: ?Sized + Family<Item<'a> = [u8]>>(_: Box<T>) -> &'static T::Item<'a> {
+    let bytes = [0; 1];
+    let _v = T::take(&bytes);
+    todo!()
+}
+fn run() { test(Box::new(0)); }
+"#;
+    let bad = Some((8, "does not live long enough"));
+    part118_cases(&[(src, bad, bad), (&src.replace("let bytes", "static bytes: [u8; 1]"), None, None)]);
+}
+
+#[test]
+fn projected_inputs_require_a_general_callback() {
+    let src = r#"struct View<'a, T>(&'a mut T);
+fn all<T, F: FnOnce(&mut View<T>)>(f: F) {}
+fn forward<'a, T: 'a, F: FnOnce(&mut View<'a, T>)>(f: F) {
+    all(f)
+}
+"#;
+    let bad = Some((4, "closure, found `F`"));
+    part118_cases(&[(src, bad, bad), (&src.replace("View<'a, T>)", "View<T>)"), None, None)]);
+}
+
+#[test]
+fn projected_inputs_in_dyn_conversion_bounds() {
+    let src = r#"trait Convert<'a> { type Item: Into<&'static str> + From<&'a str>; }
+fn get<'a, T: Convert<'a> + ?Sized>(s: &'a str) -> &'static str { T::Item::from(s).into() }
+fn run() {
+    let s = String::from("text");
+    let _x = get::<dyn Convert<Item = &str>>(&s);
+}
+"#;
+    let bad = Some((5, "does not live long enough"));
+    part118_cases(&[(src, bad, bad), (&src.replace("(&s)", "(\"ok\")"), None, None)]);
+}
+
+#[test]
+fn projected_inputs_in_returned_boxed_future() {
+    let src = r#"use std::pin::Pin;
+use std::future::Future;
+trait Api { fn get<'a, 'b>(&'a self, x: &'b i32) -> impl Future<Output = i32>; }
+trait Erased {
+    fn query<'a, 'b, 'c>(&'a self, x: &'b i32) -> Pin<Box<dyn Future<Output = i32> + 'c>>
+    where 'a: 'c, 'b: 'c;
+}
+struct Wrapper<T>(T);
+impl<T: Erased> Api for Wrapper<T> {
+    fn get<'a, 'b>(&'a self, x: &'b i32) -> impl Future<Output = i32> {
+        self.0.query(x)
+    }
+}
+"#;
+    let bad = Some((11, "captures lifetime"));
+    part118_cases(&[(src, bad, bad), (&src.replace("get<'a, 'b>", "get<'a: 'b, 'b>"), None, None)]);
+}

@@ -4586,6 +4586,7 @@ impl Session {
         }
         if memchr::memmem::find(src0.as_bytes(), b"type_name").is_some() {
             let stem = self.ctx.map.inputs.first().and_then(|path| path.file_stem()).and_then(|name| name.to_str());
+            reflection_paths(&mut prog, &src, &items[..user], &sums[..user]);
             prog.type_name_crate = Some(crate::macros::crate_name_attribute(src0).map(str::to_owned)
                 .unwrap_or_else(|| stem.unwrap_or("rust_out").replace('-', "_")));
         }
@@ -7316,6 +7317,51 @@ fn pattern_shadows(f: &ItemFn, n: &str) -> bool {
     !n.contains("::") && (f.sig.params.iter().any(|(p, _)| crate::ast_closure::pat_binds_name_pub(p, n)) || binds_name(&f.block, n))
 }
 
+/// A return from an if-let can feed a different instantiation back into
+/// an opaque result. Substitute the producer's input before comparing
+/// the variant payload with the parameter it replaces.
+fn recursive_payload_changes(prog: &Program, id: u32, f: &ItemFn, arg: &Expr, index: usize) -> bool {
+    let path = |e: &Expr, name: &str| matches!(e, Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == name);
+    let sig = &prog.sigs[id as usize];
+    if sig.has_self || !matches!(arg, Expr::Path(None, _)) { return false; }
+    let Some(&parameter) = sig.params.get(index) else { return false };
+    let mut bare = parameter;
+    while let Ty::Ref(_, inner) = bare { bare = *inner; }
+    let Ty::Param(slot) = bare else { return false };
+    for st in &f.block.stmts {
+        let Stmt::Expr(Expr::If(cond, body, _), _) = st else { continue };
+        let Expr::Let(pattern, value) = cond.as_ref() else { continue };
+        let Pat::TupleStruct(variant, pats) = pattern.as_ref() else { continue };
+        let Expr::Call(callee, inputs) = value.as_ref() else { continue };
+        let Expr::Path(None, p) = callee.as_ref() else { continue };
+        let [func] = p.segs.as_slice() else { continue };
+        let Some(&producer) = prog.index.get(&func.name) else { continue };
+        let ps = &prog.sigs[producer as usize];
+        let ([Ty::Param(k)], [input], Ty::Struct(result)) = (ps.params.as_slice(), inputs.as_slice(), ps.ret) else { continue };
+        let Some(pos) = f.sig.params.iter().position(|(pat, _)| matches!(pat, Pat::Ident(_, _, n, None) if path(input, n))) else { continue };
+        let Some(&input_ty) = sig.params.get(pos) else { continue };
+        let Some(v) = prog.structs[prog.base_of(result) as usize].variants.iter().find(|v| variant.segs.last().is_some_and(|s| s.name == v.name)) else { continue };
+        let mut sol = vec![None; ps.generics.len()];
+        let Some(target) = sol.get_mut(*k as usize) else { continue };
+        *target = Some(input_ty);
+        for (pat, (_, field, _)) in pats.iter().zip(&v.fields) {
+            let Pat::Ident(false, _, n, None) = pat else { continue };
+            if !path(arg, n) || binds_name(body, n) || pattern_shadows(f, &func.name) { continue; }
+            let mut returned = false;
+            each_return(body, "", true, &mut |e, _| {
+                if let Expr::Call(_, args) = e && args.get(index).is_some_and(|x| std::ptr::eq(x, arg)) { returned = true; }
+            });
+            if !returned { continue; }
+            let actual = prog.subst(*field, &prog.structs[result as usize].args);
+            let mut payload = prog.partial_subst(actual, &sol);
+            let mut pt = parameter;
+            while let (Ty::Ref(_, p), Ty::Ref(_, a)) = (pt, payload) { pt = *p; payload = *a; }
+            if pt == bare && matches!(payload, Ty::Ref(_, inner) if *inner == Ty::Param(slot)) { return true; }
+        }
+    }
+    false
+}
+
 /// The fn `f` (named `me`, generic) gives its own result for other arguments (each instance's type the next one's):
 /// a call of it whose arguments make another instance (other_self_instance) is its value, the tail's or a `return`'s.
 /// With no other value (the tail diverges), that is E0720 at the signature (`fn opaque<T>(t: T) -> impl Sized {
@@ -7323,7 +7369,7 @@ fn pattern_shadows(f: &ItemFn, n: &str) -> bool {
 /// parameter, found `Option<T>`") is at the last value, the tail (its position in the body, None for the signature).
 /// A call that passes the parameters on (`f(n - 1, t)`) is the fn's own instance, whose result is the hidden type
 /// itself, which rustc accepts
-fn self_instance_error(f: &ItemFn, me: &str, opaque_ret: &dyn Fn(&str) -> Option<String>) -> Option<(Option<crate::parse::Pos>, String)> {
+fn self_instance_error(prog: &Program, id: u32, f: &ItemFn, me: &str, opaque_ret: &dyn Fn(&str) -> Option<String>) -> Option<(Option<crate::parse::Pos>, String)> {
     use crate::parse::{Expr, GArg, GParam, Stmt, Ty};
     if !f.sig.generics.params.iter().any(|param| matches!(param, GParam::Ty(..)))
         && !f.sig.params.iter().any(|(_, ty)| matches!(ty, Ty::Impl(_)))
@@ -7347,7 +7393,8 @@ fn self_instance_error(f: &ItemFn, me: &str, opaque_ret: &dyn Fn(&str) -> Option
     let tail_visible = each_return(&f.block, me, visible, &mut |x, visible| match self_args(x, me, visible) {
         Some((g, a)) => {
             if ret_other.is_none() {
-                ret_other = other_self_instance(f, me, g, a, opaque_ret);
+                ret_other = other_self_instance(f, me, g, a, opaque_ret).or_else(||
+                    a.iter().enumerate().any(|(k, arg)| recursive_payload_changes(prog, id, f, arg, k)).then_some(None));
             }
         }
         None => ret_value |= !diverges(x),
@@ -7360,6 +7407,41 @@ fn self_instance_error(f: &ItemFn, me: &str, opaque_ret: &dyn Fn(&str) -> Option
         Some(t) => format!("expected generic type parameter, found `{t}` (E0792)"),
         None => "non-defining opaque type use in defining scope (E0792)".to_string(),
     };
+    // A recursive call at another instantiation is also a defining use
+    // when a concrete destination constrains its result away from a return.
+    if visible && !pattern_shadows(f, me) {
+        for st in &f.block.stmts {
+            let call = match st {
+                Stmt::Let(_, Some(Ty::Path(None, ty)), Some(call), _, _) if ty.segs.last().is_some_and(|s| prog.struct_index.contains_key(&s.name)) => call,
+                Stmt::Expr(Expr::MethodCall(receiver, method, _, args, _), _)
+                    if let [Expr::Ref(mutable, call)] = args.as_slice()
+                    && let Some(owner) = match receiver.as_ref() {
+                        Expr::Macro(p, ..) if p.segs.last().is_some_and(|s| s.name == "vec") => Some("Vec"),
+                        Expr::Call(c, _) if let Expr::Path(None, p) = c.as_ref()
+                            && let [owner, constructor] = p.segs.as_slice() && constructor.name == "new" => Some(owner.name.as_str()),
+                        _ => None,
+                    }
+                    && let Some(&sid) = prog.struct_index.get(owner)
+                    && let Some(method_id) = prog.method(sid, method)
+                    && matches!(prog.sigs[method_id as usize].params.as_slice(), [_, crate::types::Ty::Ref(m, crate::types::Ty::Struct(s))]
+                        if m == mutable && prog.base_of(*s) == sid) => call.as_ref(),
+                _ => continue,
+            };
+            let Some((_, args)) = self_args(call, me, true) else { continue };
+            for ((pat, ty), arg) in f.sig.params.iter().zip(args) {
+                let (Pat::Ident(false, _, name, None), Ty::Impl(bounds)) = (pat, ty) else { continue };
+                if let Expr::MethodCall(obj, method, _, xs, _) = arg
+                    && method == "as_ref" && xs.is_empty() && !binds_name(&f.block, name)
+                    && matches!(obj.as_ref(), Expr::Path(None, p) if p.segs.len() == 1 && &p.segs[0].name == name)
+                    && let [crate::parse::Bound::Trait(false, tr)] = bounds.as_slice()
+                    && let Some(segment) = tr.segs.last().filter(|s| s.name == "AsRef")
+                    && let [GArg::Ty(target)] = segment.args.as_slice()
+                {
+                    return Some((Some(crate::parse::expr_pos(call)), found(Some(format!("&{}", crate::parse::ty_text(target))))));
+                }
+            }
+        }
+    }
     if let (Some(tail), Some(shown)) = (tail, tail_other) {
         return Some(if ret_value { (Some(crate::parse::expr_pos(tail)), found(shown)) } else { (None, unresolved()) });
     }
@@ -7835,7 +7917,7 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                         _ => None,
                     }
                 };
-                if let Some(e) = self_instance_error(&f, &me, &opaque_ret) {
+                if let Some(e) = self_instance_error(prog, id, &f, &me, &opaque_ret) {
                     let it = &items[ii as usize];
                     return Err(match e {
                         (None, m) => format!("{}:1: {m}", it.line),
@@ -23294,6 +23376,9 @@ impl Session {
             }
             if let Some(root) = &a.prog.type_name_crate {
                 h.add(root);
+                h.add(&a.prog.type_name_owners);
+                h.add(&a.prog.type_name_wrappers);
+                h.add(&a.prog.type_name_async);
             }
             if let Some(source) = &a.prog.panic_source {
                 h.add(&source.cache_key);
@@ -41188,5 +41273,51 @@ impl CrateCtx {
     pub(crate) fn holds_little(&self) -> bool {
         self.map.segs.is_empty() && self.map.files.is_empty() && self.map.macro_spans.is_none() && self.deps.is_empty()
             && self.dep_ranges.is_empty() && self.dep_fns.is_empty() && self.body_record.is_none()
+    }
+}
+
+/// Recover lexical parents of local items hoisted by prep. Reflection
+/// uses the enclosing definition even when lookup uses the hoisted name.
+fn reflection_paths(prog: &mut Program, src: &str, items: &[SrcItem], sums: &[Summary]) {
+    let marks = crate::prep::hoist_marks(src);
+    let mut scopes = vec![];
+    for (id, &item) in prog.item_of.iter().enumerate() {
+        let Some(item) = item.and_then(|i| items.get(i as usize)) else { continue };
+        if prog.closures.contains_key(&(id as u32)) { continue; }
+        let start = crate::prep::hoisted_at(&marks, item.line).unwrap_or(item.line);
+        let text = &src[item.start..item.end];
+        let end = start + text.bytes().filter(|&b| b == b'\n').count();
+        scopes.push((start, end, id as u32));
+        if text.contains("async") && let Ok(Some(f)) = parse_fn(src, item) {
+            for (index, closure) in crate::ast_closure::closures_of(&f.block).iter().enumerate() {
+                if crate::ast_closure::async_closure_inner(closure).is_some()
+                    && let Some(&fid) = prog.closure_by.get(&(id as u32, index as u32))
+                {
+                    prog.type_name_async.push(fid);
+                }
+            }
+        }
+        if text.contains("type_name") && let Ok(Some(f)) = parse_fn(src, item)
+            && let [crate::parse::Stmt::Expr(crate::parse::Expr::Call(func, args), false)] = f.block.stmts.as_slice()
+            && args.is_empty() && let crate::parse::Expr::Path(None, p) = &**func
+            && (p.segs.len() == 1 && !prog.index.contains_key("type_name")
+                || p.segs.len() == 3 && matches!(p.segs[0].name.as_str(), "std" | "core") && p.segs[1].name == "any")
+            && let Some(seg) = p.segs.last().filter(|s| s.name == "type_name")
+            && let [crate::parse::GArg::Ty(crate::parse::Ty::Path(None, ty))] = seg.args.as_slice()
+            && let [arg] = ty.segs.as_slice()
+            && let sig = &prog.sigs[id]
+            && sig.params == [Ty::Param(0)] && sig.generics.len() == 1 && arg.name == sig.generics[0].0 && arg.args.is_empty()
+            && matches!(sig.ret, Ty::Ref(false, Ty::Str))
+        {
+            prog.type_name_wrappers.push(id as u32);
+        }
+    }
+    for (item, sm) in items.iter().zip(sums) {
+        let Some(line) = crate::prep::hoisted_at(&marks, item.line) else { continue };
+        let Some(&(_, _, owner)) = scopes.iter().filter(|&&(lo, hi, _)| lo < line && line <= hi)
+            .min_by_key(|&&(lo, hi, _)| hi - lo) else { continue };
+        for name in sm.structs.iter().map(|s| &s.0).chain(sm.enums.iter().map(|s| &s.0)).chain(sm.fns.iter().map(|s| &s.0)) {
+            prog.type_name_owners.push((name.clone(), owner));
+        }
     }
 }
