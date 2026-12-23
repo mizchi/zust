@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798012418982,
+  "lastUpdate": 1798013791946,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -251696,6 +251696,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 35.702,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "923bc9b40dc4d1c86af7a0f4ea051c03c213b53f",
+          "message": "Survey fixes: std trait defaults by path, aliased std impls in dependents, generic layouts after assoc types, const-param consts (#2427)\n\n* Survey fixes: std trait defaults by path, aliased std impls in dependents, generic layouts after assoc types, inline consts and const-param consts\n\n- A std trait's path call whose method the impl leaves to the trait's\n  default, beside the program's own method of that name for the type,\n  keeps the path call (jiff's `FileExt::read_exact_at(self, ..)` in its\n  `impl Read for File`).\n- A dependency's interface keeps an impl for std's Result written by a\n  `use` alias or by its path as an open impl, reached by its trait's\n  methods (tungstenite's `impl<T, E> NonBlockingResult for\n  StdResult<T, E>`, whose `no_block` a generic fn calls).\n- A generic struct whose field is a projection of an impl's associated\n  type that names a generic struct is laid out once those associated\n  types are read (brotli-decompressor's `Decompressor<R>`).\n- A const fn's inline const statement evaluates without a type\n  environment (crypto-bigint's `u32_to_usize`).\n- A const-generic impl's associated const that is its const parameter\n  evaluates with the parameter's value (`<U128>::LIMBS / 2`).\n- A lifetime-only GAT named without its lifetimes before an associated\n  fn, in an expression, is no E0107.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n* Read std aliases for open impls only; GAT bypass for fn calls only\n\nA `use std::result::Result as R` alias now only makes an impl for it\nopen (reached by its trait's methods): the impl keeps its keys and\ngate, so a crate's own `struct R` beside an alias of the same name in\nanother module stays keyed by R and gated by its trait. Names the\ntext defines a type of are no alias.\n\nThe lifetime-only GAT bypass in first_gat_use_error now needs an\nassociated fn's call after the path (`F::Multiplier::from(p)`), not\nany `::` (a type path, `Self::A::Output`).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n* Keep std aliases past associated types; GAT bypass through turbofish\n\nAn associated type of an alias's name (`impl Neg for X { type Output =\nX; }` beside `use std::result::Result as Output`) no longer cancels the\nalias: only a struct, enum, union or trait of the name does.\n\nThe lifetime-only GAT bypass now also reads a turbofish on the\nassociated fn, `<F as Form>::Multiplier::tagged::<u8>(p)`, which rustc\naccepts.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T07:35:50Z",
+          "tree_id": "cbd26fcbebcc28f37b8323e33233302efd570461",
+          "url": "https://github.com/mizchi/zust/commit/923bc9b40dc4d1c86af7a0f4ea051c03c213b53f"
+        },
+        "date": 1798013790003,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 94.846,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.753,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 14.924,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 12.639,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 45.074,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.359,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.5,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.542,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 131.912,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 768.445,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 375.869,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.741,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 51.525,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 59.494,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 95.461,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.703,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2014.969,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.542,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 560.388,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3827.996,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 52.499,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 92.927,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 40.088,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 50.433,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 96.743,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 142.34,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 35.913,
             "unit": "ms"
           }
         ]
