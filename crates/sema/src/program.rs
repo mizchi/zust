@@ -268,10 +268,9 @@ pub fn bits_mask(bits: u32) -> u128 {
     if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 }
 }
 
-struct NicheVisit<'a> {
-    id: u32,
-    parent: Option<&'a NicheVisit<'a>>,
-}
+// A type can occur repeatedly inside one payload, as in (T, T).
+// Keep both successful and empty results local to this layout walk.
+type NicheCache = FxMap<u32, Option<(u32, Ty, u128, u128)>>;
 
 /// (none of 128 bits: the niche's value is a 64-bit constant in the code)
 fn unsigned_of_bits(bits: u32) -> Option<Ty> {
@@ -21057,7 +21056,7 @@ impl Program {
             {
                 return (variants, size, align, true, None);
             }
-            if let Some((at, scalar, start, end)) = self.fields_niche(fields, None)
+            if let Some((at, scalar, start, end)) = self.fields_niche(fields, &mut NicheCache::default())
                 && let Some(bits) = NonZeroU32::new(scalar.bits())
                 && let Some((value, _, _)) = reserve_niche(bits.get(), start, end)
             {
@@ -21075,10 +21074,10 @@ impl Program {
         (variants, (offset + size).next_multiple_of(align), align, false, None)
     }
 
-    fn fields_niche(&self, fields: &[(String, Ty, u32)], parent: Option<&NicheVisit<'_>>) -> Option<(u32, Ty, u128, u128)> {
+    fn fields_niche(&self, fields: &[(String, Ty, u32)], cache: &mut NicheCache) -> Option<(u32, Ty, u128, u128)> {
         // rustc takes the field with the most values to spare, the first in memory of equals.
         fields.iter().filter_map(|&(_, field, offset)| {
-            let (inner, scalar, start, end) = self.niche_range(field, parent)?;
+            let (inner, scalar, start, end) = self.niche_range(field, cache)?;
             Some((offset + inner, scalar, start, end))
         }).filter(|&(_, scalar, start, end)| niche_available(scalar.bits(), start, end) > 0)
             .max_by_key(|&(offset, scalar, start, end)| (niche_available(scalar.bits(), start, end), std::cmp::Reverse(offset)))
@@ -21088,7 +21087,7 @@ impl Program {
     /// type as an unsigned integer and the wrapping range of the bits values take. A fieldless enum's discriminant, an
     /// enum's tag, a bool, a char, and such a scalar in a struct's field or an array's element; none in a union, a
     /// packed struct or a cell (as std's UnsafeCell hides it)
-    fn niche_range(&self, ty: Ty, parent: Option<&NicheVisit<'_>>) -> Option<(u32, Ty, u128, u128)> {
+    fn niche_range(&self, ty: Ty, cache: &mut NicheCache) -> Option<(u32, Ty, u128, u128)> {
         match ty {
             Ty::Ref(..) | Ty::Box(_) | Ty::Fn(_) => {
                 // A fat pointer also starts with a non-null data pointer.
@@ -21097,7 +21096,7 @@ impl Program {
             }
             Ty::Bool => Some((0, Ty::U8, 0, 1)),
             Ty::Char => Some((0, Ty::U32, 0, 0x10_FFFF)),
-            Ty::Array(element, len) if len > 0 => self.niche_range(*element, parent),
+            Ty::Array(element, len) if len > 0 => self.niche_range(*element, cache),
             Ty::Struct(id) => {
                 let sd = &self.structs[id as usize];
                 if sd.symbolic || sd.placeholder.is_some() || !sd.generics.is_empty() {
@@ -21138,15 +21137,11 @@ impl Program {
                     let bits = self.pointer_size() * 8;
                     return Some((*offset, unsigned_of_bits(bits)?, 1, bits_mask(bits)));
                 }
-                // Projections can resolve to a recursive type after the initial layout pass.
-                let mut ancestor = parent;
-                while let Some(visit) = ancestor {
-                    if visit.id == id {
-                        return None;
-                    }
-                    ancestor = visit.parent;
+                // An in-progress entry also breaks cycles through projections.
+                if let Some(result) = cache.get(&id) {
+                    return *result;
                 }
-                let visit = NicheVisit { id, parent };
+                cache.insert(id, None);
                 let fields = match sd.variants.as_slice() {
                     _ if !sd.is_enum => &sd.fields,
                     [] => return None,
@@ -21154,9 +21149,11 @@ impl Program {
                     variants => {
                         if let Some((offset, bits, _, empty)) = sd.niche {
                             let fields = &variants[1 - empty as usize].fields;
-                            let (_, _, start, end) = self.fields_niche(fields, Some(&visit))?;
+                            let (_, _, start, end) = self.fields_niche(fields, cache)?;
                             let (_, start, end) = reserve_niche(bits.get(), start, end)?;
-                            return Some((offset, unsigned_of_bits(bits.get())?, start, end));
+                            let result = Some((offset, unsigned_of_bits(bits.get())?, start, end));
+                            cache.insert(id, result);
+                            return result;
                         }
                         if sd.nullable_fn_pointer {
                             return None;
@@ -21166,10 +21163,14 @@ impl Program {
                         let min = variants.iter().map(|variant| variant.discr).min()?;
                         let max = variants.iter().map(|variant| variant.discr).max()?;
                         // (as rustc: the discriminants' range as the tag's bits, wrapping when the least is negative)
-                        return Some((0, scalar, min as i128 as u128 & mask, max as i128 as u128 & mask));
+                        let result = Some((0, scalar, min as i128 as u128 & mask, max as i128 as u128 & mask));
+                        cache.insert(id, result);
+                        return result;
                     }
                 };
-                self.fields_niche(fields, Some(&visit))
+                let result = self.fields_niche(fields, cache);
+                cache.insert(id, result);
+                result
             }
             _ => None,
         }
