@@ -1296,6 +1296,7 @@ enum PathCheck {
     Statement(String, proc_macro2::Span),
     LabeledBlock(String, proc_macro2::Span),
     Pattern(String),
+    PatternOutput(String),
     Generic(String),
     Type(String, proc_macro2::Span),
     Template(String, proc_macro2::Span, &'static str),
@@ -1353,7 +1354,7 @@ fn nested_macro_gate(body: &[Pt], src: &str) -> Option<(proc_macro2::Span, &'sta
 /// A path fragment keeps its parsed generic arguments. In a use tree, a visibility
 /// restriction or an attribute name, those arguments are invalid even if expanding
 /// the macro to text would leave a usable prefix of the path.
-fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str) -> Option<(proc_macro2::Span, bool, &'static str)> {
+fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str, in_pattern: impl Fn() -> bool) -> Option<(proc_macro2::Span, bool, &'static str)> {
     // An unselected optional arm has no occurrence in the expansion.
     // Nested repetitions can contain several empty captures.
     fn present(bind: &Bind) -> bool {
@@ -1513,6 +1514,11 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str) -> Opt
                 out.push(PathCheck::Item(name.clone()));
             }
         }
+        if let [Pt::Var(n, ..)] = rule.body.as_slice()
+            && matches!(fragment(&rule.pat, n), Some("expr" | "expr_2021"))
+        {
+            out.push(PathCheck::PatternOutput(n.clone()));
+        }
         walk(&rule.body, false, false, false, &rule.pat, &mut out, rule.edition);
         out
     });
@@ -1551,7 +1557,11 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str) -> Opt
             });
             (deny && present(binds.get(name)?)).then_some((*span, false, "this labeled break expression is easy to confuse with an unlabeled break with a labeled value expression"))
         }
-        PathCheck::Pattern(n) => invalid_pattern(binds.get(n)?).map(|span| (span, true, "arbitrary expressions aren't allowed in patterns")),
+        PathCheck::Pattern(n) | PathCheck::PatternOutput(n) => {
+            let span = invalid_pattern(binds.get(n)?)?;
+            (matches!(check, PathCheck::Pattern(_)) || in_pattern())
+                .then_some((span, true, "arbitrary expressions aren't allowed in patterns"))
+        }
         PathCheck::Generic(n) => generic(binds.get(n)?).map(|span| (span, true, "unexpected generic arguments in path")),
         PathCheck::Type(name, span) => non_path_type(binds.get(name)?).then_some((*span, false, "expected identifier, found metavariable")),
         PathCheck::Template(name, span, msg) => present(binds.get(name)?).then_some((*span, false, *msg)),
@@ -3018,6 +3028,27 @@ fn transcribe_h(rule: &Rule, binds: &HashMap<String, Bind>, out: &mut String, ed
         let mut template = TemplateLocals::default();
         let LocalNames { lets, arms, kept } = &mut template.root;
         body_lets(&rule.body, lets, arms, kept, &mut template.functions);
+        // Recursive rules can grow a tuple pattern one binding at a
+        // time. Keep new bindings distinct from the forwarded pattern,
+        // including their occurrences in the other macro arguments.
+        fn forwarded_tuple(body: &[Pt], pat: &[Pt], names: &mut Vec<String>, nested: bool) {
+            for token in body {
+                let Pt::Group(delimiter, inner, _) = token else { continue };
+                if nested && *delimiter == Delimiter::Parenthesis
+                    && inner.iter().any(|t| matches!(t, Pt::Var(n, ..) if matches!(fragment(pat, n), Some("pat" | "pat_param"))))
+                {
+                    for part in inner.split(|t| matches!(t, Pt::Tok(TokenTree::Punct(c)) if c.as_char() == ',')) {
+                        if let [Pt::Tok(TokenTree::Ident(id))] = part && id != "_" {
+                            names.push(id.to_string());
+                        }
+                    }
+                }
+                forwarded_tuple(inner, pat, names, true);
+            }
+        }
+        if rule.pat.iter().any(|t| matches!(t, Pt::Var(_, kind, _) if matches!(kind.as_str(), "pat" | "pat_param"))) {
+            forwarded_tuple(&rule.body, &rule.pat, &mut template.root.arms, false);
+        }
         template.root.arms.retain(|name| !template.root.lets.contains(name));
         template
     });
@@ -3843,6 +3874,29 @@ fn bracket_tables<const DEPTH: bool>(s: &[u8], toks: &[(u8, usize, usize)]) -> (
         }
     }
     (close, depth)
+}
+
+/// The second argument of matches! is a pattern up to its guard.
+/// Include tuple and variant subpatterns but stop at another macro.
+fn matches_pattern(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], depth: &[u32], i: usize) -> bool {
+    if depth[i] == 0 { return false; }
+    let word = |k: usize| &b[toks[k].1..toks[k].2];
+    for open in (2..i).rev() {
+        if close[open] == usize::MAX || close[open] <= i { continue; }
+        if word(open - 1) != b"!" {
+            if word(open) == b"{" && word(open - 1) != b"(" { return false; }
+            continue;
+        }
+        if word(open - 2) != b"matches" { return false; }
+        let mut pattern = false;
+        for k in open + 1..i {
+            if depth[k] != depth[open] + 1 { continue; }
+            if word(k) == b"," { pattern = true; }
+            if pattern && word(k) == b"if" { return false; }
+        }
+        return pattern;
+    }
+    false
 }
 
 /// トークン i を直接包む括弧が `mod m {` / `impl .. {` / `trait .. {` の中括弧か (アイテムが並ぶ所)
@@ -6687,7 +6741,18 @@ fn expand_joined(
                                 occurrence: None,
                                 struct_fields: false,
                             });
-                            if (!binds.is_empty() || r.pat.is_empty()) && let Some((span, input, msg)) = restricted_path(r, &binds, src) {
+                            if (!binds.is_empty() || r.pat.is_empty()) && let Some((span, input, msg)) = restricted_path(r, &binds, src, || matches_pattern(b, &toks, &close, &depth, i)) {
+                                // For an argument generated by another local rule, replay
+                                // with token locations only on the diagnostic path. Procedural
+                                // macros must not run a second time.
+                                if input && round > 0 && !track_locations && pms.is_empty()
+                                    && origins.original_range(args_start, toks[ge].1).is_none()
+                                {
+                                    let mut located = out_spans.as_deref().cloned().unwrap_or_else(|| MacroSpans::new(edition)).with_locations();
+                                    if let Err(error) = expand_joined(src, cfg, pms, crate_module, track_aliases, resolve_columns, Some(&mut located), None, module_discovery_marker) {
+                                        return Err(error);
+                                    }
+                                }
                                 let location = span_start(span).and_then(|at| {
                                     if input {
                                         input_location(at).or_else(|| LineIndex::new(&text).at(args_start + at))
@@ -6840,6 +6905,39 @@ fn expand_joined(
                                 body = format!("{n}__mh");
                             }
                             let expansion = body.trim_start();
+                            // Source loading has already checked written file modules.
+                            // A generated declaration inside a block needs a path too.
+                            if !r.external && expansion.starts_with("mod ") && !in_items()
+                                && file_module_items(expansion)
+                                && let Some(Pt::Tok(TokenTree::Ident(kw))) = r.body.first()
+                                && kw == "mod"
+                            {
+                                let at = span_start(kw.span()).and_then(|at| r.site.as_ref()?.locate(at,
+                                    lines.as_ref().unwrap_or_else(|| error_lines.get_or_init(|| LineIndex::new(src)))));
+                                let (line, col) = at.unwrap_or_else(|| (pos().0 as u32, pos().1 as u32));
+                                return Err(format!("{line}:{}: {}", col + 1, crate::srcmap::BLOCK_FILE_MODULE));
+                            }
+                            // An empty statement captured by a stmt fragment can carry
+                            // outer attributes. Diagnose the substituted statement
+                            // at its occurrence in the template.
+                            if !r.external && expansion.starts_with('#') && expansion.trim_end().ends_with(';')
+                                && let Some(Pt::Var(_, _, span)) = r.body.last()
+                                && !in_items() && !cfg.is_some_and(|c| c.cap_lints)
+                            {
+                                let ts = crate::lexer::tokenize(expansion.as_bytes());
+                                let (ends, _) = brackets(expansion.as_bytes(), &ts);
+                                let mut j = 0;
+                                while j + 1 < ts.len() && expansion.as_bytes()[ts[j].1] == b'#'
+                                    && expansion.as_bytes()[ts[j + 1].1] == b'[' && ends[j + 1] != usize::MAX {
+                                    j = ends[j + 1] + 1;
+                                }
+                                if j + 1 == ts.len() && unused::Scope::redundant_semicolons_denied(&unused::Scope::all(b, &toks, &close), i) {
+                                    let at = span_start(*span).and_then(|at| r.site.as_ref()?.locate(at,
+                                        lines.as_ref().unwrap_or_else(|| error_lines.get_or_init(|| LineIndex::new(src)))));
+                                    let (line, col) = at.unwrap_or_else(|| (pos().0 as u32, pos().1 as u32));
+                                    return Err(format!("{line}:{}: unnecessary trailing semicolon", col + 1));
+                                }
+                            }
                             if r.external && (expansion.starts_with("use") || expansion.starts_with("mod")) {
                                 let qualifier = if qualified && i >= 3 && !colons(i - 3) { Some(tk_str(i - 3)) } else { None };
                                 let weak = !qualified && aliases.binding(name, i, None).is_some_and(|binding| {
@@ -7948,7 +8046,7 @@ fn find_calls(
                             };
                             if matched {
                                 let mut body = String::new();
-                                if !binds.is_empty() && let Some((_, _, msg)) = restricted_path(r, &binds, "") {
+                                if !binds.is_empty() && let Some((_, _, msg)) = restricted_path(r, &binds, "", || false) {
                                     let lc = name.span().start();
                                     return Err(format!("{}:{}: {msg}", lc.line, lc.column + 1));
                                 }

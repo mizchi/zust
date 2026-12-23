@@ -277,3 +277,56 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn sysv_memory_arguments_leave_registers_for_later_scalars() {
+    let dir = directory("sysv");
+    std::fs::write(dir.join("byval.c"), r#"
+struct Big { long x, y, z; };
+struct Pair { long x, y; };
+long mixed(long a, struct Big big, double b, long c) {
+    return a + big.x + 2 * big.y + 3 * big.z + (long)b + c;
+}
+long last(long a, long b, long c, long d, long e, struct Pair p, long f, long g) {
+    return a + b + c + d + e + p.x + 2 * p.y + 3 * f + 4 * g;
+}
+"#).unwrap();
+    for (program, flags) in [
+        ("cc", &["-c", "byval.c", "-o", "byval.o"][..]),
+        ("ar", &["rcs", "libbyval.a", "byval.o"][..]),
+    ] {
+        assert!(Command::new(program).current_dir(&dir).args(flags).status().unwrap().success());
+    }
+    std::fs::write(dir.join("caller.rs"), r#"
+#[repr(C)] struct Big { x: i64, y: i64, z: i64 }
+#[repr(C)] struct Pair { x: i64, y: i64 }
+#[link(name = "byval", kind = "static")]
+unsafe extern "C" {
+    fn mixed(a: i64, big: Big, b: f64, c: i64) -> i64;
+    fn last(a: i64, b: i64, c: i64, d: i64, e: i64, p: Pair, f: i64, g: i64) -> i64;
+}
+#[repr(u32)] enum Answer { No = 0, Yes = 42 }
+extern "C" fn answer() -> Answer { Answer::Yes }
+extern "C" fn maybe(x: &u32) -> Option<&u32> { Some(x) }
+fn main() {
+    unsafe {
+        let call: unsafe extern "C" fn(i64, Big, f64, i64) -> i64 = mixed;
+        assert_eq!(call(1, Big { x: 2, y: 3, z: 4 }, 5.0, 6), 32);
+        assert_eq!(last(1, 2, 3, 4, 5, Pair { x: 6, y: 7 }, 8, 9), 95);
+        let f: extern "C" fn() -> u32 = std::mem::transmute(answer as extern "C" fn() -> Answer);
+        let g: extern "C" fn(&u32) -> &u32 = std::mem::transmute(maybe as extern "C" fn(&u32) -> Option<&u32>);
+        assert_eq!(f(), 42);
+        assert_eq!(*g(&17), 17);
+    }
+}
+"#).unwrap();
+    for backend in ["minclif", "cranelift"] {
+        let exe = dir.join(backend);
+        let build = Command::new(ZUSTC).arg(dir.join("caller.rs"))
+            .args(["--edition=2024", "--no-cache", &format!("--backend={backend}"), "-L"])
+            .arg(&dir).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{backend}: {}", String::from_utf8_lossy(&build.stderr));
+        assert!(Command::new(exe).status().unwrap().success(), "{backend}");
+    }
+}

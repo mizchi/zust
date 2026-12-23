@@ -973,28 +973,17 @@ fn impls_cmp_trait(src: &str) -> bool {
     false
 }
 
-/// Whether the source seems to use an unbounded range such as `(1..)` as a value (whether `..)` appears)
-fn open_range(src: &str) -> bool {
-    // `(1..)` / `(start..)` / `(1.0f32..)`: a simple name or number before `..)`.
-    let b = src.as_bytes();
-    src.contains("..)") && crate::lexer::match_indices_mm(src, "..)").any(|(i, _)| {
-        let mut k = i;
-        while k > 0 && (b[k - 1].is_ascii_alphanumeric() || matches!(b[k - 1], b'_' | b'.')) {
-            k -= 1;
-        }
-        // (`(&a..)` / `(*p..)`: a borrowed or a dereferenced start)
-        let mut p = k;
-        while k < i && p > 0 && matches!(b[p - 1], b'&' | b'*') {
-            p -= 1;
-        }
-        // (`((0, "x")..)` / `(v.len()..)` / `(a[1]..)`: a written start that ends in a bracket or a quote)
-        k < i && p > 0 && b[p - 1] == b'(' || k == i && i > 0 && matches!(b[i - 1], b')' | b']' | b'"' | b'\'')
-    })
-}
-
-/// Select the types of range expressions with no lower bound, including `..` itself.
+/// Select the types of open range expressions, including `..` itself.
 #[cold]
-fn add_prefix_range_types(src: &str, names: &mut Vec<&'static str>) {
+fn add_range_value_types(src: &str, names: &mut Vec<&'static str>) {
+    // Ranges produced by a block in a for loop use the ordinary
+    // Iterator impl, unlike a direct range expression.
+    if memchr::memmem::find_iter(src.as_bytes(), b"in").any(|i|
+        src[..i].ends_with(char::is_whitespace) && src[i + 2..].trim_start().starts_with('{'))
+        && !names.contains(&"Iterator")
+    {
+        names.push("Iterator");
+    }
     let ident = |c: char| c.is_alphanumeric() || c == '_';
     for (i, _) in crate::lexer::match_indices_mm(src, "..") {
         let left = &src[..i];
@@ -1005,7 +994,23 @@ fn add_prefix_range_types(src: &str, names: &mut Vec<&'static str>) {
             let tokens = crate::lexer::tokenize(before.as_bytes());
             before = &before[..tokens.last().map_or(0, |&(_, _, end)| end)];
         }
+        // An open range can be an argument, a local or an array element.
+        // An indexing expression like buf[i..] already lowers directly.
         let lower = before.rsplit(|c| !ident(c)).next().unwrap_or("");
+        let rest = src[i + 2..].trim_start();
+        if rest.starts_with([')', ']', ',', ';', '}']) && !names.contains(&"RangeFrom")
+            && (!lower.is_empty() || before.ends_with([')', ']', '\'', '"']))
+            && !matches!(lower, "return" | "break" | "yield" | "in" | "mut")
+        {
+            let prefix = before[..before.len() - lower.len()].trim_end();
+            if prefix.strip_suffix('[').is_none_or(|open| {
+                let open = open.trim_end();
+                let word = open.rsplit(|c| !ident(c)).next().unwrap_or("");
+                !open.ends_with([')', ']', '}', '?']) && (word.is_empty() || matches!(word, "return" | "break" | "yield" | "in"))
+            }) {
+                names.push("RangeFrom");
+            }
+        }
         if !lower.is_empty() && !matches!(lower, "return" | "break" | "yield" | "in" | "mut")
             && !before[..before.len() - lower.len()].ends_with('\'')
         {
@@ -3398,6 +3403,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // With an empty cache every item will be read. Rule out ranges once for the
     // whole source. On an edit only cache misses need to inspect their text.
     let may_have_range = !old.is_empty() || sc.has_text("..");
+    // Reuse the searcher across all the items of this crate.
+    let range_search = may_have_range.then(|| memchr::memmem::Finder::new(b".."));
     // (an item's names, and whether it chains an iterator: what it adds to the selection, read from its text)
     let item_names = |it: &SrcItem| -> (Vec<&'static str>, bool) {
         let mut names: Vec<&'static str> = vec![];
@@ -3515,10 +3522,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // An iterator chain appears only inside an item
     let c = !names.is_empty() && iter_chain(&user_src[it.start..it.end]);
     // A prefix range needs its type even when the source only spells the literal.
-    if may_have_range {
+    if let Some(finder) = &range_search {
         let source = &user_src[it.start..it.end];
-        if source.contains("..") {
-            add_prefix_range_types(source, &mut names);
+        if finder.find(source.as_bytes()).is_some() {
+            add_range_value_types(source, &mut names);
         }
     }
         (names, c)
@@ -3935,6 +3942,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             need.insert(helper);
         }
     }
+    if need.contains("add") && sc.has("::add") {
+        need.insert("__exr_primitive_add");
+    }
     if need.contains("saturating_add") {
         need.insert("__exr_int_saturating_add");
     }
@@ -4012,7 +4022,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("size_of") { need.insert("__exr_size_of_item"); }
     if sc.has("align_of") { need.insert("__exr_align_of_item"); }
     if sc.has("catch_unwind") {
-        need.insert("__exr_panic_catch_unwind");
+        need.extend(["__exr_panic_catch_unwind", "__exr_wasm_catch_unwind", "__exr_cleanup_head", "__exr_cleanup_restore", "__exr_cleanup_push"]);
+        need.extend(FMT_NAMES.iter().copied());
     }
     // (a Peekable named in a type, `&mut Peekable<vec::IntoIter<i32>>`: its iterator's Item, through the Iterator
     // impls, which a program that calls nothing on it does not bring)
@@ -4312,7 +4323,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
     let into_boxed_path = need.contains("into_boxed_path");
     if into_boxed_path || need.contains("current_exe") || need.contains("canonicalize") || need.contains(UNIX_ADDR) && sc.has("as_pathname")
-        || need.contains("__vros") && need.contains("to_str")
+        // (the methods of an OsString the program does not name: `env::var_os(k)?.to_string_lossy()`, whose `var_os` is
+        // `__vros` here already, and `env::args_os()`'s items)
+        || (need.contains("__vros") || need.contains("__vrsos") || sc.has("args_os"))
+            && ["to_str", "to_string_lossy", "as_encoded_bytes", "to_os_string", "as_os_str"].iter().any(|m| need.contains(m))
         || ["std::path", "PathBuf", "Path::", "&Path", "process::Command", "Command::new", "var_os", "split_paths", "remove_file", "OsStr", "read_link", "read_dir", "create_dir", "remove_dir", "temp_dir", "current_dir", "DirEntry", "ReadDir", "fs::rename", "DirBuilder"]
         .iter()
         .any(|n| sc.has(n))
@@ -5194,7 +5208,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     // (`iter::repeat(x).take(n)`: the iterator these return needs the trait, even with no `next` written; only
     // with `iter::` written: `is_empty` / `call_once` are not these)
-    if sc.has("iter::") && sc.has("Once") {
+    if sc.has("iter::") && (sc.has("Once") || sc.has("__I1")) {
+        if sc.has("__I1") { need.insert("__I1"); }
         need.extend(["__IterOnce", "Iterator", "next"]);
     }
     if sc.has("iter::") && (sc.has("repeat") || sc.has("once") || sc.has("empty") || sc.has("successors") || sc.has("from_fn")) {
@@ -5385,9 +5400,6 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if sc.has("char") || sc.has("'") {
             need.extend(["TryFromCharError", "Infallible"]);
         }
-    }
-    if sc.any_pre("open_range", &["..)"], &open_range) {
-        need.insert("RangeFrom");
     }
     // `{:e}` / `{:.3E}`: exponent notation
     if sc.any_pre("fmt_uses_exp", &["e}", "E}"], &fmt_uses_exp) {
@@ -5991,6 +6003,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let mut cow_text: Option<bool> = None;
     loop {
         let mut changed = false;
+        if need.contains("__exr_panic_catch_unwind") && !need.contains("__exr_cleanup_head") {
+            need.extend(["__exr_cleanup_head", "__exr_cleanup_restore", "__exr_cleanup_push"]);
+            need.extend(FMT_NAMES.iter().copied());
+            changed = true;
+        }
         // (a VecDeque orders and hashes by its elements, a BTreeMap orders by its entries: the helpers cmp_at and
         // hash_at call for them. A VecDeque, or a LinkedList, which holds one, always takes the comparison glue:
         // without it, a `<` expands cmp_at in place, and that compares a VecDeque's fields, its buffer's address

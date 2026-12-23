@@ -4305,3 +4305,236 @@ macro_rules! forward { ($e:expr) => { $e } }
         }
     }
 }
+
+#[test]
+fn deref_exposes_visible_fields_and_methods_in_workspace_builds() {
+    let (got, want) = zustc_and_rustc(
+        "deref_members",
+        &[
+            ("app.rs", r#"
+pub struct Target { pub n: i32 }
+impl Target { pub fn value(&self) -> i32 { self.n } }
+mod inner {
+    pub struct Outer { n: crate::Target }
+    impl Outer {
+        pub fn new() -> Self { Self { n: crate::Target { n: 7 } } }
+        fn value(&self) -> i32 { 42 }
+    }
+    impl std::ops::Deref for Outer {
+        type Target = crate::Target;
+        fn deref(&self) -> &crate::Target { &self.n }
+    }
+    pub fn own(x: &Outer) -> i32 { x.value() }
+}
+fn main() {
+    let x = inner::Outer::new();
+    let n: i32 = x.n;
+    println!("{} {} {}", n, x.value(), inner::own(&x));
+}
+"#),
+            ("ws.txt", "bin app app.rs\n"),
+        ],
+    );
+    assert_eq!(want, "7 7 42\n");
+    assert_eq!(got, want);
+}
+
+#[test]
+fn copied_static_references_reuse_the_original_allocation() {
+    let (got, want) = zustc_and_rustc(
+        "static_reference_copies",
+        &[
+            ("ws.txt", "lib store store.rs edition=2021\nbin app app.rs store edition=2021\n"),
+            ("store.rs", r#"
+pub static mut VALUE: &mut i32 = &mut 21;
+pub static mut COPY: &mut i32 = unsafe { VALUE };
+pub static PAIR: &&i32 = &&33;
+"#),
+            ("app.rs", r#"
+use std::ptr::NonNull;
+use std::slice::from_raw_parts;
+static mut LOCAL: &mut i32 = unsafe { store::COPY };
+static FIRST: &i32 = *store::PAIR;
+const DATA: *const u16 = NonNull::dangling().as_ptr();
+static EMPTY: &[u16] = unsafe { from_raw_parts(DATA, 0) };
+fn main() {
+    unsafe {
+        println!("{}", store::VALUE as *const i32 == LOCAL as *const i32);
+    }
+    println!("{}", std::ptr::eq(FIRST, *store::PAIR));
+    println!("{}", EMPTY.as_ptr() == DATA && EMPTY.is_empty());
+}
+"#),
+        ],
+    );
+    assert_eq!(want, "true\ntrue\ntrue\n");
+    assert_eq!(got, want);
+}
+
+#[test]
+fn a_marker_bound_infers_an_unnamed_dependency_type() {
+    let (actual, expected) = zustc_and_rustc("marker_bound", &[
+        ("ws.txt", "lib widget lib.rs edition=2021\nbin app main.rs widget edition=2021\n"),
+        ("lib.rs", r#"
+mod inner {
+    pub struct Token;
+    impl Token { pub fn number(self) -> u32 { 1 } }
+}
+pub trait Marker {}
+impl Marker for Option<inner::Token> {}
+"#),
+        ("main.rs", r#"
+fn infer<T: widget::Marker>(x: T) -> T { x }
+fn main() {
+    let x = infer(None);
+    if let Some(t) = x { println!("{}", t.number()); } else { println!("empty"); }
+}
+"#),
+    ]);
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn competing_scalar_methods_follow_imports_across_crates() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_scalar_traits_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    std::fs::write(&manifest, "lib dep dep.rs edition=2021\nbin app app.rs dep edition=2021\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), r#"
+pub trait Remote { fn pick(&self) -> u32; }
+impl Remote for usize { fn pick(&self) -> u32 { 1 } }
+"#).unwrap();
+    let app = dir.join("app.rs");
+    std::fs::write(&app, "fn main() {}").unwrap();
+    let crates = zustc::session::read_workspace(&manifest).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (imports, expr, ambiguous) in [
+        ("", "1usize.pick()", false),
+        ("use dep::Remote;", "1usize.pick()", true),
+        // The same imports and lexical scopes, with a different body.
+        ("use dep::Remote;", "23usize.pick()", true),
+        ("use dep::Remote;", "Remote::pick(&1usize)", false),
+        ("", "1usize.pick()", false),
+    ] {
+        let src = format!("{imports}\ntrait Local {{ fn pick(&self) -> u32; }}\nimpl Local for usize {{ fn pick(&self) -> u32 {{ 2 }} }}\nfn main() {{ let _ = {expr}; }}");
+        let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &[(app.clone(), src)]).unwrap();
+        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+        if ambiguous {
+            assert!(errors.iter().any(|e| e.contains("E0034")), "{errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{expr} {errors:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn qualified_impl_does_not_import_an_associated_function() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_assoc_scope_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    std::fs::write(&manifest, "lib dep dep.rs edition=2021\nbin app app.rs dep edition=2021\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), "pub trait Build { fn make() -> u32; }").unwrap();
+    let app = dir.join("app.rs");
+    std::fs::write(&app, "fn main() {}").unwrap();
+    let crates = zustc::session::read_workspace(&manifest).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (imports, call, visible) in [
+        // Two implementations in the same reference group. The import
+        // only changes resolution on A. Keep the line layout unchanged.
+        ("struct B; impl B { fn make() -> u32 { 2 } } use dep::Build;", "A::make()", true),
+        ("struct B; impl B { fn make() -> u32 { 2 } }", "A::make()", false),
+        ("struct B; impl B { fn make() -> u32 { 2 } }", "B::make()", true),
+        ("", "A::make()", false),
+        ("use dep::Build;", "A::make()", true),
+        ("use dep::Build as _;", "A::make()", true),
+        ("", "<A as dep::Build>::make()", true),
+        ("", "A::make()", false),
+    ] {
+        let src = format!("{imports}\nstruct A;\nimpl dep::Build for A {{ fn make() -> u32 {{ 1 }} }}\nfn main() {{ let _ = {call}; }}");
+        let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &[(app.clone(), src)]).unwrap();
+        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+        if visible {
+            assert!(errors.is_empty(), "{imports} {call} {errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.contains("E0599")), "{call} {errors:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+
+#[test]
+fn nested_function_keeps_its_private_method_scope() {
+    let (got, want) = zustc_and_rustc(
+        "nested_method_scope",
+        &[
+            ("ws.txt", "lib dep dep.rs edition=2021\nbin app app.rs dep edition=2021\n"),
+            ("dep.rs", "pub fn public() {}"),
+            ("app.rs", r#"
+mod private {
+    pub struct Visitor;
+    impl Visitor {
+        fn visit(&self) -> u8 { 1 }
+        pub fn walk(&self) -> u8 {
+            fn inner(v: &Visitor) -> u8 {
+                v.visit()
+            }
+            inner(self)
+        }
+    }
+}
+mod other {
+    pub fn run() -> u8 { crate::private::Visitor.walk() }
+}
+fn main() { println!("{}", other::run()); }
+trait Other {
+    fn other(&self) -> u8;
+}
+impl Other for private::Visitor {
+    fn other(&self) -> u8 { 2 }
+}
+impl private::Visitor {
+    fn other(&self) -> u8 { 3 }
+}
+"#),
+        ],
+    );
+    assert_eq!(want, "1\n");
+    assert_eq!(got, want);
+}
+
+#[test]
+fn unsafe_op_lint_tracks_external_macro_call_origins() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("unsafe_op_macro_origins");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "lib fixtures macros.rs edition=2021\nbin app app.rs fixtures edition=2021\n").unwrap();
+    std::fs::write(dir.join("macros.rs"), r#"
+#[macro_export]
+macro_rules! call { () => { op() }; }
+#[macro_export]
+macro_rules! forward { ($e:expr) => { $e }; }
+"#).unwrap();
+    let crates = zustc::session::read_workspace(&ws).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (body, error) in [
+        ("unsafe fn test(){fixtures::call!();}", false),
+        ("fn test(){fixtures::call!();}", true),
+        ("unsafe fn test(){fixtures::forward!(op());}", true),
+        ("unsafe fn test(){op();}", true),
+        ("unsafe fn test(){fixtures::call!();}", false),
+    ] {
+        let src = format!("#![deny(unsafe_op_in_unsafe_fn)]\nunsafe fn op(){{}}\n{body}\nfn main(){{}}");
+        std::fs::write(dir.join("app.rs"), src).unwrap();
+        let results = session.check_workspace(&crates, &dir.join("target"), vec![]).unwrap();
+        assert!(results[0].errors.is_empty() && results[1].blocked_by.is_none(), "{body}: {results:?}");
+        if error {
+            assert!(results[1].errors.iter().any(|e| e.contains("E0133")), "{body}: {results:?}");
+        } else {
+            assert!(results[1].errors.is_empty(), "{body}: {results:?}");
+        }
+    }
+}

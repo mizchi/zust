@@ -1039,6 +1039,8 @@ enum BlockSource {
     // Retain tokens of complex anonymous constants that have to cross
     // the item-summary boundary before their names can be resolved.
     ArrayLength(Box<(Vec<(u32, Pos)>, Option<u16>, String)>),
+    // A reference pattern or expression has no span on the & itself.
+    ForHeader { body: Spos, pattern: Pos, iterator: Pos },
 }
 
 impl Spos {
@@ -1054,8 +1056,15 @@ impl Spos {
             _ => None,
         }
     }
+    pub fn for_header(&self) -> Option<(Pos, Pos)> {
+        match self.0.as_deref()? {
+            BlockSource::ForHeader { pattern, iterator, .. } => Some((*pattern, *iterator)),
+            _ => None,
+        }
+    }
     pub fn edition(&self) -> Option<u16> {
         match self.0.as_deref() {
+            Some(BlockSource::ForHeader { body, .. }) => body.edition(),
             Some(BlockSource::ArrayLength(length)) => length.1,
             Some(BlockSource::Positions { edition, .. } | BlockSource::WhileChain(edition)) => *edition,
             _ => None,
@@ -1082,6 +1091,7 @@ impl Spos {
     }
     pub fn entries(&self) -> &[(u32, Pos)] {
         match self.0.as_deref() {
+            Some(BlockSource::ForHeader { body, .. }) => body.entries(),
             Some(BlockSource::ArrayLength(length)) => &length.0,
             Some(BlockSource::Positions { entries, .. }) => entries,
             _ => &[],
@@ -2148,7 +2158,18 @@ impl Parser<'_> {
                     _ => {}
                 }
             } else if t.kind == TokKind::Open && t.text == "{" {
-                return false;
+                // A braced const argument can contain comparisons or statements.
+                // Skip its entire group while looking for the binding's '='.
+                let mut braces = 1;
+                while braces > 0 {
+                    k += 1;
+                    let Some(token) = self.tok(k) else { return false };
+                    match token.text.as_str() {
+                        "{" => braces += 1,
+                        "}" => braces -= 1,
+                        _ => {}
+                    }
+                }
             }
             k += 1;
         }
@@ -4042,8 +4063,20 @@ impl Parser<'_> {
                 while !self.is_close() {
                     self.attrs()?;
                     let start = self.i;
-                    let apos = self.pos();
+                    let mut apos = self.pos();
                     let pat = self.pat()?;
+                    // A variant-name binding is diagnosed at its identifier,
+                    // which can start on another line than the reference.
+                    if let Pat::Ref(..) = &pat {
+                        let mut inner = &pat;
+                        while let Pat::Ref(_, sub) = inner { inner = sub; }
+                        if let Pat::Ident(false, false, name, None) = inner
+                            && let Some(token) = self.toks[start..self.i].last()
+                            && token.text == *name
+                        {
+                            apos = self.shift(token.line, token.col);
+                        }
+                    }
                     let guard = if self.eat_ident("if") { Some(self.expr(true)?) } else { None };
                     if let Err(error) = self.expect_punct("=>") {
                         // In a guard a path followed by a brace can start a
@@ -4180,15 +4213,20 @@ impl Parser<'_> {
 
     fn for_rest(&mut self, l: Option<String>) -> R<Expr> {
         let kw = self.i.saturating_sub(1);
+        let pattern = self.pos();
         let p = self.pat()?;
         if !self.eat_ident("in") {
             return Err(self.err("expected `in`"));
         }
+        let iterator = self.pos();
         let e = self.expr(false)?;
         if let Some(m) = self.swallowed_block(kw, &e, "missing expression to iterate on in `for` loop", None) {
             return Err(m);
         }
-        let b = self.block()?;
+        let mut b = self.block()?;
+        if matches!(p, Pat::Ref(..)) || matches!(e, Expr::Ref(..)) {
+            b.spos = Spos(Some(Box::new(BlockSource::ForHeader { body: b.spos, pattern, iterator })));
+        }
         self.loop_else("for")?;
         Ok(Expr::For(l, Box::new(p), Box::new(e), b))
     }
@@ -4453,6 +4491,9 @@ impl Parser<'_> {
     fn stmt_mode(&mut self, macro_capture: bool) -> R<Stmt> {
         let attr_start = self.i;
         let attrs = self.attrs()?;
+        if !attrs.is_empty() && self.eat_punct(";") {
+            return Ok(Stmt::Expr(Expr::Tuple(Vec::new()), true));
+        }
         if !attrs.is_empty() && (self.is_close() || self.at_end()) {
             let token = &self.toks[attr_start];
             let at = self.shift(token.line, token.col);

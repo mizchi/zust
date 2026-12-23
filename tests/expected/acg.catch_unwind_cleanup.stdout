@@ -1,0 +1,15 @@
+drop 3 false
+drop 4 false
+drop 5 false
+drop 6 false
+drop 7 false
+hook
+drop 2 true
+drop 1 true
+err boom
+hook
+drop 8 true
+number 42
+drop 9 false
+value 7
+drop 0 false

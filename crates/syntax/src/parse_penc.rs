@@ -47,6 +47,12 @@ impl PEnc for BlockSource {
                 w.push(3);
                 PEnc::penc(f0, w);
             }
+            BlockSource::ForHeader { body, pattern, iterator } => {
+                w.push(4);
+                PEnc::penc(body, w);
+                PEnc::penc(pattern, w);
+                PEnc::penc(iterator, w);
+            }
         }
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
@@ -55,6 +61,7 @@ impl PEnc for BlockSource {
             1 => BlockSource::Assignment(PEnc::pdec(r)?),
             2 => BlockSource::WhileChain(PEnc::pdec(r)?),
             3 => BlockSource::ArrayLength(PEnc::pdec(r)?),
+            4 => BlockSource::ForHeader { body: PEnc::pdec(r)?, pattern: PEnc::pdec(r)?, iterator: PEnc::pdec(r)? },
             _ => return None,
         })
     }

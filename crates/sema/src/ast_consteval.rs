@@ -280,6 +280,55 @@ fn raw_pointer_cast_source(e: &Expr) -> Option<&Expr> {
     Some(strip_parens(source))
 }
 
+/// Follow copies of references between statics, retaining the allocation
+/// that owns the value. Each dereference selects one nested allocation.
+pub fn copied_static_ref(prog: &Program, expr: &Expr, ty: Ty) -> Option<(u32, usize, DataVal)> {
+    if !matches!(ty, Ty::Ref(..)) {
+        return None;
+    }
+    fn source(prog: &Program, mut e: &Expr) -> Option<(u32, usize)> {
+        let mut steps = 0;
+        loop {
+            match strip_parens(e) {
+                Expr::Block(None, _, b) if let [crate::parse::Stmt::Expr(x, false)] = b.stmts.as_slice() => e = x,
+                Expr::Unary(op, x, _) if op == "*" => {
+                    steps += 1;
+                    e = x;
+                }
+                Expr::Path(None, path) => {
+                    let (ci, _) = const_path(prog, None, path)?;
+                    return prog.consts[ci as usize].stat.map(|_| (ci, steps));
+                }
+                _ => return None,
+            }
+        }
+    }
+    let (mut ci, mut steps) = source(prog, expr)?;
+    for _ in 0..64 {
+        let c = &prog.consts[ci as usize];
+        let mut referent = c.ty;
+        for _ in 0..steps {
+            let Ty::Ref(_, inner) = referent else { return None };
+            referent = *inner;
+        }
+        if referent != ty { return None; }
+        let init = crate::parse::parse_expr(&c.expr).ok()?;
+        if let Some((next, extra)) = source(prog, &init) {
+            ci = next;
+            steps += extra;
+            continue;
+        }
+        let mut value = eval(prog, &init, c.ty).ok()?;
+        for _ in 0..steps {
+            if value.relocs.len() != 1 { return None; }
+            let (0, DRef::Anon(inner)) = value.relocs.pop()? else { return None };
+            value = inner;
+        }
+        return matches!(value.relocs.as_slice(), [(0, DRef::Anon(_))]).then_some((ci, steps, value));
+    }
+    None
+}
+
 /// Finds a named static's field without materializing a separate copy of it.
 pub fn static_place(prog: &Program, e: &Expr) -> Option<(u32, Ty, u32)> {
     match e {
@@ -518,6 +567,69 @@ fn needs_drop_type(prog: &Program, e: &Expr) -> Option<Ty> {
     }
     let [crate::parse::GArg::Ty(ty)] = name.args.as_slice() else { return None };
     prog.resolve(&crate::ast_types::tysyn(ty, None).ok()?).ok()
+}
+
+/// A dangling NonNull is a non-null, aligned address with no allocation.
+/// In a zero-length slice it must survive the round trip through the data
+/// section, including when the constructor's type comes from the destination.
+pub fn empty_slice_address(prog: &Program, expr: &Expr, ty: Ty, depth: u32) -> Option<u32> {
+    if depth > 32 { return None; }
+    let mut e = strip_parens(expr);
+    let mut unsafe_block = false;
+    while let Expr::Block(None, is_unsafe, block) = e
+        && let [crate::parse::Stmt::Expr(tail, false)] = block.stmts.as_slice()
+    {
+        unsafe_block |= *is_unsafe;
+        e = strip_parens(tail);
+    }
+    if let Expr::Path(None, path) = e {
+        let (id, _) = const_path(prog, None, path)?;
+        let c = &prog.consts[id as usize];
+        if c.stat.is_some() || c.ty != ty { return None; }
+        return empty_slice_address(prog, &crate::parse::parse_expr(&c.expr).ok()?, ty, depth + 1);
+    }
+    let arg_matches = |seg: &crate::parse::Seg, element: Ty| match seg.args.as_slice() {
+        [] => true,
+        [crate::parse::GArg::Ty(t)] => crate::ast_types::tysyn(t, None).and_then(|syn| prog.resolve(&syn)).ok() == Some(element),
+        _ => false,
+    };
+    let (call, element, pointer) = match (e, ty) {
+        (Expr::MethodCall(recv, name, generics, args, _), Ty::Ptr(_, element))
+            if name == "as_ptr" && generics.is_empty() && args.is_empty() => (strip_parens(recv), *element, true),
+        (_, Ty::Ref(false, Ty::Slice(element))) => (e, **element, false),
+        _ => return None,
+    };
+    let Expr::Call(f, args) = call else { return None };
+    let Expr::Path(None, path) = strip_parens(f) else { return None };
+    let method = path.segs.last()?;
+    if method.name == "dangling" && pointer && args.is_empty() && method.args.is_empty() {
+        let owner = match path.segs.as_slice() {
+            [owner, _] if !path.global => owner,
+            [m, owner, _] if m.name == "ptr" => owner,
+            [root, m, owner, _] if matches!(root.name.as_str(), "core" | "std") && m.name == "ptr" => owner,
+            _ => return None,
+        };
+        let id = *prog.struct_index.get("NonNull")?;
+        if owner.name == "NonNull" && prog.is_prelude_struct(id) && arg_matches(owner, element)
+            && !element.is_unsized() && !prog.has_param(element)
+        {
+            return Some(prog.size_align(element).1);
+        }
+        return None;
+    }
+    if !unsafe_block || method.name != "from_raw_parts" || matches!(ty, Ty::Ptr(true, _)) || !arg_matches(method, element) {
+        return None;
+    }
+    match path.segs.as_slice() {
+        [_] if !path.global && !prog.index.contains_key("from_raw_parts") => {}
+        [m, _] if m.name == "slice" => {}
+        [root, m, _] if matches!(root.name.as_str(), "core" | "std") && m.name == "slice" => {}
+        _ => return None,
+    }
+    if prog.fn_by_p(&crate::program::PPath::of(path), None).is_some_and(|id| prog.is_user_fn(id)) { return None; }
+    let [ptr, len] = args.as_slice() else { return None };
+    if prog.eval_const_as(len, Ty::Usize).ok()? != 0 { return None; }
+    empty_slice_address(prog, ptr, Ty::Ptr(false, crate::types::intern(element)), depth + 1)
 }
 
 /// A static slice made from a byte buffer can carry the buffer's address and the requested element count.
@@ -1104,6 +1216,18 @@ fn callable_constructor_body(prog: &Program, path: &Path, ty: Ty, depth: u32) ->
 fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32) -> R<()> {
     if depth > 64 {
         return Err("constant is too deeply nested".to_string());
+    }
+    if matches!(ty, Ty::Bool | Ty::Isize) && matches!(e, Expr::Block(None, true, _))
+        && let Some(distance) = crate::const_pointer::difference(prog, e, ty)
+    {
+        put_int(v, off, prog.size_align(ty).0, distance);
+        return Ok(());
+    }
+    if matches!(ty, Ty::Ptr(..) | Ty::Ref(false, Ty::Slice(_)))
+        && let Some(addr) = empty_slice_address(prog, e, ty, depth)
+    {
+        put_int(v, off, prog.pointer_size(), i128::from(addr));
+        return Ok(());
     }
     let mut e = e;
     // (parentheses, and a block of only its tail (`unsafe { &X }`): the expression inside)

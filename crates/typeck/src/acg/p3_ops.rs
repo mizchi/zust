@@ -2715,8 +2715,28 @@ impl Cx<'_> {
         let kv_then = self.branch_facts(kv0.clone(), tt);
 
         self.b.switch_to_block(else_blk);
+        // In `break if c { break x } else { y }`, lowering x
+        // established the exit parameter that y must also supply.
+        let expected = if self.break_if.0 == e as *const Expr as usize {
+            self.loops[self.break_if.1].val.or(expected)
+        } else {
+            expected
+        };
         let (ev, et) = match else_branch {
             Some(e) => {
+                // Without a contextual tuple type each arm constructs its
+                // own tuple. An unsizing coercion cannot be introduced
+                // inside a completed tuple when joining the arms.
+                if self.user_code && expected.is_none() && let Ty::Struct(tuple) = tt
+                    && self.prog.is_tuple(self.prog.base_of(tuple))
+                    && let Expr::Tuple(fields) = super::borrowck::value_tail(e)
+                    && self.prog.structs[tuple as usize].args.iter().zip(fields).any(|(t, v)| {
+                        matches!(t, Ty::Ref(_, target) if matches!(**target, Ty::Slice(_)))
+                            && matches!(strip_paren(v), Expr::Ref(_, x) if matches!(strip_paren(x), Expr::Array(_) | Expr::Repeat(..)))
+                    })
+                {
+                    return Err(self.at(branch_pos(e), format!("`if` and `else` have incompatible types: expected `{}`, found a tuple containing an array reference (E0308)", self.prog.tn(tt))));
+                }
                 // (an annotation's holes the then branch filled: the else branch is checked against them)
                 if !(super::borrowck::hint_holed(&hint) && !super::borrowck::block_gives_no_type(then_branch, tt)) {
                     self.bk_give_hint(&hint);
@@ -2974,7 +2994,27 @@ impl Cx<'_> {
         for &(fi, e) in args {
             let exp = match inst {
                 Some(i) => Some(fields_of(self, i)[fi].1),
-                None => Some(self.prog.dyn_unmarked(self.prog.partial_subst(gen_fields[fi].1, &sol))).filter(|&t| !self.prog.has_param(t)),
+                None => {
+                    // Resolve a field's trait parameters before lowering the
+                    // unsizing coercion, while its source type is still known.
+                    let field = gen_fields[fi].1;
+                    if let Ty::Ref(_, Ty::Dyn(object)) | Ty::Box(Ty::Dyn(object)) = field
+                        && self.prog.has_param(field) && sol.iter().any(Option::is_none)
+                    {
+                        let inner = match (field, strip_paren(e)) {
+                            (Ty::Box(_), Expr::Call(_, args)) if super::p2_call::is_box_new(e) && args.len() == 1 => self.peek(&args[0]),
+                            (Ty::Ref(..), Expr::Ref(_, value)) => self.peek(value),
+                            _ => match (field, self.peek(e)) {
+                                (Ty::Ref(..), Some(Ty::Ref(_, x))) | (Ty::Box(_), Some(Ty::Box(x))) => Some(*x),
+                                _ => None,
+                            },
+                        };
+                        if let Some(x) = inner && !matches!(x, Ty::Dyn(_)) {
+                            self.prog.dyn_coerced_args(object, x, &mut sol);
+                        }
+                    }
+                    Some(self.prog.dyn_unmarked(self.prog.partial_subst(field, &sol))).filter(|&t| !self.prog.has_param(t))
+                }
             };
             // (a field whose type is a type parameter not known yet (`P(v)`, `Some(v)`, `(v, 1)`, `P { t: v }` with
             // v: `&mut T`): no coercion site, so a `&mut` place there is moved, not reborrowed (E0382 when it is used
@@ -3028,7 +3068,7 @@ impl Cx<'_> {
             }
             if vals.len() + 1 < args.len() && let Some(value) = v && self.needs_drop(vt) {
                 let last = *last_exit.get_or_insert_with(|| args.iter().rposition(|(_, e)| Self::may_leave(e)).unwrap_or(0));
-                if vals.len() < last {
+                if self.cleanup_head.is_some() || vals.len() < last {
                     let index = self.temps.len();
                     if self.own_temp(value, vt).is_some() {
                         prefix.push(index);
@@ -3038,9 +3078,7 @@ impl Cx<'_> {
             // (a field's value of the wrong type: at the value (the field's name when shorthand), as rustc points)
             vals.push((fi, v, vt, expr_start(e)));
         }
-        for index in prefix.into_iter().rev() {
-            self.temps.remove(index);
-        }
+        self.finish_prefix(prefix);
         if inst.is_none() && alias_pattern.is_none() && sol.iter().any(Option::is_none) && !self.prog.adt_fn_bounds.is_empty() {
             self.sol_from_fn_bounds(self.prog.base_of(base), &mut sol);
         }
@@ -3220,7 +3258,13 @@ impl Cx<'_> {
         // (the arguments that make the tail ut: from the definition's last field (`Foo<T>` in `Outer<T>`))
         let bl = self.prog.structs[base as usize].fields.last()?.1;
         let mut sol = vec![None; d.args.len()];
-        if !self.prog.match_ty(bl, ut, &mut sol) {
+        if let Ty::Assoc(projection) = bl {
+            // A projection cannot be inverted. Use the requested argument and
+            // verify the instantiated tail and unchanged prefix below.
+            let Ty::Param(i) = projection.base else { return None };
+            let Ty::Struct(target) = want? else { return None };
+            *sol.get_mut(i as usize)? = Some(*self.prog.structs[target as usize].args.get(i as usize)?);
+        } else if !self.prog.match_ty(bl, ut, &mut sol) {
             return None;
         }
         let args: Vec<Ty> = d.args.iter().zip(&sol).map(|(&a, s)| s.unwrap_or(a)).collect();
@@ -3369,7 +3413,7 @@ impl Cx<'_> {
             Expr::Ref(m, x) => self.static_ty(x).map(|t| Ty::Ref(*m, intern(t))),
             Expr::Field(base, name, span) => {
                 let Ty::Struct(sid) = self.strip_refs(self.static_ty(base)?) else { return None };
-                if span.start != span.at && self.private_tuple_field_at(sid, name, span.at).is_some() {
+                if span.start != span.at && self.inaccessible_field_at(sid, name, span.at).is_some() {
                     return self.peek_syn(e);
                 }
                 if let Some((t, _)) = self.prog.field(sid, name) {
@@ -3783,6 +3827,7 @@ impl Cx<'_> {
             }
         }
         let is_const = matches!(e, Expr::Path(..)) && self.const_of(e).is_some();
+        let from = self.bk_mark();
         let p = if is_place_expr(e) && !is_const {
             self.place(e)?
         } else {
@@ -3818,6 +3863,7 @@ impl Cx<'_> {
                 }
             }
         };
+        self.bk_autoderef(e, from);
         self.indexed_place(p).map(Some)
     }
 
@@ -4026,7 +4072,9 @@ impl Cx<'_> {
                 let borrow = self.keep_expr(Expr::Ref(m, Box::new(base.clone())));
                 Some(self.expr(borrow, Some(sref))?)
             } else {
+                let from = self.bk_mark();
                 let (value, ty) = self.expr(base, None)?;
+                self.bk_autoderef(base, from);
                 Some(self.deref_coerce(value, ty, sref))
             }
         } else {
@@ -4041,12 +4089,12 @@ impl Cx<'_> {
             let len = self.load_fat_metadata(fat, 0);
             let Some((lo, hi)) = self.slice_index_bounds(rg, len)? else { return Ok((None, Ty::Never)) };
             let c1 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, lo, hi);
-            self.panic_unless(c1);
+            self.panic_unless_at(c1, 5, expr_start(rg), Some("slice index starts after it ends".into()));
             let c2 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, hi, len);
-            self.panic_unless(c2);
+            self.panic_unless_at(c2, 5, expr_start(rg), Some("slice end index out of range".into()));
             for idx in [lo, hi] {
                 let ok = self.char_boundary(ptr, len, idx);
-                self.panic_unless(ok);
+                self.panic_unless_at(ok, 5, expr_start(rg), Some("byte index is not a char boundary".into()));
             }
             let start = self.b.ins().iadd(ptr, lo);
             let n = self.b.ins().isub(hi, lo);
@@ -4067,9 +4115,9 @@ impl Cx<'_> {
         };
         let Some((lo, hi)) = self.slice_index_bounds(rg, len)? else { return Ok((None, Ty::Never)) };
         let c1 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, lo, hi);
-        self.panic_unless(c1);
+        self.panic_unless_at(c1, 5, expr_start(rg), Some("slice index starts after it ends".into()));
         let c2 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, hi, len);
-        self.panic_unless(c2);
+        self.panic_unless_at(c2, 5, expr_start(rg), Some("slice end index out of range".into()));
         let start = self.elem_addr(ptr, lo, elem);
         let n = self.b.ins().isub(hi, lo);
         let fat = self.make_fat_v(start, n);
@@ -4144,6 +4192,14 @@ impl Cx<'_> {
             self.bk.scrut_fields = sources;
         }
         result
+    }
+
+    /// The completed aggregate now owns each initialized element.
+    pub(crate) fn finish_prefix(&mut self, prefix: Vec<usize>) {
+        for index in prefix.into_iter().rev() {
+            let temp = self.temps.remove(index);
+            if self.cleanup_head.is_some() { self.clear_flag(temp.flag); }
+        }
     }
 
     fn may_leave(e: &Expr) -> bool {
@@ -4232,7 +4288,7 @@ impl Cx<'_> {
             }
             soft = false;
             if k == 0 && elems.len() > 1 && self.needs_drop(t) {
-                last_exit = elems.iter().rposition(Self::may_leave);
+                last_exit = if self.cleanup_head.is_some() { Some(elems.len() - 1) } else { elems.iter().rposition(Self::may_leave) };
             }
             if last_exit.is_some_and(|last| k < last) && let Some(value) = v {
                 let index = self.temps.len();
@@ -4243,9 +4299,7 @@ impl Cx<'_> {
             vals.push(v);
         }
         // On success the array takes ownership. Preserve unrelated temporaries.
-        for index in prefix.into_iter().rev() {
-            self.temps.remove(index);
-        }
+        self.finish_prefix(prefix);
         // (an empty array nothing around it types: what inference gave it, from a bound that picks one impl (either's
         // `Left(io::Cursor::new([]))` read as a Read: a `[u8; 0]`))
         if elem.is_none() && elems.is_empty() {

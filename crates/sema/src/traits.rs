@@ -894,6 +894,7 @@ struct FutureLayoutSearch {
     fuel: Cell<u32>,
     outputs: RefCell<FxMap<Ty, Ty>>,
     auto_fuel: Cell<u32>,
+    auto_cycles: Cell<u32>,
     auto_proofs: RefCell<FxSet<(Ty, bool)>>,
 }
 
@@ -1374,6 +1375,7 @@ impl TraitDb {
             fuel: Cell::new(FUTURE_LAYOUT_FUEL),
             outputs: RefCell::new(FxMap::default()),
             auto_fuel: Cell::new(FUTURE_LAYOUT_AUTO_FUEL),
+            auto_cycles: Cell::new(0),
             auto_proofs: RefCell::new(FxSet::default()),
         });
         let search = Search { region_free: true, future_layout: layout.as_ref(), ..Search::default() };
@@ -1665,11 +1667,23 @@ impl TraitDb {
         }
         w.eqs = eqs;
         let local = self.user.contains(&w.tr);
+        // A rigid parameter with only a bare Deref bound has
+        // an abstract Target. An associated type declaration that
+        // requires a particular target needs a separate equality.
+        let deref = !strict && !local && w.tr == "Deref";
         let iterator = strict && !local && w.tr == "Iterator";
-        if (local || iterator) && w.eqs_read {
+        if (local || iterator || deref) && w.eqs_read {
             for (n, x) in &w.eqs {
                 let actual = if local {
                     cx.normalize_binding(t, n, &w.tr, w.args.as_deref())
+                } else if deref && n == "Target" && !p.mentions_assoc(*x)
+                    && let Ty::Struct(sid) = t
+                    && let Some(bounds) = &p.structs[sid as usize].placeholder
+                    && bounds.iter().any(|b| b == "Deref")
+                    && bounds.iter().all(|b| matches!(b.as_str(), "Copy" | "Clone" | "Sized" | "Send" | "Sync" | "Deref"))
+                {
+                    let projection = crate::types::AssocTy { base: t, name: n.clone() };
+                    Some((Ty::Assoc(crate::types::intern_assoc(projection)), BindingOwner::Written("Deref")))
                 } else if n == "Item" && p.implements(t, "Iterator") {
                     p.normalize(t, "Iterator", n).filter(|&ty| ground(p, ty, 0))
                         .map(|ty| (ty, BindingOwner::Written("Iterator")))
@@ -2806,6 +2820,16 @@ impl TraitDb {
         (clause.exact && clause.where_ok).then_some(clause)
     }
 
+    /// A blanket impl for a nullary callable can require Send on its
+    /// return type. The fn item itself is always Send.
+    pub fn requires_send_output(&self, tr: &str) -> bool {
+        let Some(c) = self.callable_blanket(tr, 0) else { return false };
+        let Some(sig) = self.callable_signatures.get(&c.item) else { return false };
+        sig.params.is_empty() && matches!(sig.ret, Ty::Param(_)) && Some(sig.ret) != c.self_ty
+            && c.body.iter().any(|p| Some(p.ty) == c.self_ty && matches!(p.tr.as_str(), "FnOnce" | "Fn" | "FnMut"))
+            && c.body.iter().any(|p| p.ty == sig.ret && p.tr == "Send")
+    }
+
     /// An anonymous closure's return can supply the associated type of an impl
     /// whose only predicate is `F: FnOnce(A...) -> R`.
     pub(crate) fn projects_callable_output(&self, tr: &str, arity: usize, member: &str) -> bool {
@@ -3225,6 +3249,23 @@ impl TraitDb {
                 return None;
             }
         }
+        // A concrete projection in either header can fix a shared variable
+        // before testing another bound, e.g. (): Mirror<Assoc = T>.
+        for (clause, offset) in [(a, 0), (b, a.n)] {
+            if clause.n == 0 || !clause.body.iter().any(|w| !w.eqs.is_empty()) {
+                continue;
+            }
+            let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+            let mut inferred = vec![None; clause.n];
+            cx.infer_projection_parameters(clause, &mut inferred);
+            for (i, ty) in inferred.into_iter().enumerate() {
+                if let Some(t) = ty && ground(p, t, 0)
+                    && unify(p, Ty::Param((offset + i) as u8), t, &mut sol, 0) != Some(true)
+                {
+                    return None;
+                }
+            }
+        }
         // (the most general unifier, each free parameter a marker of its own)
         let mut fin: Vec<Ty> = (0..n).map(|i| Ty::Param(FREE + i as u8)).collect();
         for _ in 0..=n {
@@ -3251,6 +3292,12 @@ impl TraitDb {
                 let t = p.subst(w.ty, sub);
                 let args: Option<Vec<Ty>> = w.args.as_ref().map(|v| v.iter().map(|&x| p.subst(x, sub)).collect());
                 let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+                if matches!(w.tr.as_str(), "RefUnwindSafe" | "UnwindSafe") && !self.user.contains(&w.tr)
+                    && ground(p, t, 0) && w.eqs.is_empty() && w.raw.trim() == w.tr
+                    && p.implements(t, &w.tr)
+                {
+                    continue;
+                }
                 if cx.solve(FUEL, t, &w.tr, &w.raw, args.as_deref()) != Ans::Yes {
                     // (a goal another crate may make hold holds for all this crate can tell, its bindings too)
                     if sized && !self.knowable(p, t, &w.tr, args.as_deref()) {
@@ -5466,7 +5513,7 @@ impl Cx<'_> {
         let mut open = sol.iter().filter(|slot| slot.is_none()).count();
         while open > 0 {
             for pred in &clause.body {
-                if !pred.eqs_read || pred.eqs.is_empty() || pred.hr.is_some() || pred.raw.contains('\'') {
+                if !pred.eqs_read || pred.eqs.is_empty() || pred.hr.as_deref().is_some_and(|(a, b)| !a.is_empty() || !b.is_empty()) || pred.raw.contains('\'') {
                     continue;
                 }
                 let Some(subject) = self.isubst(pred.ty, sol, 0) else { continue };
@@ -5684,21 +5731,31 @@ impl Cx<'_> {
     fn auto_goal(&self, t: Ty, tr: &str, predicates: &[(Ty, Vec<String>)]) -> Ans {
         let mut stack = vec![];
         let sync = tr == "Sync";
-        let answer = self.auto_rec(t, sync, predicates, &mut stack, 0);
-        // A complete proof closes any coinductive cycles it uses. An individual
-        // field checked under that proof's active assumptions cannot be cached.
-        if answer == Ans::Yes && predicates.is_empty() && let Some(layout) = self.search.future_layout {
+        self.auto_rec(t, sync, predicates, &mut stack, 0)
+    }
+
+    fn auto_rec(&self, t: Ty, sync: bool, predicates: &[(Ty, Vec<String>)], stack: &mut Vec<(Ty, bool)>, depth: u32) -> Ans {
+        let Some(layout) = self.search.future_layout.filter(|_| predicates.is_empty()) else {
+            return self.auto_step(t, sync, predicates, stack, depth);
+        };
+        if layout.auto_proofs.borrow().contains(&(t, sync)) {
+            return Ans::Yes;
+        }
+        // Repeated fields of a future can otherwise exhaust the search
+        // budget exponentially. Cache only closed proofs. The root closes
+        // its cycles, but a field using an active assumption may depend on
+        // another field of the enclosing type that later fails.
+        let before = layout.auto_cycles.get();
+        let answer = self.auto_step(t, sync, predicates, stack, depth);
+        if answer == Ans::Yes && (depth == 0 || layout.auto_cycles.get() == before) {
             layout.auto_proofs.borrow_mut().insert((t, sync));
         }
         answer
     }
 
-    fn auto_rec(&self, t: Ty, sync: bool, predicates: &[(Ty, Vec<String>)], stack: &mut Vec<(Ty, bool)>, depth: u32) -> Ans {
+    fn auto_step(&self, t: Ty, sync: bool, predicates: &[(Ty, Vec<String>)], stack: &mut Vec<(Ty, bool)>, depth: u32) -> Ans {
         let tr = if sync { "Sync" } else { "Send" };
         let layout = self.search.future_layout.filter(|_| predicates.is_empty());
-        if let Some(layout) = layout && layout.auto_proofs.borrow().contains(&(t, sync)) {
-            return Ans::Yes;
-        }
         if depth > AUTO_TRAIT_DEPTH {
             let Some(layout) = layout.filter(|layout| depth <= FUTURE_LAYOUT_AUTO_DEPTH && layout.auto_fuel.get() > 0) else {
                 return Ans::Overflow;
@@ -5751,12 +5808,51 @@ impl Cx<'_> {
                 }
                 // (a type that comes back round: the set being built assumes it)
                 if stack.contains(&(t, sync)) {
+                    if let Some(layout) = layout {
+                        layout.auto_cycles.set(layout.auto_cycles.get() + 1);
+                    }
                     return Ans::Yes;
                 }
                 let b = self.p.base_of(sid);
-                // (a user's `unsafe impl Send for T`)
-                if self.p.impls.contains(&(b, tr.to_string())) {
-                    return Ans::Yes;
+                // An explicit auto impl displaces the structural rule.
+                // Use the same nominal heads as method lookup. Resolving
+                // them again while building TraitDb can instantiate types
+                // before the database is ready.
+                let key = (b, tr.to_owned());
+                if self.p.impls.contains(&key) {
+                    let Some(impls) = self.p.impl_selfs.get(&key) else { return Ans::Yes };
+                    let mut result = Ans::No;
+                    for (owner, n, bounds) in impls {
+                        let mut sol = vec![None; *n];
+                        if !self.p.match_ty_exact(*owner, t, &mut sol) { continue; }
+                        let mut applies = Ans::Yes;
+                        stack.push((t, sync));
+                        for (slot, bound) in bounds {
+                            let proof = match sol.get(*slot).copied().flatten() {
+                                Some(a) if matches!(bound.as_str(), "Send" | "Sync") =>
+                                    self.auto_rec(a, bound == "Sync", predicates, stack, depth + 1),
+                                Some(a) if predicates.iter().any(|(ty, bs)| *ty == a && bs.contains(bound)) => Ans::Yes,
+                                // A concrete impl with no obligations is a proof even
+                                // when the bound is not itself an auto trait. Avoid
+                                // starting an independent, unbounded solver here.
+                                Some(a) if ground(self.p, a, 0) && self.db.user.contains(bound) => {
+                                    match self.db.clauses.get(bound) {
+                                        None => Ans::No,
+                                        Some(cs) if cs.iter().any(|c| c.exact && c.n == 0
+                                            && c.self_ty == Some(a) && c.body.is_empty()
+                                            && c.args.as_ref().is_some_and(Vec::is_empty)) => Ans::Yes,
+                                        _ => Ans::Overflow,
+                                    }
+                                }
+                                _ => Ans::Overflow,
+                            };
+                            applies = applies.and(proof);
+                        }
+                        stack.pop();
+                        if applies == Ans::Yes { return Ans::Yes; }
+                        if applies == Ans::Overflow { result = Ans::Overflow; }
+                    }
+                    return result;
                 }
                 let prelude = self.p.struct_item.get(b as usize).is_some_and(|&i| i >= self.p.prelude_from);
                 let args: Vec<Ty> = sd.args.clone();
@@ -5766,6 +5862,8 @@ impl Cx<'_> {
                     return match name {
                         // (std's atomics, AtomicPtr<T> too, are Send and Sync whatever they point to)
                         n if n.starts_with("Atomic") => Ans::Yes,
+                        // Empty<T> contains no T and cannot yield one.
+                        "__IterEmpty" => Ans::Yes,
                         "Rc" | "__RcWeak" | "Arguments" => Ans::No,
                         "Cell" | "RefCell" | "OnceCell" if sync => Ans::No,
                         // (std's stdout guard holds a reentrant lock owned by its thread: not Send)
@@ -6441,6 +6539,39 @@ mod tests {
         assert_eq!(p.tdb.holds(&p, array, "Output<Value = bool>"), Ans::No);
         assert!(p.tdb.select(&p, array, "Reject", None).is_none());
         assert!(p.tdb.select(&p, array, "Output", None).is_some());
+    }
+
+    #[test]
+    fn layout_auto_proofs_share_repeated_fields_and_discard_open_cycles() {
+        use super::{FutureLayoutSearch, TySyn};
+        let mut src = String::from("struct Node0; struct A(Box<B>, *const u8); struct B(Box<A>);");
+        for i in 1..=20 {
+            let prev = i - 1;
+            src.push_str(&format!("struct Node{i}(Box<Node{prev}>, Box<Node{prev}>);"));
+        }
+        let p = program(&src);
+        let layout = FutureLayoutSearch {
+            fuel: super::FUTURE_LAYOUT_FUEL.into(), outputs: Default::default(),
+            auto_fuel: 64.into(), auto_cycles: 0.into(), auto_proofs: Default::default(),
+        };
+        let search = Search { future_layout: Some(&layout), ..Search::default() };
+        let cx = Cx { db: &p.tdb, p: &p, search, steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
+        let send = |name: &str| cx.auto_goal(p.resolve_g(&TySyn::Named(name.into()), &[]).unwrap(), "Send", &[]);
+        assert_eq!(send("Node20"), Ans::Yes);
+        assert_eq!(send("A"), Ans::No);
+        assert_eq!(send("B"), Ans::No);
+    }
+
+    #[test]
+    fn explicit_auto_impl_needs_its_parameter_bounds() {
+        use super::TySyn;
+        let p = program("trait Allowed {} struct A; struct B; impl Allowed for A {}
+            trait Missing {} struct Table<T>(T); unsafe impl<T: Allowed + Send> Send for Table<T> {}
+            struct Blocked<T>(T); unsafe impl<T: Missing> Sync for Blocked<T> {}");
+        let wrap = |name: &str, arg: &str| p.resolve_g(&TySyn::App(name.into(), vec![TySyn::Named(arg.into())]), &[]).unwrap();
+        assert_eq!(p.tdb.holds_auto_with(&p, wrap("Table", "A"), "Send", &[]), Ans::Yes);
+        assert_ne!(p.tdb.holds_auto_with(&p, wrap("Table", "B"), "Send", &[]), Ans::Yes);
+        assert_eq!(p.tdb.holds_auto_with(&p, wrap("Blocked", "A"), "Sync", &[]), Ans::No);
     }
 
     #[test]

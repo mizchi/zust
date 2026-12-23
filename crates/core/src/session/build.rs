@@ -794,6 +794,8 @@ fn compile_id(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<Blob> {
 struct ObjectGraph {
     functions: FxSet<u32>,
     statics: FxMap<u32, crate::ast_consteval::DataVal>,
+    /// A reference copied from another static points at its original backing data.
+    copied_refs: FxMap<u32, (u32, usize)>,
     vtables: FxMap<crate::ast_consteval::StaticVtable, Vec<u32>>,
     /// A library's statics taken as roots only because a dependent's code may name them: one that cannot be
     /// evaluated is left out (it is an error where this crate's code names it, as it was)
@@ -850,7 +852,17 @@ impl ObjectGraph {
     fn read_static(&mut self, a: &Analysis, insts: &Mutex<Insts>, ci: u32, statics: &mut Vec<u32>, functions: &mut Vec<u32>) -> R<()> {
         use crate::ast_consteval::DRef;
         let c = &a.prog.consts[ci as usize];
-        let mut value = crate::ast_consteval::eval_src(&a.prog, &c.expr, c.ty)?;
+        let expr = crate::parse::parse_expr(&c.expr)?;
+        if let Some((owner, steps, value)) = crate::ast_consteval::copied_static_ref(&a.prog, &expr, c.ty) {
+            statics.push(owner);
+            self.copied_refs.insert(ci, (owner, steps));
+            self.statics.insert(ci, value);
+            return Ok(());
+        }
+        let mut value = crate::ast_consteval::eval(&a.prog, &expr, c.ty).or_else(|err| {
+            let target = acg::static_function(&a.prog, insts, &a.inl, &expr, c.ty).ok_or(err)?;
+            crate::ast_consteval::eval_with_instances(&a.prog, &expr, c.ty, vec![target], vec![])
+        })?;
         let mut data = vec![&mut value];
         while let Some(d) = data.pop() {
             for (_, r) in &mut d.relocs {
@@ -1087,6 +1099,10 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             Some(v) => v,
             None => crate::ast_consteval::eval_src(prog, &c.expr, c.ty).map_err(|e| format!("in static `{}`: {e}", c.name))?,
         };
+        // Give the backing allocations of a reference stable symbols across
+        // crates. When the initializer copies one, relocate to that symbol.
+        let exported = (ctx.lib.is_some() && c.item < a.prog.prelude_from && !a.ext_items[c.item as usize])
+            || (ctx.lib.is_none() && !ctx.deps.is_empty() && caller) || a.archive_export(c.item);
         // (nested anonymous data (the contents of `&[..]`) is emitted under a name)
         fn place(
             dv: crate::ast_consteval::DataVal,
@@ -1094,6 +1110,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             datas: &mut Vec<DataDef>,
             todo: &mut Vec<u32>,
             nested: &mut usize,
+            backing: Option<(String, usize, bool)>,
             static_name: &dyn Fn(u32) -> String,
             fname: &dyn Fn(u32) -> String,
             vtable: &mut dyn FnMut(crate::ast_consteval::StaticVtable, &mut Vec<DataDef>) -> String,
@@ -1106,9 +1123,15 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                         rs.push((off, static_name(c), addend as i64));
                     }
                     crate::ast_consteval::DRef::Anon(inner) => {
-                        *nested += 1;
-                        let n = format!(".Lxn{}", *nested);
-                        place(inner, n.clone(), datas, todo, nested, static_name, fname, vtable)?;
+                        let (n, next) = if off == 0 && let Some((root, level, export)) = &backing {
+                            (format!("{root}.ref.{level}"), Some((root.clone(), level + 1, *export)))
+                        } else {
+                            *nested += 1;
+                            (format!(".Lxn{}", *nested), None)
+                        };
+                        let export = next.as_ref().is_some_and(|x| x.2);
+                        place(inner, n.clone(), datas, todo, nested, next, static_name, fname, vtable)?;
+                        if export { datas.last_mut().unwrap().3 = true; }
                         rs.push((off, n, 0));
                     }
                     crate::ast_consteval::DRef::Vtable(vt) => rs.push((off, vtable(vt, datas), 0)),
@@ -1129,14 +1152,15 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         {
             shared_thread_statics.push(symbol.clone());
         }
-        let n0 = datas.len();
-        place(dv, symbol, &mut datas, &mut todo, &mut nested, &static_name, &fname, &mut |vt, datas| vtable_name(&graph.vtables[&vt], datas))?;
-        // (a library's statics are exported)
-        if (ctx.lib.is_some() && c.item < a.prog.prelude_from && !a.ext_items[c.item as usize]) || (ctx.lib.is_none() && !ctx.deps.is_empty() && caller) || a.archive_export(c.item) {
-            if let Some(d) = datas[n0..].iter_mut().find(|d| d.0 == static_name(ci)) {
-                d.3 = true;
-            }
+        if let Some(&(owner, level)) = graph.copied_refs.get(&ci) {
+            todo.push(owner);
+            let target = format!("{}.ref.{level}", static_name(owner));
+            datas.push((symbol, dv.bytes, vec![(0, target, 0)], exported));
+            continue;
         }
+        let backing = matches!(c.ty, Ty::Ref(..)).then(|| (symbol.clone(), 0, exported));
+        place(dv, symbol, &mut datas, &mut todo, &mut nested, backing, &static_name, &fname, &mut |vt, datas| vtable_name(&graph.vtables[&vt], datas))?;
+        if exported { datas.last_mut().unwrap().3 = true; }
     }
     // Fns and their relocations
     let mut funcs: Vec<WasmFn> = vec![];
@@ -3152,6 +3176,16 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
     // (the dependencies' traits by name: their crate, members' names and where a member's name is in its scope)
     let mut traits: FxMap<&str, Vec<(usize, &[String], u128)>> = FxMap::default();
     let open: FxSet<&str> = (0..n).flat_map(|p| items(p).iter()).filter_map(|it| it.open_trait.as_deref()).collect();
+    // A bound on a marker trait can infer an otherwise unnamed type
+    // from its impl, e.g. Option<Private> from a call taking None. There
+    // are no method names to reach that impl through.
+    let markers: FxSet<_> = (0..n).flat_map(|p| items(p).iter().filter_map(move |it| {
+        if it.trait_members.as_deref() == Some(&[]) {
+            Some((p, it.names.first()?.as_str()))
+        } else {
+            None
+        }
+    })).collect();
     let mut by_member: FxMap<&str, Vec<(usize, usize, u128)>> = FxMap::default();
     // (an inherent impl's members (StubItem::parent) by their names, read anywhere: `x.len()` names its fn)
     let mut by_method: FxMap<&str, Vec<(usize, usize)>> = FxMap::default();
@@ -3175,6 +3209,9 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
             let via = if it.is_pub || it.is_impl { Via::Scoped } else { Via::Own };
             match &it.gate {
                 Some(gate) if keys.iter().any(|w| defined_any.contains(w.as_str())) => {
+                    if markers.contains(&(p, gate.as_str())) {
+                        by_name.entry(gate.as_str()).or_default().push((p, k, Via::Scoped));
+                    }
                     for w in keys {
                         by_name.entry(w.as_str()).or_default().push((p, k, Via::Gated(defined[p].contains(w.as_str()))));
                         for &t in alias_targets.get(w.as_str()).map_or(&[][..], Vec::as_slice) {
@@ -3546,7 +3583,7 @@ fn reach_by_any_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], dep_item
 fn reach_key(cid: &impl std::hash::Hash, deps: &[usize], crates: &[CrateSpec], item_keys: &[Option<String>], bodies: Option<&[u8]>, trait_fns: bool) -> String {
     let mut h = KeyHasher::new();
     h.add(cid);
-    h.add("reach by name 4");
+    h.add("reach by name 5");
     h.add(&trait_fns);
     for &j in deps {
         h.add(&crates[j].name);
@@ -3643,7 +3680,7 @@ const PATH_ENV: [&str; 3] = ["OUT_DIR", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PA
 
 /// The lints a crate's text or its dependencies' macros name that ask for its macro spans (the editions of the macros'
 /// definitions)
-const LINT_CONTEXT: [&str; 4] = ["deprecated_safe_2024", "rust_2024_compatibility", "trivial_casts", "trivial_numeric_casts"];
+const LINT_CONTEXT: [&str; 5] = ["deprecated_safe_2024", "rust_2024_compatibility", "trivial_casts", "trivial_numeric_casts", "unsafe_op_in_unsafe_fn"];
 
 /// Look for an allocator in configured source. Skip macro definitions and
 /// arguments, which can contain arbitrary tokens resembling an attribute.
@@ -3687,17 +3724,22 @@ struct TextFacts {
 impl TextFacts {
     /// As a word of the load cache's first line (cached_load): the key's hex, `:`, the flags in hex
     fn to_word(self) -> String {
-        let bits = self.path_env as u8 | (self.file_macro as u8) << 1 | (self.lints[0] as u8) << 2 | (self.lints[1] as u8) << 3 | (self.allocator as u8) << 4
-            | (self.lints[2] as u8) << 5 | (self.lints[3] as u8) << 6 | 0x80;
+        let mut bits = self.path_env as u16 | (self.file_macro as u16) << 1 | (self.allocator as u16) << 2;
+        for (i, &on) in self.lints.iter().enumerate() {
+            bits |= (on as u16) << (3 + i);
+        }
+        bits |= 1 << (3 + self.lints.len());
         format!("{}:{bits:x}", key_hex(self.key))
     }
 
     fn of_word(w: &str) -> Option<TextFacts> {
         let (k, b) = w.split_once(':')?;
-        // Older load records lack the two cast lint flags.
-        let bits = u8::from_str_radix(b, 16).ok().filter(|&b| b & 0x80 != 0)?;
+        // The high bit records the lint count. Recompute older records
+        // that do not contain the unsafe_op_in_unsafe_fn flag.
+        let bits = u16::from_str_radix(b, 16).ok().filter(|&b| b >> (3 + LINT_CONTEXT.len()) == 1)?;
         let key = parse_hex(k).filter(|_| k.len() == 32)?;
-        Some(TextFacts { key, path_env: bits & 1 != 0, file_macro: bits & 2 != 0, allocator: bits & 16 != 0, lints: [bits & 4 != 0, bits & 8 != 0, bits & 32 != 0, bits & 64 != 0] })
+        let lints = std::array::from_fn(|i| bits & (1 << (3 + i)) != 0);
+        Some(TextFacts { key, path_env: bits & 1 != 0, file_macro: bits & 2 != 0, allocator: bits & 4 != 0, lints })
     }
 
     fn of(text: &str) -> TextFacts {
@@ -4203,9 +4245,7 @@ fn externs_of(
             let n = crates[k].aliases.iter().find(|x| x.0 == *n).map_or(n, |x| &x.1);
             // Unlike an implicit extern-prelude entry, an explicit item also
             // introduces a path relative to the declaring crate's root.
-            if !owner.is_empty() {
-                externs.push(format!("{owner}:crate::{a}={n}"));
-            }
+            externs.push(format!("{owner}:crate::{a}={n}"));
             let entry = format!("{owner}:{a}={n}");
             if !externs.contains(&entry) {
                 externs.push(entry);

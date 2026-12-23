@@ -396,7 +396,7 @@ fn lifetime_key(src: &str) -> Option<Vec<String>> {
 /// E0283: two bounds of one trait on one type that differ in lifetimes only (`T: Tr<'a> + Tr<'b>`, `where &'a ():
 /// Foo, &'static (): Foo`, `for<'x> Tr<'x> + Tr<'a>`): rustc's selection does not tell where clauses apart by
 /// regions, so proving either is ambiguous. Reported at the first that is not under a binder of its own, as rustc does
-/// (lifetimes/issue-34979.rs). Not a bound with bindings or `Fn(..)` sugar
+/// (lifetimes/issue-34979.rs). Explicit associated type bindings are left to projection checking
 fn ambiguous_bounds(g: &Generics, outer_lts: &[String]) -> Option<String> {
     // (only where two trait bounds name one trait: most generics have none, and nothing is written out for them)
     let mut names: Vec<&str> = vec![];
@@ -438,7 +438,7 @@ fn ambiguous_bounds(g: &Generics, outer_lts: &[String]) -> Option<String> {
         for b in bs {
             let Bound::Trait(false, p) = b else { continue };
             let Some(last) = p.segs.last() else { continue };
-            if last.fn_args.is_some() || last.args.iter().any(|a| matches!(a, crate::parse::GArg::Bind(..))) {
+            if last.args.iter().any(|a| matches!(a, crate::parse::GArg::Bind(..))) {
                 continue;
             }
             let bound = crate::parse::path_text(p);
@@ -5268,7 +5268,11 @@ fn lift_closures(sig_ast: &PSig, body: &Block, fname: &str, sig: &mut SigSyn, se
         let mut deref: Vec<bool> = Vec::new();
         let mutated: Vec<bool> = caps.iter().map(|n| ast_closure::mutates_capture(c, n)).collect();
         for (i, n) in caps.iter().enumerate() {
-            let takes = !*mv && !assigns && ast_closure::moves_capture(c, std::slice::from_ref(n));
+            // Tuple constructors can bind only Copy fields, and a slice
+            // pattern may reborrow a reference via match ergonomics.
+            // Defer these decisions to the typed capture.
+            let takes = !*mv && !assigns && ast_closure::moves_capture_by(c, std::slice::from_ref(n), &|pat, _|
+                !matches!(pat, Pat::TupleStruct(..) | Pat::Slice(..)) && ast_closure::binds_by_value(pat));
             let capture = if !*mv && fn_params[i] { callable_capture(c, n, sig_ast, takes) } else { CallableCapture::None };
             moved.push(*mv || takes || capture != CallableCapture::None);
             if capture == CallableCapture::ByValue {
@@ -8070,6 +8074,7 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>, s
         }
     }
     fn subject_text(t: &PTy) -> String {
+        if matches!(t, PTy::Array(..)) { return ty_compact(t); }
         if let PTy::Path(Some(base), path) = t {
             let mut owner = path.clone();
             if let Some(member) = owner.segs.pop() {
@@ -8110,6 +8115,8 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>, s
             // (`(): PrivateDiv<N, D, ..>` (typenum's `impl Rem for UInt<..>`): the bound on `()` that chooses among the
             // impls of one trait for `()` at a member's `().m(..)` (the type checker's unit_trait_method)
             PTy::Tuple(v) if v.is_empty() => String::new(),
+            PTy::Array(_, len) if matches!(&**len, Expr::Path(None, p) if p.segs.len() == 1
+                && g.params.iter().any(|param| matches!(param, GParam::Const(n, ..) if n == &p.segs[0].name))) => String::new(),
             PTy::Ref(..) => String::new(),
             _ => continue,
         };
