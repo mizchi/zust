@@ -7281,6 +7281,15 @@ impl Cx<'_> {
                 None
             }
         } else {
+            // A plain fn pointer or untracked vtable slot carries no caller
+            // location. A tracked implementation falls back to its declaration.
+            if !self.prog.track_caller.is_empty() && self.prog.panic_handler.is_none()
+                && let Some(&ci) = self.prog.const_index.get("__EXR_CALLER")
+            {
+                let address = self.static_sym(ci);
+                let zero = self.b.ins().iconst(types::I64, 0);
+                self.b.ins().store(mf(), zero, address, 0);
+            }
             None
         };
         if let Indirect::Vtable { receiver_drop: Some(flag), .. } = callee {
@@ -8358,7 +8367,7 @@ impl Cx<'_> {
         for e in es {
             let c = strip_paren(e);
             match c {
-                Expr::Macro(p, _, _) if matches!(p.segs.last().map(|s| s.name.as_str()), Some("panic" | "todo" | "unimplemented" | "unreachable")) => continue,
+                _ if super::diverges(c) => continue,
                 Expr::Closure(_, ps, ret_ann, _, _) => {
                     let k = self.closure_ix.get(&format!("@{}", c as *const Expr as usize)).or_else(|| self.closure_ix.get(&crate::ast_closure::closure_key(c)));
                     match k.and_then(|k| self.prog.closure_by.get(&(self.root, *k))) {

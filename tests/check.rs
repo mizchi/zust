@@ -15442,3 +15442,17 @@ fn patterns_constrain_const_arguments_and_reference_lifetimes() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn constructor_and_repeat_inference_respect_their_context() {
+    for src in [
+        "enum E { A(String), B(String) } fn choose(x: u8) { loop { let f = match x { 0 => break, 1 => E::A, _ => E::B }; let _: E = f(String::new()); break; } }",
+        "struct Flag(bool); impl std::ops::Not for Flag { type Output = bool; fn not(self) -> bool { !self.0 } } fn check() { assert!(Flag(true)); }",
+        "#[derive(Default, Clone)] struct Slot<T>(T); impl Copy for Slot<u16> {} fn require<T: Copy>(_: T) {} fn test() { require(Slot::default()); [Slot::default(); 3]; }",
+        "struct Wrapper(u32); impl std::ops::Deref for Wrapper { type Target = u32; fn deref(&self) -> &u32 { &self.0 } } fn get(x: &Wrapper) -> u32 { let &n: &u32 = x; n }",
+        "enum Kind { V = { mod inner { pub struct Unit; } let _ = inner::Unit; 2 } }",
+    ] {
+        let ds = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!("{src} fn main() {{}}"));
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}

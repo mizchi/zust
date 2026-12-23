@@ -4734,6 +4734,27 @@ impl Session {
         // (the program's own source, for the traits whose method a primitive also has: which of its modules may have
         // each in scope, worked out the first time a method call needs it (Program::traits_out_of_scope))
         // (with dependency crates after it too, whose traits a module has in scope only where it imports them)
+        // A tracked extern Rust declaration keeps its own location when
+        // called via a function pointer, even for a locally provided symbol.
+        for &id in &prog.track_caller {
+            let sig = &prog.sigs[id as usize];
+            if !sig.extern_rust { continue; }
+            // Foreign declarations have no body in item_of.
+            let Some((it, _)) = items.iter().zip(&sums).find(|(_, sm)| sm.fns.iter().any(|(_, f)|
+                f.extern_rust && f.track_caller && f.symbol == sig.symbol)) else { continue };
+            let Some(text) = src.get(it.start..it.end) else { continue };
+            let Ok(file) = crate::parse::parse_file(text) else { continue };
+            for item in &file.items {
+                let crate::parse::ItemKind::Extern(members, true) = &item.kind else { continue };
+                for member in members {
+                    if let crate::parse::ItemKind::Fn(f, _) = &member.kind
+                        && f.name == prog.names[id as usize].as_str()
+                    {
+                        prog.tracked_extern_sites.insert(sig.symbol.clone(), (it.line as u32 + member.line - 1, member.col + 1));
+                    }
+                }
+            }
+        }
         let scoped_io_methods = prog.enable_scoped_io_methods();
         if scoped_io_methods {
             prog.trait_import_hoists.clone_from(&marks);

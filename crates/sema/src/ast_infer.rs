@@ -511,6 +511,7 @@ struct Inf<'p> {
     sums: Vec<(u32, u32, Option<(crate::parse::Pos, &'static str)>)>,
     /// Unannotated bindings with no argument types to constrain their generic constructor.
     open_constructors: Vec<(u32, crate::parse::Pos)>,
+    repeat_copy: Vec<u32>,
     /// Default bindings and the iterator items projected from them before
     /// their type is known. A later assignment cannot resolve an earlier
     /// field or dereference operation on such a value.
@@ -846,6 +847,7 @@ fn infer_block(
         sums: vec![],
         ambiguity: None,
         open_constructors: Vec::new(),
+        repeat_copy: Vec::new(),
         open_defaults: Vec::new(),
         sum_ops: vec![],
         unary_sum: None,
@@ -1080,6 +1082,11 @@ fn infer_block(
         if s.resolve(v).is_none() {
             s.ambiguity.get_or_insert_with(|| (pos, "type annotations needed (E0282)".into()));
         }
+    }
+    // The repeat obligation is lazy. It cannot supply a missing
+    // receiver type to method lookup earlier in the body.
+    for element in std::mem::take(&mut s.repeat_copy) {
+        s.copy_hint(element);
     }
     let lets = std::mem::take(&mut s.lets);
     let r = s.resolve(ret);
@@ -4932,6 +4939,11 @@ impl Inf<'_> {
                         (n < crate::types::CONST_LEN_BASE).then_some(n)
                     }),
                 };
+                // Only a count above one requires a Copy operand. Const
+                // blocks are evaluated independently for every element.
+                if n.is_some_and(|n| n > 1) && matches!(x.as_ref(), Expr::Call(..)) {
+                    self.repeat_copy.push(el);
+                }
                 match n {
                     Some(n) => self.with(Shape::Arr(el, n)),
                     None => self.var(),
@@ -6952,7 +6964,11 @@ impl Inf<'_> {
                 if q.is_none()
                     && let [owner, method] = rest
                     && owner.args.is_empty() && method.args.is_empty()
-                    && let Some(base) = self.prog.bare_default_base(&owner.name)
+                    && let Some(base) = self.prog.bare_default_base(&owner.name).or_else(|| {
+                        let base = *self.prog.struct_index.get(&owner.name)?;
+                        (!self.prog.structs[base as usize].generics.is_empty()
+                            && self.prog.impl_selfs.contains_key(&(base, "Copy".to_owned()))).then_some(base)
+                    })
                     && self.fn_by(p).is_none_or(|id| {
                         let sig = &self.prog.sigs[id as usize];
                         sig.trait_of.as_deref() == Some("Default") || sig.impl_trait.as_deref() == Some("Default")

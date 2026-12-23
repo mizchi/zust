@@ -1307,7 +1307,16 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             }
         }
         // (the file map: line of the joined source → file; from PRELUDE_LINE on it is the prelude)
-        let mut segs: Vec<(u32, String, u32)> = ctx.map.segs.iter().map(|&(st, fi, first)| (st, ctx.map.files.get(fi as usize).cloned().unwrap_or_else(|| "src/main.rs".to_string()), first)).collect();
+        // Location::caller().file() and file!() use the same runtime
+        // paths. Diagnostic display paths stay relative to the crate.
+        let mut segs: Vec<(u32, String, u32)> = ctx.map.segs.iter().map(|&(st, fi, first)| {
+            let file = fi as usize;
+            let path = ctx.standalone_path.then(|| ctx.map.path_of(file)).flatten()
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| ctx.map.files.get(file).cloned())
+                .unwrap_or_else(|| "src/main.rs".to_string());
+            (st, path, first)
+        }).collect();
         if segs.is_empty() {
             segs.push((1, "src/main.rs".to_string(), 1));
         }

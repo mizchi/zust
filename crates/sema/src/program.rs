@@ -1209,6 +1209,8 @@ const PROBE_DISPLAY: u8 = 4;
 pub struct Program {
     /// The `#[track_caller]` fns: a panic in one reports where it was called, kept in `__EXR_CALLER`
     pub track_caller: FxSet<u32>,
+    /// Definition site used when a tracked extern Rust symbol is reified.
+    pub tracked_extern_sites: FxMap<String, (u32, u32)>,
     /// All fns (user-defined + extern). The index is the u32 fn ID
     pub names: Vec<String>,
     pub index: FxMap<String, u32>,
@@ -4718,6 +4720,7 @@ impl Program {
             deref_mut_of: Default::default(),
             has_drop: false,
             track_caller: Default::default(),
+            tracked_extern_sites: Default::default(),
             assocs: vec![],
             assoc_bounds: Default::default(),
             assoc_where_unread: Default::default(),

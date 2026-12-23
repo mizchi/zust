@@ -5246,6 +5246,17 @@ impl Cx<'_> {
                 let v = self.b.ins().load(types::I64, mf(), a, 0);
                 let a = self.static_sym(ti);
                 let t = self.b.ins().load(types::I64, mf(), a, 0);
+                // Calls through untracked slots use the definition site, as
+                // the reification shim does for a tracked function pointer.
+                let (v, t) = if f.declaration != SP && let Some(&tt) = self.prog.const_index.get("__EXR_TRAP_TABLE") {
+                    let sig = &self.prog.sigs[self.rg.base as usize];
+                    let (line, col) = self.prog.tracked_extern_sites.get(&sig.symbol).copied()
+                        .unwrap_or_else(|| self.loc(f.declaration));
+                    let fallback = self.b.ins().iconst(types::I64, i64::MIN | ((line as i64) << 16) | col as i64);
+                    let table = self.static_sym(tt);
+                    let erased = self.b.ins().icmp_imm_u(IntCC::Equal, v, 0);
+                    (self.b.ins().select(erased, fallback, v), self.b.ins().select(erased, table, t))
+                } else { (v, t) };
                 self.caller_in = Some((v, t));
             }
         } else if self.prog.track_caller.contains(&self.rg.base) && self.custom_panic_caller_helper().is_some() {

@@ -5389,6 +5389,7 @@ compile-fail	let-else/let-else-bool-binop-init.rs
 compile-fail	let-else/let-else-brace-before-else.rs
 compile-fail	let-else/let-else-break-help-issue-142602.rs
 compile-fail	let-else/let-else-check.rs
+check-pass	let-else/let-else-deref-coercion-annotated.rs
 compile-fail	let-else/let-else-deref-coercion.rs
 compile-fail	let-else/let-else-destructuring.rs
 run-pass	let-else/let-else-drop-order.rs
@@ -5972,6 +5973,7 @@ check-pass	lint/unknown-lints/suggestions.rs
 compile-fail	lint/unknown-lints/unknown-lints-in-cfg-attr-97094.rs
 check-pass	lint/unknown-lints/warn-unknown-unstable-lint-inline.rs
 check-pass	lint/unreachable-async-fn.rs
+check-pass	lint/unreachable_pub.rs
 compile-fail	lint/unsafe_code/unsafe-extern-blocks.rs
 compile-fail	lint/unused-borrows.rs
 check-pass	lint/unused-braces-macro-arg-issue-158747.rs
@@ -6135,6 +6137,7 @@ compile-fail	lub-glb/empty-binders-err.rs
 check-pass	lub-glb/empty-binders.rs
 compile-fail	lub-glb/old-lub-glb-hr-eq.rs
 compile-fail	lub-glb/old-lub-glb-object.rs
+check-pass	macros/assert-desugaring-145770.rs
 run-pass	macros/assert-eq-macro-success.rs
 run-pass	macros/assert-eq-macro-unsized.rs
 run-pass	macros/assert-ne-macro-success.rs
@@ -6476,6 +6479,7 @@ compile-fail	malformed/malformed-special-attrs.rs
 compile-fail	match/borrowck-uninhabited.rs
 check-pass	match/const_non_normal_zst_ref_pattern.rs
 compile-fail	match/dont-highlight-diverging-arms.rs
+check-pass	match/enum-and-break-in-match-issue-41213.rs
 run-pass	match/guard-arm-and-or-arm.rs
 run-pass	match/guard-pattern-ordering-14865.rs
 check-pass	match/guards-parenthesized-and.rs
@@ -8936,6 +8940,7 @@ compile-fail	repeat-expr/copy-check-deferred-after-fallback.rs
 check-pass	repeat-expr/copy-check-deferred-before-fallback.rs
 compile-fail	repeat-expr/copy-check-inference-side-effects.rs
 compile-fail	repeat-expr/copy-check-when-count-inferred-later.rs
+check-pass	repeat-expr/copy-inference-side-effects.rs
 check-pass	repeat-expr/dont-require-copy-on-infer.rs
 compile-fail	repeat-expr/no-conservative-copy-impl-requirement.rs
 run-pass	repeat-expr/repeat-expr-in-static.rs
@@ -9318,6 +9323,9 @@ compile-fail	rfcs/rfc-2091-track-caller/error-with-invalid-abi.rs
 compile-fail	rfcs/rfc-2091-track-caller/error-with-main.rs
 check-pass	rfcs/rfc-2091-track-caller/macro-declaration.rs
 compile-fail	rfcs/rfc-2091-track-caller/only-for-fns.rs
+run-pass	rfcs/rfc-2091-track-caller/track-caller-ffi.rs
+run-pass	rfcs/rfc-2091-track-caller/tracked-trait-impls.rs
+run-pass	rfcs/rfc-2091-track-caller/tracked-trait-obj.rs
 compile-fail	rfcs/rfc-2093-infer-outlives/dont-infer-static.rs
 check-pass	rfcs/rfc-2093-infer-outlives/issue-54467.rs
 run-pass	rfcs/rfc-2093-infer-outlives/privacy.rs

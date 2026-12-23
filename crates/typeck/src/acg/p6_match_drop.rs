@@ -62,6 +62,19 @@ impl Cx<'_> {
             let p = self.place(e);
             self.bk.place_mut = pm;
             let p = p?;
+            // Destructuring an explicitly typed reference is a coercion site.
+            // Borrow the place once and match the result of Deref[Mut].
+            if let (Ty::Ref(m, Ty::Struct(sid)), Some(target @ Ty::Ref(to_mut, inner))) = (p.ty(), expected)
+                && (m || !to_mut) && *inner != Ty::Struct(*sid)
+                && !self.prog.has_param(*inner) && self.prog.has_deref(*sid)
+                && let (Some(value), _) = self.read(p)
+                && let Some(v) = self.deref_coerce_user(value, *sid, *inner, to_mut, expr_start(e))?
+            {
+                let tmp = self.temp(target);
+                self.write(Place::Mem(tmp, 0, target), Some(v));
+                return Ok(Some(Place::Mem(tmp, 0, target)));
+            }
+
             // (the annotation is the place's type (`let ref s: String = n;` with n an i32 is E0308); not a pointer's,
             // to which a coercion may apply)
             let coercible = |t: Ty| matches!(t, Ty::Ref(..) | Ty::Ptr(..) | Ty::Box(_) | Ty::Fn(_) | Ty::Dyn(_) | Ty::Never);
