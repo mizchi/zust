@@ -1,0 +1,5 @@
+// expect: a closure cannot capture the mutable local `a`
+fn f() -> () {
+  let mut a = [1];
+  let g = (i) => { a[i] = 1; };
+}

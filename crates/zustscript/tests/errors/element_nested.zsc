@@ -1,0 +1,5 @@
+// expect: or an element of an array in one
+fn f() -> () {
+  let mut g = [[1]];
+  g[0][0] = 2;
+}

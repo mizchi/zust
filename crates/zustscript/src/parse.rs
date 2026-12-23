@@ -1098,12 +1098,34 @@ impl Parser {
             // `x = e;` / `x += e;`
             let t = self.peek()?.clone();
             if let T::P(op @ ("=" | "+=" | "-=" | "*=" | "/=" | "%=")) = t.t {
-                let EK::Var(n) = &e.kind else { return Err((t.pos, "only a local variable can be assigned".into())) };
+                // (`a[i] = e`: the local `a` is given itself with the element replaced)
+                let mut at = None;
+                if matches!(&e.kind, EK::Index(a, _) if matches!(a.kind, EK::Var(_)))
+                    && let EK::Index(a, i) = e.kind
+                {
+                    at = Some(i);
+                    e = *a;
+                }
+                let EK::Var(n) = &e.kind else { return Err((t.pos, "only a local variable (`x = ..`) or an element of an array in one (`a[i] = ..`) can be assigned".into())) };
                 let n = n.clone();
                 self.next()?;
                 let mut r = self.expr(false)?;
+                // (`a[i()] += e` evaluates the index once. `$` is in no source name, so `e` cannot mean this one)
+                let mut first = None;
+                if op != "="
+                    && let Some(i) = &mut at
+                    && !matches!(i.kind, EK::Var(_) | EK::Lit(_))
+                {
+                    let name = "$index".to_string();
+                    let v = self.mk(i.pos, EK::Var(name.clone()));
+                    first = Some(Stmt::Let(Pat::Bind(name, i.pos), None, std::mem::replace(&mut **i, v)));
+                }
                 if op != "=" {
-                    let lhs = self.mk(e.pos, EK::Var(n.clone()));
+                    let mut lhs = self.mk(e.pos, EK::Var(n.clone()));
+                    if let Some(i) = &at {
+                        let i = self.mk(i.pos, i.kind.clone());
+                        lhs = self.mk(e.pos, EK::Index(Box::new(lhs), Box::new(i)));
+                    }
                     let bop: &'static str = &op[..1];
                     let bop = match bop {
                         "+" => "+",
@@ -1115,8 +1137,14 @@ impl Parser {
                     r = self.mk(t.pos, EK::Bin(bop, Box::new(lhs), Box::new(r)));
                 }
                 let lpos = e.pos;
+                if let Some(i) = at {
+                    r = self.mk(t.pos, EK::SetAt(Box::new(e), i, Box::new(r)));
+                }
                 e = self.mk(t.pos, EK::Assign(n, Box::new(r)));
                 self.names.expr.insert(e.id, vec![lpos]);
+                if let Some(s) = first {
+                    e = self.mk(t.pos, EK::Block(vec![s, Stmt::Expr(e)], None));
+                }
             }
             if self.eat(";")? {
                 stmts.push(Stmt::Expr(e));
