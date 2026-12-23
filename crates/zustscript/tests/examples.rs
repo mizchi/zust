@@ -1428,6 +1428,14 @@ fn native_program() {
             Err(m) => assert!(!o.status.success() && err.contains(m), "{text}: {err}"),
         }
     }
+    // zustc's errors are at their places in the .zsc file, all of them
+    std::fs::write(&f, "native {\n  fn two() -> i32 { \"2\" }\n}\nexport native fn one() -> i32 {\n  let v = vec![1];\n  drop(v);\n  v.len() as i32\n}\nexport fn main() -> i32 { one() }").unwrap();
+    let o = zsc(&f, &out, &["--target", "native"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    for part in ["e.zsc:2:21\n", "`v` (moved at 6:8)\n", "e.zsc:7:3\n   |   v.len()", "2 error(s)"] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
     // (the executable never takes the source's place)
     std::fs::write(&f, "export fn main() -> () {}").unwrap();
     assert!(!zsc(&f, &f, &["--target", "native"]).status.success());

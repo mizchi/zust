@@ -162,7 +162,7 @@ fn decl(it: &Item) -> (bool, String, Decl) {
             let args: Vec<String> = args.iter().map(|(a, t)| format!("{a}: {t}")).collect();
             (false, name, format!("{}native fn {name}({}){}", if *public { "export " } else { "" }, args.join(", "), ret(r.to_string())), false)
         }
-        Item::ImportType { .. } | Item::WasmRaw(..) | Item::NativeRaw(_) => unreachable!("not a declaration of a name"),
+        Item::ImportType { .. } | Item::WasmRaw(..) | Item::NativeRaw(..) => unreachable!("not a declaration of a name"),
     };
     (is_type, name.clone(), Decl { pos: p0, code, doc: String::new(), generic, members })
 }
