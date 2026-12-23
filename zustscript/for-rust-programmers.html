@@ -140,6 +140,7 @@
 <span class='function'>rustc</span> <span class='constant'>--edition=2024</span> <span class='constant'>--crate-type</span> lib out/native/peak.rs <span class='constant'>-o</span> out/native/libpeak.rlib
 </code></pre>
 <p><code>out/native/peak.rs</code> には <code>pub fn zs_peak(xs: &amp;[i32]) -&gt; ZsPeak</code> と <code>pub enum ZsPeak</code> が生成されます。Rust から直接呼ぶ場合はスライスをそのまま渡せます。この出力ではモジュール内の関数を Rust に変換するため、JS の extern 呼び出しや JSX などの非対応構文はソース位置付きのエラーになります。</p>
+<p>JS で動く関数と同じファイルに書くときは、<code>@native export fn</code> と <code>@js export fn</code> で動く場所を決め、<code>--entry peak</code> のように出力する関数を選びます。詳しくは <a href="../README.md#js-%E3%81%A8-native-%E3%81%A7%E5%8B%95%E3%81%8F%E5%A0%B4%E6%89%80%E3%82%92%E6%B1%BA%E3%82%81%E3%82%8B">README の「<code>@js</code> と <code>@native</code>」</a> にあります。</p>
 <p>同じ本体を JS で実行するときは属性のない <code>export fn</code> を使います。<code>@wasm</code> を残したまま <code>--all-js</code> を指定すると、対象の関数名と位置が報告されます。所有権やバッファ確保を自分で指定したい関数は、<code>export wasm fn</code> で、zustc が扱える Rust のサブセットを本体に書けます。生成コードと手書きのループを比べる例は次の記事にあります。<a href="rust-costs.html">Rust から見る変換コスト</a> · <a href="index.html">zustscript 入門</a></p>
     </article>
   </main>
