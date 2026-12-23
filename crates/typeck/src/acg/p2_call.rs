@@ -353,6 +353,18 @@ impl Cx<'_> {
         {
             self.fallback_never_use(r)?;
         }
+        // Auto-borrowing a projected field for a method can also
+        // implicitly dereference ManuallyDrop inside a union.
+        if !self.prog.unions.is_empty() && let Expr::MethodCall(recv, method, ..) = e
+            && let Expr::Field(base, field, sp) = strip_paren(recv)
+            && let Some(Ty::Struct(sid)) = self.peek(base)
+            && self.is_union_manually_drop(base, sid)
+            && let Some(&Ty::Struct(inner)) = self.prog.structs[sid as usize].args.first()
+            && let Some((t, _)) = self.prog.field(inner, field)
+            && self.takes_mut_self(t, method)
+        {
+            return err(sp.start, "not automatically applying `DerefMut` on `ManuallyDrop` union field");
+        }
         // An array of units has no storage or element effects. Keep
         // its length as usize for a direct query, before Ty::Array would
         // narrow it or interpret its high values as const parameters.

@@ -830,6 +830,9 @@ impl Cx<'_> {
                             let sname = self.prog.structs[sid as usize].name.clone();
                             return err(SP, format!("reached the recursion limit while auto-dereferencing `{sname}` (E0055)"));
                         }
+                        if self.bk.place_mut && self.is_union_manually_drop(base, sid) {
+                            return err(fsp.start, "not automatically applying `DerefMut` on `ManuallyDrop` union field");
+                        }
                         if (!hidden || found) && let Some(d) = self.user_deref_sid(base, sid) {
                             let f2 = self.keep_expr(Expr::Field(Box::new(Expr::Paren(Box::new(d))), fname.clone(), *fsp));
                             if let Expr::Field(p, _, _) = f2 {
@@ -5316,14 +5319,43 @@ impl Cx<'_> {
         if let (true, Ty::Struct(inst)) = (union, r.1) {
             if self.prog.structs[inst as usize].base.is_some() {
                 for (_, ft, _) in self.prog.structs[inst as usize].fields.clone() {
-                    let md = matches!(ft, Ty::Struct(f) if self.prog.structs[self.prog.base_of(f) as usize].name == "ManuallyDrop");
-                    if !md && !self.prog.has_param(ft) && !self.strict_copy(ft) {
+                    if !self.prog.has_param(ft) && !self.union_field_allowed(ft) {
                         return err(SP, format!("the trait bound `{}: Copy` is not satisfied (E0277)", self.prog.tn(ft)));
                     }
                 }
             }
         }
         Ok(r)
+    }
+
+    // Union fields may contain ManuallyDrop within tuples and arrays.
+    fn union_field_allowed(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Array(item, _) => self.union_field_allowed(*item),
+            Ty::Struct(s) if self.prog.is_tuple(s) => self.prog.structs[s as usize].fields.iter().all(|&(_, t, _)| self.union_field_allowed(t)),
+            Ty::Struct(s) if self.std_struct_name(s) == "ManuallyDrop" => true,
+            _ => self.strict_copy(ty),
+        }
+    }
+
+    pub(super) fn is_union_manually_drop(&self, mut e: &Expr, sid: u32) -> bool {
+        if self.prog.unions.is_empty() || self.std_struct_name(sid) != "ManuallyDrop" {
+            return false;
+        }
+        loop {
+            match strip_paren(e) {
+                Expr::Field(base, ..) => {
+                    if let Some(Ty::Struct(s)) = self.peek(base).map(|t| self.strip_refs(t))
+                        && self.prog.unions.contains(&self.prog.structs[self.prog.base_of(s) as usize].name)
+                    {
+                        return true;
+                    }
+                    e = base;
+                }
+                Expr::Index(base, ..) => e = base,
+                _ => return false,
+            }
+        }
     }
 
     /// Resolve a struct literal such as `Self::Output { .. }` in its enclosing trait impl.

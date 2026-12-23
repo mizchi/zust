@@ -16896,3 +16896,24 @@ fn main() {
     let ds = check(&src.replace("channel()", "channel::<Tag<i32>>()"));
     assert!(ds.is_empty(), "{ds:?}");
 }
+
+#[test]
+fn manual_drop_union_mutation_requires_explicit_dereference() {
+    for (ty, place) in [("ManuallyDrop<(T,)>", "u.f"), ("(ManuallyDrop<(T,)>,)", "u.f.0")] {
+        for expr in ["FIELD.0 = Vec::new()", "&mut FIELD.0", "FIELD.0.push(0)"] {
+            let src = format!(r#"
+use std::mem::ManuallyDrop;
+union U<T> {{ f: {ty} }}
+fn change(mut u: U<Vec<i32>>) {{
+    unsafe {{ {expr} }};
+}}
+fn main() {{}}
+"#);
+            let check = |src: &str| Session::new(Options::default()).check(src);
+            let ds = check(&src.replace("FIELD", place));
+            assert!(ds.iter().any(|d| d.line == 5 && d.msg.contains("not automatically applying `DerefMut`")), "{src} {ds:?}");
+            let ds = check(&src.replace("FIELD", &format!("(*{place})")));
+            assert!(ds.is_empty(), "{src} {ds:?}");
+        }
+    }
+}
