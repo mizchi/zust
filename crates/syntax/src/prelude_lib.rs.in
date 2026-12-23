@@ -258,6 +258,14 @@ pub unsafe fn __core_transmute<T, U>(x: T) -> U {
 pub unsafe fn __core_transmute_copy<T, U>(x: &T) -> U {
     unsafe { (x as *const T as *const U).read() }
 }
+/// Addressable function items for layout queries used as values.
+/// Direct calls are lowered as intrinsics, including the calls here.
+pub fn __exr_size_of_item<T>() -> usize {
+    core::mem::size_of::<T>()
+}
+pub fn __exr_align_of_item<T>() -> usize {
+    core::mem::align_of::<T>()
+}
 pub fn __core_size_of_val<T>(_x: &T) -> usize {
     core::mem::size_of::<T>()
 }

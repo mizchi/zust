@@ -3988,6 +3988,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("SliceIndex") {
         need.extend(["SliceIndex", "__slice_ix", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull"]);
     }
+    if sc.has("size_of") { need.insert("__exr_size_of_item"); }
+    if sc.has("align_of") { need.insert("__exr_align_of_item"); }
     if sc.has("catch_unwind") {
         need.insert("__exr_panic_catch_unwind");
     }
