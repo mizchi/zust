@@ -32548,6 +32548,10 @@ impl Debug for DirEntry {
 unsafe extern "C" {
     #[link_name = "mkdir"]
     fn __exr_mkdir(path: *const u8, mode: u32) -> i32;
+}
+
+// (a block of its own: a block comes by its first fn's name)
+unsafe extern "C" {
     #[link_name = "rmdir"]
     fn __exr_rmdir(path: *const u8) -> i32;
 }
