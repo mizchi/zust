@@ -6,6 +6,8 @@ mod fragments;
 
 #[derive(Clone, Copy)]
 struct Address {
+    /// Named storage is shared by all borrows of fields of that static.
+    allocation: Option<u32>,
     bytes: i128,
     align: u32,
     offset: i128,
@@ -16,6 +18,8 @@ struct Address {
 
 #[derive(Clone, Copy)]
 enum Value {
+    Distance(i128),
+    Predicate(bool),
     Stored(Ty),
     Borrowed(Ty, bool),
     Pointer(Address),
@@ -63,6 +67,16 @@ pub fn illegal_operation(program: &Program, expr: &Expr) -> Option<(Pos, &'stati
         if result.is_none() { result = illegal_operation(program, child); }
     });
     result
+}
+
+/// Fold the difference of pointers into a named allocation only when
+/// both the provenance and the element stride are known.
+pub fn difference(program: &Program, expression: &Expr, ty: Ty) -> Option<i128> {
+    match (ty, evaluate(program, expression, &mut Vec::new(), 0).ok()??) {
+        (Ty::Bool, Value::Predicate(value)) => Some(i128::from(value)),
+        (Ty::Isize, Value::Distance(value)) => Some(value),
+        _ => None,
+    }
 }
 
 /// Check raw pointer operations whose allocation and access type are known from the initializer.
@@ -210,6 +224,16 @@ fn evaluate<'a>(program: &Program, expression: &'a Expr, bindings: &mut Vec<(&'a
                 evaluate(program, value, bindings, depth + 1)?;
                 return Ok(None);
             };
+            if let Expr::Ref(mutable, place) = crate::program::strip_parens(value)
+                && let Some((index, ty, start)) = crate::ast_consteval::static_place(program, place)
+                && ty == *pointee
+                && let Some(mut address) = address_of(program, program.consts[index as usize].ty, ty)
+            {
+                address.allocation = Some(index);
+                address.offset = i128::from(start);
+                address.shared = !mutable;
+                return Ok(Some(Value::Pointer(address)));
+            }
             let address = match evaluate(program, value, bindings, depth + 1)? {
                 Some(Value::Pointer(address)) => Address { pointee: *pointee, ..address },
                 Some(Value::Borrowed(referent, shared)) => {
@@ -231,11 +255,24 @@ fn evaluate<'a>(program: &Program, expression: &'a Expr, bindings: &mut Vec<(&'a
             }
             Value::Stored(Ty::Unit)
         }
-        Expr::Unary(op, inner, _) if op == "!" => return evaluate(program, inner, bindings, depth + 1),
+        Expr::Unary(op, inner, _) if op == "!" => {
+            return Ok(match evaluate(program, inner, bindings, depth + 1)? {
+                Some(Value::Predicate(x)) => Some(Value::Predicate(!x)),
+                Some(Value::Distance(x)) => Some(Value::Distance(!x)),
+                other => other,
+            });
+        }
         Expr::Binary(op, lhs, rhs, _) if !matches!(op.as_str(), "&&" | "||") => {
-            evaluate(program, lhs, bindings, depth + 1)?;
-            evaluate(program, rhs, bindings, depth + 1)?;
-            return Ok(None);
+            let left = evaluate(program, lhs, bindings, depth + 1)?;
+            let right = evaluate(program, rhs, bindings, depth + 1)?;
+            match (left, right) {
+                (Some(Value::Distance(n)), _) if matches!(op.as_str(), "==" | "!=") => {
+                    let Some(other) = integer(program, rhs, bindings) else { return Ok(None) };
+                    Value::Predicate((n == other) == (op == "=="))
+                }
+                (Some(Value::Predicate(x)), Some(Value::Predicate(y))) if op == "&" => Value::Predicate(x & y),
+                _ => return Ok(None),
+            }
         }
         Expr::Call(callee, args) if let Expr::Path(None, path) = &**callee => {
             if let [ptr, len] = args.as_slice()
@@ -301,6 +338,21 @@ fn evaluate<'a>(program: &Program, expression: &'a Expr, bindings: &mut Vec<(&'a
                 _ => return Ok(None),
             };
             match (name.as_str(), types.as_slice(), args.as_slice()) {
+                ("offset_from", [], [base]) if address.allocation.is_some() => {
+                    let Some(Value::Pointer(other)) = evaluate(program, base, bindings, depth + 1)? else { return Ok(None) };
+                    if address.allocation != other.allocation || address.pointee != other.pointee {
+                        return Ok(None);
+                    }
+                    let Some((stride, _)) = layout(program, address.pointee) else { return Ok(None) };
+                    let delta = address.offset - other.offset;
+                    if stride == 0 || delta % stride != 0 {
+                        return Err(InvalidAccess(span.at, "pointer difference is not a whole number of elements".into()));
+                    }
+                    if delta != 0 && [address.offset, other.offset].iter().any(|offset| !(0..=address.bytes).contains(offset)) {
+                        return Err(InvalidAccess(span.at, "pointer offset is outside its allocation".into()));
+                    }
+                    Value::Distance(delta / stride)
+                }
                 ("is_null", [], []) => {
                     if (address.offset < 0 || address.offset > address.bytes) && address.offset % i128::from(address.align) == 0 {
                         return Err(InvalidAccess(span.at, "null-ness of this pointer cannot be determined in const context".into()));
@@ -409,7 +461,7 @@ fn layout(program: &Program, ty: Ty) -> Option<(i128, u32)> {
 
 fn address_of(program: &Program, allocation: Ty, pointee: Ty) -> Option<Address> {
     let (bytes, align) = layout(program, allocation)?;
-    i64::try_from(bytes).ok().map(|_| Address { bytes, align, offset: 0, pointee, shared: false, byte: None })
+    i64::try_from(bytes).ok().map(|_| Address { allocation: None, bytes, align, offset: 0, pointee, shared: false, byte: None })
 }
 
 fn check_access(program: &Program, address: Address, position: Pos, aligned: bool) -> Result<(), InvalidAccess> {

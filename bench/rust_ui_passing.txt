@@ -2631,6 +2631,7 @@ run-pass	consts/const-labeled-break.rs
 compile-fail	consts/const-len-underflow-subspans.rs
 check-pass	consts/const-match-pattern-arm.rs
 run-pass	consts/const-meth-pattern.rs
+run-pass	consts/const-mut-refs-crate.rs
 check-pass	consts/const-mut-refs/const_mut_address_of.rs
 check-pass	consts/const-mut-refs/const_mut_refs.rs
 compile-fail	consts/const-mut-refs/mut_ref_in_final.rs
@@ -2749,6 +2750,7 @@ compile-fail	consts/issue-102117.rs
 check-pass	consts/issue-104155.rs
 compile-fail	consts/issue-104609.rs
 compile-fail	consts/issue-104768.rs
+run-pass	consts/issue-105536-const-val-roundtrip-ptr-eq.rs
 check-pass	consts/issue-13837.rs
 run-pass	consts/issue-13902.rs
 run-pass	consts/issue-17074.rs
@@ -2863,6 +2865,7 @@ compile-fail	consts/non-constant-value-in-nested-const.rs
 run-pass	consts/non-scalar-cast.rs
 check-pass	consts/non-sync-references-in-const.rs
 compile-fail	consts/normalize-before-const-arg-has-type-goal.rs
+run-pass	consts/offset.rs
 run-pass	consts/offset_from.rs
 compile-fail	consts/offset_ub.rs
 run-pass	consts/oncecell-const-init-57781.rs

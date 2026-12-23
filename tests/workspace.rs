@@ -3680,3 +3680,35 @@ fn main() {
     assert_eq!(want, "7 7 42\n");
     assert_eq!(got, want);
 }
+
+#[test]
+fn copied_static_references_reuse_the_original_allocation() {
+    let (got, want) = zustc_and_rustc(
+        "static_reference_copies",
+        &[
+            ("ws.txt", "lib store store.rs edition=2021\nbin app app.rs store edition=2021\n"),
+            ("store.rs", r#"
+pub static mut VALUE: &mut i32 = &mut 21;
+pub static mut COPY: &mut i32 = unsafe { VALUE };
+pub static PAIR: &&i32 = &&33;
+"#),
+            ("app.rs", r#"
+use std::ptr::NonNull;
+use std::slice::from_raw_parts;
+static mut LOCAL: &mut i32 = unsafe { store::COPY };
+static FIRST: &i32 = *store::PAIR;
+const DATA: *const u16 = NonNull::dangling().as_ptr();
+static EMPTY: &[u16] = unsafe { from_raw_parts(DATA, 0) };
+fn main() {
+    unsafe {
+        println!("{}", store::VALUE as *const i32 == LOCAL as *const i32);
+    }
+    println!("{}", std::ptr::eq(FIRST, *store::PAIR));
+    println!("{}", EMPTY.as_ptr() == DATA && EMPTY.is_empty());
+}
+"#),
+        ],
+    );
+    assert_eq!(want, "true\ntrue\ntrue\n");
+    assert_eq!(got, want);
+}

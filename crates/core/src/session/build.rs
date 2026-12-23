@@ -794,6 +794,8 @@ fn compile_id(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<Blob> {
 struct ObjectGraph {
     functions: FxSet<u32>,
     statics: FxMap<u32, crate::ast_consteval::DataVal>,
+    /// A reference copied from another static points at its original backing data.
+    copied_refs: FxMap<u32, (u32, usize)>,
     vtables: FxMap<crate::ast_consteval::StaticVtable, Vec<u32>>,
     /// A library's statics taken as roots only because a dependent's code may name them: one that cannot be
     /// evaluated is left out (it is an error where this crate's code names it, as it was)
@@ -851,6 +853,12 @@ impl ObjectGraph {
         use crate::ast_consteval::DRef;
         let c = &a.prog.consts[ci as usize];
         let expr = crate::parse::parse_expr(&c.expr)?;
+        if let Some((owner, steps, value)) = crate::ast_consteval::copied_static_ref(&a.prog, &expr, c.ty) {
+            statics.push(owner);
+            self.copied_refs.insert(ci, (owner, steps));
+            self.statics.insert(ci, value);
+            return Ok(());
+        }
         let mut value = crate::ast_consteval::eval(&a.prog, &expr, c.ty).or_else(|err| {
             let target = acg::static_function(&a.prog, insts, &a.inl, &expr, c.ty).ok_or(err)?;
             crate::ast_consteval::eval_with_instances(&a.prog, &expr, c.ty, vec![target], vec![])
@@ -1091,6 +1099,10 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             Some(v) => v,
             None => crate::ast_consteval::eval_src(prog, &c.expr, c.ty).map_err(|e| format!("in static `{}`: {e}", c.name))?,
         };
+        // Give the backing allocations of a reference stable symbols across
+        // crates. When the initializer copies one, relocate to that symbol.
+        let exported = (ctx.lib.is_some() && c.item < a.prog.prelude_from && !a.ext_items[c.item as usize])
+            || (ctx.lib.is_none() && !ctx.deps.is_empty() && caller) || a.archive_export(c.item);
         // (nested anonymous data (the contents of `&[..]`) is emitted under a name)
         fn place(
             dv: crate::ast_consteval::DataVal,
@@ -1098,6 +1110,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             datas: &mut Vec<DataDef>,
             todo: &mut Vec<u32>,
             nested: &mut usize,
+            backing: Option<(String, usize, bool)>,
             static_name: &dyn Fn(u32) -> String,
             fname: &dyn Fn(u32) -> String,
             vtable: &mut dyn FnMut(crate::ast_consteval::StaticVtable, &mut Vec<DataDef>) -> String,
@@ -1110,9 +1123,15 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                         rs.push((off, static_name(c), addend as i64));
                     }
                     crate::ast_consteval::DRef::Anon(inner) => {
-                        *nested += 1;
-                        let n = format!(".Lxn{}", *nested);
-                        place(inner, n.clone(), datas, todo, nested, static_name, fname, vtable)?;
+                        let (n, next) = if off == 0 && let Some((root, level, export)) = &backing {
+                            (format!("{root}.ref.{level}"), Some((root.clone(), level + 1, *export)))
+                        } else {
+                            *nested += 1;
+                            (format!(".Lxn{}", *nested), None)
+                        };
+                        let export = next.as_ref().is_some_and(|x| x.2);
+                        place(inner, n.clone(), datas, todo, nested, next, static_name, fname, vtable)?;
+                        if export { datas.last_mut().unwrap().3 = true; }
                         rs.push((off, n, 0));
                     }
                     crate::ast_consteval::DRef::Vtable(vt) => rs.push((off, vtable(vt, datas), 0)),
@@ -1133,14 +1152,15 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         {
             shared_thread_statics.push(symbol.clone());
         }
-        let n0 = datas.len();
-        place(dv, symbol, &mut datas, &mut todo, &mut nested, &static_name, &fname, &mut |vt, datas| vtable_name(&graph.vtables[&vt], datas))?;
-        // (a library's statics are exported)
-        if (ctx.lib.is_some() && c.item < a.prog.prelude_from && !a.ext_items[c.item as usize]) || (ctx.lib.is_none() && !ctx.deps.is_empty() && caller) || a.archive_export(c.item) {
-            if let Some(d) = datas[n0..].iter_mut().find(|d| d.0 == static_name(ci)) {
-                d.3 = true;
-            }
+        if let Some(&(owner, level)) = graph.copied_refs.get(&ci) {
+            todo.push(owner);
+            let target = format!("{}.ref.{level}", static_name(owner));
+            datas.push((symbol, dv.bytes, vec![(0, target, 0)], exported));
+            continue;
         }
+        let backing = matches!(c.ty, Ty::Ref(..)).then(|| (symbol.clone(), 0, exported));
+        place(dv, symbol, &mut datas, &mut todo, &mut nested, backing, &static_name, &fname, &mut |vt, datas| vtable_name(&graph.vtables[&vt], datas))?;
+        if exported { datas.last_mut().unwrap().3 = true; }
     }
     // Fns and their relocations
     let mut funcs: Vec<WasmFn> = vec![];
