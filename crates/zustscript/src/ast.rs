@@ -215,6 +215,56 @@ pub enum WTy {
     Wire(Box<WS>, String, bool),
 }
 
+/// A type of a `native fn`'s signature, as Rust spells it: nothing crosses a boundary, so it is the value itself
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NTy {
+    /// i32 u32 i64 f32 f64 bool ()
+    Scalar(WTy),
+    /// `&str` (true) / `String`
+    Str(bool),
+    /// `&[T]` (true) / `Vec<T>`
+    Array(Box<NTy>, bool),
+    /// (results only: std's, turned into the file's own `Option` / `Result` by the caller)
+    Option(Box<NTy>),
+    Result(Box<NTy>, Box<NTy>),
+}
+
+impl NTy {
+    pub fn borrowed(&self) -> bool {
+        matches!(self, NTy::Str(true) | NTy::Array(_, true))
+    }
+
+    /// Uses the prelude's `Option` / `Result`, by name
+    pub fn prelude(&self, out: &mut Vec<&'static str>) {
+        match self {
+            NTy::Option(t) => {
+                out.push("Option");
+                t.prelude(out);
+            }
+            NTy::Result(t, e) => {
+                out.push("Result");
+                t.prelude(out);
+                e.prelude(out);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl std::fmt::Display for NTy {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            NTy::Scalar(WTy::Unit) => f.write_str("()"),
+            NTy::Scalar(t) => f.write_str(&format!("{t:?}").to_lowercase()),
+            NTy::Str(b) => f.write_str(if *b { "&str" } else { "String" }),
+            NTy::Array(t, true) => write!(f, "&[{t}]"),
+            NTy::Array(t, false) => write!(f, "Vec<{t}>"),
+            NTy::Option(t) => write!(f, "Option<{t}>"),
+            NTy::Result(t, e) => write!(f, "Result<{t}, {e}>"),
+        }
+    }
+}
+
 /// The schema of a value that crosses as bytes (helper/rust/src/lib.rs has the format)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WS {
@@ -324,6 +374,19 @@ pub struct TsEnum {
     pub fields: Vec<Vec<String>>,
 }
 
+/// `@js` / `@native`: the one side a function runs on
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Only {
+    Js,
+    Native,
+}
+
+impl Item {
+    pub fn only(&self) -> Option<Only> {
+        if let Item::Fn { only, .. } = self { *only } else { None }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Item {
     /// (`from`: read from a TS file by an `import type`, see tsimport.rs)
@@ -339,7 +402,8 @@ pub enum Item {
     /// (`simd`: written `@simd fn`: an array kernel vectorized with v128, see simd.rs)
     /// (`relaxed`: `@simd(relaxed)`: relaxed SIMD allowed: fused multiply-add, relaxed min / max)
     /// (`is_async`: written `async fn`: its callers get a `Promise<T>` of its result `T`, and its body may `await`)
-    Fn { name: String, public: bool, wasm: bool, simd: bool, relaxed: bool, is_async: bool, generics: Vec<String>, bounds: Vec<(String, String)>, args: Vec<(String, TyS)>, ret: Option<TyS>, body: Expr, pos: Pos },
+    /// (`only`: written `@js fn` / `@native fn`: it runs only there, see target.rs)
+    Fn { name: String, public: bool, wasm: bool, simd: bool, only: Option<Only>, relaxed: bool, is_async: bool, generics: Vec<String>, bounds: Vec<(String, String)>, args: Vec<(String, TyS)>, ret: Option<TyS>, body: Expr, pos: Pos },
     /// `extern "react" fn useState<T>(init: T) -> (T, fn(T) -> ()) = "useState";`
     /// (`zsc`: an `export fn` of another zustscript module (zscimport.rs): its values are zustscript's, not converted
     /// as JS's are)
@@ -354,6 +418,10 @@ pub enum Item {
     WasmFn { name: String, public: bool, args: Vec<(String, WTy)>, ret: WTy, text: String, pos: Pos, at: Pos },
     /// `wasm { .. }`: Rust items for the wasm side only (helpers, structs), and where the text starts
     WasmRaw(String, Pos),
+    /// `native fn f(p: &str) -> Result<String, String> { .. }`: Rust that only native code calls (it may use the OS)
+    NativeFn { name: String, public: bool, args: Vec<(String, NTy)>, ret: NTy, text: String, pos: Pos },
+    /// `native { .. }`: Rust items the `native fn`s use
+    NativeRaw(String),
 }
 
 /// The prelude's types, which a file uses without declaring them: `enum Option<T> { None, Some(T) }` and
@@ -378,6 +446,11 @@ pub fn prelude_shaped(name: &str, params: &[String], variants: &[(String, Vec<Ty
                 && ts.len() == pts.len()
                 && ts.iter().zip(pts.iter()).all(|(t, pt)| matches!(t, TyS::Name(n, a, _) if a.is_empty() && Some(n) == ps.iter().position(|p| p == pt).map(|k| &params[k])))
         })
+}
+
+/// Is the enum `name` of a file the prelude's (or the same)
+pub fn prelude_enum(items: &[Item], name: &str) -> bool {
+    items.iter().any(|it| matches!(it, Item::Enum { name: n, params, variants, .. } if n == name && prelude_shaped(name, params, variants)))
 }
 
 /// The items with the prelude's types in front, each unless the file declares a type of its name, or a variant of

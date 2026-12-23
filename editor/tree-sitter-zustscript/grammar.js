@@ -45,7 +45,7 @@ export default grammar({
     impl_item: ($) =>
       seq('impl', optional($.type_parameters), field('type', $._type), '{', repeat($.function_item), '}'),
 
-    attribute: ($) => seq('@', field('name', alias(choice('wasm', 'simd'), $.attribute_name)), optional(seq('(', $.identifier, ')'))),
+    attribute: ($) => seq('@', field('name', alias(choice('js', 'native', 'wasm', 'simd'), $.attribute_name)), optional(seq('(', $.identifier, ')'))),
     visibility: (_) => choice('export', 'pub'),
 
     type_item: ($) =>
@@ -115,12 +115,12 @@ export default grammar({
     import_item: ($) =>
       seq('import', optional('type'), '{', commaSep(alias($.identifier, $.import_name)), '}', 'from', field('path', $.string), ';'),
 
-    // ---- the wasm layer: Rust, as tokens
-    wasm_block: ($) => seq('wasm', alias($.rust_braces, $.rust_block)),
+    // ---- the wasm layer and native code: Rust, as tokens
+    wasm_block: ($) => seq(choice('wasm', 'native'), alias($.rust_braces, $.rust_block)),
     wasm_function_item: ($) =>
       seq(
         optional($.visibility),
-        'wasm',
+        choice('wasm', 'native'),
         'fn',
         field('name', $.function_identifier),
         alias($.rust_parens, $.rust_parameters),

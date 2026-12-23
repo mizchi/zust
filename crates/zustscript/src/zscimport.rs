@@ -13,7 +13,7 @@
 //! directory tree that mirrors the sources.
 
 use crate::analysis::{Expanded, Sources};
-use crate::ast::{Item, Member, Pos, TsFrom, TyS};
+use crate::ast::{Item, Member, Only, Pos, TsFrom, TyS};
 use crate::tsimport::TsError;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -89,11 +89,14 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, modules: &
         for (n, npos) in names {
             match m.find(n) {
                 Some(Item::Record { .. }) | Some(Item::Enum { .. }) | Some(Item::ExternType { .. }) => types.push(n.clone()),
-                Some(Item::Fn { public: false, .. }) | Some(Item::WasmFn { public: false, .. }) => {
+                Some(Item::Fn { public: false, .. }) | Some(Item::WasmFn { public: false, .. }) | Some(Item::NativeFn { public: false, .. }) => {
                     errs.push(TsError { file: None, pos: *npos, msg: format!("`{from}` does not export `{n}` (write `export fn {n}` there)") });
                 }
-                Some(Item::Fn { .. }) | Some(Item::WasmFn { .. }) if !values => {
+                Some(Item::Fn { .. }) | Some(Item::WasmFn { .. }) | Some(Item::NativeFn { .. }) if !values => {
                     errs.push(TsError { file: None, pos: *npos, msg: format!("`{n}` is a function: `import {{ {n} }} from \"{from}\";` (`import type` brings types only)") });
+                }
+                Some(Item::Fn { only: Some(Only::Native), .. }) | Some(Item::NativeFn { .. }) => {
+                    errs.push(TsError { file: None, pos: *npos, msg: format!("`{n}` is native: it cannot be imported yet (imports are called through JavaScript)") });
                 }
                 Some(Item::Fn { bounds, .. }) if !bounds.is_empty() => {
                     errs.push(TsError { file: None, pos: *npos, msg: format!("`{n}` has a numeric bound (one JS function per numeric type): it cannot be imported yet") });
@@ -278,7 +281,7 @@ impl Module {
 
     fn find(&self, n: &str) -> Option<&Item> {
         self.items.iter().find(|it| match it {
-            Item::Record { name, .. } | Item::Enum { name, .. } | Item::Fn { name, .. } | Item::WasmFn { name, .. } | Item::ExternType { name, .. } => name == n,
+            Item::Record { name, .. } | Item::Enum { name, .. } | Item::Fn { name, .. } | Item::WasmFn { name, .. } | Item::NativeFn { name, .. } | Item::ExternType { name, .. } => name == n,
             _ => false,
         })
     }

@@ -15,7 +15,7 @@
 (wildcard) @variable.builtin
 
 [
-  "type" "enum" "fn" "extern" "import" "from" "wasm" "let" "mut" "if" "else" "match" "while" "loop" "for" "in" "impl"
+  "type" "enum" "fn" "extern" "import" "from" "wasm" "native" "let" "mut" "if" "else" "match" "while" "loop" "for" "in" "impl"
   "as" "perform" "handle" "return" "async" "await"
 ] @keyword
 (visibility) @keyword

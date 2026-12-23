@@ -531,7 +531,7 @@ impl Parser {
                     self.self_ty = saved;
                     return Err((pos, format!("`{m}` in an `impl` cannot be exported yet: export a function that calls it")));
                 }
-                Item::Fn { name: m, public, wasm, simd, relaxed, is_async, generics: g, bounds: b, args, ret, body, pos } => {
+                Item::Fn { name: m, public, wasm, simd, only, relaxed, is_async, generics: g, bounds: b, args, ret, body, pos } => {
                     if let Some(n) = self.names.item.get_mut(&pos) {
                         n.params.splice(0..0, iparams.iter().copied());
                     }
@@ -539,7 +539,7 @@ impl Parser {
                     gs.extend(g);
                     let mut bs = bounds.clone();
                     bs.extend(b);
-                    out.push(Item::Fn { name: format!("{name}${m}"), public, wasm, simd, relaxed, is_async, generics: gs, bounds: bs, args, ret, body, pos });
+                    out.push(Item::Fn { name: format!("{name}${m}"), public, wasm, simd, only, relaxed, is_async, generics: gs, bounds: bs, args, ret, body, pos });
                 }
                 _ => {
                     self.self_ty = saved;
@@ -576,15 +576,18 @@ impl Parser {
     fn item(&mut self) -> PResult<Item> {
         // `@wasm fn ..`: a zustscript function that runs as wasm
         // `@simd fn ..`: an array kernel vectorized with v128
-        let (wasm, simd) = if self.eat("@")? {
+        // `@js fn ..` / `@native fn ..`: runs only there (see target.rs)
+        let (wasm, simd, only) = if self.eat("@")? {
             let (a, apos) = self.ident()?;
             match a.as_str() {
-                "wasm" => (true, false),
-                "simd" => (false, true),
-                _ => return Err((apos, format!("unknown attribute `@{a}` (there are `@wasm` and `@simd`)"))),
+                "wasm" => (true, false, None),
+                "simd" => (false, true, None),
+                "js" => (false, false, Some(Only::Js)),
+                "native" => (false, false, Some(Only::Native)),
+                _ => return Err((apos, format!("unknown attribute `@{a}` (there are `@js`, `@native`, `@wasm` and `@simd`)"))),
             }
         } else {
-            (false, false)
+            (false, false, None)
         };
         // `@simd(relaxed)`
         let relaxed = if simd && self.eat("(")? {
@@ -597,7 +600,11 @@ impl Parser {
         } else {
             false
         };
-        let wasm_attr = wasm || simd;
+        let attr = wasm || simd || only.is_some();
+        if attr && self.is("@")? {
+            let pos = self.peek()?.pos;
+            return Err((pos, "a function has one of `@js`, `@native`, `@wasm` and `@simd`: what both sides use has none".into()));
+        }
         let public = if self.is_kw("export")? || self.is_kw("pub")? {
             self.next()?;
             true
@@ -615,7 +622,7 @@ impl Parser {
         };
         let (kw, pos) = self.ident()?;
         match kw.as_str() {
-            _ if wasm_attr && kw != "fn" => Err((pos, "`@wasm` / `@simd` go on a `fn`".into())),
+            _ if attr && kw != "fn" => Err((pos, "`@js` / `@native` / `@wasm` / `@simd` go on a `fn`".into())),
             "type" => {
                 let (name, npos) = self.ident()?;
                 let params = self.generics()?;
@@ -683,7 +690,7 @@ impl Parser {
                 self.in_body = true;
                 let body = self.block()?;
                 self.in_body = false;
-                Ok(Item::Fn { name, public, wasm, simd, relaxed, is_async, generics, bounds, args, ret, body, pos })
+                Ok(Item::Fn { name, public, wasm, simd, only, relaxed, is_async, generics, bounds, args, ret, body, pos })
             }
             // `import type { User, Post } from "./model.ts";` / `import { greet, Shape } from "./lib.zsc";`
             "import" => {
@@ -802,7 +809,54 @@ impl Parser {
                 let head: String = self.src[fstart..self.i - body.chars().count()].iter().collect();
                 Ok(Item::WasmFn { name, public, args, ret, text: format!("{head}{body}"), pos, at: fpos })
             }
-            _ => Err((pos, format!("expected an item (`type`, `enum`, `fn`, `extern`, `wasm`), found `{kw}`"))),
+            "native" => {
+                if self.is("{")? {
+                    let text = self.raw_braces()?;
+                    return Ok(Item::NativeRaw(text[1..text.len() - 1].to_string()));
+                }
+                let fstart = self.peek()?.start;
+                let (f, fpos) = self.ident()?;
+                if f != "fn" {
+                    return Err((fpos, "expected `fn` or `{` after `native` (`@native fn` has a zustscript body)".into()));
+                }
+                let (name, npos) = self.ident()?;
+                let mut at = ItemNames { name: npos, ..Default::default() };
+                self.expect("(")?;
+                let mut args = vec![];
+                while !self.eat(")")? {
+                    if self.is_kw("mut")? {
+                        self.next()?;
+                    }
+                    let (a, apos) = self.ident()?;
+                    at.members.push(apos);
+                    self.expect(":")?;
+                    let tpos = self.peek()?.pos;
+                    let t = self.nty()?;
+                    if matches!(t, NTy::Option(_) | NTy::Result(..) | NTy::Scalar(WTy::Unit)) {
+                        return Err((tpos, format!("an argument of a `native fn` cannot be `{t}`: it is for results only")));
+                    }
+                    args.push((a, t));
+                    if !self.eat(",")? {
+                        self.expect(")")?;
+                        break;
+                    }
+                }
+                let ret = if self.eat("->")? {
+                    let rpos = self.peek()?.pos;
+                    let t = self.nty()?;
+                    if t.borrowed() {
+                        return Err((rpos, format!("a `native fn` cannot return `{t}`: return a `{}`", if t == NTy::Str(true) { "String" } else { "Vec<T>" })));
+                    }
+                    t
+                } else {
+                    NTy::Scalar(WTy::Unit)
+                };
+                self.names.item.insert(pos, at);
+                let body = self.raw_braces()?;
+                let head: String = self.src[fstart..self.i - body.chars().count()].iter().collect();
+                Ok(Item::NativeFn { name, public, args, ret, text: format!("{head}{body}"), pos })
+            }
+            _ => Err((pos, format!("expected an item (`type`, `enum`, `fn`, `extern`, `wasm`, `native`), found `{kw}`"))),
         }
     }
 
@@ -917,6 +971,69 @@ impl Parser {
                 ));
             }
         })
+    }
+
+    /// A type of a `native fn`'s signature: Rust's spelling of a type zustscript has
+    fn nty(&mut self) -> PResult<NTy> {
+        self.nested(|p| p.nty_inner())
+    }
+
+    fn nty_inner(&mut self) -> PResult<NTy> {
+        let inside = |p: &mut Self| -> PResult<Box<NTy>> {
+            let pos = p.peek()?.pos;
+            let t = p.nty()?;
+            if t.borrowed() {
+                return Err((pos, format!("`{t}` inside another type of a `native fn`: use the owned type (`String`, `Vec<T>`)")));
+            }
+            Ok(Box::new(t))
+        };
+        let element = |p: &mut Self| -> PResult<Box<NTy>> {
+            let pos = p.peek()?.pos;
+            let t = inside(p)?;
+            if matches!(*t, NTy::Option(_) | NTy::Result(..) | NTy::Scalar(WTy::Unit)) {
+                return Err((pos, format!("an array of `{t}` in a `native fn`'s signature (the elements are numbers, bools, Strings and arrays of them)")));
+            }
+            Ok(t)
+        };
+        let pos = self.peek()?.pos;
+        if self.eat("(")? {
+            self.expect(")")?;
+            return Ok(NTy::Scalar(WTy::Unit));
+        }
+        if self.eat("&")? {
+            if self.eat("[")? {
+                let t = element(self)?;
+                self.expect("]")?;
+                return Ok(NTy::Array(t, true));
+            }
+            let (n, npos) = self.ident()?;
+            return if n == "str" { Ok(NTy::Str(true)) } else { Err((npos, format!("`&{n}` in a `native fn`'s signature (the borrowed types are `&str` and `&[T]`)"))) };
+        }
+        let (n, _) = self.ident()?;
+        let t = match n.as_str() {
+            "String" => NTy::Str(false),
+            "Vec" | "Option" | "Result" => {
+                self.expect("<")?;
+                let t = if n == "Vec" {
+                    NTy::Array(element(self)?, false)
+                } else {
+                    let t = inside(self)?;
+                    if n == "Option" {
+                        NTy::Option(t)
+                    } else {
+                        self.expect(",")?;
+                        NTy::Result(t, inside(self)?)
+                    }
+                };
+                self.expect(">")?;
+                t
+            }
+            _ => match scalar_wty(&n) {
+                Some(w) => NTy::Scalar(w),
+                None => return Err((pos, format!("`{n}` in a `native fn`'s signature: zustscript has i32 u32 i64 f32 f64 bool (), String (`&str`), arrays (`&[T]`, `Vec<T>`), and Option / Result as results (convert in the body)"))),
+            },
+        };
+        Ok(t)
     }
 
     /// The text of a `{ .. }` group, read as characters (Rust strings, chars and comments do not end it)
@@ -1827,11 +1944,11 @@ impl Parser {
 /// The names an item declares for the rest of the file (a method's is its name after the type's)
 fn declared(it: &Item) -> Vec<String> {
     match it {
-        Item::Record { name, .. } | Item::Extern { name, .. } | Item::ExternType { name, .. } | Item::WasmFn { name, .. } => vec![name.clone()],
+        Item::Record { name, .. } | Item::Extern { name, .. } | Item::ExternType { name, .. } | Item::WasmFn { name, .. } | Item::NativeFn { name, .. } => vec![name.clone()],
         Item::Fn { name, .. } => vec![name.rsplit('$').next().unwrap().to_string()],
         Item::Enum { name, variants, .. } => std::iter::once(name).chain(variants.iter().map(|v| &v.0)).cloned().collect(),
         Item::ImportType { names, .. } => names.iter().map(|n| n.0.clone()).collect(),
-        Item::WasmRaw(..) => vec![],
+        Item::WasmRaw(..) | Item::NativeRaw(_) => vec![],
     }
 }
 
@@ -1864,7 +1981,7 @@ fn may_declare(text: &[char]) -> Vec<String> {
         .filter(|w| {
             let builtin = matches!(
                 w.as_str(),
-                "export" | "pub" | "fn" | "type" | "enum" | "extern" | "import" | "from" | "impl" | "async" | "wasm" | "simd" | "let" | "mut" | "if" | "else" | "match" | "for" | "in" | "while"
+                "export" | "pub" | "fn" | "type" | "enum" | "extern" | "import" | "from" | "impl" | "async" | "wasm" | "native" | "js" | "simd" | "let" | "mut" | "if" | "else" | "match" | "for" | "in" | "while"
                     | "loop" | "return" | "break" | "continue" | "true" | "false" | "as" | "await" | "self" | "Self" | "perform" | "handle" | "i32" | "u32" | "i64" | "f32" | "f64" | "bool" | "String"
                     | "Array" | "F64Array" | "F32Array" | "I32Array" | "Jsx" | "Promise" | "Map" | "Set"
             );

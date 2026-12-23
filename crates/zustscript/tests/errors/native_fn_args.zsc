@@ -1,0 +1,3 @@
+// expect: type mismatch: expected String, found {integer}
+native fn n(a: &str) -> i32 { 1 }
+@native fn f() -> i32 { n(1) }

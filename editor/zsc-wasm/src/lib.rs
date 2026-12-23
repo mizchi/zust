@@ -28,6 +28,8 @@ mod parse;
 mod simd;
 #[path = "../../../crates/zustscript/src/symbols.rs"]
 mod symbols;
+#[path = "../../../crates/zustscript/src/target.rs"]
+mod target;
 #[path = "../../../crates/zustscript/src/tsimport.rs"]
 mod tsimport;
 #[path = "../../../crates/zustscript/src/zscimport.rs"]
@@ -79,7 +81,7 @@ use analysis::{Diag, sorted};
 
 /// The pipeline of `zsc --all-js --inline-runtime` (src/main.rs), without the files
 fn compile(src: &str) -> Result<(String, String, Vec<Diag>), Vec<Diag>> {
-    let target = analysis::Target { rust: false, js_only: true, index: false };
+    let target = analysis::Target { rust: false, js_only: true, entries: &[], index: false };
     let a = analysis::analyze(src, Path::new("main.zsc"), &analysis::Sources::default(), target);
     if !a.ok() {
         let imports = a.imports.into_iter().map(|(_, e)| (e.pos, if e.file.is_some() { e.msg } else { format!("{} (the playground has one file: no modules or TS files to import)", e.msg) }));
@@ -87,6 +89,15 @@ fn compile(src: &str) -> Result<(String, String, Vec<Diag>), Vec<Diag>> {
     }
     let mut items = a.items;
     let mut warns = a.warnings;
+    let mut info = a.info;
+    // (a method call is a call of its `impl`'s function from here on)
+    ast::desugar_methods(&mut items, &mut info);
+    // `@native fn`s are checked, and left out of the JS
+    let native = target::native_errors(&items, &info);
+    if !native.is_empty() {
+        return Err(native);
+    }
+    target::select(&mut items, &info, &[], false);
     // `wasm fn`s / `wasm { .. }` are Rust for zustc, which does not run here: calling one throws
     let mut stubs = String::new();
     for it in &items {
@@ -97,9 +108,6 @@ fn compile(src: &str) -> Result<(String, String, Vec<Diag>), Vec<Diag>> {
         }
     }
     let warns = sorted(warns);
-    let mut info = a.info;
-    // (a method call is a call of its `impl`'s function from here on)
-    ast::desugar_methods(&mut items, &mut info);
     let mut j = js::Js::new(&info, "react/jsx-runtime");
     j.shared_runtime = false;
     let body = j.items(&items);

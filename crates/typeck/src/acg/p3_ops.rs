@@ -3783,7 +3783,7 @@ impl Cx<'_> {
             }
         }
         let is_const = matches!(e, Expr::Path(..)) && self.const_of(e).is_some();
-        let mut p = if is_place_expr(e) && !is_const {
+        let p = if is_place_expr(e) && !is_const {
             self.place(e)?
         } else {
             // (a new value an index expression indexes (`[A(1)][0]`, `f()[0]`, `Box::new([..])[0]`, `vec![..][1]`) is a
@@ -3791,17 +3791,23 @@ impl Cx<'_> {
             // moves its elements out))
             let fresh = own
                 && matches!(strip_paren(e), Expr::Array(_) | Expr::Repeat(..) | Expr::Call(..) | Expr::MethodCall(..) | Expr::Macro(..) | Expr::Struct(..) | Expr::Tuple(_));
+            let block = own && matches!(strip_paren(e), Expr::Block(None, ..) | Expr::If(..) | Expr::Match(..));
             let expected = expected_element.and_then(|element| self.indexed_method_result(e, element));
             match self.expr(e, expected)? {
                 (None, Ty::Never) => return Ok(None),
                 (Some(a), t) if t.is_agg() => {
-                    if fresh {
-                        self.own_temp(a, t);
+                    if block {
+                        let a = self.own_block_value(a, t);
+                        Place::Mem(a, 0, t)
+                    } else {
+                        if fresh {
+                            self.own_temp(a, t);
+                        }
+                        Place::Mem(a, 0, t)
                     }
-                    Place::Mem(a, 0, t)
                 }
                 (Some(v), t @ Ty::Box(i)) => {
-                    if fresh {
+                    if fresh || block {
                         self.own_temp(v, t);
                     }
                     Place::Mem(v, 0, *i)
@@ -3812,30 +3818,50 @@ impl Cx<'_> {
                 }
             }
         };
+        self.indexed_place(p).map(Some)
+    }
+
+    /// A block's value as a temporary of the statement. The value may be at the address of the variable it was moved
+    /// from, which can be assigned again while the temporary lives (`f(&({ xs })[..], { xs = g(); 1 })`): a copy
+    fn own_block_value(&mut self, v: Value, ty: Ty) -> Value {
+        let v = if ty.is_agg() && self.take_fresh(v).is_none() {
+            let copy = self.temp(ty);
+            self.copy(copy, v, ty);
+            copy
+        } else {
+            v
+        };
+        self.own_temp(v, ty);
+        v
+    }
+
+    /// The elements of a place that is an array, a slice or a Vec, through references and boxes: (pointer, length,
+    /// element type)
+    fn indexed_place(&mut self, mut p: Place) -> R<(Value, Value, Ty)> {
         loop {
             p = match p {
                 Place::Mem(a, o, Ty::Array(t, n)) => {
                     let base = self.addr_plus(a, o);
                     let len = self.b.ins().iconst(types::I64, n as i64);
-                    return Ok(Some((base, len, *t)));
+                    return Ok((base, len, *t));
                 }
                 // (`&[T]` / `Box<[T]>` in memory, or a slice place: the (pointer, length) pair)
                 Place::Mem(a, o, Ty::Ref(_, Ty::Slice(t)) | Ty::Box(Ty::Slice(t))) => {
                     let base = self.load_pointer_word(a, o);
                     let len = self.load_fat_metadata(a, o);
-                    return Ok(Some((base, len, **t)));
+                    return Ok((base, len, **t));
                 }
                 Place::Mem(a, o, Ty::Slice(t)) => {
                     let base = self.load_pointer_word(a, o);
                     let len = self.load_fat_metadata(a, o);
-                    return Ok(Some((base, len, *t)));
+                    return Ok((base, len, *t));
                 }
                 // Vec<T>: the (ptr, len) fields
                 Place::Mem(a, o, Ty::Struct(sid)) if self.vec_fields(sid).is_some() => {
                     let (po, lo, t) = self.vec_fields(sid).unwrap();
                     let base = self.load_pointer_word(a, o + po as i32);
                     let len = self.load_pointer_word(a, o + lo as i32);
-                    return Ok(Some((base, len, t)));
+                    return Ok((base, len, t));
                 }
                 Place::Mem(a, o, Ty::Ref(_, i) | Ty::Box(i)) => {
                     let ptr = self.load_pointer_word(a, o);
@@ -3957,9 +3983,38 @@ impl Cx<'_> {
             }
         }
         let sref = Ty::Ref(m, intern(Ty::Str));
-        let str_fat = if is_string {
+        // (a block whose type inference has no record of, `&({ let t = f(); t })[..]` in a copied body (a `for`'s):
+        // evaluated here, once, for the type it has)
+        let mut value = None;
+        if base_ty.is_none() && matches!(strip_paren(base), Expr::Block(None, ..) | Expr::If(..) | Expr::Match(..)) {
+            let (v, ty) = self.expr(base, None)?;
+            let Some(v) = v else { return Ok((None, Ty::Never)) };
+            // (a temporary of the statement; a box of a sized value is that value's address)
+            let v = self.own_block_value(v, ty);
+            value = Some((v, match ty {
+                Ty::Box(inner @ Ty::Struct(_)) => *inner,
+                ty => ty,
+            }));
+        }
+        let evaluated_string = value.is_some_and(|(_, ty)| matches!(self.strip_refs(ty), Ty::Str)
+            || matches!(self.strip_refs(ty), Ty::Struct(sid) if self.prog.structs[sid as usize].base.is_none() && self.prog.structs[sid as usize].name == "String"));
+        let str_fat = if let (true, Some((v, ty))) = (evaluated_string, value) {
+            // (a String is its address, as a reference to it)
+            let borrowed = if matches!(ty, Ty::Ref(..)) { ty } else { Ty::Ref(m, intern(ty)) };
+            Some(self.deref_coerce(Some(v), borrowed, sref))
+        } else if is_string {
             let method = if m { "as_mut_str" } else { "as_str" };
             let ne = self.keep_expr(mcall(paren(base), method, vec![]));
+            // (inference keys are addresses: a block's locals keep their types in the copy, `&({ let t = f(); t })[..]`
+            // inside the block of another such range)
+            if !is_place_expr(base)
+                && let Expr::MethodCall(receiver, ..) = ne
+            {
+                let (mut original, mut copied) = (vec![], vec![]);
+                expr_type_keys(strip_paren(base), &mut original);
+                expr_type_keys(strip_paren(receiver), &mut copied);
+                copy_types(&mut self.lets, original, copied);
+            }
             Some(self.expr(ne, Some(sref))?)
         } else if let Some(ty) = base_ty && matches!(bt, Some(Ty::Box(Ty::Str))) {
             // Dereference any outer references, then the box, before borrowing its str.
@@ -3998,11 +4053,18 @@ impl Cx<'_> {
             let fat = self.make_fat_v(start, n);
             return Ok((Some(fat), sref));
         }
-        // The slice borrows a fresh array. Its elements remain owned by the enclosing statement.
-        if matches!(strip_paren(base), Expr::Array(_) | Expr::Repeat(..)) {
-            self.index_owns = true;
-        }
-        let Some((ptr, len, elem)) = self.try_indexable_as(base, None)? else { return Ok((None, Ty::Never)) };
+        let (ptr, len, elem) = match value {
+            Some((v, Ty::Ref(_, i))) => self.indexed_place(Place::Mem(v, 0, *i))?,
+            Some((v, Ty::Box(i))) => self.indexed_place(Place::Mem(v, 0, *i))?,
+            Some((v, ty)) if ty.is_agg() => self.indexed_place(Place::Mem(v, 0, ty))?,
+            Some((_, ty)) => return err(SP, format!("cannot index into a value of type `{}`", self.prog.tn(ty))),
+            None => {
+                // (a new value is a temporary of the statement, `&f()[..]` or `&[a(), b()][..]`: a range only borrows)
+                self.index_owns = true;
+                let Some(indexed) = self.try_indexable_as(base, None)? else { return Ok((None, Ty::Never)) };
+                indexed
+            }
+        };
         let Some((lo, hi)) = self.slice_index_bounds(rg, len)? else { return Ok((None, Ty::Never)) };
         let c1 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, lo, hi);
         self.panic_unless(c1);
