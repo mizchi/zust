@@ -7083,10 +7083,17 @@ fn trait_names_may_collide(src: &str) -> bool {
 /// time: a crate's `crate::` paths are its module's (wasm-bindgen's `use crate::convert::WasmAbi` in its
 /// convert::slices), and only traits of one name in one crate collide (futures-core's two `Sealed`, ppmd-rust's
 /// ppmd7 and ppmd8 `Records`), as in a crate's own program; a crate with none has no scopes. The lines are the part's
-/// (the whole part's where it is not a sequence of such modules)
-pub fn trait_scopes_for_deps(src: &str) -> Vec<(u32, u32, Vec<String>)> {
+/// (the whole part's where it is not a sequence of such modules). `starts`: the line (from 0) where each crate's
+/// module begins, as the build put them in the part: then only a crate whose trait names may collide is tokenized
+/// (rw-derive's serde_core and serde_json, not memchr or itoa beside them). Without them, or where the part is not
+/// those modules, the part's own tokens find the modules. `outer`: the tokens of a text the part is in, and where the
+/// part starts in it (the crate's whole source, where another scan tokenized it): a crate's tokens are taken from them
+pub fn trait_scopes_for_deps(src: &str, starts: &[u32], outer: Option<(&[(u8, usize, usize)], usize)>) -> Vec<(u32, u32, Vec<String>)> {
     if !trait_names_may_collide(src) {
         return vec![];
+    }
+    if let Some(scopes) = trait_scopes_by_crate_lines(src, starts, outer) {
+        return scopes;
     }
     let b = src.as_bytes();
     let toks = tokenize(b);
@@ -7126,6 +7133,75 @@ pub fn trait_scopes_for_deps(src: &str) -> Vec<(u32, u32, Vec<String>)> {
         k = end + 1;
     }
     out
+}
+
+/// trait_scopes_for_deps by the crates' first lines: each crate's text is from its line to the next crate's, a
+/// `pub mod <name> { .. }` and its newline. None where a text is not one such module (the tokens of the whole part
+/// find them then)
+fn trait_scopes_by_crate_lines(src: &str, starts: &[u32], outer: Option<(&[(u8, usize, usize)], usize)>) -> Option<Vec<(u32, u32, Vec<String>)>> {
+    if starts.first() != Some(&0) {
+        return None;
+    }
+    let b = src.as_bytes();
+    let mut at = Vec::with_capacity(starts.len() + 1);
+    at.push(0usize);
+    for w in starts.windows(2) {
+        if w[1] <= w[0] {
+            return None;
+        }
+        let from = at[at.len() - 1];
+        at.push(from + crate::newlines::after_nth(&b[from..], (w[1] - w[0]) as usize)?);
+    }
+    at.push(b.len());
+    let mut out = vec![];
+    for (k, &line) in starts.iter().enumerate() {
+        let text = &src[at[k]..at[k + 1]];
+        if !text.starts_with("pub mod ") || !text.trim_end().ends_with('}') {
+            return None;
+        }
+        if !trait_names_may_collide(text) {
+            continue;
+        }
+        let t = text.as_bytes();
+        // (the outer text's tokens from the text's start to its end, at their places in it: the text ends at a line's
+        // end, after its module's `}`, so none of them runs past it)
+        let of_outer = outer.and_then(|(all, base)| {
+            let (lo, hi) = (base + at[k], base + at[k + 1]);
+            let (a, z) = (all.partition_point(|tok| tok.1 < lo), all.partition_point(|tok| tok.1 < hi));
+            (a < z && all[z - 1].2 <= hi).then(|| all[a..z].iter().map(|&(kind, s, e)| (kind, s - lo, e - lo)).collect::<Vec<_>>())
+        });
+        let toks = of_outer.unwrap_or_else(|| tokenize(t));
+        let word = |k: usize, w: &[u8]| k < toks.len() && toks[k].0 == 0 && &t[toks[k].1..toks[k].2] == w;
+        let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && t[toks[k].1] == c;
+        if !(word(0, b"pub") && word(1, b"mod") && toks.len() > 2 && toks[2].0 == 0 && sym(3, b'{')) {
+            return None;
+        }
+        // (the module's closing `}`: the text's last token)
+        let mut depth = 0i32;
+        for e in 3..toks.len() {
+            if sym(e, b'{') {
+                depth += 1;
+            } else if sym(e, b'}') {
+                depth -= 1;
+                if depth == 0 {
+                    if e + 1 != toks.len() {
+                        return None;
+                    }
+                    break;
+                }
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        let module = &text[..toks[toks.len() - 1].2];
+        let name = std::str::from_utf8(&t[toks[2].1..toks[2].2]).unwrap_or("");
+        let last = 1 + count_newlines(module.as_bytes()) as u32;
+        for (start, stop, traits) in trait_scopes_for_crate(module, true, Some(&toks), Some(name)) {
+            out.push((start + line, stop.min(last) + line, traits));
+        }
+    }
+    Some(out)
 }
 
 /// A lexical source range and the selected traits in scope there.
@@ -9748,6 +9824,7 @@ fn rename_module_collisions_pass(
         if let Some(f) = segs.first().filter(|f| !matches!(f.as_slice(), b"crate" | b"self" | b"super"))
             && from != usize::MAX
             && names.adj.contains_key(&from)
+            && names.may_name_module(f)
             && trie.get(trie.node(from), &segs[..1]).is_none()
             && !ty_defs.contains(&(from, f.as_slice()))
             && let ModHit::One(m) = names.module_via_globs(from, from, f)
@@ -9820,6 +9897,7 @@ fn rename_module_collisions_pass(
                 modules: Default::default(),
                 active_items: Default::default(),
                 active_mods: Default::default(),
+                mod_names: Default::default(),
             }
         };
     }
@@ -12375,6 +12453,8 @@ struct Names<'a> {
     /// the lookups in progress
     active_items: std::cell::RefCell<LSet<(usize, usize, Vec<u8>, u8)>>,
     active_mods: std::cell::RefCell<LSet<(usize, usize, Vec<u8>)>>,
+    /// the names of the modules and of the module aliases, made at the first may_name_module
+    mod_names: std::cell::OnceCell<LSet<&'a [u8]>>,
 }
 
 /// What is written `pub` (rename_module_collisions), for Names
@@ -12403,6 +12483,12 @@ impl<'a> Names<'a> {
         }
         let key = (m, seg.to_vec());
         self.mod_alias.get(&key).copied().filter(|_| inner || self.vis.aliases.contains(&key))
+    }
+
+    /// Whether seg is the name of a module or of a module alias somewhere: child's, which are all that globs can bring
+    /// in as modules (module_via_globs)
+    fn may_name_module(&self, seg: &[u8]) -> bool {
+        self.mod_names.get_or_init(|| self.trie.children.keys().map(|k| k.1).chain(self.mod_alias.keys().map(|k| k.1.as_slice())).collect()).contains(seg)
     }
 
     /// m's globs that viewer sees

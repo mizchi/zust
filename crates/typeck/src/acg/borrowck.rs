@@ -9047,6 +9047,9 @@ impl Cx<'_> {
             let i = match by_ty.iter().position(|&key| key == (u, kind)) {
                 Some(i) => i,
                 None => {
+                    // (by the loan's place type: many loans have one, and the walk of a struct's fields is long;
+                    // ty_reaches follows what ty_holds does, and references too)
+                    let mut holds: HashMap<Ty, bool> = HashMap::default();
                     let m: Vec<bool> = bk.loans.iter().map(|lo| {
                         let t = bk.locals.get(lo.place.local as usize).map(|l| l.ty);
                         t.and_then(|t| self.place_ty(t, &lo.place.proj)).is_some_and(|t| match kind {
@@ -9055,7 +9058,9 @@ impl Cx<'_> {
                             // (or one of a place that reaches U values through references, a reborrow of a pin's
                             // pointee: `error.take()` of tower's projection `error: &mut Option<BoxError>`, made from
                             // `state.as_mut().project()` with `state: Pin<&mut State>`, holds what state holds)
-                            BorrowedContents::Dereference => (self.ty_holds(t, u, 0) || self.ty_reaches(t, u, 0)) && !matches!(u, Ty::Ref(_, p) if *p == t),
+                            BorrowedContents::Dereference => {
+                                !matches!(u, Ty::Ref(_, p) if *p == t) && *holds.entry(t).or_insert_with(|| self.ty_reaches(t, u, 0))
+                            }
                             BorrowedContents::Pin => lo.mutable && t == u,
                         })
                     }).collect();

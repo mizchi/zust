@@ -4902,7 +4902,8 @@ impl Session {
         // (and the dependencies' part, each crate a `pub mod` of its name: their generic bodies are compiled here too,
         // ppmd-rust's `self.mem.stamp(n)` of its ppmd7's and ppmd8's private `trait Records` in zip's program)
         if let Some(dep) = dep_part_of() {
-            let mut deps = self.dep_trait_scopes(src0, &dep);
+            let toks = src0_toks.or_else(|| src0_tok_cell.get().map(|tokens| tokens.as_slice()));
+            let mut deps = self.dep_trait_scopes(src0, &dep, toks);
             if !deps.is_empty() {
                 for (lo, hi, _) in &mut deps {
                     *lo += dep.lines;
@@ -24176,7 +24177,8 @@ impl Session {
 
     /// lexer::trait_scopes_for_deps of the dependencies' part of src0 (in its own lines), kept by the part's key: the
     /// part is the same at each build of the crate, and the scan tokenizes all of it (rw-derive's serde and serde_json)
-    fn dep_trait_scopes(&mut self, src0: &str, dep: &DepPart) -> Vec<(u32, u32, Vec<String>)> {
+    /// (`toks`: src0's tokens, where a scan before made them)
+    fn dep_trait_scopes(&mut self, src0: &str, dep: &DepPart, toks: Option<&[(u8, usize, usize)]>) -> Vec<(u32, u32, Vec<String>)> {
         let mut h = KeyHasher::new();
         h.add(&self.cid);
         h.add("dependency trait scopes");
@@ -24187,13 +24189,21 @@ impl Session {
             let mut r = crate::penc::PRd::new(&b);
             <Vec<(u32, u32, Vec<String>)> as crate::penc::PEnc>::pdec(&mut r).filter(|_| r.at_end())
         });
+        let verify = std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some();
         if let Some(scopes) = kept {
-            if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() && scopes != crate::lexer::trait_scopes_for_deps(text) {
+            if verify && scopes != crate::lexer::trait_scopes_for_deps(text, &[], None) {
                 panic!("internal: the kept trait scopes of the dependencies differ from their own");
             }
             return scopes;
         }
-        let scopes = crate::lexer::trait_scopes_for_deps(text);
+        // (each crate's first line in the part, from the build's ranges of them: a crate whose trait names do not
+        // collide is not tokenized)
+        let first = dep.lines + 1;
+        let starts: Vec<u32> = self.ctx.dep_ranges.iter().map(|r| r.0.wrapping_sub(first)).collect();
+        let scopes = crate::lexer::trait_scopes_for_deps(text, &starts, toks.map(|t| (t, dep.at)));
+        if verify && scopes != crate::lexer::trait_scopes_for_deps(text, &[], None) {
+            panic!("internal: the trait scopes of the dependencies by their crates' lines differ from the part's");
+        }
         let mut b = vec![];
         crate::penc::PEnc::penc(&scopes, &mut b);
         self.put(k, b);

@@ -1789,6 +1789,10 @@ pub struct Program {
     /// A key of targ_traits (0 when empty), for the cache keys of the fns: an impl added elsewhere changes how a
     /// projection in a fn is read, its text the same
     pub targ_traits_key: u64,
+    /// The names of the associated types of targ_traits' traits, made once (qualify_body_projections asks for each
+    /// type a body writes, rw-derive's serde visitors' `__A::Error` among hundreds of impls' `Error`), with the number of
+    /// assocs, of the names indexed and the targ_traits_key they were made from
+    pub targ_assoc_names: std::sync::OnceLock<(usize, usize, u64, FxSet<String>)>,
     /// The program's impls of its own traits as clauses, for the trait solver (crate::traits)
     pub tdb: crate::traits::TraitDb,
     /// Syntactic overlaps that a trait argument projection may make disjoint.
@@ -4799,6 +4803,7 @@ impl Program {
             impld_traits: FxSet::default(),
             targ_traits: FxSet::default(),
             targ_traits_key: 0,
+            targ_assoc_names: std::sync::OnceLock::new(),
             tdb: Default::default(),
             deferred_projection_conflicts: vec![],
             trait_decls: FxSet::default(),
@@ -25418,7 +25423,20 @@ impl Program {
         }
         let mut names = FxSet::default();
         param_projection_names(t, &mut names);
-        names.retain(|name| self.assoc_defs_named(name).any(|a| self.targ_traits.contains(&a.trait_name)));
+        if names.is_empty() {
+            return None;
+        }
+        let targ_assoc = |name: &str| self.assoc_defs_named(name).any(|a| self.targ_traits.contains(&a.trait_name));
+        let (n, indexed, key, targ) = self.targ_assoc_names.get_or_init(|| {
+            let mut seen = FxSet::default();
+            let names = self.assocs.iter().map(|a| a.name.as_str()).filter(|&name| seen.insert(name) && targ_assoc(name)).map(str::to_owned).collect();
+            (self.assocs.len(), self.assocs_by_name.len(), self.targ_traits_key, names)
+        });
+        if *n == self.assocs.len() && *indexed == self.assocs_by_name.len() && *key == self.targ_traits_key {
+            names.retain(|name| targ.contains(name));
+        } else {
+            names.retain(|name| targ_assoc(name));
+        }
         if names.is_empty() {
             return None;
         }
