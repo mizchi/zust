@@ -1123,6 +1123,7 @@ compile-fail	block-result/issue-5500.rs
 compile-fail	block-result/unexpected-return-on-unit.rs
 compile-fail	borrowck/access-mode-in-closures.rs
 compile-fail	borrowck/accidentally-cloning-ref-borrow-error.rs
+compile-fail	borrowck/alias-liveness/escaping-bounds-2.rs
 check-pass	borrowck/alias-liveness/escaping-bounds.rs
 check-pass	borrowck/alias-liveness/gat-static.rs
 check-pass	borrowck/alias-liveness/higher-ranked.rs
@@ -7328,6 +7329,7 @@ compile-fail	nll/user-annotations/cast_static_lifetime.rs
 check-pass	nll/user-annotations/closure-sig.rs
 compile-fail	nll/user-annotations/closure-substs.rs
 compile-fail	nll/user-annotations/constant-in-expr-inherent-1.rs
+compile-fail	nll/user-annotations/constant-in-expr-inherent-2.rs
 compile-fail	nll/user-annotations/constant-in-expr-normalize.rs
 compile-fail	nll/user-annotations/constant-in-expr-trait-item-1.rs
 compile-fail	nll/user-annotations/constant-in-expr-trait-item-2.rs
@@ -7342,6 +7344,7 @@ run-pass	nll/user-annotations/issue-55241.rs
 compile-fail	nll/user-annotations/issue-55748-pat-types-constrain-bindings.rs
 compile-fail	nll/user-annotations/method-call.rs
 compile-fail	nll/user-annotations/method-ufcs-1.rs
+compile-fail	nll/user-annotations/method-ufcs-2.rs
 compile-fail	nll/user-annotations/method-ufcs-3.rs
 compile-fail	nll/user-annotations/method-ufcs-inherent-1.rs
 compile-fail	nll/user-annotations/method-ufcs-inherent-2.rs
