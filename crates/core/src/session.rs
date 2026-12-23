@@ -2562,9 +2562,13 @@ impl Session {
             }).collect()
         };
         let item_edition = |i: usize| item_editions.get(i).copied().unwrap_or(edition);
+        let projections = crate::ast_summary::concrete_impl_projections(&src, &items[..user_src]);
         let summarize = |i: usize, owner: Option<&crate::types::Owner>| {
             if !item_editions.is_empty() {
                 crate::ast_closure::WILD_FAKE_READS.with(|c| c.set(item_edition(i) >= 2021));
+            }
+            if !projections.is_empty() && let Some((summary, ..)) = projections.get(&i) {
+                return Ok(summary.clone());
             }
             crate::ast_summary::parse_and_summarize(&src, &items[i], owner)
         };
@@ -2588,6 +2592,12 @@ impl Session {
                 .filter(|_| (item_edition(i) >= 2021) != modern_captures)
                 .unwrap_or(&seed)
                 .clone();
+            if !projections.is_empty() {
+                let header = match it.kind { ItemKind::ImplMember(parent) => parent as usize, _ => i };
+                if let Some(&(_, parent, member)) = projections.get(&header) {
+                    h.add(&(items[parent].hash, items[member].hash));
+                }
+            }
             h.add(&it.hash);
             h.finish()
         }).collect();

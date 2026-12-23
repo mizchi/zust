@@ -6540,6 +6540,84 @@ fn unconstrained_impl_type_param<'a>(g: &'a Generics, own: Option<&Path>, self_t
 
 pub const PROJECTED_IMPL_SELF: &str = "__ZustImplSelf";
 
+/// Some impl headers use a fully qualified projection for Self. Before
+/// collecting methods, reduce an unambiguous projection with a concrete
+/// impl or an unconditional blanket impl. Depend on both the selected
+/// header and its associated type, including for cached method summaries.
+pub fn concrete_impl_projections(src: &str, items: &[SrcItem]) -> crate::fxhash::FxMap<usize, (Summary, usize, usize)> {
+    fn header(s: &str) -> Option<Item> {
+        parse_file(&format!("{s}}}")).ok()?.items.into_iter().next()
+    }
+    fn resolve(src: &str, items: &[SrcItem], mut item: Item) -> Option<(Summary, usize, usize)> {
+        let ItemKind::Impl(g, Some(_), ty, _) = &mut item.kind else { return None };
+        if projected_impl_self(g, ty).is_some() { return None; }
+        let PTy::Path(Some(base), path) = ty else { return None };
+        let [tr, assoc] = path.segs.as_slice() else { return None };
+        if !tr.args.is_empty() || !assoc.args.is_empty() { return None; }
+        let mut selected = None;
+        for (index, member) in items.iter().enumerate() {
+            let LexKind::ImplMember(parent) = member.kind else { continue };
+            let text = &src[member.start..member.end];
+            if !text.contains(&assoc.name) || !text.contains("type") { continue; }
+            let decl = &items[parent as usize];
+            let head = &src[decl.start..decl.end];
+            if !head.contains(&tr.name) { continue; }
+            let Some(Item { kind: ItemKind::Impl(params, Some((false, owner)), subject, _), .. }) = header(head) else { continue };
+            if !matches!(owner.segs.as_slice(), [s] if s.name == tr.name && s.args.is_empty()) || !params.preds.is_empty() {
+                continue;
+            }
+            let Ok(file) = parse_file(text) else { continue };
+            let Some(ItemKind::Type(name, args, _, Some(rhs))) = file.items.first().map(|it| &it.kind) else { continue };
+            if *name != assoc.name || !args.params.is_empty() { continue; }
+            let subject_name = ty_compact(&subject);
+            let output = ty_compact(rhs);
+            let normalized = match params.params.as_slice() {
+                [] if subject_name == ty_compact(base) => {
+                    if output == "Self" { base.as_ref().clone() } else { rhs.clone() }
+                }
+                [GParam::Ty(param, bounds, _)] if (bounds.is_empty() || bounds.len() == 1 && relaxes_sized(bounds)) && subject_name == *param => {
+                    if output == "Self" || output == *param { base.as_ref().clone() }
+                    else if !type_mentions(rhs, param) { rhs.clone() }
+                    else { continue }
+                }
+                [GParam::Ty(param, bounds, _)] if bounds.is_empty() => {
+                    let (PTy::Path(None, pat), PTy::Path(None, actual)) = (&subject, base.as_ref()) else { continue };
+                    let ([lhs], [input]) = (pat.segs.as_slice(), actual.segs.as_slice()) else { continue };
+                    if lhs.name != input.name || !matches!(lhs.args.as_slice(), [crate::parse::GArg::Ty(t)] if ty_compact(t) == *param) {
+                        continue;
+                    }
+                    let [crate::parse::GArg::Ty(arg)] = input.args.as_slice() else { continue };
+                    if output == "Self" { base.as_ref().clone() }
+                    else if output == *param { arg.clone() }
+                    else if !type_mentions(rhs, param) { rhs.clone() }
+                    else { continue }
+                }
+                _ => continue,
+            };
+            if selected.replace((normalized, parent as usize, index)).is_some() { return None; }
+        }
+        let (normalized, parent, index) = selected?;
+        *ty = normalized;
+        Some((summarize(&item, None).ok()?, parent, index))
+    }
+    fn type_mentions(ty: &PTy, name: &str) -> bool {
+        crate::parse::ty_text(ty).split(|c: char| !c.is_alphanumeric() && c != '_').any(|s| s == name || s == "Self")
+    }
+    let mut result = crate::fxhash::FxMap::default();
+    for (i, it) in items.iter().enumerate() {
+        if !matches!(it.kind, LexKind::ImplHeader) { continue; }
+        let text = &src[it.start..it.end];
+        if text.contains("::") && text.contains("as")
+            && text.match_indices("for").any(|(at, _)| text[at + 3..].trim_start().starts_with('<'))
+            && let Some(item) = header(text)
+            && let Some(resolution) = resolve(src, items, item)
+        {
+            result.insert(i, resolution);
+        }
+    }
+    result
+}
+
 /// Name a projected self type once the impl's trait arguments determine the projection's input.
 /// `impl<L: Listener> Connected<Incoming<L>> for L::Addr` introduces a type parameter for
 /// `Self` and binds `L: Listener<Addr = SelfType>` so normal impl matching can use the equality.

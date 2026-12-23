@@ -16,6 +16,7 @@ use crate::key::{Key, KeyHasher};
 use crate::ast_summary::parse_fn_bound;
 
 mod trait_signatures;
+mod type_identity;
 
 pub type R<T> = Result<T, String>;
 
@@ -4273,6 +4274,7 @@ impl Program {
                 // the summary names one written `[U]`)
                 TySyn::Slice(_) => return Some("__slice".into()),
                 TySyn::Array(..) => return Some("__array".into()),
+                TySyn::Dyn(bound) => return Some(format!("__dyn_{}", bound.split(['<', '+']).next()?.trim())),
                 _ => return None,
             }
         }
@@ -25956,17 +25958,6 @@ impl Program {
             }
             t => format!("{t:?}").to_lowercase(),
         }
-    }
-
-    /// The payload of `TypeId::of::<T>()`, based on the type's structural identity.
-    pub fn type_id_bits(&self, t: Ty) -> u64 {
-        let mut structural = KeyHasher::new();
-        self.hash_ty(t, &mut structural);
-        let mut bits = 0xcbf2_9ce4_8422_2325_u64;
-        for byte in format!("{:032x}", structural.finish()).bytes() {
-            bits = (bits ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-        }
-        bits
     }
 
     /// For cache keys: hashes a type (a struct by its deep hash)

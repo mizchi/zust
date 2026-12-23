@@ -1733,7 +1733,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                         }
                         let t = prog.resolve(&crate::ast_types::tysyn(argument, None)?)?;
                         let (_, _, field_offset) = sd.fields.first().ok_or("missing TypeId payload")?;
-                        put_int(v, off + field_offset, Ty::U64.bits() / 8, i128::from(prog.type_id_bits(t)));
+                        put_int(v, off + field_offset, Ty::U64.bits() / 8, i128::from(prog.type_id_bits(t, &method.text)));
                         return Ok(());
                     }
                     let vi = if sd.is_enum { Some(vi_of(p)?) } else { None };
