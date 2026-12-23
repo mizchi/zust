@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798003668931,
+  "lastUpdate": 1798003681011,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -359488,6 +359488,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 451.27,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d081635961c299fa44e412a17fe869aae972c7e1",
+          "message": "zsc content-mapper: TypeScript 7.1 reads the types of .zsc files without a build (#2425)\n\nTypeScript runs it as a content mapper (the package in crates/zustscript/content-mapper) and asks for each .zsc\nfile. The answer is the .d.ts the compiler would write, with where each name is declared and zsc's errors.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T14:04:19+09:00",
+          "tree_id": "ec6e6c6f2f4a3b604d68de5754566fb513e4162d",
+          "url": "https://github.com/mizchi/zust/commit/d081635961c299fa44e412a17fe869aae972c7e1"
+        },
+        "date": 1798003679561,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.366,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.233,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.848,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 21.21,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.451,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.233,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 6.82,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 693.799,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 442.348,
             "unit": "MiB"
           }
         ]
