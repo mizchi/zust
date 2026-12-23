@@ -5861,6 +5861,50 @@ impl Cx<'_> {
         (v, t)
     }
 
+    /// Check a pre-2024 block for a tail temporary whose destructor
+    /// changes order relative to a local still used by the tail.
+    fn tail_drop_conflict(&self, tail: &Expr, start: usize, result: V) -> Option<Sp> {
+        let significant = |ty| matches!(ty, Ty::Struct(s) if {
+            let base = self.prog.base_of(s);
+            self.prog.drop_impls.contains(&base) && self.prog.struct_item[base as usize] < self.prog.prelude_from
+        });
+        let local = |loc| self.owned.iter().any(|o| o.depth + 1 == self.scopes.len() && o.loc == loc && significant(o.ty));
+        let mut borrowed = false;
+        let mut temporary = None;
+        // Unit struct values need no storage in the generated code. Track
+        // borrowed receivers even when they have no temporary stack slot.
+        fn visit(e: &Expr, check: &mut dyn FnMut(&Expr, &str)) {
+            match strip_paren(e) {
+                Expr::MethodCall(receiver, name, ..) => check(strip_paren(receiver), name),
+                Expr::Block(..) | Expr::Closure(..) | Expr::Loop(..) | Expr::Match(..) | Expr::If(..) => return,
+                _ => {}
+            }
+            crate::ast_closure::each_child_pub(e, &mut |child| visit(child, check));
+        }
+        visit(tail, &mut |recv, name| {
+            let binding = match recv {
+                Expr::Path(None, path) => ident_of(path).and_then(|n| self.lookup(n)),
+                _ => None,
+            };
+            let Some(ty @ Ty::Struct(sid)) = binding.map(|(_, ty)| ty).or_else(|| self.peek(recv)) else { return };
+            if !significant(ty) || !self.prog.self_method(sid, name).is_some_and(|id|
+                matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..))))
+            {
+                return;
+            }
+            if let Some((loc, _)) = binding {
+                borrowed |= local(loc);
+            } else if matches!(recv, Expr::Path(..) | Expr::Call(..) | Expr::Struct(..)) {
+                temporary.get_or_insert(expr_start(recv));
+            }
+        });
+        if !borrowed { return None; }
+        // A returned value moves out of the temporary.
+        temporary.or_else(|| self.temps[start.min(self.temps.len())..].iter()
+            .any(|o| significant(o.ty) && result.0.is_none_or(|v| o.loc != Loc::Ptr(v)))
+            .then(|| expr_start(tail)))
+    }
+
     pub fn block(&mut self, blk: &crate::parse::Block, expected: Option<Ty>) -> R<V> {
         self.lower_block(blk, expected, false)
     }
@@ -6019,6 +6063,7 @@ impl Cx<'_> {
         let hint_lbl = self.bk.block_hint_lbl.take();
         self.scopes.push(vec![]);
         let narrow_tail = macro_edition.unwrap_or(self.edition()) >= 2024;
+        let lint_tail = !narrow_tail && self.prog.deny_tail_expr_drop_order && self.user_code && self.bk_on();
         // In older editions the tail's temporaries outlive the block's locals.
         let mut tail_t0: Option<usize> = None;
         let mut diverged = false;
@@ -7038,7 +7083,7 @@ impl Cx<'_> {
                     let ext0 = self.bk.direct.len();
                     // (edition 2024: a block's tail is a statement of its own for its temporaries, which go away at
                     // the end of the block (`{ String::new().as_str() }.len()` is E0716). Not the function's body)
-                    if !*semi && last && narrow_tail && self.bk_on() && self.bk.tail != e as *const Expr as usize {
+                    if !*semi && last && (narrow_tail || lint_tail) && self.bk_on() && self.bk.tail != e as *const Expr as usize {
                         if let e @ (Expr::Call(..) | Expr::MethodCall(..) | Expr::Tuple(..) | Expr::Array(..) | Expr::Struct(..)) = strip_paren(e) {
                             borrowck::direct_temps(self.prog, e, &mut self.bk.direct);
                         }
@@ -7059,7 +7104,7 @@ impl Cx<'_> {
                     }
                     let watch = if last && !*semi { self.bk_watch_tail(e) } else { (vec![], self.bk.watch_at.len()) };
                     // (edition 2024: what the block's value holds, for its temporaries' end below)
-                    let tail24 = !*semi && last && narrow_tail && self.bk_on() && !tail;
+                    let tail24 = !*semi && last && (narrow_tail || lint_tail) && self.bk_on() && !tail;
                     if tail24 {
                         self.bk_frame();
                     }
@@ -7164,6 +7209,11 @@ impl Cx<'_> {
                     }
                     if last && !*semi {
                         result = self.detach_tail(r, t0, exp);
+                        if lint_tail && result.1 != Ty::Never
+                            && let Some(sp) = self.tail_drop_conflict(e, t0, result)
+                        {
+                            return Err(self.at(sp, "relative drop order changing in Rust 2024 (tail_expr_drop_order)".into()));
+                        }
                         if narrow_tail {
                             self.drop_tail_temps(t0, result);
                         } else {
@@ -7236,7 +7286,7 @@ impl Cx<'_> {
             self.bk_temps_end(bk_mark);
         }
         // (edition 2024: the tail expression's temporaries go away at the end of the block, before its locals)
-        if narrow_tail {
+        if narrow_tail || lint_tail {
             // (a reference the block's value is, or holds, into one of them, is used after:
             // `{ String::new().as_str() }.len()`, `{ (String::new().as_str(),) }.0.len()` are E0716)
             let held = match (blk.stmts.last(), result.1) {
@@ -7251,7 +7301,12 @@ impl Cx<'_> {
                 }
                 _ => None,
             };
-            self.bk_temps_end(bk_mark);
+            if lint_tail && let Some((_, sp)) = &held {
+                return Err(self.at(*sp, "relative drop order changing in Rust 2024 (tail_expr_drop_order)".into()));
+            }
+            if narrow_tail {
+                self.bk_temps_end(bk_mark);
+            }
             if let Some((srcs, sp)) = held {
                 self.bk_hold_after(srcs, sp);
             }

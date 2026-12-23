@@ -2042,6 +2042,11 @@ impl Parser<'_> {
                     return Err(self.err_plain(&format!("the value of the associated type `{n}` is already specified (E0719)")));
                 }
                 self.expect_punct("=")?;
+                if self.tok(0).is_some_and(|t| t.kind == TokKind::Lit) || self.is_punct("-") {
+                    // Point at the associated item even when the literal is on another line.
+                    self.i = start;
+                    return Err(self.err_plain("associated const equality is incomplete (E0658)"));
+                }
                 v.push(GArg::Bind(n, self.ty()?));
             } else if self.tok(0).is_some_and(|t| t.kind == TokKind::Ident) && self.punct_at(1, ":") && !self.punct_at(1, "::") {
                 // (an associated type bound `Iterator<Item: Debug>`: `Item = impl Debug`)
@@ -2090,7 +2095,8 @@ impl Parser<'_> {
                 v.push(GArg::Const(Expr::Block(None, false, b)));
             } else {
                 let arg = self.ty()?;
-                if self.fragment && let Ty::Path(None, path) = &arg && !path.global && path.segs.len() == 1
+                if let Ty::Path(None, path) = &arg && !path.global && path.segs.len() == 1
+                    && (self.fragment || path.segs[0].text.contains("::") && path.segs[0].args.is_empty())
                 {
                     if !self.punct_at(0, "::") && self.eat_punct(":") {
                         v.push(GArg::Bind(path.segs[0].name.clone(), Ty::Impl(self.bounds()?)));
@@ -2182,6 +2188,19 @@ impl Parser<'_> {
                 self.i += 3;
                 let bindings = in_ty && !matches!(seg.name.as_str(), "Self" | "self" | "super" | "crate");
                 seg.args = self.generic_args_with_bindings(bindings)?;
+            } else if !in_ty && !self.fragment && self.punct_at(0, "::") && self.tok(2).is_some_and(|t| t.text == "(") {
+                // Parse the type list before reporting the invalid parenthesized
+                // arguments so errors inside the list keep their own spans.
+                let at = self.i;
+                self.i += 3;
+                self.fragment = true;
+                while !self.is_close() {
+                    self.ty()?;
+                    if !self.eat_punct(",") { break; }
+                }
+                self.expect_close(")")?;
+                self.i = at;
+                return Err(self.err_plain("parenthesized type arguments are not allowed here (E0214)"));
             } else if (in_ty && (self.fragment || matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce"))
                 || self.fragment && self.punct_at(0, "::"))
                 && (self.is_open("(") || self.punct_at(0, "::") && self.tok(2).is_some_and(|t| t.text == "("))
@@ -3383,6 +3402,14 @@ impl Parser<'_> {
     fn cast_expr(&mut self, ss: bool) -> R<Expr> {
         let mut e = self.unary_expr(ss)?;
         while self.is_ident("as") {
+            // For a cast of a path, use the origin of the cast operator.
+            // A macro may have received the operand from its caller.
+            if let (Some((spans, offset)), Expr::Path(_, path)) = (self.macro_spans, &mut e) {
+                let context = spans.at(offset + self.toks[self.i].lo as usize).context;
+                if context.external {
+                    path.call_origin = Some(crate::macro_spans::CallOrigin { edition: context.edition, external: true });
+                }
+            }
             self.i += 1;
             let t = self.cast_type()?;
             e = Expr::Cast(Box::new(e), Box::new(t));
@@ -4197,6 +4224,9 @@ impl Parser<'_> {
             }
             let at = self.pos();
             let g = self.group_text_laid_out()?;
+            if matches!(p.segs.as_slice(), [module, name] if matches!(module.name.as_str(), "core" | "std") && name.name == "gca") {
+                return Err(format!("{}:{}: expected expression, found `gca!()` constant", start.line, start.col + 1));
+            }
             return Ok(Expr::Macro(p, g, Span { start, at }));
         }
         if ss && self.is_open("{") && self.struct_lit_follows() {
@@ -4401,6 +4431,21 @@ impl Parser<'_> {
             || (self.tok(1).is_some_and(|t| t.kind == TokKind::Open && t.text == "{") && (self.is_ident("unsafe") || self.is_ident("const") || self.fragment && self.is_ident("try")))
     }
 
+    // In statement position a brace-delimited macro call can end the
+    // statement without a semicolon. A following dot or question mark
+    // still continues the expression, just as it does for a block.
+    fn brace_macro_start(&self) -> bool {
+        let mut k = if self.is_punct("::") { 2 } else { 0 };
+        while self.tok(k).is_some_and(|t| t.kind == TokKind::Ident) {
+            if self.punct_at(k + 1, "!") {
+                return self.tok(k + 2).is_some_and(|t| t.text == "{");
+            }
+            if !self.punct_at(k + 1, "::") { break; }
+            k += 3;
+        }
+        false
+    }
+
     fn stmt(&mut self) -> R<Stmt> {
         self.stmt_mode(false)
     }
@@ -4480,7 +4525,7 @@ impl Parser<'_> {
             return Ok(Stmt::Let(p, t, init, els, spos));
         }
         // (a statement starting with `if .. {}` / `match .. {}` / `{ .. }` etc. ends there: the next `*p = 1;` is not made a multiplication)
-        if self.blocky_start() {
+        if self.blocky_start() || self.brace_macro_start() {
             let first = self.i;
             let start = self.pos();
             let e = self.primary_expr(true)?;

@@ -1907,6 +1907,11 @@ fn literal_reach(pat: &[Pt], toks: &[TokenTree], edition: u16) -> usize {
 #[inline(never)]
 fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&[Rule]>, spans: Option<&MacroSpans>) -> Option<String> {
     let arguments = text.get(a..b)?;
+    // proc_macro2 can accept tokens rejected by Rust's lexer. In
+    // particular, a non-decimal float is invalid even in a tt matcher.
+    if let Some(error) = macro_token_error(text, a, arguments) {
+        return Some(error);
+    }
     let mut args: Vec<TokenTree> = macro_arguments(arguments).ok()?.into_iter().collect();
     if arguments.contains(OPAQUE_FRAGMENT) && !opaque_off() {
         args = opaque_fragments(&args, false);
@@ -1964,24 +1969,26 @@ fn macro_arguments(source: &str) -> Result<TokenStream, proc_macro2::LexError> {
 /// Report a tokenization error at its position in a macro definition or invocation.
 #[cold]
 fn macro_lex_error(text: &str, start: usize, args: &str, error: proc_macro2::LexError) -> String {
-    let base = crate::parse::pos_at(text, start, crate::parse::Pos { line: 1, col: 0 });
-    let shift = |line: u32, col: u32| {
-        (base.line + line.saturating_sub(1), col + if line == 1 { base.col } else { 0 })
-    };
-    if let Err(detail) = crate::parse::tokenize(args) {
-        let mut parts = detail.splitn(3, ':');
-        if let (Some(line), Some(col), Some(message)) = (
-            parts.next().and_then(|s| s.parse::<u32>().ok()),
-            parts.next().and_then(|s| s.parse::<u32>().ok()),
-            parts.next(),
-        ) {
-            let (line, col) = shift(line, col);
-            return format!("{line}:{col}: {}", message.trim_start());
-        }
+    if let Some(detail) = macro_token_error(text, start, args) {
+        return detail;
     }
+    let base = crate::parse::pos_at(text, start, crate::parse::Pos { line: 1, col: 0 });
     let at = error.span().start();
-    let (line, col) = shift(at.line as u32, at.column as u32 + 1);
+    let line = base.line + (at.line as u32).saturating_sub(1);
+    let col = at.column as u32 + 1 + if at.line == 1 { base.col } else { 0 };
     format!("{line}:{col}: {error}")
+}
+
+#[cold]
+fn macro_token_error(text: &str, start: usize, args: &str) -> Option<String> {
+    let detail = crate::parse::tokenize(args).err()?;
+    let mut parts = detail.splitn(3, ':');
+    let line = parts.next()?.parse::<u32>().ok()?;
+    let col = parts.next()?.parse::<u32>().ok()?;
+    let base = crate::parse::pos_at(text, start, crate::parse::Pos { line: 1, col: 0 });
+    let col = col + if line == 1 { base.col } else { 0 };
+    let line = base.line + line.saturating_sub(1);
+    Some(format!("{line}:{col}: {}", parts.next()?.trim_start()))
 }
 
 fn raw_doc_arguments(tokens: TokenStream, source: &str, arguments: &str) -> TokenStream {
@@ -3359,7 +3366,20 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                             start -= 1;
                         }
                         let tail: String = out[start..].chars().filter(|c| !c.is_whitespace()).collect();
-                        tail.ends_with("stringify!(")
+                        // Parentheses added for precedence must not turn a
+                        // block-like statement or match arm into the lhs of
+                        // a binary operator. The following bar may start a
+                        // closure or the next pattern.
+                        let boundary = *wrap && punct(k + 1, '|')
+                            && (k == 0 || tail.ends_with('{') || tail.ends_with(';') || tail.ends_with("=>"))
+                            && matches!(ts.last(), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace)
+                            && {
+                                use crate::parse::Expr;
+                                let expr = ts.iter().cloned().collect::<TokenStream>().to_string();
+                                matches!(crate::parse::parse_expr(&expr), Ok(Expr::Block(..) | Expr::If(..) | Expr::Match(..)
+                                    | Expr::Loop(..) | Expr::While(..) | Expr::For(..) | Expr::Const(..)))
+                            };
+                        boundary || tail.ends_with("stringify!(")
                     });
                     // (rustc reports a span that begins at the fragment's first token at the `$x` here: an ident's or a
                     // path's (its token's span is the `$x`), or one of an expression the body goes on with, `$x.len()`,

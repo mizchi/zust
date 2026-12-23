@@ -267,21 +267,21 @@ pub(super) fn first_dead_part(src: &str, items: &[SrcItem], crate_denied: bool, 
         })
         .collect();
     // (each inherent / trait impl's self type, by its header's index; through the program's aliases)
-    let impl_self = |h: usize| -> Option<&str> {
-        let mut name = impl_self_named(h)?;
+    let resolve_alias = |mut name| {
         for _ in 0..8 {
             match aliases.get(name) {
                 Some(&t) if t != name => name = t,
                 _ => break,
             }
         }
-        Some(name)
+        name
     };
+    let impl_self = |h: usize| impl_self_named(h).map(resolve_alias);
     let mut self_of: FxMap<usize, Option<&str>> = Default::default();
     // (the struct or enum each occurrence names: its own name, or `Self` in its impl)
     let mut names_at = |k: usize, name: &str| -> bool {
         let w = word(k);
-        if w == name {
+        if w == name || (!aliases.is_empty() && resolve_alias(w) == name) {
             return true;
         }
         if w != "Self" || item_of[k] == none {

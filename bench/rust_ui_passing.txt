@@ -168,6 +168,7 @@ run-pass	associated-consts/associated-const-cross-crate-const-eval.rs
 run-pass	associated-consts/associated-const-cross-crate-defaults.rs
 run-pass	associated-consts/associated-const-cross-crate.rs
 compile-fail	associated-consts/associated-const-dead-code.rs
+compile-fail	associated-consts/associated-const-generic-obligations.rs
 compile-fail	associated-consts/associated-const-impl-wrong-lifetime.rs
 compile-fail	associated-consts/associated-const-impl-wrong-type.rs
 compile-fail	associated-consts/associated-const-in-enum-discriminant.rs
@@ -184,6 +185,7 @@ run-pass	associated-consts/associated-const-public-impl.rs
 run-pass	associated-consts/associated-const-range-match-patterns.rs
 run-pass	associated-consts/associated-const-resolution-order.rs
 run-pass	associated-consts/associated-const-self-type.rs
+check-pass	associated-consts/associated-const-trait-bound.rs
 compile-fail	associated-consts/associated-const-type-parameter-arrays-2.rs
 compile-fail	associated-consts/associated-const-type-parameter-arrays.rs
 compile-fail	associated-consts/associated-const-type-parameter-pattern.rs
@@ -198,6 +200,7 @@ run-pass	associated-consts/defaults-not-assumed-pass.rs
 check-pass	associated-consts/double-elided.rs
 compile-fail	associated-consts/infer-placeholder-in-non-suggestable-pos.rs
 compile-fail	associated-consts/issue-24949-assoc-const-static-recursion-impl.rs
+compile-fail	associated-consts/issue-24949-assoc-const-static-recursion-trait-default.rs
 compile-fail	associated-consts/issue-24949-assoc-const-static-recursion-trait.rs
 compile-fail	associated-consts/issue-47814.rs
 compile-fail	associated-consts/issue-58022.rs
@@ -329,6 +332,7 @@ run-pass	associated-types/associated-types-duplicate-binding-in-env.rs
 run-pass	associated-types/associated-types-enum-field-named.rs
 run-pass	associated-types/associated-types-enum-field-numbered.rs
 compile-fail	associated-types/associated-types-eq-1.rs
+compile-fail	associated-types/associated-types-eq-2.rs
 compile-fail	associated-types/associated-types-eq-3.rs
 compile-fail	associated-types/associated-types-eq-expr-path.rs
 compile-fail	associated-types/associated-types-eq-hr.rs
@@ -477,9 +481,11 @@ check-pass	associated-types/issue-71113.rs
 compile-fail	associated-types/issue-72806.rs
 compile-fail	associated-types/issue-87261.rs
 check-pass	associated-types/issue-91069.rs
+check-pass	associated-types/issue-91234.rs
 run-pass	associated-types/method-on-impl-with-assoc-type-projection.rs
 compile-fail	associated-types/mismatch-two-relevant-impls.rs
 compile-fail	associated-types/mismatched-types-in-associated-type-87490.rs
+compile-fail	associated-types/mismatched-types-in-trait-impl-65230.rs
 compile-fail	associated-types/missing-associated-types.rs
 compile-fail	associated-types/missing-default-associated-type-72076.rs
 compile-fail	associated-types/nested-assoc-type-projection-ice-109864.rs
@@ -518,6 +524,7 @@ run-pass	associated-types/sized-recursive-type-via-associated-type.rs
 compile-fail	associated-types/suggest-assoc-type-from-bounds.rs
 check-pass	associated-types/supertrait-bound-references-own-associated-type.rs
 compile-fail	associated-types/trait-with-supertraits-needing-sized-self.rs
+compile-fail	associated-types/type-const-inherent-impl-normalize.rs
 compile-fail	associated-types/unconstrained-dyn-assoc-type-lifetime.rs
 compile-fail	associated-types/unconstrained-lifetime-assoc-type.rs
 compile-fail	associated-types/unconstrained-lifetime-in-projection.rs
@@ -889,6 +896,7 @@ compile-fail	attributes/unsafe/unsafe-safe-attribute.rs
 compile-fail	attributes/unsafe/unsafe-safe-attribute_diagnostic.rs
 compile-fail	attributes/use-doc-alias-name.rs
 check-pass	attributes/used/used-not-dead-code-lint.rs
+run-pass	attributes/used_with_archive.rs
 compile-fail	attributes/validation-on-associated-items-issue-121537.rs
 run-pass	auto-traits/auto-is-contextual.rs
 check-pass	auto-traits/auto-trait-projection-recursion.rs
@@ -2781,6 +2789,7 @@ compile-fail	consts/issue-87046.rs
 check-pass	consts/issue-88071.rs
 check-pass	consts/issue-88649.rs
 compile-fail	consts/issue-89088.rs
+run-pass	consts/issue-90762.rs
 compile-fail	consts/issue-90878-2.rs
 compile-fail	consts/issue-90878-3.rs
 compile-fail	consts/issue-90878.rs
@@ -2869,6 +2878,7 @@ run-pass	consts/static-lifetime-inference-from-const-array.rs
 run-pass	consts/static-mut-refs.rs
 check-pass	consts/static-promoted-to-mutable-static.rs
 run-pass	consts/static-raw-pointer-interning.rs
+run-pass	consts/static-raw-pointer-interning2.rs
 run-pass	consts/static-ref-to-const-array-element.rs
 compile-fail	consts/static_mut_containing_mut_ref2.rs
 compile-fail	consts/static_mut_containing_mut_ref3.rs
@@ -3220,13 +3230,16 @@ run-pass	drop/issue-2734.rs
 run-pass	drop/issue-2735-2.rs
 run-pass	drop/issue-2735-3.rs
 run-pass	drop/issue-2735.rs
+run-pass	drop/issue-30018-nopanic.rs
 build-pass	drop/issue-35546.rs
 run-pass	drop/issue-48962.rs
 run-pass	drop/issue-90752-raw-ptr-shenanigans.rs
 run-pass	drop/issue-90752.rs
 run-pass	drop/issue-979.rs
 check-pass	drop/lint-if-let-rescope-false-positives.rs
+compile-fail	drop/lint-tail-expr-drop-order-borrowck.rs
 check-pass	drop/lint-tail-expr-drop-order-gated.rs
+compile-fail	drop/lint-tail-expr-drop-order.rs
 compile-fail	drop/missing-drop-method.rs
 run-pass	drop/multiple-drop-safe-code-25549.rs
 run-pass	drop/nested-return-drop-order.rs
@@ -3239,6 +3252,7 @@ run-pass	drop/same-alloca-reassigned-match-binding-16151.rs
 run-pass	drop/static-issue-17302.rs
 build-pass	drop/static-variable-with-drop-trait-9243.rs
 run-pass	drop/struct-field-drop-order.rs
+compile-fail	drop/tail_expr_drop_order-on-coroutine-unwind.rs
 check-pass	drop/tail_expr_drop_order-on-recursive-boxed-fut.rs
 run-pass	drop/terminate-in-initializer.rs
 run-pass	drop/trait-object-drop-10802.rs
@@ -3579,6 +3593,7 @@ compile-fail	error-codes/E0277.rs
 compile-fail	error-codes/E0282.rs
 compile-fail	error-codes/E0283.rs
 compile-fail	error-codes/E0297.rs
+compile-fail	error-codes/E0308-2.rs
 compile-fail	error-codes/E0308-4.rs
 compile-fail	error-codes/E0311.rs
 compile-fail	error-codes/E0365.rs
@@ -4221,6 +4236,7 @@ run-pass	generic-associated-types/const-generics-gat-in-trait-return-type-3.rs
 compile-fail	generic-associated-types/const_params_have_right_type.rs
 compile-fail	generic-associated-types/constraint-assoc-type-suggestion.rs
 check-pass	generic-associated-types/construct_with_other_type.rs
+compile-fail	generic-associated-types/cross-crate-bounds.rs
 compile-fail	generic-associated-types/elided-in-expr-position.rs
 compile-fail	generic-associated-types/empty_generics.rs
 check-pass	generic-associated-types/gat-bound-mismatch-106832.rs
@@ -5092,6 +5108,7 @@ compile-fail	imports/tool-mod-child.rs
 run-pass	imports/typeid-cross-crate.rs
 check-pass	imports/underscore-imports/basic.rs
 check-pass	imports/underscore-imports/cycle.rs
+check-pass	imports/underscore-imports/intercrate.rs
 compile-fail	imports/underscore-imports/shadow.rs
 compile-fail	imports/underscore-imports/unused-2018.rs
 compile-fail	imports/unnamed_pub_trait.rs
@@ -5392,6 +5409,7 @@ compile-fail	let-else/uninitialized-refutable-let-issue-123844.rs
 run-pass	lexer/crlf-in-byte-string-literal.rs
 compile-fail	lexer/dont-ice-on-invalid-lifetime-in-macro-definition.rs
 compile-fail	lexer/emoji-literal-prefix.rs
+compile-fail	lexer/error-stage.rs
 run-pass	lexer/floating-point-0e10-issue-40408.rs
 check-pass	lexer/ident_normalization.rs
 compile-fail	lexer/lex-bad-binary-literal.rs
@@ -5639,6 +5657,7 @@ compile-fail	lint/dead-code-pub-in-binary/interaction-allow-unused-pub.rs
 check-pass	lint/dead-code-pub-in-binary/interaction-deny-dead-code-only.rs
 compile-fail	lint/dead-code-pub-in-binary/library.rs
 compile-fail	lint/dead-code-pub-in-binary/no-mangle-items.rs
+run-pass	lint/dead-code/alias-in-pat.rs
 check-pass	lint/dead-code/alias-type-used-as-generic-arg-in-impl.rs
 compile-fail	lint/dead-code/allow-adt-propagation-to-impls.rs
 check-pass	lint/dead-code/allow-dead-code-propagation-to-impls.rs
@@ -5779,6 +5798,7 @@ compile-fail	lint/issue-109152.rs
 compile-fail	lint/issue-109529.rs
 check-pass	lint/issue-110573.rs
 compile-fail	lint/issue-111359.rs
+check-pass	lint/issue-112489.rs
 check-pass	lint/issue-121070-let-range.rs
 check-pass	lint/issue-14837.rs
 build-pass	lint/issue-1866.rs
@@ -5936,6 +5956,7 @@ compile-fail	lint/static-mut-refs-interior-mutability-no-sugg.rs
 compile-fail	lint/static-mut-refs-interior-mutability.rs
 compile-fail	lint/suggestions.rs
 run-pass	lint/test-allow-dead-extern-static-no-warning.rs
+check-pass	lint/trivial-cast-ice.rs
 check-pass	lint/trivial-casts-dyn-any-issue-148219.rs
 compile-fail	lint/trivial-casts.rs
 compile-fail	lint/trivial_casts.rs
@@ -5994,6 +6015,8 @@ compile-fail	lint/unused/lint-unused-extern-crate.rs
 compile-fail	lint/unused/lint-unused-imports-self-single.rs
 compile-fail	lint/unused/lint-unused-imports.rs
 compile-fail	lint/unused/lint-unused-mut-self.rs
+compile-fail	lint/unused/lint-unused-mut-variables.rs
+compile-fail	lint/unused/lint-unused-variables.rs
 check-pass	lint/unused/match_with_guard.rs
 check-pass	lint/unused/must-use-block-expr.rs
 check-pass	lint/unused/must-use-box-from-raw.rs
@@ -6042,6 +6065,7 @@ run-pass	lint/unused/unused_parens/unused-parens-in-macro-issue-120642.rs
 check-pass	lint/unused_braces.rs
 check-pass	lint/unused_braces_borrow.rs
 build-pass	lint/unused_braces_macro.rs
+check-pass	lint/unused_import_warning_issue_45268.rs
 check-pass	lint/unused_labels.rs
 compile-fail	lint/unused_parens_multibyte_recovery.rs
 compile-fail	lint/unused_variables-issue-82488.rs
@@ -6064,6 +6088,7 @@ compile-fail	liveness/liveness-assign/liveness-assign-imm-local-with-drop.rs
 compile-fail	liveness/liveness-assign/liveness-assign-imm-local-with-init.rs
 compile-fail	liveness/liveness-closure-require-ret.rs
 check-pass	liveness/liveness-consts.rs
+compile-fail	liveness/liveness-dead.rs
 check-pass	liveness/liveness-derive.rs
 compile-fail	liveness/liveness-forgot-ret.rs
 compile-fail	liveness/liveness-issue-2163.rs
@@ -6161,6 +6186,7 @@ check-pass	macros/expr_2021_implicit_in_2024.rs
 compile-fail	macros/failed-to-reparse-issue-137874.rs
 compile-fail	macros/failed-to-reparse-issue-139445.rs
 run-pass	macros/for-loop-macro-rules-hygiene.rs
+check-pass	macros/format-args-temporaries-async.rs
 check-pass	macros/format-args-temporaries.rs
 compile-fail	macros/format-empty-block-unit-tuple-suggestion-130170.rs
 compile-fail	macros/format-foreign-dollar-without-spec.rs
@@ -7122,6 +7148,7 @@ compile-fail	nll/type-check-pointer-coercions.rs
 compile-fail	nll/type-check-pointer-comparisons.rs
 compile-fail	nll/type-test-universe.rs
 check-pass	nll/unexpected-inference-var-ice-116599.rs
+compile-fail	nll/unused-mut-issue-50343.rs
 compile-fail	nll/user-annotations/adt-brace-enums.rs
 compile-fail	nll/user-annotations/adt-brace-structs.rs
 compile-fail	nll/user-annotations/adt-nullary-enums.rs
@@ -7581,6 +7608,7 @@ compile-fail	parser/issue-116781.rs
 compile-fail	parser/issue-12187-1.rs
 compile-fail	parser/issue-12187-2.rs
 compile-fail	parser/issues/closure-recovery-across-statements-issue-127223.rs
+compile-fail	parser/issues/diagnostics-parenthesized-type-arguments-issue-120892-1.rs
 compile-fail	parser/issues/diagnostics-parenthesized-type-arguments-issue-120892-2.rs
 compile-fail	parser/issues/diagnostics-parenthesized-type-arguments-issue-120892-3.rs
 compile-fail	parser/issues/error-pattern-issue-50571.rs
@@ -7880,6 +7908,7 @@ compile-fail	parser/macro/lit-err-in-macro.rs
 compile-fail	parser/macro/literals-are-validated-before-expansion.rs
 compile-fail	parser/macro/macro-bad-delimiter-ident.rs
 check-pass	parser/macro/macro-bare-trait-object-maybe-trait-bound.rs
+check-pass	parser/macro/macro-braces-dot-question.rs
 compile-fail	parser/macro/macro-doc-comments-1.rs
 compile-fail	parser/macro/macro-doc-comments-2.rs
 check-pass	parser/macro/macro-dotdotdot-may-not-begin-a-type.rs
@@ -7897,6 +7926,7 @@ compile-fail	parser/macro/misspelled-macro-rules.rs
 compile-fail	parser/macro/pub-item-macro.rs
 compile-fail	parser/macro/pub-method-macro.rs
 check-pass	parser/macro/semi-after-closure-in-macro.rs
+run-pass	parser/macro/statement-boundaries.rs
 compile-fail	parser/macro/trailing-question-in-macro-type.rs
 compile-fail	parser/macro/trait-non-item-macros.rs
 compile-fail	parser/match-arm-comma-typo-issue-140991.rs
@@ -8168,6 +8198,7 @@ compile-fail	parser/trait-pub-method.rs
 compile-fail	parser/triple-colon.rs
 compile-fail	parser/tuple-index-suffix.rs
 compile-fail	parser/tuple-pattern-type-ascription.rs
+check-pass	parser/ty-path-followed-by-single-colon.rs
 compile-fail	parser/type-ascription-in-pattern.rs
 compile-fail	parser/type-parameters-in-field-exprs.rs
 compile-fail	parser/typed-self-param.rs
@@ -9361,6 +9392,7 @@ run-pass	rfcs/rfc-3348-c-string-literals/basic.rs
 compile-fail	rfcs/rfc-3348-c-string-literals/no-nuls.rs
 run-pass	rfcs/rfc-3348-c-string-literals/non-ascii.rs
 run-pass	runtime/deep_recursion.rs
+run-pass	runtime/stdout-before-main.rs
 compile-fail	rust-2018/async-ident-allowed.rs
 compile-fail	rust-2018/async-ident.rs
 compile-fail	rust-2018/dyn-keyword.rs
@@ -9414,6 +9446,7 @@ compile-fail	rust-2021/reserved-prefixes.rs
 check-pass	rust-2024/box-slice-into-iter-ambiguous.rs
 check-pass	rust-2024/gen-kw-in-macro.rs
 compile-fail	rust-2024/prelude-migration/in_2024_compatibility.rs
+check-pass	rust-2024/prelude-migration/nested-use-statement.rs
 check-pass	rust-2024/prelude2024.rs
 check-pass	rust-2024/raw-gen-lt.rs
 compile-fail	rust-2024/reserved-guarded-strings-lexing.rs
@@ -9719,6 +9752,7 @@ compile-fail	statics/check-immutable-mut-slices.rs
 run-pass	statics/conditional-static-declaration-16010.rs
 build-pass	statics/enum-with-static-str-variant-13214.rs
 compile-fail	statics/extern-static-in-static-ice-143174.rs
+compile-fail	statics/extern-static-promotion-rejected.rs
 run-pass	statics/inner-static.rs
 compile-fail	statics/issue-14227.rs
 build-pass	statics/issue-15261.rs
@@ -9727,8 +9761,10 @@ run-pass	statics/issue-17718-static-unsafe-interior.rs
 check-pass	statics/issue-44373-2.rs
 compile-fail	statics/issue-44373.rs
 compile-fail	statics/missing_lifetime.rs
+compile-fail	statics/mutable_memory_validation.rs
 build-pass	statics/nested-allocations-dont-inherit-codegen-attrs.rs
 check-pass	statics/nested_struct.rs
+compile-fail	statics/read_before_init.rs
 check-pass	statics/recursive_interior_mut.rs
 compile-fail	statics/static-cannot-use-local-variable.rs
 run-pass	statics/static-fn-inline-xc.rs

@@ -883,11 +883,16 @@ impl Cx<'_> {
             return Ok(v);
         }
         if !assign && !self.prog.primitive_binary_operators.is_empty()
-            && let Some(lhs) = left_ty.filter(|ty| ty.is_int() || ty.is_float() || *ty == Ty::Bool
-                || matches!(ty, Ty::Ref(false, t) if t.is_int() || t.is_float()))
+            && let Some(lhs) = left_ty.filter(|ty| ty.is_int() || ty.is_float() || matches!(ty, Ty::Bool | Ty::Unit | Ty::Array(..))
+                || matches!(ty, Ty::Ref(false, t) if t.is_int() || t.is_float() || **t == Ty::Str))
             && let Some(rhs) = self.peek(right)
             && let Some(id) = self.prog.primitive_binary_operator(lhs, rhs, op)
         {
+            // A unit receiver has no value register. Evaluate it as the first
+            // argument, preserving effects even when the left side returns ().
+            if lhs == Ty::Unit {
+                return self.call_fn(id, None, &[left, right], None, expected, expr_start(e));
+            }
             let (value, ty) = self.expr(left, Some(lhs))?;
             let Some(value) = value else { return Ok((None, Ty::Never)) };
             return self.call_fn(id, Some((value, ty)), &[right], None, expected, expr_start(e));
@@ -2962,6 +2967,10 @@ impl Cx<'_> {
                 }
             }
         }
+        // Before the aggregate exists, each initialized field is an
+        // independent temporary. Keep it live across later early exits.
+        let mut prefix = Vec::new();
+        let mut last_exit = None;
         for &(fi, e) in args {
             let exp = match inst {
                 Some(i) => Some(fields_of(self, i)[fi].1),
@@ -3017,8 +3026,20 @@ impl Cx<'_> {
             if inst.is_none() {
                 self.prog.match_ty(gen_fields[fi].1, vt, &mut sol);
             }
+            if vals.len() + 1 < args.len() && let Some(value) = v && self.needs_drop(vt) {
+                let last = *last_exit.get_or_insert_with(|| args.iter().rposition(|(_, e)| Self::may_leave(e)).unwrap_or(0));
+                if vals.len() < last {
+                    let index = self.temps.len();
+                    if self.own_temp(value, vt).is_some() {
+                        prefix.push(index);
+                    }
+                }
+            }
             // (a field's value of the wrong type: at the value (the field's name when shorthand), as rustc points)
             vals.push((fi, v, vt, expr_start(e)));
+        }
+        for index in prefix.into_iter().rev() {
+            self.temps.remove(index);
         }
         if inst.is_none() && alias_pattern.is_none() && sol.iter().any(Option::is_none) && !self.prog.adt_fn_bounds.is_empty() {
             self.sol_from_fn_bounds(self.prog.base_of(base), &mut sol);
@@ -3658,13 +3679,19 @@ impl Cx<'_> {
     }
 
     pub(crate) fn indexable_as(&mut self, e: &Expr, expected_element: Option<Ty>) -> R<(Value, Value, Ty)> {
+        self.try_indexable_as(e, expected_element)?.ok_or_else(|| "cannot index into a value of type `!`".to_owned())
+    }
+
+    /// A diverging base has already transferred control, before evaluation
+    /// of either range bound. In particular an array element can break.
+    fn try_indexable_as(&mut self, e: &Expr, expected_element: Option<Ty>) -> R<Option<(Value, Value, Ty)>> {
         // (a range of a range, `v[a..][..n]` (aho-corasick's `dfa.trans[sid..][..stride]`): the inner range as the
         // slice it borrows, `&v[a..]` / `&mut v[a..]` in a place written through)
         if let Expr::Index(_, ix, _) = strip_paren(e) {
             let range = if matches!(&**ix, Expr::Range(..)) { Some(e.clone()) } else { self.range_value_index(e) };
             if let Some(index) = range {
                 let r = self.keep_expr(Expr::Ref(self.bk.place_mut, Box::new(index)));
-                return self.indexable(r);
+                return self.try_indexable_as(r, None);
             }
         }
         // (a place written or borrowed mutably through an Rc's / Arc's shared value, `&mut a[0]` of an `Rc<[u8]>`:
@@ -3695,7 +3722,7 @@ impl Cx<'_> {
             && self.prog.rc_receiver(self.strip_refs(*inner)).is_some()
         {
             let d = self.keep_expr(Expr::Unary("*".into(), Box::new(paren(e)), crate::parse::Span::default()));
-            return self.indexable_as(d, expected_element);
+            return self.try_indexable_as(d, expected_element);
         }
         let own = std::mem::take(&mut self.index_owns);
         // (`g[i]` (g: MutexGuard<Vec<T>> and so on): `(*g)[i]`)
@@ -3703,7 +3730,7 @@ impl Cx<'_> {
             let d = self.keep_expr(d);
             // (a read through `deref_mut` (a RefMut's) borrows the guard shared, as `*g` does: `let g = ..; g[0]`)
             self.deref_shared(d);
-            return self.indexable(d);
+            return self.try_indexable_as(d, None);
         }
         // (-O: what was read before the loop)
         if !self.hoisted.is_empty() {
@@ -3717,7 +3744,7 @@ impl Cx<'_> {
                     };
                     self.index_check(ok, len, i, sp);
                 }
-                return Ok((b, l, t));
+                return Ok(Some((b, l, t)));
             }
         }
         // (`c[0]` of a struct whose `Deref` is to a slice / str (`type Target = [T]`): `c.deref()[0]`, `deref_mut`
@@ -3739,17 +3766,17 @@ impl Cx<'_> {
                     };
                     if seq && self.prog.sigs[did as usize].impl_trait.as_deref().is_some_and(|t| t == "Deref" || t == "DerefMut") {
                         let d = self.keep_expr(mcall(paren(e), m, vec![]));
-                        return self.indexable(d);
+                        return self.try_indexable_as(d, None);
                     }
                     if matches!(self.strip_refs(ret), Ty::Slice(_)) {
                         let d = self.keep_expr(self.deref_call(e, sid, m));
-                        return self.indexable(d);
+                        return self.try_indexable_as(d, None);
                     }
                     // (a generic `Deref` (`Arc<[T]>`'s `&T`): what it gives for this struct)
                     if self.prog.has_param(ret) {
                         let d = self.keep_expr(self.deref_call(e, sid, m));
                         if self.peek(d).is_some_and(|ty| matches!(self.strip_refs(ty), Ty::Slice(_))) {
-                            return self.indexable(d);
+                            return self.try_indexable_as(d, None);
                         }
                     }
                 }
@@ -3766,6 +3793,7 @@ impl Cx<'_> {
                 && matches!(strip_paren(e), Expr::Array(_) | Expr::Repeat(..) | Expr::Call(..) | Expr::MethodCall(..) | Expr::Macro(..) | Expr::Struct(..) | Expr::Tuple(_));
             let expected = expected_element.and_then(|element| self.indexed_method_result(e, element));
             match self.expr(e, expected)? {
+                (None, Ty::Never) => return Ok(None),
                 (Some(a), t) if t.is_agg() => {
                     if fresh {
                         self.own_temp(a, t);
@@ -3789,25 +3817,25 @@ impl Cx<'_> {
                 Place::Mem(a, o, Ty::Array(t, n)) => {
                     let base = self.addr_plus(a, o);
                     let len = self.b.ins().iconst(types::I64, n as i64);
-                    return Ok((base, len, *t));
+                    return Ok(Some((base, len, *t)));
                 }
                 // (`&[T]` / `Box<[T]>` in memory, or a slice place: the (pointer, length) pair)
                 Place::Mem(a, o, Ty::Ref(_, Ty::Slice(t)) | Ty::Box(Ty::Slice(t))) => {
                     let base = self.load_pointer_word(a, o);
                     let len = self.load_fat_metadata(a, o);
-                    return Ok((base, len, **t));
+                    return Ok(Some((base, len, **t)));
                 }
                 Place::Mem(a, o, Ty::Slice(t)) => {
                     let base = self.load_pointer_word(a, o);
                     let len = self.load_fat_metadata(a, o);
-                    return Ok((base, len, *t));
+                    return Ok(Some((base, len, *t)));
                 }
                 // Vec<T>: the (ptr, len) fields
                 Place::Mem(a, o, Ty::Struct(sid)) if self.vec_fields(sid).is_some() => {
                     let (po, lo, t) = self.vec_fields(sid).unwrap();
                     let base = self.load_pointer_word(a, o + po as i32);
                     let len = self.load_pointer_word(a, o + lo as i32);
-                    return Ok((base, len, t));
+                    return Ok(Some((base, len, t)));
                 }
                 Place::Mem(a, o, Ty::Ref(_, i) | Ty::Box(i)) => {
                     let ptr = self.load_pointer_word(a, o);
@@ -3970,7 +3998,11 @@ impl Cx<'_> {
             let fat = self.make_fat_v(start, n);
             return Ok((Some(fat), sref));
         }
-        let (ptr, len, elem) = self.indexable(base)?;
+        // The slice borrows a fresh array. Its elements remain owned by the enclosing statement.
+        if matches!(strip_paren(base), Expr::Array(_) | Expr::Repeat(..)) {
+            self.index_owns = true;
+        }
+        let Some((ptr, len, elem)) = self.try_indexable_as(base, None)? else { return Ok((None, Ty::Never)) };
         let Some((lo, hi)) = self.slice_index_bounds(rg, len)? else { return Ok((None, Ty::Never)) };
         let c1 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, lo, hi);
         self.panic_unless(c1);
@@ -4052,6 +4084,18 @@ impl Cx<'_> {
         result
     }
 
+    fn may_leave(e: &Expr) -> bool {
+        match e {
+            Expr::Break(..) | Expr::Continue(..) | Expr::Return(..) | Expr::Try(..) | Expr::Macro(..) => true,
+            Expr::Closure(..) => false,
+            _ => {
+                let mut found = false;
+                crate::ast_closure::each_child_pub(e, &mut |child| found = found || Self::may_leave(child));
+                found
+            }
+        }
+    }
+
     pub(crate) fn array_lit(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Array(elems) = e else { unreachable!() };
         let first_open = self.elems_first_open(expected, false);
@@ -4096,6 +4140,10 @@ impl Cx<'_> {
                 elem = Some(d);
             }
         }
+        // Until the array is fully initialized, an early exit drops the
+        // initialized prefix as separate temporaries in reverse order.
+        let mut last_exit = None;
+        let mut prefix = vec![];
         let mut vals = vec![];
         // (an element type the context gives: each element is coerced to it by deref, as at a coercion site
         // (`[&x]` with x: `&[u8]` where `[&[u8]; 1]` is expected))
@@ -4121,7 +4169,20 @@ impl Cx<'_> {
                 None => elem = Some(t),
             }
             soft = false;
+            if k == 0 && elems.len() > 1 && self.needs_drop(t) {
+                last_exit = elems.iter().rposition(Self::may_leave);
+            }
+            if last_exit.is_some_and(|last| k < last) && let Some(value) = v {
+                let index = self.temps.len();
+                if self.own_temp(value, t).is_some() {
+                    prefix.push(index);
+                }
+            }
             vals.push(v);
+        }
+        // On success the array takes ownership. Preserve unrelated temporaries.
+        for index in prefix.into_iter().rev() {
+            self.temps.remove(index);
         }
         // (an empty array nothing around it types: what inference gave it, from a bound that picks one impl (either's
         // `Left(io::Cursor::new([]))` read as a Read: a `[u8; 0]`))

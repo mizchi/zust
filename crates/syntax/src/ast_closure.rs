@@ -2768,14 +2768,65 @@ pub fn binds_by_value(p: &Pat) -> bool {
     }
 }
 
+/// Straight-line stores overwritten before the binding is read. Count a use
+/// in any branch, closure or loop as a possible read. Only a direct assignment
+/// to the local kills its old value, never a write through a place projection.
+pub fn overwritten_locals(body: &Block) -> Vec<(Pos, String)> {
+    let mut pending = crate::fxhash::FxMap::<String, Option<Pos>>::default();
+    let mut dead = vec![];
+    for stmt in &body.stmts {
+        match stmt {
+            Stmt::Let(pat, _, init, els, pos) => {
+                if let Some(value) = init {
+                    for name in used_vars(value) {
+                        if let Some(store) = pending.get_mut(&name) { *store = None; }
+                    }
+                }
+                if els.is_some() {
+                    pending.clear();
+                }
+                let mut shadowed = vec![];
+                pat_idents(pat, &mut shadowed);
+                for name in shadowed {
+                    pending.remove(&name);
+                }
+                if let Pat::Ident(false, true, name, None) = pat
+                    && !name.starts_with('_')
+                {
+                    pending.insert(name.clone(), init.as_ref().map(|_| *pos));
+                }
+            }
+            Stmt::Expr(Expr::Assign(lhs, rhs, _), _) if matches!(&**lhs, Expr::Path(None, _)) => {
+                let Expr::Path(None, path) = &**lhs else { unreachable!() };
+                for name in used_vars(rhs) {
+                    if let Some(store) = pending.get_mut(&name) { *store = None; }
+                }
+                if let Some(name) = assign_base(lhs)
+                    && let Some(store) = pending.get_mut(&name)
+                    && let Some(pos) = store.replace(path.pos)
+                {
+                    dead.push((pos, name));
+                }
+            }
+            Stmt::Expr(value, _) => {
+                for name in used_vars(value) {
+                    if let Some(store) = pending.get_mut(&name) { *store = None; }
+                }
+            }
+            Stmt::Item(_) => {}
+        }
+    }
+    dead
+}
+
 /// `#![deny(unused_variables)]`: the bindings (and parameters) that nothing after them reads, parameters first and
 /// then in order, with the position of each one's `let` (None for a parameter). Names starting with `_` and the
-/// compiler's own `__exr_` ones are not reported
-pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, String)> {
-    fn names(p: &Pat, out: &mut Vec<String>) {
+/// compiler's own `__exr_` ones are not reported. The flag identifies a by-value `mut` binding.
+pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, String, bool)> {
+    fn names(p: &Pat, out: &mut Vec<(String, bool)>) {
         match p {
-            Pat::Ident(_, _, n, sub) => {
-                out.push(n.clone());
+            Pat::Ident(r, m, n, sub) => {
+                out.push((n.clone(), *m && !*r));
                 if let Some(s) = sub {
                     names(s, out);
                 }
@@ -2801,17 +2852,17 @@ pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, Strin
             _ => Pos::default(),
         }
     }
-    fn block(b: &Block, found: &mut Vec<(Pos, String)>) {
+    fn block(b: &Block, found: &mut Vec<(Pos, String, bool)>) {
         for (i, s) in b.stmts.iter().enumerate() {
             if let Stmt::Let(p, _, init, els, pos) = s {
                 let mut ns = vec![];
                 names(p, &mut ns);
-                if ns.iter().any(|n| reportable(n)) {
+                if ns.iter().any(|(n, _)| reportable(n)) {
                     let rest = Expr::Block(None, false, Block { stmts: b.stmts[i + 1..].to_vec(), spos: b.spos.shifted(i + 1, -(i as isize + 1)) });
                     let fv = used_vars(&rest);
-                    for n in ns.iter().filter(|n| reportable(n)) {
+                    for (n, m) in ns.iter().filter(|(n, _)| reportable(n)) {
                         if !fv.contains(n) {
-                            found.push((*pos, n.clone()));
+                            found.push((*pos, n.clone(), *m));
                         }
                     }
                 }
@@ -2838,7 +2889,7 @@ pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, Strin
         }
     }
     // (an `if let` / `while let` / guard's bindings that neither its condition nor `body` reads, at the scrutinee)
-    fn cond_lets(c: &Expr, body: &dyn Fn() -> Vec<String>, found: &mut Vec<(Pos, String)>) {
+    fn cond_lets(c: &Expr, body: &dyn Fn() -> Vec<String>, found: &mut Vec<(Pos, String, bool)>) {
         let mut ls = vec![];
         let_parts(c, &mut ls);
         if ls.is_empty() {
@@ -2851,11 +2902,11 @@ pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, Strin
             names(p, &mut ns);
             let at = Some(crate::parse::pat_pos(p)).filter(|q| q.line > 0).unwrap_or_else(|| expr_pos(x));
             if at.line > 0 {
-                found.extend(ns.into_iter().filter(|n| reportable(n) && !fv.contains(n)).map(|n| (at, n)));
+                found.extend(ns.into_iter().filter(|(n, _)| reportable(n) && !fv.contains(n)).map(|(n, m)| (at, n, m)));
             }
         }
     }
-    fn expr(e: &Expr, found: &mut Vec<(Pos, String)>) {
+    fn expr(e: &Expr, found: &mut Vec<(Pos, String, bool)>) {
         match e {
             Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b, found),
             Expr::If(c, t, els) => {
@@ -2879,7 +2930,7 @@ pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, Strin
                 let fv = used_vars(&Expr::Block(None, false, b.clone()));
                 let at = expr_pos(x);
                 if at.line > 0 {
-                    found.extend(ns.into_iter().filter(|n| reportable(n) && !fv.contains(n)).map(|n| (at, n)));
+                    found.extend(ns.into_iter().filter(|(n, _)| reportable(n) && !fv.contains(n)).map(|(n, m)| (at, n, m)));
                 }
                 block(b, found);
             }
@@ -2889,12 +2940,12 @@ pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, Strin
                 for a in arms {
                     let mut ns = vec![];
                     names(&a.pat, &mut ns);
-                    if ns.iter().any(|n| reportable(n)) {
+                    if ns.iter().any(|(n, _)| reportable(n)) {
                         let mut fv = used_vars(&a.body);
                         if let Some(g) = &a.guard {
                             fv.extend(used_vars(g));
                         }
-                        found.extend(ns.into_iter().filter(|n| reportable(n) && !fv.contains(n)).map(|n| (a.pos, n)));
+                        found.extend(ns.into_iter().filter(|(n, _)| reportable(n) && !fv.contains(n)).map(|(n, m)| (a.pos, n, m)));
                     }
                     if let Some(g) = &a.guard {
                         cond_lets(g, &|| used_vars(&a.body), found);
@@ -2909,7 +2960,7 @@ pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, Strin
                 for (p, _) in ps {
                     let mut ns = vec![];
                     names(p, &mut ns);
-                    found.extend(ns.into_iter().filter(|n| reportable(n) && !fv.contains(n)).map(|n| (*pos, n)));
+                    found.extend(ns.into_iter().filter(|(n, _)| reportable(n) && !fv.contains(n)).map(|(n, m)| (*pos, n, m)));
                 }
                 expr(b, found);
             }
@@ -2922,8 +2973,8 @@ pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, Strin
     let fv = used_vars(&Expr::Block(None, false, body.clone()));
     let mut ps = vec![];
     params.iter().for_each(|p| names(p, &mut ps));
-    found.sort_by_key(|(p, _)| (p.line, p.col));
-    ps.into_iter().filter(|n| reportable(n) && !fv.contains(n)).map(|n| (None, n)).chain(found.into_iter().map(|(p, n)| (Some(p), n))).collect()
+    found.sort_by_key(|(p, _, _)| (p.line, p.col));
+    ps.into_iter().filter(|(n, _)| reportable(n) && !fv.contains(n)).map(|(n, m)| (None, n, m)).chain(found.into_iter().map(|(p, n, m)| (Some(p), n, m))).collect()
 }
 
 /// Names a pattern binds, using known value paths to distinguish bare names.

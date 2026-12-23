@@ -594,6 +594,25 @@ fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
     v
 }
 
+/// Keep a projection justified by a where-clause on a borrowed type symbolic
+/// after region erasure. The assumption belongs only to this declaration.
+fn adt_field_type(g: &Generics, t: &PTy, self_ty: &TySyn) -> R<TySyn> {
+    let mut ty = tysyn(t, Some(self_ty))?;
+    if let PTy::Path(Some(subject), _) = t
+        && let PTy::Ref(Some(lt), _, _) = subject.as_ref()
+        && g.params.iter().any(|p| matches!(p, GParam::Lifetime(l) if l == lt))
+        && let TySyn::Assoc(_, member) = &mut ty
+        && let (_, Some(tr)) = crate::ast_types::split_trait_assoc(member)
+        && g.preds.iter().any(|(base, bounds)| {
+            crate::parse::ty_text(base) == crate::parse::ty_text(subject)
+                && bounds.iter().any(|b| matches!(b, Bound::Trait(false, path) if crate::parse::path_text(path) == tr))
+        })
+    {
+        member.insert_str(0, "#where:");
+    }
+    Ok(ty)
+}
+
 fn adt_field_bounds<'a>(g: &Generics, mut fields: impl Iterator<Item = &'a TySyn>) -> Option<Box<AdtFieldBounds>> {
     fn has_projection(ty: &TySyn) -> bool {
         match ty {
@@ -7497,14 +7516,14 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
             Fields::Tuple(v) => {
                 let mut fs = Vec::new();
                 for (i, t) in v.iter().enumerate() {
-                    fs.push((i.to_string(), tysyn(t, Some(&selft))?));
+                    fs.push((i.to_string(), adt_field_type(g, t, &selft)?));
                 }
                 (VariantKind::Tuple, fs)
             }
             Fields::Named(v) => {
                 let mut fs = Vec::new();
                 for (n, t) in v {
-                    fs.push((n.clone(), tysyn(t, Some(&selft))?));
+                    fs.push((n.clone(), adt_field_type(g, t, &selft)?));
                 }
                 (VariantKind::Struct, fs)
             }
@@ -7678,12 +7697,12 @@ fn summarize_struct(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, fi
     match fields {
         Fields::Named(v) => {
             for (n, t) in v {
-                fs.push((n.clone(), tysyn(t, Some(&selft))?));
+                fs.push((n.clone(), adt_field_type(g, t, &selft)?));
             }
         }
         Fields::Tuple(v) => {
             for (i, t) in v.iter().enumerate() {
-                fs.push((i.to_string(), tysyn(t, Some(&selft))?));
+                fs.push((i.to_string(), adt_field_type(g, t, &selft)?));
             }
         }
         Fields::Unit => {}

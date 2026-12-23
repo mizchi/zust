@@ -15655,3 +15655,114 @@ fn main() {{ require(format_args!("{{:?}}", 42)); }}"#);
         assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(bound)), "{ds:?}");
     }
 }
+
+#[test]
+fn scoped_local_lints_follow_the_binding_and_its_reads() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, message, line) in [
+        ("#![deny(unused_variables)]\nfn f(\n  #[allow(unused_variables)] x: i32,\n  y: i32,\n) {} fn main() {}", "unused variable: `y`", 4),
+        ("#[deny(unused_mut)] fn f() {\n#[allow(unused_mut)] let mut a = 1;\nlet mut b = 2;\n} fn main() {}", "mutable: `b`", 3),
+        ("#![deny(unused_mut)]\nfn main() { let _ = |(mut x, _): (u8, u8)| (); }", "mutable: `x`", 2),
+        ("#![deny(unused_assignments)]\nfn main() {\nlet mut x = 1;\nx = 2; assert_eq!(x, 2); }", "assigned to `x`", 3),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(message)), "{src} {ds:?}");
+    }
+    for src in [
+        "#![deny(unused_assignments)]\nfn main() { let mut x = 1; x = x + 1; assert_eq!(x, 2); }",
+        "#![deny(unused_mut)]\nfn main() { let _ = |(mut x, _): (u8, u8)| { x += 1; x }; }",
+        "#![deny(dead_code)]\nfn main() { struct R<T> { n: T } type A = R<u16>; let f = |A { n }| n; let _: u16 = f(R { n: 1 }); }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
+
+#[test]
+fn unit_receiver_traits_respect_lexical_imports_and_shadowing() {
+    let check = |body: &str| {
+        let src = format!("mod a {{ pub trait Ping {{ fn ping(self); }} impl Ping for () {{ fn ping(self) {{}} }} }}\nfn main() {{ {body} }}");
+        Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&src)
+    };
+    for body in ["use a::Ping as _; ().ping();", "use a::*; ().ping();"] {
+        let ds = check(body);
+        assert!(ds.is_empty(), "{body} {ds:?}");
+    }
+    for body in ["use a::*; struct Ping; ().ping();", "().ping();"] {
+        let ds = check(body);
+        assert!(ds.iter().any(|d| d.msg.contains("no method")), "{body} {ds:?}");
+    }
+}
+
+#[test]
+fn block_tail_drop_lint_observes_the_edition_and_borrowed_receivers() {
+    let check = |edition, body: &str| {
+        let src = format!("#![deny(tail_expr_drop_order)]\nstruct Guard; impl Drop for Guard {{ fn drop(&mut self) {{}} }}\nimpl Guard {{ fn len(&self) -> usize {{ 0 }} }}\nfn main() {{ let _ = {{ {body} }}; }}");
+        Session::new(Options { edition, jobs: 1, ..Options::default() }).check(&src)
+    };
+    for body in ["let g = Guard; g.len() + Guard.len()", "let g = Guard; Guard.len() + g.len()"] {
+        let ds = check(2021, body);
+        assert!(ds.iter().any(|d| d.line == 4 && d.msg.contains("relative drop order")), "{ds:?}");
+        let ds = check(2024, body);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    for body in ["let g = Guard; g.len()", "let g = Guard; drop(g); Guard.len()", "let g = Guard; (g.len(), Guard)"] {
+        let ds = check(2021, body);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn projections_obey_the_assumptions_of_their_declaration() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!("{src} fn main() {{}}"));
+    for src in [
+        "struct S; trait Read { type Out; } enum E<'a> where &'a S: Read { V(<&'a S as Read>::Out) }",
+        "trait Base { type Out; } trait Ext: Base { const K: Self::Out; } impl<T: Base<Out=u8>> Ext for T { const K: u8 = 1; }",
+        "trait Base { type Out; } trait Ext: Base { const K: Self::Out; } impl<T: Base> Ext for T { const K: T::Out = panic!(); }",
+        "trait A {} trait B: A {} trait C {} impl A for &dyn C {} impl B for &dyn C {}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+    for (src, msg) in [
+        ("trait Base { type Out; } trait Ext<T: Base> { const K: T::Out; } impl<T: Base> Ext<T> for () { const K: T::Out = 7u8; }", "E0308"),
+        ("struct S; trait Read { type Out; } enum E<'a> { V(<&'a S as Read>::Out) }", "E0277"),
+        ("trait Base { type Out; } trait Ext: Base { const K: Self::Out; } impl<T: Base> Ext for T { const K: u8 = 1; }", "E0326"),
+        ("trait A {} trait B: A {} trait C {} impl<'a> A for &'a (dyn C + 'static) {} impl B for &dyn C {}", "E0308"),
+        ("trait A { const N: usize; } impl A<N\n = 3> for () {}", "associated const equality"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 1 && d.msg.contains(msg)), "{src} {ds:?}");
+    }
+}
+
+#[test]
+fn braced_macro_calls_and_forwarded_expressions_end_statements() {
+    let src = r#"
+        macro_rules! make { ($e:expr) => { let _: fn(i32) -> i32 = { $e |x| x }; } }
+        fn main() {
+            println! { "ok" }
+            [1];
+            make!(if true {});
+            let _: usize = vec! { 1, 2 }.len();
+        }
+    "#;
+    let ds = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn static_initializers_distinguish_addresses_and_reads() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!("{src} fn main() {{}}"));
+    let valid = "struct Node { link: &'static Node } static A: Node = Node { link: &A };";
+    let ds = check(valid);
+    assert!(ds.is_empty(), "{ds:?}");
+    for (src, detail) in [
+        ("extern \"C\" { static EXTERN: u8; }\nstatic mut PTR: *const &u8 = [unsafe { &EXTERN }].as_ptr();", "dangling pointer"),
+        ("use std::cell::UnsafeCell; static N: u32 = 0;\nconst CELL: &UnsafeCell<u32> = unsafe { &*(&N as *const _ as *const UnsafeCell<u32>) };", "read-only memory"),
+        ("const fn load(x: &u32) -> u32 { unsafe { std::ptr::read(x) } }\nstatic S: u32 = load(&S);", "access itself"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(detail)), "{src} {ds:?}");
+    }
+}

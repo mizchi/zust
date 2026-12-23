@@ -3127,7 +3127,10 @@ impl Cx<'_> {
             }
             Expr::MethodCall(..) => self.method_call(e, expected),
             Expr::Cast(x, ty) => {
-                let (tc, tn) = self.cast_lints;
+                let (tc, tn) = match x.as_ref() {
+                    Expr::Path(_, p) if p.call_origin.is_some_and(|origin| origin.external) => (false, false),
+                    _ => self.cast_lints,
+                };
                 let to = self.parse_ty(ty)?;
                 // An array can supply a slice's metadata but cannot become the tail of an unrelated struct.
                 if let Ty::Ptr(_, pointee) = to && pointee.is_dst_struct()

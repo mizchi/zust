@@ -1928,7 +1928,18 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                         // The result's pointee type does not describe the original allocation.
                         return Err("unsupported cast of an anonymous allocation in constant promotion".into());
                     }
-                    let d = eval(prog, y, *inner)?;
+                    // Casting a slice pointer to an element pointer discards
+                    // metadata, while its allocation still holds the whole array.
+                    let allocation = if let Expr::Array(elements) = strip_parens(y)
+                        && let Expr::Cast(source, _) = strip_parens(e)
+                        && let Expr::Cast(_, slice) = strip_parens(source)
+                        && let Ok(Ty::Ptr(_, Ty::Slice(element))) = crate::ast_types::tysyn(slice, None).and_then(|t| prog.resolve(&t))
+                    {
+                        Ty::Array(element, elements.len() as u32)
+                    } else {
+                        *inner
+                    };
+                    let d = eval(prog, y, allocation)?;
                     v.relocs.push((off, DRef::Anon(d)));
                     return Ok(());
                 }
