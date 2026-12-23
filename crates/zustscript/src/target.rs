@@ -255,7 +255,7 @@ pub fn select(items: &mut Vec<Item>, info: &Info, entries: &[String], rust: bool
             *public &= entries.is_empty() || entries.contains(name);
             native
         }
-        Item::NativeRaw(_) => native,
+        Item::NativeRaw(..) => native,
         Item::Extern { name, .. } => !drop.contains(name),
         Item::WasmRaw(..) => raw,
         _ => true,
@@ -263,14 +263,26 @@ pub fn select(items: &mut Vec<Item>, info: &Info, entries: &[String], rust: bool
     sorted(errors)
 }
 
-/// The errors of the `@native` functions and what they reach, as Rust: an output that leaves them out checks them too
-pub fn native_errors(items: &[Item], info: &Info) -> Vec<Diag> {
-    let native: Vec<&str> = items.iter().filter(|it| it.only() == Some(Only::Native)).filter_map(|it| if let Item::Fn { name, .. } = it { Some(name.as_str()) } else { None }).collect();
-    if native.is_empty() {
-        return vec![];
+/// The Rust of the file's native side: its `native fn`s, its `@native` functions and what they reach. None: it has none.
+/// An output that leaves them out checks them too
+pub fn native_module(items: &[Item], info: &Info) -> Result<Option<crate::lower::Module>, Vec<Diag>> {
+    let native = |it: &Item| it.only() == Some(Only::Native) || matches!(it, Item::NativeFn { at: Some(_), .. } | Item::NativeRaw(..));
+    if !items.iter().any(native) {
+        return Ok(None);
     }
     let g = Graph::new(items, info);
-    let kept = g.reach(native);
-    let items: Vec<Item> = items.iter().filter(|it| !matches!(it, Item::Fn { name, .. } if !kept.contains(name.as_str()))).cloned().collect();
-    crate::lower::lower(&items, info, &[], crate::lower::Target::Rust).err().map(sorted).unwrap_or_default()
+    let kept = g.reach(items.iter().filter(|it| native(it)).filter_map(|it| if let Item::Fn { name, .. } | Item::NativeFn { name, .. } = it { Some(name.as_str()) } else { None }));
+    let raw = items.iter().any(|it| matches!(it, Item::WasmFn { name, .. } if kept.contains(name.as_str())));
+    let kept = |it: &&Item| match it {
+        Item::Fn { name, .. } => kept.contains(name.as_str()),
+        Item::WasmFn { .. } | Item::WasmRaw(..) => raw,
+        _ => true,
+    };
+    let items: Vec<Item> = items.iter().filter(kept).cloned().collect();
+    crate::lower::rust_module(&items, info).map(Some).map_err(sorted)
+}
+
+/// The errors of [`native_module`]
+pub fn native_errors(items: &[Item], info: &Info) -> Vec<Diag> {
+    native_module(items, info).err().unwrap_or_default()
 }
