@@ -6441,6 +6441,27 @@ mod tests {
     }
 
     #[test]
+    fn layout_auto_proofs_share_repeated_fields_and_discard_open_cycles() {
+        use super::{FutureLayoutSearch, TySyn};
+        let mut src = String::from("struct Node0; struct A(Box<B>, *const u8); struct B(Box<A>);");
+        for i in 1..=20 {
+            let prev = i - 1;
+            src.push_str(&format!("struct Node{i}(Box<Node{prev}>, Box<Node{prev}>);"));
+        }
+        let p = program(&src);
+        let layout = FutureLayoutSearch {
+            fuel: super::FUTURE_LAYOUT_FUEL.into(), outputs: Default::default(),
+            auto_fuel: 64.into(), auto_cycles: 0.into(), auto_proofs: Default::default(),
+        };
+        let search = Search { future_layout: Some(&layout), ..Search::default() };
+        let cx = Cx { db: &p.tdb, p: &p, search, steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
+        let send = |name: &str| cx.auto_goal(p.resolve_g(&TySyn::Named(name.into()), &[]).unwrap(), "Send", &[]);
+        assert_eq!(send("Node20"), Ans::Yes);
+        assert_eq!(send("A"), Ans::No);
+        assert_eq!(send("B"), Ans::No);
+    }
+
+    #[test]
     fn explicit_auto_impl_needs_its_parameter_bounds() {
         use super::TySyn;
         let p = program("trait Allowed {} struct A; struct B; impl Allowed for A {}
