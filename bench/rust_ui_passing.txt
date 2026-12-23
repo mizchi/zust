@@ -1140,6 +1140,7 @@ compile-fail	borrowck/assign-imm-local-twice.rs
 check-pass	borrowck/assign-never-type.rs
 compile-fail	borrowck/assign_mutable_fields.rs
 compile-fail	borrowck/assignment-to-immutable-ref.rs
+check-pass	borrowck/async-reference-generality.rs
 compile-fail	borrowck/async-trait-proposes-let-binding.rs
 compile-fail	borrowck/augmented-assignments.rs
 compile-fail	borrowck/bad-drop-side-effects.rs
@@ -4404,6 +4405,7 @@ compile-fail	generic-associated-types/issue-68656-unsized-values.rs
 check-pass	generic-associated-types/issue-70303.rs
 compile-fail	generic-associated-types/issue-70304.rs
 compile-fail	generic-associated-types/issue-71176.rs
+compile-fail	generic-associated-types/issue-74684-1.rs
 check-pass	generic-associated-types/issue-76407.rs
 compile-fail	generic-associated-types/issue-76535.rs
 run-pass	generic-associated-types/issue-76826.rs
@@ -4767,6 +4769,7 @@ compile-fail	impl-trait/in-trait/bad-item-bound-within-rpitit-2.rs
 compile-fail	impl-trait/in-trait/bad-item-bound-within-rpitit.rs
 compile-fail	impl-trait/in-trait/bad-projection-from-opaque.rs
 check-pass	impl-trait/in-trait/box-coerce-span-in-default.rs
+compile-fail	impl-trait/in-trait/cannot-capture-intersection.rs
 compile-fail	impl-trait/in-trait/check-wf-on-non-defaulted-rpitit.rs
 check-pass	impl-trait/in-trait/deep-match-works.rs
 compile-fail	impl-trait/in-trait/deep-match.rs
@@ -5008,6 +5011,7 @@ check-pass	implied-bounds/implied-bounds-unconstrained-1.rs
 check-pass	implied-bounds/implied-bounds-unconstrained-2.rs
 check-pass	implied-bounds/implied_bounds_entailment_alias_var.rs
 check-pass	implied-bounds/implied_bounds_entailment_skip_non_outlives.rs
+compile-fail	implied-bounds/issue-100690.rs
 check-pass	implied-bounds/issue-101951.rs
 check-pass	implied-bounds/normalization.rs
 compile-fail	implied-bounds/overflow.rs
@@ -10792,6 +10796,7 @@ compile-fail	traits/associated_type_bound/assoc_type_bound_with_struct.rs
 compile-fail	traits/associated_type_bound/check-trait-object-bounds-1.rs
 run-pass	traits/associated_type_bound/check-trait-object-bounds-2-ok.rs
 compile-fail	traits/associated_type_bound/check-trait-object-bounds-2.rs
+compile-fail	traits/associated_type_bound/check-trait-object-bounds-3.rs
 compile-fail	traits/associated_type_bound/check-trait-object-bounds-4.rs
 compile-fail	traits/associated_type_bound/check-trait-object-bounds-5.rs
 compile-fail	traits/associated_type_bound/check-trait-object-bounds-6.rs
