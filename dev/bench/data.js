@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798028626323,
+  "lastUpdate": 1798028635410,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -589650,6 +589650,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/8b0a63db643013da96e5ec5fa3f68a2f3bc159bd"
         },
         "date": 1798026873530,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 94.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2488,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 98.09,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1844,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 96.71,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 147,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 97.32,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7419,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9f3a60551d3387b347910165ae5b4bcfac30b827",
+          "message": "zustscript: @js / @native, the calls between sides checked, and --entry (#2438)\n\n`@js fn` runs only as JavaScript and `@native fn` only as native code (now the\nRust of --emit-rust); a function without an attribute runs where its caller\ndoes. What a function reaches must compile for its side, except JS calling\nwasm through the glue: a call that leaves its side is an error at the call,\nwith the way there.\n\n`--entry f` builds the exports named and what they reach. An export the output\ncannot hold is an error, not left out.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T12:02:35Z",
+          "tree_id": "1615af4fddf66219a5a3e7c78553a3cf6a6fd9b5",
+          "url": "https://github.com/mizchi/zust/commit/9f3a60551d3387b347910165ae5b4bcfac30b827"
+        },
+        "date": 1798028634285,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
