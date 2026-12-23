@@ -5268,6 +5268,9 @@ impl Program {
                         p.const_index.insert(format!("{base} as {tr}::{last}"), p.consts.len() as u32);
                     }
                 }
+                if let Some((_, codes)) = sm.const_regions.iter().find(|x| x.0 == *n && x.1.contains(&R_STATIC)) {
+                    p.const_regions.insert(p.consts.len() as u32, (codes.clone(), vec![], vec![]));
+                }
                 // (an impl's for its type's 'static instance (`impl A<'static> { const IC }`): a use names the
                 // lifetimes it is used at)
                 if let crate::lexer::ItemKind::ImplMember(h) = items[ii].kind {
@@ -6017,7 +6020,9 @@ impl Program {
                 };
                 // Resolve the declaration in the impl's scope before validating const
                 // arguments. Its own parameters can shadow constants from the program.
-                let resolved = if names_param { p.resolve_g(t, &gn) } else { p.resolve(t) };
+                let resolved = if names_param { p.resolve_g(t, &gn) }
+                else if matches!(t, TySyn::FnPtr(..)) && matches!(it.kind, crate::lexer::ItemKind::TraitMember(_)) { p.resolve_g(t, &["Self"]) }
+                else { p.resolve(t) };
                 let scoped_value_ty = names_param.then(|| resolved.as_ref().ok().copied()).flatten();
                 // An abstract projection is not an inference variable. Even if
                 // an impl currently selects an integer, a parameter bound alone

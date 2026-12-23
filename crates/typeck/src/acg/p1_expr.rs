@@ -1608,7 +1608,7 @@ impl Cx<'_> {
         }
         if let (Some((n, k)), Ok((_, t))) = (mark, &r) {
             // (not a call whose result `impl Trait` captures its arguments' borrows: it holds them, whatever its hidden type)
-            if self.bk.frames.len() == n && *t != Ty::Never && self.bk_on() && !self.bk_ty(*t).1 && !self.bk_opaque_call(e) {
+            if self.bk.frames.len() == n && *t != Ty::Never && self.bk_on() && !self.bk_ty(*t).1 && !self.bk_opaque_call(e) && !self.bk_borrowing_fn_ptr(e, *t) {
                 if let Some(f) = self.bk.frames.last_mut() {
                     f.truncate(k);
                 }
@@ -9441,13 +9441,41 @@ impl Cx<'_> {
         (v, t, boxes, refs)
     }
 
+    // Resolve an inferred owner of a trait's default function pointer from
+    // the actual arguments, e.g. <_>::CALL(&value) for fn(&Self).
+    fn infer_const_callee(&self, func: &Expr, args: &[Expr]) -> Option<(u32, Ty)> {
+        let Expr::Path(Some(q), path) = func else { return None };
+        if !matches!(**q, crate::parse::Ty::Infer) || path.segs.len() != 1 { return None; }
+        let mut found = None;
+        for &ci in self.prog.const_by_last.get(&path.segs[0].name)? {
+            let c = &self.prog.consts[ci as usize];
+            let Ty::Fn(ft) = c.ty else { continue };
+            let Some((tr, _)) = c.name.rsplit_once("::") else { continue };
+            if !self.prog.trait_decls.contains(tr) || ft.params.len() != args.len() || !self.prog.has_param(c.ty) { continue; }
+            let mut sol = vec![None];
+            for (&param, arg) in ft.params.iter().zip(args) {
+                if let Some(actual) = self.peek(arg) { self.prog.match_ty(param, actual, &mut sol); }
+            }
+            let Some(owner) = sol[0] else { continue };
+            if !self.prog.implements(owner, tr) { continue; }
+            if found.is_some() { return None; }
+            let key = format!("{} as {tr}::{}", self.ty_key(owner), path.segs[0].name);
+            let item = self.prog.const_index.get(&key).copied().unwrap_or(ci);
+            found = Some((item, owner));
+        }
+        found
+    }
+
     fn call_value_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
         // Hold a temporary callee while its arguments are evaluated.
         let outer_len = self.bk.frames.last().map(|f| f.len());
         self.bk_frame();
         let mut temporary = None;
-        let (v, mut t) = if is_place_expr(func) && !matches!(&**func, Expr::Path(..) if self.fn_item(func).is_some()) {
+        let (v, mut t) = if let Some((ci, owner)) = self.infer_const_callee(func, cargs) {
+            let ty = self.prog.subst(self.prog.consts[ci as usize].ty, &[owner]);
+            self.const_value(func, ci, Some(ty))?
+        } else if is_place_expr(func) && !matches!(&**func, Expr::Path(..) if self.fn_item(func).is_some()) {
             let p = self.place(func)?;
             self.read(p)
         } else {

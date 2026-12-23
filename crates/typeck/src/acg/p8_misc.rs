@@ -1400,12 +1400,19 @@ impl Cx<'_> {
         if !self.prog.static_self_consts.is_empty() {
             self.rg_static_self_const(p, ci);
         }
-        if !self.prog.const_regions.is_empty() {
-            self.rg_const_regions(p, ci);
-        }
         let prog = self.prog;
         let c = &prog.consts[ci as usize];
-        let (t, src) = (c.ty, c.expr.clone());
+        let (mut t, src) = (c.ty, c.expr.clone());
+        if matches!(t, Ty::Fn(_)) && prog.has_param(t)
+            && c.name.rsplit_once("::").is_some_and(|(tr, _)| prog.trait_decls.contains(tr))
+        {
+            if let Expr::Path(Some(q), _) = p && !matches!(**q, crate::parse::Ty::Infer) {
+                t = prog.subst(t, &[self.parse_ty(q)?]);
+            } else if let Some(h @ Ty::Fn(_)) = hint {
+                t = h;
+            }
+        }
+        if !prog.const_regions.is_empty() { self.rg_const_regions(p, ci, t); }
         if matches!(t, Ty::Ref(false, Ty::Struct(_)))
             && !has_hole(prog, t) && !prog.has_param(t)
             && !prog.const_generics.contains_key(&ci)
@@ -1469,7 +1476,6 @@ impl Cx<'_> {
             Expr::Path(None, path) => prog.path_self(path, &this.env),
             _ => None,
         };
-        let mut t = t;
         let inst = self.generic_const_inst(p, ci, hint);
         // Different instances of a generic associated constant can refer to each other without forming a cycle.
         thread_local! {

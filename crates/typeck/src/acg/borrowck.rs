@@ -5533,6 +5533,21 @@ impl Cx<'_> {
         }
     }
 
+    // A projected input is invariant in its lifetime arguments. Ordinary
+    // shared reference inputs are contravariant and may be shortened away.
+    pub(crate) fn bk_borrowing_fn_ptr(&self, e: &Expr, t: Ty) -> bool {
+        if !matches!(t, Ty::Fn(_)) { return false; }
+        match strip_paren(e) {
+            Expr::Call(f, _) => self.callee(f).is_some_and(|(_, sig)| {
+                matches!(sig.ret, Ty::Fn(ft) if ft.params.iter().any(|p| matches!(p, Ty::Assoc(_))))
+                    && sig.ret_from & !(1 << 63) != 0
+            }),
+            Expr::Path(None, p) => super::ident_of(p).and_then(|n| self.bk_local_of(n))
+                .is_some_and(|id| self.bk.locals[id as usize].refs),
+            _ => false,
+        }
+    }
+
     /// Whether init calls a function whose `impl Trait` result may borrow from some argument.
     pub(crate) fn bk_opaque_call(&self, init: &Expr) -> bool {
         self.bk_borrowing_opaque_call(init).is_some()
@@ -7580,6 +7595,9 @@ impl Cx<'_> {
             }
             // (a call's result `impl Trait` that captures its arguments' borrows (`let a = display_len(&x);`, edition
             //  2024) holds them whatever its hidden type is (`usize`))
+            if self.bk_borrowing_fn_ptr(init, self.bk.locals[l as usize].ty) {
+                self.bk.locals[l as usize].refs = true;
+            }
             if let Some(callee) = self.bk_borrowing_opaque_call(init) {
                 self.bk.locals[l as usize].refs = true;
                 let sig = &self.prog.sigs[callee as usize];

@@ -3974,6 +3974,9 @@ impl Cx<'_> {
 
     /// `let name[: ann] = init;` (after name is bound)
     pub(crate) fn rg_let(&mut self, name: &str, ann: Option<&PTy>, init: &Expr, init_tree: Option<(Ty, RT)>) {
+        let qualified = matches!(strip(init), Expr::Path(Some(q), p) if p.segs.len() == 2
+            && (crate::regions::names_lt(q) || p.segs[0].args.iter().any(|a| matches!(a, GArg::Ty(t) if crate::regions::names_lt(t)))));
+        if qualified { self.rg_late_on(); }
         if !self.rg_on() {
             return;
         }
@@ -3982,7 +3985,9 @@ impl Cx<'_> {
             self.rg_constrain_dyn_local(init, t, epos(init));
         }
         let prog = self.prog;
-        let fn_item_init = self.fn_item(super::strip_paren(init)).is_some();
+        let item = if qualified { self.rt_fn_item_as(init, t) } else { None };
+        let fn_item_init = item.is_some() || self.fn_item(super::strip_paren(init)).is_some();
+        let init_tree = item.or(init_tree);
         let mut ann_codes: Option<Vec<u8>> = None;
         // (an annotation names the function's lifetimes; its elided ones are fresh)
         let tree = match ann {
@@ -4162,11 +4167,18 @@ impl Cx<'_> {
     /// The tree of a generic fn item's instance whose type is want (a fn pointer type it is coerced to): its type
     /// arguments solved from want, their regions fresh
     fn rt_fn_item_as(&mut self, e: &Expr, want: Ty) -> Option<(Ty, RT)> {
-        let id = self.fn_item(strip(e))?;
+        let Ty::Fn(ft) = want else { return None };
+        let (id, written) = match strip(e) {
+            Expr::Path(Some(owner), p) if p.segs.len() == 2 => {
+                let (id, _) = self.callee(strip(e))?;
+                let args = p.segs[0].args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None });
+                (id, std::iter::once(&**owner).chain(args).collect::<Vec<_>>())
+            }
+            other => (self.fn_item(other)?, vec![]),
+        };
         let prog = self.prog;
         let sig = &prog.sigs[id as usize];
-        let Ty::Fn(ft) = want else { return None };
-        if sig.generics.is_empty() || sig.trait_of.is_some() || sig.params.len() != ft.params.len() {
+        if sig.generics.is_empty() || sig.trait_of.is_none() != written.is_empty() || sig.params.len() != ft.params.len() {
             return None;
         }
         let mut sol = vec![None; sig.generics.len()];
@@ -4176,7 +4188,15 @@ impl Cx<'_> {
             }
         }
         let sol: Vec<Ty> = sol.into_iter().collect::<Option<Vec<Ty>>>()?;
-        let targs: Vec<Option<RT>> = sol.iter().map(|&t| self.rg.fresh(prog, t)).collect();
+        let mut targs: Vec<Option<RT>> = sol.iter().map(|&t| self.rg.fresh(prog, t)).collect();
+        for (i, pt) in written.into_iter().take(sol.len()).enumerate() {
+            if !crate::regions::names_lt(pt) { continue; }
+            let mut slots = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+            let mut codes = vec![];
+            slots.slots(pt, false, &mut codes);
+            let lts = self.rg.lts.clone();
+            targs[i] = self.rg.instantiate(prog, sol[i], Some(&codes), &lts, &[], &mut |me| me.var());
+        }
         self.rt_fn_sig(id, &sol, &targs, super::borrowck::pos(e))
     }
 
@@ -7481,8 +7501,9 @@ impl Cx<'_> {
     /// A use of an impl's constant whose type names the impl's lifetimes (`<Foo<'a>>::C` with `impl<'a> Foo<'a> {
     /// const C: &'a u32 = &22; }`): its value is of the regions the path writes on the self type for them, a fresh one
     /// where it writes none (returned as `&'static u32`: "lifetime may not live long enough")
-    pub(crate) fn rg_const_regions(&mut self, e: &Expr, ci: u32) {
+    pub(crate) fn rg_const_regions(&mut self, e: &Expr, ci: u32, t: Ty) {
         let Some((codes, self_slots, trait_lts)) = self.prog.const_regions.get(&ci) else { return };
+        if codes.contains(&R_STATIC) && codes.first() == Some(&R_FN) { self.rg_late_on(); }
         if !self.rg_on() {
             return;
         }
@@ -7543,7 +7564,6 @@ impl Cx<'_> {
             };
             lts.push(v);
         }
-        let t = prog.consts[ci as usize].ty;
         let codes = codes.clone();
         if let Some(tree) = self.rg.instantiate(prog, t, Some(&codes), &lts, &[], &mut |me| me.var()) {
             self.rg.calls.insert(e as *const Expr as usize, (t, tree));

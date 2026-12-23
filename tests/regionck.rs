@@ -25646,3 +25646,48 @@ fn main() {}"#;
     let ds = check(&src.replace("record<T>", "record<T: 'static>"));
     assert!(ds.is_empty(), "{ds:?}");
 }
+
+#[test]
+fn projected_callback_arguments_retain_invariant_loans() {
+    let src = r#"trait View { type Part<'a>; }
+fn make<'a, T: View>(_: &'a String) -> fn(T::Part<'a>) { loop {} }
+fn test<T: View>() {
+    let f = make::<T>(&String::new());
+    drop(f);
+}
+fn main() {}"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|(l, m)| *l == 4 && m.contains("E0716")), "{ds:?}");
+    let ds = check(&src.replace("T::Part<'a>", "&'a String"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn const_fn_pointer_arguments_keep_static_bounds() {
+    for (declaration, callee) in [
+        ("const F: fn(&'static u32) = |_| ();", "F"),
+        ("struct A; impl A { const F: fn(&'static u32) = |_| (); }", "A::F"),
+        ("trait Visit: 'static { const F: fn(&'static Self) = |_| (); } impl Visit for u32 {}", "<_>::F"),
+    ] {
+        let src = format!("{declaration}\nfn main() {{\n    let x: u32 = 0;\n    {callee}(&x);\n}}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|(l, m)| *l == 4 && m.contains("does not live long enough")), "{ds:?}");
+        let ds = check(&src.replace("let x: u32", "static x: u32"));
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn qualified_method_as_a_value_keeps_the_written_receiver_lifetime() {
+    let src = r#"trait Apply<T>: Sized { fn run<U>(self, _: T, _: U) {} }
+impl<T, U> Apply<U> for T {}
+fn main() {
+    let a = 22;
+    let call = <&'static u32 as Apply<_>>::run;
+    call(&a, 4, false);
+}"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|(l, m)| *l == 6 && m.contains("does not live long enough")), "{ds:?}");
+    let ds = check(&src.replace("&'static u32", "&u32"));
+    assert!(ds.is_empty(), "{ds:?}");
+}

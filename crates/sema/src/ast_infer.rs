@@ -5278,6 +5278,26 @@ impl Inf<'_> {
             // (a trait's associated constant through a qualified path, `<() as Foo<'static>>::C`, as a value or a
             // pattern: the type its impls give it, when they all give one with no parameters)
             Expr::Path(Some(_), p) if let Some(t) = self.qualified_const_ty(p) => self.known(t),
+            // A qualified method used as a value has one signature shared
+            // by its binding and all calls through that binding.
+            Expr::Path(Some(owner), p) if let [tr, method] = p.segs.as_slice()
+                && method.args.is_empty()
+                && let Some(&id) = self.prog.traits.get(&tr.name).and_then(|ids| ids.iter().find(|&&id| {
+                    self.prog.names[id as usize].rsplit("::").next() == Some(method.name.as_str())
+                }))
+                && let sig = &self.prog.sigs[id as usize]
+                && sig.has_self && !sig.generics.is_empty()
+            => {
+                let pointer = intern_fn(FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret });
+                let mut variables = vec![None; sig.generics.len()];
+                let args = tr.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None });
+                for (v, pt) in variables.iter_mut().zip(std::iter::once(&**owner).chain(args)) {
+                    if let Some(t) = self.parse_ty(pt).filter(|&t| !self.prog.has_param(t)) {
+                        *v = Some(self.known(t));
+                    }
+                }
+                self.known_g(Ty::Fn(pointer), &mut variables)
+            }
             Expr::Path(None, p) => match ident(p).and_then(|id| self.lookup(id)) {
                 Some(v) => v,
                 None if let Some(id) = ident(p) && crate::program::const_generic_value(self.env, id).is_some() => {

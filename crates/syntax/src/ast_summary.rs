@@ -7211,6 +7211,15 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
             sm.const_regions.push((name.clone(), v));
         }
     }
+    // A function pointer can require a static input even outside a generic impl.
+    if matches!(t, PTy::Fn(..)) && sm.const_regions.is_empty() {
+        let mut slots = crate::regions::Slots { lts: vec![], tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+        let mut codes = vec![];
+        slots.slots(t, false, &mut codes);
+        if codes.contains(&crate::types::R_STATIC) && !codes.contains(&crate::types::R_UNKNOWN) {
+            sm.const_regions.push((name.clone(), codes));
+        }
+    }
     if owner.is_some_and(|o| o.impl_trait.is_some()) {
         sm.const_slots = const_slots(owner, t);
     }
@@ -7238,6 +7247,10 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
             let hidden = if self_ty.is_some() { hidden } else { std::iter::once("Self").chain(hidden).collect() };
             let identity = format!("{:?} {:?}", o.self_ty, o.impl_trait).bytes().fold(text_hash(), |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
             initializer_callbacks(&format!("{}${n}${identity:x}", o.base), &item.init_text, sm, self_ty, &hidden)
+        }
+        Some(o) if matches!(t, PTy::Fn(..)) => {
+            let hidden: Vec<_> = std::iter::once("Self").chain(o.generics.iter().map(|g| g.0.as_str())).collect();
+            initializer_callbacks(&name, &item.init_text, sm, None, &hidden)
         }
         Some(_) => item.init_text.clone(),
     };
@@ -7898,7 +7911,11 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
                     sm.const_slots = const_slots(Some(ow), t);
                 }
                 if let (Some(t), Some(_)) = (t, e) {
-                    sm.consts.push((format!("{}::{}", ow.base, n), tysyn(t, None)?, item.init_text.clone()));
+                    if matches!(t, PTy::Fn(..)) {
+                        summarize_const(item, Some(ow), &mut sm, n, t)?;
+                    } else {
+                        sm.consts.push((format!("{}::{}", ow.base, n), tysyn(t, None)?, item.init_text.clone()));
+                    }
                 }
                 return Ok(sm);
             }
