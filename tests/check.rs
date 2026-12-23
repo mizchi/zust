@@ -17534,3 +17534,22 @@ fn main() {
     let errors = check(&src.replace("state.count.set(1)", "{}"));
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn recursive_assignments_through_callbacks_and_pointers() {
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let callbacks = r#"fn bind<A,B,F:Fn(A)->B,G:Fn(B)->A>(_:F,_:G) {}
+fn main() {
+    let f = |v: Option<_>| v.unwrap();
+    let g = |v: Option<_>| v.unwrap();
+    bind(f, g);
+}"#;
+    let diagnostics = check(callbacks);
+    assert!(diagnostics.iter().any(|d| d.line == 3 && d.msg.contains("E0275")), "{diagnostics:?}");
+    let valid = callbacks.replace("let g = |v: Option<_>| v.unwrap();", "let g = |v: u8| Some(v);");
+    let diagnostics = check(&valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let pointers = "fn main() { let x = return; let y = return;\nlet mut pair = (x, y);\npair = (std::ptr::addr_of!(y), std::ptr::addr_of!(x)); }";
+    let diagnostics = check(pointers);
+    assert!(diagnostics.iter().any(|d| d.line == 2 && d.msg.contains("E0275")), "{diagnostics:?}");
+}

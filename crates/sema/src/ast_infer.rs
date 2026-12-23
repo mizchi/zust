@@ -1113,6 +1113,29 @@ fn infer_block(
     s.finish_try_errs();
     s.finish_gen_fns();
     s.finish_open_sums();
+    if s.user && let Some((var, ty)) = s.recursive_assignment {
+        let hole = s.find(var);
+        let owner = s.find(ty);
+        if s.shape[hole as usize].is_none() && s.s.occurs(hole, owner, 0) {
+            let target = match s.shape[owner as usize] {
+                Some(Shape::Ptr(m, _)) => Some(if m { "*mut _" } else { "*const _" }.to_owned()),
+                Some(Shape::Adt(id, _, 1)) => Some(format!("{}<_>", prog.structs[id as usize].name)),
+                _ => None,
+            };
+            if let Some(target) = target {
+                for &(site, v) in &s.exprs {
+                    if !s.s.occurs(hole, v, 0) { continue; }
+                    // SAFETY: as below, recorded expressions are kept through inference.
+                    let expr = unsafe { &*site };
+                    if matches!(expr, Expr::Path(..)) { continue; }
+                    let at = crate::parse::expr_pos(expr);
+                    if at.line == 0 { continue; }
+                    s.ambiguity.get_or_insert_with(|| (at, format!("overflow assigning `_` to `{target}` (E0275)")));
+                    break;
+                }
+            }
+        }
+    }
     // An argument that never evaluates only supplies a fallback.
     // Later uses of the aggregate have priority.
     for elem in std::mem::take(&mut s.diverging_arguments) {
@@ -3533,6 +3556,13 @@ impl Inf<'_> {
                             // A slice binding keeps the written slice shape even when its element type is inferred
                             // from an initializer that borrows an array or Vec.
                             if self.prog.has_param(t) && !matches!(t, Ty::Ref(_, Ty::Slice(_))) { v } else { k }
+                        }
+                        // A diverging initializer may coerce to the type
+                        // required by a later use of the binding.
+                        None if ann_ty.is_none() && matches!(init, Some(Expr::Return(..))) => {
+                            let hole = self.var();
+                            self.diverging_arguments.push(hole);
+                            hole
                         }
                         None => v,
                     };

@@ -1608,6 +1608,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // (rustc's ambiguity errors come at the end of the type check, before the match and unsafety checks run)
     let ambiguity = ambiguity.or_else(|| cx.pending_ambiguity.take());
     let r = match (r, ambiguity, cx.non_exhaustive_match.take(), cx.pending_unsafe.take()) {
+        // An occurs-check failure explains why the closure input is open.
+        (Err(e), Some(cycle), ..) if e.contains("cannot infer the type of this closure parameter")
+            && cycle.contains("overflow assigning") && cycle.ends_with("(E0275)") => Err(cycle),
         (Ok(_), Some(e), ..) | (Ok(_), None, Some(e), _) | (Ok(_), None, None, Some(e)) => Err(e),
         (r, ..) => r,
     };
@@ -1905,6 +1908,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     };
     // (nor what the trait solver proved of a type with no placeholder in it: crate::traits::SOLVED_NO)
     let solved = |e: &str| e.contains(crate::traits::SOLVED_NO)
+        || e.contains("overflow assigning") && e.ends_with("(E0275)")
         || e.contains(&crate::traits::SOLVED_NO.replace("E0277", "E0271"))
         || e.contains(RIGID_ASSOC_MISMATCH)
         || e.contains(RIGID_OPERATOR)

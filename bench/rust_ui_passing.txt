@@ -11102,6 +11102,7 @@ run-pass	traits/multidispatch-infer-convert-target.rs
 run-pass	traits/multidispatch1.rs
 run-pass	traits/multidispatch2.rs
 run-pass	traits/mut-trait-in-struct-8249.rs
+compile-fail	traits/mutual-recursion-issue-75860.rs
 compile-fail	traits/negative-impls/feature-gate-negative_impls.rs
 compile-fail	traits/negative-impls/pin-unsound-issue-66544-clone.rs
 compile-fail	traits/negative-impls/pin-unsound-issue-66544-derefmut.rs
@@ -11204,6 +11205,7 @@ compile-fail	traits/static-method-generic-inference.rs
 run-pass	traits/static-method-overwriting.rs
 run-pass	traits/static-outlives-a-where-clause.rs
 compile-fail	traits/staticness-mismatch.rs
+compile-fail	traits/subtype-recursion-limit.rs
 compile-fail	traits/suggest-dereferences/deref-argument.rs
 compile-fail	traits/suggest-dereferences/dont-suggest-unsize-deref.rs
 compile-fail	traits/suggest-dereferences/invalid-suggest-deref-issue-127590.rs
