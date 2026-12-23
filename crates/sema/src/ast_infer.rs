@@ -1116,7 +1116,11 @@ fn infer_block(
     if s.user && let Some((var, ty)) = s.recursive_assignment {
         let hole = s.find(var);
         let owner = s.find(ty);
-        if s.shape[hole as usize].is_none() && s.s.occurs(hole, owner, 0) {
+        // An unsuffixed number still has a numeric fallback. Comparing its
+        // raw pointer with a reference can probe the recursive shape.
+        if s.shape[hole as usize].is_none() && !s.int_lit[hole as usize] && !s.float_lit[hole as usize]
+            && s.s.occurs(hole, owner, 0)
+        {
             let target = match s.shape[owner as usize] {
                 Some(Shape::Ptr(m, _)) => Some(if m { "*mut _" } else { "*const _" }.to_owned()),
                 Some(Shape::Adt(id, _, 1)) => Some(format!("{}<_>", prog.structs[id as usize].name)),

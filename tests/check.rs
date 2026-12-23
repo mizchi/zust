@@ -17549,6 +17549,9 @@ fn main() {
     let valid = callbacks.replace("let g = |v: Option<_>| v.unwrap();", "let g = |v: u8| Some(v);");
     let diagnostics = check(&valid);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let raw = "fn main() { let mut x = 123; let p = &raw const x; let q = &raw mut x; let r = &x; assert!(p == r); assert!(p == q); }";
+    let diagnostics = check(raw);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let pointers = "fn main() { let x = return; let y = return;\nlet mut pair = (x, y);\npair = (std::ptr::addr_of!(y), std::ptr::addr_of!(x)); }";
     let diagnostics = check(pointers);
     assert!(diagnostics.iter().any(|d| d.line == 2 && d.msg.contains("E0275")), "{diagnostics:?}");
