@@ -1,0 +1,8 @@
+import type { Unit } from "../unit.ts";
+import { sum } from "./sum.zsc";
+extern "../unit.js" fn label(n: f64, unit: Unit) -> String = "label";
+
+export fn total(xs: Array<f64>) -> f64 { sum(xs) }
+export fn show(n: f64) -> String { label(n, Unit { name: "px" }) }
+// (left out: JavaScript cannot have it)
+@native export fn native_only() -> i32 { 1 }

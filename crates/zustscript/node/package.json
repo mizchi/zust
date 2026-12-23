@@ -1,0 +1,10 @@
+{
+  "name": "zustscript",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Runs zustscript's .zsc files in Node next to TypeScript and JavaScript, without a build: node --import zustscript/register app.ts (runs `zsc`, from PATH)",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "engines": { "node": "^22.15.0 || >=23.5.0" },
+  "exports": { "./register": "./register.js" }
+}

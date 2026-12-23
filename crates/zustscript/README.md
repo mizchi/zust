@@ -82,6 +82,12 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
   - 実行する JS は `zsc` で作る。`tsc` が出す JS と同じ配置のディレクトリに出力し、`rewriteRelativeImportExtensions` を付けると、`tsc` が import を `.js` に直す
   - TS 側で名前を変えても、`.zsc` は書き換えない
   - エディタでは、`.zsc` が import する別のファイルだけを変えた時に、エラーと推論したエフェクトが古いまま残ることがある(TypeScript は、本文が変わったファイルだけを問い合わせる)。型の変更は届く。`tsc` を実行した時は、いつも最新の内容で検査する
+- TypeScript と `.zsc` を同じディレクトリに置き、ビルドせずに Node で動かす: `node --import zustscript/register app.ts`
+  - 用意: `zsc` を PATH に置き(または環境変数 `ZSC`)、[node/](node/package.json) をプロジェクトに入れる(未公開。`npm i -D <zust>/crates/zustscript/node`)。Node 22.15 以降。`.ts` をそのまま動かすには、型を取り除く機能がある Node 22.18 以降
+  - `.ts` からは `import { area } from "./shapes.zsc";`、`.zsc` からは今までどおり `import .. from "./lib.zsc"` と `extern "./dom.js" fn ..` で読む。`./dom.js` がなければ `./dom.ts` を使う。import の書き方は `zsc` でビルドする時と同じ
+  - `.zsc` の JS はその `.zsc` の場所にあるものとして動く。ファイルは残さない。横に古いビルドの `lib.js` があっても、`.zsc` の方を使う
+  - `@wasm` / `@simd` も使える(`@wasm` は起動のたびに zustc を動かす)。`@native` の export は JS からは見えない
+  - `require`、worker、`node --watch` でも使える。コンパイルエラーは import のエラーになる
 - テスト: `cargo test --release`
   - **Node 26** を使う(PATH 上の `node`。計測も Node 26.13.1。relaxed SIMD はフラグなしで動く)
   - app の例は zust 側の `target/release/zustc` を使う
