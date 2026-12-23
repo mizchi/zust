@@ -7063,8 +7063,8 @@ impl Cx<'_> {
                     // (also a loop's or a labeled block's: the values of its `break`s, bk_use_breaks)
                     // (and the tail of such a block is discarded too: `{ loop { .. break &s; } };`)
                     let discarded = *semi || (last && self.bk.stmt_block == blk as *const crate::parse::Block as usize);
-                    if let (true, Expr::Block(_, _, b) | Expr::Loop(_, b)) = (discarded, strip_paren(e)) {
-                        self.bk.stmt_block = b as *const crate::parse::Block as usize;
+                    if discarded {
+                        self.bk_discard(e);
                     }
                     let mark_discard = self.bk.discard_temps.len();
                     let stmt_block = *semi && self.bk_on() && self.bk.level >= 2 && self.user_code;

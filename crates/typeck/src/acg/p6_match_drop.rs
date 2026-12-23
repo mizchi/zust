@@ -348,6 +348,9 @@ impl Cx<'_> {
                 if self.rg_on() {
                     self.rg.alias.insert(m as *const Expr as usize, m2);
                 }
+                if self.bk.stmt_block == m as *const Expr as usize {
+                    self.bk.stmt_block = m2 as *const Expr as usize;
+                }
                 return self.match_with_scrutinee(m2, expected, scrutinee);
             }
         }
@@ -542,6 +545,7 @@ impl Cx<'_> {
         let kv0 = self.known_var.clone();
         let mut kv_out: Option<Vec<(StackSlot, u32, usize)>> = None;
         let concrete_pattern = pats.iter().any(|pat| pat_binds_any(pat)) && self.is_concrete_pattern_input(scrut);
+        let value = if arms.iter().any(|a| pat_binds_any(&a.pat)) { self.bk_branches(m, expected) } else { None };
         for (ai, (arm, &pat)) in arms.iter().zip(&pats).enumerate() {
             self.known_var.clone_from(&kv0);
             let next = self.b.create_block();
@@ -776,7 +780,14 @@ impl Cx<'_> {
             if !(holed && typed) {
                 self.bk_give_hint_to(&hint, !typed);
             }
+            let stmt_block = self.bk.stmt_block;
+            // (a `match` in a later arm of a reference type is coerced to it, which uses the value, as in rustc)
+            let coerced = typed && matches!(result_ty, Some(Ty::Ref(..))) && matches!(strip_paren(&arm.body), Expr::Match(..) | Expr::If(..));
+            if stmt_block == m as *const Expr as usize && !coerced {
+                self.bk_discard(&arm.body);
+            }
             let body = self.expr(&arm.body, result_ty.or(expected).or(arm_common));
+            self.bk.stmt_block = stmt_block;
             let sources = self.bk_frame_end_quiet();
             let (v, t) = body?;
             typed = typed || !borrowck::gives_no_type(&arm.body, t);
@@ -810,6 +821,9 @@ impl Cx<'_> {
                 self.bk_ret(&arm.body);
             }
             self.rg_keep(&arm.body);
+            if t != Ty::Never {
+                self.bk_branch_value(value, &arm.body);
+            }
             self.drop_tail_temps(t0, (v, t));
             self.pop_scope();
             // (an arm whose type is not that of the arms before it: at its body's tail, as rustc points; an empty
@@ -829,6 +843,7 @@ impl Cx<'_> {
         // どの arm にも合わない (rustc が網羅性を保証するので到達しない)
         self.b.ins().trap(TrapCode::unwrap_user(2));
         self.b.switch_to_block(merge);
+        self.bk_use_branches(value, borrowck::pos(m));
         self.known_var = kv_out.unwrap_or(kv0);
         if let Some(Some((sid, vi))) = on_vars {
             if let Some((_, _, f)) = self.moved_root(scrut) {
@@ -941,6 +956,9 @@ impl Cx<'_> {
             let m = self.keep_expr(Expr::Match(lexpr.clone(), arms));
             let h = self.bk_take_hint();
             self.bk_give_hint(&h);
+            if self.bk.stmt_block == i as *const Expr as usize {
+                self.bk.stmt_block = m as *const Expr as usize;
+            }
             return self.expr(m, expected);
         }
         // (an unannotated `let`'s initializer: so is each branch's value (Bk::exp_hint), as for if_)
@@ -957,6 +975,7 @@ impl Cx<'_> {
         // (the `&str` / `&[T]` both branches are coerced to, as for a match's arms)
         let expected = expected.or_else(|| else_branch.as_ref().and_then(|_| self.branch_common(i)));
         let kv0 = self.known_var.clone();
+        let value = if else_branch.is_some() && pat_binds_any(lpat) { self.bk_branches(i, expected) } else { None };
         self.pat_test(lpat, place, else_blk)?;
         let concrete_pattern = pat_binds_any(lpat) && self.is_concrete_pattern_input(lexpr);
         self.scopes.push(vec![]);
@@ -994,7 +1013,16 @@ impl Cx<'_> {
         }
         let t1 = self.temps.len();
         self.bk.block_hint = hint;
+        let stmt_block = self.bk.stmt_block;
+        let discarded = stmt_block == i as *const Expr as usize;
+        if discarded {
+            self.bk.stmt_block = then_branch as *const crate::parse::Block as usize;
+        }
         let (tv, tt) = self.block(then_branch, expected)?;
+        self.bk.stmt_block = stmt_block;
+        if tt != Ty::Never {
+            self.bk_branch_block_value(value, then_branch);
+        }
         // (the pattern's bindings first: one may borrow from a temporary, a guard of a cell the temporary owns)
         self.pop_scope();
         // (Rust 2024: the scrutinee's temporaries are dropped at the end of the `if let`, on this path after the then
@@ -1022,7 +1050,12 @@ impl Cx<'_> {
                 if !(borrowck::hint_holed(&hint) && !borrowck::block_gives_no_type(then_branch, tt)) {
                     self.bk_give_hint(&hint);
                 }
-                self.expr(e, result_ty.or(expected))?
+                if discarded {
+                    self.bk_discard(e);
+                }
+                let r = self.expr(e, result_ty.or(expected));
+                self.bk.stmt_block = stmt_block;
+                r?
             }
             None => (None, Ty::Unit),
         };
@@ -1030,6 +1063,7 @@ impl Cx<'_> {
         self.finish_arm(ev, et, merge, &mut result_ty, &mut param, at)?;
         self.merge_facts(kv_then, et);
         self.b.switch_to_block(merge);
+        self.bk_use_branches(value, borrowck::pos(i));
         Ok(match result_ty {
             None => (None, Ty::Never),
             Some(t) => (param, t),
