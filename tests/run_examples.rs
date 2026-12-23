@@ -132,6 +132,27 @@ fn main() { println!("{} {}", location::LOCATION, file!()); }
     }
 }
 
+#[test]
+fn check_workspace_reports_each_crate_s_errors_in_its_file() {
+    // (`zustc check --workspace`: as bench/rust_ui.py checks a test with auxiliary crates. An error of the library and
+    // one of the program that uses it, each at its file, line and column; accepted once both are fixed)
+    let dir = private_dir("zust_check_workspace");
+    std::fs::write(dir.join("aux.rs"), "pub fn f() -> u32 { 1 }\npub fn g() -> u32 { true }\n").unwrap();
+    std::fs::write(dir.join("main.rs"), "extern crate aux;\nfn main() {\n    let x: i32 = aux::f();\n}\n").unwrap();
+    std::fs::write(dir.join("ws.txt"), "lib aux aux.rs edition=2015\nbin app main.rs aux edition=2015\n").unwrap();
+    let check = || std::process::Command::new(env!("CARGO_BIN_EXE_zustc"))
+        .args(["check", "--workspace", "ws.txt", "-o", "target"]).current_dir(&dir).output().unwrap();
+    let r = check();
+    let stderr = String::from_utf8_lossy(&r.stderr);
+    assert!(!r.status.success(), "{stderr}");
+    assert!(stderr.contains("error: aux.rs:2:21: mismatched types: expected `u32`, found `bool`"), "{stderr}");
+    assert!(stderr.contains("error: main.rs:3:18: mismatched types: expected `i32`, found `u32`"), "{stderr}");
+    std::fs::write(dir.join("aux.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+    let r = check();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert!(!dir.join("target/app").exists(), "a check builds no program");
+}
+
 // (in 2 parts, each a test of its own: all of it is ~80 CPU-seconds)
 mod outputs_match_expected {
     crate::par::shards!(super::outputs_match_expected; part_1, part_2);

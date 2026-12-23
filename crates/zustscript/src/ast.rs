@@ -2,7 +2,9 @@
 //! types) in side tables keyed by it, and the JS emitter reads those tables. (A small stand-in for the typed IR the
 //! design calls for: zust's acg has no such layer, it type-checks and records low-level instructions in one pass.)
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Pos {
     pub line: u32,
     pub col: u32,
@@ -15,6 +17,28 @@ impl std::fmt::Display for Pos {
 }
 
 pub type Id = u32;
+
+/// Where the names are that the tree holds without a position. (An editor's questions need them, nothing else does)
+#[derive(Default)]
+pub struct Names {
+    /// an expression's: a record literal's fields, a closure's parameters, the name after `::`, a `for`'s variable, the
+    /// `let mut`s of a block, the continuations of a `handle`, an assigned local
+    pub expr: HashMap<Id, Vec<Pos>>,
+    /// by its start, a pattern's: the fields it names, or the variant after `Enum::`; and a JSX element's: its tag, its
+    /// attributes, its closing tag
+    pub pat: HashMap<Pos, Vec<Pos>>,
+    /// a declaration's, by its `pos`
+    pub item: HashMap<Pos, ItemNames>,
+}
+
+#[derive(Default)]
+pub struct ItemNames {
+    pub name: Pos,
+    /// the generic parameters (an `impl`'s first)
+    pub params: Vec<Pos>,
+    /// a record's fields, an enum's variants, a function's parameters, an import's names
+    pub members: Vec<Pos>,
+}
 
 /// A type as written
 #[derive(Clone, Debug)]
@@ -39,7 +63,7 @@ pub enum Lit {
 #[derive(Clone, Debug)]
 pub enum Pat {
     Wild,
-    Bind(String),
+    Bind(String, Pos),
     Lit(Lit, Id),
     Tuple(Vec<Pat>),
     /// (enum named by a path `Shape::Circle`, variant, sub-patterns)
@@ -93,6 +117,9 @@ pub enum EK {
     Jsx(Box<Jsx>),
     /// `x = e` (`x += e` is `x = x + e`): only a local declared `let mut`
     Assign(String, Box<Expr>),
+    /// `a[i] = e` is `a = SetAt(a, i, e)`: the array with that element replaced. Only the value of an `Assign` of the
+    /// same local. The index is evaluated first, then `e`; then the local is read
+    SetAt(Box<Expr>, Box<Expr>, Box<Expr>),
     /// `while c { .. }`
     While(Box<Expr>, Box<Expr>),
     /// `for x in xs { .. }` / `for i in range(a, b) { .. }`
@@ -323,10 +350,10 @@ pub enum Item {
     /// (`origin`: the .zsc file that declares it, when it came from another module: one declaration reached through
     /// two imports is the same type)
     ExternType { name: String, module: Option<String>, params: Vec<String>, ts: String, members: Vec<Member>, pos: Pos, origin: Option<std::path::PathBuf> },
-    /// `wasm fn` (the text is the whole Rust function, handed to zustc)
-    WasmFn { name: String, public: bool, args: Vec<(String, WTy)>, ret: WTy, text: String, pos: Pos },
-    /// `wasm { .. }`: Rust items for the wasm side only (helpers, structs)
-    WasmRaw(String),
+    /// `wasm fn` (the text is the whole Rust function, handed to zustc; it starts at `at`)
+    WasmFn { name: String, public: bool, args: Vec<(String, WTy)>, ret: WTy, text: String, pos: Pos, at: Pos },
+    /// `wasm { .. }`: Rust items for the wasm side only (helpers, structs), and where the text starts
+    WasmRaw(String, Pos),
 }
 
 /// The prelude's types, which a file uses without declaring them: `enum Option<T> { None, Some(T) }` and
@@ -391,6 +418,11 @@ pub fn each_expr_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
         EK::Bin(_, a, b) | EK::While(a, b) | EK::For(_, a, b) | EK::Index(a, b) => {
             each_expr_mut(a, f);
             each_expr_mut(b, f);
+        }
+        EK::SetAt(a, i, v) => {
+            each_expr_mut(i, f);
+            each_expr_mut(v, f);
+            each_expr_mut(a, f);
         }
         EK::If(c, t, el) => {
             each_expr_mut(c, f);
@@ -486,6 +518,6 @@ pub fn has_or(p: &Pat) -> bool {
         Pat::Or(_) => true,
         Pat::Tuple(ps) | Pat::Variant(_, _, ps, _) => ps.iter().any(has_or),
         Pat::Record(_, fs, _, _) => fs.iter().any(|f| has_or(&f.1)),
-        Pat::Wild | Pat::Bind(_) | Pat::Lit(..) => false,
+        Pat::Wild | Pat::Bind(..) | Pat::Lit(..) => false,
     }
 }

@@ -11,7 +11,7 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
 - `zsc x.zsc --emit-rust -o out/` はモジュール全体を `out/x.rs` に変換する。属性のない関数も対象で、`export fn f` は `pub fn zs_f` になる。標準の Rust で使う例は [Rust プログラマー向けガイド](docs/for-rust-programmers.md) にある。
 - **zust の改善を妨げないように、独立させている**
   - `crates/zustscript` に置いているが、zust のワークスペースには入れない(`[workspace]` を自前で持つ)。zust の `cargo build/test --workspace` には含まれない
-  - CI も独立した workflow(`.github/workflows/zustscript.yml`)。`crates/zustscript/**` が変わったときだけ動き、zust の CI と KPI には関わらない
+  - CI も独立した workflow(`.github/workflows/zustscript.yml`)。`crates/zustscript/**` が変わったときと、1 日 1 回 main で動く(zustc の変更で zsc が壊れたのに気付くため)。zust の CI と KPI には関わらない
   - zustc は外部コマンドとして呼ぶだけ。zust の crate には依存しない
   - 計画メモ: [docs/plan.md](docs/plan.md)
   - `--check-externs`: 各 `extern` の宣言が、実際の TS の .d.ts の型に合うかを tsrs(`npm i tsrs`、または `TSRS`)で確かめる。合わなければ、その `extern` の位置でエラーになる
@@ -20,10 +20,72 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
 - ブラウザで試すプレイグラウンド: [editor/](../../editor/README.md)
   - tree-sitter でハイライトし、wasm にした zsc で編集のたびにトランスパイルして、iframe で `main` を実行する(JSX を返せば React で描画)
   - ブラウザでは通常の関数を JS で実行する。`@wasm` は Rust バックエンドを必要とするため、対象の宣言位置でエラーになる。
+- エディタ: `zsc lsp`(標準入出力の LSP サーバー)。開いている `.zsc` のエラーと警告を、入力のたびに表示する
+  - 未保存の内容で検査する。import 先を編集すると、それを使うファイルの診断も更新する
+  - `wasm fn` の中の Rust は `zustc check` で検査し、`.zsc` の位置に表示する(zsc 自身のエラーがない時だけ)。`zustc` は `--zustc PATH`、環境変数 `ZUSTC`、zust の `target/release/zustc`、PATH の順に探す
+  - コンパイル結果は書かず、`.zsc` のコードも実行しない。`zustc` に渡す Rust は一時ディレクトリに置き、終わったら消す
+  - `include_str!` や `mod x;` で他のファイルを読む Rust は検査せず、その旨を表示する
+  - hover: 変数・関数・型・フィールド・メソッドの型と宣言、宣言の直前のコメント。定義へ移動は import 先の `.zsc` と `.ts` にも飛ぶ(`.ts` のフィールドは、その型の宣言へ)
+    構文エラーのある宣言の中、`extern` と `wasm fn` の引数名には答えない
+  - 補完: `x.` の後のフィールドとメソッド、`Shape::` の後、変数・関数・型・型引数、パターン、レコードと部品のフィールド、エフェクトの操作、import する名前。
+    書きかけで構文が壊れている所でも、型検査器がその場所で受け付ける名前を出す。`.` の前の型が分からない時は何も出さない
+  - hover も補完も、`wasm fn` の中の Rust と、HTML のタグと属性には答えない。補完はキーワードと、まだ import していない名前も出さない
+  - 用意: zust の直下で `cargo install --path crates/zustscript`(`zsc`)と `cargo install --path .`(`zustc`。`wasm fn` の中を検査する時だけ要る)
+  - VS Code: 拡張は [vscode/](vscode/README.md)(未公開。`npm ci && npm run package` で作った `.vsix` を入れる)
+  - Neovim(0.11 以降。`init.lua`):
+
+    ```lua
+    vim.filetype.add({ extension = { zsc = "zustscript" } })
+    vim.lsp.config("zsc", {
+      cmd = { "zsc", "lsp" },
+      filetypes = { "zustscript" },
+      root_markers = { "package.json", ".git" },
+    })
+    vim.lsp.enable("zsc")
+    vim.diagnostic.config({ virtual_text = true })
+    vim.opt.completeopt = { "menuone", "noselect", "popup" }
+    vim.api.nvim_create_autocmd("LspAttach", {
+      callback = function(ev)
+        local client = assert(vim.lsp.get_client_by_id(ev.data.client_id))
+        if client.name == "zsc" then
+          vim.lsp.completion.enable(true, client.id, ev.buf, { autotrigger = true })
+          vim.keymap.set("n", "gd", vim.lsp.buf.definition, { buffer = ev.buf })
+        end
+      end,
+    })
+    ```
+  - Helix(`languages.toml`):
+
+    ```toml
+    [language-server.zsc]
+    command = "zsc"
+    args = ["lsp"]
+
+    [[language]]
+    name = "zustscript"
+    scope = "source.zustscript"
+    file-types = ["zsc"]
+    comment-token = "//"
+    indent = { tab-width = 2, unit = "  " }
+    language-servers = ["zsc"]
+    ```
+- TypeScript 7.1 以降から `.zsc` を直接 import する: `zsc content-mapper`(TypeScript の content mapper。先にビルドしなくても型検査できる)
+  - 用意: `zsc` を PATH に置き、[content-mapper/](content-mapper/package.json) をプロジェクトに入れる(未公開。`npm i -D <zust>/crates/zustscript/content-mapper`)。`tsconfig.json` の一番外側に次を書く
+
+    ```json
+    { "contentMappers": [{ "package": "zustscript-content-mapper" }] }
+    ```
+  - 使い方: `import { area } from "./shapes.zsc";` と拡張子まで書き、`tsc --runExternalCode` で検査する(外のコマンドを動かすので、この指定が要る)
+    - エディタでは、TypeScript の LSP サーバーの初期化オプションに `runExternalCode: true` を渡す。定義へ移動と参照の検索が `.zsc` に届く
+  - `.zsc` のエラーも `tsc` が表示する(警告と、`wasm fn` の中の Rust のエラーは出さない)
+  - 実行する JS は `zsc` で作る。`tsc` が出す JS と同じ配置のディレクトリに出力し、`rewriteRelativeImportExtensions` を付けると、`tsc` が import を `.js` に直す
+  - TS 側で名前を変えても、`.zsc` は書き換えない
+  - エディタでは、`.zsc` が import する別のファイルだけを変えた時に、エラーと推論したエフェクトが古いまま残ることがある(TypeScript は、本文が変わったファイルだけを問い合わせる)。型の変更は届く。`tsc` を実行した時は、いつも最新の内容で検査する
 - テスト: `cargo test --release`
   - **Node 26** を使う(PATH 上の `node`。計測も Node 26.13.1。relaxed SIMD はフラグなしで動く)
   - app の例は zust 側の `target/release/zustc` を使う
   - `.d.ts` の検査は tsc を使う(環境変数 `TSC` か PATH 上の `tsc`。なければ飛ばす)
+  - content mapper を通した検査は TypeScript 7.1 を使う(環境変数 `TSC7`。なければ飛ばす)
 
 ## 文法(現時点の案と決定事項)
 
@@ -38,7 +100,8 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
 - 配列は TS の `readonly T[]` そのもの。JS の配列をコピーも変換もなしに渡せるので、コードサイズとブリッジの両面で有利。不変として扱い、`push` は新しい配列を作る
 - 可変性はローカル変数に限る(Koka の `var` に近い)
   - `let mut` の変数への代入と `+=` などの複合代入、`while`、`for x in xs` / `for i in range(a, b)`、`loop`、`break` / `continue`、`return` を書ける
-  - レコードと配列は不変のまま。可変のローカル変数はクロージャから捕捉できない
+  - `let mut` の配列は `a[i] = v` で要素を代入できる。変わるのはその変数の値だけで、同じ配列を受け取ったほかの変数や呼び出し元は変わらない(値の意味。下の「要素の代入」)
+  - レコードと配列の値そのものは不変のまま。可変のローカル変数はクロージャから捕捉できない
   - そのため関数は外から見て純粋なまま。JS ではただの `let` と `for` になり、Rust では `let mut` になるので、借用の問題も起きない
 - `.d.ts` の数値は branded type にする
 
@@ -210,6 +273,33 @@ export fn primes_below(n: i32) -> i32 {
 - `let mut` でない変数への代入、可変のローカル変数をクロージャが捕捉すること、ループの外の `break` はエラーになる
 - ループの本体は `()` を返す
 - `loop { .. }` は `break` か `return` で抜ける。`break` で抜けるループは `()`、`break` のないループは値を持たない(どの型としても使える)。`break value` はまだない
+
+#### 要素の代入: `a[i] = v`
+
+```zsc
+export fn sieve(n: i32) -> i32 {
+  let mut composite = range(0, n + 1).map((i) => false);
+  let mut count = 0;
+  for i in range(2, n + 1) {
+    if !composite[i] {
+      count += 1;
+      let mut j = i * 2;
+      while j <= n { composite[j] = true; j += i; }
+    }
+  }
+  count
+}
+```
+
+- 対象は `let mut` の `Array` と数値の配列(`F64Array` など)。`a[i] += v` などの複合代入も書ける(添字の評価は 1 回)
+- 範囲外の添字は、読むときと同じくエラーで止まる。配列は伸びない(伸ばすのは `push`)
+- 評価の順は、添字、右辺、代入
+- **値の意味**: `let b = a; a[0] = 9;` としても `b` は変わらない。引数の配列を `let mut a = xs` で受けて書き換えても、呼び出し元の配列は変わらない。`for x in a` は、本体が `a[i] = v` をしても、始めたときの配列を回る
+- **費用**: 代入はいつもその場でする(要素数によらない)。コピーするのは次の 3 か所だけ
+  - 変数に入れるとき: ほかの誰かが持っているかもしれない配列(引数、呼び出しの結果、フィールドや要素)なら 1 回。新しく作った配列や、最後の使用で移した配列(`let t = a; a = b; b = t;`)はコピーしない
+  - 変数の配列を外に残すとき: `seen.push(a)`、`let b = a`、クロージャや extern に渡すなど。最後の使用ならコピーしない。引数を読むだけの関数(同じファイルの中。推論する)と `@wasm` の関数に渡すときも、次の場合を除いてコピーしない
+  - 読んだ配列が待っている間に、後の式がその要素を代入するとき: `f(a, { a[0] = 5; 1 })`、本体で `a[i] = v` をする `for x in a`。`f` が読むだけの関数でもコピーする
+- まだ書けないもの: `g[y][x] = v`(`let mut row = g[y]; row[x] = v; g[y] = row;` と書く。行のコピーが入る)、レコードのフィールドへの代入 `s.n = v`(`s = S { n: v, ..s }` と書く)
 
 `return` は、いちばん内側の関数かクロージャから値を返します(Rust と同じ)。
 
@@ -699,13 +789,53 @@ type Poly = { pts: Array<f64>, weight: f64 }
 | `ramp_sum(10000)`(1 つずつ push して足す) | 2.4 ms | 633 ms | 1.7 ms | 76 ms |
 | `ramp_sum(100000)` | **10.4 ms** | 59.8 s | **8.2 ms** | 50.9 s |
 
-**JS 層の push もその場でする**(`own::inplace_pushes`)。JS の配列は参照で共有されるので、条件は「ほかの誰も見ていない配列」であること
+**JS 層の push もその場でする**(`own::inplace_changes`)。JS の配列は参照で共有されるので、条件は「ほかの誰も見ていない配列」であること。`Map` / `Set` の `insert` / `remove` も同じ
 
-- 対象: `let mut` の配列で、与えられる値がいつも新しい配列(リテラル、`range(..)`、`map` / `filter` / `push` / `concat` の結果)。引数や呼び出しの結果は、ほかの誰かが持っているかもしれないので外す
-- 使い方: 読むだけ(`len`、添字、`for`、`map` などの受け手、演算子)か、最後の使用(その後は死んでいるので、どこへ渡してもよい)
-  - 可変のローカル変数はクロージャから捕捉できないので、クロージャからも見えない
+- 対象になる場所
+  - `let mut` のローカル変数: `row = row.push(row[j] + 1)`(引数が同じ配列を読んでもよい。追加の前に評価する)
+  - その場に書いた関数を取る `fold` の累積値: `xs.fold([], (acc, x) => acc.push(x))`
+  - これらに入ったレコードやタプルのフィールド: `s = S { items: s.items.push(x), ..s }`、`(p.0.push(x), p.1)`
+- 値: 与えられる値がいつも新しい配列(リテラル、`range(..)`、`map` / `filter` / `slice` / `push` などの結果)。引数や呼び出しの結果は、ほかの誰かが持っているかもしれないので外す
+- 使い方: 読むだけ(`len`、添字、`for`、配列のメソッドの受け手、演算子)か、最後の使用(その後は死んでいるので、どこへ渡してもよい)
+  - クロージャが捕捉した累積値は外す(可変のローカル変数はもともと捕捉できない)
+  - 追加より後に評価する式が同じ配列を読むなら外す: `a.push(1).push(a.len())`、`S { items: s.items.push(x), n: s.items.len(), ..s }`
 - `for` の走査対象が読む変数を本体が代入するなら、外す。JS の `for .. of` は配列そのものを回るので、その場で足すと新しい要素まで回ってしまう
 - その場の push は `(acc.push(x), acc)`、concat は `$append(acc, ys)` になる。それ以外は、これまでどおり `[...acc, x]`
+- まだコピーするもの(要素数の 2 乗の時間がかかる)
+  - 関数の引数で受けて返す配列や Map(`fn add(xs, x) { xs.push(x) }`、状態を引き回す `fn update(s: State, m: Msg) -> State`)
+  - `Map` の値の配列(`m.insert(k, m.get(k).unwrap_or([]).push(x))`)、レコードの中のレコードの配列
+  - `@wasm` での、`fold` の中の Map とレコードのフィールド
+- 書き比べた結果(node 26。手書きの JS と同じ計算)
+
+| | n | これまで | その場 | 手書きの JS |
+|---|---:|---:|---:|---:|
+| `row = row.push(.. row[j] ..)`(最長共通部分列) | 1,000 | 1,237 ms | 18 ms | 14 ms |
+| `fold` で push | 20,000 | 430 ms | 0.2 ms | 1.4 ms |
+| `fold` で Map に数える | 4,000 | 440 ms | 0.8 ms | 0.9 ms |
+| レコードのフィールドに push | 20,000 | 961 ms | 0.5 ms | 0.2 ms |
+| `fold` で 2 つの配列に分ける | 20,000 | 356 ms | 1.0 ms | 0.2 ms |
+
+**要素の代入 `a[i] = v`**(`own::Flow`)。push と違って、その場にできるかどうかを場所ごとに判断するのではなく、いつもその場で代入し、代わりに配列をその変数だけのものにする。費用がほかの行の書き方で急に変わらないようにするため
+
+- 構文木では `a = SetAt(a, i, v)`。生存解析、捕捉の検査、`for` の扱いは、ふつうの代入と同じ規則になる
+- コピーする場所は 3 つ
+  - 与えられる値が、新しい配列でも、自分の配列を持つ変数の最後の使用でもないとき
+  - 使った側が配列を手元に残し、それが最後の使用でないとき
+  - 読んだ値が待っている間に、後の式が要素を代入するとき(`f(a, { a[0] = 5; 1 })`、`for x in a { a[i] = 0; }`)。handler があれば、呼び出しは要素を代入しうるとみなす
+- handler のアームは、続きを実行せずに本体を打ち切れる。そのため、handler の後やアームで読む変数は、本体の中では「最後の使用」にならない(`own::liveness`)。後ろの引数やフィールドが打ち切りうる `push` も、その場ではしない(`a.push(1).push(perform Stop)`)
+- 引数を読むだけの関数は、モジュール全体の不動点で求める(`own::only_read_params`)。要素の代入がないモジュールでは計算しない
+- `@wasm` では Rust の `a[i as usize] = v`。所有するローカル変数なので、コピーは元からの所有権の推論が入れる
+- 確かめ方: 代入のたびに配列をコピーする版の zsc と、ランダムなプログラム(別名、交換、入れ子の配列、ループ、レコード、handler)で結果を比べた。コピーの条件を 1 つ外した版 3 種は、どれもこの比較で見つかった
+- 測った結果(node 26)
+
+| | n | 手書きの JS | JS 層 | `@wasm` |
+|---|---:|---:|---:|---:|
+| 篩 | 200,000 | 1.7 ms | 3.7 ms | 7.8 ms |
+| 挿入ソート | 3,000 | 1.7 ms | 3.9 ms | 24 ms |
+| 動的計画法(配列を関数に渡して読む) | 20,000 | 0.3 ms | 0.4 ms | 1.8 ms |
+| ライフゲーム(2 枚を交換、20 世代) | 200×200 | 5.3 ms | 9.0 ms | 29 ms |
+
+- テスト `elements_assigned_in_js`(`tests/elements.zsc`)、`elements_same_in_js_and_wasm`(`tests/elements_wasm.zsc`)
 - テスト `js_push_in_place`(`tests/js_inplace.zsc`): 別名、引数、走査しながらの追加、レコードへの格納、関数に渡して戻ってきた配列、`&&` の右辺で、結果がコピーする push と同じになること
 - `bench/js/workloads.zsc` では、配列を 1,000 回 push して作る `w_records` が 5.9 → 5.2 ms、`w_enums` が 11.8 → 11.3 ms(結果は同じ。ほかのモジュールの出力は変わらない)
 

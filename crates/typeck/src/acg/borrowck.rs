@@ -475,6 +475,14 @@ pub struct Bk {
     /// What the items of each `for` loop being lowered hold (the loan of v for `for x in &v` / `v.iter()`): the
     /// bindings of an item that holds references hold it
     pub for_items: Vec<Vec<Src>>,
+    /// Of each `for` loop being lowered, where its hidden locals that hold the iterated loan start in call_temps (None:
+    /// it has none). They are read at the loop's head, each time it asks for an item, not at its exit: a `break`
+    /// after `v.truncate(i)` leaves the loan behind (`for (i, e) in v.iter().enumerate() { .. v.truncate(i); break; }`)
+    pub for_temps: Vec<Option<usize>>,
+    /// How many explicit `&` patterns enclose the pattern being bound: a Copy value holding references bound by value
+    /// below one is copied out of the place the reference points to (`Some(&e) = map.get(&k)` with values `&'a T`:
+    /// e holds what the map's values hold, not the loan of the map)
+    pub pat_ref_depth: u32,
     /// The temporary holding the loans of a match scrutinee until its drop.
     /// An arm can release the loans after moving the whole value or matching a variant that holds none.
     pub scrut_drop: Option<u32>,
@@ -6940,6 +6948,29 @@ impl Cx<'_> {
         }
     }
 
+    /// At the head of a `for` loop's iteration (Bk::for_temps): the hidden locals that hold its iterated loan are used
+    pub(crate) fn bk_for_head(&mut self) {
+        let Some(&Some(t0)) = self.bk.for_temps.last() else { return };
+        if !self.bk_on() {
+            return;
+        }
+        let held: Vec<u32> = self.bk.call_temps.get(t0..).unwrap_or_default().iter().copied().filter(|&id| id != u32::MAX).collect();
+        for id in held {
+            self.bk_ev(Ev::Acc(BPlace { local: id, proj: vec![] }, Acc::Read, super::SP));
+        }
+    }
+
+    /// A `for` loop ends: the hidden locals of its iterated loan go, read last at its head (bk_for_head)
+    pub(crate) fn bk_for_temps_end(&mut self, t0: usize) {
+        while self.bk.call_temps.len() > t0 {
+            let id = self.bk.call_temps.pop().unwrap();
+            if id == u32::MAX || !self.bk_on() {
+                continue;
+            }
+            self.bk_ev(Ev::Dead(id, super::SP));
+        }
+    }
+
     /// A loan of the place e, with no access recorded for it
     /// unused_mut: e (a place) is changed in a way no access records (an array's slice method that mutates,
     /// `arr.sort()`): what it is rooted at needs `mut` when e is a part it owns
@@ -7917,6 +7948,15 @@ impl Cx<'_> {
                         Expr::Closure(..) => false,
                         y => self.peek(y).is_some_and(|t| !has_refs(self.prog, t, 0)),
                     })
+            }
+            // (`&**v` of a `&&'a T`: a reborrow through the shared reference `*v` reads out, which lives as long as that
+            // one does, as `*v` copies it (fancy-regex's `map.get(&g).map(|v| &**v)`). Not `&*v`, a borrow of v's own
+            // referent)
+            Expr::Ref(false, x) if let Expr::Unary(op, y, _) = strip_paren(x)
+                && op == "*"
+                && matches!(self.peek(y), Some(Ty::Ref(false, _))) =>
+            {
+                self.bk_copies_referent_value(y, refs, copies, depth + 1)
             }
             Expr::Cast(x, _) => self.bk_copies_referent_value(x, refs, copies, depth + 1),
             Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().all(|x| self.bk_copies_referent_value(x, refs, copies, depth + 1)),

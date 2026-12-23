@@ -2,8 +2,11 @@ name: zustscript
 
 # The zustscript prototype (crates/zustscript): a standalone crate, outside zust's workspace, so that it does not
 # get in the way of zust's own CI and KPIs. It runs only when the prototype (or this file) changes, and uses zustc as
-# an external command (built here from the checkout).
+# an external command (built here from the checkout). Once a day it runs on main as well: a change to zustc's wasm
+# output or command line can break zsc without touching the prototype, and does not start this workflow by itself.
 on:
+  schedule:
+    - cron: "11 18 * * *"
   push:
     branches: [main]
     paths:
@@ -40,15 +43,17 @@ jobs:
       # (the wasm layer is compiled by zustc: the binary from this checkout)
       - name: Build zustc
         run: cargo build --release --bin zustc
-      - name: Install tsc (the .d.ts check) and tsrs (the --check-externs check)
+      - name: Install tsc (the .d.ts check), tsrs (the --check-externs check) and TypeScript 7.1 (zsc content-mapper)
         run: |
           npm install --prefix "$RUNNER_TEMP/tsc" --no-audit --no-fund typescript@5.6.3
           npm install --prefix "$RUNNER_TEMP/tsrs" --no-audit --no-fund tsrs@7.1.0-beta.tsrs4
+          npm install --prefix "$RUNNER_TEMP/tsc7" --no-audit --no-fund typescript@7.1.2
       - name: Test
         working-directory: crates/zustscript
         env:
           TSC: ${{ runner.temp }}/tsc/node_modules/.bin/tsc
           TSRS: ${{ runner.temp }}/tsrs/node_modules/.bin/tsrs
+          TSC7: ${{ runner.temp }}/tsc7/node_modules/.bin/tsc
         run: |
           node --version
           cargo test --release
@@ -56,3 +61,26 @@ jobs:
       - name: Test zustscript_helper
         working-directory: crates/zustscript/helper/rust
         run: cargo test --release
+
+  # The VS Code extension, in a VS Code
+  vscode:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/zustscript -> target
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - name: Build zsc
+        working-directory: crates/zustscript
+        run: cargo build --release
+      - name: Test and package
+        working-directory: crates/zustscript/vscode
+        run: |
+          npm ci --no-audit --no-fund
+          xvfb-run -a npm test
+          npm run package

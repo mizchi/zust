@@ -290,7 +290,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIterMut" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "Backtrace" | "ParseBoolError" | "ParseCharError" | "__CharErrorKind" | "TryReserveError" | "__TryReserveErrorKind" | "Location" | "PanicHookInfo" | "i128" | "u128" | "FromUtf8Error" | "FromUtf16Error" | "Utf8Error" | "Utf8Chunks" | "Utf8Chunk" | "Rc" | "Arc" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "Scope" | "ScopedJoinHandle" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromCharError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "__ExrStdinBuffer" | "Stdout" | "StdoutLock" | "Stderr" | "StderrLock"
             | "BufWriter" | "BufReader" | "Cursor" | "IoError" | "IoSlice" | "IoSliceMut" | "__StrError" | "Args" | "DefaultHasher" | "SipHasher" | "BuildHasherDefault" | "VarError"
             | "PathBuf" | "__PathExt" | "__AsPathStr" | "Command" | "CommandArgs" | "__ExitStatus" | "Cow" | "__CowStr" | "__CowSized"
-            | "Ancestors" | "Component" | "Components" | "PrefixComponent" | "__PathIter" | "StripPrefixError"
+            | "Ancestors" | "Component" | "Components" | "PrefixComponent" | "__PathIter" | "StripPrefixError" | "JoinPathsError" | "EscapeAscii"
             | "__Stdio" | "__Child" | "__ChildStdin" | "__ChildStdout" | "__ChildStderr" | "__RcWeak" | "__ArcWeak"
             | "Duration" | "AtomicPtr" | "RangeTo" | "RangeToInclusive" | "RangeFull" | "Fuse" | "Wrapping" | "Saturating"
             | "CString" | "CStr" | "NulError" | "FromBytesWithNulError" | "FromBytesUntilNulError" | "__CStrBytes" | "LinkedList" | "Thread" | "Builder" | "__ThreadPanic" | "__TlsKey" | "AccessError" | "SendError" | "RecvError" | "TryRecvError" | "RecvTimeoutError" | "__RecvIntoIter" | "Barrier" | "BarrierWaitResult" | "Once" | "OnceState"
@@ -392,6 +392,9 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // (std::os::unix::process's methods of a Command: with the trait's name only, so that `cmd.exec()` without
         // it is no method, as rustc says)
         ["impl", "CommandExt", "for", "Command"] => Some("CommandExt"),
+        // (`{:?}` of a Command: only for a program that names Command, not for every one that its paths bring a
+        // Command to (select_with_in))
+        ["impl", "Debug", "for", "Command"] => Some("__command_debug"),
         // (and the other std::os::unix extension traits' impls)
         ["impl", t, "for", ..] if matches!(*t, "FileTypeExt" | "FileExt" | "DirEntryExt" | "ExitStatusExt") => Some(*t),
         // (an OsString's into_vec / from_vec are the String's methods zustc reads them as by the receiver's declared

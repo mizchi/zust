@@ -1,0 +1,93 @@
+[97]
+[55357, 56832]
+1 [233, 56832] [97, 55357, 56832]
+[0, 56606]
+a \n \x9d
+hi\x00\"\\\t
+[97, 92, 110, 92, 120, 57, 100] a\n\x9d
+x\xff\' EscapeAscii { .. }
+3 q\r
+true
+"/a:/b/c"
+""
+Ok("/p:q")
+["/a", "/b/c"]
+path segment contains separator `:` | JoinPathsError { inner: JoinPathsError }
+path segment contains separator `:`
+Some("/home/someone")
+"ls" "-l" "a b"
+Command {
+    program: "ls",
+    args: [
+        "ls",
+        "-l",
+        "a b",
+    ],
+    create_pidfd: false,
+}
+"ls" "-l" "a b"
+cd "/tmp" && env -u A B="1" PATH="/x" "ls" "-l" "a b"
+Command {
+    program: "ls",
+    args: [
+        "ls",
+        "-l",
+        "a b",
+    ],
+    env: CommandEnv {
+        clear: false,
+        vars: {
+            "A": None,
+            "B": Some(
+                "1",
+            ),
+            "PATH": Some(
+                "/x",
+            ),
+        },
+    },
+    cwd: Some(
+        "/tmp",
+    ),
+    create_pidfd: false,
+}
+env -i Z="q\"x" ["sh"] "mysh" "-c"
+Command {
+    program: "sh",
+    args: [
+        "mysh",
+        "-c",
+    ],
+    env: CommandEnv {
+        clear: true,
+        vars: {
+            "Z": Some(
+                "q\"x",
+            ),
+        },
+    },
+    create_pidfd: false,
+}
+env -u A -u B C="" "q" ""
+"p"
+Command {
+    program: "p",
+    args: [
+        "p",
+    ],
+    uid: Some(
+        1,
+    ),
+    gid: Some(
+        3,
+    ),
+    pgroup: Some(
+        0,
+    ),
+    create_pidfd: false,
+}
+true
+true
+true
+true
+Unsupported creation time is not available for the filesystem | Error { kind: Unsupported, message: "creation time is not available for the filesystem" }

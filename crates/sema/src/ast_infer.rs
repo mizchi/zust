@@ -580,6 +580,10 @@ struct Inf<'p> {
     aggregate_expected: Option<(ExpectedSite, u32, Option<Ty>)>,
     /// A Cow and the collection it owns, inferred after the surrounding uses constrain the Cow.
     cow_collects: Vec<(u32, u32, usize)>,
+    /// A Cow built from a local that nothing has typed yet, and that local: a closure's parameter that only its
+    /// calls give a type to (`let v = |name| Cow::Borrowed(name); v("a")`, target-lexicon). The standard Cow's
+    /// representation is chosen once the calls have typed it, as for `cow_collects`.
+    cow_open_args: Vec<(u32, u32, usize)>,
 }
 
 impl<'p> std::ops::Deref for Inf<'p> {
@@ -867,6 +871,7 @@ fn infer_block(
         ordered_arguments,
         aggregate_expected: None,
         cow_collects: vec![],
+        cow_open_args: vec![],
         user: root.is_some_and(|r| prog.item_of.get(r.0 as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)),
     };
     s.ret = match ret {
@@ -1014,6 +1019,7 @@ fn infer_block(
     s.finish_late_bounds();
     s.s.finish_bound_hints(s.gen_root);
     s.finish_cow_collects();
+    s.finish_cow_open_args();
     s.finish_collects();
     s.finish_sums();
     s.finish_assocs();
@@ -1228,6 +1234,45 @@ impl Inf<'_> {
             let inferred = self.adt_ctor(base, Some(variant), vec![("0".to_string(), collection)]);
             self.unify(result, inferred);
         }
+    }
+
+    fn finish_cow_open_args(&mut self) {
+        for (result, argument, variant) in std::mem::take(&mut self.cow_open_args) {
+            self.build_cow_open_arg(result, argument, variant);
+        }
+    }
+
+    /// (once a call has typed the local, before a method of the Cow it returns is looked up: `v("b").into_owned()`)
+    fn settle_cow_open_args(&mut self) {
+        let open = std::mem::take(&mut self.cow_open_args);
+        for (result, argument, variant) in open {
+            let r = self.find(result) as usize;
+            if self.shape[r].is_some() || self.resolve(argument).is_some() {
+                self.build_cow_open_arg(result, argument, variant);
+            } else {
+                self.cow_open_args.push((result, argument, variant));
+            }
+        }
+    }
+
+    fn build_cow_open_arg(&mut self, result: u32, argument: u32, variant: usize) {
+        let cow = self.prog.struct_index["Cow"];
+        // (the representation the Cow's uses fixed, else the one its argument as the calls typed it selects)
+        let root = self.find(result) as usize;
+        let fixed = match self.shape[root] {
+            Some(Shape::Known(Ty::Struct(id)) | Shape::Adt(id, _, _)) => Some(id),
+            _ => None,
+        }
+        .filter(|&id| {
+            let base = self.prog.base_of(id);
+            base == cow
+                || matches!(self.prog.structs[base as usize].name.as_str(), "__CowStr" | "__CowSized" | "__CowOwned" | "__CowPath" | "__CowOsStr")
+        });
+        let base = fixed
+            .or_else(|| self.resolve(argument).and_then(|arg| self.prog.cow_variant_from_arg(cow, variant, None, arg, true)))
+            .unwrap_or(cow);
+        let inferred = self.adt_ctor(base, Some(variant), vec![("0".to_string(), argument)]);
+        self.unify(result, inferred);
     }
 
     /// 書かれた型 (`Self` は env から)
@@ -4024,6 +4069,9 @@ impl Inf<'_> {
             self.defer -= 1;
             let deferred = self.pending.len() > mark;
             self.finish_closures(mark);
+            if !self.cow_open_args.is_empty() {
+                self.settle_cow_open_args();
+            }
             if deferred && (!self.fn_bound_waits.is_empty() || !self.async_out_waits.is_empty()) {
                 self.finish_fn_bound_waits();
             }
@@ -6688,6 +6736,71 @@ impl Inf<'_> {
                 return self.apply(callee, vec![vv], 0);
             }
         }
+        // (`Cow::from(s)` of a `&str`, a `&String` or a String: std's `Cow<str>`, the prelude's `__CowStr`, as the type
+        // checker's call rewrites it. The prelude's `Cow<T>` is `Cow<[T]>`, whose From impls take a slice or a Vec, so a
+        // closure returning the call had no type: `.map(|s| Cow::from(s.trim()))`, and `.map(Cow::from)`, which ctors
+        // writes as `|v| Cow::from(v)`)
+        if let (Expr::Path(None, p), [x]) = (f, args)
+            && !p.global && let [owner, m] = p.segs.as_slice()
+            && owner.name == "Cow" && m.name == "from" && owner.args.is_empty() && m.args.is_empty()
+            && let Some(&cow) = self.prog.struct_index.get("Cow") && self.prog.is_prelude_cow_slice(cow)
+            && let Some(&cow_str) = self.prog.struct_index.get("__CowStr")
+            && self.prog.method(cow_str, "from").is_some()
+            // (not where the use wants a `Cow<[T]>`, whose From impls take the argument and reject a str:
+            // `let v: Vec<Cow<[u8]>> = it.map(|s| Cow::from(s)).collect()`)
+            && expected.is_none_or(|e| {
+                let root = self.find(e);
+                !matches!(self.shape[root as usize], Some(Shape::Known(Ty::Struct(id)) | Shape::Adt(id, ..)) if self.prog.base_of(id) == cow)
+            })
+        {
+            let string = self.prog.struct_index.get("String").copied();
+            let str_like = |t: Ty| match t {
+                Ty::Ref(false, Ty::Str) => true,
+                Ty::Struct(id) | Ty::Ref(false, &Ty::Struct(id)) => Some(id) == string,
+                _ => false,
+            };
+            // (a literal, a local, or a reference to or through one: read without inferring it, so that one of
+            // another type takes the call's own path)
+            fn plain(me: &mut Inf<'_>, x: &Expr) -> Option<Option<Ty>> {
+                match crate::program::strip_parens(x) {
+                    Expr::Lit(t, _) => t.starts_with('"').then_some(Some(Ty::Ref(false, intern(Ty::Str)))),
+                    Expr::Path(None, xp) if xp.segs.len() == 1 && xp.segs[0].args.is_empty() => {
+                        let v = me.lookup(&xp.segs[0].name)?;
+                        Some(me.resolve(v))
+                    }
+                    Expr::Ref(false, inner) => Some(plain(me, inner)?.map(|t| Ty::Ref(false, intern(t)))),
+                    Expr::Unary(op, inner, _) if op == "*" => Some(match plain(me, inner)? {
+                        Some(Ty::Ref(_, t)) => Some(*t),
+                        _ => None,
+                    }),
+                    _ => None,
+                }
+            }
+            match plain(self, x) {
+                Some(Some(t)) if str_like(t) => {
+                    self.expr(x);
+                    return self.known(Ty::Struct(cow_str));
+                }
+                Some(_) => {}
+                None => {
+                    let value = self.expr(x);
+                    if self.resolve(value).is_some_and(str_like) {
+                        return self.known(Ty::Struct(cow_str));
+                    }
+                    // (of another type: the call of the value, by a name bound to it, which the call's own path reads)
+                    let mut name = p.segs[0].clone();
+                    name.name = "\u{0}cow_from".into();
+                    name.text = name.name.clone();
+                    let mut local = p.clone();
+                    local.segs = vec![name];
+                    self.scopes.push(vec![(local.segs[0].name.clone(), value)]);
+                    let call = Expr::Call(Box::new(f.clone()), vec![Expr::Path(None, local)]);
+                    let result = self.expr_kept(call, false);
+                    self.scopes.pop();
+                    return result;
+                }
+            }
+        }
         // `Vec::from(x)`: a Vec of x's elements (an array's or a slice's, through references, or a Vec's), or of u8s
         // (a `&str` / a String), as the code generator rewrites it
         if let (Expr::Path(None, p), [x]) = (f, args) {
@@ -6715,6 +6828,30 @@ impl Inf<'_> {
                 }
                 return self.known(Ty::Usize);
             }
+        }
+        // (`TypeId::of::<T>()` / `any::type_name::<T>()`: a TypeId / a `&'static str`, which the code generator makes,
+        // so a closure that returns one has its type: `|| TypeId::of::<T>()`)
+        if let Expr::Path(None, p) = f
+            && args.is_empty()
+            && let [.., owner, last] = p.segs.as_slice()
+            && matches!(last.args.as_slice(), [crate::parse::GArg::Ty(_)])
+        {
+            if last.name == "of" && owner.name == "TypeId" && owner.args.is_empty()
+                && let Some(&id) = self.prog.struct_index.get("TypeId")
+                && self.prog.struct_item.get(id as usize).is_some_and(|&i| i >= self.prog.prelude_from)
+            {
+                return self.known(Ty::Struct(id));
+            }
+        }
+        if let Expr::Path(None, p) = f
+            && args.is_empty()
+            && let Some(last) = p.segs.last()
+            && last.name == "type_name"
+            && matches!(last.args.as_slice(), [crate::parse::GArg::Ty(_)])
+            && (p.segs.len() == 1 || p.segs[p.segs.len() - 2].name == "any")
+            && !self.prog.index.contains_key("type_name")
+        {
+            return self.known(Ty::Ref(false, intern(Ty::Str)));
         }
         // (`slice::from_raw_parts(p, n)` / `_mut` (`ptr::slice_from_raw_parts` too): a slice of p's pointee, so a
         // `p.cast()` without a turbofish points to what the use wants: hashbrown's
@@ -6981,6 +7118,29 @@ impl Inf<'_> {
                 }
                 if let Some((sid, vi)) = self.variant_by(p) {
                     let expected_type = expected.and_then(|value| self.resolve(value));
+                    // (a local nothing has typed yet: a closure's parameter its calls type later)
+                    if let [argument] = args
+                        && expected_type.is_none_or(|ty| self.prog.has_param(ty))
+                        && segs.iter().all(|seg| seg.args.is_empty())
+                        && self.prog.is_prelude_cow_slice(self.prog.base_of(sid))
+                        && let Expr::Path(None, local) = crate::program::strip_parens(argument)
+                        && let [name] = local.segs.as_slice()
+                        && name.args.is_empty()
+                        && let Some(value) = self.lookup(&name.name)
+                        && !self.is_path(value)
+                        && {
+                            let root = self.find(value) as usize;
+                            self.shape[root].is_none() && !self.int_lit[root] && !self.float_lit[root]
+                        }
+                    {
+                        let value = self.expr(argument);
+                        let result = self.var();
+                        if let Some(expected) = expected {
+                            self.unify(result, expected);
+                        }
+                        self.cow_open_args.push((result, value, vi));
+                        return result;
+                    }
                     let sid = self.prog.specialized_cow_variant(sid, expected_type).or_else(|| {
                         let path_cow = self.prog.path_cow_constructor(sid)?;
                         if let [argument] = args
@@ -8085,6 +8245,94 @@ impl Inf<'_> {
         Some(self.apply_with(Some(id), args, 1, types.first().copied(), variables))
     }
 
+    /// The target of std's `deref` / `deref_mut` (mutable) that a call on receiver v takes, typeck's std_deref_call: of a
+    /// `&X` / `&mut X`, X's own when X is a reference, a Box or a String, else the reference's (X); of a Box<T> or a
+    /// String, theirs. None where the receiver is not known that far, or another method is the one taken (a type with a
+    /// `deref` of its own)
+    fn std_deref_target(&mut self, v: u32, mutable: bool) -> Option<u32> {
+        let string = self.prog.struct_index.get("String").copied();
+        // (one step of std's impl: Box<T>'s T, String's str, a reference's pointee; a `&T` has no DerefMut)
+        let step = |me: &mut Self, v: u32| -> Option<u32> {
+            let r = me.find(v);
+            match me.shape[r as usize]? {
+                Shape::Bx(i) => Some(i),
+                Shape::Ref(m, i) if m || !mutable => Some(i),
+                Shape::Known(Ty::Box(y)) => Some(me.known(*y)),
+                Shape::Known(Ty::Ref(m, y)) if m || !mutable => Some(me.known(*y)),
+                Shape::Known(Ty::Struct(sid)) if Some(sid) == string => Some(me.known(Ty::Str)),
+                _ => None,
+            }
+        };
+        // (an X whose own methods have no `deref`)
+        let no_deref = |me: &Self, sid: u32| {
+            let base = me.prog.base_of(sid);
+            Some(base) != string && me.prog.method(sid, "deref").is_none() && me.prog.method(sid, "deref_mut").is_none()
+                && me.prog.method(base, "deref").is_none() && me.prog.structs[base as usize].name != "Pin"
+                && !matches!(me.prog.structs[base as usize].name.as_str(), "Vec" | "Rc" | "Arc" | "Cow" | "Ref" | "RefMut")
+        };
+        // (not a placeholder of a library's generic fn: its bound's impl, `T: DerefMut`, is the one the call takes)
+        let plain = |me: &mut Self, x: u32| -> bool {
+            let r = me.find(x);
+            match me.shape[r as usize] {
+                Some(Shape::Known(t)) => match t {
+                    Ty::Struct(sid) => no_deref(me, sid) && !me.prog.names_placeholder(t, 0),
+                    Ty::Param(_) | Ty::Dyn(_) | Ty::Assoc(_) | Ty::Never | Ty::ConstArg(_) | Ty::Vec(_) | Ty::Box(_) | Ty::Ref(..) => false,
+                    t => !me.prog.has_param(t),
+                },
+                Some(Shape::Adt(base, ..)) => no_deref(me, base) && !me.prog.is_placeholder(base),
+                Some(Shape::Arr(..) | Shape::Slc(_) | Shape::Ptr(..) | Shape::Fnp(..)) => true,
+                _ => false,
+            }
+        };
+        let r = self.find(v);
+        let (pointee, by_ref) = match self.shape[r as usize]? {
+            Shape::Ref(m, x) => (Some(x), m || !mutable),
+            Shape::Known(Ty::Ref(m, x)) => (Some(self.known(*x)), m || !mutable),
+            _ => (None, false),
+        };
+        let target = match pointee {
+            Some(_) if !by_ref => None,
+            Some(x) => {
+                let xr = self.find(x);
+                let shared = matches!(self.shape[xr as usize], Some(Shape::Ref(false, _) | Shape::Known(Ty::Ref(false, _))));
+                match step(self, x) {
+                    Some(y) if !(mutable && shared) => Some(y),
+                    Some(_) => None,
+                    None if plain(self, x) => Some(x),
+                    None => None,
+                }
+            }
+            None => step(self, v),
+        }?;
+        // (not what reaches a program's Deref through the references and Boxes, which the lowering leaves to the
+        // method call's autoderef too)
+        let mut cur = target;
+        loop {
+            let r = self.find(cur);
+            let sid = match self.shape[r as usize] {
+                Some(Shape::Bx(i) | Shape::Ref(_, i)) => {
+                    cur = i;
+                    continue;
+                }
+                Some(Shape::Known(Ty::Box(y) | Ty::Ref(_, y))) => {
+                    cur = self.known(*y);
+                    continue;
+                }
+                Some(Shape::Known(Ty::Struct(sid))) => sid,
+                Some(Shape::Adt(base, ..)) => base,
+                _ => break,
+            };
+            let base = self.prog.base_of(sid);
+            if Some(base) != string && (self.prog.method(sid, "deref").is_some() || self.prog.method(base, "deref").is_some())
+                || self.prog.is_placeholder(sid)
+            {
+                return None;
+            }
+            break;
+        }
+        Some(target)
+    }
+
     fn method_call(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], at: crate::parse::Pos) -> u32 {
         // (`Cell::from_mut(s).as_slice_of_cells()` of a slice: a `&[Cell<T>]` over its elements, the lowering's
         // `__exr_cell_slice_of(s)`)
@@ -8107,6 +8355,20 @@ impl Inf<'_> {
         {
             self.expr(recv);
             return self.known(result);
+        }
+        // (`b.deref()` of a Box, `r.deref()` of a `&i32`, `s.deref()` of a String: std's impls, a reference to the target,
+        // as typeck's std_deref_call lowers them)
+        let deref_trait = match n { "deref" => "Deref", "deref_mut" => "DerefMut", _ => "" };
+        if !deref_trait.is_empty() && tf.is_empty() && args.is_empty()
+            && named.as_deref().is_none_or(|name| name == deref_trait)
+            && !self.prog.std_deref_hidden(deref_trait) && self.prog.blanket_method(n).is_none()
+        {
+            let mutable = n == "deref_mut";
+            let receiver = self.expr(recv);
+            if let Some(target) = self.std_deref_target(receiver, mutable) {
+                return self.with(Shape::Ref(mutable, target));
+            }
+            self.pre_recv = Some((recv as *const Expr as usize, receiver));
         }
         let io_position = if self.user && named.is_none() && at.line != 0 && self.prog.has_scoped_io_method(n) {
             self.source_origin.map(|(line_base, first_col)| {
@@ -10982,7 +11244,7 @@ impl Inf<'_> {
                 }
                 rv
             }
-            "rem_euclid" | "div_euclid" | "next_multiple_of" | "div_ceil" | "wrapping_div_euclid" | "wrapping_rem_euclid"
+            "rem_euclid" | "div_euclid" | "next_multiple_of" | "div_ceil" | "wrapping_div" | "wrapping_rem" | "wrapping_div_euclid" | "wrapping_rem_euclid"
             | "unchecked_add" | "unchecked_sub" | "unchecked_mul" => {
                 for a in avs {
                     self.unify(a, rv);
@@ -11026,7 +11288,8 @@ impl Inf<'_> {
                 }
                 if name.starts_with("checked_") { self.option_of(rv) } else { rv }
             }
-            "overflowing_add" | "overflowing_sub" | "overflowing_mul" | "overflowing_pow" | "overflowing_div_euclid" | "overflowing_rem_euclid" => {
+            "overflowing_add" | "overflowing_sub" | "overflowing_mul" | "overflowing_pow" | "overflowing_div" | "overflowing_rem"
+            | "overflowing_div_euclid" | "overflowing_rem_euclid" => {
                 for a in avs {
                     let k = if name == "overflowing_pow" { self.known(Ty::U32) } else { rv };
                     self.unify(a, k);
@@ -11133,7 +11396,9 @@ impl Inf<'_> {
                     let k = self.known(Ty::U32);
                     self.unify(a, k);
                 }
-                self.var()
+                let b = self.known(Ty::Bool);
+                let tb = self.prog.tuple_base(2);
+                self.adt(tb, vec![rv, b])
             }
             "pow" | "rotate_left" | "rotate_right" | "wrapping_pow" | "saturating_pow" => {
                 for a in avs {
@@ -11158,7 +11423,16 @@ impl Inf<'_> {
                 }
                 rv
             }
-            "abs_diff" => self.var(),
+            // (the unsigned type of the receiver's width)
+            "abs_diff" => match recv_ty {
+                Some(t) if t.is_int() => {
+                    for a in avs {
+                        self.unify(a, rv);
+                    }
+                    self.known(unsigned_of(t))
+                }
+                _ => self.var(),
+            },
             // A deref step can expose a slice after the early sequence
             // probe. Keep its element in the result of pointer arithmetic.
             "as_ptr" | "as_mut_ptr" => match self.shape[root as usize] {

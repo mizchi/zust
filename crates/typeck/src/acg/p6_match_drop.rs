@@ -990,6 +990,9 @@ impl Cx<'_> {
         let exit = self.b.create_block();
         self.b.ins().jump(header, &[]);
         self.b.switch_to_block(header);
+        if kind == "for" {
+            self.bk_for_head();
+        }
         // 毎回 match 対象を評価し直す (一時値は 1 回ごとに drop する)
         let t0 = self.temps.len();
         let bk_t0 = self.bk.stmt_temps.len();
@@ -1236,6 +1239,30 @@ impl Cx<'_> {
             }
         }
         if let Some(bad) = self.non_structural(ty, 0) {
+            return err(SP, format!("constant of non-structural type `{}` in a pattern", self.prog.tn(bad)));
+        }
+        // (an enum's constant of more than one variant: the variant its value is made of, whose fields must be
+        // structural too: `Some(CustomEq)`, not `None`, of an `Option<CustomEq>` with a PartialEq of its own)
+        if let Ty::Struct(sid) = self.strip_refs(ty)
+            && self.prog.structs[sid as usize].is_enum
+            && self.prog.structs[sid as usize].variants.len() > 1
+            && let Some(init) = initializer.filter(|text| text.contains('('))
+            && let Ok(e) = crate::parse::parse_expr(init)
+            && let Expr::Call(f, _) = strip_paren(&e)
+            && let Expr::Path(None, p) = strip_paren(f)
+            && let Some(last) = p.segs.last()
+            // (the enum's constructor: `Some(..)`, `Option::Some(..)`, not `Factory::Some()`, a fn of another type)
+            && match p.segs.as_slice() {
+                [_] => !self.prog.const_fns.contains_key(&last.name),
+                [.., owner, _] => {
+                    let name = &self.prog.structs[self.prog.base_of(sid) as usize].name;
+                    name.split('<').next().and_then(|n| n.rsplit("::").next()) == Some(owner.name.as_str())
+                }
+                [] => false,
+            }
+            && let Some(v) = self.prog.structs[sid as usize].variants.iter().find(|v| v.name == last.name)
+            && let Some(bad) = v.fields.iter().find_map(|f| self.non_structural(f.1, 1))
+        {
             return err(SP, format!("constant of non-structural type `{}` in a pattern", self.prog.tn(bad)));
         }
         if let Ty::Dyn(_) = self.strip_refs(ty) {
@@ -1782,6 +1809,9 @@ impl Cx<'_> {
         }
         match t {
             t if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit | Ty::Never | Ty::Str) => None,
+            // (an empty array holds no element, so it is structural whatever the element's type, as the Reference
+            // says: `const C: Option<[CustomEq; 0]> = Some([]);`)
+            Ty::Array(_, 0) => None,
             Ty::Ref(_, i) | Ty::Array(i, _) | Ty::Slice(i) => self.non_structural(*i, depth + 1),
             Ty::Struct(sid) => {
                 let base = self.prog.base_of(sid);
@@ -2155,7 +2185,17 @@ impl Cx<'_> {
                                 return err(SP, "literal patterns need an integer, float, char, bool or string");
                             }
                             let name = match &**l { Expr::Path(_, path) => path.segs.last().map(|s| s.name.clone()).unwrap_or_default(), _ => String::new() };
-                            let initializer = self.const_of(l).map(|ci| self.prog.consts[ci as usize].expr.as_str());
+                            // (`<Defaulted as AssocConst>::SOME` of an impl that leaves it to the trait: the trait's
+                            // default, when no impl of the trait gives the const)
+                            let default = || match &**l {
+                                Expr::Path(Some(_), path) if let [.., tr, member] = path.segs.as_slice() => {
+                                    let own = format!(" as {}::{}", tr.name, member.name);
+                                    self.prog.const_index.get(&format!("{}::{}", tr.name, member.name)).copied()
+                                        .filter(|_| !self.prog.const_index.keys().any(|k| k.ends_with(&own)))
+                                }
+                                _ => None,
+                            };
+                            let initializer = self.const_of(l).or_else(default).map(|ci| self.prog.consts[ci as usize].expr.as_str());
                             self.validate_const_pattern(ct, &name, initializer)?;
                         }
                         let cond = self.eq_at(v.unwrap(), c.unwrap(), t, SP)?;
@@ -2700,7 +2740,7 @@ impl Cx<'_> {
                         // (so reset, a Copy value holding references is copied out of the place the reference
                         // reaches: it holds what that place holds, not the loan of it (anyhow's `Linked { mut next }`))
                         let mut restore = None;
-                        if reset && self.bk_on() && self.bk.level >= 2 && self.bk_ty(t) == (true, true) {
+                        if (reset || self.bk.pat_ref_depth > 0) && self.bk_on() && self.bk.level >= 2 && self.bk_ty(t) == (true, true) {
                             if let Some(bs) = self.bk.bind_srcs.clone().filter(|s| !s.is_empty()) {
                                 let c = self.bk_copy_out_srcs(bs, t);
                                 restore = Some(self.bk.bind_srcs.replace(vec![borrowck::Src::Local(c)]));
@@ -2771,7 +2811,9 @@ impl Cx<'_> {
                 self.rg_pat_align(q.ty());
                 // (an explicit `&` pattern: what it binds is by value again)
                 self.rg.pat_ref = None;
+                self.bk.pat_ref_depth += 1;
                 let r = self.pat_bind(inner, q, BindMode::Move);
+                self.bk.pat_ref_depth -= 1;
                 self.rg.pat = rs.0;
                     self.rg.pat_ref = rs.1;
                 self.bk.pat_path = saved;

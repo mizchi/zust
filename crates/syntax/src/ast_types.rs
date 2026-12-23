@@ -426,14 +426,15 @@ pub fn tysyn(t: &PTy, self_ty: Option<&TySyn>) -> R<TySyn> {
                 x => match crate::ast_summary::const_int(x) {
                     Ok(v) if (0..=u32::MAX as i64).contains(&v) => ArrLen::Lit(v as u64),
                     // (an expression over other consts, `[u8; N * 2]` / `[T; ARR[0]]`: its text, for Program to evaluate)
+                    // (and one of literals past u32, `(1 << 47) - 1`, or below 0: Program's evaluation as a usize,
+                    // which reports an overflow, not const_int's wrapping i64)
                     // (at the length, its line in the item's text: tysyn's only error with a position)
-                    Err(_) => match const_expr_text(x) {
+                    _ => match const_expr_text(x) {
                         // (`Self::N` in a struct's own field type: the struct's const)
                         Some(t) if t.contains("Self::") => ArrLen::Const(self_in_text(&t, self_ty)),
                         Some(t) => ArrLen::Const(t),
                         None => return Err(crate::parse::err_at_expr(x, "array length must be a literal or a const")),
                     },
-                    _ => return Err(crate::parse::err_at_expr(x, "array length must be a literal or a const")),
                 },
             };
             TySyn::Array(Box::new(tysyn(e, self_ty)?), len)

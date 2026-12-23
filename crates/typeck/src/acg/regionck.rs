@@ -2450,7 +2450,7 @@ impl RgSt {
     /// What the types of the signature imply among its regions: `&'a T` means every region in T outlives 'a; a
     /// struct's fields likewise (rustc's implied bounds, with the outlives requirements inferred from fields)
     pub fn implied(&mut self, prog: &Program, t: Ty, tree: &[u32], depth: u32) {
-        if depth > 4 {
+        if depth > 5 {
             return;
         }
         let mut k = 0;
@@ -2683,7 +2683,10 @@ impl RgSt {
                 let base = prog.base_of(sid);
                 if let Some(ar) = prog.adt_regions.get(&base) {
                     let bd = &prog.structs[base as usize];
-                    if depth < 3 && !self.wf_no_fields {
+                    // (five structs down: png's `&mut StreamWriter<'a, W>`, whose `Wrapper<'a, W>` holds a
+                    // `ChunkWriter<'a, W>` that holds a `ChunkOutput<'a, W>` of a `&'a mut Writer<W>`, implies W: 'a,
+                    // as dashmap's set::Iter, around its map::Iter, of an `Arc<RwLockReadGuard<'a, ..>>`, does K: 'a)
+                    if depth < 5 && !self.wf_no_fields {
                         let nf = bd.fields.len() + bd.variants.iter().map(|v| v.fields.len()).sum::<usize>();
                         let fts: Vec<Ty> = prog.structs[sid as usize].fields.iter().map(|f| f.1).chain(prog.structs[sid as usize].variants.iter().flat_map(|v| v.fields.iter().map(|f| f.1))).collect();
                         for i in 0..nf {
@@ -3241,8 +3244,12 @@ impl Cx<'_> {
                         }
                     }
                 }
+                // (and `Self: 'b` of a method of an impl whose self type holds the parameter, `impl<T> Tr for
+                // PhantomData<T>` with `where Self: 'static` (tokio's nonstatic_typeid): the self type's parts outlive
+                // 'b too, as rustc's outlives components do)
+                let in_self = || gsig.self_ty.is_some_and(|st| super::p2_call::surely_names_param(prog, st, k as u8, 0));
                 for (tp, c) in rs.map(|r| r.ty_outlives.as_slice()).unwrap_or(&[]) {
-                    if tp == pname {
+                    if tp == pname || tp == "Self" && in_self() {
                         let b = if *c == R_STATIC { Some(STATIC) } else { lts.get(*c as usize).copied() };
                         if let Some(b) = b {
                             rg.known.push((v, b));

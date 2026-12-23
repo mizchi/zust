@@ -16,6 +16,62 @@
     "docs_reports_2026-12-22-03-trait-check-258.ja": {
       "path": "docs/ja/reports/2026-12-22-03-trait-check-258.md",
       "role": "historical"
+    },
+    "docs_reports_2026-12-22-04-trait-check-259.en": {
+      "path": "docs/reports/2026-12-22-04-trait-check-259.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-22-04-trait-check-259.ja": {
+      "path": "docs/ja/reports/2026-12-22-04-trait-check-259.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-22-05-trait-check-260.en": {
+      "path": "docs/reports/2026-12-22-05-trait-check-260.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-22-05-trait-check-260.ja": {
+      "path": "docs/ja/reports/2026-12-22-05-trait-check-260.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-22-06-trait-check-261.en": {
+      "path": "docs/reports/2026-12-22-06-trait-check-261.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-22-06-trait-check-261.ja": {
+      "path": "docs/ja/reports/2026-12-22-06-trait-check-261.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-22-07-trait-check-262.en": {
+      "path": "docs/reports/2026-12-22-07-trait-check-262.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-22-07-trait-check-262.ja": {
+      "path": "docs/ja/reports/2026-12-22-07-trait-check-262.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-22-08-trait-check-263.en": {
+      "path": "docs/reports/2026-12-22-08-trait-check-263.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-22-08-trait-check-263.ja": {
+      "path": "docs/ja/reports/2026-12-22-08-trait-check-263.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-22-09-trait-check-264.en": {
+      "path": "docs/reports/2026-12-22-09-trait-check-264.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-22-09-trait-check-264.ja": {
+      "path": "docs/ja/reports/2026-12-22-09-trait-check-264.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-23-01-trait-check-265.en": {
+      "path": "docs/reports/2026-12-23-01-trait-check-265.md",
+      "role": "historical"
+    },
+    "docs_reports_2026-12-23-01-trait-check-265.ja": {
+      "path": "docs/ja/reports/2026-12-23-01-trait-check-265.md",
+      "role": "historical"
     }
   },
   "comparisons": [
@@ -39,6 +95,83 @@
       },
       "target": {
         "source": "docs_reports_2026-12-22-03-trait-check-258.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-22-04-trait-check-259",
+      "topic": "The Japanese file docs/ja/reports/2026-12-22-04-trait-check-259.md is a faithful translation of docs/reports/2026-12-22-04-trait-check-259.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-22-04-trait-check-259.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-22-04-trait-check-259.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-22-05-trait-check-260",
+      "topic": "The Japanese file docs/ja/reports/2026-12-22-05-trait-check-260.md is a faithful translation of docs/reports/2026-12-22-05-trait-check-260.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-22-05-trait-check-260.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-22-05-trait-check-260.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-22-06-trait-check-261",
+      "topic": "The Japanese file docs/ja/reports/2026-12-22-06-trait-check-261.md is a faithful translation of docs/reports/2026-12-22-06-trait-check-261.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-22-06-trait-check-261.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-22-06-trait-check-261.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-22-07-trait-check-262",
+      "topic": "The Japanese file docs/ja/reports/2026-12-22-07-trait-check-262.md is a faithful translation of docs/reports/2026-12-22-07-trait-check-262.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-22-07-trait-check-262.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-22-07-trait-check-262.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-22-08-trait-check-263",
+      "topic": "The Japanese file docs/ja/reports/2026-12-22-08-trait-check-263.md is a faithful translation of docs/reports/2026-12-22-08-trait-check-263.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-22-08-trait-check-263.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-22-08-trait-check-263.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-22-09-trait-check-264",
+      "topic": "The Japanese file docs/ja/reports/2026-12-22-09-trait-check-264.md is a faithful translation of docs/reports/2026-12-22-09-trait-check-264.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-22-09-trait-check-264.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-22-09-trait-check-264.ja"
+      }
+    },
+    {
+      "id": "docs_reports_2026-12-23-01-trait-check-265",
+      "topic": "The Japanese file docs/ja/reports/2026-12-23-01-trait-check-265.md is a faithful translation of docs/reports/2026-12-23-01-trait-check-265.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-23-01-trait-check-265.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-23-01-trait-check-265.ja"
       }
     }
   ]

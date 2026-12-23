@@ -8730,6 +8730,22 @@ const fn tok_tag(kind: u8, t: &[u8]) -> u32 {
     (kind as u32) << 24 | len << 16 | b0 << 8 | b1
 }
 
+/// Whether a `use` of src renames an item of the crate's root: its path one name or through `crate::` / `self::` and
+/// then a name, renamed by `as` (`use Foo as Bar;`, `use crate::Foo as Bar;`, `use self::Foo as Bar;`), not `_`
+fn renames_root_item(src: &str) -> bool {
+    let b = src.as_bytes();
+    memchr::memmem::find_iter(b, b"use").any(|i| {
+        if (i != 0 && is_ident_cont(b[i - 1])) || b.get(i + 3).is_none_or(|&c| is_ident_cont(c)) {
+            return false;
+        }
+        let Some((stmt, _)) = src[i + 3..].split_once(';') else { return false };
+        let words: Vec<&str> = stmt.split_whitespace().collect();
+        let [path, "as", alias] = words[..] else { return false };
+        let path = path.strip_prefix("crate::").or_else(|| path.strip_prefix("self::")).unwrap_or(path);
+        alias != "_" && !path.is_empty() && path.bytes().all(is_ident_cont) && alias.bytes().all(is_ident_cont)
+    })
+}
+
 fn rename_module_collisions_pass(
     src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, rename_local_owners: bool, mut spans: Option<&mut MacroSpans>,
 ) -> Option<String> {
@@ -8744,13 +8760,17 @@ fn rename_module_collisions_pass(
         // (also a name of the scope under another, `use Kind as E;` in a fn's body: below, `use self::Kind as E;`)
         src[i + 3..].split_once(';').is_some_and(|(stmt, _)| stmt.contains("::") || stmt.contains(" as "))
     });
-    // (only without modules: with them the pass runs anyway)
-    let std_renames = !has_mod && renames_std(src);
-    if !has_mod && !std_renames && !variant_aliases {
+    // (only without modules: with them the pass runs anyway. One search for `use` first: most sources have none)
+    let has_use = !has_mod && memchr::memmem::find(src.as_bytes(), b"use").is_some();
+    let std_renames = has_use && renames_std(src);
+    // (and a `use` that renames an item of the crate's root, `use Foo as Bar;` / `use crate::Foo as Bar;` / `use
+    // self::Foo as Bar;`: without a module nothing else writes the name through the item)
+    let root_aliases = has_use && !variant_aliases && renames_root_item(src);
+    if !has_mod && !std_renames && !variant_aliases && !root_aliases {
         return None;
     }
     let s = src.as_bytes();
-    let raw_alias_tokens = if has_mod || variant_aliases {
+    let raw_alias_tokens = if has_mod || variant_aliases || root_aliases {
         // Raw strings also contain r#, but never have an identifier after it.
         src.match_indices('#').any(|(i, _)| i > 0 && s[i - 1] == b'r' && s.get(i + 1).is_some_and(|&b| is_ident_start(b)))
     } else {
@@ -8796,7 +8816,7 @@ fn rename_module_collisions_pass(
         k += 1;
     }
     // (no module: only for a `use` that renames an item of std)
-    if mods.is_empty() && !std_renames && !variant_aliases && !renames_std(src) {
+    if mods.is_empty() && !std_renames && !variant_aliases && !root_aliases && !renames_std(src) {
         return None;
     }
     // トークン k のスコープ (いちばん内側のモジュール。なければ usize::MAX = ルート)。
@@ -10025,8 +10045,14 @@ fn rename_module_collisions_pass(
                     && !matches!(name.as_slice(), b"self" | b"super" | b"crate" | b"std" | b"core" | b"alloc") =>
                 {
                     let key = (sc, name.clone());
-                    if def_set.contains(&(sc, name.as_slice())) || use_names_of.contains(&key) {
+                    // (or what a glob of the module brings, `pub use m::*; pub use S as Z;`)
+                    let by_glob = || matches!(use_names.via_globs(sc, sc, name, NS_ANY), GlobHit::Own(_) | GlobHit::Item(..));
+                    if def_set.contains(&(sc, name.as_slice())) || use_names_of.contains(&key) || by_glob() {
                         vec![b"self".to_vec(), name.clone()]
+                    } else if sc != usize::MAX && crate_root(sc) == usize::MAX && def_set.contains(&(usize::MAX, name.as_slice())) {
+                        // (2015's path from the crate root, `pub use S as Z;` in a module of the root's S: the check of
+                        // the imports rejects it in 2018)
+                        vec![b"crate".to_vec(), name.clone()]
                     } else {
                         path
                     }
@@ -10221,6 +10247,13 @@ fn rename_module_collisions_pass(
                         // (not for a `self` entry, which is the module (the type namespace) only)
                         let second = if p.5 == NS_ANY && p.4.is_none() { other_ns_item(&names, p.2, &p.3, ns, &nn) } else { None };
                         hits.push((p, nn, ns, second));
+                    }
+                    // (an item a glob brings under its own name, imported under another: `pub use m::*; pub use S as
+                    //  Z;`, where Z is m's S)
+                    GlobHit::Own(t) if t != p.2 && p.1 != p.3 && !p.1.contains(&b'#') => {
+                        let ns = names.def_ns.get(&(t, p.3.clone())).copied().unwrap_or(NS_ANY) & p.5;
+                        let nn = p.3.clone();
+                        hits.push((p, nn, ns, None));
                     }
                     _ => rest.push(p),
                 }

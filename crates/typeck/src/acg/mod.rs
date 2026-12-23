@@ -33,6 +33,7 @@ mod p7_fmt_hash_cmp;
 mod p8_misc;
 mod p9_inline;
 mod exhaust;
+mod held;
 mod simd;
 pub use p9_inline::{inline_candidate, Inline, MAX_TOKENS};
 #[allow(unused_imports)]
@@ -929,6 +930,7 @@ impl<'p> Cx<'p> {
             sret: None,
             wasm_scalar_return: None,
             fresh: Default::default(),
+            held: vec![],
             env_rigid: false,
             projections_rigid: false,
             const_depth: 0,
@@ -2590,6 +2592,8 @@ pub struct Cx<'p> {
     wasm_scalar_return: Option<Type>,
     /// 呼び出しの戻り値を書かせた一時領域 (まだ誰も使っていない): 値渡し・let ではコピーせずにそのまま使う
     pub fresh: crate::fxhash::FxMap<u32, StackSlot>,
+    /// The operands (by address) whose values are copied as they are read (held.rs)
+    pub(crate) held: Vec<usize>,
     /// The type parameters' placeholders have only the bounds written on them: the fn has no where clause but on its
     /// type parameters (which their placeholders' bounds hold), it is no method (whose impl's where clauses may bound
     /// them) where either writes one, and it is no closure's body. Then a goal of a trait of the program's on them is proved by those bounds alone
@@ -7709,7 +7713,12 @@ impl Cx<'_> {
                         b => self.ty_key(b),
                     };
                     let key = format!("{base}::{pre}{m}");
-                    if let Some(i) = self.trait_candidate_where(&key, tr, own).or_else(|| self.trait_candidate(&key, tr)).or_else(|| self.ref_blanket_fn(t, &m, Some(tr))).or_else(default) {
+                    // (not the impl's for the other reference, `<&S as Foo>::name` beside `impl Foo for &mut S`'s `name`
+                    // where `impl Foo for &S` leaves it out: the trait's default)
+                    let other_ref = |c: u32| self.prog.sigs[c as usize].self_ty.is_some_and(|st| {
+                        matches!((st, t), (Ty::Ref(a, _), Ty::Ref(b, _)) if a != b) && !self.prog.has_param(st)
+                    });
+                    if let Some(i) = self.trait_candidate_where(&key, tr, own).or_else(|| self.trait_candidate(&key, tr).filter(|&c| !other_ref(c))).or_else(|| self.ref_blanket_fn(t, &m, Some(tr))).or_else(default) {
                         return Some((i, &self.prog.sigs[i as usize]));
                     }
                 }
