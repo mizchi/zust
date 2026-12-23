@@ -2412,6 +2412,7 @@ run-pass	consts/const-block-cross-crate-fn.rs
 run-pass	consts/const-block-non-item-statement-3.rs
 run-pass	consts/const-block-non-item-statement-rpass.rs
 check-pass	consts/const-block-non-item-statement.rs
+run-pass	consts/const-block.rs
 check-pass	consts/const-blocks/const-block-in-array-size.rs
 run-pass	consts/const-blocks/const-repeat.rs
 run-pass	consts/const-blocks/fn-call-in-const.rs

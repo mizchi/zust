@@ -140,7 +140,7 @@ fn function_instance(prog: &Program, e: &Expr, expected: &crate::types::FnTy) ->
             if !name.starts_with(crate::ast_summary::STATIC_CALLBACK_PREFIX) { return None; }
             (*prog.index.get(name)?, true)
         }
-        Expr::Path(None, path) if path.segs.iter().all(|part| part.args.is_empty()) => {
+        Expr::Path(None, path) if path.segs.iter().rev().skip(1).all(|part| part.args.is_empty()) => {
             let is_default = match path.segs.as_slice() {
                 [owner, method] if !path.global => owner.name == "Default" && method.name == "default",
                 [root, module, owner, method] => matches!(root.name.as_str(), "std" | "core") && module.name == "default"
@@ -165,7 +165,12 @@ fn function_instance(prog: &Program, e: &Expr, expected: &crate::types::FnTy) ->
     {
         return None;
     }
-    let mut substitutions = vec![None; signature.generics.len()];
+    // Seed the same substitutions as a direct const call, then infer
+    // any remaining holes from the target function pointer's signature.
+    let mut substitutions = match expr {
+        Expr::Path(None, path) => written_const_arguments(prog, path, signature, None)?,
+        _ => vec![None; signature.generics.len()],
+    };
     if !signature.params.iter().zip(&expected.params)
         .all(|(&a, &b)| prog.match_ty_exact(a, b, &mut substitutions))
         || !prog.match_ty_exact(signature.ret, expected.ret, &mut substitutions)
@@ -2455,6 +2460,14 @@ fn generic_const_function<'a>(prog: &'a Program, path: &Path, result: Ty, env: O
 }
 
 fn const_call_type_arguments(prog: &Program, path: &Path, signature: &crate::program::FnSig, result: Ty, env: Option<&crate::program::TyEnv>) -> Option<Vec<Ty>> {
+    let mut solved = written_const_arguments(prog, path, signature, env)?;
+    if !prog.match_ty_exact(signature.ret, result, &mut solved) {
+        return None;
+    }
+    solved.into_iter().collect()
+}
+
+fn written_const_arguments(prog: &Program, path: &Path, signature: &crate::program::FnSig, env: Option<&crate::program::TyEnv>) -> Option<Vec<Option<Ty>>> {
     use crate::parse::GArg;
 
     let mut solved = vec![None; signature.generics.len()];
@@ -2477,10 +2490,7 @@ fn const_call_type_arguments(prog: &Program, path: &Path, signature: &crate::pro
         };
         *slot = Some(env.map_or_else(|| prog.resolve(&syntax), |env| prog.resolve_env(&syntax, env)).ok()?);
     }
-    if !prog.match_ty_exact(signature.ret, result, &mut solved) {
-        return None;
-    }
-    solved.into_iter().collect()
+    Some(solved)
 }
 
 /// Resolve a generic associated array constant initialized by a const function call.
