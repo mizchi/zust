@@ -558,6 +558,7 @@ build-pass	async-await/async-closures/body-check-on-non-fnmut.rs
 run-pass	async-await/async-closures/box-deref-in-debuginfo.rs
 build-pass	async-await/async-closures/brand.rs
 run-pass	async-await/async-closures/captures.rs
+compile-fail	async-await/async-closures/cast-as-infer-self-borrows.rs
 run-pass	async-await/async-closures/clone-closure.rs
 check-pass	async-await/async-closures/different-projection-lengths-for-different-upvars.rs
 compile-fail	async-await/async-closures/dont-ice-when-body-tainted-by-errors.rs
@@ -1105,6 +1106,7 @@ compile-fail	block-result/issue-13428.rs
 compile-fail	block-result/issue-13624.rs
 compile-fail	block-result/issue-20862.rs
 compile-fail	block-result/issue-22645.rs
+compile-fail	block-result/issue-3563.rs
 compile-fail	block-result/issue-5500.rs
 compile-fail	block-result/unexpected-return-on-unit.rs
 compile-fail	borrowck/access-mode-in-closures.rs
@@ -9336,6 +9338,7 @@ compile-fail	return/dont-suggest-through-inner-const.rs
 run-pass	return/early-return-with-unreachable-code-24353.rs
 compile-fail	return/infer-return-ty-for-fn-sig-issue-125488.rs
 compile-fail	return/issue-64620.rs
+compile-fail	return/issue-82612-return-mutable-reference.rs
 compile-fail	return/issue-86188-return-not-in-fn-body.rs
 run-pass	return/ret-bang.rs
 compile-fail	return/ret-non-nil.rs
@@ -9407,6 +9410,7 @@ compile-fail	rfcs/rfc-2005-default-binding-mode/explicit-mut.rs
 run-pass	rfcs/rfc-2005-default-binding-mode/for-ok.rs
 compile-fail	rfcs/rfc-2005-default-binding-mode/for.rs
 run-pass	rfcs/rfc-2005-default-binding-mode/general.rs
+compile-fail	rfcs/rfc-2005-default-binding-mode/issue-44912-or.rs
 run-pass	rfcs/rfc-2005-default-binding-mode/lit-ok.rs
 compile-fail	rfcs/rfc-2005-default-binding-mode/lit.rs
 compile-fail	rfcs/rfc-2005-default-binding-mode/no-double-error.rs
@@ -11058,6 +11062,7 @@ run-pass	traits/static-method-overwriting.rs
 run-pass	traits/static-outlives-a-where-clause.rs
 compile-fail	traits/staticness-mismatch.rs
 compile-fail	traits/suggest-dereferences/deref-argument.rs
+compile-fail	traits/suggest-dereferences/dont-suggest-unsize-deref.rs
 compile-fail	traits/suggest-dereferences/invalid-suggest-deref-issue-127590.rs
 compile-fail	traits/suggest-dereferences/issue-39029.rs
 compile-fail	traits/suggest-dereferences/issue-62530.rs
