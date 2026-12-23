@@ -2763,6 +2763,8 @@ pub fn dts_mapped(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn 
             // (the prelude's: declared below, when the declarations use it)
             Item::Enum { pos, .. } if crate::ast::is_prelude(*pos) => {}
             Item::Enum { name, params, pos, .. } if info.enums.contains_key(name) => o.push_str(&enum_dts(name, &name_at(pos, name), params, info)),
+            // (a build that exports one is refused: this is for a reader of the types alone)
+            Item::Fn { only: Some(Only::Native), .. } => {}
             Item::Fn { name, public: true, generics, bounds, args, pos, .. } if !bounds.is_empty() => {
                 let Some(s) = info.fns.get(name) else { continue };
                 for targs in all_instances(generics, bounds) {

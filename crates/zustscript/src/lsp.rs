@@ -782,6 +782,9 @@ fn check(d: &Doc, sources: &Sources) -> Found {
     }
     let (mut items, mut info) = (a.items, a.info);
     ast::desugar_methods(&mut items, &mut info);
+    let native = crate::target::native_errors(&items, &info);
+    out.extend(native.iter().map(|e| here(1, e)));
+    crate::target::select(&mut items, &info, &[], false);
     let opts = emit::Options { jsx_runtime: "react/jsx-runtime", shared_runtime: true, all_js: false, no_simd: false };
     match emit::module(&items, &info, &opts) {
         Ok(m) => {
@@ -1027,6 +1030,9 @@ mod tests {
             let got = check_text(p, &src);
             assert!(got.iter().all(|d| d["severity"] == 2), "{}: {got:?}", p.display());
         });
+        // (an editor does not know the build: exports for both sides are no error)
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sides/sides.zsc");
+        assert_eq!(check_text(&p, &std::fs::read_to_string(&p).unwrap()), Vec::<Value>::new());
     }
 
     /// Edits that still parse and check go through the output passes

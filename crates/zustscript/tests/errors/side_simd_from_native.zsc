@@ -1,0 +1,4 @@
+// expect: `sum` is @simd (Wasm only), and `mean` is compiled to native code (run → mean → sum)
+@simd fn sum(xs: F64Array) -> f64 { xs.fold(0.0, (s, x) => s + x) }
+fn mean(xs: F64Array) -> f64 { sum(xs) / 2.0 }
+@native fn run(xs: F64Array) -> f64 { mean(xs) }

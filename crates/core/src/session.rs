@@ -174,9 +174,10 @@ pub struct Analysis {
     /// Each fn's references to fns: the groups of the names it refers to (Program::ref_groups), sorted
     pub refs: Vec<Vec<u32>>,
     /// Each group's part of a cache key (Session::group_key), once per analysis: of the keys that keep every fn and of
-    /// those that leave out the fns before the prelude's (the program's own), by group (0: not yet), and of a closed
-    /// crate's (by group and universe)
-    pub group_keys: Mutex<(Vec<[Key; 2]>, FxMap<(u32, u64), Key>)>,
+    /// those that leave out the fns before the prelude's (the program's own). A hit for a common group
+    /// does not take the lock used by closed crates and checks with different inline locations.
+    group_keys: std::sync::OnceLock<Vec<[std::sync::OnceLock<Option<Key>>; 2]>>,
+    scoped_group_keys: Mutex<FxMap<(u32, u64), Key>>,
     /// 関数ごとの、名前で現れる struct と const / static (キャッシュのキー用)
     pub srefs: Vec<Vec<u32>>,
     pub crefs: Vec<Vec<u32>>,
@@ -5430,8 +5431,14 @@ impl Session {
                 }
             }
         }
+        if prog.struct_index.contains_key("Pin") && !prog.user_traits.contains("Future")
+            && memchr::memmem::find(&sb[..user_end], b"poll").is_some()
+            && let Some(e) = unpinned_poll_error(&prog, &src, &items, &ext_items)
+        {
+            return Err(e);
+        }
         // (after the auto traits of the program's traits' supertraits: `T: Tr` of a `trait Tr: Send` is Send)
-        if memchr::memmem::find(&sb[..user_end], b"Send").is_some()
+        if (memchr::memmem::find(&sb[..user_end], b"Send").is_some() || memchr::memmem::find(&sb[..user_end], b"UnwindSafe").is_some())
             && (memchr::memmem::find(&sb[..user_end], b"async").is_some() || memchr::memmem::find(&sb[..user_end], b"AsyncFn").is_some())
             && items[..user].iter().zip(&sums).any(|(item, summary)| {
                 !summary.fns.is_empty()
@@ -6668,7 +6675,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: Mutex::new((vec![], FxMap::default())), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         #[cfg(feature = "build")]
         if !self.opts.opt && !self.checking && self.opts.module_writer.is_none() && self.ctx.lib.is_none()
@@ -9888,6 +9895,35 @@ fn unconstrained_try_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[
     None
 }
 
+// A generic Future implementation may never be instantiated. Its pinned
+// receiver does not project Pin onto a field of type F: Future.
+fn unpinned_poll_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
+    use crate::parse::{Expr, Stmt};
+    for (id, sig) in prog.sigs.iter().enumerate() {
+        if sig.impl_trait.as_deref() != Some("Future") || sig.generics.is_empty() { continue; }
+        let Some(item) = prog.item_of[id].filter(|&i| i < prog.prelude_from && !ext.get(i as usize).copied().unwrap_or(false)) else { continue };
+        let Some(sid) = sig.impl_of else { continue };
+        let it = &items[item as usize];
+        let def = &prog.structs[prog.base_of(sid) as usize];
+        let Ok(Some(f)) = parse_fn(src, it) else { continue };
+        for st in &f.block.stmts {
+            let (Stmt::Expr(e, _) | Stmt::Let(_, _, Some(e), _, _)) = st else { continue };
+            let Expr::MethodCall(obj, name, _, args, at) = e else { continue };
+            if name != "poll" || args.len() != 1 { continue; }
+            let Expr::Field(base, field, _) = &**obj else { continue };
+            if !matches!(&**base, Expr::Path(None, p) if matches!(p.segs.as_slice(), [s] if s.name == "self")) { continue; }
+            let Some((_, Ty::Param(i), _)) = def.fields.iter().find(|f| f.0 == *field) else { continue };
+            let Some((name, bounds)) = sig.generics.get(*i as usize) else { continue };
+            if bounds.iter().all(|b| matches!(b.as_str(), "Future" | "Unpin" | "Send" | "Sync" | "Sized"))
+                && bounds.iter().any(|b| b == "Future") && !prog.blanket_all.contains_key("poll")
+            {
+                return Some(format!("{}:{}: no method named `poll` found for type parameter `{name}` without a pinned receiver (E0599)", it.line + at.at.line as usize - 1, at.at.col + 1));
+            }
+        }
+    }
+    None
+}
+
 /// E0277 "future cannot be sent between threads safely": an `async fn`'s or `async` block's future where a bound
 /// asks Send of it. zustc gives every such future one type, `__AsyncFut<T>`, which the prelude makes Send; rustc's
 /// future is a type of its own that holds what it captures (an `async fn` its parameters, an `async` block the
@@ -9914,7 +9950,7 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
     let user_item = |id: u32| prog.item_of.get(id as usize).copied().flatten().filter(|&ii| ii < prog.prelude_from).map(|ii| ii as usize);
     // (the program's free fns by name, and the parameters of each whose type is a type parameter bounded by Send)
     let mut free: FxMap<&str, u32> = FxMap::default();
-    let mut sends: FxMap<&str, Vec<usize>> = FxMap::default();
+    let mut sends: FxMap<&str, Vec<(usize, bool)>> = FxMap::default();
     for id in 0..prog.sigs.len() as u32 {
         let sig = &prog.sigs[id as usize];
         if sig.impl_of.is_some() || sig.self_ty.is_some() || sig.trait_of.is_some() || prog.closures.contains_key(&id) || user_item(id).is_none() {
@@ -9924,9 +9960,15 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
         if free.insert(name, id).is_some() {
             continue;
         }
-        let v: Vec<usize> = sig.params.iter().enumerate().filter(|&(_, &t)| {
-            matches!(t, Ty::Param(k) if sig.generics.get(k as usize).is_some_and(|(_, bs)| bs.iter().any(|b| b.trim() == "Send")))
-        }).map(|(i, _)| i).collect();
+        let mut v = vec![];
+        for (i, &t) in sig.params.iter().enumerate() {
+            let Ty::Param(k) = t else { continue };
+            let Some((_, bounds)) = sig.generics.get(k as usize) else { continue };
+            if bounds.iter().any(|b| b.trim() == "Send") { v.push((i, false)); }
+            if !prog.user_traits.contains("UnwindSafe") && bounds.iter().any(|b| b.trim().rsplit("::").next() == Some("UnwindSafe")) {
+                v.push((i, true));
+            }
+        }
         if !v.is_empty() {
             sends.insert(name, v);
         }
@@ -10239,6 +10281,18 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
                 Expr::Closure(..) => {}
                 Expr::Unary(op, x, sp) if op == "await" => {
                     self.expr(x);
+                    // A temporary dereferenced in a call argument lives
+                    // until the end of the statement, across this await.
+                    if let Expr::Call(_, args) = strip(x) {
+                        for arg in args {
+                            if let Expr::Unary(op, temp, _) = strip(arg)
+                                && op == "*" && matches!(strip(temp), Expr::Call(..) | Expr::MethodCall(..))
+                                && let Some(t) = self.ty(temp) && self.prog.needs_drop(t)
+                            {
+                                self.held.push(W::Held(t, 0));
+                            }
+                        }
+                    }
                     self.awaited.push(x);
                     self.at_await(sp.at);
                 }
@@ -10465,9 +10519,40 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
                                 *slot = b.texts.get(&crate::ast_closure::expr_hash(a)).copied().flatten();
                             }
                         }
+                        // An async fn stores its arguments before the first
+                        // poll. A non-move closure passed to it can hold a
+                        // shared borrow even inside an async move block.
+                        let mut borrowed = vec![];
+                        if self.body(g).is_some_and(|body| body.f.sig.quals.iter().any(|q| q == "async")) {
+                            for arg in args {
+                                let clo @ Expr::Closure(false, _, _, body, _) = strip(arg) else { continue };
+                                for name in crate::ast_closure::free_vars(clo) {
+                                    let mut uses = vec![];
+                                    mentions(body, &name, &mut uses);
+                                    if uses.len() != 1 { continue; }
+                                    fn shared_receiver<'e>(e: &'e Expr, pos: Pos) -> Option<&'e Expr> {
+                                        if let Expr::MethodCall(receiver, method, _, args, _) = e
+                                            && method == "clone" && args.is_empty() && matches!(&**receiver, Expr::Path(None, p) if p.pos == pos)
+                                        {
+                                            return Some(receiver);
+                                        }
+                                        if let Expr::Closure(true, ..) = e { return None; }
+                                        let mut kids = vec![];
+                                        children(e, &mut kids);
+                                        kids.into_iter().find_map(|x| shared_receiver(x, pos))
+                                    }
+                                    if let Some(r) = shared_receiver(body, uses[0])
+                                        && let Some(t) = b.texts.get(&crate::ast_closure::expr_hash(r)).copied().flatten()
+                                        && matches!(t, Ty::Struct(id) if prog.method(id, "clone").is_none_or(|f| matches!(prog.sigs[f as usize].params.first(), Some(Ty::Ref(false, _)))))
+                                    {
+                                        borrowed.push(W::Held(t, 1));
+                                    }
+                                }
+                            }
+                        }
                         let fw = self.fn_witness(g, d + 1);
                         let known: Vec<Ty> = args_of.iter().map(|a| a.unwrap_or(Ty::Unit)).collect();
-                        let mut w = vec![];
+                        let mut w = borrowed;
                         for x in fw.iter() {
                             match x {
                                 W::Held(t, m) if prog.has_param(*t) => {
@@ -10618,13 +10703,13 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
         }
         // (arguments of calls of `sends`)
         if found.is_none() {
-            fn calls<'b>(e: &'b Expr, sends: &FxMap<&str, Vec<usize>>, f: &ItemFn, out: &mut Vec<&'b Expr>) {
+            fn calls<'b>(e: &'b Expr, sends: &FxMap<&str, Vec<(usize, bool)>>, f: &ItemFn, out: &mut Vec<(&'b Expr, bool)>) {
                 if let Expr::Call(callee, args) = e
                     && let Expr::Path(None, p) = &**callee
                     && p.segs.len() == 1
                     && let Some(ks) = sends.get(p.segs[0].name.as_str()).filter(|_| !pattern_shadows(f, &p.segs[0].name))
                 {
-                    out.extend(ks.iter().filter_map(|&k| args.get(k)));
+                    out.extend(ks.iter().filter_map(|&(k, unwind)| args.get(k).map(|e| (e, unwind))));
                 }
                 let mut v = vec![];
                 children(e, &mut v);
@@ -10651,8 +10736,18 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
                     Stmt::Item(_) => {}
                 }
             }
-            for a in args {
-                if let Some(m) = cx.not_send(id, &b, a) {
+            for (a, unwind) in args {
+                if unwind {
+                    if let Some(w) = cx.witness(id, &b, a, 0)
+                        && let Some(t) = w.iter().find_map(|x| match *x {
+                            W::Held(t, 0) if !prog.has_param(t) && !prog.implements(t, "UnwindSafe") => Some(t),
+                            _ => None,
+                        })
+                    {
+                        found = Some((crate::parse::expr_pos(a), format!("the type `{}` may not be safely transferred across an unwind boundary (E0277)", prog.tn(t))));
+                        break;
+                    }
+                } else if let Some(m) = cx.not_send(id, &b, a) {
                     found = Some((crate::parse::expr_pos(a), m));
                     break;
                 }
@@ -23192,32 +23287,27 @@ impl Session {
     /// made once per analysis and `kind` (which fns `each` keeps: 0 for a key that keeps every fn, 1 for one that leaves
     /// out the fns before the prelude's (the program's own), a universe's hash with the top bit for a closed crate's)
     fn group_key(&self, a: &Analysis, g: u32, kind: u64, each: &dyn Fn(u32, &mut KeyHasher) -> bool) -> Option<Key> {
-        // (0: not made yet; a made key is never 0, see below)
-        let got = {
-            let ks = a.group_keys.lock().unwrap();
-            if kind < 2 { ks.0.get(g as usize).map_or(0, |k| k[kind as usize]) } else { ks.1.get(&(g, kind)).copied().unwrap_or(0) }
-        };
-        if got != 0 {
-            return (got != 1).then_some(got);
-        }
-        // (made outside the lock: each takes the sig keys' own)
-        let mut h = KeyHasher::new();
-        let mut any = false;
-        for &r in &a.prog.ref_groups[g as usize] {
-            any |= each(r, &mut h);
-        }
-        // (kept as 1 when nothing was added, and as a key that is neither 0 nor 1 otherwise)
-        let k = if any { h.finish().max(2) } else { 1 };
-        let mut ks = a.group_keys.lock().unwrap();
-        if kind < 2 {
-            if ks.0.is_empty() {
-                ks.0.resize(a.prog.ref_groups.len(), [0; 2]);
+        let make = || {
+            let mut h = KeyHasher::new();
+            let mut any = false;
+            for &r in &a.prog.ref_groups[g as usize] {
+                any |= each(r, &mut h);
             }
-            ks.0[g as usize][kind as usize] = k;
-        } else {
-            ks.1.insert((g, kind), k);
+            any.then(|| h.finish().max(2))
+        };
+        if kind < 2 {
+            let keys = a.group_keys.get_or_init(|| {
+                (0..a.prog.ref_groups.len()).map(|_| Default::default()).collect()
+            });
+            return *keys[g as usize][kind as usize].get_or_init(make);
         }
-        any.then_some(k)
+        if let Some(&k) = a.scoped_group_keys.lock().unwrap().get(&(g, kind)) {
+            return (k != 1).then_some(k);
+        }
+        // Compute outside the lock. A group with no visible function is stored as 1.
+        let result = make();
+        a.scoped_group_keys.lock().unwrap().insert((g, kind), result.unwrap_or(1));
+        result
     }
 
     /// Share the prefix for instances of the same body with the same
