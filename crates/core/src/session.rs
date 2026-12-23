@@ -3099,17 +3099,25 @@ impl Session {
                 }
             }
         }
-        // (an impl of std's trait for a type parameter no local type covers (E0210), or a `Drop` impl whose self type is
-        // not one of the program's structs, enums or unions (E0120, or the orphan rule's error before it). A trait of
-        // the program's is not std's; a name of the program's other than its types' (an alias, a trait) is not known,
-        // as is one std has no type of. Only those impls are read again)
+        // Check the orphan rule against the defining crate, including dependency
+        // declarations in the combined workspace source. An alias is not enough
+        // to decide whether its referent is local.
         {
             let short = |n: &str| n.rsplit("::").next().unwrap_or(n).to_string();
+            let mut dep_traits = crate::fxhash::FxSet::default();
+            if self.ctx.own_lines > 0 {
+                for (i, sm) in sums[..user_src].iter().enumerate() {
+                    if ext_items[i] && let Some(name) = sm.trait_decl.as_deref() {
+                        dep_traits.insert(name);
+                    }
+                }
+            }
             // (the crate's own impls: its dependencies' builds checked theirs)
             let cands: Vec<usize> = (0..user_src)
                 .filter(|&i| {
                     let sm = &sums[i];
                     ext_items.get(i) != Some(&true) && sm.impl_trait.as_deref().is_some_and(|t| {
+                        (!dep_traits.is_empty() && dep_traits.contains(t)) ||
                         (t == "Copy" && src[items[i].start..items[i].end].contains('&')) ||
                         sm.impl_self.as_deref().is_some_and(|n| t == "Drop" || !sm.impl_generics.is_empty() && sm.impl_generics.iter().any(|g| g.0 == n))
                     })
@@ -3119,10 +3127,12 @@ impl Session {
                 let mine: crate::fxhash::FxSet<String> = sums[..user_src].iter().filter_map(|sm| sm.trait_decl.as_deref().map(short)).collect();
                 let std_traits: crate::fxhash::FxSet<String> = sums[user_src..].iter().filter_map(|sm| sm.trait_decl.as_deref().map(short)).collect();
                 let std_trait = |n: &str| !mine.contains(n) && (n == "Copy" || std_traits.contains(n));
-                let adts: crate::fxhash::FxSet<String> = sums[..user_src]
-                    .iter()
-                    .flat_map(|sm| sm.structs.iter().map(|s| short(&s.0)).chain(sm.enums.iter().map(|e| short(&e.0))).chain(sm.unions.iter().map(|n| short(n))))
-                    .collect();
+                let mut adts = crate::fxhash::FxSet::default();
+                let mut dep_adts = crate::fxhash::FxSet::default();
+                for (i, sm) in sums[..user_src].iter().enumerate() {
+                    let set = if ext_items[i] { &mut dep_adts } else { &mut adts };
+                    set.extend(sm.structs.iter().map(|s| short(&s.0)).chain(sm.enums.iter().map(|e| short(&e.0))).chain(sm.unions.iter().map(|n| short(n))));
+                }
                 let other: crate::fxhash::FxSet<String> = sums[..user_src].iter().flat_map(|sm| sm.aliases.iter().map(|a| short(&a.0))).chain(mine.iter().cloned()).collect();
                 let std_tys: crate::fxhash::FxSet<String> = sums[user_src..]
                     .iter()
@@ -3133,14 +3143,14 @@ impl Session {
                         Some(true)
                     } else if other.contains(n) {
                         None
-                    } else if n == "Box" || n == "str" || crate::types::Ty::prim(n).is_some() || std_tys.contains(n) {
+                    } else if dep_adts.contains(n) || n == "Box" || n == "str" || crate::types::Ty::prim(n).is_some() || std_tys.contains(n) {
                         Some(false)
                     } else {
                         None
                     }
                 };
                 for &i in &cands {
-                    if let Some((rel, col, m)) = crate::ast_summary::foreign_impl_self_err(&src, &items[i], &std_trait, &local) {
+                    if let Some((rel, col, m)) = crate::ast_summary::foreign_impl_self_err(&src, &items[i], &std_trait, &|n| dep_traits.contains(n), &local) {
                         let line = items[i].line + rel.max(1) - 1;
                         // (the first line's columns are counted from the item's start)
                         let col = if rel <= 1 { col + items[i].start - src[..items[i].start].rfind('\n').map_or(0, |n| n + 1) } else { col };
@@ -20192,14 +20202,14 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
     if externs.is_empty() && !src.contains("mod ") && !(injected && names_std()) {
         return None;
     }
-    // (the blanked `extern crate x;` items back in their places, where those are still blank)
+    // Restore both blanked declarations and aliases configured as same-width `use` items.
     let restored;
     let src = if externs.is_empty() {
         src
     } else {
         let mut out = src.as_bytes().to_vec();
         for (p, text) in externs {
-            if let Some(at) = out.get_mut(*p..*p + text.len()).filter(|at| at.iter().all(u8::is_ascii_whitespace)) {
+            if let Some(at) = out.get_mut(*p..*p + text.len()).filter(|at| at.iter().all(u8::is_ascii_whitespace) || at.starts_with(b"use ")) {
                 at.copy_from_slice(text.as_bytes());
             }
         }

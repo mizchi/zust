@@ -2147,14 +2147,15 @@ pub fn drop_bound_lint(src: &str, it: &SrcItem, bounds: bool, dyns: bool) -> Opt
 /// `for (S, S)`, `for u8`, E0117), or std's own impl (`for Box<S>`, E0119). std_trait: whether a trait's name is std's
 /// (and not the program's); local: whether a path's last name is one of the crate's types (Some(true)) or std's
 /// (Some(false)); one it does not know (an alias, an import's name) is not followed. (line in imp's text, column, message)
-pub fn foreign_impl_self_err(src: &str, imp: &SrcItem, std_trait: &dyn Fn(&str) -> bool, local: &dyn Fn(&str) -> Option<bool>) -> Option<(usize, usize, String)> {
+pub fn foreign_impl_self_err(src: &str, imp: &SrcItem, std_trait: &dyn Fn(&str) -> bool, dep_trait: &dyn Fn(&str) -> bool, local: &dyn Fn(&str) -> Option<bool>) -> Option<(usize, usize, String)> {
     use crate::parse::{GArg, TokKind};
     let it = format!("{}}}", src.get(imp.start..imp.end)?);
     let f = parse_file(&it).ok()?;
     let ItemKind::Impl(ig, Some((false, tp)), st, _) = &f.items.first()?.kind else { return None };
     let tseg = tp.segs.last()?;
     // (`fmt::Display`, `std::ops::Drop`: a trait the program has none of by the name is std's)
-    if !std_trait(&tseg.name) || tp.segs.first().is_some_and(|s| matches!(s.name.as_str(), "crate" | "self" | "super")) || tseg.fn_args.is_some() {
+    let dependency = dep_trait(&tseg.name);
+    if !(dependency || std_trait(&tseg.name)) || tp.segs.first().is_some_and(|s| matches!(s.name.as_str(), "crate" | "self" | "super")) || tseg.fn_args.is_some() {
         return None;
     }
     if tseg.name == "Copy" && matches!(st, PTy::Ref(_, true, _)) {
@@ -2186,35 +2187,38 @@ pub fn foreign_impl_self_err(src: &str, imp: &SrcItem, std_trait: &dyn Fn(&str) 
         Local,
         Foreign,
     }
-    let mut under = st.clone();
-    let mut depth = 0;
-    let found = loop {
-        if let Some(n) = single(&under).filter(|s| s.args.is_empty()).and_then(|s| params.iter().find(|p| **p == s.name)) {
-            break Under::Param(n);
-        }
-        if let PTy::Path(None, p) = &under
-            && let Some(s) = p.segs.last()
-            && local(&s.name) == Some(true)
-        {
-            break Under::Local;
-        }
-        match wrapped(&under) {
-            Some(i) if depth < 8 => {
-                under = i;
-                depth += 1;
+    let classify = |ty: &PTy| {
+        let mut under = ty.clone();
+        for _ in 0..=8 {
+            if let Some(n) = single(&under).filter(|s| s.args.is_empty()).and_then(|s| params.iter().find(|p| **p == s.name)) {
+                return Some(Under::Param(*n));
             }
-            _ => break Under::Foreign,
+            if let Some(inner) = wrapped(&under) {
+                under = inner;
+                continue;
+            }
+            return match &under {
+                PTy::Path(None, p) => local(&p.segs.last()?.name).map(|own| if own { Under::Local } else { Under::Foreign }),
+                PTy::Tuple(_) | PTy::Array(..) | PTy::Slice(_) | PTy::Ptr(..) | PTy::Fn(..) | PTy::Never => Some(Under::Foreign),
+                _ => None,
+            };
         }
+        None
     };
-    // (a foreign type: a path std's (one whose name is not known is not followed), or a type no path names)
-    if matches!(found, Under::Foreign) && !match &under {
-        PTy::Path(None, p) => p.segs.last().is_some_and(|s| local(&s.name) == Some(false)),
-        PTy::Tuple(_) | PTy::Array(..) | PTy::Slice(_) | PTy::Ptr(..) | PTy::Fn(..) | PTy::Never => true,
-        _ => false,
-    } {
-        return None;
+    let mut found = classify(st)?;
+    // For a foreign trait, inspect Self and then each type argument in
+    // order. Only fundamental types expose their parameter for this rule.
+    if dependency && matches!(found, Under::Foreign) {
+        for arg in &tseg.args {
+            if let GArg::Ty(ty) = arg {
+                found = classify(ty)?;
+                if !matches!(found, Under::Foreign) {
+                    break;
+                }
+            }
+        }
     }
-    if !drop && !matches!(found, Under::Param(_)) {
+    if !drop && (matches!(found, Under::Local) || !dependency && matches!(found, Under::Foreign)) {
         return None;
     }
     let toks = crate::parse::tokenize(&it).ok()?;

@@ -4846,6 +4846,19 @@ impl Session {
                 }
                 Err(e) => return Err(e),
             };
+            // Check extern bindings before wrapping the root or caching the
+            // load. Configuration erases even the names of unaliased crates.
+            if !map.externs.is_empty() && map.inputs.len() == 1
+                && let Some(error) = super::duplicate_name(&text, None, &map.externs, c.edition.unwrap_or(self.opts.edition) < 2018, &mut None)
+            {
+                let error = map.relocate_err(&error);
+                if !checking {
+                    return Err(error);
+                }
+                prep_err[i].get_or_insert(error);
+                loaded[i] = Some((text, map));
+                continue;
+            }
             // (the facts of the text as it is loaded, kept with it: not a test's, which gets a harness)
             let wrapped = (c.lib && !c.test).then(|| format!("pub mod {} {{ {text}\n}}\n", c.name));
             kept_facts[i] = (!c.test).then(|| TextFacts::of(wrapped.as_deref().unwrap_or(&text)));

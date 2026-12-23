@@ -32,7 +32,7 @@ pub struct SrcMap {
     /// Edition provenance relative to the workspace's expanded source text.
     pub macro_spans: Option<crate::macro_spans::MacroSpans>,
     /// The root file's `extern crate x;` items, which the configuring blanks: (byte offset, text)
-    /// (cfg::strip_noting). Only read when `keep_externs` is set before loading (load_crate_keeping_externs)
+    /// (cfg::strip_noting). Kept for single-file checks and workspace roots
     pub externs: Vec<(usize, String)>,
     /// The root file's `extern crate name as alias;` items outside any block: (alias, name). As in rustc's extern
     /// prelude, every module of the crate sees the alias (`extern crate serde_core as serde;`, then `use serde::de;`
@@ -645,7 +645,7 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
     let src = match stripped {
         Some(t) => {
             // (the root file's `extern crate` items, for a caller that asked)
-            if map.inputs.is_empty() && map.keep_externs {
+            if map.inputs.is_empty() && (map.keep_externs || map.defer_disabled_syntax) {
                 map.externs = externs.iter().map(|&(a, b)| (a, src[a..b].to_string())).collect();
             }
             if !disabled_spans.is_empty() {
