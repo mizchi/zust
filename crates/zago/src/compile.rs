@@ -349,6 +349,13 @@ impl<'a> SharedWorker<'a> {
     }
 }
 
+/// Whether a failed worker build names a source of another package and none of proc-macro2's.
+/// proc-macro2's text bridge only changes that package, so such an error is expected to repeat with it.
+fn error_outside_proc_macro2(error: &str, wrapped: &[PathBuf], others: &[PathBuf]) -> bool {
+    let names = |dir: &PathBuf| error.contains(&format!("{}/", dir.display()));
+    !wrapped.iter().any(names) && others.iter().any(names)
+}
+
 fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: &mut BTreeMap<Node, Artifact>) -> R<Artifact> {
     if let Some(artifact) = built.get(&pm) {
         return Ok(artifact.clone());
@@ -357,10 +364,15 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
     let (_, mut spec) = inputs.pop().expect("the host graph contains the proc macro");
     let mut crates = Vec::with_capacity(inputs.len() + 2);
     let mut wrapped = Vec::new();
+    let mut wrapped_dirs = Vec::new();
+    let mut other_dirs = vec![bs.g.pkgs[pm.0].m.dir.clone()];
     for (node, mut input) in inputs {
         let package = &bs.g.pkgs[node.0].m;
         if package.name == "proc-macro2" && input.cfgs.iter().any(|(name, _)| name == "wrap_proc_macro") {
             wrapped.push(crates.len());
+            wrapped_dirs.push(package.dir.clone());
+        } else {
+            other_dirs.push(package.dir.clone());
         }
         if package.is_proc_macro() {
             let artifact = build_proc_macro_worker(bs, o, node, built)
@@ -488,12 +500,16 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
     spec.deps.push("proc_macro".into());
     crates.push(spec);
     let mut failure = None;
+    // With rustc to fall back on, do not compile everything again only to fail in the same place.
+    let retry_wrapped = |error: &str| !wrapped.is_empty()
+        && !(o.pm_compiler == Compiler::Auto && error_outside_proc_macro2(error, &wrapped_dirs, &other_dirs)
+            && zust_core::pm::server_path().is_some());
     let compile = || match Session::new(opts.clone()).build_workspace_tracking_errors(&crates, &dir, remember.then_some(&mut failure)) {
-        Err(wrapper_error) if !wrapped.is_empty() => {
+        Err(wrapper_error) if retry_wrapped(&wrapper_error) => {
             if o.time {
                 eprintln!("  proc-macro worker {name}: retrying with proc-macro2's text bridge: {wrapper_error}");
             }
-            for index in wrapped {
+            for &index in &wrapped {
                 crates[index].cfgs.retain(|(name, _)| name != "wrap_proc_macro");
             }
             let mut retry = None;
@@ -1437,4 +1453,17 @@ pub fn derive_second() {}"#;
     assert_eq!(derive_helpers(&stub, &gated, &enabled, &cfgs, false, true), first);
     assert!(derive_helpers(&stub, &gated, &enabled, &[], false, true).is_empty());
     std::fs::remove_file(stamp).unwrap();
+}
+
+#[test]
+fn text_bridge_retry_depends_on_the_package_with_the_error() {
+    let bridge = [PathBuf::from("/r/proc-macro2-1.0.107")];
+    let others = [PathBuf::from("/r/syn-3.0.10"), PathBuf::from("/w/pm")];
+    let outside = |error: &str| error_outside_proc_macro2(error, &bridge, &others);
+    assert!(outside("crate `pm`: /w/pm/src/lib.rs:3:5: mismatched types"));
+    assert!(outside("/r/syn-3.0.10/src/lib.rs:3:1: malformed `cfg` attribute input"));
+    assert!(!outside("crate `pm`: /r/proc-macro2-1.0.107/src/lib.rs:386:1: cannot find trait `Error`"));
+    assert!(!outside("/w/pm/src/lib.rs:3:5: expected this\n/r/proc-macro2-1.0.107/src/lib.rs:9:1: found this"));
+    assert!(!outside("/w/pm2/src/lib.rs:3:5: another package"));
+    assert!(!outside("crate `pm`: in <zustc prelude>:9456:14: no location in a package"));
 }

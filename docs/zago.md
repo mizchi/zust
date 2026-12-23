@@ -232,6 +232,8 @@ The workspace's prepared expansion cache stores these positions for subsequent r
 The worker uses `proc-macro2`'s compiler wrapper to carry token trees and their input locations through conversions
 and into `quote_spanned!`. When a worker build with the wrapper fails, zago retries with the text bridge and still
 builds the worker with zustc. That bridge recreates tokens from source text and loses their input locations.
+Automatic mode skips this retry when the error is in a package other than `proc-macro2` and the toolchain server is
+available: the text bridge does not change that package, so zago falls back to rustc at once.
 `TokenStream::from_str` asks the host to tokenize the generated source and returns tokens with call-site spans.
 Compatibility with the wrapper and hygiene contexts are tracked in [#1268](https://github.com/mizchi/zust/issues/1268).
 The timings cover the host build, worker startup, transfer, macro execution and output conversion.

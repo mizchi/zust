@@ -1759,6 +1759,40 @@ fn main() {
 }
 
 #[test]
+fn automatic_proc_macro_fallback_skips_a_repeated_worker_build() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || zust_core::pm::server_path().is_none() {
+        return;
+    }
+    let sc = Scratch::new("proc-macro-worker-no-repeat");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nbroken = { path = \"pm\" }\n[workspace]\n"),
+        ("src/main.rs", "fn main() { broken::answer!(); }\n"),
+        ("pm/Cargo.toml", "[package]\nname = \"broken\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n[dependencies]\nproc-macro2 = \"=1.0.107\"\n"),
+        ("pm/src/lib.rs", r#"
+#[proc_macro]
+pub fn answer(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let _wrong: u32 = "text";
+    proc_macro2::TokenStream::from(input).into()
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, _, err) = cargo(&["fetch"], &manifest, &sc.0.join("cargo"));
+    assert!(ok, "cargo fetch: {err}");
+    let retry = "retrying with proc-macro2's text bridge";
+    let args = ["build", "--offline", "--time"];
+
+    let (ok, _, err) = zago(&args, &manifest, &sc.0.join("auto"));
+    assert!(!ok && err.contains("falling back to rustc") && !err.contains(retry), "{err}");
+
+    // Without rustc to fall back on, the text bridge is still tried.
+    let (ok, _, err) = zago_no_server(&args, &manifest, &sc.0.join("no-server"));
+    assert!(!ok && err.contains(retry), "{err}");
+    let (ok, _, err) = zago(&[args[0], args[1], args[2], "--proc-macro-compiler", "zustc"], &manifest, &sc.0.join("zustc"));
+    assert!(!ok && err.contains(retry), "{err}");
+}
+
+#[test]
 fn zustc_proc_macro_worker_runs_half_zerocopy_derives() {
     let sc = Scratch::new("proc-macro-worker-half-zerocopy");
     sc.write(&[
