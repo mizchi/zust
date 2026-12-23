@@ -5626,10 +5626,15 @@ impl Program {
         let late = |e: &String| e.contains("unsupported path in constant") || e.contains(CONST_RECORD_LAYOUT_PENDING);
         p.collect_layout_projections = true;
         let mut deferred: Vec<(usize, String)> = vec![];
+        // (and a generic definition with a field of a projection whose impl's associated type names a generic struct,
+        // not known yet: brotli's `struct Decompressor<R>(Custom<R, <StandardAlloc as Allocator<u8>>::AllocatedMemory,
+        // ..>)` beside `impl<T> Allocator<T> for StandardAlloc { type AllocatedMemory = WrapBox<T>; }`, laid out once
+        // those are there, below)
+        let unread_assoc = |e: &String| e.contains("cannot find associated type `");
         for id in 0..sdefs.len() {
             if !sdefs[id].3.is_empty() {
                 match p.layout(id, &sdefs, items, &mut state, &mut held) {
-                    Err(e) if late(&e) => {
+                    Err(e) if late(&e) || unread_assoc(&e) => {
                         state.iter_mut().filter(|s| **s == 1).for_each(|s| *s = 0);
                         deferred.push((id, e));
                     }
@@ -15184,12 +15189,14 @@ impl Program {
                         self.eval_const_statement_block(block, env, depth + 1, types)?;
                     }
                 }
-                Stmt::Expr(Expr::Const(block), _) if let Some(types) = types => {
-                    let mut constants: Vec<_> = types.params.iter().filter_map(|(name, ty)| {
+                // (an inline const's statements, `const { assert!(usize::BITS >= u32::BITS) }` before the tail of
+                // crypto-bigint's `u32_to_usize`: they see the const parameters, not the fn's locals)
+                Stmt::Expr(Expr::Const(block), _) => {
+                    let mut constants: Vec<_> = types.into_iter().flat_map(|types| &types.params).filter_map(|(name, ty)| {
                         ty.const_argument_bits()?;
                         env.iter().find(|(local, ..)| local == name).cloned()
                     }).collect();
-                    self.eval_const_statement_block(block, &mut constants, depth + 1, Some(types))?;
+                    self.eval_const_statement_block(block, &mut constants, depth + 1, types)?;
                 }
                 Stmt::Expr(x, _) => {
                     if let Some(result) = self.const_assert_statement(x, |condition| {
@@ -18054,10 +18061,27 @@ impl Program {
         if !self.match_ty_exact(decl.self_ty, ty, &mut solved) {
             return None;
         }
-        let params = decl.params.iter().zip(solved).map(|(name, ty)| Some((name.clone(), ty?))).collect::<Option<_>>()?;
+        let params: Vec<(String, Ty)> = decl.params.iter().zip(solved).map(|(name, ty)| Some((name.clone(), ty?))).collect::<Option<_>>()?;
+        // (the impl's const parameters by their values, typed as the struct declares them: `impl<const LIMBS: usize>
+        // Uint<LIMBS> { const LIMBS: usize = LIMBS; }` of crypto-bigint, whose `<U128>::LIMBS / 2` an impl header's
+        // argument is)
+        let values: Vec<_> = match decl.self_ty {
+            Ty::Struct(pattern) => {
+                let declared = self.const_param_tys.get(&self.base_of(pattern));
+                self.structs[pattern as usize].args.iter().enumerate().filter_map(|(i, &arg)| {
+                    let Ty::Param(j) = arg else { return None };
+                    let (_, declared) = declared?.iter().find(|(index, _)| *index == i)?;
+                    let kind = It::of_name(&self.const_decl(declared))?;
+                    let (name, value) = params.get(j as usize)?;
+                    Some((name.clone(), kind.wrap(value.const_argument_bits()? as i128), Some(kind), None))
+                }).collect()
+            }
+            _ => vec![],
+        };
         let env = TyEnv { self_sid, params, self_ty: Some(ty) };
         Some((|| {
             let expr = crate::parse::parse_expr(&constant.expr)?;
+            let expr = if values.is_empty() { expr } else { subst_consts(&expr, &values) };
             let declared = It::of_ty(constant.ty);
             let (value, inferred) = self.eval_t_in(&expr, depth + 1, declared, Some(&env))?;
             Ok(match declared {
