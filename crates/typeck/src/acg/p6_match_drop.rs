@@ -1809,6 +1809,9 @@ impl Cx<'_> {
         }
         match t {
             t if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit | Ty::Never | Ty::Str) => None,
+            // (an empty array holds no element, so it is structural whatever the element's type, as the Reference
+            // says: `const C: Option<[CustomEq; 0]> = Some([]);`)
+            Ty::Array(_, 0) => None,
             Ty::Ref(_, i) | Ty::Array(i, _) | Ty::Slice(i) => self.non_structural(*i, depth + 1),
             Ty::Struct(sid) => {
                 let base = self.prog.base_of(sid);

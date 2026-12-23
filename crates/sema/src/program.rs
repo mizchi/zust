@@ -10999,6 +10999,18 @@ impl Program {
     #[cold]
     #[inline(never)]
     fn const_default_errs(&self, items: &[SrcItem], sums: &[Summary], user: usize) -> R<()> {
+        // (the array lengths in t, at any depth)
+        fn lengths<'a>(t: &'a TySyn, out: &mut Vec<&'a str>) {
+            match t {
+                TySyn::Array(i, len) => {
+                    if let ArrLen::Const(text) = len { out.push(text) }
+                    lengths(i, out)
+                }
+                TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a, _) => a.iter().for_each(|x| lengths(x, out)),
+                TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) => lengths(i, out),
+                _ => {}
+            }
+        }
         for (item, summary) in items.iter().zip(sums).take(user) {
             if summary.adt_defaults.is_empty() {
                 continue;
@@ -11016,23 +11028,20 @@ impl Program {
                 // (an array's length inside another type, `T = ([u8; -1],)`: evaluated at the declaration too, as
                 // rustc does, not only at a use that takes the default)
                 if !matches!(default, TySyn::Array(_, ArrLen::Const(_)) | TySyn::ConstExpr(_)) {
-                    fn lengths<'a>(t: &'a TySyn, out: &mut Vec<&'a str>) {
-                        match t {
-                            TySyn::Array(i, len) => {
-                                if let ArrLen::Const(text) = len { out.push(text) }
-                                lengths(i, out)
-                            }
-                            TySyn::App(_, a) | TySyn::Tuple(a) | TySyn::FnPtr(a, _) => a.iter().for_each(|x| lengths(x, out)),
-                            TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) => lengths(i, out),
-                            _ => {}
-                        }
-                    }
                     let mut nested = vec![];
                     lengths(default, &mut nested);
                     for text in nested {
                         self.default_length_err(text, Ty::Usize).map_err(|message| format!("{}:1: {message}", item.line))?;
                     }
                     continue;
+                }
+                // (and of its element, `T = [[u8; -1]; N]`)
+                if let TySyn::Array(element, _) = default {
+                    let mut nested = vec![];
+                    lengths(element, &mut nested);
+                    for text in nested {
+                        self.default_length_err(text, Ty::Usize).map_err(|message| format!("{}:1: {message}", item.line))?;
+                    }
                 }
                 let (TySyn::Array(_, ArrLen::Const(text)) | TySyn::ConstExpr(text)) = default else { continue };
                 let declared = parameters.get(index).and_then(|parameter| {
@@ -13705,16 +13714,24 @@ impl Program {
             }
             let e = crate::parse::parse_expr(name)?;
             // (an unsuffixed literal out of a usize's range, `[u8; 18446744073709551616 + 0]`, before the evaluation
-            // wraps it to one)
+            // wraps it to one; not in an expression where a cast or a suffixed literal may give literals another
+            // type, `(18446744073709551616 % 2u128) as usize`)
             fn wide_literal(prog: &Program, e: &crate::parse::Expr, kind: It) -> R<()> {
-                if let crate::parse::Expr::Lit(t, pos) = e && !t.contains(['u', 'i']) && let Some(v) = lit_int(t) && v > 0 {
+                // (its magnitude as a u128: lit_int's i128 wraps one of 2^127 or more below 0)
+                if let crate::parse::Expr::Lit(t, pos) = e && let Some(v) = lit_int(t) && v != 0 {
                     prog.check_const_literal_range(v as u128, kind, false, *pos)?;
                 }
                 let mut result = Ok(());
                 crate::ast_closure::each_child_pub(e, &mut |x| if result.is_ok() { result = wide_literal(prog, x, kind) });
                 result
             }
-            if let Some(usize) = It::of_ty(Ty::Usize) {
+            fn typed(e: &crate::parse::Expr) -> bool {
+                let mut found = matches!(e, crate::parse::Expr::Cast(..))
+                    || matches!(e, crate::parse::Expr::Lit(t, _) if t.starts_with(|c: char| c.is_ascii_digit()) && t.contains(['u', 'i']));
+                crate::ast_closure::each_child_pub(e, &mut |x| found = found || typed(x));
+                found
+            }
+            if let Some(usize) = It::of_ty(Ty::Usize) && !typed(&e) {
                 wide_literal(self, &e, self.target_const_int(usize)).map_err(unplaced)?;
             }
             // (its literals usizes, as the length's: `(1 << 47) - 1`, and `1 << 70` overflows)
