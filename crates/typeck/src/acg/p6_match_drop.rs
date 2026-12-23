@@ -3419,7 +3419,7 @@ impl Cx<'_> {
     /// Link the drop glue and its flag into the current catch boundary.
     /// All records in this function are detached together at return.
     #[cold]
-    fn register_cleanup(&mut self, loc: Loc, ty: Ty, flag: StackSlot, off: i32) {
+    pub(super) fn register_cleanup(&mut self, loc: Loc, ty: Ty, flag: StackSlot, off: i32) {
         let Some(&id) = self.prog.index.get("__exr_cleanup_push") else { return };
         let Some(&g) = self.prog.index.get(crate::prelude::DROP_GLUE) else { return };
         let data = match loc {
