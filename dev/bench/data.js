@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798023262091,
+  "lastUpdate": 1798023274730,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -588537,6 +588537,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/e4aad98a8f33de43a71ed67159cf74297217828f"
         },
         "date": 1798020632575,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 94.39,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2475,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 96.65,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1817,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 96.71,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 147,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 96.86,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7384,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ebae618195b7f576acaeb84c3dad72b3133f31b7",
+          "message": "Survey fixes for combine: long impl heads, stringify! const lens, StrLike impls (#2448)\n\ncombine's `zago check` now finishes. It failed in five places:\n\n- An item macro call (`parse_mode_choice!(Input);`) in an impl whose head\n  is longer than 256 tokens (`tuple_choice_parser!` of 19 or more types,\n  each bound in the where clause) was not read as an impl item, so its\n  `;` stayed behind (\"expected an item (found `;`)\"). item_scope now reads\n  back to the head's start however long it is; the `;` / `{` / `}` before\n  the head still ends the scan.\n- `[stringify!(a), ..].len()` in a const: a literal builtin is a constant\n  element. Inside a generic impl, `[$(stringify!($id)),+].len()` over its\n  type parameters no longer counts as a use of them.\n- `(**self).from_utf8()` in `impl StrLike for Vec<u8>`: a deref to an\n  unsized slice place as the receiver of a trait method for `[T]` is\n  borrowed as the method's self, as `*s` of a String already was.\n- A `&[u8]` receiver takes the `[u8]` impl's `&self` method before the\n  `&[u8]` impl's (rustc's by-value step), and a `&&[u8]` receiver the\n  `&[u8]` impl's: `s.from_utf8()` crashed calling the wrong one.\n- `str::from_utf8(b)` beside the program's `impl StrLike for str` is\n  std's (the module's fn, or the primitive's inherent one), not the\n  trait's method.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T18:28:55+09:00",
+          "tree_id": "55b5f9c9afeacd7eda292d5256164928feba2d66",
+          "url": "https://github.com/mizchi/zust/commit/ebae618195b7f576acaeb84c3dad72b3133f31b7"
+        },
+        "date": 1798023272884,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
