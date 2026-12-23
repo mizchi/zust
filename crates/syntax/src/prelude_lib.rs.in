@@ -27012,29 +27012,6 @@ pub struct VacantEntry<'a, K, V> {
     idx: usize,
 }
 
-impl<'a, K: Debug, V: Debug> Debug for Entry<'a, K, V> {
-    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        match self {
-            Entry::Occupied(e) => f.debug_tuple("Entry").field(e).finish(),
-            Entry::Vacant(e) => f.debug_tuple("Entry").field(e).finish(),
-        }
-    }
-}
-
-impl<'a, K: Debug, V: Debug> Debug for OccupiedEntry<'a, K, V> {
-    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        let k = unsafe { &*self.map.__ks().add(self.idx) };
-        let v = unsafe { &*self.map.__vs().add(self.idx) };
-        f.debug_struct("OccupiedEntry").field("key", k).field("value", v).finish_non_exhaustive()
-    }
-}
-
-impl<'a, K: Debug, V> Debug for VacantEntry<'a, K, V> {
-    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        f.debug_tuple("VacantEntry").field(&self.key).finish()
-    }
-}
-
 // (`or_insert` writes the slot itself, and the other `or_*` go through it: a program that only calls them takes no
 // method of the two kinds, which come with a match on the entry (prelude's select_with))
 impl<'a, K, V> Entry<'a, K, V> {

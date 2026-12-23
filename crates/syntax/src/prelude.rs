@@ -1278,7 +1278,7 @@ fn std_debug_names(owner: &str) -> Option<(&'static [&'static str], &'static [&'
         "__SetHeapIter" => (&["btree_set", "binary_heap"], &["Iter"]),
         "DqIntoIter" => (&["vec_deque"], &["IntoIter"]),
         "__LinkedListIter" => (&["linked_list"], &["Iter"]),
-        "Entry" => (NO, &["Entry"]),
+        "Entry" => (NO, &["Entry", "entry"]),
         "MaybeUninit" => (NO, &["MaybeUninit"]),
         "PanicHookInfo" => (NO, &["PanicHookInfo", "set_hook", "update_hook"]),
         "ChunksMut" => (NO, &["ChunksMut"]),
@@ -7039,10 +7039,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     // (the methods of a map entry's two kinds, of names every program has (`get`, `insert`, `remove`,
                     // `key`): only for a program that names a kind, as the match that gives it one does, or asks an
                     // entry its key. `entry(k).or_insert(v)` calls none of them)
-                    // Entry's Debug impl delegates to both variants even
-                    // when the program does not name them.
-                    let kind = matches!(o, "OccupiedEntry" | "VacantEntry" | "__BtOccupiedE" | "__BtVacantE")
-                        && name.as_deref() != Some("fmt");
+                    let kind = matches!(o, "OccupiedEntry" | "VacantEntry" | "__BtOccupiedE" | "__BtVacantE");
                     if kind || (matches!(o, "Entry" | "__BtE") && name.as_deref() == Some("key")) {
                         let named = kind && *entry_text[0].get_or_insert_with(|| sc.has("Occupied") || sc.has("Vacant"));
                         if !named && !(name.as_deref() == Some("key") && *entry_text[1].get_or_insert_with(|| {
