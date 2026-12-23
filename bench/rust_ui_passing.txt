@@ -840,6 +840,7 @@ compile-fail	attributes/doc-attr-compile-error.rs
 compile-fail	attributes/doc-attr.rs
 compile-fail	attributes/doc-test-literal.rs
 compile-fail	attributes/dont-allow-inline-and-repr-at-invalid-positions.rs
+check-pass	attributes/dont-dup-expr-attrs.rs
 compile-fail	attributes/expected-word.rs
 compile-fail	attributes/export/crate-type.rs
 compile-fail	attributes/extented-attribute-macro-error.rs
@@ -1660,6 +1661,7 @@ run-pass	cfg/cfg_attr.rs
 check-pass	cfg/cfg_false_no_std-1.rs
 check-pass	cfg/cfg_false_no_std.rs
 run-pass	cfg/cfg_inner_static.rs
+run-pass	cfg/cfg_stmt_expr.rs
 compile-fail	cfg/cmdline-false.rs
 run-pass	cfg/conditional-compilation-struct-11085.rs
 run-pass	cfg/conditional-compile-arch.rs
@@ -4566,6 +4568,7 @@ run-pass	hygiene/issue-15221.rs
 check-pass	hygiene/issue-32922.rs
 run-pass	hygiene/issue-40847.rs
 check-pass	hygiene/issue-61574-const-parameters.rs
+run-pass	hygiene/lambda-var-hygiene.rs
 check-pass	hygiene/local_inner_macros.rs
 compile-fail	hygiene/missing-self-diag.rs
 run-pass	hygiene/nested-dollar-crate.rs
@@ -5596,6 +5599,7 @@ check-pass	lifetimes/raw/prim-lt.rs
 compile-fail	lifetimes/raw/raw-lt-invalid-raw-id.rs
 check-pass	lifetimes/raw/simple.rs
 check-pass	lifetimes/raw/static-lt.rs
+check-pass	lifetimes/raw/three-tokens.rs
 compile-fail	lifetimes/raw/use-of-undeclared-raw-lifetimes.rs
 compile-fail	lifetimes/re-empty-in-error.rs
 check-pass	lifetimes/reader-wrapper-trait-14901.rs
@@ -9419,6 +9423,7 @@ compile-fail	rfcs/rfc-2565-param-attrs/param-attrs-builtin-attrs.rs
 run-pass	rfcs/rfc-3348-c-string-literals/basic.rs
 compile-fail	rfcs/rfc-3348-c-string-literals/no-nuls.rs
 run-pass	rfcs/rfc-3348-c-string-literals/non-ascii.rs
+check-pass	rfcs/rfc-3348-c-string-literals/pre-2021-lexing.rs
 run-pass	runtime/deep_recursion.rs
 run-pass	runtime/stdout-before-main.rs
 compile-fail	rust-2018/async-ident-allowed.rs

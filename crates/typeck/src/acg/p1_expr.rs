@@ -9162,6 +9162,16 @@ impl Cx<'_> {
             let p = self.place(func)?;
             self.read(p)
         } else {
+            // An immediately called closure has argument types even if a
+            // parameter never occurs in its body.
+            if let Expr::Closure(_, params, _, _, _) = strip_paren(func)
+                && !params.is_empty() && params.len() == cargs.len()
+                && self.closure_hint.is_none()
+                && params.iter().all(|(_, t)| t.is_none())
+                && let Some(inputs) = cargs.iter().map(|arg| self.peek(arg)).collect::<Option<Vec<_>>>()
+            {
+                self.closure_hint = Some((inputs, expected));
+            }
             let r = self.expr(func, None)?;
             if let (Some(v), t) = r {
                 temporary = self.own_temp(v, t).and_then(|_| self.temps.last().copied());

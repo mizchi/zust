@@ -40,6 +40,7 @@ enum Bind {
 enum FragmentOrigin {
     Raw,
     PathOrIdent,
+    LetStatement,
     Item,
     Parsed,
 }
@@ -1944,7 +1945,7 @@ pub fn matching_rule(definition: &str, arguments: &str) -> Option<usize> {
 }
 
 pub fn matching_rule_in_edition(definition: &str, arguments: &str, edition: u16) -> Option<usize> {
-    let args: Vec<_> = macro_arguments(arguments).ok()?.into_iter().collect();
+    let args: Vec<_> = edition_tokens(macro_arguments(arguments).ok()?, arguments, edition).into_iter().collect();
     let rules = parse_rules(definition, edition, false, None).ok()?;
     FRAG_FATAL.with(|fatal| {
         let previous = fatal.take();
@@ -1959,6 +1960,54 @@ fn match_pat(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind>, 
         Some(n) => n == toks.len(),
         None => false,
     }
+}
+
+// proc_macro2 lexes raw lifetimes and C strings as in Rust 2021.
+// Earlier editions allow matchers to consume their prefixes separately.
+fn edition_tokens(tokens: TokenStream, source: &str, edition: u16) -> TokenStream {
+    if edition >= 2021 || !(source.contains("'r#") || source.contains("c\"") || source.contains("cr#") || source.contains("cr\"")) {
+        return tokens;
+    }
+    fn split(tokens: TokenStream) -> TokenStream {
+        use proc_macro2::{Group, Punct};
+        let mut out = TokenStream::new();
+        let mut quote = false;
+        for token in tokens {
+            let prev_quote = quote;
+            quote = matches!(&token, TokenTree::Punct(p) if p.as_char() == '\'' && p.spacing() == Spacing::Joint);
+            let span = token.span();
+            match &token {
+                TokenTree::Group(g) => {
+                    let mut group = Group::new(g.delimiter(), split(g.stream()));
+                    group.set_span(span);
+                    out.extend([TokenTree::Group(group)]);
+                    continue;
+                }
+                TokenTree::Ident(id) if prev_quote => {
+                    if let Some(name) = id.to_string().strip_prefix("r#") {
+                        let mut hash = Punct::new('#', Spacing::Alone);
+                        hash.set_span(span);
+                        out.extend([TokenTree::Ident(Ident::new("r", span)), TokenTree::Punct(hash), TokenTree::Ident(Ident::new(name, span))]);
+                        continue;
+                    }
+                }
+                TokenTree::Literal(lit) => {
+                    let text = lit.to_string();
+                    if let Some(rest) = text.strip_prefix('c')
+                        && let Ok(mut string) = rest.parse::<proc_macro2::Literal>()
+                    {
+                        string.set_span(span);
+                        out.extend([TokenTree::Ident(Ident::new("c", span)), TokenTree::Literal(string)]);
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            out.extend([token]);
+        }
+        out
+    }
+    split(tokens)
 }
 
 fn macro_arguments(source: &str) -> Result<TokenStream, proc_macro2::LexError> {
@@ -2150,6 +2199,8 @@ fn match_prefix(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind
                 let origin = match kind.as_str() {
                     "tt" => FragmentOrigin::Raw,
                     "item" => FragmentOrigin::Item,
+                    "stmt" if toks[i..i+n].iter().find(|t| matches!(t, TokenTree::Ident(_)))
+                        .is_some_and(|t| matches!(t, TokenTree::Ident(id) if id == "let")) => FragmentOrigin::LetStatement,
                     "ident" | "path" => FragmentOrigin::PathOrIdent,
                     _ => FragmentOrigin::Parsed,
                 };
@@ -2587,6 +2638,13 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
                         bind(n);
                     }
                 }
+            }
+            // A closure parameter introduced by the template must not
+            // capture a same-named value supplied as a macro argument.
+            Pt::Tok(TokenTree::Punct(bar)) if bar.as_char() == '|' && i == 0
+                && let [Pt::Tok(TokenTree::Ident(param)), Pt::Tok(TokenTree::Punct(end)), ..] = &body[i + 1..]
+                && end.as_char() == '|' && param != "_" => {
+                arms.push(param.to_string());
             }
             // (a match arm binding just a name, `_x => ..`)
             Pt::Tok(TokenTree::Ident(n))
@@ -3426,6 +3484,12 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                     if opaque {
                         out.push_str(if opaque_ty { ") ) " } else { ") " });
                     }
+                    // A captured let statement excludes its terminator.
+                    // Restore it when emitting the final statement in a
+                    // block, keeping forwarding to another matcher intact.
+                    if *origin == FragmentOrigin::LetStatement && k + 1 == body.len() && !hygiene.in_rules_call {
+                        out.push(';');
+                    }
                     // (`$t:tt` の `-` の後に `>` が続く (`->`): Joint の記号の後には空白を入れない)
                     let joint = !*wrap && !opaque && matches!(ts.last(), Some(TokenTree::Punct(p)) if p.spacing() == Spacing::Joint);
                     if !joint {
@@ -3677,6 +3741,7 @@ fn bad_matcher<'a>(pat: &'a [Pt], seen: &mut Vec<&'a str>) -> bool {
 /// 規則の並び `(matcher) => {transcriber}; ..` (macro_rules! の `{ .. }` の中身のテキスト)
 fn parse_rules(inner: &str, edition: u16, external: bool, mut lint_sites: Option<&mut Vec<Option<usize>>>) -> Result<Vec<Rule>, String> {
     let ts = TokenStream::from_str(inner).map_err(|e| format!("1:1: {e}"))?;
+    let ts = edition_tokens(ts, inner, edition);
     let body: Vec<TokenTree> = ts.into_iter().collect();
     // (no rule, or one rustc rejects: noted, for the driver to read where it is)
     if body.is_empty() {
@@ -6524,6 +6589,7 @@ fn expand_joined(
                     let args_start = toks[i + 2].2;
                     let arguments = &text[args_start..toks[ge].1];
                     let ts = macro_arguments(arguments).map_err(|e| macro_lex_error(&text, args_start, arguments, e))?;
+                    let ts = edition_tokens(ts, arguments, origin_at(&origins, args_start).0);
                     let mut args: Vec<TokenTree> = ts.into_iter().collect();
                     let mut found = None;
                     FRAG_FATAL.with(|c| c.set(None));

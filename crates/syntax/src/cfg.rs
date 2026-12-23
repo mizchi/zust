@@ -699,14 +699,14 @@ fn strip_relevant(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &mut V
     // (a `cfg_select!` call the tokens below pass: its chosen arm in place, then that arm's own cfgs)
     let mut select = false;
     let mut seen = false;
-    let r = strip_tokens(src, c, &mut select, &mut seen, externs, disabled);
+    let r = strip_tokens(src, c, &mut select, &mut seen, externs, disabled, inserted);
     *env = Some(seen);
     if select {
         if let Some(e) = expand_select_noting(r.as_deref().unwrap_or(src), c, inserted) {
             // (the chosen arm's `extern crate` items too: in place, while the expansion keeps the length)
             let mut more = vec![];
             let same = e.len() == src.len();
-            let r2 = strip_tokens(&e, c, &mut false, &mut false, &mut more, None).unwrap_or(e);
+            let r2 = strip_tokens(&e, c, &mut false, &mut false, &mut more, None, inserted).unwrap_or(e);
             if same {
                 externs.extend(more);
                 externs.sort_unstable();
@@ -878,11 +878,11 @@ pub(crate) fn outer_docs_start(s: &[u8], from: usize, p: usize) -> usize {
     p
 }
 
-fn strip_tokens(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>, disabled: Option<&mut dyn FnMut(usize, usize)>) -> Option<String> {
+fn strip_tokens(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>, disabled: Option<&mut dyn FnMut(usize, usize)>, inserted: &mut dyn FnMut(usize, usize)) -> Option<String> {
     if !c.test_harness {
-        strip_toks::<true>(src, c, select, env, externs, disabled)
+        strip_toks::<true>(src, c, select, env, externs, disabled, inserted)
     } else {
-        strip_toks::<false>(src, c, select, env, externs, disabled)
+        strip_toks::<false>(src, c, select, env, externs, disabled, inserted)
     }
 }
 
@@ -903,10 +903,11 @@ pub(crate) fn extern_crate_names(src: &[u8], toks: &[(u8, usize, usize)], start:
     (t(end) == b";").then_some((name, alias, end))
 }
 
-fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>, mut disabled: Option<&mut dyn FnMut(usize, usize)>) -> Option<String> {
+fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>, mut disabled: Option<&mut dyn FnMut(usize, usize)>, inserted: &mut dyn FnMut(usize, usize)) -> Option<String> {
     let s = src.as_bytes();
     let toks = crate::lexer::tokenize(s);
     let mut out = s.to_vec();
+    let mut tuple_tails = Vec::new();
     let mut changed = false;
     let t = |k: usize| -> &[u8] {
         match toks.get(k) {
@@ -1158,12 +1159,43 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                         record(toks[rb + 1].1, toks[e].2);
                     }
                 }
+                // Removing a leading element consumes its comma. Remember
+                // tuple expressions so (#[cfg(no)] x, y) stays a tuple.
+                if i > 0 && t(i - 1) == b"(" && t(e) == b","
+                    && (i < 2 || matches!(t(i - 2), b"=" | b"(" | b"[" | b"{" | b"," | b";" | b"return" | b"break" | b"=>"))
+                {
+                    let close = matching(s, &toks, i - 1);
+                    if close < toks.len() && close > e { tuple_tails.push((e + 1, close)); }
+                }
                 blank(&mut out, attrs_start(s, &toks, i), toks[e.max(rb)].2);
                 i = e.max(rb) + 1;
             }
             continue;
         }
         i += 1;
+    }
+    // Find surviving top-level separators after every cfg in the
+    // group has been processed. Insert from right to left so offsets
+    // still refer to the original token stream.
+    let mut commas = Vec::new();
+    for (mut k, close) in tuple_tails {
+        let mut one = false;
+        while k < close {
+            if out[toks[k].1].is_ascii_whitespace() {
+                k += 1;
+                continue;
+            }
+            if t(k) == b"," { one = false; break; }
+            one = true;
+            if matches!(t(k), b"(" | b"[" | b"{") { k = matching(s, &toks, k); }
+            k = k.saturating_add(1);
+        }
+        if one { commas.push(toks[close].1); }
+    }
+    commas.sort_unstable();
+    for at in commas.into_iter().rev() {
+        out.insert(at, b',');
+        inserted(at, 1);
     }
     if changed { String::from_utf8(out).ok() } else { None }
 }

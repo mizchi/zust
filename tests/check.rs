@@ -15590,3 +15590,27 @@ fn pin_projection_and_unwind_safety_follow_the_stored_value() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn older_macro_tokens_and_forwarded_statements_keep_their_meaning() {
+    let check = |edition, src: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
+    let lifetime = "macro_rules! m { ('r # name) => {}; ($l:lifetime) => {compile_error!(\"new lifetime\")}; } m!('r#name); fn main() {}";
+    let string = r#"macro_rules! m { (c $s:literal) => {}; ($s:literal) => {compile_error!("new literal")}; } m!(c"ok"); fn main() {}"#;
+    for src in [lifetime, string] {
+        for edition in [2015, 2018] {
+            let ds = check(edition, src);
+            assert!(ds.is_empty(), "{src}: {ds:?}");
+        }
+        assert!(check(2021, src).iter().any(|d| d.msg.contains("new ")), "{src}");
+    }
+    for src in [
+        "macro_rules! m { ($s:stmt) => {{ $s }}; } fn main() { m!(#[allow(unused)] let t = 7); }",
+        "macro_rules! m { ($e:expr) => {{ (|x| $e)(9u8) }}; } fn main() { let x = false; let _: bool = m!(x); }",
+        "fn main() { let x = 9; let _: u64 = x.clone(); let _: (u64,) = (#[cfg(any())] false, x); }",
+        "fn main() { let _: () = (#[cfg(any())] 1, #[cfg(any())] 2); }",
+        "fn f<T: Send + 'static>(x: T) { panic!(x) } fn main() { panic!(\"{\") }",
+    ] {
+        let ds = check(2018, src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
