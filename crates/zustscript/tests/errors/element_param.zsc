@@ -1,0 +1,2 @@
+// expect: `xs` is not mutable
+fn f(xs: Array<i32>) -> () { xs[0] = 1; }

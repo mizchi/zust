@@ -49,8 +49,12 @@ pub struct Js<'a> {
     /// import the helpers from the shared `zsc-runtime.js` (the default), or write them into the module
     pub shared_runtime: bool,
     pub wasm_wanted: Vec<(String, Vec<Ty>)>,
-    /// the `push` / `concat` calls of the function being written that append in place ([`crate::own::inplace_pushes`])
+    /// the `push` / `concat` calls of the function being written that append in place ([`crate::own::inplace_changes`])
     inplace: HashSet<Id>,
+    /// the arrays copied where they are read or given ([`crate::own::Places`])
+    copies: HashSet<Id>,
+    /// [`crate::own::only_read_params`] of the module
+    only_read: HashMap<String, Vec<bool>>,
     /// the comparators written for `==` by content (one per type, `$eq1` ..), and their definitions
     eqs: HashMap<Ty, String>,
     eq_defs: String,
@@ -181,9 +185,11 @@ const HELPERS: &[(&str, &str)] = &[
     ("$f64_to_i32", "function $f64_to_i32(x) {\n  return x !== x ? 0 : x >= 2147483647 ? 2147483647 : x <= -2147483648 ? -2147483648 : x | 0;\n}"),
     ("$f64_to_u32", "function $f64_to_u32(x) {\n  return x !== x || x <= 0 ? 0 : x >= 4294967295 ? 4294967295 : x >>> 0;\n}"),
     ("$f64_to_i64", "function $f64_to_i64(x) {\n  if (x !== x) return 0n;\n  if (x >= 9223372036854775807) return 9223372036854775807n;\n  if (x <= -9223372036854775808) return -9223372036854775808n;\n  return BigInt(Math.trunc(x));\n}"),
+    // (`a[i] = v`, evaluated in this order)
+    ("$set", "function $set(i, v, a) {\n  if (i >= 0 && i < a.length) a[i] = v;\n  else throw new RangeError(\"index out of bounds: the len is \" + a.length + \" but the index is \" + i);\n}"),
     ("$at", "function $at(a, i) {\n  if (i >= 0 && i < a.length) return a[i];\n  throw new RangeError(\"index out of bounds: the len is \" + a.length + \" but the index is \" + i);\n}"),
     ("$range", "function $range(a, b) {\n  const r = [];\n  for (let i = a; i < b; i++) r.push(i);\n  return r;\n}"),
-    // (appends `ys` onto `xs` in place: only onto an array no one else can see, see own::inplace_pushes)
+    // (appends `ys` onto `xs` in place: only onto an array no one else can see, see own::inplace_changes)
     ("$append", "function $append(xs, ys) {\n  for (let i = 0; i < ys.length; i++) xs.push(ys[i]);\n  return xs;\n}"),
     ("$fold", "function $fold(xs, acc, f) {\n  for (let i = 0; i < xs.length; i++) acc = f(acc, xs[i]);\n  return acc;\n}"),
     ("$rangeFold", "function $rangeFold(a, b, acc, f) {\n  for (let i = a; i < b; i++) acc = f(acc, i);\n  return acc;\n}"),
@@ -279,6 +285,8 @@ impl<'a> Js<'a> {
             shared_runtime: true,
             wasm_wanted: vec![],
             inplace: HashSet::new(),
+            copies: HashSet::new(),
+            only_read: HashMap::new(),
             eqs: HashMap::new(),
             eq_defs: String::new(),
             jsons: HashMap::new(),
@@ -350,6 +358,7 @@ impl<'a> Js<'a> {
         for t in ["Math", "String", "Number", "BigInt", "Array", "Object", "Float64Array", "Float32Array", "Int32Array", "console", "JSON", "Map", "Set", "RangeError"] {
             self.module_names.insert(t.to_string());
         }
+        self.only_read = crate::own::only_read_params(items, self.info);
         let mut bodies: HashMap<&String, &Item> = HashMap::new();
         for it in items {
             if let Item::Fn { name, public, generics, bounds, .. } = it {
@@ -436,7 +445,8 @@ impl<'a> Js<'a> {
         self.declared.clear();
         let ps: Vec<String> = args.iter().map(|a| self.bind(&a.0)).collect();
         let params: Vec<String> = args.iter().map(|a| a.0.clone()).collect();
-        self.inplace = crate::own::inplace_pushes(&params, body, self.info);
+        let places = crate::own::inplace_changes(&params, body, self.info, &self.only_read);
+        (self.inplace, self.copies) = (places.inplace, places.copies);
         let saved = std::mem::take(&mut self.out);
         let is_async = matches!(it, Item::Fn { is_async: true, .. });
         self.line(&format!("{}{}function{} {js_name}({}) {{", if public { "export " } else { "" }, if is_async { "async " } else { "" }, if gen_ { "*" } else { "" }, ps.join(", ")));
@@ -604,6 +614,13 @@ impl<'a> Js<'a> {
             }
         };
         match &e.kind {
+            EK::Assign(n, x) if let EK::SetAt(_, i, v) = &x.kind => {
+                self.helpers.insert("$set");
+                let v = self.seq(&[i, v]);
+                self.line(&format!("$set({}, {}, {});", v[0], v[1], self.local(n)));
+                unit(self);
+                return;
+            }
             EK::Assign(n, x) => {
                 let target = self.local(n);
                 if Self::complex(x) {
@@ -752,7 +769,7 @@ impl<'a> Js<'a> {
                 // (a guard may assign the local: the arms after it test the value matched, kept first)
                 let guarded = arms.iter().any(|a| a.guard.is_some());
                 let subj = match &s.kind {
-                    EK::Var(n) if matches!(self.info.callee.get(&s.id), Some(Callee::Local)) && !guarded => self.local(n),
+                    EK::Var(n) if matches!(self.info.callee.get(&s.id), Some(Callee::Local)) && !guarded && !self.copies.contains(&s.id) => self.local(n),
                     _ => {
                         let t = self.fresh();
                         let v = self.expr(s);
@@ -1195,7 +1212,7 @@ impl<'a> Js<'a> {
             (On::Map, "insert") => format!("new Map({recv}).set({}, {})", a[0], a[1]),
             (On::Set, "insert") if self.inplace.contains(&e.id) => format!("{recv}.add({})", a[0]),
             (On::Set, "insert") => format!("new Set({recv}).add({})", a[0]),
-            (On::Map | On::Set, "remove") if self.inplace.contains(&e.id) => format!("({recv}.delete({}), {recv})", a[0]),
+            (On::Map | On::Set, "remove") if self.inplace.contains(&e.id) && !matches!(&e.kind, EK::Method(r, ..) if matches!(r.kind, EK::Method(..))) => format!("({recv}.delete({}), {recv})", a[0]),
             (On::Map, "remove") => format!("{}({recv}, {})", h(self, "$m_remove"), a[0]),
             (On::Set, "remove") => format!("{}({recv}, {})", h(self, "$s_remove"), a[0]),
             (On::Map, "keys") => format!("[...{recv}.keys()]"),
@@ -1258,6 +1275,18 @@ impl<'a> Js<'a> {
         if Self::complex(e) {
             return self.iife(e);
         }
+        let s = self.plain_expr(e);
+        if !self.copies.contains(&e.id) {
+            s
+        } else if self.js_prec(e, &s) >= 17 {
+            format!("{s}.slice()")
+        } else {
+            format!("({s}).slice()")
+        }
+    }
+
+    /// An expression, not copied
+    fn plain_expr(&mut self, e: &Expr) -> String {
         match &e.kind {
             EK::Lit(l) => lit(l, self.num(e.id)),
             EK::Var(n) | EK::Path(_, n) => match self.info.callee.get(&e.id).cloned() {
@@ -1428,7 +1457,12 @@ impl<'a> Js<'a> {
                         let f = self.adapt(&args[1], v[1].clone(), 2);
                         format!("$fold({recv}, {}, {f})", v[0])
                     }
-                    // (in place onto a local array no one else sees, at its last use: amortized O(1), not a copy)
+                    // (in place onto an array no one else sees, see own::inplace_changes: amortized O(1), not a copy)
+                    // (the receiver is written twice, so one that is itself a change is appended to by the helper)
+                    Some(B::Push) if self.inplace.contains(&e.id) && matches!(r.kind, EK::Method(..)) => {
+                        self.helpers.insert("$append");
+                        format!("$append({recv}, [{}])", arg(self, 0))
+                    }
                     Some(B::Push) if self.inplace.contains(&e.id) => format!("({recv}.push({}), {recv})", arg(self, 0)),
                     Some(B::Concat) if self.inplace.contains(&e.id) => {
                         self.helpers.insert("$append");
@@ -1534,7 +1568,7 @@ impl<'a> Js<'a> {
             }
             EK::Block(_, Some(t)) => self.expr(t),
             EK::Block(_, None) => "undefined".into(),
-            EK::Match(..) | EK::Assign(..) | EK::While(..) | EK::For(..) | EK::Loop(_) | EK::Break | EK::Continue | EK::Return(_) => unreachable!(),
+            EK::Match(..) | EK::Assign(..) | EK::SetAt(..) | EK::While(..) | EK::For(..) | EK::Loop(_) | EK::Break | EK::Continue | EK::Return(_) => unreachable!(),
             EK::Closure(ps, body) => {
                 let saved = (self.gen_, std::mem::take(&mut self.conts), std::mem::take(&mut self.dconts), std::mem::replace(&mut self.arm_tail, false));
                 self.gen_ = false;
@@ -2239,7 +2273,7 @@ fn loop_exit(e: &Expr) -> Option<Pos> {
             EK::If(c, t, el) => walk(c).or_else(|| walk(t)).or_else(|| el.as_deref().and_then(walk)),
             EK::Match(s, arms) => walk(s).or_else(|| arms.iter().find_map(|a| a.guard.as_ref().and_then(walk).or_else(|| walk(&a.body)))),
             EK::Assign(_, x) | EK::Un(_, x) | EK::Field(x, _) | EK::Cast(x, _) | EK::Try(x) | EK::Await(x) => walk(x),
-            EK::Bin(_, a, b) | EK::Index(a, b) => walk(a).or_else(|| walk(b)),
+            EK::Bin(_, a, b) | EK::Index(a, b) | EK::SetAt(_, a, b) => walk(a).or_else(|| walk(b)),
             EK::Call(f, a) => walk(f).or_else(|| a.iter().find_map(walk)),
             EK::Method(r, _, a) => walk(r).or_else(|| a.iter().find_map(walk)),
             EK::Array(xs) | EK::Tuple(xs) | EK::Interp(_, xs) => xs.iter().find_map(walk),
@@ -2626,8 +2660,8 @@ pub fn brand_runtime(used: &[&str]) -> String {
     o
 }
 
-/// An enum's type in the `.d.ts`: a union of string literals, or of `{ TAG, _0, .. }` objects
-fn enum_dts(name: &str, params: &[String], info: &Info) -> String {
+/// An enum's type in the `.d.ts`: a union of string literals, or of `{ TAG, _0, .. }` objects (`shown`: its name there)
+fn enum_dts(name: &str, shown: &str, params: &[String], info: &Info) -> String {
     let e = &info.enums[name];
     let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
     let alts: Vec<String> = e
@@ -2646,12 +2680,55 @@ fn enum_dts(name: &str, params: &[String], info: &Info) -> String {
             }
         })
         .collect();
-    format!("export type {name}{g} = {};\n\n", alts.join(" | "))
+    format!("export type {shown}{g} = {};\n\n", alts.join(" | "))
+}
+
+/// A name in a `.d.ts`: where it starts, in bytes, its length, and the declaration it is of
+pub type Mapped = (usize, usize, Pos);
+
+/// The `.d.ts` with each name's declaration: `\u{1}line,col\u{2}name\u{3}` (no name has these characters)
+fn marked(at: Option<&Pos>, name: &str) -> String {
+    at.map_or_else(|| name.to_string(), |p| format!("\u{1}{},{}\u{2}{name}\u{3}", p.line, p.col))
+}
+
+/// The text without the marks of [`marked`], and what they said
+fn unmarked(s: &str) -> (String, Vec<Mapped>) {
+    let (mut o, mut found) = (String::with_capacity(s.len()), vec![]);
+    let mut rest = s;
+    let mark = |r: &str| {
+        let (p, r) = r.split_once('\u{2}')?;
+        let (l, c) = p.split_once(',')?;
+        Some((Pos { line: l.parse().ok()?, col: c.parse().ok()? }, r.len(), r.find('\u{3}')?))
+    };
+    while let Some(k) = rest.find('\u{1}') {
+        o.push_str(&rest[..k]);
+        rest = &rest[k + 1..];
+        // (a TS file's own text may hold the character)
+        let Some((pos, left, len)) = mark(rest) else {
+            o.push('\u{1}');
+            continue;
+        };
+        rest = &rest[rest.len() - left..];
+        found.push((o.len(), len, pos));
+        o.push_str(&rest[..len]);
+        rest = &rest[len + 1..];
+    }
+    o.push_str(rest);
+    (o, found)
 }
 
 /// The `.d.ts`, and the numeric brands it uses
 /// (`spec`: the module specifier of a TS file a record was read from, from the `.d.ts`'s directory)
 pub fn dts(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn Fn(&std::path::Path) -> String) -> (String, Vec<&'static str>) {
+    let (text, used, _) = dts_mapped(items, info, shared_runtime, spec, &HashMap::new());
+    (text, used)
+}
+
+/// [`dts`], and where the names in it are declared, in order: those `names` (the parser's) has. A declaration the
+/// checker did not get to, in a file with errors, is left out
+pub fn dts_mapped(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn Fn(&std::path::Path) -> String, names: &HashMap<Pos, ItemNames>) -> (String, Vec<&'static str>, Vec<Mapped>) {
+    let name_at = |pos: &Pos, n: &str| marked(names.get(pos).map(|a| &a.name), n);
+    let member_at = |pos: &Pos, k: usize, n: &str| marked(names.get(pos).and_then(|a| a.members.get(k)), n);
     let mut o = String::new();
     USES_JSX.with(|u| u.set(false));
     // (a record read from a TS file is that file's type: imported, not declared again)
@@ -2674,43 +2751,43 @@ pub fn dts(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn Fn(&std
                 }
                 o.push_str("}\n\n");
             }
-            Item::Record { name, params, .. } => {
-                let r = &info.records[name];
+            Item::Record { name, params, pos, .. } => {
+                let Some(r) = info.records.get(name) else { continue };
                 let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
-                let _ = writeln!(o, "export interface {name}{g} {{");
-                for (f, t) in &r.fields {
-                    let _ = writeln!(o, "  readonly {f}: {};", ts(t));
+                let _ = writeln!(o, "export interface {}{g} {{", name_at(pos, name));
+                for (k, (f, t)) in r.fields.iter().enumerate() {
+                    let _ = writeln!(o, "  readonly {}: {};", member_at(pos, k, f), ts(t));
                 }
                 o.push_str("}\n\n");
             }
             // (the prelude's: declared below, when the declarations use it)
             Item::Enum { pos, .. } if crate::ast::is_prelude(*pos) => {}
-            Item::Enum { name, params, .. } => o.push_str(&enum_dts(name, params, info)),
-            Item::Fn { name, public: true, generics, bounds, args, .. } if !bounds.is_empty() => {
-                let s = &info.fns[name];
+            Item::Enum { name, params, pos, .. } if info.enums.contains_key(name) => o.push_str(&enum_dts(name, &name_at(pos, name), params, info)),
+            Item::Fn { name, public: true, generics, bounds, args, pos, .. } if !bounds.is_empty() => {
+                let Some(s) = info.fns.get(name) else { continue };
                 for targs in all_instances(generics, bounds) {
                     let m: HashMap<String, Ty> = generics.iter().cloned().zip(targs.iter().cloned()).collect();
-                    let ps: Vec<String> = args.iter().zip(&s.args).map(|((n, _), t)| format!("{}: {}", ident(n), ts(&subst_ty(t, &m)))).collect();
-                    let _ = writeln!(o, "export declare function {}({}): {};", inst_name(name, &targs), ps.join(", "), ts(&subst_ty(&s.ret, &m)));
+                    let ps: Vec<String> = args.iter().zip(&s.args).enumerate().map(|(k, ((n, _), t))| format!("{}: {}", member_at(pos, k, &ident(n)), ts(&subst_ty(t, &m)))).collect();
+                    let _ = writeln!(o, "export declare function {}({}): {};", name_at(pos, &inst_name(name, &targs)), ps.join(", "), ts(&subst_ty(&s.ret, &m)));
                 }
             }
-            Item::Fn { name, public: true, generics, args, .. } => {
-                let s = &info.fns[name];
+            Item::Fn { name, public: true, generics, args, pos, .. } => {
+                let (Some(s), Some(effects)) = (info.fns.get(name), info.effects.get(name)) else { continue };
                 let g = if generics.is_empty() { String::new() } else { format!("<{}>", generics.join(", ")) };
-                let ps: Vec<String> = args.iter().zip(&s.args).map(|((n, _), t)| format!("{}: {}", ident(n), ts(t))).collect();
-                let r = if info.effects[name].is_empty() {
+                let ps: Vec<String> = args.iter().zip(&s.args).enumerate().map(|(k, ((n, _), t))| format!("{}: {}", member_at(pos, k, &ident(n)), ts(t))).collect();
+                let r = if effects.is_empty() {
                     ts(&s.ret)
                 } else {
                     // (an effectful function is a generator of the effects' operations)
-                    let ops: Vec<&String> = info.effects[name].iter().collect();
+                    let ops: Vec<&String> = effects.iter().collect();
                     format!("Generator<{}, {}, unknown>", ops.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" | "), ts(&s.ret))
                 };
-                let _ = writeln!(o, "export declare function {}{g}({}): {r};", ident(name), ps.join(", "));
+                let _ = writeln!(o, "export declare function {}{g}({}): {r};", name_at(pos, &ident(name)), ps.join(", "));
             }
-            Item::WasmFn { name, public: true, .. } => {
-                let (args, ret) = &info.wasm[name];
-                let ps: Vec<String> = args.iter().map(|(n, w)| format!("{}: {}", ident(n), ts(&crate::check::wty_to_ty(w)))).collect();
-                let _ = writeln!(o, "/** compiled to wasm */\nexport declare function {}({}): {};", ident(name), ps.join(", "), ts(&crate::check::wty_to_ty(ret)));
+            Item::WasmFn { name, public: true, pos, .. } => {
+                let Some((args, ret)) = info.wasm.get(name) else { continue };
+                let ps: Vec<String> = args.iter().enumerate().map(|(k, (n, w))| format!("{}: {}", member_at(pos, k, &ident(n)), ts(&crate::check::wty_to_ty(w)))).collect();
+                let _ = writeln!(o, "/** compiled to wasm */\nexport declare function {}({}): {};", name_at(pos, &ident(name)), ps.join(", "), ts(&crate::check::wty_to_ty(ret)));
             }
             _ => {}
         }
@@ -2721,7 +2798,7 @@ pub fn dts(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn Fn(&std
             && crate::ast::is_prelude(*pos)
             && uses_word(&o, name)
         {
-            o = enum_dts(name, params, info) + &o;
+            o = enum_dts(name, name, params, info) + &o;
         }
     }
     // (an extern type is TS's: imported from its module, or named as TS names it)
@@ -2768,5 +2845,6 @@ pub fn dts(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn Fn(&std
         }
         h.push('\n');
     }
-    (h + &o, used)
+    let (text, found) = unmarked(&(h + &o));
+    (text, used, found)
 }

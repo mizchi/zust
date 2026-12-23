@@ -4,6 +4,8 @@
 //!
 //!   zsc lsp [--zustc PATH]    (a language server on stdin / stdout: src/lsp.rs)
 //!
+//!   zsc content-mapper        (gives TypeScript 7.1 the types of `.zsc` files: src/mapper.rs)
+//!
 //! (`--no-simd` compiles `@simd fn`s through zustc like `@wasm` ones (no vectors).
 //! `--emit-rust` writes a Rust module instead of a JS/Wasm package.
 //! `--all-js` runs SIMD kernels as JS and rejects Rust-only `@wasm fn`s.
@@ -24,6 +26,7 @@ mod emit;
 mod js;
 mod lower;
 mod lsp;
+mod mapper;
 mod own;
 mod simd;
 mod complete;
@@ -50,6 +53,12 @@ fn main() {
             }
         }
         std::process::exit(lsp::main(zustc.unwrap_or_else(default_zustc)));
+    }
+    if std::env::args().nth(1).as_deref() == Some("content-mapper") {
+        if std::env::args().len() > 2 {
+            die("usage: zsc content-mapper");
+        }
+        std::process::exit(mapper::main());
     }
     // (the passes are recursive: a deep source needs more stack than the main thread has)
     let run = std::thread::Builder::new().stack_size(analysis::STACK).spawn(compile).unwrap_or_else(|e| die(&format!("starting the compiler's thread: {e}")));
@@ -287,7 +296,7 @@ fn report_warnings(file: &str, src: &str, ws: &[(ast::Pos, String)]) {
 }
 
 fn usage() -> ! {
-    die("usage: zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--inline-runtime] [--check-externs]\n       zsc lsp [--zustc PATH]")
+    die("usage: zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--inline-runtime] [--check-externs]\n       zsc lsp [--zustc PATH]\n       zsc content-mapper")
 }
 
 fn die(m: &str) -> ! {

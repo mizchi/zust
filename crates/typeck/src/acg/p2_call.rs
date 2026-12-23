@@ -7281,6 +7281,10 @@ impl Cx<'_> {
         // (a temporary receiver's holder ends after the call, which takes it after the arguments)
         let mut consumed_holder = None;
         let mut moved_field = None;
+        // (an argument may write to the place the receiver is taken from: `v.join({ v = new(); 1 })`)
+        if !matches!(recv_ty, Ty::Ref(..)) && st.is_agg() && !margs.is_empty() && self.written_by(recv, &mut margs.iter()) {
+            recv_v = self.own_place(recv_v, st);
+        }
         if !matches!(recv_ty, Ty::Ref(..)) && self.needs_drop(st) {
             match recv_temp {
                 Some(f) => self.clear_flag(f),
