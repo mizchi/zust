@@ -1233,7 +1233,21 @@ impl<'p> Solver<'p> {
                     f = self.adt_args[st as usize];
                 }
                 Some(Shape::Adt(b, st, l)) => {
-                    let cid = *self.prog.closure_of_struct.get(&b)?;
+                    let Some(&cid) = self.prog.closure_of_struct.get(&b) else {
+                        // A call through Deref<Target = dyn Fn(T)> constrains the
+                        // receiver's T even before its initializer has a concrete type.
+                        let d = self.prog.method(b, "deref")?;
+                        let sig = &self.prog.sigs[d as usize];
+                        let Ty::Ref(false, target @ Ty::Dyn(_)) = sig.ret else { return None };
+                        if sig.impl_trait.as_deref()?.rsplit("::").next()? != "Deref" { return None; }
+                        let vars = self.adt_vars_of(st, l);
+                        let mut pv = Vec::with_capacity(sig.generics.len());
+                        for i in 0..sig.generics.len() {
+                            pv.push(Some(*vars.get(self.deref_arg(d, i as u8)?)?));
+                        }
+                        f = self.known_g(*target, &mut pv);
+                        continue;
+                    };
                     let s0 = &self.prog.sigs[cid as usize];
                     if s0.params.len() != n + 1 {
                         return None;

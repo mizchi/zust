@@ -3265,6 +3265,7 @@ impl Cx<'_> {
                 let unsizing = match to {
                     Ty::Box(Ty::Dyn(_) | Ty::Slice(_)) => true,
                     Ty::Struct(sid) => pinned_object(to)
+                        || self.prog.rc_receiver(to).is_some_and(|(_, inner)| inner.is_dst_struct() || matches!(inner, Ty::Slice(_)))
                         || self.prog.structs[sid as usize].args.iter().any(|a| matches!(a, Ty::Dyn(_))),
                     _ => false,
                 };
@@ -3465,8 +3466,6 @@ impl Cx<'_> {
                 if matches!(to, Ty::Ptr(..)) && has_hole(self.prog, to) {
                     return err(SP, "cannot cast to a pointer of an unknown kind (E0641)");
                 }
-                // (a cast to the same type: `f as fn()` with f: fn(); under `#![deny(trivial_casts)]` a reference's is
-                // one, as `r as &u8` with r: &u8)
                 // An explicit reference cast may use the same deref
                 // coercion as an annotated binding. Evaluate the operand once.
                 if let (Ty::Ref(_, Ty::Struct(sid)), Ty::Ref(false, Ty::Str)) = (from, to)
@@ -3475,6 +3474,8 @@ impl Cx<'_> {
                     let (value, coerced) = self.deref_coerce(v, from, to);
                     if coerced == to { return Ok((value, to)); }
                 }
+                // (a cast to the same type: `f as fn()` with f: fn(); under `#![deny(trivial_casts)]` a reference's is
+                // one, as `r as &u8` with r: &u8)
                 if from == to && !from.is_int() && !from.is_float() {
                     if tc && matches!(from, Ty::Ref(..)) {
                         let n = self.prog.tn(from);

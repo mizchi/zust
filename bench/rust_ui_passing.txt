@@ -5241,6 +5241,7 @@ compile-fail	include-macros/shebang-in-expr-ctxt.rs
 check-pass	include-macros/shebang-in-item-ctxt.rs
 compile-fail	incoherent-inherent-impls/insufficient-suggestion-issue-141679.rs
 compile-fail	incoherent-inherent-impls/no-other-unrelated-errors.rs
+compile-fail	indexing/ambiguity-after-deref-step.rs
 compile-fail	indexing/index-bot.rs
 compile-fail	indexing/index-help.rs
 compile-fail	indexing/index-with-wrong-type.rs
@@ -9662,6 +9663,7 @@ compile-fail	self/arbitrary-self-types-dyn-incompatible.rs
 compile-fail	self/arbitrary_self_type_mut_difference.rs
 compile-fail	self/arbitrary_self_types_needing_box_or_arc_wrapping.rs
 compile-fail	self/arbitrary_self_types_needing_mut_pin.rs
+run-pass	self/arbitrary_self_types_nested.rs
 check-pass	self/arbitrary_self_types_pin_lifetime-async.rs
 check-pass	self/arbitrary_self_types_pin_lifetime.rs
 compile-fail	self/arbitrary_self_types_pin_lifetime_impl_trait-async.rs
@@ -9670,6 +9672,8 @@ compile-fail	self/arbitrary_self_types_pin_lifetime_mismatch-async.rs
 compile-fail	self/arbitrary_self_types_pin_lifetime_mismatch.rs
 compile-fail	self/arbitrary_self_types_pin_needing_borrow.rs
 run-pass	self/arbitrary_self_types_struct.rs
+run-pass	self/arbitrary_self_types_trait.rs
+run-pass	self/arbitrary_self_types_unsized_struct.rs
 run-pass	self/builtin-superkinds-self-type.rs
 run-pass	self/by-value-self-in-mut-slot.rs
 compile-fail	self/class-missing-self.rs
@@ -10699,6 +10703,7 @@ compile-fail	trait-bounds/negative-bound-not-supported-58857.rs
 compile-fail	trait-bounds/ownership-mismatch-on-arg.rs
 compile-fail	trait-bounds/projection-predicate-not-satisfied-69455.rs
 compile-fail	trait-bounds/restrict-assoc-type-of-generic-bound.rs
+compile-fail	trait-bounds/shadowed-path-in-trait-bound-suggestion.rs
 compile-fail	trait-bounds/sort-missing-ord-bound.rs
 compile-fail	trait-bounds/suggest-maybe-sized-bound.rs
 compile-fail	trait-bounds/super-assoc-mismatch.rs
@@ -11176,6 +11181,7 @@ run-pass	traits/upcast_reorder.rs
 check-pass	traits/use-before-def.rs
 run-pass	traits/virtual-call-parameter-handling.rs
 compile-fail	traits/vtable-res-trait-param.rs
+check-pass	traits/vtable/issue-91807.rs
 compile-fail	traits/well-formed-recursion-limit.rs
 compile-fail	traits/wf-object/no-duplicates.rs
 check-pass	traits/wf-object/reverse-order.rs
@@ -11682,6 +11688,7 @@ compile-fail	underscore-lifetime/where-clause-trait-impl-region-2018.rs
 compile-fail	underscore-lifetime/where-clauses.rs
 run-pass	uniform-paths/basic.rs
 run-pass	uniform-paths/issue-53691.rs
+run-pass	uniform-paths/macros-nested.rs
 run-pass	uniform-paths/macros.rs
 run-pass	uniform-paths/same-crate.rs
 check-pass	uninhabited/diverging-guard.rs
@@ -11795,6 +11802,7 @@ compile-fail	unsafe/unsafe_op_in_unsafe_fn/rfc-2585-unsafe_op_in_unsafe_fn.rs
 compile-fail	unsafe/unsafe_op_in_unsafe_fn/wrapping-unsafe-block-sugg.rs
 compile-fail	unsafe/unused-unsafe-in-nested-fn-lint.rs
 compile-fail	unsized-locals/align.rs
+run-pass	unsized-locals/box-fnonce.rs
 compile-fail	unsized-locals/by-value-trait-dyn-compatibility-rpass.rs
 compile-fail	unsized-locals/by-value-trait-dyn-compatibility.rs
 compile-fail	unsized-locals/ice-size_and_align_of-closure-not-supported-88212.rs

@@ -5369,12 +5369,16 @@ impl Session {
                 continue;
             }
             // (the tree after `std::`: `fs::{a, b}`, or a group of modules, `{fs::{remove_file, File}, env::var}` (cc))
-            if !["fs", "env", "future", "iter", "catch_unwind", "assert_unchecked"].iter().any(|m| rest.contains(m)) {
+            if !["fs", "env", "future", "iter", "catch_unwind", "assert_unchecked", "io"].iter().any(|m| rest.contains(m)) {
                 continue;
             }
             let mut leaves = Vec::new();
             std_use_leaves(rest.trim_end().trim_end_matches(';'), &mut Vec::new(), &mut leaves, 0);
             for (path, local) in leaves {
+                if matches!(path.as_slice(), [m] if m == "io") && root.trim() == "std" && local != "_" {
+                    prog.io_module_imports.push(local);
+                    continue;
+                }
                 let [module, orig] = path.as_slice() else { continue };
                 if !matches!(module.as_str(), "fs" | "env" | "future" | "iter")
                     && !matches!((module.as_str(), orig.as_str()), ("panic", "catch_unwind") | ("hint", "assert_unchecked"))
@@ -28414,6 +28418,7 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
         });
         let projected_where = raw.split_once("where").is_some_and(|(_, rest)| rest.contains("::"));
         let qualified = (is_impl || !summary.aliases.is_empty()) && raw.contains("::");
+        let qualified_adt = !is_impl && raw.contains("::") && raw.contains('<');
         // (a std trait outside the prelude that the header implements or bounds a parameter by, by its name alone, with
         // no import of it: `impl Error for E {}`, `impl<T: Display> W<T>`, `struct W<T: Debug>(T);`)
         let std_trait = is_impl && summary.impl_trait.as_deref()
@@ -28422,7 +28427,7 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
             let n = b.split('<').next().unwrap_or("").trim();
             out_of_scope(n) && !imported(n)
         }));
-        if !shadowed_impl && !projected_where && !qualified && !std_trait && !std_bound {
+        if !shadowed_impl && !projected_where && !qualified && !qualified_adt && !std_trait && !std_bound {
             return None;
         }
         let fragment = if is_impl { std::borrow::Cow::Owned(format!("{raw}}}")) } else { std::borrow::Cow::Borrowed(raw) };
@@ -28433,6 +28438,22 @@ fn unknown_trait_bound(prog: &Program, src: &str, src0: &str, items: &[SrcItem],
             Parsed::Impl(generics, implemented, ..) => (generics, implemented.as_ref().map(|(_, path)| path)),
             _ => return None,
         };
+        // A type shadows an outer module of the same name in its
+        // own bounds. A leading :: still starts at the crate root.
+        if qualified_adt
+            && let Parsed::Struct(owner, ..) | Parsed::Enum(owner, ..) | Parsed::Union(owner, ..) = &parsed.items.first()?.kind
+        {
+            for bound in generic_bounds(generics) {
+                if let Bound::Trait(_, path) = bound
+                    && !path.global && let [first, tail] = path.segs.as_slice()
+                    && first.name == *owner && first.args.is_empty()
+                {
+                    let off = bound_offset(raw, path.pos)?;
+                    let name = format!("{owner}::{}", tail.name);
+                    return diagnostic(item, off, &name, InvalidBound::Missing);
+                }
+            }
+        }
         // After module flattening a trait's final name can resolve even
         // when its original qualifier did not. Check unbound module roots
         // separately from type parameters and associated projections.

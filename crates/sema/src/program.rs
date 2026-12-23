@@ -1394,6 +1394,8 @@ pub struct Program {
     /// std::fs::{read_link, read_to_string};` gives (read_link, fs, read_link) and (read_to_string, fs, ..), `use
     /// std::env::var as get_var;` (get_var, env, var), so a call of the bare name is the module's fn (iana-time-zone)
     pub std_fn_imports: Vec<(String, String, String)>,
+    /// Module names imported by use std::io, including re-exports.
+    pub io_module_imports: Vec<String>,
     /// the fmt traits the program's `use` declarations import (fn bodies' too; of the whole program, not each
     /// scope's): 1 Display, 2 Debug (`use std::fmt::Debug;`, `use core::fmt::{self, Display as _}`; a glob `fmt::*`
     /// both). Which one `x.fmt(f)` calls where x's type has both (#256). Then 4 LowerHex .. 128 UpperExp, and 256
@@ -4735,6 +4737,7 @@ impl Program {
             use_names: FxSet::default(),
             float_mod_uses: 0,
             std_fn_imports: vec![],
+            io_module_imports: vec![],
             fmt_imports: 0,
             fmt_write_scopes: vec![],
             fmt_scopes: vec![],
@@ -29834,6 +29837,17 @@ impl Program {
             && !(self.sigs[r as usize].has_self && std_str_fn())
         {
             return Some(r);
+        }
+        // A module imported from std can share its name with a struct
+        // flattened from a different scope. Resolve actual methods first.
+        if !self.io_module_imports.is_empty()
+            && let [.., owner, method] = p.segs.as_slice()
+            && !owner.args && matches!(method.name.as_str(), "stdout" | "stderr" | "stdin")
+            && self.io_module_imports.contains(&owner.name)
+        {
+            if let Some(&id) = self.index.get(&format!("__core_{}", method.name)) {
+                return Some(id);
+            }
         }
         // (`str::from_utf8` with `use core::str;`: the module's fn, as `std::str::from_utf8`)
         if p.segs.len() == 2 && !p.global && matches!(p.segs[0].name.as_str(), "str" | "char") && !p.segs[0].args {

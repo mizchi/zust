@@ -6963,7 +6963,24 @@ impl Cx<'_> {
         let mut borrows_box = false;
         // An explicit `self: &Arc<Self>` / `&Rc<Self>` borrows the pointer
         // used to find the method on Self. Its pointee is a different place.
-        let (recv_ty, recv_sid) = if matches!(declared_recv, Ty::Ref(false, _))
+        let (recv_ty, recv_sid) = if let Ty::Ref(false, outer) = declared_recv
+            && *outer != st && nested_pointer_to(prog, *outer, st)
+            && (*outer == p0_ty && matches!(p0, Place::Mem(..))
+                || recv_box.is_some_and(|(_, ty)| ty == *outer))
+        {
+            // Method lookup followed the whole chain. Autoref still borrows
+            // the original smart pointer, including a temporary Box.
+            if let Some((value, ty)) = recv_box.filter(|(_, ty)| *ty == *outer) {
+                let address = self.temp(ty);
+                self.store_scalar(ty, value, address, 0);
+                recv_v = address;
+                borrows_box = true;
+            } else if let Place::Mem(address, offset, _) = p0 {
+                recv_v = self.addr_plus(address, offset);
+            }
+            via_deref = false;
+            (declared_recv, if let Ty::Struct(s) = *outer { s } else { sid })
+        } else if matches!(declared_recv, Ty::Ref(false, _))
             && let Some((pointer, addr, depth)) = shared_pointer
             && let Some((base, pointee)) = prog.rc_receiver(Ty::Struct(pointer))
             && pointee == st && borrows_shared_pointer(id, base, st)
@@ -21473,6 +21490,20 @@ fn returned_closures<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
         }
         _ => {}
     }
+}
+
+fn nested_pointer_to(prog: &Program, mut outer: Ty, target: Ty) -> bool {
+    for depth in 1..=128 {
+        outer = match outer {
+            Ty::Box(inner) => *inner,
+            _ => match prog.rc_receiver(outer) {
+                Some((_, t)) => t,
+                None => return false,
+            },
+        };
+        if outer == target { return depth > 1; }
+    }
+    false
 }
 
 /// Whether a method's declared receiver is a pointer of Self's (`Box<Self>`, std's `Rc<Self>` or `Arc<Self>`, a `Pin`

@@ -16685,3 +16685,30 @@ fn deferred_argument_errors_and_rigid_deref_target() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn local_receiver_inference_and_borrow_scopes() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let call = "struct F<T>(T); impl<T> std::ops::Deref for F<T>{type Target=dyn Fn(T); fn deref(&self)->&Self::Target{unimplemented!()}} fn main(){let f=F(Default::default());f(2u8);}";
+    let index = "fn main(){let v=&Default::default();v[0];let _: &Vec<u8>=v;}";
+    let borrowed = "use std::rc::Rc; struct S(u8); impl S{fn view(self:&Box<Rc<Self>>)->&u8{&self.0}} fn main(){let r=Box::new(Rc::new(S(1))).view();println!(\"{}\",r);}";
+    let shadow = "mod m {pub trait Tr{}} mod n {pub struct m<T:m::Tr>(T);} fn main(){}";
+    for (src, error) in [
+        (call.replace("f(2u8);", ""), "cannot infer"),
+        (index.into(), "E0282"),
+        (borrowed.into(), "E0716"),
+        (shadow.into(), "cannot find trait"),
+    ] {
+        let ds = check(&src);
+        assert!(ds.iter().any(|d| d.msg.contains(error)), "{src}: {ds:?}");
+    }
+    for src in [
+        call.to_owned(),
+        index.replace("let v=", "let v:&Vec<u8>="),
+        shadow.replace("T:m::Tr", "T:crate::m::Tr"),
+        "use std::io; mod output { pub use std::io; } fn main(){let _=io::stdout();let _=output::io::stdout();}".to_owned(),
+    ] {
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

@@ -6461,17 +6461,22 @@ impl Cx<'_> {
                     {
                         return Err(self.at(path.pos, format!("this function takes {} arguments but {} supplied (E0057)", params.len(), args.len())));
                     }
-                    // Field selection needs a known receiver at the
-                    // point of the access. A later assignment may have
-                    // supplied a whole-body inference hint too late.
+                    // Field lookup and indexing must choose a receiver before
+                    // later uses can constrain an unqualified Default call.
                     if self.user_code && ann_ty.is_none()
-                        && let Some(Expr::Call(f, args)) = init && args.is_empty()
-                        && matches!(&**f, Expr::Path(None, p) if matches!(p.segs.as_slice(), [tr, method]
-                            if tr.name == "Default" && tr.args.is_empty() && method.name == "default"))
-                        && let Some(Stmt::Expr(Expr::Field(receiver, _, _), _)) = blk.stmts.get(i+1)
-                        && matches!(&**receiver, Expr::Path(None, path) if ident_of(path) == Some(&name))
+                        && let Some(init) = init
+                        && let Some(Stmt::Expr(access, _)) = blk.stmts.get(i + 1)
+                        && let Expr::Field(receiver, ..) | Expr::Index(receiver, ..) = strip_paren(access)
+                        && matches!(strip_paren(receiver), Expr::Path(None, path) if ident_of(path) == Some(&name))
                     {
-                        return Err(self.at(*let_at, format!("type annotations needed for `{name}` (E0282)")));
+                        let mut value = strip_paren(init);
+                        while let Expr::Ref(_, inner) = value { value = strip_paren(inner); }
+                        if let Expr::Call(f, args) = value && args.is_empty()
+                            && matches!(&**f, Expr::Path(None, p) if matches!(p.segs.as_slice(), [tr, method]
+                                if tr.name == "Default" && tr.args.is_empty() && method.name == "default" && method.args.is_empty()))
+                        {
+                            return Err(self.at(*let_at, format!("type annotations needed for `{name}` (E0282)")));
+                        }
                     }
                     // Range expressions use ops::Range and its siblings.
                     // The new range module has distinct nominal types.

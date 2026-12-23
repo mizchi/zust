@@ -2593,6 +2593,16 @@ impl Cx<'_> {
                     let mut stmts = lets;
                     stmts.push(Stmt::Expr(Expr::If(Box::new(Expr::Unary("!".into(), Box::new(Expr::Paren(Box::new(cmp))), crate::parse::Span::default())), fail, None), false));
                     let e: &Expr = self.keep_expr(Expr::Block(None, false, PBlock { stmts, spos: Default::default() }));
+                    // Both operands belong to one assertion expression. Their
+                    // temporary receivers live through comparison and formatting,
+                    // just as the generated shared references do.
+                    if self.bk_on() && let Expr::Block(_, _, block) = e {
+                        for stmt in &block.stmts[..2] {
+                            if let Stmt::Let(_, _, Some(init), _, _) = stmt {
+                                borrowck::direct_ref_recv(self.prog, init, &mut self.bk.extended);
+                            }
+                        }
+                    }
                     // The generated let no longer points at the argument tree inference solved.
                     // Preserve inferred array and numeric types for the generated temporaries.
                     if let Some(args) = self.macro_args_of(g) {
