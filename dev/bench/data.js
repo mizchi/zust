@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798045212108,
+  "lastUpdate": 1798045223986,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -591876,6 +591876,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/27828ed4b9dcaced312ed222906e3520420ebcb4"
         },
         "date": 1798042585646,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 94.89,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2488,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 98.09,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1844,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 96.71,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 147,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 97.32,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7419,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0ec7ebd76a4e761fe1be1b7964c2a8a640329f43",
+          "message": "Borrow check: a str, a slice or an element reached through a reference to a shared one (#2487)\n\n`t.trim()`, `&t[1..]`, `t.first()` and `t[0]` with `t: &&'a str`, `&&'a [T]`\nor `&Vec<&'a str>` give what the inner reference borrows, as `(*t).trim()` did:\nthe implicit dereference copies it out. They were taken as borrows of the\nouter reference, so a value returned or used after it was E0515 / E0505.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T15:36:37Z",
+          "tree_id": "6ded5140cb3115fc13b2ea2d06c5865177ca6b4c",
+          "url": "https://github.com/mizchi/zust/commit/0ec7ebd76a4e761fe1be1b7964c2a8a640329f43"
+        },
+        "date": 1798045222085,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
