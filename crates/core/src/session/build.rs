@@ -5341,13 +5341,16 @@ impl Session {
             // (the own texts of the dependencies kept with their interface only, read when asked)
             let mut own_texts = OwnTexts::new(crates.len());
             let mut defs: Vec<String> = (0..crates.len()).map(|i| {
-                let mut qualified = String::new();
-                if need[i] {
-                    let source = &loaded[i].as_ref().unwrap().0;
-                    let exported = self.kept_text_by(out_dir, &crates[i].name, "macro-defs", &[text_keys[i]], || Some(crate::macros::macro_defs(source))).unwrap_or_default();
-                    crate::macros::append_dependency_macros(&mut qualified, &exported, &crates[i].name);
-                }
-                qualified
+                if !need[i] { return String::new(); }
+                // Cache the form that dependents consume. Qualifying $crate
+                // rescans every exported macro, even on a one-line app edit.
+                let source = &loaded[i].as_ref().unwrap().0;
+                let name = &crates[i].name;
+                self.kept_text_by(out_dir, name, "macro-defs", &[text_keys[i], crate::key::text_key(name.as_bytes())], || {
+                    let mut qualified = String::new();
+                    crate::macros::append_dependency_macros(&mut qualified, &crate::macros::macro_defs(source), name);
+                    Some(qualified)
+                }).unwrap_or_default()
             }).collect();
             for &i in &order {
                 if !need[i] || (checking && (prep_err[i].is_some() || all_deps(i).iter().any(|&j| prep_err[j].is_some()))) {
