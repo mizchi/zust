@@ -2658,6 +2658,20 @@ impl Cx<'_> {
             Expr::Binary(..) => self.binary(e, expected, false),
             Expr::AssignOp(_, left, _, _) => self.assign_op(e, left, expected, false),
             Expr::Assign(left, right, asp) => {
+                // Unit variants in a destructuring assignment are patterns,
+                // not storage locations. A sole variant always matches.
+                if let Expr::Path(None, path) = strip_paren(left)
+                    && path.segs.len() >= 2
+                    && let Some((sid, vi)) = self.prog.variant_by_p(&crate::program::PPath::of(path), self.self_sid)
+                    && self.prog.structs[sid as usize].variants.len() == 1
+                    && self.prog.structs[sid as usize].variants[vi].kind == crate::types::VariantKind::Unit
+                {
+                    let (v, ty) = self.expr(right, Some(Ty::Struct(sid)))?;
+                    if ty == Ty::Never { return Ok((None, ty)); }
+                    self.same(expr_start(right), ty, Ty::Struct(sid))?;
+                    if let Some(v) = v { self.own_temp(v, ty); }
+                    return Ok((None, Ty::Unit));
+                }
                 if let Some(m) = self.prog.any_immutable_static.then(|| self.immutable_static(left)).flatten() {
                     return err(expr_start(left), m);
                 }

@@ -96,6 +96,7 @@ run-pass	array-slice-vec/fixed-length-vector-pattern-matching-7784.rs
 run-pass	array-slice-vec/fixed-size-arrays-zero-size-types-8898.rs
 run-pass	array-slice-vec/fixed_length_copy.rs
 run-pass	array-slice-vec/huge-largest-array.rs
+check-pass	array-slice-vec/infer_array_len.rs
 run-pass	array-slice-vec/issue-15730.rs
 run-pass	array-slice-vec/issue-18425.rs
 compile-fail	array-slice-vec/issue-69103-extra-binding-subslice.rs
@@ -2162,6 +2163,7 @@ compile-fail	const-generics/adt_const_params/const_param_ty_trait_no_gate.rs
 check-pass	const-generics/apit-with-const-param.rs
 check-pass	const-generics/arg-in-pat-1.rs
 check-pass	const-generics/arg-in-pat-2.rs
+check-pass	const-generics/arg-in-pat-3.rs
 compile-fail	const-generics/argument_order.rs
 check-pass	const-generics/array-impls/alloc-traits-impls-length-32.rs
 check-pass	const-generics/array-impls/alloc-traits-impls-length-33.rs
@@ -2221,6 +2223,7 @@ run-pass	const-generics/defaults/simple-defaults.rs
 run-pass	const-generics/defaults/trait_object_lt_defaults.rs
 run-pass	const-generics/defaults/trait_objects.rs
 compile-fail	const-generics/defaults/trait_objects_fail.rs
+check-pass	const-generics/defaults/type-default-const-param-name.rs
 compile-fail	const-generics/defaults/wfness.rs
 compile-fail	const-generics/defaults/wrong-order.rs
 check-pass	const-generics/deref-into-array-generic.rs
@@ -2311,6 +2314,7 @@ compile-fail	const-generics/issues/issue-80375.rs
 compile-fail	const-generics/issues/issue-83466.rs
 compile-fail	const-generics/issues/issue-86820.rs
 compile-fail	const-generics/issues/issue-87493.rs
+check-pass	const-generics/issues/issue-96654.rs
 build-pass	const-generics/issues/issue-97634.rs
 compile-fail	const-generics/kind_mismatch.rs
 compile-fail	const-generics/lifetime-in-const-param.rs
@@ -3088,6 +3092,7 @@ compile-fail	destructuring-assignment/note-unsupported.rs
 compile-fail	destructuring-assignment/refutable-enum-assignment.rs
 run-pass	destructuring-assignment/slice_destructure.rs
 compile-fail	destructuring-assignment/slice_destructure_fail.rs
+check-pass	destructuring-assignment/struct-or-enum-variant-path.rs
 run-pass	destructuring-assignment/struct_destructure.rs
 compile-fail	destructuring-assignment/struct_destructure_fail.rs
 run-pass	destructuring-assignment/tuple_destructure.rs
@@ -7061,6 +7066,8 @@ check-pass	nll/issue-55825-const-fn.rs
 compile-fail	nll/issue-57100.rs
 compile-fail	nll/issue-57265-return-type-wf-check.rs
 compile-fail	nll/issue-57280-1-flipped.rs
+check-pass	nll/issue-57280-1.rs
+check-pass	nll/issue-57280.rs
 compile-fail	nll/issue-57362-1.rs
 compile-fail	nll/issue-57362-2.rs
 compile-fail	nll/issue-57642-higher-ranked-subtype.rs
@@ -8371,6 +8378,7 @@ check-pass	pattern/rfc-3627-match-ergonomics-2024/min_match_ergonomics_success.r
 compile-fail	pattern/rfc-3637-guard-patterns/only-resolve-top-level-guard-expr-once-ice-141265.rs
 compile-fail	pattern/self-ctor-133272.rs
 run-pass	pattern/size-and-align.rs
+check-pass	pattern/slice-array-infer.rs
 run-pass	pattern/slice-pattern-recursion-15104.rs
 compile-fail	pattern/slice-pattern-refutable.rs
 compile-fail	pattern/slice-patterns-ambiguity.rs

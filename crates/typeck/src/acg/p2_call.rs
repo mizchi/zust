@@ -3217,6 +3217,19 @@ impl Cx<'_> {
             }
             return self.expr(ne, expected);
         }
+        // Resolve overlapping method names for distinct array targets.
+        if method == "into" && margs.is_empty() && gargs.is_empty()
+            && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr == "Into")
+            && let Some(target @ (Ty::Array(..) | Ty::Ref(_, Ty::Array(..)))) = expected
+            && let Some(source @ Ty::Struct(_)) = receiver_type
+            && !self.inherent_into_on(source)
+            && let Some(id) = self.trait_candidate_where(&format!("{}::into", self.ty_key(source)), "Into", |id| {
+                let sig = &self.prog.sigs[id as usize];
+                sig.ret == target && sig.params.as_slice() == [source]
+            })
+        {
+            return self.call_fn(id, None, &[recv], None, Some(target), SP);
+        }
         // The blanket `Into` on the receiver can use `From<Receiver>` for these targets.
         // Probe it before looking for methods of the receiver's `Deref` target.
         if method == "into" && margs.is_empty() && gargs.is_empty()

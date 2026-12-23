@@ -1458,7 +1458,7 @@ impl Inf<'_> {
     /// A pattern's path that writes type arguments (`P::<u16>(x, _)`): the value it matches is of that instance
     fn pat_turbofish(&mut self, v: u32, p: &Path, sid: u32) {
         // (a value of another instance (`S::<u16>(_)` matching `S(1u8)`) is then a mismatch where it is built)
-        if p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(_)))) {
+        if p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(_) | GArg::Const(_)))) {
             if let Some(t) = self.variant_turbofish(p, sid) {
                 self.unify_written(v, t);
             }
@@ -3039,6 +3039,13 @@ impl Inf<'_> {
                 // `match &tag { b"NAME" => .. }` makes tag a `[u8; 4]`. Only a reference to a reference is taken off, as
                 // the type check reports it)
                 let refd = matches!(&**e, Expr::Lit(t, _) if t.starts_with(['"', 'r']) || t.starts_with("b\"") || t.starts_with("br"));
+                // A qualified constant matches its value directly, including
+                // any references in the constant's declared type.
+                if matches!(e.as_ref(), Expr::Path(Some(_), _)) {
+                    let value = self.expr(e);
+                    self.unify(v, value);
+                    return;
+                }
                 let (v, _) = if refd { self.deref_refs_to_ref(v, mode) } else { self.auto_deref(v, mode) };
                 let e = match &**e {
                     Expr::Lit(t, _) => self.lit_var(t),
@@ -3057,10 +3064,11 @@ impl Inf<'_> {
                 let (v, _) = self.auto_deref(v, mode);
                 if let Some((sid, vi)) = self.variant_by(p) {
                     self.pat_fields(v, sid, Some(vi));
-                } else if let Some(sid) = self.struct_by(p).filter(|&sid| {
+                } else if let Some(sid) = self.struct_by(p).or_else(|| self.struct_by_turbofish(p)).filter(|&sid| {
                     let sd = &self.prog.structs[sid as usize];
                     !sd.is_enum && sd.fields.is_empty()
                 }) {
+                    self.pat_turbofish(v, p, sid);
                     self.pat_fields(v, sid, None);
                 } else if let Some(ci) = self.prog.root_const(p) {
                     let ty = self.prog.consts[ci as usize].ty;

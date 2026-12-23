@@ -15419,3 +15419,26 @@ fn static_initializers_distinguish_addresses_and_reads() {
         assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(detail)), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn patterns_constrain_const_arguments_and_reference_lifetimes() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!("{src} fn main() {{}}"));
+    let constants = "trait Key<'a> { const VALUE: &'a u32; }
+        impl<'a> Key<'a> for () { const VALUE: &'a u32 = &42; }";
+    let ds = check(&format!("{constants}
+        fn good(x: &u32) {{ match x {{ <() as Key<'static>>::VALUE => (), _ => () }} }}"));
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&format!("{constants}
+        fn bad<'a>(x: &'static u32) {{ match x {{ <() as Key<'a>>::VALUE => (), _ => () }} }}"));
+    assert!(ds.iter().any(|d| d.line == 3 && d.msg.contains("lifetime may not live long enough")), "{ds:?}");
+    for src in [
+        "struct Marker<const N: usize>; fn f() { match Marker { x @ Marker::<4> => { let _: Marker<4> = x; } } }",
+        "struct N; struct Wrap<const N: usize = 2, T = N>(T); fn f() -> Wrap { Wrap(N) }",
+        "struct Slots<const N: usize>; impl<const K: usize> Slots<K> { const WIDTH: usize = K + 1; }
+         struct Row { data: [u8; Slots::<4>::WIDTH] } fn f(r: Row) -> [u8; 5] { r.data }",
+        "enum One { Only } fn f() { One::Only = One::Only; }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}

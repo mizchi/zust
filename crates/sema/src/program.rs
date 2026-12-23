@@ -1584,6 +1584,7 @@ pub struct Program {
     const_unit_fns: FxMap<String, Vec<UnitConstFn>>,
     early_trait_consts: FxMap<u32, EarlyTraitConst>,
     early_record_consts: FxMap<u32, EarlyRecordConst>,
+    early_scalar_consts: FxMap<u32, EarlyRecordConst>,
     early_record_constructors: FxMap<String, EarlyRecordConstructor>,
     scalar_const_bound_checks: Option<std::sync::Arc<std::sync::Mutex<Vec<ScalarConstBoundCheck>>>>,
     /// The parameter and result type names of those const fns (see Summary::const_fn_tys)
@@ -4591,6 +4592,7 @@ impl Program {
             const_unit_fns: Default::default(),
             early_trait_consts: Default::default(),
             early_record_consts: Default::default(),
+            early_scalar_consts: Default::default(),
             early_record_constructors: Default::default(),
             scalar_const_bound_checks: None,
             const_fn_tys: Default::default(),
@@ -5240,16 +5242,18 @@ impl Program {
                         arguments: owner.impl_trait_args.clone(), generics: owner.impl_generics.clone(),
                     });
                 }
-                if stat.is_none() && early == Ty::Unit
+                if stat.is_none()
                     && let Some(owner) = header(ii).map(|index| &sums[index as usize])
                     && owner.impl_trait.is_none() && !owner.impl_generics.is_empty()
-                    && owner.impl_self_ty.as_ref() == Some(t)
+                    && let Some(self_ty) = owner.impl_self_ty.as_ref()
+                    && (early != Ty::Unit || self_ty == t)
                     && !owner.assoc_bounds.iter().any(|(_, _, bounds)| bounds.first().is_some_and(|b| b == "#hdr"))
                     && let Some(params) = owner.impl_generics.iter().map(|(name, bounds)| {
                         Some((name.clone(), It::of_name(declared_const_param(bounds)?)?))
                     }).collect::<Option<Vec<_>>>()
                 {
-                    p.early_record_consts.insert(p.consts.len() as u32, EarlyRecordConst { owner: t.clone(), params });
+                    let table = if early == Ty::Unit { &mut p.early_record_consts } else { &mut p.early_scalar_consts };
+                    table.insert(p.consts.len() as u32, EarlyRecordConst { owner: self_ty.clone(), params });
                 }
                 if early == Ty::Unit && (matches!(t, TySyn::Array(..) | TySyn::Tuple(_) | TySyn::Ref(..) | TySyn::Prim(_))
                     || stat.is_none() && matches!(t, TySyn::Named(_)))
@@ -11016,19 +11020,29 @@ impl Program {
             return false;
         }
         let edition = self.struct_item.get(id as usize).map_or(self.edition, |&item| self.edition_of_item(item as usize, self.edition));
-        self.fill_defaults(&self.structs[id as usize].generics, ds, vals, edition).is_ok()
+        self.fill_defaults_with_self(&self.structs[id as usize].generics, ds, vals, edition, None, self.const_param_tys.get(&id).map_or(&[], Vec::as_slice)).is_ok()
     }
 
     fn fill_defaults(&self, params: &[String], defaults: &[Option<TySyn>], vals: &mut Vec<Ty>, edition: u16) -> R<()> {
-        self.fill_defaults_with_self(params, defaults, vals, edition, None)
+        self.fill_defaults_with_self(params, defaults, vals, edition, None, &[])
     }
 
-    fn fill_defaults_with_self(&self, params: &[String], defaults: &[Option<TySyn>], vals: &mut Vec<Ty>, edition: u16, self_ty: Option<Ty>) -> R<()> {
+    fn fill_defaults_with_self(&self, params: &[String], defaults: &[Option<TySyn>], vals: &mut Vec<Ty>, edition: u16, self_ty: Option<Ty>, const_params: &[(usize, String)]) -> R<()> {
         for d in &defaults[vals.len()..] {
             let d = d.as_ref().ok_or("generic parameter without a default")?;
             let earlier = &params[..vals.len()];
             let v = self.resolve_with_edition(d, &|name| {
-                if name == "Self" { self_ty } else { earlier.iter().position(|p| p == name).map(|i| vals[i]) }
+                if name == "Self" { return self_ty; }
+                let i = earlier.iter().position(|p| p == name)?;
+                // A const parameter shadows values only. In a type default
+                // like `struct S<const N: usize, T = N>`, look up the type N.
+                if matches!(d, TySyn::Named(n) if n == name)
+                    && const_params.iter().any(|&(k, _)| k == i)
+                    && !const_params.iter().any(|&(k, _)| k == vals.len())
+                {
+                    return None;
+                }
+                Some(vals[i])
             }, edition)?;
             vals.push(v);
         }
@@ -11043,7 +11057,7 @@ impl Program {
         if let Some((edition, defaults)) = self.trait_type_defaults.get(trait_name)
             && args.len() < defaults.len()
         {
-            self.fill_defaults_with_self(&self.trait_params[trait_name], defaults, args, *edition, Some(self_ty))?;
+            self.fill_defaults_with_self(&self.trait_params[trait_name], defaults, args, *edition, Some(self_ty), &[])?;
         }
         Ok(())
     }
@@ -13515,7 +13529,7 @@ impl Program {
                 if let Some(ds) = self.struct_defaults.get(&id) {
                     if args.len() < ds.len() && ds[args.len()..].iter().all(Option::is_some) {
                         let declaring_edition = self.struct_item.get(id as usize).map_or(edition, |&item| self.edition_of_item(item as usize, edition));
-                        self.fill_defaults(&self.structs[id as usize].generics, ds, &mut args, declaring_edition)?;
+                        self.fill_defaults_with_self(&self.structs[id as usize].generics, ds, &mut args, declaring_edition, None, self.const_param_tys.get(&id).map_or(&[], Vec::as_slice))?;
                     }
                 }
                 let mut id = id;
@@ -14510,6 +14524,23 @@ impl Program {
         Ok(record)
     }
 
+    /// Match the impl header while computing field layouts, before the
+    /// normal associated constant table is complete.
+    fn early_const_bindings(&self, declaration: &EarlyRecordConst, ty: Ty)
+        -> Option<Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>>
+    {
+        let names: Vec<_> = declaration.params.iter().map(|(name, _)| name.as_str()).collect();
+        let template = self.resolve_g(&declaration.owner, &names).ok()?;
+        let mut inferred = vec![None; names.len()];
+        if !self.match_ty_exact(template, ty, &mut inferred) {
+            return None;
+        }
+        declaration.params.iter().zip(inferred).map(|((name, kind), ty)| {
+            let bits = ty?.const_argument_bits()?;
+            Some((name.clone(), kind.wrap(bits as i128), Some(*kind), None))
+        }).collect()
+    }
+
     /// Resolve a generic associated record constant before function signatures are available.
     fn const_generic_record(&self, path: &crate::parse::Path, depth: u32) -> Option<R<crate::parse::Expr>> {
         if self.early_record_consts.is_empty() || depth > 64 {
@@ -14536,16 +14567,7 @@ impl Program {
         if self.base_of(sid) != base || self.has_param(ty) {
             return None;
         }
-        let names: Vec<_> = declaration.params.iter().map(|(name, _)| name.as_str()).collect();
-        let template = self.resolve_g(&declaration.owner, &names).ok()?;
-        let mut inferred = vec![None; names.len()];
-        if !self.match_ty_exact(template, ty, &mut inferred) {
-            return None;
-        }
-        let bindings = declaration.params.iter().zip(inferred).map(|((name, kind), ty)| {
-            let bits = ty?.const_argument_bits()?;
-            Some((name.clone(), kind.wrap(bits as i128), Some(*kind), None))
-        }).collect::<Option<Vec<_>>>()?;
+        let bindings = self.early_const_bindings(declaration, ty)?;
         let mut record_path = path.clone();
         record_path.segs.pop();
         Some((|| {
@@ -18099,6 +18121,15 @@ impl Program {
             }
         }
         let constant = &self.consts[index as usize];
+        if let Some(declaration) = self.early_scalar_consts.get(&index)
+            && let Some(bindings) = self.early_const_bindings(declaration, ty)
+        {
+            return Some((|| {
+                let expr = crate::parse::parse_expr(&constant.expr)?;
+                let env = TyEnv { self_sid, params: vec![], self_ty: Some(ty) };
+                self.eval_t_in(&subst_consts(&expr, &bindings), depth + 1, It::of_ty(constant.ty), Some(&env))
+            })());
+        }
         let Some(decl) = self.const_generics.get(&index).filter(|decl| decl.init_uses_params) else {
             return Some(self.const_int_t(&constant.name, depth));
         };

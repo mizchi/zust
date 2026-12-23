@@ -5981,6 +5981,9 @@ impl Cx<'_> {
                         borrowck::extended_refs(self.prog, init, &mut self.bk.extended);
                     }
                     let args_start = self.mark_format_args_scopes(init);
+                    let ann = ann.or_else(|| if els.is_none() {
+                        self.slice_conversion_target(pat, init, ann_ty.as_ref())
+                    } else { None });
                     let sc = self.scrut_place(init, ann, &[pat]);
                     self.format_args_scopes.truncate(args_start);
                     self.bk.extended.truncate(ext1);
