@@ -7066,7 +7066,12 @@ impl Program {
             }
             // A concrete implementation can overlap an unbounded blanket.
             if ii < user && !sm.impl_generics.iter().any(|g| g.0 == *sn) {
-                let unsized_self = matches!(sm.impl_self_ty, Some(TySyn::Slice(_) | TySyn::Str | TySyn::Dyn(_)));
+                // (and std's unsized types by name, `CStr`, `OsStr`, `Path`, when the program has no type of the name:
+                // ptr_meta's `impl<T> Pointee for T` beside `impl Pointee for CStr`)
+                let unsized_self = matches!(sm.impl_self_ty, Some(TySyn::Slice(_) | TySyn::Str | TySyn::Dyn(_)))
+                    || matches!(&sm.impl_self_ty, Some(TySyn::Named(n))
+                        if matches!(n.path_tail().unwrap_or(n), "CStr" | "OsStr" | "Path")
+                            && !sums[..user.min(sums.len())].iter().any(|s| s.structs.iter().any(|d| d.0 == *n) || s.enums.iter().any(|d| d.0 == *n)));
                 other_impls.push((tr.clone(), it.line, unsized_self));
             }
             // (comparison impls with a right-hand type and impls for arrays / slices are not counted: `==` picks the fn)
@@ -27050,7 +27055,12 @@ fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize
                     let concrete = !matches!(c, TySyn::Named(m) if vars.iter().any(|x| x.strip_prefix('?').unwrap_or(x) == m));
                     let sm = if *side { &sums[ii] } else { &sums[k] };
                     concrete && sm.impl_generics.iter().find(|x| x.0 == *n).is_some_and(|x| x.1.iter().any(|b| {
-                        if bound_unmet_at(b, c, sums, user, 0, vars) { return true; }
+                        if bound_unmet_at(b, c, sums, user, 0, vars)
+                            || args_bound_unmet(b, c, *side, *s2, &sub, [g.as_slice(), gs.as_slice()], sums, user)
+                            || std_bound_unmet_for_local(b, c, sums, user, Some(dependency_items))
+                        {
+                            return true;
+                        }
                         // If the other header fixes every trait argument to a
                         // non-fundamental type, a downstream crate cannot use
                         // any of them to introduce a new implementation.
@@ -27087,6 +27097,146 @@ fn bound_unmet_syn(b: &str, c: &TySyn, sums: &[Summary], user: usize) -> bool {
     bound_unmet_at(b, c, sums, user, 0, &[])
 }
 
+/// The top-level arguments of a bound written as text, `Foo<u8, Output = T>`: its trait's name and the arguments
+/// (None for a bound with no `<..>`, a path, or one not closed)
+fn bound_args(b: &str) -> Option<(&str, Vec<&str>)> {
+    let (name, rest) = b.split_once('<')?;
+    let rest = rest.strip_suffix('>')?;
+    if name.is_empty() || !name.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+        return None;
+    }
+    let (mut depth, mut start, mut args) = (0i32, 0, vec![]);
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push(rest[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    args.push(rest[start..].trim());
+    (depth == 0).then_some((name, args))
+}
+
+/// A bound of the program's trait, `T: Foo<P>` or `T: Foo`, cannot hold for the type c that T meets in the overlap
+/// of two impls: rustc accepts `impl<P, T: Foo<P>> Foo<P> for Option<T>` beside `impl<T> Foo<u8> for Option<Q<T>>`
+/// when no impl of Foo is one for `Q<_>` with `u8`, and `impl<T: ?Sized + Foo> Foo for Rc<T>` beside
+/// `impl<T> Foo for Rc<[T]>` when none is one for a slice. The arguments are the bound's after the overlap's
+/// bindings (`sub`; `side` is the impl whose bound it is, `c_side` c's). Only when no downstream crate could write
+/// such an impl: none of the arguments, nor c, is a parameter, or a reference to or a Box or Pin of one (a downstream
+/// crate's type there would be its own, `impl Foo<Mine> for Q<X>`); otherwise the bound may hold
+/// Whether a downstream crate's type may stand at t, a type of the overlap of two impls with their parameters vars: a
+/// parameter, or a reference to, a Box or a Pin of one (where the downstream crate's impls are its own), or a type
+/// not read here
+fn downstream_local(t: &TySyn, vars: &[String]) -> bool {
+    match t {
+        TySyn::Named(n) => vars.iter().any(|v| v.strip_prefix('?').unwrap_or(v) == n),
+        TySyn::Ref(_, i) => downstream_local(i, vars),
+        TySyn::App(n, a) if a.len() == 1 && matches!(n.path_tail().unwrap_or(n), "Box" | "Pin") => downstream_local(&a[0], vars),
+        TySyn::Infer | TySyn::Assoc(..) | TySyn::Dyn(_) => true,
+        _ => false,
+    }
+}
+
+fn args_bound_unmet(b: &str, c: &TySyn, side: bool, c_side: bool, sub: &[((bool, String), (bool, TySyn))], g: [&[String]; 2], sums: &[Summary], user: usize) -> bool {
+    let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+    // (or a trait with no arguments, `T: Listable`, for a type the other checks do not read: valuable's
+    // `impl<T: ?Sized + Listable> Listable for Rc<T>` beside `impl<T: Valuable> Listable for Rc<[T]>`)
+    let plain = b.chars().all(|ch| ch.is_alphanumeric() || ch == '_');
+    let Some((name, args)) = bound_args(&b).or_else(|| plain.then_some((b.as_str(), vec![]))) else { return false };
+    // (not the lifetimes, `De<'a, Buf>`: an impl's trait arguments are its types)
+    let positional: Vec<&str> = args.into_iter().filter(|a| !a.contains('=') && !a.starts_with('\'')).collect();
+    let user = user.min(sums.len());
+    if !sums[..user].iter().any(|s| s.trait_decl.as_deref() == Some(name)) {
+        return false;
+    }
+    // (a type through the bindings of the overlap: a parameter left unbound stays as its name)
+    fn subst(t: &TySyn, side: bool, sub: &[((bool, String), (bool, TySyn))], g: [&[String]; 2], d: u32) -> TySyn {
+        let is_var = |n: &str| g[side as usize].iter().any(|x| x.strip_prefix('?').unwrap_or(x) == n);
+        match t {
+            TySyn::Named(n) if is_var(n) && d < 16 => match sub.iter().find(|x| x.0 == (side, n.clone())) {
+                Some((_, (s2, t2))) => subst(t2, *s2, sub, g, d + 1),
+                None => t.clone(),
+            },
+            TySyn::Ref(m, i) => TySyn::Ref(*m, Box::new(subst(i, side, sub, g, d))),
+            TySyn::Ptr(m, i) => TySyn::Ptr(*m, Box::new(subst(i, side, sub, g, d))),
+            TySyn::Slice(i) => TySyn::Slice(Box::new(subst(i, side, sub, g, d))),
+            TySyn::Array(i, n) => TySyn::Array(Box::new(subst(i, side, sub, g, d)), n.clone()),
+            TySyn::App(n, a) => TySyn::App(n.clone(), a.iter().map(|x| subst(x, side, sub, g, d)).collect()),
+            TySyn::Tuple(a) => TySyn::Tuple(a.iter().map(|x| subst(x, side, sub, g, d)).collect()),
+            _ => t.clone(),
+        }
+    }
+    // (every parameter name of the two impls is a variable here: a name of both is one of either)
+    let vars: Vec<String> = g[0].iter().chain(g[1].iter()).map(|x| x.strip_prefix('?').unwrap_or(x).to_string()).collect();
+    let c = subst(c, c_side, sub, g, 0);
+    let mut want = vec![c];
+    for a in positional {
+        let Some(t) = crate::ast_summary::ty_of_text(a, None) else { return false };
+        want.push(subst(&t, side, sub, g, 0));
+    }
+    // (nor through a type alias, whose impls are its type's)
+    let aliases: FxSet<&str> = sums.iter().flat_map(|s| s.aliases.iter().map(|a| a.0.as_str())).collect();
+    fn names_any(t: &TySyn, set: &FxSet<&str>) -> bool {
+        match t {
+            TySyn::Named(n) => set.contains(n.as_str()),
+            TySyn::App(n, a) => set.contains(n.as_str()) || a.iter().any(|x| names_any(x, set)),
+            TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => names_any(i, set),
+            TySyn::Tuple(a) => a.iter().any(|x| names_any(x, set)),
+            TySyn::Assoc(i, _) => names_any(i, set),
+            _ => false,
+        }
+    }
+    if want.iter().any(|t| downstream_local(t, &vars) || names_any(t, &aliases)) {
+        return false;
+    }
+    let want = TySyn::Tuple(want);
+    !sums.iter().any(|s| {
+        if s.impl_trait.as_deref() != Some(name) {
+            return false;
+        }
+        let Some(st) = s.impl_self_ty.clone().or_else(|| s.impl_self.clone().map(TySyn::Named)) else { return true };
+        // (an impl that leaves arguments to their defaults may be one)
+        if s.impl_trait_args.len() + 1 != match &want { TySyn::Tuple(w) => w.len(), _ => 0 } {
+            return true;
+        }
+        // (a self type of another form, `&Path` for `[T]`, is not one, whatever its names are)
+        fn form(t: &TySyn) -> Option<u8> {
+            Some(match t {
+                TySyn::Ref(..) => 1,
+                TySyn::Ptr(..) => 2,
+                TySyn::Slice(_) => 3,
+                TySyn::Array(..) => 4,
+                TySyn::Tuple(_) => 5,
+                TySyn::FnPtr(..) => 6,
+                TySyn::Dyn(_) => 7,
+                TySyn::Str => 8,
+                _ => return None,
+            })
+        }
+        if let TySyn::Tuple(w) = &want
+            && let (Some(a), Some(b)) = (form(&st), w.first().and_then(form))
+            && a != b
+        {
+            return false;
+        }
+        let mut head = vec![st];
+        head.extend(s.impl_trait_args.iter().cloned());
+        if head.iter().any(|t| names_any(t, &aliases)) {
+            return true;
+        }
+        let gs = impl_unification_generics(s);
+        let mut sub2 = vec![];
+        syn_unify(&TySyn::Tuple(head), &gs, &want, &vars, &mut sub2)
+            && !sub2.iter().any(|((own, n), (_, t))| {
+                !*own && s.impl_generics.iter().find(|x| x.0 == *n).is_some_and(|x| x.1.iter().any(|b2| bound_unmet_at(b2, t, sums, user, 1, &vars)))
+            })
+    })
+}
+
 /// bound_unmet_syn, d impls deep: an impl of the bound's trait for a parameter, `impl<T: CustomToken> Token for T`
 /// (syn), is one for c only when its own bounds can hold for c
 fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32, vars: &[String]) -> bool {
@@ -27104,6 +27254,21 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32, var
     if matches!(c, TySyn::Named(n) if sums.iter().flat_map(|s| s.aliases.iter()).any(|a| a.0 == *n)) {
         return false;
     }
+    // (a type with the impls' parameters in it, from an impl's own bound one level down: a parameter, or a reference
+    // to, a Box or a Pin of one, where a downstream crate's type may stand, `T: V` with T any type (`impl<T: V> V for
+    // [T]` beside `Rc<[T]>`); otherwise its parameters are variables for the impls, `Qux<T>: Bar` of no impl. A trait
+    // object is none, `Box<dyn ToSql + Sync>` (postgres-types))
+    fn param_like(t: &TySyn, vars: &[String]) -> bool {
+        match t {
+            TySyn::Named(n) => vars.iter().any(|v| v.strip_prefix('?').unwrap_or(v) == n),
+            TySyn::Ref(_, i) => param_like(i, vars),
+            TySyn::App(n, a) if a.len() == 1 && matches!(n.path_tail().unwrap_or(n), "Box" | "Pin") => param_like(&a[0], vars),
+            _ => false,
+        }
+    }
+    if !is_closure_bound(b) && param_like(c, vars) {
+        return false;
+    }
     // (a closure bound, `F: FnMut(&mut I) -> Result<O, E>`: closures, fns, and references to and boxes of them meet
     // it. Not a number, a tuple, a struct or enum of the program's, nor a `Box<dyn Tr>` of a trait of the program's
     // with no supertrait: winnow's `impl Parser for Box<dyn Parser + '_>` beside `impl<F: FnMut(..)> Parser for F`)
@@ -27119,7 +27284,7 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32, var
     let applies = |s: &Summary, st: &TySyn| {
         let gs = impl_unification_generics(s);
         let mut sub = vec![];
-        syn_unify(st, &gs, c, &[], &mut sub)
+        syn_unify(st, &gs, c, vars, &mut sub)
             && (d >= 3
                 || !sub.iter().any(|((side, n), (_, t))| {
                     !*side && s.impl_generics.iter().find(|g| g.0 == *n).is_some_and(|g| g.1.iter().any(|b2| bound_unmet_at(b2, t, sums, user, d + 1, vars)))
@@ -27127,7 +27292,12 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32, var
     };
     // (the bound as written, `Into < JsValue >`)
     let b: String = b.chars().filter(|c| !c.is_whitespace()).collect();
-    let b = b.as_str();
+    // (with only associated types' values or lifetimes, `Bar<Output = T>`, `FromSql<'a>`: the trait's, whatever its
+    // impls give them)
+    let b = match bound_args(&b) {
+        Some((name, args)) if args.iter().all(|a| a.contains('=') || a.starts_with('\'')) => name,
+        _ => b.as_str(),
+    };
     if let Some(x) = b.strip_prefix("Into<").and_then(|r| r.strip_suffix('>')).map(str::trim) {
         let local = sums[..user].iter().any(|s| s.structs.iter().any(|d| d.0 == x) || s.enums.iter().any(|d| d.0 == x));
         if !local || matches!(c, TySyn::Named(n) if n == x) {
@@ -27169,6 +27339,14 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32, var
 /// fundamental and X local, so no other crate adds the impl (`impl<T: Iterator> Tr for T` beside `impl Tr for
 /// Box<L>` do not overlap)
 fn boxed_local_unmet(b: &str, c: &TySyn, sums: &[Summary], user: usize) -> bool {
+    std_bound_unmet_for_local(b, c, sums, user, None)
+}
+
+/// boxed_local_unmet, or with own (whether each item is a dependency's) the same for X itself, not boxed: a type of
+/// the crate's own, not a dependency's (which may add the impl), with no derive but std's (a proc macro's could
+/// write the impl) and no impl of the trait for a parameter (`impl<T: Display> Show for W<T>` beside `impl Show for
+/// W<L>`, L with no Display, do not overlap)
+fn std_bound_unmet_for_local(b: &str, c: &TySyn, sums: &[Summary], user: usize, own: Option<&[bool]>) -> bool {
     const FORWARDED: [&str; 18] = [
         "Iterator", "DoubleEndedIterator", "ExactSizeIterator", "Display", "Debug", "Clone", "Default", "Error", "Hash",
         "Hasher", "PartialEq", "Eq", "PartialOrd", "Ord", "Read", "Write", "BufRead", "Future",
@@ -27179,8 +27357,19 @@ fn boxed_local_unmet(b: &str, c: &TySyn, sums: &[Summary], user: usize) -> bool 
     let (path, bindings) = b.split_once('<').unwrap_or((b, ""));
     let path = path.trim();
     let tr = path.path_tail().unwrap_or(path);
-    if path.contains(['(', '+']) || b.contains('+') || !bindings.is_empty() && !bindings.split(',').all(|x| x.contains('='))
-        || !FORWARDED.contains(&tr) || sums[..user].iter().any(|s| s.trait_decl.as_deref() == Some(tr))
+    // (for a type of the crate's own also the operators' traits, which std implements for no such type, and `Into` a
+    // std type that has no `From` for every type: `T: Into<String>` beside `L` with no `impl From<L> for String`)
+    const OWN: [&str; 21] = [
+        "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Not", "BitAnd", "BitOr", "BitXor", "Shl", "Shr", "AddAssign",
+        "SubAssign", "MulAssign", "DivAssign", "RemAssign", "Deref", "DerefMut", "FromStr", "Copy",
+    ];
+    let into = (own.is_some() && tr == "Into")
+        .then(|| bindings.trim().strip_suffix('>').map(str::trim))
+        .flatten()
+        .filter(|x| matches!(*x, "String" | "PathBuf" | "OsString") || Ty::prim(x).is_some());
+    if path.contains(['(', '+']) || b.contains('+') || into.is_none() && !bindings.is_empty() && !bindings.split(',').all(|x| x.contains('='))
+        || !(FORWARDED.contains(&tr) || own.is_some() && OWN.contains(&tr) || into.is_some())
+        || sums[..user].iter().any(|s| s.trait_decl.as_deref() == Some(tr))
     {
         return false;
     }
@@ -27194,8 +27383,30 @@ fn boxed_local_unmet(b: &str, c: &TySyn, sums: &[Summary], user: usize) -> bool 
         boxed = true;
     }
     let (TySyn::Named(name) | TySyn::App(name, _)) = c else { return false };
-    let local = sums[..user].iter().any(|s| s.structs.iter().any(|d| d.0 == *name) || s.enums.iter().any(|d| d.0 == *name));
+    let defines = |s: &Summary| s.structs.iter().any(|d| d.0 == *name) || s.enums.iter().any(|d| d.0 == *name);
+    let local = sums[..user].iter().any(defines);
     let of_trait = |s: &Summary| s.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().path_tail() == Some(tr));
+    if let Some(own) = own.filter(|_| !boxed) {
+        const STD_DERIVES: [&str; 9] = ["Debug", "Clone", "Copy", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Default"];
+        let defined_own = (0..user).any(|i| defines(&sums[i]) && own.get(i) != Some(&true));
+        let defined_dep = (0..user).any(|i| defines(&sums[i]) && own.get(i) == Some(&true));
+        let derives: Vec<&String> = sums[..user].iter().flat_map(|s| s.derives.iter().filter(|(t, _)| t == name).flat_map(|(_, ds)| ds.iter())).collect();
+        let blanket = |s: &Summary| s.impl_self.as_deref().is_some_and(|n| s.impl_generics.iter().any(|g| g.0 == n));
+        let aliased = |s: &Summary| s.impl_self.as_deref().is_some_and(|n| sums.iter().any(|x| x.aliases.iter().any(|a| a.0 == n)));
+        // (and for `Into<String>`, no `impl From<..> for String` of the program's)
+        let from = |s: &Summary| {
+            s.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().path_tail().unwrap_or(t) == "From")
+                && s.impl_self.as_deref().is_some_and(|n| Some(n.path_tail().unwrap_or(n)) == into)
+        };
+        return defined_own
+            && !defined_dep
+            && !(into.is_some() && sums[..user].iter().any(from))
+            && !derives.iter().any(|d| {
+                let t = d.path_tail().unwrap_or(d);
+                t == tr || !STD_DERIVES.contains(&t)
+            })
+            && !sums[..user].iter().any(|s| of_trait(s) && (s.impl_self.as_deref() == Some(name.as_str()) || blanket(s) || aliased(s)));
+    }
     boxed
         && local
         && !sums[..user].iter().any(|s| of_trait(s) && matches!(s.impl_self.as_deref(), Some(n) if n == name || n == "Box"))
