@@ -426,8 +426,7 @@ pub(super) fn async_fn_object(src: &str, orig: &str, items: &[crate::lexer::SrcI
                                 return Some(format!("{line}:{col}: the value of the associated type `CallOnceFuture` in `{shown}` must be specified (E0191)"));
                             }
                             let c = if body.is_some_and(|q| k > q) { n } else { "AsyncFnMut" };
-                            let name = crate::program::trait_short_name(c);
-                return Some(format!("{line}:{col}: the trait `{name}` is not dyn compatible (E0038)"));
+                            return Some(format!("{line}:{col}: the trait `{c}` is not dyn compatible (E0038)"));
                         }
                         j = shut + 1;
                         // (`-> T`: to the next `+`, or where the object's type ends)

@@ -4625,6 +4625,11 @@ impl Session {
                 return Err(error.clone());
             }
         }
+        // (in a check (zustc check, the LSP): a build stays as fast as it was, and reports it when it makes the vtable)
+        if let Some(e) = (self.checking && has_dyn).then(|| dyn_in_signature(&prog, &src, &items)).flatten() {
+            // (the program's own `dyn` scan, when it found one: at the `dyn`, naming the trait rustc names)
+            return Err(late_err.take().filter(|l| l.ends_with("is not dyn compatible (E0038)")).unwrap_or(e));
+        }
         // A workspace can construct a trait object from a dependency
         // even when its vtable is never built (a diverging initializer).
         if has_dyn && !self.ctx.map.inputs.is_empty() && !self.ctx.deps.is_empty()
@@ -4632,11 +4637,6 @@ impl Session {
             && let Some(error) = dyncompat::check(&src, &items[..user_src], &ext_items, &mut self.dyn_memo)
         {
             return Err(error);
-        }
-        // (in a check (zustc check, the LSP): a build stays as fast as it was, and reports it when it makes the vtable)
-        if let Some(e) = (self.checking && has_dyn).then(|| dyn_in_signature(&prog, &src, &items)).flatten() {
-            // (the program's own `dyn` scan, when it found one: at the `dyn`, naming the trait rustc names)
-            return Err(late_err.take().filter(|l| l.ends_with("is not dyn compatible (E0038)")).unwrap_or(e));
         }
         if !prog.tdb.user.is_empty() || memchr::memmem::find(src0.as_bytes(), b"Iterator").is_some()
             || memchr::memmem::find(src0.as_bytes(), b"Deref").is_some()
