@@ -7,7 +7,7 @@
 env	rustc 1.100.1 (20ddd0171 2026-11-25) | valgrind-3.22.0 | ubuntu24 | ldd (Ubuntu GLIBC 2.39-0ubuntu8.13) 2.39
 no-op build	0.367	2	3dd2cb28
 edit one fn	208.255	0.5	bc77b3b1
-check	436.321	0.5	bc77b3b1
+check	430.865	0.5	174c9c95
 cache	2015.0	0.5	405e422d
 LSP session	4.1736	1	616cccd6
 traits check	274.436	0.5	bc77b3b1

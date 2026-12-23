@@ -21,6 +21,15 @@ pub struct TsError {
     pub msg: String,
 }
 
+impl TsError {
+    /// The message where only the import can be shown: with the place in the imported file, if it is there
+    pub fn at_import(&self) -> String {
+        let Some((file, _)) = &self.file else { return self.msg.clone() };
+        let name = Path::new(file).file_name().map_or(file.clone(), |f| f.to_string_lossy().to_string());
+        format!("{name}:{}:{}: {}", self.pos.line, self.pos.col + 1, self.msg)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum T {
     Ident(String),

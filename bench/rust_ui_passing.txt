@@ -45,6 +45,8 @@ run-pass	allocator/empty-alloc-nonnull-guarantee.rs
 compile-fail	allocator/function-allocator.rs
 compile-fail	allocator/not-an-allocator.rs
 compile-fail	allocator/two-allocators.rs
+compile-fail	allocator/two-allocators2.rs
+compile-fail	allocator/two-allocators3.rs
 run-pass	allocator/weak-uninhabited-type.rs
 compile-fail	anon-params/anon-params-denied-2018.rs
 check-pass	anon-params/anon-params-deprecated.rs
@@ -2003,7 +2005,9 @@ run-pass	coercion/unsafe-coercion.rs
 check-pass	coercion/vec-macro-coercions.rs
 compile-fail	coherence/associated-type2.rs
 check-pass	coherence/clone-impl-unsized-slice.rs
+compile-fail	coherence/coherence-all-remote.rs
 run-pass	coherence/coherence-bigint-int.rs
+compile-fail	coherence/coherence-bigint-param.rs
 run-pass	coherence/coherence-bigint-vecint.rs
 compile-fail	coherence/coherence-blanket-conflicts-with-blanket-implemented.rs
 compile-fail	coherence/coherence-blanket-conflicts-with-blanket-unimplemented.rs
@@ -2012,6 +2016,7 @@ compile-fail	coherence/coherence-blanket-conflicts-with-specific-trait.rs
 compile-fail	coherence/coherence-blanket-conflicts-with-specific.rs
 run-pass	coherence/coherence-blanket.rs
 run-pass	coherence/coherence-covered-type-parameter.rs
+compile-fail	coherence/coherence-cross-crate-conflict.rs
 compile-fail	coherence/coherence-error-suppression.rs
 check-pass	coherence/coherence-fn-covariant-bound-vs-static.rs
 compile-fail	coherence/coherence-fn-implied-bounds.rs
@@ -2023,6 +2028,7 @@ compile-fail	coherence/coherence-impl-trait-for-trait.rs
 compile-fail	coherence/coherence-inherited-subtyping.rs
 run-pass	coherence/coherence-iterator-vec-any-elem.rs
 run-pass	coherence/coherence-iterator-vec.rs
+compile-fail	coherence/coherence-lone-type-parameter.rs
 check-pass	coherence/coherence-multidispatch-tuple.rs
 compile-fail	coherence/coherence-no-direct-lifetime-dispatch.rs
 compile-fail	coherence/coherence-overlap-all-t-and-tuple.rs
@@ -2036,6 +2042,9 @@ compile-fail	coherence/coherence-overlap-negate-not-use-feature-gate.rs
 compile-fail	coherence/coherence-overlap-unnormalizable-projection-0.rs
 compile-fail	coherence/coherence-overlap-unnormalizable-projection-1.rs
 compile-fail	coherence/coherence-overlap-upstream-inherent.rs
+compile-fail	coherence/coherence-overlapping-pairs.rs
+compile-fail	coherence/coherence-pair-covered-uncovered-1.rs
+compile-fail	coherence/coherence-pair-covered-uncovered.rs
 compile-fail	coherence/coherence-projection-conflict-ty-param.rs
 compile-fail	coherence/coherence-projection-conflict.rs
 check-pass	coherence/coherence-projection-ok-orphan.rs
@@ -2043,6 +2052,8 @@ check-pass	coherence/coherence-projection-ok.rs
 run-pass	coherence/coherence-rfc447-constrained.rs
 check-pass	coherence/coherence-subtyping.rs
 compile-fail	coherence/coherence-tuple-conflict.rs
+compile-fail	coherence/coherence-vec-local-2.rs
+compile-fail	coherence/coherence-vec-local.rs
 run-pass	coherence/coherence-where-clause.rs
 compile-fail	coherence/coherence_inherent.rs
 compile-fail	coherence/coherence_inherent_cc.rs
@@ -2056,6 +2067,7 @@ compile-fail	coherence/impl-coherence-error-for-undefined-type-18058.rs
 check-pass	coherence/inherent-impls-with-same-fn-ptr-return.rs
 compile-fail	coherence/inter-crate-ambiguity-causes-notes.rs
 compile-fail	coherence/normalize-for-errors.rs
+compile-fail	coherence/orphan-check-diagnostics.rs
 compile-fail	coherence/orphan-check-error-reporting-ty-var.rs
 run-pass	coherence/re-rebalance-coherence-default-generic-associated-type.rs
 run-pass	coherence/re-rebalance-coherence.rs
@@ -3340,6 +3352,7 @@ run-pass	editions/edition-keywords-2018-2018.rs
 compile-fail	editions/edition-raw-pointer-method-2015.rs
 compile-fail	editions/edition-raw-pointer-method-2018.rs
 run-pass	editions/edition-specific-identifier-shadowing-53333.rs
+compile-fail	editions/missing-extern-crate-suggestion-issue-160026.rs
 compile-fail	entry-point/async-main.rs
 build-pass	entry-point/hello-world.rs
 compile-fail	entry-point/imported_main_conflict.rs
@@ -3637,6 +3650,7 @@ compile-fail	error-codes/E0777.rs
 compile-fail	error-codes/E0790.rs
 compile-fail	error-codes/E0799.rs
 compile-fail	error-codes/E0800.rs
+compile-fail	error-codes/e0119/complex-impl.rs
 compile-fail	error-codes/e0119/conflict-with-std.rs
 compile-fail	error-codes/e0119/issue-27403.rs
 compile-fail	error-codes/e0119/issue-28981.rs
@@ -3709,6 +3723,7 @@ build-pass	extern/extern-c-method-with-str-param.rs
 run-pass	extern/extern-calling-convention-test.rs
 run-pass	extern/extern-compare-with-return-type.rs
 compile-fail	extern/extern-crate-multiple-missing.rs
+compile-fail	extern/extern-crate-rename.rs
 compile-fail	extern/extern-empty-string-issue-140884.rs
 compile-fail	extern/extern-ffi-fn-with-body.rs
 check-pass	extern/extern-fn-pointer-clone-copy.rs
@@ -4800,6 +4815,7 @@ check-pass	implied-bounds/trait-where-clause-implied.rs
 compile-fail	imports/absolute-paths-in-nested-use-groups.rs
 compile-fail	imports/ambiguous-1.rs
 compile-fail	imports/ambiguous-10.rs
+compile-fail	imports/ambiguous-11.rs
 compile-fail	imports/ambiguous-12.rs
 compile-fail	imports/ambiguous-13.rs
 compile-fail	imports/ambiguous-14.rs
@@ -4811,6 +4827,7 @@ compile-fail	imports/ambiguous-4-extern.rs
 compile-fail	imports/ambiguous-5.rs
 compile-fail	imports/ambiguous-6.rs
 compile-fail	imports/ambiguous-7.rs
+compile-fail	imports/ambiguous-8.rs
 compile-fail	imports/ambiguous-9.rs
 build-pass	imports/ambiguous-import-visibility-globglob-mir.rs
 check-pass	imports/ambiguous-import-visibility-globglob-priv-pass.rs
@@ -4858,6 +4875,9 @@ compile-fail	imports/extern-crate-used.rs
 check-pass	imports/extern-prelude-extern-crate-absolute-expanded.rs
 check-pass	imports/extern-prelude-extern-crate-pass.rs
 run-pass	imports/extern-transmute.rs
+compile-fail	imports/extern-with-ambiguous-1.rs
+compile-fail	imports/extern-with-ambiguous-2.rs
+compile-fail	imports/extern-with-ambiguous-3.rs
 check-pass	imports/gensymed.rs
 check-pass	imports/glob-cycles.rs
 compile-fail	imports/glob-resolve1.rs
@@ -4912,6 +4932,9 @@ compile-fail	imports/inconsistent-resolution-153842.rs
 compile-fail	imports/issue-109148.rs
 compile-fail	imports/issue-109343.rs
 compile-fail	imports/issue-113953.rs
+compile-fail	imports/issue-114682-2.rs
+compile-fail	imports/issue-114682-4.rs
+compile-fail	imports/issue-114682-6.rs
 check-pass	imports/issue-119369.rs
 compile-fail	imports/issue-1697.rs
 check-pass	imports/issue-18083.rs
@@ -4932,6 +4955,7 @@ check-pass	imports/issue-32222.rs
 compile-fail	imports/issue-32354-suggest-import-rename.rs
 compile-fail	imports/issue-32833.rs
 compile-fail	imports/issue-33464.rs
+compile-fail	imports/issue-36881.rs
 compile-fail	imports/issue-37887.rs
 compile-fail	imports/issue-38293.rs
 compile-fail	imports/issue-4366-2.rs
@@ -4940,6 +4964,10 @@ compile-fail	imports/issue-45799-bad-extern-crate-rename-suggestion-formatting.r
 compile-fail	imports/issue-45829/import-self.rs
 compile-fail	imports/issue-45829/import-twice.rs
 compile-fail	imports/issue-45829/issue-45829.rs
+compile-fail	imports/issue-45829/rename-extern-vs-use.rs
+compile-fail	imports/issue-45829/rename-extern-with-tab.rs
+compile-fail	imports/issue-45829/rename-extern.rs
+compile-fail	imports/issue-45829/rename-use-vs-extern.rs
 compile-fail	imports/issue-45829/rename-use-with-tabs.rs
 compile-fail	imports/issue-45829/rename-with-path.rs
 compile-fail	imports/issue-45829/rename.rs
@@ -4947,6 +4975,7 @@ compile-fail	imports/issue-47623.rs
 run-pass	imports/issue-4865-1.rs
 run-pass	imports/issue-4865-2.rs
 run-pass	imports/issue-4865-3.rs
+compile-fail	imports/issue-52891.rs
 check-pass	imports/issue-53140.rs
 compile-fail	imports/issue-53269.rs
 compile-fail	imports/issue-53512.rs
@@ -5900,6 +5929,7 @@ check-pass	lint/unused/issue-90807-unused-paren.rs
 compile-fail	lint/unused/issue-92751.rs
 compile-fail	lint/unused/issue-96606.rs
 compile-fail	lint/unused/lint-unsed-in-macro-issue-151269.rs
+compile-fail	lint/unused/lint-unused-extern-crate.rs
 compile-fail	lint/unused/lint-unused-imports-self-single.rs
 compile-fail	lint/unused/lint-unused-imports.rs
 compile-fail	lint/unused/lint-unused-mut-self.rs
@@ -6177,6 +6207,7 @@ compile-fail	macros/macro-comma-support.rs
 check-pass	macros/macro-const-stringify.rs
 compile-fail	macros/macro-context.rs
 run-pass	macros/macro-crate-def-only.rs
+compile-fail	macros/macro-crate-nonterminal-non-root.rs
 run-pass	macros/macro-crate-nonterminal-renamed.rs
 run-pass	macros/macro-crate-nonterminal.rs
 run-pass	macros/macro-crate-use.rs
@@ -6263,7 +6294,10 @@ check-pass	macros/macro-use-all.rs
 compile-fail	macros/macro-use-bad-args-1.rs
 compile-fail	macros/macro-use-bad-args-2.rs
 check-pass	macros/macro-use-both.rs
+compile-fail	macros/macro-use-empty.rs
 check-pass	macros/macro-use-one.rs
+compile-fail	macros/macro-use-undef.rs
+compile-fail	macros/macro-use-wrong-name.rs
 run-pass	macros/macro-variable-declaration-with-bounds-5554.rs
 run-pass	macros/macro-variable-unused-reporting-5718.rs
 run-pass	macros/macro-with-attrs2.rs
@@ -6660,6 +6694,7 @@ compile-fail	missing/missing-items/missing-size-bound-issue-85643.rs
 compile-fail	missing/missing-items/missing-type-parameter.rs
 compile-fail	missing/missing-items/missing-type-parameter2.rs
 compile-fail	missing/missing-let.rs
+compile-fail	missing/missing-macro-use.rs
 compile-fail	missing/missing-main.rs
 compile-fail	missing/missing-return.rs
 compile-fail	missing/undeclared-generic-parameter.rs
@@ -7243,6 +7278,7 @@ compile-fail	packed/packed-union-borrow-element.rs
 run-pass	packed/packed-with-inference-vars-issue-61402.rs
 compile-fail	panic-handler/panic-handler-std.rs
 run-pass	panic-handler/weak-lang-item-2.rs
+compile-fail	panic-handler/weak-lang-item.rs
 compile-fail	panic-runtime/needs-gate.rs
 compile-fail	panics/panic-2021.rs
 run-pass	panics/panic-handler-chain.rs
@@ -8358,6 +8394,7 @@ compile-fail	privacy/issue-111220-2-tuple-struct-fields-projection.rs
 compile-fail	privacy/issue-111220-tuple-struct-fields.rs
 build-pass	privacy/issue-117997.rs
 compile-fail	privacy/issue-13641.rs
+compile-fail	privacy/issue-17718-const-privacy.rs
 compile-fail	privacy/issue-29161.rs
 compile-fail	privacy/issue-30079.rs
 compile-fail	privacy/issue-46209-private-enum-variant-reexport.rs
@@ -8365,6 +8402,7 @@ check-pass	privacy/issue-57264-1.rs
 compile-fail	privacy/issue-75062-fieldless-tuple-struct.rs
 compile-fail	privacy/issue-75906.rs
 compile-fail	privacy/issue-75907.rs
+compile-fail	privacy/issue-75907_b.rs
 compile-fail	privacy/issue-79593.rs
 build-pass	privacy/issue-92755.rs
 compile-fail	privacy/legacy-ctor-visibility.rs
@@ -8379,6 +8417,7 @@ compile-fail	privacy/privacy-ns2.rs
 run-pass	privacy/privacy-reexport.rs
 compile-fail	privacy/privacy-ufcs.rs
 run-pass	privacy/privacy1-rpass.rs
+compile-fail	privacy/privacy5.rs
 run-pass	privacy/private-class-field.rs
 compile-fail	privacy/private-field-access-in-mutex-54062.rs
 compile-fail	privacy/private-field-access-violation-3763.rs
@@ -9015,6 +9054,7 @@ compile-fail	resolve/suggestions/format-captured-field-issue-105520.rs
 compile-fail	resolve/suggestions/format-captured-non-values.rs
 compile-fail	resolve/suggestions/sugg-field-in-format-string-issue-141136.rs
 compile-fail	resolve/suggestions/suggest-builder-fn.rs
+compile-fail	resolve/suggestions/suggest-constructor-cycle-error.rs
 compile-fail	resolve/suggestions/suggest-path-for-tuple-struct.rs
 compile-fail	resolve/suggestions/suggest-path-instead-of-mod-dot-item.rs
 compile-fail	resolve/suggestions/suggest-vec-not-slice.rs
@@ -9235,7 +9275,10 @@ compile-fail	rust-2018/edition-lint-inter-outlives/edition-lint-infer-outlives.r
 check-pass	rust-2018/edition-lint-inter-outlives/explicit-outlives-recursive-119228.rs
 compile-fail	rust-2018/edition-lint-nested-empty-paths.rs
 compile-fail	rust-2018/edition-lint-nested-paths.rs
+compile-fail	rust-2018/edition-lint-paths.rs
 run-pass	rust-2018/extern-crate-referenced-by-self-path.rs
+compile-fail	rust-2018/extern-crate-rename.rs
+compile-fail	rust-2018/extern-crate-submod.rs
 compile-fail	rust-2018/future-proofing-locals.rs
 check-pass	rust-2018/issue-51008-1.rs
 check-pass	rust-2018/issue-51008.rs
@@ -9566,6 +9609,7 @@ compile-fail	static/static-mut-foreign-requires-unsafe.rs
 compile-fail	static/static-mut-not-constant.rs
 compile-fail	static/static-mut-not-pat.rs
 compile-fail	static/static-mut-requires-unsafe.rs
+compile-fail	static/static-priv-by-default2.rs
 compile-fail	static/static-reference-to-fn-1.rs
 compile-fail	static/static-reference-to-fn-2.rs
 compile-fail	static/static-region-bound.rs
@@ -9751,6 +9795,7 @@ compile-fail	structs/struct-duplicate-comma.rs
 compile-fail	structs/struct-field-access-errors-24365.rs
 compile-fail	structs/struct-field-cfg.rs
 compile-fail	structs/struct-field-init-syntax.rs
+compile-fail	structs/struct-field-privacy.rs
 compile-fail	structs/struct-fields-decl-dupe.rs
 compile-fail	structs/struct-fields-dupe.rs
 compile-fail	structs/struct-fields-hints-no-dupe.rs
@@ -11427,6 +11472,7 @@ compile-fail	unsized/unsized6.rs
 compile-fail	unsized/unsized7.rs
 compile-fail	unsized/vec-of-unsized-type.rs
 compile-fail	unstable-feature-bound/unstable_feature_bound_staged_api.rs
+compile-fail	unused-crate-deps/deny-attr.rs
 check-pass	unused-crate-deps/lint-group.rs
 check-pass	unused-crate-deps/suppress.rs
 check-pass	unused-crate-deps/test-use-ok.rs
@@ -11444,6 +11490,7 @@ compile-fail	use/use-after-move-self-based-on-type.rs
 compile-fail	use/use-after-move-self.rs
 compile-fail	use/use-associated-const.rs
 compile-fail	use/use-crate-self.rs
+compile-fail	use/use-from-trait-xc.rs
 compile-fail	use/use-from-trait.rs
 check-pass	use/use-keyword.rs
 compile-fail	use/use-meta-mismatch.rs

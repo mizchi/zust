@@ -57,9 +57,12 @@ const RUST_KW: &[&str] = &[
 /// A source name in Rust: keywords get a `_`, and names in the generated `__zs` namespace are moved out of it, so
 /// no source name can meet a temporary the lowering makes. A name of the form `u..u__zs..` (any number of `u`s) gets
 /// one more `u`, so the mapping stays injective (`__zs_x` -> `u__zs_x`, `u__zs_x` -> `uu__zs_x`). Likewise a keyword
-/// followed by any number of `_`s gets one more (`async` -> `async_`, `async_` -> `async__`)
+/// followed by any number of `_`s gets one more (`async` -> `async_`, `async_` -> `async__`). A name the parser made
+/// (`$index`) goes into the `__zs` namespace
 pub(crate) fn local(n: &str) -> String {
-    if RUST_KW.contains(&n.trim_end_matches('_')) {
+    if let Some(made) = n.strip_prefix('$') {
+        format!("__zs_{made}")
+    } else if RUST_KW.contains(&n.trim_end_matches('_')) {
         format!("{n}_")
     } else if n.trim_start_matches('u').starts_with("__zs") {
         format!("u{n}")
@@ -1562,6 +1565,11 @@ impl<'a> Lower<'a> {
                 l.frozen.truncate(frozen);
                 Ok((s, f))
             }),
+            EK::Assign(n, x) if let EK::SetAt(_, i, v) = &x.kind => {
+                let (i, v) = (self.expr(i)?, self.expr(v)?);
+                val(format!("{{ let __zs_i = ({i}) as usize; let __zs_v = {v}; {}[__zs_i] = __zs_v; }}", local(n)))
+            }
+            EK::SetAt(..) => unreachable!("the value of an assignment"),
             EK::Assign(n, x) => {
                 // (`m = m.insert(k, f(m.get(k)))`: the arguments first, then `m` changed in place)
                 if own::assigned_change(e, self.info).is_some() {
@@ -1869,6 +1877,14 @@ impl<'a> Lower<'a> {
                 val(format!("{it}.fold({init}, {})", self.closure(&args[1], &[(None, ""), k("")])?))
             }
             B::Push => {
+                // (`a = a.push(f(a[i]))`: the argument first, then `a` itself, moved)
+                if self.move_recv == Some(e.id)
+                    && !self.live.last.contains(&r.id)
+                    && let EK::Var(n) = &r.kind
+                {
+                    let x = self.expr(&args[0])?;
+                    return val(format!("{{ let __zs_a0 = {x}; let mut __zs_v = {}; __zs_v.push(__zs_a0); __zs_v }}", local(n)));
+                }
                 // (in place when the array is owned and dead here: amortized O(1))
                 let v = self.owned(recv, &rf, &rt);
                 val(format!("{{ let mut __zs_v = {v}; __zs_v.push({}); __zs_v }}", self.expr(&args[0])?))

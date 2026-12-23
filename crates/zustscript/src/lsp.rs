@@ -67,7 +67,7 @@ pub fn main(zustc: PathBuf) -> i32 {
 }
 
 /// One message's body, or None at the end of the input
-fn read_message(r: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
+pub fn read_message(r: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
     let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
     let mut len = None;
     let mut first = true;
@@ -773,8 +773,7 @@ fn check(d: &Doc, sources: &Sources) -> Found {
             continue;
         };
         // (an error inside the imported file, shown at the import, with a link to it)
-        let name = Path::new(file).file_name().map_or(file.clone(), |f| f.to_string_lossy().to_string());
-        let mut v = here(1, &(*import, format!("{name}:{}:{}: {}", e.pos.line, e.pos.col + 1, e.msg)));
+        let mut v = here(1, &(*import, e.at_import()));
         v["relatedInformation"] = json!([{"location": {"uri": path_uri(&sources.name(Path::new(file))), "range": Lines::new(src).range(e.pos)}, "message": e.msg}]);
         out.push(v);
     }
@@ -818,7 +817,7 @@ fn rust_of(items: &[Item], w: wasm::Wasm) -> Rust {
     Rust { text: w.rust, pieces: w.pieces, fns, first: first.unwrap_or_default(), names_files }
 }
 
-fn send(out: &mut impl Write, messages: Vec<Value>) -> bool {
+pub fn send(out: &mut impl Write, messages: Vec<Value>) -> bool {
     messages.iter().all(|m| {
         let body = m.to_string();
         // (an error: the editor is gone)
@@ -862,7 +861,7 @@ fn error(id: Value, code: i32, m: &str) -> Value {
 
 /// Places in a text. zsc counts lines by `\n` and columns in characters; LSP counts `\r` alone as a line's end too, and
 /// columns in UTF-16 units
-struct Lines<'a> {
+pub struct Lines<'a> {
     text: &'a str,
     /// where each of zsc's lines starts
     zsc: Vec<usize>,
@@ -871,7 +870,7 @@ struct Lines<'a> {
 }
 
 impl<'a> Lines<'a> {
-    fn new(text: &'a str) -> Lines<'a> {
+    pub fn new(text: &'a str) -> Lines<'a> {
         let b = text.as_bytes();
         let zsc = std::iter::once(0).chain((0..b.len()).filter(|&i| b[i] == b'\n').map(|i| i + 1)).collect();
         let lsp = std::iter::once(0).chain((0..b.len()).filter(|&i| b[i] == b'\n' || b[i] == b'\r' && b.get(i + 1) != Some(&b'\n')).map(|i| i + 1)).collect();
@@ -906,8 +905,13 @@ impl<'a> Lines<'a> {
         json!({"line": line, "character": self.text[self.lsp[line]..at].encode_utf16().count()})
     }
 
-    /// The token at a place: a word, a number, a string on one line, or one character
     fn range(&self, p: Pos) -> Value {
+        let (at, len) = self.token(p);
+        json!({"start": self.position(at), "end": self.position(at + len)})
+    }
+
+    /// The token at a place, and its length: a word, a number, a string on one line, or one character
+    pub fn token(&self, p: Pos) -> (usize, usize) {
         let at = self.offset(p);
         let rest = &self.text[at..];
         let word = |c: char| c.is_alphanumeric() || c == '_';
@@ -927,7 +931,7 @@ impl<'a> Lines<'a> {
             }
             Some(c) => c.len_utf8(),
         };
-        json!({"start": self.position(at), "end": self.position(at + len)})
+        (at, len)
     }
 }
 

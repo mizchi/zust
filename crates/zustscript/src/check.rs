@@ -2295,6 +2295,22 @@ impl Checker {
                     }
                 }
             }
+            EK::SetAt(a, i, v) => {
+                let at = self.infer(a, None);
+                let it = self.infer(i, Some(&Ty::I32));
+                self.unify(i.pos, &it, &Ty::I32);
+                let el = match self.resolve(&at) {
+                    Ty::Typed(e) => *e,
+                    _ => {
+                        let el = self.fresh();
+                        self.unify(a.pos, &at, &Ty::Array(Box::new(el.clone())));
+                        el
+                    }
+                };
+                let vt = self.infer(v, Some(&el));
+                self.unify(v.pos, &vt, &el);
+                at
+            }
             EK::Cast(x, ty) => {
                 let g = self.generics.clone();
                 let to = self.ty_of(ty, &g);
@@ -3219,6 +3235,7 @@ impl EffWalk<'_> {
                 out.extend(self.expr(i));
             }
             EK::Assign(_, x) | EK::Loop(x) | EK::Return(Some(x)) => out.extend(self.expr(x)),
+            EK::SetAt(a, i, v) => [i, v, a].into_iter().for_each(|x| out.extend(self.expr(x))),
             EK::Break | EK::Continue | EK::Return(None) => {}
             EK::Bin(_, l, r) => {
                 out.extend(self.expr(l));
@@ -3414,6 +3431,7 @@ pub fn subexprs(e: &Expr) -> Vec<&Expr> {
             v.push(l);
             v.push(r);
         }
+        EK::SetAt(a, i, x) => v.extend([&**i, &**x, &**a]),
         EK::If(c, t, el) => {
             v.push(c);
             v.push(t);

@@ -3606,6 +3606,33 @@ const PATH_ENV: [&str; 3] = ["OUT_DIR", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PA
 /// definitions)
 const LINT_CONTEXT: [&str; 2] = ["deprecated_safe_2024", "rust_2024_compatibility"];
 
+/// Look for an allocator in configured source. Skip macro definitions and
+/// arguments, which can contain arbitrary tokens resembling an attribute.
+fn declares_allocator(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if memchr::memmem::find(bytes, b"global_allocator").is_none() {
+        return false;
+    }
+    let toks = crate::lexer::tokenize(bytes);
+    let close = delimiter_ends(bytes, &toks);
+    let word = |i: usize| toks.get(i).map_or("", |&(_, a, b)| &text[a..b]);
+    let mut i = 0;
+    while i < toks.len() {
+        if word(i) == "!" && i > 0 && toks[i - 1].0 == 0 {
+            let open = if word(i - 1) == "macro_rules" { i + 2 } else { i + 1 };
+            if let Some(&end) = close.get(open).filter(|&&n| n < toks.len()) {
+                i = end + 1;
+                continue;
+            }
+        }
+        if word(i) == "#" && word(i + 1) == "[" && word(i + 2) == "global_allocator" && word(i + 3) == "]" {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// What the workspace build reads of a crate's loaded text: its key, whether it names a PATH_ENV variable, whether it
 /// may use `file!()`, and whether it names each of LINT_CONTEXT. Made when the crate is loaded and kept with its loading
 /// (write_load_cache): a dependency's text, megabytes, is not hashed and searched again by each build that reads it
@@ -3614,21 +3641,22 @@ struct TextFacts {
     key: Key,
     path_env: bool,
     file_macro: bool,
+    allocator: bool,
     lints: [bool; 2],
 }
 
 impl TextFacts {
-    /// As a word of the load cache's first line (cached_load): the key's hex, `:`, the flags' hex digit
+    /// As a word of the load cache's first line (cached_load): the key's hex, `:`, the flags in hex
     fn to_word(self) -> String {
-        let bits = self.path_env as u8 | (self.file_macro as u8) << 1 | (self.lints[0] as u8) << 2 | (self.lints[1] as u8) << 3;
+        let bits = self.path_env as u8 | (self.file_macro as u8) << 1 | (self.lints[0] as u8) << 2 | (self.lints[1] as u8) << 3 | (self.allocator as u8) << 4;
         format!("{}:{bits:x}", key_hex(self.key))
     }
 
     fn of_word(w: &str) -> Option<TextFacts> {
         let (k, b) = w.split_once(':')?;
-        let bits = u8::from_str_radix(b, 16).ok().filter(|&b| b < 16)?;
+        let bits = u8::from_str_radix(b, 16).ok().filter(|&b| b < 32)?;
         let key = parse_hex(k).filter(|_| k.len() == 32)?;
-        Some(TextFacts { key, path_env: bits & 1 != 0, file_macro: bits & 2 != 0, lints: [bits & 4 != 0, bits & 8 != 0] })
+        Some(TextFacts { key, path_env: bits & 1 != 0, file_macro: bits & 2 != 0, allocator: bits & 16 != 0, lints: [bits & 4 != 0, bits & 8 != 0] })
     }
 
     fn of(text: &str) -> TextFacts {
@@ -3636,6 +3664,7 @@ impl TextFacts {
             key: crate::key::text_key(text.as_bytes()),
             path_env: names_path_env(text),
             file_macro: crate::macros::may_use_file_macro(text),
+            allocator: declares_allocator(text),
             lints: LINT_CONTEXT.map(|lint| memchr::memmem::find(text.as_bytes(), lint.as_bytes()).is_some()),
         }
     }
@@ -3960,6 +3989,153 @@ fn unwrap_workspace_lib<'a>(src: &'a str, spec: &CrateSpec) -> &'a str {
         }
     }
     src
+}
+
+/// In 2015 a dependency provided by the workspace is not in the extern
+/// prelude. A use path starts at the crate root even in a nested block.
+fn legacy_import_error(src: &str, map: &crate::srcmap::SrcMap, c: &CrateSpec) -> Option<String> {
+    if c.deps.is_empty() || !src.contains("use") { return None }
+    if !c.cap_lints && (src.contains("absolute_paths_not_starting_with_crate") || src.contains("rust_2018_compatibility"))
+        && let Some(e) = written_syntax::check(src, 2015, &map.externs)
+    {
+        return Some(e);
+    }
+    if src.contains("macro_rules") || written_glob_use(src) { return None }
+    let toks = crate::lexer::tokenize(src.as_bytes());
+    let t = |i: usize| toks.get(i).map_or("", |&(_, a, b)| &src[a..b]);
+    for (i, &(_, at, _)) in toks.iter().enumerate() {
+        if t(i) != "use" || t(i + 2) != ":" || t(i + 3) != ":" { continue }
+        let root = t(i + 1);
+        if !c.deps.iter().any(|d| d == root) && !c.aliases.iter().any(|(a, _)| a == root) { continue }
+        if (0..toks.len()).any(|j| matches!(t(j), "mod" | "enum" | "as" | "trait" | "struct") && t(j + 1) == root) { continue }
+        if map.externs.iter().any(|(p, item)| {
+            let name = item.trim_end_matches(';').split_whitespace().next_back().unwrap_or("");
+            name == root && toks.iter().take_while(|t| t.1 < *p).fold(0i32, |n, &(_, a, b)| n + match &src[a..b] {
+                "{" => 1, "}" => -1, _ => 0,
+            }) == 0
+        }) { continue }
+        let line = memchr::memchr_iter(b'\n', &src.as_bytes()[..at]).count() + 1;
+        let col = src[..toks[i + 1].1].rsplit('\n').next()?.chars().count() + 1;
+        return Some(format!("{line}:{col}: unresolved import `{root}` (E0432)"));
+    }
+    None
+}
+
+/// A dependency with no reference in the configured root, including
+/// explicit extern crate declarations erased by configuration. Leave
+/// macro-generated imports and multi-file crates to name resolution.
+fn unused_dependency(src: &str, map: &crate::srcmap::SrcMap, c: &CrateSpec) -> Option<String> {
+    let lint = "unused_crate_dependencies";
+    if c.deps.is_empty() || memchr::memmem::find(src.as_bytes(), lint.as_bytes()).is_none() || !parens::denied(parens::crate_levels_in_group(src, lint, lint, (0, false))) {
+        return None;
+    }
+    let toks = crate::lexer::tokenize(src.as_bytes());
+    let names: crate::fxhash::FxSet<_> = toks.iter().filter(|t| t.0 == 0).map(|&(_, a, b)| &src[a..b])
+        .chain(extern_names(&map.externs)).collect();
+    for dep in &c.deps {
+        let name = c.aliases.iter().find(|(_, actual)| actual == dep).map_or(dep.as_str(), |(alias, _)| alias.as_str());
+        if name == "self" || names.contains(name) || names.contains(dep.as_str()) {
+            continue;
+        }
+        let at = toks.iter().find(|&&(_, a, b)| &src[a..b] == lint)?.1;
+        let line = memchr::memchr_iter(b'\n', &src.as_bytes()[..at]).count() + 1;
+        return Some(format!("{line}:1: extern crate `{name}` is unused in crate `{}`", c.name));
+    }
+    None
+}
+
+/// Exported macros are appended to the source for qualified calls, including
+/// calls generated by other macros. A bare call in the original root still
+/// needs a textual definition, a use import, or a macro_use binding.
+fn extern_macro_error(
+    source: &str, map: &crate::srcmap::SrcMap, owner: &CrateSpec,
+    deps: &[usize], crates: &[CrateSpec], aliases: &[Option<Vec<(Vec<String>, String)>>],
+) -> Option<String> {
+    if map.externs.is_empty() || map.inputs.len() != 1 || !(source.contains('!') || source.contains("macro_use"))
+        || !deps.iter().any(|&j| aliases[j].is_some())
+    {
+        return None;
+    }
+    let source = if owner.lib { source.strip_prefix(&format!("pub mod {} {{ ", owner.name))? } else { source };
+    let mut text = source.to_string();
+    for (at, item) in &map.externs {
+        text.get(*at..at + item.len())?;
+        text.replace_range(*at..at + item.len(), item);
+    }
+    let b = text.as_bytes();
+    let toks = crate::lexer::tokenize(b);
+    let close = delimiter_ends(b, &toks);
+    let token = |i: usize| toks.get(i).map_or("", |&(_, a, e)| &text[a..e]);
+    let report = |i: usize, message: String| {
+        let prefix = &text[..toks[i].1];
+        let line = memchr::memchr_iter(b'\n', prefix.as_bytes()).count() + 1;
+        let col = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        format!("{line}:{col}: {message}")
+    };
+    let mut available = crate::fxhash::FxSet::default();
+    let (glob, mut visible) = written_use_names(&text);
+    let mut depth = 0;
+    let mut calls = vec![];
+    let mut i = 0;
+    while i < toks.len() {
+        match token(i) {
+            "{" => depth += 1,
+            "}" => depth -= 1,
+            "macro_rules" if token(i + 1) == "!" && i + 3 < toks.len() => {
+                visible.insert(token(i + 2));
+                i = close[i + 3].saturating_add(1);
+                continue;
+            }
+            "extern" if token(i + 1) == "crate" => {
+                let name = token(i + 2);
+                let actual = owner.aliases.iter().find(|(a, _)| a == name).map_or(name, |(_, n)| n.as_str());
+                let Some(&j) = deps.iter().find(|&&j| crates[j].name == actual) else { i += 1; continue };
+                let Some(paths) = &aliases[j] else { i += 1; continue };
+                let exports: crate::fxhash::FxSet<_> = paths.iter()
+                    .filter(|(path, _)| path.len() == 1).map(|(path, _)| path[0].as_str()).collect();
+                available.extend(exports.iter().copied());
+                let mut end = if i > 0 && token(i - 1) == "pub" { i - 1 } else { i };
+                while end > 0 && token(end - 1) == "]" {
+                    let open = (1..end).rev().find(|&o| close[o] == end - 1)?;
+                    if token(open - 1) != "#" { break }
+                    end = open - 1;
+                    if token(open + 1) != "macro_use" { continue }
+                    if depth > 0 {
+                        return Some(report(i, "an `extern crate` loading macros must be at the crate root (E0468)".into()));
+                    }
+                    if token(open + 2) == "]" {
+                        visible.extend(exports.iter().copied());
+                    } else if token(open + 2) == "(" {
+                        for n in open + 3..close[open + 2].min(toks.len()) {
+                            if toks[n].0 != 0 { continue }
+                            if !exports.contains(token(n)) && crates[j].proc_macro.is_none() && crates[j].deps.is_empty() {
+                                return Some(report(n, format!("imported macro not found: `{}` (E0469)", token(n))));
+                            }
+                            visible.insert(token(n));
+                        }
+                    }
+                }
+            }
+            _ if toks[i].0 == 0 && token(i + 1) == "!" && matches!(token(i + 2), "(" | "[" | "{") => {
+                if i < 2 || token(i - 1) != ":" || token(i - 2) != ":" {
+                    calls.push(i);
+                }
+                i = close[i + 2].saturating_add(1);
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if !glob {
+        for i in calls {
+            let name = token(i);
+            if available.contains(name) && !visible.contains(name) && !std_macro_reexport(&[b"std", name.as_bytes()]) {
+                return Some(report(i, format!("cannot find macro `{name}` in this scope")));
+            }
+        }
+    }
+    None
 }
 
 /// The extern prelude's names of crate i's source (ws_source): `owner:alias=crate` for i and each of its dependency
@@ -4846,6 +5022,30 @@ impl Session {
                 }
                 Err(e) => return Err(e),
             };
+            // Check extern bindings before wrapping the root or caching the
+            // load. Configuration erases even the names of unaliased crates.
+            let edition = c.edition.unwrap_or(self.opts.edition);
+            if map.inputs.len() == 1 && let Some(error) = (!map.externs.is_empty())
+                .then(|| super::duplicate_name(&text, None, &map.externs, edition < 2018, &mut None)).flatten()
+                .or_else(|| if edition < 2018 { legacy_import_error(&text, &map, c) } else { None })
+                .or_else(|| {
+                    if c.cap_lints { return None }
+                    if unused_extern_crates::needed(&text, &map.externs)
+                        && let Some(error) = unused_extern_crates::check_declarations(&text, &map.externs, edition, true)
+                    {
+                        return Some(error);
+                    }
+                    unused_dependency(&text, &map, c)
+                })
+            {
+                let error = map.relocate_err(&error);
+                if !checking {
+                    return Err(error);
+                }
+                prep_err[i].get_or_insert(error);
+                loaded[i] = Some((text, map));
+                continue;
+            }
             // (the facts of the text as it is loaded, kept with it: not a test's, which gets a harness)
             let wrapped = (c.lib && !c.test).then(|| format!("pub mod {} {{ {text}\n}}\n", c.name));
             kept_facts[i] = (!c.test).then(|| TextFacts::of(wrapped.as_deref().unwrap_or(&text)));
@@ -4957,6 +5157,23 @@ impl Session {
         for &i in &order {
             let c = &crates[i];
             let deps = all_deps(i);
+            // Allocator selection is a property of one final artifact. Two
+            // independent binaries may each use a different allocator.
+            if !c.lib || c.test {
+                let has_allocator = |k: usize| kept_facts[k].map_or_else(
+                    || loaded[k].as_ref().is_some_and(|(text, _)| declares_allocator(text)),
+                    |facts| facts.allocator,
+                );
+                let mut allocators = std::iter::once(i).chain(deps.iter().copied()).filter(|&k| has_allocator(k));
+                if let (Some(a), Some(b)) = (allocators.next(), allocators.next()) {
+                    let first = if a == i { "this crate" } else { &crates[a].name };
+                    let e = format!("the `#[global_allocator]` in {first} conflicts with global allocator in: {}", crates[b].name);
+                    if !checking {
+                        return Err(e);
+                    }
+                    prep_err[i].get_or_insert(e);
+                }
+            }
             // The fingerprint: the compiler, the settings, own source, the dependency crates' interfaces. If it is the same as last time and the .o exists, do nothing
             let mut h = KeyHasher::new();
             h.add(&self.cid);
@@ -4971,7 +5188,11 @@ impl Session {
             if !map.included_code.is_empty() {
                 h.add(&map.segs);
             }
-            // Configuration blanks root extern declarations. Their aliases still affect resolution.
+            // The declared crate and its alias affect macro scope even when
+            // configuration leaves the same number of spaces in the source.
+            if !map.externs.is_empty() {
+                h.add(&map.externs);
+            }
             if !map.crate_aliases.is_empty() {
                 h.add(&map.crate_aliases);
             }
@@ -5185,6 +5406,14 @@ impl Session {
                             }
                         }
                     }
+                }
+                if let Some(error) = extern_macro_error(text, &map, &crates[i], &dependencies, crates, &macro_aliases) {
+                    let error = map.relocate_err(&error);
+                    if !checking {
+                        return Err(error);
+                    }
+                    prep_err[i] = Some(error);
+                    continue;
                 }
                 if let Some(e) = pm_err {
                     if !checking {

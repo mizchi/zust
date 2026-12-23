@@ -2338,7 +2338,11 @@ impl Session {
         let toks_rx = std::cell::Cell::new(self.sel.src_tokens_rx.take());
         let recv_toks = || toks_rx.take().and_then(|rx| rx.recv().ok().flatten());
         // (shared, not copied: a workspace's joined source has megabytes of tokens)
-        let src0_shared = ((self.ctx.map.inputs.is_empty() || standalone_privacy)
+        // A binary with explicit external crates can use their re-exports
+        // alongside local glob imports before module flattening.
+        let workspace_privacy = self.ctx.own_lines > 0 && !self.ctx.deps.is_empty() && self.ctx.lib.is_none()
+            && !self.ctx.map.externs.is_empty();
+        let src0_shared = ((self.ctx.map.inputs.is_empty() || standalone_privacy || workspace_privacy)
             && ((modules || aliased_modules) && (src0.contains("::") || has_use && src0.contains("use self")) || has_restricted_visibility(src0)
                 || standalone && modules && has_mod && (src0.contains("struct ") || src0.contains("enum ") || src0.contains("trait ") || src0.contains("const "))
                 || standalone && memchr::memmem::find(src0.as_bytes(), b"crate::").is_some()
@@ -2790,7 +2794,16 @@ impl Session {
             };
             // (the delimiters' ends of those tokens: the harness's own are past them)
             let delimiters = source_delimiters.as_deref().map(|d| &d[..toks.len().min(d.len())]);
-            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint, PrivacyScan::Full, None, delimiters) {
+            // Resolve paths against the dependencies' declarations but check
+            // only the importing crate's uses. Its dependency interfaces may
+            // omit macro exports and items pruned by reachability.
+            let scan = if workspace_privacy {
+                let end = memchr::memchr_iter(b'\n', src0.as_bytes()).nth(dep_own_lines - 1).unwrap_or(src0.len());
+                PrivacyScan::Workspace(end)
+            } else {
+                PrivacyScan::Full
+            };
+            if let Some(e) = private_path(src0, toks, &externs, self.edition() < 2018, standalone, &mut fpriv, &mut late_err, None, import_lint, scan, None, delimiters) {
                 return Err(e);
             }
         }
@@ -3099,17 +3112,25 @@ impl Session {
                 }
             }
         }
-        // (an impl of std's trait for a type parameter no local type covers (E0210), or a `Drop` impl whose self type is
-        // not one of the program's structs, enums or unions (E0120, or the orphan rule's error before it). A trait of
-        // the program's is not std's; a name of the program's other than its types' (an alias, a trait) is not known,
-        // as is one std has no type of. Only those impls are read again)
+        // Check the orphan rule against the defining crate, including dependency
+        // declarations in the combined workspace source. An alias is not enough
+        // to decide whether its referent is local.
         {
             let short = |n: &str| n.rsplit("::").next().unwrap_or(n).to_string();
+            let mut dep_traits = crate::fxhash::FxSet::default();
+            if self.ctx.own_lines > 0 {
+                for (i, sm) in sums[..user_src].iter().enumerate() {
+                    if ext_items[i] && let Some(name) = sm.trait_decl.as_deref() {
+                        dep_traits.insert(name);
+                    }
+                }
+            }
             // (the crate's own impls: its dependencies' builds checked theirs)
             let cands: Vec<usize> = (0..user_src)
                 .filter(|&i| {
                     let sm = &sums[i];
                     ext_items.get(i) != Some(&true) && sm.impl_trait.as_deref().is_some_and(|t| {
+                        (!dep_traits.is_empty() && dep_traits.contains(t)) ||
                         (t == "Copy" && src[items[i].start..items[i].end].contains('&')) ||
                         sm.impl_self.as_deref().is_some_and(|n| t == "Drop" || !sm.impl_generics.is_empty() && sm.impl_generics.iter().any(|g| g.0 == n))
                     })
@@ -3119,10 +3140,12 @@ impl Session {
                 let mine: crate::fxhash::FxSet<String> = sums[..user_src].iter().filter_map(|sm| sm.trait_decl.as_deref().map(short)).collect();
                 let std_traits: crate::fxhash::FxSet<String> = sums[user_src..].iter().filter_map(|sm| sm.trait_decl.as_deref().map(short)).collect();
                 let std_trait = |n: &str| !mine.contains(n) && (n == "Copy" || std_traits.contains(n));
-                let adts: crate::fxhash::FxSet<String> = sums[..user_src]
-                    .iter()
-                    .flat_map(|sm| sm.structs.iter().map(|s| short(&s.0)).chain(sm.enums.iter().map(|e| short(&e.0))).chain(sm.unions.iter().map(|n| short(n))))
-                    .collect();
+                let mut adts = crate::fxhash::FxSet::default();
+                let mut dep_adts = crate::fxhash::FxSet::default();
+                for (i, sm) in sums[..user_src].iter().enumerate() {
+                    let set = if ext_items[i] { &mut dep_adts } else { &mut adts };
+                    set.extend(sm.structs.iter().map(|s| short(&s.0)).chain(sm.enums.iter().map(|e| short(&e.0))).chain(sm.unions.iter().map(|n| short(n))));
+                }
                 let other: crate::fxhash::FxSet<String> = sums[..user_src].iter().flat_map(|sm| sm.aliases.iter().map(|a| short(&a.0))).chain(mine.iter().cloned()).collect();
                 let std_tys: crate::fxhash::FxSet<String> = sums[user_src..]
                     .iter()
@@ -3133,14 +3156,14 @@ impl Session {
                         Some(true)
                     } else if other.contains(n) {
                         None
-                    } else if n == "Box" || n == "str" || crate::types::Ty::prim(n).is_some() || std_tys.contains(n) {
+                    } else if dep_adts.contains(n) || n == "Box" || n == "str" || crate::types::Ty::prim(n).is_some() || std_tys.contains(n) {
                         Some(false)
                     } else {
                         None
                     }
                 };
                 for &i in &cands {
-                    if let Some((rel, col, m)) = crate::ast_summary::foreign_impl_self_err(&src, &items[i], &std_trait, &local) {
+                    if let Some((rel, col, m)) = crate::ast_summary::foreign_impl_self_err(&src, &items[i], &std_trait, &|n| dep_traits.contains(n), &local) {
                         let line = items[i].line + rel.max(1) - 1;
                         // (the first line's columns are counted from the item's start)
                         let col = if rel <= 1 { col + items[i].start - src[..items[i].start].rfind('\n').map_or(0, |n| n + 1) } else { col };
@@ -16978,6 +17001,7 @@ fn main_globs_are_ambiguous(src: &str, tokens: Option<&[(u8, usize, usize)]>, ex
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PrivacyScan {
     Full,
+    Workspace(usize),
     Methods,
     TupleFields,
 }
@@ -17007,6 +17031,8 @@ fn private_path(
     parts: Option<&mut TupleParts>,
     delimiters: Option<&[usize]>,
 ) -> Option<String> {
+    let own_end = match scan { PrivacyScan::Workspace(end) => end, _ => usize::MAX };
+    let own_tokens = if own_end == usize::MAX { toks.len() } else { toks.partition_point(|t| t.1 < own_end) };
     let methods_only = scan == PrivacyScan::Methods;
     let tuples_only = scan == PrivacyScan::TupleFields;
     let b = src.as_bytes();
@@ -17415,7 +17441,7 @@ fn private_path(
                 let what = if last { "type " } else { "" };
                 return Some((segs[i], format!("cannot find {what}`{raw}{}` in the crate root (E0433)", String::from_utf8_lossy(name))));
             }
-            if defs.is_empty() && anchored && (closed(cur, name) || own_self) {
+            if defs.is_empty() && anchored && own_end == usize::MAX && (closed(cur, name) || own_self) {
                 return Some(unresolved(segs, i));
             }
             // (a name defined here or nowhere: what an import or a macro brings is not followed)
@@ -17586,6 +17612,7 @@ fn private_path(
         None
     };
     let make_resolver = || Ambiguity {
+        own_end,
         b,
         toks,
         close: &close,
@@ -17877,6 +17904,8 @@ fn private_path(
     }
     for m in 0..mods.len() {
         let (lo, hi, _) = mods[m];
+        let hi = hi.min(own_tokens);
+        if lo >= hi { continue; }
         let mut jumps: Vec<(usize, usize)> = skips[m].clone();
         jumps.extend(mods.iter().filter(|x| x.2 == m).map(|x| (x.0, x.1)));
         jumps.sort_unstable();
@@ -18160,8 +18189,13 @@ fn private_path(
                     // (E0603: `a::S(1)` of a tuple struct with a field the module may not see)
                     if ctor && amb.as_ref().is_some_and(|a| free!(a, raw(k))) {
                         let a = amb.as_mut().unwrap();
-                        if let Some(name) = a.ctor_hidden(m, &all) {
-                            keep(Some((x, format!("tuple struct constructor `{}` is private (E0603)", String::from_utf8_lossy(name)))));
+                        if let Some((name, external)) = a.ctor_hidden(m, &all) {
+                            let msg = if external && t(x + 1) == b"(" {
+                                "cannot initialize a tuple struct which contains private fields (E0423)".to_string()
+                            } else {
+                                format!("tuple struct constructor `{}` is private (E0603)", String::from_utf8_lossy(name))
+                            };
+                            keep(Some((x, msg)));
                         }
                     }
                     // (E0624: `a::S::new()`, `Foo::ID`: a private member of the type's inherent impl)
@@ -18250,7 +18284,7 @@ fn private_path(
             if !ctor_names.is_empty() && t(k) == b"Self" && t(k + 1) == b"("
                 && !after_colons(k) && amb.as_ref().is_some_and(|a| free!(a, k))
                 && let Some(path) = enclosing_impl_path(b, toks, &close, lo, k)
-                && let Some(name) = amb.as_mut().and_then(|a| a.ctor_hidden(m, &path))
+                && let Some((name, _)) = amb.as_mut().and_then(|a| a.ctor_hidden(m, &path))
             {
                 keep(Some((k, format!("tuple struct constructor `{}` is private (E0603)", String::from_utf8_lossy(name)))));
             }
@@ -18802,6 +18836,7 @@ enum APath {
 /// a glob does; the definitions are followed through imports and globs of the program's own modules and enums, and a
 /// name of another crate or of a module with macro-made items is left alone
 struct Ambiguity<'a, 'b> {
+    own_end: usize,
     b: &'a [u8],
     toks: &'b [(u8, usize, usize)],
     close: &'b [usize],
@@ -19107,11 +19142,20 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
     /// segment in the namespaces `want`
     fn path(&mut self, cur: usize, segs: &[usize], root: bool, want: u8) -> APath {
         let first = self.t(segs[0]);
+        // A wrapped dependency has its own crate root. Its 2015
+        // re-exports start there, as do its crate-relative paths.
+        let mut base = 0;
+        if self.toks[segs[0]].1 >= self.own_end && cur != 0 {
+            base = cur;
+            while self.parent(base) != 0 && self.parent(base) != usize::MAX {
+                base = self.parent(base);
+            }
+        }
         let (mut m, mut s) = match first {
-            b"crate" => (0, 1),
+            b"crate" => (base, 1),
             b"self" => (cur, 1),
             b"super" => (cur, 0),
-            _ if root => (0, 0),
+            _ if root => (base, 0),
             _ => (cur, 0),
         };
         while s < segs.len() && self.t(segs[s]) == b"super" {
@@ -19292,7 +19336,7 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
     }
     /// Whether the tuple struct a path of module m names (its value) has a field m may not see: its constructor is as
     /// visible as that field. Its name, if so
-    fn ctor_hidden(&mut self, m: usize, segs: &[usize]) -> Option<&'a [u8]> {
+    fn ctor_hidden(&mut self, m: usize, segs: &[usize]) -> Option<(&'a [u8], bool)> {
         let APath::Defs(d) = self.path(m, segs, false, 2) else { return None };
         let vals: Vec<ADef> = d.iter().filter(|x| x.0 & 2 != 0 && x.1.v == u32::MAX).map(|x| x.1).collect();
         let &[x] = &vals[..] else { return None };
@@ -19307,7 +19351,7 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
         let via_root = root_import(segs) || segs.len() == 1 && self.imps[m].iter().any(|i|
             i.name == self.t(segs[0]) && root_import(&i.segs));
         let from = if via_root && self.imps[0].iter().any(|i| i.name == it.name && i.glob == 0) { 0 } else { m };
-        fields.iter().any(|v| !self.visible(x.m as usize, v, from)).then_some(it.name)
+        fields.iter().any(|v| !self.visible(x.m as usize, v, from)).then_some((it.name, self.toks[it.at].1 >= self.own_end))
     }
     /// E0432 of an import of module m (import j) that names itself through other imports and nothing else
     /// (`pub use crate::y::x;` in y, `mod a { pub use crate::b::foo; } mod b { pub use crate::a::foo; }`): its path, as
@@ -19508,6 +19552,13 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
         }
         // (a literal without `..base` that leaves out a field it may not see; not a union's, which names one)
         if !pattern && !rest && what == "struct" && hidden.iter().any(|f| !named.contains(&f.as_ref())) {
+            // Type checking diagnoses a misspelled field before privacy.
+            if it.kind == "struct" {
+                let fields = struct_fields(self.b, self.toks, self.close, it.at, self.mods[sm].1);
+                if named.iter().any(|name| !fields.iter().any(|(f, _)| name == f)) {
+                    return None;
+                }
+            }
             return Some((segs[0], format!("cannot construct `{}` with struct literal syntax due to private fields", String::from_utf8_lossy(name)), false));
         }
         first
@@ -20192,14 +20243,14 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
     if externs.is_empty() && !src.contains("mod ") && !(injected && names_std()) {
         return None;
     }
-    // (the blanked `extern crate x;` items back in their places, where those are still blank)
+    // Restore both blanked declarations and aliases configured as same-width `use` items.
     let restored;
     let src = if externs.is_empty() {
         src
     } else {
         let mut out = src.as_bytes().to_vec();
         for (p, text) in externs {
-            if let Some(at) = out.get_mut(*p..*p + text.len()).filter(|at| at.iter().all(u8::is_ascii_whitespace)) {
+            if let Some(at) = out.get_mut(*p..*p + text.len()).filter(|at| at.iter().all(u8::is_ascii_whitespace) || at.starts_with(b"use ")) {
                 at.copy_from_slice(text.as_bytes());
             }
         }
