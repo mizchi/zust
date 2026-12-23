@@ -2737,6 +2737,7 @@ compile-fail	consts/const-unsized.rs
 run-pass	consts/const-vec-of-fns.rs
 run-pass	consts/const-vec-syntax.rs
 run-pass	consts/const-vecs-and-slices.rs
+run-pass	consts/const_constructor/const-construct-call.rs
 run-pass	consts/const_constructor/const_constructor_qpath.rs
 run-pass	consts/const_discriminant.rs
 run-pass	consts/const_fn_unsize.rs
