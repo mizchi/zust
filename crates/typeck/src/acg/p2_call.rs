@@ -14049,6 +14049,12 @@ impl Cx<'_> {
         if self.unsafe_ok != 0 || pos.line == 0 {
             return Ok(());
         }
+        // The caller's unsafe_op_in_unsafe_fn lint does not apply
+        // to calls written in an external macro definition. An unsafe
+        // operation in a safe function is still a hard error.
+        if origin.is_some_and(|o| o.external) && self.prog.sigs[self.root as usize].is_unsafe {
+            return Ok(());
+        }
         if self.prog.sigs[id as usize].is_unsafe {
             let n = self.prog.names[id as usize].path_tail().unwrap_or("").split('#').next().unwrap_or("");
             // (`__core_ptr_swap` is `ptr::swap`, kept apart from `mem::swap`'s `__core_swap`)

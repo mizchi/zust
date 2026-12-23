@@ -3680,7 +3680,7 @@ const PATH_ENV: [&str; 3] = ["OUT_DIR", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PA
 
 /// The lints a crate's text or its dependencies' macros name that ask for its macro spans (the editions of the macros'
 /// definitions)
-const LINT_CONTEXT: [&str; 4] = ["deprecated_safe_2024", "rust_2024_compatibility", "trivial_casts", "trivial_numeric_casts"];
+const LINT_CONTEXT: [&str; 5] = ["deprecated_safe_2024", "rust_2024_compatibility", "trivial_casts", "trivial_numeric_casts", "unsafe_op_in_unsafe_fn"];
 
 /// Look for an allocator in configured source. Skip macro definitions and
 /// arguments, which can contain arbitrary tokens resembling an attribute.
@@ -3724,17 +3724,22 @@ struct TextFacts {
 impl TextFacts {
     /// As a word of the load cache's first line (cached_load): the key's hex, `:`, the flags in hex
     fn to_word(self) -> String {
-        let bits = self.path_env as u8 | (self.file_macro as u8) << 1 | (self.lints[0] as u8) << 2 | (self.lints[1] as u8) << 3 | (self.allocator as u8) << 4
-            | (self.lints[2] as u8) << 5 | (self.lints[3] as u8) << 6 | 0x80;
+        let mut bits = self.path_env as u16 | (self.file_macro as u16) << 1 | (self.allocator as u16) << 2;
+        for (i, &on) in self.lints.iter().enumerate() {
+            bits |= (on as u16) << (3 + i);
+        }
+        bits |= 1 << (3 + self.lints.len());
         format!("{}:{bits:x}", key_hex(self.key))
     }
 
     fn of_word(w: &str) -> Option<TextFacts> {
         let (k, b) = w.split_once(':')?;
-        // Older load records lack the two cast lint flags.
-        let bits = u8::from_str_radix(b, 16).ok().filter(|&b| b & 0x80 != 0)?;
+        // The high bit records the lint count. Recompute older records
+        // that do not contain the unsafe_op_in_unsafe_fn flag.
+        let bits = u16::from_str_radix(b, 16).ok().filter(|&b| b >> (3 + LINT_CONTEXT.len()) == 1)?;
         let key = parse_hex(k).filter(|_| k.len() == 32)?;
-        Some(TextFacts { key, path_env: bits & 1 != 0, file_macro: bits & 2 != 0, allocator: bits & 16 != 0, lints: [bits & 4 != 0, bits & 8 != 0, bits & 32 != 0, bits & 64 != 0] })
+        let lints = std::array::from_fn(|i| bits & (1 << (3 + i)) != 0);
+        Some(TextFacts { key, path_env: bits & 1 != 0, file_macro: bits & 2 != 0, allocator: bits & 4 != 0, lints })
     }
 
     fn of(text: &str) -> TextFacts {

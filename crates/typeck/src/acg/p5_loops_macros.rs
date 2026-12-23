@@ -2359,7 +2359,7 @@ impl Cx<'_> {
                         PBlock {
                             stmts: vec![
                                 let_stmt("__exr_dbg", e.clone()),
-                                Stmt::Expr(Expr::Macro(path_of("eprintln"), format!("(\"{{}}{{:#?}}\", {head:?}, __exr_dbg)").into(), crate::parse::Span::default()), true),
+                                Stmt::Expr(Expr::Macro(path_of("eprintln"), format!("(\"{{}}{{:#?}}\", {head:?}, &__exr_dbg)").into(), crate::parse::Span::default()), true),
                                 Stmt::Expr(path_expr("__exr_dbg"), false),
                             ],
                             spos: Default::default(),

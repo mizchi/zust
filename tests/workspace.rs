@@ -3840,3 +3840,36 @@ impl private::Visitor {
     assert_eq!(want, "1\n");
     assert_eq!(got, want);
 }
+
+#[test]
+fn unsafe_op_lint_tracks_external_macro_call_origins() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("unsafe_op_macro_origins");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "lib fixtures macros.rs edition=2021\nbin app app.rs fixtures edition=2021\n").unwrap();
+    std::fs::write(dir.join("macros.rs"), r#"
+#[macro_export]
+macro_rules! call { () => { op() }; }
+#[macro_export]
+macro_rules! forward { ($e:expr) => { $e }; }
+"#).unwrap();
+    let crates = zustc::session::read_workspace(&ws).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (body, error) in [
+        ("unsafe fn test(){fixtures::call!();}", false),
+        ("fn test(){fixtures::call!();}", true),
+        ("unsafe fn test(){fixtures::forward!(op());}", true),
+        ("unsafe fn test(){op();}", true),
+        ("unsafe fn test(){fixtures::call!();}", false),
+    ] {
+        let src = format!("#![deny(unsafe_op_in_unsafe_fn)]\nunsafe fn op(){{}}\n{body}\nfn main(){{}}");
+        std::fs::write(dir.join("app.rs"), src).unwrap();
+        let results = session.check_workspace(&crates, &dir.join("target"), vec![]).unwrap();
+        assert!(results[0].errors.is_empty() && results[1].blocked_by.is_none(), "{body}: {results:?}");
+        if error {
+            assert!(results[1].errors.iter().any(|e| e.contains("E0133")), "{body}: {results:?}");
+        } else {
+            assert!(results[1].errors.is_empty(), "{body}: {results:?}");
+        }
+    }
+}

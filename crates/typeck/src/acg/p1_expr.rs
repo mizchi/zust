@@ -4696,16 +4696,21 @@ impl Cx<'_> {
             if let (Some(Ty::Ref(_, want)), Ty::Ref(..)) = (expected, pl.ty()) {
                 // (the derefs to a `&T` (`&mut T` when one is taken), as far as a few)
                 let (mut t, mut n, mut muts) = (pl.ty(), 0usize, true);
+                // The inner &String is reborrowed before the final
+                // coercion to &str. Borrowing the binding itself would
+                // incorrectly limit the result to the local scope.
+                let string = |ty: Ty| matches!(expected, Some(Ty::Ref(false, Ty::Str))) && !m
+                    && matches!(ty, Ty::Struct(sid) if self.std_struct_name(sid) == "String");
                 while let Ty::Ref(rm, i) = t {
                     muts &= rm;
-                    if *i == *want || n > 4 {
+                    if *i == *want || string(*i) || n > 4 {
                         break;
                     }
                     t = *i;
                     n += 1;
                 }
                 let thin = !matches!(want, Ty::Str | Ty::Slice(_) | Ty::Dyn(_));
-                if matches!(t, Ty::Ref(_, i) if *i == *want) && thin && (muts || !m) && matches!(pl, Place::Mem(..) | Place::Var(..)) {
+                if matches!(t, Ty::Ref(_, i) if *i == *want && thin || string(*i)) && (muts || !m) && matches!(pl, Place::Mem(..) | Place::Var(..)) {
                     let sp = crate::parse::Span { start: expr_start(rexpr), at: expr_start(rexpr) };
                     let mut star: &Expr = rexpr;
                     for _ in 0..=n {
@@ -4732,6 +4737,9 @@ impl Cx<'_> {
                     }
                     if !m && (self.rg_on() || self.rg.eligible) {
                         self.rg.coerced.push((e as *const Expr as usize, n));
+                    }
+                    if !thin {
+                        return Ok(self.deref_coerce(Some(v), t, Ty::Ref(false, want)));
                     }
                     return Ok((Some(v), Ty::Ref(m, want)));
                 }

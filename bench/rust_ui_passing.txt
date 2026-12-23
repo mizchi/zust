@@ -4369,6 +4369,7 @@ check-pass	generic-associated-types/issue-68648-1.rs
 compile-fail	generic-associated-types/issue-68648-2.rs
 check-pass	generic-associated-types/issue-68649-pass.rs
 check-pass	generic-associated-types/issue-68653.rs
+compile-fail	generic-associated-types/issue-68656-unsized-values.rs
 check-pass	generic-associated-types/issue-70303.rs
 compile-fail	generic-associated-types/issue-70304.rs
 compile-fail	generic-associated-types/issue-71176.rs
@@ -9522,6 +9523,7 @@ compile-fail	rfcs/rfc-2294-if-let-guard/warns.rs
 run-pass	rfcs/rfc-2302-self-struct-ctor/rfc-2302-self-struct-ctor.rs
 run-pass	rfcs/rfc-2361-dbg-macro/dbg-macro-expected-behavior.rs
 compile-fail	rfcs/rfc-2361-dbg-macro/dbg-macro-move-semantics.rs
+check-pass	rfcs/rfc-2361-dbg-macro/dbg-macro-ref-impl.rs
 compile-fail	rfcs/rfc-2361-dbg-macro/dbg-macro-requires-debug.rs
 check-pass	rfcs/rfc-2396-target_feature-11/check-pass.rs
 check-pass	rfcs/rfc-2396-target_feature-11/closures-inherit-target_feature.rs
@@ -9763,6 +9765,7 @@ compile-fail	single-use-lifetime/dedup.rs
 check-pass	single-use-lifetime/derive-eq.rs
 compile-fail	single-use-lifetime/fn-types.rs
 compile-fail	single-use-lifetime/issue-107998.rs
+check-pass	single-use-lifetime/issue-117965.rs
 compile-fail	single-use-lifetime/lifetime-bounds.rs
 compile-fail	single-use-lifetime/one-use-in-fn-argument.rs
 check-pass	single-use-lifetime/one-use-in-fn-return.rs
@@ -11308,6 +11311,7 @@ compile-fail	type/ascription/issue-60933.rs
 compile-fail	type/binding-assigned-block-without-tail-expression.rs
 compile-fail	type/cannot-find-wrapper-with-impl-trait.rs
 compile-fail	type/clarify-error-for-generics-with-default-issue-120785.rs
+compile-fail	type/closure-with-wrong-borrows.rs
 compile-fail	type/inherent-impl-primitive-types-error.rs
 compile-fail	type/issue-100584.rs
 compile-fail	type/issue-101866.rs
@@ -11348,6 +11352,7 @@ compile-fail	type/type-check/issue-88577-check-fn-with-more-than-65535-arguments
 compile-fail	type/type-check/missing_trait_impl.rs
 compile-fail	type/type-check/point-at-inference-2.rs
 compile-fail	type/type-check/point-at-inference-3.rs
+compile-fail	type/type-check/point-at-inference-4.rs
 compile-fail	type/type-check/point-at-inference-issue-116155.rs
 compile-fail	type/type-check/point-at-inference.rs
 compile-fail	type/type-check/unknown_type_for_closure.rs
@@ -11560,6 +11565,7 @@ compile-fail	typeck/suggestions/suggest-clone-in-macro-issue-139253.rs
 compile-fail	typeck/suggestions/suggest-compatible-variants-macro-issue-142359.rs
 compile-fail	typeck/suggestions/suggest-similar-impls-for-root-obligation.rs
 compile-fail	typeck/suppressed-error.rs
+compile-fail	typeck/tag-that-dare-not-speak-its-name.rs
 compile-fail	typeck/tail-return-type-mismatch.rs
 compile-fail	typeck/terr-in-field.rs
 compile-fail	typeck/terr-sorts.rs
@@ -11756,6 +11762,7 @@ compile-fail	unsafe/break-inside-unsafe-block-issue-128604.rs
 check-pass	unsafe/edition-2024-unsafe_op_in_unsafe_fn.rs
 compile-fail	unsafe/extern-function-requires-unsafe-5844.rs
 compile-fail	unsafe/foreign-unsafe-fn-called.rs
+check-pass	unsafe/issue-106126-good-path-bug.rs
 compile-fail	unsafe/issue-115348-false-positive-warning-of-unnecessary-unsafe.rs
 compile-fail	unsafe/issue-3080.rs
 compile-fail	unsafe/issue-45087-unreachable-unsafe.rs
