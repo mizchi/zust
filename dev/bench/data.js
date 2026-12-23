@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798060839604,
+  "lastUpdate": 1798060850127,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -593731,6 +593731,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/2b50816e1fd7716bfd047c2775b5f91d44bce64b"
         },
         "date": 1798058656883,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 97.41,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2554,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.2,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1865,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 98.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 150,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 98.77,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7529,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eee464801b3ff203bd1178e1037d43eb4b36a5bd",
+          "message": "std trait impls: coverage 63.7% → 96.2% (#2435)\n\n* std trait impls: From for cells/atomics/tuples/arrays/collections, std-format Debug for iterators and io types\n\n- From<T> for Cell, RefCell, UnsafeCell, Mutex, RwLock, OnceCell, OnceLock,\n  AssertUnwindSafe; From<int> for the atomics; From<*mut T> for AtomicPtr\n- tuple <-> array From for arities 1..=12, selected only when the program\n  names such a conversion (gate __tuple_array_from)\n- From<[T; N]> for VecDeque, LinkedList, BTreeSet, BinaryHeap, HashSet,\n  BTreeMap and HashMap, also through a generic `X::from([..])`\n- Box<T>: From bounds checked on the parsed bound name\n- Debug impls that print as std does for the iterator adapters, slice and\n  str iterators, collection iterators, io handles, Cursor, BufReader,\n  thread::Builder, LazyCell/LazyLock and env::Args; each is selected only\n  when the program names the std type\n- DebugStruct/DebugTuple with no fields print the name alone, as std\n- Wrapping/Saturating operator impls and NonZero impls regenerated\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\n* Dashboard: std API coverage measured on fb14ec3\n\ntrait impl: 90.9% pass (729 missing), items without trait impls: 96.9%\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\n* std trait impls: Default/Clone/ExactSizeIterator of std's iterators, Error and derived impls of std's types\n\n- Default of the slice, Vec, map, set, VecDeque and LinkedList iterators,\n  iter::Empty, Rev, Enumerate, Cursor, Condvar, Once, ExitStatus and\n  BuildHasherDefault (their all-zero value); Chain's and Fuse's own default,\n  only for a program that names them with Default\n- Clone of std's types whose Clone is their fields' (Inspect, the str split\n  iterators, the slice chunks, future::Ready / Pending, Successors, the\n  hashers, vec_deque::IntoIter), and vec::IntoIter's by its own clone\n- exact size hints, as std's, of the HashMap / HashSet iterators,\n  VecDeque's IntoIter, StepBy, Repeat and Range; ExactSizeIterator of those\n  and of Bytes, Fuse, Inspect, Skip, StepBy and CommandEnvs (an impl with no\n  member is never selected, so each has a `len`)\n- Error of the cells' borrow errors, VarError, IntoInnerError,\n  AddrParseError, the channel errors, AccessError, SystemTimeError and\n  TryFromFloatSecsError; the empty Error impls get their marker member\n- std's derives of SendError, TrySendError, RawWakerVTable, AccessError,\n  process::Output, Cursor, Ancestors, Sink, IntErrorKind and\n  atomic::Ordering; PartialEq / Eq of BuildHasherDefault and RangeFrom\n  (and RangeFrom's Hash)\n- TryFrom<char> for u8 / u16 / usize and TryFrom<u32> for char as bounds\n- TryRecvError::Disconnected's text as std 1.100's\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\n* std trait impls: descriptor traits, AsRef, FromIterator/Extend of std's types\n\n- AsRawFd / AsFd of the std streams and their locks, of Box, Rc and Arc of\n  one; IsTerminal of OwnedFd and BorrowedFd; FromRawFd of Stdio. A program\n  that only bounds by a descriptor trait or ToSocketAddrs now gets the\n  trait's method, and so its impls\n- AsRef<[T]> of the slice iterators, vec::IntoIter and Drain, AsRef<str> of\n  String's Drain, AsRef<CStr> of CStr and CString, AsRef<Path> / AsRef<OsStr>\n  of a path's Component, Components and Iter, for a program that names AsRef;\n  Rc's and Arc's AsRef<T> for a bound alone; Vec's AsRef<Vec<T>>\n- FromIterator of LinkedList, PathBuf, Rc<[T]> and Arc<[T]>; Extend of\n  LinkedList and PathBuf (a PathBuf pushes each path)\n- io::Cursor's Clone, PartialEq and Eq as std's derive, field by field,\n  without impls in the prelude\n- Of two traits' default methods of one name, the one whose trait the\n  receiver's arguments implement: `input.by_ref()` of a `Cursor<&[u8]>` is\n  Read's beside Write's of `Cursor<&mut [u8]>`, whatever order the impls\n  were met in (a Debug impl of Cursor had turned it to Write's)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\n* std trait impls: io traits, IP address operators, extension traits by their bounds\n\n- A program that bounds by io's Write / Read / BufRead / Seek, ToSocketAddrs\n  or std::os's FileExt, FileTypeExt, ExitStatusExt, JoinHandleExt,\n  OsStringExt or SocketAddrExt gets the traits' methods, and so their impls\n  (`File: Seek`, `Stdout: Write`, `&[u8]: BufRead`, `SocketAddr:\n  ToSocketAddrs`, ..)\n- Write of &Stdout, &Stderr, &Sink and &Empty; BufRead of StdinLock, by\n  the stdin buffer\n- Ipv4Addr's and Ipv6Addr's `&`, `|` (by value and by reference on either\n  side), `&=`, `|=` and `!`, octet by octet\n- bool's `&=`, `|=` and `^=` as bounds; TryRecvError's and\n  RecvTimeoutError's From<RecvError>\n- VecDeque's Index / IndexMut by a usize and a map's Index by a borrowed key\n  as bounds; Duration's `*=` / `/=` by a u32 for a program that names\n  MulAssign / DivAssign\n- vec::IntoIter's AsRef<[T]> and Clone for a program that asks them of one\n  without iterating it\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\n* Add std-format Debug impls and general Read::take\n\nDebug impls that print as std's do, compared with rustc 1.100.1 in\nboth `{:?}` and `{:#?}`:\n- Command (the unix shell line, and the settings struct with\n  CommandEnv, stdio and ids), CommandArgs, Output, ExitStatus\n  (now nested, so `{:#?}` matches)\n- String's Drain, hash_map Entry / OccupiedEntry / VacantEntry,\n  BinaryHeap PeekMut, MaybeUninit, vec_deque IterMut\n- BufWriter, io::Take (with std's `len` field), ReadDir, Utf8Chunks,\n  Incoming (tcp and unix)\n- ScopedJoinHandle, LocalKey, SyncSender, mpsc Iter / TryIter,\n  OnceState, NumBuffer, DropGuard, c_void, PanicHookInfo, Waker,\n  Context, DefaultHasher / SipHasher (with their keys), and the\n  ChunksMut family\n- vec_deque Iter now shows std's two ring runs\n\n`{:#?}` of an empty slice, set or map printed `[\\n]`; it is now `[]`\nas in std.\n\nRead::take now works on any reader (`file.take(5)`, `cursor.take(2)`,\n`(&b\"abc\"[..]).take(2)`), not only after `by_ref()`, and the\ninference pass types it, so `Vec::new()` buffers read through a Take\nare inferred. Take also gets std's BufRead and Seek impls.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\n* Std trait impls: tuple collect/extend, bool TryFrom, TryFromIntError kinds\n\n- FromIterator / Extend for tuples of 1 to 12 collections and FromIterator\n  for (): `let (a, b): (Vec<_>, String) = it.collect()`, `t.extend(pairs)`.\n  sema accepts the bounds; the solver types each part of a tuple target.\n  The impls are selected only for a program that writes a tuple of\n  collections as a type, a turbofish or a tuple of new ones to extend.\n- `bool: TryFrom<integer>` (0 / 1, otherwise an error), as std.\n- TryFromIntError holds its IntErrorKind (PosOverflow / NegOverflow / Zero)\n  and displays the kind's message, as rustc 1.100 prints it; the integer\n  try_into stores the kind.\n- `From<bool>` for f32 / f64 (a bool converts through u8), and the\n  lossless `f64::try_from(3u8)` / `true.try_into()` (Infallible).\n- btree_map::Keys / Values named by their std path select the prelude's\n  projection type.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\n* Std trait impls: io, Deref, Error, String and fd impls\n\n- io: ErrorKind's Display (its description), `Write for Cursor<[u8; N]>`,\n  `Read for &Stdin`, VecDeque<u8>'s Read / BufRead / Write (front slice,\n  back), `IntoIterator for &UnixListener` (`for s in &listener`), and the\n  FusedIterator of net::Incoming and slice::EscapeAscii.\n- Deref / DerefMut bounds of PeekMut, LazyCell (with its deref_mut, std's\n  since 1.89), AssertUnwindSafe, DropGuard and `Pin<Ptr>` (as Ptr is).\n- `Error for &T` and `Error for Box<T>` (not `Box<dyn Error>`), and\n  `Hasher for Box<H>`, as the inner type is.\n- String: `Add<&str>` / `AddAssign<&str>` and `Extend<Box<str>>` /\n  `Extend<Cow<str>>` bounds, `TryFrom<Vec<u8>>` (from_utf8), and FromStr for\n  a bound that names it without a parse. `Vec<T>: From<&mut [T; N]>`.\n- RawFd's own FromRawFd / IntoRawFd.\n- A std path to a type without parameters (`io::Empty`) is the type's name,\n  so `&io::Empty` matches the impl for `&__IoEmpty`.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\n* Dashboard: std API coverage measured on f9af05c\n\ntrait impl: 96.2% pass (306 missing), items without trait impls: 97.3%\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\n* rust_ui baseline: rfc-2091 file-is-nul-terminated now passes\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\n* Dashboard: std API coverage measured on 21233f7\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\n* Gate the new prelude impls on the crate's own text; regionck fixes\n\nThe trait impls this branch adds to the prelude were selected for every\nprogram whose dependencies name their types. A workspace crate's own lines\nand the items it hoists are now told from its dependencies' (has_crate),\nand the conversions, operators, Debug impls and io impls that only the\ncrate's own text asks for are gated on it.\n\n- Read::take resolved through a parameter's bounds\n- a DoubleEndedIterator bound no longer implies Clone; StepBy is not fused\n- impl TryFrom<Vec<u8>> for String removed (std has none)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\n* Prelude selection: share the after-part index; narrower impl gates\n\nhas_crate reads the index of the text after a workspace crate's\ndependencies' part, which has_text_by_part builds too, and skips the\nitems hoisted out of a dependency's lines by their ranges, instead of\ncopying the crate's own items and indexing them again.\n\n- Read::take of a reader: only with io's trait named (`io::` in the text)\n- a VecDeque's Read / BufRead / Write: each with its own trait\n- the conversions into a cell, a lock or an atomic: with a From / Into\n  bound or `X::from(` of one\n- the new ExactSizeIterator impls (the maps' and sets' iterators, Bytes,\n  Fuse, Skip, StepBy, Inspect): with the trait named or such a `len()`\n- Wrapping's shifts by `&usize` behind the borrowed-operand gate: with\n  them, `x += x << 1` took its right side for a `u32`\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\n* Prelude selection: the gates for borrowed operands, &Stdout and io::Chain\n\nThe dashboard's probes name a borrowed Wrapping, Saturating, NonZero or IP\naddress in a bound's type (`&'static std::num::Wrapping<i32>`) and write\nno operator: the borrowed-operand gate also takes such a type, or a\nparameter of one (`a: &Wrapping<u32>`). `&'static std::io::Stdout` selects\n`Write for &Stdout`, and io's Chain its Debug as iter's Chain does.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\n* Dashboard: std API coverage measured on da142ad\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\n* Prelude selection: answer a pattern asked again by what was found\n\nThe source does not change while the prelude is selected, and rules that\nrun for each item of a kind or each round of the selection ask the same\npatterns again: `\": Clone\"` and three others eleven times each for the\ntraits workload, of 357 searches. has_text keeps what it found for each\npattern.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T20:05:54Z",
+          "tree_id": "74957ff456d5e514c84eec79dbaca238224404b4",
+          "url": "https://github.com/mizchi/zust/commit/eee464801b3ff203bd1178e1037d43eb4b36a5bd"
+        },
+        "date": 1798060848467,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
