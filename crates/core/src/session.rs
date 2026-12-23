@@ -2347,6 +2347,7 @@ impl Session {
             && !self.ctx.map.externs.is_empty();
         let src0_shared = ((self.ctx.map.inputs.is_empty() || standalone_privacy || workspace_privacy)
             && ((modules || aliased_modules) && (src0.contains("::") || has_use && src0.contains("use self")) || has_restricted_visibility(src0)
+                || workspace_privacy && src0.contains("type ")
                 || standalone && modules && has_mod && (src0.contains("struct ") || src0.contains("enum ") || src0.contains("trait ") || src0.contains("const "))
                 || standalone && memchr::memmem::find(src0.as_bytes(), b"crate::").is_some()
                     && memchr::memmem::find(src0.as_bytes(), b"type ").is_some()
@@ -17728,8 +17729,8 @@ fn private_path(
     };
     // Flattening must not make a sibling's constructors or type aliases
     // available as unqualified names. Resolve candidates before flattening.
-    let named_types = standalone && !unknown_mods && mods.len() > 1
-        && items.iter().skip(1).flatten().any(|it| matches!(it.kind, "tuple struct" | "enum" | "unit struct"));
+    let named_types = (standalone || own_tokens < n) && !unknown_mods && mods.len() > 1
+        && items.iter().skip(1).flatten().any(|it| matches!(it.kind, "tuple struct" | "enum" | "unit struct" | "struct"));
     let mut amb = (named_types || amb_on || entry_needs_lookup || priv_on || assoc_on || !imp_priv_names.is_empty() || restricted_globs || reexp_on || cycle_on || !ctor_names.is_empty()).then(make_resolver);
     // (the names a glob may bring: the program's items, enum variants and import names; for E0451 alone, the names a
     // literal's path starts with: those structs' and the modules')
@@ -18172,7 +18173,7 @@ fn private_path(
                     }
                 }
                 // (E0659: an import of the module, resolved without itself)
-                if let (Some(a), Some(&j0), true) = (amb.as_mut(), imp_at.get(&k), amb_on) {
+                if let (Some(a), Some(&j0), true) = (amb.as_mut(), imp_at.get(&k), amb_on || own_tokens < n) {
                     for (li, leaf) in leaves.iter().enumerate() {
                         let (l, g) = (&leaf.segs, leaf.glob);
                         if l.is_empty() || imps[m].len() <= j0 + li {
@@ -18182,6 +18183,11 @@ fn private_path(
                         let r = a.path(m, l, imps[m][j0 + li].root, if g == 0 { 3 } else { 1 });
                         a.busy_imp.pop();
                         match r {
+                            APath::Defs(d) if g == 0 && d.iter().any(|(_, def)| def.v != u32::MAX)
+                                && items[m].iter().any(|it| it.name == imps[m][j0 + li].name && matches!(it.kind, "type alias" | "struct" | "enum" | "trait")) => {
+                                let name = String::from_utf8_lossy(imps[m][j0 + li].name);
+                                keep(Some((*l.last().unwrap(), format!("the name `{name}` is defined multiple times (E0255)"))));
+                            }
                             APath::Amb(i) => keep(amb_msg(l[i])),
                             APath::Defs(d) if ambiguous_in(&d, if g == 0 { 0 } else { 1 }) => keep(amb_msg(*l.last().unwrap())),
                             _ => {}
@@ -18344,6 +18350,33 @@ fn private_path(
                 && (k + 3..hi).take_while(|&j| !matches!(t(j), b"else" | b"{" | b"}")).any(|j| t(j) == b";")
             {
                 keep(Some((k, "refutable pattern in local binding (E0005)".to_string())));
+            }
+            // A type alias can mention a dependency's type as an argument.
+            // A dependency module never brings the bare name into scope.
+            if named_types && t(k) == b"type" && is_id(k + 1) && t(k + 2) == b"="
+                && let Some(a) = amb.as_mut()
+            {
+                for j in (k + 3..hi).take_while(|&j| t(j) != b";") {
+                    if !is_id(j) || !inner_types.contains(t(j)) || after_colons(j)
+                        || !matches!(t(j.wrapping_sub(1)), b"<" | b",") || !matches!(t(j + 1), b"," | b">")
+                        || binds[m].contains(t(j)) || matches!(t(j), b"Self" | b"String" | b"Vec" | b"Box" | b"Option" | b"Result")
+                    {
+                        continue;
+                    }
+                    a.unknown = false;
+                    if a.lookup(m, t(j), m, 1).is_some_and(|defs| defs.is_empty()) && !a.unknown && free!(a, j) {
+                        keep(Some((j, format!("cannot find type `{}` in this scope (E0412)", String::from_utf8_lossy(t(j))))));
+                    }
+                }
+            }
+            if named_types && is_id(k) && t(k + 1) == b"(" && !after_colons(k)
+                && t(close[k + 1].wrapping_add(1)) == b"=" && t(close[k + 1].wrapping_add(2)) == b">"
+                && let Some(a) = amb.as_mut()
+                && let APath::Defs(defs) = a.path(m, &[k], false, 3)
+                && let [(_, def)] = defs.as_slice()
+                && def.v == u32::MAX && items[def.m as usize][def.i as usize].kind == "struct"
+            {
+                keep(Some((k, format!("cannot find tuple struct or tuple variant `{}` in this scope (E0532)", String::from_utf8_lossy(t(k))))));
             }
             if named_types && is_id(k) && matches!(t(k + 1), b"(" | b";" | b"{") && t(k).first().is_some_and(u8::is_ascii_uppercase)
                 && !after_colons(k) && !matches!(t(k.wrapping_sub(1)), b"." | b"$" | b"#" | b"fn" | b"struct" | b"enum" | b"impl" | b"type")
@@ -19093,7 +19126,15 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
                 Some(&t) => t,
                 None => {
                     self.busy_imp.push((cur, j));
+                    // A glob may itself bring in its first segment, e.g.
+                    // use outer::*; use inner::*; when inner defines inner.
+                    // Resolve the target without this glob, allowing the other
+                    // imports to supply that segment before checking ambiguity.
+                    let reenter = self.imps[cur][j].segs.first().is_some_and(|&k| self.t(k) == name)
+                        && self.busy.last() == Some(&(cur, name, viewer));
+                    if reenter { self.busy.pop(); }
                     let t = self.glob_target(cur, j);
+                    if reenter { self.busy.push((cur, name, viewer)); }
                     self.busy_imp.pop();
                     self.targets.insert((cur, j), t);
                     t
