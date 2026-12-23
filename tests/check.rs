@@ -15766,3 +15766,82 @@ fn static_initializers_distinguish_addresses_and_reads() {
         assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(detail)), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn patterns_constrain_const_arguments_and_reference_lifetimes() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!("{src} fn main() {{}}"));
+    let constants = "trait Key<'a> { const VALUE: &'a u32; }
+        impl<'a> Key<'a> for () { const VALUE: &'a u32 = &42; }";
+    let ds = check(&format!("{constants}
+        fn good(x: &u32) {{ match x {{ <() as Key<'static>>::VALUE => (), _ => () }} }}"));
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&format!("{constants}
+        fn bad<'a>(x: &'static u32) {{ match x {{ <() as Key<'a>>::VALUE => (), _ => () }} }}"));
+    assert!(ds.iter().any(|d| d.line == 3 && d.msg.contains("lifetime may not live long enough")), "{ds:?}");
+    for src in [
+        "struct Marker<const N: usize>; fn f() { match Marker { x @ Marker::<4> => { let _: Marker<4> = x; } } }",
+        "struct N; struct Wrap<const N: usize = 2, T = N>(T); fn f() -> Wrap { Wrap(N) }",
+        "struct Slots<const N: usize>; impl<const K: usize> Slots<K> { const WIDTH: usize = K + 1; }
+         struct Row { data: [u8; Slots::<4>::WIDTH] } fn f(r: Row) -> [u8; 5] { r.data }",
+        "enum One { Only } fn f() { One::Only = One::Only; }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
+
+#[test]
+fn constructor_and_repeat_inference_respect_their_context() {
+    for src in [
+        "enum E { A(String), B(String) } fn choose(x: u8) { loop { let f = match x { 0 => break, 1 => E::A, _ => E::B }; let _: E = f(String::new()); break; } }",
+        "struct Flag(bool); impl std::ops::Not for Flag { type Output = bool; fn not(self) -> bool { !self.0 } } fn check() { assert!(Flag(true)); }",
+        "#[derive(Default, Clone)] struct Slot<T>(T); impl Copy for Slot<u16> {} fn require<T: Copy>(_: T) {} fn test() { require(Slot::default()); [Slot::default(); 3]; }",
+        "struct Wrapper(u32); impl std::ops::Deref for Wrapper { type Target = u32; fn deref(&self) -> &u32 { &self.0 } } fn get(x: &Wrapper) -> u32 { let &n: &u32 = x; n }",
+        "enum Kind { V = { mod inner { pub struct Unit; } let _ = inner::Unit; 2 } }",
+    ] {
+        let ds = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!("{src} fn main() {{}}"));
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
+
+#[test]
+fn coherence_checks_substitutions_and_reports_unresolved_pointees() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!("{src} fn main() {{}}"));
+    for (src, line, detail) in [
+        ("trait Assoc { type P; } impl Assoc for () {\n type P = *mut Undefined; }\nstruct Use(<() as Assoc>::P);", 2, "cannot find type `Undefined`"),
+        ("trait Same<X> {} impl<T> Same<i16> for T {}\nimpl<X> Same<X> for u16 {}", 2, "conflicting implementations"),
+        ("#![deny(coherence_leak_check)]\ntrait Export {} impl<A, R> Export for &dyn Fn(A) -> R {}\nimpl<A, R> Export for &dyn for<'a> Fn(&'a A) -> R {}", 3, "coherence_leak_check"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(detail)), "{src} {ds:?}");
+    }
+    for src in [
+        "trait Local {} trait Tag {} impl<T: Local> Tag for T {} impl Tag for u16 {}",
+        "trait Tag<X> {} impl<T> Tag<i16> for T {} impl Tag<u32> for i16 {}",
+        "trait Local {} trait Tag<X> {} impl<T> Tag<u8> for T {} impl<X: Local> Tag<X> for i16 {}",
+        "trait Mark<P> {} struct S<T>(T); impl<P, T: Mark<P>> Mark<P> for Option<T> {}
+         impl<T> Mark<*mut T> for Option<S<T>> {}
+         trait Base { type Item; } impl<T, V: Base<Item = T>> Mark<*mut T> for V {}",
+        "fn data<const N: usize>() -> &'static [u8; N] { &[7; N] }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
+
+#[test]
+fn const_byte_writes_are_checked_when_the_pointer_is_read() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let setup = "const C: () = unsafe { let mut r = &42; let p: *mut _ = &mut r;\n*(p as *mut u8) = 0;\n";
+    let ds = check(&format!("{setup}let x = *r; }}; fn main() {{}}"));
+    assert_eq!(ds.len(), 1, "{ds:?}");
+    assert!(ds[0].line == 3 && ds[0].msg.contains("parts of a pointer"), "{ds:?}");
+    for src in [
+        format!("{setup}}}; fn main() {{}}"),
+        "fn f() -> impl Copy { const _: () = (); 0u8 } fn main() {}".into(),
+        "const C: () = unsafe { let r = &42; let p = &r as *const _ as *const &i32; let x = p.read(); }; fn main() {}".into(),
+    ] {
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

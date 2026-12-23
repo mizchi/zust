@@ -4761,6 +4761,27 @@ impl Session {
         // (the program's own source, for the traits whose method a primitive also has: which of its modules may have
         // each in scope, worked out the first time a method call needs it (Program::traits_out_of_scope))
         // (with dependency crates after it too, whose traits a module has in scope only where it imports them)
+        // A tracked extern Rust declaration keeps its own location when
+        // called via a function pointer, even for a locally provided symbol.
+        for &id in &prog.track_caller {
+            let sig = &prog.sigs[id as usize];
+            if !sig.extern_rust { continue; }
+            // Foreign declarations have no body in item_of.
+            let Some((it, _)) = items.iter().zip(&sums).find(|(_, sm)| sm.fns.iter().any(|(_, f)|
+                f.extern_rust && f.track_caller && f.symbol == sig.symbol)) else { continue };
+            let Some(text) = src.get(it.start..it.end) else { continue };
+            let Ok(file) = crate::parse::parse_file(text) else { continue };
+            for item in &file.items {
+                let crate::parse::ItemKind::Extern(members, true) = &item.kind else { continue };
+                for member in members {
+                    if let crate::parse::ItemKind::Fn(f, _) = &member.kind
+                        && f.name == prog.names[id as usize].as_str()
+                    {
+                        prog.tracked_extern_sites.insert(sig.symbol.clone(), (it.line as u32 + member.line - 1, member.col + 1));
+                    }
+                }
+            }
+        }
         let scoped_io_methods = prog.enable_scoped_io_methods();
         if scoped_io_methods {
             prog.trait_import_hoists.clone_from(&marks);
@@ -35431,6 +35452,29 @@ fn refining_impl_trait_error(sums: &[Summary], src: &str, items: &[SrcItem], use
 fn coherence_leak_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize, deny_leak: bool) -> Option<String> {
     use crate::parse::GArg;
     use crate::types::TySyn;
+    if deny_leak {
+        // A generic argument in Fn(A) can unify with a reference under
+        // the binder in for<'a> Fn(&'a B). The leak check is the only
+        // thing that separates these two callable object implementations.
+        let mut objects = Vec::new();
+        for (ii, sm) in sums[..user.min(sums.len())].iter().enumerate() {
+            let (Some(tr), Some(TySyn::Ref(mutable, target))) = (&sm.impl_trait, &sm.impl_self_ty) else { continue };
+            let TySyn::Dyn(object) = &**target else { continue };
+            if !object.starts_with("Fn") || !sm.impl_trait_args.is_empty() { continue; }
+            let Some((input, result)) = object.split_once("->") else { continue };
+            let Some((kind, arg)) = input.split_once('(') else { continue };
+            let Some(arg) = arg.trim().strip_suffix(')').map(str::trim) else { continue };
+            let arg_ty = arg.strip_prefix('&').unwrap_or(arg).trim();
+            let generic = |v: &str| sm.impl_generics.iter().any(|(name, _)| name == v);
+            if !generic(arg_ty) || !generic(result.trim()) || arg_ty == result.trim() { continue; }
+            let key = (tr, mutable, kind.trim());
+            let bound = arg.starts_with('&');
+            if objects.contains(&(key, !bound)) {
+                return Some(format!("{}:1: conflicting implementations of trait `{tr}` for callable trait objects (coherence_leak_check)", items.get(ii)?.line));
+            }
+            objects.push((key, bound));
+        }
+    }
     if !sums[..user.min(sums.len())].iter().any(|sm| sm.impl_self.as_deref() == Some("__fnptr") && sm.impl_trait.is_some()) {
         return None;
     }

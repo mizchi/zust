@@ -385,7 +385,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             }
         }
         // After: `)` / `,` / `;` (not a continuation of `::`)
-        let next_ok = last + 1 < toks.len() && (is_sym(last + 1, b')') || is_sym(last + 1, b',') || is_sym(last + 1, b';') || (field && is_sym(last + 1, b'}'))) && !(is_sym(last + 1, b':'));
+        let next_ok = last + 1 < toks.len() && (is_sym(last + 1, b')') || is_sym(last + 1, b',') || is_sym(last + 1, b';') || ((field || arrow) && is_sym(last + 1, b'}'))) && !(is_sym(last + 1, b':'));
         // (a std trait's method or a number's conversion as a value, `.map(From::from)` / `.map(u64::from)` /
         // `.map(ToString::to_string)` (untrusted, #316): a closure of one argument calling the path, which the impls
         // the types choose then answer as a call does)
@@ -402,7 +402,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             k = last + 1;
             continue;
         }
-        if arrow {
+        if arrow && (ty.is_empty() || first_of(ty, name).is_none()) {
             k += 1;
             continue;
         }

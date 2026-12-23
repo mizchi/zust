@@ -1209,6 +1209,8 @@ const PROBE_DISPLAY: u8 = 4;
 pub struct Program {
     /// The `#[track_caller]` fns: a panic in one reports where it was called, kept in `__EXR_CALLER`
     pub track_caller: FxSet<u32>,
+    /// Definition site used when a tracked extern Rust symbol is reified.
+    pub tracked_extern_sites: FxMap<String, (u32, u32)>,
     /// All fns (user-defined + extern). The index is the u32 fn ID
     pub names: Vec<String>,
     pub index: FxMap<String, u32>,
@@ -1589,6 +1591,7 @@ pub struct Program {
     const_unit_fns: FxMap<String, Vec<UnitConstFn>>,
     early_trait_consts: FxMap<u32, EarlyTraitConst>,
     early_record_consts: FxMap<u32, EarlyRecordConst>,
+    early_scalar_consts: FxMap<u32, EarlyRecordConst>,
     early_record_constructors: FxMap<String, EarlyRecordConstructor>,
     scalar_const_bound_checks: Option<std::sync::Arc<std::sync::Mutex<Vec<ScalarConstBoundCheck>>>>,
     /// The parameter and result type names of those const fns (see Summary::const_fn_tys)
@@ -4628,6 +4631,7 @@ impl Program {
             const_unit_fns: Default::default(),
             early_trait_consts: Default::default(),
             early_record_consts: Default::default(),
+            early_scalar_consts: Default::default(),
             early_record_constructors: Default::default(),
             scalar_const_bound_checks: None,
             const_fn_tys: Default::default(),
@@ -4753,6 +4757,7 @@ impl Program {
             deref_mut_of: Default::default(),
             has_drop: false,
             track_caller: Default::default(),
+            tracked_extern_sites: Default::default(),
             assocs: vec![],
             assoc_bounds: Default::default(),
             assoc_where_unread: Default::default(),
@@ -5277,16 +5282,18 @@ impl Program {
                         arguments: owner.impl_trait_args.clone(), generics: owner.impl_generics.clone(),
                     });
                 }
-                if stat.is_none() && early == Ty::Unit
+                if stat.is_none()
                     && let Some(owner) = header(ii).map(|index| &sums[index as usize])
                     && owner.impl_trait.is_none() && !owner.impl_generics.is_empty()
-                    && owner.impl_self_ty.as_ref() == Some(t)
+                    && let Some(self_ty) = owner.impl_self_ty.as_ref()
+                    && (early != Ty::Unit || self_ty == t)
                     && !owner.assoc_bounds.iter().any(|(_, _, bounds)| bounds.first().is_some_and(|b| b == "#hdr"))
                     && let Some(params) = owner.impl_generics.iter().map(|(name, bounds)| {
                         Some((name.clone(), It::of_name(declared_const_param(bounds)?)?))
                     }).collect::<Option<Vec<_>>>()
                 {
-                    p.early_record_consts.insert(p.consts.len() as u32, EarlyRecordConst { owner: t.clone(), params });
+                    let table = if early == Ty::Unit { &mut p.early_record_consts } else { &mut p.early_scalar_consts };
+                    table.insert(p.consts.len() as u32, EarlyRecordConst { owner: self_ty.clone(), params });
                 }
                 if early == Ty::Unit && (matches!(t, TySyn::Array(..) | TySyn::Tuple(_) | TySyn::Ref(..) | TySyn::Prim(_))
                     || stat.is_none() && matches!(t, TySyn::Named(_)))
@@ -5635,7 +5642,17 @@ impl Program {
                     continue;
                 }
                 let gn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
-                if let (Ok(self_ty), Ok(value)) = (p.resolve_g(&a.self_ty, &gn), p.resolve_assoc_value(&a.value, &a.self_ty, &gn, items, ii)) {
+                let value = p.resolve_assoc_value(&a.value, &a.self_ty, &gn, items, ii);
+                // A missing pointee is an error at the associated type
+                // definition. Skipping this definition would only produce a
+                // secondary projection error on a field using it.
+                if ii < user && matches!(&a.value, TySyn::Ptr(_, ty) if matches!(&**ty, TySyn::Named(..)))
+                    && let Err(message) = &value && message.starts_with("cannot find type `")
+                    && dependency_items.get(ii) != Some(&true)
+                {
+                    return Err(format!("{}:1: {message} in this scope (E0412)", items[ii].line));
+                }
+                if let (Ok(self_ty), Ok(value)) = (p.resolve_g(&a.self_ty, &gn), value) {
                     let (ngen, ngat) = gat_split(&gn);
                     let (trait_name, trait_args) = impl_trait_of(&p, items, sums, ii, &gn);
                     if syn_has_assoc(&a.value) {
@@ -7459,6 +7476,35 @@ impl Program {
         p.deferred_projection_conflicts = deferred_projection_conflicts;
         if !p.ref_dispatch.is_empty() {
             p.note_ref_blankets();
+        }
+
+        // A primitive is foreign to this crate. The owner of an
+        // upstream trait can add an implementation for it, so absence
+        // of that impl cannot make two local headers disjoint.
+        if !blanket_bounds.is_empty() && (dependency_items.contains(&true) || !p.user_traits.is_empty()) {
+            for ((name, tr), concrete) in &self_tys {
+                let Some(blankets) = blanket_bounds.get(*tr) else { continue };
+                if Ty::prim(name).is_none() && *name != "#tuple0" { continue; }
+                for &(b, ref bounds) in blankets {
+                    if b >= user || dependency_items.get(b) == Some(&true) { continue; }
+                    let open = !bounds.is_empty() && !dependency_items.is_empty() && bounds.iter().all(|bound| {
+                        sums[..user.min(sums.len())].iter().enumerate().any(|(idx, item)|
+                            dependency_items.get(idx) == Some(&true) && item.trait_decl.as_ref() == Some(bound))
+                    });
+                    let unconditional = bounds.is_empty() && sums[b].where_types.is_empty()
+                        && !sums[b].assoc_bounds.iter().any(|(_, _, bs)| bs.first().is_some_and(|s| s == "#hdr"))
+                        && sums[b].impl_generics.iter().all(|(_, bs)| bs.is_empty())
+                        && !sums[b].impl_trait_args.is_empty();
+                    if !open && !unconditional { continue; }
+                    for &c in concrete {
+                        if c >= user || dependency_items.get(c) == Some(&true)
+                            || matches!(sums[c].impl_self_ty, Some(TySyn::Ref(..)))
+                            || !sums[c].impl_generics.iter().all(|(_, bs)| bs.is_empty())
+                            || !heads_unify(&p, b, c) { continue; }
+                        return Err(format!("{}:1: conflicting implementations of trait `{tr}` for type `{name}` (E0119)", items[b.max(c)].line));
+                    }
+                }
+            }
         }
 
         // (an unbounded blanket impl and any other impl of its trait in the program)
@@ -11065,19 +11111,29 @@ impl Program {
             return false;
         }
         let edition = self.struct_item.get(id as usize).map_or(self.edition, |&item| self.edition_of_item(item as usize, self.edition));
-        self.fill_defaults(&self.structs[id as usize].generics, ds, vals, edition).is_ok()
+        self.fill_defaults_with_self(&self.structs[id as usize].generics, ds, vals, edition, None, self.const_param_tys.get(&id).map_or(&[], Vec::as_slice)).is_ok()
     }
 
     fn fill_defaults(&self, params: &[String], defaults: &[Option<TySyn>], vals: &mut Vec<Ty>, edition: u16) -> R<()> {
-        self.fill_defaults_with_self(params, defaults, vals, edition, None)
+        self.fill_defaults_with_self(params, defaults, vals, edition, None, &[])
     }
 
-    fn fill_defaults_with_self(&self, params: &[String], defaults: &[Option<TySyn>], vals: &mut Vec<Ty>, edition: u16, self_ty: Option<Ty>) -> R<()> {
+    fn fill_defaults_with_self(&self, params: &[String], defaults: &[Option<TySyn>], vals: &mut Vec<Ty>, edition: u16, self_ty: Option<Ty>, const_params: &[(usize, String)]) -> R<()> {
         for d in &defaults[vals.len()..] {
             let d = d.as_ref().ok_or("generic parameter without a default")?;
             let earlier = &params[..vals.len()];
             let v = self.resolve_with_edition(d, &|name| {
-                if name == "Self" { self_ty } else { earlier.iter().position(|p| p == name).map(|i| vals[i]) }
+                if name == "Self" { return self_ty; }
+                let i = earlier.iter().position(|p| p == name)?;
+                // A const parameter shadows values only. In a type default
+                // like `struct S<const N: usize, T = N>`, look up the type N.
+                if matches!(d, TySyn::Named(n) if n == name)
+                    && const_params.iter().any(|&(k, _)| k == i)
+                    && !const_params.iter().any(|&(k, _)| k == vals.len())
+                {
+                    return None;
+                }
+                Some(vals[i])
             }, edition)?;
             vals.push(v);
         }
@@ -11092,7 +11148,7 @@ impl Program {
         if let Some((edition, defaults)) = self.trait_type_defaults.get(trait_name)
             && args.len() < defaults.len()
         {
-            self.fill_defaults_with_self(&self.trait_params[trait_name], defaults, args, *edition, Some(self_ty))?;
+            self.fill_defaults_with_self(&self.trait_params[trait_name], defaults, args, *edition, Some(self_ty), &[])?;
         }
         Ok(())
     }
@@ -13648,7 +13704,7 @@ impl Program {
                 if let Some(ds) = self.struct_defaults.get(&id) {
                     if args.len() < ds.len() && ds[args.len()..].iter().all(Option::is_some) {
                         let declaring_edition = self.struct_item.get(id as usize).map_or(edition, |&item| self.edition_of_item(item as usize, edition));
-                        self.fill_defaults(&self.structs[id as usize].generics, ds, &mut args, declaring_edition)?;
+                        self.fill_defaults_with_self(&self.structs[id as usize].generics, ds, &mut args, declaring_edition, None, self.const_param_tys.get(&id).map_or(&[], Vec::as_slice))?;
                     }
                 }
                 let mut id = id;
@@ -14647,6 +14703,23 @@ impl Program {
         Ok(record)
     }
 
+    /// Match the impl header while computing field layouts, before the
+    /// normal associated constant table is complete.
+    fn early_const_bindings(&self, declaration: &EarlyRecordConst, ty: Ty)
+        -> Option<Vec<(String, i128, Option<It>, Option<crate::parse::Expr>)>>
+    {
+        let names: Vec<_> = declaration.params.iter().map(|(name, _)| name.as_str()).collect();
+        let template = self.resolve_g(&declaration.owner, &names).ok()?;
+        let mut inferred = vec![None; names.len()];
+        if !self.match_ty_exact(template, ty, &mut inferred) {
+            return None;
+        }
+        declaration.params.iter().zip(inferred).map(|((name, kind), ty)| {
+            let bits = ty?.const_argument_bits()?;
+            Some((name.clone(), kind.wrap(bits as i128), Some(*kind), None))
+        }).collect()
+    }
+
     /// Resolve a generic associated record constant before function signatures are available.
     fn const_generic_record(&self, path: &crate::parse::Path, depth: u32) -> Option<R<crate::parse::Expr>> {
         if self.early_record_consts.is_empty() || depth > 64 {
@@ -14673,16 +14746,7 @@ impl Program {
         if self.base_of(sid) != base || self.has_param(ty) {
             return None;
         }
-        let names: Vec<_> = declaration.params.iter().map(|(name, _)| name.as_str()).collect();
-        let template = self.resolve_g(&declaration.owner, &names).ok()?;
-        let mut inferred = vec![None; names.len()];
-        if !self.match_ty_exact(template, ty, &mut inferred) {
-            return None;
-        }
-        let bindings = declaration.params.iter().zip(inferred).map(|((name, kind), ty)| {
-            let bits = ty?.const_argument_bits()?;
-            Some((name.clone(), kind.wrap(bits as i128), Some(*kind), None))
-        }).collect::<Option<Vec<_>>>()?;
+        let bindings = self.early_const_bindings(declaration, ty)?;
         let mut record_path = path.clone();
         record_path.segs.pop();
         Some((|| {
@@ -18260,6 +18324,15 @@ impl Program {
             }
         }
         let constant = &self.consts[index as usize];
+        if let Some(declaration) = self.early_scalar_consts.get(&index)
+            && let Some(bindings) = self.early_const_bindings(declaration, ty)
+        {
+            return Some((|| {
+                let expr = crate::parse::parse_expr(&constant.expr)?;
+                let env = TyEnv { self_sid, params: vec![], self_ty: Some(ty) };
+                self.eval_t_in(&subst_consts(&expr, &bindings), depth + 1, It::of_ty(constant.ty), Some(&env))
+            })());
+        }
         let Some(decl) = self.const_generics.get(&index).filter(|decl| decl.init_uses_params) else {
             return Some(self.const_int_t(&constant.name, depth));
         };
@@ -27082,7 +27155,20 @@ fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize
                     let vars = if *s2 { &gs } else { &g };
                     let concrete = !matches!(c, TySyn::Named(m) if vars.iter().any(|x| x.strip_prefix('?').unwrap_or(x) == m));
                     let sm = if *side { &sums[ii] } else { &sums[k] };
-                    concrete && sm.impl_generics.iter().find(|x| x.0 == *n).is_some_and(|x| x.1.iter().any(|b| bound_unmet_at(b, c, sums, user, 0, vars)))
+                    concrete && sm.impl_generics.iter().find(|x| x.0 == *n).is_some_and(|x| x.1.iter().any(|b| {
+                        if bound_unmet_at(b, c, sums, user, 0, vars) { return true; }
+                        // If the other header fixes every trait argument to a
+                        // non-fundamental type, a downstream crate cannot use
+                        // any of them to introduce a new implementation.
+                        let Some((name, args)) = b.contains('<').then(|| crate::ast_summary::bound_args(b)).flatten() else { return false };
+                        if name != tr || args.is_empty() || !matches!(c, TySyn::App(..)) { return false; }
+                        let covered = args.iter().all(|arg| {
+                            let TySyn::Named(param) = arg else { return false };
+                            sub.iter().any(|((s, key), (_, ty))| s == side && key == param
+                                && matches!(ty, TySyn::Ptr(..) | TySyn::Tuple(..) | TySyn::Prim(..) | TySyn::Array(..)))
+                        });
+                        covered && bound_unmet_at(&name, c, sums, user, 0, vars)
+                    }))
                 });
             if !overlaps || ii >= user || k >= user || !p.user_traits.contains(tr) {
                 return overlaps;
@@ -27158,6 +27244,12 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32, var
             Some("Into") => s.impl_self_ty.as_ref().is_none_or(|st| applies(s, st)),
             _ => false,
         });
+    }
+    // A binding such as Bar<Output = T> still requires Bar itself.
+    if b.contains('=') && let Some((name, args)) = crate::ast_summary::bound_args(b)
+        && args.is_empty() && sums[..user].iter().any(|s| s.trait_decl.as_ref() == Some(&name) && s.trait_generics.is_empty())
+    {
+        return bound_unmet_at(&name, c, sums, user, d, vars);
     }
     if b.chars().all(|ch| ch.is_alphanumeric() || ch == '_') && sums[..user].iter().any(|s| s.trait_decl.as_deref() == Some(b)) {
         return !sums.iter().any(|s| s.impl_trait.as_deref() == Some(b) && s.impl_self_ty.as_ref().is_none_or(|st| applies(s, st)));

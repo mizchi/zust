@@ -7438,6 +7438,7 @@ fn summarize_extern(sm: &mut Summary, items: &[Item], rust_abi: bool) -> R<()> {
             return Err(format!("{}:1: C-variadic functions with the Rust calling convention are not supported (E0045)", fi.line));
         }
         sig.extern_rust = rust_abi;
+        sig.track_caller = rust_abi && has_attr(&fi.attrs, "track_caller");
         if let Some(l) = link_name(&fi.attrs) {
             sig.symbol = l;
         }

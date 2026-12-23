@@ -99,6 +99,7 @@ run-pass	array-slice-vec/fixed-length-vector-pattern-matching-7784.rs
 run-pass	array-slice-vec/fixed-size-arrays-zero-size-types-8898.rs
 run-pass	array-slice-vec/fixed_length_copy.rs
 run-pass	array-slice-vec/huge-largest-array.rs
+check-pass	array-slice-vec/infer_array_len.rs
 run-pass	array-slice-vec/issue-15730.rs
 run-pass	array-slice-vec/issue-18425.rs
 compile-fail	array-slice-vec/issue-69103-extra-binding-subslice.rs
@@ -2069,6 +2070,7 @@ compile-fail	coherence/coherence-overlap-negate-not-use-feature-gate.rs
 compile-fail	coherence/coherence-overlap-unnormalizable-projection-0.rs
 compile-fail	coherence/coherence-overlap-unnormalizable-projection-1.rs
 compile-fail	coherence/coherence-overlap-upstream-inherent.rs
+compile-fail	coherence/coherence-overlap-upstream.rs
 compile-fail	coherence/coherence-overlapping-pairs.rs
 compile-fail	coherence/coherence-pair-covered-uncovered-1.rs
 compile-fail	coherence/coherence-pair-covered-uncovered.rs
@@ -2081,6 +2083,7 @@ check-pass	coherence/coherence-subtyping.rs
 compile-fail	coherence/coherence-tuple-conflict.rs
 compile-fail	coherence/coherence-vec-local-2.rs
 compile-fail	coherence/coherence-vec-local.rs
+compile-fail	coherence/coherence-wasm-bindgen.rs
 run-pass	coherence/coherence-where-clause.rs
 compile-fail	coherence/coherence_inherent.rs
 compile-fail	coherence/coherence_inherent_cc.rs
@@ -2089,7 +2092,9 @@ compile-fail	coherence/conflicting-impl-with-err.rs
 compile-fail	coherence/const-errs-dont-conflict-103369.rs
 check-pass	coherence/const-generics-orphan-check-ok.rs
 run-pass	coherence/cross-crate-specialization-check.rs
+check-pass	coherence/error-type-coherence-no-ice.rs
 compile-fail	coherence/fuzzing/best-obligation-ICE.rs
+compile-fail	coherence/illegal-copy-bad-projection.rs
 compile-fail	coherence/impl-coherence-error-for-undefined-type-18058.rs
 check-pass	coherence/inherent-impls-with-same-fn-ptr-return.rs
 compile-fail	coherence/inter-crate-ambiguity-causes-notes.rs
@@ -2098,6 +2103,7 @@ compile-fail	coherence/orphan-check-diagnostics.rs
 compile-fail	coherence/orphan-check-error-reporting-ty-var.rs
 check-pass	coherence/orphan-check-projections-covering.rs
 check-pass	coherence/pr-review-132289-1.rs
+run-pass	coherence/pr-review-132289-2.rs
 run-pass	coherence/pr-review-132289-3.rs
 run-pass	coherence/re-rebalance-coherence-default-generic-associated-type.rs
 run-pass	coherence/re-rebalance-coherence.rs
@@ -2165,6 +2171,7 @@ compile-fail	const-generics/adt_const_params/const_param_ty_trait_no_gate.rs
 check-pass	const-generics/apit-with-const-param.rs
 check-pass	const-generics/arg-in-pat-1.rs
 check-pass	const-generics/arg-in-pat-2.rs
+check-pass	const-generics/arg-in-pat-3.rs
 compile-fail	const-generics/argument_order.rs
 check-pass	const-generics/array-impls/alloc-traits-impls-length-32.rs
 check-pass	const-generics/array-impls/alloc-traits-impls-length-33.rs
@@ -2224,6 +2231,7 @@ run-pass	const-generics/defaults/simple-defaults.rs
 run-pass	const-generics/defaults/trait_object_lt_defaults.rs
 run-pass	const-generics/defaults/trait_objects.rs
 compile-fail	const-generics/defaults/trait_objects_fail.rs
+check-pass	const-generics/defaults/type-default-const-param-name.rs
 compile-fail	const-generics/defaults/wfness.rs
 compile-fail	const-generics/defaults/wrong-order.rs
 check-pass	const-generics/deref-into-array-generic.rs
@@ -2314,6 +2322,7 @@ compile-fail	const-generics/issues/issue-80375.rs
 compile-fail	const-generics/issues/issue-83466.rs
 compile-fail	const-generics/issues/issue-86820.rs
 compile-fail	const-generics/issues/issue-87493.rs
+check-pass	const-generics/issues/issue-96654.rs
 build-pass	const-generics/issues/issue-97634.rs
 compile-fail	const-generics/kind_mismatch.rs
 compile-fail	const-generics/lifetime-in-const-param.rs
@@ -2524,7 +2533,10 @@ compile-fail	consts/const-eval/promoted_const_fn_fail_deny_const_err.rs
 compile-fail	consts/const-eval/promoted_raw_ptr_ops.rs
 compile-fail	consts/const-eval/ptr-to-int-transmute-in-consts-issue-87525.rs
 run-pass	consts/const-eval/ptr_fragments.rs
+compile-fail	consts/const-eval/ptr_fragments_in_final.rs
+compile-fail	consts/const-eval/ptr_fragments_mixed.rs
 compile-fail	consts/const-eval/raw-pointer-ub.rs
+compile-fail	consts/const-eval/read_partial_ptr.rs
 compile-fail	consts/const-eval/ref_to_int_match.rs
 compile-fail	consts/const-eval/shift_overflow.rs
 check-pass	consts/const-eval/simple_with_undef.rs
@@ -2534,6 +2546,7 @@ check-pass	consts/const-eval/static-promotion-issue-101363.rs
 run-pass	consts/const-eval/strlen.rs
 compile-fail	consts/const-eval/transmute-const-promotion.rs
 compile-fail	consts/const-eval/transmute-const.rs
+compile-fail	consts/const-eval/ub-enum-overwrite.rs
 compile-fail	consts/const-eval/ub-enum.rs
 compile-fail	consts/const-eval/ub-incorrect-vtable.rs
 compile-fail	consts/const-eval/ub-int-array.rs
@@ -2797,6 +2810,7 @@ compile-fail	consts/issue-91434.rs
 compile-fail	consts/issue-91560.rs
 check-pass	consts/issue-94371.rs
 run-pass	consts/issue-broken-mir.rs
+compile-fail	consts/issue-miri-1910.rs
 build-pass	consts/large-zst-array-77062.rs
 compile-fail	consts/large_const_alloc.rs
 check-pass	consts/let-irrefutable-pattern-ice-120337.rs
@@ -3091,6 +3105,7 @@ compile-fail	destructuring-assignment/note-unsupported.rs
 compile-fail	destructuring-assignment/refutable-enum-assignment.rs
 run-pass	destructuring-assignment/slice_destructure.rs
 compile-fail	destructuring-assignment/slice_destructure_fail.rs
+check-pass	destructuring-assignment/struct-or-enum-variant-path.rs
 run-pass	destructuring-assignment/struct_destructure.rs
 compile-fail	destructuring-assignment/struct_destructure_fail.rs
 run-pass	destructuring-assignment/tuple_destructure.rs
@@ -5387,6 +5402,7 @@ compile-fail	let-else/let-else-bool-binop-init.rs
 compile-fail	let-else/let-else-brace-before-else.rs
 compile-fail	let-else/let-else-break-help-issue-142602.rs
 compile-fail	let-else/let-else-check.rs
+check-pass	let-else/let-else-deref-coercion-annotated.rs
 compile-fail	let-else/let-else-deref-coercion.rs
 compile-fail	let-else/let-else-destructuring.rs
 run-pass	let-else/let-else-drop-order.rs
@@ -5970,6 +5986,7 @@ check-pass	lint/unknown-lints/suggestions.rs
 compile-fail	lint/unknown-lints/unknown-lints-in-cfg-attr-97094.rs
 check-pass	lint/unknown-lints/warn-unknown-unstable-lint-inline.rs
 check-pass	lint/unreachable-async-fn.rs
+check-pass	lint/unreachable_pub.rs
 compile-fail	lint/unsafe_code/unsafe-extern-blocks.rs
 compile-fail	lint/unused-borrows.rs
 check-pass	lint/unused-braces-macro-arg-issue-158747.rs
@@ -6133,6 +6150,7 @@ compile-fail	lub-glb/empty-binders-err.rs
 check-pass	lub-glb/empty-binders.rs
 compile-fail	lub-glb/old-lub-glb-hr-eq.rs
 compile-fail	lub-glb/old-lub-glb-object.rs
+check-pass	macros/assert-desugaring-145770.rs
 run-pass	macros/assert-eq-macro-success.rs
 run-pass	macros/assert-eq-macro-unsized.rs
 run-pass	macros/assert-ne-macro-success.rs
@@ -6474,6 +6492,7 @@ compile-fail	malformed/malformed-special-attrs.rs
 compile-fail	match/borrowck-uninhabited.rs
 check-pass	match/const_non_normal_zst_ref_pattern.rs
 compile-fail	match/dont-highlight-diverging-arms.rs
+check-pass	match/enum-and-break-in-match-issue-41213.rs
 run-pass	match/guard-arm-and-or-arm.rs
 run-pass	match/guard-pattern-ordering-14865.rs
 check-pass	match/guards-parenthesized-and.rs
@@ -7064,6 +7083,8 @@ check-pass	nll/issue-55825-const-fn.rs
 compile-fail	nll/issue-57100.rs
 compile-fail	nll/issue-57265-return-type-wf-check.rs
 compile-fail	nll/issue-57280-1-flipped.rs
+check-pass	nll/issue-57280-1.rs
+check-pass	nll/issue-57280.rs
 compile-fail	nll/issue-57362-1.rs
 compile-fail	nll/issue-57362-2.rs
 compile-fail	nll/issue-57642-higher-ranked-subtype.rs
@@ -8374,6 +8395,7 @@ check-pass	pattern/rfc-3627-match-ergonomics-2024/min_match_ergonomics_success.r
 compile-fail	pattern/rfc-3637-guard-patterns/only-resolve-top-level-guard-expr-once-ice-141265.rs
 compile-fail	pattern/self-ctor-133272.rs
 run-pass	pattern/size-and-align.rs
+check-pass	pattern/slice-array-infer.rs
 run-pass	pattern/slice-pattern-recursion-15104.rs
 compile-fail	pattern/slice-pattern-refutable.rs
 compile-fail	pattern/slice-patterns-ambiguity.rs
@@ -8931,6 +8953,7 @@ compile-fail	repeat-expr/copy-check-deferred-after-fallback.rs
 check-pass	repeat-expr/copy-check-deferred-before-fallback.rs
 compile-fail	repeat-expr/copy-check-inference-side-effects.rs
 compile-fail	repeat-expr/copy-check-when-count-inferred-later.rs
+check-pass	repeat-expr/copy-inference-side-effects.rs
 check-pass	repeat-expr/dont-require-copy-on-infer.rs
 compile-fail	repeat-expr/no-conservative-copy-impl-requirement.rs
 run-pass	repeat-expr/repeat-expr-in-static.rs
@@ -9314,6 +9337,9 @@ compile-fail	rfcs/rfc-2091-track-caller/error-with-main.rs
 run-pass	rfcs/rfc-2091-track-caller/file-is-nul-terminated.rs
 check-pass	rfcs/rfc-2091-track-caller/macro-declaration.rs
 compile-fail	rfcs/rfc-2091-track-caller/only-for-fns.rs
+run-pass	rfcs/rfc-2091-track-caller/track-caller-ffi.rs
+run-pass	rfcs/rfc-2091-track-caller/tracked-trait-impls.rs
+run-pass	rfcs/rfc-2091-track-caller/tracked-trait-obj.rs
 compile-fail	rfcs/rfc-2093-infer-outlives/dont-infer-static.rs
 check-pass	rfcs/rfc-2093-infer-outlives/issue-54467.rs
 run-pass	rfcs/rfc-2093-infer-outlives/privacy.rs
@@ -10955,6 +10981,7 @@ run-pass	traits/trait-upcasting/supertraits-modulo-inner-binder.rs
 compile-fail	traits/trait-upcasting/type-checking-test-2.rs
 compile-fail	traits/trait-upcasting/type-checking-test-3.rs
 compile-fail	traits/trait-upcasting/type-checking-test-4.rs
+compile-fail	traits/trivial-unsized-projection-in-coherence.rs
 compile-fail	traits/trivial_impl.rs
 compile-fail	traits/trivial_impl2.rs
 compile-fail	traits/trivial_impl3.rs

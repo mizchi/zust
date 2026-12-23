@@ -62,6 +62,19 @@ impl Cx<'_> {
             let p = self.place(e);
             self.bk.place_mut = pm;
             let p = p?;
+            // Destructuring an explicitly typed reference is a coercion site.
+            // Borrow the place once and match the result of Deref[Mut].
+            if let (Ty::Ref(m, Ty::Struct(sid)), Some(target @ Ty::Ref(to_mut, inner))) = (p.ty(), expected)
+                && (m || !to_mut) && *inner != Ty::Struct(*sid)
+                && !self.prog.has_param(*inner) && self.prog.has_deref(*sid)
+                && let (Some(value), _) = self.read(p)
+                && let Some(v) = self.deref_coerce_user(value, *sid, *inner, to_mut, expr_start(e))?
+            {
+                let tmp = self.temp(target);
+                self.write(Place::Mem(tmp, 0, target), Some(v));
+                return Ok(Some(Place::Mem(tmp, 0, target)));
+            }
+
             // (the annotation is the place's type (`let ref s: String = n;` with n an i32 is E0308); not a pointer's,
             // to which a coercion may apply)
             let coercible = |t: Ty| matches!(t, Ty::Ref(..) | Ty::Ptr(..) | Ty::Box(_) | Ty::Fn(_) | Ty::Dyn(_) | Ty::Never);
@@ -812,6 +825,45 @@ impl Cx<'_> {
         self.gen_lets.extend(self.scopes.last().into_iter().flatten()
             .skip(start)
             .map(|(_, loc, ty)| (*loc, *ty)));
+    }
+
+    /// An irrefutable pattern of fixed length selects an array. A leading
+    /// reference in the pattern or annotation constrains the conversion too.
+    pub(super) fn slice_conversion_target(&self, pat: &Pat, value: &Expr, ann: Option<&crate::parse::Ty>) -> Option<Ty> {
+        use crate::parse::Ty as PTy;
+        let (pat, by_ref) = match pat {
+            Pat::Ref(m, inner) => (&**inner, Some(*m)),
+            other => (other, None),
+        };
+        let Pat::Slice(parts) = pat else { return None };
+        if parts.iter().any(|p| matches!(p, Pat::Rest | Pat::Ident(_, _, _, Some(_)))) { return None; }
+        let Expr::MethodCall(receiver, name, types, args, _) = strip_paren(value) else { return None };
+        if name != "into" || !types.is_empty() || !args.is_empty() || self.prog.user_traits.contains("Into") { return None; }
+        let source @ Ty::Struct(sid) = self.peek(receiver)? else { return None };
+        if self.prog.has_deref(sid) || self.prog.self_method(sid, name).is_some_and(|id| self.prog.sigs[id as usize].impl_trait.is_none()) {
+            return None;
+        }
+        let by_ref = match ann {
+            Some(PTy::Ref(_, m, _)) => Some(*m),
+            Some(PTy::Array(..)) | None => by_ref,
+            _ => return None,
+        };
+        let targets = |tr: &str| self.prog.impl_targs.get(tr).into_iter().flatten();
+        let mut result = None;
+        for target in targets("Into").filter_map(|(src, dst, _)| (*src == source).then(|| dst.first().copied()).flatten())
+            .chain(targets("From").filter_map(|(dst, src, _)| (src.as_slice() == [source]).then_some(*dst)))
+        {
+            let inner = match (target, by_ref) {
+                (Ty::Ref(m, inner), Some(r)) if m == r => *inner,
+                (t, None) => t,
+                _ => continue,
+            };
+            if matches!(inner, Ty::Array(_, n) if n as usize == parts.len()) && !self.prog.has_param(target) {
+                if result.is_some_and(|t| t != target) { return None; }
+                result = Some(target);
+            }
+        }
+        result
     }
 
     /// A refutable slice pattern can match either a slice or an array.
@@ -2189,7 +2241,13 @@ impl Cx<'_> {
                 self.pat_test(&literal, p, fail)
             }
             _ => {
-                let (p, _) = self.pat_deref(p, BindMode::Move);
+                // Like an unqualified constant, a qualified constant pattern
+                // compares the scrutinee with the value without destructuring it.
+                let p = if matches!(pat, Pat::Lit(e) if matches!(e.as_ref(), Expr::Path(Some(_), _))) {
+                    p
+                } else {
+                    self.pat_deref(p, BindMode::Move).0
+                };
                 let t = p.ty();
                 match pat {
                     Pat::Lit(l) => {
@@ -2695,6 +2753,10 @@ impl Cx<'_> {
                 if let Some(pt) = self.pat_turbofish_ty(path, pd.ty())? {
                     self.same(SP, pt, pd.ty())?;
                 }
+                Ok(())
+            }
+            Pat::Lit(e) if matches!(e.as_ref(), Expr::Path(Some(_), _)) => {
+                self.rg_const_pattern(e);
                 Ok(())
             }
             Pat::Wild | Pat::Rest | Pat::Lit(_) | Pat::Range(..) | Pat::Path(_) => Ok(()),
