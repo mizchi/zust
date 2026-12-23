@@ -2900,7 +2900,7 @@ impl TraitDb {
             .then(|| (signature.params.as_slice(), known(signature.ret).then_some(signature.ret)))
     }
 
-    fn partial_closure_signature(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<&'static crate::types::FnTy> {
+    pub(crate) fn partial_closure_signature(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<&'static crate::types::FnTy> {
         if self.callable_signatures.is_empty() {
             return None;
         }

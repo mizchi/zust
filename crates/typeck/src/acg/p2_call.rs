@@ -4600,7 +4600,19 @@ impl Cx<'_> {
                 }
                 // (an `unsafe fn` of the trait: E0133 outside `unsafe`, as for any method)
                 self.check_unsafe_call(bid, msp.start)?;
-                let (v, t) = self.expr(recv, None)?;
+                // (an explicit reference for a `&self` / `&mut self` method, the `(&mut f)` above: its loan flows into
+                // the result only where that may borrow self, as bk_recv_ev's of a place receiver)
+                let apart = self.bk_on() && matches!(strip_paren(recv), Expr::Ref(..))
+                    && matches!(bsig.params.first(), Some(Ty::Ref(..))) && !self.bk_ret_from(bid, 0);
+                let l0 = self.bk.loans.len();
+                if apart {
+                    self.bk_frame();
+                }
+                let r = self.expr(recv, None);
+                if apart {
+                    self.bk_frame_end_but_loans_from(l0);
+                }
+                let (v, t) = r?;
                 if t == Ty::Never {
                     return Ok((None, Ty::Never));
                 }
@@ -5593,13 +5605,26 @@ impl Cx<'_> {
                         value = Expr::Unary("*".into(), Box::new(value), msp);
                         ty = *i;
                     }
+                    // (the reference made for a `&self` / `&mut self` method: the result holds its loan only where it
+                    // may borrow self, not nom's `f.parse(i)` of `impl<I, O, F: FnMut(I) -> IResult<I, O>> Parser<I, O>
+                    // for F` with F a fn item, whose `-> IResult<I, O>` names no lifetime of `&mut self`)
+                    let mut apart = false;
                     if let Some(Ty::Ref(m, _)) = self.prog.sigs[id as usize].params.first() {
                         value = Expr::Ref(*m, Box::new(value));
                         ty = Ty::Ref(*m, intern(ft));
+                        apart = self.bk_on() && !self.bk_ret_from(id, 0);
                     }
                     let receiver = self.keep_expr(value);
                     self.check_unsafe_call(id, msp.start)?;
-                    let (v, t) = self.expr(receiver, Some(ty))?;
+                    let l0 = self.bk.loans.len();
+                    if apart {
+                        self.bk_frame();
+                    }
+                    let r = self.expr(receiver, Some(ty));
+                    if apart {
+                        self.bk_frame_end_but_loans_from(l0);
+                    }
+                    let (v, t) = r?;
                     let Some(v) = v else { return Ok((None, Ty::Never)); };
                     let args: Vec<&Expr> = margs.iter().collect();
                     return self.call_fn(id, Some((v, t)), &args, tf, expected, msp.at);
@@ -11106,8 +11131,15 @@ impl Cx<'_> {
         if sig.self_ty.is_some() {
             return;
         }
-        if let Ty::Struct(closure) = st
-            && self.prog.closure_of_struct.contains_key(&self.prog.base_of(closure))
+        // (or a fn item's or pointer's, where no impl is for fn pointers: nom's `u8.map(|x| x as i8)` of the default
+        // method of `Parser<I, O, E>`, which `impl<I, O, E, F: FnMut(I) -> IResult<I, O, E>> Parser<I, O, E> for F`
+        // gives it)
+        let callable = match st {
+            Ty::Struct(closure) => self.prog.closure_of_struct.contains_key(&self.prog.base_of(closure)),
+            Ty::Fn(_) => !self.prog.fnptr_impls.iter().any(|(_, t)| t == tr),
+            _ => false,
+        };
+        if callable
             && let Some(&count) = self.prog.trait_ngen.get(tr)
             && let Some(known) = sol.get(1..count)
             && let Some(arguments) = self.prog.tdb.callable_receiver_trait_args(self.prog, st, tr, known)

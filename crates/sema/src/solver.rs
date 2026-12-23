@@ -2124,6 +2124,26 @@ impl<'p> Solver<'p> {
                 if bounds.iter().any(|b| b.starts_with("AsyncFn")) {
                     self.unify_async_fn_bound(generics, self_ty, pv, g);
                 }
+                // (or a bound of a trait that a blanket impl gives the callables of a signature, nom's `F: Parser<I,
+                // O, E>` of `impl<I, O, E, F: FnMut(I) -> IResult<I, O, E>> Parser<I, O, E> for F`: that signature with
+                // the bound's arguments, so a combinator's result passed for F (`opt(char('-'))`) takes I from it)
+                if let Some(signature) = self.blanket_callable_bound(generics, self_ty, &bounds[..]) {
+                    let ks: Vec<u32> = signature.params.iter().map(|&t| self.known_g(t, pv)).collect();
+                    let kr = self.known_g(signature.ret, pv);
+                    match pv.get(g).copied().flatten() {
+                        Some(v) => match self.callable(v, ks.len()) {
+                            Some((cps, cr)) => {
+                                for (c, k) in cps.into_iter().zip(ks) {
+                                    self.unify(c, k);
+                                }
+                                self.unify(cr, kr);
+                            }
+                            None if self.defer > 0 && self.fn_bound_waits.len() < 64 => self.fn_bound_waits.push((v, ks, kr)),
+                            None => {}
+                        },
+                        None => {}
+                    }
+                }
                 continue;
             }
             let Some((_, ps, r)) = implied.map_or_else(|| bounds.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b)), |b| crate::ast_summary::parse_fn_bound(&b)) else {
@@ -2150,6 +2170,31 @@ impl<'p> Solver<'p> {
                 self.fn_bound_waits.push((v, ks, kr));
             }
         }
+    }
+    /// The signature of the callables a blanket impl gives one of bounds' traits (`Parser<I, O, E>` of nom's `impl<I, O,
+    /// E, F: FnMut(I) -> IResult<I, O, E>> Parser<I, O, E> for F`), in the type parameters of generics: the impl's
+    /// with the bound's arguments
+    fn blanket_callable_bound(&self, generics: &[(String, Vec<String>)], self_ty: Option<Ty>, bounds: &[String]) -> Option<crate::types::FnTy> {
+        let prog = self.prog;
+        if !prog.tdb.has_callable_signatures() {
+            return None;
+        }
+        let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
+        let mut found = None;
+        for bound in bounds {
+            let name = bound.split('<').next().unwrap_or(bound).trim();
+            if !prog.blanket_traits.contains(name) || !bound.contains('<') {
+                continue;
+            }
+            let Some((tr, arguments)) = crate::ast_summary::bound_args(bound) else { continue };
+            let Some(arguments) = arguments.iter().map(|a| prog.resolve_callable_bound_type(a, &names, generics, self_ty).ok()).collect::<Option<Vec<Ty>>>() else { continue };
+            let Some(signature) = prog.tdb.partial_closure_signature(prog, &tr, &arguments) else { continue };
+            if found.is_some() {
+                return None;
+            }
+            found = Some(signature.clone());
+        }
+        found
     }
     /// The Fn bound (parameters ps, result r) of a type parameter whose value is a callable with parameters cps and
     /// result cr: one with the other

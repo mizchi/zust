@@ -8402,6 +8402,77 @@ impl Inf<'_> {
                 }
             }
         }
+        // (a generic fn named as a receiver with no type arguments written, nom's `u8.map(|x| x as i8).parse(i)` of
+        // `fn u8<I, E: ParseError<I>>(input: I) -> IResult<I, u8, E>`: its pointer type with a new variable for each type
+        // parameter, which the method's impl (`impl<I, O, E, F: FnMut(I) -> IResult<I, O, E>> Parser<I, O, E> for F`)
+        // and the calls after it decide, as a call through the value would (gen_fn_value))
+        if let Expr::Path(None, p) = crate::program::strip_parens(recv)
+            && p.segs.iter().all(|s| s.args.is_empty())
+            && ident(p).is_none_or(|id| self.lookup(id).is_none() && !self.prog.const_index.contains_key(id))
+            && let Some(id) = self.fn_by(p)
+            && let sig = &self.prog.sigs[id as usize]
+            && sig.is_generic() && sig.trait_of.is_none() && sig.impl_of.is_none() && sig.impl_trait.is_none()
+            && !sig.is_extern
+        {
+            let pointer = intern_fn(FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret });
+            let mut variables = vec![None; sig.generics.len()];
+            let receiver = self.expr(recv);
+            let shaped = self.known_g(Ty::Fn(pointer), &mut variables);
+            self.unify(receiver, shaped);
+            // (the method of the blanket impl for callables, whose Fn bound relates the pointer's types to the impl's)
+            if let Some(id) = self.prog.blanket_method(n)
+                && let method = &self.prog.sigs[id as usize]
+                && method.has_self
+                && let Some(Ty::Param(k)) = method.self_ty
+                && method.generics.get(k as usize).is_some_and(|(_, bounds)| bounds.iter().any(|b| matches!(crate::traits::trait_name(b), "Fn" | "FnMut" | "FnOnce")))
+            {
+                let avs = self.argument_vars(args, Some(id), Some(receiver), tf, None, None);
+                self.turbofish = if tf.is_empty() { None } else { Some(tf as *const Vec<GArg>) };
+                let result = self.apply_recv(Some(id), avs, receiver);
+                self.turbofish = None;
+                return result;
+            }
+            // (or a default method of the trait of that impl, nom's `Parser::map`: Self the pointer, the trait's arguments
+            // what the impl's signature (`FnMut(I) -> IResult<I, O, E>`) makes them of the pointer's types)
+            if tf.is_empty()
+                && let Some(id) = self.prog.blanket_method(n)
+                && let method = &self.prog.sigs[id as usize]
+                && method.has_self && method.self_ty.is_none()
+                && let Some(tr) = method.trait_of.as_deref()
+                && let Some(&count) = self.prog.trait_ngen.get(tr)
+                && count > 1 && method.generics.len() >= count
+                && let Some((signature, template)) = self.prog.tdb.callable_signature_template(tr, count - 1)
+                && let Some((inputs, output)) = self.callable(receiver, signature.params.len())
+            {
+                let prog = self.prog;
+                let method = &prog.sigs[id as usize];
+                let mut pv: Vec<Option<u32>> = vec![None; method.generics.len()];
+                pv[0] = Some(receiver);
+                let mut clause: Vec<Option<u32>> = vec![];
+                for (j, &arg) in template.iter().enumerate() {
+                    let Ty::Param(c) = arg else { continue };
+                    let v = self.var();
+                    pv[1 + j] = Some(v);
+                    if clause.len() <= c as usize {
+                        clause.resize(c as usize + 1, None);
+                    }
+                    clause[c as usize] = Some(v);
+                }
+                for (input, &ty) in inputs.into_iter().zip(&signature.params) {
+                    let k = self.known_g(ty, &mut clause);
+                    self.unify(input, k);
+                }
+                let k = self.known_g(signature.ret, &mut clause);
+                self.unify(output, k);
+                let avs = self.argument_vars(args, Some(id), Some(receiver), tf, None, None);
+                for (a, &p) in avs.into_iter().zip(method.params.get(1..).unwrap_or_default()) {
+                    let k = self.known_g(p, &mut pv);
+                    self.unify_argument(a, k);
+                }
+                return self.known_g(method.ret, &mut pv);
+            }
+            self.pre_recv = Some((recv as *const Expr as usize, receiver));
+        }
         // (this call's, not one in its receiver or arguments)
         let named = self.named_trait.take().filter(|(m, _)| m == n).map(|(_, t)| t);
         if n == "try_into" && tf.is_empty() && args.is_empty()

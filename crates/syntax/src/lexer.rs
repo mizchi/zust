@@ -1916,6 +1916,17 @@ mod dep {
         assert!(out.contains("f == d__u32 as fn() -> usize && (d__u32 != f) && n == u32::MAX && n as u32 == 4"), "{out}");
     }
 
+    /// A fn named like a primitive is a value as a method's receiver: nom's `u8.map(|x| x as i8).parse(i)` of its
+    /// `fn u8`; a cast's type before a range's `..` and a path through the type stay the type's
+    #[test]
+    fn a_fn_named_like_a_primitive_as_a_receiver() {
+        let src = "mod d {\n    pub fn u8(x: u8) -> u8 { x }\n    pub fn run(n: usize) -> usize {\n        let r = 0..u8::MAX as usize;\n        let s = n as u8..u8::MAX;\n        u8.clone()(3) as usize + r.len() + s.len()\n    }\n}\nfn main() {}\n";
+        let out = rename_module_collisions_in(src, &["d".to_string()]).unwrap();
+        assert!(out.contains("d__u8.clone()(3) as usize"), "{out}");
+        assert!(out.contains("let r = 0..u8::MAX as usize;"), "{out}");
+        assert!(out.contains("let s = n as u8..u8::MAX;"), "{out}");
+    }
+
     /// A block's import named like a primitive shadows it in a type's place too (#254 review):
     /// `use crate::Byte as u8;` makes the annotation `u8` the struct, as the call
     #[test]
@@ -11097,7 +11108,11 @@ fn rename_module_collisions_pass(
                 let cmp_next = k + 2 < toks.len() && (is_sym(k + 1, b'=') || is_sym(k + 1, b'!')) && is_sym(k + 2, b'=') && toks[k + 1].2 == toks[k + 2].1;
                 cmp_next || (!literal && ((k >= 2 && is_sym(k - 1, b'>') && is_sym(k - 2, b'=')) || is_id(k - 1, b"return") || is_id(k - 1, b"break")))
             };
-            let prim = (j > k || !call) && is_primitive_name(n) && !(j == k && k >= 1 && want != NS_TYPE && (call_arg() || value_place()));
+            // (or a method's receiver, nom's `u8.map(|x| x as i8)` of its `fn u8`: no type is followed by a `.` (a `..` may
+            //  close a range, `0..u8`))
+            let receiver = || k + 1 < toks.len() && is_sym(k + 1, b'.')
+                && !(k + 2 < toks.len() && is_sym(k + 2, b'.') && toks[k + 1].2 == toks[k + 2].1);
+            let prim = (j > k || !call) && is_primitive_name(n) && !(j == k && k >= 1 && want != NS_TYPE && (call_arg() || value_place() || receiver()));
             // (a block's own import first: `fn f() { use b::g; g() }` beside a module-level `g`; for a primitive's name,
             //  one in the type namespace, `use crate::Byte as u8;`, as it shadows the primitive)
             // (the first segment of a path that goes on is a type or module: `E::V(..)`)
