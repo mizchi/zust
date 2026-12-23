@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798035191484,
+  "lastUpdate": 1798039540385,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -253445,6 +253445,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 33.216,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2537ee2be512a5ec83716487d84f0f39a0cc5f52",
+          "message": "Survey fixes for crypto-bigint: owner args on trait impl fns, unsized slice tails, AsRef by bound (#2467)\n\n- ast_infer: the owner a path writes (`W::<Uint<1>>::from(3)`) now sets the\n  impl parameters of a trait impl's associated fn too, not only an\n  inherent one's, so the methods and Deref fields reached from the result\n  are the instance's (crypto-bigint's\n  `NonZero::<Uint<1>>::from(*self).gcd(&Uint::from(*rhs)).limbs[0]`).\n- acg: a struct's unsized slice tail as the receiver of a trait method\n  implemented for `[T]` (`lo.limbs.ct_assign(&other.limbs, c)` of\n  `struct UintRef { limbs: [Limb] }`) is borrowed as the method's self\n  takes it, not read as a value.\n- ast_infer: `as_ref()` on a type with several AsRef impls, at the\n  instance of the one parameter bounded `AsRef<X>`, is `&X`, as rustc\n  takes the bound's method (`other.as_ref()` of `Rhs: AsRef<UintRef>` at\n  Rhs = Limb, which is AsRef<[Limb]> too).\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9hmJwgbpbtc3ByhwKd\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T23:42:56+09:00",
+          "tree_id": "9c8fb67e272f66d2652838d57032d7ac3f9f620e",
+          "url": "https://github.com/mizchi/zust/commit/2537ee2be512a5ec83716487d84f0f39a0cc5f52"
+        },
+        "date": 1798039538319,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 97.626,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.749,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 14.78,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 13.491,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 43.918,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.375,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.5,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.542,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 131.982,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 769.432,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 368.696,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.666,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 47.613,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 56.445,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 94.07,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.719,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2014.969,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.542,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 561.036,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3833.19,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 52.278,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 93.079,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 39.564,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 50.91,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 94.113,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 142.474,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 35.239,
             "unit": "ms"
           }
         ]
