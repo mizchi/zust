@@ -18046,6 +18046,13 @@ fn private_path(
                 k = jumps[ji].1 + 1;
                 continue;
             }
+            // Only identifiers, absolute paths and attributes can start
+            // any of the constructs checked below. Skip other punctuation
+            // and literals before the per-name visibility and import probes.
+            if !is_id(k) && !matches!(t(k), b":" | b"#") {
+                k += 1;
+                continue;
+            }
             // (an attribute; a module of a fn body, whose paths start there)
             if t(k) == b"#" && (t(k + 1) == b"[" || t(k + 1) == b"!" && t(k + 2) == b"[") {
                 let o = if t(k + 1) == b"[" { k + 1 } else { k + 2 };
@@ -18369,8 +18376,9 @@ fn private_path(
                     }
                 }
             }
-            if named_types && is_id(k) && t(k + 1) == b"(" && !after_colons(k)
+            if named_types && t(k + 1) == b"(" && is_id(k)
                 && t(close[k + 1].wrapping_add(1)) == b"=" && t(close[k + 1].wrapping_add(2)) == b">"
+                && !after_colons(k)
                 && let Some(a) = amb.as_mut()
                 && let APath::Defs(defs) = a.path(m, &[k], false, 3)
                 && let [(_, def)] = defs.as_slice()
