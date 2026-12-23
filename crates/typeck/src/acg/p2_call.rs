@@ -353,6 +353,19 @@ impl Cx<'_> {
         {
             self.fallback_never_use(r)?;
         }
+        // An array of units has no storage or element effects. Keep
+        // its length as usize for a direct query, before Ty::Array would
+        // narrow it or interpret its high values as const parameters.
+        if let Expr::MethodCall(recv, name, targs, args, _) = e
+            && matches!(name.as_str(), "len" | "is_empty") && targs.is_empty() && args.is_empty()
+            && let Expr::Repeat(value, length) = strip_paren(recv)
+            && matches!(strip_paren(value), Expr::Tuple(items) if items.is_empty())
+            && !self.explicit_traits.contains_key(&(e as *const Expr as usize))
+            && let Some(n) = self.prog.wide_array_len(length)
+        {
+            let (ty, value) = if name == "len" { (Ty::Usize, n as i128) } else { (Ty::Bool, 0) };
+            return Ok((Some(self.int_const(ty, value)), ty));
+        }
         // (E0261: a method call's lifetime arguments are the function's)
         if let Expr::MethodCall(_, _, targs, ..) = e
             && targs.iter().any(|a| matches!(a, crate::parse::GArg::Lifetime(_)))
@@ -20616,6 +20629,11 @@ impl Cx<'_> {
                 receiver_move_site(body, &types, &|t, m| prog.method_takes_self(t, m, self.edition()), &mut site);
                 site
             });
+            let site = site.or_else(|| crate::ast_closure::field_move_site(c, &caps, &|name, path, pat| {
+                let Some((_, owner)) = types.iter().find(|(n, _)| n == name) else { return false };
+                prog.owning_capture_field(*owner, path, false)
+                    .is_some_and(|ty| pat.is_none_or(|pat| borrowck::pat_moves(prog, pat, ty, 0)))
+            }));
             if let Some((n, at)) = site {
                 let w = if kind("Fn") { "Fn" } else { "FnMut" };
                 return Err(self.at(at, format!("cannot move out of `{n}`, a captured variable in an `{w}` closure (E0507)")));

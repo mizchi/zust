@@ -7127,13 +7127,13 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
         // by its initializer as well, since impls of one type for different arguments (`impl S<u8>`, `impl S<u16>`)
         // can each have a const of one name, with one initializer too (`|| size_of::<Self>()` of `impl S<u8>` and of
         // `impl S<u16>`: the impl's self type is in the name). The callback is a fn outside the impl: `Self` in it is
-        // the impl's type, and a closure that names the impl's parameters is left as it was. A trait impl's member
-        // that has fns is taken for a method (the E0046 check), so its consts are left as they were)
-        Some(o) if !o.is_trait && o.impl_trait.is_none() => {
+        // the impl's type, and a closure that names the impl's parameters is left as it was. Include the trait
+        // in the callback's identity since two impls can declare identical constants on the same type)
+        Some(o) if !o.is_trait => {
             let hidden: Vec<&str> = o.generics.iter().map(|g| g.0.as_str()).collect();
             let self_ty = if hidden.is_empty() { Some(&o.self_ty) } else { None };
             let hidden = if self_ty.is_some() { hidden } else { std::iter::once("Self").chain(hidden).collect() };
-            let identity = format!("{:?}", o.self_ty).bytes().fold(text_hash(), |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+            let identity = format!("{:?} {:?}", o.self_ty, o.impl_trait).bytes().fold(text_hash(), |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
             initializer_callbacks(&format!("{}${n}${identity:x}", o.base), &item.init_text, sm, self_ty, &hidden)
         }
         Some(_) => item.init_text.clone(),

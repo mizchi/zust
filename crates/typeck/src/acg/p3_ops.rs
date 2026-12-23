@@ -2473,6 +2473,19 @@ impl Cx<'_> {
                     None => None,
                 },
                 "==" | "!=" => {
+                    // A constant initializer is evaluated for a concrete
+                    // instance. Avoid instantiating callbacks or evaluating
+                    // associated constants on its untaken branch.
+                    if self.const_depth != 0 {
+                        for (param, literal) in [(l, r), (r, l)] {
+                            if let Some(value) = self.const_generic(strip_paren(param))
+                                && self.const_generic_ty(strip_paren(param)).is_none_or(|ty| ty.is_int())
+                                && let Some(n) = int_of(literal)
+                            {
+                                return Some((value == n as u128) == (op == "=="));
+                            }
+                        }
+                    }
                     let c @ Expr::Call(..) = strip_paren(l) else { return None };
                     let (name, t) = targ(c)?;
                     if name != "__exr_int_kind" || self.prog.has_param(t) {

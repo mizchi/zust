@@ -14937,6 +14937,13 @@ impl Program {
                         continue;
                     }
                     self.note_refs(&x);
+                    if ty.is_none() && let Expr::Ref(true, array) = &x
+                        && let Expr::Array(elements) = array.as_ref()
+                        && elements.iter().all(|item| matches!(item, Expr::Lit(..)))
+                    {
+                        env.push((name.clone(), 0, None, Some(x)));
+                        continue;
+                    }
                     if let Some(types) = types
                         && let Expr::Ref(false, referent) = strip_parens(init)
                         && let Expr::Lit(..) = strip_parens(referent)
@@ -15052,6 +15059,27 @@ impl Program {
                     let Some(Expr::Struct(_, fields, None)) = &mut env[slot].3 else { unreachable!() };
                     fields[i].1 = typed_lit(ty.wrap(value), Some(ty), span.start);
                 }
+                // A literal array behind a fresh local mutable reference.
+                // Evaluate the index once and update the stored element.
+                Stmt::Expr(Expr::AssignOp(op, target, rhs, span), _)
+                    if let Expr::Index(base, index, _) = strip_parens(target)
+                        && let Expr::Path(None, path) = strip_parens(base)
+                        && let [name] = path.segs.as_slice()
+                        && let Some((_, _, _, Some(Expr::Ref(true, array)))) = env.iter().rev().find(|(n, ..)| *n == name.name)
+                        && let Expr::Array(elements) = array.as_ref() =>
+                {
+                    let index = subst_consts(index, env);
+                    let i = usize::try_from(self.eval_t_in(&index, depth + 1, None, types)?.0)
+                        .map_err(|_| "invalid array index in constant")?;
+                    let item = elements.get(i).ok_or("index out of bounds in constant (E0080)")?;
+                    let kind = elements.iter().find_map(|item| self.static_ty(item));
+                    let x = Expr::Binary(op.clone(), Box::new(item.clone()), Box::new(subst_consts(rhs, env)), *span);
+                    let (v, it) = self.eval_t_in(&x, depth + 1, kind, types)?;
+                    let Some((_, _, _, Some(Expr::Ref(true, array)))) = env.iter_mut().rev().find(|(n, ..)| *n == name.name)
+                        else { unreachable!() };
+                    let Expr::Array(elements) = array.as_mut() else { unreachable!() };
+                    elements[i] = typed_lit(v, it, span.start);
+                }
                 // Assign a new scalar value to a local, using its type for a compound operation.
                 Stmt::Expr(Expr::Assign(l, r, _) | Expr::AssignOp(_, l, r, _), _) => {
                     let Expr::Path(None, p) = &**l else { return Err("unsupported statement in a const fn".into()) };
@@ -15099,6 +15127,11 @@ impl Program {
                     env[slot].1 = v;
                     env[slot].2 = st.or(t);
                     env[slot].3 = if env[slot].2.is_none() { Some(self.lazy_marker(x, failed)?) } else { None };
+                }
+                // Each block has a fresh set of locals, while assignments
+                // to bindings from the enclosing block survive its end.
+                Stmt::Expr(Expr::Block(None, _, block), _) => {
+                    self.eval_const_statement_block(block, env, depth + 1, types)?;
                 }
                 Stmt::Expr(Expr::While(None, condition, body), _) => {
                     while self.const_statement_condition(condition, env, depth + 1, types)? {
@@ -16227,6 +16260,17 @@ impl Program {
         Some(self.const_int_t(&constant.name, depth))
     }
 
+    /// Array lengths outside the concrete range of Ty::Array can still
+    /// be used by expressions that never materialize the array.
+    pub fn wide_array_len(&self, length: &crate::parse::Expr) -> Option<u64> {
+        if self.target.is_wasm() {
+            return None;
+        }
+        let usize_ty = It::of_ty(Ty::Usize);
+        let (n, ty) = self.eval_t(length, 0, usize_ty).ok()?;
+        (ty == usize_ty && n >= crate::types::CONST_LEN_BASE as i128).then_some(n as u64)
+    }
+
     /// A constant expression's value and its scalar type, when it has one (a bool, a suffixed literal, a cast, a typed
     /// constant, `u8::MAX`; an unsuffixed literal has none and takes the other operand's). A typed value is held in
     /// its type's range (a u128 as its bit pattern), and arithmetic on it is checked as rustc's: past the type is an
@@ -17153,7 +17197,11 @@ impl Program {
             // (`X[0]` / `T.1` of a const array, byte string, tuple or struct)
             Expr::Index(b, i, sp) => {
                 // The array literal is initialized before its index is evaluated.
-                if let Expr::Array(elements) = strip_parens(b) {
+                let array = match strip_parens(b) {
+                    Expr::Ref(_, referent) => strip_parens(referent),
+                    other => other,
+                };
+                if let Expr::Array(elements) = array {
                     let element_ty = want.or_else(|| elements.iter().find_map(|element| self.static_ty(element)));
                     let mut values = Vec::with_capacity(elements.len());
                     for element in elements {
@@ -19706,7 +19754,17 @@ impl Program {
                 Some(field) => self.owning_capture_field(ty, field, false),
                 None => Some(ty),
             };
-            receiver.is_some_and(|receiver| self.method_takes_self(receiver, method, edition))
+            receiver.is_some_and(|receiver| method.is_none_or(|method| self.method_takes_self(receiver, method, edition)))
+        }, &|path, fields| {
+            // Struct update reads only the fields without an explicit initializer.
+            let base = match path {
+                Some(path) => self.capture_field_path_ty(ty, path),
+                None => Some(ty),
+            };
+            let Some(Ty::Struct(id)) = base else { return false };
+            self.structs[id as usize].fields.iter().any(|(name, field, _)| {
+                !fields.iter().any(|(given, _)| given == name) && self.moved_by_name(*field)
+            })
         })
     }
 
