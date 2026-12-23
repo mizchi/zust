@@ -2412,6 +2412,7 @@ run-pass	consts/const-block-cross-crate-fn.rs
 run-pass	consts/const-block-non-item-statement-3.rs
 run-pass	consts/const-block-non-item-statement-rpass.rs
 check-pass	consts/const-block-non-item-statement.rs
+run-pass	consts/const-block.rs
 check-pass	consts/const-blocks/const-block-in-array-size.rs
 run-pass	consts/const-blocks/const-repeat.rs
 run-pass	consts/const-blocks/fn-call-in-const.rs
@@ -3421,6 +3422,7 @@ run-pass	enum-discriminant/niche-prefer-zero.rs
 run-pass	enum-discriminant/niche.rs
 compile-fail	enum-discriminant/non-int-discriminant-promoted-ice-138660.rs
 run-pass	enum-discriminant/repr-u64-enum-discriminant-cast.rs
+check-pass	enum-discriminant/size-of-discriminant-no-cycle.rs
 compile-fail	enum/assoc-fn-call-on-variant.rs
 compile-fail	enum/closure-in-enum-issue-48838.rs
 check-pass	enum/dead-code-associated-function.rs
@@ -4202,6 +4204,7 @@ run-pass	functions-closures/fn-item-type-zero-sized.rs
 run-pass	functions-closures/fn-lval.rs
 run-pass	functions-closures/fn-type-infer.rs
 run-pass	functions-closures/implied-bounds-closure-arg-outlives.rs
+run-pass	functions-closures/nullable-pointer-opt-closures.rs
 run-pass	functions-closures/return-from-closure.rs
 check-pass	generic-associated-types/anonymize-bound-vars.rs
 compile-fail	generic-associated-types/bugs/hrtb-implied-3.rs
@@ -5336,6 +5339,8 @@ run-pass	layout/issue-112048-unsizing-niche.rs
 run-pass	layout/issue-60431-unsized-tail-behind-projection.rs
 compile-fail	layout/issue-unsized-tail-restatic-ice-122488.rs
 compile-fail	layout/malformed-unsized-type-in-union.rs
+run-pass	layout/null-pointer-optimization-sizes.rs
+run-pass	layout/null-pointer-optimization.rs
 run-pass	layout/opt-repr-i32-min.rs
 compile-fail	layout/thaw-transmute-invalid-enum.rs
 compile-fail	layout/transmute-to-tail-with-err.rs
@@ -9760,6 +9765,7 @@ compile-fail	str/str-idx.rs
 compile-fail	str/str-lit-type-mismatch.rs
 compile-fail	str/str-mut-idx.rs
 run-pass	str/str-static-literal.rs
+run-pass	structs-enums/align-enum.rs
 run-pass	structs-enums/align-struct.rs
 run-pass	structs-enums/borrow-tuple-fields.rs
 run-pass	structs-enums/call-tuple-struct-ctor-as-fn.rs
@@ -9779,6 +9785,7 @@ run-pass	structs-enums/enum-alignment.rs
 run-pass	structs-enums/enum-discr.rs
 run-pass	structs-enums/enum-discrim-autosizing.rs
 run-pass	structs-enums/enum-export-inheritance.rs
+run-pass	structs-enums/enum-layout-optimization.rs
 run-pass	structs-enums/enum-non-c-like-repr-c-and-int.rs
 run-pass	structs-enums/enum-non-c-like-repr-c.rs
 run-pass	structs-enums/enum-non-c-like-repr-int.rs
@@ -9802,6 +9809,7 @@ run-pass	structs-enums/issue-50731.rs
 run-pass	structs-enums/ivec-tag.rs
 run-pass	structs-enums/multiple-reprs.rs
 check-pass	structs-enums/nested-enum-same-names.rs
+run-pass	structs-enums/nonzero-enum.rs
 run-pass	structs-enums/numeric-fields.rs
 run-pass	structs-enums/rec-extend.rs
 run-pass	structs-enums/rec-tup.rs

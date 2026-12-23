@@ -502,8 +502,8 @@ impl Cx<'_> {
                     variants => {
                         let discr = if sd.nullable_fn_pointer {
                             (bits(Ty::Usize)? != 0) as i64
-                        } else if let Some((offset, scalar, none)) = sd.option_niche() {
-                            (bits_at(scalar, offset as usize)? != u128::from(none)) as i64
+                        } else if let Some((offset, scalar, none, empty)) = sd.discriminant_niche() {
+                            i64::from(empty) ^ (bits_at(scalar, offset as usize)? != u128::from(none)) as i64
                         } else {
                             bits(sd.tag)? as i64
                         };

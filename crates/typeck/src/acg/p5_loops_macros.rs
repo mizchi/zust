@@ -3213,16 +3213,20 @@ impl Cx<'_> {
 
     pub(crate) fn load_tag(&mut self, addr: Value, offset: i32, inst: u32) -> Value {
         let sd = &self.prog.structs[inst as usize];
+        if self.prog.tagless_enum(inst) {
+            return self.b.ins().iconst(clif_ty(sd.tag).unwrap(), sd.variants[0].discr);
+        }
         if sd.nullable_fn_pointer {
             let pointer = self.load_pointer_word(addr, offset);
             return self.b.ins().icmp_imm(IntCC::NotEqual, pointer, 0);
         }
-        // (None is the niche's value, Some (1) anything else)
-        if let Some((at, scalar, none)) = sd.option_niche() {
+        // The empty variant may be either the first or second variant.
+        if let Some((at, scalar, none, empty)) = sd.discriminant_niche() {
             let (tag, ct) = (clif_ty(sd.tag).unwrap(), clif_ty(scalar).unwrap());
             let raw = self.b.ins().load(ct, mf(), addr, offset + at as i32);
             let none = self.b.ins().iconst(ct, none as i64);
-            let some = self.b.ins().icmp(IntCC::NotEqual, raw, none);
+            let cond = if empty == 0 { IntCC::NotEqual } else { IntCC::Equal };
+            let some = self.b.ins().icmp(cond, raw, none);
             return if tag == types::I8 { some } else { self.b.ins().uextend(tag, some) };
         }
         self.b.ins().load(clif_ty(sd.tag).unwrap(), mf(), addr, offset)
@@ -3231,9 +3235,9 @@ impl Cx<'_> {
     pub(crate) fn store_tag(&mut self, addr: Value, inst: u32, vi: usize) {
         let sd = &self.prog.structs[inst as usize];
         let discr = sd.variants[vi].discr;
-        // (Some is its payload alone)
-        if let Some((at, scalar, none)) = sd.option_niche() {
-            if discr == 0 {
+        if self.prog.tagless_enum(inst) { return; }
+        if let Some((at, scalar, none, empty)) = sd.discriminant_niche() {
+            if discr == i64::from(empty) {
                 let ct = clif_ty(scalar).unwrap();
                 let value = self.b.ins().iconst(ct, none as i64);
                 self.b.ins().store(mf(), value, addr, at as i32);
