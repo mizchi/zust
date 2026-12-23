@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798011258726,
+  "lastUpdate": 1798011268179,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -360628,6 +360628,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 452.059,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eaeae085bd8516dc897621828bb9577c1cb2d369",
+          "message": "Infer const holes and common branch types and respect function item layout (#2434)\n\nKeep inferred const lengths through ADT construction and check function-item sizes separately from function pointers. Protect eleven additional Rust UI cases.",
+          "timestamp": "2026-12-23T16:01:45+09:00",
+          "tree_id": "2f65c4534f5fd79fb8996f2d142e8f2378975c29",
+          "url": "https://github.com/mizchi/zust/commit/eaeae085bd8516dc897621828bb9577c1cb2d369"
+        },
+        "date": 1798011267144,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.057,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.151,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.535,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 6.356,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.153,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.07,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.401,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 614.161,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 479.75,
             "unit": "MiB"
           }
         ]
