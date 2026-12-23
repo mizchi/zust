@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798003681011,
+  "lastUpdate": 1798003691274,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -484063,6 +484063,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 86.384,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d081635961c299fa44e412a17fe869aae972c7e1",
+          "message": "zsc content-mapper: TypeScript 7.1 reads the types of .zsc files without a build (#2425)\n\nTypeScript runs it as a content mapper (the package in crates/zustscript/content-mapper) and asks for each .zsc\nfile. The answer is the .d.ts the compiler would write, with where each name is declared and zsc's errors.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T14:04:19+09:00",
+          "tree_id": "ec6e6c6f2f4a3b604d68de5754566fb513e4162d",
+          "url": "https://github.com/mizchi/zust/commit/d081635961c299fa44e412a17fe869aae972c7e1"
+        },
+        "date": 1798003689760,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.919,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 92.308,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 62.069,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 86.207,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 90,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 82.353,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 86.536,
             "unit": "%"
           }
         ]
