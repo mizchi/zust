@@ -1662,9 +1662,8 @@ mod data_key_tests {
 type WasmSection = (String, Vec<u8>);
 
 fn used_static_roots(a: &Analysis) -> Vec<u32> {
-    if !a.src.contains(if a.target.is_wasm() { "used" } else { ".init_array" }) {
-        return vec![];
-    }
+    // Only inspect user statics. Searching the entire expanded source here
+    // would rescan every dependency on an incremental build.
     a.prog.consts.iter().enumerate().filter_map(|(id, c)| {
         if c.stat.is_none() || c.item >= a.prog.prelude_from || a.is_ext_static(id as u32) {
             return None;
