@@ -1827,6 +1827,8 @@ pub struct Program {
     pub panic_handler: Option<u32>,
     /// Source coordinates for calls to a custom panic handler in the current crate.
     pub panic_source: Option<PanicSource>,
+    /// Crate path used by std::any::type_name when present.
+    pub type_name_crate: Option<String>,
     /// Consts and statics
     pub consts: Vec<ConstDef>,
     /// Anonymous values are checked at their declarations and have no name for lookup.
@@ -4652,6 +4654,7 @@ impl Program {
             impls_by_type: None,
             panic_handler: None,
             panic_source: None,
+            type_name_crate: None,
             consts: vec![],
             anonymous_consts: vec![],
             const_index: FxMap::default(),
@@ -11052,7 +11055,7 @@ impl Program {
                 if prelude {
                     // (an iterator that holds only its closure, its item type an argument for the inference alone: as
                     // std's `RepeatWith<F>` / `FromFn<F>`, the closure decides)
-                    let skip = usize::from(matches!(name, "__IterRepeatWith" | "__IterFromFn"));
+                    let skip = usize::from(matches!(name, "__IterRepeatWith" | "__IterFromFn" | "__IterEmpty"));
                     return sd.args.iter().skip(skip).all(|&a| self.auto_trait(a, sync, d + 1));
                 }
                 // (a closure's capture held by reference is a raw pointer: the reference it stands for. Sync needs

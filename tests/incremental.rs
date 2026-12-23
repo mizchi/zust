@@ -746,3 +746,28 @@ fn main() { BODY }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn type_name_uses_the_crate_and_formats_only_declared_const_arguments_as_values() {
+    let dir = std::env::temp_dir().join(format!("d2cache_type_name_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = r#"
+#![crate_name = "ROOT"]
+struct Tag<T, const N: usize>(T);
+fn main() {
+    println!("{}", std::any::type_name::<Tag<[(); 3], 7>>());
+}
+"#;
+    let out = dir.join("names");
+    let cache = dir.join("names.cache");
+    for root in ["one", "two", "two"] {
+        let mut session = Session::new(Options::default());
+        session.load_cache(&cache);
+        session.build(&source.replace("ROOT", root), &out).unwrap();
+        session.save_cache(&cache).unwrap();
+        let result = std::process::Command::new(&out).output().unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout, format!("{root}::Tag<[(); 3], 7>\n").as_bytes());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

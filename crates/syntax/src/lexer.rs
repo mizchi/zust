@@ -5743,6 +5743,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
     // tuple or unit struct, and the rest))
     let mut pattern_items = Vec::new();
     let mut local_statics = Vec::new();
+    let mut hides_local = LSet::default();
     let mut format_values = vec![];
     let mut nested_names: Vec<(Vec<u8>, usize, u8)> = vec![];
     let mut bodies: Vec<(usize, usize)> = vec![];
@@ -6059,6 +6060,22 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                         if matches!(t, b"const" | b"static") {
                             format_values.push((tok(nk), block));
                         }
+                        // A block-local function can shadow an outer let.
+                        // Rename its uses with it before lifting the item.
+                        if t == b"fn" && let Some(&(_, open)) = fn_bodies.last() && open < block {
+                            let mut skipped = 0;
+                            for i in (open + 1..block).rev() {
+                                match tok(i) {
+                                    b"}" => skipped += 1,
+                                    b"{" if skipped > 0 => skipped -= 1,
+                                    b"let" if skipped == 0 && tok(i + 1 + usize::from(tok(i + 1) == b"mut")) == tok(nk) => {
+                                        hides_local.insert(nested_names.len());
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         nested_names.push((tok(nk).to_vec(), block, ns));
                     }
                 }
@@ -6210,6 +6227,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         let same = &same_name[n.as_slice()];
         // (an item of a crate's item: named from its place, whether or not another has its name here)
         let dup = same.iter().any(|&(_, c)| c != *b) || top_names.contains(n.as_slice()) || prefix.is_some_and(|p| p.top.contains(n.as_slice()));
+        let dup = dup || hides_local.contains(&i);
         let stable = stable_names.suffix(same, i, dup, n, *b);
         // Lifting a local static under its original name would make a parameter
         // of another function appear to shadow it (E0530). Use the same scoped

@@ -2240,6 +2240,7 @@ compile-fail	const-generics/const-argument-cross-crate-mismatch.rs
 run-pass	const-generics/const-fn-with-const-param.rs
 compile-fail	const-generics/const-generic-default-wont-borrowck.rs
 compile-fail	const-generics/const-generic-function.rs
+run-pass	const-generics/const-generic-type_name.rs
 check-pass	const-generics/const-param-after-const-literal-arg.rs
 compile-fail	const-generics/const-param-before-other-params.rs
 check-pass	const-generics/const-param-in-async.rs
@@ -5353,6 +5354,7 @@ check-pass	intrinsics/issue-84297-reifying-copy.rs
 compile-fail	intrinsics/transmute-phantomdata-generic-unequal-size.rs
 compile-fail	intrinsics/unchecked_math_unstable.rs
 run-pass	intrinsics/volatile-composite-types.rs
+check-pass	iterators/array-of-ranges.rs
 check-pass	iterators/array.rs
 compile-fail	iterators/bound.rs
 run-pass	iterators/bytes-iterator-clone-12677.rs
@@ -6998,6 +7000,7 @@ compile-fail	mut/mut-pattern-mismatched.rs
 compile-fail	mut/mut-suggestion.rs
 compile-fail	mut/mutable-class-fields-2.rs
 compile-fail	mut/mutable-class-fields.rs
+run-pass	mut/no-mut-lint-for-desugared-mut.rs
 compile-fail	namespace/namespace-mix.rs
 compile-fail	namespace/namespaced-enum-glob-import-no-impls-xcrate.rs
 compile-fail	namespace/namespaced-enum-glob-import-no-impls.rs
@@ -9301,6 +9304,7 @@ compile-fail	resolve/too-many-super-issue-158275.rs
 compile-fail	resolve/tool-import.rs
 compile-fail	resolve/trait-impl-cant-capture-env.rs
 compile-fail	resolve/tuple-struct-alias.rs
+run-pass	resolve/type-param-local-var-shadowing.rs
 compile-fail	resolve/typo-suggestion-for-variable-with-name-similar-to-struct-field.rs
 compile-fail	resolve/typo-suggestion-mistyped-in-path.rs
 compile-fail	resolve/typo-suggestion-named-underscore.rs
@@ -10569,6 +10573,7 @@ run-pass	threads-sendsync/spawn2.rs
 run-pass	threads-sendsync/std-sync-right-kind-impls.rs
 check-pass	threads-sendsync/sync-send-atomics.rs
 run-pass	threads-sendsync/sync-send-in-std.rs
+run-pass	threads-sendsync/sync-send-iterators-in-libcore.rs
 run-pass	threads-sendsync/task-comm-0.rs
 run-pass	threads-sendsync/task-comm-1.rs
 run-pass	threads-sendsync/task-comm-10.rs

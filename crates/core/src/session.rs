@@ -4530,6 +4530,11 @@ impl Session {
                 }
             }
         }
+        if memchr::memmem::find(src0.as_bytes(), b"type_name").is_some() {
+            let stem = self.ctx.map.inputs.first().and_then(|path| path.file_stem()).and_then(|name| name.to_str());
+            prog.type_name_crate = Some(crate::macros::crate_name_attribute(src0).map(str::to_owned)
+                .unwrap_or_else(|| stem.unwrap_or("rust_out").replace('-', "_")));
+        }
         if prog.panic_handler.is_some() && !self.ctx.map.files.is_empty() {
             let mut map = crate::srcmap::SrcMap {
                 files: self.ctx.map.files.clone(),
@@ -23178,6 +23183,9 @@ impl Session {
             }
             if ii < pf && let Some(key) = a.must_use_key {
                 h.add(&key);
+            }
+            if let Some(root) = &a.prog.type_name_crate {
+                h.add(root);
             }
             if let Some(source) = &a.prog.panic_source {
                 h.add(&source.cache_key);

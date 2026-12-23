@@ -964,28 +964,9 @@ fn impls_cmp_trait(src: &str) -> bool {
     false
 }
 
-/// Whether the source seems to use an unbounded range such as `(1..)` as a value (whether `..)` appears)
-fn open_range(src: &str) -> bool {
-    // `(1..)` / `(start..)` / `(1.0f32..)`: a simple name or number before `..)`.
-    let b = src.as_bytes();
-    src.contains("..)") && crate::lexer::match_indices_mm(src, "..)").any(|(i, _)| {
-        let mut k = i;
-        while k > 0 && (b[k - 1].is_ascii_alphanumeric() || matches!(b[k - 1], b'_' | b'.')) {
-            k -= 1;
-        }
-        // (`(&a..)` / `(*p..)`: a borrowed or a dereferenced start)
-        let mut p = k;
-        while k < i && p > 0 && matches!(b[p - 1], b'&' | b'*') {
-            p -= 1;
-        }
-        // (`((0, "x")..)` / `(v.len()..)` / `(a[1]..)`: a written start that ends in a bracket or a quote)
-        k < i && p > 0 && b[p - 1] == b'(' || k == i && i > 0 && matches!(b[i - 1], b')' | b']' | b'"' | b'\'')
-    })
-}
-
-/// Select the types of range expressions with no lower bound, including `..` itself.
+/// Select the types of open range expressions, including `..` itself.
 #[cold]
-fn add_prefix_range_types(src: &str, names: &mut Vec<&'static str>) {
+fn add_range_value_types(src: &str, names: &mut Vec<&'static str>) {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
     for (i, _) in crate::lexer::match_indices_mm(src, "..") {
         let left = &src[..i];
@@ -996,7 +977,23 @@ fn add_prefix_range_types(src: &str, names: &mut Vec<&'static str>) {
             let tokens = crate::lexer::tokenize(before.as_bytes());
             before = &before[..tokens.last().map_or(0, |&(_, _, end)| end)];
         }
+        // An open range can be an argument, a local or an array element.
+        // An indexing expression like buf[i..] already lowers directly.
         let lower = before.rsplit(|c| !ident(c)).next().unwrap_or("");
+        let rest = src[i + 2..].trim_start();
+        if rest.starts_with([')', ']', ',', ';', '}']) && !names.contains(&"RangeFrom")
+            && (!lower.is_empty() || before.ends_with([')', ']', '\'', '"']))
+            && !matches!(lower, "return" | "break" | "yield" | "in" | "mut")
+        {
+            let prefix = before[..before.len() - lower.len()].trim_end();
+            if prefix.strip_suffix('[').is_none_or(|open| {
+                let open = open.trim_end();
+                let word = open.rsplit(|c| !ident(c)).next().unwrap_or("");
+                !open.ends_with([')', ']', '}', '?']) && (word.is_empty() || matches!(word, "return" | "break" | "yield" | "in"))
+            }) {
+                names.push("RangeFrom");
+            }
+        }
         if !lower.is_empty() && !matches!(lower, "return" | "break" | "yield" | "in" | "mut")
             && !before[..before.len() - lower.len()].ends_with('\'')
         {
@@ -3497,7 +3494,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if may_have_range {
         let source = &user_src[it.start..it.end];
         if source.contains("..") {
-            add_prefix_range_types(source, &mut names);
+            add_range_value_types(source, &mut names);
+            // A range returned by a block needs its Iterator impl. A direct
+            // range expression in a for loop has separate lowering.
+            if source.contains("for") && crate::lexer::match_indices_mm(source, "in").any(|(i, _)|
+                source[..i].ends_with(char::is_whitespace) && source[i + 2..].trim_start().starts_with('{'))
+            {
+                names.push("Iterator");
+            }
         }
     }
         (names, c)
@@ -5357,9 +5361,6 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if sc.has("char") || sc.has("'") {
             need.extend(["TryFromCharError", "Infallible"]);
         }
-    }
-    if sc.any_pre("open_range", &["..)"], &open_range) {
-        need.insert("RangeFrom");
     }
     // `{:e}` / `{:.3E}`: exponent notation
     if sc.any_pre("fmt_uses_exp", &["e}", "E}"], &fmt_uses_exp) {

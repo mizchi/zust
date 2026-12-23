@@ -3801,6 +3801,56 @@ impl Cx<'_> {
         }
     }
 
+    /// Format the reflection name separately from diagnostics and TypeId.
+    #[cold]
+    fn runtime_type_name(&self, t: Ty) -> String {
+        let nested = |ty| self.runtime_type_name(ty);
+        match t {
+            Ty::Ref(m, ty) => format!("&{}{}", if m { "mut " } else { "" }, nested(*ty)),
+            Ty::Ptr(m, ty) => format!("*{} {}", if m { "mut" } else { "const" }, nested(*ty)),
+            Ty::Slice(ty) => format!("[{}]", nested(*ty)),
+            Ty::Array(ty, n) => format!("[{}; {n}]", nested(*ty)),
+            Ty::Box(ty) => format!("alloc::boxed::Box<{}>", nested(*ty)),
+            Ty::Struct(sid) => {
+                let base = self.prog.base_of(sid);
+                let def = &self.prog.structs[sid as usize];
+                if self.prog.is_tuple(base) {
+                    let fields: Vec<_> = def.fields.iter().map(|f| nested(f.1)).collect();
+                    return format!("({}{})", fields.join(", "), if fields.len() == 1 { "," } else { "" });
+                }
+                let name = &self.prog.structs[base as usize].name;
+                let mut path = if self.prog.is_prelude_ty(t) {
+                    match crate::prelude::unrenamed(name) {
+                        "Vec" => "alloc::vec::Vec".to_owned(),
+                        "String" => "alloc::string::String".to_owned(),
+                        "Cow" => "alloc::borrow::Cow".to_owned(),
+                        "Result" => "core::result::Result".to_owned(),
+                        "Option" => "core::option::Option".to_owned(),
+                        _ => return self.prog.tn(t),
+                    }
+                } else if let Some(root) = &self.prog.type_name_crate {
+                    format!("{root}::{name}")
+                } else {
+                    name.clone()
+                };
+                let lifetimes = self.prog.adt_regions.get(&base).map_or(0, |r| r.lts.len());
+                let mut args = vec!["'_".to_owned(); lifetimes];
+                for (i, &arg) in def.args.iter().enumerate() {
+                    if let Some((_, kind)) = self.prog.const_param_tys.get(&base).and_then(|xs| xs.iter().find(|e| e.0 == i))
+                        && let Some(value) = arg.const_argument_bits()
+                    {
+                        args.push(if kind == "bool" { (value != 0).to_string() } else { value.to_string() });
+                    } else {
+                        args.push(nested(arg));
+                    }
+                }
+                if !args.is_empty() { path.push_str(&format!("<{}>", args.join(", "))); }
+                path
+            }
+            _ => self.prog.tn(t),
+        }
+    }
+
     /// Functions the compiler handles itself: `size_of::<T>()` / `align_of::<T>()` / `ptr::null::<T>()` / `null_mut`
     pub(crate) fn intrinsic_call(&mut self, c: &Expr, expected: Option<Ty>) -> R<Option<V>> {
         let Expr::Call(func, cargs) = c else {
@@ -3933,8 +3983,8 @@ impl Cx<'_> {
                     self.expr(call, None)?;
                 }
                 let t = self.parse_ty(t)?;
-                let tn = self.prog.tn(t);
                 let e = if name == "type_name" {
+                    let tn = self.runtime_type_name(t);
                     // (a program's type renamed against the prelude's: its own name, crate::prelude::rename_user_collisions)
                     Expr::Lit(format!("{:?}", tn.replace("__u_", "")), Default::default())
                 } else {
