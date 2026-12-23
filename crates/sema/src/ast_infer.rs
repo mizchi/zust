@@ -533,6 +533,7 @@ struct Inf<'p> {
     /// (`x.as_()` of num-traits' `AsPrimitive<u8> for u32`, `AsPrimitive<f32> for u32`, ..): the candidates and the
     /// result variable, which a later use decides (finish_result_overloads)
     result_overloads: Vec<(Vec<u32>, u32, Option<crate::parse::Pos>)>,
+    array_receivers: Vec<(u32, String)>,
     extend_map_items: Vec<(u32, u32)>,
     /// A Result's operand error and the surrounding function's error.
     try_errs: Vec<(u32, u32)>,
@@ -854,6 +855,7 @@ fn infer_block(
         sum_lets: vec![],
         adt_into_conversions: vec![],
         result_overloads: vec![],
+        array_receivers: vec![],
         extend_map_items: vec![],
         try_errs: vec![],
         try_ret_defaults: vec![],
@@ -1014,6 +1016,24 @@ fn infer_block(
     }
     if let Some(written) = opaque {
         s.constrain_opaque_return(ret, written);
+    }
+    for (array, tr) in std::mem::take(&mut s.array_receivers) {
+        let root = s.find(array);
+        let Some(Shape::Arr(element, n)) = s.shape[root as usize] else { continue };
+        let len = if let Some(&v) = s.len_vars.get(&root) {
+            let Some(Ty::Array(_, len)) = s.resolve(v) else { continue };
+            len
+        } else { n };
+        if len >= crate::types::CONST_LEN_BASE { continue; }
+        let mut candidates = prog.slice_impls.iter().filter(|(ty, name, _, _)| {
+            *name == tr && matches!(ty, Ty::Array(_, n) if *n == len || *n >= crate::types::CONST_LEN_BASE)
+        });
+        if let (Some((Ty::Array(item, _), _, _, _)), None) = (candidates.next(), candidates.next())
+            && !prog.has_param(**item)
+        {
+            let ty = s.known(**item);
+            s.unify(element, ty);
+        }
     }
     s.finish_box_try_into();
     s.finish_vec_box_conversions();
@@ -3296,9 +3316,15 @@ impl Inf<'_> {
             }
             match st {
                 Stmt::Let(pat, ann_ty, init, otherwise, ..) => {
-                    let ann_len = ann_ty.as_ref().filter(|t| {
-                        matches!(t, PTy::Array(_, n) if crate::ast_types::infer_array_len(n))
-                    }).map(|t| self.ty_var(t));
+                    let ann_len = ann_ty.as_ref().and_then(|t| match t {
+                        PTy::Array(_, n) if crate::ast_types::infer_array_len(n) => Some(self.ty_var(t)),
+                        PTy::Array(inner, len) if matches!(**inner, PTy::Infer) => {
+                            let Ty::Array(_, n) = self.parse_ty(&PTy::Array(Box::new(PTy::Tuple(vec![])), len.clone()))? else { return None };
+                            let elem = self.var();
+                            Some(self.with(Shape::Arr(elem, n)))
+                        }
+                        _ => None,
+                    });
                     let ann = if ann_len.is_none() { ann_ty.as_ref().and_then(|t| self.parse_ty(t)) } else { None };
                     if !self.prog.as_ref_text_targets.is_empty() && ann == Some(Ty::Ref(false, intern(Ty::Str)))
                         && let (Some(written), Some(init)) = (ann_ty, init)
@@ -5513,6 +5539,23 @@ impl Inf<'_> {
             }
             Expr::Cast(x, t) => {
                 let xv = self.expr(x);
+                // The target of a cast gives no type information to a
+                // binary operator on an unresolved sum or product.
+                if !self.sum_ops.is_empty() && let Expr::Binary(_, _, _, sp) = crate::program::strip_parens(x)
+                    && let Some((_, left, right, _)) = self.sum_ops.iter().rev().find(|(_, _, _, result)| *result == xv)
+                {
+                    let (left, right) = (*left, *right);
+                    if let Some(operand) = [left, right].into_iter().find(|&v| self.open_sum(v)) {
+                        let root = self.find(operand);
+                        if let Some(i) = (0..self.sums.len()).find(|&i| {
+                            let v = self.sums[i].0;
+                            self.find(v) == root
+                        }) {
+                            let entry = &mut self.sums[i].2;
+                            *entry = entry.map(|(_, m)| (sp.start, if m.starts_with("sum") { "sum as" } else { "product as" }));
+                        }
+                    }
+                }
                 // (a sum cast with `as`: the cast needs its type there, rustc's E0282 where nothing gave it)
                 if let Expr::MethodCall(_, m, _, _, sp) = crate::program::strip_parens(x)
                     && matches!(m.as_str(), "sum" | "product")
@@ -6408,6 +6451,19 @@ impl Inf<'_> {
     }
 
     fn call(&mut self, f: &Expr, args: &[Expr], expected: Option<u32>) -> u32 {
+        // A length annotation can select the unique element type of
+        // a trait method's array receiver, even after the method call.
+        if !self.prog.slice_impls.is_empty() && let Expr::Path(None, path) = f
+            && let [owner, member] = path.segs.as_slice()
+            && let Some(Expr::Ref(_, receiver)) = args.first()
+            && let Expr::Path(None, local) = &**receiver
+            && let Some(v) = ident(local).and_then(|name| self.lookup(name))
+            && !self.prog.blanket_traits.contains(&owner.name)
+            && self.prog.traits.get(&owner.name).is_some_and(|ids| ids.iter().any(|&id|
+                self.prog.sigs[id as usize].has_self && self.prog.names[id as usize].rsplit("::").next() == Some(&member.name)))
+        {
+            self.array_receivers.push((v, owner.name.clone()));
+        }
         // Keep a standard numeric alias's concrete type argument when
         // its constructor is written through std::num or core::num.
         if let Expr::Path(None, path) = f

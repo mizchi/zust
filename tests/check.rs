@@ -16375,3 +16375,25 @@ fn auto_traits_and_projected_bounds_are_checked_at_the_use() {
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
 }
+
+#[test]
+fn ambiguous_array_lengths_and_operator_casts_stay_unresolved() {
+    let check = |s: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(s);
+    let candidates = "trait Pick {} impl Pick for [u8;2] {} impl Pick for [u8;5] {} struct S<const K:usize>; impl<const K:usize> S<K> where [u8;K]: Pick {fn f(){}}\nfn main(){S::f();}";
+    for (src, line, msg) in [
+        (candidates, 2, "cannot infer"),
+        ("trait T {} impl<'a,'b,F> T for F where\n F:FnMut(&'a ()),\n F:FnMut(&'b ()) {} fn main(){}", 2, "E0283"),
+        ("fn main(){ let x = [1,2].iter().sum();\nlet _ = (x+1) as usize; }", 2, "E0282"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+    for src in [
+        candidates.replace("S::f", "S::<2>::f"),
+        "trait T {} impl<'a,'b,F> T for F where F:FnMut(&'a u8), F:FnMut(&'b u16) {} fn main(){}".into(),
+        "fn main(){let x: i32 = [1,2].iter().sum(); let _ = (x+1) as usize;}".into(),
+    ] {
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}

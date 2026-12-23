@@ -12357,6 +12357,65 @@ impl Cx<'_> {
         }
     }
 
+    /// An array predicate on the enclosing impl can fix a const
+    /// parameter even if no argument mentions it. Only a unique,
+    /// fixed-length array impl constrains the length.
+    #[cold]
+    fn infer_array_predicate(&self, id: u32, sig: &FnSig, sol: &mut [Option<Ty>]) {
+        use crate::types::{ArrLen, TySyn, CONST_LEN_BASE};
+        let Some(preds) = self.prog.fn_preds.get(&id) else { return };
+        for (subject, _, bounds) in preds {
+            let TySyn::Array(elem, ArrLen::Const(len)) = subject else { continue };
+            let Some(k) = sig.generics.iter().position(|g| g.0 == *len) else { continue };
+            if sol[k].is_some() { continue; }
+            let Ok(elem) = self.prog.resolve_g(elem, &[]) else { continue };
+            for bound in bounds {
+                let Some((tr, _)) = crate::ast_summary::bound_args(bound) else { continue };
+                if self.prog.blanket_traits.contains(&tr) || !self.prog.user_traits.contains(&tr) { continue; }
+                let mut candidates = self.prog.slice_impls.iter().filter(|(_, name, _, _)| name == &tr);
+                if let (Some((Ty::Array(inner, len), _, _, _)), None) = (candidates.next(), candidates.next())
+                    && **inner == elem && *len < CONST_LEN_BASE
+                {
+                    sol[k] = Some(Ty::const_argument(*len as u128));
+                }
+            }
+        }
+    }
+
+    /// At a direct call passing an opaque result, use its declared
+    /// trait arguments before the hidden type erases its const arguments.
+    #[cold]
+    fn infer_opaque_const(&self, sig: &FnSig, args: &[&Expr], sol: &mut [Option<Ty>]) {
+        use crate::types::TySyn;
+        for (param, arg) in sig.params.iter().zip(args) {
+            let Ty::Param(k) = *param else { continue };
+            let Some((_, bounds)) = sig.generics.get(k as usize) else { continue };
+            let arg = match strip_paren(arg) {
+                Expr::Unary(op, e, _) if op == "await" => strip_paren(e),
+                other => other,
+            };
+            let Expr::Call(f, _) = arg else { continue };
+            let Expr::Path(None, p) = &**f else { continue };
+            let Some(actual) = p.segs.last().map(|s| &s.args).filter(|a| !a.is_empty()) else { continue };
+            let Some(id) = self.fn_item(f) else { continue };
+            let Some(outs) = self.prog.opaque_return_bounds.get(&id) else { continue };
+            let callee = &self.prog.sigs[id as usize];
+            for bound in bounds {
+                let Some((tr, want)) = crate::ast_summary::bound_args(bound) else { continue };
+                let mut matching = outs.iter().filter_map(|s| crate::ast_summary::bound_args(s)).filter(|(n, xs)| *n == tr && xs.len() == want.len());
+                let (Some((_, given)), None) = (matching.next(), matching.next()) else { continue };
+                for (w, g) in want.iter().zip(&given) {
+                    let (TySyn::Named(w), TySyn::Named(g)) = (w, g) else { continue };
+                    let slot = |sig: &FnSig, name: &str| sig.generics.iter().position(|(n, bs)| n == name && bs.iter().any(|b| b == "__const"));
+                    let (Some(i), Some(j)) = (slot(sig, w), slot(callee, g)) else { continue };
+                    if sol[i].is_none() && let Some(GArg::Const(e)) = actual.get(j) {
+                        sol[i] = self.resolve_const_turbofish_arg(e, None).ok();
+                    }
+                }
+            }
+        }
+    }
+
     fn resolve_call_with_exprs(
         &mut self, id: u32, arg_tys: &[Ty], mut sol: Vec<Option<Ty>>, ret_hint: Option<Ty>, span: Sp,
         expressions: Option<(&[&Expr], usize, u64)>,
@@ -12627,6 +12686,10 @@ impl Cx<'_> {
         // B is the inner closure and U what it returns)
         if sol.contains(&None) && !sig.has_self {
             self.solve_from_fn_bounds(&sig, &mut sol);
+        }
+        if sol.contains(&None) && sig.generics.iter().any(|(_, bs)| bs.iter().any(|b| b == "__const")) {
+            self.infer_array_predicate(id, &sig, &mut sol);
+            if let Some((args, 0, _)) = expressions { self.infer_opaque_const(&sig, args, &mut sol); }
         }
         let args = match sol.iter().copied().collect::<Option<Vec<Ty>>>() {
             Some(args) => args,

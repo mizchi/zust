@@ -1643,6 +1643,7 @@ compile-fail	cast/issue-106883-is-empty.rs
 compile-fail	cast/issue-10991.rs
 compile-fail	cast/issue-17444.rs
 compile-fail	cast/issue-84213.rs
+compile-fail	cast/issue-85586.rs
 compile-fail	cast/issue-88621.rs
 compile-fail	cast/issue-89497.rs
 run-pass	cast/negative-integer-cast-to-pointer.rs
@@ -2249,6 +2250,7 @@ check-pass	const-generics/const-param-in-async.rs
 compile-fail	const-generics/const-param-type-depends-on-type-param-ungated.rs
 compile-fail	const-generics/const-parameter-uppercase-lint.rs
 check-pass	const-generics/const_eval_unchecked_doesnt_fire_patterns.rs
+run-pass	const-generics/cross_crate_complex.rs
 compile-fail	const-generics/default-ty-closure.rs
 run-pass	const-generics/defaults/complex-unord-param.rs
 run-pass	const-generics/defaults/const-default.rs
@@ -2349,9 +2351,11 @@ check-pass	const-generics/issues/issue-66906.rs
 check-pass	const-generics/issues/issue-67185-1.rs
 compile-fail	const-generics/issues/issue-67185-2.rs
 check-pass	const-generics/issues/issue-68596.rs
+run-pass	const-generics/issues/issue-69654-run-pass.rs
 run-pass	const-generics/issues/issue-70125-1.rs
 run-pass	const-generics/issues/issue-70125-2.rs
 check-pass	const-generics/issues/issue-70167.rs
+build-pass	const-generics/issues/issue-70180-1-stalled_on.rs
 build-pass	const-generics/issues/issue-70180-2-stalled_on.rs
 check-pass	const-generics/issues/issue-70225.rs
 check-pass	const-generics/issues/issue-70273-assoc-fn.rs
@@ -10919,6 +10923,7 @@ check-pass	traits/issue-78632.rs
 compile-fail	traits/issue-79458.rs
 compile-fail	traits/issue-8153.rs
 check-pass	traits/issue-82830.rs
+compile-fail	traits/issue-85735.rs
 compile-fail	traits/issue-87558.rs
 check-pass	traits/issue-89119.rs
 check-pass	traits/issue-90195-2.rs

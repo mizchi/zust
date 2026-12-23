@@ -7618,6 +7618,17 @@ fn record_opaque_bounds(prog: &mut Program, id: u32, ret: &Option<crate::parse::
     {
         prog.opaque_ref_captures.insert(id);
     }
+    // The return path of an async fn wraps its written output in
+    // __AsyncFut. Preserve const arguments from the opaque output.
+    if let Some(crate::parse::Ty::Path(None, path)) = ret
+        && let [wrapper] = path.segs.as_slice()
+        && wrapper.name == "__AsyncFut"
+        && let [crate::parse::GArg::Ty(crate::parse::Ty::Impl(bs))] = wrapper.args.as_slice()
+        && prog.sigs[id as usize].generics.iter().any(|(_, bs)| bs.iter().any(|b| b == "__const"))
+        && let Ok(bounds) = crate::ast_summary::bound_names(bs)
+    {
+        prog.opaque_return_bounds.entry(id).or_insert(bounds);
+    }
     let Some(r @ crate::parse::Ty::Impl(bs)) = ret else { return };
     prog.opaque_shown.entry(id).or_insert_with(|| crate::parse::ty_text(r));
     // (a result that captures no lifetime of the caller's: Program::opaque_static, as the fn's summary has it)
