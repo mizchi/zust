@@ -581,11 +581,16 @@ console.log(m.same_user(u, { ...u, tags: ["a"] }), m.same_user(u, m.promote(u)),
 #[test]
 fn enum_shapes() {
     let d = out_dir("enum_shapes");
-    for f in ["shape.zsc", "event.ts", "consumer.ts"] {
+    for f in ["shape.zsc", "uses.zsc", "event.ts", "consumer.ts"] {
         std::fs::copy(root().join("tests/shape").join(f), d.join(f)).unwrap();
     }
     let o = zsc(&d.join("shape.zsc"), &d, &[]);
     assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
+    // (another module writes and matches them by name too)
+    let o = zsc(&d.join("uses.zsc"), &d, &[]);
+    assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
+    let out = node(&d, r#"const m = await import('./uses.js'); console.log(m.total(4), JSON.stringify(m.wider({ kind: "rect", w: 2, h: 5 })), m.width({ kind: "rect", w: 9, h: 2 }), m.width({ kind: "empty" }));"#);
+    assert_eq!(out, "27 {\"kind\":\"rect\",\"w\":3,\"h\":5} 9 0\n");
     let dts = std::fs::read_to_string(d.join("shape.d.ts")).unwrap();
     for want in [
         r#"export type Shape = { readonly kind: "circle"; readonly r: f64 } | { readonly kind: "rect"; readonly w: f64; readonly h: f64 } | { readonly kind: "empty" };"#,

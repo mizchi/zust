@@ -1,0 +1,6 @@
+// The enums of shape.zsc from another module: written and matched by name there too
+import { Shape, area, unit } from "./shape.zsc";
+
+export fn total(r: f64) -> f64 { area(Shape::Circle { r }) + area(Shape::Rect { h: 2.0, w: 5.0 }) + area(unit()) }
+export fn wider(s: Shape) -> Shape { match s { Shape::Rect { w, h } => Shape::Rect { h, w: w + 1.0 }, s => s } }
+@wasm export fn width(s: Shape) -> f64 { match s { Circle { r } => r, Rect { w, .. } => w, Empty => 0.0 } }
