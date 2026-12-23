@@ -1318,9 +1318,9 @@ pub struct Program {
     /// A struct / enum of the program's: its type parameters' bounds that name a trait alone (`struct S<T: Tr>`), by
     /// the parameter's place, for the well-formedness of the types a body writes or a closure's parameters get
     pub adt_trait_bounds: FxMap<u32, Vec<(usize, String)>>,
-    /// A struct / enum of the program's: its type parameters' closure-trait bounds (`struct S<F: Fn() -> u8>`), by the
-    /// parameter's place, for the fn items its literals give them
-    pub adt_fn_bounds: FxMap<u32, Vec<(usize, String)>>,
+    /// Callable signatures and associated type equations on a struct or
+    /// enum's type arguments, indexed by the input parameter's position.
+    pub adt_signature_bounds: FxMap<u32, Vec<(usize, String)>>,
     /// A struct's type parameters declared `?Sized` (base ids: the places), which its last field may make unsized
     pub unsized_params: FxMap<u32, Vec<usize>>,
     /// A fn's own type parameters, by their index in its generics: those that must be sized (a call's type for one is
@@ -4710,7 +4710,7 @@ impl Program {
             alias_const_param_tys: FxMap::default(),
             copy_params: FxMap::default(),
             adt_trait_bounds: FxMap::default(),
-            adt_fn_bounds: FxMap::default(),
+            adt_signature_bounds: FxMap::default(),
             unsized_params: FxMap::default(),
             fn_sized_gens: FxMap::default(),
             fn_unsized_gens: FxMap::default(),
@@ -5458,9 +5458,9 @@ impl Program {
                     }
                 }
                 if ii < user {
-                    for (pn, b) in &sm.adt_fn_bounds {
+                    for (pn, b) in &sm.adt_signature_bounds {
                         if let Some(k) = sm.adt_generics.iter().position(|g| g == pn) {
-                            p.adt_fn_bounds.entry(sdefs.len() as u32).or_default().push((k, b.clone()));
+                            p.adt_signature_bounds.entry(sdefs.len() as u32).or_default().push((k, b.clone()));
                         }
                     }
                 }

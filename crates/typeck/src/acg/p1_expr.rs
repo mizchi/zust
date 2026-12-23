@@ -103,6 +103,30 @@ impl Cx<'_> {
         }
     }
 
+    /// A declared equation such as T: Source<Item=U> constrains U even
+    /// when the constructor and its expected type have already fixed it.
+    pub(super) fn adt_output_mismatch(&self, sid: u32) -> Option<(u32, Ty, Ty)> {
+        let prog = self.prog;
+        let sd = &prog.structs[sid as usize];
+        let base = sd.base?;
+        let bounds = prog.adt_signature_bounds.get(&base)?;
+        let names = &prog.structs[base as usize].generics;
+        let concrete = |t| !prog.has_param(t) && !has_hole(prog, t) && !prog.names_placeholder(t, 0);
+        bounds.iter().find_map(|(i, b)| {
+            let (tr, _) = b.split_once('<')?;
+            let tr = tr.trim();
+            let input = *sd.args.get(*i)?;
+            if !concrete(input) || !prog.tdb.user.contains(tr) { return None; }
+            assoc_constraints(b).into_iter().find_map(|(member, rhs)| {
+                let crate::types::TySyn::Named(param) = rhs else { return None };
+                let j = names.iter().position(|name| name == &param)?;
+                let got = *sd.args.get(j)?;
+                let want = prog.unique_assoc_of_targs(input, tr, &[], &member)?;
+                (concrete(got) && concrete(want) && want != got).then_some((j as u32, want, got))
+            })
+        })
+    }
+
     /// (E0593 / E0631 / E0271: a fn item given a field whose type is a parameter with a closure-trait bound, `S { f: hi
     /// }` or `S(hi)` for `struct S<F: Fn() -> u8>`, or a variant's: its signature is the bound's, as an argument's at a
     /// call (call_inner). A bound that names a parameter of the type's takes it from the fn. At the field's value)
@@ -111,7 +135,7 @@ impl Cx<'_> {
         let prog = self.prog;
         let Ty::Struct(sid) = t else { return Ok(()) };
         let Some(base) = prog.structs[sid as usize].base else { return Ok(()) };
-        let Some(bounds) = prog.adt_fn_bounds.get(&base) else { return Ok(()) };
+        let Some(bounds) = prog.adt_signature_bounds.get(&base) else { return Ok(()) };
         let fields = |s: u32| match vi {
             Some(v) => prog.structs[s as usize].variants.get(v).map(|v| &v.fields),
             None => Some(&prog.structs[s as usize].fields),
@@ -152,7 +176,7 @@ impl Cx<'_> {
     #[cold]
     pub(crate) fn sol_from_fn_bounds(&self, base: u32, sol: &mut [Option<Ty>]) {
         let prog = self.prog;
-        let Some(bounds) = prog.adt_fn_bounds.get(&base) else { return };
+        let Some(bounds) = prog.adt_signature_bounds.get(&base) else { return };
         let names = &prog.structs[base as usize].generics;
         for (k, b) in bounds {
             let Some(Some(t)) = sol.get(*k).copied() else { continue };
@@ -5268,7 +5292,7 @@ impl Cx<'_> {
         if via_alias && let Some((a, tr)) = self.unmet_adt_bound(r.1, 0) {
             return Err(self.at(path.pos, self.unmet_adt_message(a, &tr)));
         }
-        if self.user_code && !self.prog.adt_fn_bounds.is_empty() {
+        if self.user_code && !self.prog.adt_signature_bounds.is_empty() {
             self.fn_items_for_adt_bounds(r.1, None, &args)?;
         }
         // (a generic union's instance: its fields are `Copy` or `ManuallyDrop`, as the definition's bounds require
@@ -5761,6 +5785,11 @@ impl Cx<'_> {
                 None,
             );
             if sol[ri].is_none() {
+                // A destructured input can require the closure body's own
+                // inference pass. Keep its output available after unsizing.
+                if let Some(ty) = r && !prog.has_param(ty) && !has_hole(prog, ty) {
+                    self.lets.entry(c as *const Expr as usize).or_insert(ty);
+                }
                 sol[ri] = r;
                 // (a sum's S the open result leaves open, E0283)
                 if let Some((pos, message)) = texts.ambiguity
@@ -9019,7 +9048,24 @@ impl Cx<'_> {
                 return None;
             }
         }
-        let mut t = self.peek(func)?;
+        let mut t = self.peek(func).or_else(|| {
+            // A macro can reparse the call without its inference record.
+            // Recover the guard of a RefCell holding a callable by its type.
+            let Expr::MethodCall(cell, method, ta, args, _) = strip_paren(func) else { return None };
+            if !ta.is_empty() || !args.is_empty() { return None; }
+            let guard = match method.as_str() {
+                "borrow" => "Ref",
+                "borrow_mut" => "RefMut",
+                _ => return None,
+            };
+            let cell = self.strip_refs(self.peek(cell)?);
+            let Ty::Struct(sid) = rc_arg(cell).unwrap_or(cell) else { return None };
+            if self.std_struct_name(sid) != "RefCell" { return None; }
+            let &target = self.prog.structs[sid as usize].args.first()?;
+            let &base = self.prog.struct_index.get(guard)?;
+            if !self.prog.is_prelude_struct(base) { return None; }
+            self.prog.instantiate(base, vec![target]).ok().map(Ty::Struct)
+        })?;
         // (the deref written, `(*f)(x)` with `f: Rc<dyn Fn(X)>`: the trait object's place, called by its reference)
         if let (Ty::Dyn(s), Expr::Unary(op, ..)) = (t, strip_paren(func)) {
             return (op == "*" && self.dyn_is_callable(s)).then(|| (Expr::Paren(Box::new(Expr::Ref(false, Box::new(func.clone())))), None));
@@ -11757,7 +11803,7 @@ impl Cx<'_> {
                     let args: Vec<(usize, &Expr)> = cargs.iter().enumerate().collect();
                     let r = self.adt_value(sid, None, &args, expected, SP, None, None);
                     if let Ok((_, t)) = &r {
-                        if self.user_code && !self.prog.adt_fn_bounds.is_empty() {
+                        if self.user_code && !self.prog.adt_signature_bounds.is_empty() {
                             self.fn_items_for_adt_bounds(*t, None, &args)?;
                         }
                         self.rg_ctor(c, *t, &args);

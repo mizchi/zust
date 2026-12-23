@@ -16791,3 +16791,23 @@ fn main() {
         assert!(ds.iter().any(|d| d.msg.contains(tr) && d.msg.contains("not satisfied")), "{tr}: {ds:?}");
     }
 }
+
+#[test]
+fn constructor_checks_associated_output_after_filling_holes() {
+    let check = |src: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(src);
+    for definition in [
+        "struct Entry<K: Key<Value=V>, V>(K, V);",
+        "struct Entry<K, V>(K, V) where K: Key<Value=V>;",
+    ] {
+        let bad = format!(r#"
+trait Key {{ type Value; }}
+impl Key for u8 {{ type Value = u16; }}
+{definition}
+fn main() {{ let _: Entry<_, u32> = Entry(1u8, 2u32); }}
+"#);
+        let ds = check(&bad);
+        assert!(ds.iter().any(|d| d.msg.contains("expected `u16`, found `u32`")), "{ds:?}");
+        let ds = check(&bad.replace("u32", "u16"));
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}

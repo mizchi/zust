@@ -5767,6 +5767,31 @@ impl Cx<'_> {
         }
     }
 
+    // A pointer may unsize through a wrapper around the closure. Supply
+    // the written call signature without making the closure itself unsized.
+    fn hint_unsized_callback(&mut self, mut e: &Expr, mut t: Ty) {
+        while let Ty::Struct(sid) = t {
+            let base = self.prog.base_of(sid);
+            if !self.prog.is_prelude_rc(base) && self.std_struct_name(sid) != "RefCell" { return; }
+            let Expr::Call(f, xs) = strip_paren(e) else { return };
+            let [arg] = xs.as_slice() else { return };
+            if !matches!(strip_paren(f), Expr::Path(None, p) if p.segs.last().is_some_and(|s| s.name == "new")) { return; }
+            let Some(&inner) = self.prog.structs[sid as usize].args.first() else { return };
+            e = arg;
+            t = inner;
+        }
+        if let Ty::Dyn(object) = t
+            && let Expr::Closure(_, inputs, ..) = strip_paren(e)
+            && let Ok((params, _)) = self.dyn_fn_sig(object)
+        {
+            for ((pat, _), ty) in inputs.iter().zip(params) {
+                if !self.prog.has_param(ty) && !has_hole(self.prog, ty) {
+                    self.lets.entry(pat as *const Pat as usize).or_insert(ty);
+                }
+            }
+        }
+    }
+
     /// The bindings of a `let` pattern without an initializer, each with its part of the pattern's type t: of plain
     /// names only, through tuples, arrays and the fields of a struct (not an enum's variant, not `..` in a tuple or
     /// an array, not `ref` / `@`). False when the pattern has another form
@@ -6395,6 +6420,9 @@ impl Cx<'_> {
                     if self.user_code && let Some(a) = ann && let Some((x, tr)) = self.unmet_adt_bound(a, 0) {
                         return Err(self.at(*let_at, self.unmet_adt_message(x, &tr)));
                     }
+                    if let Some(Ty::Struct(sid)) = ann && self.prog.is_prelude_rc(self.prog.base_of(sid)) {
+                        self.hint_unsized_callback(init, Ty::Struct(sid));
+                    }
                     let ann = ann.map(|a| {
                         if has_hole(self.prog, a) { self.peek(init).map_or(a, |t| fill_let_holes(self.prog, a, t)) } else { a }
                     });
@@ -6785,6 +6813,9 @@ impl Cx<'_> {
                         _ => 0,
                     };
                     let lit0 = std::mem::replace(&mut self.bk.lit_fields_for, lit);
+                    if let Some(Ty::Struct(sid)) = ann && self.prog.is_prelude_rc(self.prog.base_of(sid)) {
+                        self.hint_unsized_callback(init, Ty::Struct(sid));
+                    }
                     let r = self.expr(init, ann.or(hint)).map_err(|e| {
                         if e.contains("type annotations needed") && let Some(error) = blk.stmts.get(i + 1)
                             .and_then(|st| self.deferred_arity_error(&name, init, st))

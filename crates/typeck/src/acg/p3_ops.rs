@@ -2849,7 +2849,7 @@ impl Cx<'_> {
             .unwrap_or(sid);
         let r = self.adt_value(sid, Some(vi), args, expected, SP, None, None);
         if let Ok((_, t)) = &r {
-            if self.user_code && !self.prog.adt_fn_bounds.is_empty() {
+            if self.user_code && !self.prog.adt_signature_bounds.is_empty() {
                 self.fn_items_for_adt_bounds(*t, Some(vi), args)?;
             }
             self.rg_variant(*t, vi, args);
@@ -3070,7 +3070,7 @@ impl Cx<'_> {
             vals.push((fi, v, vt, expr_start(e)));
         }
         self.finish_prefix(prefix);
-        if inst.is_none() && alias_pattern.is_none() && sol.iter().any(Option::is_none) && !self.prog.adt_fn_bounds.is_empty() {
+        if inst.is_none() && alias_pattern.is_none() && sol.iter().any(Option::is_none) && !self.prog.adt_signature_bounds.is_empty() {
             self.sol_from_fn_bounds(self.prog.base_of(base), &mut sol);
         }
         let inst = match inst.take() {
@@ -3157,6 +3157,15 @@ impl Cx<'_> {
                     Some((_, e)) => Err(self.at(expr_start(e), message)),
                     None => err(span, message),
                 };
+            }
+            // The expected ADT may supply an argument before a field fixes
+            // the input of a projection. Validate the final substitution too.
+            if let Some((k, want, got)) = self.adt_output_mismatch(inst) {
+                let message = format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(got));
+                if let Some((_, e)) = args.iter().find(|(fi, _)| gen_fields.get(*fi).is_some_and(|f| names_param(self.prog, f.1, k, 0))) {
+                    return Err(self.at(expr_start(e), message));
+                }
+                return err(span, message);
             }
         }
         let a = match hint {

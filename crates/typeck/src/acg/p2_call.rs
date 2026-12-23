@@ -16208,6 +16208,13 @@ impl Cx<'_> {
                 }
                 self.prog.match_ty(bret, out, &mut sol);
             }
+            // Lowering may have resolved a callback body that was still
+            // open when we first looked at the trait object argument.
+            if matches!(pt, Ty::Box(Ty::Dyn(_)) | Ty::Ref(_, Ty::Dyn(_)))
+                && self.prog.has_param(pt) && sol.iter().any(Option::is_none)
+            {
+                self.args_from_fn_objects(&[pt], &[a], &mut sol);
+            }
             // クロージャの実際の引数・戻り値の型から境界の型パラメータを解く (`map<U, F: FnOnce(T) -> U>`)
             if let Some((bps, bret)) = &fb {
                 let mut ct = t;

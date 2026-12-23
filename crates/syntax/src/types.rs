@@ -678,9 +678,9 @@ pub struct Summary {
     pub adt_bounds: Vec<(String, Vec<String>)>,
     /// Full parameter bounds for declarations with projections in their field types.
     pub adt_field_bounds: Option<Box<AdtFieldBounds>>,
-    /// Their closure-trait bounds (`struct S<F: Fn() -> u8>`: ("F", "Fn() -> u8")), which adt_bounds leaves out: a fn
-    /// item given a field of the parameter's type is checked against them
-    pub adt_fn_bounds: Vec<(String, String)>,
+    /// Type parameter bounds describing the callable signature or
+    /// associated output of a struct or enum argument, by parameter name.
+    pub adt_signature_bounds: Vec<(String, String)>,
     /// Those parameters declared `?Sized` (`struct Foo<T: ?Sized>`): only they may be an unsized type, in the last
     /// field
     pub adt_unsized: Vec<String>,
