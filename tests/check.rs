@@ -15298,3 +15298,13 @@ fn diagnostics_in_hoisted_macro_items_use_the_template_token() {
     let ds = check("fn main() { println!(\"{:?}\", { type T = (); fn f(x: &mut T) -> &mut T where for<'a> &'a mut T: Clone { x.clone() } }); }");
     assert!(ds.is_empty(), "{ds:?}");
 }
+
+#[test]
+fn formatting_arguments_are_neither_send_nor_sync() {
+    for bound in ["Send", "Sync"] {
+        let code = format!(r#"fn require<T: {bound}>(_: T) {{}}
+fn main() {{ require(format_args!("{{:?}}", 42)); }}"#);
+        let ds = Session::new(Options { jobs: 1, ..Options::default() }).check(&code);
+        assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(bound)), "{ds:?}");
+    }
+}

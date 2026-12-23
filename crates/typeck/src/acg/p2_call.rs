@@ -20108,7 +20108,7 @@ fn auto_trait_fails_of(prog: &Program, t: Ty, sync: bool, seen: &mut AutoSeen, d
                     // whatever its T)
                     (n, _) if n.starts_with("Atomic") => false,
                     ("__IterEmpty" | "LocalKey" | "__p_LocalKey", _) => false,
-                    ("Rc" | "__RcWeak", _) | ("MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" | "StderrLock", false) => true,
+                    ("Rc" | "__RcWeak" | "Arguments", _) | ("MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" | "StderrLock", false) => true,
                     // (a RefCell's guards share the cell's non-atomic borrow flag: neither Send nor Sync, as in std)
                     ("Ref" | "RefMut", _) => true,
                     ("Cell" | "RefCell" | "UnsafeCell" | "LazyCell" | "OnceCell" | "__Rcvr__", true) => true,

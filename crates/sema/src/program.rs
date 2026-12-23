@@ -10875,7 +10875,7 @@ impl Program {
                     n if ours && n.starts_with("Atomic") => return true,
                     "LocalKey" | "__p_LocalKey" if ours => return true,
                     // (and NonNull, which is the raw pointer it holds)
-                    "Rc" | "__RcWeak" | "Ref" | "RefMut" | "NonNull" if ours => return false,
+                    "Rc" | "__RcWeak" | "Ref" | "RefMut" | "NonNull" | "Arguments" if ours => return false,
                     "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "StdoutLock" | "StderrLock" if !sync && ours => return false,
                     "Cell" | "RefCell" | "LazyCell" | "OnceCell" | "UnsafeCell" | "__Rcvr__" if sync && ours => return false,
                     "Mutex" if sync && ours => return args.iter().all(|&a| self.auto_trait(a, false, d + 1)),
