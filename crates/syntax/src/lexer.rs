@@ -10832,6 +10832,14 @@ fn rename_module_collisions_pass(
                 continue;
             }
         }
+        // An absolute standard primitive path still denotes the builtin
+        // type beside a local core::primitive or std::primitive module.
+        if leading && segs.len() >= 3 && matches!(segs[0].as_slice(), b"core" | b"std")
+            && segs[1] == b"primitive" && is_primitive_name(&segs[2])
+        {
+            k = j + 1;
+            continue;
+        }
         let external_std_macro = || {
             leading && segs.len() == 2 && matches!(segs[0].as_slice(), b"std" | b"core" | b"alloc")
                 && is_std_macro(std::str::from_utf8(&segs[1]).unwrap_or(""))
