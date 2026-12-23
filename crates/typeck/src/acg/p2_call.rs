@@ -9188,6 +9188,15 @@ impl Cx<'_> {
         };
         let visible = |id| trait_name(id).is_some_and(|tr| enclosing_trait == Some(tr)
             || caller_dependency.is_some_and(|caller| dependency(id) == Some(caller))
+            // A unit impl can come from a module imported at the call site,
+            // including a dependency re-exported by an anonymous import.
+            || (self.prog.user_traits.contains(tr) && (one_impl(tr) || !bound_on_unit(tr)) && {
+                let (line, column) = self.origin.diagnostic_pos(msp.at);
+                let position = self.prog.trait_import_position(line, column.saturating_sub(1));
+                self.prog.traits_imported_at(position).is_some_and(|visible| {
+                    visible.iter().any(|name| name == tr.strip_prefix("__u_").unwrap_or(tr))
+                })
+            })
             || (self.prog.unit_traits.iter().any(|t| t == tr) && !self.prog.struct_index.contains_key(tr)
                 && !(several && (self.prog.unit_trait_hidden(tr) || (!one_impl(tr) && bound_on_unit(tr))))));
         let ordinary = self.prog.prim_self_method(Ty::Unit, method).unwrap_or(pm);

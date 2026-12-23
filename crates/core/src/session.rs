@@ -3828,6 +3828,7 @@ impl Session {
         // (`#![crate_type = "lib"]`: a library, no `main` needed)
         let mut deny_unreachable = false;
         let mut deny_unused_vars = false;
+        let mut deny_assignments = false;
         let mut forbid_unused_vars = false;
         let mut deny_dead_code = false;
         // (`deny(warnings)` / `forbid(warnings)` of the crate: a lint an item or field sets to warn is an error)
@@ -3932,6 +3933,7 @@ impl Session {
                 }
             };
             deny_dead_code = grouped("dead_code", "unused");
+            deny_assignments = grouped("unused_assignments", "unused");
             if levels.iter().any(|l| matches!(*l, "unused_must_use" | "unused" | "warnings")) {
                 deny_must_use = grouped("unused_must_use", "unused");
                 forbid_must_use = last_of("forbid", &["unused_must_use"]).is_some();
@@ -4166,14 +4168,14 @@ impl Session {
         // all of the fn)
         // (or an item of the program's whose own attributes deny it: an item starts with its attributes. A `deny` on a
         // statement or an arm alone, with none on an item, is not seen: finding one would read all of the source)
-        let scoped_vars = item_attrs && !deny_unused_vars
+        let scoped_vars = item_attrs && !deny_unused_vars && !deny_unused_mut
             && items[..user_src].iter().any(|it| {
                 src.as_bytes().get(it.start) == Some(&b'#') && src.get(it.start..it.end).is_some_and(|t| t.starts_with("#[")) && {
                     let head = leading_attrs(&src[it.start..it.end]);
-                    (head.contains("deny") || head.contains("forbid")) && lint_attrs(head, "unused_variables").iter().any(|a| a.2 > 0)
+                    (head.contains("deny") || head.contains("forbid")) && ["unused_variables", "unused_mut"].iter().any(|name| lint_attrs(head, name).iter().any(|a| a.2 > 0))
                 }
             });
-        if deny_unused_vars || scoped_vars {
+        if deny_unused_vars || deny_unused_mut || deny_assignments || scoped_vars {
             // (a dependency's items, whose text the crate's carries, are not the crate's: rustc caps a dependency's lints)
             let dep_ranges = &self.ctx.dep_ranges;
             for it in &items[..user_src] {
@@ -4182,12 +4184,12 @@ impl Session {
                     continue;
                 }
                 let attrs = if text.contains("unused") || text.contains("warnings") { lint_attrs(text, "unused_variables") } else { vec![] };
-                if !deny_unused_vars && !attrs.iter().any(|a| a.2 > 0) {
+                let mut_attrs = if text.contains("unused") || text.contains("warnings") { lint_attrs(text, "unused_mut") } else { vec![] };
+                if !deny_unused_vars && !deny_unused_mut && !deny_assignments && !attrs.iter().chain(&mut_attrs).any(|a| a.2 > 0) {
                     continue;
                 }
                 // (the level at a place of the item's text: the crate's, then each attribute that covers it, in order)
-                let denied = |o: usize| {
-                    let (mut on, mut forbid) = (deny_unused_vars, forbid_unused_vars);
+                let denied = |o: usize, attrs: &[(usize, usize, u8, u8)], mut on: bool, mut forbid: bool| {
                     for &(_, _, l, _) in attrs.iter().filter(|a| a.0 <= o && o < a.1) {
                         if l == 2 {
                             on = true;
@@ -4202,7 +4204,17 @@ impl Session {
                 let params: Vec<&Pat> = f.sig.params.iter().map(|(p, _)| p).collect();
                 let starts: Vec<usize> = crate::session::line_starts(text);
                 let sig_at = text.find("fn ").unwrap_or(0);
-                for (pos, n) in crate::ast_closure::unused_bindings(&params, &f.block) {
+                if deny_assignments && text.contains('=') {
+                    let levels = lint_attrs(text, "unused_assignments");
+                    for (pos, name) in crate::ast_closure::overwritten_locals(&f.block) {
+                        let Some(&start) = starts.get((pos.line as usize).wrapping_sub(1)) else { continue };
+                        if denied(start + pos.col as usize, &levels, true, false) {
+                            let line = it.line + pos.line as usize - 1;
+                            return Err(format!("{line}:{}: value assigned to `{name}` is never read (unused_assignments)", pos.col as usize + 1));
+                        }
+                    }
+                }
+                for (pos, n, mutable) in crate::ast_closure::unused_bindings(&params, &f.block) {
                     let at = match pos {
                         Some(p) if p.line > 0 => starts.get(p.line as usize - 1).map_or(sig_at, |&l| l + p.col as usize),
                         _ => sig_at,
@@ -4212,20 +4224,27 @@ impl Session {
                     let tb = text.as_bytes();
                     let id = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
                     let own = text.get(at..).and_then(|r| r.match_indices(n.as_str()).map(|(i, _)| at + i).find(|&i| (i == 0 || !id(tb[i - 1])) && tb.get(i + n.len()).is_none_or(|&c| !id(c))));
-                    if !denied(own.unwrap_or(at)) {
+                    let binding = own.unwrap_or(at);
+                    let msg = if denied(binding, &attrs, deny_unused_vars, forbid_unused_vars) {
+                        format!("unused variable: `{n}`")
+                    } else if mutable && pos.is_some() && denied(binding, &mut_attrs, deny_unused_mut, false) {
+                        // An entirely unused local or closure binding cannot require mutability.
+                        // Parameters and bindings with uses are checked by borrowck.
+                        format!("variable does not need to be mutable: `{n}` (unused_mut)")
+                    } else {
                         continue;
-                    }
-                    // (reported there when it is on the line of the binding's statement, arm or condition)
-                    if let Some(o) = own.filter(|&o| !text[at.min(o)..o].contains('\n')) {
+                    };
+                    // Parameters can span the signature. Other bindings use their statement, arm or condition line.
+                    if let Some(o) = own.filter(|&o| pos.is_none() || !text[at.min(o)..o].contains('\n')) {
                         let abs = it.start + o;
                         let col = abs - src[..abs].rfind('\n').map_or(0, |p| p + 1) + 1;
-                        return Err(format!("{}:{col}: unused variable: `{n}`", it.line + text[..o].matches('\n').count()));
+                        return Err(format!("{}:{col}: {msg}", it.line + text[..o].matches('\n').count()));
                     }
                     let (line, col) = match pos {
                         Some(p) if p.line > 0 => (it.line + p.line as usize - 1, p.col as usize + 1),
                         _ => (it.line, 1),
                     };
-                    return Err(format!("{line}:{col}: unused variable: `{n}`"));
+                    return Err(format!("{line}:{col}: {msg}"));
                 }
             }
         }
@@ -4644,6 +4663,12 @@ impl Session {
         };
         let disambiguate_numeric_from = has_competing_numeric_from && !has_no_implicit_prelude;
         let mut imported_traits: Vec<_> = prog.scalar_extension_traits().collect();
+        if has_mod_word || own_lines != 0 {
+            // Include traits with unit receivers in lexical import resolution.
+            imported_traits.extend(prog.prim_impls.iter()
+                .filter(|(ty, name)| *ty == Ty::Unit && prog.user_traits.contains(name))
+                .map(|(_, name)| name.strip_prefix("__u_").unwrap_or(name)));
+        }
         if disambiguate_numeric_from {
             imported_traits.extend(competing_traits);
         }

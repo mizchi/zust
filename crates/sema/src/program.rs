@@ -11764,7 +11764,7 @@ impl Program {
         (line, column)
     }
 
-    fn traits_imported_at(&self, position: (u32, u32)) -> Option<&[String]> {
+    pub fn traits_imported_at(&self, position: (u32, u32)) -> Option<&[String]> {
         self.trait_import_scope_list().iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
             .map(|(_, _, visible)| visible.as_slice())
     }

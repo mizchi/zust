@@ -15308,3 +15308,41 @@ fn main() {{ require(format_args!("{{:?}}", 42)); }}"#);
         assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains(bound)), "{ds:?}");
     }
 }
+
+#[test]
+fn scoped_local_lints_follow_the_binding_and_its_reads() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (src, message, line) in [
+        ("#![deny(unused_variables)]\nfn f(\n  #[allow(unused_variables)] x: i32,\n  y: i32,\n) {} fn main() {}", "unused variable: `y`", 4),
+        ("#[deny(unused_mut)] fn f() {\n#[allow(unused_mut)] let mut a = 1;\nlet mut b = 2;\n} fn main() {}", "mutable: `b`", 3),
+        ("#![deny(unused_mut)]\nfn main() { let _ = |(mut x, _): (u8, u8)| (); }", "mutable: `x`", 2),
+        ("#![deny(unused_assignments)]\nfn main() {\nlet mut x = 1;\nx = 2; assert_eq!(x, 2); }", "assigned to `x`", 3),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(message)), "{src} {ds:?}");
+    }
+    for src in [
+        "#![deny(unused_assignments)]\nfn main() { let mut x = 1; x = x + 1; assert_eq!(x, 2); }",
+        "#![deny(unused_mut)]\nfn main() { let _ = |(mut x, _): (u8, u8)| { x += 1; x }; }",
+        "#![deny(dead_code)]\nfn main() { struct R<T> { n: T } type A = R<u16>; let f = |A { n }| n; let _: u16 = f(R { n: 1 }); }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}
+
+#[test]
+fn unit_receiver_traits_respect_lexical_imports_and_shadowing() {
+    let check = |body: &str| {
+        let src = format!("mod a {{ pub trait Ping {{ fn ping(self); }} impl Ping for () {{ fn ping(self) {{}} }} }}\nfn main() {{ {body} }}");
+        Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&src)
+    };
+    for body in ["use a::Ping as _; ().ping();", "use a::*; ().ping();"] {
+        let ds = check(body);
+        assert!(ds.is_empty(), "{body} {ds:?}");
+    }
+    for body in ["use a::*; struct Ping; ().ping();", "().ping();"] {
+        let ds = check(body);
+        assert!(ds.iter().any(|d| d.msg.contains("no method")), "{body} {ds:?}");
+    }
+}

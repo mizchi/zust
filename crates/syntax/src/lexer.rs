@@ -7508,6 +7508,12 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool>(
             } else {
                 module = scopes.iter().rev().copied().find(|&scope| scope < root_slot).unwrap_or(usize::MAX);
             }
+        } else if LEXICAL && *scopes.last().unwrap() > root_slot && k + 1 < toks.len() && toks[k + 1].0 == 0
+            && toks[k].0 == 0 && matches!(tok(k), b"struct" | b"enum" | b"union" | b"type")
+        {
+            // A type declared inside a block shadows a glob import in that
+            // block regardless of the order of the two declarations.
+            types.push((tok(k + 1).to_vec(), *scopes.last().unwrap(), false));
         } else if is_id(k, b"use") && (k + 1 == toks.len() || !is_sym(k + 1, b'<')) {
             let (scope, module) = if LEXICAL {
                 (*scopes.last().unwrap(), module)
