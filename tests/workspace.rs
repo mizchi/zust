@@ -3298,3 +3298,39 @@ fn extern_macro_lists_and_qualified_calls() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn workspace_checks_allocator_conflicts_per_binary_and_unused_dependencies() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_allocators_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    let allocator = "#[global_allocator] static A: std::alloc::System = std::alloc::System;";
+    for name in ["left", "right"] {
+        std::fs::write(dir.join(format!("{name}.rs")), allocator).unwrap();
+    }
+    let app = dir.join("app.rs");
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (deps, src, expected) in [
+        ("left", "extern crate left; #[cfg(any())] #[global_allocator] static B: () = ();", ""),
+        ("left", "extern crate left; macro_rules! m { () => { #[global_allocator] static B: () = (); } }", ""),
+        ("left", "#![deny(unused_extern_crates)] extern crate left;", "unused extern crate"),
+        ("left", "#![deny(unused_crate_dependencies)]", "extern crate `left` is unused"),
+        ("left", "#![deny(unused_crate_dependencies)] extern crate left as _;", ""),
+        ("left right", "extern crate left; extern crate right;", "in left conflicts with global allocator in: right"),
+        ("left", allocator, "in this crate conflicts with global allocator in: left"),
+    ] {
+        let spec = format!("lib left left.rs\nlib right right.rs\nbin app app.rs {deps} edition=2018\n");
+        std::fs::write(&manifest, spec).unwrap();
+        std::fs::write(&app, format!("{src}\nfn main() {{}}")).unwrap();
+        let crates = zustc::session::read_workspace(&manifest).unwrap();
+        let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &[]).unwrap();
+        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+        if expected.is_empty() {
+            assert!(errors.is_empty(), "{src}: {errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.contains(expected)), "{src}: {errors:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

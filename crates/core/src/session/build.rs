@@ -3606,6 +3606,33 @@ const PATH_ENV: [&str; 3] = ["OUT_DIR", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PA
 /// definitions)
 const LINT_CONTEXT: [&str; 2] = ["deprecated_safe_2024", "rust_2024_compatibility"];
 
+/// Look for an allocator in configured source. Skip macro definitions and
+/// arguments, which can contain arbitrary tokens resembling an attribute.
+fn declares_allocator(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if memchr::memmem::find(bytes, b"global_allocator").is_none() {
+        return false;
+    }
+    let toks = crate::lexer::tokenize(bytes);
+    let close = delimiter_ends(bytes, &toks);
+    let word = |i: usize| toks.get(i).map_or("", |&(_, a, b)| &text[a..b]);
+    let mut i = 0;
+    while i < toks.len() {
+        if word(i) == "!" && i > 0 && toks[i - 1].0 == 0 {
+            let open = if word(i - 1) == "macro_rules" { i + 2 } else { i + 1 };
+            if let Some(&end) = close.get(open).filter(|&&n| n < toks.len()) {
+                i = end + 1;
+                continue;
+            }
+        }
+        if word(i) == "#" && word(i + 1) == "[" && word(i + 2) == "global_allocator" && word(i + 3) == "]" {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// What the workspace build reads of a crate's loaded text: its key, whether it names a PATH_ENV variable, whether it
 /// may use `file!()`, and whether it names each of LINT_CONTEXT. Made when the crate is loaded and kept with its loading
 /// (write_load_cache): a dependency's text, megabytes, is not hashed and searched again by each build that reads it
@@ -3614,21 +3641,22 @@ struct TextFacts {
     key: Key,
     path_env: bool,
     file_macro: bool,
+    allocator: bool,
     lints: [bool; 2],
 }
 
 impl TextFacts {
-    /// As a word of the load cache's first line (cached_load): the key's hex, `:`, the flags' hex digit
+    /// As a word of the load cache's first line (cached_load): the key's hex, `:`, the flags in hex
     fn to_word(self) -> String {
-        let bits = self.path_env as u8 | (self.file_macro as u8) << 1 | (self.lints[0] as u8) << 2 | (self.lints[1] as u8) << 3;
+        let bits = self.path_env as u8 | (self.file_macro as u8) << 1 | (self.lints[0] as u8) << 2 | (self.lints[1] as u8) << 3 | (self.allocator as u8) << 4;
         format!("{}:{bits:x}", key_hex(self.key))
     }
 
     fn of_word(w: &str) -> Option<TextFacts> {
         let (k, b) = w.split_once(':')?;
-        let bits = u8::from_str_radix(b, 16).ok().filter(|&b| b < 16)?;
+        let bits = u8::from_str_radix(b, 16).ok().filter(|&b| b < 32)?;
         let key = parse_hex(k).filter(|_| k.len() == 32)?;
-        Some(TextFacts { key, path_env: bits & 1 != 0, file_macro: bits & 2 != 0, lints: [bits & 4 != 0, bits & 8 != 0] })
+        Some(TextFacts { key, path_env: bits & 1 != 0, file_macro: bits & 2 != 0, allocator: bits & 16 != 0, lints: [bits & 4 != 0, bits & 8 != 0] })
     }
 
     fn of(text: &str) -> TextFacts {
@@ -3636,6 +3664,7 @@ impl TextFacts {
             key: crate::key::text_key(text.as_bytes()),
             path_env: names_path_env(text),
             file_macro: crate::macros::may_use_file_macro(text),
+            allocator: declares_allocator(text),
             lints: LINT_CONTEXT.map(|lint| memchr::memmem::find(text.as_bytes(), lint.as_bytes()).is_some()),
         }
     }
@@ -3960,6 +3989,29 @@ fn unwrap_workspace_lib<'a>(src: &'a str, spec: &CrateSpec) -> &'a str {
         }
     }
     src
+}
+
+/// A dependency with no reference in the configured root, including
+/// explicit extern crate declarations erased by configuration. Leave
+/// macro-generated imports and multi-file crates to name resolution.
+fn unused_dependency(src: &str, map: &crate::srcmap::SrcMap, c: &CrateSpec) -> Option<String> {
+    let lint = "unused_crate_dependencies";
+    if c.deps.is_empty() || memchr::memmem::find(src.as_bytes(), lint.as_bytes()).is_none() || !parens::denied(parens::crate_levels_in_group(src, lint, lint, (0, false))) {
+        return None;
+    }
+    let toks = crate::lexer::tokenize(src.as_bytes());
+    let names: crate::fxhash::FxSet<_> = toks.iter().filter(|t| t.0 == 0).map(|&(_, a, b)| &src[a..b])
+        .chain(extern_names(&map.externs)).collect();
+    for dep in &c.deps {
+        let name = c.aliases.iter().find(|(_, actual)| actual == dep).map_or(dep.as_str(), |(alias, _)| alias.as_str());
+        if name == "self" || names.contains(name) || names.contains(dep.as_str()) {
+            continue;
+        }
+        let at = toks.iter().find(|&&(_, a, b)| &src[a..b] == lint)?.1;
+        let line = memchr::memchr_iter(b'\n', &src.as_bytes()[..at]).count() + 1;
+        return Some(format!("{line}:1: extern crate `{name}` is unused in crate `{}`", c.name));
+    }
+    None
 }
 
 /// Exported macros are appended to the source for qualified calls, including
@@ -4942,8 +4994,18 @@ impl Session {
             };
             // Check extern bindings before wrapping the root or caching the
             // load. Configuration erases even the names of unaliased crates.
-            if !map.externs.is_empty() && map.inputs.len() == 1
-                && let Some(error) = super::duplicate_name(&text, None, &map.externs, c.edition.unwrap_or(self.opts.edition) < 2018, &mut None)
+            let edition = c.edition.unwrap_or(self.opts.edition);
+            if map.inputs.len() == 1 && let Some(error) = (!map.externs.is_empty())
+                .then(|| super::duplicate_name(&text, None, &map.externs, edition < 2018, &mut None)).flatten()
+                .or_else(|| {
+                    if c.cap_lints { return None }
+                    if unused_extern_crates::needed(&text, &map.externs)
+                        && let Some(error) = unused_extern_crates::check_declarations(&text, &map.externs, edition, true)
+                    {
+                        return Some(error);
+                    }
+                    unused_dependency(&text, &map, c)
+                })
             {
                 let error = map.relocate_err(&error);
                 if !checking {
@@ -5064,6 +5126,23 @@ impl Session {
         for &i in &order {
             let c = &crates[i];
             let deps = all_deps(i);
+            // Allocator selection is a property of one final artifact. Two
+            // independent binaries may each use a different allocator.
+            if !c.lib || c.test {
+                let has_allocator = |k: usize| kept_facts[k].map_or_else(
+                    || loaded[k].as_ref().is_some_and(|(text, _)| declares_allocator(text)),
+                    |facts| facts.allocator,
+                );
+                let mut allocators = std::iter::once(i).chain(deps.iter().copied()).filter(|&k| has_allocator(k));
+                if let (Some(a), Some(b)) = (allocators.next(), allocators.next()) {
+                    let first = if a == i { "this crate" } else { &crates[a].name };
+                    let e = format!("the `#[global_allocator]` in {first} conflicts with global allocator in: {}", crates[b].name);
+                    if !checking {
+                        return Err(e);
+                    }
+                    prep_err[i].get_or_insert(e);
+                }
+            }
             // The fingerprint: the compiler, the settings, own source, the dependency crates' interfaces. If it is the same as last time and the .o exists, do nothing
             let mut h = KeyHasher::new();
             h.add(&self.cid);

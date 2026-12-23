@@ -14,6 +14,10 @@ pub(super) fn needed(src: &str, externs: &[(usize, String)]) -> bool {
 /// The first such item's error, as `line:col: message`. `src` is the text with the `extern crate` items blanked
 /// (crate::cfg), `externs` those items, as (position, text)
 pub(super) fn check(src: &str, externs: &[(usize, String)], edition: u16) -> Option<String> {
+    check_declarations(src, externs, edition, false)
+}
+
+pub(super) fn check_declarations(src: &str, externs: &[(usize, String)], edition: u16, workspace: bool) -> Option<String> {
     if !super::parens::denied(super::parens::crate_levels_in_group(src, "unused_extern_crates", "unused", (0, false))) {
         return None;
     }
@@ -25,7 +29,7 @@ pub(super) fn check(src: &str, externs: &[(usize, String)], edition: u16) -> Opt
     let allowed = ["allow", "expect", "warn"].iter().any(|l| {
         src.match_indices(l).any(|(at, _)| {
             let rest = src[at + l.len()..].trim_start();
-            rest.starts_with('(') && rest[1..].split(')').next().is_some_and(|names| names.contains("unused"))
+            rest.starts_with('(') && rest[1..].split(')').next().is_some_and(|names| names.split(',').map(str::trim).any(|name| matches!(name, "unused" | "unused_extern_crates")))
         })
     });
     if allowed {
@@ -46,7 +50,8 @@ pub(super) fn check(src: &str, externs: &[(usize, String)], edition: u16) -> Opt
             ["extern", "crate", krate, "as", alias] => (*krate, *alias),
             _ => continue,
         };
-        if !matches!(krate, "core" | "alloc" | "std") || name == "_" || (krate == "std" && edition < 2018) {
+        let standard = matches!(krate, "core" | "alloc" | "std");
+        if !standard && (!workspace || krate == "self") || name == "_" || (krate == "std" && edition < 2018) {
             continue;
         }
         // (at the crate root, the item alone: no attribute or visibility before it)
@@ -62,7 +67,7 @@ pub(super) fn check(src: &str, externs: &[(usize, String)], edition: u16) -> Opt
         let named = |j: usize| ident(j) && word(j) == name;
         let line = memchr::memchr_iter(b'\n', &b[..at]).count() + 1;
         let col = src[src[..at].rfind('\n').map_or(0, |n| n + 1)..at].chars().count() + 1;
-        if edition >= 2018 && name == krate && krate != "alloc" {
+        if standard && edition >= 2018 && name == krate && krate != "alloc" {
             // (a path through the item: `crate::core`, `self::core` at the root; std's prelude, which the crate root
             // imports, is one)
             let item_path = krate == "std" || (3..tokens.len()).any(|j| {
@@ -71,7 +76,7 @@ pub(super) fn check(src: &str, externs: &[(usize, String)], edition: u16) -> Opt
             let msg = if item_path { "`extern crate` is not idiomatic in the new edition" } else { "unused extern crate" };
             return Some(format!("{line}:{col}: {msg}"));
         }
-        if !(0..tokens.len()).any(named) {
+        if !(0..tokens.len()).any(|j| named(j) && !(at..at + text.len()).contains(&tokens[j].1)) {
             return Some(format!("{line}:{col}: unused extern crate"));
         }
     }
