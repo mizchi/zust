@@ -1,0 +1,22 @@
+import { Step, Pair, walk } from "../shapes.zsc";
+import { args } from "std:env";
+import type { Job, Level } from "../model.ts";
+
+// (these names are in the other files too)
+enum State { Idle, Busy(i32) }
+native {
+  use std::fs;
+  const NAME: &str = "a";
+  fn helper(p: &str) -> String { format!("{NAME}:{}", fs::metadata(p).is_ok()) }
+}
+native fn read(p: &str) -> String { helper(p) }
+wasm fn half(x: i32) -> i32 { x / 2 }
+fn help(x: i32) -> i32 { x + 1 }
+fn state(b: bool) -> State { if b { Busy(help(1)) } else { Idle } }
+
+export fn next(n: i32) -> Step { match state(n > 1) { Busy(k) => Go(n + k), Idle => Stop } }
+@native export fn load(p: String) -> Result<Pair<String>, String> {
+  if args().len() > 9 { return Err("many") }
+  Ok(Pair { left: read(p), right: `${half(walk(next(6)))}` })
+}
+@native export fn urgent(j: Job) -> bool { j.level == High }

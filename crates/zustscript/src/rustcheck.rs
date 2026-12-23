@@ -268,8 +268,8 @@ fn place(s: &str) -> Option<(u32, u32, &str)> {
 
 /// The errors in the .zsc file. One in Rust the file holds is at its own place; one in Rust made from a function is
 /// at that function; any other is in the glue, a consequence of the file's Rust, and is given (at the start of the
-/// file) only when there is no error but such ones.
-pub fn place_errors(errs: &[(u32, u32, String)], pieces: &[Piece], fn_pos: &dyn Fn(&str) -> Option<Pos>) -> Vec<(Pos, String)> {
+/// file) only when there is no error but such ones. `show`: a position as a message says it
+pub fn place_errors(errs: &[(u32, u32, String)], pieces: &[Piece], fn_pos: &dyn Fn(&str) -> Option<Pos>, show: &dyn Fn(Pos) -> Pos) -> Vec<(Pos, String)> {
     let piece = |line: u32| pieces.iter().find(|p| p.line <= line && line < p.line + p.lines);
     let own = |line: u32, col: u32| match piece(line) {
         Some(Piece { line: first, from: From::Text(at), .. }) => {
@@ -280,7 +280,7 @@ pub fn place_errors(errs: &[(u32, u32, String)], pieces: &[Piece], fn_pos: &dyn 
     };
     let (mut out, mut made, mut glue) = (vec![], vec![], vec![]);
     for (line, col, m) in errs {
-        let m = move_places(m, &own);
+        let m = move_places(m, &|l, c| own(l, c).map(show));
         if let Some(p) = own(*line, *col) {
             out.push((p, m));
         } else if let Some(Piece { from: From::Fn(f), .. }) = piece(*line) {
@@ -410,7 +410,7 @@ mod tests {
         let pieces = [text(4, 3, 10, 7), Piece { line: 8, lines: 2, from: From::Fn("f".into()) }];
         let e = |l, c, m: &str| (l, c, m.to_string());
         let at = |f: &str| (f == "f").then_some(Pos { line: 1, col: 6 });
-        let got = place_errors(&[e(4, 3, "a (moved at 5:2)"), e(6, 1, "b (at 99:1), that 1"), e(8, 1, "c"), e(9, 1, "d"), e(50, 1, "g")], &pieces, &at);
+        let got = place_errors(&[e(4, 3, "a (moved at 5:2)"), e(6, 1, "b (at 99:1), that 1"), e(8, 1, "c"), e(9, 1, "d"), e(50, 1, "g")], &pieces, &at, &|p| p);
         let p = |line, col| Pos { line, col };
         assert_eq!(
             got,
@@ -420,7 +420,7 @@ mod tests {
                 (p(1, 6), "the Rust made from this function does not compile: c".into())
             ]
         );
-        assert_eq!(place_errors(&[e(50, 1, "g"), e(51, 1, "h")], &pieces, &at).len(), 1);
+        assert_eq!(place_errors(&[e(50, 1, "g"), e(51, 1, "h")], &pieces, &at, &|p| p).len(), 1);
     }
 
     #[cfg(unix)]
