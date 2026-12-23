@@ -8964,7 +8964,7 @@ fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
         }
         (Ty::Fn(w), Ty::Fn(i)) if w.qualifiers() == i.qualifiers() && w.params.len() == i.params.len() => {
             let params = w.params.iter().zip(&i.params).map(|(&w, &i)| fill_let_holes(prog, w, i)).collect();
-            Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: w.foreign_abi, is_unsafe: w.is_unsafe, params, ret: fill_let_holes(prog, w.ret, i.ret) }))
+            Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: w.static_adt_output, foreign_abi: w.foreign_abi, is_unsafe: w.is_unsafe, params, ret: fill_let_holes(prog, w.ret, i.ret) }))
         }
         _ => written,
     }

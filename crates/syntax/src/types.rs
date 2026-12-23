@@ -174,6 +174,9 @@ pub fn intern_str(s: &str) -> &'static String {
 /// Qualifiers of a function pointer, retained before its signature is resolved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FnQualifiers {
+    /// A higher-ranked pointer returning an ADT with explicit static
+    /// lifetimes rather than lifetimes elided from the input.
+    pub static_adt_output: bool,
     pub foreign_abi: bool,
     pub is_unsafe: bool,
 }
@@ -192,6 +195,7 @@ impl FnQualifiers {
 /// The contents of a fn pointer type `fn(A, B) -> R`
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnTy {
+    pub static_adt_output: bool,
     pub foreign_abi: bool,
     pub is_unsafe: bool,
     pub params: Vec<Ty>,
@@ -200,14 +204,14 @@ pub struct FnTy {
 
 impl std::hash::Hash for FnTy {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        let qualifiers = u8::from(self.foreign_abi) | (u8::from(self.is_unsafe) << 1);
+        let qualifiers = (u8::from(self.static_adt_output) << 2) | u8::from(self.foreign_abi) | (u8::from(self.is_unsafe) << 1);
         (qualifiers, &self.params, self.ret).hash(state);
     }
 }
 
 impl FnTy {
     pub fn qualifiers(&self) -> FnQualifiers {
-        FnQualifiers { foreign_abi: self.foreign_abi, is_unsafe: self.is_unsafe }
+        FnQualifiers { static_adt_output: self.static_adt_output, foreign_abi: self.foreign_abi, is_unsafe: self.is_unsafe }
     }
 
     pub fn implements_call_traits(&self) -> bool {
@@ -216,7 +220,7 @@ impl FnTy {
 
     /// A safe pointer can be used in a position permitting unsafe calls.
     pub fn coerces_to(&self, expected: &Self) -> bool {
-        !self.is_unsafe && expected.is_unsafe && self.foreign_abi == expected.foreign_abi
+        self.static_adt_output == expected.static_adt_output && !self.is_unsafe && expected.is_unsafe && self.foreign_abi == expected.foreign_abi
             && self.params == expected.params && self.ret == expected.ret
     }
 }

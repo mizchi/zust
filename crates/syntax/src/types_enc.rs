@@ -68,12 +68,13 @@ impl Enc for TySyn {
                 n.enc(out);
             }
             TySyn::FnPtr(v, qualifiers) => {
-                out.push(match (qualifiers.foreign_abi, qualifiers.is_unsafe) {
+                let tag = match (qualifiers.foreign_abi, qualifiers.is_unsafe) {
                     (false, false) => 32,
                     (true, false) => 39,
                     (false, true) => 40,
                     (true, true) => 41,
-                });
+                };
+                out.push(if qualifiers.static_adt_output { tag | 0x80 } else { tag });
                 v.enc(out);
             }
             TySyn::Assoc(b, n) => {
@@ -97,8 +98,8 @@ impl Enc for TySyn {
             28 => TySyn::Str,
             c @ (29 | 30) => TySyn::Ptr(c == 30, Box::new(TySyn::dec(r)?)),
             31 => TySyn::Dyn(String::dec(r)?),
-            tag @ (32 | 39..=41) => TySyn::FnPtr(Vec::dec(r)?, FnQualifiers {
-                foreign_abi: matches!(tag, 39 | 41), is_unsafe: tag >= 40,
+            tag if matches!(tag & 0x7f, 32 | 39..=41) => TySyn::FnPtr(Vec::dec(r)?, FnQualifiers {
+                foreign_abi: matches!(tag & 0x7f, 39 | 41), is_unsafe: tag & 0x7f >= 40, static_adt_output: tag & 0x80 != 0,
             }),
             33 => TySyn::Assoc(Box::new(TySyn::dec(r)?), String::dec(r)?),
             34 => TySyn::Infer,

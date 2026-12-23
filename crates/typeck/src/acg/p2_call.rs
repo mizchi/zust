@@ -4615,7 +4615,7 @@ impl Cx<'_> {
             let pt = self.peek(recv).or_else(|| {
                 let sig = &self.prog.sigs[self.fn_item(strip_paren(recv))? as usize];
                 (!sig.is_generic() && !sig.is_unsafe && !sig.is_extern).then(|| {
-                    Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }))
+                    Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }))
                 })
             });
             let prim = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char);
@@ -12364,7 +12364,7 @@ impl Cx<'_> {
                 let Ok(item) = self.prog.resolve_g(&syn, &names) else { continue };
                 let ret = self.prog.partial_subst(item, sol);
                 if !self.prog.has_param(ret) && !has_hole(self.prog, ret) {
-                    let hint = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params: vec![], ret }));
+                    let hint = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![], ret }));
                     self.lets.insert(strip_paren(factory) as *const Expr as usize, hint);
                 }
             }
@@ -14945,7 +14945,7 @@ impl Cx<'_> {
                 Expr::Path(..) => match self.fn_item(a) {
                     Some(fid) if self.prog.sigs[fid as usize].generics.is_empty() => {
                         let fs = &self.prog.sigs[fid as usize];
-                        Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: fs.foreign_abi, is_unsafe: fs.pointer_is_unsafe(), params: fs.params.clone(), ret: fs.ret })))
+                        Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: fs.static_adt_output(), foreign_abi: fs.foreign_abi, is_unsafe: fs.pointer_is_unsafe(), params: fs.params.clone(), ret: fs.ret })))
                     }
                     Some(_) => None,
                     None => known_pointer(),
@@ -14958,7 +14958,7 @@ impl Cx<'_> {
                         let pts: Option<Vec<Ty>> = ps.iter().map(|(p, _)| self.lets.get(&(p as *const Pat as usize)).copied()).collect();
                         match (pts, self.peek(tail)) {
                             (Some(pts), Some(r)) if !pts.iter().chain([&r]).any(|&t| self.prog.has_param(t) || has_hole(self.prog, t)) => {
-                                Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params: pts, ret: r })))
+                                Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params: pts, ret: r })))
                             }
                             _ => None,
                         }
@@ -15746,6 +15746,7 @@ impl Cx<'_> {
             // 関数アイテム (`or_insert_with(Vec::new)`) なら、境界を関数ポインタの期待型にして型引数を決める
             if let (Some((bps, bret)), None, Expr::Path(..)) = (&fb, exp, strip_paren(a)) {
                 let ft = crate::types::FnTy {
+                    static_adt_output: false,
                     foreign_abi: false,
                     is_unsafe: false,
                     params: bps.iter().map(|&t| self.prog.partial_subst(t, &sol)).collect(),
@@ -15766,7 +15767,7 @@ impl Cx<'_> {
                 if matches!(a_path, Expr::Path(..)) {
                     if let Some(ps) = self.blanket_fn_params(&sig0, pt) {
                         if self.fn_item(a_path).is_some_and(|f| self.prog.sigs[f as usize].is_generic()) {
-                            exp = Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params: ps, ret: Ty::Param(0) })));
+                            exp = Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params: ps, ret: Ty::Param(0) })));
                         }
                     }
                 }
@@ -15920,7 +15921,7 @@ impl Cx<'_> {
                     if ps.is_empty() && exp.is_none() && ident_of(path).is_none_or(|name| self.lookup(name).is_none()) {
                         let ret = self.prog.partial_subst(*result, &sol);
                         if !self.prog.has_param(ret) && !has_hole(self.prog, ret) {
-                            exp = Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params: vec![], ret })));
+                            exp = Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![], ret })));
                         }
                     }
                     (!ps.iter().any(|&t| self.prog.has_param(t))).then_some(ps)

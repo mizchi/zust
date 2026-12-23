@@ -3453,7 +3453,7 @@ impl Cx<'_> {
                             self.requested.push(iid);
                             let fr = self.fref(iid, &sig);
                             let v = self.b.ins().func_addr(PTR, fr);
-                            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
+                            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
                             self.same(SP, t, to)?;
                             return Ok((Some(v), t));
                         }
@@ -6071,7 +6071,7 @@ impl Cx<'_> {
             self.requested.push(iid);
             let fr = self.fref(iid, &sig);
             let v = self.b.ins().func_addr(PTR, fr);
-            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
+            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
             return Ok((Some(v), t));
         }
         let sid = prog.instantiate(cd.sid, args.clone()).or_else(|e| err(SP, e))?;
@@ -6091,6 +6091,15 @@ impl Cx<'_> {
                         }
                     }
                 } else if let Some(ls) = self.bk.cap_loans.get(&(c as *const Expr as usize)).cloned() {
+                    // A function pointer returning a static view cannot
+                    // carry the loan of its argument into an eager map result.
+                    let static_call = match (c, pslots.as_slice()) {
+                        (Expr::Closure(_, ps, _, body, _), [(0, slot)]) => match ps.as_slice() {
+                            [(Pat::Ident(false, _, name, None), _)] => self.static_output_argument(body, name, args[*slot]),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
                     let predicate = match (c, pslots.as_slice()) {
                         (Expr::Closure(_, inputs, _, body, _), [(0, slot)]) => match inputs.as_slice() {
                             [(Pat::Ident(false, _, name, None), _)] => self.closure_borrowed_predicate(body, name, args[*slot]),
@@ -6139,7 +6148,7 @@ impl Cx<'_> {
                         let Some(lt) = self.place_ty(lt, &lo.place.proj) else { continue };
                         let local = lo.place.local;
                         let mutable = lo.mutable;
-                        if self.bk_captureless_callable_receiver(c, &name, &fs) {
+                        if (fs.is_empty() && static_call == Some(name.as_str())) || self.bk_captureless_callable_receiver(c, &name, &fs) {
                             self.bk.eager_callback_loans.push(ln);
                             continue;
                         }
@@ -6778,6 +6787,20 @@ impl Cx<'_> {
         let (gb, wb) = (dyn_binding_texts(g), dyn_binding_texts(w));
         let covered = |own: &[(String, String)], other: &[(String, String)]| own.iter().all(|b| other.contains(b) || implied.contains(b));
         covered(&gb, &wb) && covered(&wb, &gb)
+    }
+
+    fn static_output_argument<'a>(&self, body: &'a Expr, parameter: &str, ty: Ty) -> Option<&'a str> {
+        let Ty::Fn(pointer) = self.strip_refs(ty) else { return None };
+        if !pointer.static_adt_output { return None; }
+        let mut call = strip_paren(body);
+        while let Expr::Field(base, _, _) = call {
+            call = strip_paren(base);
+        }
+        let Expr::Call(f, args) = call else { return None };
+        if !matches!(strip_paren(f), Expr::Path(None, p) if ident_of(p) == Some(parameter)) { return None; }
+        let [Expr::Ref(_, captured)] = args.as_slice() else { return None };
+        let Expr::Path(None, captured) = strip_paren(captured) else { return None };
+        ident_of(captured)
     }
 
     /// A captured predicate used only as a method argument cannot be borrowed by the
@@ -8829,7 +8852,7 @@ impl Cx<'_> {
         if !any_closure && !kinds.iter().any(|k| matches!(k, Some(Ty::Param(_)))) {
             return None;
         }
-        distinct_closures.then(|| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe, params, ret })))
+        distinct_closures.then(|| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe, params, ret })))
     }
 
     /// If t is a closure type (a struct instance), its argument and return types

@@ -105,6 +105,17 @@ impl FnSig {
         self.is_unsafe || self.target_features.is_some()
     }
 
+    /// Preserve the same static return lifetime on a function item as
+    /// on a pointer with its written signature.
+    pub fn static_adt_output(&self) -> bool {
+        matches!(self.ret, Ty::Struct(_)) && self.regions.as_ref().is_some_and(|r| {
+            let Some((output, inputs)) = r.slots.split_last() else { return false };
+            !output.is_empty() && output.iter().all(|&code| code == crate::types::R_STATIC)
+                && self.params.iter().zip(inputs).any(|(t, slots)| matches!(t, Ty::Ref(..))
+                    && slots.first().is_some_and(|&c| c != crate::types::R_STATIC))
+        })
+    }
+
     /// Whether it needs monomorphization (it is not compiled directly)
     pub fn is_generic(&self) -> bool {
         !self.generics.is_empty()
@@ -13733,7 +13744,7 @@ impl Program {
             TySyn::FnPtr(v, abi) => {
                 let mut ts = v.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 let ret = ts.pop().unwrap_or(Ty::Unit);
-                Ty::Fn(intern_fn(FnTy { foreign_abi: abi.foreign_abi, is_unsafe: abi.is_unsafe, params: ts, ret }))
+                Ty::Fn(intern_fn(FnTy { static_adt_output: abi.static_adt_output, foreign_abi: abi.foreign_abi, is_unsafe: abi.is_unsafe, params: ts, ret }))
             }
             TySyn::Array(inner, len) => {
                 let n = match len {
@@ -16917,7 +16928,7 @@ impl Program {
         if item.regions.is_some() && static_return.is_none() {
             return None;
         }
-        let callback = Ty::Fn(intern_fn(FnTy { foreign_abi: false, is_unsafe: false, params, ret }));
+        let callback = Ty::Fn(intern_fn(FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
         if self.has_param(callback) || ret.is_unsized() {
             return None;
         }
@@ -17216,7 +17227,7 @@ impl Program {
         let expected = self.resolve_g(&layout.signature.params[0], &names).ok()?;
         let params = item.params.iter().map(|ty| self.resolve(ty)).collect::<R<Vec<_>>>().ok()?;
         let ret = self.resolve(&item.ret).ok()?;
-        let actual = Ty::Fn(intern_fn(FnTy { foreign_abi: item.foreign_abi, is_unsafe: item.is_unsafe || item.target_features.is_some(), params, ret }));
+        let actual = Ty::Fn(intern_fn(FnTy { static_adt_output: false, foreign_abi: item.foreign_abi, is_unsafe: item.is_unsafe || item.target_features.is_some(), params, ret }));
         let mut solved = [None; 2];
         solved[layout.count] = Some(Ty::Array(intern(Ty::Unit), count));
         if self.has_param(actual) || ret.is_unsized() || !self.match_ty_exact(expected, actual, &mut solved) {
@@ -23640,7 +23651,7 @@ impl Program {
             if params.iter().chain([&ret]).any(|&ty| self.has_param(ty)) {
                 continue;
             }
-            let candidate = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params, ret }));
+            let candidate = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
             if inferred.is_some_and(|previous| previous != candidate) {
                 return None;
             }
@@ -23769,7 +23780,7 @@ impl Program {
         let syn = crate::ast_types::tysyn(&written, None).ok()?;
         let Ty::Fn(expected) = self.resolve_env(&syn, env).ok()? else { return None };
         if params != expected.params {
-            let got = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params, ret: output }));
+            let got = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret: output }));
             return Some(format!("type mismatch in closure arguments: expected `{}`, found `{}` (E0631)", self.tn(Ty::Fn(expected)), self.tn(got)));
         }
         (output != expected.ret).then(|| format!(
@@ -24074,6 +24085,7 @@ impl Program {
                 }
             }
             Ty::Fn(f) if self.has_param(t) => Ty::Fn(intern_fn(FnTy {
+                static_adt_output: f.static_adt_output,
                 foreign_abi: f.foreign_abi,
                 is_unsafe: f.is_unsafe,
                 params: f.params.iter().map(|&p| self.subst(p, args)).collect(),
@@ -24316,7 +24328,7 @@ impl Program {
             Ty::Box(i) => Ty::Box(intern(self.dyn_unmarked(*i))),
             Ty::Slice(i) => Ty::Slice(intern(self.dyn_unmarked(*i))),
             Ty::Array(i, n) => Ty::Array(intern(self.dyn_unmarked(*i)), n),
-            Ty::Fn(f) => Ty::Fn(intern_fn(FnTy { foreign_abi: f.foreign_abi, is_unsafe: f.is_unsafe, params: f.params.iter().map(|&p| self.dyn_unmarked(p)).collect(), ret: self.dyn_unmarked(f.ret) })),
+            Ty::Fn(f) => Ty::Fn(intern_fn(FnTy { static_adt_output: f.static_adt_output, foreign_abi: f.foreign_abi, is_unsafe: f.is_unsafe, params: f.params.iter().map(|&p| self.dyn_unmarked(p)).collect(), ret: self.dyn_unmarked(f.ret) })),
             Ty::Struct(sid) => match self.structs[sid as usize].base {
                 Some(b) => {
                     let args: Vec<Ty> = self.structs[sid as usize].args.iter().map(|&a| self.dyn_unmarked(a)).collect();
@@ -26778,6 +26790,9 @@ impl Program {
                 let prefix = f.qualifiers().prefix();
                 match f.ret {
                     Ty::Unit => format!("{prefix}fn({})", ps.join(", ")),
+                    // Instance symbols also use tn. Distinct pointer types
+                    // must retain distinct symbols for generic TypeId calls.
+                    r if f.static_adt_output => format!("{prefix}fn({}) -> {}<'static>", ps.join(", "), self.tn(r)),
                     r => format!("{prefix}fn({}) -> {}", ps.join(", "), self.tn(r)),
                 }
             }
@@ -26854,6 +26869,7 @@ impl Program {
                 self.hash_ty(a.base, h);
             }
             Ty::Fn(f) => {
+                if f.static_adt_output { h.add(&113u8); }
                 h.add(&(109u8, f.params.len()));
                 for &p in f.params.iter().chain([&f.ret]) {
                     self.hash_ty(p, h);

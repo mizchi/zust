@@ -4634,7 +4634,7 @@ impl Cx<'_> {
         if params.iter().any(|&t| prog.has_param(t)) || prog.has_param(ret) {
             return None;
         }
-        let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params, ret }));
+        let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
         (count(prog, t, 0) == Some(tree.len())).then_some((t, tree))
     }
 
