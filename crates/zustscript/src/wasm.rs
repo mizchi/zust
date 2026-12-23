@@ -572,17 +572,17 @@ fn flat_params(v: &VTy, rn: &str, js: &str, out: &mut Vec<(String, String, Strin
                 flat_params(fv, &format!("{rn}__{f}"), &format!("{js}.{f}"), out);
             }
         }
-        VTy::Enum(_, string_enum, vs) => {
-            let names: Vec<String> = vs.iter().map(|v| format!("{:?}", v.0)).collect();
-            let tag = if *string_enum { format!("[{}].indexOf({js})", names.join(", ")) } else { format!("[{}].indexOf({js}.TAG)", names.join(", ")) };
-            out.push((format!("{rn}__tag"), "i32".into(), tag));
-            for (vn, fs) in vs {
-                for (k, fv) in fs.iter().enumerate() {
+        VTy::Enum(_, key, vs) => {
+            let tags: Vec<String> = vs.iter().map(|v| format!("{:?}", v.1)).collect();
+            let held = key.as_ref().map_or(js.to_string(), |k| format!("{js}.{k}"));
+            out.push((format!("{rn}__tag"), "i32".into(), format!("[{}].indexOf({held})", tags.join(", "))));
+            for (vn, tag, fs) in vs {
+                for (k, (f, fv)) in fs.iter().enumerate() {
                     let mut inner = vec![];
-                    flat_params(fv, &format!("{rn}__{vn}_{k}"), &format!("{js}._{k}"), &mut inner);
+                    flat_params(fv, &format!("{rn}__{vn}_{k}"), &format!("{js}.{f}"), &mut inner);
                     for (r, t, j) in inner {
                         let zero = if t == "i64" { "0n" } else { "0" };
-                        out.push((r, t, format!("({js}.TAG === {vn:?} ? {j} : {zero})")));
+                        out.push((r, t, format!("({held} === {tag:?} ? {j} : {zero})")));
                     }
                 }
             }
@@ -600,11 +600,11 @@ fn build(v: &VTy, rn: &str) -> String {
         }
         VTy::Enum(rt, _, vs) => {
             let mut s = format!("match {rn}__tag {{ ");
-            for (k, (vn, fs)) in vs.iter().enumerate() {
+            for (k, (vn, _, fs)) in vs.iter().enumerate() {
                 if fs.is_empty() {
                     let _ = write!(s, "{k} => {}::{vn}, ", base(rt));
                 } else {
-                    let a: Vec<String> = fs.iter().enumerate().map(|(i, fv)| build(fv, &format!("{rn}__{vn}_{i}"))).collect();
+                    let a: Vec<String> = fs.iter().enumerate().map(|(i, (_, fv))| build(fv, &format!("{rn}__{vn}_{i}"))).collect();
                     let _ = write!(s, "{k} => {}::{vn}({}), ", base(rt), a.join(", "));
                 }
             }
@@ -631,7 +631,7 @@ fn store(v: &VTy, e: &str, off: &mut usize, depth: usize, out: &mut String) {
             let tag = *off;
             *off += 1;
             let _ = writeln!(out, "    match {e} {{");
-            for (k, (vn, fs)) in vs.iter().enumerate() {
+            for (k, (vn, _, fs)) in vs.iter().enumerate() {
                 let binds: Vec<String> = (0..fs.len()).map(|i| format!("__v{depth}_{i}")).collect();
                 if fs.is_empty() {
                     let _ = writeln!(out, "    {}::{vn} => {{", base(rt));
@@ -639,7 +639,7 @@ fn store(v: &VTy, e: &str, off: &mut usize, depth: usize, out: &mut String) {
                     let _ = writeln!(out, "    {}::{vn}({}) => {{", base(rt), binds.join(", "));
                 }
                 let _ = writeln!(out, "    unsafe {{ *(__vout as *mut i64).add({tag}) = {k}; }}");
-                for (fv, b) in fs.iter().zip(&binds) {
+                for ((_, fv), b) in fs.iter().zip(&binds) {
                     store(fv, b, off, depth + 1, out);
                 }
                 out.push_str("    }\n");
@@ -666,18 +666,18 @@ fn decode(v: &VTy, off: &mut usize) -> String {
             let parts: Vec<String> = fs.iter().map(|(f, fv)| format!("{f}: {}", decode(fv, off))).collect();
             format!("{{ {} }}", parts.join(", "))
         }
-        VTy::Enum(_, string_enum, vs) => {
+        VTy::Enum(_, key, vs) => {
             let tag = format!("Number($o.getBigInt64({}, true))", 8 * *off);
             *off += 1;
-            if *string_enum {
-                let names: Vec<String> = vs.iter().map(|v| format!("{:?}", v.0)).collect();
-                return format!("[{}][{tag}]", names.join(", "));
-            }
+            let Some(key) = key else {
+                let tags: Vec<String> = vs.iter().map(|v| format!("{:?}", v.1)).collect();
+                return format!("[{}][{tag}]", tags.join(", "));
+            };
             let mut alts = vec![];
-            for (vn, fs) in vs {
-                let mut o = format!("{{ TAG: {vn:?}");
-                for (k, fv) in fs.iter().enumerate() {
-                    let _ = write!(o, ", _{k}: {}", decode(fv, off));
+            for (_, t, fs) in vs {
+                let mut o = format!("{{ {key}: {t:?}");
+                for (f, fv) in fs {
+                    let _ = write!(o, ", {f}: {}", decode(fv, off));
                 }
                 o.push_str(" }");
                 alts.push(o);

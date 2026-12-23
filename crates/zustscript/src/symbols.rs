@@ -127,10 +127,25 @@ fn decl(it: &Item) -> (bool, String, Decl) {
             members.extend(fields.iter().zip(&fs).map(|(f, s)| (f.0.clone(), (p0, format!("{name}.{s}")))));
             (true, name, list(format!("type {name}{} = ", gen_(params, &[])), fs, ""), false)
         }
-        Item::Enum { name, params, variants, .. } => {
-            let vs: Vec<String> = variants.iter().map(|(v, ts, r)| format!("{v}{}{}", if ts.is_empty() && r.is_none() { String::new() } else { format!("({})", tys(ts)) }, r.as_ref().map_or(String::new(), |r| format!(" -> {}", ty(r))))).collect();
+        Item::Enum { name, params, variants, from, shape, .. } => {
+            // (the names of the fields and the tag in JS, where they are not the default)
+            let ts = from.as_ref().and_then(|f| f.repr.as_ref());
+            let js = ts.or(shape.as_ref().map(|s| &s.js));
+            let named = |k: usize| ts.is_some() || shape.as_ref().is_some_and(|s| s.named[k]);
+            let vs: Vec<String> = variants.iter().enumerate().map(|(k, (v, ts, r))| match js {
+                Some(j) => {
+                    let fs = match ts.is_empty() {
+                        true => String::new(),
+                        false if named(k) => format!(" {{ {} }}", j.fields[k].iter().zip(ts).map(|(f, t)| format!("{f}: {}", ty(t))).collect::<Vec<_>>().join(", ")),
+                        false => format!("({})", tys(ts)),
+                    };
+                    format!("{v}{fs}{}", if j.tags[k] == *v { String::new() } else { format!(" = {:?}", j.tags[k]) })
+                }
+                None => format!("{v}{}{}", if ts.is_empty() && r.is_none() { String::new() } else { format!("({})", tys(ts)) }, r.as_ref().map_or(String::new(), |r| format!(" -> {}", ty(r)))),
+            }).collect();
+            let tag = js.and_then(|j| j.key.as_ref()).filter(|k| *k != "TAG").map_or(String::new(), |k| format!("@tag({k}) "));
             members.extend(variants.iter().zip(&vs).map(|(v, s)| (v.0.clone(), (p0, format!("{name}{}::{s}", gen_(params, &[]))))));
-            (true, name, list(format!("enum {name}{} ", gen_(params, &[])), vs, ""), false)
+            (true, name, list(format!("{tag}enum {name}{} ", gen_(params, &[])), vs, ""), false)
         }
         Item::ExternType { name, module, params, members: ms, .. } => {
             let mut parts = vec![];
@@ -571,6 +586,21 @@ fn h() -> i32 { let p = P { x: 1, y: 2 }; [p.sum()].map((k) => k + 1).len() + p.
             "// A point / type P<T> = { x: T, y: T } @2:5", "P<i32>.x: i32 @2:14", "fn P::sum(self) -> i32 @5:5",
             "fn Array<i32>.map(fn(i32) -> i32) -> Array<i32>", "fn Array<i32>.len() -> i32", "P<i32>.x: i32 @2:14",
         ]);
+    }
+
+    #[test]
+    fn variants_with_named_fields() {
+        let got = asked("\
+@tag(kind) enum Shape { Circle { r: f64 } = \"circle\", Dot }
+                ^       ^
+fn grow(s: Shape) -> Shape {
+  match s { Circle { r } => Shape::Circle { r: r * 2.0 }, Dot => Dot }
+            ^        ^      ^      ^           ^
+}
+");
+        let shape = "@tag(kind) enum Shape { Circle { r: f64 } = \"circle\", Dot } @1:16";
+        let circle = "Shape::Circle { r: f64 } = \"circle\" @1:24";
+        assert_eq!(got, [shape, circle, circle, "let r: f64 @3:21", shape, circle, "let r: f64 @3:21"]);
     }
 
     #[test]

@@ -1,0 +1,3 @@
+// expect: the pattern leaves out the field(s) h of `Rect`
+enum Shape { Rect { w: f64, h: f64 } }
+export fn f(s: Shape) -> f64 { match s { Rect { w } => w } }

@@ -1,0 +1,42 @@
+// How an enum's values look in JS (tests/examples.rs: enum_shapes): named fields, `@tag(kind)` and `= "circle"` give a
+// TS discriminated union as TS code writes one
+import type { Event } from "./event.ts";
+
+@tag(kind) export enum Shape {
+  Circle { r: f64 } = "circle",
+  Rect { w: f64, h: f64 } = "rect",
+  Empty = "empty",
+}
+export enum Color { Red = "red", Green = "green" }
+// (`TAG` and the variant's name, when nothing else is said; positions and names in one enum)
+export enum Msg { Move { x: i32, y: i32 }, Say(String), Quit }
+@tag(type) export enum Lamp { On, Off }
+
+fn tick(log: i32) -> i32 { log * 10 }
+
+export fn area(s: Shape) -> f64 {
+  match s { Shape::Rect { w, .. } if w == 0.0 => 0.0, Circle { r } => r * r, Rect { h, w } => w * h, Empty => 0.0 }
+}
+export fn grow(s: Shape) -> Shape {
+  match s { Circle { r: a } => Circle { r: a * 2.0 }, Rect { w, h } => Shape::Rect { h, w }, Shape::Empty => Empty }
+}
+export fn next(c: Color) -> Color { match c { Red => Green, Green => Color::Red } }
+export fn start(a: i32) -> Msg { Move { y: tick(a), x: tick(a + 1) } }
+export fn show(m: Msg) -> String { match m { Move { x: 0, .. } => "zero", Move { y, .. } => y.to_string(), Say(s) => s, Quit => "quit" } }
+export fn toggle(l: Lamp) -> Lamp { match l { On => Off, Off => On } }
+export fn same(a: Shape, b: Shape) -> bool { a == b }
+export fn write(s: Shape) -> String { json_encode(s) }
+export fn read(s: String) -> Result<Shape, String> { json_decode(s) }
+// a function named as a variant is not in the way of its literal
+fn Circle(r: f64) -> f64 { r }
+export fn unit() -> Shape { Circle { r: Circle(1.0) } }
+
+// a union read from TS: its members by name, whatever their order there
+export fn size(e: Event) -> f64 { match e { Resize { height, width } => width / height, Close { .. } => 0.0 } }
+export fn swap(e: Event) -> Event { match e { Resize { width, height } => Event::Resize { width: height, height: width }, Close { code } => Close { code } } }
+
+@wasm export fn area_w(s: Shape) -> f64 { match s { Circle { r } => r * r, Rect { w, h } => w * h, Empty => 0.0 } }
+@wasm export fn grow_w(s: Shape) -> Shape { match s { Circle { r } => Circle { r: r * 2.0 }, Rect { w, h } => Rect { h, w }, Empty => Empty } }
+@wasm export fn next_w(c: Color) -> Color { match c { Red => Green, Green => Red } }
+@wasm export fn toggle_w(l: Lamp) -> Lamp { match l { On => Off, Off => On } }
+@wasm export fn start_w(a: i32) -> Msg { Move { y: tick(a), x: tick(a + 1) } }

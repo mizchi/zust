@@ -37,11 +37,11 @@ README.md は「今あるもの」の説明として残す。このファイル�
    - max / min の reduction、argmax、softmax(exp が要る: 近似か JS の Math.exp か)
 6. **f16 / bf16**(必要になったら)
 
-## enum の JS での表現(保留)
+## enum の JS での表現
 
-- 今は `TAG` を判別キーにしている: データなしの enum は `"All"`、位置引数のバリアントは `{ TAG: "Circle", _0, _1 }`、名前付きフィールドのバリアントは `{ TAG: "Circle", center, r }`
-- TS との interop を小さくするために、enum ごとに表現を選べる `@tag(kind)` のようなディレクティブを検討する(既存の TS の判別共用体にそのまま合わせる)。後で決める
-- 表現を決める処理は js.rs の 1 か所(`variant_value` / `field_key`)と wasm.rs の境界(`VTy::Enum`)に集めておく
+- 既定は `TAG` を判別キーにする: データなしの enum は `"All"`、位置引数のバリアントは `{ TAG: "Circle", _0, _1 }`、名前付きフィールドのバリアントは `{ TAG: "Circle", center, r }`
+- enum ごとに `@tag(kind)` と `= "circle"` で、TS の判別共用体に合わせられる(README の「enum の JS での形」)。既定を変えるかは決めていない
+- 形を決めるのは check.rs の `EnumDef::js` の 1 か所。JS、`.d.ts`、JSON、`==`、wasm との境界がこれを読む
 
 ## 文法の refine
 

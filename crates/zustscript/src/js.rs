@@ -2466,27 +2466,16 @@ fn ts_plain_def(n: &str, items: &[Item], info: &Info, named: &mut BTreeSet<Strin
             }
             Item::Enum { name, params, .. } if name == n => {
                 let e = &info.enums[n];
+                let r = e.js();
                 let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
                 let alts: Vec<String> = e
                     .variants
                     .iter()
                     .enumerate()
-                    .map(|(n, (v, fs))| {
-                        // (a union of a TS file: its own values)
-                        if let Some(r) = &e.ts {
-                            let Some(key) = &r.key else { return js_str(&r.tags[n]) };
-                            let fs = r.fields[n].iter().zip(fs).map(|(f, t)| format!("; readonly {f}: {}", ts_plain(t, named)));
-                            return format!("{{ readonly {key}: {}{} }}", js_str(&r.tags[n]), fs.collect::<String>());
-                        }
-                        if e.unit_only() && !e.is_effect() {
-                            js_str(v)
-                        } else {
-                            let mut s = format!("{{ readonly TAG: {}", js_str(v));
-                            for (k, t) in fs.iter().enumerate() {
-                                let _ = write!(s, "; readonly _{k}: {}", ts_plain(t, named));
-                            }
-                            s + " }"
-                        }
+                    .map(|(n, (_, fs))| {
+                        let Some(key) = &r.key else { return js_str(&r.tags[n]) };
+                        let fs = r.fields[n].iter().zip(fs).map(|(f, t)| format!("; readonly {f}: {}", ts_plain(t, named)));
+                        format!("{{ readonly {key}: {}{} }}", js_str(&r.tags[n]), fs.collect::<String>())
                     })
                     .collect();
                 return Some(format!("type $P_{n}{g} = {};", alts.join(" | ")));
@@ -2670,21 +2659,16 @@ pub fn brand_runtime(used: &[&str]) -> String {
 /// An enum's type in the `.d.ts`: a union of string literals, or of `{ TAG, _0, .. }` objects (`shown`: its name there)
 fn enum_dts(name: &str, shown: &str, params: &[String], info: &Info) -> String {
     let e = &info.enums[name];
+    let r = e.js();
     let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
     let alts: Vec<String> = e
         .variants
         .iter()
-        .map(|(v, fs)| {
-            if e.unit_only() && !e.is_effect() {
-                js_str(v)
-            } else {
-                let mut s = format!("{{ readonly TAG: {}", js_str(v));
-                for (k, t) in fs.iter().enumerate() {
-                    let _ = write!(s, "; readonly _{k}: {}", ts(t));
-                }
-                s.push_str(" }");
-                s
-            }
+        .enumerate()
+        .map(|(n, (_, fs))| {
+            let Some(key) = &r.key else { return js_str(&r.tags[n]) };
+            let fs = r.fields[n].iter().zip(fs).map(|(f, t)| format!("; readonly {f}: {}", ts(t)));
+            format!("{{ readonly {key}: {}{} }}", js_str(&r.tags[n]), fs.collect::<String>())
         })
         .collect();
     format!("export type {shown}{g} = {};\n\n", alts.join(" | "))

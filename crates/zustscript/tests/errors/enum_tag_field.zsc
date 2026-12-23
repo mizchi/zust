@@ -1,0 +1,2 @@
+// expect: `kind` is the property that holds the variant in JS
+@tag(kind) enum Shape { Circle { kind: i32 } }

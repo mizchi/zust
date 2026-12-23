@@ -151,7 +151,8 @@ pub fn analyze(src: &str, path: &Path, sources: &Sources, target: Target) -> Ana
     let mut imports = zsc.errors;
     imports.extend(ts.errors);
     let failed: Vec<Pos> = imports.iter().map(|e| e.0).collect();
-    let items = ast::with_prelude(ts.items);
+    let mut items = ast::with_prelude(ts.items);
+    let named = crate::variants::positional(&mut items, &mut parser.names);
 
     let mut found = if target.js_only && target.entries.is_empty() { crate::check::js_target_errors(&items) } else { vec![] };
     let mut warnings = vec![];
@@ -160,6 +161,7 @@ pub fn analyze(src: &str, path: &Path, sources: &Sources, target: Target) -> Ana
     // (one target error is enough: the checker's answers are for a file the target takes)
     if found.is_empty() {
         let mut ck = Checker::new();
+        ck.errors = named;
         ck.notes = target.index.then(|| Notes::new(parser.names));
         ck.check_file(&items, target.rust);
         if let Some(d) = &decls {

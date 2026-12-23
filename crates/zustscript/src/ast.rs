@@ -287,9 +287,9 @@ pub enum VTy {
     Scalar(WTy),
     /// (Rust type, fields)
     Record(String, Vec<(String, VTy)>),
-    /// (Rust type, emitted as JS strings, variants with their fields): one i32 slot for the tag, then the slots of
-    /// every variant's fields
-    Enum(String, bool, Vec<(String, Vec<VTy>)>),
+    /// (Rust type, the JS property holding the tag or None for a string, variants: Rust name, JS tag, fields by JS
+    /// name): one i32 slot for the tag, then the slots of every variant's fields
+    Enum(String, Option<String>, Vec<(String, String, Vec<(String, VTy)>)>),
 }
 
 impl VTy {
@@ -297,7 +297,7 @@ impl VTy {
         match self {
             VTy::Scalar(_) => 1,
             VTy::Record(_, fs) => fs.iter().map(|f| f.1.slots()).sum(),
-            VTy::Enum(_, _, vs) => 1 + vs.iter().flat_map(|v| v.1.iter()).map(|f| f.slots()).sum::<usize>(),
+            VTy::Enum(_, _, vs) => 1 + vs.iter().flat_map(|v| v.2.iter()).map(|f| f.1.slots()).sum::<usize>(),
         }
     }
 }
@@ -363,7 +363,7 @@ pub struct TsFrom {
     pub zsc: Option<std::path::PathBuf>,
 }
 
-/// How the values of an enum read from a TS union look in JS (they are TS's own)
+/// How the values of an enum look in JS: TS's own for one read from a TS union, what an enum of ours says (variants.rs)
 #[derive(Clone, Debug, PartialEq)]
 pub struct TsEnum {
     /// the tag field (`kind`); None: a union of string literals, each value its tag
@@ -396,7 +396,7 @@ pub enum Item {
     /// the other module before checking, see zscimport.rs)
     ImportType { names: Vec<(String, Pos)>, from: String, values: bool, pos: Pos },
     /// (a variant with `-> R` is an effect operation)
-    Enum { name: String, params: Vec<String>, variants: Vec<(String, Vec<TyS>, Option<TyS>)>, pos: Pos, from: Option<TsFrom> },
+    Enum { name: String, params: Vec<String>, variants: Vec<(String, Vec<TyS>, Option<TyS>)>, pos: Pos, from: Option<TsFrom>, shape: Option<crate::variants::Shape> },
     /// (bounds: `T: Num` / `T: Integer` / `T: Float`; a function with one is monomorphized per numeric type)
     /// (`wasm`: written `@wasm fn`: lowered to Rust and compiled to wasm, see lower.rs)
     /// (`simd`: written `@simd fn`: an array kernel vectorized with v128, see simd.rs)
@@ -469,7 +469,7 @@ pub fn with_prelude(items: Vec<Item>) -> Vec<Item> {
         }
         let params: Vec<String> = ps.iter().map(|p| p.to_string()).collect();
         let variants = vs.iter().map(|(v, ts)| (v.to_string(), ts.iter().map(|t| TyS::Name(t.to_string(), vec![], p0)).collect(), None)).collect();
-        out.push(Item::Enum { name: name.to_string(), params, variants, pos: p0, from: None });
+        out.push(Item::Enum { name: name.to_string(), params, variants, pos: p0, from: None, shape: None });
     }
     out.extend(items);
     out

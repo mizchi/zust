@@ -1,0 +1,2 @@
+// expect: an effect's operations have no named fields and no tag of their own
+@tag(kind) enum Console { Print(String) -> () }

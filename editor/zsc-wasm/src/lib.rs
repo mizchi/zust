@@ -34,6 +34,8 @@ mod target;
 mod stdlib;
 #[path = "../../../crates/zustscript/src/tsimport.rs"]
 mod tsimport;
+#[path = "../../../crates/zustscript/src/variants.rs"]
+mod variants;
 #[path = "../../../crates/zustscript/src/zscimport.rs"]
 mod zscimport;
 #[path = "../../../crates/zustscript/src/wasm.rs"]

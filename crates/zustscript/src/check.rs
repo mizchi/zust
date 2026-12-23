@@ -112,13 +112,21 @@ pub struct EnumDef {
     pub variants: Vec<(String, Vec<Ty>)>,
     /// the result type of each operation, for an effect
     pub ops: HashMap<String, Ty>,
-    /// read from a TS union: its values are TS's (see tsimport.rs)
+    /// what its values are in JS, when not the default: a TS union's (tsimport.rs), or what the enum says (variants.rs)
     pub ts: Option<crate::ast::TsEnum>,
 }
 
 impl EnumDef {
     pub fn is_effect(&self) -> bool {
         !self.ops.is_empty()
+    }
+    /// How its values look in JS: as it says, else a tag string, or `{ TAG: "V", _0: .. }`
+    pub fn js(&self) -> crate::ast::TsEnum {
+        self.ts.clone().unwrap_or_else(|| crate::ast::TsEnum {
+            key: (!self.unit_only() || self.is_effect()).then(|| "TAG".into()),
+            tags: self.variants.iter().map(|v| v.0.clone()).collect(),
+            fields: self.variants.iter().map(|v| (0..v.1.len()).map(|k| format!("_{k}")).collect()).collect(),
+        })
     }
     /// No variant carries data: the enum is emitted as string literals
     pub fn unit_only(&self) -> bool {
@@ -1022,7 +1030,7 @@ impl Checker {
                 Item::Record { name, pos, .. } if PRELUDE.iter().any(|p| p.0 == name) => {
                     self.err(*pos, format!("`{name}` is the prelude's type: remove this declaration, or name the type otherwise"));
                 }
-                Item::Enum { name, params, variants, pos, .. } if PRELUDE.iter().any(|p| p.0 == name) && !prelude_shaped(name, params, variants) => {
+                Item::Enum { name, params, variants, pos, shape, .. } if PRELUDE.iter().any(|p| p.0 == name) && (shape.is_some() || !prelude_shaped(name, params, variants)) => {
                     self.err(*pos, format!("`{name}` is the prelude's type: remove this declaration, or name the type otherwise"));
                 }
                 _ => {}
@@ -1056,7 +1064,7 @@ impl Checker {
                     let fs = fields.iter().map(|(f, t)| (f.clone(), self.ty_of(t, params))).collect();
                     self.info.records.get_mut(name).unwrap().fields = fs;
                 }
-                Item::Enum { name, params, variants, pos, from } => {
+                Item::Enum { name, params, variants, pos, from, shape } => {
                     let mut vs = vec![];
                     let mut ops = HashMap::new();
                     for (v, ts, ret) in variants {
@@ -1075,7 +1083,7 @@ impl Checker {
                     let e = self.info.enums.get_mut(name).unwrap();
                     e.variants = vs;
                     e.ops = ops;
-                    e.ts = from.as_ref().and_then(|f| f.repr.clone());
+                    e.ts = from.as_ref().and_then(|f| f.repr.clone()).or_else(|| shape.as_ref().map(|s| s.js.clone()));
                 }
                 Item::Fn { name, generics, bounds, args, ret, pos, is_async, wasm, simd, only, public, .. } => {
                     if name.contains('$') && args.first().is_some_and(|a| a.0 == "self") {

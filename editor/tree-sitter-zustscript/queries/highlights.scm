@@ -24,6 +24,8 @@
 (continue_expression) @keyword
 (rust_keyword) @keyword
 (attribute "@" @attribute)
+(tag_attribute "@" @attribute)
+(tag_attribute (attribute_name) @attribute)
 (attribute (attribute_name) @attribute)
 
 (primitive_type) @type.builtin
