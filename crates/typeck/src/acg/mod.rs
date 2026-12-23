@@ -183,7 +183,6 @@ pub fn placeholder_mismatch(e: &str, bound_eqs: &[&str], free: &[String], letter
         // (a generic fn passed where a bound gives its parameter a type of every lifetime (`f(data, identity)` with
         // `impl Fn(&T) -> S`): its own type parameter is one type, whatever the caller's are)
         || e.contains("is not general enough (the fn's type parameter is one type for one lifetime")
-        || e.contains("is not general enough (the callback requires a fixed lifetime")
     {
         return true;
     }

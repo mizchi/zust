@@ -25804,7 +25804,7 @@ fn forward<'a, T: 'a, F: FnOnce(&mut View<'a, T>)>(f: F) {
     all(f)
 }
 "#;
-    let bad = Some((4, "not general enough"));
+    let bad = Some((4, "closure, found `F`"));
     part118_cases(&[(src, bad, bad), (&src.replace("View<'a, T>)", "View<T>)"), None, None)]);
 }
 

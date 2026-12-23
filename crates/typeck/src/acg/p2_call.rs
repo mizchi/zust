@@ -15547,16 +15547,6 @@ impl Cx<'_> {
             // u8) -> &'a u8`): the type parameter is one type, of one region, which the bound's is not)
             if let (Some(x), Expr::Path(None, ap)) = (&fbt, strip_paren(a)) {
                 if ap.segs.len() == 1 && (x.2.contains('&') || x.2.contains('\'')) {
-                    if self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from)
-                        && !x.2.contains('\'') && x.0.iter().any(|t| matches!(t, Ty::Ref(true, Ty::Struct(_))))
-                        && let Some(Ty::Struct(id)) = self.peek(a)
-                        && let Some(bounds) = &self.prog.structs[id as usize].placeholder
-                        && let Some(regions) = self.prog.sigs[self.root as usize].regions.as_ref()
-                        && bounds.iter().any(|bound| self.fixed_callback_input(bound, &x.0, &regions.lts))
-                    {
-                        let kind = x.2.split('(').next().unwrap_or("FnOnce").trim();
-                        return Err(self.at(super::borrowck::pos(a), format!("implementation of `{kind}` is not general enough (the callback requires a fixed lifetime for the mutable input, but the bound requires every lifetime) (E0277)")));
-                    }
                     if let Some(k) = self.generic_fn_hr(id, a, &sig0, x.2, &x.0) {
                         return Err(self.at(super::borrowck::pos(a), format!("implementation of `{k}` is not general enough (the fn's type parameter is one type for one lifetime; the bound's parameter is of every lifetime)")));
                     }
@@ -16063,6 +16053,25 @@ impl Cx<'_> {
             self.closure_bound = None;
             self.closure_prelude = false;
             self.closure_fn_only = false;
+            // A callback passed through a generic body can supply the
+            // callee's missing type arguments. Resolve its inputs in the
+            // caller's environment before checking higher-ranked bounds.
+            if let (Some((inputs, _, _)), Ty::Struct(sid)) = (&fbt, t)
+                && sol.iter().any(Option::is_none)
+                && inputs.iter().any(|t| matches!(t, Ty::Ref(_, Ty::Struct(_))) && self.prog.has_param(*t))
+                && let Some(bounds) = &self.prog.structs[sid as usize].placeholder
+                && self.prog.placeholder_owner(sid).is_some_and(|(owner, _)| owner == self.rg.base)
+            {
+                let mut callbacks = bounds.iter().filter_map(|b| crate::ast_summary::parse_fn_bound(b));
+                if let Some((_, available, _)) = callbacks.next() && callbacks.next().is_none() && inputs.len() == available.len() {
+                    let mut trial = sol.clone();
+                    if inputs.iter().zip(&available).all(|(&pattern, supplied)| {
+                        self.resolve_body_ty(supplied).is_ok_and(|ty| !self.prog.has_param(ty) && self.prog.match_ty_exact(pattern, ty, &mut trial))
+                    }) {
+                        sol = trial;
+                    }
+                }
+            }
             // (a `Box` of a closure, or a reference to one, where the bound wants more than the closure is: the Box
             // is what its closure is (std's impls), so E0525 as for the closure passed by name.
             // A closure behind nested shared references must also be callable by shared borrow.)

@@ -2170,7 +2170,14 @@ impl TraitDb {
         // (the callee's type parameters by what the call gives them: the caller's parameters' placeholders by name)
         let arg_text = |k: usize| -> Option<String> {
             match args.get(k)? {
-                Ty::Struct(a) if p.structs[*a as usize].placeholder.is_some() => Some(p.structs[*a as usize].name.clone()).filter(|n| !n.starts_with('<')),
+                // Use the caller's parameter name in the reconstructed
+                // bound. A diagnostic name such as `T#` cannot be parsed
+                // inside `FnOnce(&mut View<T>)`.
+                Ty::Struct(a) if p.structs[*a as usize].placeholder.is_some() => {
+                    let (parent, slot) = p.placeholder_owner(*a)?;
+                    if parent != owner { return None; }
+                    Some(p.sigs.get(parent as usize)?.generics.get(slot as usize)?.0.clone())
+                }
                 &a if !p.has_param(a) && !p.holds_placeholder(a, 0) => Some(p.tn(a)),
                 _ => None,
             }

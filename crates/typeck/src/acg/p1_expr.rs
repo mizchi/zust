@@ -8467,26 +8467,6 @@ impl Cx<'_> {
         }
     }
 
-    /// `Fn(&mut View<'a, T>)` only accepts one inner lifetime. The elided
-    /// `Fn(&mut View<T>)` requires every lifetime and &mut is invariant.
-    pub(crate) fn fixed_callback_input(&self, bound: &str, wanted: &[Ty], lts: &[String]) -> bool {
-        use crate::parse::{GArg, Ty as PTy};
-        if !bound.contains('\'') { return false; }
-        let Ok(f) = crate::parse::parse_file(&format!("type __B = dyn {bound};")) else { return false };
-        let Some(crate::parse::ItemKind::Type(_, _, _, Some(PTy::Dyn(bs)))) = f.items.first().map(|i| &i.kind) else { return false };
-        let Some(crate::parse::Bound::Trait(_, path)) = bs.first() else { return false };
-        let Some(seg) = path.segs.last().filter(|s| matches!(s.name.as_str(), "Fn" | "FnOnce" | "FnMut")) else { return false };
-        let Some((params, _)) = &seg.fn_args else { return false };
-        params.iter().zip(wanted).any(|(written, expected)| {
-            let (PTy::Ref(_, true, inner), Ty::Ref(true, Ty::Struct(id))) = (written, expected) else { return false };
-            let PTy::Path(None, path) = &**inner else { return false };
-            let base = self.prog.base_of(*id);
-            path.segs.last().is_some_and(|s| s.name == self.prog.structs[base as usize].name
-                && self.prog.adt_regions.get(&base).is_some_and(|r| !r.lts.is_empty())
-                && s.args.iter().any(|a| matches!(a, GArg::Lifetime(l) if l == "'static" || lts.contains(l))))
-        })
-    }
-
     /// If the callee's parameter type pt is `F` / `&F` / `&mut F` with a bound `Fn(A) -> B` on F: (A, B) and
     /// the bound's text (with the callee signature's type parameters as Param)
     /// `w(take)`: the generic fn of the program's that a names, passed where the bound `text` of a callee of the
