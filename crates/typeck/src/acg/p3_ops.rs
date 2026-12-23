@@ -3739,18 +3739,23 @@ impl Cx<'_> {
             // temporary of the statement: dropped with them. Not for the other callers (a `for` loop owns its array, or
             // moves its elements out))
             let fresh = own
-                && matches!(strip_paren(e), Expr::Array(_) | Expr::Repeat(..) | Expr::Call(..) | Expr::MethodCall(..) | Expr::Macro(..) | Expr::Struct(..) | Expr::Tuple(_)
-                    | Expr::Block(None, ..) | Expr::If(..) | Expr::Match(..));
+                && matches!(strip_paren(e), Expr::Array(_) | Expr::Repeat(..) | Expr::Call(..) | Expr::MethodCall(..) | Expr::Macro(..) | Expr::Struct(..) | Expr::Tuple(_));
+            let block = own && matches!(strip_paren(e), Expr::Block(None, ..) | Expr::If(..) | Expr::Match(..));
             let expected = expected_element.and_then(|element| self.indexed_method_result(e, element));
             match self.expr(e, expected)? {
                 (Some(a), t) if t.is_agg() => {
-                    if fresh {
-                        self.own_temp(a, t);
+                    if block {
+                        let a = self.own_block_value(a, t);
+                        Place::Mem(a, 0, t)
+                    } else {
+                        if fresh {
+                            self.own_temp(a, t);
+                        }
+                        Place::Mem(a, 0, t)
                     }
-                    Place::Mem(a, 0, t)
                 }
                 (Some(v), t @ Ty::Box(i)) => {
-                    if fresh {
+                    if fresh || block {
                         self.own_temp(v, t);
                     }
                     Place::Mem(v, 0, *i)
@@ -3762,6 +3767,20 @@ impl Cx<'_> {
             }
         };
         self.indexed_place(p)
+    }
+
+    /// A block's value as a temporary of the statement. The value may be at the address of the variable it was moved
+    /// from, which can be assigned again while the temporary lives (`f(&({ xs })[..], { xs = g(); 1 })`): a copy
+    fn own_block_value(&mut self, v: Value, ty: Ty) -> Value {
+        let v = if ty.is_agg() && self.take_fresh(v).is_none() {
+            let copy = self.temp(ty);
+            self.copy(copy, v, ty);
+            copy
+        } else {
+            v
+        };
+        self.own_temp(v, ty);
+        v
     }
 
     /// The elements of a place that is an array, a slice or a Vec, through references and boxes: (pointer, length,
@@ -3919,7 +3938,7 @@ impl Cx<'_> {
             let (v, ty) = self.expr(base, None)?;
             let Some(v) = v else { return Ok((None, Ty::Never)) };
             // (a temporary of the statement; a box of a sized value is that value's address)
-            self.own_temp(v, ty);
+            let v = self.own_block_value(v, ty);
             value = Some((v, match ty {
                 Ty::Box(inner @ Ty::Struct(_)) => *inner,
                 ty => ty,
