@@ -3886,6 +3886,79 @@ fn extension_impl_in_raw_named_library_module_is_visible() {
     assert_eq!(actual, expected);
 }
 
+// (tungstenite's `impl<T, E> NonBlockingResult for StdResult<T, E>`, std's Result by a `use` alias, whose `no_block`
+// a generic fn of the library calls on an `io::Result`: the interface's pruning keeps the impl for the trait's methods
+// in the crate that instantiates the fn, as it keeps one written `Result<T, E>`, and one written by its path)
+#[test]
+fn an_impl_for_an_aliased_std_type_survives_pruning_in_dependents() {
+    let (actual, expected) = zustc_and_rustc("std_alias_impl", &[
+        ("ws.txt", "lib nb nb.rs edition=2021\nbin app app.rs nb edition=2021\n"),
+        ("nb.rs", r#"
+mod util;
+use std::io::Read;
+use util::{NonBlockingResult, Peek};
+pub struct Machine<S> { pub stream: S, chunk: Vec<u8> }
+impl<S: Read> Machine<S> {
+    pub fn new(stream: S) -> Self { Machine { stream, chunk: vec![0; 4] } }
+    fn read_from(&mut self) -> std::io::Result<usize> { self.stream.read(&mut self.chunk) }
+    pub fn round(&mut self) -> std::io::Result<Option<usize>> {
+        let read = self.read_from().no_block()?;
+        Ok(read)
+    }
+    pub fn first(&self, at: usize) -> u8 { self.chunk.get(at).copied().peek() }
+}
+"#),
+        ("util.rs", r#"
+use std::{io::{Error as IoError, ErrorKind as IoErrorKind}, result::Result as StdResult};
+pub trait NonBlockingError: Sized {
+    fn into_non_blocking(self) -> Option<Self>;
+}
+impl NonBlockingError for IoError {
+    fn into_non_blocking(self) -> Option<Self> {
+        match self.kind() {
+            IoErrorKind::WouldBlock => None,
+            _ => Some(self),
+        }
+    }
+}
+pub trait NonBlockingResult {
+    type Result;
+    fn no_block(self) -> Self::Result;
+}
+impl<T, E: NonBlockingError> NonBlockingResult for StdResult<T, E> {
+    type Result = StdResult<Option<T>, E>;
+    fn no_block(self) -> Self::Result {
+        match self {
+            Ok(x) => Ok(Some(x)),
+            Err(e) => match e.into_non_blocking() {
+                Some(e) => Err(e),
+                None => Ok(None),
+            },
+        }
+    }
+}
+pub trait Peek<T> {
+    fn peek(self) -> T;
+}
+impl<T: Default> Peek<T> for std::option::Option<T> {
+    fn peek(self) -> T { self.unwrap_or_default() }
+}
+"#),
+        ("app.rs", r#"
+struct Wrap(std::io::Cursor<Vec<u8>>);
+impl std::io::Read for Wrap {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { self.0.read(b) }
+}
+fn main() {
+    let mut m = nb::Machine::new(Wrap(std::io::Cursor::new(vec![1, 2, 3, 4, 5])));
+    println!("{:?} {:?} {:?} {} {}", m.round(), m.round(), m.round(), m.first(0), m.first(9));
+}
+"#),
+    ]);
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "Ok(Some(4)) Ok(Some(1)) Ok(Some(0)) 5 0\n");
+}
+
 #[test]
 fn workspace_orphans_and_extern_bindings() {
     let dir = std::env::temp_dir().join(format!("zustc_ws_foreign_{}", std::process::id()));
@@ -4020,6 +4093,148 @@ fn workspace_globs_use_the_exporting_crates_root() {
             assert!(errors.is_empty(), "{src}: {errors:?}");
         } else {
             assert!(errors.iter().any(|e| e.contains("app.rs:1:") && e.contains(code)), "{src}: {errors:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workspace_macro_keywords_follow_the_definition_edition() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_macro_editions_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    std::fs::write(&manifest, "lib dep dep.rs edition=2018\nbin app app.rs dep edition=2015\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), r#"
+#[macro_export]
+macro_rules! declare {
+    () => { pub fn async() {} };
+    (raw) => { pub fn r#async() {} };
+    ($name:ident) => { pub fn $name() {} };
+}
+"#).unwrap();
+    let app = dir.join("app.rs");
+    std::fs::write(&app, "fn main() {}").unwrap();
+    let crates = zustc::session::read_workspace(&manifest).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (arg, reserved) in [("", true), ("raw", false), ("async", false)] {
+        let src = format!("#[macro_use] extern crate dep;\ndeclare!({arg});\nfn main() {{}}");
+        let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &[(app.clone(), src)]).unwrap();
+        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+        if reserved {
+            assert!(errors.iter().any(|e| e.contains("app.rs:2:") && e.contains("keyword `async`")), "{errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{arg}: {errors:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workspace_non_exhaustive_applies_only_outside_the_defining_crate() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_non_exhaustive_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    std::fs::write(&manifest, "lib dep dep.rs edition=2021\nbin app app.rs dep edition=2021\n").unwrap();
+    let dep = dir.join("dep.rs");
+    let app = dir.join("app.rs");
+    let lib = r#"
+#[non_exhaustive] pub enum State { Ready }
+#[non_exhaustive] pub struct Data { pub n: u8 }
+pub enum Event { #[non_exhaustive] Record { n: u8 }, Done }
+pub fn local(s: State) -> Data { match s { State::Ready => Data { n: 0 } } }
+"#;
+    std::fs::write(&dep, lib).unwrap();
+    std::fs::write(&app, "fn main() {}").unwrap();
+    let crates = zustc::session::read_workspace(&manifest).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    let nested = "fn f(x: Option<State>) { match x { Some(State::Ready) => (), None => () } }";
+    for (body, open, error) in [
+        (nested, true, "E0004"),
+        (nested, false, ""),
+        (nested, true, "E0004"),
+        ("fn f(x: State) { match x { State::Ready => (), _ => () } }", true, ""),
+        ("fn f() { let _ = Data { n: 0 }; }", true, "E0639"),
+        ("fn f() { let _ = Event::Record { n: 1 }; }", true, "E0639"),
+        ("fn f(x: Event) { match x { Event::Record { .. } => (), Event::Done => () } }", true, ""),
+    ] {
+        let src = format!("use dep::{{State, Data, Event}};\n{body}\nfn main() {{}}");
+        let decls = if open { lib.to_owned() } else { lib.replace("#[non_exhaustive]", "") };
+        let overlays = [(app.clone(), src), (dep.clone(), decls)];
+        let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &overlays).unwrap();
+        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+        if error.is_empty() {
+            assert!(errors.is_empty(), "{body}: {errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.contains("app.rs:2:") && e.contains(error)), "{body}: {errors:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workspace_aliases_and_records_keep_private_members() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_visibility_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    std::fs::write(&manifest, "lib dep dep.rs edition=2015\nbin app app.rs dep edition=2015\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), r#"
+extern "C" { fn hidden(); pub fn visible(); }
+pub mod records {
+    mod sealed { pub trait Marker {} }
+    pub struct token { key: usize, pub tag: usize }
+    pub fn token() -> token { token { key: 1, tag: 2 } }
+}
+"#).unwrap();
+    let app = dir.join("app.rs");
+    std::fs::write(&app, "fn main() {}").unwrap();
+    let crates = zustc::session::read_workspace(&manifest).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (body, message) in [
+        ("fn main() { unsafe { lib::hidden(); } }", "function `hidden` is private"),
+        ("fn main() { unsafe { lib::visible(); } }", ""),
+        ("use lib::records::sealed::Marker; fn main() {}", "module `sealed` is private"),
+        ("use lib::records::token; fn main() { let t: token = token(); let _ = t.key; }", "is private (E0616)"),
+        ("use lib::records::token; fn main() { let t: token = token(); let _ = t.tag; }", ""),
+    ] {
+        let src = format!("extern crate dep as lib;\n{body}\n");
+        let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &[(app.clone(), src)]).unwrap();
+        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+        if message.is_empty() {
+            assert!(errors.is_empty(), "{body}: {errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.contains(message)), "{body}: {errors:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workspace_macro_semicolon_lint_is_scoped_at_the_invocation() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_semicolon_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    std::fs::write(&manifest, "lib dep dep.rs edition=2021\nbin app app.rs dep edition=2021\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), "#[macro_export] macro_rules! flag { () => { true; } }").unwrap();
+    let app = dir.join("app.rs");
+    std::fs::write(&app, "fn main() {}").unwrap();
+    let crates = zustc::session::read_workspace(&manifest).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (body, fail) in [
+        ("fn main() { let _ = dep::flag!(); }", true),
+        ("fn main() { dep::flag!(); }", false),
+        ("#[allow(semicolon_in_expressions_from_non_local_macros)] fn main() { let _ = dep::flag!(); }", false),
+    ] {
+        let src = format!("#![deny(semicolon_in_expressions_from_non_local_macros)]\n{body}\n");
+        let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &[(app.clone(), src)]).unwrap();
+        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+        if fail {
+            assert!(errors.iter().any(|e| e.contains("trailing semicolon in macro")), "{body}: {errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{body}: {errors:?}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

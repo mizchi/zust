@@ -353,6 +353,19 @@ impl Cx<'_> {
         {
             self.fallback_never_use(r)?;
         }
+        // An array of units has no storage or element effects. Keep
+        // its length as usize for a direct query, before Ty::Array would
+        // narrow it or interpret its high values as const parameters.
+        if let Expr::MethodCall(recv, name, targs, args, _) = e
+            && matches!(name.as_str(), "len" | "is_empty") && targs.is_empty() && args.is_empty()
+            && let Expr::Repeat(value, length) = strip_paren(recv)
+            && matches!(strip_paren(value), Expr::Tuple(items) if items.is_empty())
+            && !self.explicit_traits.contains_key(&(e as *const Expr as usize))
+            && let Some(n) = self.prog.wide_array_len(length)
+        {
+            let (ty, value) = if name == "len" { (Ty::Usize, n as i128) } else { (Ty::Bool, 0) };
+            return Ok((Some(self.int_const(ty, value)), ty));
+        }
         // (E0261: a method call's lifetime arguments are the function's)
         if let Expr::MethodCall(_, _, targs, ..) = e
             && targs.iter().any(|a| matches!(a, crate::parse::GArg::Lifetime(_)))
@@ -16685,6 +16698,15 @@ impl Cx<'_> {
         if matches!(self.prog.names[id as usize].as_str(), "__core_size_of_val" | "__core_align_of_val") && vals.len() == 1 {
             // (a reference only: `size_of_val(p)` of a raw pointer is E0308)
             if let Ty::Ref(_, t) = vals[0].1 {
+                // Uncoerced fn items have no storage. Their code address
+                // only affects layout after coercion to a fn pointer.
+                if matches!(t, Ty::Fn(_)) && turbofish.is_none()
+                    && let [arg] = args && let Expr::Ref(_, e) = strip_paren(arg)
+                    && self.fn_item_value(e).is_some()
+                {
+                    let align = self.prog.names[id as usize] == "__core_align_of_val";
+                    return Ok((Some(self.b.ins().iconst(types::I64, align as i64)), Ty::Usize));
+                }
                 if t.is_unsized() && tf_ok(*t, self) {
                     let meta = self.load_fat_metadata(vals[0].0, 0);
                     let (size, align) = self.unsized_size_align(meta, *t);
@@ -20113,7 +20135,12 @@ impl Cx<'_> {
                                 // (and one whose impl of a program's trait leaves the method to the trait's default, beside
                                 // a method of its own of the name: `Size::len(&v)` with `impl<T> Size for Vec<T> {}` is
                                 // Size's `len`, which `v.len()` would not reach)
-                                if self.prog.user_traits.contains(&tr) && self.trait_candidate(&key, &tr).is_none()
+                                // (also a std trait's default, where the method of the name is the program's own:
+                                // `FileExt::read_exact_at(self, ..)` in jiff's `impl Read for File`, whose own
+                                // `read_exact_at` `self.read_exact_at(..)` would reach)
+                                let own = |i: u32| self.prog.item_of[i as usize].is_some_and(|item| item < self.prog.prelude_from);
+                                if (self.prog.user_traits.contains(&tr) || self.prog.method(sid, &ms).is_some_and(own))
+                                    && self.trait_candidate(&key, &tr).is_none()
                                     && self.prog.method(sid, &ms).is_some() && self.trait_default(&tr, &ms, t).is_some()
                                 {
                                     return None;
@@ -21082,6 +21109,11 @@ impl Cx<'_> {
                 receiver_move_site(body, &types, &|t, m| prog.method_takes_self(t, m, self.edition()), &mut site);
                 site
             });
+            let site = site.or_else(|| crate::ast_closure::field_move_site(c, &caps, &|name, path, pat| {
+                let Some((_, owner)) = types.iter().find(|(n, _)| n == name) else { return false };
+                prog.owning_capture_field(*owner, path, false)
+                    .is_some_and(|ty| pat.is_none_or(|pat| borrowck::pat_moves(prog, pat, ty, 0)))
+            }));
             if let Some((n, at)) = site {
                 let w = if kind("Fn") { "Fn" } else { "FnMut" };
                 return Err(self.at(at, format!("cannot move out of `{n}`, a captured variable in an `{w}` closure (E0507)")));

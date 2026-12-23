@@ -1321,7 +1321,10 @@ impl Cx<'_> {
                 }
             }
             let (v, t) = if is_place_expr(a) {
-                match self.place(a)? {
+                // Formatting takes an implicit shared reference to each place.
+                let place = self.place(a)?;
+                self.check_packed_reference(a, place.ty())?;
+                match place {
                     Place::Mem(p, o, t) => (self.addr_plus(p, o), t),
                     Place::Var(var, t) => {
                         let x = self.b.use_var(var);

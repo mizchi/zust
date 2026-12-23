@@ -16,6 +16,7 @@ use crate::key::{Key, KeyHasher};
 use crate::ast_summary::parse_fn_bound;
 
 mod trait_signatures;
+mod type_identity;
 
 pub type R<T> = Result<T, String>;
 
@@ -1512,6 +1513,8 @@ pub struct Program {
     /// wherever a program with dependencies has blanket impls (item_crate only where two traits give one name)
     pub blanket_item_crate: Vec<u32>,
     pub dep_visible: Vec<Vec<u32>>,
+    /// Base ADT to the type (None) and variants marked #[non_exhaustive].
+    pub non_exhaustive: FxMap<u32, Vec<Option<u64>>>,
     /// A blanket impl's trait → the bounds of its self type's parameter, its where clauses' too
     /// (`impl<T: ?Sized> FutureExt for T where T: Future`: ?Sized, Future)
     pub blanket_bounds: FxMap<String, Vec<Vec<String>>>,
@@ -2642,6 +2645,12 @@ impl Program {
         let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
         let ty @ Ty::Struct(sid) = self.resolve_g(&syn, &names).ok()? else { return None };
         (self.std_collection_output(sid).is_some() && self.has_param(ty)).then_some(ty)
+    }
+
+    pub fn is_exit_code(&self, ty: Ty) -> bool {
+        matches!(ty, Ty::Struct(id)
+            if matches!(self.structs[id as usize].name.as_str(), "ExitCode" | "__p_ExitCode")
+                && self.struct_item.get(id as usize).is_some_and(|&i| i >= self.std_items_from))
     }
 
     /// The Output of the Index of std's Vec, VecDeque, HashMap or BTreeMap instance sid: its element, or its value
@@ -4303,6 +4312,7 @@ impl Program {
                 // the summary names one written `[U]`)
                 TySyn::Slice(_) => return Some("__slice".into()),
                 TySyn::Array(..) => return Some("__array".into()),
+                TySyn::Dyn(bound) => return Some(format!("__dyn_{}", bound.split(['<', '+']).next()?.trim())),
                 _ => return None,
             }
         }
@@ -4425,14 +4435,15 @@ impl Program {
                     let alias = matches!(&sig.ret, TySyn::Named(name) | TySyn::App(name, _)
                         if sums.iter().any(|summary| summary.aliases.iter().any(|(alias, _, _)| alias == name)));
                     let lifetime_params = sig.regions.as_ref().is_some_and(|regions| !regions.lts.is_empty());
-                    !alias || !sig.params.is_empty() || !sig.generics.is_empty() || lifetime_params || sig.symbol.ends_with(".async")
+                    let exit_code = matches!(&sig.ret, TySyn::Named(name) if matches!(name.as_str(), "ExitCode" | "__p_ExitCode"));
+                    (!alias && !exit_code) || !sig.params.is_empty() || !sig.generics.is_empty() || lifetime_params || sig.symbol.ends_with(".async")
                 }) {
                     let msg = if sig.symbol.ends_with(".async") {
                         "`main` function is not allowed to be `async` (E0752)"
                     } else if !sig.generics.is_empty() || sig.regions.as_ref().is_some_and(|regions| !regions.lts.is_empty()) {
                         "`main` cannot be generic"
                     } else {
-                        "`main` must be `fn main()`"
+                        "`main` function has wrong type (E0580): `main` must be `fn main()`"
                     };
                     return Err(format!("{}:1: {msg}", items.get(i).map_or(1, |it| it.line)));
                 }
@@ -4584,6 +4595,7 @@ impl Program {
             item_crate: vec![],
             blanket_item_crate: vec![],
             dep_visible: vec![],
+            non_exhaustive: FxMap::default(),
             blanket_bounds: FxMap::default(),
             blanket_selfs: Default::default(),
             blanket_traits: Default::default(),
@@ -4847,7 +4859,8 @@ impl Program {
                 if let Some((sig, owner @ TySyn::Named(_))) = inherent
                     && sig.has_self && !sig.is_unsafe && sig.generics.is_empty()
                     && let [receiver, arguments @ ..] = sig.params.as_slice()
-                    && receiver == owner && ps.len() == sig.params.len()
+                    && (receiver == owner || matches!(receiver, TySyn::Ref(false, ty) if ty.as_ref() == owner))
+                    && ps.len() == sig.params.len()
                     && (matches!(sig.ret, TySyn::Named(_))
                         || arguments.is_empty() && matches!(sig.ret, TySyn::Prim(_) | TySyn::Tuple(_)))
                 {
@@ -5444,6 +5457,12 @@ impl Program {
             }
         }
         p.struct_item = sdefs.iter().map(|d| d.0 as u32).collect();
+        for (sid, &item) in p.struct_item.iter().enumerate() {
+            let open = &sums[item as usize].non_exhaustive;
+            if !open.is_empty() {
+                p.non_exhaustive.insert(sid as u32, open.clone());
+            }
+        }
         // (the concrete types in where clauses: `where Missing: Trait`)
         for (it, sm) in items.iter().zip(sums) {
             // (and an impl's self type, at its header: `impl Tr for xyz::T`)
@@ -5646,14 +5665,15 @@ impl Program {
         let late = |e: &String| e.contains("unsupported path in constant") || e.contains(CONST_RECORD_LAYOUT_PENDING);
         p.collect_layout_projections = true;
         let mut deferred: Vec<(usize, String)> = vec![];
-        // (and one whose field is a projection of an associated type registered below, whose value names a generic
-        // struct: `struct Decompressor<R>(Custom<R, <StandardAlloc as Allocator<u8>>::AllocatedMemory>)` with `impl<T>
-        // Allocator<T> for StandardAlloc { type AllocatedMemory = WrapBox<T>; }` (brotli-decompressor))
-        let projection_pending = |e: &String| e.contains("cannot find associated type");
+        // (and a generic definition with a field of a projection whose impl's associated type names a generic struct,
+        // not known yet: brotli's `struct Decompressor<R>(Custom<R, <StandardAlloc as Allocator<u8>>::AllocatedMemory,
+        // ..>)` beside `impl<T> Allocator<T> for StandardAlloc { type AllocatedMemory = WrapBox<T>; }`, laid out once
+        // those are there, below)
+        let unread_assoc = |e: &String| e.contains("cannot find associated type `");
         for id in 0..sdefs.len() {
             if !sdefs[id].3.is_empty() {
                 match p.layout(id, &sdefs, items, &mut state, &mut held) {
-                    Err(e) if late(&e) || projection_pending(&e) => {
+                    Err(e) if late(&e) || unread_assoc(&e) => {
                         state.iter_mut().filter(|s| **s == 1).for_each(|s| *s = 0);
                         deferred.push((id, e));
                     }
@@ -6476,7 +6496,7 @@ impl Program {
                 if resolved_entry {
                     let result = matches!(ret, Ty::Struct(sid) if p.structs[sid as usize].is_enum
                         && p.structs[sid as usize].base.is_some_and(|base| p.structs[base as usize].name == "Result"));
-                    if ret != Ty::Unit && !result {
+                    if ret != Ty::Unit && !result && !p.is_exit_code(ret) {
                         return Err(format!("{}:1: `main` must be `fn main()`", it.line));
                     }
                 }
@@ -14387,6 +14407,14 @@ impl Program {
         use crate::parse::Expr;
         self.const_part(expr, depth, &|x| match x {
             Expr::Tuple(xs) | Expr::Call(_, xs) => field.parse::<usize>().ok().and_then(|i| xs.get(i).cloned()),
+            // Two fields of the same scalar type at offset zero
+            // read the same initialized bits of a union.
+            Expr::Struct(_, fields, None) if !self.unions.is_empty()
+                && let [(written, value)] = fields.as_slice() && written != field
+                && let Some(Ty::Struct(owner)) = self.const_ty_of(x)
+                && self.unions.contains(&self.structs[self.base_of(owner) as usize].name)
+                && let Some((ty, 0)) = self.field(owner, written) && ty.is_int()
+                && self.field(owner, field) == Some((ty, 0)) => Some(value.clone()),
             Expr::Struct(_, fields, _) => fields.iter().find(|x| x.0 == field).map(|x| x.1.clone()),
             _ => None,
         })
@@ -15060,6 +15088,13 @@ impl Program {
                         continue;
                     }
                     self.note_refs(&x);
+                    if ty.is_none() && let Expr::Ref(true, array) = &x
+                        && let Expr::Array(elements) = array.as_ref()
+                        && elements.iter().all(|item| matches!(item, Expr::Lit(..)))
+                    {
+                        env.push((name.clone(), 0, None, Some(x)));
+                        continue;
+                    }
                     if let Some(types) = types
                         && let Expr::Ref(false, referent) = strip_parens(init)
                         && let Expr::Lit(..) = strip_parens(referent)
@@ -15175,6 +15210,27 @@ impl Program {
                     let Some(Expr::Struct(_, fields, None)) = &mut env[slot].3 else { unreachable!() };
                     fields[i].1 = typed_lit(ty.wrap(value), Some(ty), span.start);
                 }
+                // A literal array behind a fresh local mutable reference.
+                // Evaluate the index once and update the stored element.
+                Stmt::Expr(Expr::AssignOp(op, target, rhs, span), _)
+                    if let Expr::Index(base, index, _) = strip_parens(target)
+                        && let Expr::Path(None, path) = strip_parens(base)
+                        && let [name] = path.segs.as_slice()
+                        && let Some((_, _, _, Some(Expr::Ref(true, array)))) = env.iter().rev().find(|(n, ..)| *n == name.name)
+                        && let Expr::Array(elements) = array.as_ref() =>
+                {
+                    let index = subst_consts(index, env);
+                    let i = usize::try_from(self.eval_t_in(&index, depth + 1, None, types)?.0)
+                        .map_err(|_| "invalid array index in constant")?;
+                    let item = elements.get(i).ok_or("index out of bounds in constant (E0080)")?;
+                    let kind = elements.iter().find_map(|item| self.static_ty(item));
+                    let x = Expr::Binary(op.clone(), Box::new(item.clone()), Box::new(subst_consts(rhs, env)), *span);
+                    let (v, it) = self.eval_t_in(&x, depth + 1, kind, types)?;
+                    let Some((_, _, _, Some(Expr::Ref(true, array)))) = env.iter_mut().rev().find(|(n, ..)| *n == name.name)
+                        else { unreachable!() };
+                    let Expr::Array(elements) = array.as_mut() else { unreachable!() };
+                    elements[i] = typed_lit(v, it, span.start);
+                }
                 // Assign a new scalar value to a local, using its type for a compound operation.
                 Stmt::Expr(Expr::Assign(l, r, _) | Expr::AssignOp(_, l, r, _), _) => {
                     let Expr::Path(None, p) = &**l else { return Err("unsupported statement in a const fn".into()) };
@@ -15223,6 +15279,11 @@ impl Program {
                     env[slot].2 = st.or(t);
                     env[slot].3 = if env[slot].2.is_none() { Some(self.lazy_marker(x, failed)?) } else { None };
                 }
+                // Each block has a fresh set of locals, while assignments
+                // to bindings from the enclosing block survive its end.
+                Stmt::Expr(Expr::Block(None, _, block), _) => {
+                    self.eval_const_statement_block(block, env, depth + 1, types)?;
+                }
                 Stmt::Expr(Expr::While(None, condition, body), _) => {
                     while self.const_statement_condition(condition, env, depth + 1, types)? {
                         CONST_LOOP_STEPS.with(|steps| {
@@ -15254,14 +15315,13 @@ impl Program {
                         self.eval_const_statement_block(block, env, depth + 1, types)?;
                     }
                 }
-                // (an inline `const { .. }` sees the constants only, not the fn's locals: of a const fn evaluated
-                // without generic parameters too, crypto-bigint's `const { assert!(usize::BITS >= u32::BITS, ..) }` in
-                // the `u32_to_usize` of `Uint<{ nlimbs(64) }>`)
+                // (an inline const's statements, `const { assert!(usize::BITS >= u32::BITS) }` before the tail of
+                // crypto-bigint's `u32_to_usize`: they see the const parameters, not the fn's locals)
                 Stmt::Expr(Expr::Const(block), _) => {
-                    let mut constants: Vec<_> = types.map(|types| types.params.iter().filter_map(|(name, ty)| {
+                    let mut constants: Vec<_> = types.into_iter().flat_map(|types| &types.params).filter_map(|(name, ty)| {
                         ty.const_argument_bits()?;
                         env.iter().find(|(local, ..)| local == name).cloned()
-                    }).collect()).unwrap_or_default();
+                    }).collect();
                     self.eval_const_statement_block(block, &mut constants, depth + 1, types)?;
                 }
                 Stmt::Expr(x, _) => {
@@ -16117,7 +16177,23 @@ impl Program {
             return None;
         }
         let mut solved = vec![None; names.len()];
-        for (slot, argument) in solved.iter_mut().zip(&segment.args) {
+        let mut constants = Vec::new();
+        for ((slot, argument), (name, bounds)) in solved.iter_mut().zip(&segment.args).zip(&function.generics) {
+            if let Some(declared) = declared_const_param(bounds) {
+                let kind = It::of_name(declared)?;
+                let expression = match argument {
+                    GArg::Const(expr) => expr.clone(),
+                    GArg::Ty(crate::parse::Ty::Path(None, path)) => Expr::Path(None, path.clone()),
+                    _ => return None,
+                };
+                let value = match self.typed_const_argument(&expression, kind, depth + 1, "invalid constant function argument", env) {
+                    Ok(value) => value,
+                    Err(error) => return Some(Err(error)),
+                };
+                *slot = Some(Ty::const_argument(value as u128));
+                constants.push((name.clone(), value, Some(kind), None));
+                continue;
+            }
             let GArg::Ty(ty) = argument else { return None };
             let ty = crate::ast_types::tysyn(ty, None).ok()?;
             if ty != TySyn::Infer {
@@ -16144,6 +16220,9 @@ impl Program {
         Some((|| {
             let mut deferred_checks = Vec::new();
             for (&ty, (_, bounds)) in types.iter().zip(&function.generics) {
+                if declared_const_param(bounds).is_some() {
+                    continue;
+                }
                 for bound in bounds.iter().filter(|bound| !relaxed_bound(bound)) {
                     let mut element = ty;
                     while let Ty::Array(inner, _) = element {
@@ -16157,7 +16236,8 @@ impl Program {
                     }
                 }
             }
-            let mut values = Vec::with_capacity(args.len());
+            let mut values = constants;
+            values.reserve(args.len());
             for ((name, argument), input) in function.parameters.iter().zip(args).zip(inputs) {
                 let value = self.typed_const_argument(argument, input, depth + 1, "mismatched argument type in constant call", env)?;
                 values.push((name.clone(), value, Some(input), None));
@@ -16351,6 +16431,17 @@ impl Program {
             return None;
         }
         Some(self.const_int_t(&constant.name, depth))
+    }
+
+    /// Array lengths outside the concrete range of Ty::Array can still
+    /// be used by expressions that never materialize the array.
+    pub fn wide_array_len(&self, length: &crate::parse::Expr) -> Option<u64> {
+        if self.target.is_wasm() {
+            return None;
+        }
+        let usize_ty = It::of_ty(Ty::Usize);
+        let (n, ty) = self.eval_t(length, 0, usize_ty).ok()?;
+        (ty == usize_ty && n >= crate::types::CONST_LEN_BASE as i128).then_some(n as u64)
     }
 
     /// A constant expression's value and its scalar type, when it has one (a bool, a suffixed literal, a cast, a typed
@@ -17279,7 +17370,11 @@ impl Program {
             // (`X[0]` / `T.1` of a const array, byte string, tuple or struct)
             Expr::Index(b, i, sp) => {
                 // The array literal is initialized before its index is evaluated.
-                if let Expr::Array(elements) = strip_parens(b) {
+                let array = match strip_parens(b) {
+                    Expr::Ref(_, referent) => strip_parens(referent),
+                    other => other,
+                };
+                if let Expr::Array(elements) = array {
                     let element_ty = want.or_else(|| elements.iter().find_map(|element| self.static_ty(element)));
                     let mut values = Vec::with_capacity(elements.len());
                     for element in elements {
@@ -18116,10 +18211,27 @@ impl Program {
         if !self.match_ty_exact(decl.self_ty, ty, &mut solved) {
             return None;
         }
-        let params = decl.params.iter().zip(solved).map(|(name, ty)| Some((name.clone(), ty?))).collect::<Option<_>>()?;
+        let params: Vec<(String, Ty)> = decl.params.iter().zip(solved).map(|(name, ty)| Some((name.clone(), ty?))).collect::<Option<_>>()?;
+        // (the impl's const parameters by their values, typed as the struct declares them: `impl<const LIMBS: usize>
+        // Uint<LIMBS> { const LIMBS: usize = LIMBS; }` of crypto-bigint, whose `<U128>::LIMBS / 2` an impl header's
+        // argument is)
+        let values: Vec<_> = match decl.self_ty {
+            Ty::Struct(pattern) => {
+                let declared = self.const_param_tys.get(&self.base_of(pattern));
+                self.structs[pattern as usize].args.iter().enumerate().filter_map(|(i, &arg)| {
+                    let Ty::Param(j) = arg else { return None };
+                    let (_, declared) = declared?.iter().find(|(index, _)| *index == i)?;
+                    let kind = It::of_name(&self.const_decl(declared))?;
+                    let (name, value) = params.get(j as usize)?;
+                    Some((name.clone(), kind.wrap(value.const_argument_bits()? as i128), Some(kind), None))
+                }).collect()
+            }
+            _ => vec![],
+        };
         let env = TyEnv { self_sid, params, self_ty: Some(ty) };
         Some((|| {
             let expr = crate::parse::parse_expr(&constant.expr)?;
+            let expr = if values.is_empty() { expr } else { subst_consts(&expr, &values) };
             let declared = It::of_ty(constant.ty);
             let (value, inferred) = self.eval_t_in(&expr, depth + 1, declared, Some(&env))?;
             Ok(match declared {
@@ -19856,7 +19968,17 @@ impl Program {
                 Some(field) => self.owning_capture_field(ty, field, false),
                 None => Some(ty),
             };
-            receiver.is_some_and(|receiver| self.method_takes_self(receiver, method, edition))
+            receiver.is_some_and(|receiver| method.is_none_or(|method| self.method_takes_self(receiver, method, edition)))
+        }, &|path, fields| {
+            // Struct update reads only the fields without an explicit initializer.
+            let base = match path {
+                Some(path) => self.capture_field_path_ty(ty, path),
+                None => Some(ty),
+            };
+            let Some(Ty::Struct(id)) = base else { return false };
+            self.structs[id as usize].fields.iter().any(|(name, field, _)| {
+                !fields.iter().any(|(given, _)| given == name) && self.moved_by_name(*field)
+            })
         })
     }
 
@@ -26277,17 +26399,6 @@ impl Program {
             }
             t => format!("{t:?}").to_lowercase(),
         }
-    }
-
-    /// The payload of `TypeId::of::<T>()`, based on the type's structural identity.
-    pub fn type_id_bits(&self, t: Ty) -> u64 {
-        let mut structural = KeyHasher::new();
-        self.hash_ty(t, &mut structural);
-        let mut bits = 0xcbf2_9ce4_8422_2325_u64;
-        for byte in format!("{:032x}", structural.finish()).bytes() {
-            bits = (bits ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-        }
-        bits
     }
 
     /// For cache keys: hashes a type (a struct by its deep hash)

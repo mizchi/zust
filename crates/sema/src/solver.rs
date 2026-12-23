@@ -3601,7 +3601,8 @@ impl<'p> Solver<'p> {
 
     /// Two type arguments of one generic type that are certainly not one type: two scalars (`Foo<u8>` and
     /// `Foo<i32>`), a scalar and a struct, structs of two definitions, an integer literal's and a scalar that is no
-    /// integer or a struct (`Foo<{integer}>` and `Foo<()>`). Not a reference, a box or a pointer and another type:
+    /// integer or a struct (`Foo<{integer}>` and `Foo<()>`). References clash with numeric scalars.
+    /// Leave references to structs, boxes and pointers open:
     /// inference guesses those (`v.clone()` of a `&Vec<T>` that is not Clone is the reference, `(*p).clone()` of a
     /// `Box<i32>` the box), and a later use corrects the guess. Each is a representative's shape and whether it is
     /// an integer literal's
@@ -3609,14 +3610,15 @@ impl<'p> Solver<'p> {
         let scalar = |s: Option<Shape>| matches!(s, Some(Shape::Known(t)) if t != Ty::Never && scalar_ty(t));
         let is_struct = |s: Option<Shape>| matches!(s, Some(Shape::Known(Ty::Struct(_)) | Shape::Adt(..)));
         // (an integer literal's type not known yet, and a scalar that is no integer or a struct)
-        let no_int = |s: Option<Shape>| is_struct(s) || matches!(s, Some(Shape::Known(t)) if t != Ty::Never && scalar_ty(t) && !t.is_int());
+        let reference = |s: Option<Shape>| matches!(s, Some(Shape::Ref(..) | Shape::Known(Ty::Ref(..))));
+        let no_int = |s: Option<Shape>| reference(s) || is_struct(s) || matches!(s, Some(Shape::Known(t)) if t != Ty::Never && scalar_ty(t) && !t.is_int());
         match (x, y) {
             (None, None) => false,
             (None, _) => xi && no_int(y),
             (_, None) => yi && no_int(x),
             (Some(Shape::Known(a)), Some(Shape::Known(b))) if a == b => false,
-            _ if scalar(x) => scalar(y) || is_struct(y),
-            _ if scalar(y) => is_struct(x),
+            _ if scalar(x) => scalar(y) || is_struct(y) || reference(y),
+            _ if scalar(y) => is_struct(x) || reference(x),
             // (structs of two definitions)
             (Some(Shape::Adt(a, ..)), Some(Shape::Adt(b, ..))) => a != b,
             (Some(Shape::Adt(a, ..)), Some(Shape::Known(Ty::Struct(i)))) | (Some(Shape::Known(Ty::Struct(i))), Some(Shape::Adt(a, ..))) => self.prog.base_of(i) != a,

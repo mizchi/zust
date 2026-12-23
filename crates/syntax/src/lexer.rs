@@ -1078,7 +1078,7 @@ fn doc_attr_text(s: &[u8], start: usize, end: usize) -> bool {
     s.get(j) == Some(&b']')
 }
 
-fn string_lit_at(s: &[u8], i: usize) -> Option<usize> {
+pub(crate) fn string_lit_at(s: &[u8], i: usize) -> Option<usize> {
     if matches!(s.get(i), Some(b'"' | b'b' | b'r' | b'c')) { string_lit(s, i) } else { None }
 }
 
@@ -1452,6 +1452,25 @@ mod tests {
     /// A path through glob re-exports names the item they reach: in a dependency crate, `crate::uid_t` with the
     /// root's `pub use unix::*;`, and `mylibc::passwd` from outside through two globs (`pub use self::linux::*;` in
     /// unix). libc 0.2: `crate::gid_t` in `unix/linux_like` was "cannot find type"
+    #[test]
+    fn public_variant_glob_keeps_the_value_beside_a_module() {
+        let src = r#"
+pub mod dep {
+    mod inner {
+        pub enum state { ready, done }
+        pub use state::*;
+    }
+    mod state {}
+    mod ready {}
+    pub use inner::*;
+}
+fn main() { dep::ready.run(); }
+"#;
+        let out = rename_module_collisions_in(src, &["dep".to_string()]).unwrap();
+        assert!(out.contains("mod ready {}"), "{out}");
+        assert!(out.contains("dep__inner__state::ready.run()"), "{out}");
+    }
+
     #[test]
     fn paths_through_glob_reexports() {
         let src = "mod mylibc {\n    pub mod unix {\n        pub type uid_t = u32;\n        pub mod linux {\n            pub struct passwd { pub pw_uid: crate::uid_t }\n            pub fn uid(p: &passwd) -> crate::uid_t { p.pw_uid }\n        }\n        pub use self::linux::*;\n    }\n    pub use unix::*;\n}\nfn main() {\n    let p = mylibc::passwd { pw_uid: 1 };\n    let _u: mylibc::uid_t = mylibc::uid(&p);\n}\n";
@@ -8719,7 +8738,7 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"io", b"Take") => NS_TYPE,
         // (`use std::io::{copy, repeat};`: io's functions, not ptr's `copy` nor Iterator's `repeat`)
         (b"io", b"copy" | b"repeat") => NS_VALUE,
-        (b"std", b"process") | (b"process", b"ExitStatus" | b"Output" | b"Stdio" | b"Child" | b"ChildStdin" | b"ChildStdout" | b"ChildStderr") => NS_TYPE,
+        (b"std", b"process") | (b"process", b"ExitCode" | b"ExitStatus" | b"Output" | b"Stdio" | b"Child" | b"ChildStdin" | b"ChildStdout" | b"ChildStderr") => NS_TYPE,
         // (std::os::unix::net, whose `SocketAddr` is another type than std::net's: `net::SocketAddr` through it is
         // written from the root, where prelude::unix_socket_addr finds it)
         (b"std", b"os") | (b"unix", b"net") => NS_TYPE,
@@ -10141,7 +10160,11 @@ fn rename_module_collisions_pass(
                 // Module globs were resolved above. Enum globs in a block must be
                 // qualified while their lexical bounds are still available.
                 if !variant_names.is_empty() && !path.is_empty() {
-                    if let Some(m) = resolve_path(sc, &path, k, &use_names, use_lead(k)) {
+                    // A locally declared enum wins over a same-named
+                    // module at the crate root in a relative glob.
+                    let local_enum = path.len() == 1 && !use_lead(k)
+                        && variant_owners.iter().any(|(at, _)| block_of[*at] == block_of[k] && tok(*at + 1) == path[0]);
+                    if !local_enum && let Some(m) = resolve_path(sc, &path, k, &use_names, use_lead(k)) {
                         if let Some((start, end)) = in_block {
                             block_globs.entry((start, end, sc)).or_default().push(m);
                         }
@@ -10419,6 +10442,7 @@ fn rename_module_collisions_pass(
                 variants.extend(variant_toks[range.clone()].iter().map(|&i| (tok(i).to_vec(), is_sym(i + 1, b'{'))));
             }
             let names = names_with!(&final_globs, &map);
+            let mut public_variants = vec![];
             // Flattened type names identify module-owned enums, including ones reached through imports.
             let mut owners = LMap::default();
             for ((block, en), variants) in &enum_variants {
@@ -10482,6 +10506,7 @@ fn rename_module_collisions_pass(
                             || import_ns.get(&(sc, local.clone())).is_some_and(|&d| d & ns != 0)) {
                             return;
                         }
+                        if glob && pub_before(&toks, s, k) { public_variants.push((sc, local.clone())); }
                         import_ns.insert((sc, local.clone()), ns);
                         imports.push((sc, local.clone(), qualified.clone()));
                     }
@@ -10493,6 +10518,7 @@ fn rename_module_collisions_pass(
                     add_variant(&variant, local, record, false);
                 }
             }
+            vis.imports.extend(public_variants);
             continue;
         }
         for (sc, k2, n2, other, in_block) in seconds {
@@ -10817,7 +10843,7 @@ fn rename_module_collisions_pass(
         // (nor a method's `fn find(&self ..)` in an impl / trait beside a module's `fn find`: only the item is renamed.
         // A fn nested in a body is renamed with its calls, as before)
         let method_def = k >= 1 && is_id(k - 1, b"fn") && !def_tok[k] && assoc_body[k];
-        if prev_dot || prev_path || assoc_def || method_def {
+        if prev_dot || prev_path || assoc_def || method_def || k > 0 && is_id(k - 1, b"mod") {
             k += 1;
             continue;
         }
@@ -10969,6 +10995,8 @@ fn rename_module_collisions_pass(
                             break;
                         }
                         NS_MACRO
+                    } else if want == NS_ANY && after + 1 < toks.len() && is_sym(after, b'.') && !is_sym(after + 1, b'.') {
+                        NS_VALUE
                     } else if want == NS_ANY && names.split_ns(m, &segs[cut]) {
                         NS_TYPE
                     } else {

@@ -959,7 +959,25 @@ impl Cx<'_> {
         self.bk.for_items.push(items.unwrap_or_default());
         self.bk.for_temps.push(temp);
         let st0 = self.bk.stmt_temps.len();
-        let r = self.for_inner(f, subslice_loan);
+        let r = self.for_inner(f, subslice_loan).map_err(|error| {
+            // An empty iterator supplies no element type. Point at the
+            // method lookup that needs the loop binding's concrete type.
+            if error.contains("type annotations needed for an empty array")
+                && let Expr::For(_, pat, _, block) = f
+            {
+                let mut bindings = vec![];
+                crate::ast_closure::pat_idents(pat, &mut bindings);
+                for stmt in &block.stmts {
+                    let crate::parse::Stmt::Expr(Expr::MethodCall(receiver, ..), _) = stmt else { break };
+                    if let Expr::Path(None, p) = strip_paren(receiver)
+                        && let [name] = p.segs.as_slice() && bindings.contains(&name.name)
+                    {
+                        return self.at(p.pos, format!("type annotations needed for `{}` (E0282)", name.name));
+                    }
+                }
+            }
+            error
+        });
         // (the temporaries of the iterator's expression go away with the loop, a terminating scope: after it, before
         // the locals of a block whose tail it is)
         self.bk_temps_end(st0);
@@ -3887,7 +3905,7 @@ impl Cx<'_> {
                     // (a program's type renamed against the prelude's: its own name, crate::prelude::rename_user_collisions)
                     Expr::Lit(format!("{:?}", tn.replace("__u_", "")), Default::default())
                 } else {
-                    let h = self.prog.type_id_bits(t);
+                    let h = self.prog.type_id_bits(t, &p.segs[n - 1].text);
                     let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
                     Expr::Struct(crate::parse::Path { call_origin: None, global: false, segs: vec![seg("TypeId")], pos: Default::default() }, vec![("t".into(), Expr::Lit(format!("{h}u64"), Default::default()))], None)
                 };
@@ -4594,6 +4612,19 @@ impl Cx<'_> {
         }
         let mut id = match self.prog.fn_by_p(&PPath::of(p), self.self_sid) {
             Some(id) => self.prog.fn_of_path_self(id, p, &self.env),
+            // Layout queries are intrinsics at direct calls. Only a use
+            // as a function item needs the address of a monomorphized body.
+            None if matches!(p.segs.last()?.name.as_str(), "size_of" | "align_of")
+                && (p.segs.len() == 1 || matches!(p.segs.as_slice(), [root, module, _]
+                    if matches!(root.name.as_str(), "std" | "core") && module.name == "mem")) =>
+            {
+                let helper = match p.segs.last()?.name.as_str() {
+                    "size_of" => "__exr_size_of_item",
+                    "align_of" => "__exr_align_of_item",
+                    _ => return None,
+                };
+                *self.prog.index.get(helper)?
+            }
             // (`S::f` where f is a default fn of a trait S implements)
             None => match self.path_self_ty(p)? {
                 Ty::Struct(sid) => self.prog.default_method(sid, &p.segs[1].name)?,

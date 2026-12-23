@@ -382,6 +382,23 @@ impl Cx<'_> {
             {
                 self.result_of(t, "Infallible")
             }
+            // A unit variant has no fields to infer its type from. A
+            // pattern of the same enum may spell out all its arguments.
+            Expr::Path(None, path) if path.segs.iter().all(|s| s.args.is_empty())
+                && pats.iter().any(|p| matches!(p, Pat::Path(pa) | Pat::TupleStruct(pa, _) | Pat::Struct(pa, ..)
+                    if pa.segs.iter().any(|s| !s.args.is_empty())))
+                && let Some((sid, _)) = self.prog.variant_by_p(&crate::program::PPath::of(path), self.self_sid)
+                && !self.prog.structs[sid as usize].generics.is_empty() =>
+            {
+                pats.iter().find_map(|p| {
+                    let (Pat::Path(pa) | Pat::TupleStruct(pa, _) | Pat::Struct(pa, ..)) = p else { return None };
+                    let args = &pa.segs.iter().find(|s| !s.args.is_empty())?.args;
+                    let (other, _) = self.prog.variant_by_p(&crate::program::PPath::of(pa), self.self_sid)?;
+                    if self.prog.base_of(other) != self.prog.base_of(sid) { return None; }
+                    let ts = self.turbofish_targs(sid, args).ok()?.into_iter().collect::<Option<Vec<_>>>()?;
+                    self.prog.instantiate(self.prog.base_of(sid), ts).ok().map(Ty::Struct)
+                }).or(self.bare_none_ty(scrut, &pats)?)
+            }
             e @ (Expr::Call(..) | Expr::MethodCall(..) | Expr::Tuple(..)) => self.inferred_scrutinee_type(e),
             _ => self.bare_none_ty(scrut, &pats)?,
         };
@@ -1961,6 +1978,13 @@ impl Cx<'_> {
                 let (pos, msg) = self.generic_path_pat(path).unwrap();
                 Err(self.at(pos, msg))
             }
+            // A qualified unit variant such as <Alias<_>>::None is
+            // parsed as an expression pattern but tests the enum tag.
+            Pat::Lit(e) if let Expr::Path(None, path) = strip_paren(e)
+                && (self.variant_on(path, p.ty()).is_some() || self.path_const_pat(path)) =>
+            {
+                self.pat_test(&Pat::Path(path.clone()), p, fail)
+            }
             Pat::Lit(e) if self.user_code && self.generic_qpath_pat(e).is_some() => {
                 Err(self.at(self.generic_qpath_pat(e).unwrap(), "constant pattern cannot depend on generic parameters (E0158)".to_string()))
             }
@@ -2414,6 +2438,27 @@ impl Cx<'_> {
             }
             variant = self.prog.structs[sid as usize].is_enum;
             self.prog.structs[sid as usize].variants[vi].fields.clone()
+        } else if let Ty::Struct(owner) = p.ty()
+            && let [segment] = path.segs.as_slice()
+            && self.prog.aliases.contains_key(&segment.name)
+        {
+            let actual = Ty::Struct(owner);
+            let (template, count) = match self.prog.generic_record_alias(path, &self.env, self.edition()).transpose()
+                .map_err(|message| self.at(path.pos, message))?
+            {
+                Some(alias) => alias,
+                None => {
+                    let alias = self.parse_ty(&crate::parse::Ty::Path(None, path.clone()))?;
+                    let Ty::Struct(id) = alias else { return err(path.pos, self.no_variant_msg(path)) };
+                    (id, 0)
+                }
+            };
+            if self.prog.structs[owner as usize].is_enum
+                || !self.prog.match_ty_exact(Ty::Struct(template), actual, &mut vec![None; count])
+            {
+                return err(path.pos, format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(actual), self.prog.tn(Ty::Struct(template))));
+            }
+            self.prog.structs[owner as usize].fields.clone()
         } else if self.pat_struct_by(path).is_some() {
             self.tuple_struct_fields(path, p.ty(), SP)?
         } else {

@@ -3373,8 +3373,12 @@ fn pat_reads(p: &Pat) -> bool {
 
 /// pat_reads for a scrutinee of type t: a pattern of a struct that is not an enum tests nothing of the struct itself
 /// (`match y { Y(_, ref mut b) => b }` after `y.0` is borrowed mutably), only what its parts' patterns test
-fn pat_reads_ty(prog: &Program, p: &Pat, t: Option<Ty>) -> bool {
-    let plain = |sid: u32| !prog.structs[sid as usize].is_enum;
+fn pat_reads_ty(cx: &Cx<'_>, p: &Pat, t: Option<Ty>) -> bool {
+    // An exhaustive single-variant enum needs no discriminant read either.
+    let plain = |sid: u32| {
+        let sd = &cx.prog.structs[sid as usize];
+        !sd.is_enum || sd.variants.len() == 1 && !cx.foreign_non_exhaustive(sid).contains(&None)
+    };
     match (p, t) {
         (Pat::TupleStruct(_, ps), Some(Ty::Struct(sid))) if plain(sid) => ps.iter().any(pat_reads),
         (Pat::Struct(_, fps, _), Some(Ty::Struct(sid))) if plain(sid) => fps.iter().any(|(_, q)| pat_reads(q)),
@@ -3551,7 +3555,7 @@ impl Cx<'_> {
             return self.scrutinee_as(e, expected);
         }
         let st = if super::is_place_expr(e) { self.bk_place(e).and_then(|x| x.1) } else { None };
-        let quiet = super::is_place_expr(e) && !pats.iter().any(|p| pat_reads_ty(self.prog, p, st));
+        let quiet = super::is_place_expr(e) && !pats.iter().any(|p| pat_reads_ty(self, p, st));
         self.bk_frame();
         if quiet {
             self.bk.place_depth += 1;

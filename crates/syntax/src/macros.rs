@@ -1318,7 +1318,7 @@ fn expanded_extern_error(body: &str, cfg: &crate::cfg::CfgSet, src: &str) -> Opt
     if cfg.extern_bindings.iter().any(|n| n == name) {
         return Some(format!("the name `{name}` is defined multiple times (E0259)"));
     }
-    if cfg.edition >= 2018 && name != word(original)
+    if name != word(original)
         && (name == "core" || name == "std" && !src.contains("#![no_std]")) && !src.contains("#![no_core]")
     {
         return Some("macro-expanded `extern crate` items cannot shadow names passed with `--extern`".into());
@@ -1392,7 +1392,7 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str) -> Opt
             Bind::Many(children) => children.iter().find_map(generic),
         }
     }
-    fn walk(body: &[Pt], attr: bool, cfg_attrs: bool, variants: bool, pat: &[Pt], checks: &mut Vec<PathCheck>) {
+    fn walk(body: &[Pt], attr: bool, cfg_attrs: bool, variants: bool, pat: &[Pt], checks: &mut Vec<PathCheck>, edition: u16) {
         let word = |i, w: &str| matches!(body.get(i), Some(Pt::Tok(TokenTree::Ident(id))) if id == w);
         let punct = |i, c| matches!(body.get(i), Some(Pt::Tok(TokenTree::Punct(p))) if p.as_char() == c);
         for (i, part) in body.iter().enumerate() {
@@ -1411,15 +1411,28 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str) -> Opt
                     }
                     let cfg_attr = attr && i == 1 && word(0, "cfg_attr");
                     let enum_body = *d == Delimiter::Brace && i >= 2 && word(i - 2, "enum");
-                    walk(ps, is_attr, cfg_attr, enum_body, pat, checks);
+                    walk(ps, is_attr, cfg_attr, enum_body, pat, checks, edition);
                 }
                 Pt::Rep(ps, ..) => {
                     let variant = variants && (i == 0 || punct(i - 1, ',') || matches!(body.get(i - 1), Some(Pt::Var(..))));
-                    walk(ps, attr, cfg_attrs, variant, pat, checks);
+                    walk(ps, attr, cfg_attrs, variant, pat, checks, edition);
+                }
+                // Literal identifiers belong to the macro definition's
+                // edition. An interpolated ident retains the caller's edition.
+                Pt::Tok(TokenTree::Ident(id)) if i > 0 && edition >= 2018 && word(i - 1, "fn") => {
+                    let message = if id == "async" { "expected identifier, found keyword `async`" }
+                        else if id == "await" { "expected identifier, found keyword `await`" }
+                        else if id == "try" { "expected identifier, found keyword `try`" }
+                        else if id == "dyn" { "expected identifier, found keyword `dyn`" }
+                        else if edition >= 2024 && id == "gen" { "expected identifier, found keyword `gen`" }
+                        else { continue };
+                    checks.push(PathCheck::Reserved(id.span(), message));
                 }
                 Pt::Var(n, _, span) => {
                     if n == "crate" && fragment(pat, n).is_none() {
-                        if i >= 2 && punct(i - 2, ':') && punct(i - 1, ':') {
+                        if i > 0 && word(i - 1, "use") && punct(i + 1, ';') {
+                            checks.push(PathCheck::Reserved(*span, "imports need to be explicitly named"));
+                        } else if i >= 2 && punct(i - 2, ':') && punct(i - 1, ':') {
                             checks.push(PathCheck::Reserved(*span, "`$crate` in paths can only be used in start position"));
                         } else if i > 0 && ["fn", "struct", "enum", "type", "mod", "trait", "union"].iter().any(|s| word(i - 1, s)) || (i > 0 && word(i - 1, "as") && !punct(i + 1, ':')) {
                             checks.push(PathCheck::Reserved(*span, "expected identifier, found reserved identifier `$crate`"));
@@ -1499,7 +1512,7 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str) -> Opt
                 out.push(PathCheck::Item(name.clone()));
             }
         }
-        walk(&rule.body, false, false, false, &rule.pat, &mut out);
+        walk(&rule.body, false, false, false, &rule.pat, &mut out, rule.edition);
         out
     });
     checks.iter().find_map(|check| match check {
@@ -2473,6 +2486,19 @@ fn only_cfg_attrs(body: &str) -> bool {
 /// A spliced braced macro is already a statement. Keep an attributed
 /// block expression a statement when its fragment was wrapped in parentheses.
 fn attributed_block_statement(mut body: String) -> String {
+    // An invocation forwarded by a braced statement is still in statement
+    // position on the next expansion round. In particular, an empty
+    // expansion must leave no unit expression before the block's tail.
+    if body.trim_end().ends_with([')', ']']) && body.contains('!') && calls_only(&body) {
+        let tokens = crate::lexer::tokenize(body.as_bytes());
+        let (close, _) = bracket_tables::<false>(body.as_bytes(), &tokens);
+        if let Some(open) = close.iter().position(|&end| end == tokens.len() - 1) {
+            let end = tokens.last().unwrap().1;
+            body.replace_range(end..end + 1, "}");
+            body.replace_range(tokens[open].1..tokens[open].2, "{");
+        }
+        return body;
+    }
     if !body.trim_start().starts_with('#') || !body.trim_end().ends_with(')') {
         return body;
     }
@@ -3901,12 +3927,18 @@ pub fn append_dependency_macros(out: &mut String, definitions: &str, name: &str)
     }
     let tokens = crate::lexer::tokenize(definitions.as_bytes());
     let mut start = 0;
-    for pair in tokens.windows(2) {
+    for (i, pair) in tokens.windows(2).enumerate() {
         let (dollar_kind, dollar_start, dollar_end) = pair[0];
         let (word_kind, word_start, word_end) = pair[1];
         if dollar_kind == 1 && word_kind == 0 && &definitions[dollar_start..dollar_end] == "$"
             && &definitions[word_start..word_end] == "crate"
         {
+            // A bare use of $crate must be diagnosed if this arm is selected.
+            if i > 0 && &definitions[tokens[i - 1].1..tokens[i - 1].2] == "use"
+                && tokens.get(i + 2).is_some_and(|&(_, a, b)| &definitions[a..b] == ";")
+            {
+                continue;
+            }
             out.push_str(&definitions[start..dollar_start]);
             out.push_str("::");
             out.push_str(name);
@@ -4201,6 +4233,21 @@ fn collect_defs(
                         Err(e) => macro_lex_error(text, body_start, inner, e),
                         Ok(_) => msg,
                     })?;
+                // Only the follow set of `pat` changes in the 2021 edition.
+                // Reuse the matcher check so nested repetitions are covered too.
+                if edition < 2021 && !external && !appended && dependency.is_none()
+                    && lint_scopes.as_deref().is_some_and(|s| unused::Scope::or_patterns_denied(s, i))
+                    && let Some((_, location)) = &usage
+                {
+                    for rule in &rules {
+                        if let Err((fragment, _)) = check_follow(&rule.pat, &[], true)
+                            && fragment.ends_with(":pat") && check_follow(&rule.pat, &[], false).is_ok()
+                            && let Some((line, col)) = location(toks[i].1)
+                        {
+                            return Err(format!("{line}:{}: the meaning of the `pat` fragment specifier is changing in Rust 2021, which may affect this macro", col + 1));
+                        }
+                    }
+                }
                 let module_scope = !external && (depth[i] == 0 || item_scope(b, &toks, &close, &depth, i));
                 for rule in &mut rules {
                     rule.site = site.clone();
@@ -4384,6 +4431,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         b"stringify" => Some("stringify"),
         b"file" if track_file => Some("file"),
         b"module_path" if track_module_path => Some("module_path"),
+        b"panic" => Some("panic"),
         _ => scoped_assertion(name),
     };
     // (first a look at the bytes: most sources define no name twice, or twice the same (a generated module's copy),
@@ -4830,6 +4878,7 @@ struct MacroImport<'a> {
     standard_root: Option<&'a str>,
     absolute: bool,
     public: bool,
+    glob: bool,
     module: usize,
 }
 
@@ -4963,7 +5012,7 @@ impl<'a> MacroAliases<'a> {
                     && tk(k + 2) == "as" && ident(k + 3) && tk(k + 4) == ";"
                 {
                     aliases.names.entry(tk(k + 3).into()).or_default().push(MacroImport {
-                        start, end, target: "derive", standard_root: None, absolute: false, public, module
+                        start, end, target: "derive", standard_root: None, glob: false, absolute: false, public, module
                     });
                 }
                 if let MacroSources::Exported { public_only, local, .. } = sources {
@@ -5026,7 +5075,7 @@ impl<'a> MacroAliases<'a> {
                         MacroSources::Standard(standard) if standard.contains(&macro_name) && alias != "_" => Some(tk(root)),
                         _ => return,
                     };
-                    aliases.names.entry(alias.to_string()).or_default().push(MacroImport { start, end, target: macro_name, standard_root, absolute, public, module });
+                    aliases.names.entry(alias.to_string()).or_default().push(MacroImport { start, end, target: macro_name, standard_root, absolute, public, module, glob: false });
                 };
                 let mut add_path = |item, terminators: &[&str]| {
                     if matches!(tk(root), "core" | "std") && tk(item) == "pin"
@@ -5238,7 +5287,7 @@ impl<'a> MacroAliases<'a> {
                     self.has_local |= target.starts_with('\0');
                     self.names.entry(alias.clone()).or_default().push(MacroImport {
                         start: import.start, end: import.end, target, standard_root: None,
-                        absolute: false, public: import.public, module: import.module,
+                        absolute: false, public: import.public, module: import.module, glob: *glob,
                     });
                 }
                 break;
@@ -5565,6 +5614,86 @@ pub fn expand_with(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm
     expand_with_crate_root(src, cfg, pms, None)
 }
 
+/// Probe a macro call during source discovery, preserving the caller's
+/// macro state. A failed probe is left for ordinary expansion to diagnose.
+fn probe_expansion(prefix: &str, invocation: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {
+    // The isolated source has no enclosing module or workspace source map.
+    let probe_cfg = crate::cfg::CfgSet {
+        crate_name: None,
+        source_files: None,
+        source_lines: vec![],
+        builtin_reexports: vec![],
+        macro_editions: vec![],
+        macro_reexports: vec![],
+        ..cfg.clone()
+    };
+    let mut isolated = prefix.to_owned();
+    isolated.push('\n');
+    const MARKER: &str = "const __zust_file_module_marker: () = ();";
+    isolated.push_str(MARKER);
+    isolated.push('\n');
+    isolated.push_str(invocation);
+    let joined = join_macro_rules_bang(&isolated);
+    let exports = EXPORTED.with(|exports| std::mem::take(&mut *exports.borrow_mut()));
+    let bad_definition = BAD_DEF.with(|bad| bad.replace(false));
+    let bad_fragment = BAD_FRAGMENT.with(|bad| bad.take());
+    let bad_follow = BAD_FOLLOW.with(|bad| bad.take());
+    let expanded = expand_joined(joined.as_deref().unwrap_or(&isolated), Some(&probe_cfg), &[], None, false, false, None, None, Some(MARKER));
+    EXPORTED.with(|current| *current.borrow_mut() = exports);
+    BAD_DEF.with(|bad| bad.set(bad_definition));
+    BAD_FRAGMENT.with(|bad| bad.replace(bad_fragment));
+    BAD_FOLLOW.with(|bad| bad.replace(bad_follow));
+    let expanded = expanded.ok()?.0?;
+    let (_, replacement) = expanded.rsplit_once(MARKER)?;
+    Some(replacement.trim().to_owned())
+}
+
+/// Resolve macro arguments to file and environment builtins before reading
+/// their inputs, so overlays and cache dependencies use the actual paths.
+pub(crate) fn expand_input_arguments(src: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {
+    if (memchr::memmem::find(src.as_bytes(), b"include").is_none()
+        && memchr::memmem::find(src.as_bytes(), b"env!").is_none()) || !src.contains("macro_rules")
+    {
+        return None;
+    }
+    let tokens = crate::lexer::tokenize(src.as_bytes());
+    let (close, depth) = brackets(src.as_bytes(), &tokens);
+    let tok = |i| tokens.get(i).map_or("", |&(_, a, b): &(u8, usize, usize)| &src[a..b]);
+    let mut out = None::<String>;
+    let mut start = 0;
+    let mut calls = vec![];
+    let mut i = 0;
+    while i + 3 < tokens.len() {
+        if depth[i] == 0 && matches!(tok(i), ";" | "}") {
+            start = tokens[i].2;
+        }
+        if tok(i) == "macro_rules" && tok(i + 1) == "!" && close[i + 3] != usize::MAX {
+            i = close[i + 3];
+            if depth[i] == 0 { start = tokens[i].2; }
+        } else if tok(i) == "stringify" && tok(i + 1) == "!" && close[i + 2] != usize::MAX {
+            i = close[i + 2];
+        } else if matches!(tok(i), "include" | "include_str" | "include_bytes" | "env" | "option_env")
+            && tok(i + 1) == "!" && tok(i + 2) == "(" && close[i + 2] != usize::MAX
+            && tok(i + 4) == "!" && tok(i + 3) != "concat" && start > 0
+        {
+            let end = close[i + 2];
+            calls.push((start, tokens[i + 2].2, tokens[end].1));
+            i = end;
+        }
+        i += 1;
+    }
+    for (start, a, b) in calls.into_iter().rev() {
+        let arg = &src[a..b];
+        let Some(expanded) = probe_expansion(&src[..start], arg, cfg) else { continue };
+        if let Some(path) = crate::macro_text::literal_string(&expanded) {
+            let mut literal = str_literal(&path);
+            literal.extend(arg.chars().filter(|&ch| ch == '\n'));
+            out.get_or_insert_with(|| src.to_owned()).replace_range(a..b, &literal);
+        }
+    }
+    out
+}
+
 /// Expand file-level macro calls that can name an external module through a
 /// metavariable. Module loading needs the concrete declaration before the rest
 /// of the crate is expanded.
@@ -5627,16 +5756,6 @@ pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> O
             break;
         }
     }
-    // The isolated source has no enclosing module or workspace source map.
-    let probe_cfg = crate::cfg::CfgSet {
-        crate_name: None,
-        source_files: None,
-        source_lines: vec![],
-        builtin_reexports: vec![],
-        macro_editions: vec![],
-        macro_reexports: vec![],
-        ..cfg.clone()
-    };
     let mut output = None::<String>;
     for (name, start, end) in callers.into_iter().rev().filter(|(name, _, _)| names.contains(name)) {
         if macro_use_at.is_some_and(|at| at < start)
@@ -5646,22 +5765,8 @@ pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> O
         }
         // Replay the preceding items so invocations that define or shadow macros
         // establish the same textual scope. Only the selected invocation is replaced.
-        let mut isolated = src[..start].to_owned();
-        isolated.push('\n');
-        const MARKER: &str = "const __zust_file_module_marker: () = ();";
-        isolated.push_str(MARKER);
-        isolated.push('\n');
-        isolated.push_str(&src[start..end]);
-        let joined = join_macro_rules_bang(&isolated);
-        let exports = EXPORTED.with(|exports| std::mem::take(&mut *exports.borrow_mut()));
-        let bad_definition = BAD_DEF.with(|bad| bad.replace(false));
-        let expanded = expand_joined(joined.as_deref().unwrap_or(&isolated), Some(&probe_cfg), &[], None, false, false, None, None, Some(MARKER));
-        EXPORTED.with(|current| *current.borrow_mut() = exports);
-        BAD_DEF.with(|bad| bad.set(bad_definition));
-        let Ok((Some(expanded), _)) = expanded else { continue };
-        let Some((_, replacement)) = expanded.rsplit_once(MARKER) else { continue };
-        let replacement = replacement.trim_start().trim_end();
-        if !file_module_items(replacement) {
+        let Some(replacement) = probe_expansion(&src[..start], &src[start..end], cfg) else { continue };
+        if !file_module_items(&replacement) {
             continue;
         }
         let invocation = &src[start..end];
@@ -5854,6 +5959,25 @@ fn literal_argument_expansion(body: &str) -> bool {
     }
 }
 
+// An expansion may introduce a stronger binding for its own path.
+// A named import wins over a glob, and a block module shadows an
+// outer module. Neither can retroactively select a different macro.
+fn expansion_shadows_path(body: &str, name: &str, qualifier: Option<&str>, weak: bool) -> bool {
+    let body = body.trim_start();
+    if let Some(module) = qualifier {
+        if !body.starts_with("mod") { return false; }
+        let ts = crate::lexer::tokenize(body.as_bytes());
+        let token = |i| ts.get(i).map_or("", |&(_, a, b)| &body[a..b]);
+        return token(0) == "mod" && token(1) == module && token(2) == "{";
+    }
+    if !weak || !body.starts_with("use") { return false; }
+    let ts = crate::lexer::tokenize(body.as_bytes());
+    let token = |i| ts.get(i).map_or("", |&(_, a, b)| &body[a..b]);
+    if token(0) != "use" { return false; }
+    let Some(end) = (1..ts.len()).find(|&i| token(i) == ";") else { return false };
+    end > 1 && token(end - 1) == name && !ts[1..end].iter().any(|&(_, a, b)| &body[a..b] == "{")
+}
+
 fn expand_joined(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>, track_aliases: bool,
     resolve_columns: bool, out_spans: Option<&mut MacroSpans>, mut generated_exports: Option<&mut String>,
@@ -5909,7 +6033,7 @@ fn expand_joined(
             macro_reexports.iter().find(|dependency| dependency.definitions.contains(&offset))
                 .map(|dependency| dependency.definitions.start)
         };
-        (edition, external, dependency)
+        (edition, external || dependency.is_some(), dependency)
     };
     let mut origins = ExpansionOrigins::default();
     origins.spans = out_spans.as_deref().cloned();
@@ -6118,6 +6242,7 @@ fn expand_joined(
         let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && b[toks[k].1] == c;
         let mut reps: Vec<(usize, usize, String, OriginMarks, Option<Context>)> = vec![];
         let mut eager_args: Vec<(usize, u32)> = vec![];
+        let mut generated_definitions: Vec<(String, usize, usize)> = vec![];
         let mut i = 0;
         let n = toks.len();
         while i + 2 < n {
@@ -6142,6 +6267,17 @@ fn expand_joined(
             let is_stringify = name == "stringify";
             let qualified = colons(i);
             let bare_stringify = is_stringify && !qualified;
+            // A textual definition made by a previous invocation is
+            // more expanded than an already visible outer binding.
+            if !qualified && !generated_definitions.is_empty() {
+                let display = display_macro_name(name);
+                if generated_definitions.iter().any(|(n, start, end)| i < *end && n == display
+                    && (crate::lexer::is_std_macro(display) || first.get(name).is_some_and(|at| at < start)))
+                {
+                    let at = crate::parse::pos_at(&text, ident_start, crate::parse::Pos { line: 1, col: 0 });
+                    return Err(format!("{}:{}: `{display}` is ambiguous (E0659)", at.line, at.col + 1));
+                }
+            }
             let key = if qualified { name } else { origins.scoped_name(name, ident_start) };
             let module_target = aliases.module_macros.as_deref().and_then(|paths| {
                 aliases.exported_module_call(paths, i, tk_str, |segment| toks[segment].0 == 0 && !label(segment))
@@ -6470,6 +6606,9 @@ fn expand_joined(
                                 let location = span_start(span).and_then(|at| {
                                     if input {
                                         input_location(at).or_else(|| LineIndex::new(&text).at(args_start + at))
+                                    } else if r.external {
+                                        // Dependency definitions are appended after the user's source.
+                                        None
                                     } else {
                                         r.site.as_ref()?.locate(at, lines.as_ref().unwrap_or_else(|| error_lines.get_or_init(|| LineIndex::new(src))))
                                     }
@@ -6568,6 +6707,21 @@ fn expand_joined(
                             // A parenthesized invocation at the end of a block
                             // or directly after `=` must supply an expression.
                             // Check before wrapping the expansion in a block.
+                            if r.external && sym(ge, b')')
+                                && matches!(r.body.last(), Some(Pt::Tok(TokenTree::Punct(p))) if p.as_char() == ';')
+                                && !cfg.is_some_and(|c| c.cap_lints)
+                                && memchr::memmem::find(b, b"semicolon_in_expressions_from_non_local_macros").is_some()
+                            {
+                                let mut start = i;
+                                while start >= 3 && colons(start) && toks[start - 3].0 == 0 { start -= 3; }
+                                if start > 0 && (sym(start - 1, b'=') || start > 1 && sym(start - 2, b'=') && sym(start - 1, b'>')
+                                    || sym(ge + 1, b'}') && matches!(tk(start - 1), b"{" | b";" | b"}") && !in_items())
+                                    && unused::Scope::foreign_semicolon_denied(&unused::Scope::all(b, &toks, &close), i)
+                                {
+                                    let at = crate::parse::pos_at(&text, toks[start].1, crate::parse::Pos { line: 1, col: 0 });
+                                    return Err(format!("{}:{}: trailing semicolon in macro used in expression position", at.line, at.col + 1));
+                                }
+                            }
                             if !r.external && sym(ge, b')') && i > 0
                                 && (sym(i - 1, b'=') || i > 1 && sym(i - 2, b'=') && sym(i - 1, b'>')
                                     || sym(ge + 1, b'}') && matches!(tk(i - 1), b"{" | b";" | b"}")
@@ -6600,6 +6754,33 @@ fn expand_joined(
                             {
                                 body = format!("{n}__mh");
                             }
+                            let expansion = body.trim_start();
+                            if r.external && (expansion.starts_with("use") || expansion.starts_with("mod")) {
+                                let qualifier = if qualified && i >= 3 && !colons(i - 3) { Some(tk_str(i - 3)) } else { None };
+                                let weak = !qualified && aliases.binding(name, i, None).is_some_and(|binding| {
+                                    binding.glob || depth.get(binding.start).is_some_and(|&d| d < depth[i])
+                                });
+                                if expansion_shadows_path(expansion, name, qualifier, weak) {
+                                    let (line, col) = pos();
+                                    let segment = qualifier.unwrap_or(name);
+                                    return Err(format!("{line}:{}: `{segment}` is ambiguous (E0659)", col + 1));
+                                }
+                            }
+                            if expansion.starts_with("macro_rules") {
+                                let ts = crate::lexer::tokenize(expansion.as_bytes());
+                                if let [(_, _, a), (_, b, c), (0, start, end), ..] = ts.as_slice()
+                                    && &expansion[..*a] == "macro_rules" && &expansion[*b..*c] == "!"
+                                {
+                                    let scope_end = (0..i).rev().find_map(|j| (close[j] < n && close[j] > i).then_some(close[j])).unwrap_or(n);
+                                    generated_definitions.push((display_macro_name(&expansion[*start..*end]).into(), ident_start, scope_end));
+                                }
+                            }
+                            if (r.edition >= 2018 || edition >= 2018)
+                                && body.trim_start().strip_prefix("use").is_some_and(|s| s.trim_start().starts_with('*'))
+                            {
+                                let (line, col) = pos();
+                                return Err(format!("{line}:{}: cannot glob-import all possible crates", col + 1));
+                            }
                             // Root extern bindings introduced during expansion cannot shadow
                             // an explicit crate or an entry in the extern prelude. Check the
                             // actual substitution before cfg lowers the item to a use alias.
@@ -6608,7 +6789,7 @@ fn expand_joined(
                                 && let Some(message) = expanded_extern_error(&body, cfg, src)
                             {
                                 let at = match r.body.first() {
-                                    Some(Pt::Tok(TokenTree::Ident(kw))) => span_start(kw.span()).and_then(template_location),
+                                    Some(Pt::Tok(TokenTree::Ident(kw))) => span_start(kw.span()).and_then(|at| r.site.as_ref()?.locate(at, lines.as_ref().unwrap_or_else(|| error_lines.get_or_init(|| LineIndex::new(src))))),
                                     _ => None,
                                 };
                                 let (line, col) = at.unwrap_or_else(|| {
@@ -8355,16 +8536,14 @@ pub fn expand_includes_with(
         let line_start = src[..abs].rfind('\n').map(|k| k + 1).unwrap_or(0);
         let in_comment = src[line_start..abs].contains("//")
             || src[..abs].ends_with(|c: char| c == '"' || c == '_' || c.is_alphanumeric());
-        // (a literal, or `concat!` of literals: bindgen's `include_str!(concat!(env!("OUT_DIR"), "/host-target.txt"))`,
-        // whose `env!` is expanded before)
-        let parsed = (!in_comment).then(|| include_path(&rest[i + head.len() - 1..])).flatten()
-            .filter(|&(_, _, braced)| !braced).map(|(p, tail, _)| (p, src.len() - tail.len()));
-        let Some((p, end_abs)) = parsed else {
+        let parsed = (!in_comment).then(|| include_path(&rest[i + head.len() - 1..])).flatten();
+        let Some((p, tail, _)) = parsed else {
             out.push_str(&rest[..i + head.len()]);
             rest = &rest[i + head.len()..];
             continue;
         };
-        let path = dir.join(&p);
+        let end_abs = src.len() - tail.len();
+        let path = dir.join(p);
         let data = read(&path).map_err(|e| include_failure(src, abs, format!("couldn't read `{}`: {e}", path.display())))?;
         out.push_str(&rest[..i]);
         if bytes {
@@ -8419,13 +8598,10 @@ fn include_path(after: &str) -> Option<(String, &str, bool)> {
     }
     let mut path = String::new();
     loop {
-        let r = t.strip_prefix('"')?;
-        let e = r.find('"')?;
-        if r[..e].contains('\\') {
-            return None;
-        }
-        path.push_str(&r[..e]);
-        t = r[e + 1..].trim_start();
+        let end = crate::lexer::string_lit_at(t.as_bytes(), 0)?;
+        let (false, bytes) = crate::lit::str_lit(t.get(..end)?)? else { return None };
+        path.push_str(std::str::from_utf8(&bytes).ok()?);
+        t = t[end..].trim_start();
         match t.strip_prefix(',') {
             // (and a trailing comma: `concat!("a", "b",)`)
             Some(x) if concat && !x.trim_start().starts_with(')') => t = x.trim_start(),
@@ -8527,10 +8703,22 @@ fn expand_include_code(
         {
             return Err(include_failure(src, i, format!("expected one of `!` or `::`, found `<eof>` in `{}`", path.display())));
         }
+        let mut code = code;
         let stmt = (braced || tail.trim_start().starts_with(';')) && match crate::parse::parse_expr(&code) {
             Ok(_) => false,
             Err(e) if e.contains("unexpected token after expression") && crate::parse::parse_file(&code).is_err() => {
-                return Err(include_failure(src, i, format!("include macro expected single expression in `{}`", path.display())));
+                let tokens = crate::lexer::tokenize(src.as_bytes());
+                let (close, _) = bracket_tables::<false>(src.as_bytes(), &tokens);
+                let scopes = unused::Scope::all(src.as_bytes(), &tokens, &close);
+                let call = tokens.partition_point(|t| t.1 < i);
+                if !unused::Scope::incomplete_include_denied(&scopes, call)
+                    && let Some((_, end)) = crate::parse::expression_prefix(&code)
+                {
+                    code.truncate(end);
+                    false
+                } else {
+                    return Err(include_failure(src, i, format!("include macro expected single expression in `{}`", path.display())));
+                }
             }
             Err(_) => true,
         };
@@ -8647,6 +8835,32 @@ b"#"##, r#"b"a\nb""#),
     }
 
     use super::*;
+
+    #[test]
+    fn includes_decode_literal_paths_before_reading() {
+        let src = r#"const N: u8 = include!("pa\
+            rt.rs");
+const S: &str = include_str!(concat!(r"part", ".rs"));
+const B: &[u8] = include_bytes!("part\x2ers");"#;
+        let mut paths = IncludeLines::default();
+        let read = |path: &std::path::Path| {
+            assert_eq!(path, std::path::Path::new("dir/part.rs"));
+            Ok(b"12".to_vec())
+        };
+        let expanded = expand_includes_with(src, std::path::Path::new("dir"), &read, &mut paths).unwrap().unwrap();
+        assert!(!expanded.contains("include"), "{expanded}");
+        assert!(expanded.contains("\"12\""), "{expanded}");
+    }
+
+    #[test]
+    fn incomplete_include_lint_applies_at_the_call() {
+        let read = |_: &std::path::Path| Ok(b"f(); g();".to_vec());
+        let expand = |s| expand_includes_with(s, std::path::Path::new(""), &read, &mut IncludeLines::default());
+        let src = r#"fn main() { include!("part.rs"); }"#;
+        assert!(expand(src).unwrap_err().contains("expected single expression"));
+        let expanded = expand(&format!("#[warn(incomplete_include)] {src}")).unwrap().unwrap();
+        assert!(expanded.contains("f()") && !expanded.contains("g()"), "{expanded}");
+    }
 
     #[test]
     fn include_rejects_inner_attributes_after_comments() {
@@ -9076,6 +9290,21 @@ const VALUE: V = include!("value.rs");
     /// (`#[macro_use] extern crate cfg_if;` as getrandom 0.4 has), unlike the crate's own `macro_rules!`, which is
     /// usable only below its definition
     #[test]
+    fn generated_textual_definitions_conflict_only_in_scope() {
+        let defs = r#"
+macro_rules! example { () => {} }
+macro_rules! install { () => { macro_rules! example { () => {} } } }
+"#;
+        let same = format!("{defs}install!(); example!();");
+        let error = expand(&same).unwrap_err();
+        assert!(error.contains("`example` is ambiguous (E0659)"), "{error}");
+        let nested = format!("{defs}fn inner() {{ install!(); }} example!();");
+        assert!(expand(&nested).is_ok());
+        let before = format!("{defs}example!(); install!();");
+        assert!(expand(&before).is_ok());
+    }
+
+    #[test]
     fn dependency_macros_are_in_scope_above_their_text() {
         let own = "fn main() { m!(); }\nmacro_rules! m { () => {}; }\n";
         assert!(expand(own).is_err());
@@ -9193,6 +9422,37 @@ const VALUE: V = include!("value.rs");
         assert!(out.is_ok(), "{out:?}");
         let norm = out.unwrap().unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(!norm.contains("foo!"), "{norm}");
+    }
+
+    #[test]
+    fn input_arguments_use_the_macro_in_scope_and_skip_stringify() {
+        let src = r#"macro_rules! define { () => { macro_rules! path { () => { "a.rs" } } } }
+define!();
+fn f() { include!(path!()); }
+macro_rules! path { () => { "b.rs" } }
+fn g() { include_str!(path!()); env!(path!()); stringify!(include!(path!())); }
+"#;
+        let expanded = expand_input_arguments(src, &Default::default()).unwrap();
+        assert!(expanded.contains(r#"include!("a.rs")"#), "{expanded}");
+        assert!(expanded.contains(r#"include_str!("b.rs"); env!("b.rs")"#), "{expanded}");
+        assert!(expanded.contains("stringify!(include!(path!()))"), "{expanded}");
+    }
+
+    #[test]
+    fn denied_or_pattern_lint_checks_repetitions_but_allows_pat_param() {
+        let src = "#![deny(rust_2021_incompatible_or_patterns)]\nmacro_rules! m { ($($p:pat)+ | $q:pat) => {} }";
+        let cfg = crate::cfg::CfgSet { edition: 2018, ..Default::default() };
+        let error = expand_cfg(src, Some(&cfg)).unwrap_err();
+        assert!(error.starts_with("2:") && error.contains("meaning of the `pat`"), "{error}");
+        assert!(expand_cfg(&src.replace("$p:pat", "$p:pat_param"), Some(&cfg)).is_ok());
+        assert!(expand_cfg(&src.replace("deny", "allow"), Some(&cfg)).is_ok());
+    }
+
+    #[test]
+    fn empty_forwarded_statement_preserves_block_tail() {
+        let src = "macro_rules! empty { () => {} } macro_rules! fwd { () => { empty!() } } fn f() -> usize { fwd!{} 42 }";
+        let expanded = expand(src).unwrap().unwrap();
+        crate::parse::parse_file(&expanded).unwrap_or_else(|e| panic!("{e}: {expanded}"));
     }
 
     #[test]

@@ -2251,6 +2251,23 @@ impl Cx<'_> {
                 let target = self.fn_aliases.iter().rev().find(|a| a.0 == n).unwrap().1;
                 self.expr(target, expected)
             }
+            // Merge the written arguments of a unit constructor with the
+            // expected instance. Either side can have holes.
+            Expr::Path(None, p) if let Some(Ty::Struct(want)) = expected
+                && p.segs.last().is_some_and(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(crate::parse::Ty::Infer))))
+                && let (path, Some(args)) = self.turbofish_split(p)
+                && let Some(sid) = self.prog.struct_by_p(&path, self.self_sid)
+                && self.prog.base_of(want) == self.prog.base_of(sid)
+                && self.prog.structs[sid as usize].fields.is_empty() && !self.prog.structs[sid as usize].is_enum =>
+            {
+                let supplied = self.turbofish_targs(sid, args)?;
+                let target = &self.prog.structs[want as usize].args;
+                let args = supplied.into_iter().enumerate().map(|(i, t)| t.or_else(|| target.get(i).copied())
+                    .filter(|&t| !has_hole(self.prog, t))).collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| self.at(p.pos, "type annotations needed for the constructor (E0282)".into()))?;
+                let ty = Ty::Struct(self.prog.instantiate(self.prog.base_of(sid), args)?);
+                Ok((Some(self.temp(ty)), ty))
+            }
             // An unqualified const parameter is a local value, before a variant of the same name.
             Expr::Path(..) if self.const_generic(e).is_some() => {
                 let n = self.const_generic(e).unwrap();
@@ -3560,6 +3577,9 @@ impl Cx<'_> {
                 if let Ty::Struct(sid) = from {
                     let sd = &self.prog.structs[sid as usize];
                     if to.is_int() && sd.is_enum && sd.variants.iter().all(|v| v.fields.is_empty()) {
+                        if self.foreign_non_exhaustive(sid).iter().any(Option::is_some) {
+                            return err(expr_start(x), format!("casting `{}` as `{}` is invalid (E0606)", self.prog.tn(from), self.prog.tn(to)));
+                        }
                         if self.prog.explicit_payload_discr.contains(&self.prog.base_of(sid)) {
                             return err(expr_start(x), format!("non-primitive cast: `{}` as `{}` (E0605)", self.prog.tn(from), self.prog.tn(to)));
                         }
@@ -4374,6 +4394,17 @@ impl Cx<'_> {
         }
     }
 
+    pub(crate) fn check_packed_reference(&self, rexpr: &Expr, ty: Ty) -> R<()> {
+        if self.user_code && !self.prog.packed.is_empty()
+            && let Some((align, union)) = self.packed_place_alignment(rexpr)
+            && self.prog.size_align(ty).1 > align
+        {
+            let kind = if union { "union" } else { "struct" };
+            return err(expr_start(rexpr), format!("reference to field of packed {kind} is unaligned (E0793)"));
+        }
+        Ok(())
+    }
+
     /// The alignment cap on a projected field or array element. Dereferencing a pointer starts a new place.
     #[cold]
     fn packed_place_alignment(&self, expr: &Expr) -> Option<(u32, bool)> {
@@ -4621,12 +4652,8 @@ impl Cx<'_> {
                 }
             }
             let pl = pl?;
-            if self.user_code && self.raw_ref == 0 && !self.prog.packed.is_empty()
-                && let Some((align, union)) = self.packed_place_alignment(rexpr)
-                && self.prog.size_align(pl.ty()).1 > align
-            {
-                let kind = if union { "union" } else { "struct" };
-                return err(expr_start(rexpr), format!("reference to field of packed {kind} is unaligned (E0793)"));
+            if self.raw_ref == 0 {
+                self.check_packed_reference(rexpr, pl.ty())?;
             }
             // (`&a` of a reference `a: &T` (or `&&T` ..) where a `&T` is expected (a deref coercion, also as a result): the
             // pointer a holds, a reborrow of `*a` (`**a` ..), not a borrow of the local a)
@@ -4832,6 +4859,9 @@ impl Cx<'_> {
         });
         if let Some((sid, vi)) = variant {
             let v = &self.prog.structs[sid as usize].variants[vi];
+            if self.foreign_non_exhaustive(sid).contains(&Some(vi as u64)) {
+                return err(path.pos, format!("cannot create non-exhaustive variant `{}` using struct expression (E0639)", v.name));
+            }
             let mut args = vec![];
             for (fid, fe) in sfields {
                 if v.kind == crate::types::VariantKind::Struct && fid.parse::<u32>().is_ok() {
@@ -4953,6 +4983,9 @@ impl Cx<'_> {
             }
             return err(SP, "cannot find struct");
         };
+        if self.foreign_non_exhaustive(sid).contains(&None) {
+            return err(path.pos, "cannot create non-exhaustive struct using struct expression (E0639)");
+        }
         if (self_projection || record_alias.is_some()) && self.prog.field_priv.is_some() {
             let record = &self.prog.structs[sid as usize];
             if let Some((field, ..)) = record.fields.iter().find(|(name, ..)| self.field_privacy(sid, name, path.pos).is_err()) {
@@ -5666,6 +5699,13 @@ impl Cx<'_> {
             return err(expr_start(c), super::p6_match_drop::unsized_value(self.prog, u));
         }
         let Some(args) = sol.into_iter().collect::<Option<Vec<Ty>>>() else {
+            // When the result is partially annotated, the tail expression
+            // is the remaining inference site, not the closure parameters.
+            if let Expr::Closure(_, _, Some(ret), body, _) = c
+                && crate::ast_summary::has_infer(ret)
+            {
+                return Err(self.at(branch_pos(body), "type annotations needed for the closure result (E0282)".into()));
+            }
             return err(SP, "cannot infer the return type of this closure; annotate it (`|..| -> T { .. }`)");
         };
         // (with captures too: the future's auto traits are then its inputs' and captures', TraitDb's discharge)
@@ -9086,6 +9126,14 @@ impl Cx<'_> {
         };
         let callee_srcs = self.bk_frame_end();
         let Some(mut v) = v else {
+            if t == Ty::Never && let Expr::Block(_, _, block) = strip_paren(func) {
+                // The callee diverges before the call can constrain its type.
+                let pos = match block.stmts.last() {
+                    Some(Stmt::Expr(Expr::Return(_, pos), _)) => *pos,
+                    _ => block.spos.get(0).unwrap_or_else(|| block_end_pos(block)),
+                };
+                return Err(self.at(pos, "type annotations needed for the callee (E0282)".into()));
+            }
             return err(SP, "expected a function");
         };
         let raw_callee = (v, t);

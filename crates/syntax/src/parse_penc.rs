@@ -436,7 +436,7 @@ impl PEnc for Generics {
 
 impl PEnc for Item {
     fn penc(&self, w: &mut Vec<u8>) {
-        let Item { attrs, vis, kind, line, col, init_text, enum_default } = self;
+        let Item { attrs, vis, kind, line, col, init_text, enum_default, open_variants } = self;
         PEnc::penc(attrs, w);
         PEnc::penc(vis, w);
         PEnc::penc(kind, w);
@@ -444,9 +444,10 @@ impl PEnc for Item {
         PEnc::penc(col, w);
         PEnc::penc(init_text, w);
         PEnc::penc(enum_default, w);
+        PEnc::penc(open_variants, w);
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
-        Some(Item { attrs: PEnc::pdec(r)?, vis: PEnc::pdec(r)?, kind: PEnc::pdec(r)?, line: PEnc::pdec(r)?, col: PEnc::pdec(r)?, init_text: PEnc::pdec(r)?, enum_default: PEnc::pdec(r)? })
+        Some(Item { attrs: PEnc::pdec(r)?, vis: PEnc::pdec(r)?, kind: PEnc::pdec(r)?, line: PEnc::pdec(r)?, col: PEnc::pdec(r)?, init_text: PEnc::pdec(r)?, enum_default: PEnc::pdec(r)?, open_variants: PEnc::pdec(r)? })
     }
 }
 

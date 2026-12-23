@@ -2476,6 +2476,19 @@ impl Cx<'_> {
                     None => None,
                 },
                 "==" | "!=" => {
+                    // A constant initializer is evaluated for a concrete
+                    // instance. Avoid instantiating callbacks or evaluating
+                    // associated constants on its untaken branch.
+                    if self.const_depth != 0 {
+                        for (param, literal) in [(l, r), (r, l)] {
+                            if let Some(value) = self.const_generic(strip_paren(param))
+                                && self.const_generic_ty(strip_paren(param)).is_none_or(|ty| ty.is_int())
+                                && let Some(n) = int_of(literal)
+                            {
+                                return Some((value == n as u128) == (op == "=="));
+                            }
+                        }
+                    }
                     let c @ Expr::Call(..) = strip_paren(l) else { return None };
                     let (name, t) = targ(c)?;
                     if name != "__exr_int_kind" || self.prog.has_param(t) {
@@ -2650,7 +2663,22 @@ impl Cx<'_> {
         } else {
             expected
         };
-        let expected = expected.or_else(|| else_branch.as_ref().and_then(|_| self.branch_common(e)));
+        let expected = expected.or_else(|| {
+            let other = else_branch.as_deref()?;
+            self.branch_common(e).or_else(|| {
+                let Stmt::Expr(then, false) = then_branch.stmts.last()? else { return None };
+                if !matches!(strip_paren(then), Expr::Ref(..)) { return None; }
+                let mut tails = vec![then];
+                let mut tail = other;
+                while let Expr::If(_, block, Some(next)) = strip_paren(tail) {
+                    let Stmt::Expr(value, false) = block.stmts.last()? else { return None };
+                    tails.push(value);
+                    tail = next;
+                }
+                tails.push(super::borrowck::value_tail(tail));
+                self.borrowed_lub(&tails)
+            })
+        });
 
         self.b.switch_to_block(then_blk);
         let kv0 = self.known_var.clone();
@@ -2693,6 +2721,25 @@ impl Cx<'_> {
             None => Ok((None, Ty::Never)),
             Some(t) => Ok((param, t)),
         }
+    }
+
+    // A macro expansion may have no entry in the inference table. A
+    // slice among shared borrows supplies the coercion target for &Vec.
+    fn borrowed_lub(&self, es: &[&Expr]) -> Option<Ty> {
+        if es.len() < 2 || !matches!(strip_paren(es[0]), Expr::Ref(..)) { return None; }
+        let mut slice = None;
+        let mut vec_elem = None;
+        for e in es {
+            match self.peek(e)? {
+                t @ Ty::Ref(false, Ty::Slice(_)) => slice = Some(t),
+                Ty::Ref(false, Ty::Struct(s)) if self.std_struct_name(*s) == "Vec" => {
+                    vec_elem = self.prog.structs[*s as usize].args.first().copied();
+                }
+                Ty::Ref(_, Ty::Struct(_) | Ty::Str) => return self.str_refs_lub(es),
+                _ => return None,
+            }
+        }
+        slice.filter(|t| matches!(t, Ty::Ref(_, Ty::Slice(el)) if Some(**el) == vec_elem))
     }
 
     /// The string or slice reference that type inference selected for a match or an `if`.
@@ -3997,8 +4044,9 @@ impl Cx<'_> {
         let is_clo = |t: Option<Ty>| matches!(t, Some(Ty::Struct(s)) if self.prog.closure_of_struct.contains_key(&self.prog.base_of(s)));
         // (also over the first element's `&String`, which inference may have given)
         let string_ref = |t: Option<Ty>| matches!(t, Some(Ty::Ref(_, Ty::Struct(s))) if self.prog.struct_index.get("String") == Some(&self.prog.base_of(*s)));
-        if elem.is_none() || string_ref(elem) {
-            if let Some(t) = self.str_refs_lub(&elems.iter().collect::<Vec<_>>()) {
+        if elem.is_none() || string_ref(elem) || matches!(elem, Some(Ty::Ref(_, Ty::Struct(s))) if self.std_struct_name(*s) == "Vec") {
+            let refs = elems.iter().collect::<Vec<_>>();
+            if let Some(t) = self.str_refs_lub(&refs).or_else(|| self.borrowed_lub(&refs)) {
                 elem = Some(t);
             }
         }

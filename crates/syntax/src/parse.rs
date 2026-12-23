@@ -1309,6 +1309,8 @@ pub struct Item {
     pub init_text: String,
     /// Index of the unit variant selected by derive(Default).
     pub enum_default: Option<usize>,
+    /// Indices of variants declared with #[non_exhaustive].
+    pub open_variants: Vec<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -1591,16 +1593,17 @@ pub(crate) fn valid_expr_fragment(src: &str) -> bool {
 
 /// The first comma following a closure expression in a list of struct fields.
 pub(crate) fn closure_field_separator(src: &str) -> Option<usize> {
+    let (expr, end) = expression_prefix(src)?;
+    (matches!(expr, Expr::Closure(..)) && (end == src.len() || src[end..].starts_with(','))).then_some(end)
+}
+
+/// The first expression and the offset of the following token, if any.
+/// An include in expression position can lint and discard the remainder.
+pub(crate) fn expression_prefix(src: &str) -> Option<(Expr, usize)> {
     let toks = tokenize_source(src, true).ok()?;
     let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: false, in_async: true, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
-    if !matches!(p.expr(true).ok()?, Expr::Closure(..)) {
-        return None;
-    }
-    match p.toks.get(p.i) {
-        Some(tok) if tok.text == "," => Some(tok.lo as usize),
-        None => Some(src.len()),
-        _ => None,
-    }
+    let e = p.expr(true).ok()?;
+    Some((e, p.toks.get(p.i).map_or(src.len(), |tok| tok.lo as usize)))
 }
 
 /// The iterator expression in a `for` header forbids unparenthesized struct literals.
@@ -5167,13 +5170,14 @@ impl Parser<'_> {
             None
         };
         let mut enum_default = None;
+        let mut open_variants = vec![];
         let trait_member = std::mem::take(&mut self.trait_member);
-        let kind = self.item_kind(derive_default, &mut enum_default, trait_member)?;
+        let kind = self.item_kind(derive_default, &mut enum_default, &mut open_variants, trait_member)?;
         let init_text = std::mem::take(&mut self.init_text);
-        Ok(Item { attrs: attrs, vis: vis, kind: kind, line: line, col: col, init_text: init_text, enum_default })
+        Ok(Item { attrs: attrs, vis: vis, kind: kind, line: line, col: col, init_text: init_text, enum_default, open_variants })
     }
 
-    fn item_kind(&mut self, derive_default: Option<(u32, u32)>, enum_default: &mut Option<usize>, trait_member: bool) -> R<ItemKind> {
+    fn item_kind(&mut self, derive_default: Option<(u32, u32)>, enum_default: &mut Option<usize>, open_variants: &mut Vec<u64>, trait_member: bool) -> R<ItemKind> {
         if self.fragment && (self.punct_at(0, "::")
             || self.is_ident("union") && self.punct_at(1, "!")
             || self.is_ident("macro_rules") && self.punct_at(1, "!") && self.tok(2).is_some_and(|t| t.kind == TokKind::Open))
@@ -5365,8 +5369,11 @@ impl Parser<'_> {
                                 }
                                 defaults += 1;
                             }
-                            non_exhaustive |= attr == "#[ non_exhaustive ]";
                         }
+                        non_exhaustive |= attr == "#[ non_exhaustive ]";
+                    }
+                    if non_exhaustive {
+                        open_variants.push(vs.len() as u64);
                     }
                     if self.fragment {
                         self.vis()?;

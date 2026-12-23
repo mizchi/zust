@@ -5606,22 +5606,33 @@ impl Cx<'_> {
             self.bk_ev(borrowck::Ev::ConstExit);
         }
         if self.is_main {
-            // `fn main() -> Result<(), E>`: Err なら `Error: {:?}` を出して 1 で終わる
-            if let (Ty::Struct(rs), Some(v)) = (self.ret, v) {
-                let rd = &self.prog.structs[rs as usize];
-                if rd.is_enum && rd.base.is_some_and(|b| self.prog.structs[b as usize].name == "Result") {
-                    if let Some(ev) = rd.variants.iter().position(|x| x.name == "Err") {
-                        let (_, et, off) = rd.variants[ev].fields[0];
-                        let ok = self.b.create_block();
-                        if self.test_variant(Place::Mem(v, 0, self.ret), rs, ev, SP, ok).is_ok() {
-                            let pa = self.addr_plus(v, off as i32);
-                            let _ = self.call_named("__exr_main_err", vec![et], &[(pa, Ty::Ref(false, intern(et)))], SP);
-                            let one = self.b.ins().iconst(types::I32, 1);
-                            self.b.ins().return_(&[one]);
-                        }
-                        self.b.switch_to_block(ok);
-                    }
+            // Result reports an error immediately. On success the inner
+            // value supplies the exit status, including nested Results.
+            let mut result = v.map(|v| (self.ret, v));
+            while let Some((ty @ Ty::Struct(rs), ptr)) = result {
+                if self.prog.is_exit_code(ty) {
+                    let code = self.b.ins().load(types::I8, mf(), ptr, 0);
+                    let status = self.b.ins().uextend(types::I32, code);
+                    self.b.ins().return_(&[status]);
+                    return;
                 }
+                let rd = &self.prog.structs[rs as usize];
+                if !rd.is_enum || !rd.base.is_some_and(|b| self.prog.structs[b as usize].name == "Result") {
+                    break;
+                }
+                let Some(ev) = rd.variants.iter().position(|x| x.name == "Err") else { break };
+                let (_, et, off) = rd.variants[ev].fields[0];
+                let next = rd.variants.iter().find(|x| x.name == "Ok")
+                    .and_then(|variant| variant.fields.first()).map(|&(_, t, off)| (t, off));
+                let ok = self.b.create_block();
+                if self.test_variant(Place::Mem(ptr, 0, ty), rs, ev, SP, ok).is_ok() {
+                    let pa = self.addr_plus(ptr, off as i32);
+                    let _ = self.call_named("__exr_main_err", vec![et], &[(pa, Ty::Ref(false, intern(et)))], SP);
+                    let one = self.b.ins().iconst(types::I32, 1);
+                    self.b.ins().return_(&[one]);
+                }
+                self.b.switch_to_block(ok);
+                result = next.map(|(t, off)| (t, self.addr_plus(ptr, off as i32)));
             }
             let z = self.b.ins().iconst(types::I32, 0);
             self.b.ins().return_(&[z]);
@@ -6272,6 +6283,18 @@ impl Cx<'_> {
                     // (`let Some(a) = i.next() else { .. }` of `i: I` with `I: Iterator`: a is an `I::Item`, found before
                     // the pattern binds, which may shadow i)
                     let next_item = if ann_ty.is_none() && (self.prog.gen_tracked() || !self.gen_params.is_empty()) { self.next_item(pat, init) } else { None };
+                    // Resolve the initializer before any binding can shadow its path.
+                    let mut fn_items = vec![];
+                    if ann_ty.is_none() && self.user_code && !assignment
+                        && let (Pat::Tuple(ps), Expr::Tuple(es)) = (pat, strip_paren(init))
+                        && ps.len() == es.len()
+                    {
+                        for (p, e) in ps.iter().zip(es) {
+                            if let Pat::Ident(_, _, name, None) = p && let Some(f) = self.fn_item_value(e) {
+                                fn_items.push((name, f));
+                            }
+                        }
+                    }
                     let r = self.pat_bind(pat, place, BindMode::Move);
                     self.bk.tuple_first_receiver = None;
                     self.in_destructuring_assignment = assignment;
@@ -6282,6 +6305,11 @@ impl Cx<'_> {
                         self.record_concrete_pattern(start);
                     }
                     self.bind_next_item(pat, next_item);
+                    for (name, f) in fn_items {
+                        if let Some((loc, Ty::Fn(_))) = self.lookup(name) {
+                            self.rg.fn_item_locals.push((loc, f, true));
+                        }
+                    }
                     let binding_owners = self.owned.len() - owned_before_pattern;
                     if self.owned_binds > ob || self.bk.pat_moves > pm {
                         self.deref_move_check(init)?;
@@ -6726,7 +6754,15 @@ impl Cx<'_> {
                         _ => 0,
                     };
                     let lit0 = std::mem::replace(&mut self.bk.lit_fields_for, lit);
-                    let r = self.expr(init, ann.or(hint));
+                    let r = self.expr(init, ann.or(hint)).map_err(|e| {
+                        // With a single arm and no expected type, the type
+                        // variable belongs to the binding of the whole match.
+                        if ann.is_none() && hint.is_none() && matches!(strip_paren(init), Expr::Match(_, arms) if arms.len() == 1)
+                            && e.contains("cannot infer type parameter")
+                        {
+                            self.at(*let_at, format!("type annotations needed for `{name}` (E0282)"))
+                        } else { e }
+                    });
                     self.bk.lit_fields_for = lit0;
                     self.ann_init = ai0;
                     self.hint_args = ha0;
@@ -7051,7 +7087,20 @@ impl Cx<'_> {
                     // (a statement's value is discarded: what it holds is no part of the enclosing value
                     // (`{ *v += 1; f(&format!("{v}")); (x, y) }`), but what a `break` in it gives the loop)
                     let stmt_mark = if *semi && self.bk_on() && !breaks_value(e, 0) { self.bk.frames.last().map(|f| (self.bk.frames.len(), f.len())) } else { None };
-                    let r = self.expr(e, exp);
+                    // An unused repeat of a scalar literal only evaluates the
+                    // operand. Its length may exceed the compiler's u32 layout.
+                    let r = if *semi && let Expr::Repeat(item, length) = strip_paren(e)
+                        && matches!(strip_paren(item), Expr::Lit(..))
+                        && let Some(n) = self.prog.wide_array_len(length)
+                    {
+                        let (_, ty) = self.expr(item, None)?;
+                        if n > i64::MAX as u64 / u64::from(self.prog.size_align(ty).0.max(1)) {
+                            return Err(self.at(err_pos(e), "array is too big for the target architecture".into()));
+                        }
+                        Ok((None, Ty::Unit))
+                    } else {
+                        self.expr(e, exp)
+                    };
                     if self.user_code && *semi && let Expr::Index(_, _, at) = strip_paren(e)
                         && let Ok((_, ty)) = &r && ty.is_unsized()
                     {

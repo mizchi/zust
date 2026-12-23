@@ -637,7 +637,10 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         map.cfg_err = crate::cfg::pre_cfg_syntax(&src).or_else(|| {
             if directives { crate::cfg::malformed_cfg(&src, stripped.as_deref(), cfg) } else { None }
         }).or(cfg_error);
-    } else if let Some(e) = cfg_error {
+    } else if let Some(e) = cfg_error.or_else(|| {
+        (directives && map.defer_disabled_syntax && memchr::memmem::find(src.as_bytes(), b"cfg_attr").is_some())
+            .then(|| crate::cfg::malformed_cfg(&src, stripped.as_deref(), cfg)).flatten()
+    }) {
         return Err(format!("{display}:{e}"));
     }
     if map.inputs.is_empty() {
@@ -664,10 +667,12 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
     let configured = if map.inputs.len() == 1 && !map.externs.is_empty() { Some(raw.clone()) } else { None };
     // (`env!` / `option_env!` read the environment, which file stamps do not cover. A workspace's no-op build reads
     // every file: one more look at the source only when the cfg pass did not read its tokens)
-    let mut changed: Option<String> = None;
+    let mut changed = if directives { crate::macros::expand_input_arguments(&raw, cfg) } else { None };
     if env.unwrap_or_else(|| crate::macros::may_use_env(&raw)) {
         map.volatile = true;
-        changed = crate::macros::expand_env(&raw, cfg);
+        if let Some(expanded) = crate::macros::expand_env(changed.as_deref().unwrap_or(&raw), cfg) {
+            changed = Some(expanded);
+        }
     }
     // (an included file in the overlay is read from it, as a module's file is)
     let included = std::cell::RefCell::new(Vec::new());

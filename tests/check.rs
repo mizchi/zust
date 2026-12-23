@@ -15536,3 +15536,24 @@ fn main() {
     let diagnostics = check(source);
     assert!(diagnostics.iter().any(|d| d.msg.contains("elements of type `My__CowStr`")), "{diagnostics:?}");
 }
+
+#[test]
+fn inference_preserves_const_slots_and_reference_arguments() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (source, message) in [
+        ("struct Flags<const N: u8>; impl<T> Flags<T> {} fn main() {}", "type provided when a constant was expected"),
+        ("fn take(_: Vec<u32>) {} fn main() { let v = vec![&2u32]; take(v); }", "mismatched types"),
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(message)), "{source}: {diagnostics:?}");
+    }
+    let diagnostics = check(r#"
+struct Pair<const A: u8, const B: bool>;
+enum State<const N: usize> { Init, Done([u8; N]) }
+fn main() {
+    let _: Pair<_, true> = Pair::<4, _>;
+    match State::Init { State::<4>::Done(_) => (), State::<4>::Init => () }
+}
+"#);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

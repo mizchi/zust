@@ -651,51 +651,54 @@ fn hex_key(s: &[u8]) -> Option<crate::key::Key> {
 const STD_TYS: [&[u8]; 14] = [b"Vec", b"String", b"Option", b"Result", b"Box", b"HashMap", b"HashSet", b"BTreeMap", b"BTreeSet", b"VecDeque", b"Rc", b"Arc", b"Cell", b"RefCell"];
 
 /// The types of STD_TYS that the text defines itself, as bits: hashbrown's `pub struct HashSet`, whose impls
-/// (`impl FromIterator<T> for HashSet<T, S, A>`) are for its own type, keyed by its name as any of its types' are.
-/// And the names a `use` of std, core or alloc gives one of them, `use std::result::Result as StdResult;`, under
-/// which an impl's target is std's type still (tungstenite's `impl<T, E> NonBlockingResult for StdResult<T, E>`,
-/// reached by `no_block` as one for `Result<T, E>` is)
-struct StdTys<'a> {
-    own: u16,
-    aliases: Vec<&'a [u8]>,
-}
-
-fn own_std_tys<'a>(s: &'a [u8], toks: &[Tok]) -> StdTys<'a> {
+/// (`impl FromIterator<T> for HashSet<T, S, A>`) are for its own type, keyed by its name as any of its types' are
+fn own_std_tys(s: &[u8], toks: &[Tok]) -> u16 {
     let mut m = 0u16;
-    let mut aliases: Vec<&[u8]> = vec![];
-    let word = |q: usize| -> &'a [u8] { &s[toks[q].1..toks[q].2] };
-    let mut in_use = false;
     for q in 0..toks.len().saturating_sub(1) {
-        if toks[q].0 == 1 && s[toks[q].1] == b';' {
-            in_use = false;
-        }
-        if toks[q].0 != 0 {
-            continue;
-        }
-        if toks[q + 1].0 == 0 && matches!(word(q), b"struct" | b"enum" | b"union")
-            && let Some(i) = STD_TYS.iter().position(|w| *w == word(q + 1))
+        if toks[q].0 == 0 && toks[q + 1].0 == 0 && matches!(&s[toks[q].1..toks[q].2], b"struct" | b"enum" | b"union")
+            && let Some(i) = STD_TYS.iter().position(|w| *w == &s[toks[q + 1].1..toks[q + 1].2])
         {
             m |= 1 << i;
         }
-        if word(q) == b"use" {
-            // (`use std::..`, `use ::core::..`)
-            let mut r = q + 1;
-            while r < toks.len() && toks[r].0 == 1 && s[toks[r].1] == b':' {
-                r += 1;
-            }
-            in_use = r < toks.len() && toks[r].0 == 0 && matches!(word(r), b"std" | b"core" | b"alloc");
-        } else if in_use && word(q) == b"as" && q > 0 && toks[q - 1].0 == 0 && toks[q + 1].0 == 0
-            && STD_TYS.contains(&word(q - 1)) && word(q + 1) != b"_"
-        {
-            aliases.push(word(q + 1));
-        }
     }
-    StdTys { own: m, aliases }
+    m
 }
 
-/// w is a type of STD_TYS, std's, not one the text defines (own_std_tys), or a name a `use` of std gives one
-fn std_ty(w: &[u8], std: &StdTys) -> bool {
-    STD_TYS.iter().position(|x| *x == w).is_some_and(|i| std.own & 1 << i == 0) || std.aliases.contains(&w)
+/// w is a type of STD_TYS, std's, not one the text defines (own_std_tys)
+fn std_ty(w: &[u8], own_std: u16) -> bool {
+    STD_TYS.iter().position(|x| *x == w).is_some_and(|i| own_std & 1 << i == 0)
+}
+
+/// The names a `use` gives types of STD_TYS, `use std::result::Result as StdResult`: tungstenite's `impl<T, E>
+/// NonBlockingResult for StdResult<T, E>` is for std's Result, an open impl, as one written with `Result` is
+/// (not a type the text defines of one of these names, own_std_tys, nor a name the text defines a struct, enum,
+/// union or trait of: a `pub struct R` beside a `use std::result::Result as R` of another module is its own. Not
+/// `type`: an associated type of the name, an impl's `type Output = ..`, is no type an impl can be for, and an
+/// alias read for one only makes the impl open, reached by its trait's methods besides its keys)
+fn std_aliases<'s>(s: &'s [u8], toks: &[Tok], own_std: u16) -> Vec<&'s [u8]> {
+    let t = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
+    let defined: Vec<&[u8]> = (0..toks.len().saturating_sub(1))
+        .filter(|&q| toks[q].0 == 0 && toks[q + 1].0 == 0 && matches!(t(q), b"struct" | b"enum" | b"union" | b"trait"))
+        .map(|q| t(q + 1))
+        .collect();
+    let mut out: Vec<&[u8]> = vec![];
+    let mut q = 0;
+    while q < toks.len() {
+        if toks[q].0 == 0 && t(q) == b"use" {
+            let mut r = q + 1;
+            while r < toks.len() && !(toks[r].0 == 1 && s[toks[r].1] == b';') {
+                if r + 2 < toks.len() && toks[r].0 == 0 && toks[r + 1].0 == 0 && toks[r + 2].0 == 0 && t(r + 1) == b"as"
+                    && std_ty(t(r), own_std) && t(r + 2) != b"_" && !out.contains(&t(r + 2)) && !defined.contains(&t(r + 2))
+                {
+                    out.push(t(r + 2));
+                }
+                r += 1;
+            }
+            q = r;
+        }
+        q += 1;
+    }
+    out
 }
 
 pub fn items(src: &str) -> Vec<StubItem> {
@@ -713,10 +716,13 @@ pub fn items(src: &str) -> Vec<StubItem> {
     let id = |k: usize, w: &[u8]| k < n && toks[k].0 == 0 && t(k) == w;
     let sym = |k: usize, c: u8| k < n && toks[k].0 == 1 && s[toks[k].1] == c;
     let own_std = own_std_tys(s, &toks);
+    // (read by open_impl only: an impl for an alias keeps its keys and gate, its alias's name, as any impl for a
+    //  type of no crate's does)
+    let std_alias = std_aliases(s, &toks, own_std);
     let mut glob_enums = crate::fxhash::FxSet::default();
     // An enum imported by glob can be reached through a call to one
     // of its unit variants. Whitespace around :: varies after expansion.
-    if src.contains("enum") && src.contains("Deref") {
+    if src.contains("enum") && (src.contains("Deref") || src.contains("pub use")) {
         for i in 3..n {
             if sym(i, b'*') && sym(i - 1, b':') && sym(i - 2, b':') && toks[i - 3].0 == 0 {
                 glob_enums.insert(t(i - 3));
@@ -1055,6 +1061,10 @@ pub fn items(src: &str) -> Vec<StubItem> {
                 let mut after_for = false;
                 let mut tr_names: Vec<String> = vec![];
                 let mut ty_names: Vec<String> = vec![];
+                // (the target's names less its path's prefixes and std's types' aliases, which open_impl reads:
+                //  `impl<T, E> Tr for std::result::Result<T, E>` and `impl<T, E> Tr for StdResult<T, E>` are as open
+                //  as `impl<T, E> Tr for Result<T, E>`, reached by the trait's methods)
+                let mut ty_heads: Vec<&[u8]> = vec![];
                 while r < header_end && !id(r, b"where") {
                     if sym(r, b'{') && close[r] != usize::MAX {
                         r = close[r] + 1;
@@ -1064,7 +1074,7 @@ pub fn items(src: &str) -> Vec<StubItem> {
                         after_for = true;
                     } else if toks[r].0 == 0 {
                         let x = t(r);
-                        let std_ty = std_ty(x, &own_std);
+                        let std_ty = std_ty(x, own_std);
                         let skip = crate::types::Ty::prim(&String::from_utf8_lossy(x)).is_some()
                             || matches!(x, b"str" | b"dyn" | b"mut" | b"const" | b"unsafe" | b"crate" | b"self" | b"super" | b"Self" | b"true" | b"false")
                             || (after_for && std_ty);
@@ -1073,13 +1083,16 @@ pub fn items(src: &str) -> Vec<StubItem> {
                             if has_for && !after_for {
                                 tr_names.push(w);
                             } else {
+                                if !prefix(r) && !std_alias.contains(&x) {
+                                    ty_heads.push(x);
+                                }
                                 ty_names.push(w);
                             }
                         }
                     }
                     r += 1;
                 }
-                let open_impl = has_for && ty_names.iter().all(|n| params.contains(&n.as_bytes()));
+                let open_impl = has_for && ty_heads.iter().all(|n| params.contains(n));
                 // (its keys: those of the trait's name, its arguments and the target type, not of the impl's type
                 //  parameters, lifetimes, path prefixes or associated types' bindings, `Item = u8`. An impl of a trait
                 //  for a type of a crate is reached by the type's names, gated by the trait; one for no crate's type by
@@ -1103,7 +1116,7 @@ pub fn items(src: &str) -> Vec<StubItem> {
                         depth -= 1;
                     } else if toks[x].0 == 0 {
                         let w = t(x);
-                        let std_ty = std_ty(w, &own_std);
+                        let std_ty = std_ty(w, own_std);
                         let skip = crate::types::Ty::prim(&String::from_utf8_lossy(w)).is_some()
                             || matches!(w, b"str" | b"dyn" | b"mut" | b"const" | b"unsafe" | b"crate" | b"self" | b"super" | b"Self" | b"true" | b"false" | b"fn" | b"impl" | b"extern")
                             || params.contains(&w) || lifetime(x) || prefix(x) || t(x + 1) == b"=" || (after && std_ty);
@@ -1146,7 +1159,7 @@ pub fn items(src: &str) -> Vec<StubItem> {
             q += 1;
         }
         if names.is_empty() {
-            names = match anonymous.then(|| anonymous_targets(s, &toks, &close, j, e, &own_std)).flatten() {
+            names = match anonymous.then(|| anonymous_targets(s, &toks, &close, j, e, own_std)).flatten() {
                 Some(v) => v,
                 None => idents.iter().filter(|w| !matches!(w.as_str(), "where" | "impl" | "fn" | "let" | "for" | "self" | "Self" | "mut" | "pub" | "crate" | "const" | "struct" | "trait" | "unsafe" | "allow" | "doc" | "inline")).cloned().collect(),
             };
@@ -1197,7 +1210,7 @@ pub fn items(src: &str) -> Vec<StubItem> {
 /// for, as a trait impl's keys are, not of the items it defines (which nothing outside it names), so that pin-project-lite's
 /// `const _: () = { struct Projection ..; impl<St> Unpin for Fold<St> where St: Stream {} }` is reached by `Fold`, not by
 /// each `Stream` or `where`. None where it holds no impl, or what is used unnamed (a static, an exported fn)
-fn anonymous_targets(s: &[u8], toks: &[Tok], close: &[usize], from: usize, to: usize, own_std: &StdTys) -> Option<Vec<String>> {
+fn anonymous_targets(s: &[u8], toks: &[Tok], close: &[usize], from: usize, to: usize, own_std: u16) -> Option<Vec<String>> {
     let n = toks.len();
     let to = to.min(n.checked_sub(1)?);
     let t = |k: usize| -> &[u8] { if k < n { &s[toks[k].1..toks[k].2] } else { b"" } };
@@ -1275,7 +1288,7 @@ fn anonymous_targets(s: &[u8], toks: &[Tok], close: &[usize], from: usize, to: u
                 depth -= 1;
             } else if toks[r].0 == 0 {
                 let w = t(r);
-                let std_ty = std_ty(w, &own_std);
+                let std_ty = std_ty(w, own_std);
                 let skip = crate::types::Ty::prim(&String::from_utf8_lossy(w)).is_some()
                     || matches!(w, b"str" | b"dyn" | b"mut" | b"const" | b"unsafe" | b"crate" | b"self" | b"super" | b"Self" | b"true" | b"false" | b"fn" | b"impl" | b"extern")
                     || params.contains(&w) || lifetime(r) || prefix(r) || t(r + 1) == b"=" || (after && (std_ty || imported_std.contains(&w)));
@@ -2077,6 +2090,50 @@ pub fn next() {}
         let own = items("pub struct HashSet<T, S, A> { map: (T, S, A) }\nimpl<T, S, A> FromIterator<T> for HashSet<T, S, A> {}\n");
         assert_eq!((own[1].keys.as_deref(), own[1].gate.as_deref()), (Some(&["HashSet".to_string()][..]), Some("FromIterator")));
         assert_eq!(own[1].open_trait, None);
+    }
+
+    /// An impl for std's Result under a name a `use` gives it, or by its path, is open as one written `Result<T, E>`
+    /// is: reached by its trait's methods (tungstenite's `impl<T, E> NonBlockingResult for StdResult<T, E>`, whose
+    /// `no_block` a generic fn calls on an `io::Result`)
+    #[test]
+    fn an_impl_for_a_std_type_by_an_alias_or_a_path_is_open() {
+        let src = "use std::{io::Error as IoError, result::Result as StdResult};
+pub trait Nb { fn nb(self); }
+            impl<T, E> Nb for StdResult<T, E> {}
+impl<T> Nb for std::option::Option<T> {}
+impl<T> Nb for Local<T> {}
+";
+        let its = items(src);
+        let open: Vec<Option<&str>> = its.iter().map(|it| it.open_trait.as_deref()).collect();
+        assert_eq!(open, [None, None, Some("Nb"), Some("Nb"), None]);
+        // (the alias's impl keeps its keys and gate, as one for a type of no crate's: reached by its gate's word,
+        //  the trait by its methods)
+        assert_eq!(its[2].keys.as_deref(), Some(&["StdResult".to_string()][..]));
+        assert_eq!(its[2].gate.as_deref(), Some("Nb"));
+        // (not a name of the crate's own type that one of std's is imported beside)
+        let own = items("use std::result::Result as R;
+pub struct R2;
+impl Nb for R2 {}
+");
+        assert_eq!(own[2].open_trait, None);
+        // (nor a name the text defines a type of, beside an alias of it in another module: the impl is its type's,
+        //  keyed by it and gated by the trait)
+        let own = items("mod unused { use std::result::Result as R; }
+pub struct R(pub u8);
+impl Clone for R { fn clone(&self) -> R { R(self.0) } }
+");
+        let imp = own.iter().find(|it| it.is_impl).unwrap();
+        assert_eq!(imp.open_trait, None);
+        assert_eq!(imp.keys.as_deref(), Some(&["R".to_string()][..]));
+        assert_eq!(imp.gate.as_deref(), Some("Clone"));
+        // (an associated type of the alias's name leaves it an alias)
+        let assoc = items("use std::result::Result as Output;
+pub trait Nb { fn nb(self); }
+impl<T, E> Nb for Output<T, E> {}
+impl std::ops::Neg for X { type Output = X; }
+");
+        let open: Vec<Option<&str>> = assoc.iter().map(|it| it.open_trait.as_deref()).collect();
+        assert_eq!(open, [None, None, Some("Nb"), None]);
     }
 
     /// An inherent impl's fns and consts are items of their own after it (StubItem::parent), the impl's identifiers
