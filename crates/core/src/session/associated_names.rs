@@ -1032,9 +1032,6 @@ fn candidate<'a>(
     }
     let mut angles = memchr::memchr_iter(b'<', bytes);
     let Some(first) = angles.next() else { return false };
-    if memchr::memmem::find(bytes, b"<dyn ").is_some() && text.matches("dyn ").nth(1).is_some() {
-        return true;
-    }
     if memchr::memmem::find(bytes, b" as ").is_some()
         && (text.contains(">::") || text.contains("> ::"))
     {
@@ -1042,7 +1039,11 @@ fn candidate<'a>(
     }
     std::iter::once(first).chain(angles).any(|i| {
         let (name, qualified) = angle_head(text, i);
-        (prog.user_traits.contains(name) || standard_members(name).is_some())
+        let user_trait = prog.user_traits.contains(name);
+        if user_trait && text[i + 1..].trim_start().starts_with("dyn ") {
+            return true;
+        }
+        (user_trait || standard_members(name).is_some())
             && unchecked_angle_binding(text, i, |member| {
                 !qualified && check().known(name, member, true)
             })
