@@ -35415,6 +35415,29 @@ fn refining_impl_trait_error(sums: &[Summary], src: &str, items: &[SrcItem], use
 fn coherence_leak_error(sums: &[Summary], src: &str, items: &[SrcItem], user: usize, deny_leak: bool) -> Option<String> {
     use crate::parse::GArg;
     use crate::types::TySyn;
+    if deny_leak {
+        // A generic argument in Fn(A) can unify with a reference under
+        // the binder in for<'a> Fn(&'a B). The leak check is the only
+        // thing that separates these two callable object implementations.
+        let mut objects = Vec::new();
+        for (ii, sm) in sums[..user.min(sums.len())].iter().enumerate() {
+            let (Some(tr), Some(TySyn::Ref(mutable, target))) = (&sm.impl_trait, &sm.impl_self_ty) else { continue };
+            let TySyn::Dyn(object) = &**target else { continue };
+            if !object.starts_with("Fn") || !sm.impl_trait_args.is_empty() { continue; }
+            let Some((input, result)) = object.split_once("->") else { continue };
+            let Some((kind, arg)) = input.split_once('(') else { continue };
+            let Some(arg) = arg.trim().strip_suffix(')').map(str::trim) else { continue };
+            let arg_ty = arg.strip_prefix('&').unwrap_or(arg).trim();
+            let generic = |v: &str| sm.impl_generics.iter().any(|(name, _)| name == v);
+            if !generic(arg_ty) || !generic(result.trim()) || arg_ty == result.trim() { continue; }
+            let key = (tr, mutable, kind.trim());
+            let bound = arg.starts_with('&');
+            if objects.contains(&(key, !bound)) {
+                return Some(format!("{}:1: conflicting implementations of trait `{tr}` for callable trait objects (coherence_leak_check)", items.get(ii)?.line));
+            }
+            objects.push((key, bound));
+        }
+    }
     if !sums[..user.min(sums.len())].iter().any(|sm| sm.impl_self.as_deref() == Some("__fnptr") && sm.impl_trait.is_some()) {
         return None;
     }

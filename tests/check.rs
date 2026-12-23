@@ -15456,3 +15456,28 @@ fn constructor_and_repeat_inference_respect_their_context() {
         assert!(ds.is_empty(), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn coherence_checks_substitutions_and_reports_unresolved_pointees() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&format!("{src} fn main() {{}}"));
+    for (src, line, detail) in [
+        ("trait Assoc { type P; } impl Assoc for () {\n type P = *mut Undefined; }\nstruct Use(<() as Assoc>::P);", 2, "cannot find type `Undefined`"),
+        ("trait Same<X> {} impl<T> Same<i16> for T {}\nimpl<X> Same<X> for u16 {}", 2, "conflicting implementations"),
+        ("#![deny(coherence_leak_check)]\ntrait Export {} impl<A, R> Export for &dyn Fn(A) -> R {}\nimpl<A, R> Export for &dyn for<'a> Fn(&'a A) -> R {}", 3, "coherence_leak_check"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.line == line && d.msg.contains(detail)), "{src} {ds:?}");
+    }
+    for src in [
+        "trait Local {} trait Tag {} impl<T: Local> Tag for T {} impl Tag for u16 {}",
+        "trait Tag<X> {} impl<T> Tag<i16> for T {} impl Tag<u32> for i16 {}",
+        "trait Local {} trait Tag<X> {} impl<T> Tag<u8> for T {} impl<X: Local> Tag<X> for i16 {}",
+        "trait Mark<P> {} struct S<T>(T); impl<P, T: Mark<P>> Mark<P> for Option<T> {}
+         impl<T> Mark<*mut T> for Option<S<T>> {}
+         trait Base { type Item; } impl<T, V: Base<Item = T>> Mark<*mut T> for V {}",
+        "fn data<const N: usize>() -> &'static [u8; N] { &[7; N] }",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src} {ds:?}");
+    }
+}

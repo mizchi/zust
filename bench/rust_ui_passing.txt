@@ -2067,6 +2067,7 @@ compile-fail	coherence/coherence-overlap-negate-not-use-feature-gate.rs
 compile-fail	coherence/coherence-overlap-unnormalizable-projection-0.rs
 compile-fail	coherence/coherence-overlap-unnormalizable-projection-1.rs
 compile-fail	coherence/coherence-overlap-upstream-inherent.rs
+compile-fail	coherence/coherence-overlap-upstream.rs
 compile-fail	coherence/coherence-overlapping-pairs.rs
 compile-fail	coherence/coherence-pair-covered-uncovered-1.rs
 compile-fail	coherence/coherence-pair-covered-uncovered.rs
@@ -2079,6 +2080,7 @@ check-pass	coherence/coherence-subtyping.rs
 compile-fail	coherence/coherence-tuple-conflict.rs
 compile-fail	coherence/coherence-vec-local-2.rs
 compile-fail	coherence/coherence-vec-local.rs
+compile-fail	coherence/coherence-wasm-bindgen.rs
 run-pass	coherence/coherence-where-clause.rs
 compile-fail	coherence/coherence_inherent.rs
 compile-fail	coherence/coherence_inherent_cc.rs
@@ -2087,7 +2089,9 @@ compile-fail	coherence/conflicting-impl-with-err.rs
 compile-fail	coherence/const-errs-dont-conflict-103369.rs
 check-pass	coherence/const-generics-orphan-check-ok.rs
 run-pass	coherence/cross-crate-specialization-check.rs
+check-pass	coherence/error-type-coherence-no-ice.rs
 compile-fail	coherence/fuzzing/best-obligation-ICE.rs
+compile-fail	coherence/illegal-copy-bad-projection.rs
 compile-fail	coherence/impl-coherence-error-for-undefined-type-18058.rs
 check-pass	coherence/inherent-impls-with-same-fn-ptr-return.rs
 compile-fail	coherence/inter-crate-ambiguity-causes-notes.rs
@@ -2096,6 +2100,7 @@ compile-fail	coherence/orphan-check-diagnostics.rs
 compile-fail	coherence/orphan-check-error-reporting-ty-var.rs
 check-pass	coherence/orphan-check-projections-covering.rs
 check-pass	coherence/pr-review-132289-1.rs
+run-pass	coherence/pr-review-132289-2.rs
 run-pass	coherence/pr-review-132289-3.rs
 run-pass	coherence/re-rebalance-coherence-default-generic-associated-type.rs
 run-pass	coherence/re-rebalance-coherence.rs
@@ -10967,6 +10972,7 @@ run-pass	traits/trait-upcasting/supertraits-modulo-inner-binder.rs
 compile-fail	traits/trait-upcasting/type-checking-test-2.rs
 compile-fail	traits/trait-upcasting/type-checking-test-3.rs
 compile-fail	traits/trait-upcasting/type-checking-test-4.rs
+compile-fail	traits/trivial-unsized-projection-in-coherence.rs
 compile-fail	traits/trivial_impl.rs
 compile-fail	traits/trivial_impl2.rs
 compile-fail	traits/trivial_impl3.rs

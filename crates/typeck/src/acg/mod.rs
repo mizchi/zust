@@ -2920,7 +2920,7 @@ fn promotable_int_const(p: &Path) -> Option<Ty> {
 pub(crate) fn const_len(cx: &Cx, len: &Expr) -> bool {
     match strip_paren(len) {
         Expr::Lit(l, _) => matches!(lit::lit(l), Some(Lit::Int(_))),
-        e @ Expr::Path(..) => cx.const_of(e).is_some(),
+        e @ Expr::Path(..) => cx.const_of(e).is_some() || cx.const_generic(e).is_some(),
         _ => false,
     }
 }

@@ -5605,7 +5605,17 @@ impl Program {
                     continue;
                 }
                 let gn: Vec<&str> = a.generics.iter().map(|g| g.as_str()).collect();
-                if let (Ok(self_ty), Ok(value)) = (p.resolve_g(&a.self_ty, &gn), p.resolve_assoc_value(&a.value, &gn, items, ii)) {
+                let value = p.resolve_assoc_value(&a.value, &gn, items, ii);
+                // A missing pointee is an error at the associated type
+                // definition. Skipping this definition would only produce a
+                // secondary projection error on a field using it.
+                if ii < user && matches!(&a.value, TySyn::Ptr(_, ty) if matches!(&**ty, TySyn::Named(..)))
+                    && let Err(message) = &value && message.starts_with("cannot find type `")
+                    && dependency_items.get(ii) != Some(&true)
+                {
+                    return Err(format!("{}:1: {message} in this scope (E0412)", items[ii].line));
+                }
+                if let (Ok(self_ty), Ok(value)) = (p.resolve_g(&a.self_ty, &gn), value) {
                     let (ngen, ngat) = gat_split(&gn);
                     let (trait_name, trait_args) = impl_trait_of(&p, items, sums, ii, &gn);
                     if syn_has_assoc(&a.value) {
@@ -7426,6 +7436,35 @@ impl Program {
         p.deferred_projection_conflicts = deferred_projection_conflicts;
         if !p.ref_dispatch.is_empty() {
             p.note_ref_blankets();
+        }
+
+        // A primitive is foreign to this crate. The owner of an
+        // upstream trait can add an implementation for it, so absence
+        // of that impl cannot make two local headers disjoint.
+        if !blanket_bounds.is_empty() && (dependency_items.contains(&true) || !p.user_traits.is_empty()) {
+            for ((name, tr), concrete) in &self_tys {
+                let Some(blankets) = blanket_bounds.get(*tr) else { continue };
+                if Ty::prim(name).is_none() && *name != "#tuple0" { continue; }
+                for &(b, ref bounds) in blankets {
+                    if b >= user || dependency_items.get(b) == Some(&true) { continue; }
+                    let open = !bounds.is_empty() && !dependency_items.is_empty() && bounds.iter().all(|bound| {
+                        sums[..user.min(sums.len())].iter().enumerate().any(|(idx, item)|
+                            dependency_items.get(idx) == Some(&true) && item.trait_decl.as_ref() == Some(bound))
+                    });
+                    let unconditional = bounds.is_empty() && sums[b].where_types.is_empty()
+                        && !sums[b].assoc_bounds.iter().any(|(_, _, bs)| bs.first().is_some_and(|s| s == "#hdr"))
+                        && sums[b].impl_generics.iter().all(|(_, bs)| bs.is_empty())
+                        && !sums[b].impl_trait_args.is_empty();
+                    if !open && !unconditional { continue; }
+                    for &c in concrete {
+                        if c >= user || dependency_items.get(c) == Some(&true)
+                            || matches!(sums[c].impl_self_ty, Some(TySyn::Ref(..)))
+                            || !sums[c].impl_generics.iter().all(|(_, bs)| bs.is_empty())
+                            || !heads_unify(&p, b, c) { continue; }
+                        return Err(format!("{}:1: conflicting implementations of trait `{tr}` for type `{name}` (E0119)", items[b.max(c)].line));
+                    }
+                }
+            }
         }
 
         // (an unbounded blanket impl and any other impl of its trait in the program)
@@ -26786,7 +26825,20 @@ fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize
                     let vars = if *s2 { &gs } else { &g };
                     let concrete = !matches!(c, TySyn::Named(m) if vars.iter().any(|x| x.strip_prefix('?').unwrap_or(x) == m));
                     let sm = if *side { &sums[ii] } else { &sums[k] };
-                    concrete && sm.impl_generics.iter().find(|x| x.0 == *n).is_some_and(|x| x.1.iter().any(|b| bound_unmet_at(b, c, sums, user, 0, vars)))
+                    concrete && sm.impl_generics.iter().find(|x| x.0 == *n).is_some_and(|x| x.1.iter().any(|b| {
+                        if bound_unmet_at(b, c, sums, user, 0, vars) { return true; }
+                        // If the other header fixes every trait argument to a
+                        // non-fundamental type, a downstream crate cannot use
+                        // any of them to introduce a new implementation.
+                        let Some((name, args)) = b.contains('<').then(|| crate::ast_summary::bound_args(b)).flatten() else { return false };
+                        if name != tr || args.is_empty() || !matches!(c, TySyn::App(..)) { return false; }
+                        let covered = args.iter().all(|arg| {
+                            let TySyn::Named(param) = arg else { return false };
+                            sub.iter().any(|((s, key), (_, ty))| s == side && key == param
+                                && matches!(ty, TySyn::Ptr(..) | TySyn::Tuple(..) | TySyn::Prim(..) | TySyn::Array(..)))
+                        });
+                        covered && bound_unmet_at(&name, c, sums, user, 0, vars)
+                    }))
                 });
             if !overlaps || ii >= user || k >= user || !p.user_traits.contains(tr) {
                 return overlaps;
@@ -26862,6 +26914,12 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32, var
             Some("Into") => s.impl_self_ty.as_ref().is_none_or(|st| applies(s, st)),
             _ => false,
         });
+    }
+    // A binding such as Bar<Output = T> still requires Bar itself.
+    if b.contains('=') && let Some((name, args)) = crate::ast_summary::bound_args(b)
+        && args.is_empty() && sums[..user].iter().any(|s| s.trait_decl.as_ref() == Some(&name) && s.trait_generics.is_empty())
+    {
+        return bound_unmet_at(&name, c, sums, user, d, vars);
     }
     if b.chars().all(|ch| ch.is_alphanumeric() || ch == '_') && sums[..user].iter().any(|s| s.trait_decl.as_deref() == Some(b)) {
         return !sums.iter().any(|s| s.impl_trait.as_deref() == Some(b) && s.impl_self_ty.as_ref().is_none_or(|st| applies(s, st)));
