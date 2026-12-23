@@ -23023,7 +23023,7 @@ fn __exr_panic_catch_unwind<F: FnOnce() -> R, R>(f: F) -> Result<R, Box<dyn Any 
 
 /// `std::panic::AssertUnwindSafe` (the value as it is: a type that wraps it, with its own impls, `impl Tr for
 /// AssertUnwindSafe<T>`, and derefs to it)
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct AssertUnwindSafe<T>(pub T);
 
 impl<T> AssertUnwindSafe<T> {

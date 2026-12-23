@@ -3514,7 +3514,7 @@ impl Inf<'_> {
                         if *semi || i + 1 < n {
                             if is_fmt_macro(p) {
                                 self.fmt_width_vars(p, g);
-                            } else if matches!(macro_name(p), "assert" | "debug_assert" | "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" | "ready") {
+                            } else if matches!(macro_name(p), "assert" | "debug_assert" | "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" | "ready" | "vec") {
                                 self.macro_expr(p, g);
                             }
                             continue;
@@ -9909,7 +9909,7 @@ impl Inf<'_> {
             }
             let Some(did) = self.prog.method(s0, "deref") else { break };
             // (a guard (RefCell's Ref / RefMut, MutexGuard) has none of these itself: `g.clone()` is the value's)
-            let guard = matches!(self.prog.structs[self.prog.base_of(s0) as usize].name.as_str(), "Ref" | "RefMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "PeekMut");
+            let guard = matches!(self.prog.structs[self.prog.base_of(s0) as usize].name.as_str(), "Ref" | "RefMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "PeekMut") || self.prog.unwind_safe == Some(base);
             // (`to_owned` of a Clone struct is the struct, std's `impl<T: Clone> ToOwned for T` at its own step: a
             //  derived Clone too, which has no entry among the methods. The result is the receiver's type, so a closure
             //  returning it, `|| w.to_owned()`, has its type)

@@ -16768,3 +16768,26 @@ fn uninitialized_alternatives_require_coverage_and_assignment() {
     let ok = check("fn main(){let (Ok(x) | Err(x)): Result<u8,u8>; x = 1; let _n = x;}");
     assert!(ok.is_empty(), "{ok:?}");
 }
+
+#[test]
+fn statement_vec_propagates_types_through_unwind_safe_deref() {
+    let check = |src: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"use std::panic::AssertUnwindSafe;
+use std::rc::Rc;
+use std::cell::RefCell;
+fn append(x: Rc<RefCell<Vec<u16>>>) { x.borrow_mut().push(12); }
+fn main() {
+    let held = Rc::new(RefCell::new(Vec::new()));
+    let wrapped = AssertUnwindSafe(held.clone());
+    vec![append(wrapped.clone())];
+    assert_eq!(held.borrow()[0], 12);
+}
+"#;
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    for tr in ["Clone", "Copy"] {
+        let src = format!("use std::panic::AssertUnwindSafe; fn bound<T: {tr}>() {{}} fn main() {{ bound::<AssertUnwindSafe<u32>>(); }}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|d| d.msg.contains(tr) && d.msg.contains("not satisfied")), "{tr}: {ds:?}");
+    }
+}

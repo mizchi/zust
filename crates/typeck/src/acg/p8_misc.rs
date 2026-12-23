@@ -611,7 +611,7 @@ impl Cx<'_> {
                 let lazy = matches!(self.prog.structs[b as usize].name.as_str(), "LazyLock" | "LazyCell") && self.prog.struct_item.get(b as usize).is_some_and(|&ii| ii >= self.prog.prelude_from);
                 if let Some(target) = self.deref_target(sid).or_else(|| self.deref_target(b))
                     && !user_clone(sid)
-                    && (lazy || self.not_clone(pt, 0))
+                    && (lazy || self.prog.unwind_safe == Some(b) || self.not_clone(pt, 0))
                 {
                     // (a target with no Clone either: the probe goes on through the target's own Deref, `W: Deref<Target
                     // = U>`, `U: Deref<Target = String>`, to the first step that has a clone, `(**w).clone()`; with none,
