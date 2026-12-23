@@ -1,0 +1,2 @@
+// expect: an argument of a `native fn` cannot be `Option<i32>`
+native fn n(a: Option<i32>) -> i32 { 1 }

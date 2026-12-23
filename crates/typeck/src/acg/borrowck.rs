@@ -257,6 +257,9 @@ pub struct Bk {
     /// The copies of what a place receiver's references point to (bk_referent_copies) that a call's result holds in
     /// place of the receiver, by call address: bk_direct's sources for it (`{ let f = v.first(); f.map(|s| *s) }`)
     pub(crate) referent_copies: HashMap<usize, Vec<u32>>,
+    /// What a receiver, an index's base or an element read holds in place of the local reference it goes through, by its
+    /// address (bk_autoderef, bk_element_read)
+    autoderef: HashMap<usize, u32>,
     /// Closure captures evaluated by Result::map_err, which can flow only into Err.
     pub result_error_captures: HashMap<usize, Vec<u32>>,
     /// Confined callback loans of a standard FilterMap value, by the call that constructed it.
@@ -4627,6 +4630,78 @@ impl Cx<'_> {
         }
     }
 
+    /// How many sources the innermost frame has: where those of a receiver evaluated next begin (bk_autoderef)
+    pub(crate) fn bk_mark(&self) -> usize {
+        self.bk.frames.last().map_or(0, |f| f.len())
+    }
+
+    /// After a builtin method's receiver or an index's base x was evaluated, its sources being the frame's from `from`:
+    /// a str or a slice reached through references to a shared reference (`t.trim()`, `&t[1..]`, `(*t).first()` with
+    /// `t: &&'a str` or `&&'a [T]`) is what the innermost shared reference holds, not the loans the outer ones are, as
+    /// `(*t).trim()` copies it out
+    pub(crate) fn bk_autoderef(&mut self, x: &Expr, from: usize) {
+        if !self.bk_on() || self.bk.level < 2 {
+            return;
+        }
+        let mut x = super::strip_paren(x);
+        while let Expr::Unary(op, y, _) = x
+            && op == "*"
+        {
+            x = super::strip_paren(y);
+        }
+        let Some(mut t @ Ty::Ref(_, Ty::Ref(false, _))) = self.peek(x) else { return };
+        let local = match x {
+            Expr::Path(None, p) => super::ident_of(p).and_then(|n| self.bk_local_of(n)).filter(|&l| self.bk.locals[l as usize].ty == t),
+            _ => None,
+        };
+        if let Some(l) = local {
+            let mut c = l;
+            while let Ty::Ref(_, &u @ Ty::Ref(false, _)) = t {
+                c = self.bk_copy_out_of(c, u);
+                t = u;
+            }
+            self.bk.autoderef.insert(x as *const Expr as usize, c);
+            self.bk_replace_src(from, l, c);
+            return;
+        }
+        while let Ty::Ref(_, &u @ Ty::Ref(false, _)) = t {
+            let Some(srcs) = self.bk.frames.last_mut().filter(|f| f.len() > from).map(|f| f.split_off(from)) else { return };
+            self.bk_copy_out(&srcs, u);
+            t = u;
+        }
+    }
+
+    /// After an element of type u was read (`t[0]`), its sources being the frame's from `from`: one that is `Copy` and
+    /// holds references, read through a local reference (`t: &Vec<&'a str>`), is copied out of what that points to
+    pub(crate) fn bk_element_read(&mut self, e: &Expr, u: Ty, from: usize) {
+        if !self.bk_on() || self.bk.level < 2 || self.bk_ty(u) != (true, true) {
+            return;
+        }
+        let Some((p, _)) = self.bk_place(e) else { return };
+        let l = p.local;
+        let mut t = self.bk.locals[l as usize].ty;
+        if !matches!(t, Ty::Ref(..)) || self.bk.locals[l as usize].via_ref {
+            return;
+        }
+        let mut c = l;
+        while let Ty::Ref(_, &i @ Ty::Ref(..)) = t {
+            c = self.bk_copy_out_of(c, i);
+            t = i;
+        }
+        let c = self.bk_copy_out_of(c, u);
+        self.bk.autoderef.insert(e as *const Expr as usize, c);
+        self.bk_replace_src(from, l, c);
+    }
+
+    /// The innermost frame's sources from `from` hold local c in place of local l
+    fn bk_replace_src(&mut self, from: usize, l: u32, c: u32) {
+        for s in self.bk.frames.last_mut().and_then(|f| f.get_mut(from..)).into_iter().flatten() {
+            if *s == Src::Local(l) {
+                *s = Src::Local(c);
+            }
+        }
+    }
+
     /// The type of the place of local type t through proj (None where it is not followed: an index of a slice's type
     /// is its element's)
     pub(crate) fn place_ty(&self, t: Ty, proj: &[Proj]) -> Option<Ty> {
@@ -4901,6 +4976,73 @@ impl Cx<'_> {
         self.bk_ev(Ev::Def(id, d));
         self.bk.block_val.insert(blk as *const crate::parse::Block as usize, id);
         self.bk.scope_temps.push((self.scopes.len().saturating_sub(2), id));
+    }
+
+    /// A `match` or an `if let` (e, of type t if known) whose value may hold what a binding of an arm owns: a hidden
+    /// local of the enclosing scope for the value (bk_branch_value), empty before the arms. None where the value is not
+    /// used after it: a statement discards it (Bk::stmt_block), or the fn returns it (bk_ret at each arm)
+    pub(crate) fn bk_branches(&mut self, e: &Expr, t: Option<Ty>) -> Option<u32> {
+        let key = e as *const Expr as usize;
+        if !self.bk_on() || self.bk.level < 2 || !self.user_code || self.bk.stmt_block == key || self.bk.tail == key {
+            return None;
+        }
+        let t = t.or_else(|| self.peek(e)).filter(|&t| self.bk_ty(t).1)?;
+        let id = self.bk.locals.len() as u32;
+        let (copy, refs) = self.bk_ty(t);
+        self.bk.locals.push(Local { name: TEMP.to_string(), ty: t, copy, refs, mutable: Some(true), decl: super::SP, via_ref: false });
+        self.bk_ev(Ev::Bind(id, true));
+        self.bk_ev(Ev::Def(id, vec![]));
+        self.bk.block_val.insert(key, id);
+        self.bk.scope_temps.push((self.scopes.len().saturating_sub(1), id));
+        Some(id)
+    }
+
+    /// An arm's value, while the arm's bindings (the innermost scope) live: what it holds through them, or through a
+    /// block's or an inner `match`'s value. `let a = match v { Some(s) => s.trim(), None => return };` is E0597
+    pub(crate) fn bk_branch_value(&mut self, id: Option<u32>, value: &Expr) {
+        let Some(id) = id else { return };
+        let mut d = vec![];
+        self.bk_direct_through(value, &mut d);
+        self.bk_branch_holds(id, d);
+    }
+
+    /// As bk_branch_value, for the then block of an `if let`
+    pub(crate) fn bk_branch_block_value(&mut self, id: Option<u32>, b: &crate::parse::Block) {
+        let Some(id) = id else { return };
+        let d = self.bk.block_val.get(&(b as *const crate::parse::Block as usize)).map(|&l| Src::Local(l)).into_iter().collect();
+        self.bk_branch_holds(id, d);
+    }
+
+    fn bk_branch_holds(&mut self, id: u32, mut d: Vec<Src>) {
+        let bound: Vec<u32> = self.scopes.last().into_iter().flatten().filter_map(|(_, l, _)| self.bk.by_loc.get(l).copied()).collect();
+        d.retain(|s| match s {
+            Src::Loan(l) => bound.contains(&self.bk.loans[*l as usize].place.local),
+            Src::Local(l) => bound.contains(l) || self.bk.locals[*l as usize].name == TEMP,
+        });
+        if !d.is_empty() {
+            self.bk_ev(Ev::Def(id, d));
+        }
+    }
+
+    /// After the arms: the value is stored, or used
+    pub(crate) fn bk_use_branches(&mut self, id: Option<u32>, sp: Sp) {
+        if let Some(local) = id {
+            self.bk_ev(Ev::Acc(BPlace { local, proj: vec![] }, Acc::Read, sp));
+        }
+    }
+
+    /// The value of the expression e is that of a statement which discards it (Bk::stmt_block). A value whose `Drop` may
+    /// use what it borrows is used where the statement drops it, so it is not taken as discarded
+    pub(crate) fn bk_discard(&mut self, e: &Expr) {
+        let e = super::strip_paren(e);
+        if matches!(e, Expr::Loop(..) | Expr::Match(..) | Expr::If(..)) && self.bk_on() && self.peek(e).is_some_and(|t| self.dropck(t, 0)) {
+            return;
+        }
+        match e {
+            Expr::Block(_, _, b) | Expr::Loop(_, b) => self.bk.stmt_block = b as *const crate::parse::Block as usize,
+            m @ (Expr::Match(..) | Expr::If(..)) => self.bk.stmt_block = m as *const Expr as usize,
+            _ => {}
+        }
     }
 
     /// A `break e` out of the loop or labeled block whose exit is brk and whose scopes start at depth: what e
@@ -8281,6 +8423,10 @@ impl Cx<'_> {
     }
 
     fn bk_direct(&self, e: &Expr, out: &mut Vec<Src>) {
+        if let Some(&c) = self.bk.autoderef.get(&(e as *const Expr as usize)) {
+            out.push(Src::Local(c));
+            return;
+        }
         if let Some(source) = self.bk_project_call_field(e) {
             out.push(source);
             return;
@@ -8507,6 +8653,9 @@ impl Cx<'_> {
                 }
             }
             Expr::If(_, b, els) => {
+                if let Some(&t) = self.bk.block_val.get(&(e as *const Expr as usize)) {
+                    out.push(Src::Local(t));
+                }
                 if let Some(crate::parse::Stmt::Expr(t, false)) = b.stmts.last() {
                     self.bk_direct(t, out);
                 }
@@ -8515,6 +8664,9 @@ impl Cx<'_> {
                 }
             }
             Expr::Match(_, arms) => {
+                if let Some(&t) = self.bk.block_val.get(&(e as *const Expr as usize)) {
+                    out.push(Src::Local(t));
+                }
                 for a in arms {
                     self.bk_direct(&a.body, out);
                 }

@@ -1355,3 +1355,92 @@ fn entries_and_sides() {
     let o = zsc(&f, &d, &["--all-js", "--entry", "a"]);
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("`w` is @wasm and requires the Rust backend (a → w)"));
 }
+
+/// tests/native/words.zsc: a program with `native fn`s, as an executable (`--target native`), and the same file's
+/// JavaScript
+#[test]
+fn native_program() {
+    let src = root().join("tests/native/words.zsc");
+    let d = out_dir("native-program");
+    let app = d.join("words");
+    for flags in [&[][..], &["-O"][..]] {
+        let o = zsc(&src, &app, &[&["--target", "native"], flags].concat());
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        std::fs::write(d.join("a.txt"), "a b  c").unwrap();
+        std::fs::write(d.join("b.txt"), "x y").unwrap();
+        let run = |args: &[&str], limit: Option<&str>| {
+            let mut c = Command::new(&app);
+            c.current_dir(&d).args(args).env_remove("WORDS_LIMIT");
+            if let Some(l) = limit {
+                c.env("WORDS_LIMIT", l);
+            }
+            let o = c.output().unwrap();
+            (o.status.code().unwrap(), String::from_utf8(o.stdout).unwrap(), String::from_utf8(o.stderr).unwrap())
+        };
+        assert_eq!(run(&["a.txt", "b.txt"], None), (0, "a.txt: 3\nb.txt: 2\na.txt + b.txt = 5\n2 3 (2 files)\n".into(), String::new()));
+        assert_eq!(run(&[], None), (1, String::new(), "error: usage: words FILE..\n".into()));
+        let (code, _, err) = run(&["gone.txt"], None);
+        assert!(code == 1 && err.starts_with("error: gone.txt: "), "{err}");
+        assert_eq!(run(&["b.txt"], Some("1")).2, "error: too many words\n");
+        assert_eq!(run(&["b.txt"], Some("x")).2, "error: invalid digit found in string\n");
+    }
+    // the README's example
+    let readme = std::fs::read_to_string(root().join("README.md")).unwrap();
+    let example = readme.split("### `native fn` と").nth(1).unwrap().split("```zsc\n").nth(1).unwrap().split("```").next().unwrap();
+    std::fs::write(d.join("readme.zsc"), example).unwrap();
+    let o = zsc(&d.join("readme.zsc"), &d.join("readme"), &["--target", "native"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = Command::new(d.join("readme")).current_dir(&d).args(["a.txt", "b.txt"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "a.txt: 3\nb.txt: 2\n");
+    // the Rust is standard Rust too
+    let rs = zsc(&src, &d, &["--emit-rust", "--entry", "main"]);
+    assert!(rs.status.success(), "{}", String::from_utf8_lossy(&rs.stderr));
+    std::fs::write(d.join("lib_main.rs"), "mod words; fn main() { let _ = words::zs_main(); }").unwrap();
+    let o = Command::new("rustc").arg("--edition=2024").arg(d.join("lib_main.rs")).arg("-o").arg(d.join("by-rustc")).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // the page has none of it
+    let o = zsc(&src, &d, &["--entry", "page"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!std::fs::read_to_string(d.join("words.js")).unwrap().contains("read_text"));
+    assert_eq!(node(&d, "const m = await import('./words.js'); console.log(m.page('a b'));"), "2\n");
+
+    // the entry: what it may be, and the exit code
+    let f = d.join("e.zsc");
+    let out = d.join("e");
+    for (text, want) in [
+        ("export fn main() -> i32 { 7 }", Ok(7)),
+        ("native fn hi() { println!(\"hi\") }\nexport fn main() { hi() }", Ok(0)),
+        ("native fn exit(code: i32) { std::process::exit(code) }\n@native export fn main() -> () { exit(3); }", Ok(3)),
+        ("export fn main(n: i32) -> () {}", Err("it takes no arguments")),
+        ("export fn main() -> String { \"a\" }", Err("it gives `()`, `i32` (the exit code) or `Result<(), String>`")),
+        ("fn main() -> () {}", Err("exports no function `main`")),
+        ("export native fn main() { }", Err("its body is Rust")),
+        ("extern fn log(s: String) = \"console.log\";\nexport fn main() -> () { log(\"a\") }", Err("calling `log`: it is a JavaScript function")),
+    ] {
+        std::fs::write(&f, text).unwrap();
+        let o = zsc(&f, &out, &["--target", "native"]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        match want {
+            Ok(code) => {
+                assert!(o.status.success(), "{text}: {err}");
+                assert_eq!(Command::new(&out).output().unwrap().status.code(), Some(code), "{text}");
+            }
+            Err(m) => assert!(!o.status.success() && err.contains(m), "{text}: {err}"),
+        }
+    }
+    // (the executable never takes the source's place)
+    std::fs::write(&f, "export fn main() -> () {}").unwrap();
+    assert!(!zsc(&f, &f, &["--target", "native"]).status.success());
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "export fn main() -> () {}");
+}
+
+/// A `wasm fn` that takes a string is called from an `@wasm fn` (Rust to Rust: nothing crosses)
+#[test]
+fn wasm_fn_takes_a_string_in_wasm() {
+    let d = out_dir("wasm-str");
+    let f = d.join("s.zsc");
+    std::fs::write(&f, "wasm fn bytes(s: &str) -> i32 { s.len() as i32 }\n@wasm export fn both(a: String, b: String) -> i32 { bytes(a + b) + bytes(a) }").unwrap();
+    let o = zsc(&f, &d, &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(node(&d, "const m = await import('./s.js'); console.log(m.both('é', 'a'));"), "5\n");
+}

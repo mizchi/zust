@@ -1,0 +1,2 @@
+// expect: an array of `Option<i32>` in a `native fn`'s signature
+native fn n() -> Vec<Option<i32>> { vec![] }

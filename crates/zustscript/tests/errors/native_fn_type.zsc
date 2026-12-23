@@ -1,0 +1,2 @@
+// expect: `usize` in a `native fn`'s signature
+native fn n() -> usize { 1 }

@@ -1,0 +1,4 @@
+// expect: `home` is a `native fn`, and `path` is compiled to JavaScript (load → path → home): only native code calls it
+native fn home() -> String { "a".to_string() }
+fn path() -> String { home() }
+export fn load() -> String { path() }
