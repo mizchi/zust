@@ -6638,6 +6638,71 @@ impl Inf<'_> {
                 return self.apply(callee, vec![vv], 0);
             }
         }
+        // (`Cow::from(s)` of a `&str`, a `&String` or a String: std's `Cow<str>`, the prelude's `__CowStr`, as the type
+        // checker's call rewrites it. The prelude's `Cow<T>` is `Cow<[T]>`, whose From impls take a slice or a Vec, so a
+        // closure returning the call had no type: `.map(|s| Cow::from(s.trim()))`, and `.map(Cow::from)`, which ctors
+        // writes as `|v| Cow::from(v)`)
+        if let (Expr::Path(None, p), [x]) = (f, args)
+            && !p.global && let [owner, m] = p.segs.as_slice()
+            && owner.name == "Cow" && m.name == "from" && owner.args.is_empty() && m.args.is_empty()
+            && let Some(&cow) = self.prog.struct_index.get("Cow") && self.prog.is_prelude_cow_slice(cow)
+            && let Some(&cow_str) = self.prog.struct_index.get("__CowStr")
+            && self.prog.method(cow_str, "from").is_some()
+            // (not where the use wants a `Cow<[T]>`, whose From impls take the argument and reject a str:
+            // `let v: Vec<Cow<[u8]>> = it.map(|s| Cow::from(s)).collect()`)
+            && expected.is_none_or(|e| {
+                let root = self.find(e);
+                !matches!(self.shape[root as usize], Some(Shape::Known(Ty::Struct(id)) | Shape::Adt(id, ..)) if self.prog.base_of(id) == cow)
+            })
+        {
+            let string = self.prog.struct_index.get("String").copied();
+            let str_like = |t: Ty| match t {
+                Ty::Ref(false, Ty::Str) => true,
+                Ty::Struct(id) | Ty::Ref(false, &Ty::Struct(id)) => Some(id) == string,
+                _ => false,
+            };
+            // (a literal, a local, or a reference to or through one: read without inferring it, so that one of
+            // another type takes the call's own path)
+            fn plain(me: &mut Inf<'_>, x: &Expr) -> Option<Option<Ty>> {
+                match crate::program::strip_parens(x) {
+                    Expr::Lit(t, _) => t.starts_with('"').then_some(Some(Ty::Ref(false, intern(Ty::Str)))),
+                    Expr::Path(None, xp) if xp.segs.len() == 1 && xp.segs[0].args.is_empty() => {
+                        let v = me.lookup(&xp.segs[0].name)?;
+                        Some(me.resolve(v))
+                    }
+                    Expr::Ref(false, inner) => Some(plain(me, inner)?.map(|t| Ty::Ref(false, intern(t)))),
+                    Expr::Unary(op, inner, _) if op == "*" => Some(match plain(me, inner)? {
+                        Some(Ty::Ref(_, t)) => Some(*t),
+                        _ => None,
+                    }),
+                    _ => None,
+                }
+            }
+            match plain(self, x) {
+                Some(Some(t)) if str_like(t) => {
+                    self.expr(x);
+                    return self.known(Ty::Struct(cow_str));
+                }
+                Some(_) => {}
+                None => {
+                    let value = self.expr(x);
+                    if self.resolve(value).is_some_and(str_like) {
+                        return self.known(Ty::Struct(cow_str));
+                    }
+                    // (of another type: the call of the value, by a name bound to it, which the call's own path reads)
+                    let mut name = p.segs[0].clone();
+                    name.name = "\u{0}cow_from".into();
+                    name.text = name.name.clone();
+                    let mut local = p.clone();
+                    local.segs = vec![name];
+                    self.scopes.push(vec![(local.segs[0].name.clone(), value)]);
+                    let call = Expr::Call(Box::new(f.clone()), vec![Expr::Path(None, local)]);
+                    let result = self.expr_kept(call, false);
+                    self.scopes.pop();
+                    return result;
+                }
+            }
+        }
         // `Vec::from(x)`: a Vec of x's elements (an array's or a slice's, through references, or a Vec's), or of u8s
         // (a `&str` / a String), as the code generator rewrites it
         if let (Expr::Path(None, p), [x]) = (f, args) {

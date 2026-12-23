@@ -15217,3 +15217,41 @@ fn methods_of_impls_for_both_references_and_std_f64_constants_in_constants() {
         assert_eq!(first, Some((line, col, msg.to_string())), "{source}");
     }
 }
+
+#[test]
+fn std_conversions_as_values_and_collects_into_vecs_as_rustc_does() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (accepted: std's constructors and conversions as values, Cow::from in a closure, String::from of a char)
+    let accepted = r#"
+use std::borrow::Cow;
+use std::path::PathBuf;
+fn main() {
+    let some = Some;
+    let options = [Some, |x: i32| Some(x + 1)];
+    let arrays: Vec<Vec<u8>> = vec![[1u8, 2]].into_iter().map(Vec::from).collect();
+    let paths: Vec<PathBuf> = ["a", "b"].iter().map(PathBuf::from).collect();
+    let cows: Vec<Cow<str>> = vec!["x", "y"].into_iter().map(Cow::from).collect();
+    let trimmed: Vec<Cow<str>> = [" a "].iter().map(|s| Cow::from(s.trim())).collect();
+    let owned: Vec<Cow<str>> = vec![String::from("o")].into_iter().map(|s| Cow::from(s)).collect();
+    let slices: Vec<Cow<[i32]>> = vec![vec![1], vec![2]].into_iter().map(Cow::from).collect();
+    let letters: Vec<String> = "ab".chars().map(String::from).collect();
+    let c = 'z';
+    let one = String::from(c);
+    println!("{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {}", some(1), options[1](2), arrays, paths, cows, trimmed, owned, slices, letters, one);
+}
+"#;
+    let diagnostics = check(accepted);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // (rejected: a Vec collected from items of another type, E0277, as rustc)
+    for (items, element) in [
+        ("vec![String::from(\"a\")].into_iter()", "u32"),
+        ("vec![String::from(\"a\")].iter()", "String"),
+        ("vec![String::from(\"a\")].into_iter()", "&str"),
+        ("vec![\"a\"].into_iter().map(Cow::from)", "Cow<[u8]>"),
+        ("vec![\"a\"].into_iter().map(|s| Cow::from(s.trim()))", "Cow<[u8]>"),
+    ] {
+        let source = format!("use std::borrow::Cow;\nfn main() {{ let v: Vec<{element}> = {items}.collect(); println!(\"{{}}\", v.len()); }}\n");
+        let diagnostics = check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("cannot be built from an iterator") && d.msg.contains("E0277")), "{source}: {diagnostics:?}");
+    }
+}

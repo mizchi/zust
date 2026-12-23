@@ -146,8 +146,15 @@ pub fn rewrite_ctor_values(src: &str, has_paths: bool) -> Option<String> {
 pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: Option<&mut crate::macro_spans::MacroSpans>) -> Option<String> {
     let s = src.as_bytes();
     // (Skip fast: do nothing if no candidate shape like `(Some)` / `::X)` is present)
-    let quick = has_paths || src.contains("(Some)") || src.contains("(Ok)") || src.contains("(Err)") || src.contains("struct")
-        || src.contains("Some as") || src.contains("Ok as") || src.contains("Err as");
+    // (a variant's name as a value: `(Some)`, `Some as ..`, a `let`'s value or an array's element, `let f = Some;` /
+    // `[Some]`. One pass over the capitals the names start with)
+    let variant_value = || memchr::memchr3_iter(b'S', b'O', b'E', s).any(|i| {
+        let Some(n) = ["Some", "Ok", "Err"].into_iter().find(|n| s[i..].starts_with(n.as_bytes())) else { return false };
+        let (before, after) = (src[..i].trim_end(), src[i + n.len()..].trim_start());
+        before.ends_with('(') && after.starts_with(')') || after.starts_with("as")
+            || before.ends_with(['=', '[', ',']) && after.starts_with([';', ']', ','])
+    });
+    let quick = has_paths || src.contains("struct") || variant_value();
     if !quick {
         return None;
     }
@@ -254,7 +261,13 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         // Before: `(` / `,` / `=` (not `==` etc.)
         let p = k - 1;
         // (none of the symbols the forms below follow, `(` `,` `=` `:` `>`: nothing to look at, the common case)
-        if !(toks[p].0 == 1 && toks[p].2 == toks[p].1 + 1 && matches!(s[toks[p].1], b'(' | b',' | b'=' | b':' | b'>')) {
+        if !(toks[p].0 == 1 && toks[p].2 == toks[p].1 + 1 && matches!(s[toks[p].1], b'(' | b',' | b'=' | b':' | b'>' | b'[')) {
+            k += 1;
+            continue;
+        }
+        // (after a `[`, only a name with a capital first, as a variant's or a type's is: not an index, `a[i]`, nor
+        // an element's type, `[u8; 4]`)
+        if s[toks[p].1] == b'[' && !tok(k).first().is_some_and(u8::is_ascii_uppercase) {
             k += 1;
             continue;
         }
@@ -306,7 +319,9 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 || (is_sym(k + 1, b':') && is_sym(k + 2, b':') && (is_sym(k + 4, b',') || is_sym(k + 4, b'}'))
                     && first_of(&String::from_utf8_lossy(tok(k)), &String::from_utf8_lossy(tok(k + 3))).is_some()))
             && literal_brace(p, &defs);
-        let prev_ok = (is_sym(p, b'(') || is_sym(p, b',') || eq || field || arrow) && !alias;
+        // (or an array's first element, `[Some]`: a variant's constructor, below, which no type is)
+        let bracket = is_sym(p, b'[');
+        let prev_ok = (is_sym(p, b'(') || is_sym(p, b',') || eq || field || arrow || bracket) && !alias;
         if !prev_ok {
             k += 1;
             continue;
@@ -400,6 +415,11 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 // `Box<[Box<OsStr>]>` (cc's logger.rs); not one a binding's written fn type takes, `let f: fn(u32) ->
                 // Box<dyn Error> = Box::from`, which the path's own reading checks)
                 || ty == "Box" && name == "from" && (is_sym(p, b'(') || is_sym(p, b','))
+                // (so is std's Vec / PathBuf / Cow of several From impls: `.map(Vec::from)` of arrays, `.map(PathBuf::from)`
+                // of `&&str`s (by `From<&T>` of `T: AsRef<OsStr>`), `.map(Cow::from)` of `&str`s, where the program
+                // declares no type of the name)
+                || name == "from" && (is_sym(p, b'(') || is_sym(p, b',')) && matches!(ty, "Vec" | "PathBuf" | "Cow")
+                    && !declares_type(src, ty)
                 // (a type parameter's, `.map(U::from)` of a `U: From<T>`: the call, whose impl the instance's types
                 // choose, std's conversions too (`String: From<&str>`, `f64: From<f32>`), which have no fn)
                 || name == "from" && (is_sym(p, b'(') || is_sym(p, b','))
@@ -485,7 +505,12 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         let inferred_cast = (is_sym(p, b'(') || is_sym(p, b','))
             && (is_sym(last + 3, b')') || is_sym(last + 3, b','))
             && tok(last + 1) == b"as" && tok(last + 2) == b"_";
-        if !(next_ok || inferred_cast) || !ctor_name {
+        // (an array's element, `[Some]` / `[f, Some]`, the last one before its `]`)
+        let element = (bracket || is_sym(p, b',')) && is_sym(last + 1, b']');
+        // (after a `[`, a variant's only, which no type is (`&[Wrapper]` is a slice's type), and not the operand of
+        // `[Some; 3]`)
+        let bracket_ok = !bracket || (!ty.is_empty() || matches!(name, "Some" | "Ok" | "Err")) && !is_sym(last + 1, b';');
+        if !(next_ok || inferred_cast || element) || !ctor_name || !bracket_ok {
             k += 1;
             continue;
         }
@@ -771,6 +796,27 @@ mod tests {
             fn take<Ok, Err>(_: Result<Ok, Err>) {}\n";
         let expected = source.replace("map(Ok)", "map(|__c0| Ok(__c0))");
         assert_eq!(rewrite_ctor_values(source, false), Some(expected));
+    }
+
+    #[test]
+    fn variant_values_of_a_let_and_an_array() {
+        // (with no `struct` nor `(Some)` in the source for the quick check to find)
+        let source = "fn main() { let f = Some; let x = f(5); let g: [fn(u8) -> Result<u8, ()>; 2] = [Ok, Ok]; }";
+        let expected = source.replace("= Some;", "= |__c0| Some(__c0);").replace("[Ok, Ok]", "[|__c0| Ok(__c0), |__c0| Ok(__c0)]");
+        assert_eq!(rewrite_ctor_values(source, false), Some(expected));
+    }
+
+    #[test]
+    fn a_slice_of_a_tuple_struct_stays_a_type() {
+        let source = "struct Wrapper(u8); fn f(xs: &[Wrapper]) -> [Option<u8>; 1] { let _ = xs; [Some; 1].map(|f| f(1)) }";
+        assert_eq!(rewrite_ctor_values(source, false), None);
+    }
+
+    #[test]
+    fn std_conversions_of_several_impls_as_arguments() {
+        let source = "fn f(a: Vec<[u8; 2]>) -> Vec<Vec<u8>> { a.into_iter().map(Vec::from).collect() }";
+        let expected = source.replace("map(Vec::from)", "map((|__fv| Vec::from(__fv)))");
+        assert_eq!(rewrite_ctor_values(source, true), Some(expected));
     }
 
     #[test]
