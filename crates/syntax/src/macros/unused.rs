@@ -8,6 +8,7 @@ const WARNINGS: u8 = 4;
 const INCOMPLETE_INCLUDE: u8 = 8;
 const OR_PATTERNS: u8 = 16;
 const FOREIGN_SEMICOLON: u8 = 32;
+const REDUNDANT_SEMICOLONS: u8 = 64;
 
 type Token = (u8, usize, usize);
 type Position = (u32, u32);
@@ -56,7 +57,8 @@ impl Scope {
                     break;
                 }
                 lints |= match token(arg) {
-                    b"unused" => MACROS | RULES,
+                    b"unused" => MACROS | RULES | REDUNDANT_SEMICOLONS,
+                    b"redundant_semicolons" => REDUNDANT_SEMICOLONS,
                     b"unused_macros" => MACROS,
                     b"unused_macro_rules" => RULES,
                     b"warnings" => WARNINGS,
@@ -86,6 +88,10 @@ impl Scope {
 
     pub(super) fn incomplete_include_denied(scopes: &[Self], call: usize) -> bool {
         Self::lint_denied(scopes, call, INCOMPLETE_INCLUDE, 2)
+    }
+
+    pub(super) fn redundant_semicolons_denied(scopes: &[Self], call: usize) -> bool {
+        Self::lint_denied(scopes, call, REDUNDANT_SEMICOLONS, 1)
     }
 
     pub(super) fn foreign_semicolon_denied(scopes: &[Self], call: usize) -> bool {

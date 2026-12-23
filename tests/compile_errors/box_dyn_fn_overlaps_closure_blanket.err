@@ -1,1 +1,1 @@
-9:1: conflicting implementations of trait `Tr` for type `Box<_>`
+9:1: conflicting implementations of trait `Tr` for type `Box<_>` (E0119)

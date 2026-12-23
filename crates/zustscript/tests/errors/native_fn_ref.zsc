@@ -1,0 +1,2 @@
+// expect: a `native fn` cannot return `&str`: return a `String`
+native fn n() -> &str { "a" }

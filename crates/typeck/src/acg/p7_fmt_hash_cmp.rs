@@ -314,11 +314,24 @@ impl Cx<'_> {
         None
     }
 
+    // A concrete impl for &X receives &&X. Select it before
+    // forwarding formatting through the reference to X.
+    fn reference_fmt(&self, ty: Ty, debug: bool) -> Option<u32> {
+        let Ty::Ref(_, Ty::Struct(sid)) = ty else { return None };
+        if self.prog.ref_impls.is_empty() { return None; }
+        let tr = if debug { "Debug" } else { "Display" };
+        let name = &self.prog.structs[self.prog.base_of(*sid) as usize].name;
+        let &id = self.prog.index.get(&format!("{name}::<{tr}>::fmt"))?;
+        let sig = &self.prog.sigs[id as usize];
+        (sig.self_ty == Some(ty) && !sig.is_generic()).then_some(id)
+    }
+
     /// Whether it can be written as a value (whether it implements Display for `{}`, Debug for `{:?}`)
     pub(crate) fn fmt_ok(&self, t: Ty, debug: bool) -> bool {
         match t {
             t if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str) => true,
             Ty::Unit => debug,
+            Ty::Ref(..) if self.reference_fmt(t, debug).is_some() => true,
             Ty::Ref(_, i) | Ty::Box(i) => self.fmt_ok(*i, debug),
             Ty::Array(e, _) | Ty::Slice(e) => debug && self.fmt_ok(*e, debug),
             Ty::Dyn(s) => self.dyn_has_fmt(s, debug) || (debug && self.prog.dyn_any_debug(s)),
@@ -1403,6 +1416,11 @@ impl Cx<'_> {
         let span = SP;
         let str_ref = Ty::Ref(false, intern(Ty::Str));
         let me = if debug { "__exr_debug" } else { "__exr_display" };
+        if let Some(id) = self.reference_fmt(t, debug) {
+            self.call_dyn_impl_fmt(id, x, f)?;
+            self.b.ins().return_(&[]);
+            return Ok(());
+        }
         // Fat references and boxes already store the pointer and metadata that the referent's `fmt` takes.
         let t = match t {
             Ty::Ref(_, d) | Ty::Box(d) if d.is_dst_struct() => *d,

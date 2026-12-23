@@ -2,6 +2,8 @@
 //!
 //!   zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--entry NAME].. [--inline-runtime] [--check-externs]
 //!
+//!   zsc <input.zsc> --target native [--entry main] [-o app] [-O] [--zustc PATH]    (an executable)
+//!
 //!   zsc lsp [--zustc PATH]    (a language server on stdin / stdout: src/lsp.rs)
 //!
 //!   zsc content-mapper        (gives TypeScript 7.1 the types of `.zsc` files: src/mapper.rs)
@@ -10,6 +12,8 @@
 //! `--emit-rust` writes a Rust module instead of a JS/Wasm package.
 //! `--all-js` runs SIMD kernels as JS and rejects Rust-only `@wasm fn`s.
 //! `--entry NAME` (any number of them) builds these exports and what they reach, and exports nothing else.
+//! `--target native` compiles the entry (`main` if none is named) and what it reaches to an executable, through the
+//! Rust it writes next to it (`<app>.native.rs`). `-O` has zustc optimize it.
 //! `--wasm-O` passes -O to zustc: faster code, but zustc's inlining makes the module larger, so the default is
 //! without it)
 //!
@@ -72,7 +76,7 @@ fn main() {
 fn compile() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut input = None;
-    let mut out_dir = PathBuf::from(".");
+    let mut out: Option<PathBuf> = None;
     let mut zustc = std::env::var("ZUSTC").ok().map(PathBuf::from);
     let mut jsx_runtime = "react/jsx-runtime".to_string();
     let mut wasm_opt = false;
@@ -82,10 +86,16 @@ fn compile() {
     let mut inline_runtime = false;
     let mut check_externs = false;
     let mut entries: Vec<String> = vec![];
+    let (mut native, mut opt) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "-o" => out_dir = PathBuf::from(it.next().expect("-o needs a directory")),
+            "-o" => out = Some(PathBuf::from(it.next().unwrap_or_else(|| die("-o needs a path")))),
+            "--target" => match it.next().map(|s| s.as_str()) {
+                Some("native") => native = true,
+                _ => die("--target takes `native` (a JavaScript package is the default, --all-js one without wasm, --emit-rust a Rust module)"),
+            },
+            "-O" => opt = true,
             "--zustc" => zustc = Some(PathBuf::from(it.next().expect("--zustc needs a path"))),
             "--jsx-runtime" => jsx_runtime = it.next().expect("--jsx-runtime needs a module").clone(),
             "--wasm-O" => wasm_opt = true,
@@ -103,6 +113,18 @@ fn compile() {
     if emit_rust && (all_js || check_externs) {
         die("--emit-rust cannot be combined with --all-js or --check-externs");
     }
+    if native && (emit_rust || all_js || check_externs || wasm_opt || no_simd || inline_runtime) {
+        die("--target native goes with --entry, -o, -O and --zustc only");
+    }
+    if opt && !native {
+        die("-O goes with --target native (--wasm-O is for the wasm layer)");
+    }
+    if native && entries.is_empty() {
+        entries.push("main".into());
+    }
+    // (an executable is made of the Rust module)
+    let emit_rust = emit_rust || native;
+    let out_dir = out.clone().unwrap_or_else(|| PathBuf::from("."));
     let src = std::fs::read_to_string(&input).unwrap_or_else(|e| die(&format!("{}: {e}", input.display())));
     let file = input.display().to_string();
     let stem = input.file_stem().unwrap().to_string_lossy().to_string();
@@ -141,9 +163,9 @@ fn compile() {
     let (mut items, mut info) = (a.items, a.info);
     // (a method call is a call of its `impl`'s function from here on)
     ast::desugar_methods(&mut items, &mut info);
-    let exported = |n: &str| items.iter().any(|it| matches!(it, ast::Item::Fn { name, public: true, .. } | ast::Item::WasmFn { name, public: true, .. } if name == n));
+    let exported = |n: &str| items.iter().any(|it| matches!(it, ast::Item::Fn { name, public: true, .. } | ast::Item::WasmFn { name, public: true, .. } | ast::Item::NativeFn { name, public: true, .. } if name == n));
     if let Some(n) = entries.iter().find(|n| !exported(n)) {
-        die(&format!("--entry {n}: {file} exports no function `{n}`"));
+        die(&format!("--entry {n}: {file} exports no function `{n}`{}", if native && n == "main" { " (`@native export fn main() -> () { .. }`, or name another with --entry)" } else { "" }));
     }
     let mut errors = if emit_rust || !entries.is_empty() { vec![] } else { target::native_errors(&items, &info) };
     errors.extend(target::select(&mut items, &info, &entries, emit_rust));
@@ -158,6 +180,16 @@ fn compile() {
             report(&file, &src, &errors);
             std::process::exit(1)
         });
+        if native {
+            let run = native_main(&items, &info, &entries).unwrap_or_else(|e| {
+                report(&file, &src, &[e]);
+                std::process::exit(1)
+            });
+            let app = if out_dir.is_dir() { out_dir.join(&stem) } else { out_dir };
+            executable(&app, &(rust + &run), &input, zustc.unwrap_or_else(default_zustc), opt);
+            eprintln!("zsc: {file} → {}", app.display());
+            return;
+        }
         std::fs::create_dir_all(&out_dir).unwrap_or_else(|e| die(&format!("{}: {e}", out_dir.display())));
         let path = out_dir.join(format!("{stem}.rs"));
         if let Ok(existing) = path.canonicalize() && Some(existing) == input.canonicalize().ok() {
@@ -228,6 +260,55 @@ fn compile() {
     eprintln!(")");
     if check_externs {
         check_externs_with_tsrs(&items, &info, &stem, &out_dir, &file, &src);
+    }
+}
+
+/// Rust's `main`, which runs the entry
+fn native_main(items: &[ast::Item], info: &check::Info, entries: &[String]) -> Result<String, (ast::Pos, String)> {
+    use check::Ty;
+    let [entry] = entries else { die("--target native takes one --entry") };
+    let pos = items.iter().find_map(|it| match it {
+        ast::Item::Fn { name, pos, .. } | ast::Item::NativeFn { name, pos, .. } | ast::Item::WasmFn { name, pos, .. } if name == entry => Some(*pos),
+        _ => None,
+    });
+    let pos = pos.unwrap_or_default();
+    let bad = |m: &str| Err((pos, format!("`{entry}` cannot be the entry of a program: {m}")));
+    let Some(sig) = info.fns.get(entry) else { return bad("its body is Rust (call it from a `@native export fn`)") };
+    if !sig.args.is_empty() || !sig.generics.is_empty() {
+        return bad("it takes no arguments (read them with a `native fn`: `std::env::args()`)");
+    }
+    let call = format!("zs_{entry}()");
+    let body = match &sig.ret {
+        Ty::Unit => format!("{call};"),
+        Ty::I32 => format!("std::process::exit({call});"),
+        Ty::Named(n, t) if n == "Result" && ast::prelude_enum(items, "Result") && t[..] == [Ty::Unit, Ty::Str] => {
+            format!("if let ZsResult::Err(e) = {call} {{\n        eprintln!(\"error: {{e}}\");\n        std::process::exit(1);\n    }}")
+        }
+        _ => return bad("it gives `()`, `i32` (the exit code) or `Result<(), String>` (an `Err` is printed, and the exit code is 1)"),
+    };
+    Ok(format!("fn main() {{\n    {body}\n}}\n"))
+}
+
+/// Writes `<app>.native.rs` and has zustc make `app` of it
+fn executable(app: &std::path::Path, rust: &str, input: &std::path::Path, zustc: PathBuf, opt: bool) {
+    if let Ok(existing) = app.canonicalize() && Some(existing) == input.canonicalize().ok() {
+        die("the program would overwrite the input; choose another path with -o");
+    }
+    if let Some(dir) = app.parent() {
+        std::fs::create_dir_all(dir).unwrap_or_else(|e| die(&format!("{}: {e}", dir.display())));
+    }
+    let mut rs = app.as_os_str().to_owned();
+    rs.push(".native.rs");
+    let rs = PathBuf::from(rs);
+    // (zustc, as rustc, takes the crate's name from the file's otherwise: `x.native.rs` gives none)
+    publish_atomic(&rs, format!("// generated by zsc: a zustscript program (compiled by zustc)\n#![crate_name = \"zsc_native\"]\n\n{rust}"));
+    let mut cmd = Command::new(&zustc);
+    if opt {
+        cmd.arg("-O");
+    }
+    let st = cmd.arg(&rs).arg("-o").arg(app).status().unwrap_or_else(|e| die(&format!("running {}: {e} (set --zustc or ZUSTC)", zustc.display())));
+    if !st.success() {
+        die(&format!("zustc failed on {}", rs.display()));
     }
 }
 
@@ -310,7 +391,7 @@ fn report_warnings(file: &str, src: &str, ws: &[(ast::Pos, String)]) {
 }
 
 fn usage() -> ! {
-    die("usage: zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--entry NAME].. [--inline-runtime] [--check-externs]\n       zsc lsp [--zustc PATH]\n       zsc content-mapper")
+    die("usage: zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--entry NAME].. [--inline-runtime] [--check-externs]\n       zsc <input.zsc> --target native [--entry main] [-o app] [-O] [--zustc PATH]\n       zsc lsp [--zustc PATH]\n       zsc content-mapper")
 }
 
 fn die(m: &str) -> ! {

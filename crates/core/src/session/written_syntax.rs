@@ -31,11 +31,14 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool, has_
     {
         return true;
     }
-    if has(b"let self") || attrs && has(b"#![path")
+    if has_bang && (has(b"!let") || has(b"! let")) || has(b"let self") || attrs && has(b"#![path")
         || memchr::memchr(b'\'', b).is_some() && (has(b"break '") || has(b"continue '")) && has(b"fn ")
         || has_use && has(b"use ") && has(b"fn ") && memchr::memchr(b'<', b).is_some()
             && memchr::memmem::find_iter(b, b"use ").any(|i| b.get(i + 4).is_some_and(u8::is_ascii_uppercase))
     {
+        return true;
+    }
+    if attrs && has_use && edition >= 2018 && (has(b"use inline") || has(b"use rustfmt") || has(b"use clippy")) {
         return true;
     }
     if has_bang && has_use && has(b"use ") && (has(b"macro_export") || has(b"::*") && (has(b"macro_rules") || has(b"prelude"))) {
@@ -321,6 +324,7 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
         return Some(msg);
     }
     let mut bodies = Vec::new();
+    let mut builtin_imports = Vec::new();
     let async_trait_lint = src.contains("async_fn_in_trait") || src.contains("warnings");
     let async_closure_lint = src.contains("closure_returning_async_block");
     let redundant_semis = src.contains("redundant_semicolons");
@@ -339,6 +343,24 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
             let start = if k == 0 { 0 } else { tokens[k - 1].2 };
             if let Some(e) = misplaced_doc(src, start, tokens[k].1, prev, before, name, next) {
                 return Some(e);
+            }
+        }
+        // Built-in attributes and tool modules can be named in imports,
+        // but invoking them through an alias is not allowed.
+        if name == "use" && edition >= 2018 && matches!(next, "inline" | "rustfmt" | "clippy") && word(k + 2) == "as"
+            && !(0..tokens.len()).any(|j| matches!(word(j), "mod" | "crate" | "macro") && word(j + 1) == next)
+        {
+            let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
+            let end = (0..k).rev().find(|&j| word(j) == "{" && ends[j] > k).map_or(tokens.len(), |j| ends[j]);
+            builtin_imports.push((word(k + 3), end, next == "inline"));
+        }
+        if name == "[" && prev == "#" {
+            for &(alias, end, attr) in &builtin_imports {
+                if k < end && next == alias && (attr || word(k + 2) == ":" && word(k + 3) == ":") {
+                    let line = src[..tokens[k].1].matches('\n').count() + 1;
+                    let what = if attr { "built-in attribute" } else { "tool module" };
+                    return Some(format!("{line}:1: cannot use a {what} through an import"));
+                }
             }
         }
         // Attributes and token trees have their own grammar. A raw identifier is three tokens.
@@ -533,6 +555,9 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
             if j > k + 3 && tokens.get(j).is_some_and(|t| t.0 == 0) && word(j) != "self" && matches!(word(j + 1), "," | ")") {
                 return error("expected one of `:`, `@`, or `|` after parameter name");
             }
+        }
+        if name == "let" && prev == "!" {
+            return error("expected expression, found `let` statement");
         }
         if name == "self" && prev == "let" && matches!(next, "=" | ";" | ":") && word(k + 2) != ":" {
             return error("expected unit struct, unit variant or constant, found local variable `self` (E0530)");
@@ -995,7 +1020,8 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
         if name == "dyn" && !matches!(next, "=" | ":" | ";" | "(" | "{" | "<" | "," | ")" | "}") {
             continue;
         }
-        let declaration = matches!(prev, "mod" | "struct" | "fn" | "enum" | "trait" | "type" | "union" | "let" | "ref" | "static")
+        let declaration = name == "dyn" && prev == ":" && before == ":"
+            || matches!(prev, "mod" | "struct" | "fn" | "enum" | "trait" | "type" | "union" | "let" | "ref" | "static")
             || prev == "mut" && matches!(before, "let" | "ref" | "static")
             || prev == "const" && next == ":"
             || prev == "!" && before == "macro_rules"

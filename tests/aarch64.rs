@@ -240,10 +240,10 @@ fn cabi(dir: &Path, cc: &str, target: Option<&str>) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// A struct by value after the argument registers are used up would go on the stack, whole, which c_call does not
-/// do: refused on both targets (seven doubles, then a struct of two: the eighth FP register and the stack)
+/// Seven doubles leave one FP register. The two-double aggregate must
+/// travel entirely on the stack on SysV. AArch64 still rejects the call.
 #[test]
-fn c_struct_past_the_registers_is_refused() {
+fn c_struct_past_the_registers() {
     let dir = directory("cabi-spill");
     let src = dir.join("s.rs");
     std::fs::write(&src, r#"
@@ -251,14 +251,30 @@ fn c_struct_past_the_registers_is_refused() {
 unsafe extern "C" { fn seven_p2d(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, p: P2d) -> f64; }
 fn main() { println!("{}", unsafe { seven_p2d(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, P2d { x: 1.0, y: 2.0 }) }); }
 "#).unwrap();
-    for target in [None, Some(TARGET)] {
-        let mut z = Command::new(ZUSTC);
-        z.env("ZUSTC_CC_AARCH64", "true").arg("--no-cache").arg(&src).arg("-o").arg(dir.join("s"));
-        if let Some(t) = target {
-            z.args(["--target", t]);
-        }
-        let r = z.output().unwrap();
-        assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("argument registers are used up"), "{target:?}: {}", String::from_utf8_lossy(&r.stderr));
+    let r = Command::new(ZUSTC).env("ZUSTC_CC_AARCH64", "true").args(["--no-cache", "--target", TARGET])
+        .arg(&src).arg("-o").arg(dir.join("arm")).output().unwrap();
+    assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains("argument registers are used up"),
+        "{}", String::from_utf8_lossy(&r.stderr));
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::fs::write(dir.join("seven.c"), r#"
+struct P2d { double x, y; };
+double seven_p2d(double a, double b, double c, double d, double e, double f, double g, struct P2d p) {
+    return a + b + c + d + e + f + g + p.x + 3 * p.y;
+}
+"#).unwrap();
+        assert!(Command::new("cc").current_dir(&dir).args(["-c", "seven.c"]).status().unwrap().success());
+        assert!(Command::new("ar").current_dir(&dir).args(["rcs", "libseven.a", "seven.o"]).status().unwrap().success());
+        let linked = std::fs::read_to_string(&src).unwrap().replace("unsafe extern", "#[link(name = \"seven\", kind = \"static\")] unsafe extern");
+        std::fs::write(&src, linked).unwrap();
+        let exe = dir.join("s");
+        let r = Command::new(ZUSTC).arg("--no-cache").arg("-L").arg(&dir)
+            .arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let output = Command::new(&exe).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"35\n");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
