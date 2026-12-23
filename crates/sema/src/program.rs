@@ -2948,7 +2948,11 @@ impl Insts {
     /// request chain, excluding cached calls (ordinary recursion) and siblings.
     pub fn request_call(&mut self, prog: &Program, caller: u32, base: u32, args: Vec<Ty>) -> R<u32> {
         let explicit = crate::traits::EXPLICIT_ARGS.with(|flag| flag.get());
-        let cached = self.map.get(&(base, args.clone())).copied();
+        // Probe with the owned argument list. Repeated requests on a
+        // warm cache should not allocate another copy just to hash it.
+        let key = (base, args);
+        let cached = self.map.get(&key).copied();
+        let (_, args) = key;
         if let Some(id) = cached && (!explicit || self.list[(id - self.n_fns) as usize].checked_explicit) {
             return Ok(id);
         }
@@ -3408,7 +3412,16 @@ impl Insts {
             self.list[(id - self.n_fns) as usize].checked_explicit = true;
             return Ok(id);
         }
-        let names: Vec<String> = args.iter().map(|&t| prog.tn(t)).collect();
+        // Write the same symbol directly, avoiding an owned name for
+        // each structure, a vector of names and a joined temporary.
+        let mut symbol = String::with_capacity(b.symbol.len() + 2 + 12 * args.len());
+        symbol.push_str(&b.symbol);
+        symbol.push('<');
+        for (k, &t) in args.iter().enumerate() {
+            if k > 0 { symbol.push(','); }
+            prog.push_type_name(&mut symbol, t);
+        }
+        symbol.push('>');
         let impl_of = if b.trait_of.is_some() {
             match args[0] {
                 Ty::Struct(sid) => Some(sid),
@@ -3423,7 +3436,7 @@ impl Insts {
         let sig = FnSig {
             params: b.params.iter().map(|&t| prog.subst(t, &args)).collect(),
             ret: prog.subst(b.ret, &args),
-            symbol: format!("{}<{}>", b.symbol, names.join(",")),
+            symbol,
             is_extern: false,
             extern_rust: false,
             foreign_abi: b.foreign_abi,
@@ -21226,12 +21239,13 @@ impl Program {
             base = custom;
             args.push(owned);
         }
-        if let Some(&id) = self.structs.inst.lock().unwrap().get(&(base, args.clone())) {
+        let key = (base, args);
+        if let Some(&id) = self.structs.inst.lock().unwrap().get(&key) {
             return Ok(id);
         }
         // A type holding itself (in a Box or the like, `Node<T> { next: Option<Box<Node<T>>> }`): when an instance
         // being built is requested again, reserve its id and return it (the outer request fills it in when done)
-        let key = (base, args.clone());
+        let args = &key.1;
         // (recursion whose type arguments nest deeper (`struct A<T> { y: A<A<T>> }`) or a closure holding itself
         // never ends: as with rustc's recursion limit, too deep is an error)
         if INSTANTIATING.with(|v| v.borrow().len()) > 64 {
@@ -21239,14 +21253,14 @@ impl Program {
         }
         // (known from the definitions before the instance exists: a placeholder handed out to a recursive request
         // carries the tag too)
-        let dst = self.instance_unsized(base, &args);
+        let dst = self.instance_unsized(base, args);
         let tag = if dst { DST_TAG } else { 0 };
         let pending = INSTANTIATING.with(|v| {
             let mut v = v.borrow_mut();
             match v.iter_mut().find(|e| e.0 == key) {
                 Some(e) => Some(*e.1.get_or_insert_with(|| {
                     let b = &self.structs[base as usize];
-                    let mut d = StructDef::blank(self.inst_name(&b.name, &args), b.is_enum);
+                    let mut d = StructDef::blank(self.inst_name(&b.name, args), b.is_enum);
                     d.base = Some(base);
                     d.args = args.clone();
                     d.symbolic = args.iter().any(|&t| self.has_param(t));
@@ -21261,7 +21275,7 @@ impl Program {
         if let Some(id) = pending {
             return Ok(id);
         }
-        let r = self.instantiate_inner(base, args);
+        let r = self.instantiate_inner(base, args.clone());
         let placeholder = INSTANTIATING.with(|v| v.borrow_mut().pop().and_then(|e| e.1));
         let d = r?;
         let mut g = self.structs.inst.lock().unwrap();
@@ -26756,6 +26770,43 @@ impl Program {
         .unwrap_or_else(|| s.to_string())
     }
 
+    // Keep primitive names shared between diagnostics and symbols.
+    fn primitive_name(t: Ty) -> Option<&'static str> {
+        Some(match t {
+            Ty::I8 => "i8",
+            Ty::I16 => "i16",
+            Ty::I32 => "i32",
+            Ty::I64 => "i64",
+            Ty::Isize => "isize",
+            Ty::U8 => "u8",
+            Ty::U16 => "u16",
+            Ty::U32 => "u32",
+            Ty::U64 => "u64",
+            Ty::Usize => "usize",
+            Ty::Bool => "bool",
+            Ty::I128 => "i128",
+            Ty::U128 => "u128",
+            Ty::Char => "char",
+            Ty::F32 => "f32",
+            Ty::F64 => "f64",
+            _ => return None,
+        })
+    }
+
+    fn push_type_name(&self, out: &mut String, t: Ty) {
+        match t {
+            Ty::Struct(id) => out.push_str(&self.structs[id as usize].name),
+            Ty::Ref(m, inner) => {
+                out.push_str(if m { "&mut " } else { "&" });
+                self.push_type_name(out, *inner);
+            }
+            _ => match Self::primitive_name(t) {
+                Some(name) => out.push_str(name),
+                None => out.push_str(&self.tn(t)),
+            },
+        }
+    }
+
     pub fn tn(&self, t: Ty) -> String {
         match t {
             Ty::Ref(false, i) => format!("&{}", self.tn(*i)),
@@ -26796,7 +26847,7 @@ impl Program {
                     r => format!("{prefix}fn({}) -> {}", ps.join(", "), self.tn(r)),
                 }
             }
-            t => format!("{t:?}").to_lowercase(),
+            t => Self::primitive_name(t).map_or_else(|| format!("{t:?}").to_lowercase(), str::to_owned),
         }
     }
 
