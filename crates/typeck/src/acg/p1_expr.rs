@@ -4372,6 +4372,17 @@ impl Cx<'_> {
         }
     }
 
+    pub(crate) fn check_packed_reference(&self, rexpr: &Expr, ty: Ty) -> R<()> {
+        if self.user_code && !self.prog.packed.is_empty()
+            && let Some((align, union)) = self.packed_place_alignment(rexpr)
+            && self.prog.size_align(ty).1 > align
+        {
+            let kind = if union { "union" } else { "struct" };
+            return err(expr_start(rexpr), format!("reference to field of packed {kind} is unaligned (E0793)"));
+        }
+        Ok(())
+    }
+
     /// The alignment cap on a projected field or array element. Dereferencing a pointer starts a new place.
     #[cold]
     fn packed_place_alignment(&self, expr: &Expr) -> Option<(u32, bool)> {
@@ -4619,12 +4630,8 @@ impl Cx<'_> {
                 }
             }
             let pl = pl?;
-            if self.user_code && self.raw_ref == 0 && !self.prog.packed.is_empty()
-                && let Some((align, union)) = self.packed_place_alignment(rexpr)
-                && self.prog.size_align(pl.ty()).1 > align
-            {
-                let kind = if union { "union" } else { "struct" };
-                return err(expr_start(rexpr), format!("reference to field of packed {kind} is unaligned (E0793)"));
+            if self.raw_ref == 0 {
+                self.check_packed_reference(rexpr, pl.ty())?;
             }
             // (`&a` of a reference `a: &T` (or `&&T` ..) where a `&T` is expected (a deref coercion, also as a result): the
             // pointer a holds, a reborrow of `*a` (`**a` ..), not a borrow of the local a)

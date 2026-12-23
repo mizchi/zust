@@ -4054,7 +4054,7 @@ fn adt_checks(attrs: &[String], g: &Generics, tys: &[&PTy], union: bool, nfields
         if nfields == 0 {
             return err("unions cannot have zero fields");
         }
-        if let Some(d) = derives.iter().find(|d| !matches!(d.as_str(), "Clone" | "Copy")) {
+        if let Some(d) = derives.iter().find(|d| !matches!(d.as_str(), "Clone" | "Copy" | "Eq")) {
             return Err(format!("\u{5}{d}\u{5}this trait cannot be derived for unions: `{d}`"));
         }
         if derives.iter().any(|d| d == "Clone") && !derives.iter().any(|d| d == "Copy") {
@@ -6118,7 +6118,8 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
             && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC])
         {
             note_const_fn(item, sm, fs, &format!("{name}#const-generic"), sig.has_self);
-        } else if (simple_owner && (!sig.has_self || bool_method || value_method || array_view)) || generic_constructor || specialized || string_view {
+        } else if (simple_owner && (!sig.has_self || bool_method || value_method || array_view
+                || scalar_receiver && matches!(sig.ret, TySyn::Prim(ty) if ty.is_int()))) || generic_constructor || specialized || string_view {
             note_const_fn(item, sm, fs, &name, sig.has_self);
         }
     }
@@ -7027,7 +7028,7 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     // Layout helpers can require a named bound even when they take no value arguments.
     if sig.is_const && !sig.is_unsafe && !sig.generics.is_empty() && !item.init_text.is_empty()
         && sig.preds.is_empty()
-        && (sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| bound == "Copy"))
+        && (sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| bound == "Copy" || bound.starts_with(CONST_GENERIC)))
             || sig.params.is_empty() && sig.ret == TySyn::Prim(Ty::Usize)
                 && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| {
                     !bound.contains(['<', '('])
@@ -7049,7 +7050,12 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     }
     check_exported_generics(item, &sig)?;
     let result_ret = matches!(&sig.ret, TySyn::App(n, _) if n == "Result");
-    let bad_main = named_main && (generic || !sig.params.is_empty() || (sig.ret != TySyn::Prim(Ty::Unit) && !result_ret));
+    // Resolve the hidden type of an opaque termination result from
+    // the body before checking its entry-point ABI.
+    let termination = named_main && matches!(&fs.ret, Some(PTy::Impl(bounds))
+        if bounds.iter().any(|b| matches!(b, Bound::Trait(false, path)
+            if path.segs.last().is_some_and(|s| s.name == "Termination"))));
+    let bad_main = named_main && (generic || !sig.params.is_empty() || (sig.ret != TySyn::Prim(Ty::Unit) && !result_ret && !termination));
     // (an `async fn main` cannot be the entry either (E0752): its symbol tells it from the others)
     let async_main = named_main && fs.quals.iter().any(|q| q == "async");
     if bad_main || async_main {

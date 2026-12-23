@@ -2642,6 +2642,12 @@ impl Program {
         (self.std_collection_output(sid).is_some() && self.has_param(ty)).then_some(ty)
     }
 
+    pub fn is_exit_code(&self, ty: Ty) -> bool {
+        matches!(ty, Ty::Struct(id)
+            if matches!(self.structs[id as usize].name.as_str(), "ExitCode" | "__p_ExitCode")
+                && self.struct_item.get(id as usize).is_some_and(|&i| i >= self.std_items_from))
+    }
+
     /// The Output of the Index of std's Vec, VecDeque, HashMap or BTreeMap instance sid: its element, or its value
     pub fn std_collection_output(&self, sid: u32) -> Option<Ty> {
         let base = self.base_of(sid);
@@ -4394,14 +4400,15 @@ impl Program {
                     let alias = matches!(&sig.ret, TySyn::Named(name) | TySyn::App(name, _)
                         if sums.iter().any(|summary| summary.aliases.iter().any(|(alias, _, _)| alias == name)));
                     let lifetime_params = sig.regions.as_ref().is_some_and(|regions| !regions.lts.is_empty());
-                    !alias || !sig.params.is_empty() || !sig.generics.is_empty() || lifetime_params || sig.symbol.ends_with(".async")
+                    let exit_code = matches!(&sig.ret, TySyn::Named(name) if matches!(name.as_str(), "ExitCode" | "__p_ExitCode"));
+                    (!alias && !exit_code) || !sig.params.is_empty() || !sig.generics.is_empty() || lifetime_params || sig.symbol.ends_with(".async")
                 }) {
                     let msg = if sig.symbol.ends_with(".async") {
                         "`main` function is not allowed to be `async` (E0752)"
                     } else if !sig.generics.is_empty() || sig.regions.as_ref().is_some_and(|regions| !regions.lts.is_empty()) {
                         "`main` cannot be generic"
                     } else {
-                        "`main` must be `fn main()`"
+                        "`main` function has wrong type (E0580): `main` must be `fn main()`"
                     };
                     return Err(format!("{}:1: {msg}", items.get(i).map_or(1, |it| it.line)));
                 }
@@ -4815,7 +4822,8 @@ impl Program {
                 if let Some((sig, owner @ TySyn::Named(_))) = inherent
                     && sig.has_self && !sig.is_unsafe && sig.generics.is_empty()
                     && let [receiver, arguments @ ..] = sig.params.as_slice()
-                    && receiver == owner && ps.len() == sig.params.len()
+                    && (receiver == owner || matches!(receiver, TySyn::Ref(false, ty) if ty.as_ref() == owner))
+                    && ps.len() == sig.params.len()
                     && (matches!(sig.ret, TySyn::Named(_))
                         || arguments.is_empty() && matches!(sig.ret, TySyn::Prim(_) | TySyn::Tuple(_)))
                 {
@@ -6446,7 +6454,7 @@ impl Program {
                 if resolved_entry {
                     let result = matches!(ret, Ty::Struct(sid) if p.structs[sid as usize].is_enum
                         && p.structs[sid as usize].base.is_some_and(|base| p.structs[base as usize].name == "Result"));
-                    if ret != Ty::Unit && !result {
+                    if ret != Ty::Unit && !result && !p.is_exit_code(ret) {
                         return Err(format!("{}:1: `main` must be `fn main()`", it.line));
                     }
                 }
@@ -14264,6 +14272,14 @@ impl Program {
         use crate::parse::Expr;
         self.const_part(expr, depth, &|x| match x {
             Expr::Tuple(xs) | Expr::Call(_, xs) => field.parse::<usize>().ok().and_then(|i| xs.get(i).cloned()),
+            // Two fields of the same scalar type at offset zero
+            // read the same initialized bits of a union.
+            Expr::Struct(_, fields, None) if !self.unions.is_empty()
+                && let [(written, value)] = fields.as_slice() && written != field
+                && let Some(Ty::Struct(owner)) = self.const_ty_of(x)
+                && self.unions.contains(&self.structs[self.base_of(owner) as usize].name)
+                && let Some((ty, 0)) = self.field(owner, written) && ty.is_int()
+                && self.field(owner, field) == Some((ty, 0)) => Some(value.clone()),
             Expr::Struct(_, fields, _) => fields.iter().find(|x| x.0 == field).map(|x| x.1.clone()),
             _ => None,
         })
@@ -16024,7 +16040,23 @@ impl Program {
             return None;
         }
         let mut solved = vec![None; names.len()];
-        for (slot, argument) in solved.iter_mut().zip(&segment.args) {
+        let mut constants = Vec::new();
+        for ((slot, argument), (name, bounds)) in solved.iter_mut().zip(&segment.args).zip(&function.generics) {
+            if let Some(declared) = declared_const_param(bounds) {
+                let kind = It::of_name(declared)?;
+                let expression = match argument {
+                    GArg::Const(expr) => expr.clone(),
+                    GArg::Ty(crate::parse::Ty::Path(None, path)) => Expr::Path(None, path.clone()),
+                    _ => return None,
+                };
+                let value = match self.typed_const_argument(&expression, kind, depth + 1, "invalid constant function argument", env) {
+                    Ok(value) => value,
+                    Err(error) => return Some(Err(error)),
+                };
+                *slot = Some(Ty::const_argument(value as u128));
+                constants.push((name.clone(), value, Some(kind), None));
+                continue;
+            }
             let GArg::Ty(ty) = argument else { return None };
             let ty = crate::ast_types::tysyn(ty, None).ok()?;
             if ty != TySyn::Infer {
@@ -16051,6 +16083,9 @@ impl Program {
         Some((|| {
             let mut deferred_checks = Vec::new();
             for (&ty, (_, bounds)) in types.iter().zip(&function.generics) {
+                if declared_const_param(bounds).is_some() {
+                    continue;
+                }
                 for bound in bounds.iter().filter(|bound| !relaxed_bound(bound)) {
                     let mut element = ty;
                     while let Ty::Array(inner, _) = element {
@@ -16064,7 +16099,8 @@ impl Program {
                     }
                 }
             }
-            let mut values = Vec::with_capacity(args.len());
+            let mut values = constants;
+            values.reserve(args.len());
             for ((name, argument), input) in function.parameters.iter().zip(args).zip(inputs) {
                 let value = self.typed_const_argument(argument, input, depth + 1, "mismatched argument type in constant call", env)?;
                 values.push((name.clone(), value, Some(input), None));

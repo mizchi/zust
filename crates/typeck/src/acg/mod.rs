@@ -5377,22 +5377,33 @@ impl Cx<'_> {
             self.bk_ev(borrowck::Ev::ConstExit);
         }
         if self.is_main {
-            // `fn main() -> Result<(), E>`: Err なら `Error: {:?}` を出して 1 で終わる
-            if let (Ty::Struct(rs), Some(v)) = (self.ret, v) {
-                let rd = &self.prog.structs[rs as usize];
-                if rd.is_enum && rd.base.is_some_and(|b| self.prog.structs[b as usize].name == "Result") {
-                    if let Some(ev) = rd.variants.iter().position(|x| x.name == "Err") {
-                        let (_, et, off) = rd.variants[ev].fields[0];
-                        let ok = self.b.create_block();
-                        if self.test_variant(Place::Mem(v, 0, self.ret), rs, ev, SP, ok).is_ok() {
-                            let pa = self.addr_plus(v, off as i32);
-                            let _ = self.call_named("__exr_main_err", vec![et], &[(pa, Ty::Ref(false, intern(et)))], SP);
-                            let one = self.b.ins().iconst(types::I32, 1);
-                            self.b.ins().return_(&[one]);
-                        }
-                        self.b.switch_to_block(ok);
-                    }
+            // Result reports an error immediately. On success the inner
+            // value supplies the exit status, including nested Results.
+            let mut result = v.map(|v| (self.ret, v));
+            while let Some((ty @ Ty::Struct(rs), ptr)) = result {
+                if self.prog.is_exit_code(ty) {
+                    let code = self.b.ins().load(types::I8, mf(), ptr, 0);
+                    let status = self.b.ins().uextend(types::I32, code);
+                    self.b.ins().return_(&[status]);
+                    return;
                 }
+                let rd = &self.prog.structs[rs as usize];
+                if !rd.is_enum || !rd.base.is_some_and(|b| self.prog.structs[b as usize].name == "Result") {
+                    break;
+                }
+                let Some(ev) = rd.variants.iter().position(|x| x.name == "Err") else { break };
+                let (_, et, off) = rd.variants[ev].fields[0];
+                let next = rd.variants.iter().find(|x| x.name == "Ok")
+                    .and_then(|variant| variant.fields.first()).map(|&(_, t, off)| (t, off));
+                let ok = self.b.create_block();
+                if self.test_variant(Place::Mem(ptr, 0, ty), rs, ev, SP, ok).is_ok() {
+                    let pa = self.addr_plus(ptr, off as i32);
+                    let _ = self.call_named("__exr_main_err", vec![et], &[(pa, Ty::Ref(false, intern(et)))], SP);
+                    let one = self.b.ins().iconst(types::I32, 1);
+                    self.b.ins().return_(&[one]);
+                }
+                self.b.switch_to_block(ok);
+                result = next.map(|(t, off)| (t, self.addr_plus(ptr, off as i32)));
             }
             let z = self.b.ins().iconst(types::I32, 0);
             self.b.ins().return_(&[z]);

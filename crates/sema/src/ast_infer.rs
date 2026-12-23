@@ -3123,6 +3123,14 @@ impl Inf<'_> {
                 } else if let Some(sid) = self.struct_by(p).or_else(|| self.struct_by_turbofish(p)) {
                     self.pat_turbofish(v, p, sid);
                     self.pat_fields(v, sid, None)
+                } else if let Some(Ok((sid, arity))) = self.prog.generic_record_alias(p, self.env, self.edition) {
+                    // A type written on a record pattern can constrain an
+                    // earlier constructor through the alias's substitution.
+                    let alias = self.known_g(Ty::Struct(sid), &mut vec![None; arity]);
+                    self.written += 1;
+                    self.unify(v, alias);
+                    self.written -= 1;
+                    self.pat_fields(v, sid, None)
                 } else {
                     return;
                 };
