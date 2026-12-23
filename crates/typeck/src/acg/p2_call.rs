@@ -2647,7 +2647,22 @@ impl Cx<'_> {
             };
             let reader = by_ref.unwrap_or_else(|| {
                 self.peek(recv).is_some_and(|t| {
-                    self.prog.implements(t, "Read") && !self.prog.implements(t, "Iterator")
+                    // (a `&mut R` reads when R does, as in ast_infer: not bytes' `Buf::take` of a `&mut BufList<T>`)
+                    let mut reader = t;
+                    while let Ty::Ref(true, inner) = reader {
+                        reader = *inner;
+                    }
+                    // (and a receiver of a type parameter, or of a trait's Self in its default method, reads by the
+                    // parameter's written bounds, not by the type an instance gives it: quinn's `r.take(len)` of an
+                    // `r: &mut R` with `R: Buf`, and bytes' `self.take(len)` in Buf's own `copy_to_bytes`, are Buf's)
+                    let names_read = |bounds: &[String]| bounds.iter().any(|b| matches!(b.split('<').next().unwrap_or(b).trim().rsplit("::").next(), Some("Read" | "BufRead")));
+                    let generic = self.gen_ty(recv, 0).map(|g| self.strip_refs(g));
+                    let reads = match (generic, self.parameter_bounds(recv)) {
+                        (Some(Ty::Param(k)), _) => self.prog.sigs.get(self.root as usize).and_then(|sig| sig.generics.get(k as usize)).is_some_and(|(_, bounds)| names_read(bounds)),
+                        (_, Some(bounds)) => names_read(bounds),
+                        _ => self.prog.implements(reader, "Read"),
+                    };
+                    reads && !self.prog.implements(t, "Iterator")
                         && !matches!(self.strip_refs(t), Ty::Struct(sid) if self.prog.self_method(sid, "take").is_some())
                 })
             });

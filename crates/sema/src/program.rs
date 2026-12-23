@@ -8927,7 +8927,7 @@ impl Program {
                 ];
                 const ADAPTERS: &[&str] = &[
                     "Map", "Filter", "FilterMap", "Enumerate", "Rev", "Skip", "Take", "Peekable", "Copied", "Cloned",
-                    "Inspect", "SkipWhile", "TakeWhile", "StepBy", "FlatMap", "Cycle",
+                    "Inspect", "SkipWhile", "TakeWhile", "FlatMap", "Cycle",
                 ];
                 let name = base_name(t)?;
                 if LEAVES.contains(&name) {
@@ -9728,14 +9728,15 @@ impl Program {
             // LinkedList's IntoIter), the maps', sets' and VecDeque's, iter::Empty; and of Condvar, Once, ExitStatus and
             // BuildHasherDefault. The prelude's all-zero value is each (default_into): null pointers with no length, an
             // empty map, a zero state)
-            "Iter" | "IterMut" | "IntoIter" | "HmIter" | "HmIterMut" | "HmKeys" | "HmValues" | "HmValuesMut" | "HmIntoIter"
-            | "HmIntoKeys" | "HmIntoValues" | "HmSetIter" | "SetIntoIter" | "BtIter" | "BtIterMut" | "BtIntoIter"
-            | "__BtIntoKeys" | "__BtIntoValues" | "__SetHeapIter" | "__LinkedListIter" | "DqIter" | "DqIterMut"
-            | "__IterEmpty" | "Condvar" | "Once" | "__ExitStatus" | "BuildHasherDefault"
-                if tr == "Default" => true,
+            // (the trait asked first: most calls ask another, and the names are many)
+            n if tr == "Default"
+                && matches!(n, "Iter" | "IterMut" | "IntoIter" | "HmIter" | "HmIterMut" | "HmKeys" | "HmValues" | "HmValuesMut" | "HmIntoIter"
+                    | "HmIntoKeys" | "HmIntoValues" | "HmSetIter" | "SetIntoIter" | "BtIter" | "BtIterMut" | "BtIntoIter"
+                    | "__BtIntoKeys" | "__BtIntoValues" | "__SetHeapIter" | "__LinkedListIter" | "DqIter" | "DqIterMut"
+                    | "__IterEmpty" | "Condvar" | "Once" | "__ExitStatus" | "BuildHasherDefault") => true,
             // (and of the adapters and holders whose zero is a default when what they hold is: `impl<I: Default> Default
             // for Rev<I>`, Enumerate's, Cursor's)
-            "Rev" | "Enumerate" | "Cursor" if tr == "Default" => first(tr),
+            n if tr == "Default" && matches!(n, "Rev" | "Enumerate" | "Cursor") => first(tr),
             // (an io::Cursor's derived Clone, PartialEq and Eq: of what it holds and its position, field by field)
             "Cursor" if matches!(tr, "Clone" | "PartialEq" | "Eq") => self.fields_implement(sid, tr),
             // (Chain's and Fuse's zero is none (Chain's `first`, Fuse's None): by their own `default`, which the prelude
@@ -9746,10 +9747,10 @@ impl Program {
             // own is (clone_into): an Inspect of a Clone iterator and closure, a str's split iterators (of a char or a
             // str), a slice's chunks (of any element), future::Ready / Pending, Successors, the hashers, a VecDeque's
             // IntoIter (its VecDeque of what is left))
-            "Inspect" | "__FutReady" | "__FutPending" | "__IterSuccessors" | "ChunksExact" | "RChunks" | "RChunksExact"
-            | "DefaultHasher" | "SipHasher" | "DqIntoIter" | "Split" | "SplitStr" | "SplitNStr" | "RSplitStr"
-            | "__RSplitNStr" | "__SplitInclusiveStr" | "SplitTerminator" | "Matches" | "MatchIndices"
-                if tr == "Clone" => self.fields_implement(sid, tr),
+            n if tr == "Clone"
+                && matches!(n, "Inspect" | "__FutReady" | "__FutPending" | "__IterSuccessors" | "ChunksExact" | "RChunks" | "RChunksExact"
+                    | "DefaultHasher" | "SipHasher" | "DqIntoIter" | "Split" | "SplitStr" | "SplitNStr" | "RSplitStr"
+                    | "__RSplitNStr" | "__SplitInclusiveStr" | "SplitTerminator" | "Matches" | "MatchIndices") => self.fields_implement(sid, tr),
             // (a BuildHasherDefault equals any other, whatever its hasher; a RangeFrom compares and hashes by its start,
             // field by field (hashes_by_fields))
             "BuildHasherDefault" if matches!(tr, "PartialEq" | "Eq") => true,
@@ -10001,6 +10002,7 @@ impl Program {
         }
         // (std's `impl Add<&str> for String` and `impl AddAssign<&str> for String`, which code generation does itself)
         if let Ty::Struct(sid) = t
+            && tr.starts_with("Add")
             && self.structs[self.base_of(sid) as usize].name == "String"
             && self.is_prelude_struct(sid)
             && !self.user_traits.contains("Add") && !self.user_traits.contains("AddAssign")
@@ -10097,7 +10099,8 @@ impl Program {
         }
         // (std's FromIterator / Extend of `()`, from units, and of a tuple of collections from tuples of their items,
         // each a Default that extends by its item: `(Vec<A>, String): FromIterator<(A, char)>`)
-        if (matches!(t, Ty::Unit) || matches!(t, Ty::Struct(s) if self.is_tuple(s)))
+        if (tr.starts_with("FromIterator") || tr.starts_with("Extend"))
+            && (matches!(t, Ty::Unit) || matches!(t, Ty::Struct(s) if self.is_tuple(s)))
             && let Some((n, x)) = ["FromIterator", "Extend"].into_iter().find_map(|n| {
                 tr.strip_prefix(n).map(str::trim).and_then(|r| r.strip_prefix('<')).and_then(|r| r.strip_suffix('>')).map(|x| (n, x))
             })
@@ -19591,10 +19594,13 @@ impl Program {
         // (a type parameter's placeholder: Clone when a bound is, or has Clone among its supertraits (`trait Dup:
         // Clone`, also through others); a trait with supertraits may imply it. `(&x).clone()` of `fn f<T>(x: T)` is the
         // reference's copy)
+        // (not std's subtraits of Iterator, whose supertraits implies_clone knows, as the prelude declares them when a
+        // program bounds by one: `x.clone()` of `T: DoubleEndedIterator` is rustc's E0599)
         if let Some(bs) = &self.structs[sid as usize].placeholder {
             return !bs.iter().any(|b| {
                 let n = b.split('<').next().unwrap_or(b).trim();
-                self.implies_clone(b, 0) || n.ends_with("Clone") || n.ends_with("Copy") || self.trait_supers.get(n).is_some_and(|s| !s.is_empty())
+                let std_iterator = || crate::traits::iterator_supertraits(n.path_tail().unwrap_or(n)).is_some() && !self.user_traits.contains(n);
+                self.implies_clone(b, 0) || n.ends_with("Clone") || n.ends_with("Copy") || self.trait_supers.get(n).is_some_and(|s| !s.is_empty()) && !std_iterator()
             });
         }
         let b = self.base_of(sid);

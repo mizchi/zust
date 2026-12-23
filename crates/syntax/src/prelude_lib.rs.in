@@ -11465,13 +11465,6 @@ impl From<__CowStr> for String {
         s.into_owned()
     }
 }
-// (std's: the bytes as UTF-8, or the error that gives them back)
-impl TryFrom<Vec<u8>> for String {
-    type Error = FromUtf8Error;
-    fn try_from(v: Vec<u8>) -> Result<String, FromUtf8Error> {
-        String::from_utf8(v)
-    }
-}
 
 impl From<Box<str>> for String {
     fn from(s: Box<str>) -> String {
@@ -28500,7 +28493,8 @@ impl<T> VecDeque<T> {
     pub fn as_slices(&self) -> (&[T], &[T]) {
         let first = self.len.min(self.cap - self.head);
         let (head, base) = if self.len == 0 || core::mem::size_of::<T>() == 0 {
-            let ptr = NonNull::<T>::dangling().as_ptr();
+            // (NonNull::dangling's address, the type's alignment, without NonNull: a VecDeque's Debug and io need it)
+            let ptr = core::mem::align_of::<T>() as *mut T;
             (ptr, ptr)
         } else {
             (self.dq_at(0), self.ptr)
@@ -28525,7 +28519,7 @@ impl<T> VecDeque<T> {
             self.dq_reallocate(self.cap);
         }
         if self.len == 0 || core::mem::size_of::<T>() == 0 {
-            return unsafe { core::slice::from_raw_parts_mut(NonNull::<T>::dangling().as_ptr(), self.len) };
+            return unsafe { core::slice::from_raw_parts_mut(core::mem::align_of::<T>() as *mut T, self.len) };
         }
         unsafe { core::slice::from_raw_parts_mut(self.ptr.add(self.head), self.len) }
     }

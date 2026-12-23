@@ -91,6 +91,7 @@ const STRING_PARSE: &str = {STRING_PARSE:?};").unwrap();
     let mut words = Vec::new();
     let mut lookup_names = Vec::new();
     let mut buckets = Vec::new();
+    let mut owner_buckets = Vec::new();
     for it in &items {
         let header = match it.kind {
             lexer::ItemKind::ImplMember(h) => Some(&items[h as usize]),
@@ -117,6 +118,9 @@ const STRING_PARSE: &str = {STRING_PARSE:?};").unwrap();
             Some(n) if !more_than_name && n != "size_hint" => prelude_names::name_bucket(n),
             _ => 0,
         });
+        // (an impl member's owner's bucket, 0 for none: prelude::select_with_in skips a member whose owner's bucket is
+        // not live without looking its owner up)
+        owner_buckets.push(header.and_then(|h| prelude_impl_owner(&src, &h.idents)).map_or(0, prelude_names::name_bucket));
         let (drop_impl, sequence_equality) = (is_drop(it), is_sequence_equality(it));
         let kind = match it.kind {
             lexer::ItemKind::Normal => "ItemKind::Normal".into(),
@@ -148,10 +152,10 @@ const STRING_PARSE: &str = {STRING_PARSE:?};").unwrap();
         writeln!(out, "] }}, {name:?}, {core_only}),").unwrap();
     }
     out.push_str("];\n");
-    out.push_str("static PRELUDE_NON_HEADER_INDICES: &[(u16, u16)] = &[\n");
+    out.push_str("static PRELUDE_NON_HEADER_INDICES: &[(u16, u16, u16)] = &[\n");
     for (index, item) in items.iter().enumerate() {
         if !matches!(item.kind, lexer::ItemKind::ImplHeader | lexer::ItemKind::TraitHeader) {
-            write!(out, "({index},{}),", buckets[index]).unwrap();
+            write!(out, "({index},{},{}),", buckets[index], owner_buckets[index]).unwrap();
         }
     }
     out.push_str("];\n");
@@ -352,7 +356,52 @@ fn hash_impl_gate(ty: &str) -> Option<&'static str> {
 fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'a str>) -> Option<&'a str> {
     words.clear();
     words.extend(idents.iter().map(|&(a, b)| &src[a as usize..b as usize]));
+    // (the header's text, `impl<T: __WrapSat + Copy> Sub<&Wrapping<T>> for &Wrapping<T>`)
+    let header = match (idents.first(), idents.last()) {
+        (Some(&(a, _)), Some(&(_, b))) => &src[a as usize..b as usize],
+        _ => "",
+    };
+    // (std's operators of a borrowed Wrapping, Saturating, NonZero or IP address, `&w - x`, `w % &x`, `-&n`, `w += &3`:
+    // only for a program that writes an operator with a borrowed operand (`__ref_ops`). Not Wrapping's `+` of one,
+    // which every program with a Wrapping had before)
+    let borrowed_operand = ["&Wrapping<", "&Saturating<", "&NonZero<", "&Ipv4Addr", "&Ipv6Addr"].iter().any(|t| header.contains(t))
+        || (header.contains("Assign<&T> for") && matches!(words.iter().skip_while(|w| **w != "for").nth(1), Some(&"Wrapping" | &"Saturating")));
+    // (a Saturating's `-`, of its value or a borrowed one: with the trait that bounds it, `__SatNeg`, which a program
+    // whose own text names Saturating has)
+    if matches!(words.as_slice(), ["impl", "T", "__WrapSat", "Copy", "__SatNeg", "Neg", "for", "Saturating", "T"]) {
+        return Some("__SatNeg");
+    }
+    if borrowed_operand && !matches!(words.as_slice(), ["impl", "T", "__WrapSat", "Copy", "Add", "Wrapping", "T", "for", "Wrapping", "T"]) {
+        return Some("__ref_ops");
+    }
     match words.as_slice() {
+        // (NonZero's conversions from another width and from its integer, `NonZero<u64>: From<NonZero<u8>>`,
+        // `NonZero<u8>: TryFrom<u8>`: only for a program that names one (`__nz_conv`). Not those every program with a
+        // NonZero had before (to a NonZero<usize> from a u8's and a u16's, to a u32's from a usize's, and a u64's from u64))
+        ["impl", "From", "NonZero", "u8" | "u16", "for", "NonZero", "usize"]
+        | ["impl", "TryFrom", "NonZero", "usize", "for", "NonZero", "u32"]
+        | ["impl", "TryFrom", "u64", "for", "NonZero", "u64"] => None,
+        ["impl", "From" | "TryFrom", "NonZero", _, "for", "NonZero", _] | ["impl", "TryFrom", _, "for", "NonZero", _] => Some("__nz_conv"),
+        // (Wrapping / Saturating's `/` and `%`, their assignments and the shifts' assignments, a NonZero's `-` and `|`,
+        // an IP address's `&`, `|` and `!`: only with the rule that declares their traits (`__wrap_div`, `__nz_ops`,
+        // `__ip_ops`), not by a method's name alone (`rem` of a program's own `let rem`), which would take an impl of a
+        // trait not declared)
+        ["impl", "T", "__WrapSat", "Copy", tr, .., "for", "Wrapping" | "Saturating", "T"]
+            if matches!(*tr, "Div" | "Rem" | "DivAssign" | "RemAssign" | "ShlAssign" | "ShrAssign") => Some("__wrap_div"),
+        ["impl", "Neg", "for", "NonZero", _] => Some("__nz_ops"),
+        ["impl", "T", "__ZeroablePrimitive", "BitOr", "Output", "T", "BitOr" | "BitOrAssign", .., "for", "NonZero", "T"] => Some("__nz_ops"),
+        ["impl", "BitAnd" | "BitOr" | "BitAndAssign" | "BitOrAssign" | "Not", .., "for", "Ipv4Addr" | "Ipv6Addr"] => Some("__ip_ops"),
+        // (a VecDeque's io, `impl Read for VecDeque<u8>`, and the writes through a shared standard stream or sink, `impl
+        // Write for &Stdout`: only for a program whose own text names one (`__dq_io`, `__stdio_ref`), not for every one
+        // with a reader and a VecDeque (serde_json's), whose drain, RangeBounds and NonNull they bring)
+        ["impl", "Read" | "BufRead" | "Write", "for", "VecDeque", "u8"] => Some("__dq_io"),
+        // (std's conversions into a cell, a lock or an atomic, and an ErrorKind's Display: for a program whose own text
+        // names one, `__cell_from` / `__errorkind_display`)
+        ["impl", "T", "From", "T", "for", "Cell" | "RefCell" | "Mutex" | "RwLock" | "OnceCell" | "OnceLock", "T"]
+        | ["impl", "T", "From", "mut", "T", "for", "AtomicPtr", "T"] => Some("__cell_from"),
+        ["impl", "From", _, "for", t] if t.starts_with("Atomic") => Some("__cell_from"),
+        ["impl", "Display", "for", "ErrorKind"] => Some("__errorkind_display"),
+        ["impl", "Write", "for", "Stdout" | "Stderr" | "Sink"] if header.ends_with("for &Stdout") || header.ends_with("for &Stderr") || header.ends_with("for &Sink") => Some("__stdio_ref"),
         ["impl", "NonZero", "u8"] => Some("NonZeroU8"),
         ["impl", "NonZero", "u16"] => Some("NonZeroU16"),
         ["impl", "NonZero", "u32"] => Some("NonZeroU32"),
@@ -382,6 +431,8 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
                     && w.get(f + 1).is_some_and(|t| matches!(*t, "Iter" | "IterMut" | "IntoIter" | "__VecDrain" | "StrDrain" | "CStr" | "CString" | "Component" | "Components" | "__PathIter"))
             }) => Some("__std_asref"),
         ["impl", t, "for", ..] if matches!(*t, "Read" | "BufRead" | "Seek" | "Write" | "__FWr") => Some(*t),
+        // (and of a const-generic type, `impl<const N: usize> Write for Cursor<[u8; N]>`: not with every Cursor)
+        ["impl", "const", _, "usize", t, "for", ..] if matches!(*t, "Read" | "BufRead" | "Seek" | "Write" | "__FWr") => Some(*t),
         ["unsafe", "impl", "GlobalAlloc", "for", "System"] | ["impl", "GlobalAlloc", "for", "System"] => Some("System"),
         ["impl", param, bound, "Sized", tr, "for", "mut", target]
             if param == target && tr == bound && matches!(*tr, "Read" | "BufRead" | "Write" | "__FWr") => Some(*tr),

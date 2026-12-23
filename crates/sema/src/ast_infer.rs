@@ -5423,19 +5423,40 @@ impl Inf<'_> {
                 }
                 // (Read's `take` of a reader, `file.take(5)` / `r.by_ref().take(5)`: the prelude's __IoTake of it, as the
                 // call's type check makes it (p2_call), so a buffer the Take reads into is typed through it)
-                if name == "take" && tf.is_empty() && self.named_trait.is_none()
+                // (a receiver of a type parameter (under references) reads by its written bounds, which implements
+                // does not ask, and is not evaluated here when they name no Read, as method_call's of_param: quinn's
+                // `r.take(len)` of an `r: &mut R` with `R: Buf` is Buf's, whose Self is `&mut R`)
+                let param_reads = (name == "take").then(|| {
+                    let mut g = self.gen_ty(recv, 0);
+                    while let Some(Ty::Ref(_, inner)) = g {
+                        g = Some(*inner);
+                    }
+                    match g {
+                        Some(Ty::Param(k)) => Some(self.gen_root.and_then(|root| self.prog.sigs.get(root as usize)?.generics.get(k as usize)).is_some_and(|(_, bounds)| {
+                            bounds.iter().any(|b| matches!(b.split('<').next().unwrap_or(b).trim().rsplit("::").next(), Some("Read" | "BufRead")))
+                        })),
+                        _ => None,
+                    }
+                }).flatten();
+                if name == "take" && tf.is_empty() && self.named_trait.is_none() && param_reads != Some(false)
                     && let [limit] = args.as_slice()
                     && self.prog.index.contains_key("__exr_read_take")
                     && let Some(&base) = self.prog.struct_index.get("__IoTake")
                 {
                     let receiver = self.expr(recv);
-                    let reader = self.resolve(receiver).is_some_and(|t| {
+                    let reader = param_reads.unwrap_or(false) || self.resolve(receiver).is_some_and(|t| {
                         let prog = self.prog;
                         let mut own = t;
                         while let Ty::Ref(_, inner) = own {
                             own = *inner;
                         }
-                        prog.implements(t, "Read") && !prog.implements(t, "Iterator")
+                        // (a `&mut R` reads when R does: implements takes std's `impl<R: Read> Read for &mut R` to hold
+                        // of any R, and bytes' `Buf::take(self, usize)` of a `&mut BufList<T>` is no Read's)
+                        let mut reader = t;
+                        while let Ty::Ref(true, inner) = reader {
+                            reader = *inner;
+                        }
+                        prog.implements(reader, "Read") && !prog.implements(t, "Iterator")
                             && !matches!(own, Ty::Struct(sid) if prog.self_method(sid, "take").is_some())
                     });
                     if reader {
