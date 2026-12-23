@@ -99,6 +99,10 @@ fn local_unit(item: &crate::parse::Item, path: &[crate::parse::Seg]) -> bool {
 pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
     Some(match e {
         Expr::Lit(t, _) => t.clone(),
+        // A type alias need not evaluate a diverging array length until use.
+        Expr::Macro(path, tokens, _) if matches!(path.segs.as_slice(), [seg] if seg.name == "panic") => {
+            format!("panic!{tokens}")
+        }
         Expr::Macro(path, tokens, _) if let Some(name) = path.literal_macro_name() => {
             format!("::core::{name}!{tokens}")
         }

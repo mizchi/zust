@@ -2210,6 +2210,7 @@ compile-fail	const-generics/associated-const-bindings/mismatched-types-with-gene
 compile-fail	const-generics/associated-const-bindings/unconstrained_impl_param.rs
 compile-fail	const-generics/associated-type-bound-fail.rs
 check-pass	const-generics/associated-type-bound.rs
+check-pass	const-generics/backcompat/trait-resolution-breakage.rs
 check-pass	const-generics/backcompat/unevaluated-consts.rs
 compile-fail	const-generics/bad-const-generic-exprs.rs
 compile-fail	const-generics/bad-generic-in-copy-impl.rs
@@ -2387,6 +2388,7 @@ compile-fail	const-generics/repeat_expr_hack_gives_right_generics.rs
 compile-fail	const-generics/sneaky-array-repeat-expr.rs
 compile-fail	const-generics/struct-with-invalid-const-param.rs
 check-pass	const-generics/trait-const-args.rs
+compile-fail	const-generics/trait-resolution-error-with-const-generics-77919.rs
 compile-fail	const-generics/try-from-with-const-genericsrs-98299.rs
 run-pass	const-generics/type-after-const-ok.rs
 run-pass	const-generics/type-dependent/issue-61936.rs
@@ -2642,6 +2644,7 @@ run-pass	consts/const-meth-pattern.rs
 run-pass	consts/const-mut-refs-crate.rs
 check-pass	consts/const-mut-refs/const_mut_address_of.rs
 check-pass	consts/const-mut-refs/const_mut_refs.rs
+compile-fail	consts/const-mut-refs/issue-76510.rs
 compile-fail	consts/const-mut-refs/mut_ref_in_final.rs
 run-pass	consts/const-needs_drop.rs
 run-pass	consts/const-negation.rs
@@ -6729,6 +6732,7 @@ run-pass	mir/issue-89485.rs
 check-pass	mir/issue-91745.rs
 compile-fail	mir/issue-92893.rs
 check-pass	mir/issue-99866.rs
+compile-fail	mir/mir-build-2021-closure-capture-ice-110453-1.rs
 compile-fail	mir/mir-build-2021-closure-capture-ice-110453-2.rs
 run-pass	mir/mir-typeck-normalize-fn-sig.rs
 run-pass	mir/mir_adt_construction.rs
@@ -11155,6 +11159,7 @@ check-pass	type-alias/issue-37515.rs
 compile-fail	type-alias/issue-62263-self-in-atb.rs
 compile-fail	type-alias/issue-62305-self-assoc-ty.rs
 compile-fail	type-alias/issue-62364-self-ty-arg.rs
+check-pass	type-alias/lack-of-wfcheck.rs
 compile-fail	type-alias/missing-associated-type-in-trait-object-22434.rs
 run-pass	type-alias/static-method-type-alias-11047.rs
 run-pass	type-alias/type-param.rs

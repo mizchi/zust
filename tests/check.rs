@@ -15981,3 +15981,82 @@ fn main() {
     let ds = check(&src.replace("String::new()", "0u8"));
     assert!(ds.is_empty(), "{ds:?}");
 }
+
+#[test]
+fn array_lengths_can_read_unambiguous_primitive_trait_defaults() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+trait Len<T> { const SIZE: usize = 3; }
+impl Len<()> for u16 {}
+fn fill() -> [u8; u16::SIZE] { [1; 3] }
+fn main() {}
+"#;
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    for change in ["", "impl Len<()> for u16 { const SIZE: usize = 2; }",
+        "impl Len<()> for u16 {} impl Len<i32> for u16 {}"] {
+        let ds = check(&src.replace("impl Len<()> for u16 {}", change));
+        assert!(!ds.is_empty(), "incorrectly accepted {change}");
+    }
+}
+
+#[test]
+fn unused_aliases_defer_array_length_evaluation_and_dyn_compatibility() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+type Bytes = [u8; panic!()];
+trait T { type Item<const N: usize>; }
+type Object = dyn T<Item<{ if 0 < 1 { 2 } else { 3 } }> = u32>;
+fn main() {}
+"#;
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    for (name, code) in [("Bytes", "E0080"), ("&Object", "E0038")] {
+        let ds = check(&src.replace("fn main() {}", &format!("fn main() {{ let _: {name}; }}")));
+        assert!(ds.iter().any(|d| d.msg.contains(code)), "{ds:?}");
+    }
+}
+
+#[test]
+fn bare_field_types_need_imports_even_when_flattening_finds_the_name() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+pub struct Parent;
+mod child {
+    pub struct Wrap(Parent);
+}
+fn main() {}
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 4 && d.msg.contains("E0412")), "{ds:?}");
+    for good in [src.replace("(Parent)", "(super::Parent)"),
+        src.replace("pub struct Wrap", "use super::Parent; pub struct Wrap"),
+        src.replace("pub struct Wrap", "use super::*; pub struct Wrap")] {
+        let ds = check(&good);
+        assert!(ds.is_empty(), "{good}: {ds:?}");
+    }
+    let src = r#"
+struct Wrap<A> {
+    _p: PhantomData,
+}
+fn main() {}
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 3 && d.msg.contains("E0412")), "{ds:?}");
+    let ds = check(&src.replace("PhantomData,", "std::marker::PhantomData<A>,"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn a_mutable_literal_temporary_is_reported_before_a_dependent_array_length() {
+    let src = r#"
+const NAME: &'static mut str = &mut "hello";
+fn size() -> [(); unsafe {
+    let s = std::mem::transmute::<(*const u8, usize), &str>((NAME.as_ptr(), 3));
+    0
+}] { [] }
+fn main() {}
+"#;
+    let ds = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("E0764")), "{ds:?}");
+}

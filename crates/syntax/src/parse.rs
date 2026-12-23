@@ -2118,7 +2118,18 @@ impl Parser<'_> {
                     _ => {}
                 }
             } else if t.kind == TokKind::Open && t.text == "{" {
-                return false;
+                // A braced const argument can contain comparisons or statements.
+                // Skip its entire group while looking for the binding's '='.
+                let mut braces = 1;
+                while braces > 0 {
+                    k += 1;
+                    let Some(token) = self.tok(k) else { return false };
+                    match token.text.as_str() {
+                        "{" => braces += 1,
+                        "}" => braces -= 1,
+                        _ => {}
+                    }
+                }
             }
             k += 1;
         }

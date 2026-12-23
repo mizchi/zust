@@ -3563,6 +3563,28 @@ impl Session {
                 {
                     continue;
                 }
+                // An unresolved field type can hide the use of an ADT parameter.
+                // Prelude definitions selected for lowering need an import when written.
+                if e.starts_with("parameter `") && e.ends_with("is never used")
+                    && self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty()
+                {
+                    for (_, fields) in &sm.structs {
+                        for (fi, (_, ty)) in fields.iter().enumerate() {
+                            let crate::types::TySyn::Named(name) = ty else { continue };
+                            if sm.adt_generics.contains(name) || matches!(name.as_str(), "Box" | "String" | "Option" | "Result" | "Vec")
+                                || !sums[user..].iter().any(|s| s.structs.iter().any(|(n, _)| n == name))
+                                || sums[..user].iter().any(|s| s.structs.iter().any(|(n, _)| n == name) || s.aliases.iter().any(|(n, ..)| n == name))
+                                || written_use_of(src0, name) || written_glob_use(src0)
+                            {
+                                continue;
+                            }
+                            let text = &src[it.start..it.end];
+                            if !text.contains("::") && let Some((offset, col)) = field_pos(text, false, 0, fi) {
+                                return Err(format!("{}:{}: cannot find type `{name}` in this scope (E0412)", it.line + offset, col + 1));
+                            }
+                        }
+                    }
+                }
                 if e.starts_with("parameter `") && e.ends_with("is never used") && adt_hr_shorthand(sm, src.get(it.start..it.end).unwrap_or("")) {
                     deferred_unused.get_or_insert_with(|| format!("{}:1: {e}", it.line));
                     continue;
@@ -4354,6 +4376,20 @@ impl Session {
             Some(p) => p,
             None => Program::build_for_crate(&items, &mut sums, need_main, user, edition, layout_lints, item_editions, dependency_items, self.opts.target)
                 .map_err(|e| {
+                    // An invalid constant can block signature evaluation before the
+                    // full escape check runs. A literal is always a temporary.
+                    if e.contains("unsupported expression in constant") {
+                        for (item, summary) in items[..user_src].iter().zip(&sums) {
+                            for (_, ty, initializer) in &summary.consts {
+                                if matches!(ty, crate::types::TySyn::Ref(true, _))
+                                    && let Ok(crate::parse::Expr::Ref(true, value)) = crate::parse::parse_expr(initializer)
+                                    && matches!(crate::acg::strip_paren(&value), crate::parse::Expr::Lit(..))
+                                {
+                                    return format!("{}:1: {ESCAPING_MUTABLE_TEMPORARY}", item.line);
+                                }
+                            }
+                        }
+                    }
                     // Layout can encounter a generic Self before the const-argument checks.
                     if e.contains("cannot find constant `Self::")
                         && let Some(error) = gated_declarations(src0, &src, &items[..user_src], &sums, &ext_items, ol, &marks, self.edition())
@@ -18601,6 +18637,23 @@ fn private_path(
             {
                 keep(Some((k, "refutable pattern in local binding (E0005)".to_string())));
             }
+            // A child module does not inherit the parent's type names.
+            // Resolve bare tuple fields before flattening erases the boundary.
+            if named_types && m != 0 && t(k) == b"struct" && is_id(k + 1) && t(k + 2) == b"("
+                && let Some(a) = amb.as_mut()
+            {
+                for j in k + 3..close[k + 2].min(hi) {
+                    if is_id(j) && matches!(t(j - 1), b"(" | b"," | b"pub") && matches!(t(j + 1), b"," | b")")
+                        && !matches!(t(j), b"Self" | b"String" | b"Vec" | b"Box" | b"Result" | b"Option")
+                        && items[0].iter().any(|it| it.name == t(j) && matches!(it.kind, "unit struct" | "struct" | "tuple struct" | "enum"))
+                    {
+                        a.unknown = false;
+                        if a.lookup(m, t(j), m, 1).is_some_and(|defs| defs.is_empty()) && !a.unknown && free!(a, j) {
+                            keep(Some((j, format!("cannot find type `{}` in this scope (E0412)", String::from_utf8_lossy(t(j))))));
+                        }
+                    }
+                }
+            }
             // A type alias can mention a dependency's type as an argument.
             // A dependency module never brings the bare name into scope.
             if named_types && t(k) == b"type" && is_id(k + 1) && t(k + 2) == b"="
@@ -29696,6 +29749,8 @@ fn const_referent<'a>(prog: &'a Program, value: &crate::parse::Expr) -> ConstRef
     }
 }
 
+const ESCAPING_MUTABLE_TEMPORARY: &str = "mutable borrows of temporaries that have their lifetime extended until the end of the program are not allowed (E0764)";
+
 fn escaped_const_reference(
     prog: &Program, value: &crate::parse::Expr, pointee: Ty, mutable: bool, mutable_static: bool,
     prefix: &[crate::parse::Stmt],
@@ -29726,7 +29781,7 @@ fn escaped_const_reference(
             format!("cannot borrow immutable static item `{}` as mutable (E0596)", def.name)
         }
         ConstReferent::Temporary if mutable && !mutable_static => {
-            "mutable borrows of temporaries that have their lifetime extended until the end of the program are not allowed (E0764)".to_owned()
+            ESCAPING_MUTABLE_TEMPORARY.to_owned()
         }
         ConstReferent::Temporary if !mutable && (crate::program::const_contains_cell(prog, pointee, 0, false) || crate::program::const_variant_cell(prog, value, pointee, prefix)) => {
             "interior mutable shared borrows of temporaries that have their lifetime extended until the end of the program are not allowed (E0492)".to_owned()

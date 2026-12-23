@@ -275,6 +275,16 @@ pub(super) fn check(src: &str, items: &[crate::lexer::SrcItem], memo: &mut DynMe
             }
             let Some((n, npos)) = name else { continue };
             if let Some(c) = bad.get(n) {
+                // An unused free type alias does not require its RHS to be
+                // well formed. Keep checking associated types and uses.
+                if matches!(it.kind, crate::lexer::ItemKind::Normal)
+                    && let Some(ItemKind::Type(alias, _, _, Some(_))) = parse(text).map(|item| item.kind)
+                    && !items.iter().any(|other| other.start != it.start && other.idents.iter().any(|&(start, end)| {
+                        src.get(start as usize..end as usize) == Some(alias.as_str())
+                    }))
+                {
+                    continue;
+                }
                 let line = it.line + b[..toks[k].1].iter().filter(|&&c| c == b'\n').count();
                 // (at the `dyn`, as rustc; at the trait's name when a supertrait is the one that is not)
                 let at = it.start + if *c == n { toks[k].1 } else { npos };

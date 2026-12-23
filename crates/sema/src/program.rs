@@ -5280,9 +5280,20 @@ impl Program {
         }
         // 1. Register the struct / enum names
         let mut projected_impls = Vec::new();
+        let mut ambiguous_primitive_impls = Vec::new();
         for (index, summary) in sums.iter().enumerate() {
             if summary.impl_self.as_ref().is_some_and(|name| name.starts_with(crate::ast_summary::PROJECTED_IMPL_SELF)) {
                 projected_impls.push(index);
+            }
+            // A signature's array length can use a trait's default constant
+            // on a primitive before the full impl table has been built.
+            if index < user && let (Some(owner), Some(tr)) = (&summary.impl_self, &summary.impl_trait)
+                && let Some(ty) = Ty::prim(owner)
+                && !matches!(summary.impl_self_ty, Some(TySyn::Ref(..)))
+            {
+                if !p.prim_impls.insert((ty, tr.clone())) {
+                    ambiguous_primitive_impls.push((ty, tr.clone()));
+                }
             }
             let Some(trait_name) = &summary.trait_decl else { continue };
             p.trait_decls.insert(trait_name.clone());
@@ -5456,6 +5467,9 @@ impl Program {
                     return Err(format!("{}:1: cannot find type `{n}` in this scope", it.line));
                 }
             }
+        }
+        for key in ambiguous_primitive_impls {
+            p.prim_impls.remove(&key);
         }
         // 2. Resolve field types and lay the types out in dependency order
         p.nongeneric_struct_ids = sdefs.iter().enumerate()
@@ -7012,6 +7026,8 @@ impl Program {
             l.push(ii);
             r
         };
+        // Rebuild in declaration order for overlap and coherence checking.
+        p.prim_impls.clear();
         // Impl items for Box, checked against blanket impls of the same trait after the loop.
         let mut box_impls: Vec<(String, usize, Option<TySyn>, Option<TySyn>)> = vec![];
         // (each bounded blanket impl's bounds on its self parameter, by trait: `impl<T: Parse> ParseQuote for T`)
@@ -17870,7 +17886,7 @@ impl Program {
                 }
                 // (a trait's default for a type whose impl of the trait has no constant: `B::VALUE` with `impl TraitB
                 // for B { type MyA = A; }`)
-                if Ty::prim(&p.segs[0].name).is_none() && let Some(r) = self.written_type_const(
+                if let Some(r) = self.written_type_const(
                     &crate::parse::Ty::Path(None, crate::parse::Path { segs: vec![p.segs[0].clone()], ..p.clone() }),
                     None, &p.segs[1].name, depth, env,
                 ) {
