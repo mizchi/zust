@@ -458,6 +458,123 @@ pub(crate) fn const_string_bytes(prog: &Program, e: &Expr, depth: u32) -> Option
     }
 }
 
+/// The receiver, the index and the half that `x.split_at(mid).0` / `.1` names
+fn split_at_half(e: &Expr) -> Option<(&Expr, &Expr, bool)> {
+    let Expr::Field(pair, half, _) = strip_parens(e) else { return None };
+    let (receiver, mid) = split_at_call(pair)?;
+    match half.as_str() {
+        "0" => Some((receiver, mid, false)),
+        "1" => Some((receiver, mid, true)),
+        _ => None,
+    }
+}
+
+fn split_at_call(e: &Expr) -> Option<(&Expr, &Expr)> {
+    let Expr::MethodCall(receiver, name, types, args, _) = strip_parens(e) else { return None };
+    let [mid] = args.as_slice() else { return None };
+    (name == "split_at" && types.is_empty()).then_some((receiver, mid))
+}
+
+/// The slice (or `str`) type that a constant expression is a reference to, an array's as the slice its methods take
+fn const_slice_type(prog: &Program, e: &Expr) -> Option<Ty> {
+    let source = split_at_half(e).map_or(e, |(receiver, _, _)| receiver);
+    if !std::ptr::eq(source, e) {
+        return const_slice_type(prog, source);
+    }
+    match prog.const_ty_of(e)? {
+        slice @ (Ty::Slice(_) | Ty::Str) => Some(slice),
+        Ty::Array(element, _) => Some(Ty::Slice(element)),
+        _ => None,
+    }
+}
+
+/// A constant expression that a slice method takes, as its `&[T]` / `&str`: the data it points to, and its length
+fn const_slice_parts(prog: &Program, e: &Expr, slice: Ty, depth: u32) -> R<(Option<DRef>, usize)> {
+    if let Some((receiver, mid, second)) = split_at_half(e) {
+        return split_const_slice(prog, receiver, mid, second, slice, depth + 1);
+    }
+    let named = match strip_parens(e) {
+        Expr::Path(q, path) => const_path(prog, q.as_deref(), path).map(|(id, _)| prog.consts[id as usize].ty),
+        _ => static_place(prog, e).map(|(_, ty, _)| ty),
+    };
+    // (an array in a constant or a static is borrowed by the call, `AR.split_at(1)`)
+    let borrowed;
+    let e = if matches!(named, Some(Ty::Array(..))) {
+        borrowed = Expr::Ref(false, Box::new(strip_parens(e).clone()));
+        &borrowed
+    } else {
+        e
+    };
+    let mut pair = eval_at(prog, e, Ty::Ref(false, crate::types::intern(slice)), depth + 1)?;
+    let word = prog.pointer_size() as usize;
+    let len = pair.bytes.get(word..word * 2).ok_or("unsupported reference constant")?
+        .iter().rev().fold(0u64, |len, &byte| len << 8 | u64::from(byte));
+    let data = match pair.relocs.pop() {
+        Some((0, data)) if pair.relocs.is_empty() => Some(data),
+        None if len == 0 => None,
+        _ => return Err("unsupported reference constant".to_string()),
+    };
+    Ok((data, usize::try_from(len).map_err(|_| "constant slice too long")?))
+}
+
+/// One half of `receiver.split_at(mid)` of a constant slice or string, as const_slice_parts gives it
+fn split_const_slice(prog: &Program, receiver: &Expr, mid: &Expr, second: bool, slice: Ty, depth: u32) -> R<(Option<DRef>, usize)> {
+    if depth > 64 || const_slice_type(prog, receiver) != Some(slice) {
+        return Err("unsupported reference constant".to_string());
+    }
+    let (data, len) = const_slice_parts(prog, receiver, slice, depth + 1)?;
+    let mid = usize::try_from(prog.eval_const_as(mid, Ty::Usize)?).map_err(|_| "invalid index in constant")?;
+    if mid > len {
+        return Err(if slice == Ty::Str {
+            format!("evaluation of constant value failed: byte index {mid} is out of bounds of the string (E0080)")
+        } else {
+            "evaluation of constant value failed: mid > len (E0080)".to_string()
+        });
+    }
+    let size = match slice {
+        Ty::Slice(element) => prog.size_align(*element).0 as usize,
+        _ => 1,
+    };
+    let part = if second { mid..len } else { 0..mid };
+    let bytes = part.start * size..part.end * size;
+    let data = match data {
+        Some(DRef::Static(id, addend)) => Some(DRef::Static(id, addend + bytes.start as u32)),
+        Some(DRef::Anon(data)) => {
+            let text = data.bytes.get(..len * size).ok_or("unsupported reference constant")?;
+            // (a `str` is split between two characters)
+            if slice == Ty::Str && text.get(mid).is_some_and(|&byte| byte & 0xc0 == 0x80) {
+                return Err(format!("evaluation of constant value failed: byte index {mid} is not a char boundary (E0080)"));
+            }
+            let within = bytes.start as u32..bytes.end as u32;
+            Some(DRef::Anon(DataVal {
+                bytes: text[bytes].to_vec(),
+                align: data.align,
+                relocs: data.relocs.into_iter().filter(|(at, _)| within.contains(at)).map(|(at, target)| (at - within.start, target)).collect(),
+            }))
+        }
+        None => None,
+        Some(_) => return Err("unsupported reference constant".to_string()),
+    };
+    Ok((data, part.len()))
+}
+
+/// The length of a constant slice or string, or of a part of one: `K.len()` of `static K: &[&str]`
+pub(crate) fn const_slice_len(prog: &Program, e: &Expr, depth: u32) -> Option<R<usize>> {
+    if depth > 64 {
+        return None;
+    }
+    let slice = const_slice_type(prog, e)?;
+    Some(const_slice_parts(prog, e, slice, depth + 1).map(|(_, len)| len))
+}
+
+/// Writes the pointer and the length of a `&[T]` / `&str` at off
+fn write_slice_parts(prog: &Program, (data, len): (Option<DRef>, usize), v: &mut DataVal, off: u32) {
+    // (an empty slice of nothing: a dangling pointer, not a null one)
+    v.relocs.push((off, data.unwrap_or_else(|| DRef::Anon(DataVal { bytes: vec![], align: 1, relocs: vec![] }))));
+    let word = prog.pointer_size();
+    put_int(v, off + word, word, len as i128);
+}
+
 /// The text of an evaluated `&str`: its (pointer, length) pair pointing at the start of anonymous data.
 fn const_str_text(data: &DataVal) -> Option<String> {
     let [(0, DRef::Anon(contents))] = data.relocs.as_slice() else { return None };
@@ -1485,6 +1602,12 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 put_int(v, off + word, word, len as i128);
                 return Ok(());
             }
+            // (`static KNOWN: &[&str] = ALL.split_at(ALL.len() - 2).0;` (schemars_derive))
+            if !mutable && matches!(inner, Ty::Slice(_) | Ty::Str) && let Some((receiver, mid, second)) = split_at_half(e) {
+                let parts = split_const_slice(prog, receiver, mid, second, *inner, depth + 1)?;
+                write_slice_parts(prog, parts, v, off);
+                return Ok(());
+            }
             // A borrow of a named reference can coerce back to that reference.
             if !mutable && let Expr::Ref(false, value) = e
                 && let Expr::Path(None, path) = strip_parens(value)
@@ -1680,6 +1803,18 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     if name == "RangeInclusive" {
                         let (_, offset) = prog.field(sid, "done").ok_or("missing constant range state")?;
                         put_int(v, off + offset, 1, 0);
+                    }
+                    Ok(())
+                }
+                // (`static HALVES: (&[u8], &[u8]) = ALL.split_at(2);`)
+                Expr::MethodCall(..) if prog.is_tuple(sid)
+                    && let [(_, first, at), (_, other, other_at)] = sd.fields.as_slice()
+                    && let Ty::Ref(false, slice @ (Ty::Slice(_) | Ty::Str)) = first && first == other
+                    && let Some((receiver, mid)) = split_at_call(e) =>
+                {
+                    for (second, at) in [(false, at), (true, other_at)] {
+                        let parts = split_const_slice(prog, receiver, mid, second, **slice, depth + 1)?;
+                        write_slice_parts(prog, parts, v, off + at);
                     }
                     Ok(())
                 }

@@ -1,0 +1,7 @@
+["rename", "skip"] ["skip", "serialize_with"] (["rename", "skip", "serialize_with"], ["with"])
+[] 0 true
+[(2, "y"), (3, "z")] true
+[3, 4] []
+"hé" ("h", "éllo")
+4 [0, 0, 0, 0]
+["serialize_with", "with"] 4

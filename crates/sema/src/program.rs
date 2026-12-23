@@ -17681,6 +17681,13 @@ impl Program {
             {
                 Ok((i128::from(len), It::of_name("usize")))
             }
+            Expr::MethodCall(recv, m, types, args, _)
+                if matches!(m.as_str(), "len" | "is_empty") && types.is_empty() && args.is_empty()
+                    && let Some(len) = crate::ast_consteval::const_slice_len(self, recv, depth + 1) =>
+            {
+                let len = len?;
+                if m == "len" { Ok((len as i128, It::of_ty(Ty::Usize))) } else { boolean(len == 0) }
+            }
             Expr::MethodCall(recv, method, types, args, _) if method == "get" && types.is_empty() && args.is_empty()
                 && let Some(ty) = self.const_ty_of(recv) && let Some(kind) = self.const_nonzero_kind(ty) =>
             {
