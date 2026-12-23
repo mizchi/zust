@@ -210,6 +210,7 @@ pub struct Analysis {
     /// The program's non-generic type aliases, for the keys of the fns that read a constant (fn_key_r): made at the
     /// first such key, not again for each
     pub aliases_key: std::sync::OnceLock<Key>,
+    pub reflection_key: std::sync::OnceLock<Key>,
     /// 依存するクレートのテキストの範囲と、そこから見えるクレート (CrateCtx::dep_ranges)
     pub dep_ranges: Vec<(u32, u32, Vec<usize>, u32)>,
     /// The definitions of the program's associated types (not the prelude's), for the functions' cache keys: all of
@@ -4586,7 +4587,7 @@ impl Session {
         }
         if memchr::memmem::find(src0.as_bytes(), b"type_name").is_some() {
             let stem = self.ctx.map.inputs.first().and_then(|path| path.file_stem()).and_then(|name| name.to_str());
-            reflection_paths(&mut prog, &src, &items[..user], &sums[..user]);
+            reflection_paths(&mut prog, &src, &items[..user], &sums[..user], &marks);
             prog.type_name_crate = Some(crate::macros::crate_name_attribute(src0).map(str::to_owned)
                 .unwrap_or_else(|| stem.unwrap_or("rust_out").replace('-', "_")));
         }
@@ -6915,7 +6916,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys();
         #[cfg(feature = "build")]
         if !self.opts.opt && !self.checking && self.opts.module_writer.is_none() && self.ctx.lib.is_none()
@@ -23376,9 +23377,19 @@ impl Session {
             }
             if let Some(root) = &a.prog.type_name_crate {
                 h.add(root);
-                h.add(&a.prog.type_name_owners);
-                h.add(&a.prog.type_name_wrappers);
-                h.add(&a.prog.type_name_async);
+                // The set of dependency bodies loaded on an incremental
+                // build can change even after a one-line edit. Only a
+                // reflection intrinsic or wrapper observes lexical owners.
+                // Also cover calls brought in by inlining and constants.
+                if inlines || !a.crefs[id].is_empty() || !a.prog.type_name_wrappers.is_empty() || item_names("type_name") {
+                    h.add(a.reflection_key.get_or_init(|| {
+                        let mut key = KeyHasher::new();
+                        key.add(&a.prog.type_name_owners);
+                        key.add(&a.prog.type_name_wrappers);
+                        key.add(&a.prog.type_name_async);
+                        key.finish()
+                    }));
+                }
             }
             if let Some(source) = &a.prog.panic_source {
                 h.add(&source.cache_key);
@@ -41278,17 +41289,18 @@ impl CrateCtx {
 
 /// Recover lexical parents of local items hoisted by prep. Reflection
 /// uses the enclosing definition even when lookup uses the hoisted name.
-fn reflection_paths(prog: &mut Program, src: &str, items: &[SrcItem], sums: &[Summary]) {
-    let marks = crate::prep::hoist_marks(src);
+fn reflection_paths(prog: &mut Program, src: &str, items: &[SrcItem], sums: &[Summary], marks: &[(usize, usize)]) {
     let mut scopes = vec![];
     for (id, &item) in prog.item_of.iter().enumerate() {
         let Some(item) = item.and_then(|i| items.get(i as usize)) else { continue };
         if prog.closures.contains_key(&(id as u32)) { continue; }
-        let start = crate::prep::hoisted_at(&marks, item.line).unwrap_or(item.line);
         let text = &src[item.start..item.end];
-        let end = start + text.bytes().filter(|&b| b == b'\n').count();
-        scopes.push((start, end, id as u32));
-        if text.contains("async") && let Ok(Some(f)) = parse_fn(src, item) {
+        if !marks.is_empty() {
+            let start = crate::prep::hoisted_at(marks, item.line).unwrap_or(item.line);
+            let end = start + memchr::memchr_iter(b'\n', text.as_bytes()).count();
+            scopes.push((start, end, id as u32));
+        }
+        if memchr::memmem::find(text.as_bytes(), b"async").is_some() && let Ok(Some(f)) = parse_fn(src, item) {
             for (index, closure) in crate::ast_closure::closures_of(&f.block).iter().enumerate() {
                 if crate::ast_closure::async_closure_inner(closure).is_some()
                     && let Some(&fid) = prog.closure_by.get(&(id as u32, index as u32))
@@ -41297,7 +41309,9 @@ fn reflection_paths(prog: &mut Program, src: &str, items: &[SrcItem], sums: &[Su
                 }
             }
         }
-        if text.contains("type_name") && let Ok(Some(f)) = parse_fn(src, item)
+        let sig = &prog.sigs[id];
+        if sig.params == [Ty::Param(0)] && sig.generics.len() == 1 && matches!(sig.ret, Ty::Ref(false, Ty::Str))
+            && text.contains("type_name") && let Ok(Some(f)) = parse_fn(src, item)
             && let [crate::parse::Stmt::Expr(crate::parse::Expr::Call(func, args), false)] = f.block.stmts.as_slice()
             && args.is_empty() && let crate::parse::Expr::Path(None, p) = &**func
             && (p.segs.len() == 1 && !prog.index.contains_key("type_name")
@@ -41305,15 +41319,14 @@ fn reflection_paths(prog: &mut Program, src: &str, items: &[SrcItem], sums: &[Su
             && let Some(seg) = p.segs.last().filter(|s| s.name == "type_name")
             && let [crate::parse::GArg::Ty(crate::parse::Ty::Path(None, ty))] = seg.args.as_slice()
             && let [arg] = ty.segs.as_slice()
-            && let sig = &prog.sigs[id]
-            && sig.params == [Ty::Param(0)] && sig.generics.len() == 1 && arg.name == sig.generics[0].0 && arg.args.is_empty()
-            && matches!(sig.ret, Ty::Ref(false, Ty::Str))
+            && arg.name == sig.generics[0].0 && arg.args.is_empty()
         {
             prog.type_name_wrappers.push(id as u32);
         }
     }
     for (item, sm) in items.iter().zip(sums) {
-        let Some(line) = crate::prep::hoisted_at(&marks, item.line) else { continue };
+        if sm.structs.is_empty() && sm.enums.is_empty() && sm.fns.is_empty() { continue; }
+        let Some(line) = crate::prep::hoisted_at(marks, item.line) else { continue };
         let Some(&(_, _, owner)) = scopes.iter().filter(|&&(lo, hi, _)| lo < line && line <= hi)
             .min_by_key(|&&(lo, hi, _)| hi - lo) else { continue };
         for name in sm.structs.iter().map(|s| &s.0).chain(sm.enums.iter().map(|s| &s.0)).chain(sm.fns.iter().map(|s| &s.0)) {
