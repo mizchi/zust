@@ -1405,13 +1405,27 @@ impl Cx<'_> {
     #[cold]
     #[inline(never)]
     fn struct_trait_out_of_scope(&self, id: u32, sid: u32, name: &str) -> bool {
-        let prog = self.prog;
         // (the trait's scope first: it is in scope at most calls, and the inherent methods are looked up only then)
-        if !self.struct_trait_hidden_at(id, sid) {
-            return false;
-        }
+        self.struct_trait_hidden_at(id, sid) && !self.has_inherent_method(sid, name)
+    }
+
+    /// Whether id, the method a call on a value of sid's type found, is of a trait that the module has in scope at most
+    /// by a glob and no bound names (Program::struct_trait_unwritten), with no inherent method of the name for the type
+    #[cold]
+    #[inline(never)]
+    fn struct_trait_by_glob(&self, id: u32, sid: u32, name: &str) -> bool {
+        let prog = self.prog;
+        prog.struct_trait_unwritten(id)
+            && prog.structs[sid as usize].placeholder.is_none() && !prog.holds_placeholder(Ty::Struct(sid), 0)
+            && prog.sigs[id as usize].impl_trait.as_deref().or(prog.sigs[id as usize].trait_of.as_deref())
+                .is_some_and(|tr| !self.bound_names_trait(tr.split('<').next().unwrap_or(tr).trim_end(), sid))
+            && !self.has_inherent_method(sid, name)
+    }
+
+    fn has_inherent_method(&self, sid: u32, name: &str) -> bool {
+        let prog = self.prog;
         let key = format!("{}::{name}", prog.structs[prog.base_of(sid) as usize].name);
-        !prog.index.get(&key).copied().into_iter().chain(prog.overloads.get(&key).into_iter().flatten().copied())
+        prog.index.get(&key).copied().into_iter().chain(prog.overloads.get(&key).into_iter().flatten().copied())
             .any(|c| prog.sigs[c as usize].impl_trait.is_none() && prog.sigs[c as usize].trait_of.is_none())
     }
 
@@ -6407,12 +6421,14 @@ impl Cx<'_> {
             // (another trait's method of the name that the module has in scope, then: `s.foo()` where `a::A` and `b::B`
             // both give S a `foo` and only B is imported is B's, whichever impl the lookup took first. Kept for the
             // call, whose pick_overload would take the first of the impls' group again)
+            // (and beside a trait that the module imports, one it has at most by a glob: struct_trait_beside_import)
+            let scoped = !explicit && self.user_code && (!prog.own_src.is_empty() || prog.expanded_struct_trait_source.is_some());
+            let hidden = scoped && found.is_some_and(|id| self.struct_trait_out_of_scope(id, sid, &name));
             let found = match found {
-                Some(id) if !explicit && self.user_code && (!prog.own_src.is_empty() || prog.expanded_struct_trait_source.is_some())
-                    && self.struct_trait_out_of_scope(id, sid, &name) => {
+                Some(id) if hidden || scoped && self.struct_trait_by_glob(id, sid, &name) => {
                     let visible = |c: u32| {
                         c != id && fits_pin(c, sid) && self.self_fits(c, receiver)
-                            && !self.struct_trait_out_of_scope(c, sid, &name)
+                            && (if hidden { !self.struct_trait_out_of_scope(c, sid, &name) } else { prog.struct_trait_beside_import(id, c) })
                     };
                     let key = format!("{}::{name}", prog.structs[prog.base_of(sid) as usize].name);
                     let other = prog.overloads.get(&key).into_iter().flatten().copied()
@@ -6421,7 +6437,7 @@ impl Cx<'_> {
                     if let Some(c) = other {
                         self.keep_overload.set(Some(c));
                     }
-                    other
+                    other.or(found.filter(|_| !hidden))
                 }
                 found => found,
             };

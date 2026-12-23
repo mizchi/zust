@@ -3570,6 +3570,45 @@ impl Inf<'_> {
         })
     }
 
+    /// Whether id is a method of a trait of the program's that the module surely does not have in scope
+    /// (Program::struct_trait_hidden), and that no bound of the fn names
+    fn trait_out_of_scope(&self, id: u32) -> bool {
+        use crate::program::trait_short_name;
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        let Some(tr) = sig.impl_trait.as_deref().or(sig.trait_of.as_deref()) else { return false };
+        let tr = tr.split('<').next().unwrap_or(tr).trim();
+        prog.tdb.user.contains(tr) && prog.struct_trait_hidden(tr)
+            && !self.clo_root.and_then(|(root, ..)| prog.sigs.get(root as usize)).is_some_and(|root| {
+                root.generics.iter().flat_map(|(_, bounds)| bounds).any(|b| trait_short_name(b) == trait_short_name(tr))
+            })
+    }
+
+    /// The method of another trait that a call of `n` on sid's type means rather than `found`: one the module may have
+    /// in scope where it surely does not have found's, or one it imports where it has found's at most by a glob
+    /// (Program::struct_trait_beside_import). None beside an inherent method, which comes first
+    #[cold]
+    fn visible_trait_method(&self, sid: u32, n: &str, found: u32) -> Option<u32> {
+        let hidden = self.trait_out_of_scope(found);
+        if !hidden && !self.prog.struct_trait_unwritten(found) {
+            return None;
+        }
+        let prog = self.prog;
+        let receiver = Ty::Struct(sid);
+        let visible = |id: u32| {
+            let sig = &prog.sigs[id as usize];
+            id != found && sig.has_self
+                && (if hidden { !self.trait_out_of_scope(id) } else { self.prog.struct_trait_beside_import(found, id) })
+                && sig.self_ty.is_none_or(|ty| prog.match_ty(ty, receiver, &mut vec![None; sig.generics.len().max(1)]))
+        };
+        let key = format!("{}::{n}", prog.structs[prog.base_of(sid) as usize].name);
+        let group = prog.overloads.get(&key).map_or(&[][..], |group| group.as_slice());
+        if group.iter().any(|&id| prog.sigs[id as usize].impl_trait.is_none() && prog.sigs[id as usize].trait_of.is_none()) {
+            return None;
+        }
+        group.iter().copied().find(|&id| visible(id)).or_else(|| prog.self_default_method_matching(sid, n, visible))
+    }
+
     /// The method `n` of a trait impl for a reference to the struct sid (`De::__ref_n`), and whether the reference
     /// is `&mut`
     #[cold]
@@ -9586,6 +9625,15 @@ impl Inf<'_> {
                     && call.self_ty.is_some_and(|ty| self.fits(rv, ty, 0))
             });
             callee = candidates.next().filter(|_| candidates.next().is_none());
+        }
+        // (a method of a trait the module does not have in scope, beside another trait's that it has: that one's, as
+        // the lowering takes it (method_call_inner), `member.span()` with syn's `Spanned` imported and quote's
+        // `IdentFragment` not)
+        if self.user && self.named_trait.is_none()
+            && let (Some(id), Some(sid)) = (callee, sid)
+            && self.prog.structs[self.prog.base_of(sid) as usize].placeholder.is_none()
+        {
+            callee = self.visible_trait_method(sid, n, id).or(callee);
         }
         // A method on the pointee taking this exact Pin is found before a trait
         // method on the Pin wrapper that needs another receiver adjustment.

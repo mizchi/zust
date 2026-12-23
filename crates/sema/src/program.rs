@@ -1649,8 +1649,9 @@ pub struct Program {
     /// The same of std's Deref and DerefMut, whose impls for Box, String and references give `b.deref()` where the
     /// trait is in scope (std_deref_hidden)
     pub deref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
-    /// Aggregate trait scopes in groups of 63 names, built when queried.
-    struct_trait_scopes: OnceLock<(Vec<String>, Vec<OnceLock<Vec<crate::lexer::TraitNameScope>>>)>,
+    /// Aggregate trait scopes in groups of 63 names, built when queried: of the names a module writes, and of the ones
+    /// it imports, of any trait of the program's (struct_trait_beside_import).
+    struct_trait_scopes: [OnceLock<(Vec<String>, Vec<OnceLock<Vec<crate::lexer::TraitNameScope>>>)>; 2],
     pub expanded_struct_trait_source: Option<String>,
     /// Original source positions of items for aggregate trait method lookup.
     pub struct_trait_item_positions: Vec<(u32, u32)>,
@@ -3936,7 +3937,7 @@ impl Program {
                 && line <= self.own_last_line
                 && self.traits_at_item(ii).is_some_and(|names| !names.iter().any(|n| trait_short_name_bytes(n) == short))
         } else {
-            self.struct_trait_scope_bits(source, short).is_some_and(|(bits, bit)| bits & ((1 << 63) | (1 << bit)) == 0)
+            self.struct_trait_scope_bits(source, short, false).is_some_and(|(bits, bit)| bits & ((1 << 63) | (1 << bit)) == 0)
         };
         hidden && !renamed_in(source, short) && !macro_bodies_name(&self.own_src, short)
     }
@@ -3958,23 +3959,60 @@ impl Program {
                 || line > self.own_last_line
                 || self.traits_at_item(ii).is_none_or(|names| names.iter().any(|n| trait_short_name_bytes(n) == short))
         } else {
-            self.struct_trait_scope_bits(source, short).is_none_or(|(bits, bit)| bits & (1 << bit) != 0)
+            self.struct_trait_scope_bits(source, short, false).is_none_or(|(bits, bit)| bits & (1 << bit) != 0)
         };
         named || renamed_in(source, short) || macro_bodies_name(&self.own_src, short)
     }
 
-    /// The scope bits (lexer::trait_name_position_scopes) of the module of the item being compiled, with the bit of the
-    /// program's trait of the short name: None where the item or the name is not known
-    fn struct_trait_scope_bits(&self, source: &str, short: &str) -> Option<(u64, usize)> {
+    /// Whether the module of the item being compiled writes nowhere the name of the program's trait that the method id
+    /// is of, so has it in scope at most through a glob
+    pub fn struct_trait_unwritten(&self, id: u32) -> bool {
+        let sig = &self.sigs[id as usize];
+        let Some(tr) = sig.impl_trait.as_deref().or(sig.trait_of.as_deref()) else { return false };
+        let tr = tr.split('<').next().unwrap_or(tr).trim_end();
+        let source = self.expanded_struct_trait_source.as_deref().unwrap_or(&self.own_src);
+        !source.is_empty() && self.tdb.user.contains(tr)
+            && self.struct_trait_scope_bits(source, trait_short_name(tr), false).is_some_and(|(bits, bit)| bits & (1 << bit) == 0)
+    }
+
+    /// Whether the method `other` is what a call means rather than `id`, a method of another trait of the program's for
+    /// the same receiver: the module of the item being compiled imports other's trait by name, and may have id's only
+    /// through a glob (struct_trait_unwritten). rustc rejects the call with both in scope (E0034), so the glob does not
+    /// bring id's trait
+    pub fn struct_trait_beside_import(&self, id: u32, other: u32) -> bool {
+        let source = self.expanded_struct_trait_source.as_deref().unwrap_or(&self.own_src);
+        if source.is_empty() {
+            return false;
+        }
+        let of = |id: u32| {
+            let sig = &self.sigs[id as usize];
+            let tr = sig.impl_trait.as_deref().or(sig.trait_of.as_deref())?;
+            let tr = tr.split('<').next().unwrap_or(tr).trim_end();
+            self.tdb.user.contains(tr).then_some((tr, matches!(sig.params.first(), Some(Ty::Ref(..)))))
+        };
+        let (Some((_, by_ref)), Some((imported, other_by_ref))) = (of(id), of(other)) else { return false };
+        let import = trait_short_name(imported);
+        by_ref == other_by_ref && self.struct_trait_unwritten(id)
+            && self.struct_trait_scope_bits(source, import, true).is_some_and(|(bits, bit)| bits & (1 << bit) != 0)
+    }
+
+    /// The scope bits (lexer::trait_name_position_scopes, or trait_import_position_scopes of the imports alone) of the
+    /// module of the item being compiled, with the bit of the program's trait of the short name: None where the item or
+    /// the name is not known
+    fn struct_trait_scope_bits(&self, source: &str, short: &str, imports: bool) -> Option<(u64, usize)> {
         let position = SCOPE_ITEM.with(|item| item.get()).and_then(|item| self.struct_trait_item_positions.get(item as usize)).copied()?;
         if position.0 == 0 || position.0 > self.own_last_line {
             return None;
         }
         const NAMES_PER_SCOPE: usize = 63;
-        let (names, chunks) = self.struct_trait_scopes.get_or_init(|| {
+        let (names, chunks) = self.struct_trait_scopes[imports as usize].get_or_init(|| {
             let declared: FxSet<&str> = self.user_traits.iter().map(|tr| trait_short_name(tr)).collect();
-            let mut names: Vec<String> = self.impls.iter().map(|(_, tr)| trait_short_name(tr))
-                .filter(|tr| declared.contains(tr)).map(str::to_string).collect();
+            let mut names: Vec<String> = if imports {
+                declared.iter().map(|tr| tr.to_string()).collect()
+            } else {
+                self.impls.iter().map(|(_, tr)| trait_short_name(tr))
+                    .filter(|tr| declared.contains(tr)).map(str::to_string).collect()
+            };
             names.sort_unstable();
             names.dedup();
             let chunks = names.chunks(NAMES_PER_SCOPE).map(|_| OnceLock::new()).collect();
@@ -3984,7 +4022,11 @@ impl Program {
         let bit = index % NAMES_PER_SCOPE;
         let scopes = chunks[index / NAMES_PER_SCOPE].get_or_init(|| {
             let refs: Vec<_> = names[index - bit..].iter().take(NAMES_PER_SCOPE).map(String::as_str).collect();
-            crate::lexer::trait_name_position_scopes(source, &refs)
+            if imports {
+                crate::lexer::trait_import_position_scopes(source, &refs)
+            } else {
+                crate::lexer::trait_name_position_scopes(source, &refs)
+            }
         });
         scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi).map(|&(_, _, bits)| (bits, bit))
     }

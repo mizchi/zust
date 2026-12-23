@@ -7953,6 +7953,44 @@ pub fn trait_name_position_scopes(src: &str, names: &[&str]) -> Vec<TraitNameSco
     trait_name_scopes_with::<true>(src, None, names, false)
 }
 
+/// trait_name_position_scopes, with only the names that a `use` at the module's own level writes: not a path in a fn,
+/// an impl's header, a fn body's `use` nor a macro's input. A trait whose bit is set is imported in the whole module
+pub fn trait_import_position_scopes(src: &str, names: &[&str]) -> Vec<TraitNameScope> {
+    let tokens = tokenize(src.as_bytes());
+    let text = |k: usize| tokens.get(k).map_or("", |&(_, lo, hi)| &src[lo..hi]);
+    // (the tokens of those `use`s and the module headers and braces, which give the scopes)
+    let mut kept = Vec::with_capacity(tokens.len() / 4);
+    let mut stack = vec![0i32];
+    let (mut depth, mut k) = (0i32, 0);
+    while k < tokens.len() {
+        let top = stack.last() == Some(&depth);
+        match text(k) {
+            "mod" if top && tokens[k].0 == 0 && text(k + 2) == "{" => {
+                kept.extend_from_slice(&tokens[k..k + 3]);
+                depth += 1;
+                stack.push(depth);
+                k += 2;
+            }
+            "use" if top && tokens[k].0 == 0 => {
+                let end = (k + 1..tokens.len()).find(|&e| text(e) == ";").map_or(tokens.len(), |e| e + 1);
+                kept.extend_from_slice(&tokens[k..end]);
+                k = end - 1;
+            }
+            "{" | "(" | "[" if tokens[k].0 == 1 => depth += 1,
+            "}" | ")" | "]" if tokens[k].0 == 1 => {
+                if top && stack.len() > 1 {
+                    stack.pop();
+                    kept.push(tokens[k]);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    trait_name_scopes_with::<true>(src, Some(&kept), names, false)
+}
+
 /// trait_name_scopes, with the names written inside an item's braces at a module's top level (a fn body's `use`)
 /// kept to that item: a scope from the line after the module-level token before the item to its closing brace,
 /// with the module's bits too. `fn other() { use m::Ext; }` brings Ext into no sibling fn. An item that starts on

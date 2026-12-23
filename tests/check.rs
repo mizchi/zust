@@ -5471,6 +5471,72 @@ fn cfg_predicates_in_macro_templates() {
 }
 
 #[test]
+fn a_trait_imported_by_name_comes_before_one_a_glob_may_bring() {
+    // (syn's `Spanned` and quote's `IdentFragment` in a macro crate: `quote!` expands to a glob `use` in a block)
+    let src = r#"mod quote {
+    pub trait Fragment { fn span(&self) -> Option<u8> { None } }
+    pub mod ext { pub trait Each { fn each(&self) -> u8 { 1 } } impl Each for u8 {} }
+}
+mod syn {
+    pub trait Spanned { fn span(&self) -> u8; }
+    pub struct Member(pub u8);
+    pub trait Tokens { fn first(&self) -> u8; }
+    impl Tokens for Member { fn first(&self) -> u8 { self.0 } }
+    impl<T: ?Sized + Tokens> Spanned for T { fn span(&self) -> u8 { self.first() } }
+    impl crate::quote::Fragment for Member { fn span(&self) -> Option<u8> { Some(self.0 + 1) } }
+}
+mod by_glob {
+    use crate::syn::{Member, Spanned};
+    fn each() -> u8 { use crate::quote::ext::*; 2u8.each() }
+    pub fn at(m: &Member) -> u8 { let s = m.span(); s + each() }
+}
+// (the glob brings the trait, the other is only written in a path)
+mod by_path {
+    use crate::quote::*;
+    pub fn at(m: &crate::syn::Member) -> (Option<u8>, u8) { (m.span(), crate::syn::Spanned::span(m)) }
+}
+// (another fn's `use` is not the module's)
+mod by_block {
+    use crate::quote::*;
+    fn other(m: &crate::syn::Member) -> u8 { use crate::syn::Spanned; Spanned::span(m) }
+    pub fn at(m: &crate::syn::Member) -> (Option<u8>, u8) { (m.span(), other(m)) }
+}
+mod hidden {
+    use crate::syn::{Member, Spanned};
+    pub fn at(m: &Member) -> u8 { let s = m.span(); s + 1 }
+}
+fn main() {
+    let m = syn::Member(4);
+    println!("{} {:?} {:?} {}", by_glob::at(&m), by_path::at(&m), by_block::at(&m), hidden::at(&m));
+}
+"#;
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    assert_eq!(s.check(src).first().map(|d| (d.line, d.msg.clone())), None);
+}
+
+#[test]
+fn a_tuple_pattern_with_a_metavariable_beside_names() {
+    // (each expansion has its own `i`, which the caller's `i` is not)
+    let src = r#"
+macro_rules! two {
+    ($a:ident, $b:ident) => {{
+        let (mut $a, i) = (1u8, 2u8);
+        let (mut $b, i) = (i + $a, i);
+        $a += i;
+        $b += i;
+        $a + $b
+    }};
+}
+fn main() {
+    let i = "caller's";
+    println!("{} {}", two!(i, y), i.len());
+}
+"#;
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    assert_eq!(s.check(src).first().map(|d| (d.line, d.msg.clone())), None);
+}
+
+#[test]
 fn review106_third_round() {
     // (each expected line and message is rustc 1.100's on the same source; None where rustc accepts it)
     let check = |edition: u16, src: &str| {

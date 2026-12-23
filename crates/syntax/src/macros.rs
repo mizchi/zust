@@ -2734,7 +2734,8 @@ fn kept_calls(body: &[Pt], template: &TemplateLocals, out: &mut Vec<usize>) {
 }
 
 /// The names a tuple pattern binds, where each of its elements is a plain name (`ref`/`mut` allowed), `_` or such a
-/// tuple again: none for any other pattern (a path, a struct, a literal, a metavariable), which hygiene leaves alone
+/// tuple again, beside metavariables, whose names are the caller's: none for any other pattern (a path, a struct, a
+/// literal), which hygiene leaves alone
 fn tuple_pattern_names(inner: &[Pt]) -> Option<Vec<String>> {
     let mut names = Vec::new();
     for element in inner.split(|t| matches!(t, Pt::Tok(TokenTree::Punct(c)) if c.as_char() == ',')) {
@@ -2752,6 +2753,8 @@ fn tuple_pattern_names(inner: &[Pt]) -> Option<Vec<String>> {
                 names.push(n);
             }
             [Pt::Group(Delimiter::Parenthesis, nested, _)] => names.extend(tuple_pattern_names(nested)?),
+            // (the caller's own name beside the body's: quote's `let (mut $var, i) = $var.quote_into_iter();`)
+            [Pt::Var(..)] => {}
             _ => return None,
         }
     }
