@@ -16140,3 +16140,25 @@ fn dyn_inference_combines_complementary_object_arguments() {
     let ds = session.check(&source.replace("Pair<_, bool>", "Pair<u8, bool>"));
     assert!(ds.iter().any(|d| d.msg.contains("mismatched types")), "{ds:?}");
 }
+
+#[test]
+fn a_bound_on_a_destructured_scalar_is_available_despite_a_shadowed_glob() {
+    let source = r#"
+mod left {
+    pub trait Ext { fn increment(self) -> u32; }
+    impl Ext for u32 { fn increment(self) -> u32 { self + 1 } }
+}
+mod right {
+    pub trait Ext { fn other(self) -> u32; }
+    impl Ext for u32 { fn other(self) -> u32 { self + 2 } }
+}
+fn read<T: left::Ext>(v: Option<T>) -> u32 {
+    use left::*;
+    use right::Ext;
+    match v { None => 0, Some(x) => x.increment() }
+}
+fn main() { assert_eq!(read(Some(4u32)), 5); }
+"#;
+    let errors = Session::new(Options::default()).check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+}

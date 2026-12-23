@@ -11876,14 +11876,14 @@ impl Program {
         }
     }
 
-    pub fn scalar_trait_shadowed(&self, receiver: Ty, method: &str, position: (u32, u32)) -> bool {
+    pub fn scalar_trait_shadowed(&self, receiver: Ty, method: &str, position: (u32, u32), bound: impl Fn(&str, Ty) -> bool) -> bool {
         let Some(candidates) = self.scalar_extension_methods.get(method) else { return false };
         let Some((tr, _)) = candidates.first() else { return false };
         let mut ty = receiver;
         while let Ty::Ref(_, inner) = ty { ty = *inner; }
         if !scalar_extension_receiver(ty) { return false; }
         let Some(visible) = self.traits_imported_at(position) else { return false };
-        if candidates.iter().any(|(name, _)| visible.contains(name)) { return false; }
+        if candidates.iter().any(|(name, _)| visible.contains(name) || bound(name, ty)) { return false; }
         if candidates.len() > 1 {
             let short = trait_short_name(tr);
             if !candidates.iter().all(|(name, _)| trait_short_name(name) == short)

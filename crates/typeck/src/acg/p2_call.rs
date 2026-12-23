@@ -1395,7 +1395,7 @@ impl Cx<'_> {
         if !prog.tdb.user.contains(tr) || prog.structs[sid as usize].placeholder.is_some() || prog.holds_placeholder(Ty::Struct(sid), 0) {
             return true;
         }
-        prog.struct_trait_named(tr) || self.bound_names_trait(tr, sid)
+        prog.struct_trait_named(tr) || self.bound_names_trait(tr, Ty::Struct(sid))
     }
 
     /// Whether id, a method of a trait of the program's for sid's type, is of a trait the module of the item being
@@ -1414,7 +1414,7 @@ impl Cx<'_> {
         // calls on another receiver implementing the same trait.
         let owner = &prog.sigs[self.root as usize];
         !owner.impl_trait.as_deref().or(owner.trait_of.as_deref()).is_some_and(|name| name.split('<').next() == Some(tr))
-            && prog.struct_trait_hidden(tr) && !self.bound_names_trait(tr, sid)
+            && prog.struct_trait_hidden(tr) && !self.bound_names_trait(tr, Ty::Struct(sid))
     }
 
     /// Whether id, the method a call on a value of sid's type found, is a trait's of the program that the module of
@@ -1437,15 +1437,16 @@ impl Cx<'_> {
     /// written (`d.text()` of `d: X` with `X: de::Deserializer` in a module that does not import the trait), as for the
     /// placeholder. Not a struct the body names itself (`D.text()` there is E0599)
     #[cold]
-    fn bound_names_trait(&self, tr: &str, sid: u32) -> bool {
+    fn bound_names_trait(&self, tr: &str, receiver: Ty) -> bool {
         use crate::program::trait_short_name;
         let prog = self.prog;
         let Some(sig) = prog.sigs.get(self.root as usize) else { return false };
-        let base = prog.base_of(sid);
         let short = trait_short_name(tr);
         sig.generics.iter().any(|(param, bounds)| {
             let given = self.env.params.iter().find(|(name, _)| name == param).map(|&(_, t)| self.strip_refs(t));
-            if !matches!(given, Some(Ty::Struct(s)) if prog.base_of(s) == base) {
+            if given != Some(receiver)
+                && !matches!((given, receiver), (Some(Ty::Struct(s)), Ty::Struct(sid)) if prog.base_of(s) == prog.base_of(sid))
+            {
                 return false;
             }
             let mut todo: Vec<&str> = bounds.iter().map(|b| trait_short_name(b)).collect();
@@ -3018,7 +3019,9 @@ impl Cx<'_> {
         {
             let (line, column) = self.origin.diagnostic_pos(msp.at);
             let position = self.prog.trait_import_position(line, column.saturating_sub(1));
-            if self.prog.scalar_trait_shadowed(receiver, method, position) {
+            // A binding extracted from a generic container can still use the
+            // parameter's bounds after instantiation with a primitive.
+            if self.prog.scalar_trait_shadowed(receiver, method, position, |name, ty| self.bound_names_trait(name, ty)) {
                 return err(msp.at, format!("no method named `{method}` found for type `{}` in the current scope (E0599)", self.prog.tn(receiver)));
             }
             match self.prog.scoped_scalar_method(receiver, method, position) {
