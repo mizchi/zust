@@ -1894,6 +1894,15 @@ impl Cx<'_> {
         // (`Box<dyn Tr + Send>` → `Box<dyn Tr>`, also behind `&` / `*const`: an object that drops auto traits is the
         // same value)
         if let (Some(want), Some(v)) = (expected, v) {
+            // A nullary factory has no input whose lifetime the result
+            // could carry. Its impl's generic lifetime can instantiate the
+            // elided argument of the expected boxed object.
+            if let (Ty::Box(Ty::Dyn(_)), Ty::Box(Ty::Dyn(g))) = (want, t)
+                && matches!(e, Expr::Call(_, args) if args.is_empty()) && !g.contains("'static")
+                && super::elided_dyn_lifetimes_fit(self.prog, want, t)
+            {
+                return Ok((Some(v), want));
+            }
             let upcast = match (want, t) {
                 (Ty::Box(Ty::Dyn(w)), Ty::Box(Ty::Dyn(g))) if w != g => self.dyn_upcast(v, g, w),
                 (Ty::Ref(m2, Ty::Dyn(w)), Ty::Ref(m1, Ty::Dyn(g)))
@@ -6744,19 +6753,6 @@ impl Cx<'_> {
     /// for a trait with no parameters of its own
     fn dyn_same_but_implied(&self, g: &str, w: &str) -> bool {
         let base = dyn_base(g);
-        // Lifetime parameters on fields are spelled in the declaring
-        // ADT's scope. They are inferred at construction, not distinct
-        // principals in the caller. Keep explicit in-scope lifetimes apart.
-        if base == dyn_base(w) && (g.contains('\'') || w.contains('\'')) {
-            let inferred = |s: &str| {
-                if s == base { return true; }
-                let Some(arg) = s.strip_prefix(base).and_then(|s| s.trim().strip_prefix('<')?.strip_suffix('>')).map(str::trim)
-                    else { return false };
-                arg.starts_with('\'') && arg.len() > 1 && arg != "'static" && arg[1..].chars().all(|c| c.is_alphanumeric() || c == '_')
-                    && !self.prog.sigs[self.root as usize].regions.as_ref().is_some_and(|r| r.lts.iter().any(|lt| lt == arg))
-            };
-            return inferred(g) && inferred(w);
-        }
         if base != dyn_base(w) || g.contains('\'') || w.contains('\'') || !dyn_written_args(g).is_empty() || !dyn_written_args(w).is_empty() {
             return false;
         }
