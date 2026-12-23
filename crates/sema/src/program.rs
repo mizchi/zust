@@ -1659,6 +1659,9 @@ pub struct Program {
     /// Aggregate trait scopes in groups of 63 names, built when queried.
     struct_trait_scopes: OnceLock<(Vec<String>, Vec<OnceLock<Vec<crate::lexer::TraitNameScope>>>)>,
     pub expanded_struct_trait_source: Option<String>,
+    /// Renames and macro references are properties of the two sources
+    /// for this program. The lexical scope of each use is checked separately.
+    trait_source_mentions: CloneMutex<FxMap<String, bool>>,
     /// Original source positions of items for aggregate trait method lookup.
     pub struct_trait_item_positions: Vec<(u32, u32)>,
     /// The blanket extension traits a trait object receiver may use, by their own names, and their item scopes
@@ -4033,7 +4036,18 @@ impl Program {
         } else {
             self.struct_trait_scope_bits(source, short).is_some_and(|(bits, bit)| bits & ((1 << 63) | (1 << bit)) == 0)
         };
-        hidden && !renamed_in(source, short) && !macro_bodies_name(&self.own_src, short)
+        hidden && !self.trait_renamed_or_in_macro(source, short)
+    }
+
+    fn trait_renamed_or_in_macro(&self, source: &str, short: &str) -> bool {
+        if let Some(&found) = self.trait_source_mentions.lock().unwrap().get(short) {
+            return found;
+        }
+        // A workspace can ask about the same trait for thousands of
+        // function cache keys. Keep both positive and negative answers.
+        let found = renamed_in(source, short) || macro_bodies_name(&self.own_src, short);
+        self.trait_source_mentions.lock().unwrap().insert(short.to_owned(), found);
+        found
     }
 
     /// Whether the module of the item being compiled names the program's trait tr (declares, imports, renames or
@@ -4055,7 +4069,7 @@ impl Program {
         } else {
             self.struct_trait_scope_bits(source, short).is_none_or(|(bits, bit)| bits & (1 << bit) != 0)
         };
-        named || renamed_in(source, short) || macro_bodies_name(&self.own_src, short)
+        named || self.trait_renamed_or_in_macro(source, short)
     }
 
     /// The scope bits (lexer::trait_name_position_scopes) of the module of the item being compiled, with the bit of the
@@ -4716,6 +4730,7 @@ impl Program {
             pin_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
             deref_trait_scopes: Default::default(),
+            trait_source_mentions: Default::default(),
             struct_trait_scopes: Default::default(),
             expanded_struct_trait_source: None,
             struct_trait_item_positions: vec![],
