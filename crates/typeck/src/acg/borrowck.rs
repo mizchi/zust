@@ -4956,9 +4956,14 @@ impl Cx<'_> {
         }
     }
 
-    /// The value of the expression e is that of a statement which discards it (Bk::stmt_block)
+    /// The value of the expression e is that of a statement which discards it (Bk::stmt_block). A value whose `Drop` may
+    /// use what it borrows is used where the statement drops it, so it is not taken as discarded
     pub(crate) fn bk_discard(&mut self, e: &Expr) {
-        match super::strip_paren(e) {
+        let e = super::strip_paren(e);
+        if matches!(e, Expr::Loop(..) | Expr::Match(..) | Expr::If(..)) && self.bk_on() && self.peek(e).is_some_and(|t| self.dropck(t, 0)) {
+            return;
+        }
+        match e {
             Expr::Block(_, _, b) | Expr::Loop(_, b) => self.bk.stmt_block = b as *const crate::parse::Block as usize,
             m @ (Expr::Match(..) | Expr::If(..)) => self.bk.stmt_block = m as *const Expr as usize,
             _ => {}
