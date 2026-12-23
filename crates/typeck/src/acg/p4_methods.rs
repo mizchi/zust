@@ -1136,6 +1136,7 @@ impl Cx<'_> {
         } else {
             mc_recv
         };
+        let from = self.bk_mark();
         let (v, mut t) = if matches!(mc_name.as_str(), "char_indices" | "encode_utf16") && self.bk_on() {
             // Keep loans created by the string view that the iterator borrows.
             let mark = self.bk.direct.len();
@@ -1147,6 +1148,7 @@ impl Cx<'_> {
         } else {
             self.expr(mc_recv, None)?
         };
+        self.bk_autoderef(mc_recv, from);
         let Some(mut fat) = v else {
             return Ok(Some((None, Ty::Never)));
         };

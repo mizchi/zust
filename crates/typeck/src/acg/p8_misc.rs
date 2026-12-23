@@ -1017,7 +1017,15 @@ impl Cx<'_> {
             if matches!(&**q, crate::parse::Ty::Infer) && path.segs.len() == 1 {
                 exp
             } else {
-                self.parse_ty(q).ok()
+                // A borrowed array is constructed before it unsizes.
+                // Carry the expected element through that coercion,
+                // keeping the length written on the qualified path.
+                match (self.parse_ty(q).ok(), exp) {
+                    (Some(Ty::Array(item, n)), Some(Ty::Slice(want) | Ty::Array(want, _)))
+                        if has_hole(self.prog, *item) && !has_hole(self.prog, *want)
+                            && self.prog.fits_holes(*item, *want, 0) => Some(Ty::Array(want, n)),
+                    (given, _) => given,
+                }
             }
         } else if let Some((pattern, arity)) = self.prog.inferred_alias_self(path, &self.env, self.edition()) {
             exp.filter(|&ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty)
@@ -1382,6 +1390,18 @@ impl Cx<'_> {
             }
         }
         let ce = crate::parse::parse_expr(&src).or_else(|er| err(SP, er))?;
+        if matches!(t, Ty::Ptr(..) | Ty::Ref(false, Ty::Slice(_)))
+            && let Some(addr) = crate::ast_consteval::empty_slice_address(prog, &ce, t, 0)
+        {
+            let data = self.b.ins().iconst(PTR, i64::from(addr));
+            if t.is_fat() {
+                let place = self.temp(t);
+                let len = self.b.ins().iconst(PTR, 0);
+                self.store_fat_parts(place, data, len);
+                return Ok((Some(place), t));
+            }
+            return Ok((Some(data), t));
+        }
         // A literal binding in an initializer can take its type from a later use, such as an array index.
         // A match arm can also carry the constant's declared type back into the scrutinee.
         // (and a `break` out of a loop with a literal value, `loop { break 5; }` of a `u32` constant)

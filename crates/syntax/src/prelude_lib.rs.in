@@ -130,6 +130,18 @@ fn __exr_fnref2<F, A, B, R>(f: &F, a: A, b: B) -> R {
 fn __exr_fnref3<F, A, B, C, R>(f: &F, a: A, b: B, c: C) -> R {
     (*f)(a, b, c)
 }
+fn __exr_fnref_mut0<F, R>(f: &mut F) -> R {
+    (*f)()
+}
+fn __exr_fnref_mut1<F, A, R>(f: &mut F, a: A) -> R {
+    (*f)(a)
+}
+fn __exr_fnref_mut2<F, A, B, R>(f: &mut F, a: A, b: B) -> R {
+    (*f)(a, b)
+}
+fn __exr_fnref_mut3<F, A, B, C, R>(f: &mut F, a: A, b: B, c: C) -> R {
+    (*f)(a, b, c)
+}
 
 // core::cmp / core::mem / core::ptr の関数。ユーザが同じ名前の関数を定義してもぶつからないよう
 // `__core_` を付けて置き、`core::cmp::max` などのパス (と未定義の名前) からだけ引く
@@ -331,6 +343,9 @@ pub unsafe fn __core_swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) 
 // (0 で埋めてから、手書きの impl Default を持つフィールドはそれを呼ぶ)
 fn __exr_default<T>() -> T {
     loop {}
+}
+fn __exr_primitive_add<T>(left: T, right: T) -> T {
+    left + right
 }
 fn __exr_int_saturating_add<T>(left: T, right: T) -> T {
     left.saturating_add(right)
@@ -1608,7 +1623,10 @@ impl<T> Vec<T> {
         let mut f = f;
         let mut w = 0;
         let mut i = 0;
-        while i < self.len {
+        let len = self.len;
+        while i < len {
+            // Only the compacted prefix may be dropped if user code panics.
+            self.len = w;
             unsafe {
                 if f(&*self.ptr.add(i)) {
                     if w != i {
@@ -1627,7 +1645,10 @@ impl<T> Vec<T> {
         let mut f = f;
         let mut w = 0;
         let mut i = 0;
-        while i < self.len {
+        let len = self.len;
+        while i < len {
+            // Only the compacted prefix may be dropped if user code panics.
+            self.len = w;
             unsafe {
                 if f(&mut *self.ptr.add(i)) {
                     if w != i {
@@ -1650,7 +1671,10 @@ impl<T> Vec<T> {
         }
         let mut w = 1;
         let mut i = 1;
-        while i < self.len {
+        let len = self.len;
+        while i < len {
+            // Only the compacted prefix may be dropped if user code panics.
+            self.len = w;
             unsafe {
                 if f(&mut *self.ptr.add(i), &mut *self.ptr.add(w - 1)) {
                     __exr_drop_in_place(self.ptr.add(i));
@@ -1672,7 +1696,10 @@ impl<T> Vec<T> {
         }
         let mut w = 1;
         let mut i = 1;
-        while i < self.len {
+        let len = self.len;
+        while i < len {
+            // Only the compacted prefix may be dropped if user code panics.
+            self.len = w;
             unsafe {
                 let a = f(&mut *self.ptr.add(i));
                 let b = f(&mut *self.ptr.add(w - 1));
@@ -5144,6 +5171,7 @@ impl<T> ExactSizeIterator for __IterOnce<T> {
         self.v.is_some() as usize
     }
 }
+pub type __I1<T> = __IterOnce<T>;
 pub fn __core_once<T>(v: T) -> __IterOnce<T> {
     __IterOnce { v: Some(v) }
 }
@@ -9316,7 +9344,7 @@ pub struct BufReader<R> {
     filled: usize,
 }
 
-impl<R> BufReader<R> {
+impl<R: Read> BufReader<R> {
     pub fn new(inner: R) -> BufReader<R> {
         BufReader::with_capacity(8192, inner)
     }
@@ -9329,6 +9357,9 @@ impl<R> BufReader<R> {
         }
         BufReader { inner: inner, buf: buf, pos: 0, filled: 0 }
     }
+}
+
+impl<R> BufReader<R> {
     pub fn get_ref(&self) -> &R {
         &self.inner
     }
@@ -12333,8 +12364,9 @@ impl __PathExt for str {
         b
     }
     // (std's type: the text itself, a path being a str here, borrowed)
+    // (an environment variable's bytes may not be UTF-8)
     fn to_string_lossy(&self) -> Cow<'_, str> {
-        Cow::Borrowed(self)
+        String::from_utf8_lossy(self.as_bytes())
     }
     fn to_str(&self) -> Option<&str> {
         Some(self)
@@ -14738,6 +14770,7 @@ fn __exr_tab_file(t: *const u64, line: u64, col: u64) -> (*const u8, usize, u64,
 // The trap path also serves programs that never install a hook. Publish just a
 // dispatcher there, leaving Any, formatting and synchronization to set_hook.
 static mut __EXR_PANIC_DISPATCH: usize = 0;
+static mut __EXR_CATCH_DISPATCH: usize = 0;
 
 enum __PanicMessage<'a> {
     Literal(&'static str),
@@ -14751,6 +14784,21 @@ fn __exr_try_hook<G>(f: *const u8, n: usize, line: u64, col: u64, msg: __PanicMe
     if dispatch_ptr != 0 {
         let invoke = unsafe { *(&dispatch_ptr as *const usize as *const fn(*const u8, usize, u64, u64, &__PanicMessage)) };
         invoke(f, n, line, col, &msg);
+    }
+}
+
+// This fallback is installed by the first catch or when taking a hook.
+// Leave the ordinary trap path with one dispatch and no unwind imports.
+fn __exr_default_dispatch(f: *const u8, n: usize, line: u64, col: u64, msg: &__PanicMessage) {
+    __exr_try_catch(f, n, line, col, msg, false);
+}
+
+// The native catch runtime is selected only by programs that use it.
+fn __exr_try_catch(f: *const u8, n: usize, line: u64, col: u64, msg: &__PanicMessage, hooked: bool) {
+    let callback = __exr_atomic_load(&raw mut __EXR_CATCH_DISPATCH);
+    if callback != 0 {
+        let invoke = unsafe { *(&callback as *const usize as *const fn(*const u8, usize, u64, u64, &__PanicMessage, bool)) };
+        invoke(f, n, line, col, msg, hooked);
     }
 }
 
@@ -14813,7 +14861,7 @@ pub fn __core_set_hook(hook: Box<dyn Fn(&PanicHookInfo) + Send + Sync>) {
 pub fn __core_take_hook() -> Box<dyn Fn(&PanicHookInfo) + Send + Sync> {
     __exr_hook_key();
     let mut slot = __EXR_PANIC_HOOK.write().unwrap();
-    __exr_atomic_store(&raw mut __EXR_PANIC_DISPATCH, 0usize);
+    __exr_atomic_store(&raw mut __EXR_PANIC_DISPATCH, __exr_default_dispatch as usize);
     match slot.take() {
         Some(h) => h,
         None => Box::new(|info: &PanicHookInfo| __exr_default_hook(info)),
@@ -14846,9 +14894,14 @@ fn __exr_invoke_hook(f: *const u8, n: usize, line: u64, col: u64, msg: &__PanicM
         unsafe {
             __exr_pthread_setspecific(key, 0usize as *mut u8);
             __exr_fflush(core::ptr::null_mut());
+            __exr_try_catch(f, n, line, col, msg, true);
             if let Some(h) = __EXR_THREAD_HOOK { h(7); }
             __exr_exit(101);
         }
+    } else {
+        // take_hook may have removed the hook after dispatch was read.
+        drop(slot);
+        __exr_default_dispatch(f, n, line, col, msg);
     }
 }
 
@@ -17309,7 +17362,7 @@ struct __PacketHead {
 
 struct __Packet<T> {
     h: __PacketHead,
-    val: Option<T>,
+    val: Option<Result<T, Box<dyn Any + Send>>>,
 }
 
 // What a thread keeps for itself (pthread_getspecific of __EXR_TLS_KEY in a spawned thread; the main thread's is
@@ -17534,7 +17587,7 @@ fn __exr_thread_hook(q: u32) -> bool {
             return true;
         }
         // A custom hook has already handled the diagnostic.
-        if q != 7 {
+        if q != 7 && q != 8 {
             if __exr_atomic_xchg(&mut __EXR_PANICKED as *mut u32, 1) == 0 {
                 __exr_err_str::<()>("\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n");
             } else {
@@ -17556,6 +17609,9 @@ fn __exr_thread_hook(q: u32) -> bool {
             __exr_atomic_store(o, 4);
             __exr_futex_wake_all(o);
         }
+        // The Rust thread boundary will publish the payload and drop
+        // its closure before finishing the thread normally.
+        if q == 8 { return true; }
         let pk = (*c).packet;
         if !pk.is_null() {
             (*c).packet = 0usize as *mut __PacketHead;
@@ -17647,7 +17703,7 @@ fn __exr_thread_release(th: *mut __ThreadInner) {
 fn __exr_packet_release<T>(pk: *mut __Packet<T>) {
     unsafe {
         if __exr_atomic_xadd(&mut (*pk).h.refs as *mut usize, 18446744073709551615) == 1 {
-            __exr_drop_in_place(&mut (*pk).val as *mut Option<T>);
+            __exr_drop_in_place(&mut (*pk).val as *mut Option<Result<T, Box<dyn Any + Send>>>);
             __exr_free(pk as *mut u8);
         }
     }
@@ -17677,13 +17733,13 @@ impl<T> JoinHandle<T> {
         }
         __core_forget(self);
         __exr_thread_release(th);
-        let vp = unsafe { &mut (*pk).val as *mut Option<T> };
+        let vp = unsafe { &mut (*pk).val as *mut Option<Result<T, Box<dyn Any + Send>>> };
         let v = unsafe { vp.read() };
         unsafe { vp.write(None) };
         __exr_packet_release(pk);
         match v {
-            Some(x) => Ok(x),
-            // The thread runtime records that a panic occurred without retaining its payload.
+            Some(result) => result,
+            // A non-Rust trap can end a thread before it writes the result.
             None => Err(Box::new(())),
         }
     }
@@ -17756,10 +17812,14 @@ fn __exr_spawn<T, F: FnOnce() -> T>(f: F, name: Option<String>, stack: usize) ->
     let mut f = Some(f);
     let run: Box<dyn FnMut()> = Box::new(move || {
         if let Some(g) = f.take() {
-            let v = g();
+            let v = __exr_panic_catch_unwind(g);
+            let state = if v.is_err() {
+                __exr_thread_hook(8);
+                2u32
+            } else { 1u32 };
             unsafe {
-                (&mut (*pk).val as *mut Option<T>).write(Some(v));
-                __exr_atomic_store(&mut (*pk).h.state as *mut u32, 1);
+                (&mut (*pk).val as *mut Option<Result<T, Box<dyn Any + Send>>>).write(Some(v));
+                __exr_atomic_store(&mut (*pk).h.state as *mut u32, state);
                 (*__exr_thread_ctx()).packet = 0usize as *mut __PacketHead;
             }
             __exr_packet_release(pk);
@@ -17897,14 +17957,22 @@ pub fn __core_yield_now() {
         __exr_sched_yield();
     }
 }
-// (`thread::panicking()`: a panic does not unwind, so no drop ever runs while panicking)
-pub fn __core_panicking() -> bool { false }
+pub fn __core_panicking() -> bool {
+    let mut frame = __exr_current_catch();
+    while !frame.is_null() {
+        unsafe {
+            if (*frame).unwinding { return true; }
+            frame = (*frame).outer;
+        }
+    }
+    false
+}
 
 /// `std::panic::panic_any(payload)` reports string payloads through the ordinary panic formatter.
 #[track_caller]
 pub fn __core_panic_any<P: Any + Send>(payload: P) -> ! {
-    let any: &(dyn Any + Send) = &payload;
-    let payload: &dyn Any = &payload;
+    let owned: Box<dyn Any + Send> = Box::new(payload);
+    let payload: &dyn Any = &*owned;
     let message = if let Some(text) = payload.downcast_ref::<&'static str>() {
         *text
     } else if let Some(text) = payload.downcast_ref::<String>() {
@@ -17913,18 +17981,20 @@ pub fn __core_panic_any<P: Any + Send>(payload: P) -> ! {
         "Box<dyn Any>"
     };
     let (f, n, l, c) = __exr_caller_file::<()>(0, 0);
-    __exr_try_hook::<()>(f, n, l, c, __PanicMessage::Payload(message, &any as *const _ as *const u8));
+    __exr_try_hook::<()>(f, n, l, c, __PanicMessage::Payload(message, &owned as *const _ as *const u8));
     __exr_panic_head_at::<()>(f, n, l, c);
     __exr_err_str::<()>(message);
     __exr_panic_tail::<()>();
     loop {}
 }
 
-/// `std::panic::resume_unwind(payload)`. zustc does not unwind, and `catch_unwind` never gives a payload back (a
-/// panic in it ends the process): a call of this ends the process as a panic does, exit code 101, with no message
-/// (std's runs no panic hook either).
-pub fn __core_resume_unwind<P>(payload: P) -> ! {
-    core::mem::forget(payload);
+/// Continue with the same payload without running the panic hook again.
+pub fn __core_resume_unwind(payload: Box<dyn Any + Send>) -> ! {
+    let frame = __exr_current_catch();
+    if !frame.is_null() {
+        __exr_unwind_to(frame, payload);
+    }
+    if let Some(h) = unsafe { __EXR_THREAD_HOOK } { h(7); }
     __core_process_exit(101)
 }
 
@@ -22765,11 +22835,160 @@ impl<T: 'static> LocalKey<RefCell<T>> {
     }
 }
 
-/// `std::panic::catch_unwind(f)`: f's value, as `Ok`. zustc does not unwind: a panic in f ends the process with
-/// the panic's message and exit code 101, where std would give `Err` with the payload (proc-macro2's fallback.rs
-/// guards a call that does not panic with it)
-fn __exr_panic_catch_unwind<F: FnOnce() -> R, R>(f: F) -> Result<R, Box<dyn Any + Send>> {
+// The wasm backend does not have a native unwinder.
+fn __exr_wasm_catch_unwind<F: FnOnce() -> R, R>(f: F) -> Result<R, Box<dyn Any + Send>> {
     Ok(f())
+}
+
+unsafe extern "C" {
+    #[link_name = "__sigsetjmp"]
+    fn __exr_save_catch(env: *mut u64, mask: i32) -> i32;
+    #[link_name = "siglongjmp"]
+    fn __exr_jump_catch(env: *mut u64, value: i32);
+}
+
+struct __ExrCatch {
+    // Space for the Linux x86-64 and AArch64 sigjmp_buf, including sigset_t.
+    env: [u64; 64],
+    outer: *mut __ExrCatch,
+    payload: Option<Box<dyn Any + Send>>,
+    cleanups: *mut __ExrCleanup,
+    unwinding: bool,
+}
+
+static mut __EXR_CATCH_ONCE: i32 = 0;
+static mut __EXR_CATCH_KEY: u32 = 0;
+
+extern "C" fn __exr_init_catch() {
+    unsafe {
+        if __exr_pthread_key_create(&raw mut __EXR_CATCH_KEY, 0usize as *const u8) != 0 {
+            __exr_abort();
+        }
+    }
+    __exr_atomic_store(&raw mut __EXR_CATCH_DISPATCH, __exr_catch_message as usize);
+    // Preserve a user hook installed before or during initialization.
+    __exr_atomic_cas(&raw mut __EXR_PANIC_DISPATCH, 0usize, __exr_default_dispatch as usize);
+}
+
+// Each entry lives in the stack frame of the owner. The compiler uses
+// the same flag for normal control flow, moves, and unwinding.
+struct __ExrCleanup {
+    previous: *mut __ExrCleanup,
+    flag: *mut u8,
+    data: *mut u8,
+    destroy: fn(*mut u8),
+}
+
+fn __exr_current_catch() -> *mut __ExrCatch {
+    if __exr_atomic_load(&raw mut __EXR_CATCH_DISPATCH) == 0 { return 0usize as *mut __ExrCatch; }
+    unsafe { __exr_pthread_getspecific(__EXR_CATCH_KEY) as *mut __ExrCatch }
+}
+
+fn __exr_cleanup_head() -> *mut __ExrCleanup {
+    let frame = __exr_current_catch();
+    if frame.is_null() { return 0usize as *mut __ExrCleanup; }
+    unsafe { (*frame).cleanups }
+}
+
+fn __exr_cleanup_restore(head: *mut __ExrCleanup) {
+    let frame = __exr_current_catch();
+    if !frame.is_null() { unsafe { (*frame).cleanups = head; } }
+}
+
+fn __exr_cleanup_push(item: *mut __ExrCleanup, flag: *mut u8, data: *mut u8, destroy: fn(*mut u8)) {
+    let frame = __exr_current_catch();
+    if frame.is_null() { return; }
+    unsafe {
+        if (*frame).unwinding { return; }
+        // A loop can initialize the same slot again.
+        let mut link = &raw mut (*frame).cleanups;
+        while !(*link).is_null() {
+            if *link == item {
+                *link = (*item).previous;
+                break;
+            }
+            link = &raw mut (**link).previous;
+        }
+        (*item).previous = (*frame).cleanups;
+        (*item).flag = flag;
+        (*item).data = data;
+        (*item).destroy = destroy;
+        (*frame).cleanups = item;
+    }
+}
+
+fn __exr_catch_message(f: *const u8, n: usize, line: u64, col: u64, msg: &__PanicMessage, hooked: bool) {
+    unsafe {
+        let frame = __exr_pthread_getspecific(__EXR_CATCH_KEY) as *mut __ExrCatch;
+        if frame.is_null() { return; }
+        if (*frame).unwinding { __exr_abort(); }
+        let payload: Box<dyn Any + Send> = match msg {
+            __PanicMessage::Literal(s) => Box::new(*s) as Box<dyn Any + Send>,
+            __PanicMessage::Payload(_, p) => (*p as *const Box<dyn Any + Send>).read(),
+            __PanicMessage::Formatted(pre, s) => Box::new(format!("{}{}", pre, s)) as Box<dyn Any + Send>,
+            __PanicMessage::OutOfBounds(len, i) => Box::new(format!("index out of bounds: the len is {} but the index is {}", len, i)) as Box<dyn Any + Send>,
+        };
+        if !hooked {
+            __exr_panic_head_at::<()>(f, n, line, col);
+            match msg {
+                __PanicMessage::Literal(s) => __exr_err_str::<()>(*s),
+                __PanicMessage::Payload(s, _) => __exr_err_str::<()>(*s),
+                __PanicMessage::Formatted(pre, s) => { __exr_err_str::<()>(*pre); __exr_err_str::<()>(*s); }
+                __PanicMessage::OutOfBounds(len, i) => {
+                    __exr_err_str::<()>("index out of bounds: the len is ");
+                    __exr_err_num::<()>(*len as u64);
+                    __exr_err_str::<()>(" but the index is ");
+                    __exr_err_num::<()>(*i as u64);
+                }
+            }
+            if __exr_atomic_xchg(&raw mut __EXR_PANICKED, 1) == 0 {
+                __exr_err_str::<()>("\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n");
+            } else {
+                __exr_err_str::<()>("\n");
+            }
+        }
+        __exr_unwind_to(frame, payload);
+    }
+}
+
+fn __exr_unwind_to(frame: *mut __ExrCatch, payload: Box<dyn Any + Send>) -> ! {
+    unsafe {
+        if (*frame).unwinding { __exr_abort(); }
+        (*frame).unwinding = true;
+        (*frame).payload = Some(payload);
+        while !(*frame).cleanups.is_null() {
+            let item = (*frame).cleanups;
+            (*frame).cleanups = (*item).previous;
+            if *(*item).flag != 0 {
+                *(*item).flag = 0;
+                let destroy = (*item).destroy;
+                destroy((*item).data);
+            }
+        }
+        __exr_jump_catch((*frame).env.as_mut_ptr(), 1);
+        __exr_abort();
+        loop {}
+    }
+}
+
+fn __exr_panic_catch_unwind<F: FnOnce() -> R, R>(f: F) -> Result<R, Box<dyn Any + Send>> {
+    unsafe {
+        if __exr_panic_pthread_once(&raw mut __EXR_CATCH_ONCE, __exr_init_catch) != 0 { __exr_abort(); }
+        let key = __EXR_CATCH_KEY;
+        let outer = __exr_pthread_getspecific(key);
+        let mut frame = __ExrCatch { env: [0u64; 64], outer: outer as *mut __ExrCatch, payload: None, cleanups: 0usize as *mut __ExrCleanup, unwinding: false };
+        if __exr_save_catch(frame.env.as_mut_ptr(), 1) != 0 {
+            if __exr_pthread_setspecific(key, outer) != 0 { __exr_abort(); }
+            // f transferred its captures to the call on the first return
+            // from sigsetjmp. The unwind path already ran their drop glue.
+            core::mem::forget(f);
+            return Err(frame.payload.take().unwrap());
+        }
+        if __exr_pthread_setspecific(key, &mut frame as *mut __ExrCatch as *mut u8) != 0 { __exr_abort(); }
+        let result = f();
+        if __exr_pthread_setspecific(key, outer) != 0 { __exr_abort(); }
+        Ok(result)
+    }
 }
 
 /// `std::panic::AssertUnwindSafe` (the value as it is: a type that wraps it, with its own impls, `impl Tr for
@@ -32548,6 +32767,10 @@ impl Debug for DirEntry {
 unsafe extern "C" {
     #[link_name = "mkdir"]
     fn __exr_mkdir(path: *const u8, mode: u32) -> i32;
+}
+
+// (a block of its own: a block comes by its first fn's name)
+unsafe extern "C" {
     #[link_name = "rmdir"]
     fn __exr_rmdir(path: *const u8) -> i32;
 }

@@ -1097,6 +1097,7 @@ pub fn gives_away(
     moves_by_name: bool,
     moves_on_await: bool,
     moves_box_contents: bool,
+    pattern_moves: MovesBy,
     by_value: &dyn Fn(Option<&str>, Option<&str>) -> bool,
     update_moves: &dyn Fn(Option<&str>, &[(String, Expr)]) -> bool,
 ) -> bool {
@@ -1108,7 +1109,7 @@ pub fn gives_away(
         moves_box_contents && matches!(unparen(expr), Expr::Unary(op, inner, _)
             if op == "*" && is_cap(unparen(inner), names))
     };
-    moves_by_name && moves_capture(c, &caps)
+    moves_by_name && moves_capture_by(c, &caps, pattern_moves)
         || moves_capture_places(c, &caps, &|e, names, pat| {
             if names.is_empty() {
                 return false;
@@ -1269,6 +1270,118 @@ pub fn direct_self_field_call(closure: &Expr) -> Option<(&str, &str)> {
     (!path.global && segment.name == "self" && segment.args.is_empty()).then_some((field, method))
 }
 
+/// For a read-only match of literals or slice shapes, the closure needs
+/// a shared borrow of the matched place, even through a mutable reference.
+fn match_reborrow(body: &Expr, name: &str) -> Option<&'static str> {
+    let (x, arms) = match unparen(body) {
+        Expr::Block(_, _, block) => match block.stmts.as_slice() {
+            [Stmt::Expr(expr, _)] => return match_reborrow(expr, name),
+            _ => return None,
+        },
+        Expr::Match(x, arms) => (x, arms),
+        _ => return None,
+    };
+    let (root, projection) = match unparen(x) {
+        Expr::Unary(op, inner, _) if op == "*" => (unparen(inner), "**"),
+        other => (other, "*"),
+    };
+    let Expr::Path(None, path) = root else { return None };
+    if path.global || path.segs.len() != 1 || path.segs[0].name != name { return None; }
+    let mut read = false;
+    for arm in arms {
+        if arm.guard.is_some() || used_vars(&arm.body).iter().any(|id| id == name) { return None; }
+        let p = match &arm.pat {
+            Pat::Wild => continue,
+            Pat::Ref(false, p) if projection == "**" => &**p,
+            p if projection == "*" => p,
+            _ => return None,
+        };
+        match p {
+            Pat::Lit(_) | Pat::Range(..) => {}
+            Pat::Slice(ps) if ps.iter().all(|p| matches!(p, Pat::Wild | Pat::Rest)) => {}
+            _ => return None,
+        }
+        read = true;
+    }
+    read.then_some(projection)
+}
+
+fn remove_match_deref(body: &mut Expr) {
+    match body {
+        Expr::Paren(e) => remove_match_deref(e),
+        Expr::Block(_, _, b) => if let [Stmt::Expr(e, _)] = b.stmts.as_mut_slice() { remove_match_deref(e); },
+        Expr::Match(x, _) => {
+            let mut operand = &mut **x;
+            while let Expr::Paren(inner) = operand { operand = inner; }
+            if let Expr::Unary(_, inner, _) = operand { *operand = (**inner).clone(); }
+        }
+        _ => {}
+    }
+}
+
+/// A destructuring expression which uses the capture solely as its scrutinee.
+/// The type checker must still prove the constructor irrefutable.
+pub fn pattern_capture<'a>(body: &'a Expr, name: &str) -> Option<(&'a Path, usize, usize)> {
+    let uses = |expr: &Expr| used_vars(expr).iter().any(|id| id == name);
+    let (pat, value) = match unparen(body) {
+        Expr::Block(_, _, block) => match block.stmts.as_slice() {
+            [Stmt::Let(pat, None, Some(init), None, _)] => (pat, init),
+            [Stmt::Expr(expr, _)] => return pattern_capture(expr, name),
+            _ => return None,
+        },
+        Expr::Match(value, arms) => {
+            let (arm, rest) = arms.split_first()?;
+            if !matches!(arm.pat, Pat::TupleStruct(..)) { return None; }
+            if !rest.iter().all(|a| matches!(a.pat, Pat::Wild))
+                || arms.iter().any(|a| a.guard.is_some() || uses(&a.body)) {
+                return None;
+            }
+            (&arm.pat, &**value)
+        }
+        Expr::If(cond, yes, no) => {
+            let Expr::Let(pat, value) = &**cond else { return None };
+            if !matches!(&**pat, Pat::TupleStruct(..)) { return None; }
+            if no.as_deref().is_some_and(uses) || uses(&Expr::Block(None, false, yes.clone())) {
+                return None;
+            }
+            (&**pat, &**value)
+        }
+        _ => return None,
+    };
+    let Expr::Path(None, path) = unparen(value) else { return None };
+    if path.global || path.segs.len() != 1 || path.segs[0].name != name { return None; }
+    let Pat::TupleStruct(ctor, fields) = pat else { return None };
+    let mut bound = None;
+    for (i, p) in fields.iter().enumerate() {
+        match p {
+            Pat::Wild => {}
+            Pat::Ident(false, _, n, None) if bound.is_none() && n.starts_with(|c: char| c == '_' || c.is_lowercase()) => bound = Some(i),
+            _ => return None,
+        }
+    }
+    Some((ctor, fields.len(), bound?))
+}
+
+/// The lifted closure now takes just the selected field. Bind it directly
+/// in place of the irrefutable constructor pattern.
+fn project_pattern(body: &mut Expr, index: usize) {
+    let pat = match body {
+        Expr::Paren(inner) => return project_pattern(inner, index),
+        Expr::Block(_, _, block) => match block.stmts.as_mut_slice() {
+            [Stmt::Expr(expr, _)] => return project_pattern(expr, index),
+            [Stmt::Let(pat, ..)] => pat,
+            _ => return,
+        },
+        Expr::Match(_, arms) => &mut arms[0].pat,
+        Expr::If(cond, ..) => match &mut **cond {
+            Expr::Let(pat, _) => pat,
+            _ => return,
+        },
+        _ => return,
+    };
+    if let Pat::TupleStruct(_, fields) = pat { *pat = fields.remove(index); }
+}
+
 /// Field paths (`a` of `s.a`, `a.b` of uses `s.a.b` alone) that account for every use of their respective
 /// bindings, the longest that all of a binding's uses share, and could be used by value. The caller decides
 /// which uses move the field.
@@ -1322,6 +1435,12 @@ pub(crate) fn owning_field_captures(closure: &Expr, captures: &[String]) -> Vec<
         });
     }
     candidates.into_iter().enumerate().filter_map(|(i, field)| {
+        if excluded[i] && !*by_move && let Some(path) = match_reborrow(body, &captures[i]) {
+            return Some((i as u64, path.to_owned()));
+        }
+        if excluded[i] && let Some((_, _, index)) = pattern_capture(body, &captures[i]) {
+            return Some((i as u64, index.to_string()));
+        }
         let field = field?;
         if excluded[i] || !(moved[i].get()
             || captures[i] == "self" && direct_self_field_call(closure).is_some_and(|(receiver, _)| receiver == field))
@@ -1340,6 +1459,14 @@ pub fn rewrite_capture_fields(body: &mut Block, fields: &[(String, String)]) {
     }
     let empty = Block { stmts: Vec::new(), spos: Default::default() };
     let mut expr = Expr::Block(None, false, std::mem::replace(body, empty));
+    for (name, field) in fields {
+        if field == "**" { remove_match_deref(&mut expr); }
+        if let Ok(index) = field.parse::<usize>()
+            && pattern_capture(&expr, name).is_some_and(|(_, _, i)| i == index)
+        {
+            project_pattern(&mut expr, index);
+        }
+    }
     let names: Vec<_> = fields.iter().map(|(name, _)| name.clone()).collect();
     let selected: crate::fxhash::FxMap<_, _> = fields.iter()
         .map(|(name, field)| (name.as_str(), field.as_str())).collect();

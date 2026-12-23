@@ -1,0 +1,3 @@
+// expect: type mismatch: expected String, found {integer}
+import { print } from "std:env";
+@native fn f() -> () { print(1) }

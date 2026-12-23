@@ -261,6 +261,12 @@ fn main() {
     }));
     match arg.as_str() {
         "remove" => { let _ = std::panic::take_hook(); println!("ok"); }
+        "remove-catch" => {
+            assert!(std::panic::catch_unwind(|| panic!("before")).is_err());
+            drop(std::panic::take_hook());
+            assert!(std::panic::catch_unwind(|| panic!("after")).is_err());
+            println!("caught");
+        }
         "default" => { std::panic::set_hook(default_hook); panic!("original"); }
         "index" => { let v: Vec<i32> = vec![]; let _ = v[0]; }
         "payload" => std::panic::panic_any(77usize),
@@ -289,6 +295,11 @@ fn main() {
         }
         assert!(run.stderr.is_empty(), "{arg}: {run:?}");
     }
+    let run = std::process::Command::new(&binary).arg("remove-catch").output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(out.contains("before") && !out.contains("after") && out.ends_with("caught\n"), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("after"), "{run:?}");
     let run = std::process::Command::new(&binary).arg("default").output().unwrap();
     assert_eq!(run.status.code(), Some(101));
     assert!(String::from_utf8_lossy(&run.stderr).contains("original"), "{run:?}");

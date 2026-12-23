@@ -1,0 +1,3 @@
+// expect: `std:net`: there is no such standard module (there are `std:env`, `std:fs`, `std:process`, `std:time`)
+import { get } from "std:net";
+export fn f() -> i32 { 1 }
