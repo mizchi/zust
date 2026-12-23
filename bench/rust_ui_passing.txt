@@ -7616,6 +7616,7 @@ compile-fail	parallel-rustc/cycle_crash-issue-135870.rs
 build-pass	parallel-rustc/export-symbols-deadlock-issue-118205.rs
 compile-fail	parallel-rustc/fn-sig-cycle-ice-153391.rs
 compile-fail	parallel-rustc/infer-unwrap-none-issue-120786.rs
+compile-fail	parallel-rustc/nested-type-alias-cycle-issue-129911.rs
 run-pass	parallel-rustc/read-stolen-value-issue-111520.rs
 compile-fail	parallel-rustc/recursive-struct-oncelock-issue-151226.rs
 compile-fail	parallel-rustc/recursive-trait-fn-sig-issue-142064.rs

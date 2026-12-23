@@ -28463,6 +28463,27 @@ fn unknown_item_type(prog: &Program, src: &str, src0: &str, items: &[SrcItem], s
     // Anonymous const items inside blocks do not enter the named
     // constant table. A library type selected for lowering a range or
     // another expression still needs an import when written as a type.
+    // A type alias may be unused, in which case no later normalization
+    // resolves its RHS. Look up the leading generic type in the alias's
+    // enclosing scope. Declarations in a const argument are local to it.
+    if memchr::memmem::find(src0.as_bytes(), b"type").is_some() {
+        for it in &items[..user.min(items.len())] {
+            let Some(alias) = alias_name(src, it) else { continue };
+            let text = &src[it.start..it.end];
+            let Some((lhs, rhs)) = text.split_once('=') else { continue };
+            if lhs.contains('<') || !rhs.contains('<') { continue; }
+            let rhs = rhs.trim_start();
+            let Some((name, _)) = rhs.split_once('<') else { continue };
+            let name = name.trim_end();
+            if name == alias || !name.starts_with(|c: char| c.is_ascii_uppercase())
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || known(name) || imported(name) || used.get_or_init(|| written_use_names(src0)).0
+                || items[..user.min(items.len())].iter().any(|item| alias_name(src, item) == Some(name))
+            { continue; }
+            let (line, col) = item_pos(src, src0, &crate::prep::hoist_marks(src), it, text.len() - rhs.len());
+            return Some(format!("{line}:{col}: cannot find type `{name}` in this scope (E0412)"));
+        }
+    }
     if memchr::memmem::find(src0.as_bytes(), b"const _").is_some() {
         let tokens = crate::lexer::tokenize_shared(src0.as_bytes());
         let word = |i: usize| tokens.get(i).map_or("", |t| &src0[t.1..t.2]);

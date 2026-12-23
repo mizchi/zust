@@ -17507,3 +17507,14 @@ fn main() {}"#;
     let errors = check(&disjoint);
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn unused_alias_resolves_the_outer_type_before_its_const_argument() {
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let source = "fn main() {\n    type Local = Outer<{ type Outer = u8; 1 }>;\n}";
+    let errors = check(source);
+    assert!(errors.iter().any(|e| e.line == 2 && e.msg.contains("cannot find type `Outer`")), "{errors:?}");
+    let valid = format!("struct Outer<const N: usize>;\n{source}");
+    let errors = check(&valid);
+    assert!(errors.is_empty(), "{errors:?}");
+}
