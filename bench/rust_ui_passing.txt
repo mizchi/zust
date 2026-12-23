@@ -5046,6 +5046,7 @@ run-pass	imports/simple-dylib-import.rs
 run-pass	imports/simple-rlib-import.rs
 compile-fail	imports/suggest-remove-issue-121315.rs
 compile-fail	imports/tool-mod-child.rs
+run-pass	imports/typeid-cross-crate.rs
 check-pass	imports/underscore-imports/basic.rs
 check-pass	imports/underscore-imports/cycle.rs
 compile-fail	imports/underscore-imports/shadow.rs
@@ -11040,6 +11041,7 @@ compile-fail	type/type-path-err-node-types.rs
 compile-fail	type/type-recursive-box-shadowed.rs
 compile-fail	type/type-recursive.rs
 compile-fail	type/type-shadow.rs
+run-pass	type/typeid-consistency.rs
 run-pass	type/unit-type-basic-usages.rs
 compile-fail	type/usize-no-generic-arguments.rs
 compile-fail	type/verbose-suggestion-for-missing-fn-args.rs
@@ -11270,6 +11272,7 @@ run-pass	unboxed-closures/cross-crate-generic-fn-in-closure.rs
 run-pass	unboxed-closures/issue-18652.rs
 run-pass	unboxed-closures/issue-18661.rs
 run-pass	unboxed-closures/self-param-space-conflict-in-unboxed-closure-18685.rs
+run-pass	unboxed-closures/type-id-higher-rank.rs
 compile-fail	unboxed-closures/unboxed-closure-feature-gate.rs
 compile-fail	unboxed-closures/unboxed-closure-immutable-capture.rs
 compile-fail	unboxed-closures/unboxed-closure-no-cyclic-sig.rs
