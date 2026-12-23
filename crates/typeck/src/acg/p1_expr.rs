@@ -2842,7 +2842,13 @@ impl Cx<'_> {
                 let lhs_evs = if self.b.live_block() == blk0 && blk0.is_some() { self.bk.evs.split_off(ev0) } else { vec![] };
                 let t = p.ty();
                 self.bk_frame();
+                let literal = match (strip_paren(left), strip_paren(right)) {
+                    (Expr::Path(None, _), lit @ Expr::Struct(_, _, None)) if self.bk_on() => lit as *const Expr as usize,
+                    _ => 0,
+                };
+                let previous = std::mem::replace(&mut self.bk.lit_fields_for, literal);
                 let r = self.expr_with_fixed_type(right, t);
+                self.bk.lit_fields_for = previous;
                 // (a place of a `&mut` assigned where a reference is: reborrowed, as at a `let` (`x = y;` is `x = &mut
                 // *y`; `*y = 1` while x lives is E0506))
                 if let (true, Ty::Ref(..)) = (r.is_ok(), t) {
@@ -2860,6 +2866,9 @@ impl Cx<'_> {
                 // (a value of a type that holds no references carries no loans: `self.i = I::new(buf);`)
                 let srcs = if self.bk_on() && !self.bk_ty(t).1 { vec![] } else { srcs };
                 self.bk_assign(left, &srcs);
+                if literal != 0 && !srcs.is_empty() {
+                    self.bk_delayed_lit(left, right);
+                }
                 if self.const_fn && self.bk_on()
                     && let Expr::Path(None, path) = strip_paren(left)
                     && let Some(name) = ident_of(path)

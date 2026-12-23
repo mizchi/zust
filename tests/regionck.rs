@@ -22600,6 +22600,42 @@ fn part212_std_impls_through_bounds() {
 }
 
 #[test]
+fn boxed_object_borrow_cannot_span_its_own_destruction() {
+    let source = r#"trait Task<'t> {}
+fn invoke<'a>(_: &'a dyn Task<'a>) {}
+fn run(task: Box<dyn Task<'_>>) {
+    invoke(&*task);
+}
+fn main() {}
+"#;
+    errors_at(source, &[(4, "does not live long enough")], "a box owns the object it drops");
+    errors_at(&source.replace("invoke<'a>(_: &'a", "invoke<'a, 'b>(_: &'b"), &[], "the borrow is independent");
+    errors_at(&source.replace("task: Box<dyn Task<'_>>", "task: &'a dyn Task<'a>").replace("fn run(", "fn run<'a>("),
+        &[], "the caller owns the object");
+}
+
+#[test]
+fn moving_an_independent_field_after_delayed_initialization() {
+    let source = r#"struct Pair<'a, 'b> { kept: Vec<&'a str>, other: &'b str }
+fn main() {
+    let pair;
+    let kept;
+    {
+        let short = String::from("short");
+        pair = Pair { kept: Vec::new(), other: &short };
+        kept = pair.kept;
+    }
+    drop(kept);
+}
+"#;
+    errors_at(source, &[], "the empty vector does not borrow the sibling field");
+    let borrowed = source.replace("Vec::new()", "vec![short.as_str()]");
+    assert!(check(&borrowed).iter().any(|(_, msg)| msg.contains("does not live long enough")), "the vector itself borrows short");
+    let shared = source.replace("other: &'b", "other: &'a").replace("'a, 'b", "'a");
+    assert!(check(&shared).iter().any(|(_, msg)| msg.contains("does not live long enough")), "the fields share a lifetime");
+}
+
+#[test]
 fn shared_fields_of_call_results_keep_their_own_loans() {
     let view = r#"
 struct View<'buffer, 'input> {

@@ -15555,6 +15555,11 @@ impl Cx<'_> {
                 _ => false,
             };
         for (i, (a, &pt)) in args.iter().zip(&sig0.params[skip..]).enumerate() {
+            if self.user_code && matches!(pt, Ty::Ref(_, Ty::Dyn(_)))
+                && let Some(name) = self.boxed_object_cycle(&sig0, i + skip, a)
+            {
+                return Err(self.at(value_pos(a), format!("`*{name}` does not live long enough: the borrow may be used when `{name}` is dropped (E0597)")));
+            }
             // (a `dyn` type's parameters not known yet: by their names, as written (`Box<dyn Fn(T) -> T>`))
             let given = self.prog.partial_subst(pt, &sol);
             let um = self.prog.dyn_unmarked(given);
@@ -19888,6 +19893,28 @@ impl Cx<'_> {
             }
         };
         Some((self.ufcs_block(q, tr, m, p.pos, first, rest), declaration))
+    }
+
+    /// A dyn trait's arguments are invariant. Passing an owned box's
+    /// contents as &'a dyn Trait<'a> keeps the borrow alive as long as the
+    /// object, including when the box runs its destructor. A separate
+    /// object lifetime bound (+ 'a) does not impose this equality.
+    #[cold]
+    fn boxed_object_cycle<'e>(&self, sig: &FnSig, slot: usize, arg: &'e Expr) -> Option<&'e str> {
+        let Ty::Ref(_, Ty::Dyn(object)) = *sig.params.get(slot)? else { return None };
+        let regions = sig.regions.as_deref()?;
+        let outer = *regions.slots.get(slot)?.first()?;
+        let lifetime = regions.lts.get(outer as usize)?;
+        let (principal, args) = dyn_type_arguments(crate::types::dyn_autos(object).0)?;
+        if !args.contains(&lifetime.as_str()) { return None; }
+        let Expr::Ref(_, inner) = strip_paren(arg) else { return None };
+        let Expr::Unary(op, owner, _) = strip_paren(inner) else { return None };
+        if op != "*" { return None; }
+        let Expr::Path(None, path) = strip_paren(owner) else { return None };
+        let name = ident_of(path)?;
+        let (_, Ty::Box(Ty::Dyn(actual))) = self.lookup(name)? else { return None };
+        let (actual, _) = dyn_type_arguments(crate::types::dyn_autos(actual).0)?;
+        (actual == principal).then_some(name)
     }
 
     #[cold]
