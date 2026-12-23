@@ -2003,7 +2003,9 @@ run-pass	coercion/unsafe-coercion.rs
 check-pass	coercion/vec-macro-coercions.rs
 compile-fail	coherence/associated-type2.rs
 check-pass	coherence/clone-impl-unsized-slice.rs
+compile-fail	coherence/coherence-all-remote.rs
 run-pass	coherence/coherence-bigint-int.rs
+compile-fail	coherence/coherence-bigint-param.rs
 run-pass	coherence/coherence-bigint-vecint.rs
 compile-fail	coherence/coherence-blanket-conflicts-with-blanket-implemented.rs
 compile-fail	coherence/coherence-blanket-conflicts-with-blanket-unimplemented.rs
@@ -2012,6 +2014,7 @@ compile-fail	coherence/coherence-blanket-conflicts-with-specific-trait.rs
 compile-fail	coherence/coherence-blanket-conflicts-with-specific.rs
 run-pass	coherence/coherence-blanket.rs
 run-pass	coherence/coherence-covered-type-parameter.rs
+compile-fail	coherence/coherence-cross-crate-conflict.rs
 compile-fail	coherence/coherence-error-suppression.rs
 check-pass	coherence/coherence-fn-covariant-bound-vs-static.rs
 compile-fail	coherence/coherence-fn-implied-bounds.rs
@@ -2023,6 +2026,7 @@ compile-fail	coherence/coherence-impl-trait-for-trait.rs
 compile-fail	coherence/coherence-inherited-subtyping.rs
 run-pass	coherence/coherence-iterator-vec-any-elem.rs
 run-pass	coherence/coherence-iterator-vec.rs
+compile-fail	coherence/coherence-lone-type-parameter.rs
 check-pass	coherence/coherence-multidispatch-tuple.rs
 compile-fail	coherence/coherence-no-direct-lifetime-dispatch.rs
 compile-fail	coherence/coherence-overlap-all-t-and-tuple.rs
@@ -2036,6 +2040,9 @@ compile-fail	coherence/coherence-overlap-negate-not-use-feature-gate.rs
 compile-fail	coherence/coherence-overlap-unnormalizable-projection-0.rs
 compile-fail	coherence/coherence-overlap-unnormalizable-projection-1.rs
 compile-fail	coherence/coherence-overlap-upstream-inherent.rs
+compile-fail	coherence/coherence-overlapping-pairs.rs
+compile-fail	coherence/coherence-pair-covered-uncovered-1.rs
+compile-fail	coherence/coherence-pair-covered-uncovered.rs
 compile-fail	coherence/coherence-projection-conflict-ty-param.rs
 compile-fail	coherence/coherence-projection-conflict.rs
 check-pass	coherence/coherence-projection-ok-orphan.rs
@@ -2043,6 +2050,8 @@ check-pass	coherence/coherence-projection-ok.rs
 run-pass	coherence/coherence-rfc447-constrained.rs
 check-pass	coherence/coherence-subtyping.rs
 compile-fail	coherence/coherence-tuple-conflict.rs
+compile-fail	coherence/coherence-vec-local-2.rs
+compile-fail	coherence/coherence-vec-local.rs
 run-pass	coherence/coherence-where-clause.rs
 compile-fail	coherence/coherence_inherent.rs
 compile-fail	coherence/coherence_inherent_cc.rs
@@ -2056,6 +2065,7 @@ compile-fail	coherence/impl-coherence-error-for-undefined-type-18058.rs
 check-pass	coherence/inherent-impls-with-same-fn-ptr-return.rs
 compile-fail	coherence/inter-crate-ambiguity-causes-notes.rs
 compile-fail	coherence/normalize-for-errors.rs
+compile-fail	coherence/orphan-check-diagnostics.rs
 compile-fail	coherence/orphan-check-error-reporting-ty-var.rs
 run-pass	coherence/re-rebalance-coherence-default-generic-associated-type.rs
 run-pass	coherence/re-rebalance-coherence.rs
@@ -3637,6 +3647,7 @@ compile-fail	error-codes/E0777.rs
 compile-fail	error-codes/E0790.rs
 compile-fail	error-codes/E0799.rs
 compile-fail	error-codes/E0800.rs
+compile-fail	error-codes/e0119/complex-impl.rs
 compile-fail	error-codes/e0119/conflict-with-std.rs
 compile-fail	error-codes/e0119/issue-27403.rs
 compile-fail	error-codes/e0119/issue-28981.rs
@@ -3709,6 +3720,7 @@ build-pass	extern/extern-c-method-with-str-param.rs
 run-pass	extern/extern-calling-convention-test.rs
 run-pass	extern/extern-compare-with-return-type.rs
 compile-fail	extern/extern-crate-multiple-missing.rs
+compile-fail	extern/extern-crate-rename.rs
 compile-fail	extern/extern-empty-string-issue-140884.rs
 compile-fail	extern/extern-ffi-fn-with-body.rs
 check-pass	extern/extern-fn-pointer-clone-copy.rs
@@ -4940,6 +4952,10 @@ compile-fail	imports/issue-45799-bad-extern-crate-rename-suggestion-formatting.r
 compile-fail	imports/issue-45829/import-self.rs
 compile-fail	imports/issue-45829/import-twice.rs
 compile-fail	imports/issue-45829/issue-45829.rs
+compile-fail	imports/issue-45829/rename-extern-vs-use.rs
+compile-fail	imports/issue-45829/rename-extern-with-tab.rs
+compile-fail	imports/issue-45829/rename-extern.rs
+compile-fail	imports/issue-45829/rename-use-vs-extern.rs
 compile-fail	imports/issue-45829/rename-use-with-tabs.rs
 compile-fail	imports/issue-45829/rename-with-path.rs
 compile-fail	imports/issue-45829/rename.rs
@@ -4947,6 +4963,7 @@ compile-fail	imports/issue-47623.rs
 run-pass	imports/issue-4865-1.rs
 run-pass	imports/issue-4865-2.rs
 run-pass	imports/issue-4865-3.rs
+compile-fail	imports/issue-52891.rs
 check-pass	imports/issue-53140.rs
 compile-fail	imports/issue-53269.rs
 compile-fail	imports/issue-53512.rs
@@ -7243,6 +7260,7 @@ compile-fail	packed/packed-union-borrow-element.rs
 run-pass	packed/packed-with-inference-vars-issue-61402.rs
 compile-fail	panic-handler/panic-handler-std.rs
 run-pass	panic-handler/weak-lang-item-2.rs
+compile-fail	panic-handler/weak-lang-item.rs
 compile-fail	panic-runtime/needs-gate.rs
 compile-fail	panics/panic-2021.rs
 run-pass	panics/panic-handler-chain.rs
