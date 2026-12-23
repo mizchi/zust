@@ -765,11 +765,12 @@ impl Parser {
                     return Err((fpos, "expected `fn` or `{` after `wasm`".into()));
                 }
                 let (name, npos) = self.ident()?;
-                self.names.item.insert(pos, ItemNames { name: npos, ..Default::default() });
+                let mut at = ItemNames { name: npos, ..Default::default() };
                 self.expect("(")?;
                 let mut args = vec![];
                 while !self.is(")")? {
-                    let (a, _) = self.ident()?;
+                    let (a, apos) = self.ident()?;
+                    at.members.push(apos);
                     self.expect(":")?;
                     let tpos = self.peek()?.pos;
                     let t = self.wty(&[",", ")"])?;
@@ -796,6 +797,7 @@ impl Parser {
                 } else {
                     WTy::Unit
                 };
+                self.names.item.insert(pos, at);
                 let body = self.raw_braces()?;
                 let head: String = self.src[fstart..self.i - body.chars().count()].iter().collect();
                 Ok(Item::WasmFn { name, public, args, ret, text: format!("{head}{body}"), pos, at: fpos })

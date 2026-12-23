@@ -1,0 +1,7 @@
+import { origin, Pt } from "./lib/geo.zsc";
+import type { User } from "./model.ts";
+/* 日本語 𝒫 */ export fn shift(p: Pt, dx: f64) -> Pt { Pt { x: p.x + dx, ..p } }
+export fn start() -> Pt { shift(origin(), 1.0) }
+export fn hello(u: User) -> String { u.name }
+export fn add<T: Num>(a: T, b: T) -> T { a + b }
+export fn delete(new: i32) -> i32 { new }

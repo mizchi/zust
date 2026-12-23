@@ -69,10 +69,23 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
     indent = { tab-width = 2, unit = "  " }
     language-servers = ["zsc"]
     ```
+- TypeScript 7.1 以降から `.zsc` を直接 import する: `zsc content-mapper`(TypeScript の content mapper。先にビルドしなくても型検査できる)
+  - 用意: `zsc` を PATH に置き、[content-mapper/](content-mapper/package.json) をプロジェクトに入れる(未公開。`npm i -D <zust>/crates/zustscript/content-mapper`)。`tsconfig.json` の一番外側に次を書く
+
+    ```json
+    { "contentMappers": [{ "package": "zustscript-content-mapper" }] }
+    ```
+  - 使い方: `import { area } from "./shapes.zsc";` と拡張子まで書き、`tsc --runExternalCode` で検査する(外のコマンドを動かすので、この指定が要る)
+    - エディタでは、TypeScript の LSP サーバーの初期化オプションに `runExternalCode: true` を渡す。定義へ移動と参照の検索が `.zsc` に届く
+  - `.zsc` のエラーも `tsc` が表示する(警告と、`wasm fn` の中の Rust のエラーは出さない)
+  - 実行する JS は `zsc` で作る。`tsc` が出す JS と同じ配置のディレクトリに出力し、`rewriteRelativeImportExtensions` を付けると、`tsc` が import を `.js` に直す
+  - TS 側で名前を変えても、`.zsc` は書き換えない
+  - エディタでは、`.zsc` が import する別のファイルだけを変えた時に、エラーと推論したエフェクトが古いまま残ることがある(TypeScript は、本文が変わったファイルだけを問い合わせる)。型の変更は届く。`tsc` を実行した時は、いつも最新の内容で検査する
 - テスト: `cargo test --release`
   - **Node 26** を使う(PATH 上の `node`。計測も Node 26.13.1。relaxed SIMD はフラグなしで動く)
   - app の例は zust 側の `target/release/zustc` を使う
   - `.d.ts` の検査は tsc を使う(環境変数 `TSC` か PATH 上の `tsc`。なければ飛ばす)
+  - content mapper を通した検査は TypeScript 7.1 を使う(環境変数 `TSC7`。なければ飛ばす)
 
 ## 文法(現時点の案と決定事項)
 
