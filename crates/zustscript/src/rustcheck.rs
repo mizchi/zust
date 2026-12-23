@@ -1,6 +1,6 @@
-//! `zustc check` on the Rust of a module's wasm layer, with its errors placed in the .zsc file.
+//! `zustc check` on the Rust of a module, its wasm layer or its native side, with its errors placed in the .zsc file.
 //!
-//! The Rust is the text the compiler hands to zustc ([`crate::wasm::generate`]), so an error here is one the build
+//! The Rust is the text the compiler hands to zustc ([`crate::wasm::generate`], [`crate::lower::rust_module`]), so an error here is one the build
 //! gives. zustc runs as a process of its own, with a limit on its time and memory: `include_str!("/dev/zero")` or a
 //! constant that takes forever is a file's to write, and opening the file must not take the machine down.
 
@@ -31,13 +31,20 @@ pub enum Outcome {
     Canceled,
 }
 
+/// What the Rust is compiled for
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Side {
+    Wasm,
+    Native,
+}
+
 /// `cancel`: asked while zustc runs. `meanwhile`: what the caller does in that time. It may take long, so zustc is
 /// watched, and stopped, by a thread of its own
-pub fn run(zustc: &Path, rust: &str, cancel: impl Fn() -> bool + Send + 'static, meanwhile: &dyn Fn()) -> Outcome {
+pub fn run(zustc: &Path, side: Side, rust: &str, cancel: impl Fn() -> bool + Send + 'static, meanwhile: &dyn Fn()) -> Outcome {
     let (tx, rx) = channel();
     let (zustc, rust) = (zustc.to_path_buf(), rust.to_string());
     let watch = move || {
-        let _ = tx.send(watched(&zustc, &rust, &cancel));
+        let _ = tx.send(watched(&zustc, side, &rust, &cancel));
     };
     if let Err(e) = std::thread::Builder::new().name("zustc".into()).spawn(watch) {
         return Outcome::Failed(format!("starting a thread: {e}"));
@@ -51,18 +58,19 @@ pub fn run(zustc: &Path, rust: &str, cancel: impl Fn() -> bool + Send + 'static,
     }
 }
 
-fn watched(zustc: &Path, rust: &str, cancel: &dyn Fn() -> bool) -> Outcome {
+fn watched(zustc: &Path, side: Side, rust: &str, cancel: &dyn Fn() -> bool) -> Outcome {
     let failed = |what: &str, e: io::Error| Outcome::Failed(format!("{what}: {e}"));
     let dir = match TempDir::new() {
         Ok(d) => d,
         Err(e) => return failed("a temporary directory", e),
     };
-    let file = dir.0.join("wasm.rs");
+    let file = dir.0.join("zsc.rs");
     if let Err(e) = std::fs::File::create_new(&file).and_then(|mut f| f.write_all(rust.as_bytes())) {
         return failed("writing the Rust to check", e);
     }
     // (`--no-cache`: a check writes nothing. `-j 1`: no process but this one)
-    let args = ["check", "--target=wasm32-unknown-unknown", "--no-cache", "-j", "1", "wasm.rs"];
+    let target: &[&str] = if side == Side::Wasm { &["--target=wasm32-unknown-unknown"] } else { &[] };
+    let args = [&["check"], target, &["--no-cache", "-j", "1", "zsc.rs"]].concat();
     #[cfg(unix)]
     let mut cmd = {
         // (a system without `ulimit -v`, macOS, goes on without it. `-t`, its CPU time: for a zustc whose server was
@@ -233,8 +241,8 @@ fn first_line(s: &str) -> String {
     l.strip_prefix("error: ").unwrap_or(l).chars().take(300).collect()
 }
 
-/// `error: wasm.rs:3:46: message` (the lines after it that start otherwise belong to it)
-fn parse(text: &str) -> Vec<(u32, u32, String)> {
+/// `error: zsc.rs:3:46: message`, or a build's `error: zsc.rs: 3:46: message` (the lines after it that start otherwise belong to it)
+pub fn parse(text: &str) -> Vec<(u32, u32, String)> {
     let mut out: Vec<(u32, u32, String)> = vec![];
     for l in text.lines() {
         if let Some(rest) = l.strip_prefix("error: ") {
@@ -254,11 +262,11 @@ fn place(s: &str) -> Option<(u32, u32, &str)> {
     s.match_indices(':').find_map(|(i, _)| {
         let (line, rest) = s[i + 1..].split_once(':')?;
         let (col, m) = rest.split_once(": ")?;
-        Some((line.parse().ok()?, col.parse().ok()?, m))
+        Some((line.trim_start().parse().ok()?, col.parse().ok()?, m))
     })
 }
 
-/// The errors in the .zsc file. One in Rust the file holds is at its own place; one in Rust made from an `@wasm fn` is
+/// The errors in the .zsc file. One in Rust the file holds is at its own place; one in Rust made from a function is
 /// at that function; any other is in the glue, a consequence of the file's Rust, and is given (at the start of the
 /// file) only when there is no error but such ones.
 pub fn place_errors(errs: &[(u32, u32, String)], pieces: &[Piece], fn_pos: &dyn Fn(&str) -> Option<Pos>) -> Vec<(Pos, String)> {
@@ -282,7 +290,7 @@ pub fn place_errors(errs: &[(u32, u32, String)], pieces: &[Piece], fn_pos: &dyn 
                 made.push((p, format!("the Rust made from this function does not compile: {m}")));
             }
         } else {
-            glue.push((Pos::default(), format!("the Rust made for the wasm boundary does not compile: {m}")));
+            glue.push((Pos::default(), format!("the Rust zsc puts around it does not compile: {m}")));
         }
     }
     out.extend(made);
@@ -291,6 +299,11 @@ pub fn place_errors(errs: &[(u32, u32, String)], pieces: &[Piece], fn_pos: &dyn 
         return glue;
     }
     out
+}
+
+/// Where the function of a JS name is: an instance's is its function's, `$` and its types
+pub fn position(fns: &[(String, Pos)], js: &str) -> Option<Pos> {
+    fns.iter().filter(|(n, _)| js.strip_prefix(n.as_str()).is_some_and(|t| t.is_empty() || t.starts_with('$'))).max_by_key(|f| f.0.len()).map(|f| f.1)
 }
 
 /// The places a message names, `(moved at 3:43)`: in the .zsc file too
@@ -355,6 +368,7 @@ mod tests {
     fn output_lines() {
         let t = "warning: x\nerror: wasm.rs:3:46: use of `v`: moved (moved at 3:43)\n  note\nerror: src/main.rs:2:19: couldn't read\nerror: no place\n";
         assert_eq!(parse(t), [(3, 46, "use of `v`: moved (moved at 3:43)\n  note".to_string()), (2, 19, "couldn't read".into())]);
+        assert_eq!(parse("error: app.native.rs: 7:12: no\n"), [(7, 12, "no".to_string())]);
         assert_eq!(place("C:\\t\\wasm.rs:3:4: m: 1:2: x"), Some((3, 4, "m: 1:2: x")));
     }
 
@@ -423,14 +437,14 @@ mod tests {
     #[cfg(unix)]
     fn a_zustc_that_fails_is_not_the_files_error() {
         let failed = |o: Outcome, part: &str| assert!(matches!(&o, Outcome::Failed(m) if m.contains(part)), "{o:?}");
-        failed(run(Path::new("/nonexistent/zustc"), "", || false, &|| ()), "was not found");
+        failed(run(Path::new("/nonexistent/zustc"), Side::Wasm, "", || false, &|| ()), "was not found");
         let (_d, p) = script("z", "echo 'error: unknown target' >&2; exit 1");
-        failed(run(&p, "", || false, &|| ()), "unknown target");
+        failed(run(&p, Side::Wasm, "", || false, &|| ()), "unknown target");
         let (_d, p) = script("z", "kill -9 $$");
-        failed(run(&p, "", || false, &|| ()), "zustc failed");
+        failed(run(&p, Side::Wasm, "", || false, &|| ()), "zustc failed");
         // (more than a pipe holds)
         let (_d, p) = script("z", "head -c 3000000 /dev/zero | tr '\\0' x >&2; exit 0");
-        assert_eq!(run(&p, "", || false, &|| ()), Outcome::Checked(vec![]));
+        assert_eq!(run(&p, Side::Wasm, "", || false, &|| ()), Outcome::Checked(vec![]));
     }
 
     #[test]
@@ -438,7 +452,7 @@ mod tests {
     fn a_canceled_check_ends_at_once() {
         let (_d, p) = script("z", "exec sleep 60");
         let start = Instant::now();
-        assert_eq!(run(&p, "", move || start.elapsed() > Duration::from_millis(50), &|| ()), Outcome::Canceled);
+        assert_eq!(run(&p, Side::Wasm, "", move || start.elapsed() > Duration::from_millis(50), &|| ()), Outcome::Canceled);
         assert!(start.elapsed() < Duration::from_secs(3));
     }
 
@@ -458,6 +472,6 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        assert_eq!(run(&p, "", move || asked.load(Ordering::Relaxed), &stuck), Outcome::Canceled);
+        assert_eq!(run(&p, Side::Wasm, "", move || asked.load(Ordering::Relaxed), &stuck), Outcome::Canceled);
     }
 }

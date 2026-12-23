@@ -101,6 +101,13 @@ pub(crate) fn ty_named(n: &str) -> Box<crate::parse::Ty> {
     Box::new(crate::parse::Ty::Path(None, path_of(n)))
 }
 
+/// `x as T` for std's lossless `T::from(x)`: a bool to a float through u8 (`(x as u8) as f64`), which `as` alone
+/// does not convert
+pub(crate) fn from_cast(x: Expr, source: Option<Ty>, target: Ty, tn: &str) -> Expr {
+    let x = if source == Some(Ty::Bool) && target.is_float() { paren(Expr::Cast(Box::new(paren(x)), ty_named("u8"))) } else { x };
+    Expr::Cast(Box::new(x), ty_named(tn))
+}
+
 /// 名前とリテラルなどだけからなる式のソースのテキスト (`vec![..]` のトークン列を作るのに使う)
 /// 式の列を `, ` でつないだテキスト (どれかが書けなければ None)
 fn simple_texts(xs: &[Expr]) -> Option<String> {
@@ -2643,14 +2650,43 @@ impl Cx<'_> {
         // Read::by_ref hands take a mutable reference. The adapter must
         // own that reference and leave the reader available after the call.
         // Keep the helper out of unrelated method sets (Buf::take, Iterator::take).
+        // (and Read::take of a reader itself, `file.take(5)`, `(&b"abc"[..]).take(2)`: by value, as std's `take(self)`,
+        // for a receiver that is a reader and no iterator, with no `take` of its own (Option's, a Cell's))
         if method == "take" && gargs.is_empty() && let [limit] = margs.as_slice()
-            && let Expr::MethodCall(reader, name, _, args, _) = strip_paren(recv)
-            && name == "by_ref" && args.is_empty()
             && let Some(&take) = self.prog.index.get("__exr_read_take")
-            && let Some(receiver) = self.peek(reader).map(|t| self.strip_refs(t))
-            && self.prog.implements(receiver, "Read") && !self.prog.implements(receiver, "Iterator")
         {
-            return self.call_fn(take, None, &[recv, limit], None, expected, msp.at);
+            let by_ref = if let Expr::MethodCall(reader, name, _, args, _) = strip_paren(recv)
+                && name == "by_ref" && args.is_empty()
+                && let Some(receiver) = self.peek(reader).map(|t| self.strip_refs(t))
+            {
+                Some(self.prog.implements(receiver, "Read") && !self.prog.implements(receiver, "Iterator"))
+            } else {
+                None
+            };
+            let reader = by_ref.unwrap_or_else(|| {
+                self.peek(recv).is_some_and(|t| {
+                    // (a `&mut R` reads when R does, as in ast_infer: not bytes' `Buf::take` of a `&mut BufList<T>`)
+                    let mut reader = t;
+                    while let Ty::Ref(true, inner) = reader {
+                        reader = *inner;
+                    }
+                    // (and a receiver of a type parameter, or of a trait's Self in its default method, reads by the
+                    // parameter's written bounds, not by the type an instance gives it: quinn's `r.take(len)` of an
+                    // `r: &mut R` with `R: Buf`, and bytes' `self.take(len)` in Buf's own `copy_to_bytes`, are Buf's)
+                    let names_read = |bounds: &[String]| bounds.iter().any(|b| matches!(b.split('<').next().unwrap_or(b).trim().rsplit("::").next(), Some("Read" | "BufRead")));
+                    let generic = self.gen_ty(recv, 0).map(|g| self.strip_refs(g));
+                    let reads = match (generic, self.parameter_bounds(recv)) {
+                        (Some(Ty::Param(k)), _) => self.prog.sigs.get(self.root as usize).and_then(|sig| sig.generics.get(k as usize)).is_some_and(|(_, bounds)| names_read(bounds)),
+                        (_, Some(bounds)) => names_read(bounds),
+                        _ => self.prog.implements(reader, "Read"),
+                    };
+                    reads && !self.prog.implements(t, "Iterator")
+                        && !matches!(self.strip_refs(t), Ty::Struct(sid) if self.prog.self_method(sid, "take").is_some())
+                })
+            });
+            if reader {
+                return self.call_fn(take, None, &[recv, limit], None, expected, msp.at);
+            }
         }
         if matches!(method.as_str(), "map" | "flat_map") && let [callback] = margs.as_slice()
             && let Expr::Closure(_, params, _, _, _) = strip_paren(callback)
@@ -3397,7 +3433,12 @@ impl Cx<'_> {
             if let Some(ty) = self.lets.get(&(e as *const Expr as usize)).copied() {
                 self.lets.insert(ne as *const Expr as usize, ty);
             }
-            return self.expr(ne, expected);
+            let result = self.expr(ne, expected);
+            self.rg_alias_call(ne, e);
+            if let Ok((_, t)) = result {
+                self.rg_slice_deref_result(e, recv, receiver_ty, sid, t);
+            }
+            return result;
         }
         // When a struct dereferences to a sequence, lower its methods on that sequence after a single Deref call.
         // (not a derived `clone`, which is the struct's own: `pb.clone()` of a PathBuf (`Deref<Target = str>`) is a PathBuf)
@@ -3526,7 +3567,12 @@ impl Cx<'_> {
                         if let Some(ty) = self.lets.get(&(e as *const Expr as usize)).copied() {
                             self.lets.insert(ne as *const Expr as usize, ty);
                         }
-                        return self.expr(ne, expected);
+                        let result = self.expr(ne, expected);
+                        self.rg_alias_call(ne, e);
+                        if let Ok((_, t)) = result {
+                            self.rg_slice_deref_result(e, recv, receiver_ty, sid, t);
+                        }
+                        return result;
                     }
                 }
             }
@@ -5004,7 +5050,7 @@ impl Cx<'_> {
                             fp.segs.push(crate::parse::Seg { name: "from".into(), args: vec![], fn_args: None, text: "from".into() });
                             Expr::Call(Box::new(Expr::Path(None, fp)), vec![recv.clone()])
                         } else {
-                            Expr::Cast(Box::new(paren(recv.clone())), ty_named(&tn))
+                            from_cast(paren(recv.clone()), rt, t, &tn)
                         };
                         return self.expr(&e, Some(t));
                     }
@@ -5050,6 +5096,16 @@ impl Cx<'_> {
                         self.try_into_hint = None;
                     }
                     let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![recv.clone()]));
+                    return self.expr(ok, Some(result));
+                }
+                // (a bool into a number, a number into a float: std's blanket TryInto of a lossless From, never an error)
+                if let Some(d) = destination
+                    && (source == Ty::Bool && d.is_int() || d.is_float())
+                    && crate::program::prim_from(source, d)
+                    && let Some(result) = self.result_of(d, "Infallible")
+                {
+                    let cast = from_cast(paren(recv.clone()), Some(source), d, &self.prog.tn(d));
+                    let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![cast]));
                     return self.expr(ok, Some(result));
                 }
                 if let Some(destination) = destination
@@ -7427,8 +7483,8 @@ impl Cx<'_> {
         // it borrows, the cell holds, as rustc's `Cell<T>` is invariant in T)
         // (also one reached through a deref (`c.set(Some(&x))` with c: `Rc<Cell<..>>`): the local the receiver is
         // rooted at holds it)
-        let cell_deref = self.bk_on() && via_deref && matches!(recv_ty, Ty::Ref(false, _)) && self.bk_ty(st).1 && self.cell_store(id, st);
-        if (shared_holder && stores.is_empty() && self.cell_store(id, st)) || cell_deref {
+        let cell_deref = self.bk_on() && via_deref && matches!(recv_ty, Ty::Ref(false, _)) && self.bk_ty(st).1 && self.prelude_shared_store(id, st);
+        if (shared_holder && stores.is_empty() && self.prelude_shared_store(id, st)) || cell_deref {
             stores = vec![1];
         }
         // (not into a type with no lifetime and no type parameter, which can hold no borrow an argument makes but a
@@ -20193,8 +20249,8 @@ impl Cx<'_> {
             let bounds = self.prog.sigs.get(self.root as usize).and_then(|s| s.generics.iter().find(|g| g.0 == ty));
             let other_from = bounds.map(|g| &g.1).is_some_and(|bs| !bs.is_empty() && !bs.iter().any(|b| self.prog.bound_implies(b, &["From"], false, 0)));
             if let Some(&(_, t)) = self.env.params.iter().rev().find(|(n, _)| n == ty).filter(|_| !other_from) {
-                if (t.is_int() || t.is_float()) && self.peek(&cargs[0]).is_some_and(|a| crate::program::prim_from(a, t)) {
-                    return Some(paren(Expr::Cast(Box::new(paren(cargs[0].clone())), ty_named(&self.prog.tn(t)))));
+                if (t.is_int() || t.is_float()) && let Some(a) = self.peek(&cargs[0]).filter(|&a| crate::program::prim_from(a, t)) {
+                    return Some(paren(from_cast(paren(cargs[0].clone()), Some(a), t, &self.prog.tn(t))));
                 }
             }
         }
@@ -20226,7 +20282,7 @@ impl Cx<'_> {
         };
         if ms == "from" && cargs.len() == 1 && if self_prim { num_arg() } else { self.prog.fn_by_p(&pp, self.self_sid).is_none() || num_arg() || self.prog.prim_from_is_std(ty) } {
             let a0 = &cargs[0];
-            return Some(paren(Expr::Cast(Box::new(paren(a0.clone())), ty_named(&self.prog.tn(t)))));
+            return Some(paren(from_cast(paren(a0.clone()), self.peek(a0), t, &self.prog.tn(t))));
         }
         if self_prim && ms == "from" {
             return None;
@@ -21119,16 +21175,17 @@ impl Cx<'_> {
     /// A `&self` method whose self type is invariant in a lifetime another parameter's type names, or one that
     /// outlives such a lifetime (`'f: 'c`): what that argument borrows is held by the receiver (rustc: its region is
     /// the receiver's, which lives as long as the receiver is used)
-    /// id is `set` or `replace` of the prelude's Cell, RefCell or OnceCell, whose value of type st it stores its
-    /// argument in
-    fn cell_store(&self, id: u32, st: Ty) -> bool {
+    /// A prelude cell or channel can keep its argument through a shared receiver.
+    fn prelude_shared_store(&self, id: u32, st: Ty) -> bool {
         let Ty::Struct(sid) = st else { return false };
         let b = self.prog.base_of(sid);
         let prelude = self.prog.struct_item.get(b as usize).is_some_and(|&i| i >= self.prog.prelude_from);
         let m = self.prog.names[id as usize].path_tail().unwrap_or("").split('#').next().unwrap_or("");
         // (the prelude's own method, not a program's trait method of the name)
         let own = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prog.prelude_from);
-        prelude && own && matches!(self.prog.structs[b as usize].name.as_str(), "Cell" | "RefCell" | "OnceCell") && matches!(m, "set" | "replace")
+        prelude && own && matches!((self.prog.structs[b as usize].name.as_str(), m),
+            ("Cell" | "RefCell" | "OnceCell", "set" | "replace")
+            | ("__Sndr" | "__SyncSndr", "send") | ("__SyncSndr", "try_send"))
     }
 
     pub(crate) fn shared_recv_stores(&mut self, id: u32) -> Vec<usize> {

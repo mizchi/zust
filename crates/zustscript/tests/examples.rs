@@ -600,7 +600,7 @@ fn modules_import_types_and_functions() {
         ("import { helper } from \"./shapes.zsc\";", "does not export `helper` (write `export fn helper` there)"),
         ("import { nothing } from \"./shapes.zsc\";", "declares no type or function `nothing`"),
         ("import type { area } from \"./shapes.zsc\";", "`area` is a function: `import { area } from"),
-        ("import { area } from \"./shapes.ts\";", "a TS file gives types only"),
+        ("import { area } from \"./shapes.ts\";", "shapes.ts: "),
         ("import { a } from \"./cycle_a.zsc\";", "an import cycle"),
         (include_str!("modules/wasm_calls_import.zsc"), "calling `area` (imported from another module, so it is JS here)"),
     ] {
@@ -1427,6 +1427,14 @@ fn native_program() {
             }
             Err(m) => assert!(!o.status.success() && err.contains(m), "{text}: {err}"),
         }
+    }
+    // zustc's errors are at their places in the .zsc file, all of them
+    std::fs::write(&f, "native {\n  fn two() -> i32 { \"2\" }\n}\nexport native fn one() -> i32 {\n  let v = vec![1];\n  drop(v);\n  v.len() as i32\n}\nexport fn main() -> i32 { one() }").unwrap();
+    let o = zsc(&f, &out, &["--target", "native"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    for part in ["e.zsc:2:21\n", "`v` (moved at 6:8)\n", "e.zsc:7:3\n   |   v.len()", "2 error(s)"] {
+        assert!(err.contains(part), "{part}: {err}");
     }
     // (the executable never takes the source's place)
     std::fs::write(&f, "export fn main() -> () {}").unwrap();

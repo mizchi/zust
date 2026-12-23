@@ -42,7 +42,7 @@ use crate::ast::*;
 use crate::check::{Builtin, Callee, Info, On, Ty};
 use crate::js::inst_name;
 use crate::own::{self, Live};
-use crate::wasm::WFn;
+use crate::wasm::{From, Piece, WFn, block, push_piece};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::rc::Rc;
@@ -337,33 +337,63 @@ fn rs_type(n: &str) -> String {
     format!("Zs{n}")
 }
 
-/// Emit a Rust module with native signatures and any embedded Rust definitions.
-pub fn rust_module(items: &[Item], info: &Info) -> Result<String, Vec<(Pos, String)>> {
-    let (_, mut rust) = lower(items, info, &[], Target::Rust)?;
-    for item in items {
-        match item {
-            Item::WasmFn { text, public, .. } => {
-                if *public {
-                    rust.push_str("pub ");
-                }
-                rust.push_str(text);
-            }
-            Item::NativeFn { text, public, .. } => {
-                if *public {
-                    rust.push_str("pub ");
-                }
-                rust.push_str(text);
-            }
-            Item::WasmRaw(text, _) | Item::NativeRaw(text) => rust.push_str(text),
-            _ => continue,
-        }
-        rust.push_str("\n\n");
+/// A Rust module, and where its lines come from
+pub struct Module {
+    pub text: String,
+    pub pieces: Vec<Piece>,
+}
+
+impl Module {
+    /// With `head` (whole lines) before it
+    pub fn after(mut self, head: &str) -> Module {
+        let lines = head.matches('\n').count() as u32;
+        self.text.insert_str(0, head);
+        self.pieces.iter_mut().for_each(|p| p.line += lines);
+        self
     }
-    Ok(rust)
+}
+
+/// Emit a Rust module with native signatures and any embedded Rust definitions.
+pub fn rust_module(items: &[Item], info: &Info) -> Result<Module, Vec<(Pos, String)>> {
+    let (_, mut text, fns) = lower_apart(items, info, &[], Target::Rust)?;
+    let mut pieces = vec![];
+    for (name, t) in fns {
+        push_piece(&mut text, &mut pieces, &t, From::Fn(name));
+    }
+    for item in items {
+        let (t, public, from) = match item {
+            Item::WasmFn { text, public, at, .. } => (text.as_str(), *public, From::Text(*at)),
+            Item::NativeFn { text, public, at, name, .. } => (text.as_str(), *public, at.map_or_else(|| From::Fn(name.clone()), From::Text)),
+            Item::WasmRaw(text, at) | Item::NativeRaw(text, at) => {
+                let (t, at) = block(text, *at);
+                (t, false, From::Text(at))
+            }
+            _ => continue,
+        };
+        match (public, from) {
+            // (the first line's columns count from before the `pub`)
+            (true, From::Text(at)) => push_piece(&mut text, &mut pieces, &format!("pub {t}"), From::Text(Pos { col: at.col.saturating_sub(4), ..at })),
+            (true, from) => push_piece(&mut text, &mut pieces, &format!("pub {t}"), from),
+            (false, from) => push_piece(&mut text, &mut pieces, t, from),
+        }
+    }
+    Ok(Module { text, pieces })
 }
 
 /// Only `wanted` entry points need JS boundary adapters. Standalone Rust modules use an empty list.
 pub fn lower(items: &[Item], info: &Info, wanted: &[(String, Vec<Ty>)], target: Target) -> Result<(Vec<WFn>, String), Vec<(Pos, String)>> {
+    let (entries, mut text, fns) = lower_apart(items, info, wanted, target)?;
+    for (_, t) in fns {
+        text.push_str(&t);
+        text.push_str("\n\n");
+    }
+    Ok((entries, text))
+}
+
+/// The entry points; the Rust the functions use; the other functions, each with its JS name
+type Lowered = (Vec<WFn>, String, Vec<(String, String)>);
+
+fn lower_apart(items: &[Item], info: &Info, wanted: &[(String, Vec<Ty>)], target: Target) -> Result<Lowered, Vec<(Pos, String)>> {
     let fns: HashMap<&str, &Item> = items
         .iter()
         .filter_map(|it| match it {
@@ -421,7 +451,7 @@ impl Lower<'_> {
     /// (what it found while being lowered) or a callee's did. Each change makes a parameter or a result owned, or
     /// grows a result's region, and is never undone, so this ends; an instance is lowered at most (1 + the changes of
     /// itself and its callees) times, and fewer as the changes are batched (see `again`)
-    fn all(&mut self, wanted: &[(String, Vec<Ty>)]) -> Result<(Vec<WFn>, String), Vec<(Pos, String)>> {
+    fn all(&mut self, wanted: &[(String, Vec<Ty>)]) -> Result<Lowered, Vec<(Pos, String)>> {
         for (n, t) in wanted {
             self.want(n, t.clone());
         }
@@ -463,7 +493,7 @@ impl Lower<'_> {
         let wanted_names: HashSet<String> = wanted.iter().map(|(n, t)| rs_name(n, t)).collect();
         let mut errors = vec![];
         let mut out = vec![];
-        let mut internal = String::new();
+        let mut internal = vec![];
         for rs in &order {
             let (name, targs, r) = results.remove(rs).unwrap();
             match r {
@@ -480,8 +510,7 @@ impl Lower<'_> {
                             Err(e) => errors.push(e),
                         }
                     } else {
-                        internal.push_str(&text);
-                        internal.push_str("\n\n");
+                        internal.push((inst_name(&name, &targs), text));
                     }
                 }
                 Err(e) => errors.push(e),
@@ -528,7 +557,7 @@ impl Lower<'_> {
                 defs.push_str("\n\n");
             }
         }
-        if errors.is_empty() { Ok((out, defs + &internal)) } else { Err(errors) }
+        if errors.is_empty() { Ok((out, defs, internal)) } else { Err(errors) }
     }
 
     /// An instance's inferred signature (its owned parameters, whether its result is owned)
