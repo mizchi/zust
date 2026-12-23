@@ -238,6 +238,7 @@ compile-fail	associated-type-bounds/ambiguous-associated-type2.rs
 check-pass	associated-type-bounds/assoc-type-bound-through-where-clause.rs
 compile-fail	associated-type-bounds/assoc-type-eq-with-dyn-atb-fail.rs
 check-pass	associated-type-bounds/associated-item-through-where-clause.rs
+check-pass	associated-type-bounds/bad-bounds-on-assoc-in-trait.rs
 compile-fail	associated-type-bounds/bad-universal-in-dyn-in-where-clause.rs
 compile-fail	associated-type-bounds/bad-universal-in-impl-sig.rs
 compile-fail	associated-type-bounds/binder-on-bound.rs
@@ -2255,6 +2256,7 @@ compile-fail	const-generics/const-generic-function.rs
 run-pass	const-generics/const-generic-type_name.rs
 check-pass	const-generics/const-param-after-const-literal-arg.rs
 compile-fail	const-generics/const-param-before-other-params.rs
+compile-fail	const-generics/const-param-has-ty-goal-in-error-implies.rs
 check-pass	const-generics/const-param-in-async.rs
 compile-fail	const-generics/const-param-type-depends-on-type-param-ungated.rs
 compile-fail	const-generics/const-parameter-uppercase-lint.rs
@@ -2977,6 +2979,7 @@ compile-fail	contracts/internal_machinery/internal-feature-gating.rs
 compile-fail	coroutine/coroutine-in-orphaned-anon-const.rs
 check-pass	coroutine/issue-53548-1.rs
 check-pass	coroutine/issue-62506-two_awaits.rs
+run-pass	coroutine/issue-93161.rs
 compile-fail	coroutine/static-closure-unexpanded.rs
 compile-fail	coroutine/unresolved-ct-var.rs
 check-pass	coroutine/witness-ignore-fake-reads.rs
@@ -7057,6 +7060,7 @@ compile-fail	never_type/fallback_change/defaulted-never-note.rs
 compile-fail	never_type/fallback_change/dependency-on-fallback-to-unit.rs
 compile-fail	never_type/fallback_change/diverging-fallback-unconstrained-return.rs
 compile-fail	never_type/fallback_change/fallback-closure-ret.rs
+compile-fail	never_type/fallback_change/fallback-closure-wrap.rs
 check-pass	never_type/fallback_change/from_infer_breaking_with_unit_fallback.rs
 compile-fail	never_type/fallback_change/lint-breaking-2024-assign-underscore.rs
 compile-fail	never_type/fallback_change/lint-never-type-fallback-flowing-into-unsafe.rs
