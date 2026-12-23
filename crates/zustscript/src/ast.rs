@@ -381,7 +381,44 @@ pub enum Only {
     Native,
 }
 
+/// Where an exported function meets TS code with an `Option<T>`: there it is `T | undefined`
+pub struct Boundary {
+    /// each argument
+    pub args: Vec<bool>,
+    pub ret: bool,
+    /// (the result is a `Promise` of one)
+    pub promise: bool,
+}
+
+impl Boundary {
+    /// None: every value of the signature is the same on both sides. (An `Option` in a record, an array or a function
+    /// stays as it is, as in an `extern`; so do `Option<Option<T>>` and `Option<()>`, which `undefined` cannot tell)
+    pub fn of(args: &[(String, TyS)], ret: Option<&TyS>, is_async: bool) -> Option<Boundary> {
+        let option = |t: &TyS| matches!(t, TyS::Name(n, a, _) if n == "Option" && a.len() == 1 && !matches!(&a[0], TyS::Unit) && !matches!(&a[0], TyS::Name(m, ..) if m == "Option"));
+        let args: Vec<bool> = args.iter().map(|a| option(&a.1)).collect();
+        let (ret, promise) = match ret {
+            Some(TyS::Name(n, a, _)) if n == "Promise" && a.len() == 1 && option(&a[0]) && !is_async => (true, true),
+            Some(t) if option(t) => (true, is_async),
+            _ => (false, false),
+        };
+        (ret || args.contains(&true)).then_some(Boundary { args, ret, promise })
+    }
+
+    /// The name another zustscript module imports such a function by: its own values, not TS's
+    pub fn inner(name: &str) -> String {
+        format!("$z_{name}")
+    }
+}
+
 impl Item {
+    /// See [`Boundary::of`] (None for what TS code does not call)
+    pub fn boundary(&self) -> Option<Boundary> {
+        match self {
+            Item::Fn { public: true, only, args, ret, is_async, .. } if *only != Some(Only::Native) => Boundary::of(args, ret.as_ref(), *is_async),
+            _ => None,
+        }
+    }
+
     pub fn only(&self) -> Option<Only> {
         if let Item::Fn { only, .. } = self { *only } else { None }
     }

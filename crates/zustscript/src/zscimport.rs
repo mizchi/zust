@@ -14,7 +14,7 @@
 //! directory tree that mirrors the sources.
 
 use crate::analysis::{Expanded, Sources};
-use crate::ast::{Item, Member, Only, Pos, TsFrom, TyS};
+use crate::ast::{Boundary, Item, Member, Only, Pos, TsFrom, TyS};
 use crate::tsimport::TsError;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -110,7 +110,8 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, modules: &
                 Some(Item::Fn { name, .. }) if m.effects.get(name).is_some_and(|e| !e.is_empty()) => {
                     errs.push(TsError { file: None, pos: *npos, msg: format!("`{n}` performs an effect (a generator in JS): it cannot be imported yet") });
                 }
-                Some(Item::Fn { name, generics, args, ret, is_async, .. }) => {
+                Some(f @ Item::Fn { name, generics, args, ret, is_async, .. }) => {
+                    let boundary = f.boundary().is_some();
                     let args: Vec<TyS> = args.iter().map(|(_, t)| t.clone()).collect();
                     let ret = ret.clone().unwrap_or(TyS::Unit);
                     // (an `async fn`'s callers get a `Promise` of its result)
@@ -118,7 +119,7 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, modules: &
                     for t in args.iter().chain([&ret]) {
                         uses(t, generics, &mut types);
                     }
-                    out.push(Item::Extern { name: name.clone(), module: Some(spec.clone()), generics: generics.clone(), args, ret, js: crate::js::ident(name), pos: *npos, zsc: true });
+                    out.push(Item::Extern { name: name.clone(), module: Some(spec.clone()), generics: generics.clone(), args, ret, js: if boundary { Boundary::inner(&crate::js::ident(name)) } else { crate::js::ident(name) }, pos: *npos, zsc: true });
                 }
                 Some(Item::WasmFn { .. }) => {
                     errs.push(TsError { file: None, pos: *npos, msg: format!("`{n}` is a Rust `wasm fn`: it cannot be imported yet (an `@wasm fn` can)") });
