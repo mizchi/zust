@@ -7391,6 +7391,17 @@ impl Cx<'_> {
         self.bk.frames.pop().unwrap_or_default()
     }
 
+    /// Stop collecting, passing on the sources but the loans taken since there were `from` (the reference an explicit
+    /// `(&mut f).parse(i)` receiver is, which a result that does not borrow self does not hold; what the place holds
+    /// still flows)
+    pub(crate) fn bk_frame_end_but_loans_from(&mut self, from: usize) {
+        for s in self.bk_frame_end_quiet() {
+            if !matches!(s, Src::Loan(l) if l as usize >= from) {
+                self.bk.src(s);
+            }
+        }
+    }
+
     /// Stop collecting (the sources also flow into the enclosing frame: `let a = { let b = &x; b };`)
     pub(crate) fn bk_frame_end(&mut self) -> Vec<Src> {
         if !self.bk_on() {
