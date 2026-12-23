@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798028617011,
+  "lastUpdate": 1798028626323,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -488361,6 +488361,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 91.525,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9f3a60551d3387b347910165ae5b4bcfac30b827",
+          "message": "zustscript: @js / @native, the calls between sides checked, and --entry (#2438)\n\n`@js fn` runs only as JavaScript and `@native fn` only as native code (now the\nRust of --emit-rust); a function without an attribute runs where its caller\ndoes. What a function reaches must compile for its side, except JS calling\nwasm through the glue: a call that leaves its side is an error at the call,\nwith the way there.\n\n`--entry f` builds the exports named and what they reach. An export the output\ncannot hold is an error, not left out.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-23T12:02:35Z",
+          "tree_id": "1615af4fddf66219a5a3e7c78553a3cf6a6fd9b5",
+          "url": "https://github.com/mizchi/zust/commit/9f3a60551d3387b347910165ae5b4bcfac30b827"
+        },
+        "date": 1798028625206,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.919,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 80.645,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 93.939,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 87.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 76.471,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.014,
             "unit": "%"
           }
         ]
