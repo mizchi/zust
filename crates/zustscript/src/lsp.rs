@@ -21,7 +21,8 @@ use crate::analysis::{self, Diag, Sources, Target};
 use crate::ast::{self, Item, Pos};
 use crate::symbols::{Def, Index, Name};
 use crate::complete::{self, Completion, Kind};
-use crate::rustcheck::{self, Outcome};
+use crate::link::Files;
+use crate::rustcheck::{self, Outcome, Side};
 use crate::{emit, wasm};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -152,17 +153,20 @@ struct Engine {
 struct Found {
     /// The diagnostics zsc finds
     diagnostics: Vec<Value>,
-    /// The Rust left to check
-    rust: Option<Rust>,
+    /// The Rust left to check: the wasm layer's, the native side's
+    rust: Vec<Rust>,
     index: Index,
 }
 
 struct Rust {
+    side: Side,
     text: String,
     pieces: Vec<wasm::Piece>,
+    /// (the native side's: it holds the imported files' too)
+    files: Option<Files>,
     /// the functions, and where they are
     fns: Vec<(String, Pos)>,
-    /// the first of them, or of the `wasm { }` blocks, whose Rust this is
+    /// the first of them, or of the `wasm { }` / `native { }` blocks, whose Rust this is
     first: Pos,
     names_files: bool,
 }
@@ -634,7 +638,7 @@ fn spawn_worker(id: u32, engine: Engine, zustc: PathBuf, current: Arc<AtomicU64>
     let (tx, rx) = channel::<Task>();
     std::thread::Builder::new().name("check".into()).stack_size(analysis::STACK).spawn(move || {
         // each file's last Rust and zustc's answer: most edits are outside of it
-        let mut answers: HashMap<String, Answer> = HashMap::new();
+        let mut answers: HashMap<String, Vec<Answer>> = HashMap::new();
         let complete = |q: Question| {
             let items = std::panic::catch_unwind(|| (engine.complete)(&q.doc, &q.sources, q.at)).unwrap_or_default();
             events.send(Ev::Completed { worker: id, serial: q.serial, items }).ok()
@@ -659,6 +663,7 @@ fn spawn_worker(id: u32, engine: Engine, zustc: PathBuf, current: Arc<AtomicU64>
 }
 
 struct Answer {
+    side: Side,
     rust: String,
     /// which zustc, and when it was built: a new one answers anew
     zustc: (PathBuf, SystemTime),
@@ -667,7 +672,7 @@ struct Answer {
 
 /// None: the server has ended. `questions` answers those that have come
 #[allow(clippy::too_many_arguments)]
-fn run_job(job: &Job, id: u32, check: fn(&Doc, &Sources) -> Found, zustc: &Path, current: &Arc<AtomicU64>, events: &Sender<Ev>, answers: &mut HashMap<String, Answer>, questions: &dyn Fn()) -> Option<()> {
+fn run_job(job: &Job, id: u32, check: fn(&Doc, &Sources) -> Found, zustc: &Path, current: &Arc<AtomicU64>, events: &Sender<Ev>, answers: &mut HashMap<String, Vec<Answer>>, questions: &dyn Fn()) -> Option<()> {
     // (a change makes the rest of this job stale)
     let generation = job.generation;
     let now = current.clone();
@@ -692,37 +697,60 @@ fn run_job(job: &Job, id: u32, check: fn(&Doc, &Sources) -> Found, zustc: &Path,
             send(d, None, None)?;
             continue;
         };
-        let known = rust.as_ref().and_then(|r| answers.get(&d.uri).filter(|a| a.rust == r.text && Some(&a.zustc) == built.as_ref()));
-        match (rust, known.map(|a| a.outcome.clone())) {
-            (Some(r), Some(o)) => found.extend(rust_diagnostics(d, &r, &o)),
-            (Some(r), None) if r.names_files => found.extend(rust_diagnostics(d, &r, &Outcome::Failed("it names other files, which are looked for where the build writes it".into()))),
-            (Some(r), None) => left.push((d, r, found.clone())),
-            (None, _) => {}
+        let mut unknown = vec![];
+        for r in rust {
+            let known = answers.get(&d.uri).and_then(|a| a.iter().find(|a| a.side == r.side && a.rust == r.text && Some(&a.zustc) == built.as_ref()));
+            match known.map(|a| &a.outcome) {
+                Some(o) => add(&mut found, rust_diagnostics(d, &r, o)),
+                None if r.names_files => add(&mut found, rust_diagnostics(d, &r, &Outcome::Failed("it names other files, which are looked for where the build writes it".into()))),
+                None => unknown.push(r),
+            }
+        }
+        if !unknown.is_empty() {
+            left.push((d, unknown, found.clone()));
         }
         send(d, Some(found), Some(Arc::new(Names { index, uris: uris.clone() })))?;
     }
-    for (d, r, mut found) in left {
-        let outcome = rustcheck::run(zustc, &r.text, changed.clone(), questions);
-        if outcome == Outcome::Canceled {
-            return Some(());
+    for (d, rust, mut found) in left {
+        for r in rust {
+            let outcome = rustcheck::run(zustc, r.side, &r.text, changed.clone(), questions);
+            if outcome == Outcome::Canceled {
+                return Some(());
+            }
+            add(&mut found, rust_diagnostics(d, &r, &outcome));
+            if let (Outcome::Checked(_), Some(zustc)) = (&outcome, built.clone()) {
+                let known = answers.entry(d.uri.clone()).or_default();
+                known.retain(|a| a.side != r.side);
+                known.push(Answer { side: r.side, rust: r.text, zustc, outcome });
+            }
         }
-        found.extend(rust_diagnostics(d, &r, &outcome));
         send(d, Some(found), None)?;
-        if let (Outcome::Checked(_), Some(zustc)) = (&outcome, built.clone()) {
-            answers.insert(d.uri.clone(), Answer { rust: r.text, zustc, outcome });
-        }
     }
     Some(())
+}
+
+/// (both sides may hold one function, and say the same of it)
+fn add(found: &mut Vec<Value>, more: Vec<Value>) {
+    for v in more {
+        if !found.iter().any(|f| f["message"] == v["message"] && (f["range"] == v["range"] || v["severity"] == 3)) {
+            found.push(v);
+        }
+    }
 }
 
 fn rust_diagnostics(d: &Doc, r: &Rust, o: &Outcome) -> Vec<Value> {
     let text = Lines::new(&d.text);
     match o {
         Outcome::Checked(errs) => {
-            // (an instance's name is its function's, `$` and its types)
-            let fn_pos = |js: &str| r.fns.iter().filter(|(n, _)| js.strip_prefix(n.as_str()).is_some_and(|t| t.is_empty() || t.starts_with('$'))).max_by_key(|f| f.0.len()).map(|f| f.1);
             let place = |(pos, m): &Diag| diagnostic(text.range(if *pos == Pos::default() { r.first } else { *pos }), 1, m);
-            rustcheck::place_errors(errs, &r.pieces, &fn_pos).iter().map(place).collect()
+            let show = |p: Pos| r.files.as_ref().map_or(p, |f| f.local(p));
+            let mut found = rustcheck::place_errors(errs, &r.pieces, &|js| rustcheck::position(&r.fns, js), &show);
+            if let Some(f) = &r.files {
+                let (own, others) = f.split(found);
+                found = own;
+                found.extend(others.iter().map(|(import, e)| (*import, e.at_import())));
+            }
+            found.iter().map(place).collect()
         }
         // (not the file's error: a note)
         Outcome::Failed(why) => vec![diagnostic(text.range(r.first), 3, &format!("the Rust of this file is not checked: {why}"))],
@@ -778,46 +806,64 @@ fn check(d: &Doc, sources: &Sources) -> Found {
         out.push(v);
     }
     if !a.ok() {
-        return Found { diagnostics: out, rust: None, index };
+        return Found { diagnostics: out, rust: vec![], index };
     }
     let (mut items, mut info) = (a.items, a.info);
     ast::desugar_methods(&mut items, &mut info);
-    let native = crate::target::native_errors(&items, &info);
-    out.extend(native.iter().map(|e| here(1, e)));
-    crate::target::select(&mut items, &info, &[], false);
+    let native = a.linked.and_then(|l| match crate::target::native_module(&l) {
+        Ok(m) => m.map(|m| {
+            let m = m.after(NATIVE_HEAD);
+            rust_of(&l.items, Side::Native, m.text, m.pieces, Some(l.files))
+        }),
+        Err(_) => {
+            out.extend(crate::target::native_errors(Some(&l)).iter().map(|e| here(1, e)));
+            None
+        }
+    });
+    crate::target::select(&mut items, &info, &[], false, None);
     let opts = emit::Options { jsx_runtime: "react/jsx-runtime", shared_runtime: true, all_js: false, no_simd: false };
     match emit::module(&items, &info, &opts) {
         Ok(m) => {
-            let rust = wasm::generate(&items, m.lowered, &m.raw, "x.wasm").map(|w| rust_of(&items, w));
-            Found { diagnostics: out, rust, index }
+            let rust = wasm::generate(&items, m.lowered, &m.raw, "x.wasm").map(|w| rust_of(&items, Side::Wasm, w.rust, w.pieces, None));
+            Found { diagnostics: out, rust: rust.into_iter().chain(native).collect(), index }
         }
         Err(errors) => {
             out.extend(errors.iter().map(|e| here(1, e)));
-            Found { diagnostics: out, rust: None, index }
+            Found { diagnostics: out, rust: vec![], index }
         }
     }
 }
 
-fn rust_of(items: &[Item], w: wasm::Wasm) -> Rust {
+/// (a library: the program's `main` is what `--target native` adds)
+const NATIVE_HEAD: &str = "#![crate_name = \"zsc_native\"]\n#![crate_type = \"lib\"]\n\n";
+
+/// `text`: the Rust of one side of the file
+fn rust_of(items: &[Item], side: Side, text: String, pieces: Vec<wasm::Piece>, files: Option<Files>) -> Rust {
     let mut fns = vec![];
     let mut first = None;
-    let mut names_files = false;
+    // (the native side may hold the file's `wasm fn`s too)
+    let mut names_files = side == Side::Native && rustcheck::names_files(&text);
     for it in items {
         match it {
-            Item::Fn { name, pos, wasm, simd, .. } => {
+            Item::Fn { name, pos, wasm, simd, only, .. } => {
                 fns.push((name.clone(), *pos));
-                if *wasm || *simd {
+                if if side == Side::Wasm { *wasm || *simd } else { *only == Some(ast::Only::Native) } {
                     first = first.or(Some(*pos));
                 }
             }
-            Item::WasmFn { text, pos: at, .. } | Item::WasmRaw(text, at) => {
+            Item::WasmFn { text, pos: at, .. } | Item::WasmRaw(text, at) if side == Side::Wasm => {
                 first = first.or(Some(*at));
                 names_files |= rustcheck::names_files(text);
             }
+            Item::NativeFn { name, pos: at, .. } if side == Side::Native => {
+                fns.push((name.clone(), *at));
+                first = first.or(Some(*at));
+            }
+            Item::NativeRaw(_, at) if side == Side::Native => first = first.or(Some(*at)),
             _ => {}
         }
     }
-    Rust { text: w.rust, pieces: w.pieces, fns, first: first.unwrap_or_default(), names_files }
+    Rust { side, text, pieces, files, fns, first: first.unwrap_or_default(), names_files }
 }
 
 pub fn send(out: &mut impl Write, messages: Vec<Value>) -> bool {

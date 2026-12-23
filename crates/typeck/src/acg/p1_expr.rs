@@ -10492,6 +10492,20 @@ impl Cx<'_> {
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
+        // (`X::from(a)` with `X: From<[T; N]>` and X one of std's collections, a VecDeque<T>: the prelude's `from(Vec<T>)`
+        // of the array moved into a Vec, as `VecDeque::from([..])` is)
+        if let Expr::Path(None, path) = strip_paren(func)
+            && let [owner, method] = path.segs.as_slice()
+            && method.name == "from"
+            && let [argument] = cargs.as_slice()
+            && let Some(&(_, Ty::Struct(sid))) = self.env.params.iter().rev().find(|(name, _)| name == &owner.name)
+            && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&i| i >= self.prog.prelude_from)
+            && matches!(self.prog.structs[self.prog.base_of(sid) as usize].name.as_str(), "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "VecDeque" | "BinaryHeap" | "LinkedList")
+            && matches!(self.peek(argument), Some(Ty::Array(..)))
+        {
+            let call = self.keep_expr(Expr::Call(func.clone(), vec![crate::acg::vec_from(argument.clone())]));
+            return self.call_inner(call, expected);
+        }
         if cargs.len() == 1 && let Expr::Path(q, path) = strip_paren(func)
             && matches!(path.segs.as_slice(), [tr, m] if tr.name == "FromIterator" && m.name == "from_iter")
             && !self.prog.user_traits.contains("FromIterator")
@@ -10914,7 +10928,7 @@ impl Cx<'_> {
             } else {
                 Expr::Paren(Box::new(Expr::Cast(Box::new(Expr::Paren(Box::new(x.clone()))), ty_named(&self.prog.tn(from)))))
             };
-            let cast = self.keep_expr(Expr::Cast(Box::new(inner), ty_named(&self.prog.tn(target))));
+            let cast = self.keep_expr(super::p2_call::from_cast(inner, Some(from), target, &self.prog.tn(target)));
             return self.expr(cast, Some(target));
         }
         // The standard reflexive conversion is available even when the type has
@@ -11085,7 +11099,11 @@ impl Cx<'_> {
                 }
             } else if crate::program::prim_from(source, target) {
                 if let Some(result) = self.result_of(target, "Infallible") {
-                    let cast = Expr::Cast(Box::new(arg.clone()), Box::new(written_target.clone()));
+                    let cast = if source == Ty::Bool && target.is_float() {
+                        super::p2_call::from_cast(arg.clone(), Some(source), target, &self.prog.tn(target))
+                    } else {
+                        Expr::Cast(Box::new(arg.clone()), Box::new(written_target.clone()))
+                    };
                     let call = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![cast]));
                     return self.expr(call, Some(result));
                 }
@@ -11170,7 +11188,7 @@ impl Cx<'_> {
                                 if !crate::program::prim_from(a, t) {
                                     return err(SP, format!("the trait `From<{}>` is not implemented for `{}` (E0277)", self.prog.tn(a), self.prog.tn(t)));
                                 }
-                                let cast = self.keep_expr(Expr::Cast(Box::new(x.clone()), ty_named(&self.prog.tn(t))));
+                                let cast = self.keep_expr(super::p2_call::from_cast(x.clone(), Some(a), t, &self.prog.tn(t)));
                                 return self.expr(cast, expected);
                             } else if self.no_trait_method(&n) {
                                 Some(format!("{}::from", self.prog.tn(t)))
@@ -11344,13 +11362,23 @@ impl Cx<'_> {
                     self.trait_candidate(&format!("{}::try_from", self.prog.tn(t)), "TryFrom").is_some()
                         && !self.peek(x).is_some_and(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char))
                 };
+                // (`f64::try_from(3u8)` / `f32::try_from(true)`: std's blanket TryFrom of a lossless From, never an error)
+                let float = t.or_else(|| if n == 2 { Ty::prim(&p.segs[0].name) } else { None });
+                if let Some(t) = float.filter(|&t| t.is_float() && !own(t))
+                    && let Some(source) = self.peek(x).filter(|&source| source != t && crate::program::prim_from(source, t))
+                    && let Some(rt) = self.result_of(t, "Infallible")
+                {
+                    let cast = super::p2_call::from_cast(x.clone(), Some(source), t, &self.prog.tn(t));
+                    let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![cast]));
+                    return self.expr(ok, Some(rt));
+                }
                 if let Some(t) = t.filter(|&t| t.is_int() && !own(t)) {
-                    if n == 2 && (p.segs[0].name == "Self" || instance_param)
-                        && self.peek(x).is_some_and(|source| crate::program::prim_from(source, t))
+                    // (and `i64::try_from(true)`, of a bool, which has no `try_into` of its own)
+                    if (n == 2 && (p.segs[0].name == "Self" || instance_param) || self.peek(x) == Some(Ty::Bool))
+                        && let Some(source) = self.peek(x).filter(|&source| crate::program::prim_from(source, t))
                         && let Some(rt) = self.result_of(t, "Infallible")
                     {
-                        let target = crate::parse::Ty::Path(None, path_of(&self.prog.tn(t)));
-                        let cast = Expr::Cast(Box::new(x.clone()), Box::new(target));
+                        let cast = super::p2_call::from_cast(x.clone(), Some(source), t, &self.prog.tn(t));
                         let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![cast]));
                         return self.expr(ok, Some(rt));
                     }
@@ -12117,6 +12145,18 @@ impl Cx<'_> {
                 chosen = one;
                 self.keep_overload.set(Some(one));
                 kept = true;
+            } else if let Some(g) = group
+                && !self.prog.has_param(st)
+                && self.prog.sigs[id as usize].self_ty.is_some_and(|t| !self.prog.match_ty(t, st, &mut vec![None; self.prog.sigs[id as usize].generics.len().max(1)]))
+                && let Some(first) = g.iter().copied().find(|&c| {
+                    self.prog.sigs[c as usize].self_ty.is_some_and(|t| self.prog.match_ty(t, st, &mut vec![None; self.prog.sigs[c as usize].generics.len().max(1)]))
+                        && self.prog.impl_bounds_hold(c, st)
+                })
+            {
+                // (two or more impls for the instance, `T::try_from(v)` of a `T = NonZero<u64>` among its TryFrom impls
+                // for each source type, where the path took one for another instance (`TryFrom<NonZero<u8>> for
+                // NonZero<i8>`): one of the instance's, among which pick_overload chooses by the arguments)
+                chosen = first;
             }
         }
         if let Expr::Path(Some(q), _) = &**func {

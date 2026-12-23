@@ -693,7 +693,7 @@ impl Cx<'_> {
                 let hi = self.bk.locals.len() as u32;
                 let n = self.bk.guard_binds.len();
                 self.bk.guard_binds.push((bk_l0, hi));
-                Some(n)
+                Some((n, hi, self.bk.loans.len()))
             } else {
                 None
             };
@@ -747,8 +747,16 @@ impl Cx<'_> {
                     }
                 }
             }
-            if let Some(n) = guard_saved {
+            if let Some((n, hi, first_loan)) = guard_saved {
                 self.bk.guard_binds.truncate(n);
+                for id in bk_l0..hi {
+                    let binding = &self.bk.locals[id as usize];
+                    if !binding.copy && !matches!(binding.ty, Ty::Ref(..))
+                        && self.bk.loans[first_loan..].iter().any(|loan| loan.place.local == id)
+                    {
+                        self.bk_ev(borrowck::Ev::GuardMove(id, arm.pos));
+                    }
+                }
                 if let Some((sp, m)) = self.bk.guard_err.take() {
                     return Err(self.at(sp, m));
                 }
@@ -3411,7 +3419,7 @@ impl Cx<'_> {
     /// Link the drop glue and its flag into the current catch boundary.
     /// All records in this function are detached together at return.
     #[cold]
-    fn register_cleanup(&mut self, loc: Loc, ty: Ty, flag: StackSlot, off: i32) {
+    pub(super) fn register_cleanup(&mut self, loc: Loc, ty: Ty, flag: StackSlot, off: i32) {
         let Some(&id) = self.prog.index.get("__exr_cleanup_push") else { return };
         let Some(&g) = self.prog.index.get(crate::prelude::DROP_GLUE) else { return };
         let data = match loc {

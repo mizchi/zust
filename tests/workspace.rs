@@ -442,6 +442,55 @@ pub fn run() -> (u8, u16, u16) {
     assert_eq!(actual, "(1, 2, 2)\n");
 }
 
+// (a method two crates' traits give a number and a slice, `ct_eq` of subtle's `ConstantTimeEq` and of ctutils'
+// generic `CtEq<Rhs = Self>`, in a crate that implements subtle's for a type of its own: the one of the trait the
+// module has in scope, as rustc's probe takes it, not subtle's everywhere (crypto-bigint's jacobi.rs))
+#[test]
+fn a_method_of_two_crates_traits_on_a_number_is_the_one_in_scope() {
+    let (actual, expected) = zustc_and_rustc(
+        "number_method_trait_scope",
+        &[
+            ("ws.txt", "lib subtle subtle.rs edition=2021\nlib ctutils ctutils.rs edition=2021\nbin app app.rs subtle ctutils edition=2021\n"),
+            ("subtle.rs", r#"
+#[derive(Clone, Copy, Debug)] pub struct Choice(pub u8);
+pub trait ConstantTimeEq { fn ct_eq(&self, other: &Self) -> Choice; }
+impl ConstantTimeEq for i8 { fn ct_eq(&self, o: &i8) -> Choice { Choice(20 + (*self == *o) as u8) } }
+impl<T: ConstantTimeEq> ConstantTimeEq for [T] { fn ct_eq(&self, o: &[T]) -> Choice { Choice(20 + (self.len() == o.len()) as u8) } }
+"#),
+            ("ctutils.rs", r#"
+#[derive(Clone, Copy, Debug)] pub struct Choice(pub u8);
+pub trait CtEq<Rhs: ?Sized = Self> { fn ct_eq(&self, other: &Rhs) -> Choice; }
+impl CtEq for i8 { fn ct_eq(&self, o: &i8) -> Choice { Choice(10 + (*self == *o) as u8) } }
+impl CtEq for u32 { fn ct_eq(&self, o: &u32) -> Choice { Choice(10 + (*self == *o) as u8) } }
+impl<T: CtEq> CtEq for [T] { fn ct_eq(&self, o: &[T]) -> Choice { Choice(10 + (self.len() == o.len()) as u8) } }
+"#),
+            ("app.rs", r#"
+pub struct W(pub u8);
+impl subtle::ConstantTimeEq for W { fn ct_eq(&self, o: &W) -> subtle::Choice { subtle::Choice(30 + (self.0 == o.0) as u8) } }
+mod jacobi {
+    use ctutils::{Choice, CtEq};
+    pub fn a(x: i8, y: i8) -> Choice { x.ct_eq(&y) }
+    pub fn b(x: &[i8], y: &[i8]) -> Choice { x.ct_eq(y) }
+    pub fn c(x: u32) -> Choice { x.ct_eq(&x) }
+}
+mod other {
+    use subtle::{Choice, ConstantTimeEq};
+    pub fn a(x: i8, y: i8) -> Choice { x.ct_eq(&y) }
+    pub fn b(x: &[i8], y: &[i8]) -> Choice { x.ct_eq(y) }
+}
+fn main() {
+    use subtle::ConstantTimeEq;
+    println!("{:?} {:?} {:?}", jacobi::a(1, 1), jacobi::b(&[1, 2], &[3]), jacobi::c(4));
+    println!("{:?} {:?}", other::a(1, 2), other::b(&[1], &[2]));
+    println!("{:?}", W(1).ct_eq(&W(1)));
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "Choice(11) Choice(10) Choice(11)\nChoice(20) Choice(21)\nChoice(31)\n");
+}
+
 // (clap's `impl From<OsStr> for std::ffi::OsString` beside the prelude's `String::from(&str)`, OsString being String
 // here: the overload group's numbering is a crate's, so `String::from` is the prelude's in `first` and the library's
 // impl in `names`. `__CowStr::into_owned` compiled in `first` and read from the cache by `names` and `app` called the

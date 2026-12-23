@@ -815,7 +815,9 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             _ => None,
         };
         if let Some(nm) = named {
-            return Ok(TySyn::App(nm.into(), tys()?));
+            // (a type without parameters, `io::Empty`, is the type's name itself, as `&__IoEmpty` in an impl is)
+            let args = tys()?;
+            return Ok(if args.is_empty() { TySyn::Named(nm.into()) } else { TySyn::App(nm.into(), args) });
         }
         match (p.segs[n - 2].name.as_str(), last.name.as_str()) {
             ("btree_set" | "binary_heap", "Iter") => {

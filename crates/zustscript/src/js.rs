@@ -1337,7 +1337,7 @@ impl<'a> Js<'a> {
                     let (args, ret) = (sig.args.clone(), sig.ret.clone());
                     // (a constructor is called with `new`: a function of its own)
                     let ctor = js.starts_with("new ");
-                    let zsc = self.info.zsc_externs.contains(n);
+                    let zsc = self.info.zsc_externs.contains_key(n);
                     if !ctor && (zsc || (!args.iter().any(is_option) && !needs_js_result(&ret))) {
                         return js;
                     }
@@ -1416,7 +1416,7 @@ impl<'a> Js<'a> {
                         }
                         Some(Callee::Extern(js)) => {
                             self.note_extern(n);
-                            if self.info.zsc_externs.contains(n) {
+                            if self.info.zsc_externs.contains_key(n) {
                                 return format!("{js}({})", a.join(", "));
                             }
                             let (sig, _, _) = &self.info.externs[n];
@@ -2552,7 +2552,7 @@ pub fn extern_check(items: &[Item], info: &Info) -> Option<(String, Vec<(usize, 
     for it in items {
         // (another zustscript module's function: its signature is read from its source, so there is nothing to compare)
         if let Item::Extern { name, module, pos, .. } = it
-            && !info.zsc_externs.contains(name)
+            && !info.zsc_externs.contains_key(name)
         {
             let (sig, _, js) = &info.externs[name];
             let g = if sig.generics.is_empty() { String::new() } else { format!("<{}>", sig.generics.join(", ")) };

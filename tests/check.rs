@@ -15490,6 +15490,148 @@ fn overlap_through_aliases_and_trait_objects_as_rustc_does() {
 }
 
 #[test]
+fn macro_rules_an_expansion_defines_again_as_rustc_does() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (each call's definition for the calls after it: wide's `impl_formatting_trait!` in each `define_simd!` call,
+    // which gave the last type's impls for every call, E0119)
+    for source in [
+        "macro_rules! define {\n    ($S:ident) => {\n        pub struct $S(u8);\n        macro_rules! fmt_impl {\n            ($Trait:path) => {\n                impl $Trait for $S {\n                    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result { write!(f, \"{}\", self.0) }\n                }\n            };\n        }\n        fmt_impl!(core::fmt::Debug);\n        fmt_impl!(core::fmt::Display);\n    };\n}\ndefine!(A);\ndefine!(B);\ndefine!(C);\nfn main() { println!(\"{:?} {} {:?}\", A(1), B(2), C(3)); }\n",
+        "macro_rules! define {\n    ($S:ident) => {\n        pub struct $S(u8);\n        macro_rules! inner { () => { impl $S { pub fn get(&self) -> u8 { self.0 } } }; }\n        inner!();\n    };\n}\ndefine!(A);\ndefine!(B);\nfn main() { let _ = (A(1).get(), B(2).get()); }\n",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn arrows_in_macro_calls_a_body_makes_bind_nothing_as_rustc_does() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (enumflags2's `for_each_uint!`, whose body calls `implement! { u8 => }`: no match arm binds `u8` there, and hygiene
+    // made it `u8__mh`)
+    for source in [
+        "macro_rules! for_each_uint {\n    ( $d:tt $tyvar:ident $dd:tt $docattr:ident => $($input:tt)* ) => {\n        macro_rules! implement {\n            ( $d $tyvar:ty => $d($d $docattr:meta)? ) => { $($input)* }\n        }\n        implement! { u8 => }\n        implement! { u16 => doc(hidden) }\n    }\n}\npub trait A { fn a(self) -> Self; }\nfor_each_uint! { $ty $hide_docs => impl A for $ty { fn a(self) -> Self { self } } }\nfn main() { println!(\"{}\", 3u8.a()); }\n",
+        "macro_rules! pick { (u8 => $v:expr) => { $v as u8 }; (u16 => $v:expr) => { $v as u16 } }\nmacro_rules! both { ($e:expr) => {{\n    let a: u8 = pick!(u8 => 1);\n    let b: u16 = pick!(u16 => 2);\n    let c = match (a, b).0.checked_add(1) { Some(k) => k as i32, None => 0 };\n    let d = match [a, 3][1] { k => k as i32 + $e };\n    (a, b, c, d)\n}} }\nfn main() { let k = 50; println!(\"{:?}\", both!(k)); }\n",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn a_consts_type_projects_the_impls_parameter_inside_it_as_rustc_does() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (enumflags2's `pub const CONST_TOKEN: ConstToken<T, T::Numeric>` in `impl<T> BitFlags<T> where T: BitFlag`, and
+    // elliptic-curve's `Odd<C::Uint>`: the projection is not the whole type, and `T` was not found)
+    for source in [
+        "pub trait B { type N; }\npub struct W<T>(T);\nimpl<T> W<T> where T: B {\n    pub const NONE: Option<T::N> = None;\n}\nfn main() {}\n",
+        "pub trait B { type N; }\npub struct W<T>(T);\nimpl<T> W<T> where T: B {\n    pub const NONE: Option<<T as B>::N> = None;\n}\nfn main() {}\n",
+        "pub trait B { type N; }\npub struct Tok<T, N>(Option<T>, Option<N>);\npub struct W<T>(T);\nimpl<T> W<T> where T: B {\n    pub const NONE: Tok<T, Option<T::N>> = Tok(None, None);\n}\nimpl B for u8 { type N = u16; }\nfn main() { let _t = W::<u8>::NONE; }\n",
+        "pub trait B { type N: Default + std::fmt::Debug + 'static; fn n() -> Self::N; }\npub struct W<T>(T);\nimpl<T> W<T> where T: B {\n    pub const NONE: Option<T::N> = None;\n    pub const EMPTY: &'static [T::N] = &[];\n    pub const PAIR: (Option<T::N>, u8) = (None, 7);\n    pub fn get() -> Option<T::N> { Self::NONE }\n}\nimpl B for u8 { type N = u16; fn n() -> u16 { 3 } }\nimpl B for i8 { type N = String; fn n() -> String { \"s\".into() } }\nfn main() {\n    let a = W::<u8>::NONE;\n    let b: Option<u16> = W::<u8>::get();\n    println!(\"{:?} {:?} {} {:?}\", a, b, W::<i8>::EMPTY.len(), W::<u8>::PAIR);\n    let c: Option<String> = W::<i8>::NONE;\n    println!(\"{:?} {:?}\", c.unwrap_or_default(), u8::n());\n}\n",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+    // (a use still compares the type the impl selects, `u8`'s `N` = `u16`, E0308)
+    let source = "pub trait B { type N; }\npub struct W<T>(T);\nimpl<T: B> W<T> {\n    pub const X: Option<T::N> = None;\n}\nimpl B for u8 { type N = u16; }\nfn main() { let x: Option<u32> = W::<u8>::X; }\n";
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|d| d.line == 7 && d.msg.contains("mismatched types")), "{diagnostics:?}");
+}
+
+#[test]
+fn a_where_clause_on_the_impls_self_type_gives_the_goal_as_rustc_does() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (elliptic-curve's NonIdentity: `impl<C, P> Mul<&NonIdentity<P>> for NonZeroScalar<C> where for<'a> &'a
+    // NonIdentity<P>: Mul<..>` takes `rhs * self` from its where clause, and the impl for the reference, `impl<C, P>
+    // Mul<..> for &NonIdentity<P> where P: Copy + ..`, asked `P: Copy` of the caller. A bound with bindings,
+    // `Mul<S, Output = P>`, and a where clause on the reference, with or without `for<'a>`, give the goal too, also with
+    // a reference in the trait's arguments, `for<'a> &'a NI<P>: Mul<&'a S>`)
+    for source in [
+        "use std::ops::Mul;\npub struct NI<P>(P);\npub struct S;\nimpl<P: Copy> Mul<S> for NI<P> { type Output = P; fn mul(self, _: S) -> P { self.0 } }\npub fn f<P>(r: NI<P>) -> P where NI<P>: Mul<S, Output = P> { r * S }\nfn main() {}\n",
+        "use std::ops::Mul;\n#[derive(Clone, Copy)] pub struct S<C>(C);\n#[derive(Clone, Copy)] pub struct NI<P>(P);\nimpl<C, P> Mul<S<C>> for &NI<P> where P: Copy + Mul<C, Output = P> {\n    type Output = NI<P>;\n    fn mul(self, rhs: S<C>) -> NI<P> { NI(self.0 * rhs.0) }\n}\nimpl<C, P> Mul<&NI<P>> for S<C> where for<'a> &'a NI<P>: Mul<S<C>, Output = NI<P>> {\n    type Output = NI<P>;\n    fn mul(self, rhs: &NI<P>) -> NI<P> { rhs * self }\n}\nfn main() {}\n",
+        "use std::ops::Mul;\npub struct NI<P>(P);\npub struct S;\npub struct W<P>(P);\nimpl<P: Copy> Mul<S> for &NI<P> { type Output = P; fn mul(self, _: S) -> P { self.0 } }\nimpl<P> W<P> where for<'a> &'a NI<P>: Mul<S, Output = P> { pub fn f(r: &NI<P>) -> P { r * S } }\nfn main() {}\n",
+        "use std::ops::Mul;\npub struct NI<P>(P);\npub struct S;\nimpl<P: Copy> Mul<S> for &NI<P> { type Output = P; fn mul(self, _: S) -> P { self.0 } }\npub fn f<'a, P>(r: &'a NI<P>) -> P where &'a NI<P>: Mul<S, Output = P> { r * S }\nfn main() {}\n",
+        "use std::ops::Mul;\npub struct NI<P>(P);\npub struct S;\nimpl<P: Copy> Mul<S> for &NI<P> { type Output = P; fn mul(self, _: S) -> P { self.0 } }\npub trait T { fn g(r: &NI<Self>) -> Self where Self: Sized; }\nimpl<P> T for P where for<'a> &'a NI<P>: Mul<S, Output = P> { fn g(r: &NI<P>) -> P { r * S } }\nfn main() {}\n",
+        "use std::ops::Mul;\npub struct NI<P>(P);\npub struct S;\nimpl<P: Copy> Mul<S> for &NI<P> { type Output = P; fn mul(self, _: S) -> P { self.0 } }\npub fn f<P>(r: &NI<P>) where for<'a> &'a NI<P>: Mul<S> { let _ = r * S; }\nfn main() {}\n",
+        "use std::ops::Mul;\n#[derive(Clone, Copy, Debug)] pub struct S<C>(C);\n#[derive(Clone, Copy, Debug)] pub struct NI<P>(P);\nimpl<C, P> Mul<S<C>> for &NI<P> where P: Copy + Mul<C, Output = P> {\n    type Output = NI<P>;\n    fn mul(self, rhs: S<C>) -> NI<P> { NI(self.0 * rhs.0) }\n}\nimpl<C, P> Mul<S<C>> for NI<P> where P: Copy + Mul<C, Output = P> {\n    type Output = NI<P>;\n    fn mul(self, rhs: S<C>) -> NI<P> { &self * rhs }\n}\nimpl<C, P> Mul<&NI<P>> for S<C> where for<'a> &'a NI<P>: Mul<S<C>, Output = NI<P>> {\n    type Output = NI<P>;\n    fn mul(self, rhs: &NI<P>) -> NI<P> { rhs * self }\n}\nimpl<C, P> Mul<NI<P>> for S<C> where NI<P>: Mul<S<C>, Output = NI<P>> {\n    type Output = NI<P>;\n    fn mul(self, rhs: NI<P>) -> NI<P> { rhs * self }\n}\nfn twice<P: Copy>(x: NI<P>) -> NI<P> where NI<P>: Mul<S<u32>, Output = NI<P>> { x * S(2u32) * S(1u32) }\nfn main() {\n    let a = S(3u32) * &NI(2u32);\n    let b = S(5u32) * NI(7u32);\n    let c = twice(NI(4u32));\n    println!(\"{:?} {:?} {:?}\", a, b, c);\n}\n",
+        "use std::ops::Mul;\npub struct NI<P>(P);\npub struct S;\nimpl<P: Copy> Mul<&S> for &NI<P> { type Output = P; fn mul(self, _: &S) -> P { self.0 } }\npub fn f<P>(r: &NI<P>, s: &S) -> P where for<'a> &'a NI<P>: Mul<&'a S, Output = P> { r * s }\nfn main() {}\n",
+        "use std::ops::Mul;\n#[derive(Clone, Copy, Debug)] pub struct S<C>(C);\n#[derive(Clone, Copy, Debug)] pub struct NI<P>(P);\nimpl<C: Copy, P> Mul<&S<C>> for &NI<P> where P: Copy + Mul<C, Output = P> {\n    type Output = NI<P>;\n    fn mul(self, rhs: &S<C>) -> NI<P> { NI(self.0 * rhs.0) }\n}\nimpl<C, P> Mul<&NI<P>> for &S<C> where for<'a> &'a NI<P>: Mul<&'a S<C>, Output = NI<P>> {\n    type Output = NI<P>;\n    fn mul(self, rhs: &NI<P>) -> NI<P> { rhs * self }\n}\nfn main() { let x = &S(3u32) * &NI(2u32); println!(\"{:?}\", x); }\n",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+    // (a where clause whose binding is not the impl's, `Output = u8` of an impl whose Output is `P`: still an error,
+    // E0308 in rustc)
+    let source = "use std::ops::Mul;\npub struct NI<P>(P);\npub struct S;\nimpl<P: Copy> Mul<S> for NI<P> { type Output = P; fn mul(self, _: S) -> P { self.0 } }\npub fn f<P>(r: NI<P>) -> P where NI<P>: Mul<S, Output = u8> { r * S }\nfn main() {}\n";
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|d| d.line == 5), "{diagnostics:?}");
+}
+
+#[test]
+fn an_associated_types_method_comes_from_the_trait_in_scope_as_rustc_does() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (elliptic-curve's `self.scalar.ct_eq(..)` of `C::Scalar: CtEq + PrimeField`, with subtle's ConstantTimeEq, a
+    // supertrait of PrimeField, imported and ctutils' CtEq not: rustc takes an associated type's methods from the
+    // traits in scope, and zustc took CtEq's, whose `Choice` is another type)
+    for source in [
+        "mod a { pub struct Ca; pub trait Eq1 { fn ct_eq(&self, o: &Self) -> Ca; } }\nmod b { pub struct Cb; pub trait Eq2 { fn ct_eq(&self, o: &Self) -> Cb; } }\nmod c { pub trait Curve { type Scalar: super::a::Eq1 + super::b::Eq2; } }\nuse b::{Cb, Eq2};\npub struct W<C: c::Curve> { s: C::Scalar }\nimpl<C: c::Curve> W<C> { pub fn eq(&self, o: &Self) -> Cb { self.s.ct_eq(&o.s) } }\nfn main() {}\n",
+        "mod a { pub struct Ca; pub trait CtEq { fn ct_eq(&self, o: &Self) -> Ca; } }\nmod b { pub struct Cb; pub trait ConstantTimeEq { fn ct_eq(&self, o: &Self) -> Cb; } pub trait Field: ConstantTimeEq {} pub trait PrimeField: Field {} }\nmod c { pub trait Curve { type Scalar: super::a::CtEq + super::b::PrimeField; } }\nuse b::{Cb, ConstantTimeEq};\npub struct W<C: c::Curve> { s: C::Scalar }\nimpl<C: c::Curve> W<C> { pub fn eq(&self, o: &Self) -> Cb { self.s.ct_eq(&o.s) } }\nfn main() {}\n",
+        "mod a { pub struct Ca; pub trait Eq1 { fn ct_eq(&self, o: &Self) -> Ca; } }\nmod b { pub struct Cb; pub trait Eq2 { fn ct_eq(&self, o: &Self) -> Cb; } }\nuse b::{Cb, Eq2};\npub fn g<T: Iterator>(x: &T::Item, y: &T::Item) -> Cb where T::Item: a::Eq1 + b::Eq2 { x.ct_eq(y) }\nfn main() {}\n",
+        "mod a { pub struct Ca(pub u8); pub trait CtEq { fn ct_eq(&self, o: &Self) -> Ca; } }\nmod b { pub struct Cb(pub u8); pub trait ConstantTimeEq { fn ct_eq(&self, o: &Self) -> Cb; } pub trait Field: ConstantTimeEq {} }\nmod c { pub trait Curve { type Scalar: super::a::CtEq + super::b::Field; } }\nmod imp {\n    use super::a::{Ca, CtEq}; use super::b::{Cb, ConstantTimeEq, Field};\n    pub struct S(pub u8);\n    impl CtEq for S { fn ct_eq(&self, o: &Self) -> Ca { Ca(10 + (self.0 == o.0) as u8) } }\n    impl ConstantTimeEq for S { fn ct_eq(&self, o: &Self) -> Cb { Cb(20 + (self.0 == o.0) as u8) } }\n    impl Field for S {}\n    pub struct K;\n    impl super::c::Curve for K { type Scalar = S; }\n}\nuse b::{Cb, ConstantTimeEq};\npub struct W<C: c::Curve> { s: C::Scalar }\nimpl<C: c::Curve> W<C> { pub fn eq(&self, o: &Self) -> Cb { self.s.ct_eq(&o.s) } }\nfn main() {\n    let w = W::<imp::K> { s: imp::S(1) };\n    let v = W::<imp::K> { s: imp::S(1) };\n    println!(\"{}\", w.eq(&v).0);\n}\n",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn a_method_of_a_supertrait_far_down_the_bounds_is_found_as_rustc_does() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (elliptic-curve's `self.inner.ct_lt(&other.inner).into()` of `inner: C::Uint` with `Uint: FixedInteger`,
+    // crypto-bigint's `trait FixedInteger: .. + Integer` and `trait Integer: .. + CtLt + ..` of some 70 supertraits:
+    // the walk of the supertraits stopped after 16, so the call's type was not known, and the `into` was taken as
+    // `From<u8>`'s)
+    for source in [
+        "pub struct Ca(pub u8);\npub struct Cb(pub u8);\nimpl From<u8> for Cb { fn from(x: u8) -> Cb { Cb(x) } }\nimpl From<Ca> for Cb { fn from(c: Ca) -> Cb { Cb(c.0) } }\npub trait Lt { fn ct_lt(&self, o: &Self) -> Ca; }\npub trait M1 {} pub trait M2 {} pub trait M3 {} pub trait M4 {} pub trait M5 {} pub trait M6 {} pub trait M7 {} pub trait M8 {} pub trait M9 {} pub trait M10 {} pub trait M11 {} pub trait M12 {} pub trait M13 {} pub trait M14 {} pub trait M15 {} pub trait M16 {} pub trait M17 {} pub trait M18 {} \npub trait Integer: Lt + M1 + M2 + M3 + M4 + M5 + M6 + M7 + M8 + M9 + M10 + M11 + M12 + M13 + M14 + M15 + M16 + M17 + M18 {}\npub trait Fixed: Integer + Copy {}\npub trait Curve { type Uint: Fixed; }\npub fn f<C: Curve>(a: &C::Uint, b: &C::Uint) -> Cb { a.ct_lt(b).into() }\nfn main() {}\n",
+        "pub struct Ca(pub u8);\npub struct Cb(pub u8);\nimpl From<u8> for Cb { fn from(x: u8) -> Cb { Cb(x) } }\nimpl From<Ca> for Cb { fn from(c: Ca) -> Cb { Cb(c.0) } }\npub trait Lt { fn ct_lt(&self, o: &Self) -> Ca; }\npub trait M1 {} pub trait M2 {} pub trait M3 {} pub trait M4 {} pub trait M5 {} pub trait M6 {} pub trait M7 {} pub trait M8 {} pub trait M9 {} pub trait M10 {} pub trait M11 {} pub trait M12 {} pub trait M13 {} pub trait M14 {} pub trait M15 {} pub trait M16 {} pub trait M17 {} pub trait M18 {} \npub trait Integer: Lt + M1 + M2 + M3 + M4 + M5 + M6 + M7 + M8 + M9 + M10 + M11 + M12 + M13 + M14 + M15 + M16 + M17 + M18 {}\npub trait Fixed: Integer + Copy {}\npub fn g<X: Fixed>(a: &X, b: &X) -> Cb { a.ct_lt(b).into() }\nfn main() {}\n",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn the_trait_of_the_impl_around_a_method_call_is_in_scope_as_rustc_has_it() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (tokio's net/addr.rs: `SocketAddr::V4(*self).to_socket_addrs(sealed::Internal)` in `impl sealed::ToSocketAddrsPriv
+    // for SocketAddrV4`, whose module never imports the trait, beside std's `ToSocketAddrs::to_socket_addrs(&self)`:
+    // the impl's trait is in scope in it, so the call is that trait's, not std's E0061)
+    let source = r#"
+mod addr {
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+    pub trait ToAddrs: sealed::Priv {}
+    impl ToAddrs for SocketAddr {}
+    impl sealed::Priv for SocketAddr {
+        fn to_socket_addrs(&self, _: sealed::Internal) -> u16 { self.port() }
+    }
+    impl sealed::Priv for SocketAddrV4 {
+        fn to_socket_addrs(&self, _: sealed::Internal) -> u16 { SocketAddr::V4(*self).to_socket_addrs(sealed::Internal) + 1 }
+    }
+    pub fn run() -> u16 {
+        use sealed::Priv;
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 80).to_socket_addrs(sealed::Internal)
+    }
+    pub(crate) mod sealed {
+        pub struct Internal;
+        pub trait Priv { fn to_socket_addrs(&self, _: Internal) -> u16; }
+    }
+}
+fn main() { println!("{}", addr::run()); }
+"#;
+    let diags = check(source);
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
 fn scoped_local_lints_follow_the_binding_and_its_reads() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     for (src, message, line) in [

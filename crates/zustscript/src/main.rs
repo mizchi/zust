@@ -32,6 +32,7 @@ mod ast;
 mod check;
 mod emit;
 mod js;
+mod link;
 mod lower;
 mod lsp;
 mod mapper;
@@ -179,24 +180,54 @@ fn compile() {
         if !a.errors.is_empty() {
             report(&file, &src, &a.errors);
         }
-        for (_, e) in &a.imports {
-            match &e.file {
-                Some((f, s)) => report(f, s, &[(e.pos, e.msg.clone())]),
-                None => report(&file, &src, &[(e.pos, e.msg.clone())]),
-            }
-        }
+        report_imports(&file, &src, &a.imports);
         std::process::exit(1);
     }
     report_warnings(&file, &src, &a.warnings);
-    let (mut items, mut info) = (a.items, a.info);
+    let (mut items, mut info, linked) = (a.items, a.info, a.linked);
     // (a method call is a call of its `impl`'s function from here on)
     ast::desugar_methods(&mut items, &mut info);
     let exported = |n: &str| items.iter().any(|it| matches!(it, ast::Item::Fn { name, public: true, .. } | ast::Item::WasmFn { name, public: true, .. } | ast::Item::NativeFn { name, public: true, .. } if name == n));
     if let Some(n) = entries.iter().find(|n| !exported(n)) {
         die(&format!("--entry {n}: {file} exports no function `{n}`{}", if native && n == "main" { " (`@native export fn main() -> () { .. }`, or name another with --entry)" } else { "" }));
     }
-    let mut errors = if emit_rust || !entries.is_empty() { vec![] } else { target::native_errors(&items, &info) };
-    let left_out = target::select(&mut items, &info, &entries, emit_rust);
+    if emit_rust {
+        // (the modules it imports are one program with it)
+        let link::Linked { mut items, info, files } = linked.expect("linked for Rust");
+        let stop = |errors: Vec<(ast::Pos, String)>| -> ! {
+            let (own, others) = files.split(analysis::sorted(errors));
+            if !own.is_empty() {
+                report(&file, &src, &own);
+            }
+            report_imports(&file, &src, &others);
+            std::process::exit(1)
+        };
+        let errors = target::select(&mut items, &info, &entries, true, Some(&files));
+        if !errors.is_empty() {
+            stop(errors);
+        }
+        let rust = lower::rust_module(&items, &info, &files).unwrap_or_else(|errors| stop(errors));
+        if native {
+            let run = native_main(&items, &info, &entries).unwrap_or_else(|e| stop(vec![e]));
+            let app = if out_dir.is_dir() { out_dir.join(&stem) } else { out_dir };
+            let errors = executable(&app, rust, &run, &items, &files, &input, zustc.unwrap_or_else(default_zustc), opt);
+            if !errors.is_empty() {
+                stop(errors);
+            }
+            eprintln!("zsc: {file} → {}", app.display());
+            return;
+        }
+        std::fs::create_dir_all(&out_dir).unwrap_or_else(|e| die(&format!("{}: {e}", out_dir.display())));
+        let path = out_dir.join(format!("{stem}.rs"));
+        if let Ok(existing) = path.canonicalize() && Some(existing) == input.canonicalize().ok() {
+            die("the Rust output would overwrite the input; choose another directory with -o");
+        }
+        publish_atomic(&path, rust.text);
+        eprintln!("zsc: {file} → {}", path.display());
+        return;
+    }
+    let mut errors = if entries.is_empty() { target::native_errors(linked.as_ref()) } else { vec![] };
+    let left_out = target::select(&mut items, &info, &entries, false, None);
     if !no_native_exports {
         errors.extend(left_out);
     }
@@ -206,32 +237,6 @@ fn compile() {
     if !errors.is_empty() {
         report(&file, &src, &analysis::sorted(errors));
         std::process::exit(1);
-    }
-    if emit_rust {
-        let rust = lower::rust_module(&items, &info).unwrap_or_else(|mut errors| {
-            errors.sort_by_key(|(pos, _)| (pos.line, pos.col));
-            errors.dedup();
-            report(&file, &src, &errors);
-            std::process::exit(1)
-        });
-        if native {
-            let run = native_main(&items, &info, &entries).unwrap_or_else(|e| {
-                report(&file, &src, &[e]);
-                std::process::exit(1)
-            });
-            let app = if out_dir.is_dir() { out_dir.join(&stem) } else { out_dir };
-            executable(&app, &(rust + &run), &input, zustc.unwrap_or_else(default_zustc), opt);
-            eprintln!("zsc: {file} → {}", app.display());
-            return;
-        }
-        std::fs::create_dir_all(&out_dir).unwrap_or_else(|e| die(&format!("{}: {e}", out_dir.display())));
-        let path = out_dir.join(format!("{stem}.rs"));
-        if let Ok(existing) = path.canonicalize() && Some(existing) == input.canonicalize().ok() {
-            die("the Rust output would overwrite the input; choose another directory with -o");
-        }
-        publish_atomic(&path, rust);
-        eprintln!("zsc: {file} → {}", path.display());
-        return;
     }
     let opts = emit::Options { jsx_runtime: &jsx_runtime, shared_runtime: !inline_runtime, all_js, no_simd };
     let emit::Output { js: j, body, simd, lowered, raw } = emit::module(&items, &info, &opts).unwrap_or_else(|errors| {
@@ -340,8 +345,8 @@ fn native_main(items: &[ast::Item], info: &check::Info, entries: &[String]) -> R
     Ok(format!("fn main() {{\n    {body}\n}}\n"))
 }
 
-/// Writes `<app>.native.rs` and has zustc make `app` of it
-fn executable(app: &std::path::Path, rust: &str, input: &std::path::Path, zustc: PathBuf, opt: bool) {
+/// Writes `<app>.native.rs` and has zustc make `app` of it. `run`: Rust's `main`. Gives zustc's errors, in the .zsc file
+fn executable(app: &std::path::Path, rust: lower::Module, run: &str, items: &[ast::Item], files: &link::Files, input: &std::path::Path, zustc: PathBuf, opt: bool) -> Vec<(ast::Pos, String)> {
     if let Ok(existing) = app.canonicalize() && Some(existing) == input.canonicalize().ok() {
         die("the program would overwrite the input; choose another path with -o");
     }
@@ -352,15 +357,36 @@ fn executable(app: &std::path::Path, rust: &str, input: &std::path::Path, zustc:
     rs.push(".native.rs");
     let rs = PathBuf::from(rs);
     // (zustc, as rustc, takes the crate's name from the file's otherwise: `x.native.rs` gives none)
-    publish_atomic(&rs, format!("// generated by zsc: a zustscript program (compiled by zustc)\n#![crate_name = \"zsc_native\"]\n\n{rust}"));
+    let rust = rust.after("// generated by zsc: a zustscript program (compiled by zustc)\n#![crate_name = \"zsc_native\"]\n\n");
+    let text = rust.text + run;
+    publish_atomic(&rs, &text);
     let mut cmd = Command::new(&zustc);
     if opt {
         cmd.arg("-O");
     }
-    let st = cmd.arg(&rs).arg("-o").arg(app).status().unwrap_or_else(|e| die(&format!("running {}: {e} (set --zustc or ZUSTC)", zustc.display())));
-    if !st.success() {
+    let o = cmd.arg(&rs).arg("-o").arg(app).stdout(std::process::Stdio::inherit()).output().unwrap_or_else(|e| die(&format!("running {}: {e} (set --zustc or ZUSTC)", zustc.display())));
+    let said = String::from_utf8_lossy(&o.stderr);
+    if o.status.success() {
+        eprint!("{said}");
+        return vec![];
+    }
+    let fns: Vec<(String, ast::Pos)> = items.iter().filter_map(|it| if let ast::Item::Fn { name, pos, .. } | ast::Item::NativeFn { name, pos, .. } = it { Some((name.clone(), *pos)) } else { None }).collect();
+    // (a build stops at its first error: a check gives them all)
+    let found = match rustcheck::names_files(&text) {
+        false => rustcheck::run(&zustc, rustcheck::Side::Native, &text, || false, &|| ()),
+        true => rustcheck::Outcome::Canceled,
+    };
+    let found = match found {
+        rustcheck::Outcome::Checked(errors) if !errors.is_empty() => errors,
+        _ => rustcheck::parse(&said),
+    };
+    let errors = rustcheck::place_errors(&found, &rust.pieces, &|js| rustcheck::position(&fns, js), &|p| files.local(p));
+    // (one of the Rust zsc adds, or without a place, is about no line of the file)
+    if errors.iter().all(|e| e.0 == ast::Pos::default()) {
+        eprint!("{said}");
         die(&format!("zustc failed on {}", rs.display()));
     }
+    errors
 }
 
 /// `--check-externs`: writes `<stem>.externs.ts` (each extern's TS declaration assigned to its zustscript type) and
@@ -429,6 +455,16 @@ fn report(file: &str, src: &str, errs: &[(ast::Pos, String)]) {
         }
     }
     eprintln!("{} error(s)", errs.len());
+}
+
+/// Those of the files it imports, each in its own
+fn report_imports(file: &str, src: &str, errors: &[(ast::Pos, tsimport::TsError)]) {
+    for (_, e) in errors {
+        match &e.file {
+            Some((f, s)) => report(f, s, &[(e.pos, e.msg.clone())]),
+            None => report(file, src, &[(e.pos, e.msg.clone())]),
+        }
+    }
 }
 
 fn report_warnings(file: &str, src: &str, ws: &[(ast::Pos, String)]) {

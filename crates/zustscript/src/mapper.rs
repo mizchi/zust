@@ -119,8 +119,8 @@ fn types(path: &Path, text: &str) -> Types {
     let (mut items, mut info) = (a.items, a.info);
     if ok {
         ast::desugar_methods(&mut items, &mut info);
-        errors.extend(crate::target::native_errors(&items, &info));
-        crate::target::select(&mut items, &info, &[], false);
+        errors.extend(crate::target::native_errors(a.linked.as_ref()));
+        crate::target::select(&mut items, &info, &[], false, None);
         let opts = emit::Options { jsx_runtime: "react/jsx-runtime", shared_runtime: false, all_js: false, no_simd: false };
         if let Err(e) = emit::module(&items, &info, &opts) {
             errors.extend(e);

@@ -25500,3 +25500,70 @@ fn part253_trait_methods_beside_std_types_own() {
         ("trait Has { fn contains(&self, x: &i32) -> u8; }\nimpl Has for Vec<i32> { fn contains(&self, _x: &i32) -> u8 { 0 } }\nfn f() -> bool {\n    let v = vec![1]; v.contains(&1)\n}\n", Some((4, "mismatched types")), Some((4, "mismatched types"))),
     ]);
 }
+
+#[test]
+fn guard_borrows_end_before_a_by_value_binding_moves() {
+    let src = r#"
+fn main() {
+    let mut x = Some(Some(String::new()));
+    match x {
+        Some(y) if let Some(ref s) = y => { let _n = s.len(); }
+        _ => {}
+    }
+}
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|(_, msg)| msg.contains("cannot move out") && msg.contains("borrowed")), "{ds:?}");
+    for valid in [
+        src.replace("Some(y)", "Some(ref mut y)").replace(" = y =>", " = *y =>"),
+        src.replace(" = y => { let _n = s.len(); }", " = y && s.is_empty() => { drop(y); }"),
+        src.replace("String::new()", "1u8").replace("s.len()", "*s"),
+    ] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{valid}: {ds:?}");
+    }
+}
+
+#[test]
+fn slice_views_borrow_the_original_deref_receiver() {
+    let base = r#"
+use std::ops::Deref;
+use std::sync::Arc;
+struct Bytes(Vec<u8>);
+impl Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &self.0 }
+}
+fn main() {}
+"#;
+    for (receiver, result) in [
+        ("&Bytes", "Option<&'static u8> { b.first() }"),
+        ("Bytes", "Option<&'static u8> { b.first() }"),
+        ("&Bytes", "&'static [u8] { b.split_at(1).0 }"),
+        ("Box<Bytes>", "Option<&'static u8> { b.first() }"),
+        ("&Arc<Bytes>", "Option<&'static u8> { b.first() }"),
+    ] {
+        let src = format!("{base}fn f(b: {receiver}) -> {result}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|(_, msg)| msg.contains("lifetime") || msg.contains("E0515")), "{src}: {ds:?}");
+        let valid = src.replace("'static ", "").replace("b: Bytes", "b: &Bytes").replace("b: Box", "b: &Box");
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{valid}: {ds:?}");
+    }
+}
+
+#[test]
+fn shared_stores_keep_the_argument_loan_while_the_container_is_used() {
+    for (init, store) in [
+        ("let c = std::sync::Mutex::new(&x);", "*c.lock().unwrap() = &*y;"),
+        ("let c = std::sync::RwLock::new(&x);", "*c.write().unwrap() = &*y;"),
+        ("let (c, _) = std::sync::mpsc::channel();", "let _ = c.send(&*y);"),
+    ] {
+        let src = format!("fn main() {{ let x = 0; let y = Box::new(1); {init} {store} drop(y); drop(c); }}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|(_, msg)| msg.contains("cannot move out") && msg.contains("borrowed")), "{src}: {ds:?}");
+        let valid = src.replace("drop(y); drop(c);", "drop(c); drop(y);");
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{valid}: {ds:?}");
+    }
+}

@@ -1,0 +1,6 @@
+// Native code: an `Option` goes between the modules as it is
+import { half } from "./lib.zsc";
+
+native fn print(line: &str) { println!("{line}") }
+
+@native export fn main() -> () { print(`${half(half(Some(12))).unwrap_or(-1)} ${half(half(Some(6))).unwrap_or(-1)} ${half(None).is_some()}`); }

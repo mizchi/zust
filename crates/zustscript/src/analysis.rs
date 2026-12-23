@@ -11,10 +11,13 @@ use crate::ast::{self, Item, Pos};
 use crate::check::{Checker, Info, Notes};
 use crate::parse::{Parser, Segment};
 use crate::symbols;
+use crate::link::{self, Linked};
 use crate::tsimport::TsError;
+use crate::zscimport::Module;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The stack the front end and the emitters need for the deepest source the parser accepts: run them in a thread
@@ -90,6 +93,8 @@ pub struct Expanded {
     pub items: Vec<Item>,
     /// each with the import it comes from. Such an import may bring less to `items` than it names
     pub errors: Vec<(Pos, TsError)>,
+    /// the zustscript modules read
+    pub modules: Vec<Rc<Module>>,
 }
 
 impl Expanded {
@@ -97,7 +102,7 @@ impl Expanded {
     pub fn new(items: Vec<Item>, errors: Vec<TsError>, starts: Vec<(Pos, usize)>) -> Expanded {
         let import = |k: usize| starts.iter().rev().find(|s| s.1 <= k).map_or(Pos::default(), |s| s.0);
         let errors = errors.into_iter().enumerate().map(|(k, e)| (import(k), e)).collect();
-        Expanded { items, errors }
+        Expanded { items, errors, modules: vec![] }
     }
 
     /// The items, if every import worked
@@ -119,6 +124,8 @@ pub struct Analysis {
     pub warnings: Vec<Diag>,
     /// (empty unless the target asks for it)
     pub index: symbols::Index,
+    /// The file with the modules it imports, if it has a native side (or the target is Rust) and no error
+    pub linked: Option<Linked>,
 }
 
 impl Analysis {
@@ -146,7 +153,8 @@ pub fn analyze(src: &str, path: &Path, sources: &Sources, target: Target) -> Ana
     let (items, segs, mut errors) = parser.file_recovering();
     let base = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let decls = target.index.then(|| symbols::decls(&items, &parser.names, src));
-    let zsc = crate::zscimport::expand(items, &base, &mut vec![sources.key(path)], sources);
+    let native = target.rust || crate::target::has_native(&items);
+    let zsc = crate::zscimport::expand(items, &base, &mut vec![sources.key(path)], sources, native);
     let ts = crate::tsimport::expand(zsc.items, &base, sources);
     let mut imports = zsc.errors;
     imports.extend(ts.errors);
@@ -181,10 +189,15 @@ pub fn analyze(src: &str, path: &Path, sources: &Sources, target: Target) -> Ana
         }
     }
     errors.extend(found);
+    let mut linked = None;
     if errors.is_empty() && imports.is_empty() {
-        errors = crate::target::check(&items, &info, target);
+        linked = native.then(|| link::link(sources.key(path), src, &items, &info, &zsc.modules));
+        match &linked {
+            None => errors = crate::target::check(&items, &info, target, None),
+            Some(l) => (errors, imports) = l.files.split(crate::target::check(&l.items, &l.info, target, Some(&l.files))),
+        }
     }
-    Analysis { items, info, errors: sorted(errors), imports, warnings: sorted(warnings), index }
+    Analysis { linked, items, info, errors: sorted(errors), imports, warnings: sorted(warnings), index }
 }
 
 /// Is a diagnostic at a position one of the repaired file too: is its declaration free of names whose declarations
