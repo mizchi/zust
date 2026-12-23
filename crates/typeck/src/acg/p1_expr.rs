@@ -1921,7 +1921,8 @@ impl Cx<'_> {
             // (and `NonNull<T>` → `NonNull<dyn Trait>`, one pointer the pair replaces: anyhow's `Ref::from_raw(NonNull::
             // new_unchecked(addr_of!((*p)._object).cast_mut()))` for a `Ref<dyn StdError>`)
             let nonnull = self.prog.structs[wb as usize].name == "NonNull" && self.prog.struct_item.get(wb as usize).is_some_and(|&i| i >= self.prog.prelude_from);
-            if wb == gb && (self.prog.is_prelude_rc(wb) || nonnull) {
+            let weak = matches!(self.std_struct_name(ws), "__RcWeak" | "__ArcWeak");
+            if wb == gb && (self.prog.is_prelude_rc(wb) || weak || nonnull) {
                 let (wa, ga) = (self.prog.structs[ws as usize].args.first().copied(), self.prog.structs[gs as usize].args.first().copied());
                 match (wa, ga) {
                     (Some(Ty::Dyn(w)), Some(Ty::Dyn(g))) if w != g => {
@@ -11386,6 +11387,23 @@ impl Cx<'_> {
         if let (Expr::Path(None, p), [x]) = (&**func, cargs.as_slice()) {
             let n = p.segs.len();
             if (n == 2 || n == 3) && p.segs[n - 1].name == "try_from" {
+                // Owned slice-to-array TryFrom preserves the allocation.
+                // The Err payload is the original slice owner.
+                if let Some(target) = self.path_owner_ty(p)
+                    && let Some(source) = self.peek(x)
+                {
+                    let owner = |ty| match ty {
+                        Ty::Box(inner) => Some((None, *inner)),
+                        _ => self.prog.rc_receiver(ty).map(|(base, t)| (Some(base), t)),
+                    };
+                    if let (Some((to, Ty::Array(a, n))), Some((from, Ty::Slice(b)))) = (owner(target), owner(source))
+                        && to == from && a == b
+                        && let Some(&result) = self.prog.struct_index.get("Result")
+                    {
+                        let rs = self.prog.instantiate(result, vec![target, source])?;
+                        return self.owned_slice_try_into(x, rs, n);
+                    }
+                }
                 // An impl for a primitive may call a different TryFrom impl imported from another crate.
                 if n == 2 && p.segs[0].name == "Self" && p.segs[1].args.is_empty() && self.callee(func).is_none()
                     && let Some(target) = self.env.self_ty.filter(|ty| ty.is_int())

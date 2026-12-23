@@ -4092,6 +4092,17 @@ impl Cx<'_> {
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(cargs[0].clone()), "into_boxed_slice".into(), vec![], vec![], sp));
                 return self.expr(ne, expected).map(Some);
             }
+            // An owned array moves into the allocation. Only a shared
+            // slice needs to clone its elements.
+            if !user_from && to_slice && matches!(arg, Some(Ty::Array(..))) {
+                let mut path = p.clone();
+                let last = path.segs.last_mut().unwrap();
+                last.name = "new".into();
+                last.text = "new".into();
+                path.segs[n - 2].args.clear();
+                let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path)), cargs.to_vec()));
+                return self.expr(call, expected).map(Some);
+            }
             if !user_from && (to_slice || matches!(arg, Some(Ty::Ref(_, Ty::Slice(_))))) && !matches!(arg, Some(Ty::Box(_) | Ty::Struct(_))) {
                 let sp = crate::parse::Span { start: p.pos, at: p.pos };
                 let v = Expr::MethodCall(Box::new(cargs[0].clone()), "to_vec".into(), vec![], vec![], sp);

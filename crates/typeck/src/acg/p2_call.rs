@@ -3745,7 +3745,7 @@ impl Cx<'_> {
             if method == "try_into" && margs.is_empty() {
                 if let Some(Ty::Struct(rs)) = self.lets.get(&(e as *const Expr as usize)).copied().or(expected) {
                     if let Some(&Ty::Box(Ty::Array(_, n))) = self.prog.structs[rs as usize].args.first() {
-                        return self.box_slice_try_into(recv, rs, *n);
+                        return self.owned_slice_try_into(recv, rs, *n);
                     }
                 }
             }

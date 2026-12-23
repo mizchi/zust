@@ -52,8 +52,8 @@ impl Cx<'_> {
     }
 
     /// `b.try_into()` of a `Box<[T]>` into a `Box<[T; N]>` (miniz_oxide's `vec![0; N].into_boxed_slice().try_into()`),
-    /// rs the Result: the same allocation, Ok when the length is N, else Err with the box back
-    pub(crate) fn box_slice_try_into(&mut self, recv: &Expr, rs: u32, n: u32) -> R<V> {
+    /// rs the Result: the same allocation, Ok when the length is N, else Err with the original owner back
+    pub(crate) fn owned_slice_try_into(&mut self, recv: &Expr, rs: u32, n: u32) -> R<V> {
         let (v, vt) = self.expr(recv, None)?;
         let Some(v) = v else { return Ok((None, Ty::Never)) };
         let vs = &self.prog.structs[rs as usize].variants;
