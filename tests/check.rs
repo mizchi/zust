@@ -5560,6 +5560,60 @@ impl std::fmt::Display for Id { fn fmt(&self, f: &mut std::fmt::Formatter) -> st
 }
 
 #[test]
+fn what_a_map_or_a_set_gives_does_not_borrow_the_key_it_is_asked_with() {
+    // (rustc accepts the first of each and rejects the second)
+    let check = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        s.check(src).first().map(|d| d.msg.clone())
+    };
+    let items = r##"use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+struct I(u8);
+struct Pairs<K, V>(Vec<(K, V)>);
+impl<K, V> Pairs<K, V> {
+    fn get<Q: ?Sized + PartialEq>(&self, k: &Q) -> Option<&V> where K: std::borrow::Borrow<Q> { self.0.iter().find(|p| p.0.borrow() == k).map(|p| &p.1) }
+}
+fn same<'x, 'y>(k: &'x &'y str) -> &'x &'y str { k }
+fn main() {}
+"##;
+    // (a value found by a text of the fn's own, returned: schemars_derive's name.rs)
+    let by_text = |map: &str, body: &str| format!("{items}fn f<'a>(mut m: {map}) -> Vec<&'a I> {{ let s = String::from(\"0,1\"); let mut t: Vec<&'a I> = Vec::new(); {body} t }}");
+    for map in ["HashMap<String, &'a I>", "BTreeMap<String, &'a I>", "HashMap<&'a str, &'a I>", "Pairs<String, &'a I>"] {
+        for body in [
+            "if let Some(x) = m.get(s.as_str()) { t.push(x); }",
+            "for p in s.split(',') { if let Some(x) = m.get(p) { t.push(*x); } }",
+        ] {
+            assert_eq!(check(&by_text(map, body)), None, "{map} {body}");
+        }
+    }
+    for body in [
+        "let x = m.remove(s.as_str()).unwrap(); t.push(x);",
+        "let x = m.get_mut(s.as_str()).unwrap(); t.push(*x);",
+        "let (_, x) = m.get_key_value(s.as_str()).unwrap(); t.push(*x);",
+        "let x = m[s.as_str()]; t.push(x);",
+    ] {
+        assert_eq!(check(&by_text("HashMap<String, &'a I>", body)), None, "{body}");
+    }
+    let of_set = |set: &str, body: &str| format!("{items}fn f<'a>(g: &[&'a str]) -> Vec<&'a str> {{ let s = String::from(\"0\"); let mut m: {set}<&str> = g.iter().copied().collect(); let mut t: Vec<&'a str> = Vec::new(); {body} t }}");
+    for set in ["HashSet", "BTreeSet"] {
+        assert_eq!(check(&of_set(set, "if let Some(x) = m.get(s.as_str()) { t.push(x); }")), None, "{set}");
+        // (asked with a `&&str`, the set's own items are of the text's lifetime)
+        for body in [
+            "let k = s.as_str(); if let Some(x) = m.get(&k) { t.push(x); }",
+            "let k = &s.as_str(); if let Some(x) = m.get(k) { t.push(x); }",
+            "let k = s.as_str(); if let Some(x) = m.get(same(&k)) { t.push(x); }",
+            "m.insert(s.as_str()); if let Some(x) = m.get(\"0\") { t.push(x); }",
+        ] {
+            let msg = check(&of_set(set, body));
+            assert!(msg.as_ref().is_some_and(|msg| msg.contains("E0515")), "{set} {body}: {msg:?}");
+        }
+    }
+    for body in ["let own: HashMap<String, I> = HashMap::new(); if let Some(x) = own.get(s.as_str()) { t.push(x); }"] {
+        let msg = check(&by_text("HashMap<String, &'a I>", body));
+        assert!(msg.as_ref().is_some_and(|msg| msg.contains("E0515")), "{body}: {msg:?}");
+    }
+}
+
+#[test]
 fn a_borrow_that_ends_in_a_closure_is_not_in_its_result() {
     // (rustc accepts the first of each and rejects the second)
     let check = |src: &str| {

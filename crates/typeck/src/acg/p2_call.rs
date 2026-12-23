@@ -15435,10 +15435,13 @@ impl Cx<'_> {
             let partition_predicate = i + skip == 1
                 && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
                 && self.prog.names[id as usize].rsplit_once("::") == Some(("Iterator", "partition"));
+            let key_apart = self.bk_on() && !top_ref && !store_args.contains(&(i + skip))
+                && self.key_argument_apart(id, &sig0, i + skip, pt, a, &sol);
             let apart = self.bk_on() && !ref_result && !store_args.contains(&(i + skip))
                 && (partition_predicate || ((if top_ref { matches!(pt, Ty::Ref(..)) && !flows } else { !self.bk_ret_from(id, i + skip) })
                     && ((!top_ref && (self.arg_apart(&sig0, pt, &fb) || self.static_result(&sig0)
-                        || self.elided_argument_apart(id, &sig0, i + skip, pt)))
+                        || self.elided_argument_apart(id, &sig0, i + skip, pt)
+                        || key_apart))
                         // A fully described argument's regions can be independent of the result even with an
                         // explicit borrow, as in `read(&mut events, source)` returning a view of source.
                         || (!ref_self && self.bk_arg_apart(id, i + skip)))));
@@ -15591,7 +15594,7 @@ impl Cx<'_> {
                 }
             }
             if ref_result {
-                let independent = self.prog.item_of[id as usize].is_some_and(|item| item < self.prog.prelude_from)
+                let independent = key_apart || self.prog.item_of[id as usize].is_some_and(|item| item < self.prog.prelude_from)
                     && sig0.generics.is_empty()
                     && sig0.ret_from >> 63 != 0
                     && !store_args.contains(&(i + skip))
@@ -20278,6 +20281,31 @@ impl Cx<'_> {
             && !self.prog.has_param(*bret) && !self.bk_ty(*bret).1
             && bps.iter().all(|&t| shared(t))
             && !names_param(self.prog, sig.ret, k, 0)
+    }
+
+    /// A method's argument for a `&K` of an elided lifetime, K a type parameter, beside a result whose elided regions
+    /// are another argument's (`fn get(&self, x: &K) -> Option<&V>`): the result cannot name the reference's region,
+    /// so only what K holds could reach it. It does not where the result has no K, nor where K holds no reference, by
+    /// what the call solved it to or by the argument (`names.get(text)` with a `&str` for a set of `&'a str`s looks up
+    /// by `str`, and gives the `&'a str` of the set, not text)
+    fn key_argument_apart(&mut self, id: u32, sig: &FnSig, index: usize, param: Ty, arg: &Expr, sol: &[Option<Ty>]) -> bool {
+        let Ty::Ref(false, &Ty::Param(k)) = param else { return false };
+        if !sig.has_self || index == 0 || index >= 62 || !matches!(sig.params.first(), Some(Ty::Ref(..)))
+            || sig.ret_from >> 63 != 1 || sig.ret_from & crate::types::OPAQUE_FROM != 0 || sig.ret_from >> index & 1 != 0
+            || sig.regions.as_deref().is_some_and(|r| r.slots.len() != sig.params.len() + 1
+                || r.slots[index] != [crate::types::R_ELIDED] || !r.ty_outlives.is_empty())
+        {
+            return false;
+        }
+        // (bounds that name a lifetime or `Self` could tie K to the result: elided_argument_apart)
+        let Some((_, bounds)) = sig.generics.get(k as usize) else { return false };
+        let tied = bounds.iter().any(|b| b.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).any(|w| w == "Self" || (w.starts_with('\'') && w != "'static")));
+        if !tied && !self.prog.ret_names_param(id, k) {
+            return true;
+        }
+        let prog = self.prog;
+        let plain = |t: Ty| !prog.has_param(t) && !borrowck::has_refs(prog, t, 0);
+        sol.get(k as usize).copied().flatten().is_some_and(plain) || matches!(self.peek(arg), Some(Ty::Ref(_, &t)) if plain(t))
     }
 
     /// A borrow passed inside a concrete aggregate can end at the call when
