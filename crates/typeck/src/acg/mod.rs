@@ -1632,6 +1632,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 || e.contains(RIGID_UFCS_BOUND)
                 || e.ends_with(RIGID_REPEAT_BOUND)
                 || e.contains(RIGID_METHOD_BOUND)
+                || e.contains("type annotations needed for projected trait parameter `")
                 || e.contains(RIGID_METHOD_AMBIGUITY)
                 || e.ends_with(crate::traits::SOLVED_NO) && e.contains(": Eq` is not satisfied")
                 || e.contains(RIGID_OPERATOR)
@@ -1900,6 +1901,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // substitution for the enclosing impl.
     let call_ambiguity = |e: &str| e.contains("parameter `S` declared on the method `sum` (E028")
         || e.contains("parameter `P` declared on the method `product` (E028")
+        || e.contains("type annotations needed for projected trait parameter `")
         || e.contains("type annotations needed for unconstrained associated function parameter `");
     // (a placeholder instance made with `!` for an `impl Trait` result whose hidden type its body does not give
     // (Insts::opaque_unknown): only a method or a name the body does not find, which no result type changes. Not one

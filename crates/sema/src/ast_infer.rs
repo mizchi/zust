@@ -515,7 +515,7 @@ struct Inf<'p> {
     open_calls: Vec<(u32, crate::parse::Pos)>,
     pending_trait_calls: Vec<(u32, Vec<u32>)>,
     pending_assignments: Vec<(u32, u32)>,
-    repeat_copy: Vec<u32>,
+    repeat_copy: Vec<(u32, crate::parse::Pos)>,
     /// Default bindings and the iterator items projected from them before
     /// their type is known. A later assignment cannot resolve an earlier
     /// field or dereference operation on such a value.
@@ -1141,7 +1141,7 @@ fn infer_block(
     }
     // The repeat obligation is lazy. It cannot supply a missing
     // receiver type to method lookup earlier in the body.
-    for element in std::mem::take(&mut s.repeat_copy) {
+    for (element, _) in std::mem::take(&mut s.repeat_copy) {
         s.copy_hint(element);
     }
     let marker_origin = std::mem::take(&mut s.marker_records).into_iter().find_map(|(v, pos)| {
@@ -5080,7 +5080,7 @@ impl Inf<'_> {
                 // Only a count above one requires a Copy operand. Const
                 // blocks are evaluated independently for every element.
                 if n.is_some_and(|n| n > 1) && matches!(x.as_ref(), Expr::Call(..)) {
-                    self.repeat_copy.push(el);
+                    self.repeat_copy.push((el, crate::parse::expr_pos(x)));
                 }
                 match n {
                     Some(n) => self.with(Shape::Arr(el, n)),
@@ -9582,6 +9582,20 @@ impl Inf<'_> {
             None
         };
         let r = receiver.unwrap_or_else(|| self.expr(recv));
+        // A repeat's Copy obligation is evaluated after method lookup.
+        // A still unknown result extracted from its element needs a type
+        // before we can choose a method on that result.
+        if self.user && self.no_record == 0 && !self.repeat_copy.is_empty() && matches!(recv, Expr::Call(..)) {
+            let root = self.find(r);
+            if self.shape[root as usize].is_none() && !self.int_lit[root as usize] && !self.float_lit[root as usize] {
+                for &(element, pos) in &self.repeat_copy {
+                    if self.s.occurs(root, element, 0) {
+                        self.ambiguity.get_or_insert_with(|| (pos, "type annotations needed (E0282)".into()));
+                        break;
+                    }
+                }
+            }
+        }
         if self.user && self.no_record == 0
             && let Expr::Call(f, fields) = recv
             && let Expr::Path(None, path) = &**f

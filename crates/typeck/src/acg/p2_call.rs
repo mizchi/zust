@@ -14669,6 +14669,17 @@ impl Cx<'_> {
                 *slot = slot.or(ty);
             }
         }
+        // Associated types are not injective. An impl parameter used only
+        // through a projection in the input cannot be recovered by matching
+        // that projection against another projection of the same trait.
+        if skip == 1 && self.user_code && self.seg_targs.is_none() && sig0.generics.len() == 1
+            && initial_types == [None] && sig0.self_ty.is_some_and(|t| !self.prog.has_param(t))
+            && !self.prog.has_param(sig0.ret) && sig0.params.len() == 2
+            && matches!(sig0.params[1], Ty::Ref(_, Ty::Assoc(a)) if a.base == Ty::Param(0))
+            && self.prog.generic_impl_fn_targs.get(&id).is_some_and(|ts| ts == &[Ty::Param(0)])
+        {
+            return err(value_pos(args[0]), format!("type annotations needed for projected trait parameter `{}` (E0284)", sig0.generics[0].0));
+        }
         // A qualified path applies only to its callee, including when lowering nested argument calls.
         self.seg_self = None;
         self.seg_targs = None;

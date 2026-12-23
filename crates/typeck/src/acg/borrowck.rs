@@ -3860,6 +3860,33 @@ impl Cx<'_> {
         self.bk.pat_path = None;
     }
 
+    /// A method of a higher-ranked reference bound can return Self::Item
+    /// without a nominal placeholder. For a unique reference projection,
+    /// use the bounds on both the declaration and the projected type.
+    fn reference_projection_moves(&self, t: Ty) -> bool {
+        use crate::types::TySyn;
+        let Ty::Assoc(a) = t else { return false };
+        if a.base != Ty::Param(0) { return false; }
+        let sig = &self.prog.sigs[self.root as usize];
+        if sig.impl_of.is_some() || sig.trait_of.is_some() || sig.generics.len() != 1 { return false; }
+        let Some(preds) = self.prog.fn_preds.get(&self.root) else { return false };
+        let mut found = false;
+        let copy = |b: &String| self.prog.bound_implies(b, &["Copy"], false, 0);
+        for (subject, tr, bounds) in preds {
+            let TySyn::Assoc(base, name) = subject else { continue };
+            if crate::ast_types::split_trait_assoc(name).0 != a.name { continue; }
+            if found || !matches!(&**base, TySyn::Ref(_, inner) if matches!(&**inner, TySyn::Named(n) if n == &sig.generics[0].0))
+                || tr.is_empty() || self.prog.assoc_where_unread.contains(&(tr.clone(), a.name.clone()))
+                || bounds.iter().any(copy) || self.prog.assoc_bounds_of(tr, &a.name).is_some_and(|bs| bs.iter().any(copy))
+            {
+                return false;
+            }
+            if !preds.iter().any(|(ty, _, bs)| ty == &**base && bs.iter().any(|b| b == tr)) { return false; }
+            found = true;
+        }
+        found && !preds.iter().any(|(_, _, bs)| bs.iter().any(|b| b.contains(&a.name)))
+    }
+
     /// (Copy, may hold references), cached
     pub(crate) fn bk_ty(&mut self, t: Ty) -> (bool, bool) {
         // (a number, a bool, a char: Copy, no reference, not worth a lookup)
@@ -3871,7 +3898,7 @@ impl Cx<'_> {
         }
         // A predicate on the entire wrapper permits copies even when its
         // derive's bounds on the individual parameters cannot be proved.
-        let copy = is_copy(self.prog, t, 0) || self.has_structured_bound("Copy", t, &[]);
+        let copy = (is_copy(self.prog, t, 0) && !self.reference_projection_moves(t)) || self.has_structured_bound("Copy", t, &[]);
         let r = (copy, has_refs(self.prog, t, 0));
         self.bk.ty_info.insert(t, r);
         r

@@ -25691,3 +25691,62 @@ fn main() {
     let ds = check(&src.replace("&'static u32", "&u32"));
     assert!(ds.is_empty(), "{ds:?}");
 }
+
+#[test]
+fn projected_values_require_copy_for_reuse() {
+    let source = r#"trait Read { type Value; fn read(&self) -> Self::Value; }
+fn take<T>(_: T) {}
+fn twice<T>(input: &T)
+where
+    for<'a> &'a T: Read,
+    for<'a> <&'a T as Read>::Value: Clone,
+{
+    let value = input.read();
+    take(value);
+    take(value);
+}
+"#;
+    let moved = Some((10, "use of moved value: `value`"));
+    part118_cases(&[
+        (source, moved, moved),
+        (&source.replace(": Clone", ": Copy"), None, None),
+        (&source.replace("type Value;", "type Value: Copy;"), None, None),
+        (&source.replace("take(value);", "take(value.clone());"), None, None),
+    ]);
+}
+
+#[test]
+fn method_cannot_infer_trait_input_from_associated_output() {
+    let source = r#"trait Source { type Value; }
+trait Consume<S: Source> { fn consume(&self, x: &S::Value); }
+impl<S: Source> Consume<S> for u8 { fn consume(&self, _: &S::Value) {} }
+fn invoke<S: Source>(x: &S::Value) {
+    1u8.consume(x);
+}
+"#;
+    let ambiguity = Some((5, "type annotations needed"));
+    part118_cases(&[
+        (source, ambiguity, ambiguity),
+        (&source.replace("1u8.consume(x)", "<u8 as Consume<S>>::consume(&1, x)"), None, None),
+    ]);
+}
+
+#[test]
+fn repeat_copy_inference_waits_until_after_method_lookup() {
+    let source = r#"use std::marker::PhantomData;
+struct Marker<T>(PhantomData<T>);
+impl Clone for Marker<u8> { fn clone(&self) -> Self { *self } }
+impl Copy for Marker<u8> {}
+fn take<T>(_: [Marker<T>; 3]) -> T { loop {} }
+fn run() {
+    let values = [Marker(PhantomData); 3];
+    let _ = take(values).max(1);
+}
+"#;
+    let ambiguity = Some((7, "type annotations needed"));
+    part118_cases(&[
+        (source, ambiguity, ambiguity),
+        (&source.replace("let values =", "let values: [Marker<u8>; 3] ="), None, None),
+        (&source.replace("take(values).max(1)", "take(values)"), None, None),
+    ]);
+}

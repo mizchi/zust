@@ -4529,6 +4529,7 @@ compile-fail	generics/issue-95208-ignore-qself.rs
 compile-fail	generics/issue-95208.rs
 compile-fail	generics/issue-98432.rs
 compile-fail	generics/lifetime-before-type-params.rs
+run-pass	generics/mid-path-type-params.rs
 compile-fail	generics/missing-param-but-has-colon-144215.rs
 run-pass	generics/newtype-with-generics.rs
 compile-fail	generics/overlapping-errors-span-issue-123861.rs
@@ -5310,6 +5311,7 @@ compile-fail	inference/issue-103587.rs
 compile-fail	inference/issue-104649.rs
 compile-fail	inference/issue-107090.rs
 compile-fail	inference/issue-113354.rs
+compile-fail	inference/issue-12028.rs
 check-pass	inference/issue-28935.rs
 run-pass	inference/issue-36053.rs
 run-pass	inference/issue-3743.rs
@@ -7052,6 +7054,7 @@ compile-fail	moves/no-reuse-move-arc.rs
 compile-fail	moves/pin-mut-reborrow-infer-var-issue-107419.rs
 compile-fail	moves/pin-mut-reborrow.rs
 compile-fail	moves/recreating-value-in-loop-condition.rs
+compile-fail	moves/region-var-in-moved-ty-issue-133118.rs
 compile-fail	moves/suggest-borrow-for-generic-arg.rs
 compile-fail	moves/suggest-clone-when-some-obligation-is-unmet.rs
 compile-fail	moves/suggest-clone.rs
@@ -9128,6 +9131,7 @@ compile-fail	repeat-expr/copy-check-deferred-after-fallback.rs
 check-pass	repeat-expr/copy-check-deferred-before-fallback.rs
 compile-fail	repeat-expr/copy-check-inference-side-effects.rs
 compile-fail	repeat-expr/copy-check-when-count-inferred-later.rs
+compile-fail	repeat-expr/copy-inference-side-effects-are-lazy.rs
 check-pass	repeat-expr/copy-inference-side-effects.rs
 check-pass	repeat-expr/dont-require-copy-on-infer.rs
 compile-fail	repeat-expr/no-conservative-copy-impl-requirement.rs
@@ -10858,6 +10862,7 @@ run-pass	traits/default-method/supervtable.rs
 run-pass	traits/default-method/trait-object-lifetime-bound.rs
 run-pass	traits/default-method/trivial.rs
 run-pass	traits/default-method/xc-2.rs
+run-pass	traits/default-method/xc.rs
 run-pass	traits/default_method_simple.rs
 compile-fail	traits/derive-implicit-bound-on-clone.rs
 compile-fail	traits/derive-implicit-bound.rs

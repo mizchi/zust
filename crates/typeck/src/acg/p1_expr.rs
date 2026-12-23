@@ -11973,17 +11973,16 @@ impl Cx<'_> {
         // `Buf::<8>::new()` / `Vec::<i32>::new()`: type arguments of the type segment
         if let Expr::Path(qs, p) = &**func {
             let n = p.segs.len();
-            let receiver_trait = match p.segs.as_slice() {
+            let trait_declaration = match p.segs.as_slice() {
                 [owner, method] if qs.is_none() && !owner.args.is_empty() && !self.prog.struct_index.contains_key(&owner.name) => {
                     self.prog.traits.get(&owner.name).and_then(|methods| methods.iter().copied().find(|&id| {
-                        self.prog.sigs[id as usize].has_self
-                            && self.prog.names[id as usize].path_tail() == Some(method.name.as_str())
+                        self.prog.names[id as usize].path_tail() == Some(method.name.as_str())
                     }))
                 }
                 _ => None,
             };
             // Both `<S as Trait<T>>::method` and `Trait::<T>::method` supply trait arguments.
-            let trait_seg = n == 2 && (qs.is_some() || receiver_trait.is_some());
+            let trait_seg = n == 2 && (qs.is_some() || trait_declaration.is_some());
             if let Some(q) = qs {
                 // The type fixes Self for both `<[u8]>::make` and `<[u8] as Tr>::make`.
                 self.seg_self = self.parse_ty(q).ok().filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t));
@@ -12000,7 +11999,13 @@ impl Cx<'_> {
                     let want = self.prog.subst(signature.params[0], &[subject]);
                     return err(expr_start(arg), format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(actual)));
                 }
-            } else if let Some(declaration) = receiver_trait
+            } else if let Some(declaration) = trait_declaration
+                && !self.prog.sigs[declaration as usize].has_self
+                && self.prog.sigs[declaration as usize].ret == Ty::Param(0) && expected.is_some()
+            {
+                self.seg_self = expected.filter(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t));
+            } else if let Some(declaration) = trait_declaration
+                && self.prog.sigs[declaration as usize].has_self
                 // An inline closure is materialized when evaluating arguments.
                 // Its inferred output cannot supply Self.
                 && !cargs.first().is_some_and(|arg| matches!(strip_paren(arg), Expr::Closure(..)))
@@ -12036,6 +12041,21 @@ impl Cx<'_> {
                         }
                         fixed_trait_args = true;
                         let tr = &p.segs[0].name;
+                        // For Trait::<T>::method(&0), use the unique integer
+                        // implementing the selected trait before literal fallback.
+                        if self.seg_self.is_none() && let Some(decl) = trait_declaration
+                            && let sig = &self.prog.sigs[decl as usize] && !sig.has_self
+                            && matches!(sig.params.first(), Some(Ty::Ref(_, Ty::Param(0))))
+                            && let Some(Expr::Ref(_, v)) = cargs.first().map(strip_paren)
+                            && is_unsuffixed_int_lit(v)
+                        {
+                            let mut choices = [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::Isize,
+                                Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Usize].into_iter().filter(|&ty|
+                                self.prog.implements(ty, tr));
+                            if let Some(ty) = choices.next() && choices.next().is_none() {
+                                self.seg_self = Some(ty);
+                            }
+                        }
                         // The caller's bound supplies the trait method while its type parameters are still rigid.
                         if !self.env.params.is_empty() && self.seg_self.is_some_and(|st| self.has_structured_bound(tr, st, &wa))
                             && self.prog.tdb.user.contains(tr)
@@ -12070,7 +12090,7 @@ impl Cx<'_> {
                                     || self.prog.generic_impl_fn_targs.get(&c).is_some_and(|patterns| self.generic_impl_targs_match(c, st, patterns, &wa)))
                                     && self.self_fits(c, st) && self.prog.impl_bounds_hold(c, st)
                             });
-                            if receiver_trait.is_some() && explicit_impl.is_none()
+                            if trait_declaration.is_some() && explicit_impl.is_none()
                                 && self.prog.tdb.user.contains(&p.segs[0].name)
                                 && !self.prog.holds_placeholder(st, 0) && !wa.iter().any(|&ty| self.prog.holds_placeholder(ty, 0))
                             {
