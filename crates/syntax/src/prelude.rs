@@ -2638,6 +2638,8 @@ struct PreludeScan<'a> {
     /// The dependencies' part of a workspace crate's source (front::DepMemo): has_text looks in the rest, and keeps
     /// what it finds in the part by the part's text
     part: Option<ScanPart<'a>>,
+    /// What has_text found for each pattern it was asked
+    found: crate::fxhash::FxMap<String, bool>,
 }
 
 /// The dependencies' part of PreludeScan's source: its range, its text's key and the memo that keeps what it has
@@ -2773,7 +2775,7 @@ impl<'a> PreludeScan<'a> {
         if memo.len() > 1 << 20 {
             memo.clear();
         }
-        PreludeScan { src, spans, gaps, memo, idx: None, spaced: None, spaced_one: None, part: None }
+        PreludeScan { src, spans, gaps, memo, idx: None, spaced: None, spaced_one: None, part: None, found: Default::default() }
     }
 
     /// Looks for a text by part: the dependencies' part (deps.range) by what was kept for it
@@ -3112,7 +3114,18 @@ impl<'a> PreludeScan<'a> {
         self.src.len() >= 1 << 14
     }
 
+    /// (the source does not change while the prelude is selected: a pattern asked again, as a rule that runs for each
+    /// item of a kind or each round of the selection asks it, is answered by what was found)
     fn has_text(&mut self, pat: &str) -> bool {
+        if let Some(&found) = self.found.get(pat) {
+            return found;
+        }
+        let found = self.search_text(pat);
+        self.found.insert(pat.to_owned(), found);
+        found
+    }
+
+    fn search_text(&mut self, pat: &str) -> bool {
         if let Some(found) = self.has_text_by_part(pat) {
             if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && found != self.src.contains(pat) {
                 panic!("internal: the prelude scan by part differs from the whole text's for {pat:?}");
