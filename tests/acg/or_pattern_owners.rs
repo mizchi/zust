@@ -22,5 +22,5 @@ fn main() {
     match [Mark(7), Mark(8)] {
         [m | m, _] | [_, m | m] if m.0 > 0 => println!("bound {}", m.0),
         _ => unreachable!(),
-    }
+    };
 }
