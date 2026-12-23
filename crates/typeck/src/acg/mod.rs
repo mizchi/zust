@@ -4036,6 +4036,15 @@ impl Cx<'_> {
     }
 
     pub fn parse_ty(&self, t: &crate::parse::Ty) -> R<Ty> {
+        // A type parameter shadows an unqualified primitive of the
+        // same name. Qualified paths still resolve to the primitive.
+        if let crate::parse::Ty::Path(None, path) = t && !path.global
+            && let Some(name) = ident_of(path)
+            && !self.env.params.is_empty() && Ty::prim(name).is_some()
+            && let Some((_, ty)) = self.env.params.iter().find(|(n, _)| n == name)
+        {
+            return Ok(*ty);
+        }
         // (a plain name, the most common, writes no arguments)
         if self.user_code && !matches!(t, crate::parse::Ty::Path(None, p) if p.segs.iter().all(|s| s.args.is_empty())) {
             self.lifetime_args_order(t, 0)?;

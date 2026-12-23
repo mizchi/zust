@@ -1878,6 +1878,9 @@ pub struct Program {
     pub has_drop: bool,
     /// The definitions of impls' associated types
     pub assocs: Vec<AssocDef>,
+    /// Concrete array impls that only need projection, indexed separately so
+    /// their length never aliases a u32 length or a const parameter marker.
+    wide_array_assocs: Vec<WideArrayAssoc>,
     /// (trait, associated type) -> the bounds of its declaration (`type Y: Clone;`)
     pub assoc_bounds: HashMap<(String, String), Vec<String>>,
     /// The associated types of the program's traits that a where clause of their trait names with arguments (`trait
@@ -4786,6 +4789,7 @@ impl Program {
             track_caller: Default::default(),
             tracked_extern_sites: Default::default(),
             assocs: vec![],
+            wide_array_assocs: vec![],
             assoc_bounds: Default::default(),
             assoc_where_unread: Default::default(),
             gat_declared: Default::default(),
@@ -5681,6 +5685,18 @@ impl Program {
                 p.edition = p.edition_of_item(ii, edition);
             }
             for (k, a) in sm.assocs.iter().enumerate() {
+                if a.generics.is_empty() && let TySyn::Array(element, len) = &a.self_ty
+                    && let Some(n) = p.wide_array_syn_len(len)
+                {
+                    if let (Ok(element), Ok(value)) = (p.resolve_g(element, &[]), p.resolve_assoc_value(&a.value, &[], items, ii)) {
+                        let (tr, args) = impl_trait_of(&p, items, sums, ii, &[]);
+                        if args.as_ref().is_none_or(Vec::is_empty) {
+                            p.wide_array_assocs.push(WideArrayAssoc { element, len: n, tr, name: a.name.clone(), value });
+                            early.push((ii, k));
+                            continue;
+                        }
+                    }
+                }
                 if syn_has_app(&a.self_ty, &p.aliases) || syn_has_app(&a.value, &p.aliases) {
                     continue;
                 }
@@ -6029,6 +6045,12 @@ impl Program {
                 };
                 // Resolve the declaration in the impl's scope before validating const
                 // arguments. Its own parameters can shadow constants from the program.
+                if ii < user && !p.const_trait_impl && e.contains('.') && e.contains("::")
+                    && let crate::lexer::ItemKind::TraitMember(owner) = it.kind
+                    && let Some(error) = p.trait_tuple_drop(e, &sums[owner as usize], sums)
+                {
+                    return Err(format!("{}:1: {error}", it.line));
+                }
                 let resolved = if names_param { p.resolve_g(t, &gn) }
                 else if matches!(t, TySyn::FnPtr(..)) && matches!(it.kind, crate::lexer::ItemKind::TraitMember(_)) { p.resolve_g(t, &["Self"]) }
                 else { p.resolve(t) };
@@ -13627,8 +13649,17 @@ impl Program {
                 return resolved;
             }
             TySyn::Assoc(b, n) => {
-                let bt = r(b)?;
                 let (n, tr) = crate::ast_types::split_trait_assoc(n);
+                if let TySyn::Array(element, len) = &**b && let Some(count) = self.wide_array_syn_len(len) {
+                    let element = r(element)?;
+                    let mut values = self.wide_array_assocs.iter().filter(|a|
+                        a.element == element && a.len == count && a.name == n && tr.is_none_or(|tr| tr == a.tr));
+                    if let Some(def) = values.next() && values.next().is_none() {
+                        return Ok(def.value);
+                    }
+                    return Err(format!("cannot resolve associated type `{n}` for `[{}; {count}]`", self.tn(element)));
+                }
+                let bt = r(b)?;
                 let (n, std_impls) = match n.strip_prefix(crate::ast_types::NO_STD_ASSOC) {
                     Some(x) => (x, false),
                     None => (n, true),
@@ -14016,6 +14047,14 @@ impl Program {
             }
         }
         format!("{line}:1: {error}")
+    }
+
+    fn wide_array_syn_len(&self, len: &ArrLen) -> Option<u64> {
+        let n = match len {
+            ArrLen::Lit(n) => *n,
+            ArrLen::Const(c) => self.const_array_size(c).ok()?,
+        };
+        (n >= u64::from(CONST_LEN_BASE)).then_some(n)
     }
 
     fn const_array_size(&self, name: &str) -> R<u64> {
@@ -25276,6 +25315,32 @@ impl Program {
         })
     }
 
+    /// Const qualification checks the entire tuple temporary, even if its
+    /// projected field is the only one used. An unconstrained parameter
+    /// can have drop glue regardless of the types used by existing impls.
+    fn trait_tuple_drop(&self, body: &str, header: &Summary, sums: &[Summary]) -> Option<String> {
+        use crate::parse::Expr;
+        let Expr::Field(base, field, _) = crate::parse::parse_expr(body).ok()? else { return None };
+        let Expr::Tuple(parts) = strip_parens(&base) else { return None };
+        parts.get(field.parse::<usize>().ok()?)?;
+        for part in parts {
+            let Expr::Path(None, path) = strip_parens(part) else { continue };
+            let [subject, member] = path.segs.as_slice() else { continue };
+            let Some((_, bounds)) = header.trait_generics.iter().find(|(p, _)| p == &subject.name) else { continue };
+            for bound in bounds {
+                let Some((tr, args)) = crate::ast_summary::bound_args(bound) else { continue };
+                let Some(TySyn::Named(result)) = self.trait_const_types.get(&format!("{tr}::{}", member.name)) else { continue };
+                let Some(decl) = sums.iter().find(|s| s.trait_decl.as_ref() == Some(&tr)) else { continue };
+                let Some(slot) = decl.trait_generics.iter().filter(|(p, _)| !p.starts_with('#')).position(|(p, _)| p == result) else { continue };
+                let Some(TySyn::Named(ty)) = args.get(slot) else { continue };
+                if header.trait_generics.iter().any(|(p, bounds)| p == ty && bounds.is_empty()) {
+                    return Some(format!("destructor of tuple containing `{ty}` cannot be evaluated at compile-time (E0493)"));
+                }
+            }
+        }
+        None
+    }
+
     /// Compare an impl's associated constant with the trait declaration using that impl's type arguments.
     #[cold]
     fn check_associated_constant_types(&self, items: &[SrcItem], sums: &[Summary]) -> R<()> {
@@ -28092,6 +28157,16 @@ pub fn syn_long_len(t: &TySyn) -> bool {
         _ => false,
     }
 }
+
+#[derive(Clone, Debug)]
+struct WideArrayAssoc {
+    element: Ty,
+    len: u64,
+    tr: String,
+    name: String,
+    value: Ty,
+}
+
 
 /// t names n: the type parameter, a path's first segment or an associated type's base
 fn syn_names(t: &TySyn, n: &str) -> bool {

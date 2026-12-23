@@ -3904,6 +3904,8 @@ pub fn __exr_box_into_raw<T: ?Sized>(b: Box<T>) -> *mut T {
 
 pub fn __exr_box_slice_into_vec<T>(boxed: Box<[T]>) -> Vec<T> {
     let (ptr, len) = unsafe { __core_transmute::<Box<[T]>, (*mut T, usize)>(boxed) };
+    // Vec uses null to represent absence of an allocation.
+    let ptr = if len == 0 && ptr as usize == core::mem::align_of::<T>() { 0 as *mut T } else { ptr };
     Vec { ptr, cap: len, len }
 }
 

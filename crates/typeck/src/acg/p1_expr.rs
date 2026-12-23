@@ -4724,7 +4724,8 @@ impl Cx<'_> {
             Expr::Paren(p) => &**p,
             e => e,
         };
-        if is_place_expr(rexpr) && !fn_item && !not_var(inner) {
+        let nonlocal_path = not_var(inner);
+        if is_place_expr(rexpr) && !fn_item && !nonlocal_path {
             // (`&**s` with `s: &&T`, or a place through both derefs (`&s.f`, `&(**s).f[0]`): what the reborrow holds
             // is what bk_borrow copies out of `*s`, not all s holds, which reading s gives)
             let shr_root = if self.bk_on() && self.bk.level >= 2 {
@@ -4888,6 +4889,24 @@ impl Cx<'_> {
                 return err(expr_start(rexpr), "mismatched types: expected `()`, found `&_` (E0308)");
             }
             return Ok((None, Ty::Never));
+        }
+        // Promoted zero-sized literals have no storage. Use the alignment
+        // as their non-null address, including when constant pointer arithmetic
+        // later wraps that address. A named static keeps its own symbol.
+        if !m && match (strip_paren(rexpr), t) {
+            (Expr::Tuple(xs), Ty::Unit) => xs.is_empty(),
+            (Expr::Array(xs), Ty::Array(_, 0)) => xs.is_empty(),
+            (Expr::Path(_, path), Ty::Struct(sid)) if nonlocal_path => {
+                let base = self.prog.base_of(sid);
+                self.prog.structs[base as usize].fields.is_empty() && !self.prog.structs[base as usize].is_enum
+                    && path.segs.last().is_some_and(|seg| seg.name == self.prog.structs[base as usize].name)
+            }
+            _ => false,
+        } && let (0, align) = self.prog.size_align(t) && !self.needs_drop(t)
+        {
+            let ty = Ty::Ref(false, intern(t));
+            self.rg_promoted_ref(e, ty);
+            return Ok((Some(self.b.ins().iconst(PTR, i64::from(align))), ty));
         }
         // A shared reference to a const expression is promoted to static data (`fn f() -> &'static S { &S { x: 1 } }`).
         // Only after the expression is lowered as any other: its errors are the lowering's (a part of another type

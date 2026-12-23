@@ -1187,7 +1187,7 @@ impl Cx<'_> {
 
     /// Writes the default value of t to dst
     pub(crate) fn default_into(&mut self, dst: Value, t: Ty) -> R<()> {
-        if let Ty::Ref(_, Ty::Slice(element)) = t {
+        if let Ty::Ref(_, Ty::Slice(element)) | Ty::Box(Ty::Slice(element)) = t {
             // An empty slice still has a non-null pointer aligned for its element.
             let (_, align) = self.prog.size_align(**element);
             let data = self.b.ins().iconst(PTR, i64::from(align));

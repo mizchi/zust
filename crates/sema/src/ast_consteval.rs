@@ -838,6 +838,28 @@ pub fn invalid_const_storage(prog: &Program, e: &Expr, target: Ty) -> Option<Str
     {
         return Some("expected a vtable pointer for a trait object (E0080)".into());
     }
+    // In const evaluation, a vtable pointer carries metadata provenance.
+    // Reinterpreting it as a reference cannot provide storage for a
+    // nonempty pointee. Use the byte offset, independent of field order.
+    if let Ty::Struct(id) = target
+        && !prog.unions.is_empty()
+        && let Expr::Field(union, read, _) = const_tail(e)
+        && let Expr::Struct(path, fields, None) = strip_parens(union)
+        && path.segs.last().is_some_and(|s| prog.unions.contains(&s.name))
+        && let [(written, source)] = fields.as_slice() && written != read
+        && let Expr::Path(None, object) = strip_parens(source)
+        && let [name] = object.segs.as_slice()
+        && let Some(&index) = prog.const_index.get(&name.name)
+        && matches!(prog.consts[index as usize].ty, Ty::Ref(_, Ty::Dyn(_)) | Ty::Ptr(_, Ty::Dyn(_)))
+        && let record = &prog.structs[id as usize]
+        && !record.is_enum && !prog.unions.contains(&prog.structs[prog.base_of(id) as usize].name)
+        && let Some((field, _, _)) = record.fields.iter().find(|(_, ty, offset)| {
+            *offset == prog.size_align(Ty::Usize).0 && matches!(ty, Ty::Ref(_, inner)
+                if prog.known_size_align(**inner, 0).is_some_and(|(size, _)| size > 0))
+        })
+    {
+        return Some(format!("constructing invalid value of type `{}`: dangling reference at .{field} (E0080)", prog.tn(target)));
+    }
     // A two-word union representation of a slice still has to satisfy
     // the target's object size bound, even if nobody indexes the slice.
     if let Ty::Ref(_, Ty::Slice(element)) = target

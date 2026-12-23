@@ -17134,3 +17134,38 @@ fn main() {}
     let ds = Session::new(Options::default()).check(&source.replace("as Source>", "as Source<'a>>"));
     assert!(ds.is_empty(), "{ds:?}");
 }
+
+#[test]
+fn const_trait_tuple_projection_checks_the_whole_temporary() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = "trait Source<T> { const VALUE: T; }
+trait Pick<T, S: Source<T>> {
+    const N: usize = (10, S::VALUE).0;
+}
+fn main() {}";
+    for bad in [src.to_owned(), src.replace("N: usize", "N: T").replace(").0", ").1")] {
+        let ds = check(&bad);
+        assert!(ds.iter().any(|d| d.line == 3 && d.msg.contains("E0493")), "{bad} {ds:?}");
+    }
+    for ok in [src.replace("Pick<T,", "Pick<T: Copy,"), src.replace("S: Source<T>", "S: Source<u8>")] {
+        let ds = check(&ok);
+        assert!(ds.is_empty(), "{ok} {ds:?}");
+    }
+}
+
+#[test]
+fn const_union_cannot_borrow_data_from_vtable_metadata() {
+    let src = "trait Marker {}
+impl Marker for u8 {}
+const OBJECT: &dyn Marker = &5u8;
+#[derive(Copy, Clone)]
+struct Parts(&'static u8, &'static u32);
+union View { object: &'static dyn Marker, parts: Parts }
+const P: Parts = unsafe { View { object: OBJECT }.parts };
+fn main() {}";
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 7 && d.msg.contains("dangling reference")), "{ds:?}");
+    let ds = check(&src.replace("&'static u32", "*const u32"));
+    assert!(ds.is_empty(), "{ds:?}");
+}

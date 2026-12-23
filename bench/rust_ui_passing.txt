@@ -2877,6 +2877,7 @@ compile-fail	consts/issue-70942-trait-vs-impl-mismatch.rs
 compile-fail	consts/issue-76064.rs
 compile-fail	consts/issue-78655.rs
 check-pass	consts/issue-79152-const-array-index.rs
+compile-fail	consts/issue-79690.rs
 compile-fail	consts/issue-87046.rs
 check-pass	consts/issue-88071.rs
 check-pass	consts/issue-88649.rs
@@ -2911,6 +2912,7 @@ check-pass	consts/min_const_fn/min_const_fn_dyn.rs
 check-pass	consts/min_const_fn/min_const_fn_unsafe_ok.rs
 compile-fail	consts/min_const_fn/promotion.rs
 compile-fail	consts/mir_check_nonconst.rs
+compile-fail	consts/miri_unleashed/feature-gate-unleash_the_miri_inside_of_you.rs
 compile-fail	consts/missing-larger-array-impl.rs
 compile-fail	consts/missing_assoc_const_type.rs
 compile-fail	consts/missing_assoc_const_type2.rs
@@ -2991,6 +2993,7 @@ compile-fail	consts/value-suggestion-ice-123906.rs
 compile-fail	consts/write-to-static-mut-in-static.rs
 run-pass	consts/write_to_mut_ref_dest.rs
 compile-fail	consts/write_to_static_via_mut_ref.rs
+run-pass	consts/zst_no_llvm_alloc.rs
 compile-fail	contracts/internal_machinery/internal-feature-gating.rs
 compile-fail	coroutine/coroutine-in-orphaned-anon-const.rs
 check-pass	coroutine/issue-53548-1.rs
@@ -5496,6 +5499,7 @@ run-pass	layout/aggregate-lang/union-align.rs
 run-pass	layout/aggregate-lang/union-offsets.rs
 run-pass	layout/aggregate-lang/union-size.rs
 compile-fail	layout/base-layout-is-sized-ice-123078.rs
+run-pass	layout/big-type-no-err.rs
 compile-fail	layout/cannot-transmute-unnormalizable-type.rs
 compile-fail	layout/failed-to-get-layout-for-type-error-ice-92979.rs
 compile-fail	layout/ice-non-last-unsized-field-issue-121473.rs
@@ -9373,6 +9377,7 @@ compile-fail	resolve/resolve-type-param-in-item-in-trait.rs
 compile-fail	resolve/resolve-unknown-trait.rs
 compile-fail	resolve/resolve-variant-assoc-item.rs
 compile-fail	resolve/shadow-const-param.rs
+run-pass	resolve/shadow-primitives.rs
 check-pass	resolve/slice-as-slice.rs
 run-pass	resolve/struct-function-same-name-2445.rs
 build-pass	resolve/struct-function-same-name-2487.rs
