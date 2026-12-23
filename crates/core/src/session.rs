@@ -2877,7 +2877,11 @@ impl Session {
                     .chain(sm.fns.iter().flat_map(|(_, sig)| &sig.generics)).any(|(n, bounds)| records.contains(n.as_str())
                         && !bounds.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC))))
             };
-        if self.ctx.map.inputs.is_empty() && (crate::prep::has_hoist_mark(&src) || shadow_record) {
+        // An item in an associated constant's initializer stays in place.
+        let nested_const = standalone && memchr::memmem::find(src0.as_bytes(), b"const ").is_some()
+            && items[..user_src].iter().any(|it| matches!(it.kind, lexer::ItemKind::ImplMember(_) | lexer::ItemKind::TraitMember(_))
+                && it.idents.iter().any(|&(a, b)| matches!(&src[a as usize..b as usize], "struct" | "enum" | "union" | "trait")));
+        if self.ctx.map.inputs.is_empty() && (crate::prep::has_hoist_mark(&src) || shadow_record || nested_const) {
             let own;
             let toks: &[(u8, usize, usize)] = match &src0_toks {
                 Some(t) => t,
@@ -20255,7 +20259,7 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
                 b"struct" | b"enum" | b"union" | b"trait" if is_id(k + 1) => Some("adt"),
                 b"impl" if matches!(prev, b"}" | b";" | b"{" | b"]" | b"unsafe" | b"") => Some("impl"),
                 b"type" if is_id(k + 1) && body != 2 => Some("adt"),
-                b"const" | b"static" if body == 1 && is_id(k + 1) && t(k + 2) == b":" || body == 1 && tk == b"static" && t(k + 1) == b"mut" => Some("value"),
+                b"const" | b"static" if matches!(body, 1 | 2) && is_id(k + 1) && t(k + 2) == b":" || body == 1 && tk == b"static" && t(k + 1) == b"mut" => Some("value"),
                 b"mod" if is_id(k + 1) && t(k + 2) == b"{" => Some("mod"),
                 _ => None,
             };
@@ -20299,7 +20303,7 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
                 }
                 if open != usize::MAX {
                     let inner = match kind {
-                        "fn" => 1,
+                        "fn" | "value" => 1,
                         "impl" => 2,
                         _ if tk == b"trait" => 2,
                         "mod" => 3,
@@ -25712,6 +25716,9 @@ fn stricter_impl_bound_in(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<
     // one)
     struct Own {
         bounds: Vec<(String, crate::parse::Pos)>,
+        // A single type argument referring to one of the method's own parameters.
+        // Store its position so an impl can rename the parameters.
+        arguments: Vec<(String, usize, crate::parse::Pos)>,
         relaxed: bool,
         sized: Option<crate::parse::Pos>,
     }
@@ -25720,7 +25727,7 @@ fn stricter_impl_bound_in(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<
             .iter()
             .filter_map(|q| match q {
                 GParam::Ty(n, bs, _) => {
-                    let mut v = Own { bounds: vec![], relaxed: false, sized: None };
+                    let mut v = Own { bounds: vec![], arguments: vec![], relaxed: false, sized: None };
                     let mut add = |bs: &[Bound]| {
                         for b in bs {
                             let Bound::Trait(maybe, p) = b else { continue };
@@ -25731,6 +25738,15 @@ fn stricter_impl_bound_in(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<
                                 (false, sized) => {
                                     if sized && v.sized.is_none() {
                                         v.sized = Some(p.pos);
+                                    }
+                                    if let Some(seg) = p.segs.last()
+                                        && let [crate::parse::GArg::Ty(PTy::Path(None, arg))] = &seg.args[..]
+                                        && let [name] = &arg.segs[..] && name.args.is_empty()
+                                        && let Some(index) = g.params.iter().filter_map(|q| match q {
+                                            GParam::Ty(n, ..) => Some(n), _ => None,
+                                        }).position(|n| n == &name.name)
+                                    {
+                                        v.arguments.push((t.clone(), index, p.pos));
                                     }
                                     v.bounds.push((t, p.pos));
                                 }
@@ -25872,7 +25888,16 @@ fn stricter_impl_bound_in(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<
             }
             let by_trait = mp.iter().zip(&dp).find_map(|(mb, db)| {
                 let allowed = close(db.bounds.iter().map(|x| x.0.clone()).collect());
-                mb.bounds.iter().find(|(n, _)| n != "Sized" && !allowed.contains(n)).map(|x| Ok(x.1))
+                if let Some((_, at)) = mb.bounds.iter().find(|(n, _)| n != "Sized" && !allowed.contains(n)) {
+                    return Some(Ok(*at));
+                }
+                mb.arguments.iter().find_map(|(name, index, at)| {
+                    let mut required = db.arguments.iter().filter(|(other, ..)| other == name);
+                    let (_, first, _) = required.next()?;
+                    (first != index && required.all(|(_, arg, _)| arg != index)
+                        && db.bounds.iter().all(|(n, _)| n == name || !close(vec![n.clone()]).contains(name)))
+                        .then_some(Ok(*at))
+                })
             });
             if by_trait.is_some() {
                 return by_trait;
@@ -38175,7 +38200,27 @@ fn derived_param_field(prog: &Program, sid: u32, summary: Option<&Summary>, ft: 
 fn manual_impls<'a>(prog: &Program, sums: &'a [Summary]) -> FxSet<(u32, &'a str)> {
     let mut out = FxSet::default();
     for sm in sums {
-        let Some(tr) = sm.impl_trait.as_deref() else { continue };
+        let Some(mut tr) = sm.impl_trait.as_deref() else { continue };
+        // PartialEq<Rhs> also covers the derived PartialEq<Self> if Rhs
+        // can be Self. A bound on Rhs must then hold for the wrapper,
+        // whereas a parameter of the wrapper can be a downstream type.
+        if tr.starts_with("PartialEq<") && !prog.user_traits.contains("PartialEq")
+            && sm.where_types.is_empty()
+            && let [crate::types::TySyn::Named(rhs)] = sm.impl_trait_args.as_slice()
+            && let Some(crate::types::TySyn::App(_, args)) = &sm.impl_self_ty
+            && sm.impl_generics.len() == args.len() + 1
+            && let Some((_, bounds)) = sm.impl_generics.iter().find(|(n, _)| n == rhs)
+            && !args.iter().any(|a| matches!(a, crate::types::TySyn::Named(n) if n == rhs))
+            && sm.impl_generics.iter().all(|(n, bs)| n == rhs || bs.iter().all(|b| {
+                b.split_whitespace().collect::<String>() == format!("Borrow<{rhs}>") && !prog.user_traits.contains("Borrow")
+            }))
+            && (bounds.is_empty() || bounds.as_slice() == ["PartialOrd"] && !prog.user_traits.contains("PartialOrd")
+                && sums.iter().any(|ord| ord.impl_trait.as_deref().is_some_and(|t| t.starts_with("PartialOrd<"))
+                    && ord.impl_self_ty == sm.impl_self_ty && ord.impl_trait_args == sm.impl_trait_args
+                    && ord.impl_generics == sm.impl_generics && ord.where_types.is_empty()))
+        {
+            tr = "PartialEq";
+        }
         if !matches!(tr, "Clone" | "Copy" | "Debug" | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash") {
             continue;
         }

@@ -3218,6 +3218,23 @@ impl TraitDb {
                 return None;
             }
         }
+        // A concrete projection in either header can fix a shared variable
+        // before testing another bound, e.g. (): Mirror<Assoc = T>.
+        for (clause, offset) in [(a, 0), (b, a.n)] {
+            if clause.n == 0 || !clause.body.iter().any(|w| !w.eqs.is_empty()) {
+                continue;
+            }
+            let cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+            let mut inferred = vec![None; clause.n];
+            cx.infer_projection_parameters(clause, &mut inferred);
+            for (i, ty) in inferred.into_iter().enumerate() {
+                if let Some(t) = ty && ground(p, t, 0)
+                    && unify(p, Ty::Param((offset + i) as u8), t, &mut sol, 0) != Some(true)
+                {
+                    return None;
+                }
+            }
+        }
         // (the most general unifier, each free parameter a marker of its own)
         let mut fin: Vec<Ty> = (0..n).map(|i| Ty::Param(FREE + i as u8)).collect();
         for _ in 0..=n {
@@ -3244,6 +3261,12 @@ impl TraitDb {
                 let t = p.subst(w.ty, sub);
                 let args: Option<Vec<Ty>> = w.args.as_ref().map(|v| v.iter().map(|&x| p.subst(x, sub)).collect());
                 let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+                if matches!(w.tr.as_str(), "RefUnwindSafe" | "UnwindSafe") && !self.user.contains(&w.tr)
+                    && ground(p, t, 0) && w.eqs.is_empty() && w.raw.trim() == w.tr
+                    && p.implements(t, &w.tr)
+                {
+                    continue;
+                }
                 if cx.solve(FUEL, t, &w.tr, &w.raw, args.as_deref()) != Ans::Yes {
                     // (a goal another crate may make hold holds for all this crate can tell, its bindings too)
                     if sized && !self.knowable(p, t, &w.tr, args.as_deref()) {
@@ -5393,7 +5416,7 @@ impl Cx<'_> {
         let mut open = sol.iter().filter(|slot| slot.is_none()).count();
         while open > 0 {
             for pred in &clause.body {
-                if !pred.eqs_read || pred.eqs.is_empty() || pred.hr.is_some() || pred.raw.contains('\'') {
+                if !pred.eqs_read || pred.eqs.is_empty() || pred.hr.as_deref().is_some_and(|(a, b)| !a.is_empty() || !b.is_empty()) || pred.raw.contains('\'') {
                     continue;
                 }
                 let Some(subject) = self.isubst(pred.ty, sol, 0) else { continue };

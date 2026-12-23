@@ -15774,3 +15774,84 @@ fn main() { Holder { reader: Box::new(Reader) }; }
     let ds = check(&source.replace("struct Holder", "impl Read<u32> for Reader {} struct Holder"));
     assert!(!ds.is_empty());
 }
+
+#[test]
+fn overlap_uses_projection_equalities_and_structural_unwind_safety() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let projection = r#"
+struct Local;
+trait Id { type Out; }
+impl<T> Id for T { type Out = T; }
+trait Test {}
+impl<T> Test for T where (): Id<Out = T> {}
+impl<T: Iterator> Test for T {}
+fn main() {}
+"#;
+    let ds = check(projection);
+    assert!(ds.iter().any(|d| d.msg.contains("E0119") && d.msg.contains("`()`")), "{ds:?}");
+    let ds = check(&projection.replace("(): Id", "Local: Id"));
+    assert!(ds.is_empty(), "{ds:?}");
+    let unwind = r#"
+use std::panic::RefUnwindSafe;
+struct Local(u8);
+trait Test {}
+impl<T: RefUnwindSafe> Test for T {}
+impl Test for Local {}
+fn main() {}
+"#;
+    let ds = check(unwind);
+    assert!(ds.iter().any(|d| d.msg.contains("E0119")), "{ds:?}");
+    let ds = check(&unwind.replace("Local(u8)", "Local(std::cell::Cell<u8>)"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn derived_equality_overlaps_a_generic_rhs_only_if_its_bounds_can_hold() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+use std::borrow::Borrow;
+#[derive(PartialEq)]
+struct Value<T>(T);
+impl<T, Q> PartialEq<Q> for Value<T> where T: Borrow<Q>, Q: PartialOrd {
+    fn eq(&self, _: &Q) -> bool { true }
+}
+fn main() {}
+"#;
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ord = r#"
+impl<T, Q> PartialOrd<Q> for Value<T> where T: Borrow<Q>, Q: PartialOrd {
+    fn partial_cmp(&self, _: &Q) -> Option<std::cmp::Ordering> { None }
+}
+"#;
+    for overlap in [src.replace(", Q: PartialOrd", ""), format!("{src}{ord}")] {
+        let ds = check(&overlap);
+        assert!(ds.iter().any(|d| d.line == 3 && d.msg.contains("E0119")), "{ds:?}");
+    }
+}
+
+#[test]
+fn nested_const_items_and_method_bounds_respect_generic_parameter_scopes() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+struct Value<T>(T);
+impl<T> Value<T> {
+    const MAKE: fn() = || { struct Inner(T); };
+}
+fn main() {}
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 4 && d.msg.contains("E0401")), "{ds:?}");
+    let ds = check(&src.replace("struct Inner(T)", "struct Inner<U>(U)"));
+    assert!(ds.is_empty(), "{ds:?}");
+    let src = r#"
+trait Test<A> {}
+trait Run { fn go<B, C: Test<C>>(&self, x: C); }
+impl Run for () { fn go<X, Y: Test<X>>(&self, x: Y) {} }
+fn main() {}
+"#;
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 4 && d.msg.contains("E0276")), "{ds:?}");
+    let ds = check(&src.replace("Test<X>", "Test<Y>"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
