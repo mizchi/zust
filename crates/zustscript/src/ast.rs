@@ -215,6 +215,56 @@ pub enum WTy {
     Wire(Box<WS>, String, bool),
 }
 
+/// A type of a `native fn`'s signature, as Rust spells it: nothing crosses a boundary, so it is the value itself
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NTy {
+    /// i32 u32 i64 f32 f64 bool ()
+    Scalar(WTy),
+    /// `&str` (true) / `String`
+    Str(bool),
+    /// `&[T]` (true) / `Vec<T>`
+    Array(Box<NTy>, bool),
+    /// (results only: std's, turned into the file's own `Option` / `Result` by the caller)
+    Option(Box<NTy>),
+    Result(Box<NTy>, Box<NTy>),
+}
+
+impl NTy {
+    pub fn borrowed(&self) -> bool {
+        matches!(self, NTy::Str(true) | NTy::Array(_, true))
+    }
+
+    /// Uses the prelude's `Option` / `Result`, by name
+    pub fn prelude(&self, out: &mut Vec<&'static str>) {
+        match self {
+            NTy::Option(t) => {
+                out.push("Option");
+                t.prelude(out);
+            }
+            NTy::Result(t, e) => {
+                out.push("Result");
+                t.prelude(out);
+                e.prelude(out);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl std::fmt::Display for NTy {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            NTy::Scalar(WTy::Unit) => f.write_str("()"),
+            NTy::Scalar(t) => f.write_str(&format!("{t:?}").to_lowercase()),
+            NTy::Str(b) => f.write_str(if *b { "&str" } else { "String" }),
+            NTy::Array(t, true) => write!(f, "&[{t}]"),
+            NTy::Array(t, false) => write!(f, "Vec<{t}>"),
+            NTy::Option(t) => write!(f, "Option<{t}>"),
+            NTy::Result(t, e) => write!(f, "Result<{t}, {e}>"),
+        }
+    }
+}
+
 /// The schema of a value that crosses as bytes (helper/rust/src/lib.rs has the format)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WS {
@@ -368,6 +418,10 @@ pub enum Item {
     WasmFn { name: String, public: bool, args: Vec<(String, WTy)>, ret: WTy, text: String, pos: Pos, at: Pos },
     /// `wasm { .. }`: Rust items for the wasm side only (helpers, structs), and where the text starts
     WasmRaw(String, Pos),
+    /// `native fn f(p: &str) -> Result<String, String> { .. }`: Rust that only native code calls (it may use the OS)
+    NativeFn { name: String, public: bool, args: Vec<(String, NTy)>, ret: NTy, text: String, pos: Pos },
+    /// `native { .. }`: Rust items the `native fn`s use
+    NativeRaw(String),
 }
 
 /// The prelude's types, which a file uses without declaring them: `enum Option<T> { None, Some(T) }` and
@@ -392,6 +446,11 @@ pub fn prelude_shaped(name: &str, params: &[String], variants: &[(String, Vec<Ty
                 && ts.len() == pts.len()
                 && ts.iter().zip(pts.iter()).all(|(t, pt)| matches!(t, TyS::Name(n, a, _) if a.is_empty() && Some(n) == ps.iter().position(|p| p == pt).map(|k| &params[k])))
         })
+}
+
+/// Is the enum `name` of a file the prelude's (or the same)
+pub fn prelude_enum(items: &[Item], name: &str) -> bool {
+    items.iter().any(|it| matches!(it, Item::Enum { name: n, params, variants, .. } if n == name && prelude_shaped(name, params, variants)))
 }
 
 /// The items with the prelude's types in front, each unless the file declares a type of its name, or a variant of

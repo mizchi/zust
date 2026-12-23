@@ -125,4 +125,6 @@ rustc --edition=2024 --crate-type lib out/native/peak.rs -o out/native/libpeak.r
 
 JS で動く関数と同じファイルに書くときは、`@native export fn` と `@js export fn` で動く場所を決め、`--entry peak` のように出力する関数を選びます。詳しくは [README の「`@js` と `@native`」](../README.md#js-と-native-で動く場所を決める) にあります。
 
+ファイルや環境変数などの OS の機能は、`native fn` として Rust で書いて呼びます。`--target native` で、そのまま実行ファイルにもできます。詳しくは [README の「`native fn` と `--target native`」](../README.md#native-fn-と---target-native-で実行ファイルを作る) にあります。
+
 同じ本体を JS で実行するときは属性のない `export fn` を使います。`@wasm` を残したまま `--all-js` を指定すると、対象の関数名と位置が報告されます。所有権やバッファ確保を自分で指定したい関数は、`export wasm fn` で、zustc が扱える Rust のサブセットを本体に書けます。生成コードと手書きのループを比べる例は次の記事にあります。[Rust から見る変換コスト](rust-costs.md) · [zustscript 入門](introduction.md)

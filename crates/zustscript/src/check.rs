@@ -45,6 +45,8 @@ pub enum Callee {
     /// (the JS expression to call)
     Extern(String),
     Wasm,
+    /// a `native fn`
+    Native,
     /// a variant constructor (enum name)
     Variant(String),
     /// the built-in `range(start, end)`: the i32s from start to end (exclusive)
@@ -176,6 +178,7 @@ pub struct Info {
     pub member: HashMap<Id, (String, String)>,
     pub externs: HashMap<String, (FnSig, Option<String>, String)>,
     pub wasm: HashMap<String, (Vec<(String, WTy)>, WTy)>,
+    pub native: HashMap<String, (Vec<(String, NTy)>, NTy)>,
     /// effects whose handlers all resume in tail position (see [`direct_effects`]): in JS they are plain calls to the
     /// handler's arm, not generators
     pub direct: BTreeSet<String>,
@@ -408,6 +411,16 @@ pub fn wty_to_ty(w: &WTy) -> Ty {
         WTy::Callback(a, r, _) => Ty::Fn(a.iter().map(wty_to_ty).collect(), Box::new(wty_to_ty(r))),
         // (only lowered `@wasm fn`s have these, and their types come from their zustscript signature)
         WTy::Value(_) | WTy::Wire(..) => Ty::Unit,
+    }
+}
+
+pub fn nty_to_ty(t: &NTy) -> Ty {
+    match t {
+        NTy::Scalar(w) => wty_to_ty(w),
+        NTy::Str(_) => Ty::Str,
+        NTy::Array(e, _) => Ty::Array(Box::new(nty_to_ty(e))),
+        NTy::Option(t) => Ty::Named("Option".into(), vec![nty_to_ty(t)]),
+        NTy::Result(t, e) => Ty::Named("Result".into(), vec![nty_to_ty(t), nty_to_ty(e)]),
     }
 }
 
@@ -1024,7 +1037,7 @@ impl Checker {
                 Item::ExternType { name, params, .. } => {
                     self.info.ext_types.insert(name.clone(), ExtType { params: params.clone(), props: vec![], methods: vec![] });
                 }
-                Item::Fn { name, pos, .. } | Item::Extern { name, pos, .. } | Item::WasmFn { name, pos, .. } => {
+                Item::Fn { name, pos, .. } | Item::Extern { name, pos, .. } | Item::WasmFn { name, pos, .. } | Item::NativeFn { name, pos, .. } => {
                     if let Some(p) = names.insert(name, *pos) {
                         self.err(*pos, format!("`{}` is already defined at {p}", name.replace('$', "::")));
                         duplicate_names = true;
@@ -1116,6 +1129,17 @@ impl Checker {
                 Item::WasmFn { name, args, ret, .. } => {
                     self.info.wasm.insert(name.clone(), (args.clone(), ret.clone()));
                 }
+                Item::NativeFn { name, args, ret, pos, .. } => {
+                    let mut used = vec![];
+                    ret.prelude(&mut used);
+                    for t in used {
+                        let vs = if t == "Option" { ["None", "Some"] } else { ["Ok", "Err"] };
+                        if !self.info.enums.get(t).is_some_and(|e| e.variants.is_empty() || e.variants.iter().map(|v| v.0.as_str()).eq(vs)) {
+                            self.err(*pos, format!("`{name}` gives Rust's `{t}`, and this file has its own `{t}`, `{}` or `{}`: rename that", vs[0], vs[1]));
+                        }
+                    }
+                    self.info.native.insert(name.clone(), (args.clone(), ret.clone()));
+                }
                 Item::ExternType { name, params, members, .. } => {
                     let (mut props, mut methods) = (vec![], vec![]);
                     for m in members {
@@ -1143,7 +1167,7 @@ impl Checker {
                     x.props = props;
                     x.methods = methods;
                 }
-                Item::WasmRaw(..) | Item::ImportType { .. } => {}
+                Item::WasmRaw(..) | Item::NativeRaw(_) | Item::ImportType { .. } => {}
             }
         }
         let mut errs = vec![];
@@ -1805,6 +1829,12 @@ impl Checker {
                 if let Some((args, ret)) = self.info.wasm.get(n) {
                     let t = Ty::Fn(args.iter().map(|a| wty_to_ty(&a.1)).collect(), Box::new(wty_to_ty(ret)));
                     self.info.callee.insert(e.id, Callee::Wasm);
+                    self.note(Some(pos), n, || What::Fn(n.clone(), t.clone()));
+                    return t;
+                }
+                if let Some((args, ret)) = self.info.native.get(n) {
+                    let t = Ty::Fn(args.iter().map(|a| nty_to_ty(&a.1)).collect(), Box::new(nty_to_ty(ret)));
+                    self.info.callee.insert(e.id, Callee::Native);
                     self.note(Some(pos), n, || What::Fn(n.clone(), t.clone()));
                     return t;
                 }
