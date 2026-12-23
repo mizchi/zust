@@ -8,6 +8,7 @@ use crate::parse::{Fields, FnSig, GArg, GParam, Generics, Item, ItemKind, Ty, pa
 enum Declaration {
     Alias(Ty),
     Struct { fields: Fields, fixed_layout: bool },
+    OpenEnum,
     Other,
 }
 
@@ -20,11 +21,18 @@ fn fixed_layout(attrs: &[String]) -> bool {
     })
 }
 
-fn declaration(item: Item) -> Option<(String, Declaration)> {
+fn declaration(item: Item, external: bool) -> Option<(String, Declaration)> {
+    let open = external && item.attrs.iter().any(|a| a == "#[ non_exhaustive ]");
     match item.kind {
         ItemKind::Type(name, g, _, Some(ty)) if g.params.is_empty() => Some((name, Declaration::Alias(ty))),
         ItemKind::Struct(name, g, fields) if g.params.is_empty() => {
-            Some((name, Declaration::Struct { fields, fixed_layout: fixed_layout(&item.attrs) }))
+            Some((name, Declaration::Struct { fields, fixed_layout: !open && fixed_layout(&item.attrs) }))
+        }
+        // A C-like enum can grow more discriminants without changing
+        // layout. New payloads and new fields on a variant are different.
+        ItemKind::Enum(name, _, variants) if external && (!item.open_variants.is_empty()
+            || open && variants.iter().any(|(_, fields, _)| !matches!(fields, Fields::Unit))) => {
+            Some((name, Declaration::OpenEnum))
         }
         ItemKind::Struct(name, ..) | ItemKind::Type(name, ..) | ItemKind::Enum(name, ..) | ItemKind::Union(name, ..) => {
             Some((name, Declaration::Other))
@@ -64,7 +72,7 @@ impl<'a> LayoutCheck<'a> {
                     }
                     return match decl {
                         Declaration::Alias(target) => self.check(target, depth + 1, argument, visited),
-                        Declaration::Struct { fixed_layout: false, .. } => Some(segment.name.clone()),
+                        Declaration::OpenEnum | Declaration::Struct { fixed_layout: false, .. } => Some(segment.name.clone()),
                         Declaration::Struct { fields, .. } => match fields {
                             Fields::Named(fields) => fields.iter().find_map(|(_, ty)| self.check(ty, depth + 1, false, visited)),
                             Fields::Tuple(fields) => fields.iter().find_map(|ty| self.check(ty, depth + 1, false, visited)),
@@ -94,7 +102,7 @@ impl<'a> LayoutCheck<'a> {
                 let name = path.segs[0].name.as_str();
                 match self.declarations.get(name) {
                     Some(Declaration::Alias(target)) => self.is_unsized(target, depth + 1),
-                    Some(Declaration::Struct { .. } | Declaration::Other) => false,
+                    Some(Declaration::Struct { .. } | Declaration::OpenEnum | Declaration::Other) => false,
                     None => name == "str" || self.maybe_unsized.contains(name),
                 }
             }
@@ -139,9 +147,10 @@ fn suppressed(attrs: &[String], lint: &str, warn_denied: bool) -> bool {
 }
 
 #[cold]
-pub(super) fn first_layout_error(src: &str, items: &[SrcItem], (blocks, definitions): (bool, bool), warn_denied: bool) -> Option<String> {
+pub(super) fn first_layout_error(src: &str, items: &[SrcItem], external: &[bool], (blocks, definitions): (bool, bool), warn_denied: bool) -> Option<String> {
     let mut declarations = None;
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
+        if external[idx] { continue; }
         let Some(text) = src.get(item.start..item.end).filter(|text| text.contains("extern")) else { continue };
         let Ok(file) = parse_file(text) else { continue };
         for it in file.items {
@@ -154,13 +163,13 @@ pub(super) fn first_layout_error(src: &str, items: &[SrcItem], (blocks, definiti
                 }) => (std::slice::from_ref(&it), "improper_ctypes_definitions", false),
                 _ => continue,
             };
-            let declarations = declarations.get_or_insert_with(|| items.iter().filter_map(|item| {
+            let declarations = declarations.get_or_insert_with(|| items.iter().enumerate().filter_map(|(idx, item)| {
                 let text = src.get(item.start..item.end)?;
                 let declaration_text = item_text(text);
                 if !["struct", "type", "enum", "union"].iter().any(|kw| declaration_text.starts_with(kw)) {
                     return None;
                 }
-                declaration(parse_file(text).ok()?.items.into_iter().next()?)
+                declaration(parse_file(text).ok()?.items.into_iter().next()?, external[idx])
             }).collect());
             for member in foreign {
                 if suppressed(&member.attrs, lint, warn_denied) {

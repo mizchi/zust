@@ -636,7 +636,10 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
         map.cfg_err = crate::cfg::pre_cfg_syntax(&src).or_else(|| {
             if directives { crate::cfg::malformed_cfg(&src, stripped.as_deref(), cfg) } else { None }
         }).or(cfg_error);
-    } else if let Some(e) = cfg_error {
+    } else if let Some(e) = cfg_error.or_else(|| {
+        (directives && map.defer_disabled_syntax && memchr::memmem::find(src.as_bytes(), b"cfg_attr").is_some())
+            .then(|| crate::cfg::malformed_cfg(&src, stripped.as_deref(), cfg)).flatten()
+    }) {
         return Err(format!("{display}:{e}"));
     }
     if map.inputs.is_empty() {

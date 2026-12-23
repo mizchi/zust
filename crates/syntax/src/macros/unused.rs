@@ -5,6 +5,7 @@ use std::{collections::HashMap, rc::Rc};
 const MACROS: u8 = 1;
 const RULES: u8 = 2;
 const WARNINGS: u8 = 4;
+const INCOMPLETE_INCLUDE: u8 = 8;
 
 type Token = (u8, usize, usize);
 type Position = (u32, u32);
@@ -57,6 +58,7 @@ impl Scope {
                     b"unused_macros" => MACROS,
                     b"unused_macro_rules" => RULES,
                     b"warnings" => WARNINGS,
+                    b"incomplete_include" => INCOMPLETE_INCLUDE,
                     _ => 0,
                 };
             }
@@ -76,6 +78,15 @@ impl Scope {
             scopes.push(Self { start, end, lints, level });
         }
         scopes
+    }
+
+    pub(super) fn incomplete_include_denied(scopes: &[Self], call: usize) -> bool {
+        let (mut level, mut warnings) = (2, 1);
+        for scope in scopes.iter().filter(|s| s.start <= call && call <= s.end) {
+            if scope.lints & INCOMPLETE_INCLUDE != 0 && level != 3 { level = scope.level; }
+            if scope.lints & WARNINGS != 0 && warnings != 3 { warnings = scope.level; }
+        }
+        level >= 2 || level == 1 && warnings >= 2
     }
 
     pub(super) fn denied(scopes: &[Self], definition: usize) -> (bool, bool) {

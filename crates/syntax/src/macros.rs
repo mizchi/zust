@@ -1392,7 +1392,7 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str) -> Opt
             Bind::Many(children) => children.iter().find_map(generic),
         }
     }
-    fn walk(body: &[Pt], attr: bool, cfg_attrs: bool, variants: bool, pat: &[Pt], checks: &mut Vec<PathCheck>) {
+    fn walk(body: &[Pt], attr: bool, cfg_attrs: bool, variants: bool, pat: &[Pt], checks: &mut Vec<PathCheck>, edition: u16) {
         let word = |i, w: &str| matches!(body.get(i), Some(Pt::Tok(TokenTree::Ident(id))) if id == w);
         let punct = |i, c| matches!(body.get(i), Some(Pt::Tok(TokenTree::Punct(p))) if p.as_char() == c);
         for (i, part) in body.iter().enumerate() {
@@ -1411,15 +1411,28 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str) -> Opt
                     }
                     let cfg_attr = attr && i == 1 && word(0, "cfg_attr");
                     let enum_body = *d == Delimiter::Brace && i >= 2 && word(i - 2, "enum");
-                    walk(ps, is_attr, cfg_attr, enum_body, pat, checks);
+                    walk(ps, is_attr, cfg_attr, enum_body, pat, checks, edition);
                 }
                 Pt::Rep(ps, ..) => {
                     let variant = variants && (i == 0 || punct(i - 1, ',') || matches!(body.get(i - 1), Some(Pt::Var(..))));
-                    walk(ps, attr, cfg_attrs, variant, pat, checks);
+                    walk(ps, attr, cfg_attrs, variant, pat, checks, edition);
+                }
+                // Literal identifiers belong to the macro definition's
+                // edition. An interpolated ident retains the caller's edition.
+                Pt::Tok(TokenTree::Ident(id)) if i > 0 && edition >= 2018 && word(i - 1, "fn") => {
+                    let message = if id == "async" { "expected identifier, found keyword `async`" }
+                        else if id == "await" { "expected identifier, found keyword `await`" }
+                        else if id == "try" { "expected identifier, found keyword `try`" }
+                        else if id == "dyn" { "expected identifier, found keyword `dyn`" }
+                        else if edition >= 2024 && id == "gen" { "expected identifier, found keyword `gen`" }
+                        else { continue };
+                    checks.push(PathCheck::Reserved(id.span(), message));
                 }
                 Pt::Var(n, _, span) => {
                     if n == "crate" && fragment(pat, n).is_none() {
-                        if i >= 2 && punct(i - 2, ':') && punct(i - 1, ':') {
+                        if i > 0 && word(i - 1, "use") && punct(i + 1, ';') {
+                            checks.push(PathCheck::Reserved(*span, "imports need to be explicitly named"));
+                        } else if i >= 2 && punct(i - 2, ':') && punct(i - 1, ':') {
                             checks.push(PathCheck::Reserved(*span, "`$crate` in paths can only be used in start position"));
                         } else if i > 0 && ["fn", "struct", "enum", "type", "mod", "trait", "union"].iter().any(|s| word(i - 1, s)) || (i > 0 && word(i - 1, "as") && !punct(i + 1, ':')) {
                             checks.push(PathCheck::Reserved(*span, "expected identifier, found reserved identifier `$crate`"));
@@ -1499,7 +1512,7 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str) -> Opt
                 out.push(PathCheck::Item(name.clone()));
             }
         }
-        walk(&rule.body, false, false, false, &rule.pat, &mut out);
+        walk(&rule.body, false, false, false, &rule.pat, &mut out, rule.edition);
         out
     });
     checks.iter().find_map(|check| match check {
@@ -3876,12 +3889,18 @@ pub fn append_dependency_macros(out: &mut String, definitions: &str, name: &str)
     }
     let tokens = crate::lexer::tokenize(definitions.as_bytes());
     let mut start = 0;
-    for pair in tokens.windows(2) {
+    for (i, pair) in tokens.windows(2).enumerate() {
         let (dollar_kind, dollar_start, dollar_end) = pair[0];
         let (word_kind, word_start, word_end) = pair[1];
         if dollar_kind == 1 && word_kind == 0 && &definitions[dollar_start..dollar_end] == "$"
             && &definitions[word_start..word_end] == "crate"
         {
+            // A bare use of $crate must be diagnosed if this arm is selected.
+            if i > 0 && &definitions[tokens[i - 1].1..tokens[i - 1].2] == "use"
+                && tokens.get(i + 2).is_some_and(|&(_, a, b)| &definitions[a..b] == ";")
+            {
+                continue;
+            }
             out.push_str(&definitions[start..dollar_start]);
             out.push_str("::");
             out.push_str(name);
@@ -5882,7 +5901,7 @@ fn expand_joined(
             macro_reexports.iter().find(|dependency| dependency.definitions.contains(&offset))
                 .map(|dependency| dependency.definitions.start)
         };
-        (edition, external, dependency)
+        (edition, external || dependency.is_some(), dependency)
     };
     let mut origins = ExpansionOrigins::default();
     origins.spans = out_spans.as_deref().cloned();
@@ -6443,6 +6462,9 @@ fn expand_joined(
                                 let location = span_start(span).and_then(|at| {
                                     if input {
                                         input_location(at).or_else(|| LineIndex::new(&text).at(args_start + at))
+                                    } else if r.external {
+                                        // Dependency definitions are appended after the user's source.
+                                        None
                                     } else {
                                         r.site.as_ref()?.locate(at, lines.as_ref().unwrap_or_else(|| error_lines.get_or_init(|| LineIndex::new(src))))
                                     }
@@ -6573,6 +6595,12 @@ fn expand_joined(
                             {
                                 body = format!("{n}__mh");
                             }
+                            if (r.edition >= 2018 || edition >= 2018)
+                                && body.trim_start().strip_prefix("use").is_some_and(|s| s.trim_start().starts_with('*'))
+                            {
+                                let (line, col) = pos();
+                                return Err(format!("{line}:{}: cannot glob-import all possible crates", col + 1));
+                            }
                             // Root extern bindings introduced during expansion cannot shadow
                             // an explicit crate or an entry in the extern prelude. Check the
                             // actual substitution before cfg lowers the item to a use alias.
@@ -6581,7 +6609,7 @@ fn expand_joined(
                                 && let Some(message) = expanded_extern_error(&body, cfg, src)
                             {
                                 let at = match r.body.first() {
-                                    Some(Pt::Tok(TokenTree::Ident(kw))) => span_start(kw.span()).and_then(template_location),
+                                    Some(Pt::Tok(TokenTree::Ident(kw))) => span_start(kw.span()).and_then(|at| r.site.as_ref()?.locate(at, lines.as_ref().unwrap_or_else(|| error_lines.get_or_init(|| LineIndex::new(src))))),
                                     _ => None,
                                 };
                                 let (line, col) = at.unwrap_or_else(|| {
@@ -8328,20 +8356,13 @@ pub fn expand_includes_with(
         let line_start = src[..abs].rfind('\n').map(|k| k + 1).unwrap_or(0);
         let in_comment = src[line_start..abs].contains("//")
             || src[..abs].ends_with(|c: char| c == '"' || c == '_' || c.is_alphanumeric());
-        let after = &rest[i + head.len()..];
-        let lit = after.trim_start();
-        let parsed = (!in_comment && lit.starts_with('"'))
-            .then(|| lit[1..].find('"').map(|e| (&lit[1..1 + e], &lit[1 + e + 1..])))
-            .flatten()
-            .and_then(|(p, tail)| {
-                let t = tail.trim_start();
-                t.starts_with(')').then(|| (p, src.len() - (t.len() - 1)))
-            });
-        let Some((p, end_abs)) = parsed.filter(|(p, _)| !p.contains('\\')) else {
+        let parsed = (!in_comment).then(|| include_path(&rest[i + head.len() - 1..])).flatten();
+        let Some((p, tail, _)) = parsed else {
             out.push_str(&rest[..i + head.len()]);
             rest = &rest[i + head.len()..];
             continue;
         };
+        let end_abs = src.len() - tail.len();
         let path = dir.join(p);
         let data = read(&path).map_err(|e| include_failure(src, abs, format!("couldn't read `{}`: {e}", path.display())))?;
         out.push_str(&rest[..i]);
@@ -8397,13 +8418,10 @@ fn include_path(after: &str) -> Option<(String, &str, bool)> {
     }
     let mut path = String::new();
     loop {
-        let r = t.strip_prefix('"')?;
-        let e = r.find('"')?;
-        if r[..e].contains('\\') {
-            return None;
-        }
-        path.push_str(&r[..e]);
-        t = r[e + 1..].trim_start();
+        let end = crate::lexer::string_lit_at(t.as_bytes(), 0)?;
+        let (false, bytes) = crate::lit::str_lit(t.get(..end)?)? else { return None };
+        path.push_str(std::str::from_utf8(&bytes).ok()?);
+        t = t[end..].trim_start();
         match t.strip_prefix(',') {
             Some(x) if concat => t = x.trim_start(),
             _ => break,
@@ -8500,10 +8518,22 @@ fn expand_include_code(
         {
             return Err(include_failure(src, i, format!("expected one of `!` or `::`, found `<eof>` in `{}`", path.display())));
         }
+        let mut code = code;
         let stmt = (braced || tail.trim_start().starts_with(';')) && match crate::parse::parse_expr(&code) {
             Ok(_) => false,
             Err(e) if e.contains("unexpected token after expression") && crate::parse::parse_file(&code).is_err() => {
-                return Err(include_failure(src, i, format!("include macro expected single expression in `{}`", path.display())));
+                let tokens = crate::lexer::tokenize(src.as_bytes());
+                let (close, _) = bracket_tables::<false>(src.as_bytes(), &tokens);
+                let scopes = unused::Scope::all(src.as_bytes(), &tokens, &close);
+                let call = tokens.partition_point(|t| t.1 < i);
+                if !unused::Scope::incomplete_include_denied(&scopes, call)
+                    && let Some((_, end)) = crate::parse::expression_prefix(&code)
+                {
+                    code.truncate(end);
+                    false
+                } else {
+                    return Err(include_failure(src, i, format!("include macro expected single expression in `{}`", path.display())));
+                }
             }
             Err(_) => true,
         };
@@ -8620,6 +8650,32 @@ b"#"##, r#"b"a\nb""#),
     }
 
     use super::*;
+
+    #[test]
+    fn includes_decode_literal_paths_before_reading() {
+        let src = r#"const N: u8 = include!("pa\
+            rt.rs");
+const S: &str = include_str!(concat!(r"part", ".rs"));
+const B: &[u8] = include_bytes!("part\x2ers");"#;
+        let mut paths = IncludeLines::default();
+        let read = |path: &std::path::Path| {
+            assert_eq!(path, std::path::Path::new("dir/part.rs"));
+            Ok(b"12".to_vec())
+        };
+        let expanded = expand_includes_with(src, std::path::Path::new("dir"), &read, &mut paths).unwrap().unwrap();
+        assert!(!expanded.contains("include"), "{expanded}");
+        assert!(expanded.contains("\"12\""), "{expanded}");
+    }
+
+    #[test]
+    fn incomplete_include_lint_applies_at_the_call() {
+        let read = |_: &std::path::Path| Ok(b"f(); g();".to_vec());
+        let expand = |s| expand_includes_with(s, std::path::Path::new(""), &read, &mut IncludeLines::default());
+        let src = r#"fn main() { include!("part.rs"); }"#;
+        assert!(expand(src).unwrap_err().contains("expected single expression"));
+        let expanded = expand(&format!("#[warn(incomplete_include)] {src}")).unwrap().unwrap();
+        assert!(expanded.contains("f()") && !expanded.contains("g()"), "{expanded}");
+    }
 
     #[test]
     fn include_rejects_inner_attributes_after_comments() {
