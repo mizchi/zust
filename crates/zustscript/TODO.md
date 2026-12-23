@@ -23,7 +23,7 @@
 
 ## ターゲットと JS 相互運用
 
-- [ ] [ターゲット属性とビルドの設計方針](docs/target-spec.md)を実装する。済: `@js` / `@native`、呼び出しの検査、`--entry`。`native fn` と実行ファイルを作る `--target native`。よく使う OS の機能の標準モジュール(`std:fs` など)。次は `native fn` の本体の検査を `.zsc` の位置で示すこと。残り: `@simd` の Wasm 固定、`@js` の DOM ラッパー、`@rust` の Rust モジュール取り込みを、同一ソースの web・JS 単独・Rust ビルドで検証する。
+- [ ] [ターゲット属性とビルドの設計方針](docs/target-spec.md)を実装する。済: `@js` / `@native`、呼び出しの検査、`--entry`。`native fn` と実行ファイルを作る `--target native`。よく使う OS の機能の標準モジュール(`std:fs` など)。`native fn` の本体の誤りを `.zsc` の位置で示すこと(ビルドとエディタ)。残り: `@native` の関数を別の `.zsc` から取り込むこと、`@simd` の Wasm 固定、`@js` の DOM ラッパー、`@rust` の Rust モジュール取り込みを、同一ソースの web・JS 単独・Rust ビルドで検証する。
 - [ ] 手書き `wasm fn` の `&[u8]` / `Vec<u8>` を JS の `Uint8Array` につなぐ。部分ビューと所有権を生成ラッパー経由で検証し、未使用時の増分 0 B と、使用時の JS・Wasm サイズを測る。[JS ヘルパー試作と基準値](docs/target-spec.md#配布サイズと採用範囲)
 
 ## 文法の提案の状態
@@ -149,6 +149,7 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
     - **済**: `.d.ts` と同じ型を、名前の位置の対応表とエラーと一緒に返す。`.d.ts` を作る時に名前へ印を付け、最後に外して対応表にする(js.rs の `dts_mapped`)
     - 名前の対応は Alias にする。Verbatim にすると、TS 側の名前の変更が `.zsc` の宣言だけを書き換える
     - 次の候補: npm への公開、import 先だけが変わった時の更新、宣言の前のコメントを TS の hover に出す
+  - Node の読み込みフック: `node --import zustscript/register app.ts`(node/)。続き: TS の関数の `import`、ディレクトリ単位のビルド、Vite などのプラグイン
   - テストの書き方(`#[test]` 相当か、TS のテストから呼ぶか)
 - プレイグラウンド: 複数ファイルと、`import type` で読む TS ファイルのタブ
 

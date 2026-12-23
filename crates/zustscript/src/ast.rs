@@ -418,10 +418,11 @@ pub enum Item {
     WasmFn { name: String, public: bool, args: Vec<(String, WTy)>, ret: WTy, text: String, pos: Pos, at: Pos },
     /// `wasm { .. }`: Rust items for the wasm side only (helpers, structs), and where the text starts
     WasmRaw(String, Pos),
-    /// `native fn f(p: &str) -> Result<String, String> { .. }`: Rust that only native code calls (it may use the OS)
-    NativeFn { name: String, public: bool, args: Vec<(String, NTy)>, ret: NTy, text: String, pos: Pos },
-    /// `native { .. }`: Rust items the `native fn`s use
-    NativeRaw(String),
+    /// `native fn f(p: &str) -> Result<String, String> { .. }`: Rust that only native code calls (it may use the OS).
+    /// The text starts at `at` (None: it is a standard module's, not the file's)
+    NativeFn { name: String, public: bool, args: Vec<(String, NTy)>, ret: NTy, text: String, pos: Pos, at: Option<Pos> },
+    /// `native { .. }`: Rust items the `native fn`s use, and where the text starts
+    NativeRaw(String, Pos),
 }
 
 /// The prelude's types, which a file uses without declaring them: `enum Option<T> { None, Some(T) }` and
