@@ -693,7 +693,7 @@ impl Cx<'_> {
                 let hi = self.bk.locals.len() as u32;
                 let n = self.bk.guard_binds.len();
                 self.bk.guard_binds.push((bk_l0, hi));
-                Some(n)
+                Some((n, hi, self.bk.loans.len()))
             } else {
                 None
             };
@@ -747,8 +747,16 @@ impl Cx<'_> {
                     }
                 }
             }
-            if let Some(n) = guard_saved {
+            if let Some((n, hi, first_loan)) = guard_saved {
                 self.bk.guard_binds.truncate(n);
+                for id in bk_l0..hi {
+                    let binding = &self.bk.locals[id as usize];
+                    if !binding.copy && !matches!(binding.ty, Ty::Ref(..))
+                        && self.bk.loans[first_loan..].iter().any(|loan| loan.place.local == id)
+                    {
+                        self.bk_ev(borrowck::Ev::GuardMove(id, arm.pos));
+                    }
+                }
                 if let Some((sp, m)) = self.bk.guard_err.take() {
                     return Err(self.at(sp, m));
                 }
