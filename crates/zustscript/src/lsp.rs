@@ -21,6 +21,7 @@ use crate::analysis::{self, Diag, Sources, Target};
 use crate::ast::{self, Item, Pos};
 use crate::symbols::{Def, Index, Name};
 use crate::complete::{self, Completion, Kind};
+use crate::link::Files;
 use crate::rustcheck::{self, Outcome, Side};
 use crate::{emit, wasm};
 use serde_json::{Value, json};
@@ -161,6 +162,8 @@ struct Rust {
     side: Side,
     text: String,
     pieces: Vec<wasm::Piece>,
+    /// (the native side's: it holds the imported files' too)
+    files: Option<Files>,
     /// the functions, and where they are
     fns: Vec<(String, Pos)>,
     /// the first of them, or of the `wasm { }` / `native { }` blocks, whose Rust this is
@@ -740,7 +743,14 @@ fn rust_diagnostics(d: &Doc, r: &Rust, o: &Outcome) -> Vec<Value> {
     match o {
         Outcome::Checked(errs) => {
             let place = |(pos, m): &Diag| diagnostic(text.range(if *pos == Pos::default() { r.first } else { *pos }), 1, m);
-            rustcheck::place_errors(errs, &r.pieces, &|js| rustcheck::position(&r.fns, js)).iter().map(place).collect()
+            let show = |p: Pos| r.files.as_ref().map_or(p, |f| f.local(p));
+            let mut found = rustcheck::place_errors(errs, &r.pieces, &|js| rustcheck::position(&r.fns, js), &show);
+            if let Some(f) = &r.files {
+                let (own, others) = f.split(found);
+                found = own;
+                found.extend(others.iter().map(|(import, e)| (*import, e.at_import())));
+            }
+            found.iter().map(place).collect()
         }
         // (not the file's error: a note)
         Outcome::Failed(why) => vec![diagnostic(text.range(r.first), 3, &format!("the Rust of this file is not checked: {why}"))],
@@ -800,21 +810,21 @@ fn check(d: &Doc, sources: &Sources) -> Found {
     }
     let (mut items, mut info) = (a.items, a.info);
     ast::desugar_methods(&mut items, &mut info);
-    let native = match crate::target::native_module(&items, &info) {
+    let native = a.linked.and_then(|l| match crate::target::native_module(&l) {
         Ok(m) => m.map(|m| {
             let m = m.after(NATIVE_HEAD);
-            rust_of(&items, Side::Native, m.text, m.pieces)
+            rust_of(&l.items, Side::Native, m.text, m.pieces, Some(l.files))
         }),
-        Err(errors) => {
-            out.extend(errors.iter().map(|e| here(1, e)));
+        Err(_) => {
+            out.extend(crate::target::native_errors(Some(&l)).iter().map(|e| here(1, e)));
             None
         }
-    };
-    crate::target::select(&mut items, &info, &[], false);
+    });
+    crate::target::select(&mut items, &info, &[], false, None);
     let opts = emit::Options { jsx_runtime: "react/jsx-runtime", shared_runtime: true, all_js: false, no_simd: false };
     match emit::module(&items, &info, &opts) {
         Ok(m) => {
-            let rust = wasm::generate(&items, m.lowered, &m.raw, "x.wasm").map(|w| rust_of(&items, Side::Wasm, w.rust, w.pieces));
+            let rust = wasm::generate(&items, m.lowered, &m.raw, "x.wasm").map(|w| rust_of(&items, Side::Wasm, w.rust, w.pieces, None));
             Found { diagnostics: out, rust: rust.into_iter().chain(native).collect(), index }
         }
         Err(errors) => {
@@ -828,7 +838,7 @@ fn check(d: &Doc, sources: &Sources) -> Found {
 const NATIVE_HEAD: &str = "#![crate_name = \"zsc_native\"]\n#![crate_type = \"lib\"]\n\n";
 
 /// `text`: the Rust of one side of the file
-fn rust_of(items: &[Item], side: Side, text: String, pieces: Vec<wasm::Piece>) -> Rust {
+fn rust_of(items: &[Item], side: Side, text: String, pieces: Vec<wasm::Piece>, files: Option<Files>) -> Rust {
     let mut fns = vec![];
     let mut first = None;
     // (the native side may hold the file's `wasm fn`s too)
@@ -853,7 +863,7 @@ fn rust_of(items: &[Item], side: Side, text: String, pieces: Vec<wasm::Piece>) -
             _ => {}
         }
     }
-    Rust { side, text, pieces, fns, first: first.unwrap_or_default(), names_files }
+    Rust { side, text, pieces, files, fns, first: first.unwrap_or_default(), names_files }
 }
 
 pub fn send(out: &mut impl Write, messages: Vec<Value>) -> bool {

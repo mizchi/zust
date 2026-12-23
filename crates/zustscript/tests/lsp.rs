@@ -235,11 +235,30 @@ fn the_native_side_is_checked() {
     c.end();
 }
 
+/// A native function of another module is checked with that module's text
+#[test]
+fn native_imports_are_checked() {
+    let d = dir("lsp-native-import");
+    let (lib, f) = (d.join("lib.zsc"), d.join("a.zsc"));
+    let good = "native fn read(p: &str) -> String { p.to_string() }\n@native export fn load(p: String) -> String { read(p) }\n";
+    std::fs::write(&lib, good).unwrap();
+    let text = "import { load } from \"./lib.zsc\";\nnative fn own(p: &str) -> String { p.len() }\n@native export fn main() -> i32 { load(own(\"a\")).len() }\n";
+    let mut c = Client::start();
+    c.open(&f, text);
+    c.diagnostics(&f);
+    assert_eq!(c.diagnostics(&f).1, ["1:37-40 mismatched types: expected `String`, found `usize`"]);
+    std::fs::write(&lib, good.replace("p.to_string()", "p.len()")).unwrap();
+    c.change(&f, 2, &text.replace("p.len()", "p.into()"));
+    c.diagnostics(&f);
+    assert_eq!(c.diagnostics(&f).1, ["0:9-13 lib.zsc:1:39: mismatched types: expected `String`, found `usize`"]);
+    c.end();
+}
+
 /// The Rust of the examples, and that made from their `@wasm fn`s, has no errors
 #[test]
 fn the_rust_of_the_examples() {
     let mut c = Client::start();
-    for dir in ["examples", "tests", "tests/native"] {
+    for dir in ["examples", "tests", "tests/native", "tests/native/link", "tests/native/link/a", "tests/native/link/b"] {
         for f in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(dir)).unwrap().map(|f| f.unwrap().path()) {
             let Ok(src) = std::fs::read_to_string(&f) else { continue };
             if f.extension().is_none_or(|e| e != "zsc") || !["@wasm", "wasm fn", "@native", "native fn"].iter().any(|w| src.contains(w)) {
