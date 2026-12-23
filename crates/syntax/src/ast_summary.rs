@@ -6095,10 +6095,16 @@ fn concrete_tail(fs: &PSig, body: &Block, owner: Option<&Owner>) -> R<()> {
             }
         }
     }
-    let Some(PTy::Dyn(_)) = &fs.ret else { return Ok(()) };
+    let object_owner = owner.is_some_and(|o| matches!(o.self_ty, TySyn::Dyn(_)));
+    match &fs.ret {
+        Some(PTy::Dyn(_)) => {}
+        Some(PTy::Path(None, path)) if object_owner && !path.global
+            && matches!(path.segs.as_slice(), [seg] if seg.name == "Self" && seg.args.is_empty()) => {}
+        _ => return Ok(()),
+    }
     let sized = fs.generics.preds.iter().any(|(ty, bounds)| matches!(ty, PTy::Dyn(_))
         && bounds.iter().any(|b| matches!(b, Bound::Trait(false, p) if p.segs.last().is_some_and(|s| s.name == "Sized"))));
-    if !sized && !owner.is_some_and(|o| matches!(o.self_ty, TySyn::Dyn(_))) { return Ok(()); }
+    if !sized && !object_owner { return Ok(()); }
     let Some(Stmt::Expr(tail, false)) = body.stmts.last() else { return Ok(()) };
     let concrete = |x: &Expr| matches!(x, Expr::Lit(..) | Expr::Tuple(..) | Expr::Array(..) | Expr::Struct(..))
         || matches!(x, Expr::Path(None, p) if p.segs.last().is_some_and(|s| s.name == "None"));

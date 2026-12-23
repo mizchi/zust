@@ -17614,3 +17614,20 @@ fn main() {}"#;
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 }
+
+#[test]
+fn dyn_self_return_rejects_a_concrete_tuple() {
+    let source = r#"trait Marker<T> {}
+trait Make<T> { fn make(value: T) -> Self where Self: Sized; }
+impl<T> Make<T> for dyn Marker<T> where Self: Sized {
+    fn make(value: T) -> Self {
+        (value, ())
+    }
+}
+fn main() {}"#;
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|d| d.line == 5 && d.msg.contains("E0308")), "{diagnostics:?}");
+    let diagnostics = check(&source.replace("dyn Marker<T>", "(T, ())"));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

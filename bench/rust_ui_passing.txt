@@ -10956,6 +10956,7 @@ compile-fail	traits/fully-qualified-syntax-cast.rs
 check-pass	traits/generic-trait-impl-aliased-array-58212.rs
 run-pass	traits/generic.rs
 check-pass	traits/hrtb-related-type-params-30867.rs
+compile-fail	traits/ice-trait-with-default-method-but-no-impl-broken-mir-109869-1.rs
 compile-fail	traits/ice-trait-with-default-method-but-no-impl-broken-mir-109869-2.rs
 compile-fail	traits/ignore-err-impls.rs
 compile-fail	traits/impl-1.rs
