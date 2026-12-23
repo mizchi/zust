@@ -11114,6 +11114,7 @@ compile-fail	traits/normalize/self-referential-param-env-normalization.rs
 compile-fail	traits/not-suggest-non-existing-fully-qualified-path.rs
 compile-fail	traits/object-does-not-impl-trait.rs
 run-pass	traits/object-one-type-two-traits.rs
+run-pass	traits/object/ambiguity-vtable-segfault.rs
 compile-fail	traits/object/auto-dedup-in-impl.rs
 run-pass	traits/object/auto-dedup.rs
 check-pass	traits/object/bounds-cycle-1.rs
@@ -11145,6 +11146,7 @@ run-pass	traits/object/nested-trait-method-call.rs
 check-pass	traits/object/outlives-super-proj.rs
 compile-fail	traits/object/pretty.rs
 check-pass	traits/object/redundant.rs
+run-pass	traits/object/rerun-impossible-predicates-post-analysis.rs
 compile-fail	traits/object/safety.rs
 compile-fail	traits/object/suggestion-trait-object-issue-139174.rs
 compile-fail	traits/object/supertrait-lifetime-bound.rs

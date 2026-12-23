@@ -13204,7 +13204,7 @@ impl Cx<'_> {
                 // (and one only a binding of another one's bound says, `impl<T, P> AnyValueParser for P where P:
                 // TypedValueParser<Value = T>` (clap_builder's, behind `Box<dyn AnyValueParser>`): P's Value)
                 if s2.iter().any(Option::is_none) {
-                    self.solve_from_bindings(isig, &mut s2);
+                    self.solve_from_bindings(imp, isig, &mut s2);
                 }
                 let Some(iargs) = s2.into_iter().collect::<Option<Vec<Ty>>>() else {
                     return err(span, format!("cannot infer the type parameters of `{}`", self.prog.names[imp as usize]));
@@ -21319,10 +21319,10 @@ impl Cx<'_> {
     /// each binding's projection of the solved type, matched against what the binding writes
     #[cold]
     #[inline(never)]
-    fn solve_from_bindings(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
+    fn solve_from_bindings(&self, id: u32, sig: &FnSig, sol: &mut [Option<Ty>]) {
         let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
-        for (k, (_, bs)) in sig.generics.iter().enumerate() {
-            let Some(t) = sol.get(k).copied().flatten().filter(|&t| !self.prog.has_param(t)) else { continue };
+        let solve = |t: Ty, bs: &[String], sol: &mut [Option<Ty>]| {
+            if self.prog.has_param(t) { return; }
             for b in bs.iter().filter(|b| b.contains('=') && crate::ast_summary::parse_fn_bound(b).is_none()) {
                 let tr = b.split('<').next().unwrap_or(b).trim();
                 for (name, syn) in crate::ast_summary::assoc_bindings(b) {
@@ -21349,6 +21349,20 @@ impl Cx<'_> {
                         sol.copy_from_slice(&s2);
                     }
                 }
+            }
+        };
+        for (k, (_, bs)) in sig.generics.iter().enumerate() {
+            if let Some(t) = sol.get(k).copied().flatten() {
+                solve(t, bs, sol);
+            }
+        }
+        // An impl parameter can be determined solely by a projection
+        // on a concrete type in a where clause (Service: Api<Body = B>).
+        for (subject, _, bs) in self.prog.fn_preds.get(&id).into_iter().flatten() {
+            if bs.iter().any(|b| b.contains('='))
+                && let Ok(t) = self.prog.resolve_bound_g(subject, &names, sig.self_ty)
+            {
+                solve(t, bs, sol);
             }
         }
     }
