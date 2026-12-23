@@ -21054,6 +21054,21 @@ impl Program {
         }
     }
 
+    /// Use the same specialized From impls for qualified and imported Cow.
+    pub fn qualified_cow_from(&self, path: &crate::parse::Path) -> Option<crate::parse::Path> {
+        let [root, module, cow, method] = path.segs.as_slice() else { return None };
+        if !matches!(root.name.as_str(), "std" | "alloc") || module.name != "borrow" || cow.name != "Cow"
+            || method.name != "from" || !self.is_prelude_cow_slice(*self.struct_index.get("Cow")?)
+            || path.segs.iter().any(|seg| !seg.args.is_empty())
+        {
+            return None;
+        }
+        let mut short = path.clone();
+        short.global = false;
+        short.segs.drain(..2);
+        Some(short)
+    }
+
     pub(crate) fn is_prelude_cow_slice(&self, base: u32) -> bool {
         self.cow_slice_base == Some(base)
     }

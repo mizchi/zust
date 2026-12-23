@@ -25840,3 +25840,27 @@ impl<T: Erased> Api for Wrapper<T> {
     let bad = Some((11, "captures lifetime"));
     part118_cases(&[(src, bad, bad), (&src.replace("get<'a, 'b>", "get<'a: 'b, 'b>"), None, None)]);
 }
+
+#[test]
+fn cloning_a_cow_preserves_its_input_borrow() {
+    for (init, borrowed, name) in [
+        ("let s = String::from(\"hello\");", "std::borrow::Cow::from(&s)", "s"),
+        ("let bytes = b\"hello\".to_owned();", "std::borrow::Cow::from(&bytes[..])", "bytes[..]"),
+        ("let os = std::ffi::OsString::from(\"hello\");", "os.to_string_lossy()", "os"),
+    ] {
+        let src = format!("fn run() {{ let _ = || {{\n    {init}\n    let cow = {borrowed};\n    cow.to_owned()\n}}; }}");
+        let bad = format!("`{name}` is dropped when the function returns (E0515)");
+        let err = Some((4, bad.as_str()));
+        let direct = src.replace(&format!("let cow = {borrowed};\n    cow."), &format!("\n    {borrowed}."));
+        part118_cases(&[
+            (&src, err, err),
+            (&src.replace("cow.to_owned()", "cow.into_owned()"), None, None),
+            (&direct, err, err),
+        ]);
+    }
+    let ok = r#"fn run() { let _ = || {
+        let cow = std::borrow::Cow::from("static");
+        cow.to_owned()
+    }; }"#;
+    part118_cases(&[(ok, None, None)]);
+}

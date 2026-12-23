@@ -5319,7 +5319,18 @@ impl Cx<'_> {
             };
             if let Some(arg) = arg {
                 let call = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_to_owned_clone")), vec![arg]));
-                return self.expr(call, expected);
+                let result = self.expr(call, expected)?;
+                // The helper borrows a copy of the receiver expression.
+                // Preserve loans inside the Cow independently of that borrow.
+                if self.bk_on() && matches!(ty, Ty::Struct(s) if matches!(self.std_struct_name(s), "__CowStr" | "Cow"))
+                    && let Expr::Call(_, args) = call
+                    && let Expr::Ref(false, value) = &args[0]
+                    && matches!(&**value, Expr::MethodCall(..) | Expr::Call(..))
+                    && let Some(&loan) = self.bk.loan_of.get(&(&**value as *const Expr as usize))
+                {
+                    self.bk.loan_of.insert(e as *const Expr as usize, loan);
+                }
+                return Ok(result);
             }
         }
         // The prelude also provides Mul<Duration> for u32. A numeric

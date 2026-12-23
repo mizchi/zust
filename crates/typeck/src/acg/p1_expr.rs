@@ -10673,6 +10673,18 @@ impl Cx<'_> {
         self.dyn_method_call_on(value, name, method, Some(ty), temp, expected, Some(recv_mark)).map(Some)
     }
 
+    /// A rewritten From call borrows a copy of the argument expression.
+    /// Keep the loan of that argument on the original node for bk_direct.
+    fn cow_conversion(&mut self, original: &Expr, call: &Expr, expected: Option<Ty>) -> R<V> {
+        self.bk_frame();
+        let result = self.expr(call, expected);
+        let sources = self.bk_frame_end();
+        if let [borrowck::Src::Loan(loan)] = sources.as_slice() {
+            self.bk.loan_of.insert(original as *const Expr as usize, *loan);
+        }
+        result
+    }
+
     /// A unit variant is a value. When its Deref target is a function
     /// pointer the arguments constrain the enum parameters via that target.
     fn call_unit_variant(&mut self, sid: u32, vi: usize, args: &[Expr], at: Sp, expected: Option<Ty>) -> R<Option<V>> {
@@ -11448,6 +11460,12 @@ impl Cx<'_> {
                 }
             }
         }
+        if let (Expr::Path(None, p), [_]) = (&**func, cargs.as_slice())
+            && let Some(path) = self.prog.qualified_cow_from(p)
+        {
+            let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path)), cargs.clone()));
+            return self.cow_conversion(c, call, expected);
+        }
         // (`Cow::from(c)` with c a Cow, a prelude type written without its arguments: std's `impl<T> From<T> for T`, the
         // value itself, not one of the type's other `From` impls)
         if let (Expr::Path(None, p), [x]) = (&**func, cargs.as_slice()) {
@@ -11484,7 +11502,7 @@ impl Cx<'_> {
                             path.segs[0].name = target.into();
                             path.segs[0].text = target.into();
                             let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path)), cargs.clone()));
-                            return self.expr(call, expected);
+                            return self.cow_conversion(c, call, expected);
                         }
                     }
                 }

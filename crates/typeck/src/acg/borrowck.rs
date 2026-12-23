@@ -5809,9 +5809,23 @@ impl Cx<'_> {
             && !rs.outlives.iter().any(|&(a, b)| a == outer || b == outer)
     }
 
+    // The specialized prelude Cow forms erase the borrowed lifetime.
+    // Cloning a Cow (including ToOwned) preserves that lifetime.
+    fn bk_cow_borrows_input(&self, id: u32) -> bool {
+        let sig = &self.prog.sigs[id as usize];
+        matches!(sig.params.as_slice(), [Ty::Ref(false, _)])
+            && matches!(sig.ret, Ty::Struct(sid) if matches!(self.std_struct_name(sid), "__CowStr" | "Cow"))
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+            && self.prog.names[id as usize].split('#').next().and_then(|n| n.rsplit("::").next())
+                .is_some_and(|n| matches!(n, "from" | "from_utf8_lossy" | "to_string_lossy"))
+    }
+
     /// Whether the result of calling id may borrow from its argument i (self is 0).
     pub(crate) fn bk_ret_from(&self, id: u32, i: usize) -> bool {
         let sig = &self.prog.sigs[id as usize];
+        if i == 0 && self.bk_cow_borrows_input(id) {
+            return true;
+        }
         if i == 0 && super::regionck::pinned_result_borrows_receiver(self.prog, sig) {
             return true;
         }
@@ -8597,7 +8611,7 @@ impl Cx<'_> {
                 if let Some(id) = self.fn_item(f) {
                     let user = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from);
                     for (i, a) in args.iter().enumerate() {
-                        if (user && self.bk_ret_from(id, i)) || self.bk_param_flows(id, i) {
+                        if (user && self.bk_ret_from(id, i)) || (i == 0 && self.bk_cow_borrows_input(id)) || self.bk_param_flows(id, i) {
                             self.bk_direct(a, out);
                         }
                     }

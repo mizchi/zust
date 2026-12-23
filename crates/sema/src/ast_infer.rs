@@ -6871,6 +6871,11 @@ impl Inf<'_> {
                 return self.apply(callee, vec![vv], 0);
             }
         }
+        if let (Expr::Path(None, p), [_]) = (f, args)
+            && let Some(path) = self.prog.qualified_cow_from(p)
+        {
+            return self.expr_kept(Expr::Call(Box::new(Expr::Path(None, path)), args.to_vec()), false);
+        }
         // (`Cow::from(s)` of a `&str`, a `&String` or a String: std's `Cow<str>`, the prelude's `__CowStr`, as the type
         // checker's call rewrites it. The prelude's `Cow<T>` is `Cow<[T]>`, whose From impls take a slice or a Vec, so a
         // closure returning the call had no type: `.map(|s| Cow::from(s.trim()))`, and `.map(Cow::from)`, which ctors
@@ -9670,6 +9675,14 @@ impl Inf<'_> {
         // X`, whose `&mut X` is not Clone, the impl at the receiver itself, by autoref: a copy of it, as `r.clone()`. Not of
         // a `&mut &X`, which the probe takes through the deref to X's ToOwned (`s.to_owned()` of an `iter_mut()`'s `&mut
         // &str` is a String))
+        // ToOwned on an array copies the array before any slice unsizing.
+        if n == "to_owned" && args.is_empty() && tf.is_empty() && self.named_trait.is_none()
+            && self.prog.user_trait_methods(n).is_empty()
+            && let Some(t @ Ty::Array(..) | Ty::Ref(_, &t @ Ty::Array(..))) = self.resolve(r)
+            && !self.prog.has_param(t) && self.prog.implements(t, "Clone")
+        {
+            return self.known(t);
+        }
         if n == "to_owned" && args.is_empty() && tf.is_empty() && self.named_trait.is_none()
             && self.prog.user_trait_methods(n).is_empty()
             && let Some(receiver @ Ty::Ref(false, inner @ Ty::Ref(mutable, _))) = self.resolve(r)
