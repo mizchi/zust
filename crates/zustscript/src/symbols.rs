@@ -5,7 +5,7 @@
 //! those of imported files included.
 
 use crate::analysis::Sources;
-use crate::ast::{Item, Member, Names, Pos, TyS, WTy, is_prelude};
+use crate::ast::{Item, Member, Names, Only, Pos, TyS, WTy, is_prelude};
 use crate::check::{Checker, Mention, Ty, What};
 use crate::parse::Parser;
 use std::collections::HashMap;
@@ -145,8 +145,8 @@ fn decl(it: &Item) -> (bool, String, Decl) {
             let head = format!("extern {}type {name}{}", module.as_ref().map_or(String::new(), |m| format!("{m:?} ")), gen_(params, &[]));
             (true, name, if parts.is_empty() { head } else { list(format!("{head} "), parts, "") }, false)
         }
-        Item::Fn { name, public, wasm, simd, is_async, generics, bounds, args, ret: r, .. } => {
-            let head = [("@wasm ", *wasm), ("@simd ", *simd), ("export ", *public), ("async ", *is_async)].iter().filter(|h| h.1).map(|h| h.0).collect::<String>();
+        Item::Fn { name, public, wasm, simd, only, is_async, generics, bounds, args, ret: r, .. } => {
+            let head = [("@js ", *only == Some(Only::Js)), ("@native ", *only == Some(Only::Native)), ("@wasm ", *wasm), ("@simd ", *simd), ("export ", *public), ("async ", *is_async)].iter().filter(|h| h.1).map(|h| h.0).collect::<String>();
             let args: Vec<String> = args.iter().map(|(a, t)| if a == "self" { a.clone() } else { format!("{a}: {}", ty(t)) }).collect();
             (false, name, format!("{head}fn {}{}({}){}", name.replace('$', "::"), gen_(generics, bounds), args.join(", "), r.as_ref().map_or(String::new(), |r| ret(ty(r)))), !generics.is_empty())
         }
@@ -424,7 +424,7 @@ mod tests {
     use crate::analysis::{STACK, Target, analyze};
 
     /// The language's words, and the types and bounds that nothing declares
-    const WORDS: &str = "let mut fn if else match for in while loop return break continue type enum extern import from export pub async await wasm simd relaxed as true false perform handle impl _ i32 u32 i64 f32 f64 bool String Array Map Set Jsx Promise F64Array F32Array I32Array Num Integer Float Eq Ord Hash key";
+    const WORDS: &str = "let mut fn if else match for in while loop return break continue type enum extern import from export pub async await js native wasm simd relaxed as true false perform handle impl _ i32 u32 i64 f32 f64 bool String Array Map Set Jsx Promise F64Array F32Array I32Array Num Integer Float Eq Ord Hash key";
 
     fn names(src: &str, path: &Path, sources: &Sources) -> Vec<Name> {
         analyze(src, path, sources, Target { index: true, ..Target::default() }).index.0

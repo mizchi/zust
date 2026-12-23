@@ -1,6 +1,6 @@
 //! zsc: the zustscript prototype's compiler.
 //!
-//!   zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--inline-runtime] [--check-externs]
+//!   zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--entry NAME].. [--inline-runtime] [--check-externs]
 //!
 //!   zsc lsp [--zustc PATH]    (a language server on stdin / stdout: src/lsp.rs)
 //!
@@ -9,6 +9,7 @@
 //! (`--no-simd` compiles `@simd fn`s through zustc like `@wasm` ones (no vectors).
 //! `--emit-rust` writes a Rust module instead of a JS/Wasm package.
 //! `--all-js` runs SIMD kernels as JS and rejects Rust-only `@wasm fn`s.
+//! `--entry NAME` (any number of them) builds these exports and what they reach, and exports nothing else.
 //! `--wasm-O` passes -O to zustc: faster code, but zustc's inlining makes the module larger, so the default is
 //! without it)
 //!
@@ -31,6 +32,7 @@ mod own;
 mod simd;
 mod complete;
 mod symbols;
+mod target;
 mod tsimport;
 mod zscimport;
 mod parse;
@@ -79,6 +81,7 @@ fn compile() {
     let mut no_simd = false;
     let mut inline_runtime = false;
     let mut check_externs = false;
+    let mut entries: Vec<String> = vec![];
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -90,6 +93,7 @@ fn compile() {
             "--all-js" => all_js = true,
             "--no-simd" => no_simd = true,
             "--inline-runtime" => inline_runtime = true,
+            "--entry" => entries.push(it.next().unwrap_or_else(|| die("--entry needs the name of an exported function")).clone()),
             "--check-externs" => check_externs = true,
             _ if input.is_none() => input = Some(PathBuf::from(a)),
             _ => usage(),
@@ -119,7 +123,7 @@ fn compile() {
     }
 
     let t0 = std::time::Instant::now();
-    let target = analysis::Target { rust: emit_rust, js_only: all_js, index: false };
+    let target = analysis::Target { rust: emit_rust, js_only: all_js, entries: &entries, index: false };
     let a = analysis::analyze(&src, &input, &analysis::Sources::default(), target);
     if !a.ok() {
         if !a.errors.is_empty() {
@@ -137,6 +141,16 @@ fn compile() {
     let (mut items, mut info) = (a.items, a.info);
     // (a method call is a call of its `impl`'s function from here on)
     ast::desugar_methods(&mut items, &mut info);
+    let exported = |n: &str| items.iter().any(|it| matches!(it, ast::Item::Fn { name, public: true, .. } | ast::Item::WasmFn { name, public: true, .. } if name == n));
+    if let Some(n) = entries.iter().find(|n| !exported(n)) {
+        die(&format!("--entry {n}: {file} exports no function `{n}`"));
+    }
+    let mut errors = if emit_rust || !entries.is_empty() { vec![] } else { target::native_errors(&items, &info) };
+    errors.extend(target::select(&mut items, &info, &entries, emit_rust));
+    if !errors.is_empty() {
+        report(&file, &src, &analysis::sorted(errors));
+        std::process::exit(1);
+    }
     if emit_rust {
         let rust = lower::rust_module(&items, &info).unwrap_or_else(|mut errors| {
             errors.sort_by_key(|(pos, _)| (pos.line, pos.col));
@@ -296,7 +310,7 @@ fn report_warnings(file: &str, src: &str, ws: &[(ast::Pos, String)]) {
 }
 
 fn usage() -> ! {
-    die("usage: zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--inline-runtime] [--check-externs]\n       zsc lsp [--zustc PATH]\n       zsc content-mapper")
+    die("usage: zsc <input.zsc> [-o out-dir] [--zustc PATH] [--jsx-runtime MODULE] [--wasm-O] [--all-js | --emit-rust] [--no-simd] [--entry NAME].. [--inline-runtime] [--check-externs]\n       zsc lsp [--zustc PATH]\n       zsc content-mapper")
 }
 
 fn die(m: &str) -> ! {

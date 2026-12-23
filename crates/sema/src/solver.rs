@@ -3541,7 +3541,8 @@ impl<'p> Solver<'p> {
 
     /// Two type arguments of one generic type that are certainly not one type: two scalars (`Foo<u8>` and
     /// `Foo<i32>`), a scalar and a struct, structs of two definitions, an integer literal's and a scalar that is no
-    /// integer or a struct (`Foo<{integer}>` and `Foo<()>`). Not a reference, a box or a pointer and another type:
+    /// integer or a struct (`Foo<{integer}>` and `Foo<()>`). References clash with numeric scalars.
+    /// Leave references to structs, boxes and pointers open:
     /// inference guesses those (`v.clone()` of a `&Vec<T>` that is not Clone is the reference, `(*p).clone()` of a
     /// `Box<i32>` the box), and a later use corrects the guess. Each is a representative's shape and whether it is
     /// an integer literal's
@@ -3549,14 +3550,15 @@ impl<'p> Solver<'p> {
         let scalar = |s: Option<Shape>| matches!(s, Some(Shape::Known(t)) if t != Ty::Never && scalar_ty(t));
         let is_struct = |s: Option<Shape>| matches!(s, Some(Shape::Known(Ty::Struct(_)) | Shape::Adt(..)));
         // (an integer literal's type not known yet, and a scalar that is no integer or a struct)
-        let no_int = |s: Option<Shape>| is_struct(s) || matches!(s, Some(Shape::Known(t)) if t != Ty::Never && scalar_ty(t) && !t.is_int());
+        let reference = |s: Option<Shape>| matches!(s, Some(Shape::Ref(..) | Shape::Known(Ty::Ref(..))));
+        let no_int = |s: Option<Shape>| reference(s) || is_struct(s) || matches!(s, Some(Shape::Known(t)) if t != Ty::Never && scalar_ty(t) && !t.is_int());
         match (x, y) {
             (None, None) => false,
             (None, _) => xi && no_int(y),
             (_, None) => yi && no_int(x),
             (Some(Shape::Known(a)), Some(Shape::Known(b))) if a == b => false,
-            _ if scalar(x) => scalar(y) || is_struct(y),
-            _ if scalar(y) => is_struct(x),
+            _ if scalar(x) => scalar(y) || is_struct(y) || reference(y),
+            _ if scalar(y) => is_struct(x) || reference(x),
             // (structs of two definitions)
             (Some(Shape::Adt(a, ..)), Some(Shape::Adt(b, ..))) => a != b,
             (Some(Shape::Adt(a, ..)), Some(Shape::Known(Ty::Struct(i)))) | (Some(Shape::Known(Ty::Struct(i))), Some(Shape::Adt(a, ..))) => self.prog.base_of(i) != a,
@@ -3648,6 +3650,19 @@ impl<'p> Solver<'p> {
         }
     }
 
+    /// A single concrete Copy impl can fix the type arguments of a
+    /// generic ADT. A blanket or a second candidate leaves them open.
+    pub(crate) fn copy_hint(&mut self, v: u32) {
+        let root = self.find(v);
+        let Some(Shape::Adt(base, _, _)) = self.shape[root as usize] else { return };
+        if self.known_in_full(root, 0) { return; }
+        let Some([(ty, _, _)]) = self.prog.impl_selfs.get(&(base, "Copy".to_owned())).map(Vec::as_slice) else { return };
+        if !self.prog.has_param(*ty) {
+            let known = self.known(*ty);
+            self.unify(v, known);
+        }
+    }
+
     /// The trait bounds of the calls' generics on a type not known yet: where one impl of the trait alone fits it, its
     /// self type, as rustc selects it (`L: Read` of an `Either<Cursor<[_; 0]>, ..>`: the `Cursor<[u8; N]>` impl, so
     /// the empty array is a `[u8; 0]`), and that impl's own bounds after it
@@ -3665,6 +3680,7 @@ impl<'p> Solver<'p> {
             for (g, (_, bounds)) in generics.iter().enumerate() {
                 let Some(Some(v)) = pv.get(g).copied() else { continue };
                 for b in bounds {
+                    if b == "Copy" { self.copy_hint(v); }
                     if !self.hint_as_ref_slice(v, b) {
                         let tr = b.split('<').next().unwrap_or(b).trim();
                         let args = if g == 0 && b == tr && signature.trait_of.as_deref() == Some(tr)

@@ -2388,7 +2388,7 @@ pub fn write_object_with_weak_data_for(
     datas: &[DataDef],
     weak_data: &[String],
 ) -> Vec<u8> {
-    write_elf(machine, funcs, datas, weak_data, None, None)
+    write_elf(machine, funcs, datas, weak_data, None, None, &[])
 }
 
 /// Also report the file offset of each data definition, in input order.
@@ -2399,7 +2399,7 @@ pub fn write_object_with_offsets(
     weak_data: &[String],
     offsets: &mut Vec<usize>,
 ) -> Vec<u8> {
-    write_elf(machine, funcs, datas, weak_data, None, Some(offsets))
+    write_elf(machine, funcs, datas, weak_data, None, Some(offsets), &[])
 }
 
 /// Give library definitions separate sections so the linker can discard unused code, data and relocations.
@@ -2412,7 +2412,7 @@ pub fn write_library_object_for(
     trap_functions: &[bool],
 ) -> Vec<u8> {
     assert_eq!(funcs.len(), trap_functions.len());
-    write_elf(machine, funcs, datas, weak_data, Some(trap_functions), None)
+    write_elf(machine, funcs, datas, weak_data, Some(trap_functions), None, &[])
 }
 
 fn elf_definition_sections<'a>(
@@ -2445,13 +2445,16 @@ fn elf_definition_sections<'a>(
     }
 }
 
-fn write_elf(
+/// ELF data definitions listed in init_array are startup callbacks.
+/// Each one needs its own input section so the linker retains its relocations.
+pub fn write_elf(
     machine: Machine,
     funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)],
     datas: &[DataDef],
     weak_data: &[String],
     trap_functions: Option<&[bool]>,
     offsets: Option<&mut Vec<usize>>,
+    init_array: &[usize],
 ) -> Vec<u8> {
     const SYMTAB: u32 = 1;
     const STRTAB: u32 = 2;
@@ -2486,7 +2489,20 @@ fn write_elf(
             (positions, grouped_text)
         }
     };
-    let data_positions = elf_definition_sections(&mut out, &mut sections, data_name, 3, datas.iter().map(|d| d.1.as_slice()), split, 0);
+    let split_data = split || !init_array.is_empty();
+    let data_positions = elf_definition_sections(&mut out, &mut sections, data_name, 3, datas.iter().map(|d| d.1.as_slice()), split_data, 0);
+    let (init_name, rela_init) = if init_array.is_empty() {
+        (0, 0)
+    } else {
+        (elf_string(&mut shstr, ".init_array"), elf_string(&mut shstr, ".rela.init_array"))
+    };
+    for &index in init_array {
+        let section = &mut sections[data_positions[index].0 as usize];
+        section.name = init_name;
+        section.kind = 14; // SHT_INIT_ARRAY
+        section.align = 8;
+        section.entry_size = 8;
+    }
 
     if let Some(offsets) = offsets {
         offsets.extend(data_positions.iter().map(|&(section, offset)| sections[section as usize].offset + offset as usize));
@@ -2581,16 +2597,16 @@ fn write_elf(
     if let Some(section) = grouped_text {
         append_relas(rela_text, section, &grouped_rela);
     }
-    for ((_, _, relocs, _), &(section, offset)) in datas.iter().zip(&data_positions) {
+    for (index, ((_, _, relocs, _), &(section, offset))) in datas.iter().zip(&data_positions).enumerate() {
         for &(at, ref name, addend) in relocs {
             elf_rela(&mut rela, offset + u64::from(at), symbol_index[name], machine.abs64(), addend);
         }
-        if split {
-            append_relas(rela_data, section, &rela);
+        if split_data {
+            append_relas(if init_array.contains(&index) { rela_init } else { rela_data }, section, &rela);
             rela.clear();
         }
     }
-    if let (false, Some(&(section, _))) = (split, data_positions.first()) {
+    if let (false, Some(&(section, _))) = (split_data, data_positions.first()) {
         append_relas(rela_data, section, &rela);
     }
     sections[GNU_STACK] = ElfSection { name: elf_string(&mut shstr, ".note.GNU-stack"), kind: 1, align: 1, ..ElfSection::default() };

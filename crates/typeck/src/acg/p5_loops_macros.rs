@@ -955,7 +955,25 @@ impl Cx<'_> {
         self.bk.for_items.push(items.unwrap_or_default());
         self.bk.for_temps.push(temp);
         let st0 = self.bk.stmt_temps.len();
-        let r = self.for_inner(f, subslice_loan);
+        let r = self.for_inner(f, subslice_loan).map_err(|error| {
+            // An empty iterator supplies no element type. Point at the
+            // method lookup that needs the loop binding's concrete type.
+            if error.contains("type annotations needed for an empty array")
+                && let Expr::For(_, pat, _, block) = f
+            {
+                let mut bindings = vec![];
+                crate::ast_closure::pat_idents(pat, &mut bindings);
+                for stmt in &block.stmts {
+                    let crate::parse::Stmt::Expr(Expr::MethodCall(receiver, ..), _) = stmt else { break };
+                    if let Expr::Path(None, p) = strip_paren(receiver)
+                        && let [name] = p.segs.as_slice() && bindings.contains(&name.name)
+                    {
+                        return self.at(p.pos, format!("type annotations needed for `{}` (E0282)", name.name));
+                    }
+                }
+            }
+            error
+        });
         // (the temporaries of the iterator's expression go away with the loop, a terminating scope: after it, before
         // the locals of a block whose tail it is)
         self.bk_temps_end(st0);
@@ -2364,6 +2382,22 @@ impl Cx<'_> {
                     {
                         return err(path.pos, "type annotations needed for the panic payload (E0283)");
                     }
+                    // In the 2015/2018 panic macro, a lone argument is a
+                    // payload. Non-string payloads do not require Display.
+                    if self.edition() < 2021 && name == "panic"
+                        && let [arg] = args.as_slice() && str_lit(arg).is_none()
+                        && !matches!(arg, Expr::Macro(..))
+                        && self.peek(arg).is_some_and(|t| !matches!(t, Ty::Ref(_, Ty::Str)) && !matches!(t, Ty::Struct(s) if self.std_struct_name(s) == "String"))
+                    {
+                        let (v, ty) = self.expr(arg, None)?;
+                        if ty == Ty::Never { return Ok(self.dead()); }
+                        if let Some(v) = v && self.prog.index.contains_key("__core_panic_any") {
+                            self.call_named("__core_panic_any", vec![ty], &[(v, ty)], p.pos)?;
+                        }
+                        let code = self.trap_site(12, self.mstart, Some("Box<dyn Any>".into()));
+                        self.b.ins().trap(code);
+                        return Ok(self.dead());
+                    }
                     let head = match name.as_str() {
                         "unreachable" => "internal error: entered unreachable code",
                         "todo" => "not yet implemented",
@@ -2371,7 +2405,8 @@ impl Cx<'_> {
                         _ => "",
                     };
                     let lit = match args.first().and_then(str_lit) {
-                        Some(s) if args.len() == 1 && !s.contains('{') => Some(s),
+                        Some(s) if args.len() == 1 && (!s.contains('{')
+                            || self.edition() < 2021 && matches!(name.as_str(), "panic" | "unreachable")) => Some(s),
                         _ => None,
                     };
                     // (a program without the formatting parts (using no formatting) prints only the format string's fixed part)
@@ -2458,10 +2493,17 @@ impl Cx<'_> {
                     self.expr(e, None)?;
                     return Ok((None, Ty::Unit));
                 }
-                let c: &Expr = self.keep_expr(c.clone());
+                // The condition in assert! is negated before it is tested.
+                // An overloaded Not may itself produce the required bool.
+                let overloaded = self.prog.impld_traits.contains("Not");
+                let negate = overloaded && matches!(self.peek(c), Some(Ty::Struct(sid)) if self.prog.method(sid, "not").is_some());
+                let c: &Expr = self.keep_expr(if negate {
+                    Expr::Unary("!".into(), Box::new(c.clone()), crate::parse::Span::default())
+                } else { c.clone() });
                 let (cv, ct) = self.expr(c, Some(Ty::Bool))?;
                 self.same(SP, ct, Ty::Bool)?;
                 if let Some(cv) = cv {
+                    let cv = if negate { self.b.ins().icmp_imm_u(IntCC::Equal, cv, 0) } else { cv };
                     let text = tokens_text(texts.first().map(|s| s.as_str()).unwrap_or(""));
                     let msg = match args.get(1).and_then(str_lit) {
                         Some(s) if args.len() == 2 => s,
@@ -3195,16 +3237,20 @@ impl Cx<'_> {
 
     pub(crate) fn load_tag(&mut self, addr: Value, offset: i32, inst: u32) -> Value {
         let sd = &self.prog.structs[inst as usize];
+        if self.prog.tagless_enum(inst) {
+            return self.b.ins().iconst(clif_ty(sd.tag).unwrap(), sd.variants[0].discr);
+        }
         if sd.nullable_fn_pointer {
             let pointer = self.load_pointer_word(addr, offset);
             return self.b.ins().icmp_imm(IntCC::NotEqual, pointer, 0);
         }
-        // (None is the niche's value, Some (1) anything else)
-        if let Some((at, scalar, none)) = sd.option_niche() {
+        // The empty variant may be either the first or second variant.
+        if let Some((at, scalar, none, empty)) = sd.discriminant_niche() {
             let (tag, ct) = (clif_ty(sd.tag).unwrap(), clif_ty(scalar).unwrap());
             let raw = self.b.ins().load(ct, mf(), addr, offset + at as i32);
             let none = self.b.ins().iconst(ct, none as i64);
-            let some = self.b.ins().icmp(IntCC::NotEqual, raw, none);
+            let cond = if empty == 0 { IntCC::NotEqual } else { IntCC::Equal };
+            let some = self.b.ins().icmp(cond, raw, none);
             return if tag == types::I8 { some } else { self.b.ins().uextend(tag, some) };
         }
         self.b.ins().load(clif_ty(sd.tag).unwrap(), mf(), addr, offset)
@@ -3213,9 +3259,9 @@ impl Cx<'_> {
     pub(crate) fn store_tag(&mut self, addr: Value, inst: u32, vi: usize) {
         let sd = &self.prog.structs[inst as usize];
         let discr = sd.variants[vi].discr;
-        // (Some is its payload alone)
-        if let Some((at, scalar, none)) = sd.option_niche() {
-            if discr == 0 {
+        if self.prog.tagless_enum(inst) { return; }
+        if let Some((at, scalar, none, empty)) = sd.discriminant_niche() {
+            if discr == i64::from(empty) {
                 let ct = clif_ty(scalar).unwrap();
                 let value = self.b.ins().iconst(ct, none as i64);
                 self.b.ins().store(mf(), value, addr, at as i32);
@@ -3880,7 +3926,7 @@ impl Cx<'_> {
                     // (a program's type renamed against the prelude's: its own name, crate::prelude::rename_user_collisions)
                     Expr::Lit(format!("{:?}", tn.replace("__u_", "")), Default::default())
                 } else {
-                    let h = self.prog.type_id_bits(t);
+                    let h = self.prog.type_id_bits(t, &p.segs[n - 1].text);
                     let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
                     Expr::Struct(crate::parse::Path { call_origin: None, global: false, segs: vec![seg("TypeId")], pos: Default::default() }, vec![("t".into(), Expr::Lit(format!("{h}u64"), Default::default()))], None)
                 };
@@ -4570,6 +4616,19 @@ impl Cx<'_> {
         }
         let mut id = match self.prog.fn_by_p(&PPath::of(p), self.self_sid) {
             Some(id) => self.prog.fn_of_path_self(id, p, &self.env),
+            // Layout queries are intrinsics at direct calls. Only a use
+            // as a function item needs the address of a monomorphized body.
+            None if matches!(p.segs.last()?.name.as_str(), "size_of" | "align_of")
+                && (p.segs.len() == 1 || matches!(p.segs.as_slice(), [root, module, _]
+                    if matches!(root.name.as_str(), "std" | "core") && module.name == "mem")) =>
+            {
+                let helper = match p.segs.last()?.name.as_str() {
+                    "size_of" => "__exr_size_of_item",
+                    "align_of" => "__exr_align_of_item",
+                    _ => return None,
+                };
+                *self.prog.index.get(helper)?
+            }
             // (`S::f` where f is a default fn of a trait S implements)
             None => match self.path_self_ty(p)? {
                 Ty::Struct(sid) => self.prog.default_method(sid, &p.segs[1].name)?,

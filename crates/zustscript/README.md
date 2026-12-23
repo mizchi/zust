@@ -9,6 +9,7 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
   - `x.d.ts`
   - `x.wasm.rs` と `x.wasm`: Rust 経由の Wasm 関数があるときに生成する。
 - `zsc x.zsc --emit-rust -o out/` はモジュール全体を `out/x.rs` に変換する。属性のない関数も対象で、`export fn f` は `pub fn zs_f` になる。標準の Rust で使う例は [Rust プログラマー向けガイド](docs/for-rust-programmers.md) にある。
+- `--entry f`(複数指定できる)は、`export` した関数 `f` とそこから呼ばれるものだけを出力し、`f` だけを公開する。[`@js` と `@native`](#js-と-native-で動く場所を決める)
 - **zust の改善を妨げないように、独立させている**
   - `crates/zustscript` に置いているが、zust のワークスペースには入れない(`[workspace]` を自前で持つ)。zust の `cargo build/test --workspace` には含まれない
   - CI も独立した workflow(`.github/workflows/zustscript.yml`)。`crates/zustscript/**` が変わったときと、1 日 1 回 main で動く(zustc の変更で zsc が壊れたのに気付くため)。zust の CI と KPI には関わらない
@@ -673,6 +674,36 @@ wasm { fn sq(x: f64) -> f64 { x * x } }                              // wasm 側
   - wasm_bindgen では `Closure::forget` や `Closure` の保持を手で書く必要があるが、ここではそれが要らない
   - 制約: 引数と戻り値はスカラーだけ
 - テストで確かめていること: 借用・所有の両方とも、呼び出しの後で JS 側の表は空になる
+
+### `@js` と `@native` で動く場所を決める
+
+```zsc
+extern fn log(s: String) = "console.log";
+
+fn words(s: String) -> i32 { s.split(" ").filter((w) => w != "").len() }
+
+@js export fn render(s: String) -> () { log(words(s).to_string()) }
+@native export fn report(s: String) -> String { "words: " + words(s).to_string() }
+```
+
+```bash
+zsc app.zsc --entry render -o web
+zsc app.zsc --emit-rust --entry report -o native
+```
+
+- `@js fn` は JS だけで、`@native fn` はネイティブコード(今は `--emit-rust` の Rust)だけで動く。属性のない関数は、呼び出し側と同じ場所で動く。属性は 1 つの関数に 1 つ
+- 関数から呼ばれるものは、すべてその関数と同じ場所でコンパイルできなければならない。例外は JS から `@wasm` / `@simd` / `wasm fn` を呼ぶときだけで、グルーが橋渡しをする
+
+| 呼ぶ側 | 呼べないもの |
+|---|---|
+| JS(`@js`、JS に出す関数) | `@native` |
+| `@wasm` / `@simd` | `@js`、`@native`、JS の `extern`、`async fn`、JSX |
+| `@native` | `@js`、`@simd`、JS の `extern`、`async fn`、JSX |
+
+- 違反は、呼び出しの位置と経路で報告する: ``calling `log`: it is a JavaScript function, and `report` is compiled to native code (run → report → log)``
+- 出力に入れられない `export` は、黙って消さずにエラーにする。上の例で `--entry` を省くと、JS の出力では `report` が、`--emit-rust` では `render` がエラーになる。エディタ(`zsc lsp`)と content mapper はどのビルドかを知らないので、これはエラーにしない
+- `--entry` を省いたビルドは、出力に入れない側の関数も検査する(JS のビルドでも `@native` を Rust に変換できるかを確かめる)。`--entry` を付けると、変換の検査はそこから呼ばれるものだけになる
+- 残り: OS の機能を呼ぶ `native fn`、実行ファイルを作る `--target native`、`@native` の関数を別の `.zsc` から `import` すること。`--emit-rust` の属性のない関数は、今までどおり `@simd` の関数をスカラーの Rust として呼べる
 
 ### `@wasm fn` で Rust 経由の Wasm 実行を指定する
 

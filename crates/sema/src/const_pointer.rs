@@ -2,6 +2,8 @@ use crate::parse::{Block, Expr, GArg, Pat, Pos, Stmt, Ty as ParsedTy};
 use crate::program::Program;
 use crate::types::{CONST_LEN_BASE, Ty, intern};
 
+mod fragments;
+
 #[derive(Clone, Copy)]
 struct Address {
     bytes: i128,
@@ -68,7 +70,8 @@ pub fn invalid_access(program: &Program, expression: &Expr) -> Option<String> {
     if let Some((pos, message)) = illegal_operation(program, expression) {
         return Some(format!("{}:{}: {message}", pos.line, pos.col + 1));
     }
-    let InvalidAccess(pos, message) = evaluate(program, expression, &mut Vec::new(), 0).err()?;
+    let InvalidAccess(pos, message) = evaluate(program, expression, &mut Vec::new(), 0).err()
+        .or_else(|| fragments::check(program, expression))?;
     Some(format!("{}:{}: {message} (E0080)", pos.line, pos.col + 1))
 }
 

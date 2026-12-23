@@ -1289,7 +1289,7 @@ fn header_words_are(h: usize, words: &[&str]) -> bool {
 const SHADOWABLE: &[&str] = &[
     "Chain", "Entry", "OccupiedEntry", "VacantEntry", "Enumerate", "Filter", "FilterMap", "Map", "OptIter", "Scan", "Skip", "Take", "TakeWhile", "Zip",
     "Command", "Mutex", "VarError", "Rev", "StepBy", "Peekable", "Cloned", "Flatten", "FlatMap", "Inspect", "SkipWhile", "MapWhile",
-    "PathBuf", "Args", "BufWriter", "BufReader", "Sink", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "ChunksExactMut", "RChunks", "RChunksExact", "RChunksMut", "RChunksExactMut", "Duration", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
+    "PathBuf", "Args", "BufWriter", "BufReader", "Sink", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "ChunksExactMut", "RChunks", "RChunksExact", "RChunksMut", "RChunksExactMut", "Duration", "ExitCode", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
     "AtomicPtr", "TryReserveError", "c_void", "Infallible", "Cycle", "Scope", "ScopedJoinHandle", "JoinHandle", "Builder", "AccessError", "SendError", "RecvError", "TryRecvError", "RecvTimeoutError", "Barrier", "BarrierWaitResult", "Chars", "EncodeUtf16", "Poll", "Waker", "RawWaker", "RawWakerVTable", "Context", "Future",
     "Wrapping", "Saturating", "NonZero", "NonZeroU8", "NonZeroU16", "NonZeroU32", "NonZeroU64", "NonZeroU128", "NonZeroUsize",
     "NonZeroI8", "NonZeroI16", "NonZeroI32", "NonZeroI64", "NonZeroI128", "NonZeroIsize",
@@ -4020,7 +4020,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         .iter()
         .any(|n| need.contains(n))
         // (a `dyn ToString`, which the type check reads as a `dyn Display`)
-        || sc.has("dyn ToString") || sc.has("dyn std::string::ToString")
+        || sc.has("format_args") || sc.has("dyn ToString") || sc.has("dyn std::string::ToString")
         || sc.any_pre("nonliteral_to_string", &[".to_string()"], &nonliteral_to_string)
         // (and by a path, `ToString::to_string(&x)` / `.map(u8::to_string)`: a method call `x.to_string()` there too)
         || sc.has("::to_string")
@@ -4037,7 +4037,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         // (a raw pointer's `{:?}`, its address, and a fn pointer's, also of one no type the program writes names:
         // the pointer `[foo, bar]` / `if c { foo } else { bar }` coerces both fn items to, a slice's `as_ptr()`. The
         // helper is generic, so nothing more is built where nothing calls it)
-        if sc.has("?}") || sc.has("*const") || sc.has("*mut") || sc.has("fn(") || sc.has("AtomicPtr") {
+        if sc.has("?}") || sc.has("*const") || sc.has("*mut") || sc.has("fn(") || sc.has("fn (") || sc.has("AtomicPtr") {
             need.insert("__exr_fmt_ptr");
         }
         // (`{:p}`, `{pointer:p}`: a thin pointer's address, a slice's / dyn's `Pointer { addr, metadata }`)
@@ -4175,6 +4175,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("SliceIndex") {
         need.extend(["SliceIndex", "__slice_ix", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull"]);
     }
+    if sc.has("size_of") { need.insert("__exr_size_of_item"); }
+    if sc.has("align_of") { need.insert("__exr_align_of_item"); }
     if sc.has("catch_unwind") {
         need.insert("__exr_panic_catch_unwind");
     }
@@ -4244,7 +4246,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("write") || need.contains("writeln") || need.contains("write_fmt") {
         if need.contains("Write") {
             need.extend(["write_fmt", "write_all", "__exr_fmt_arguments"]);
-        } else if need.contains("__FWr") {
+        } else if need.contains("__FWr") || need.contains("write_fmt") {
             need.extend(["write_fmt", "__exr_fmt_arguments"]);
         }
     }
@@ -4388,6 +4390,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.insert("__command_debug");
     }
 
+    if need.contains("ExitCode") && !process_name && !sc.has("__p_ExitCode") {
+        need.remove("ExitCode");
+    }
     if process_name {
         if sc.has("ExitStatus") {
             need.insert("__ExitStatus");

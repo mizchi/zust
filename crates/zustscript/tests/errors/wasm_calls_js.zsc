@@ -1,4 +1,4 @@
-// expect: calling `host` is not supported by Rust lowering
+// expect: calling `host`: it is a JavaScript function, and `helper` is compiled to Wasm (f → helper → host)
 extern fn host(x: f64) -> f64 = "host";
 fn helper(x: f64) -> f64 { host(x) }
 @wasm export fn f(x: f64) -> f64 { helper(x) }

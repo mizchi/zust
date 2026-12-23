@@ -6,6 +6,8 @@ const MACROS: u8 = 1;
 const RULES: u8 = 2;
 const WARNINGS: u8 = 4;
 const INCOMPLETE_INCLUDE: u8 = 8;
+const OR_PATTERNS: u8 = 16;
+const FOREIGN_SEMICOLON: u8 = 32;
 
 type Token = (u8, usize, usize);
 type Position = (u32, u32);
@@ -59,6 +61,8 @@ impl Scope {
                     b"unused_macro_rules" => RULES,
                     b"warnings" => WARNINGS,
                     b"incomplete_include" => INCOMPLETE_INCLUDE,
+                    b"semicolon_in_expressions_from_non_local_macros" => FOREIGN_SEMICOLON,
+                    b"rust_2021_incompatible_or_patterns" | b"rust_2021_compatibility" => OR_PATTERNS,
                     _ => 0,
                 };
             }
@@ -81,9 +85,21 @@ impl Scope {
     }
 
     pub(super) fn incomplete_include_denied(scopes: &[Self], call: usize) -> bool {
-        let (mut level, mut warnings) = (2, 1);
+        Self::lint_denied(scopes, call, INCOMPLETE_INCLUDE, 2)
+    }
+
+    pub(super) fn foreign_semicolon_denied(scopes: &[Self], call: usize) -> bool {
+        Self::lint_denied(scopes, call, FOREIGN_SEMICOLON, 0)
+    }
+
+    pub(super) fn or_patterns_denied(scopes: &[Self], definition: usize) -> bool {
+        Self::lint_denied(scopes, definition, OR_PATTERNS, 0)
+    }
+
+    fn lint_denied(scopes: &[Self], call: usize, lint: u8, mut level: u8) -> bool {
+        let mut warnings = 1;
         for scope in scopes.iter().filter(|s| s.start <= call && call <= s.end) {
-            if scope.lints & INCOMPLETE_INCLUDE != 0 && level != 3 { level = scope.level; }
+            if scope.lints & lint != 0 && level != 3 { level = scope.level; }
             if scope.lints & WARNINGS != 0 && warnings != 3 { warnings = scope.level; }
         }
         level >= 2 || level == 1 && warnings >= 2
@@ -123,7 +139,8 @@ impl Usage {
             let args = crate::cfg::trim_trivia(&source[start + name.len()..]);
             let Some((names, _)) = args.strip_prefix('(').and_then(|args| args.split_once(')')) else { return false };
             names.split(|c: char| !c.is_alphanumeric() && c != '_').any(|name| {
-                matches!(name, "unused" | "unused_macros" | "unused_macro_rules" | "warnings")
+                matches!(name, "unused" | "unused_macros" | "unused_macro_rules" | "warnings"
+                    | "rust_2021_incompatible_or_patterns" | "rust_2021_compatibility")
             })
         }))
     }

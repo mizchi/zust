@@ -953,6 +953,7 @@ impl<'p> Cx<'p> {
             addr_taken: Default::default(),
             caps: vec![],
             once_env: false,
+            async_move_future: None,
             fake_reads: vec![],
             root: u32::MAX,
             instance: u32::MAX,
@@ -2664,6 +2665,7 @@ pub struct Cx<'p> {
     /// A closure's body that owns its environment (the instance an `FnOnce` call by value runs): the captures held
     /// by value are its locals, each with its drop flag
     pub once_env: bool,
+    pub async_move_future: Option<Sp>,
     /// A closure's body: the variables it reads only by `let _ = place;`, which it does not capture
     pub fake_reads: Vec<String>,
     /// The body being lowered is a closure's (its parameters may be of inferred types: an opaque type's values)
@@ -2918,7 +2920,7 @@ fn promotable_int_const(p: &Path) -> Option<Ty> {
 pub(crate) fn const_len(cx: &Cx, len: &Expr) -> bool {
     match strip_paren(len) {
         Expr::Lit(l, _) => matches!(lit::lit(l), Some(Lit::Int(_))),
-        e @ Expr::Path(..) => cx.const_of(e).is_some(),
+        e @ Expr::Path(..) => cx.const_of(e).is_some() || cx.const_generic(e).is_some(),
         _ => false,
     }
 }
@@ -5187,6 +5189,9 @@ impl Cx<'_> {
             let first_capture = self.owned.len();
             let owns_env = sig.symbol.ends_with("#once");
             self.once_env = owns_env;
+            if self.closure_body && f.declaration != SP {
+                self.async_move_future = Some(f.declaration);
+            }
             let mut offs: Vec<u32> = vec![];
             for (ci, (n, t, by_ref, off)) in self.caps.clone().into_iter().enumerate() {
                 // (captures of size 0 held by value share an offset, and their addresses are distinct values: each is a
@@ -5206,7 +5211,7 @@ impl Cx<'_> {
                 let loc = if clif_ty(t).is_none() && !t.is_agg() { Loc::Zst(self.bk.fresh_zst()) } else { Loc::Ptr(a) };
                 // (a capture held by value is a local of the body for the borrow checker: moving it twice, or in a
                 // loop, is a use of a moved value)
-                if !by_ref {
+                if !by_ref && (owns_env || self.async_move_future.is_none()) {
                     if owns_env { self.own_local(loc, t, true); }
                     let id = self.bk.locals.len() as u32;
                     self.bk_local(loc, &n, t);
@@ -5241,6 +5246,17 @@ impl Cx<'_> {
                 let v = self.b.ins().load(types::I64, mf(), a, 0);
                 let a = self.static_sym(ti);
                 let t = self.b.ins().load(types::I64, mf(), a, 0);
+                // Calls through untracked slots use the definition site, as
+                // the reification shim does for a tracked function pointer.
+                let (v, t) = if f.declaration != SP && let Some(&tt) = self.prog.const_index.get("__EXR_TRAP_TABLE") {
+                    let sig = &self.prog.sigs[self.rg.base as usize];
+                    let (line, col) = self.prog.tracked_extern_sites.get(&sig.symbol).copied()
+                        .unwrap_or_else(|| self.loc(f.declaration));
+                    let fallback = self.b.ins().iconst(types::I64, i64::MIN | ((line as i64) << 16) | col as i64);
+                    let table = self.static_sym(tt);
+                    let erased = self.b.ins().icmp_imm_u(IntCC::Equal, v, 0);
+                    (self.b.ins().select(erased, fallback, v), self.b.ins().select(erased, table, t))
+                } else { (v, t) };
                 self.caller_in = Some((v, t));
             }
         } else if self.prog.track_caller.contains(&self.rg.base) && self.custom_panic_caller_helper().is_some() {
@@ -5377,22 +5393,33 @@ impl Cx<'_> {
             self.bk_ev(borrowck::Ev::ConstExit);
         }
         if self.is_main {
-            // `fn main() -> Result<(), E>`: Err なら `Error: {:?}` を出して 1 で終わる
-            if let (Ty::Struct(rs), Some(v)) = (self.ret, v) {
-                let rd = &self.prog.structs[rs as usize];
-                if rd.is_enum && rd.base.is_some_and(|b| self.prog.structs[b as usize].name == "Result") {
-                    if let Some(ev) = rd.variants.iter().position(|x| x.name == "Err") {
-                        let (_, et, off) = rd.variants[ev].fields[0];
-                        let ok = self.b.create_block();
-                        if self.test_variant(Place::Mem(v, 0, self.ret), rs, ev, SP, ok).is_ok() {
-                            let pa = self.addr_plus(v, off as i32);
-                            let _ = self.call_named("__exr_main_err", vec![et], &[(pa, Ty::Ref(false, intern(et)))], SP);
-                            let one = self.b.ins().iconst(types::I32, 1);
-                            self.b.ins().return_(&[one]);
-                        }
-                        self.b.switch_to_block(ok);
-                    }
+            // Result reports an error immediately. On success the inner
+            // value supplies the exit status, including nested Results.
+            let mut result = v.map(|v| (self.ret, v));
+            while let Some((ty @ Ty::Struct(rs), ptr)) = result {
+                if self.prog.is_exit_code(ty) {
+                    let code = self.b.ins().load(types::I8, mf(), ptr, 0);
+                    let status = self.b.ins().uextend(types::I32, code);
+                    self.b.ins().return_(&[status]);
+                    return;
                 }
+                let rd = &self.prog.structs[rs as usize];
+                if !rd.is_enum || !rd.base.is_some_and(|b| self.prog.structs[b as usize].name == "Result") {
+                    break;
+                }
+                let Some(ev) = rd.variants.iter().position(|x| x.name == "Err") else { break };
+                let (_, et, off) = rd.variants[ev].fields[0];
+                let next = rd.variants.iter().find(|x| x.name == "Ok")
+                    .and_then(|variant| variant.fields.first()).map(|&(_, t, off)| (t, off));
+                let ok = self.b.create_block();
+                if self.test_variant(Place::Mem(ptr, 0, ty), rs, ev, SP, ok).is_ok() {
+                    let pa = self.addr_plus(ptr, off as i32);
+                    let _ = self.call_named("__exr_main_err", vec![et], &[(pa, Ty::Ref(false, intern(et)))], SP);
+                    let one = self.b.ins().iconst(types::I32, 1);
+                    self.b.ins().return_(&[one]);
+                }
+                self.b.switch_to_block(ok);
+                result = next.map(|(t, off)| (t, self.addr_plus(ptr, off as i32)));
             }
             let z = self.b.ins().iconst(types::I32, 0);
             self.b.ins().return_(&[z]);
@@ -5589,6 +5616,50 @@ impl Cx<'_> {
         (v, t)
     }
 
+    /// Check a pre-2024 block for a tail temporary whose destructor
+    /// changes order relative to a local still used by the tail.
+    fn tail_drop_conflict(&self, tail: &Expr, start: usize, result: V) -> Option<Sp> {
+        let significant = |ty| matches!(ty, Ty::Struct(s) if {
+            let base = self.prog.base_of(s);
+            self.prog.drop_impls.contains(&base) && self.prog.struct_item[base as usize] < self.prog.prelude_from
+        });
+        let local = |loc| self.owned.iter().any(|o| o.depth + 1 == self.scopes.len() && o.loc == loc && significant(o.ty));
+        let mut borrowed = false;
+        let mut temporary = None;
+        // Unit struct values need no storage in the generated code. Track
+        // borrowed receivers even when they have no temporary stack slot.
+        fn visit(e: &Expr, check: &mut dyn FnMut(&Expr, &str)) {
+            match strip_paren(e) {
+                Expr::MethodCall(receiver, name, ..) => check(strip_paren(receiver), name),
+                Expr::Block(..) | Expr::Closure(..) | Expr::Loop(..) | Expr::Match(..) | Expr::If(..) => return,
+                _ => {}
+            }
+            crate::ast_closure::each_child_pub(e, &mut |child| visit(child, check));
+        }
+        visit(tail, &mut |recv, name| {
+            let binding = match recv {
+                Expr::Path(None, path) => ident_of(path).and_then(|n| self.lookup(n)),
+                _ => None,
+            };
+            let Some(ty @ Ty::Struct(sid)) = binding.map(|(_, ty)| ty).or_else(|| self.peek(recv)) else { return };
+            if !significant(ty) || !self.prog.self_method(sid, name).is_some_and(|id|
+                matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..))))
+            {
+                return;
+            }
+            if let Some((loc, _)) = binding {
+                borrowed |= local(loc);
+            } else if matches!(recv, Expr::Path(..) | Expr::Call(..) | Expr::Struct(..)) {
+                temporary.get_or_insert(expr_start(recv));
+            }
+        });
+        if !borrowed { return None; }
+        // A returned value moves out of the temporary.
+        temporary.or_else(|| self.temps[start.min(self.temps.len())..].iter()
+            .any(|o| significant(o.ty) && result.0.is_none_or(|v| o.loc != Loc::Ptr(v)))
+            .then(|| expr_start(tail)))
+    }
+
     pub fn block(&mut self, blk: &crate::parse::Block, expected: Option<Ty>) -> R<V> {
         self.lower_block(blk, expected, false)
     }
@@ -5747,6 +5818,7 @@ impl Cx<'_> {
         let hint_lbl = self.bk.block_hint_lbl.take();
         self.scopes.push(vec![]);
         let narrow_tail = macro_edition.unwrap_or(self.edition()) >= 2024;
+        let lint_tail = !narrow_tail && self.prog.deny_tail_expr_drop_order && self.user_code && self.bk_on();
         // In older editions the tail's temporaries outlive the block's locals.
         let mut tail_t0: Option<usize> = None;
         let mut diverged = false;
@@ -5920,6 +5992,9 @@ impl Cx<'_> {
                         borrowck::extended_refs(self.prog, init, &mut self.bk.extended);
                     }
                     let args_start = self.mark_format_args_scopes(init);
+                    let ann = ann.or_else(|| if els.is_none() {
+                        self.slice_conversion_target(pat, init, ann_ty.as_ref())
+                    } else { None });
                     let sc = self.scrut_place(init, ann, &[pat]);
                     self.format_args_scopes.truncate(args_start);
                     self.bk.extended.truncate(ext1);
@@ -6016,6 +6091,18 @@ impl Cx<'_> {
                     // (`let Some(a) = i.next() else { .. }` of `i: I` with `I: Iterator`: a is an `I::Item`, found before
                     // the pattern binds, which may shadow i)
                     let next_item = if ann_ty.is_none() && (self.prog.gen_tracked() || !self.gen_params.is_empty()) { self.next_item(pat, init) } else { None };
+                    // Resolve the initializer before any binding can shadow its path.
+                    let mut fn_items = vec![];
+                    if ann_ty.is_none() && self.user_code && !assignment
+                        && let (Pat::Tuple(ps), Expr::Tuple(es)) = (pat, strip_paren(init))
+                        && ps.len() == es.len()
+                    {
+                        for (p, e) in ps.iter().zip(es) {
+                            if let Pat::Ident(_, _, name, None) = p && let Some(f) = self.fn_item_value(e) {
+                                fn_items.push((name, f));
+                            }
+                        }
+                    }
                     let r = self.pat_bind(pat, place, BindMode::Move);
                     self.bk.tuple_first_receiver = None;
                     self.in_destructuring_assignment = assignment;
@@ -6026,6 +6113,11 @@ impl Cx<'_> {
                         self.record_concrete_pattern(start);
                     }
                     self.bind_next_item(pat, next_item);
+                    for (name, f) in fn_items {
+                        if let Some((loc, Ty::Fn(_))) = self.lookup(name) {
+                            self.rg.fn_item_locals.push((loc, f, true));
+                        }
+                    }
                     let binding_owners = self.owned.len() - owned_before_pattern;
                     if self.owned_binds > ob || self.bk.pat_moves > pm {
                         self.deref_move_check(init)?;
@@ -6470,7 +6562,15 @@ impl Cx<'_> {
                         _ => 0,
                     };
                     let lit0 = std::mem::replace(&mut self.bk.lit_fields_for, lit);
-                    let r = self.expr(init, ann.or(hint));
+                    let r = self.expr(init, ann.or(hint)).map_err(|e| {
+                        // With a single arm and no expected type, the type
+                        // variable belongs to the binding of the whole match.
+                        if ann.is_none() && hint.is_none() && matches!(strip_paren(init), Expr::Match(_, arms) if arms.len() == 1)
+                            && e.contains("cannot infer type parameter")
+                        {
+                            self.at(*let_at, format!("type annotations needed for `{name}` (E0282)"))
+                        } else { e }
+                    });
                     self.bk.lit_fields_for = lit0;
                     self.ann_init = ai0;
                     self.hint_args = ha0;
@@ -6741,7 +6841,7 @@ impl Cx<'_> {
                     let ext0 = self.bk.direct.len();
                     // (edition 2024: a block's tail is a statement of its own for its temporaries, which go away at
                     // the end of the block (`{ String::new().as_str() }.len()` is E0716). Not the function's body)
-                    if !*semi && last && narrow_tail && self.bk_on() && self.bk.tail != e as *const Expr as usize {
+                    if !*semi && last && (narrow_tail || lint_tail) && self.bk_on() && self.bk.tail != e as *const Expr as usize {
                         if let e @ (Expr::Call(..) | Expr::MethodCall(..) | Expr::Tuple(..) | Expr::Array(..) | Expr::Struct(..)) = strip_paren(e) {
                             borrowck::direct_temps(self.prog, e, &mut self.bk.direct);
                         }
@@ -6762,7 +6862,7 @@ impl Cx<'_> {
                     }
                     let watch = if last && !*semi { self.bk_watch_tail(e) } else { (vec![], self.bk.watch_at.len()) };
                     // (edition 2024: what the block's value holds, for its temporaries' end below)
-                    let tail24 = !*semi && last && narrow_tail && self.bk_on() && !tail;
+                    let tail24 = !*semi && last && (narrow_tail || lint_tail) && self.bk_on() && !tail;
                     if tail24 {
                         self.bk_frame();
                     }
@@ -6795,7 +6895,20 @@ impl Cx<'_> {
                     // (a statement's value is discarded: what it holds is no part of the enclosing value
                     // (`{ *v += 1; f(&format!("{v}")); (x, y) }`), but what a `break` in it gives the loop)
                     let stmt_mark = if *semi && self.bk_on() && !breaks_value(e, 0) { self.bk.frames.last().map(|f| (self.bk.frames.len(), f.len())) } else { None };
-                    let r = self.expr(e, exp);
+                    // An unused repeat of a scalar literal only evaluates the
+                    // operand. Its length may exceed the compiler's u32 layout.
+                    let r = if *semi && let Expr::Repeat(item, length) = strip_paren(e)
+                        && matches!(strip_paren(item), Expr::Lit(..))
+                        && let Some(n) = self.prog.wide_array_len(length)
+                    {
+                        let (_, ty) = self.expr(item, None)?;
+                        if n > i64::MAX as u64 / u64::from(self.prog.size_align(ty).0.max(1)) {
+                            return Err(self.at(err_pos(e), "array is too big for the target architecture".into()));
+                        }
+                        Ok((None, Ty::Unit))
+                    } else {
+                        self.expr(e, exp)
+                    };
                     if self.user_code && *semi && let Expr::Index(_, _, at) = strip_paren(e)
                         && let Ok((_, ty)) = &r && ty.is_unsized()
                     {
@@ -6854,6 +6967,11 @@ impl Cx<'_> {
                     }
                     if last && !*semi {
                         result = self.detach_tail(r, t0, exp);
+                        if lint_tail && result.1 != Ty::Never
+                            && let Some(sp) = self.tail_drop_conflict(e, t0, result)
+                        {
+                            return Err(self.at(sp, "relative drop order changing in Rust 2024 (tail_expr_drop_order)".into()));
+                        }
                         if narrow_tail {
                             self.drop_tail_temps(t0, result);
                         } else {
@@ -6926,7 +7044,7 @@ impl Cx<'_> {
             self.bk_temps_end(bk_mark);
         }
         // (edition 2024: the tail expression's temporaries go away at the end of the block, before its locals)
-        if narrow_tail {
+        if narrow_tail || lint_tail {
             // (a reference the block's value is, or holds, into one of them, is used after:
             // `{ String::new().as_str() }.len()`, `{ (String::new().as_str(),) }.0.len()` are E0716)
             let held = match (blk.stmts.last(), result.1) {
@@ -6941,7 +7059,12 @@ impl Cx<'_> {
                 }
                 _ => None,
             };
-            self.bk_temps_end(bk_mark);
+            if lint_tail && let Some((_, sp)) = &held {
+                return Err(self.at(*sp, "relative drop order changing in Rust 2024 (tail_expr_drop_order)".into()));
+            }
+            if narrow_tail {
+                self.bk_temps_end(bk_mark);
+            }
             if let Some((srcs, sp)) = held {
                 self.bk_hold_after(srcs, sp);
             }
@@ -8335,6 +8458,9 @@ fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
         (Ty::Param(crate::program::HOLE), t) => t,
         (Ty::Ref(m, w), Ty::Ref(_, i)) => Ty::Ref(m, inner(w, i)),
         (Ty::Ptr(m, w), Ty::Ptr(_, i)) => Ty::Ptr(m, inner(w, i)),
+        // A raw pointer annotation requests a coercion of the reference
+        // initializer even when its pointee type was left for inference.
+        (Ty::Ptr(m, Ty::Param(crate::program::HOLE)), Ty::Ref(r, i)) if !m || r => Ty::Ptr(m, i),
         (Ty::Box(w), Ty::Box(i)) => Ty::Box(inner(w, i)),
         (Ty::Array(w, n), Ty::Array(i, _)) => Ty::Array(inner(w, i), n),
         (Ty::Slice(w), Ty::Slice(i) | Ty::Array(i, _)) => Ty::Slice(inner(w, i)),

@@ -897,7 +897,7 @@ fn moves_in(e: &Expr, caps: &[String], takes: TakesPlace) -> bool {
         Expr::Call(_, a) if takes(e, caps, None) || a.iter().any(|x| takes(x, caps, None)) => return true,
         // (an element of a tuple, an array or a struct literal, as an argument is: `.map(|v| (v, visitor))` (serde))
         Expr::Tuple(xs) | Expr::Array(xs) if xs.iter().any(|x| takes(x, caps, None)) => return true,
-        Expr::Struct(_, fs, _) if fs.iter().any(|(_, x)| takes(x, caps, None)) => return true,
+        Expr::Struct(_, fs, base) if base.is_some() && takes(e, caps, None) || fs.iter().any(|(_, x)| takes(x, caps, None)) => return true,
         Expr::Macro(path, args, pos) if path.segs.last().is_some_and(|s| matches!(s.name.as_str(), "print" | "println" | "eprint" | "eprintln" | "format" | "format_args" | "write" | "writeln" | "assert" | "assert_eq" | "assert_ne")) => {
             return macro_args_in(args, pos.at).is_some_and(|args| args.iter().any(|arg| moves_in(arg, caps, takes)));
         }
@@ -1097,7 +1097,8 @@ pub fn gives_away(
     moves_by_name: bool,
     moves_on_await: bool,
     moves_box_contents: bool,
-    by_value: &dyn Fn(Option<&str>, &str) -> bool,
+    by_value: &dyn Fn(Option<&str>, Option<&str>) -> bool,
+    update_moves: &dyn Fn(Option<&str>, &[(String, Expr)]) -> bool,
 ) -> bool {
     if !moves_by_name && !moves_on_await {
         return false;
@@ -1119,11 +1120,18 @@ pub fn gives_away(
             match unparen(e) {
                 Expr::Unary(op, future, _) if op == "await" => moves_on_await && named_or_boxed(future),
                 _ if !moves_by_name => false,
+                Expr::Field(..) if pat.is_none_or(binds_by_value) => {
+                    capture_field_path(e, names).is_some_and(|(_, path, _)| by_value(Some(&path), None))
+                }
+                Expr::Struct(_, fields, Some(base)) => {
+                    is_cap(unparen(base), names) && update_moves(None, fields)
+                        || capture_field_path(base, names).is_some_and(|(_, path, _)| update_moves(Some(&path), fields))
+                }
                 Expr::Assign(_, v, _) => named_or_boxed(v),
                 Expr::MethodCall(recv, m, _, args, _) => {
                     args.iter().any(named_or_boxed)
-                        || named_or_boxed(recv) && by_value(None, m)
-                        || direct_capture_field(recv, names).is_some_and(|(_, field, _)| by_value(Some(field), m))
+                        || named_or_boxed(recv) && by_value(None, Some(m))
+                        || direct_capture_field(recv, names).is_some_and(|(_, field, _)| by_value(Some(field), Some(m)))
                 }
                 Expr::For(_, _, iterable, _) => named_or_boxed(iterable),
                 _ => false,
@@ -1453,6 +1461,22 @@ pub fn move_site(c: &Expr, caps: &[String]) -> Option<(String, Pos)> {
     move_site_by(c, caps, &by_value)
 }
 
+/// Find a projected move for an Fn/FnMut diagnostic when the captured
+/// binding itself does not occur in a by-value position.
+pub fn field_move_site(c: &Expr, caps: &[String], moves: &dyn Fn(&str, &str, Option<&Pat>) -> bool) -> Option<(String, Pos)> {
+    let site = std::cell::Cell::new(None);
+    moves_capture_places(c, caps, &|expr, names, pat| {
+        if let Some((name, path, at)) = capture_field_path(expr, names)
+            && moves(name, &path, pat)
+        {
+            site.set(Some((format!("{name}.{path}"), at)));
+            return true;
+        }
+        false
+    });
+    site.into_inner()
+}
+
 /// move_site, with what a `let` that destructures a capture moves decided by `by` (see MovesBy)
 pub fn move_site_by(c: &Expr, caps: &[String], by: MovesBy) -> Option<(String, Pos)> {
     let Expr::Closure(_, ps, _, body, _) = c else { return None };
@@ -1675,7 +1699,7 @@ pub fn deref_uses_only_by(c: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&st
         return false;
     }
     let (mut ok, mut seen) = (true, false);
-    deref_walk(body, n, derefs_receiver, &mut ok, &mut seen, 0);
+    deref_walk(body, n, derefs_receiver, false, &mut ok, &mut seen, 0);
     ok && seen
 }
 
@@ -2109,7 +2133,19 @@ fn is_name(e: &Expr, n: &str) -> bool {
     }
 }
 
-fn deref_walk(e: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&str) -> bool>, ok: &mut bool, seen: &mut bool, d: u32) {
+/// Uses of the fields of a record of shared references that need
+/// only the pointees. A bare use of the record or field does not qualify.
+pub fn deref_fields_only(c: &Expr, name: &str) -> bool {
+    let Expr::Closure(_, ps, _, body, _) = c else { return false };
+    if ps.iter().any(|(p, _)| pat_binds_name(p, name)) || binds_name(body, name, 0) {
+        return false;
+    }
+    let (mut ok, mut seen) = (true, false);
+    deref_walk(body, name, None, true, &mut ok, &mut seen, 0);
+    ok && seen
+}
+
+fn deref_walk(e: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&str) -> bool>, fields: bool, ok: &mut bool, seen: &mut bool, d: u32) {
     if !*ok {
         return;
     }
@@ -2118,16 +2154,16 @@ fn deref_walk(e: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&str) -> bool>,
         return;
     }
     let slot = |x: &Expr, ok: &mut bool, seen: &mut bool| {
-        if is_name(x, n) {
+        if !fields && is_name(x, n) || fields && matches!(unparen(x), Expr::Field(base, ..) if is_name(base, n)) {
             *seen = true;
         } else {
-            deref_walk(x, n, derefs_receiver, ok, seen, d + 1);
+            deref_walk(x, n, derefs_receiver, fields, ok, seen, d + 1);
         }
     };
     // A bare mutable reference passed as an argument can be moved into a generic parameter.
     let call_operand = |x: &Expr, ok: &mut bool, seen: &mut bool| {
-        if derefs_receiver.is_some() {
-            deref_walk(x, n, derefs_receiver, ok, seen, d + 1);
+        if fields || derefs_receiver.is_some() {
+            deref_walk(x, n, derefs_receiver, fields, ok, seen, d + 1);
         } else {
             slot(x, ok, seen);
         }
@@ -2152,7 +2188,7 @@ fn deref_walk(e: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&str) -> bool>,
         Expr::Field(b, _, _) => slot(b, ok, seen),
         Expr::Index(b, i, _) => {
             slot(b, ok, seen);
-            deref_walk(i, n, derefs_receiver, ok, seen, d + 1);
+            deref_walk(i, n, derefs_receiver, fields, ok, seen, d + 1);
         }
         Expr::Unary(op, x, _) if op == "*" => slot(x, ok, seen),
         // A standard assertion with just a condition evaluates the expression as written.
@@ -2164,7 +2200,7 @@ fn deref_walk(e: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&str) -> bool>,
             if let Some(args) = macro_args_in(args, pos.at)
                 && let [condition] = args.as_slice()
             {
-                deref_walk(condition, n, derefs_receiver, ok, seen, d + 1);
+                deref_walk(condition, n, derefs_receiver, fields, ok, seen, d + 1);
             } else if args.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
                 *ok = false;
             }
@@ -2190,7 +2226,7 @@ fn deref_walk(e: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&str) -> bool>,
                         }
                     }
                     x if is_name(x, n) => *ok = false,
-                    x => deref_walk(x, n, derefs_receiver, ok, seen, d + 1),
+                    x => deref_walk(x, n, derefs_receiver, fields, ok, seen, d + 1),
                 }
             }
         }
@@ -2201,7 +2237,7 @@ fn deref_walk(e: &Expr, n: &str, derefs_receiver: Option<&dyn Fn(&str) -> bool>,
             }
         }
         x if is_name(x, n) => *ok = false,
-        _ => each_child(e, &mut |c| deref_walk(c, n, derefs_receiver, ok, seen, d + 1)),
+        _ => each_child(e, &mut |c| deref_walk(c, n, derefs_receiver, fields, ok, seen, d + 1)),
     }
 }
 
@@ -2718,14 +2754,65 @@ pub fn binds_by_value(p: &Pat) -> bool {
     }
 }
 
+/// Straight-line stores overwritten before the binding is read. Count a use
+/// in any branch, closure or loop as a possible read. Only a direct assignment
+/// to the local kills its old value, never a write through a place projection.
+pub fn overwritten_locals(body: &Block) -> Vec<(Pos, String)> {
+    let mut pending = crate::fxhash::FxMap::<String, Option<Pos>>::default();
+    let mut dead = vec![];
+    for stmt in &body.stmts {
+        match stmt {
+            Stmt::Let(pat, _, init, els, pos) => {
+                if let Some(value) = init {
+                    for name in used_vars(value) {
+                        if let Some(store) = pending.get_mut(&name) { *store = None; }
+                    }
+                }
+                if els.is_some() {
+                    pending.clear();
+                }
+                let mut shadowed = vec![];
+                pat_idents(pat, &mut shadowed);
+                for name in shadowed {
+                    pending.remove(&name);
+                }
+                if let Pat::Ident(false, true, name, None) = pat
+                    && !name.starts_with('_')
+                {
+                    pending.insert(name.clone(), init.as_ref().map(|_| *pos));
+                }
+            }
+            Stmt::Expr(Expr::Assign(lhs, rhs, _), _) if matches!(&**lhs, Expr::Path(None, _)) => {
+                let Expr::Path(None, path) = &**lhs else { unreachable!() };
+                for name in used_vars(rhs) {
+                    if let Some(store) = pending.get_mut(&name) { *store = None; }
+                }
+                if let Some(name) = assign_base(lhs)
+                    && let Some(store) = pending.get_mut(&name)
+                    && let Some(pos) = store.replace(path.pos)
+                {
+                    dead.push((pos, name));
+                }
+            }
+            Stmt::Expr(value, _) => {
+                for name in used_vars(value) {
+                    if let Some(store) = pending.get_mut(&name) { *store = None; }
+                }
+            }
+            Stmt::Item(_) => {}
+        }
+    }
+    dead
+}
+
 /// `#![deny(unused_variables)]`: the bindings (and parameters) that nothing after them reads, parameters first and
 /// then in order, with the position of each one's `let` (None for a parameter). Names starting with `_` and the
-/// compiler's own `__exr_` ones are not reported
-pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, String)> {
-    fn names(p: &Pat, out: &mut Vec<String>) {
+/// compiler's own `__exr_` ones are not reported. The flag identifies a by-value `mut` binding.
+pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, String, bool)> {
+    fn names(p: &Pat, out: &mut Vec<(String, bool)>) {
         match p {
-            Pat::Ident(_, _, n, sub) => {
-                out.push(n.clone());
+            Pat::Ident(r, m, n, sub) => {
+                out.push((n.clone(), *m && !*r));
                 if let Some(s) = sub {
                     names(s, out);
                 }
@@ -2751,17 +2838,17 @@ pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, Strin
             _ => Pos::default(),
         }
     }
-    fn block(b: &Block, found: &mut Vec<(Pos, String)>) {
+    fn block(b: &Block, found: &mut Vec<(Pos, String, bool)>) {
         for (i, s) in b.stmts.iter().enumerate() {
             if let Stmt::Let(p, _, init, els, pos) = s {
                 let mut ns = vec![];
                 names(p, &mut ns);
-                if ns.iter().any(|n| reportable(n)) {
+                if ns.iter().any(|(n, _)| reportable(n)) {
                     let rest = Expr::Block(None, false, Block { stmts: b.stmts[i + 1..].to_vec(), spos: b.spos.shifted(i + 1, -(i as isize + 1)) });
                     let fv = used_vars(&rest);
-                    for n in ns.iter().filter(|n| reportable(n)) {
+                    for (n, m) in ns.iter().filter(|(n, _)| reportable(n)) {
                         if !fv.contains(n) {
-                            found.push((*pos, n.clone()));
+                            found.push((*pos, n.clone(), *m));
                         }
                     }
                 }
@@ -2788,7 +2875,7 @@ pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, Strin
         }
     }
     // (an `if let` / `while let` / guard's bindings that neither its condition nor `body` reads, at the scrutinee)
-    fn cond_lets(c: &Expr, body: &dyn Fn() -> Vec<String>, found: &mut Vec<(Pos, String)>) {
+    fn cond_lets(c: &Expr, body: &dyn Fn() -> Vec<String>, found: &mut Vec<(Pos, String, bool)>) {
         let mut ls = vec![];
         let_parts(c, &mut ls);
         if ls.is_empty() {
@@ -2801,11 +2888,11 @@ pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, Strin
             names(p, &mut ns);
             let at = Some(crate::parse::pat_pos(p)).filter(|q| q.line > 0).unwrap_or_else(|| expr_pos(x));
             if at.line > 0 {
-                found.extend(ns.into_iter().filter(|n| reportable(n) && !fv.contains(n)).map(|n| (at, n)));
+                found.extend(ns.into_iter().filter(|(n, _)| reportable(n) && !fv.contains(n)).map(|(n, m)| (at, n, m)));
             }
         }
     }
-    fn expr(e: &Expr, found: &mut Vec<(Pos, String)>) {
+    fn expr(e: &Expr, found: &mut Vec<(Pos, String, bool)>) {
         match e {
             Expr::Block(_, _, b) | Expr::Const(b) | Expr::Loop(_, b) => block(b, found),
             Expr::If(c, t, els) => {
@@ -2829,7 +2916,7 @@ pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, Strin
                 let fv = used_vars(&Expr::Block(None, false, b.clone()));
                 let at = expr_pos(x);
                 if at.line > 0 {
-                    found.extend(ns.into_iter().filter(|n| reportable(n) && !fv.contains(n)).map(|n| (at, n)));
+                    found.extend(ns.into_iter().filter(|(n, _)| reportable(n) && !fv.contains(n)).map(|(n, m)| (at, n, m)));
                 }
                 block(b, found);
             }
@@ -2839,12 +2926,12 @@ pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, Strin
                 for a in arms {
                     let mut ns = vec![];
                     names(&a.pat, &mut ns);
-                    if ns.iter().any(|n| reportable(n)) {
+                    if ns.iter().any(|(n, _)| reportable(n)) {
                         let mut fv = used_vars(&a.body);
                         if let Some(g) = &a.guard {
                             fv.extend(used_vars(g));
                         }
-                        found.extend(ns.into_iter().filter(|n| reportable(n) && !fv.contains(n)).map(|n| (a.pos, n)));
+                        found.extend(ns.into_iter().filter(|(n, _)| reportable(n) && !fv.contains(n)).map(|(n, m)| (a.pos, n, m)));
                     }
                     if let Some(g) = &a.guard {
                         cond_lets(g, &|| used_vars(&a.body), found);
@@ -2859,7 +2946,7 @@ pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, Strin
                 for (p, _) in ps {
                     let mut ns = vec![];
                     names(p, &mut ns);
-                    found.extend(ns.into_iter().filter(|n| reportable(n) && !fv.contains(n)).map(|n| (*pos, n)));
+                    found.extend(ns.into_iter().filter(|(n, _)| reportable(n) && !fv.contains(n)).map(|(n, m)| (*pos, n, m)));
                 }
                 expr(b, found);
             }
@@ -2872,8 +2959,8 @@ pub fn unused_bindings(params: &[&Pat], body: &Block) -> Vec<(Option<Pos>, Strin
     let fv = used_vars(&Expr::Block(None, false, body.clone()));
     let mut ps = vec![];
     params.iter().for_each(|p| names(p, &mut ps));
-    found.sort_by_key(|(p, _)| (p.line, p.col));
-    ps.into_iter().filter(|n| reportable(n) && !fv.contains(n)).map(|n| (None, n)).chain(found.into_iter().map(|(p, n)| (Some(p), n))).collect()
+    found.sort_by_key(|(p, _, _)| (p.line, p.col));
+    ps.into_iter().filter(|(n, _)| reportable(n) && !fv.contains(n)).map(|(n, m)| (None, n, m)).chain(found.into_iter().map(|(p, n, m)| (Some(p), n, m))).collect()
 }
 
 /// Names a pattern binds, using known value paths to distinguish bare names.

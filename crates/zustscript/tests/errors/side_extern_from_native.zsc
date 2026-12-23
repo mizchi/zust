@@ -1,0 +1,4 @@
+// expect: calling `log`: it is a JavaScript function, and `report` is compiled to native code (run → report → log)
+extern fn log(s: String) = "console.log";
+fn report(s: String) -> () { log(s) }
+@native fn run() -> () { report("a") }

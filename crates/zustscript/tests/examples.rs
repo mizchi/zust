@@ -1298,3 +1298,60 @@ fn js_values_and_exceptions() {
     assert!(dts.contains("import type { ParsedPath } from \"node:path\";") && dts.contains("export declare function path_base(p: string): ParsedPath;"), "{dts}");
     assert!(dts.contains("export declare function load(url: string): Promise<Result<string, string>>;"), "{dts}");
 }
+
+/// tests/sides/sides.zsc: one file for JavaScript and native code. `--entry` builds what an export reaches; the attributes
+/// say where the rest runs
+#[test]
+fn entries_and_sides() {
+    let src = root().join("tests/sides/sides.zsc");
+    let d = out_dir("sides");
+    let build = |to: &str, flags: &[&str]| {
+        let to = d.join(to);
+        std::fs::create_dir_all(&to).unwrap();
+        let o = zsc(&src, &to, flags);
+        (o.status.success(), String::from_utf8_lossy(&o.stderr).to_string(), to)
+    };
+    // the page: neither the native functions nor what only they call, and no `count`
+    let (ok, err, page) = build("page", &["--entry", "render"]);
+    assert!(ok, "{err}");
+    let js = std::fs::read_to_string(page.join("sides.js")).unwrap();
+    for name in ["report", "shout", "loud", "count", "twice"] {
+        assert!(!js.contains(name), "`{name}` in:\n{js}");
+    }
+    assert!(!page.join("sides.wasm").exists() && page.join("sides.simd.wasm").exists());
+    assert_eq!(node(&page, "const m = await import('./sides.js'); console.log(m.render('a b  c'), Object.keys(m).filter((k) => k.length > 3).join());"), "page: 3\n25 render\n");
+    let dts = std::fs::read_to_string(page.join("sides.d.ts")).unwrap();
+    assert!(dts.contains("function render(") && !dts.contains("count") && !dts.contains("report"), "{dts}");
+    // JavaScript alone, with two entries: nothing of wasm is reached by one of them
+    let (ok, err, plain) = build("plain", &["--all-js", "--entry", "count"]);
+    assert!(ok, "{err}");
+    assert_eq!(node(&plain, "const m = await import('./sides.js'); console.log(m.count('a b'), m.render);"), "2 undefined\n");
+    let (ok, err, both) = build("both", &["--entry", "count", "--entry", "render"]);
+    assert!(ok, "{err}");
+    assert_eq!(node(&both, "const m = await import('./sides.js'); console.log(m.count('a b'), typeof m.render);"), "2 function\n");
+    // native code
+    let (ok, err, native) = build("native", &["--emit-rust", "--entry", "report"]);
+    assert!(ok, "{err}");
+    let rust = std::fs::read_to_string(native.join("sides.rs")).unwrap();
+    assert!(!rust.contains("zs_energy") && !rust.contains("zs_count") && !rust.contains("zs_show"), "{rust}");
+    std::fs::write(native.join("main.rs"), "mod sides; fn main() { println!(\"{}\", sides::zs_report(\"a\".to_string(), \"x y\")); }").unwrap();
+    let o = Command::new("rustc").arg("--edition=2024").arg(native.join("main.rs")).arg("-o").arg(native.join("run")).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8(Command::new(native.join("run")).output().unwrap().stdout).unwrap(), "a: 4!\n");
+    // an export the output cannot hold is an error, not left out
+    for (flags, want) in [
+        (&[][..], "`report` is @native: a JavaScript module cannot export it"),
+        (&["--entry", "report"][..], "`report` is @native: a JavaScript module cannot export it"),
+        (&["--emit-rust"][..], "`render` is @js: a Rust module (--emit-rust) cannot export it"),
+        (&["--entry", "twice"][..], "exports no function `twice`"),
+    ] {
+        let (ok, err, _) = build("refused", flags);
+        assert!(!ok && err.contains(want), "{flags:?}: {err}");
+    }
+    // (`--all-js`: only what the entry reaches must be JavaScript)
+    let f = d.join("wasm.zsc");
+    std::fs::write(&f, "@wasm fn w() -> i32 { 1 }\nexport fn a() -> i32 { w() }\nexport fn b() -> i32 { 2 }").unwrap();
+    assert!(zsc(&f, &d, &["--all-js", "--entry", "b"]).status.success());
+    let o = zsc(&f, &d, &["--all-js", "--entry", "a"]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("`w` is @wasm and requires the Rust backend (a → w)"));
+}

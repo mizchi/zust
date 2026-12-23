@@ -140,7 +140,7 @@ fn function_instance(prog: &Program, e: &Expr, expected: &crate::types::FnTy) ->
             if !name.starts_with(crate::ast_summary::STATIC_CALLBACK_PREFIX) { return None; }
             (*prog.index.get(name)?, true)
         }
-        Expr::Path(None, path) if path.segs.iter().all(|part| part.args.is_empty()) => {
+        Expr::Path(None, path) if path.segs.iter().rev().skip(1).all(|part| part.args.is_empty()) => {
             let is_default = match path.segs.as_slice() {
                 [owner, method] if !path.global => owner.name == "Default" && method.name == "default",
                 [root, module, owner, method] => matches!(root.name.as_str(), "std" | "core") && module.name == "default"
@@ -165,7 +165,12 @@ fn function_instance(prog: &Program, e: &Expr, expected: &crate::types::FnTy) ->
     {
         return None;
     }
-    let mut substitutions = vec![None; signature.generics.len()];
+    // Seed the same substitutions as a direct const call, then infer
+    // any remaining holes from the target function pointer's signature.
+    let mut substitutions = match expr {
+        Expr::Path(None, path) => written_const_arguments(prog, path, signature, None)?,
+        _ => vec![None; signature.generics.len()],
+    };
     if !signature.params.iter().zip(&expected.params)
         .all(|(&a, &b)| prog.match_ty_exact(a, b, &mut substitutions))
         || !prog.match_ty_exact(signature.ret, expected.ret, &mut substitutions)
@@ -1603,14 +1608,14 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 }
             };
             let write_tag = |value: &mut DataVal, variant: usize| {
+                if prog.tagless_enum(sid) { return; }
                 let discr = sd.variants[variant].discr;
                 if sd.nullable_fn_pointer {
                     if discr == 0 {
                         put_int(value, off, prog.size_align(Ty::Usize).0, 0);
                     }
-                } else if let Some((at, scalar, none)) = sd.option_niche() {
-                    // (Some is its payload alone)
-                    if discr == 0 {
+                } else if let Some((at, scalar, none, empty)) = sd.discriminant_niche() {
+                    if discr == i64::from(empty) {
                         put_int(value, off + at, scalar.bits() / 8, none as i128);
                     }
                 } else {
@@ -1733,7 +1738,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                         }
                         let t = prog.resolve(&crate::ast_types::tysyn(argument, None)?)?;
                         let (_, _, field_offset) = sd.fields.first().ok_or("missing TypeId payload")?;
-                        put_int(v, off + field_offset, Ty::U64.bits() / 8, i128::from(prog.type_id_bits(t)));
+                        put_int(v, off + field_offset, Ty::U64.bits() / 8, i128::from(prog.type_id_bits(t, &method.text)));
                         return Ok(());
                     }
                     let vi = if sd.is_enum { Some(vi_of(p)?) } else { None };
@@ -1876,7 +1881,18 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                         // The result's pointee type does not describe the original allocation.
                         return Err("unsupported cast of an anonymous allocation in constant promotion".into());
                     }
-                    let d = eval(prog, y, *inner)?;
+                    // Casting a slice pointer to an element pointer discards
+                    // metadata, while its allocation still holds the whole array.
+                    let allocation = if let Expr::Array(elements) = strip_parens(y)
+                        && let Expr::Cast(source, _) = strip_parens(e)
+                        && let Expr::Cast(_, slice) = strip_parens(source)
+                        && let Ok(Ty::Ptr(_, Ty::Slice(element))) = crate::ast_types::tysyn(slice, None).and_then(|t| prog.resolve(&t))
+                    {
+                        Ty::Array(element, elements.len() as u32)
+                    } else {
+                        *inner
+                    };
+                    let d = eval(prog, y, allocation)?;
                     v.relocs.push((off, DRef::Anon(d)));
                     return Ok(());
                 }
@@ -2455,6 +2471,14 @@ fn generic_const_function<'a>(prog: &'a Program, path: &Path, result: Ty, env: O
 }
 
 fn const_call_type_arguments(prog: &Program, path: &Path, signature: &crate::program::FnSig, result: Ty, env: Option<&crate::program::TyEnv>) -> Option<Vec<Ty>> {
+    let mut solved = written_const_arguments(prog, path, signature, env)?;
+    if !prog.match_ty_exact(signature.ret, result, &mut solved) {
+        return None;
+    }
+    solved.into_iter().collect()
+}
+
+fn written_const_arguments(prog: &Program, path: &Path, signature: &crate::program::FnSig, env: Option<&crate::program::TyEnv>) -> Option<Vec<Option<Ty>>> {
     use crate::parse::GArg;
 
     let mut solved = vec![None; signature.generics.len()];
@@ -2477,10 +2501,7 @@ fn const_call_type_arguments(prog: &Program, path: &Path, signature: &crate::pro
         };
         *slot = Some(env.map_or_else(|| prog.resolve(&syntax), |env| prog.resolve_env(&syntax, env)).ok()?);
     }
-    if !prog.match_ty_exact(signature.ret, result, &mut solved) {
-        return None;
-    }
-    solved.into_iter().collect()
+    Some(solved)
 }
 
 /// Resolve a generic associated array constant initialized by a const function call.

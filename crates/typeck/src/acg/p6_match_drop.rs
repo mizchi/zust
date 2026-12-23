@@ -62,6 +62,19 @@ impl Cx<'_> {
             let p = self.place(e);
             self.bk.place_mut = pm;
             let p = p?;
+            // Destructuring an explicitly typed reference is a coercion site.
+            // Borrow the place once and match the result of Deref[Mut].
+            if let (Ty::Ref(m, Ty::Struct(sid)), Some(target @ Ty::Ref(to_mut, inner))) = (p.ty(), expected)
+                && (m || !to_mut) && *inner != Ty::Struct(*sid)
+                && !self.prog.has_param(*inner) && self.prog.has_deref(*sid)
+                && let (Some(value), _) = self.read(p)
+                && let Some(v) = self.deref_coerce_user(value, *sid, *inner, to_mut, expr_start(e))?
+            {
+                let tmp = self.temp(target);
+                self.write(Place::Mem(tmp, 0, target), Some(v));
+                return Ok(Some(Place::Mem(tmp, 0, target)));
+            }
+
             // (the annotation is the place's type (`let ref s: String = n;` with n an i32 is E0308); not a pointer's,
             // to which a coercion may apply)
             let coercible = |t: Ty| matches!(t, Ty::Ref(..) | Ty::Ptr(..) | Ty::Box(_) | Ty::Fn(_) | Ty::Dyn(_) | Ty::Never);
@@ -381,6 +394,23 @@ impl Cx<'_> {
                     if ident_of(p) == Some("Ok") && matches!(ps.as_slice(), [Pat::Ident(false, false, x, None)] if ident_of(b) == Some(x.as_str())))) =>
             {
                 self.result_of(t, "Infallible")
+            }
+            // A unit variant has no fields to infer its type from. A
+            // pattern of the same enum may spell out all its arguments.
+            Expr::Path(None, path) if path.segs.iter().all(|s| s.args.is_empty())
+                && pats.iter().any(|p| matches!(p, Pat::Path(pa) | Pat::TupleStruct(pa, _) | Pat::Struct(pa, ..)
+                    if pa.segs.iter().any(|s| !s.args.is_empty())))
+                && let Some((sid, _)) = self.prog.variant_by_p(&crate::program::PPath::of(path), self.self_sid)
+                && !self.prog.structs[sid as usize].generics.is_empty() =>
+            {
+                pats.iter().find_map(|p| {
+                    let (Pat::Path(pa) | Pat::TupleStruct(pa, _) | Pat::Struct(pa, ..)) = p else { return None };
+                    let args = &pa.segs.iter().find(|s| !s.args.is_empty())?.args;
+                    let (other, _) = self.prog.variant_by_p(&crate::program::PPath::of(pa), self.self_sid)?;
+                    if self.prog.base_of(other) != self.prog.base_of(sid) { return None; }
+                    let ts = self.turbofish_targs(sid, args).ok()?.into_iter().collect::<Option<Vec<_>>>()?;
+                    self.prog.instantiate(self.prog.base_of(sid), ts).ok().map(Ty::Struct)
+                }).or(self.bare_none_ty(scrut, &pats)?)
             }
             e @ (Expr::Call(..) | Expr::MethodCall(..) | Expr::Tuple(..)) => self.inferred_scrutinee_type(e),
             _ => self.bare_none_ty(scrut, &pats)?,
@@ -794,6 +824,45 @@ impl Cx<'_> {
         self.gen_lets.extend(self.scopes.last().into_iter().flatten()
             .skip(start)
             .map(|(_, loc, ty)| (*loc, *ty)));
+    }
+
+    /// An irrefutable pattern of fixed length selects an array. A leading
+    /// reference in the pattern or annotation constrains the conversion too.
+    pub(super) fn slice_conversion_target(&self, pat: &Pat, value: &Expr, ann: Option<&crate::parse::Ty>) -> Option<Ty> {
+        use crate::parse::Ty as PTy;
+        let (pat, by_ref) = match pat {
+            Pat::Ref(m, inner) => (&**inner, Some(*m)),
+            other => (other, None),
+        };
+        let Pat::Slice(parts) = pat else { return None };
+        if parts.iter().any(|p| matches!(p, Pat::Rest | Pat::Ident(_, _, _, Some(_)))) { return None; }
+        let Expr::MethodCall(receiver, name, types, args, _) = strip_paren(value) else { return None };
+        if name != "into" || !types.is_empty() || !args.is_empty() || self.prog.user_traits.contains("Into") { return None; }
+        let source @ Ty::Struct(sid) = self.peek(receiver)? else { return None };
+        if self.prog.has_deref(sid) || self.prog.self_method(sid, name).is_some_and(|id| self.prog.sigs[id as usize].impl_trait.is_none()) {
+            return None;
+        }
+        let by_ref = match ann {
+            Some(PTy::Ref(_, m, _)) => Some(*m),
+            Some(PTy::Array(..)) | None => by_ref,
+            _ => return None,
+        };
+        let targets = |tr: &str| self.prog.impl_targs.get(tr).into_iter().flatten();
+        let mut result = None;
+        for target in targets("Into").filter_map(|(src, dst, _)| (*src == source).then(|| dst.first().copied()).flatten())
+            .chain(targets("From").filter_map(|(dst, src, _)| (src.as_slice() == [source]).then_some(*dst)))
+        {
+            let inner = match (target, by_ref) {
+                (Ty::Ref(m, inner), Some(r)) if m == r => *inner,
+                (t, None) => t,
+                _ => continue,
+            };
+            if matches!(inner, Ty::Array(_, n) if n as usize == parts.len()) && !self.prog.has_param(target) {
+                if result.is_some_and(|t| t != target) { return None; }
+                result = Some(target);
+            }
+        }
+        result
     }
 
     /// A refutable slice pattern can match either a slice or an array.
@@ -1959,6 +2028,13 @@ impl Cx<'_> {
                 let (pos, msg) = self.generic_path_pat(path).unwrap();
                 Err(self.at(pos, msg))
             }
+            // A qualified unit variant such as <Alias<_>>::None is
+            // parsed as an expression pattern but tests the enum tag.
+            Pat::Lit(e) if let Expr::Path(None, path) = strip_paren(e)
+                && (self.variant_on(path, p.ty()).is_some() || self.path_const_pat(path)) =>
+            {
+                self.pat_test(&Pat::Path(path.clone()), p, fail)
+            }
             Pat::Lit(e) if self.user_code && self.generic_qpath_pat(e).is_some() => {
                 Err(self.at(self.generic_qpath_pat(e).unwrap(), "constant pattern cannot depend on generic parameters (E0158)".to_string()))
             }
@@ -2163,7 +2239,13 @@ impl Cx<'_> {
                 self.pat_test(&literal, p, fail)
             }
             _ => {
-                let (p, _) = self.pat_deref(p, BindMode::Move);
+                // Like an unqualified constant, a qualified constant pattern
+                // compares the scrutinee with the value without destructuring it.
+                let p = if matches!(pat, Pat::Lit(e) if matches!(e.as_ref(), Expr::Path(Some(_), _))) {
+                    p
+                } else {
+                    self.pat_deref(p, BindMode::Move).0
+                };
                 let t = p.ty();
                 match pat {
                     Pat::Lit(l) => {
@@ -2412,6 +2494,27 @@ impl Cx<'_> {
             }
             variant = self.prog.structs[sid as usize].is_enum;
             self.prog.structs[sid as usize].variants[vi].fields.clone()
+        } else if let Ty::Struct(owner) = p.ty()
+            && let [segment] = path.segs.as_slice()
+            && self.prog.aliases.contains_key(&segment.name)
+        {
+            let actual = Ty::Struct(owner);
+            let (template, count) = match self.prog.generic_record_alias(path, &self.env, self.edition()).transpose()
+                .map_err(|message| self.at(path.pos, message))?
+            {
+                Some(alias) => alias,
+                None => {
+                    let alias = self.parse_ty(&crate::parse::Ty::Path(None, path.clone()))?;
+                    let Ty::Struct(id) = alias else { return err(path.pos, self.no_variant_msg(path)) };
+                    (id, 0)
+                }
+            };
+            if self.prog.structs[owner as usize].is_enum
+                || !self.prog.match_ty_exact(Ty::Struct(template), actual, &mut vec![None; count])
+            {
+                return err(path.pos, format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(actual), self.prog.tn(Ty::Struct(template))));
+            }
+            self.prog.structs[owner as usize].fields.clone()
         } else if self.pat_struct_by(path).is_some() {
             self.tuple_struct_fields(path, p.ty(), SP)?
         } else {
@@ -2648,6 +2751,10 @@ impl Cx<'_> {
                 if let Some(pt) = self.pat_turbofish_ty(path, pd.ty())? {
                     self.same(SP, pt, pd.ty())?;
                 }
+                Ok(())
+            }
+            Pat::Lit(e) if matches!(e.as_ref(), Expr::Path(Some(_), _)) => {
+                self.rg_const_pattern(e);
                 Ok(())
             }
             Pat::Wild | Pat::Rest | Pat::Lit(_) | Pat::Range(..) | Pat::Path(_) => Ok(()),
@@ -3257,7 +3364,7 @@ impl Cx<'_> {
                 let ok = |fs: &[(String, Ty, u32)]| fs.iter().all(|f| !self.needs_drop(f.1) || self.zeroable(f.1));
                 // (zeros are None in an Option whose niche's None is 0, Some of a zeroed payload in another)
                 let zeroed = match sd.niche {
-                    Some((_, _, none)) => (none != 0) as i64,
+                    Some((_, _, none, empty)) => i64::from(empty) ^ (none != 0) as i64,
                     None => 0,
                 };
                 if sd.is_enum { sd.variants.iter().find(|v| v.discr == zeroed).is_some_and(|v| ok(&v.fields)) } else { ok(&sd.fields) }

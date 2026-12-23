@@ -1,0 +1,4 @@
+// expect: a closure outside map / filter / fold / any / all is not supported by Rust lowering
+// (checked although this build leaves it out)
+@native fn f() -> () { let g = [(x: i32) => x]; }
+export fn one() -> i32 { 1 }

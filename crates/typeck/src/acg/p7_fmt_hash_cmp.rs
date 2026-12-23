@@ -738,9 +738,13 @@ impl Cx<'_> {
                     owned_string = Some(s);
                     self.call_named("__exr_formatter", vec![Ty::Unit], &[(s, sref)], span)?.0.unwrap()
                 } else if let Some((id, takes_arguments)) = match t {
-                    Ty::Struct(sid) => self.prog.method(sid, "write_str").map(|id| (id, false)).or_else(|| {
-                        self.prog.trait_fn_for("Write", "write_fmt", t).map(|id| (id, true))
-                    }),
+                    Ty::Struct(sid) => self.prog.method(sid, "write_fmt").filter(|&id| {
+                        let sig = &self.prog.sigs[id as usize];
+                        sig.impl_trait.is_none() && sig.has_self
+                            && matches!(sig.params.as_slice(), [Ty::Ref(true, _), Ty::Struct(args)] if self.std_struct_name(*args) == "Arguments")
+                    }).map(|id| (id, true))
+                        .or_else(|| self.prog.method(sid, "write_str").map(|id| (id, false)))
+                        .or_else(|| self.prog.trait_fn_for("Write", "write_fmt", t).map(|id| (id, true))),
                     _ => None,
                 } {
                     // Format into a String, then call the destination with text or fmt::Arguments.
@@ -1321,7 +1325,10 @@ impl Cx<'_> {
                 }
             }
             let (v, t) = if is_place_expr(a) {
-                match self.place(a)? {
+                // Formatting takes an implicit shared reference to each place.
+                let place = self.place(a)?;
+                self.check_packed_reference(a, place.ty())?;
+                match place {
                     Place::Mem(p, o, t) => (self.addr_plus(p, o), t),
                     Place::Var(var, t) => {
                         let x = self.b.use_var(var);

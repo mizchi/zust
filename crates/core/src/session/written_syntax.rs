@@ -674,8 +674,10 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
                 let header = (0..k).rev().take_while(|&j| !matches!(word(j), "{" | "}" | ";" | "=")).map(word);
                 let mut trait_impl = false;
                 let mut owner = "";
-                for w in header {
+                let mut header = header.peekable();
+                while let Some(w) = header.next() {
                     if w == "for" { trait_impl = true; }
+                    if w == "impl" && header.peek() == Some(&">") { continue; }
                     if matches!(w, "impl" | "trait" | "enum" | "fn") {
                         owner = if w == "impl" && trait_impl { "trait impl" } else { w };
                         break;

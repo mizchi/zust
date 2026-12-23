@@ -34,7 +34,7 @@ pub struct SrcMap {
     /// The root file's `extern crate x;` items, which the configuring blanks: (byte offset, text)
     /// (cfg::strip_noting). Kept for single-file checks and workspace roots
     pub externs: Vec<(usize, String)>,
-    /// The root file's `extern crate name as alias;` items outside any block: (alias, name). As in rustc's extern
+    /// The root file's `extern crate` items outside any block: (alias, name). As in rustc's extern
     /// prelude, every module of the crate sees the alias (`extern crate serde_core as serde;`, then `use serde::de;`
     /// in a module's file)
     pub crate_aliases: Vec<(String, String)>,
@@ -471,16 +471,16 @@ pub fn load_crate(root: &Path, display: &str, cfg: &crate::cfg::CfgSet) -> Resul
     load_crate_in(root, display, cfg, SrcMap::default())
 }
 
-/// The `extern crate name as alias;` items among `externs` (byte ranges of `src`) that stand outside any block:
-/// (alias, name). `self`, the standard crates and `as _` name no dependency under another name.
+/// The `extern crate` items among `externs` (byte ranges of `src`) that stand outside any block:
+/// (alias, name). `self`, the standard crates and `as _` do not introduce a dependency binding.
 fn crate_aliases(src: &str, externs: &[(usize, usize)]) -> Vec<(String, String)> {
     let mut out = vec![];
     for &(a, b) in externs {
         let code = &src[a..b];
         let toks = crate::lexer::tokenize(code.as_bytes());
-        let Some((name, Some(alias), _)) = crate::cfg::extern_crate_names(code.as_bytes(), &toks, 0) else { continue };
+        let Some((name, alias, _)) = crate::cfg::extern_crate_names(code.as_bytes(), &toks, 0) else { continue };
         let spelled = |i: usize| &code[toks[i].1..toks[i].2];
-        let (name, alias) = (spelled(name), spelled(alias));
+        let (name, alias) = (spelled(name), spelled(alias.unwrap_or(name)));
         if alias == "_" || matches!(name, "self" | "std" | "core" | "alloc") {
             continue;
         }
@@ -666,10 +666,12 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
     let configured = if map.inputs.len() == 1 && !map.externs.is_empty() { Some(raw.clone()) } else { None };
     // (`env!` / `option_env!` read the environment, which file stamps do not cover. A workspace's no-op build reads
     // every file: one more look at the source only when the cfg pass did not read its tokens)
-    let mut changed: Option<String> = None;
+    let mut changed = if directives { crate::macros::expand_input_arguments(&raw, cfg) } else { None };
     if env.unwrap_or_else(|| crate::macros::may_use_env(&raw)) {
         map.volatile = true;
-        changed = crate::macros::expand_env(&raw, cfg);
+        if let Some(expanded) = crate::macros::expand_env(changed.as_deref().unwrap_or(&raw), cfg) {
+            changed = Some(expanded);
+        }
     }
     // (an included file in the overlay is read from it, as a module's file is)
     let included = std::cell::RefCell::new(Vec::new());
