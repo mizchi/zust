@@ -17631,3 +17631,23 @@ fn main() {}"#;
     let diagnostics = check(&source.replace("dyn Marker<T>", "(T, ())"));
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+#[test]
+fn tuple_projection_inference_requires_one_consistent_solution() {
+    let source = r#"trait Project<T> { type Out; }
+impl Project<u32> for () { type Out = u32; }
+trait Check {}
+impl<C: Project<T>, T> Check for (C, T, <C as Project<T>>::Out) {}
+fn require<A>() where ((), A, A): Check {}
+fn main() { require::<_>(); }"#;
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        source.replace("Out = u32", "Out = u8"),
+        format!("{source}\nimpl Project<u8> for () {{ type Out = u8; }}"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(!diagnostics.is_empty(), "{invalid}");
+    }
+}

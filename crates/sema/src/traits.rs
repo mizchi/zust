@@ -3040,6 +3040,54 @@ impl TraitDb {
         cx.infer_bound_args(subject, name, args, 8, None, true).ok().flatten()
     }
 
+    /// A partially known tuple can identify the subject of an impl bound.
+    /// Infer its trait arguments, then normalize the projected tuple elements
+    /// and check the complete predicate before returning a candidate.
+    #[cold]
+    pub fn projected_tuple_subject(&self, p: &Program, tr: &str, fields: &[Ty]) -> Option<Ty> {
+        let [clause] = self.clauses.get(tr)?.as_slice() else { return None };
+        let Ty::Struct(id) = clause.self_ty? else { return None };
+        if !p.is_tuple(id) || !clause.where_ok || clause.args.as_deref() != Some(&[])
+            || clause.head.is_some() || clause.alias.is_some() || !self.user.contains(tr)
+        { return None; }
+        let pattern = &p.structs[id as usize].args;
+        if pattern.len() != fields.len() || !pattern.iter().any(|t| matches!(t, Ty::Assoc(_))) {
+            return None;
+        }
+        let mut sol = vec![None; clause.n];
+        for (&formal, &actual) in pattern.iter().zip(fields) {
+            if ground(p, actual, 0) && !matches!(formal, Ty::Assoc(_))
+                && !mtch(p, formal, actual, &mut sol, false, 0)
+            { return None; }
+        }
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+        for pred in &clause.body {
+            if pred.hr.is_some() || !pred.eqs_read || !pred.eqs.is_empty() { return None; }
+            let args = pred.args.as_ref()?;
+            if args.is_empty() { continue; }
+            let receiver = cx.isubst(pred.ty, &sol, 0)?;
+            let partial = args.iter().map(|&arg| cx.isubst(arg, &sol, 0).unwrap_or(Ty::Param(crate::program::HOLE))).collect::<Vec<_>>();
+            let inferred = cx.infer_bound_args(receiver, &pred.tr, &partial, 8, None, false).ok()??;
+            if !args.iter().zip(inferred).all(|(&formal, actual)| mtch(p, formal, actual, &mut sol, false, 0)) {
+                return None;
+            }
+        }
+        if cx.body(FUEL, clause, &sol) != Ans::Yes { return None; }
+        let resolved = pattern.iter().map(|&field| {
+            let Ty::Assoc(projection) = field else { return cx.isubst(field, &sol, 0) };
+            let (member, owner) = crate::ast_types::split_trait_assoc(&projection.name);
+            let mut owners = clause.body.iter().filter(|pred| {
+                pred.ty == projection.base && owner.is_none_or(|tr| tr == pred.tr) && cx.declares_binding(&pred.tr, member)
+            });
+            let pred = owners.next()?;
+            if owners.next().is_some() { return None; }
+            let receiver = cx.isubst(projection.base, &sol, 0)?;
+            let args = pred.args.as_ref()?.iter().map(|&t| cx.isubst(t, &sol, 0)).collect::<Option<Vec<_>>>()?;
+            cx.normalize(receiver, member, Some(&pred.tr), Some(&args))
+        }).collect::<Option<Vec<_>>>()?;
+        Some(Ty::Struct(p.instantiate(p.base_of(id), resolved).ok()?))
+    }
+
     /// Recover the arguments of a nominal self type from a trait goal with known arguments.
     #[cold]
     pub fn infer_nominal_bound_subject(&self, p: &Program, base: u32, name: &str, args: &[Ty]) -> Option<Ty> {

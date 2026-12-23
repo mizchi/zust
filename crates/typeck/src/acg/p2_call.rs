@@ -12612,6 +12612,26 @@ impl Cx<'_> {
         }
     }
 
+    #[cold]
+    fn infer_projected_tuple(&self, id: u32, sig: &FnSig, sol: &mut [Option<Ty>]) {
+        let Some(preds) = self.prog.fn_preds.get(&id) else { return };
+        for (subject, _, bounds) in preds {
+            let crate::types::TySyn::Tuple(_) = subject else { continue };
+            let names: Vec<_> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+            let Ok(formal @ Ty::Struct(tuple)) = self.prog.resolve_g(subject, &names) else { continue };
+            let fields: Vec<_> = self.prog.structs[tuple as usize].args.iter().map(|&t| self.prog.partial_subst(t, sol)).collect();
+            for bound in bounds {
+                let Some((tr, args)) = crate::ast_summary::bound_args(bound) else { continue };
+                if args.is_empty() && let Some(actual) = self.prog.tdb.projected_tuple_subject(self.prog, &tr, &fields) {
+                    let mut trial = sol.to_vec();
+                    if self.prog.match_ty_exact(formal, actual, &mut trial) {
+                        sol.copy_from_slice(&trial);
+                    }
+                }
+            }
+        }
+    }
+
     /// An array predicate on the enclosing impl can fix a const
     /// parameter even if no argument mentions it. Only a unique,
     /// fixed-length array impl constrains the length.
@@ -12948,6 +12968,7 @@ impl Cx<'_> {
         // B is the inner closure and U what it returns)
         if sol.contains(&None) && !sig.has_self {
             self.solve_from_fn_bounds(&sig, &mut sol);
+            if sol.contains(&None) { self.infer_projected_tuple(id, &sig, &mut sol); }
         }
         if sol.contains(&None) && sig.generics.iter().any(|(_, bs)| bs.iter().any(|b| b == "__const")) {
             self.infer_array_predicate(id, &sig, &mut sol);

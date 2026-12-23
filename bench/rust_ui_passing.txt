@@ -11112,6 +11112,7 @@ compile-fail	traits/nested-mod-trait-method-lookup-leak-10465.rs
 compile-fail	traits/next-solver/coherence/issue-102048.rs
 compile-fail	traits/next-solver/cycles/unproductive-in-coherence.rs
 compile-fail	traits/next-solver/diagnostics/where-clause-doesnt-apply.rs
+check-pass	traits/next-solver/generalize/constrain-inference-during-normalize.rs
 check-pass	traits/next-solver/normalize/normalize-type-outlives.rs
 check-pass	traits/next-solver/opaques/revealing-use-in-nested-body.rs
 compile-fail	traits/next-solver/well-formed-in-relate.rs
