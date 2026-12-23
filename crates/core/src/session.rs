@@ -2497,7 +2497,7 @@ impl Session {
             }
         }
         let segments = if self.checking { &self.file_segs } else { &self.ctx.map.segs };
-        if has_attrs && !segments.is_empty() && src0.contains("crate_name") {
+        if has_attrs && !segments.is_empty() && memchr::memmem::find(src0.as_bytes(), b"crate_name").is_some() {
             let starts = line_starts(src0);
             for &(start, file, original) in segments {
                 if file == 0 || original != 1 { continue; }
@@ -3144,58 +3144,68 @@ impl Session {
                 }
             }
         }
-        // Check the orphan rule against the defining crate, including dependency
-        // declarations in the combined workspace source. An alias is not enough
-        // to decide whether its referent is local.
-        {
+        // (an impl of std's or a dependency's trait that the orphan rule rejects: for a type parameter no local type
+        // covers (E0210), or for a foreign type where no local type comes among the trait's arguments before a type
+        // parameter (E0117, E0210); or a `Drop` impl whose self type is not one of the program's structs, enums or
+        // unions (E0120, or the orphan rule's error before it). A trait of the program's is not foreign; a name of the
+        // program's other than its types' (an alias, a trait) is not known, as is one neither std nor a dependency has
+        // a type of. Only those impls are read again)
+        if (0..user_src).any(|i| ext_items.get(i) != Some(&true) && sums[i].impl_trait.is_some()) {
             let short = |n: &str| n.rsplit("::").next().unwrap_or(n).to_string();
-            let mut dep_traits = crate::fxhash::FxSet::default();
-            if self.ctx.own_lines > 0 {
-                for (i, sm) in sums[..user_src].iter().enumerate() {
-                    if ext_items[i] && let Some(name) = sm.trait_decl.as_deref() {
-                        dep_traits.insert(name);
-                    }
-                }
+            let own = |i: usize| ext_items.get(i) != Some(&true);
+            fn types_of(sm: &crate::types::Summary) -> impl Iterator<Item = &str> + '_ {
+                sm.structs.iter().map(|s| s.0.as_str()).chain(sm.enums.iter().map(|e| e.0.as_str())).chain(sm.unions.iter().map(|n| n.as_str()))
             }
+            // (a path's last name: names are short, a byte loop is cheaper than a searcher)
+            fn last(n: &str) -> &str {
+                n.bytes().rposition(|b| b == b':').map_or(n, |i| &n[i + 1..])
+            }
+            // (the crate's own types and traits: a dependency's are foreign)
+            let adts: crate::fxhash::FxSet<&str> = (0..user_src).filter(|&i| own(i)).flat_map(|i| types_of(&sums[i]).map(last)).collect();
+            let mine: crate::fxhash::FxSet<&str> = (0..user_src).filter(|&i| own(i)).filter_map(|i| sums[i].trait_decl.as_deref().map(last)).collect();
             // (the crate's own impls: its dependencies' builds checked theirs)
             let cands: Vec<usize> = (0..user_src)
                 .filter(|&i| {
                     let sm = &sums[i];
-                    ext_items.get(i) != Some(&true) && sm.impl_trait.as_deref().is_some_and(|t| {
-                        (!dep_traits.is_empty() && dep_traits.contains(t)) ||
+                    own(i) && sm.impl_trait.as_deref().is_some_and(|t| {
                         (t == "Copy" && src[items[i].start..items[i].end].contains('&')) ||
-                        sm.impl_self.as_deref().is_some_and(|n| t == "Drop" || !sm.impl_generics.is_empty() && sm.impl_generics.iter().any(|g| g.0 == n))
+                        sm.impl_self.as_deref().is_some_and(|n| {
+                            t == "Drop" || !sm.impl_generics.is_empty() && sm.impl_generics.iter().any(|g| g.0 == n)
+                                || !mine.contains(last(t)) && !adts.contains(last(n))
+                        })
                     })
                 })
                 .collect();
             if !cands.is_empty() {
-                let mine: crate::fxhash::FxSet<String> = sums[..user_src].iter().filter_map(|sm| sm.trait_decl.as_deref().map(short)).collect();
-                let std_traits: crate::fxhash::FxSet<String> = sums[user_src..].iter().filter_map(|sm| sm.trait_decl.as_deref().map(short)).collect();
+                let std_traits: crate::fxhash::FxSet<String> = sums[user_src..].iter().chain((0..user_src).filter(|&i| !own(i)).map(|i| &sums[i]))
+                    .filter_map(|sm| sm.trait_decl.as_deref().map(short)).collect();
                 let std_trait = |n: &str| !mine.contains(n) && (n == "Copy" || std_traits.contains(n));
-                let mut adts = crate::fxhash::FxSet::default();
-                let mut dep_adts = crate::fxhash::FxSet::default();
-                for (i, sm) in sums[..user_src].iter().enumerate() {
-                    let set = if ext_items[i] { &mut dep_adts } else { &mut adts };
-                    set.extend(sm.structs.iter().map(|s| short(&s.0)).chain(sm.enums.iter().map(|e| short(&e.0))).chain(sm.unions.iter().map(|n| short(n))));
-                }
-                let other: crate::fxhash::FxSet<String> = sums[..user_src].iter().flat_map(|sm| sm.aliases.iter().map(|a| short(&a.0))).chain(mine.iter().cloned()).collect();
-                let std_tys: crate::fxhash::FxSet<String> = sums[user_src..]
-                    .iter()
-                    .flat_map(|sm| sm.structs.iter().map(|s| short(&s.0)).chain(sm.enums.iter().map(|e| short(&e.0))).chain(sm.unions.iter().map(|n| short(n))))
+                let other: crate::fxhash::FxSet<String> = sums[..user_src].iter()
+                    .flat_map(|sm| sm.aliases.iter().map(|a| short(&a.0)).chain(sm.trait_decl.as_deref().map(short)))
+                    .collect();
+                let std_tys: crate::fxhash::FxSet<String> = sums[user_src..].iter().chain((0..user_src).filter(|&i| !own(i)).map(|i| &sums[i]))
+                    .flat_map(|sm| types_of(sm).map(short))
                     .collect();
                 let local = |n: &str| -> Option<bool> {
                     if adts.contains(n) {
                         Some(true)
                     } else if other.contains(n) {
                         None
-                    } else if dep_adts.contains(n) || n == "Box" || n == "str" || crate::types::Ty::prim(n).is_some() || std_tys.contains(n) {
+                    } else if n == "Box" || n == "str" || crate::types::Ty::prim(n).is_some() || std_tys.contains(n) {
                         Some(false)
                     } else {
                         None
                     }
                 };
+                let user_end = items[..user_src].iter().map(|it| it.end).max().unwrap_or(0).min(src.len());
+                // (the dependencies' names: `extern crate` items, the workspace's crates and their renames)
+                let crates: crate::fxhash::FxSet<&str> = extern_names(&externs)
+                    .chain(self.ctx.deps.iter().map(|d| d.as_str()))
+                    .chain(self.ctx.externs.iter().filter_map(|e| e.split_once(':')?.1.split_once('=').map(|p| p.0)))
+                    .collect();
+                let is_crate = |n: &str| crates.contains(n);
                 for &i in &cands {
-                    if let Some((rel, col, m)) = crate::ast_summary::foreign_impl_self_err(&src, &items[i], &std_trait, &|n| dep_traits.contains(n), &local) {
+                    if let Some((rel, col, m)) = crate::ast_summary::foreign_impl_self_err(&src, &src[..user_end], &items[i], &std_trait, &local, &is_crate) {
                         let line = items[i].line + rel.max(1) - 1;
                         // (the first line's columns are counted from the item's start)
                         let col = if rel <= 1 { col + items[i].start - src[..items[i].start].rfind('\n').map_or(0, |n| n + 1) } else { col };
@@ -4604,7 +4614,7 @@ impl Session {
         // inputs that disable the implicit prelude until its visibility is tracked per item.
         let competing_traits = prog.competing_number_from_traits();
         let has_competing_numeric_from = !competing_traits.is_empty();
-        let has_no_implicit_prelude = if has_competing_numeric_from && src0.contains("no_implicit_prelude") {
+        let has_no_implicit_prelude = if has_competing_numeric_from && memchr::memmem::find(src0.as_bytes(), b"no_implicit_prelude").is_some() {
             let tokens;
             let source_tokens = match src0_toks.as_deref() {
                 Some(tokens) => tokens,
@@ -4684,7 +4694,12 @@ impl Session {
                 // A program may import competing extension methods without calling one
                 // on a scalar. Hash the scope input here for caching and resolve it on demand.
                 let mut hash = KeyHasher::new();
-                hash.add(src0);
+                // The dependency suffix is already fingerprinted for scope queries.
+                // Include the complete source, without hashing that suffix again.
+                let part = dep_part_of();
+                let end = part.map_or(src0.len(), |p| p.at);
+                hash.add(&crate::key::text_key(&src0.as_bytes()[..end]));
+                hash.add(&part.map(|p| p.key));
                 hash.add(&self.ctx.lib);
                 hash.add(&crates);
                 hash.add(&imported_traits);
@@ -4909,7 +4924,7 @@ impl Session {
         // (a program that names `created` (`metadata.created()`): its Metadata also reads the birth time, by statx. The
         // const is there only with Metadata, so the source is searched only then)
         if let Some(&ci) = prog.const_index.get("__EXR_BTIME")
-            && src0.contains("created")
+            && memchr::memmem::find(src0.as_bytes(), b"created").is_some()
         {
             prog.consts[ci as usize].expr = "true".to_string();
         }
@@ -5395,7 +5410,8 @@ impl Session {
             }
         }
         // (after the auto traits of the program's traits' supertraits: `T: Tr` of a `trait Tr: Send` is Send)
-        if src[..user_end].contains("Send") && (src[..user_end].contains("async") || src[..user_end].contains("AsyncFn"))
+        if memchr::memmem::find(&sb[..user_end], b"Send").is_some()
+            && (memchr::memmem::find(&sb[..user_end], b"async").is_some() || memchr::memmem::find(&sb[..user_end], b"AsyncFn").is_some())
             && items[..user].iter().zip(&sums).any(|(item, summary)| {
                 !summary.fns.is_empty()
                     && item.idents.iter().any(|&(start, end)| {
@@ -13940,6 +13956,21 @@ fn first_gat_use_error(prog: &Program, src: &str, orig: &str, items: &[SrcItem],
                 None => Some(k + 1),
             };
             if next.is_some_and(|q| sym(q, b'(')) {
+                continue;
+            }
+            // (a GAT of lifetimes only, named without them before an associated fn's call, `<U::MontyForm as
+            // MontyForm>::Multiplier::from(params)` of crypto-bigint, or `..::Multiplier::make::<u8>(p)`: an expression's
+            // path, whose lifetimes are inferred; not a type's path, `Self::A::Output`, which names the GAT without its
+            // lifetimes)
+            let call = || {
+                let q = if sym(k + 4, b':') && sym(k + 5, b':') && sym(k + 6, b'<') {
+                    angle_parts(&t, b, k + 6).map(|(_, c)| c + 1)
+                } else {
+                    Some(k + 4)
+                };
+                !w(k + 3).is_empty() && q.is_some_and(|q| sym(q, b'('))
+            };
+            if args.is_none() && tys == 0 && sym(k + 1, b':') && sym(k + 2, b':') && call() {
                 continue;
             }
             let (glts, type_args) = if let Some(open) = args {

@@ -3228,6 +3228,79 @@ fn extension_impl_in_raw_named_library_module_is_visible() {
     assert_eq!(actual, expected);
 }
 
+// (tungstenite's `impl<T, E> NonBlockingResult for StdResult<T, E>`, std's Result by a `use` alias, whose `no_block`
+// a generic fn of the library calls on an `io::Result`: the interface's pruning keeps the impl for the trait's methods
+// in the crate that instantiates the fn, as it keeps one written `Result<T, E>`, and one written by its path)
+#[test]
+fn an_impl_for_an_aliased_std_type_survives_pruning_in_dependents() {
+    let (actual, expected) = zustc_and_rustc("std_alias_impl", &[
+        ("ws.txt", "lib nb nb.rs edition=2021\nbin app app.rs nb edition=2021\n"),
+        ("nb.rs", r#"
+mod util;
+use std::io::Read;
+use util::{NonBlockingResult, Peek};
+pub struct Machine<S> { pub stream: S, chunk: Vec<u8> }
+impl<S: Read> Machine<S> {
+    pub fn new(stream: S) -> Self { Machine { stream, chunk: vec![0; 4] } }
+    fn read_from(&mut self) -> std::io::Result<usize> { self.stream.read(&mut self.chunk) }
+    pub fn round(&mut self) -> std::io::Result<Option<usize>> {
+        let read = self.read_from().no_block()?;
+        Ok(read)
+    }
+    pub fn first(&self, at: usize) -> u8 { self.chunk.get(at).copied().peek() }
+}
+"#),
+        ("util.rs", r#"
+use std::{io::{Error as IoError, ErrorKind as IoErrorKind}, result::Result as StdResult};
+pub trait NonBlockingError: Sized {
+    fn into_non_blocking(self) -> Option<Self>;
+}
+impl NonBlockingError for IoError {
+    fn into_non_blocking(self) -> Option<Self> {
+        match self.kind() {
+            IoErrorKind::WouldBlock => None,
+            _ => Some(self),
+        }
+    }
+}
+pub trait NonBlockingResult {
+    type Result;
+    fn no_block(self) -> Self::Result;
+}
+impl<T, E: NonBlockingError> NonBlockingResult for StdResult<T, E> {
+    type Result = StdResult<Option<T>, E>;
+    fn no_block(self) -> Self::Result {
+        match self {
+            Ok(x) => Ok(Some(x)),
+            Err(e) => match e.into_non_blocking() {
+                Some(e) => Err(e),
+                None => Ok(None),
+            },
+        }
+    }
+}
+pub trait Peek<T> {
+    fn peek(self) -> T;
+}
+impl<T: Default> Peek<T> for std::option::Option<T> {
+    fn peek(self) -> T { self.unwrap_or_default() }
+}
+"#),
+        ("app.rs", r#"
+struct Wrap(std::io::Cursor<Vec<u8>>);
+impl std::io::Read for Wrap {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { self.0.read(b) }
+}
+fn main() {
+    let mut m = nb::Machine::new(Wrap(std::io::Cursor::new(vec![1, 2, 3, 4, 5])));
+    println!("{:?} {:?} {:?} {} {}", m.round(), m.round(), m.round(), m.first(0), m.first(9));
+}
+"#),
+    ]);
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "Ok(Some(4)) Ok(Some(1)) Ok(Some(0)) 5 0\n");
+}
+
 #[test]
 fn workspace_orphans_and_extern_bindings() {
     let dir = std::env::temp_dir().join(format!("zustc_ws_foreign_{}", std::process::id()));
