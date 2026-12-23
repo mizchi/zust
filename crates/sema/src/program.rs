@@ -8010,9 +8010,9 @@ impl Program {
                 && let Some((lhs, by_mut)) = lhs_of(lhs0)
                 && let lhs = &lhs
                 // (or a bool's, `impl Mul<M> for bool`)
-                && (lhs.is_int() || lhs.is_float() || *lhs == Ty::Bool
-                    || matches!(lhs, Ty::Ref(false, t) if t.is_int() || t.is_float()))
-                && sg.has_self && !sg.is_generic()
+                && (lhs.is_int() || lhs.is_float() || matches!(lhs, Ty::Bool | Ty::Unit | Ty::Array(..))
+                    || matches!(lhs, Ty::Ref(false, t) if t.is_int() || t.is_float() || **t == Ty::Str))
+                && sg.has_self && (!sg.is_generic() || matches!(lhs, Ty::Array(..)) && !by_mut && !p.has_param(*rhs))
                 && let Some(written_trait) = sg.impl_trait.as_deref().map(|tr| tr.split('<').next().unwrap_or(tr).trim())
             {
                 let trait_name = written_trait.strip_prefix("std::ops::")
@@ -12373,8 +12373,10 @@ impl Program {
     }
 
     pub fn primitive_binary_operator(&self, lhs: Ty, rhs: Ty, op: &str) -> Option<u32> {
-        let mut matches = self.primitive_binary_operators.iter().filter(|&&(left, right, oper, _)| {
-            left == lhs && right == rhs && oper == op
+        let mut matches = self.primitive_binary_operators.iter().filter(|&&(left, right, oper, id)| {
+            right == rhs && oper == op && (left == lhs
+                || matches!((left, lhs), (Ty::Array(..), Ty::Array(..)))
+                    && self.match_ty(left, lhs, &mut vec![None; self.sigs[id as usize].generics.len()]))
         });
         let &(_, _, _, id) = matches.next()?;
         matches.next().is_none().then_some(id)

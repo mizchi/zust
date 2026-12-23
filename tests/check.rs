@@ -15388,3 +15388,18 @@ fn projections_obey_the_assumptions_of_their_declaration() {
         assert!(ds.iter().any(|d| d.line == 1 && d.msg.contains(msg)), "{src} {ds:?}");
     }
 }
+
+#[test]
+fn braced_macro_calls_and_forwarded_expressions_end_statements() {
+    let src = r#"
+        macro_rules! make { ($e:expr) => { let _: fn(i32) -> i32 = { $e |x| x }; } }
+        fn main() {
+            println! { "ok" }
+            [1];
+            make!(if true {});
+            let _: usize = vec! { 1, 2 }.len();
+        }
+    "#;
+    let ds = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+}

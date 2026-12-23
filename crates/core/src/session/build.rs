@@ -3604,7 +3604,7 @@ const PATH_ENV: [&str; 3] = ["OUT_DIR", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PA
 
 /// The lints a crate's text or its dependencies' macros name that ask for its macro spans (the editions of the macros'
 /// definitions)
-const LINT_CONTEXT: [&str; 2] = ["deprecated_safe_2024", "rust_2024_compatibility"];
+const LINT_CONTEXT: [&str; 4] = ["deprecated_safe_2024", "rust_2024_compatibility", "trivial_casts", "trivial_numeric_casts"];
 
 /// Look for an allocator in configured source. Skip macro definitions and
 /// arguments, which can contain arbitrary tokens resembling an attribute.
@@ -3642,21 +3642,23 @@ struct TextFacts {
     path_env: bool,
     file_macro: bool,
     allocator: bool,
-    lints: [bool; 2],
+    lints: [bool; LINT_CONTEXT.len()],
 }
 
 impl TextFacts {
     /// As a word of the load cache's first line (cached_load): the key's hex, `:`, the flags in hex
     fn to_word(self) -> String {
-        let bits = self.path_env as u8 | (self.file_macro as u8) << 1 | (self.lints[0] as u8) << 2 | (self.lints[1] as u8) << 3 | (self.allocator as u8) << 4;
+        let bits = self.path_env as u8 | (self.file_macro as u8) << 1 | (self.lints[0] as u8) << 2 | (self.lints[1] as u8) << 3 | (self.allocator as u8) << 4
+            | (self.lints[2] as u8) << 5 | (self.lints[3] as u8) << 6 | 0x80;
         format!("{}:{bits:x}", key_hex(self.key))
     }
 
     fn of_word(w: &str) -> Option<TextFacts> {
         let (k, b) = w.split_once(':')?;
-        let bits = u8::from_str_radix(b, 16).ok().filter(|&b| b < 32)?;
+        // Older load records lack the two cast lint flags.
+        let bits = u8::from_str_radix(b, 16).ok().filter(|&b| b & 0x80 != 0)?;
         let key = parse_hex(k).filter(|_| k.len() == 32)?;
-        Some(TextFacts { key, path_env: bits & 1 != 0, file_macro: bits & 2 != 0, allocator: bits & 16 != 0, lints: [bits & 4 != 0, bits & 8 != 0] })
+        Some(TextFacts { key, path_env: bits & 1 != 0, file_macro: bits & 2 != 0, allocator: bits & 16 != 0, lints: [bits & 4 != 0, bits & 8 != 0, bits & 32 != 0, bits & 64 != 0] })
     }
 
     fn of(text: &str) -> TextFacts {

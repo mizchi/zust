@@ -883,11 +883,16 @@ impl Cx<'_> {
             return Ok(v);
         }
         if !assign && !self.prog.primitive_binary_operators.is_empty()
-            && let Some(lhs) = left_ty.filter(|ty| ty.is_int() || ty.is_float() || *ty == Ty::Bool
-                || matches!(ty, Ty::Ref(false, t) if t.is_int() || t.is_float()))
+            && let Some(lhs) = left_ty.filter(|ty| ty.is_int() || ty.is_float() || matches!(ty, Ty::Bool | Ty::Unit | Ty::Array(..))
+                || matches!(ty, Ty::Ref(false, t) if t.is_int() || t.is_float() || **t == Ty::Str))
             && let Some(rhs) = self.peek(right)
             && let Some(id) = self.prog.primitive_binary_operator(lhs, rhs, op)
         {
+            // A unit receiver has no value register. Evaluate it as the first
+            // argument, preserving effects even when the left side returns ().
+            if lhs == Ty::Unit {
+                return self.call_fn(id, None, &[left, right], None, expected, expr_start(e));
+            }
             let (value, ty) = self.expr(left, Some(lhs))?;
             let Some(value) = value else { return Ok((None, Ty::Never)) };
             return self.call_fn(id, Some((value, ty)), &[right], None, expected, expr_start(e));

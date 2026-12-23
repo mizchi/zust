@@ -5403,6 +5403,7 @@ compile-fail	let-else/uninitialized-refutable-let-issue-123844.rs
 run-pass	lexer/crlf-in-byte-string-literal.rs
 compile-fail	lexer/dont-ice-on-invalid-lifetime-in-macro-definition.rs
 compile-fail	lexer/emoji-literal-prefix.rs
+compile-fail	lexer/error-stage.rs
 run-pass	lexer/floating-point-0e10-issue-40408.rs
 check-pass	lexer/ident_normalization.rs
 compile-fail	lexer/lex-bad-binary-literal.rs
@@ -5949,6 +5950,7 @@ compile-fail	lint/static-mut-refs-interior-mutability-no-sugg.rs
 compile-fail	lint/static-mut-refs-interior-mutability.rs
 compile-fail	lint/suggestions.rs
 run-pass	lint/test-allow-dead-extern-static-no-warning.rs
+check-pass	lint/trivial-cast-ice.rs
 check-pass	lint/trivial-casts-dyn-any-issue-148219.rs
 compile-fail	lint/trivial-casts.rs
 compile-fail	lint/trivial_casts.rs
@@ -7600,6 +7602,7 @@ compile-fail	parser/issue-116781.rs
 compile-fail	parser/issue-12187-1.rs
 compile-fail	parser/issue-12187-2.rs
 compile-fail	parser/issues/closure-recovery-across-statements-issue-127223.rs
+compile-fail	parser/issues/diagnostics-parenthesized-type-arguments-issue-120892-1.rs
 compile-fail	parser/issues/diagnostics-parenthesized-type-arguments-issue-120892-2.rs
 compile-fail	parser/issues/diagnostics-parenthesized-type-arguments-issue-120892-3.rs
 compile-fail	parser/issues/error-pattern-issue-50571.rs
@@ -7899,6 +7902,7 @@ compile-fail	parser/macro/lit-err-in-macro.rs
 compile-fail	parser/macro/literals-are-validated-before-expansion.rs
 compile-fail	parser/macro/macro-bad-delimiter-ident.rs
 check-pass	parser/macro/macro-bare-trait-object-maybe-trait-bound.rs
+check-pass	parser/macro/macro-braces-dot-question.rs
 compile-fail	parser/macro/macro-doc-comments-1.rs
 compile-fail	parser/macro/macro-doc-comments-2.rs
 check-pass	parser/macro/macro-dotdotdot-may-not-begin-a-type.rs
@@ -7916,6 +7920,7 @@ compile-fail	parser/macro/misspelled-macro-rules.rs
 compile-fail	parser/macro/pub-item-macro.rs
 compile-fail	parser/macro/pub-method-macro.rs
 check-pass	parser/macro/semi-after-closure-in-macro.rs
+run-pass	parser/macro/statement-boundaries.rs
 compile-fail	parser/macro/trailing-question-in-macro-type.rs
 compile-fail	parser/macro/trait-non-item-macros.rs
 compile-fail	parser/match-arm-comma-typo-issue-140991.rs
@@ -8187,6 +8192,7 @@ compile-fail	parser/trait-pub-method.rs
 compile-fail	parser/triple-colon.rs
 compile-fail	parser/tuple-index-suffix.rs
 compile-fail	parser/tuple-pattern-type-ascription.rs
+check-pass	parser/ty-path-followed-by-single-colon.rs
 compile-fail	parser/type-ascription-in-pattern.rs
 compile-fail	parser/type-parameters-in-field-exprs.rs
 compile-fail	parser/typed-self-param.rs
