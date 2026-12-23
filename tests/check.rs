@@ -5445,6 +5445,32 @@ fn restricted_visibility_requires_an_ancestor_module() {
 }
 
 #[test]
+fn cfg_predicates_in_macro_templates() {
+    let check = |body: &str| {
+        let src = format!("macro_rules! quote {{ ($($t:tt)*) => {{ 1 }}; }}\nmacro_rules! pass {{ ($($t:tt)*) => {{ $($t)* }}; }}\n#[cfg_attr(all(), inline)]\n{body}\n");
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        s.check(&src).first().map(|d| (d.line, d.msg.clone()))
+    };
+    // (an interpolation is only tokens to rustc: `quote!` never gives it to the compiler)
+    for body in [
+        "fn main() { let _ = quote! { #[cfg(#condition)] }; }",
+        "fn main() { let _ = quote! { #[cfg(any(doc, feature = #name))] struct S; }; }",
+        "fn main() { let _ = quote!([#[cfg_attr(#condition, schemars(with = #tokens))]]); }",
+        "fn main() { let _ = quote! { if cfg!(#condition) {} }; }",
+    ] {
+        assert_eq!(check(body), None, "{body}");
+    }
+    // (rustc reads these: what a macro gives back, a std macro's input, and code outside a call)
+    let attr = Some((4, "malformed `cfg` attribute input".to_string()));
+    let call = Some((4, "malformed `cfg` macro input".to_string()));
+    assert_eq!(check("pass! { #[cfg(not())] fn f() {} } fn main() {}"), attr);
+    assert_eq!(check("fn main() { let _ = pass!(cfg!(not())); }"), call);
+    assert_eq!(check("fn main() { println!(\"{}\", cfg!(not())); }"), call);
+    assert_eq!(check("fn main() { if !(cfg!(not())) {} }"), call);
+    assert_eq!(check("fn main() { let _ = quote!(#a); if cfg!(not()) {} }"), call);
+}
+
+#[test]
 fn review106_third_round() {
     // (each expected line and message is rustc 1.100's on the same source; None where rustc accepts it)
     let check = |edition: u16, src: &str| {

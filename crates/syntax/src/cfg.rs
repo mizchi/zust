@@ -2171,7 +2171,8 @@ fn gated_cfg(p: &str, src: &str) -> Option<(usize, String)> {
 /// E0565 / E0805): not one in a comment or a string on its line, nor in a macro's pattern (`$`). `kept` is the text
 /// configured by `c` (cfg::strip, in place): rustc reads none of what a false `cfg` takes away, so one in an item,
 /// statement or block it removes is not reported, nor an attribute after a false `cfg` of the same item, nor what a
-/// false `#![cfg(..)]` of the crate takes away; nor a `cfg!` that `stringify!` only quotes
+/// false `#![cfg(..)]` of the crate takes away; nor a `cfg!` that `stringify!` only quotes, nor a
+/// predicate with an interpolation (`#condition`) in the input of a macro that is not std's, `quote!`
 pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String> {
     if memchr::memmem::find(src.as_bytes(), b"cfg").is_none() {
         return None;
@@ -2243,11 +2244,12 @@ pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String
     // a char literal is skipped, `/* #[cfg(not())] */`)
     let (mut cur, mut depth) = (0usize, 0u32);
     // (the open brackets of the code read so far: the innermost one around a candidate; and whether each opens a
-    // `stringify!`, whose tokens are text, `stringify!(cfg!(not()))`, with how many of those are open)
-    let mut open: Vec<(usize, bool)> = vec![];
-    let mut quoting = 0u32;
+    // `stringify!`, whose tokens are text, `stringify!(cfg!(not()))`, or a macro that is not std's, whose tokens may
+    // be a template, `quote! { #[cfg(#condition)] }`, with how many of each are open)
+    let mut open: Vec<(usize, bool, bool)> = vec![];
+    let (mut quoting, mut templates) = (0u32, 0u32);
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    let mut in_code = |i: usize| -> (bool, Option<usize>, bool) {
+    let mut in_code = |i: usize| -> (bool, Option<usize>, bool, bool) {
         while cur < i {
             if depth > 0 {
                 if b[cur..].starts_with(b"/*") {
@@ -2288,22 +2290,29 @@ pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String
                 b'\'' if b.get(cur + 1) == Some(&b'\\') => cur += 2 + b[cur + 2..].iter().position(|&c| c == b'\'').map_or(b.len() - cur - 2, |n| n + 1),
                 b'\'' if b.get(cur + 2) == Some(&b'\'') => cur += 3,
                 b'{' | b'(' | b'[' => {
-                    let q = src[..cur].trim_end().strip_suffix('!').map(str::trim_end).and_then(|t| t.strip_suffix("stringify"));
-                    let q = q.is_some_and(|t| !t.ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+                    let name = src[..cur].trim_end().strip_suffix('!').map_or("", |t| {
+                        let t = t.trim_end();
+                        &t[t.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_').len()..]
+                    });
+                    let q = name == "stringify";
+                    // (`if !(..)` is no call)
+                    let template = !name.is_empty() && !crate::lexer::is_keyword(name.as_bytes()) && !crate::lexer::is_std_macro(name);
                     quoting += q as u32;
-                    open.push((cur, q));
+                    templates += template as u32;
+                    open.push((cur, q, template));
                     cur += 1;
                 }
                 b'}' | b')' | b']' => {
-                    if let Some((_, true)) = open.pop() {
-                        quoting -= 1;
+                    if let Some((_, q, template)) = open.pop() {
+                        quoting -= q as u32;
+                        templates -= template as u32;
                     }
                     cur += 1;
                 }
                 _ => cur += 1,
             }
         }
-        (depth == 0 && cur == i, open.last().map(|o| o.0), quoting > 0)
+        (depth == 0 && cur == i, open.last().map(|o| o.0), quoting > 0, templates > 0)
     };
     // (what the configuring took away: a blank in the configured text where the source has code)
     let kept = kept.filter(|k| k.len() == src.len()).map(str::as_bytes);
@@ -2450,7 +2459,7 @@ pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String
         if crate_off.is_some_and(|e| start >= e) {
             break;
         }
-        let (code, around, quoted) = in_code(start);
+        let (code, around, quoted, template) = in_code(start);
         if !code || quoted {
             continue;
         }
@@ -2486,8 +2495,8 @@ pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String
         // (comments in the predicate are whitespace: `all(/* note */)`)
         let inner = blank_comments(&src[open + 1..close]);
         // (a macro's metavariable, `cfg!($p)`, is checked when expanded: a `$` in the code, not one in a literal or a
-        // comment, `feature = "$"`)
-        if inner.contains('$') && {
+        // comment, `feature = "$"`; and an interpolation of a template, `quote! { #[cfg(feature = #name)] }`)
+        if (inner.contains('$') || template && inner.contains('#')) && {
             let ib = inner.as_bytes();
             let mut k = 0;
             loop {
@@ -2496,7 +2505,7 @@ pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String
                 }
                 match lit_end(ib, k) {
                     Some(e) => k = e,
-                    None if ib[k] == b'$' => break true,
+                    None if ib[k] == b'$' || template && ib[k] == b'#' => break true,
                     None => k += 1,
                 }
             }
