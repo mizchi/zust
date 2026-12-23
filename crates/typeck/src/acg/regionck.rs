@@ -983,6 +983,32 @@ pub fn impl_method_wf(prog: &Program) -> Option<(u32, bool, String)> {
     for (mi, ms) in prog.sigs.iter().enumerate() {
         let (Some(tr), Some(isid), Some(r), true) = (ms.impl_trait.as_deref(), ms.impl_of, ms.regions.as_deref(), ms.has_body) else { continue };
         let Some(ii) = prog.item_of.get(mi).copied().flatten().filter(|&ii| ii < prog.prelude_from) else { continue };
+        // Elision in a method result refers to the borrow of self. A
+        // nested view cannot be required to outlive an independent impl
+        // lifetime, even when type parameters remain symbolic.
+        if ms.has_self && matches!(ms.params.as_slice(), [Ty::Ref(..)]) && r.outer != 0
+            && r.slots.first().and_then(|s| s.first()) == Some(&R_ELIDED)
+            && let Some(result) = r.slots.get(1)
+            && result.iter().any(|&c| c < r.outer) && result.iter().any(|&c| matches!(c, R_ELIDED | R_ELIDED_ADT))
+            && let Some(decl) = prog.traits.get(tr).and_then(|decls| decls.iter().copied().find(|&id|
+                id as usize != mi && last(&prog.names[id as usize]) == last(&prog.names[mi]).split('#').next().unwrap_or("")))
+            && let ds = &prog.sigs[decl as usize]
+            && matches!((ds.ret, ms.ret), (Ty::Struct(a), Ty::Struct(b)) if prog.base_of(a) == prog.base_of(b))
+            && let Some(dr) = ds.regions.as_deref()
+            && dr.slots.first().and_then(|s| s.first()) == Some(&R_ELIDED)
+            && dr.slots.get(1).is_some_and(|slots| !slots.is_empty() && slots.iter().all(|&c| matches!(c, R_ELIDED | R_ELIDED_ADT)))
+        {
+            let mut check = RgSt::default();
+            let lts: Vec<_> = r.lts.iter().map(|_| check.var()).collect();
+            let receiver = check.var();
+            let ret = check.instantiate(prog, ms.ret, Some(result), &lts, &[], &mut |_| receiver);
+            if let Some(tree) = &ret {
+                check.wf(prog, ms.ret, tree, Sp::default());
+                if check.edges.iter().any(|edge| edge.0 == receiver && lts[..r.outer as usize].contains(&edge.1)) {
+                    return Some((ii, false, "cannot infer an appropriate lifetime for lifetime parameter '_ in generic type due to conflicting requirements (E0803)".into()));
+                }
+            }
+        }
         if ms.params.iter().chain([&ms.ret]).any(|&t| prog.has_param(t)) {
             continue;
         }
@@ -2703,7 +2729,12 @@ impl RgSt {
                     // as dashmap's set::Iter, around its map::Iter, of an `Arc<RwLockReadGuard<'a, ..>>`, does K: 'a)
                     if depth < 5 && !self.wf_no_fields {
                         let nf = bd.fields.len() + bd.variants.iter().map(|v| v.fields.len()).sum::<usize>();
-                        let fts: Vec<Ty> = prog.structs[sid as usize].fields.iter().map(|f| f.1).chain(prog.structs[sid as usize].variants.iter().flat_map(|v| v.fields.iter().map(|f| f.1))).collect();
+                        let instance = &prog.structs[sid as usize];
+                        // Symbolic instances do not have a field layout yet.
+                        // Their definitions still impose outlives bounds.
+                        let def = if instance.symbolic { bd } else { instance };
+                        let fts: Vec<Ty> = def.fields.iter().chain(def.variants.iter().flat_map(|v| &v.fields))
+                            .map(|f| if instance.symbolic { prog.subst(f.1, &instance.args) } else { f.1 }).collect();
                         for i in 0..nf {
                             let n0 = self.n;
                             if let (Some(ft), Some(fr)) = (fts.get(i).copied(), self.field(prog, sid, i, &me)) {

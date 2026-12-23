@@ -1139,6 +1139,7 @@ check-pass	borrowck/array-disjoint-borrows-issue-135671.rs
 compile-fail	borrowck/array-slice-coercion-mismatch-15783.rs
 compile-fail	borrowck/assign-imm-local-twice.rs
 check-pass	borrowck/assign-never-type.rs
+compile-fail	borrowck/assign-op-invariance-lifetime.rs
 compile-fail	borrowck/assign_mutable_fields.rs
 compile-fail	borrowck/assignment-to-immutable-ref.rs
 check-pass	borrowck/async-reference-generality.rs
@@ -2086,6 +2087,7 @@ compile-fail	coercion/ptr-mutability-errors.rs
 compile-fail	coercion/retslot-cast.rs
 check-pass	coercion/struct-coerce-vec-to-slice.rs
 check-pass	coercion/struct-literal-field-type-coercion-to-expected-type.rs
+compile-fail	coercion/structural_identity_dependent_reborrows.rs
 compile-fail	coercion/subtyping-inhibits-deref-coercion.rs
 run-pass	coercion/trait-object-arrays-11205.rs
 run-pass	coercion/trait-object-coercion-distribution-9951.rs
@@ -7152,6 +7154,7 @@ compile-fail	nll/closure-borrow-spans.rs
 compile-fail	nll/closure-captures.rs
 compile-fail	nll/closure-move-spans.rs
 check-pass	nll/closure-requirements/issue-58127-mutliple-requirements.rs
+compile-fail	nll/closure-requirements/propagate-multiple-requirements.rs
 check-pass	nll/closure-requirements/thread_scope_correct_implied_bound.rs
 compile-fail	nll/closure-requirements/thread_scope_incorrect_implied_bound.rs
 check-pass	nll/closure-requirements/type-test-subject-non-trivial-region.rs
@@ -9143,6 +9146,7 @@ compile-fail	regions/regions-variance-invariant-use-covariant.rs
 compile-fail	regions/regions-wf-trait-object.rs
 check-pass	regions/relate-bound-region-in-method-return.rs
 check-pass	regions/relate-bound-region-ref-type-param.rs
+compile-fail	regions/resolve-re-error-ice.rs
 compile-fail	regions/transitively-redundant-lifetimes.rs
 check-pass	regions/type-param-outlives-reempty-issue-74429-2.rs
 check-pass	regions/type-param-outlives-reempty-issue-74429.rs
@@ -10278,6 +10282,7 @@ compile-fail	suggestions/constrain-trait.rs
 compile-fail	suggestions/copied-and-cloned.rs
 compile-fail	suggestions/correct-binder-for-arbitrary-bound-sugg.rs
 compile-fail	suggestions/count2len.rs
+compile-fail	suggestions/cow-into-owned-suggestion.rs
 compile-fail	suggestions/crate-or-module-typo.rs
 compile-fail	suggestions/deref-path-method.rs
 compile-fail	suggestions/derive-clone-already-present-issue-146515.rs

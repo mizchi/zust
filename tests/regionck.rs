@@ -25921,3 +25921,21 @@ fn run() {
         (&src.replace("selected.push(word)", "selected.push(\"owned\")"), None, None),
     ]);
 }
+
+#[test]
+fn elided_method_result_cannot_outlive_the_receiver_borrow() {
+    let src = r#"use std::marker::PhantomData;
+struct Wrapper<'a, T>(PhantomData<&'a T>);
+struct Owner<'a>(&'a u8);
+trait Get<'a> { fn get(&self) -> Wrapper<&u8>; }
+impl<'a> Get<'a> for Owner<'a> {
+    fn get(&self) -> Wrapper<'a, &u8> { todo!() }
+}
+"#;
+    let err = Some((6, "conflicting requirements (E0803)"));
+    part118_cases(&[
+        (src, err, err),
+        (&src.replace("Wrapper<&u8>", "Wrapper<'a, &u8>"), None, None),
+        (&src.replace("Wrapper<'a, &u8>", "Wrapper<'a, &'a u8>"), None, None),
+    ]);
+}
