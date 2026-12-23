@@ -83,6 +83,9 @@ pub struct Solver<'p> {
     pub env: &'p TyEnv,
     pub parent: Vec<u32>,
     pub shape: Vec<Option<Shape>>,
+    /// A refused recursive assignment. An open variable can still be
+    /// constrained by a later expression, so diagnose only after solving.
+    pub(crate) recursive_assignment: Option<(u32, u32)>,
     /// 整数リテラル由来 (決まらなければ i32 にしてよい) か
     pub int_lit: Vec<bool>,
     /// 接尾辞のない浮動小数点リテラルの型変数 (決まらなければ f64)
@@ -194,6 +197,7 @@ pub(crate) struct DeferredOpaque {
 impl<'p> Solver<'p> {
     pub fn new(prog: &'p Program, env: &'p TyEnv) -> Solver<'p> {
         Solver {
+            recursive_assignment: None,
             prog,
             self_sid: env.self_sid,
             env,
@@ -711,18 +715,15 @@ impl<'p> Solver<'p> {
             (None, None) if (self.int_lit[a as usize] && self.float_lit[b as usize]) || (self.float_lit[a as usize] && self.int_lit[b as usize]) => {}
             // A unit-valued branch cannot settle the type of a numeric literal
             // in another branch, including a literal flowing through a pattern.
-            (None, other) => {
-                if !(matches!(other, Some(Shape::Known(Ty::Unit))) && (self.int_lit[a as usize] || self.float_lit[a as usize]))
-                    && !self.occurs(a, b, 0)
-                {
-                    self.link(a, b)
+            (None, other) | (other, None) => {
+                let (var, ty) = if self.shape[a as usize].is_none() { (a, b) } else { (b, a) };
+                if matches!(other, Some(Shape::Known(Ty::Unit))) && (self.int_lit[var as usize] || self.float_lit[var as usize]) {
+                    return;
                 }
-            }
-            (other, None) => {
-                if !(matches!(other, Some(Shape::Known(Ty::Unit))) && (self.int_lit[b as usize] || self.float_lit[b as usize]))
-                    && !self.occurs(b, a, 0)
-                {
-                    self.link(b, a)
+                if self.occurs(var, ty, 0) {
+                    self.recursive_assignment.get_or_insert((var, ty));
+                } else {
+                    self.link(var, ty);
                 }
             }
             (Some(Shape::Ref(ma, x)), Some(Shape::Ref(mb, y))) => {

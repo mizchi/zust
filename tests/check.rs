@@ -17620,3 +17620,100 @@ fn main() {
     let errors = check(&src.replace("state.count.set(1)", "{}"));
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn recursive_assignments_through_callbacks_and_pointers() {
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let callbacks = r#"fn bind<A,B,F:Fn(A)->B,G:Fn(B)->A>(_:F,_:G) {}
+fn main() {
+    let f = |v: Option<_>| v.unwrap();
+    let g = |v: Option<_>| v.unwrap();
+    bind(f, g);
+}"#;
+    let diagnostics = check(callbacks);
+    assert!(diagnostics.iter().any(|d| d.line == 3 && d.msg.contains("E0275")), "{diagnostics:?}");
+    let valid = callbacks.replace("let g = |v: Option<_>| v.unwrap();", "let g = |v: u8| Some(v);");
+    let diagnostics = check(&valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let raw = "fn main() { let mut x = 123; let p = &raw const x; let q = &raw mut x; let r = &x; assert!(p == r); assert!(p == q); }";
+    let diagnostics = check(raw);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let pointers = "fn main() { let x = return; let y = return;\nlet mut pair = (x, y);\npair = (std::ptr::addr_of!(y), std::ptr::addr_of!(x)); }";
+    let diagnostics = check(pointers);
+    assert!(diagnostics.iter().any(|d| d.line == 2 && d.msg.contains("E0275")), "{diagnostics:?}");
+}
+
+#[test]
+fn layout_of_an_opaque_return_preserves_function_pointer_types() {
+    let source = include_str!("acg/opaque_return_layout.rs");
+    let check = |text: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(text);
+    assert!(check(source).is_empty());
+    for (from, to) in [
+        ("width(small)", "width::<u16>(small)"),
+        ("fn small()", "fn small(_: u32)"),
+        ("width::<u32>", "width::<u16>"),
+    ] {
+        assert!(!check(&source.replace(from, to)).is_empty(), "{to}");
+    }
+}
+
+#[test]
+fn impl_predicate_projection_uses_the_declaring_trait() {
+    let source = r#"
+trait Source<C> { type Item; }
+trait Valid { type Output; }
+trait Good {}
+impl<T: Valid<Output = u8>> Good for T {}
+trait Checked<C> { type Item; }
+impl<T, C> Checked<C> for T where T: Source<C>, T::Item: Good { type Item = T::Item; }
+struct Data;
+impl Valid for Data { type Output = bool; }
+struct Wrapper<C>(C);
+impl<C> Source<C> for Wrapper<C> { type Item = Data; }
+fn require<C>(_: C) where Wrapper<C>: Checked<C> {}
+fn main() { require(()); }
+"#;
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("Checked")), "{diagnostics:?}");
+    let diagnostics = check(&source.replace("Output = bool", "Output = u8"));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn recursive_gat_does_not_prove_impl_heads_disjoint() {
+    let source = r#"trait Family { type Member<T: Family>; }
+struct Node;
+impl Family for Node { type Member<T: Family> = <T as Family>::Member<Node>; }
+trait Visit<T, V> {}
+impl<T: Family, V: Copy> Visit<T::Member<T>, V> for T {}
+impl<V> Visit<u32, V> for Node {}
+fn main() {}"#;
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|d| d.line == 6 && d.msg.contains("E0119")), "{diagnostics:?}");
+    for valid in [
+        source.replace("<T as Family>::Member<Node>", "bool"),
+        source.replace("impl<V> Visit<u32, V>", "impl Visit<u32, String>"),
+    ] {
+        let diagnostics = check(&valid);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn dyn_self_return_rejects_a_concrete_tuple() {
+    let source = r#"trait Marker<T> {}
+trait Make<T> { fn make(value: T) -> Self where Self: Sized; }
+impl<T> Make<T> for dyn Marker<T> where Self: Sized {
+    fn make(value: T) -> Self {
+        (value, ())
+    }
+}
+fn main() {}"#;
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|d| d.line == 5 && d.msg.contains("E0308")), "{diagnostics:?}");
+    let diagnostics = check(&source.replace("dyn Marker<T>", "(T, ())"));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

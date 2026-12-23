@@ -4773,6 +4773,7 @@ check-pass	impl-trait/impl-subtyper2.rs
 compile-fail	impl-trait/impl-trait-in-generic-param.rs
 compile-fail	impl-trait/impl-trait-in-macro.rs
 compile-fail	impl-trait/impl_trait_projections.rs
+check-pass	impl-trait/in-ctfe/array-len-size-of.rs
 check-pass	impl-trait/in-ctfe/array-len.rs
 check-pass	impl-trait/in-ctfe/enum-discr.rs
 check-pass	impl-trait/in-ctfe/fully_monomorphic_const_eval.rs
@@ -10955,6 +10956,7 @@ compile-fail	traits/fully-qualified-syntax-cast.rs
 check-pass	traits/generic-trait-impl-aliased-array-58212.rs
 run-pass	traits/generic.rs
 check-pass	traits/hrtb-related-type-params-30867.rs
+compile-fail	traits/ice-trait-with-default-method-but-no-impl-broken-mir-109869-1.rs
 compile-fail	traits/ice-trait-with-default-method-but-no-impl-broken-mir-109869-2.rs
 compile-fail	traits/ignore-err-impls.rs
 compile-fail	traits/impl-1.rs
@@ -11102,11 +11104,13 @@ run-pass	traits/multidispatch-infer-convert-target.rs
 run-pass	traits/multidispatch1.rs
 run-pass	traits/multidispatch2.rs
 run-pass	traits/mut-trait-in-struct-8249.rs
+compile-fail	traits/mutual-recursion-issue-75860.rs
 compile-fail	traits/negative-impls/feature-gate-negative_impls.rs
 compile-fail	traits/negative-impls/pin-unsound-issue-66544-clone.rs
 compile-fail	traits/negative-impls/pin-unsound-issue-66544-derefmut.rs
 compile-fail	traits/nested-mod-trait-method-lookup-leak-10465.rs
 compile-fail	traits/next-solver/coherence/issue-102048.rs
+compile-fail	traits/next-solver/cycles/unproductive-in-coherence.rs
 compile-fail	traits/next-solver/diagnostics/where-clause-doesnt-apply.rs
 check-pass	traits/next-solver/normalize/normalize-type-outlives.rs
 check-pass	traits/next-solver/opaques/revealing-use-in-nested-body.rs
@@ -11204,6 +11208,7 @@ compile-fail	traits/static-method-generic-inference.rs
 run-pass	traits/static-method-overwriting.rs
 run-pass	traits/static-outlives-a-where-clause.rs
 compile-fail	traits/staticness-mismatch.rs
+compile-fail	traits/subtype-recursion-limit.rs
 compile-fail	traits/suggest-dereferences/deref-argument.rs
 compile-fail	traits/suggest-dereferences/dont-suggest-unsize-deref.rs
 compile-fail	traits/suggest-dereferences/invalid-suggest-deref-issue-127590.rs
@@ -11222,6 +11227,7 @@ run-pass	traits/superdefault-generics.rs
 compile-fail	traits/test-2.rs
 compile-fail	traits/test.rs
 run-pass	traits/to-str.rs
+compile-fail	traits/track-obligations.rs
 check-pass	traits/trait-associated-type-bounds-36839.rs
 compile-fail	traits/trait-bound-mismatch-14853.rs
 compile-fail	traits/trait-impl-missing-method.rs

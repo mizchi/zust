@@ -1132,8 +1132,9 @@ struct ConstConstructor {
 struct ConstPointerLayout {
     signature: SigSyn,
     element: usize,
-    count: usize,
+    count: Option<usize>,
     align: bool,
+    bare: bool,
 }
 
 #[derive(Clone)]
@@ -1616,6 +1617,7 @@ pub struct Program {
     collect_layout_projections: bool,
     layout_projections: CloneMutex<FxSet<LayoutProjection>>,
     const_callable_traits_ready: bool,
+    early_opaque_results: FxMap<String, TySyn>,
     early_const_fn_items: FxMap<String, SigSyn>,
     early_record_methods: FxMap<String, EarlyRecordMethodSignature>,
     early_generic_record_methods: FxMap<String, EarlyGenericRecordMethod>,
@@ -4772,6 +4774,7 @@ impl Program {
             collect_layout_projections: false,
             layout_projections: Default::default(),
             const_callable_traits_ready: false,
+            early_opaque_results: Default::default(),
             early_const_fn_items: Default::default(),
             early_record_methods: Default::default(),
             early_generic_record_methods: Default::default(),
@@ -4928,6 +4931,12 @@ impl Program {
             for (n, ps, b) in &sm.const_fns {
                 if si >= user && n == "__core_assert_unchecked" {
                     p.early_std_assert_unchecked = true;
+                }
+                if let Some(name) = n.strip_suffix("#opaque-literal") {
+                    if si < user && let Some(ty) = crate::ast_summary::lit_ty(b, None) {
+                        p.early_opaque_results.insert(name.to_owned(), ty);
+                    }
+                    continue;
                 }
                 if let Some(name) = n.strip_suffix("#const-unit") {
                     if let Some((_, sig)) = sm.fns.iter().find(|(function, _)| function == name)
@@ -5130,13 +5139,16 @@ impl Program {
                 }
             }
         }
-        if p.const_callable_fns.values().any(|helper| matches!(helper.body, ConstCallableBody::Layout { bare: true, .. })) {
+        if p.const_callable_fns.values().any(|helper| matches!(helper.body, ConstCallableBody::Layout { bare: true, .. }))
+            || p.const_pointer_layouts.values().any(|layout| layout.bare)
+        {
             let mut defines_size = false;
             let mut defines_align = false;
             for (name, _) in sums[..user.min(sums.len())].iter().flat_map(|sm| &sm.fns) {
                 defines_size |= name == "size_of";
                 defines_align |= name == "align_of";
             }
+            p.const_pointer_layouts.retain(|_, layout| !layout.bare || !(if layout.align { defines_align } else { defines_size }));
             p.const_callable_fns.retain(|_, helper| match helper.body {
                 ConstCallableBody::Layout { bare: true, align: true, .. } => !defines_align,
                 ConstCallableBody::Layout { bare: true, align: false, .. } => !defines_size,
@@ -13709,7 +13721,20 @@ impl Program {
         &self, ty: &TySyn, names: &[&str], generics: &[(String, Vec<String>)], self_ty: Option<&TySyn>,
     ) -> R<Ty> {
         let qualified = self.qualify_parameter_bound_type(ty, generics, self_ty);
-        self.resolve_g(qualified.as_ref().unwrap_or(ty), names)
+        let ty = qualified.as_ref().unwrap_or(ty);
+        // A blanket impl can redeclare the same associated name as the bound
+        // on its parameter. Looking up the member by Self alone would then
+        // try to prove this impl again while evaluating its own predicate.
+        if let TySyn::Assoc(parts, name) = ty
+            && let Some((owner, member)) = name.strip_prefix(crate::ast_types::TARGS_PREFIX).and_then(|n| n.split_once('#'))
+            && let TySyn::Tuple(args) = parts.as_ref()
+            && matches!(args.first(), Some(TySyn::Named(base)) if names.contains(&base.as_str()))
+            && self.assoc_bounds.keys().any(|(tr, item)| item == member && tr != owner)
+        {
+            let base = self.resolve_g(parts, names)?;
+            return Ok(Ty::Assoc(intern_assoc(AssocTy { base, name: name.clone() })));
+        }
+        self.resolve_g(ty, names)
     }
 
     /// The nominal type whose Future layout clause receives these predicates.
@@ -14512,7 +14537,11 @@ impl Program {
                 wide_literal(self, &e, self.target_const_int(usize)).map_err(unplaced)?;
             }
             // (its literals usizes, as the length's: `(1 << 47) - 1`, and `1 << 70` overflows)
-            let (value, ty) = self.eval_t(&e, 1, It::of_ty(Ty::Usize)).map_err(unplaced)?;
+            let (value, ty) = if let Some(value) = self.direct_const_layout(&e, 1) {
+                (value, It::of_ty(Ty::Usize))
+            } else {
+                self.eval_t(&e, 1, It::of_ty(Ty::Usize)).map_err(unplaced)?
+            };
             if associated_alias && let Some(ty) = ty && ty.name() != "usize" {
                 return Err(format!("mismatched types: expected `usize`, found `{}`", ty.name()));
             }
@@ -16404,10 +16433,7 @@ impl Program {
         if (!self.const_pointer_layouts.is_empty() || !self.const_callable_fns.is_empty()) && !name.contains("::")
             && (self.consts[ci as usize].ty == Ty::Usize || self.consts[ci as usize].ty == Ty::Unit
                 && self.early_syn.get(&ci).and_then(|ty| self.early_prim_ty(ty)) == Some(Ty::Usize))
-            && let crate::parse::Expr::Call(function, args) = strip_parens(&e)
-            && let crate::parse::Expr::Path(None, path) = strip_parens(function)
-            && let Some(value) = self.eval_const_pointer_layout(path, args, depth + 1)
-                .or_else(|| self.eval_const_callable_layout(path, args, depth + 1))
+            && let Some(value) = self.direct_const_layout(&e, depth + 1)
         {
             return Ok((value, It::of_ty(Ty::Usize)));
         }
@@ -17488,8 +17514,7 @@ impl Program {
 
     fn const_pointer_layout(signature: &SigSyn, source: &str) -> Option<ConstPointerLayout> {
         let crate::parse::Expr::Block(None, false, body) = crate::parse::parse_expr(source).ok()? else { return None };
-        let (element, count, align) = crate::ast_summary::fn_pointer_array_layout(&body, source)?;
-        let [(first, first_bounds), (second, second_bounds)] = signature.generics.as_slice() else { return None };
+        let (element, count, align, bare) = crate::ast_summary::fn_pointer_layout(&body, source)?;
         let [TySyn::FnPtr(pointer, _)] = signature.params.as_slice() else { return None };
         if !signature.is_const || signature.is_unsafe || signature.foreign_abi || !signature.preds.is_empty()
             || !signature.hr_outlives.is_empty() || !signature.own_unsized.is_empty()
@@ -17497,6 +17522,13 @@ impl Program {
         {
             return None;
         }
+        let Some(count) = count else {
+            let [(name, bounds)] = signature.generics.as_slice() else { return None };
+            return (name == element && bounds.is_empty()).then(|| ConstPointerLayout {
+                signature: signature.clone(), element: 0, count: None, align, bare,
+            });
+        };
+        let [(first, first_bounds), (second, second_bounds)] = signature.generics.as_slice() else { return None };
         let (element, count) = if first == element && first_bounds.is_empty() && second == count
             && declared_const_param(second_bounds) == Some("usize")
         {
@@ -17508,7 +17540,7 @@ impl Program {
         } else {
             return None;
         };
-        Some(ConstPointerLayout { signature: signature.clone(), element, count, align })
+        Some(ConstPointerLayout { signature: signature.clone(), element, count: Some(count), align, bare })
     }
 
     fn const_pointer_layout_call<'a>(
@@ -17518,10 +17550,23 @@ impl Program {
         let ([function], [argument]) = (path.segs.as_slice(), args) else { return None };
         let Expr::Path(None, item_path) = strip_parens(argument) else { return None };
         let [item] = item_path.segs.as_slice() else { return None };
-        if path.global || item_path.global || !item.args.is_empty() || function.args.len() != 2 {
+        let layout = self.const_pointer_layouts.get(&function.name)?;
+        if path.global || item_path.global || !item.args.is_empty()
+            || (if layout.count.is_some() { function.args.len() != 2 } else { function.args.len() > 1 })
+        {
             return None;
         }
-        Some((function, self.const_pointer_layouts.get(&function.name)?, self.early_const_fn_items.get(&item.name)?))
+        Some((function, layout, self.early_const_fn_items.get(&item.name)?))
+    }
+
+    /// Resolve only top-level calls in a constant or array length, outside local bindings.
+    fn direct_const_layout(&self, expr: &crate::parse::Expr, depth: u32) -> Option<i128> {
+        use crate::parse::Expr;
+        if self.const_pointer_layouts.is_empty() && self.const_callable_fns.is_empty() { return None; }
+        let Expr::Call(function, args) = strip_parens(expr) else { return None };
+        let Expr::Path(None, path) = strip_parens(function) else { return None };
+        self.eval_const_pointer_layout(path, args, depth)
+            .or_else(|| self.eval_const_callable_layout(path, args, depth))
     }
 
     /// Evaluate a layout helper with an ordinary function item as its only argument.
@@ -17537,26 +17582,41 @@ impl Program {
         if item.regions.is_some() {
             return None;
         }
-        let count = self.const_layout_count(&function.args[layout.count], depth)?;
+        let count = match layout.count {
+            Some(index) => Some(self.const_layout_count(&function.args[index], depth)?),
+            None => None,
+        };
         let names: Vec<_> = layout.signature.generics.iter().map(|(name, _)| name.as_str()).collect();
         let expected = self.resolve_g(&layout.signature.params[0], &names).ok()?;
         let params = item.params.iter().map(|ty| self.resolve(ty)).collect::<R<Vec<_>>>().ok()?;
-        let ret = self.resolve(&item.ret).ok()?;
+        let opaque = matches!(&item.ret, TySyn::Named(name) if name == OPAQUE_RET);
+        let ret = if opaque {
+            let crate::parse::Expr::Path(None, path) = strip_parens(&args[0]) else { return None };
+            self.resolve(self.early_opaque_results.get(&path.segs[0].name)?).ok()?
+        } else {
+            self.resolve(&item.ret).ok()?
+        };
         let actual = Ty::Fn(intern_fn(FnTy { static_adt_output: false, foreign_abi: item.foreign_abi, is_unsafe: item.is_unsafe || item.target_features.is_some(), params, ret }));
         let mut solved = [None; 2];
-        solved[layout.count] = Some(Ty::Array(intern(Ty::Unit), count));
+        if let (Some(index), Some(count)) = (layout.count, count) {
+            solved[index] = Some(Ty::Array(intern(Ty::Unit), count));
+        }
         if self.has_param(actual) || ret.is_unsized() || !self.match_ty_exact(expected, actual, &mut solved) {
             return None;
         }
         let element = solved[layout.element]?;
-        let GArg::Ty(written) = &function.args[layout.element] else { return None };
-        if !matches!(written, crate::parse::Ty::Infer) {
+        if let Some(arg) = function.args.get(layout.element)
+            && !matches!(arg, GArg::Ty(crate::parse::Ty::Infer))
+        {
+            let GArg::Ty(written) = arg else { return None };
+            if opaque { return None; }
             let written = crate::ast_types::tysyn(written, None).ok()?;
             if self.resolve(&written).ok()? != element {
                 return None;
             }
         }
-        let (size, align) = self.known_size_align(Ty::Array(intern(element), count), 0)?;
+        let queried = count.map_or(element, |length| Ty::Array(intern(element), length));
+        let (size, align) = self.known_size_align(queried, 0)?;
         Some(i128::from(if layout.align { align.max(1) } else { size }))
     }
 
