@@ -3104,8 +3104,12 @@ impl Cx<'_> {
                 }
                 // (read by value: a program's Index, not its IndexMut)
                 let ir = std::mem::replace(&mut self.index_read, e as *const Expr as usize);
+                let from = self.bk_mark();
                 let p = self.place_as(e, expected);
                 self.index_read = ir;
+                if !copy_out && let Ok(p) = &p {
+                    self.bk_element_read(e, p.ty(), from);
+                }
                 if copy_out {
                     let srcs = self.bk.frames.pop().unwrap_or_default();
                     match &p {
