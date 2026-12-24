@@ -32,6 +32,7 @@ mod key;
 // The lexer is shared with the library. The build script only splits items.
 #[allow(dead_code)]
 mod parse {
+    pub(crate) fn parse_file(_: &str) -> Result<(), String> { Ok(()) }
     pub fn invalid_identifier_char(_: &str) -> Option<char> { None }
     pub(crate) fn valid_for_iterator(_: &str) -> bool {
         unreachable!("the prelude build does not rename bindings")

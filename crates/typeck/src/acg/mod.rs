@@ -6661,6 +6661,13 @@ impl Cx<'_> {
                     let ann = match ann_ty.as_ref().map(|t| self.parse_let_ty(t, st)) {
                         // (the holes are what inference found, as for a plain `let`: `let (Ok(y) | Err(y)): Result<_, _>
                         // = Ok(1);`)
+                        // For an array pattern, use the length before selecting an Into
+                        // overload. A tentative RHS type may belong to a different length.
+                        Some(Ok(a @ Ty::Array(_, _))) if els.is_none() && has_hole(self.prog, a)
+                            && let Some(target) = self.slice_conversion_target(pat, init, ann_ty.as_ref()) =>
+                        {
+                            Some(fill_let_holes(self.prog, a, target))
+                        }
                         Some(Ok(a)) => Some(match self.lets.get(&crate::ast_infer::stmt_key(st)).copied() {
                             Some(inf) => fill_let_holes(self.prog, a, inf),
                             _ => a,

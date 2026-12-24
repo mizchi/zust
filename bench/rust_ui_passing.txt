@@ -1504,6 +1504,7 @@ check-pass	borrowck/nested-closure-with-generic-ice.rs
 compile-fail	borrowck/no-invalid-mut-suggestion-for-raw-pointer-issue-127562.rs
 compile-fail	borrowck/non-ADT-struct-pattern-box-pattern-ice-121463.rs
 compile-fail	borrowck/non-promotable-static-ref.rs
+compile-fail	borrowck/opaque-types-patterns-subtyping-ice-104779.rs
 compile-fail	borrowck/option-inspect-mutation.rs
 compile-fail	borrowck/or-patterns.rs
 compile-fail	borrowck/ownership-struct-update-moved-error.rs
@@ -7032,6 +7033,7 @@ run-pass	modules/impl-cross-module.rs
 run-pass	modules/issue-13872.rs
 compile-fail	modules/issue-1920-2.rs
 check-pass	modules/issue-56411-aux.rs
+compile-fail	modules/issue-56411.rs
 compile-fail	modules/missing_non_modrs_mod.rs
 compile-fail	modules/missing_non_modrs_mod_inline.rs
 run-pass	modules/mod-inside-fn.rs
@@ -8638,6 +8640,7 @@ check-pass	pattern/slice-array-infer.rs
 run-pass	pattern/slice-pattern-recursion-15104.rs
 compile-fail	pattern/slice-pattern-refutable.rs
 compile-fail	pattern/slice-patterns-ambiguity.rs
+compile-fail	pattern/slice-patterns-irrefutable.rs
 check-pass	pattern/slice-patterns-nested.rs
 compile-fail	pattern/static-binding-shadow-16149.rs
 compile-fail	pattern/string-match-as-str-suggestion.rs
@@ -8868,6 +8871,7 @@ compile-fail	proc-macro/signature-proc-macro.rs
 compile-fail	proc-macro/signature.rs
 compile-fail	proc-macro/test-same-crate.rs
 compile-fail	proc-macro/two-crate-types-1.rs
+compile-fail	proc-macro/valid-sugg-issue-137345.rs
 compile-fail	proc-macro/visibility-path.rs
 run-pass	process-termination/process-termination-blocking-io.rs
 run-pass	process-termination/process-termination-simple.rs
@@ -9393,6 +9397,7 @@ run-pass	resolve/no-std-3.rs
 check-pass	resolve/non-macro-attrs-accepted.rs
 compile-fail	resolve/nonexistent-macro.rs
 compile-fail	resolve/outer-generic-in-trait-method.rs
+compile-fail	resolve/parse-error-resolve.rs
 compile-fail	resolve/parse_error.rs
 compile-fail	resolve/path-attr-in-const-block.rs
 compile-fail	resolve/path-suggestion-duplicated-crate-keyword.rs

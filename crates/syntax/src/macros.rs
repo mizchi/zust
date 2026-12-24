@@ -1432,6 +1432,22 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str, in_pat
                     checks.push(PathCheck::Reserved(id.span(), message));
                 }
                 Pt::Var(n, _, span) => {
+                    // A self import directly after a module declaration binds
+                    // the very same name a second time. Retain the template
+                    // span even if the out-of-line module has not been loaded.
+                    if i > 0 && word(i - 1, "mod") && punct(i + 1, ';') && fragment(pat, n) == Some("ident") {
+                        let u = i + 2 + usize::from(word(i + 2, "pub"));
+                        if word(u, "use") && word(u + 1, "self") && punct(u + 2, ':') && punct(u + 3, ':')
+                            && let Some(Pt::Var(imported, _, site)) = body.get(u + 4)
+                            && imported == n && punct(u + 5, ';')
+                            && !body[..i].iter().any(|part| matches!(part,
+                                Pt::Group(Delimiter::Bracket, attrs, _) if matches!(attrs.first(),
+                                    Some(Pt::Tok(TokenTree::Ident(id))) if id == "cfg" || id == "cfg_attr")))
+                        {
+                            checks.push(PathCheck::Template(n.clone(), *site,
+                                "the module is defined multiple times by its declaration and self import (E0255)"));
+                        }
+                    }
                     if n == "crate" && fragment(pat, n).is_none() {
                         if i > 0 && word(i - 1, "use") && punct(i + 1, ';') {
                             checks.push(PathCheck::Reserved(*span, "imports need to be explicitly named"));

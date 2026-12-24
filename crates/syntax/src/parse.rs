@@ -4695,6 +4695,14 @@ impl Parser<'_> {
             }
             if !self.eat_punct(",") {
                 if !self.eat_close_angle() {
+                    if let Some(GParam::Ty(_, bounds, None)) = g.params.last()
+                        && !bounds.is_empty() && let Some(next) = self.tok(0)
+                        && next.kind == TokKind::Ident
+                    {
+                        return Err(self.err_plain(&format!(
+                            "expected one of `+`, `,`, `::`, `=`, or `>`, found `{}`", next.text
+                        )));
+                    }
                     return Err(self.err("expected `>`"));
                 }
                 break;

@@ -7765,6 +7765,32 @@ fn non_defining_self_use(f: &ItemFn, me: &str) -> Option<(crate::parse::Pos, Str
     }, 0)
 }
 
+/// A recursive call used as a match scrutinee has to satisfy the
+/// constructors in the patterns even when no return expression is reached.
+fn recursive_match_site(block: &crate::parse::Block, name: &str) -> Option<crate::parse::Pos> {
+    use crate::parse::{Expr, Pat, Stmt};
+    fn visit(e: &Expr, name: &str, depth: u32) -> Option<crate::parse::Pos> {
+        if depth > 64 || matches!(e, Expr::Closure(..)) { return None; }
+        if let Expr::Match(scrutinee, arms) = e
+            && let Expr::Call(callee, _) = &**scrutinee
+            && let Expr::Path(None, path) = &**callee
+            && matches!(path.segs.as_slice(), [seg] if seg.name == name)
+            && arms.iter().any(|arm| matches!(&arm.pat, Pat::Path(_) | Pat::TupleStruct(..) | Pat::Struct(..)))
+        {
+            return Some(path.pos);
+        }
+        let mut found = None;
+        crate::ast_closure::each_child_pub(e, &mut |child| {
+            if found.is_none() { found = visit(child, name, depth + 1); }
+        });
+        found
+    }
+    block.stmts.iter().find_map(|st| match st {
+        Stmt::Let(_, _, Some(e), ..) | Stmt::Expr(e, _) => visit(e, name, 0),
+        _ => None,
+    })
+}
+
 /// Where a fn body's first returned value is: the first `return`'s value, outside closures, in the order of the source,
 /// else the block's tail
 fn first_return_site(b: &crate::parse::Block) -> Option<crate::parse::Pos> {
@@ -8256,7 +8282,15 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
         };
         let at = prog.item_of[ids[k] as usize].map(|ii| {
             let it = &items[ii as usize];
-            let site = (!cyclic).then(|| parse_fn(src, it).ok().flatten().filter(|f| !f.sig.ret.as_ref().is_some_and(user_bound)).and_then(|f| first_return_site(&f.block))).flatten().filter(|p| p.line != 0);
+            let site = parse_fn(src, it).ok().flatten().and_then(|f| {
+                if cyclic {
+                    recursive_match_site(&f.block, &me(k))
+                } else if f.sig.ret.as_ref().is_some_and(user_bound) {
+                    None
+                } else {
+                    first_return_site(&f.block)
+                }
+            }).filter(|p| p.line != 0);
             match site {
                 Some(p) => format!("{}:{}: ", it.line + p.line as usize - 1, p.col + 1),
                 None => fn_name_at(src, it),

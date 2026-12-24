@@ -826,6 +826,14 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
             let last = src.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()).map(|(i, _)| i + 1).last().unwrap_or(1);
             return Err(format!("{last}:1: this file contains an unclosed delimiter"));
         }
+        // A missing angle bracket keeps the item splitter from seeing
+        // the impl body. Let the grammar point at the offending token.
+        if impl_pending && angle > 0 && let Err(error) = crate::parse::parse_file(&src[sp as usize..])
+            && let Some((row, rest)) = error.split_once(':')
+            && let Ok(row) = row.parse::<usize>()
+        {
+            return Err(format!("{}:{rest}", ln as usize + row - 1));
+        }
         return Err(format!(
             "{ln}:1: unterminated item starting here (byte {sp})"
         ));

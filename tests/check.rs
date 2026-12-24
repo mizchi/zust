@@ -18682,3 +18682,57 @@ fn unresolved_where_subject_points_to_the_predicate() {
     let errors = Session::new(Options::default()).check(source);
     assert!(errors.iter().any(|e| e.line == 3 && e.msg.contains("cannot find type `Item`")), "{errors:?}");
 }
+
+#[test]
+fn array_pattern_assignments_share_the_element_across_deferred_places() {
+    let body = r#"fn main() {
+    let left: [_; 4];
+    let right;
+    [left, right] = Default::default();
+}"#;
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let errors = check(body);
+    assert!(errors.iter().any(|e| e.line == 3 && e.msg.contains("type annotations needed")), "{errors:?}");
+    let errors = check(&body.replace('}', "let _: i16 = right[2]; }"));
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn report_a_missing_angle_after_a_nested_bound_at_the_next_token() {
+    let source = "struct Wrap;\nimpl<T: Into<Option<u16>>\n    From<T> for Wrap {}";
+    let errors = Session::new(Options::default()).check(source);
+    assert!(errors.iter().any(|e| e.line == 3 && e.msg.contains("found `From`")), "{errors:?}");
+}
+
+#[test]
+fn local_module_reimport_is_reported_in_the_used_macro_template() {
+    let source = r#"macro_rules! make {
+    ($m:ident) => {
+        mod $m;
+        use self::$m;
+    }
+}
+make!(nested);
+fn main() {}"#;
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let errors = check(source);
+    assert!(errors.iter().any(|e| e.line == 4 && e.msg.contains("E0255")), "{errors:?}");
+    let errors = check(&source.replace("make!(nested);", ""));
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn ordinary_crates_can_import_a_proc_macro_stream_without_shadowing_local_types() {
+    let source = "extern crate proc_macro; use proc_macro::TokenStream; fn make() -> TokenStream { TokenStream::new() } fn main() {}";
+    let errors = Session::new(Options::default()).check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = Session::new(Options::default()).check("fn make() -> TokenStream { loop {} } fn main() {}");
+    assert!(errors.iter().any(|e| e.msg.contains("TokenStream")), "{errors:?}");
+}
+
+#[test]
+fn unresolved_opaque_scrutinee_points_to_the_recursive_call() {
+    let source = "enum State { Idle, Active(u8) }\nfn step() -> impl Sized {\nloop {\nmatch step() { State::Idle => (), State::Active(_) => () }\n}\n}\nfn main() {}";
+    let errors = Session::new(Options::default()).check(source);
+    assert!(errors.iter().any(|e| e.line == 4 && e.msg.contains("impl Trait")), "{errors:?}");
+}
