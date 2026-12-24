@@ -24570,7 +24570,27 @@ impl Program {
         let b = self.base_of(sid);
         ["HashSet", "BTreeSet", "HashMap", "BTreeMap", "BinaryHeap", "LinkedList"].iter().any(|n| self.struct_index.get(*n) == Some(&b))
             && self.struct_item.get(b as usize).is_some_and(|&item| item >= self.prelude_from)
-            && self.self_method(sid, m).is_some()
+            // (the prelude's own m: a trait of the program's with an `iter_mut` for HashSet makes no `&mut HashSet`
+            // an IntoIterator)
+            && self.self_method(sid, m).is_some_and(|c| self.item_of.get(c as usize).copied().flatten().is_some_and(|i| i >= self.prelude_from))
+    }
+
+    /// The `eq` / `partial_cmp` fns (tr's, PartialEq or PartialOrd) of a program's `impl<Rhs: B> PartialEq<Rhs> for S`
+    /// whose `eq(&self, other: &Rhs)` takes t, an S, for both (`S::<PartialEq<Rhs>>::eq`, in peq / pord: crypto-bigint's
+    /// `impl<Rhs: AsRef<UintRef> + ?Sized> PartialEq<Rhs> for BoxedUint`), with the impl's parameters the match gave
+    pub fn cmp_impls_with_itself(&self, sid: u32, t: Ty, tr: &str) -> Vec<(u32, Vec<Option<Ty>>)> {
+        let (fs, m) = if tr == "PartialEq" { (&self.peq, "eq") } else { (&self.pord, "partial_cmp") };
+        let prefix = format!("{}::<{tr}<", self.structs[self.base_of(sid) as usize].name);
+        fs.iter().filter_map(|&id| {
+            let n = &self.names[id as usize];
+            if !n.starts_with(&prefix) || n.rsplit("::").next() != Some(m) {
+                return None;
+            }
+            let sg = &self.sigs[id as usize];
+            let (Some(&Ty::Ref(_, ps)), Some(&Ty::Ref(_, pr))) = (sg.params.first(), sg.params.get(1)) else { return None };
+            let mut sol = vec![None; sg.generics.len()];
+            (self.match_ty(*ps, t, &mut sol) && self.match_ty(*pr, t, &mut sol)).then_some((id, sol))
+        }).collect()
     }
 
     pub fn std_into_iter_assoc(&self, t: Ty, name: &str) -> Option<Ty> {

@@ -24,6 +24,30 @@ pub struct D { m: u8 }
 impl D {
     pub fn eq(&self, b: &Self) -> Choice { Choice((self.m != b.m) as u8) }
 }
+// (a derived PartialEq beside an associated `eq` and another trait's `eq(&self, &Self) -> bool`: the derived one)
+#[derive(PartialEq)]
+pub struct F(u8);
+impl F {
+    pub fn eq(a: &Self, b: &Self) -> bool { a.0 != b.0 }
+}
+pub trait Other {
+    fn eq(&self, other: &Self) -> bool;
+}
+impl Other for F {
+    fn eq(&self, _: &Self) -> bool { false }
+}
+// (`impl<Rhs> PartialEq<Rhs> for G`, beside an associated `eq` or with no other fn of the name: that impl's, for G too)
+pub struct G(u8);
+impl G {
+    pub fn eq(_: &Self, _: &Self) -> bool { true }
+}
+impl<Rhs> PartialEq<Rhs> for G {
+    fn eq(&self, _: &Rhs) -> bool { false }
+}
+pub struct H(u8);
+impl<Rhs> PartialEq<Rhs> for H {
+    fn eq(&self, _: &Rhs) -> bool { false }
+}
 fn main() {
     let a = S::<1> { m: [1] };
     let b = S::<1> { m: [1] };
@@ -36,4 +60,8 @@ fn main() {
     let x = D { m: 1 };
     let y = D { m: 2 };
     println!("{} {} {:?} {}", x == x, x == y, x.eq(&x), [x, y] == [x, y]);
+    let f = F(1);
+    let (g, h) = (G(1), H(1));
+    println!("{} {} {} {} {} {} {}", f == f, F::eq(&f, &f), Other::eq(&f, &f), g == g, g != g, h == h, h != h);
+    println!("{} {}", g.0, h.0);
 }

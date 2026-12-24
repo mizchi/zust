@@ -11282,6 +11282,8 @@ impl Inf<'_> {
         }) {
             let mut base = self.resolve(avs[0]);
             let is_ref = matches!(base, Some(Ty::Ref(..)));
+            // (`&&C` is no IntoIterator: E0277, `&&HashSet<u8>` is not an iterator)
+            let one_ref = !matches!(base, Some(Ty::Ref(_, Ty::Ref(..))));
             // (`it.zip(dst)` with dst: &mut [T] / `zip(&mut v)`: its iter_mut, as IntoIterator for &mut gives)
             let is_mut = matches!(base, Some(Ty::Ref(true, _)));
             while let Some(Ty::Ref(_, i)) = base {
@@ -11310,7 +11312,7 @@ impl Inf<'_> {
                     let id = Some(self.prog.base_of(s));
                     id == vec_id || id == opt_id || (!is_mut && id == deque_id)
                         // (std's other collections, `zip(&set)` / `chain(&map)` / `chain(heap)`)
-                        || self.prog.std_collection_with(s, if !is_ref { "into_iter" } else if is_mut { "iter_mut" } else { "iter" })
+                        || one_ref && self.prog.std_collection_with(s, if !is_ref { "into_iter" } else if is_mut { "iter_mut" } else { "iter" })
                 }
                 _ => open_option,
             };

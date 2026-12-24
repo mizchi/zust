@@ -2043,11 +2043,10 @@ impl Cx<'_> {
         if let Ty::Struct(sid) = t {
             // (PartialEq's `eq(&self, other) -> bool`, where the name's first fn is another `eq`: crypto-bigint's
             // associated `SignedInt::eq(a: &Self, b: &Self) -> Choice` beside its PartialEq impl)
+            // (and with no fn of the name, a program's `impl<Rhs> PartialEq<Rhs> for S`, which compares S with itself too)
             let found = match self.prog.method(sid, "eq") {
-                Some(id) if !(self.prog.sigs[id as usize].has_self && self.prog.sigs[id as usize].ret == Ty::Bool) => {
-                    self.partial_eq_beside(sid, t)
-                }
-                found => found,
+                Some(id) if self.prog.sigs[id as usize].has_self && self.prog.sigs[id as usize].ret == Ty::Bool => Some(id),
+                named => self.partial_eq_beside(sid, t, named.is_some()),
             };
             if let Some(id) = found {
                 let sig0 = self.prog.sigs[id as usize].clone();
@@ -2070,22 +2069,33 @@ impl Cx<'_> {
         self.eq_at(a, b, t, span)
     }
 
-    /// Of the fns named `eq` of sid's type, a `fn eq(&self, other: &T) -> bool` for the type t itself, its
-    /// PartialEq impl's first (None for a derived PartialEq, which eq_at compares field by field)
-    #[cold]
+    /// PartialEq's `fn eq(&self, other: &T) -> bool` for sid's type t itself, where the type's first fn named `eq` is
+    /// another (named) or it has none: of the fns of the name, its PartialEq impl's, else of a program's `impl<Rhs>
+    /// PartialEq<Rhs> for S` (peq). None for a derived PartialEq, which eq_at compares field by field, and where only
+    /// another trait's `eq(&self, &Self) -> bool` is there, which `==` does not call
     #[inline(never)]
-    fn partial_eq_beside(&self, sid: u32, t: Ty) -> Option<u32> {
-        let key = format!("{}::eq", self.prog.structs[self.prog.base_of(sid) as usize].name);
-        let rhs = Ty::Ref(false, intern(t));
-        let eqs = self.prog.overloads.get(&key)?.iter().copied().filter(|&c| {
-            let sig = &self.prog.sigs[c as usize];
-            let mut sol = vec![None; sig.generics.len()];
-            sig.has_self && sig.ret == Ty::Bool && sig.params.len() == 2 && self.prog.match_ty(sig.params[1], rhs, &mut sol)
-        });
-        let of_partial_eq = |c: &u32| {
-            self.prog.sigs[*c as usize].impl_trait.as_deref().is_some_and(|tr| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next() == Some("PartialEq"))
-        };
-        eqs.clone().find(of_partial_eq).or_else(|| eqs.clone().next())
+    fn partial_eq_beside(&self, sid: u32, t: Ty, named: bool) -> Option<u32> {
+        let base = self.prog.base_of(sid);
+        if self.prog.is_tuple(sid) || self.prog.derived.get(&base).is_some_and(|ds| ds.iter().any(|d| d == "PartialEq")) {
+            return None;
+        }
+        if named {
+            let key = format!("{}::eq", self.prog.structs[base as usize].name);
+            let rhs = Ty::Ref(false, intern(t));
+            let of_partial_eq = |c: &u32| {
+                let sig = &self.prog.sigs[*c as usize];
+                let mut sol = vec![None; sig.generics.len()];
+                sig.has_self && sig.ret == Ty::Bool && sig.params.len() == 2 && self.prog.match_ty(sig.params[1], rhs, &mut sol)
+                    && sig.impl_trait.as_deref().is_some_and(|tr| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next() == Some("PartialEq"))
+            };
+            if let Some(id) = self.prog.overloads.get(&key).and_then(|g| g.iter().copied().find(of_partial_eq)) {
+                return Some(id);
+            }
+        }
+        if self.prog.peq.is_empty() {
+            return None;
+        }
+        self.prog.cmp_impls_with_itself(sid, t, "PartialEq").first().map(|&(id, _)| id)
     }
 
     pub(crate) fn eq_at(&mut self, a: Value, b: Value, t: Ty, span: Sp) -> R<Value> {

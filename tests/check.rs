@@ -1984,11 +1984,24 @@ fn main() {
         ("(0..3u8).cmp([1u16])", 26, "<[u16; 1] as IntoIterator>::Item == u8"),
         ("v.iter().chain([2u8]).count()", 28, "<[u8; 1] as IntoIterator>::Item == &u8"),
         ("v.iter().chain(&hs).count()", 28, "<&HashSet<u16> as IntoIterator>::Item == &u8"),
+        ("(0..3u8).chain([1u16; 2]).count()", 28, "<[u16; 2] as IntoIterator>::Item == u8"),
     ] {
         let wrong = format!("fn main() {{\n    let v = vec![1u8];\n    let hs: std::collections::HashSet<u16> = Default::default();\n    let _ = {call};\n}}\n");
         let diagnostics = session.check(&wrong);
         assert!(diagnostics.first().is_some_and(|d| d.line == 4 && d.col == col && d.msg.contains(item) && d.msg.contains("E0271")), "{call}: {diagnostics:?}");
     }
+
+    // (`&&C` is no IntoIterator, nor `&mut HashSet` by a trait of the program's with an `iter_mut` for it: rustc's
+    // E0277, as the bound's error)
+    let items = "    let v = vec![1u8];\n    let s: std::collections::HashSet<u8> = Default::default();\n    let r = &s;\n";
+    for call in ["v.iter().chain(&r).count()", "v.iter().zip(&r).count()"] {
+        let wrong = format!("fn main() {{\n{items}    let _ = {call};\n}}\n");
+        let diagnostics = session.check(&wrong);
+        assert!(diagnostics.first().is_some_and(|d| d.line == 5 && d.msg.contains("is not satisfied")), "{call}: {diagnostics:?}");
+    }
+    let wrong = "trait M { fn iter_mut(&mut self) -> std::vec::IntoIter<&mut u8>; }\nimpl M for std::collections::HashSet<u8> {\n    fn iter_mut(&mut self) -> std::vec::IntoIter<&mut u8> { Vec::new().into_iter() }\n}\nfn main() {\n    let mut v = vec![1u8];\n    let mut s: std::collections::HashSet<u8> = Default::default();\n    let _ = v.iter_mut().zip(&mut s).count();\n}\n";
+    let diagnostics = session.check(wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 8 && d.msg.contains("is not satisfied")), "{diagnostics:?}");
 }
 
 #[test]

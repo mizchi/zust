@@ -15800,7 +15800,8 @@ impl Cx<'_> {
                 let is_opt = matches!(base, Ty::Struct(sid) if self.prog.structs[self.prog.base_of(sid) as usize].name == "Option")
                     && self.prog.index.contains_key("Option::into_iter");
                 // (std's other collections, `zip(&set)` / `chain(&map)` / `chain(heap)`: as ast_infer's)
-                let is_collection = matches!(base, Ty::Struct(sid)
+                // (of a value or one reference: `&&C` is no IntoIterator, E0277)
+                let is_collection = !matches!(t, Ty::Ref(_, Ty::Ref(..))) && matches!(base, Ty::Struct(sid)
                     if self.prog.std_collection_with(sid, match t { Ty::Ref(true, _) => "iter_mut", Ty::Ref(..) => "iter", _ => "into_iter" }));
                 let seq = is_vec || is_opt || is_deque || is_collection || matches!(base, Ty::Array(..) | Ty::Ref(_, Ty::Slice(_)));
                 if !seq {
@@ -22512,13 +22513,15 @@ fn pointer_of_self(prog: &Program, declared: Ty, is_self: impl Fn(Ty) -> bool) -
     }
 }
 
-/// expr_start of an expression, also of those that have no position of their own: `[a, b]` and `&x` / `&mut x` begin
-/// before their first part's, as rustfmt writes them (`[`, `&`, `&mut `), where rustc's span begins
+/// expr_start of an expression, also of those that have no position of their own: `[a, b]`, `[x; n]` and `&x` / `&mut x`
+/// begin before their first part's, as rustfmt writes them (`[`, `&`, `&mut `), where rustc's span begins (on the first
+/// part's line: an array whose `[` ends the line before is placed at its first element, the parser keeps no span of it)
 fn written_start(e: &Expr) -> Sp {
     let back = |p: Sp, n: u32| if p.line != 0 && p.col > n { Sp { line: p.line, col: p.col - n } } else { p };
     match e {
         Expr::Ref(m, x) => back(written_start(x), if *m { 5 } else { 1 }),
         Expr::Array(es) if !es.is_empty() => back(written_start(&es[0]), 1),
+        Expr::Repeat(x, _) => back(written_start(x), 1),
         _ => expr_start(e),
     }
 }
