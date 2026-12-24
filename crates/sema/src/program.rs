@@ -3461,7 +3461,14 @@ impl Insts {
                 // program's fns only: the prelude's bindings are hints for inference, not std's bounds (`sum<S>` asks
                 // `Self: Iterator<Item = S>` where std asks `S: Sum<Self::Item>`)
                 let own = prog.item_of.get(base as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
-                if let Some((proj, want, got)) = (own && !by_opaque_bound).then(|| prog.binding_mismatch(t, tr, &gn, &args)).flatten() {
+                if let Some((proj, want, got)) = (own && !by_opaque_bound).then(|| {
+                    // Keep lifetime arguments when parsing a borrowed trait
+                    // object in a legacy associated type binding.
+                    let explicit = if tr.contains('=') && tr.contains('\'') && prog.edition_of_fn(base) < 2021 {
+                        prog.explicit_legacy_dyn_bounds(tr, &|name| gn.iter().position(|&n| n == name).map(|i| Ty::Param(i as u8))).ok().flatten()
+                    } else { None };
+                    prog.binding_mismatch(t, explicit.as_deref().unwrap_or(tr), &gn, &args)
+                }).flatten() {
                     return Err(format!("type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", prog.tn(want), prog.tn(got)));
                 }
                 // (a trait object for the bound: its bindings against its trait's bounds on them)
@@ -23287,11 +23294,43 @@ impl Program {
             // normalized only part of the way, through impls whose where clauses it could not prove (tonic's
             // `<AddOrigin<..Reconnect<MakeSendRequestService<C>, Uri>..> as Service<Request<Body>>>::Response`))
             let Some(got) = got.filter(|&got| !self.has_param(got) || self.has_param(t)) else { continue };
+            if got != want && tr == "Iterator" && name == "Item" && self.mapped_dyn_item_lifetimes(t, want, got) {
+                continue;
+            }
             if got != want {
                 return Some((format!("<{} as {owner}>::{name}", self.tn(t)), want, got));
             }
         }
         None
+    }
+
+    /// The function mapped over an iterator and the function accepting
+    /// that iterator bind their lifetime names independently. Only compare
+    /// distinct region parameters of the same borrowed principal here.
+    fn mapped_dyn_item_lifetimes(&self, iterator: Ty, want: Ty, got: Ty) -> bool {
+        let (Ty::Struct(id), Ty::Ref(false, Ty::Dyn(w)), Ty::Ref(false, Ty::Dyn(g))) = (iterator, want, got) else { return false };
+        let base = self.base_of(id);
+        if !self.is_prelude_ty(Ty::Struct(base)) || self.structs[base as usize].name != "Map"
+            || !self.structs[id as usize].args.iter().any(|t| matches!(t, Ty::Fn(sig) if sig.ret == got))
+        {
+            return false;
+        }
+        let split = |s: &'static str| {
+            let (principal, rest) = s.split_once('<')?;
+            let mut regions = Vec::new();
+            for a in rest.strip_suffix('>')?.split(',').map(str::trim) {
+                let name = a.strip_prefix('\'')?;
+                if name.is_empty() || name == "static" || !name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    || regions.contains(&name)
+                {
+                    return None;
+                }
+                regions.push(name);
+            }
+            Some((principal.trim(), regions.len()))
+        };
+        let Some((principal, count)) = split(g) else { return false };
+        split(w) == Some((principal, count))
     }
 
     /// Resolve a conversion's associated input using its declaring trait and arguments.

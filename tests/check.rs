@@ -810,6 +810,31 @@ fn main() {}
 }
 
 #[test]
+fn mapped_trait_object_lifetimes_keep_static_constraints_in_legacy_bounds() {
+    let valid = include_str!("acg/mapped_object_lifetimes.rs");
+    let invalid = r#"
+trait Arg<'a> { fn text(&self) -> &'a str; }
+struct Word<'a>(&'a str);
+impl<'a> Arg<'a> for Word<'a> { fn text(&self) -> &'a str { self.0 } }
+fn as_arg<'a, 'b>(t: &'b Word<'a>) -> &'b dyn Arg<'a> { t }
+fn show<'d, I: 'd>(args: I) where I: Iterator<Item = &'d dyn Arg<'static>> {
+    for arg in args { println!("{}", arg.text()); }
+}
+fn main() {
+    let s = String::from("abc");
+    show([Word(&s)].iter().map(as_arg));
+}
+"#;
+    for keyword in ["dyn ", ""] {
+        let check = |text: &str| Session::new(Options { edition: 2018, ..Options::default() }).check(&text.replace("dyn ", keyword));
+        let errors = check(valid);
+        assert!(errors.is_empty(), "{errors:?}");
+        let errors = check(invalid);
+        assert!(errors.iter().any(|d| d.msg.contains("E0271")), "{errors:?}");
+    }
+}
+
+#[test]
 fn impl_method_signatures_resolve_aliases_in_callable_objects() {
     let source = r#"
 use std::rc::Rc;
