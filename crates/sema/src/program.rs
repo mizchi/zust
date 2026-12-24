@@ -17929,10 +17929,18 @@ impl Program {
     }
 
     pub(crate) fn types_without_lifetimes(&self, ty: Ty, depth: u32) -> bool {
+        self.types_without_lifetimes_inner(ty, depth, false)
+    }
+
+    pub(crate) fn future_bound_is_static(&self, ty: Ty) -> bool {
+        self.types_without_lifetimes_inner(ty, 0, true)
+    }
+
+    fn types_without_lifetimes_inner(&self, ty: Ty, depth: u32, allow_empty_closure: bool) -> bool {
         if depth > 24 {
             return false;
         }
-        let recur = |ty| self.types_without_lifetimes(ty, depth + 1);
+        let recur = |ty| self.types_without_lifetimes_inner(ty, depth + 1, allow_empty_closure);
         match ty {
             Ty::Unit | Ty::Never | Ty::Bool | Ty::Char => true,
             Ty::Array(inner, _) | Ty::Slice(inner) | Ty::Box(inner) | Ty::Ptr(_, inner) => recur(*inner),
@@ -17940,7 +17948,9 @@ impl Program {
                 let decl = &self.structs[id as usize];
                 let base = self.base_of(id);
                 // These synthetic types can hide regions in their arguments or captures.
-                decl.placeholder.is_none() && !self.is_async_fut(id) && !self.is_closure(base)
+                decl.placeholder.is_none() && !self.is_async_fut(id)
+                    && (!self.is_closure(base) || allow_empty_closure && self.closure_of_struct.get(&base)
+                        .is_some_and(|id| self.closures[id].captures.is_empty()))
                     && self.adt_regions.get(&base).is_none_or(|regions| regions.lts.is_empty())
                     && decl.args.iter().all(|&ty| recur(ty))
                     // A declared nominal type cannot acquire a free region from a
