@@ -5989,7 +5989,16 @@ impl Inf<'_> {
                         self.unify_written(v, t);
                     }
                     v
-                } else if let Some(Ok((sid, arity))) = prog.generic_record_alias(p, self.env, self.edition) {
+                } else if let Some(Ok((sid, arity))) = prog.generic_record_alias(p, self.env, self.edition).or_else(|| {
+                    // A concrete alias such as Matcher = MatchSet<Field> fixes
+                    // the field types even when its initializer is a local.
+                    let [name] = p.segs.as_slice() else { return None };
+                    if !name.args.is_empty() || self.env.params.iter().any(|(n, _)| *n == name.name) {
+                        return None;
+                    }
+                    let Ty::Struct(sid) = prog.concrete_alias_instance(&name.name, self.edition)? else { return None };
+                    (!prog.structs[sid as usize].is_enum).then_some(Ok((sid, 0)))
+                }) {
                     // One variable per alias parameter preserves equality between repeated arguments such as Pair<T, T>.
                     let mut params = vec![None; arity];
                     let v = self.known_g(Ty::Struct(sid), &mut params);
