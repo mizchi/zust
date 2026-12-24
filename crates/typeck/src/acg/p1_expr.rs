@@ -2327,6 +2327,16 @@ impl Cx<'_> {
                 self.bk.move_mut_hint = self.bk.exp_none;
                 self.expr(p, expected)
             }
+            // (a block of a `format_args!(..)` tail alone: before the 2024 edition the tail's temporaries live to the
+            // end of the enclosing statement, so the macro is read in place and its buffer lives as long (mime_guess's
+            // `({ format_args!("{}({:?})", .., $s) })` as a `write!` argument; the text freed at the block's end
+            // before). The 2024 edition drops them at the block's end (E0716)
+            Expr::Block(None, false, b) if self.edition() < 2024 && matches!(&b.stmts[..], [Stmt::Expr(x, false)]
+                if matches!(strip_paren(x), Expr::Macro(p, ..) if p.segs.last().is_some_and(|s| s.name == "format_args"))) =>
+            {
+                let [Stmt::Expr(x, false)] = &b.stmts[..] else { unreachable!() };
+                self.expr(x, expected)
+            }
             Expr::Block(label, uns, b) => {
                 self.unsafe_ok += *uns as u32;
                 // (an unannotated `let`'s initializer: so is the block's tail, `let o = { Some(v) };` moves v)
