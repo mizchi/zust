@@ -5985,7 +5985,7 @@ pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> O
         // Replay the preceding items so invocations that define or shadow macros
         // establish the same textual scope. Only the selected invocation is replaced.
         let Some(replacement) = probe_expansion(&src[..start], &src[start..end], cfg) else { continue };
-        if !file_module_items(&replacement) {
+        if !file_module_items(&replacement) && !modules_beside_items(&replacement) {
             continue;
         }
         let invocation = &src[start..end];
@@ -6007,6 +6007,28 @@ pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> O
         output.get_or_insert_with(|| src.to_owned()).replace_range(start..end, &replacement);
     }
     output
+}
+
+/// An expansion that declares a file module beside other items, with no macro definition or metavariable left in it
+/// (pest's `char_property_functions! { mod binary; static BINARY_PROPERTY_NAMES = [..]; }`, whose expansion is
+/// `mod binary;`, a `pub fn` per property and a `pub static`): it takes the call's place before the modules are
+/// loaded, so the module is read, and the `mod binary;` the call's input has stays tokens for its matcher
+fn modules_beside_items(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let tokens = crate::lexer::tokenize(bytes);
+    let text = |i: usize| tokens.get(i).map_or(&[][..], |&(_, start, end)| &bytes[start..end]);
+    let mut depth = 0i32;
+    let mut module = false;
+    for i in 0..tokens.len() {
+        match text(i) {
+            b"{" | b"(" | b"[" => depth += 1,
+            b"}" | b")" | b"]" => depth -= 1,
+            b"$" | b"macro_rules" => return false,
+            b"mod" if depth == 0 && tokens[i + 1..].first().is_some_and(|t| t.0 == 0) && text(i + 2) == b";" => module = true,
+            _ => {}
+        }
+    }
+    module && depth == 0
 }
 
 /// The discovery result can be loaded before normal expansion when it only

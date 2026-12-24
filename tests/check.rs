@@ -18975,3 +18975,55 @@ fn main() {
     let diagnostics = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+/// A macro call whose input has `mod binary;` for its matcher's `mod $module:ident;`, and whose expansion declares
+/// that module beside a `pub fn` per name and a `pub static` (pest's `char_property_functions!` in unicode/mod.rs):
+/// binary.rs is the module, the functions read it. "no rules of `char_property_functions!` matched this call" before
+/// (the input's `mod binary;` was read as the module, which the matcher then did not match)
+#[test]
+fn macro_file_module_named_in_the_call_beside_other_items() {
+    let dir = std::env::temp_dir().join(format!("zust-macro-module-in-call-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = r#"pub struct Set(pub &'static [char]);
+impl Set {
+    pub fn contains_char(&self, c: char) -> bool { self.0.contains(&c) }
+}
+macro_rules! property_functions {
+    ($module:ident, $property_names:ident, [$($prop:ident,)*]) => {
+        #[allow(unused)]
+        mod $module;
+        $(pub fn $prop(c: char) -> bool {
+            self::$module::$prop.contains_char(c)
+        })*
+        pub static $property_names: &[&str] = &[$(stringify!($prop),)*];
+    };
+}
+macro_rules! char_property_functions {
+    {$(
+        mod $module:ident;
+        static $property_names:ident = [$($prop:ident,)*];
+    )*} => {$(
+        property_functions!($module, $property_names, [$($prop,)*]);
+    )*};
+}
+char_property_functions! {
+    mod binary;
+    static BINARY_PROPERTY_NAMES = [
+        ALPHABETIC, DASH,
+    ];
+}
+fn main() {
+    println!("{:?} {} {}", BINARY_PROPERTY_NAMES, ALPHABETIC('a'), DASH('a'));
+}
+"#;
+    let binary = "pub static ALPHABETIC: crate::Set = crate::Set(&['a']);\npub static DASH: crate::Set = crate::Set(&['-']);\n";
+    std::fs::write(dir.join("main.rs"), main).unwrap();
+    std::fs::write(dir.join("binary.rs"), binary).unwrap();
+    let exe = dir.join("main");
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "[\"ALPHABETIC\", \"DASH\"] true false\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
