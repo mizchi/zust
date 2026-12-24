@@ -9650,6 +9650,9 @@ impl Cx<'_> {
         let (callee_boxes, callee_refs) = (peeled.2, peeled.3);
         let args: Vec<&Expr> = cargs.iter().collect();
         // (an `FnOnce` closure called by name: the call takes it (E0382 when it is called again))
+        if let Ty::Struct(sid) = raw_callee.1 && let Some(id) = self.prog.function_item_target(sid) {
+            return self.call_fn(id, None, &args, None, None, err_pos(func));
+        }
         let consume = !matches!(raw_callee.1, Ty::Ref(..)) && self.consumes_closure(func, t);
         if consume && is_place_expr(func) && self.peek(func) == Some(raw_callee.1) {
             self.bk_acc(func, borrowck::Acc::Move);

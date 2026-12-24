@@ -3072,6 +3072,7 @@ run-pass	cross-crate/reexported-structs-impls-link-error-9906.rs
 run-pass	cross-crate/stable-hash-for-trait-object-type.rs
 run-pass	cross-crate/static-addresses.rs
 run-pass	cross-crate/static-array-across-crate.rs
+run-pass	cross-crate/static-init.rs
 run-pass	cross-crate/static-method-returning-self-with-generics-7178.rs
 run-pass	cross-crate/static-with-cross-crate-regions-8259.rs
 run-pass	cross-crate/trait-lifetime-param.rs

@@ -448,6 +448,7 @@ pub struct AdtTable {
     read: AdtReadTable,
     inst: Mutex<HashMap<(u32, Vec<Ty>), u32>>,
     tuples: Mutex<HashMap<usize, u32>>,
+    function_items: Mutex<HashMap<u32, u32>>,
     /// The placeholders made, by (fn, type parameter)
     placeholders: Mutex<HashMap<(u32, u32), u32>>,
     /// The placeholders of placeholders' associated types, by (placeholder, name), and what each is of: (placeholder,
@@ -554,6 +555,7 @@ impl Clone for AdtTable {
             read,
             inst: Mutex::new(self.inst.lock().unwrap().clone()),
             tuples: Mutex::new(self.tuples.lock().unwrap().clone()),
+            function_items: Mutex::new(self.function_items.lock().unwrap().clone()),
             placeholders: Mutex::new(self.placeholders.lock().unwrap().clone()),
             assoc_placeholders: Mutex::new(self.assoc_placeholders.lock().unwrap().clone()),
             any_placeholder: std::sync::atomic::AtomicBool::new(self.any_placeholder.load(std::sync::atomic::Ordering::Relaxed)),
@@ -572,6 +574,7 @@ impl crate::penc::PEnc for AdtTable {
         }
         self.inst.penc(w);
         self.tuples.penc(w);
+        self.function_items.penc(w);
         self.placeholders.penc(w);
         self.assoc_placeholders.penc(w);
         self.any_placeholder.penc(w);
@@ -584,6 +587,7 @@ impl crate::penc::PEnc for AdtTable {
         }
         t.inst = PEnc::pdec(r)?;
         t.tuples = PEnc::pdec(r)?;
+        t.function_items = PEnc::pdec(r)?;
         t.placeholders = PEnc::pdec(r)?;
         t.assoc_placeholders = PEnc::pdec(r)?;
         t.any_placeholder = PEnc::pdec(r)?;
@@ -599,6 +603,7 @@ impl AdtTable {
             read: AdtReadTable::new(),
             inst: Mutex::new(HashMap::default()),
             tuples: Mutex::new(HashMap::default()),
+            function_items: Mutex::new(HashMap::default()),
             placeholders: Mutex::new(HashMap::default()),
             assoc_placeholders: Mutex::new((HashMap::default(), HashMap::default())),
             any_placeholder: std::sync::atomic::AtomicBool::new(false),
@@ -9901,6 +9906,7 @@ impl Program {
             Ty::Struct(sid) => {
                 self.structs[sid as usize].placeholder.is_none()
                     && !self.closure_of_struct.contains_key(&self.base_of(sid))
+                    && self.function_item_target(sid).is_none()
                     && self.unwind_safe_inner(t).is_none()
             }
             _ => true,
@@ -10230,6 +10236,11 @@ impl Program {
 
     /// implements, not counting a blanket impl of tr (`impl<T: Marker> Other for T`): an impl for t's type itself
     pub fn implements_concrete(&self, t: Ty, tr: &str) -> bool {
+        if let Ty::Struct(sid) = t && let Some(id) = self.function_item_target(sid)
+            && self.function_item_bound(id, tr)
+        {
+            return true;
+        }
         // (a placeholder implements the traits its parameter's bounds name, and the auto traits)
         if let Ty::Struct(sid) = t {
             if let Some(bs) = &self.structs[sid as usize].placeholder {
@@ -20647,13 +20658,38 @@ impl Program {
 
     /// A function's identity is independent of its signature. In particular
     /// the item can be returned without recursively constructing its result.
-    pub fn opaque_fn_item(&mut self, id: u32) -> Ty {
-        let mut def = StructDef::blank(format!("#fn_item:{}", self.names[id as usize]), false);
+    fn new_function_item(&self, id: u32, prefix: &str) -> u32 {
+        let mut def = StructDef::blank(format!("{prefix}{}", self.names[id as usize]), false);
         def.laid = true;
         let mut h = KeyHasher::new();
         h.add(&def.name);
         def.deep = h.finish();
-        let sid = self.structs.push(def);
+        self.structs.push(def)
+    }
+
+    // Keep the concrete identity separate from an opaque impl Trait result.
+    pub(crate) fn function_item_struct(&self, id: u32) -> u32 {
+        *self.structs.function_items.lock().unwrap().entry(id)
+            .or_insert_with(|| self.new_function_item(id, "#const_fn_item:"))
+    }
+
+    pub(crate) fn function_item_bound(&self, id: u32, tr: &str) -> bool {
+        if matches!(tr, "Copy" | "Clone" | "Sized") { return !self.user_traits.contains(tr); }
+        let sig = &self.sigs[id as usize];
+        if sig.is_unsafe || sig.variadic || sig.foreign_abi { return false; }
+        let Some((kind, params, result)) = parse_fn_bound(tr) else { return false };
+        !self.user_traits.contains(&kind) && params.len() == sig.params.len()
+            && params.iter().zip(&sig.params).all(|(p, t)| self.resolve(p) == Ok(*t))
+            && self.resolve(&result) == Ok(sig.ret)
+    }
+
+    pub fn function_item_target(&self, sid: u32) -> Option<u32> {
+        let name = self.structs[sid as usize].name.strip_prefix("#const_fn_item:")?;
+        self.index.get(name).copied()
+    }
+
+    pub fn opaque_fn_item(&mut self, id: u32) -> Ty {
+        let sid = self.new_function_item(id, "#fn_item:");
         let traits = vec![String::from("Clone"), String::from("Copy")];
         self.impls.extend(traits.iter().map(|t| (sid, t.clone())));
         self.derived.insert(sid, traits);
@@ -24150,6 +24186,10 @@ impl Program {
             Ty::Fn(f) => Some((f.params.clone(), f.ret)),
             Ty::Box(i) if !matches!(i, Ty::Dyn(_)) => self.callable_sig(*i),
             Ty::Struct(sid) => {
+                if let Some(id) = self.function_item_target(sid) {
+                    let sig = &self.sigs[id as usize];
+                    return Some((sig.params.clone(), sig.ret));
+                }
                 if let Some(inner) = self.unwind_safe_inner(t) {
                     return self.callable_sig(inner).filter(|(ps, _)| ps.is_empty());
                 }

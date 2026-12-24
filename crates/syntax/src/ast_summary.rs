@@ -6236,7 +6236,11 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
         {
             note_const_fn(item, sm, fs, &format!("{name}#const-record"), sig.has_self);
         }
-        if (!sig.has_self && const_generic_result || const_generic_method || const_generic_tuple_constructor) && !sig.generics.is_empty()
+        if sig.has_self && sig.is_const && !sig.is_unsafe && sig.preds.is_empty()
+            && matches!(sig.ret, TySyn::FnPtr(..)) && sig.generics.len() == 1 && sig.params.as_slice() == std::slice::from_ref(&ow.self_ty)
+        {
+            note_const_fn(item, sm, fs, &format!("{name}#const-generic"), true);
+        } else if (!sig.has_self && const_generic_result || const_generic_method || const_generic_tuple_constructor) && !sig.generics.is_empty()
             && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC])
         {
             note_const_fn(item, sm, fs, &format!("{name}#const-generic"), sig.has_self);
