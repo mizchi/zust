@@ -11480,7 +11480,32 @@ impl Inf<'_> {
             let element = self.known(element);
             return self.adt(base, vec![r, element]);
         }
-        let mut avs = self.argument_vars(args, callee, Some(rv), tf, None, expected);
+        // (a lookup by a borrowed key of a map or set whose key is not known yet, `if !m.contains_key(chunk) {
+        // m.insert(chunk, ..) }` with `chunk: &[u8]` (ucd-trie's): rustc's `K: Borrow<Q>` does not decide K, which the
+        // insert does, where the prelude's `&K` would make it `[u8]`. The argument is inferred by itself)
+        let unknown_key = args.len() == 1
+            && matches!(n, "get" | "get_mut" | "get_key_value" | "contains_key" | "contains" | "remove" | "remove_entry" | "take")
+            && sid.is_some_and(|s| {
+                let base = self.prog.base_of(s) as usize;
+                matches!(self.prog.structs[base].name.as_str(), "HashMap" | "BTreeMap" | "HashSet" | "BTreeSet")
+                    && self.prog.struct_item.get(base).is_some_and(|&i| i >= self.prog.prelude_from)
+            })
+            && {
+                let root = self.find(rv);
+                match self.shape[root as usize] {
+                    Some(Shape::Adt(_, st, l)) => self.adt_vars_of(st, l).first().is_some_and(|&k| {
+                        let k = self.find(k);
+                        self.shape[k as usize].is_none()
+                    }),
+                    _ => false,
+                }
+            };
+        let mut avs = if unknown_key {
+            let _ = self.expr(&args[0]);
+            vec![self.var()]
+        } else {
+            self.argument_vars(args, callee, Some(rv), tf, None, expected)
+        };
         // (std's Rc / Arc's Ord `max` / `min`, at the pointer's step (above): the receiver's type, and the argument one
         // of it, so a field of the result is reached through the deref, `p.max(q).tag`)
         if callee.is_none() && tf.is_empty() && matches!(n, "max" | "min") && avs.len() == 1
