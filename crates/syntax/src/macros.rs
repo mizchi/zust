@@ -6018,7 +6018,31 @@ fn file_module_items(source: &str) -> bool {
     let text = |&(_, start, end): &(u8, usize, usize)| &bytes[start..end];
     let mut found = false;
     for item in tokens.split_inclusive(|token| text(token) == b";") {
-        let item = if item.first().is_some_and(|token| text(token) == b"pub") { &item[1..] } else { item };
+        // (each under its attributes, and a constant beside them: xattr's `platforms!`, whose `#[cfg(any(target_os =
+        // ..))] mod $module;` come with `#[cfg_attr(..)]` and a doc-commented `pub const SUPPORTED_PLATFORM: bool =
+        // cfg!(..);`)
+        let mut item = item;
+        while item.first().is_some_and(|token| text(token) == b"#") && item.get(1).is_some_and(|token| text(token) == b"[") {
+            let mut depth = 0usize;
+            let Some(close) = item.iter().position(|token| {
+                match text(token) {
+                    b"[" => depth += 1,
+                    b"]" => depth -= 1,
+                    _ => {}
+                }
+                depth == 0 && text(token) == b"]"
+            }) else {
+                return false;
+            };
+            item = &item[close + 1..];
+        }
+        if item.first().is_some_and(|token| text(token) == b"pub") {
+            item = &item[1..];
+            if item.first().is_some_and(|token| text(token) == b"(") {
+                let Some(close) = item.iter().position(|token| text(token) == b")") else { return false };
+                item = &item[close + 1..];
+            }
+        }
         let Some((kind, rest)) = item.split_first() else { return false };
         if rest.last().is_none_or(|token| text(token) != b";") {
             return false;
@@ -6026,6 +6050,7 @@ fn file_module_items(source: &str) -> bool {
         match text(kind) {
             b"mod" if rest.len() == 2 && rest[0].0 == 0 => found = true,
             b"use" if rest.len() > 1 && !rest.iter().any(|token| text(token) == b"!") => {}
+            b"const" | b"static" if rest.len() > 3 && !rest.iter().any(|token| matches!(text(token), b"{" | b"}" | b"$")) => {}
             _ => return false,
         }
     }

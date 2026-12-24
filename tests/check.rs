@@ -3912,6 +3912,54 @@ fn no_main_at_the_end_of_the_file_as_written() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The `mod x;` items a macro expands to beside attributes, `pub use` and a `const` (xattr's `platforms!`: each
+/// item under its `#[cfg]`, then `pub const SUPPORTED_PLATFORM: bool = cfg!(..)`): their files are loaded, the ones
+/// the `cfg` keeps are in the program. "unsupported item" at the call before
+#[test]
+fn macro_file_modules_beside_attributes_and_a_const() {
+    let dir = std::env::temp_dir().join(format!("zust-macro-file-modules-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sys")).unwrap();
+    let sys = r#"macro_rules! platforms {
+    ($($($platform:expr);* => $module:ident),*) => {
+        $(
+            #[cfg(any($(target_os = $platform),*))]
+            #[cfg_attr(not(any($(target_os = $platform),*)), allow(dead_code))]
+            mod $module;
+
+            #[cfg(any($(target_os = $platform),*))]
+            pub use self::$module::*;
+        )*
+
+        #[cfg(not(any($($(target_os = $platform),*),*)))]
+        pub fn name() -> &'static str { "unsupported" }
+
+        pub const SUPPORTED_PLATFORM: bool = cfg!(any($($(target_os = $platform),*),*));
+    }
+}
+
+platforms! {
+    "android"; "linux"; "macos"; "hurd" => linux_macos,
+    "freebsd"; "netbsd" => bsd
+}
+"#;
+    for (name, text) in [
+        ("main.rs", "mod sys;\nfn main() {\n    println!(\"{} {}\", sys::SUPPORTED_PLATFORM, sys::name());\n}\n"),
+        ("sys/mod.rs", sys),
+        ("sys/linux_macos.rs", "pub fn name() -> &'static str { \"linux_macos\" }\n"),
+        ("sys/bsd.rs", "pub fn name() -> &'static str { \"bsd\" }\n"),
+    ] {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let exe = dir.join("main");
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    let want = if cfg!(any(target_os = "linux", target_os = "macos")) { "true linux_macos\n" } else { "false unsupported\n" };
+    assert_eq!(String::from_utf8_lossy(&run.stdout), want);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Positions after and inside the code `include!` puts in (#2167), as rustc gives them: after it, the including
 /// file's own (`zustc check` and a build); in it, the included file's and its lines (a build, which names a file
 /// other than the root as it names a module's file: `src/<path>`; `zustc check`, which reports the root's lines, at
