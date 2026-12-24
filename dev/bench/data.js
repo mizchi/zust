@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798110907410,
+  "lastUpdate": 1798110917499,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -497878,6 +497878,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 87.069,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2b4027d7aa4f7fbe147bd7f8e0fbf52e41adf2cc",
+          "message": "zustscript: records without a name (`{ x: 1 }`, `{ ...t, done: true }`) (#2561)\n\n* zustscript: records without a name, `{ x: 1 }`, `{ ...t, done: true }`\n\n- A record literal without a name is of the type it is used as, also through a\n  variable (a type variable, as a number literal's), or of a type without a name\n- `{ total: i32, done?: i32 }` as a type: one generic record for each set of\n  field names, in JS, wasm, native, `==` and the `.d.ts`\n- An update is `{ ...t, done: true }` (also `Todo { ...t, .. }`); `..t` is an error\n  that says so\n- `style={{ color }}` in JSX is a record. `{ x }` elsewhere is a block, warned of\n- `Stats { ...s }` makes a named record of one without a name\n- What an update starts from is evaluated first in Rust too, as in JS\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: review of records without a name\n\n- Nested updates are checked for assignments once: 24 levels took 27 s, now 2 ms\n- `Stats { ...s, x: e }` of a record without a name reads `s` before `e` runs\n- An optional field of a component's props without a name takes a plain value\n- A field twice in a literal of a known type is an error too\n- `title={{ a: x }.a}`: an attribute's value goes on after the record\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-24T10:44:07Z",
+          "tree_id": "fcbb42804ec0e38f56e549e1c2fe18bbda3cb271",
+          "url": "https://github.com/mizchi/zust/commit/2b4027d7aa4f7fbe147bd7f8e0fbf52e41adf2cc"
+        },
+        "date": 1798110916222,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.922,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 86.207,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 61.765,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 75.758,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 83.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 94.444,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 94.737,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 87.117,
             "unit": "%"
           }
         ]
