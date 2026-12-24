@@ -4343,6 +4343,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // An implementation can name GlobalAlloc without using System.
     let global_trait = sc.has_text("GlobalAlloc");
     let custom_allocator = global_trait && sc.has_text("global_allocator");
+    let va_list = may_have_range && sc.has_text("...") && sc.has_text("extern");
     if global_trait {
         need.extend(["GlobalAlloc", "System", "Layout", "alloc", "dealloc"]);
     }
@@ -7298,7 +7299,6 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if open_impl {
         out.push_str("}\n");
     }
-    let va_list = user_src.contains("...") && user_src.contains("extern");
     if va_list {
         out.push_str(include_str!("va_list.rs.in"));
     }

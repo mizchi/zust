@@ -273,17 +273,23 @@ fn projection_cycle(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIte
 
 pub(super) fn check(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
     let bytes = &src.as_bytes()[..items.last()?.end];
-    if memchr::memmem::find(bytes, b"'static").is_some()
+    if !prog.assoc_bounds.is_empty() && memchr::memmem::find(bytes, b"'static").is_some()
         && let Some(error) = projected_outlives(prog, sums, src, items, ext)
     {
         return Some(error);
     }
-    if !prog.tdb.clauses.is_empty()
+    if !prog.struct_index.is_empty() && !prog.tdb.clauses.is_empty()
         && let Some(error) = projection_cycle(prog, sums, src, items, ext)
     {
         return Some(error);
     }
-    let cow = memchr::memmem::find(bytes, b"Cow").is_some() && memchr::memmem::find(bytes, b"[").is_some();
+    // A slice anywhere in a method body (or an attribute on it) is common.
+    // Only a slice in predicate position can contribute a competing impl.
+    let slice_predicate = |s: &str| memchr::memchr_iter(b']', s.as_bytes()).any(|k| {
+        let tail = s[k + 1..].trim_start();
+        tail.starts_with(':') && !tail.starts_with("::") || tail.starts_with('/')
+    });
+    let cow = memchr::memmem::find(bytes, b"Cow").is_some() && slice_predicate(&src[..bytes.len()]);
     if !cow && prog.gat_declared.is_empty() { return None; }
     let text = |i: usize| &src[items[i].start..items[i].end];
     let mut fields = Fields { prog, adts: FxMap::default(), gat_bounds: FxMap::default() };
@@ -312,7 +318,7 @@ pub(super) fn check(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIte
         for (_, sig) in &sm.fns {
             if !sig.has_body || sig.generics.is_empty() { continue; }
             let owner = if let ItemKind::ImplMember(h) = items[i].kind { Some(h as usize) } else { None };
-            let slice_bound = cow && [Some(i), owner].into_iter().flatten().any(|j| text(j).contains("where") && text(j).contains('['));
+            let slice_bound = cow && [Some(i), owner].into_iter().flatten().any(|j| slice_predicate(text(j)) && text(j).contains("where"));
             if !slice_bound && (fields.gat_bounds.is_empty() || !sig.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.contains('=')))) { continue; }
             let Ok(Some(f)) = super::parse_fn(src, &items[i]) else { continue };
             let outer = owner.and_then(|h| header(text(h)));
