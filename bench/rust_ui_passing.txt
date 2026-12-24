@@ -5043,6 +5043,7 @@ check-pass	implied-bounds/issue-101951.rs
 check-pass	implied-bounds/normalization.rs
 compile-fail	implied-bounds/overflow.rs
 compile-fail	implied-bounds/references-err.rs
+compile-fail	implied-bounds/sod_service_chain.rs
 check-pass	implied-bounds/trait-where-clause-implied.rs
 compile-fail	imports/absolute-paths-in-nested-use-groups.rs
 compile-fail	imports/ambiguous-1.rs

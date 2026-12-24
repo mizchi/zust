@@ -18206,3 +18206,24 @@ fn main() {
         assert!(ds.is_empty(), "{valid}\n{ds:?}");
     }
 }
+
+#[test]
+fn nested_impl_projection_requires_outlives_proof() {
+    let src = r#"
+        trait Task { type Error; }
+        struct Node<T>(T);
+        impl<T: Task> Task for Node<T> where T::Error: 'static { type Error = (); }
+        struct Queue<T: Task>(T);
+        fn make<T: Task>() -> Queue<Node<T>> { panic!() }
+        fn main() {}
+    "#;
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let errors = check(src);
+    assert!(errors.iter().any(|e| e.msg.contains("E0310")), "{errors:?}");
+    for bound in ["T::Error: 'static", "T: 'static", "Node<T>: Task"] {
+        let errors = check(&src.replace(">> {", &format!(">> where {bound} {{")));
+        assert!(errors.is_empty(), "{bound} {errors:?}");
+    }
+    let errors = check(&src.replace("type Error;", "type Error: 'static;"));
+    assert!(errors.is_empty(), "{errors:?}");
+}

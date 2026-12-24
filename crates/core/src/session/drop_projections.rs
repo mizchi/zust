@@ -120,8 +120,103 @@ impl Fields<'_> {
     }
 }
 
+fn signature_position(f: &super::ItemFn, index: usize, has_self: bool) -> parse::Pos {
+    let written = match (index, has_self) {
+        (0, _) => f.sig.ret.as_ref(),
+        (1, true) => f.sig.recv_ty.as_ref(),
+        _ => f.sig.params.get(index - 1 - has_self as usize).map(|p| &p.1),
+    };
+    written.and_then(crate::wf::pos_of).unwrap_or(f.declaration)
+}
+
+/// Check outlives obligations introduced by selecting an impl for a bounded
+/// type argument. For example, Builder<Chain<A, B>> can require A::Error:
+/// 'static even when Builder's only written requirement is Chain<A, B>: Task.
+fn projected_outlives(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
+    let text = |i: usize| &src[items[i].start..items[i].end];
+    let mut requirements = vec![];
+    for (i, sm) in sums.iter().enumerate() {
+        let (Some(tr), Some(T::App(base, args))) = (&sm.impl_trait, &sm.impl_self_ty) else { continue };
+        if !sm.impl_trait_args.is_empty() || !text(i).contains("'static") { continue; }
+        // A specialized or repeated argument could select another impl.
+        if args.len() != sm.impl_generics.len() || !sm.impl_generics.iter().all(|(p, _)|
+            args.iter().any(|a| matches!(a, T::Named(n) if n == p))) { continue; }
+        let Some(g) = header(text(i)) else { continue };
+        for (t, bounds) in &g.preds {
+            if !bounds.iter().any(|b| matches!(b, Bound::Lifetime(l) if l == "'static")) { continue; }
+            let Ok(T::Assoc(subject, member)) = tysyn(t, None) else { continue };
+            let T::Named(param) = &*subject else { continue };
+            let Some(k) = args.iter().position(|t| t == &*subject) else { continue };
+            let Some((_, bs)) = sm.impl_generics.iter().find(|(n, _)| n == param) else { continue };
+            let (name, qualified) = split_trait_assoc(&member);
+            let mut providers = bs.iter().map(|b| trait_name(b)).filter(|t| qualified.is_none_or(|q| q == *t))
+                .filter_map(|t| prog.assoc_bounds_of(t, name).map(|bs| (t, bs)));
+            let Some((provider, declared)) = providers.next() else { continue };
+            if providers.next().is_some() || declared.iter().any(|b| b == "'static") { continue; }
+            requirements.push((trait_name(tr), base, k, provider, name.to_owned()));
+        }
+    }
+    if requirements.is_empty() { return None; }
+    let mut adts = FxMap::default();
+    for sm in sums.iter().filter(|s| !s.adt_bounds.is_empty()) {
+        for (name, _) in &sm.structs { adts.insert(name, sm); }
+    }
+    for (i, sm) in sums.iter().enumerate() {
+        if ext.get(i) == Some(&true) { continue; }
+        for (_, sig) in &sm.fns {
+            if sig.generics.is_empty() || !sig.has_body { continue; }
+            for (index, ty) in std::iter::once(&sig.ret).chain(&sig.params).enumerate() {
+                let T::App(wrapper, args) = ty else { continue };
+                let Some(def) = adts.get(wrapper) else { continue };
+                for (generic, arg) in def.adt_generics.iter().zip(args) {
+                    let T::App(base, actual) = arg else { continue };
+                    let Some((_, bounds)) = def.adt_bounds.iter().find(|(param, _)| param == generic) else { continue };
+                    for &(tr, owner, k, provider, ref name) in &requirements {
+                        if owner != base || !bounds.iter().any(|b| b == tr) { continue; }
+                        let Some(T::Named(param)) = actual.get(k) else { continue };
+                        let Some((_, bs)) = sig.generics.iter().find(|(n, _)| n == param) else { continue };
+                        if !bs.iter().any(|b| trait_name(b) == provider)
+                            || bs.iter().any(|b| b == "'static" || b.contains('=') && assoc_bindings(b).iter().any(|(n, _)| n == name))
+                        { continue; }
+                        let Ok(Some(f)) = super::parse_fn(src, &items[i]) else { continue };
+                        let outer = match items[i].kind {
+                            ItemKind::ImplMember(h) => header(text(h as usize)),
+                            _ => None,
+                        };
+                        let available = |g: &Generics| {
+                            let static_bound = |bs: &[Bound]| bs.iter().any(|b| matches!(b, Bound::Lifetime(l) if l == "'static"));
+                            // T: 'static also guarantees T::Item: 'static.
+                            g.params.iter().any(|p| matches!(p, GParam::Ty(n, bs, _) if n == param && static_bound(bs)))
+                                || g.preds.iter().any(|(t, bs)| match tysyn(t, None) {
+                                    Ok(T::Named(n)) if &n == param => static_bound(bs),
+                                    Ok(T::Assoc(subject, member)) if matches!(&*subject, T::Named(n) if n == param) => {
+                                        let (field, source) = split_trait_assoc(&member);
+                                        field == name && source.is_none_or(|tr| tr == provider) && static_bound(bs)
+                                    }
+                                    Ok(subject) if subject == *arg => bs.iter().any(|b| matches!(b, Bound::Trait(false, p)
+                                        if p.segs.last().is_some_and(|s| s.name == tr))),
+                                    _ => false,
+                                })
+                        };
+                        if available(&f.sig.generics) || outer.as_ref().is_some_and(available) { continue; }
+                        let pos = signature_position(&f, index, sig.has_self);
+                        let line = items[i].line + (pos.line as usize).saturating_sub(1);
+                        return Some(format!("{line}:{}: the associated type `<{param} as {provider}>::{name}` may not live long enough (E0310)", pos.col + 1));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn check(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
     let bytes = &src.as_bytes()[..items.last()?.end];
+    if memchr::memmem::find(bytes, b"'static").is_some()
+        && let Some(error) = projected_outlives(prog, sums, src, items, ext)
+    {
+        return Some(error);
+    }
     let cow = memchr::memmem::find(bytes, b"Cow").is_some() && memchr::memmem::find(bytes, b"[").is_some();
     if !cow && prog.gat_declared.is_empty() { return None; }
     let text = |i: usize| &src[items[i].start..items[i].end];
@@ -161,12 +256,7 @@ pub(super) fn check(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIte
             if env.ambiguous.is_empty() && env.projections.is_empty() { continue; }
             for (k, ty) in std::iter::once(&sig.ret).chain(&sig.params).enumerate() {
                 if let Some(e) = fields.check_type(ty, &env, &mut vec![]) {
-                    let written = match (k, sig.has_self) {
-                        (0, _) => f.sig.ret.as_ref(),
-                        (1, true) => f.sig.recv_ty.as_ref(),
-                        _ => f.sig.params.get(k - 1 - sig.has_self as usize).map(|p| &p.1),
-                    };
-                    let pos = written.and_then(crate::wf::pos_of).unwrap_or(f.declaration);
+                    let pos = signature_position(&f, k, sig.has_self);
                     let line = items[i].line + (pos.line as usize).saturating_sub(1);
                     return Some(format!("{line}:{}: {e}", pos.col + 1));
                 }
