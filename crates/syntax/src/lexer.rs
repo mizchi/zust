@@ -1680,6 +1680,27 @@ mod caller {
         assert!(out.contains("let value: ::core::primitive::u32 = { value };"), "{out}");
     }
 
+    /// A name a pattern binds, in an `if let`, a `let .. else` or a match arm, is the local beside an import of std's
+    /// of that name, as a plain `let`'s: env_logger's `if let Some(fmt) = built.custom_format { fmt }` in a module
+    /// with `use std::fmt;` (which is std::fmt's in a type's place, `fmt::Result`)
+    #[test]
+    fn a_pattern_binding_keeps_the_name_of_a_std_import() {
+        let src = "
+            mod m {
+                use std::fmt;
+                pub type F = Box<u8>;
+                pub fn a(o: Option<F>) -> F { if let Some(fmt) = o { fmt } else { Box::new(1) } }
+                pub fn b(o: Option<F>) -> F { let Some(fmt) = o else { return Box::new(2) }; fmt }
+                pub fn c(o: Option<(F, u8)>) -> F { match o { Some((fmt, 0)) => fmt, Some((fmt, n)) if n > 1 => { fmt } _ => Box::new(3) } }
+                pub fn e() -> fmt::Result { Ok(()) }
+            }";
+        let out = flatten_modules_in(src, &["m".into()]).unwrap();
+        assert!(out.contains("if let Some(fmt) = o { fmt }"), "{out}");
+        assert!(out.contains("let Some(fmt) = o else { return Box::new(2) }; fmt }"), "{out}");
+        assert!(out.contains("Some((fmt, 0)) => fmt, Some((fmt, n)) if n > 1 => { fmt }"), "{out}");
+        assert!(out.contains("-> std::fmt::Result"), "{out}");
+    }
+
     /// From outside the crate, a tuple struct's field and a struct literal's name are types' places too: nix's
     /// `struct SysInfo(libc::sysinfo);` takes the struct that globs bring from deeper down than unix's `fn sysinfo`
     /// (#254), while a call, and a name in an `if` head before its block, are values
@@ -5234,7 +5255,24 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                     let n = if q + 1 < be && is_id(q + 1, b"mut") { q + 2 } else { q + 1 };
                     // (a plain name: `let FnvHasher(mut h) = ..` is a pattern of the struct)
                     let plain = n + 1 < be && (is_sym(n + 1, b'=') || is_sym(n + 1, b';') || annotation_colon(n + 1));
-                    if n < be && toks[n].0 == 0 && plain && is_renamed(tok(n)) && !item_pattern(n) {
+                    // (or the names a pattern binds, as a `for`'s: `if let Some(fmt) = o { fmt }`, `let (a, b) = ..`, `let
+                    // Some(x) = o else { .. };`, to its `=`. Not a path's segment, a variant's or a struct's name, a field's
+                    // label, nor a value item of the scope (env_logger's `if let Some(fmt) = built.custom_format` beside
+                    // `use std::fmt`, whose `fmt` is no `std::fmt`))
+                    let (names, from) = if plain {
+                        (if n < be && toks[n].0 == 0 && is_renamed(tok(n)) && !item_pattern(n) { vec![n] } else { vec![] }, n + 1)
+                    } else {
+                        let mut e = q + 1;
+                        while e < be && !is_sym(e, b';') && !(is_sym(e, b'=') && !is_sym(e + 1, b'=') && !is_sym(e + 1, b'>')) {
+                            if close[e] != usize::MAX {
+                                e = close[e];
+                            }
+                            e += 1;
+                        }
+                        let named = e < be && is_sym(e, b'=') && (q + 1..e).any(|j| toks[j].0 == 0 && is_renamed(tok(j)));
+                        (if named { pattern_names(q + 1, e, loop_binding) } else { vec![] }, e + 1)
+                    };
+                    if !names.is_empty() {
                         // (the end of the innermost block around the `let`)
                         let mut d = 0usize;
                         let mut o = q;
@@ -5257,7 +5295,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                         // (the scrutinee's own blocks are not the body: `= { 3 } {`, after an operator, and the block of
                         // a `match` / `if` / `loop` .. in it)
                         let mut pend = 0usize;
-                        let mut j = n + 1;
+                        let mut j = from;
                         while j < be && !is_sym(j, b';') {
                             if cond && is_sym(j, b'{') {
                                 let after_op = toks[j - 1].0 == 1 && b"=+-*/%&|^!<>,([".contains(&s[toks[j - 1].1]);
@@ -5277,8 +5315,66 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                             j += 1;
                         }
                         let until = if cond && j < be && is_sym(j, b'{') && close[j] != usize::MAX { close[j] } else { until };
-                        bound.push((tok(n), n, n));
-                        bound.push((tok(n), j, until));
+                        for n in names {
+                            bound.push((tok(n), n, n));
+                            bound.push((tok(n), j, until));
+                        }
+                    }
+                } else if is_id(q, b"match") {
+                    // (a match's arms: the names each pattern binds, as a `for`'s, in its guard and its body, `Some(fmt) =>
+                    // fmt`. The match's `{`: not a block in its scrutinee, after an operator or `unsafe`)
+                    let mut mb = q + 1;
+                    while mb < be && !is_sym(mb, b';') {
+                        if is_sym(mb, b'{') {
+                            let after_op = toks[mb - 1].0 == 1 && b"=+-*/%&|^!<>,([".contains(&s[toks[mb - 1].1]);
+                            if !(after_op || matches!(tok(mb - 1), b"unsafe" | b"async" | b"move" | b"const")) || close[mb] == usize::MAX {
+                                break;
+                            }
+                        }
+                        if close[mb] != usize::MAX {
+                            mb = close[mb];
+                        }
+                        mb += 1;
+                    }
+                    if mb >= be || !is_sym(mb, b'{') || close[mb] == usize::MAX || !(mb + 1..close[mb]).any(|j| toks[j].0 == 0 && is_renamed(tok(j))) {
+                        continue;
+                    }
+                    let me = close[mb];
+                    let mut a = mb + 1;
+                    while a < me {
+                        // (the arm's `=>`, and its guard's `if` before it)
+                        let (mut r, mut guard) = (a, None);
+                        while r < me && !(is_sym(r, b'=') && is_sym(r + 1, b'>') && toks[r].2 == toks[r + 1].1) {
+                            if guard.is_none() && is_id(r, b"if") {
+                                guard = Some(r);
+                            }
+                            if close[r] != usize::MAX {
+                                r = close[r];
+                            }
+                            r += 1;
+                        }
+                        if r >= me {
+                            break;
+                        }
+                        let pat_end = guard.unwrap_or(r);
+                        // (the arm's end: its block's `}`, or the `,` after its expression, outside brackets)
+                        let mut e = r + 2;
+                        if e < me && is_sym(e, b'{') && close[e] != usize::MAX {
+                            e = close[e];
+                        } else {
+                            while e < me && !is_sym(e, b',') {
+                                if close[e] != usize::MAX {
+                                    e = close[e];
+                                }
+                                e += 1;
+                            }
+                        }
+                        let e = e.min(me);
+                        for n in pattern_names(a, pat_end, loop_binding) {
+                            bound.push((tok(n), n, n));
+                            bound.push((tok(n), pat_end, e));
+                        }
+                        a = if e < me && is_sym(e + 1, b',') { e + 2 } else { e + 1 };
                     }
                 } else if is_id(q, b"for") {
                     let mut sep = q + 1;
