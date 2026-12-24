@@ -7184,12 +7184,20 @@ impl Inf<'_> {
     #[cold]
     fn projection_call_signature(&self, path: &Path, args: &[Expr]) -> Option<(Vec<Ty>, Ty)> {
         let [owner, _, member] = path.segs.as_slice() else { return None };
-        if path.global || !member.args.is_empty() || !self.env.params.iter().any(|(name, _)| *name == owner.name) {
+        if path.global || !self.env.params.iter().any(|(name, _)| *name == owner.name) {
             return None;
         }
         let mut prefix = path.clone();
         prefix.segs.pop();
-        let ty @ Ty::Struct(sid) = self.parse_ty(&PTy::Path(None, prefix))? else { return None };
+        self.projection_member_signature(&PTy::Path(None, prefix), member, args)
+    }
+
+    /// The signature of the fn member of the type prefix names, an associated type's (`T::A` / `<T as Tr>::A`)
+    fn projection_member_signature(&self, prefix: &PTy, member: &crate::parse::Seg, args: &[Expr]) -> Option<(Vec<Ty>, Ty)> {
+        if !member.args.is_empty() {
+            return None;
+        }
+        let ty @ Ty::Struct(sid) = self.parse_ty(prefix)? else { return None };
         let instantiate = |id: u32, sol: &[Option<Ty>]| {
             let sig = &self.prog.sigs[id as usize];
             if sig.has_self || sig.params.len() != args.len() {
@@ -8312,9 +8320,14 @@ impl Inf<'_> {
             return self.apply_with(Some(id), arguments, 0, None, vec![Some(owner)]);
         }
         if callee.is_none()
-            && let Expr::Path(None, p) = f
-            && p.segs.len() == 3
-            && let Some((params, ret)) = self.projection_call_signature(p, args)
+            && let Expr::Path(q, p) = f
+            && let Some((params, ret)) = match (q, p.segs.as_slice()) {
+                (None, [_, _, _]) => self.projection_call_signature(p, args),
+                // (and through a qualified path, `<T as UWith>::MontyForm::one(&p)` (crypto-primes' lucas.rs), which the
+                // parser gives as the projection's `<<T as UWith>::MontyForm>::one`)
+                (Some(q), [member]) if !p.global && matches!(&**q, PTy::Path(Some(_), _)) => self.projection_member_signature(q, member, args),
+                _ => None,
+            }
         {
             for (arg, param) in args.iter().zip(params) {
                 let var = self.known(param);
