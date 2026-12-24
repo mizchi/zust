@@ -38,7 +38,7 @@ export fn prec(x: f64, y: f64, z: f64) -> f64 {
 }
 
 // a callback expression evaluated once
-fn adder(k: i32) -> fn(i32) -> i32 {
+fn adder(k: i32) -> (i32) => i32 {
   (x) => x + k
 }
 export fn add_all(xs: Array<i32>) -> Array<i32> {

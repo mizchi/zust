@@ -270,7 +270,7 @@ impl Offer<'_> {
         let mut ns: Vec<(String, Kind)> = i.records.keys().filter(|n| crate::check::anon_fields(n).is_none()).map(|n| (n.clone(), Kind::Record)).collect();
         ns.extend(i.enums.iter().filter(|e| !e.1.is_effect()).map(|e| (e.0.clone(), Kind::Enum)));
         if written {
-            ns.extend(i.ext_types.keys().map(|n| (n.clone(), Kind::Type)));
+            ns.extend(i.ext_types.keys().chain(i.aliases.keys()).map(|n| (n.clone(), Kind::Type)));
         }
         ns.sort_by(|a, b| a.0.cmp(&b.0));
         for (n, kind) in ns {
@@ -314,7 +314,7 @@ fn importable(names: &[(String, Pos)], from: &str, values: bool, path: &Path, ba
     }
     let mut out = vec![];
     for (k, n) in all.iter().enumerate() {
-        let item = got.items.iter().find(|it| matches!(it, Item::Record { name, .. } | Item::Enum { name, .. } | Item::ExternType { name, .. } | Item::Extern { name, .. } | Item::NativeFn { name, .. } if name == n));
+        let item = got.items.iter().find(|it| matches!(it, Item::Record { name, .. } | Item::Enum { name, .. } | Item::ExternType { name, .. } | Item::Alias { name, .. } | Item::Extern { name, .. } | Item::NativeFn { name, .. } if name == n));
         let Some(item) = item.filter(|_| !bad.contains(&(k as u32 + 2))) else { continue };
         let kind = match item {
             Item::Record { .. } => Kind::Record,
@@ -360,7 +360,7 @@ mod tests {
 type P = { x: i32, name: String }
 enum Shape { Dot, Circle(f64) }
 enum Log { Say(String) -> (), Ask() -> i32 }
-type Props = { title: String, onPick: fn(i32) -> () }
+type Props = { title: String, onPick: (id: i32) => () }
 impl P { fn sum(self) -> i32 { self.x } fn zero_p() -> P { P { x: 0, name: \"\" } } }
 fn Card(p: Props) -> Jsx { <p>{p.title}</p> }
 ";
@@ -404,6 +404,23 @@ fn Card(p: Props) -> Jsx { <p>{p.title}</p> }
         assert_eq!(in_types("fn f(x: i32) -> i32 { if let S\n                              ^\n"), "None Some Ok Err Dot Circle P Props".replace("None Some Ok Err Dot Circle", "None Some Ok Err Dot Circle"));
         assert_eq!(labels("fn f<T: >(x: T) -> T { x }\n        ^\n"), "Num Integer Float Eq Ord Hash");
         assert_eq!(labels("fn f(t: (i32, String)) -> i32 { t.\n                                  ^\n"), "0 1");
+    }
+
+    #[test]
+    fn aliases() {
+        let types = "type P = { x: i32 }\ntype On = (p: P) => ()\ntype Two<T> = (T, T)\n";
+        let at = |s: &str| labels(&format!("{types}{s}"));
+        assert_eq!(at("fn f(x: Array<\n              ^\n"), "On Option P Result Two");
+        // (in an alias, its own parameters too; none is written where a value is)
+        assert_eq!(at("type T<K> = Map<i32, (n: \n                         ^\n"), "K On Option P Result T Two");
+        assert_eq!(at("fn f() -> i32 { let  }\n                    ^\n"), "P");
+        assert_eq!(at("fn f(on: On, t: Two<P>) -> i32 { t.\n                                   ^\n"), "0 1");
+        let v = at_mark(&format!("{types}fn f(x: O\n         ^\n"), &Sources::default());
+        assert_eq!(v.iter().find(|c| c.label == "On").unwrap().detail, "type On = (p: P) => ()");
+        let mut s = Sources::default();
+        s.open(Path::new("/nonexistent/lib.zsc"), "export type On = (id: Id) => ()\ntype Id = i32\n".into());
+        let v: Vec<_> = at_mark("import {  } from \"./lib.zsc\";\n         ^\n", &s).into_iter().map(|c| c.detail).collect();
+        assert_eq!(v, ["type Id = i32", "type On = (id: i32) => ()"]);
     }
 
     #[test]
@@ -458,7 +475,7 @@ fn Card(p: Props) -> Jsx { <p>{p.title}</p> }
         let got = show("import { now_ms } from \"std:time\";\n@native fn f() -> i64 { no\n                          ^\n");
         assert!(got.contains(&"now_ms|export native fn now_ms() -> i64|// The time since 1970".to_string()), "{got:?}");
         let m = at_mark("fn f(xs: Array<i32>) -> i32 { xs.\n                                 ^\n", &s);
-        assert_eq!(m.iter().find(|c| c.label == "map").unwrap().detail, "fn map(fn(i32) -> _) -> Array<_>");
+        assert_eq!(m.iter().find(|c| c.label == "map").unwrap().detail, "fn map((i32) => _) -> Array<_>");
     }
 
     /// `METHODS` has every name the checker gives a type to

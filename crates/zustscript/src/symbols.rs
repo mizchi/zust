@@ -59,7 +59,7 @@ pub fn decls(items: &[Item], names: &Names, src: &str) -> Decls {
     let lines: Vec<&str> = src.split('\n').collect();
     let mut out = Decls::default();
     for it in items {
-        let (Item::Record { pos, .. } | Item::Enum { pos, .. } | Item::Fn { pos, .. } | Item::Extern { pos, .. } | Item::ExternType { pos, .. } | Item::WasmFn { pos, .. } | Item::NativeFn { pos, .. } | Item::ImportType { pos, .. }) = it else { continue };
+        let (Item::Record { pos, .. } | Item::Enum { pos, .. } | Item::Fn { pos, .. } | Item::Extern { pos, .. } | Item::ExternType { pos, .. } | Item::Alias { pos, .. } | Item::WasmFn { pos, .. } | Item::NativeFn { pos, .. } | Item::ImportType { pos, .. }) = it else { continue };
         let Some(at) = names.item.get(pos) else { continue };
         if let Item::ImportType { names, from, .. } = it {
             out.imports.extend(names.iter().map(|(n, p)| (n.clone(), *p, from.clone())));
@@ -68,7 +68,7 @@ pub fn decls(items: &[Item], names: &Names, src: &str) -> Decls {
         let (is_type, name, mut d) = decl(it);
         let none = vec![];
         let (params, bounds) = match it {
-            Item::Record { params, .. } | Item::Enum { params, .. } | Item::ExternType { params, .. } | Item::Extern { generics: params, .. } => (params, &none),
+            Item::Record { params, .. } | Item::Enum { params, .. } | Item::ExternType { params, .. } | Item::Alias { params, .. } | Item::Extern { generics: params, .. } => (params, &none),
             Item::Fn { generics, bounds, .. } => (generics, bounds),
             _ => (&vec![], &none),
         };
@@ -133,6 +133,7 @@ fn decl(it: &Item) -> (bool, String, Decl) {
             members.extend(fields.iter().zip(&fs).map(|(f, s)| (f.0.clone(), (p0, format!("{name}.{s}")))));
             (true, name, list(format!("type {name}{} = ", gen_(params, &[])), fs, ""), false)
         }
+        Item::Alias { name, params, ty: t, .. } => (true, name, format!("type {name}{} = {}", gen_(params, &[]), ty(t)), false),
         Item::Enum { name, params, variants, from, shape, .. } => {
             // (the names of the fields and the tag in JS, where they are not the default)
             let ts = from.as_ref().and_then(|f| f.repr.as_ref());
@@ -196,16 +197,21 @@ fn tys(ts: &[TyS]) -> String {
 pub fn ts_fn(it: &Item) -> Option<String> {
     let Item::Extern { name, generics, args, ret, .. } = it else { return None };
     let of = if generics.is_empty() { String::new() } else { format!("<{}>", generics.join(", ")) };
-    Some(ty(&TyS::Fn(args.clone(), Box::new(ret.clone()))).replacen("fn", &format!("fn {name}{of}"), 1))
+    Some(format!("fn {name}{of}({}) -> {}", tys(args), ty(ret)))
 }
 
 pub fn ty(t: &TyS) -> String {
     match t {
         TyS::Name(n, a, _) if a.is_empty() => n.clone(),
         TyS::Name(n, a, _) => format!("{n}<{}>", tys(a)),
-        TyS::Tuple(ts) => format!("({})", tys(ts)),
+        TyS::Tuple(ts) => format!("({}{})", tys(ts), if ts.len() == 1 { "," } else { "" }),
         TyS::Rec(fs) => format!("{{ {} }}", fs.iter().map(|(f, t, o, _)| format!("{f}{}: {}", if *o { "?" } else { "" }, ty(t))).collect::<Vec<_>>().join(", ")),
-        TyS::Fn(a, r) => format!("fn({}) -> {}", tys(a), ty(r)),
+        TyS::Fn(a, r) => {
+            // (one read from TS may have a pattern among its parameters)
+            let named = a.iter().all(|a| !a.0.is_empty());
+            let ps: Vec<String> = a.iter().map(|(n, t)| if named { format!("{n}: {}", ty(t)) } else { ty(t) }).collect();
+            format!("({}) => {}", ps.join(", "), ty(r))
+        }
         TyS::Unit => "()".into(),
     }
 }
@@ -303,7 +309,7 @@ impl Finder<'_> {
         }
         let item = is_type.then(|| self.items.get(name).copied()).flatten();
         let file = match item {
-            Some(Item::Record { from: Some(f), .. } | Item::Enum { from: Some(f), .. }) => match &f.zsc {
+            Some(Item::Record { from: Some(f), .. } | Item::Enum { from: Some(f), .. } | Item::Alias { from: Some(f), .. }) => match &f.zsc {
                 Some(z) => z.clone(),
                 None => {
                     // (a TS file's: described as zustscript sees it, and found by its name)
@@ -345,7 +351,7 @@ impl Finder<'_> {
 /// `items`: the file's with its imports'
 pub fn finder<'a>(here: &'a Decls, items: &'a [Item], base: &'a Path, sources: &'a Sources) -> Finder<'a> {
     let foreign = items.iter().filter_map(|it| match it {
-        Item::Record { name, .. } | Item::Enum { name, .. } | Item::ExternType { name, .. } => Some((name.as_str(), it)),
+        Item::Record { name, .. } | Item::Enum { name, .. } | Item::ExternType { name, .. } | Item::Alias { name, .. } => Some((name.as_str(), it)),
         _ => None,
     });
     let ts_fns = items.iter().filter_map(|it| match it {
@@ -369,13 +375,13 @@ pub fn code(it: &Item) -> String {
     decl(it).2.code
 }
 
-/// `fn head(A) -> B` for the type `fn(A) -> B`
+/// `fn head(A) -> B` for the type `(A) => B`
 pub fn method(ck: &Checker, head: String, t: &Ty) -> String {
-    let s = holes(&ck.show(t));
-    match s.strip_prefix("fn") {
-        Some(r) if matches!(t, Ty::Fn(..)) => format!("fn {head}{}", r.strip_suffix(" -> ()").unwrap_or(r)),
-        _ => format!("{head}: {s}"),
-    }
+    let Ty::Fn(a, r) = t else { return format!("{head}: {}", holes(&ck.show(t))) };
+    let a: Vec<String> = a.iter().map(|t| ck.show(t)).collect();
+    let r = ck.show(r);
+    let r = if r == "()" { String::new() } else { format!(" -> {r}") };
+    format!("fn {head}{}", holes(&format!("({}){r}", a.join(", "))))
 }
 
 /// `items`: the file's with its imports'; `ck`: after the check
@@ -485,7 +491,7 @@ mod tests {
     #[test]
     fn every_name_of_the_examples() {
         let run = || {
-            for dir in ["examples", "tests", "tests/modules", "tests/records"] {
+            for dir in ["examples", "tests", "tests/modules", "tests/records", "tests/aliases"] {
                 for f in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(dir)).unwrap() {
                     let f = f.unwrap().path();
                     if f.extension().is_none_or(|e| e != "zsc") {
@@ -589,9 +595,32 @@ fn h() -> i32 { let p = P { x: 1, y: 2 }; [p.sum()].map((k) => k + 1).len() + p.
             "fn P::sum(self) -> i32 @5:5", "self: P<i32> @5:9", "P<i32>.x: i32 @2:14",
             "enum Shape { Dot, Circle(P<f64>, f64) } @3:5", "Shape::Circle(P<f64>, f64) @3:18",
             "P<f64>.x: f64 @2:14 & let x: f64 @11:30", "P<f64>.y: f64 @2:20", "let h: f64 @11:36",
-            "/// Twice / /// it / fn twice<T: Num>(v: T) -> T / // here: fn(f64) -> f64 @9:3", "Shape::Dot @3:13",
+            "/// Twice / /// it / fn twice<T: Num>(v: T) -> T / // here: (f64) => f64 @9:3", "Shape::Dot @3:13",
             "// A point / type P<T> = { x: T, y: T } @2:5", "P<i32>.x: i32 @2:14", "fn P::sum(self) -> i32 @5:5",
-            "fn Array<i32>.map(fn(i32) -> i32) -> Array<i32>", "fn Array<i32>.len() -> i32", "P<i32>.x: i32 @2:14",
+            "fn Array<i32>.map((i32) => i32) -> Array<i32>", "fn Array<i32>.len() -> i32", "P<i32>.x: i32 @2:14",
+        ]);
+    }
+
+    #[test]
+    fn aliases() {
+        let got = asked("\
+// Picks one
+type OnPick = (id: Id, name: String) => ()
+     ^             ^
+type Id = i32
+type Pair<T> = (T, T)
+     ^    ^     ^
+type Row = { on: OnPick, p: Pair<Id> }
+                 ^          ^    ^
+fn f(r: Row, g: OnPick) -> Pair<i32> { r.on(1, \"a\"); g(2, \"b\"); r.p }
+                ^                        ^           ^            ^
+");
+        let on = "// Picks one / type OnPick = (id: Id, name: String) => () @2:5";
+        assert_eq!(got, [
+            on, "type Id = i32 @3:5",
+            "type Pair<T> = (T, T) @4:5", "T // a type parameter @4:10", "T // a type parameter @4:10",
+            on, "type Pair<T> = (T, T) @4:5", "type Id = i32 @3:5",
+            on, "Row.on: (i32, String) => () @5:13", "g: (i32, String) => () @6:13", "Row.p: (i32, i32) @5:25",
         ]);
     }
 
@@ -638,12 +667,20 @@ fn b(s: String) -> i32 { let n = a(); let m = n; s.len() }
         assert_eq!((at(1, 9), at(3, 23)), (area.into(), area.into()));
         assert_eq!((at(3, 28), at(3, 35)), ("type Deep = { k: f64 } @deep.zsc:2:5".into(), "Deep.k: f64 @deep.zsc:2:14".into()));
         assert_eq!((at(2, 14), at(4, 28)), ("type User = { name: String } @m.ts:2:17".into(), "User.name: String @m.ts:2:17".into()));
+        // another name for a type
+        s.open(Path::new("/nonexistent/al.zsc"), "import { Deep } from \"./deep.zsc\";\n// On a deep one\nexport type OnDeep = (d: Deep) => ()\n".into());
+        let got = names("import { OnDeep } from \"./al.zsc\";\nfn f(on: OnDeep) -> () { }\n", Path::new("/nonexistent/main.zsc"), &s);
+        for p in [Pos { line: 1, col: 9 }, Pos { line: 2, col: 9 }] {
+            let n = got.iter().find(|n| n.pos == p).unwrap_or_else(|| panic!("{p}: {got:?}"));
+            assert_eq!(n.text, "// On a deep one\ntype OnDeep = (d: Deep) => ()");
+            assert!(matches!(&n.def, Some(Def::There(p, _, Pos { line: 3, col: 12 })) if p.ends_with("al.zsc")), "{n:?}");
+        }
         // a TS file's function
         s.open(Path::new("/nonexistent/f.ts"), "export const pick = <T>(xs: T[], n?: number): T | null => null;\n".into());
         let got = names("import { pick } from \"./f.ts\";\nfn f() -> Option<i32> { pick([1], None) }\n", Path::new("/nonexistent/main.zsc"), &s);
         let found: Vec<_> = got.iter().filter(|n| n.text.starts_with("fn pick")).map(|n| (n.pos.line, n.text.as_str(), matches!(&n.def, Some(Def::There(p, _, Pos { line: 1, col: 13 })) if p.ends_with("f.ts")))).collect();
         let text = "fn pick<T>(Array<T>, Option<f64>) -> Option<T>";
-        let called = format!("{text}\n// here: fn(Array<i32>, Option<f64>) -> Option<i32>");
+        let called = format!("{text}\n// here: (Array<i32>, Option<f64>) => Option<i32>");
         assert_eq!(found, [(1, text, true), (2, called.as_str(), true)]);
     }
 

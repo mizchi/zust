@@ -109,7 +109,7 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, read: &mut
         let mut types: Vec<String> = vec![];
         for (n, npos) in names {
             match m.find(n) {
-                Some(Item::Record { .. }) | Some(Item::Enum { .. }) | Some(Item::ExternType { .. }) => types.push(n.clone()),
+                Some(Item::Record { .. }) | Some(Item::Enum { .. }) | Some(Item::ExternType { .. }) | Some(Item::Alias { .. }) => types.push(n.clone()),
                 Some(Item::Fn { public: false, .. }) | Some(Item::WasmFn { public: false, .. }) | Some(Item::NativeFn { public: false, .. }) => {
                     errs.push(TsError { file: None, pos: *npos, msg: format!("`{from}` does not export `{n}` (write `export fn {n}` there)") });
                 }
@@ -128,8 +128,8 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, read: &mut
                     errs.push(TsError { file: None, pos: *npos, msg: format!("`{n}` performs an effect (a generator in JS): it cannot be imported yet") });
                 }
                 Some(Item::Fn { name, generics, args, ret, is_async, only, .. }) => {
-                    let args: Vec<TyS> = args.iter().map(|(_, t)| t.clone()).collect();
-                    let ret = ret.clone().unwrap_or(TyS::Unit);
+                    let args: Vec<TyS> = args.iter().map(|(_, t)| m.unaliased(t, generics)).collect();
+                    let ret = ret.as_ref().map_or(TyS::Unit, |t| m.unaliased(t, generics));
                     // (an `async fn`'s callers get a `Promise` of its result)
                     let ret = if *is_async { TyS::Name("Promise".into(), vec![ret], *npos) } else { ret };
                     for t in args.iter().chain([&ret]) {
@@ -144,7 +144,8 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, read: &mut
             }
         }
         // the types, and the types they use (a record's fields, an enum's variants), whatever their names look
-        // like: the module's declarations say which names are types
+        // like: the module's declarations say which names are types. (An alias is only here when it is imported by name:
+        // elsewhere it is the type it stands for, and two modules may each have a `type Id`)
         while let Some(n) = types.pop() {
             let Some(it) = m.find(&n) else { continue };
             // (the prelude's `Option` / `Result`: the importing module has its own, the same type)
@@ -154,16 +155,18 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, read: &mut
                 continue;
             }
             // (an extern type is JS's: the same declaration here, and the types its members use)
-            if let Item::ExternType { params, members, origin, .. } = it {
+            if let Item::ExternType { origin, .. } = it {
                 let defined = origin.clone().unwrap_or(key.clone());
                 if done.insert((defined.clone(), n.clone())) {
+                    let mut it = it.clone();
+                    m.unalias(&mut it);
+                    let Item::ExternType { params, members, .. } = &it else { unreachable!() };
                     for m in members {
                         match m {
                             Member::Prop { ty, .. } => uses(ty, params, &mut types),
                             Member::Method { args, ret, .. } => args.iter().chain([ret]).for_each(|t| uses(t, params, &mut types)),
                         }
                     }
-                    let mut it = it.clone();
                     if let Item::ExternType { module: Some(spec), .. } = &mut it
                         && (spec.starts_with("./") || spec.starts_with("../"))
                     {
@@ -180,7 +183,8 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, read: &mut
                 continue;
             }
             let mut it = it.clone();
-            let (Item::Record { from: f, .. } | Item::Enum { from: f, .. }) = &mut it else { continue };
+            m.unalias(&mut it);
+            let (Item::Record { from: f, .. } | Item::Enum { from: f, .. } | Item::Alias { from: f, .. }) = &mut it else { continue };
             // where the type is defined: this module, or the module or TS file it came from
             let defined = match f {
                 Some(TsFrom { zsc: Some(z), .. }) => z.clone(),
@@ -203,6 +207,7 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, read: &mut
                         uses(t, params, &mut types);
                     }
                 }
+                Item::Alias { params, ty, .. } => uses(ty, params, &mut types),
                 Item::Enum { params, variants, .. } => {
                     for (_, ts, r) in variants {
                         for t in ts.iter().chain(r.iter()) {
@@ -289,6 +294,52 @@ fn written(t: &NTy, pos: Pos) -> TyS {
     }
 }
 
+impl Module {
+    /// `it` with the type each alias of the module stands for in its place
+    fn unalias(&self, it: &mut Item) {
+        match it {
+            Item::Record { params, fields, .. } => fields.iter_mut().for_each(|f| f.1 = self.unaliased(&f.1, params)),
+            Item::Enum { params, variants, .. } => variants.iter_mut().flat_map(|v| v.1.iter_mut().chain(&mut v.2)).for_each(|t| *t = self.unaliased(t, params)),
+            Item::Alias { params, ty, .. } => *ty = self.unaliased(ty, params),
+            Item::ExternType { params, members, .. } => {
+                for m in members {
+                    match m {
+                        Member::Prop { ty, .. } => *ty = self.unaliased(ty, params),
+                        Member::Method { args, ret, .. } => args.iter_mut().chain([ret]).for_each(|t| *t = self.unaliased(t, params)),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `params`: the generic parameters in scope. (The checker has read the module: no alias is part of itself, and none
+    /// is too large)
+    fn unaliased(&self, t: &TyS, params: &[String]) -> TyS {
+        // (`of`: what stands for each of the parameters, inside an alias)
+        fn go(m: &Module, t: &TyS, params: &[String], of: Option<&[TyS]>) -> TyS {
+            let all = |ts: &[TyS]| ts.iter().map(|t| go(m, t, params, of)).collect::<Vec<_>>();
+            match t {
+                TyS::Name(n, args, pos) => {
+                    if let Some(k) = params.iter().position(|p| p == n) {
+                        return of.map_or(t.clone(), |ts| ts[k].clone());
+                    }
+                    let args = all(args);
+                    match m.find(n) {
+                        Some(Item::Alias { params, ty, .. }) => go(m, ty, params, Some(&args)),
+                        _ => TyS::Name(n.clone(), args, *pos),
+                    }
+                }
+                TyS::Tuple(ts) => TyS::Tuple(all(ts)),
+                TyS::Rec(fs) => TyS::Rec(fs.iter().map(|(n, t, o, p)| (n.clone(), go(m, t, params, of), *o, *p)).collect()),
+                TyS::Fn(a, r) => TyS::Fn(a.iter().map(|(n, t)| (n.clone(), go(m, t, params, of))).collect(), Box::new(go(m, r, params, of))),
+                TyS::Unit => TyS::Unit,
+            }
+        }
+        go(self, t, params, None)
+    }
+}
+
 /// The named types `t` uses (not its generic parameters, not the built-in ones)
 fn uses(t: &TyS, params: &[String], out: &mut Vec<String>) {
     match t {
@@ -303,7 +354,7 @@ fn uses(t: &TyS, params: &[String], out: &mut Vec<String>) {
         TyS::Tuple(ts) => ts.iter().for_each(|t| uses(t, params, out)),
         TyS::Rec(fs) => fs.iter().for_each(|f| uses(&f.1, params, out)),
         TyS::Fn(a, r) => {
-            a.iter().for_each(|t| uses(t, params, out));
+            a.iter().for_each(|a| uses(&a.1, params, out));
             uses(r, params, out);
         }
         TyS::Unit => {}
@@ -353,7 +404,7 @@ impl Module {
 
     fn find(&self, n: &str) -> Option<&Item> {
         self.items.iter().find(|it| match it {
-            Item::Record { name, .. } | Item::Enum { name, .. } | Item::Fn { name, .. } | Item::WasmFn { name, .. } | Item::NativeFn { name, .. } | Item::ExternType { name, .. } => name == n,
+            Item::Record { name, .. } | Item::Enum { name, .. } | Item::Fn { name, .. } | Item::WasmFn { name, .. } | Item::NativeFn { name, .. } | Item::ExternType { name, .. } | Item::Alias { name, .. } => name == n,
             _ => false,
         })
     }

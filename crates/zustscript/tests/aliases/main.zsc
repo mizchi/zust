@@ -1,0 +1,36 @@
+import { Handler, Id, OnPick, Todo, entries, entry } from "./lib.zsc";
+
+// (a type may use an alias that comes after it, and an alias a type that has it in a field)
+type Tree = { value: Id, kids: Kids }
+type Kids = Array<Tree>
+type Env = Array<(String, f64)>
+type Maybe = Option<String>
+type Step = (n: i32) => (m: i32) => i32
+type Table<V> = Map<String, V>
+type Index<K> = Map<K, Id>;
+type Num2 = (f64, f64)
+type Shown = { on: OnPick, all: Array<OnPick>, name?: Maybe, env: Env, later?: Handler<Id> }
+enum Msg { Pick(OnPick), Set(Env), Go(Handler<String>, Id) }
+
+export fn id_of(t: Todo) -> Id { t.id }
+export fn sum(t: Tree) -> Id { t.kids.fold(t.value, (n, k) => n + sum(k)) }
+export fn lookup(env: Env, name: String) -> Option<f64> { env.find((e) => e.0 == name).map((e) => e.1) }
+export fn adder(n: i32) -> Step { (m) => (k) => n + m + k }
+export fn call(s: Step) -> i32 { s(1)(2) }
+export fn picked(on: OnPick, ids: Array<Id>) -> () { for i in ids { on(i, `n${i}`); } }
+export fn handled<E>(h: Handler<E>, e: E) -> Maybe { h(e) }
+export fn counts(xs: Array<String>) -> Table<i32> { Map::from(xs.map((x) => (x, x.len()))) }
+fn at<K: Hash>(m: Index<K>, k: K) -> Id { m.get(k).unwrap_or(0) }
+export fn indexed() -> Id { at(Map::from([("a", 3)]), "a") }
+export fn shown(s: Shown) -> i32 { s.on(1, "s"); s.all.len() + s.env.len() }
+export fn first(m: Msg) -> i32 { match m { Pick(_) => 0, Set(e) => e.len(), Go(h, i) => { h("x"); i } } }
+export fn scaled<T: Float>(p: (T, T), f: (x: T) => T) -> (T, T) { (f(p.0), f(p.1)) }
+export fn swap(p: Num2) -> Num2 { let (a, b) = p; (b, a) }
+export fn todos() -> Array<(String, i32)> { let ts: Array<Todo> = [{ id: 1, title: "a" }, { id: 2, title: "b" }]; entries(ts) }
+export fn one(t: Todo) -> String { let (title, _) = entry(t); title }
+export async fn later(f: () => Id) -> Env { [("x", f() as f64)] }
+
+// (`(T)` is `T`; the arm's `=>` after a cast; a tuple of one)
+export fn parens(x: (i32), f: ((i32) => i32)) -> (i32) { match x { n if n == 2.0 as (i32) => f(n), (n) => n } }
+export fn one_of(p: (i32,)) -> i32 { let (a,) = p; a }
+export fn curried(f: (a: (i32) => i32, i: i32) => i32) -> i32 { f((x) => x * 2, 4) }

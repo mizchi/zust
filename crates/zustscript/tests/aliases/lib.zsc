@@ -1,0 +1,9 @@
+// other names for types, which main.zsc imports
+export type Id = i32
+export type OnPick = (id: Id, name: String) => ()
+export type Handler<E> = (event: E) => Option<String>
+type Pair<A, B> = (A, B)
+export type Entry = Pair<String, Id>
+export type Todo = { id: Id, title: String, onPick?: OnPick }
+export fn entry(t: Todo) -> Entry { (t.title, t.id) }
+export fn entries(ts: Array<Todo>) -> Array<Entry> { ts.map(entry) }

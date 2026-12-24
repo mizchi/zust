@@ -1,0 +1,4 @@
+// expect: `M` is another name for `Ms`: a pattern has the type's own name, or none (`{ x, y }`)
+type Ms = { x: i32 }
+type M = Ms
+fn f(m: M) -> i32 { let M { x } = m; x }

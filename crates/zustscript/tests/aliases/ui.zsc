@@ -1,0 +1,12 @@
+import { Id, OnPick, Todo } from "./lib.zsc";
+extern "react" fn useState<T>(init: T) -> (T, SetState<T>) = "useState";
+type SetState<T> = (next: T) => ()
+type Children = Array<Jsx>
+type RowProps = { todo: Todo, onPick: OnPick }
+fn Row({ todo, onPick }: RowProps) -> Jsx { <li onClick={() => onPick(todo.id, todo.title)}>{todo.title}</li> }
+export fn List({ todos, initial }: { todos: Array<Todo>, initial: Id }) -> Jsx {
+  let (picked, setPicked) = useState(initial);
+  let pick: OnPick = (id, _) => setPicked(id);
+  let rows: Children = todos.map((t) => <Row key={t.id} todo={t} onPick={pick} />);
+  <ul title={`${picked}`}>{rows}</ul>
+}

@@ -26,6 +26,7 @@ export default grammar({
     // (`A if () => ..`: the guard `()` and an arm, or a closure)
     [$.unit, $.closure_parameters],
     [$._expression, $.single_field_record],
+    [$.tuple_type],
     // (`(`: a pattern in a closure's parameter, or an expression)
     [$.path_expression, $.variant_identifier],
     [$.record_expression, $.field_identifier],
@@ -63,7 +64,7 @@ export default grammar({
     visibility: (_) => choice('export', 'pub'),
 
     type_item: ($) =>
-      seq(optional($.visibility), 'type', field('name', $.type_identifier), optional($.type_parameters), '=', $.record_type),
+      seq(optional($.visibility), 'type', field('name', $.type_identifier), optional($.type_parameters), '=', field('type', $._type), optional(';')),
 
     record_type: ($) => seq('{', commaSep($.field_declaration), '}'),
     // (`note?: T`: an optional field)
@@ -182,10 +183,13 @@ export default grammar({
     char: (_) => token(seq("'", choice(/[^'\\]/, /\\./, /\\u\{[0-9a-fA-F]+\}/), "'")),
 
     // ---- types
-    _type: ($) => choice($.primitive_type, $.type_identifier, $.generic_type, $.function_type, $.tuple_type, $.unit_type, $.record_type),
+    _type: ($) => choice($.primitive_type, $.type_identifier, $.generic_type, $.function_type, $.parenthesized_type, $.tuple_type, $.unit_type, $.record_type),
     primitive_type: (_) => choice('i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64', 'usize', 'isize', 'f32', 'f64', 'bool', 'String', 'str'),
     generic_type: ($) => seq(field('name', $.type_identifier), '<', commaSep($._type), '>'),
-    function_type: ($) => prec.right(seq('fn', '(', commaSep($._type), ')', optional(seq('->', $._type)))),
+    // `(id: i32) => ()`, `(i32) => ()`
+    function_type: ($) => prec.right(seq('(', choice(commaSep($._type), commaSep($.named_parameter)), ')', '=>', field('result', $._type))),
+    named_parameter: ($) => seq(field('name', $.identifier), ':', field('type', $._type)),
+    parenthesized_type: ($) => seq('(', $._type, ')'),
     tuple_type: ($) => seq('(', $._type, ',', commaSep($._type), ')'),
     unit_type: (_) => seq('(', ')'),
 
@@ -293,7 +297,7 @@ export default grammar({
     await_expression: ($) => prec(PREC.unary, seq('await', $._expression)),
     // `e?`
     try_expression: ($) => prec(PREC.postfix, seq($._expression, '?')),
-    cast_expression: ($) => prec.left(PREC.cast, seq($._expression, 'as', choice($.primitive_type, $.type_identifier))),
+    cast_expression: ($) => prec.left(PREC.cast, seq($._expression, 'as', choice($.primitive_type, $.type_identifier, $.parenthesized_type))),
     binary_expression: ($) =>
       choice(
         ...[

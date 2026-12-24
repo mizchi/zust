@@ -157,6 +157,9 @@ pub struct FnSig {
     pub ret: Ty,
 }
 
+/// (name → its type parameters, and its type)
+pub type Aliases = HashMap<String, (Vec<String>, Ty)>;
+
 #[derive(Default, Clone)]
 pub struct Info {
     pub callee: HashMap<Id, Callee>,
@@ -186,6 +189,8 @@ pub struct Info {
     pub variant_of: HashMap<String, String>,
     pub fns: HashMap<String, FnSig>,
     pub ext_types: HashMap<String, ExtType>,
+    /// `type OnToggle = (id: i32) => ()`: its type parameters, and the type it is another name for
+    pub aliases: Aliases,
     /// the externs that are another zustscript module's functions (no conversion at the call), and whether each is native
     pub zsc_externs: HashMap<String, bool>,
     /// each property read and method call of an extern type: (the type, the member)
@@ -796,7 +801,7 @@ impl Checker {
         }
         let Some(n) = &mut self.notes else { return };
         let (pos, params, foreign) = match it {
-            Item::Record { params, pos, from, .. } | Item::Enum { params, pos, from, .. } => (pos, params, from.is_some() || is_prelude(*pos)),
+            Item::Record { params, pos, from, .. } | Item::Enum { params, pos, from, .. } | Item::Alias { params, pos, from, .. } => (pos, params, from.is_some() || is_prelude(*pos)),
             Item::Fn { generics, pos, .. } => (pos, generics, false),
             Item::Extern { generics, pos, zsc, .. } => (pos, generics, zsc.is_some()),
             Item::ExternType { params, pos, origin, .. } => (pos, params, origin.is_some()),
@@ -1102,8 +1107,8 @@ impl Checker {
             Ty::Unit => "()".into(),
             Ty::Jsx => "Jsx".into(),
             Ty::Array(a) => format!("Array<{}>", self.show(&a)),
-            Ty::Tuple(ts) => format!("({})", ts.iter().map(|t| self.show(t)).collect::<Vec<_>>().join(", ")),
-            Ty::Fn(a, r) => format!("fn({}) -> {}", a.iter().map(|t| self.show(t)).collect::<Vec<_>>().join(", "), self.show(&r)),
+            Ty::Tuple(ts) => format!("({}{})", ts.iter().map(|t| self.show(t)).collect::<Vec<_>>().join(", "), if ts.len() == 1 { "," } else { "" }),
+            Ty::Fn(a, r) => format!("({}) => {}", a.iter().map(|t| self.show(t)).collect::<Vec<_>>().join(", "), self.show(&r)),
             Ty::Named(n, a) if a.is_empty() => n,
             t if let Some(fs) = anon_types(&t) => anon_text(&fs, |t| self.show(t)),
             Ty::Named(n, a) => format!("{n}<{}>", a.iter().map(|t| self.show(t)).collect::<Vec<_>>().join(", ")),
@@ -1132,7 +1137,7 @@ impl Checker {
                 }
                 of
             }
-            TyS::Fn(a, r) => Ty::Fn(a.iter().map(|t| self.ty_of(t, params)).collect(), Box::new(self.ty_of(r, params))),
+            TyS::Fn(a, r) => Ty::Fn(a.iter().map(|a| self.ty_of(&a.1, params)).collect(), Box::new(self.ty_of(r, params))),
             TyS::Name(n, args, pos) => {
                 if self.notes.is_some() {
                     let param = params.contains(n);
@@ -1170,6 +1175,10 @@ impl Checker {
                         promise(args.into_iter().next().unwrap_or(Ty::Unit))
                     }
                     _ if params.contains(n) => Ty::Param(n.clone()),
+                    _ if self.info.aliases.contains_key(n) => {
+                        arity(self, self.info.aliases[n].0.len());
+                        self.alias(n, args, *pos)
+                    }
                     _ => {
                         let want = if let Some(r) = self.info.records.get(n) {
                             r.params.len()
@@ -1190,7 +1199,15 @@ impl Checker {
                             self.err(*pos, format!("unknown type `{n}`: the prelude's `{n}` is left out of this file, because another enum has a variant named like one of its own ({}). Rename that variant", vs.join(", ")));
                             return Ty::Unit;
                         } else {
-                            self.unknown(*pos, n, format!("unknown type `{n}`"));
+                            // (TS's names)
+                            let is = match n.as_str() {
+                                "string" => ": write `String`",
+                                "number" => ": write `i32` or `f64`",
+                                "boolean" => ": write `bool`",
+                                "void" => ": write `()`",
+                                _ => "",
+                            };
+                            self.unknown(*pos, n, format!("unknown type `{n}`{is}"));
                             return Ty::Unit;
                         };
                         arity(self, want);
@@ -1199,6 +1216,101 @@ impl Checker {
                 }
             }
         }
+    }
+
+    /// The aliases' types, each after those it uses. One that is part of itself is an error (a record or an enum can be)
+    fn aliases(&mut self, items: &[Item]) {
+        fn uses<'a>(t: &'a TyS, out: &mut Vec<&'a str>) {
+            match t {
+                TyS::Name(n, args, _) => {
+                    out.push(n);
+                    args.iter().for_each(|a| uses(a, out));
+                }
+                TyS::Tuple(ts) => ts.iter().for_each(|t| uses(t, out)),
+                TyS::Rec(fs) => fs.iter().for_each(|f| uses(&f.1, out)),
+                TyS::Fn(a, r) => a.iter().map(|a| &a.1).chain([&**r]).for_each(|t| uses(t, out)),
+                TyS::Unit => {}
+            }
+        }
+        let of: HashMap<&str, &Item> = items.iter().filter_map(|it| if let Item::Alias { name, .. } = it { Some((name.as_str(), it)) } else { None }).collect();
+        // (false: those it uses are being read; true: it is read)
+        let mut done: HashMap<&str, bool> = HashMap::new();
+        for it in items {
+            let Item::Alias { name, .. } = it else { continue };
+            let mut todo = vec![(name.as_str(), false)];
+            while let Some((n, ready)) = todo.pop() {
+                let Item::Alias { params, ty, pos, .. } = of[n] else { unreachable!() };
+                if !ready {
+                    if done.contains_key(n) {
+                        continue;
+                    }
+                    done.insert(n, false);
+                    todo.push((n, true));
+                    let mut used = vec![];
+                    uses(ty, &mut used);
+                    for p in params.iter().filter(|p| !used.contains(&p.as_str())) {
+                        self.err(*pos, format!("`{n}` does not use its type parameter `{p}`"));
+                    }
+                    for u in used.into_iter().filter(|u| of.contains_key(u) && !params.iter().any(|p| p == u)) {
+                        match done.get(u) {
+                            Some(true) => {}
+                            // (its type is `()` until it is read, which is what the error leaves)
+                            Some(false) => {
+                                self.err(*pos, format!("`{n}` is another name for a type that has `{n}` in it: a type that holds itself is a `type` with fields (`type Node = {{ kids: Array<Node> }}`) or an `enum`"));
+                            }
+                            None => todo.push((u, false)),
+                        }
+                    }
+                    continue;
+                }
+                self.note_item(of[n]);
+                let checks = self.key_checks.len();
+                let t = self.ty_of(ty, params);
+                // (a key that is a parameter is checked where the alias is used)
+                let mut k = 0;
+                self.key_checks.retain(|c| {
+                    k += 1;
+                    k <= checks || !has_param(&c.1)
+                });
+                let large = ty_size(&t, MAX_ALIAS + 1) > MAX_ALIAS;
+                if large {
+                    self.err(*pos, format!("`{n}` stands for a type that is too large"));
+                }
+                self.info.aliases.insert(n.to_string(), (params.clone(), if large { Ty::Unit } else { t }));
+                done.insert(n, true);
+            }
+        }
+    }
+
+    /// The type the alias `n` stands for, with `args`
+    fn alias(&mut self, n: &str, args: Vec<Ty>, pos: Pos) -> Ty {
+        let (params, t) = &self.info.aliases[n];
+        if params.is_empty() {
+            return t.clone();
+        }
+        let m: HashMap<String, Ty> = params.iter().cloned().zip(args.into_iter().chain(std::iter::repeat(Ty::Unit))).collect();
+        let sizes = m.iter().map(|(p, t)| (p.clone(), ty_size(t, MAX_ALIAS + 1))).collect();
+        if subst_size(t, &sizes, MAX_ALIAS + 1) > MAX_ALIAS {
+            self.err(pos, format!("`{n}` stands for a type that is too large here"));
+            return Ty::Unit;
+        }
+        let mut keys = vec![];
+        map_keys(t, &mut keys);
+        let keys: Vec<Ty> = keys.iter().filter(|k| has_param(k)).map(|k| Self::subst_params(k, &m)).collect();
+        let t = Self::subst_params(t, &m);
+        self.key_checks.extend(keys.into_iter().map(|k| (pos, k, self.bounds.clone())));
+        t
+    }
+
+    /// `M` is another name for `Meters`
+    fn alias_of(&self, n: &str) -> String {
+        format!("`{n}` is another name for `{}`", self.show(&self.info.aliases[n].1))
+    }
+
+    /// Why `n::..` is not found, when `n` is an alias
+    fn path_alias(&self, n: Option<&String>) -> Option<String> {
+        let n = n.filter(|n| self.info.aliases.contains_key(*n))?;
+        Some(format!("{}: before `::`, write the type's own name", self.alias_of(n)))
     }
 
     fn subst_params(t: &Ty, m: &HashMap<String, Ty>) -> Ty {
@@ -1229,25 +1341,28 @@ impl Checker {
             // (`Promise` is the built-in type of `async` / `await`: no record or enum takes its name)
             // (`Map` / `Set` are the built-in collections, in every output: an extern type of another JS class named so
             // would be `ReadonlyMap` / `ReadonlySet` in the .d.ts)
-            if let Item::Record { name, pos, .. } | Item::Enum { name, pos, .. } | Item::ExternType { name, pos, .. } = it {
+            if let Item::Record { name, pos, .. } | Item::Enum { name, pos, .. } | Item::ExternType { name, pos, .. } | Item::Alias { name, pos, .. } = it {
+                if BUILTIN.contains(&name.as_str()) || TYPED.iter().any(|t| t.0 == name) {
+                    self.err(*pos, format!("`{name}` is a built-in type: name this type otherwise"));
+                }
                 if name == "Map" || name == "Set" {
                     self.err(*pos, format!("`{name}` is the built-in collection: name this type otherwise"));
                 }
                 let prelude_type = matches!(it, Item::ExternType { .. }) && (PRELUDE.iter().any(|p| p.0 == name) || name == "Promise");
-                let duplicate = self.info.records.contains_key(name) || self.info.enums.contains_key(name) || self.info.ext_types.contains_key(name);
+                let duplicate = self.info.aliases.contains_key(name) || self.info.records.contains_key(name) || self.info.enums.contains_key(name) || self.info.ext_types.contains_key(name);
                 duplicate_names |= duplicate;
                 if prelude_type || duplicate {
                     self.err(*pos, format!("the type `{name}` is defined twice"));
                 }
             }
-            if let Item::Record { name, pos, .. } | Item::Enum { name, pos, .. } = it {
+            if let Item::Record { name, pos, .. } | Item::Enum { name, pos, .. } | Item::Alias { name, pos, .. } = it {
                 if name == "Promise" {
                     self.err(*pos, "`Promise` is the built-in type of `async` / `await`: name this type otherwise");
                 }
             }
             // (`Option` / `Result` are the prelude's: a file written before the prelude may declare them the same way)
             match it {
-                Item::Record { name, pos, .. } if PRELUDE.iter().any(|p| p.0 == name) => {
+                Item::Record { name, pos, .. } | Item::Alias { name, pos, .. } if PRELUDE.iter().any(|p| p.0 == name) => {
                     self.err(*pos, format!("`{name}` is the prelude's type: remove this declaration, or name the type otherwise"));
                 }
                 Item::Enum { name, params, variants, pos, shape, .. } if PRELUDE.iter().any(|p| p.0 == name) && (shape.is_some() || !prelude_shaped(name, params, variants)) => {
@@ -1261,6 +1376,9 @@ impl Checker {
                 }
                 Item::Enum { name, params, .. } => {
                     self.info.enums.insert(name.clone(), EnumDef { params: params.clone(), variants: vec![], ops: HashMap::new(), ts: None });
+                }
+                Item::Alias { name, params, .. } => {
+                    self.info.aliases.insert(name.clone(), (params.clone(), Ty::Unit));
                 }
                 Item::ExternType { name, params, .. } => {
                     self.info.ext_types.insert(name.clone(), ExtType { params: params.clone(), props: vec![], methods: vec![] });
@@ -1277,6 +1395,7 @@ impl Checker {
         if duplicate_names {
             return;
         }
+        self.aliases(items);
         for it in items {
             self.note_item(it);
             if let Item::Record { name, from: Some(f), .. } | Item::Enum { name, from: Some(f), .. } = it {
@@ -1310,6 +1429,11 @@ impl Checker {
                     e.ts = from.as_ref().and_then(|f| f.repr.clone()).or_else(|| shape.as_ref().map(|s| s.js.clone()));
                 }
                 Item::Fn { name, generics, bounds, args, ret, pos, is_async, wasm, simd, only, public, .. } => {
+                    if let Some((t, _)) = name.split_once('$')
+                        && self.info.aliases.contains_key(t)
+                    {
+                        self.err(*pos, format!("{}: write the `impl` of a type that has a name of its own", self.alias_of(t)));
+                    }
                     if name.contains('$') && args.first().is_some_and(|a| a.0 == "self") {
                         self.info.self_methods.insert(name.clone());
                     }
@@ -1399,7 +1523,7 @@ impl Checker {
                     x.props = props;
                     x.methods = methods;
                 }
-                Item::WasmRaw(..) | Item::NativeRaw(..) | Item::ImportType { .. } => {}
+                Item::WasmRaw(..) | Item::NativeRaw(..) | Item::ImportType { .. } | Item::Alias { .. } => {}
             }
         }
         let mut errs = vec![];
@@ -1832,12 +1956,14 @@ impl Checker {
                     self.found(Place::Path(en.clone()));
                 }
                 let Some(e) = self.info.variant_of.get(v).cloned() else {
-                    return self.unknown(*vpos, v, format!("unknown variant `{v}`"));
+                    let m = self.path_alias(en.as_ref()).unwrap_or_else(|| format!("unknown variant `{v}`"));
+                    return self.unknown(*vpos, v, m);
                 };
                 if let Some(en) = en
                     && *en != e
                 {
-                    return self.err(*vpos, format!("`{v}` is a variant of `{e}`, not `{en}`"));
+                    let m = self.path_alias(Some(en)).unwrap_or_else(|| format!("`{v}` is a variant of `{e}`, not `{en}`"));
+                    return self.err(*vpos, m);
                 }
                 let vat = if en.is_some() { self.pat_at(*vpos, 0) } else { Some(*vpos) };
                 self.note(vat, v, || What::Variant(e.clone(), v.clone()));
@@ -1939,7 +2065,8 @@ impl Checker {
                     _ => written,
                 };
                 let Some(r) = self.info.records.get(n) else {
-                    return self.unknown(*rpos, n, format!("`{n}` is not a record type"));
+                    let m = if self.info.aliases.contains_key(n) { format!("{}: a pattern has the type's own name, or none (`{{ x, y }}`)", self.alias_of(n)) } else { format!("`{n}` is not a record type") };
+                    return self.unknown(*rpos, n, m);
                 };
                 let params = r.params.clone();
                 let fields = r.fields.clone();
@@ -3011,7 +3138,8 @@ impl Checker {
                     _ => written,
                 };
                 let Some(r) = self.info.records.get(n) else {
-                    self.unknown(pos, n, format!("unknown record type `{n}`"));
+                    let m = if self.info.aliases.contains_key(n) { format!("{}: a record is written with the type's own name, or none (`{{ x: 1 }}`)", self.alias_of(n)) } else { format!("unknown record type `{n}`") };
+                    self.unknown(pos, n, m);
                     return self.fresh();
                 };
                 let params = r.params.clone();
@@ -3213,13 +3341,15 @@ impl Checker {
 
     fn variant(&mut self, id: Id, pos: Pos, en: Option<&String>, v: &str) -> Ty {
         let Some(e) = self.info.variant_of.get(v).cloned() else {
-            self.unknown(pos, v, format!("unknown variant `{v}`"));
+            let m = self.path_alias(en).unwrap_or_else(|| format!("unknown variant `{v}`"));
+            self.unknown(pos, v, m);
             return self.fresh();
         };
         if let Some(en) = en
             && *en != e
         {
-            self.err(pos, format!("`{v}` is a variant of `{e}`, not `{en}`"));
+            let m = self.path_alias(Some(en)).unwrap_or_else(|| format!("`{v}` is a variant of `{e}`, not `{en}`"));
+            self.err(pos, m);
         }
         self.info.callee.insert(id, Callee::Variant(e.clone()));
         let def = &self.info.enums[&e];
@@ -3641,7 +3771,7 @@ pub fn infer_effects(items: &[Item], info: &mut Info, errors: &mut Vec<(Pos, Str
             let mut w = EffWalk { info, errors: vec![], conts: vec![], in_closure: 0 };
             w.expr(body);
             errors.extend(w.errors);
-            if matches!(ret, Some(TyS::Name(r, _, _)) if r == "Jsx") && !info.effects[name].is_empty() {
+            if ret.is_some() && info.fns.get(name).is_some_and(|f| f.ret == Ty::Jsx) && !info.effects[name].is_empty() {
                 let e: Vec<&String> = info.effects[name].iter().collect();
                 errors.push((*pos, format!("component `{name}` performs {e:?}: handle it inside (rendering cannot be suspended)")));
             }
@@ -3880,6 +4010,35 @@ fn tail_resumes(e: &Expr, k: &str) -> bool {
         _ => false,
     }
 }
+
+/// The most parts the type of an alias may have, written out
+const MAX_ALIAS: usize = 1000;
+
+fn ty_parts(t: &Ty) -> Vec<&Ty> {
+    match t {
+        Ty::Array(a) | Ty::Typed(a) => vec![a],
+        Ty::Tuple(ts) | Ty::Named(_, ts) => ts.iter().collect(),
+        Ty::Fn(a, r) => a.iter().chain([&**r]).collect(),
+        _ => vec![],
+    }
+}
+
+fn has_param(t: &Ty) -> bool {
+    matches!(t, Ty::Param(_)) || ty_parts(t).into_iter().any(has_param)
+}
+
+/// The types of the keys of the maps and sets in `t`
+fn map_keys<'a>(t: &'a Ty, out: &mut Vec<&'a Ty>) {
+    if let Ty::Named(n, a) = t
+        && (n == "Map" || n == "Set")
+    {
+        out.extend(a.first());
+    }
+    ty_parts(t).into_iter().for_each(|t| map_keys(t, out));
+}
+
+/// The types `ty_of` knows by name, besides [`TYPED`] and those that have an error of their own
+const BUILTIN: &[&str] = &["i32", "u32", "i64", "f32", "f64", "String", "bool", "Jsx", "Array"];
 
 pub fn mentions(e: &Expr, k: &str) -> bool {
     matches!(&e.kind, EK::Var(n) if n == k) || subexprs(e).into_iter().any(|c| mentions(c, k))

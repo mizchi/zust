@@ -1,0 +1,3 @@
+// expect: `P` takes 1 type argument(s), found 0
+type P<T> = (T, T)
+fn f(a: P) -> i32 { 1 }

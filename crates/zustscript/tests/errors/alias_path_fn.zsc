@@ -1,0 +1,3 @@
+// expect: `Table` is another name for `Map<String, i32>`: before `::`, write the type's own name
+type Table = Map<String, i32>
+fn f() -> Table { Table::new() }

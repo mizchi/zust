@@ -1,0 +1,2 @@
+// expect: a tuple's fields have no names
+type F = (a: i32)
