@@ -2407,7 +2407,9 @@ struct DefinitionEditions<'a> {
     /// The `$x` occurrence for the next argument token, the first of a fragment (OriginMark::Occurrence)
     occurrence: Option<(u32, u32)>,
     // A substituted expression reused within one transcription has the
-    // same input span. Keep its first template position for joined spans.
+    // same input span. A standalone substitution can supply the start
+    // of a later joined span. Two separate postfix chains have their
+    // own starts (e.g. `$a.as_ptr()` and `$a.len()`).
     fragment_starts: HashMap<usize, usize>,
     /// Whether the template tokens being transcribed are a struct literal's fields, `S { $x }`
     struct_fields: bool,
@@ -3535,7 +3537,11 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                             && let (Some(at), Some(first)) = (site, ts.first())
                             && let Some(key) = span_start(first.span())
                         {
-                            site = Some(*editions.fragment_starts.entry(key).or_insert(at));
+                            if joined {
+                                site = editions.fragment_starts.get(&key).copied().or(site);
+                            } else {
+                                editions.fragment_starts.entry(key).or_insert(at);
+                            }
                         }
                         editions.occurrence_at(match reference {
                             Some(amp) => span_start(amp.span()),

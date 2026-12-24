@@ -648,6 +648,7 @@ pub struct TextTypes {
     /// an error rustc gives at the end of the fn's type check, where no other error is (E0283 of a sum's S nothing
     /// gives: Inf::finish_open_sums): reported once the body's check passes
     pub ambiguity: Option<(crate::parse::Pos, String)>,
+    pub higher_ranked_origin: Option<(crate::parse::Pos, String)>,
     /// In editions with whole-variable captures, a closure cannot be
     /// an argument of the type of a variable it captures.
     pub recursive_closure: Option<crate::parse::Pos>,
@@ -1255,11 +1256,15 @@ fn infer_block(
     let r = s.resolve(ret);
     let ps = pvars.into_iter().map(|v| s.resolve(v)).collect();
     let mut out = LetTypes::default();
+    let mut open = false;
     for (k, v) in lets {
         if let Some(t) = s.resolve(v) {
             out.insert(k, t);
+        } else {
+            open = true;
         }
     }
+    let higher_ranked_origin = if s.user && open { higher_ranked_origin(&mut s) } else { None };
     // (同じ式を何度か推論し直すことがある: lets と同じく後の記録を使う)
     let mut recs: Vec<(*const Expr, u32)> = std::mem::take(&mut s.exprs);
     // (アドレスで並べ、同じアドレスは最後の記録だけ残す: 安定ソートなので記録順は保たれる)
@@ -1321,6 +1326,7 @@ fn infer_block(
         opaque_call_types: s.opaque_call_types,
         closure_param_bounds: s.closure_param_bounds,
         ambiguity: s.ambiguity,
+        higher_ranked_origin,
         recursive_closure,
         marker_origin,
         array_origin,
@@ -1341,6 +1347,152 @@ fn item_like_name(n: &str) -> bool {
         if b[i - 1] == b'_' && b[i - 2] == b'_' {
             return b[i].is_ascii_uppercase();
         }
+    }
+    false
+}
+
+/// A remaining hole in a wrapper can come from a higher-ranked predicate.
+/// Trace only unique impls, and use this to refine an existing inference
+/// failure, never to decide whether a program type checks.
+fn higher_ranked_origin(s: &mut Inf<'_>) -> Option<(crate::parse::Pos, String)> {
+    let p = s.s.prog;
+    if p.user_traits.is_empty() { return None }
+    for &(site, v) in &s.exprs {
+        // SAFETY: recorded expressions belong to the body or Inf::keep.
+        let expr = unsafe { &*site };
+        match expr {
+            Expr::Call(f, args) => {
+                let Expr::Path(None, path) = &**f else { continue };
+                let Some(id) = p.fn_by_p(&PPath::of(path), s.s.self_sid) else { continue };
+                let sig = &p.sigs[id as usize];
+                for (&ty, arg) in sig.params.iter().zip(args) {
+                    let Ty::Param(i) = ty else { continue };
+                    let Some((_, bounds)) = sig.generics.get(i as usize) else { continue };
+                    for bound in bounds {
+                        let Some((tr, arg_ty)) = bound.split_once('<') else { continue };
+                        let Some(rest) = arg_ty.trim_start().strip_prefix('&') else { continue };
+                        let Some(lt) = rest.split_whitespace().next() else { continue };
+                        if !lt.starts_with('\'') || matches!(lt, "'static" | "'_")
+                            || sig.regions.as_ref().is_some_and(|r| r.lts.iter().any(|l| l == lt)) { continue }
+                        let tr = tr.trim();
+                        let Some(&(_, var)) = s.exprs.iter().rev().find(|(ptr, _)| std::ptr::eq(*ptr, arg)) else { continue };
+                        if tied_trait_argument(&mut s.s, tr, var, 0) {
+                            return Some((crate::parse::expr_pos(expr), format!("implementation of `{tr}` is not general enough")));
+                        }
+                    }
+                }
+            }
+            Expr::MethodCall(_, method, _, _, span) if !p.assoc_regions.is_empty() && !p.assoc_param_fn_bounds.is_empty() => {
+                let Some((base, start, len)) = inferred_struct(&mut s.s, v) else { continue };
+                if len == 0 { continue }
+                let name = &p.structs[base as usize].name;
+                for (id, preds) in &p.fn_preds {
+                    if p.names[*id as usize].rsplit("::").next() != Some(method.as_str()) { continue }
+                    for (ty, _, bounds) in preds {
+                        let TySyn::Ref(true, ty) = ty else { continue };
+                        if !matches!(&**ty, TySyn::App(n, _) if n == name) { continue }
+                        for tr in bounds {
+                            if requires_fixed_item(&mut s.s, tr, base, start, len) {
+                                return Some((span.at, format!("the method `{method}` exists, but its trait bounds were not satisfied (E0599)")));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn inferred_struct(s: &mut Solver<'_>, v: u32) -> Option<(u32, u32, u32)> {
+    let root = s.find(v);
+    match s.shape[root as usize] {
+        Some(Shape::Adt(base, start, len)) => Some((base, start, len)),
+        Some(Shape::Known(Ty::Struct(id))) if s.prog.structs[id as usize].args.is_empty() => Some((s.prog.base_of(id), 0, 0)),
+        _ => None,
+    }
+}
+
+fn wrapper_impl<'p>(p: &'p Program, tr: &str, base: u32, borrowed: bool) -> Option<(&'p crate::traits::Clause, u32)> {
+    let mut matches = p.tdb.clauses.get(tr)?.iter().filter_map(|c| {
+        let ty = c.self_ty?;
+        let ty = if borrowed { let Ty::Ref(true, t) = ty else { return None }; *t } else { ty };
+        let Ty::Struct(id) = ty else { return None };
+        (p.base_of(id) == base).then_some((c, id))
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn wrapper_arg(s: &Solver<'_>, id: u32, start: u32, len: u32, ty: Ty) -> Option<u32> {
+    let i = s.prog.structs[id as usize].args.iter().position(|&t| t == ty)?;
+    (i < len as usize).then(|| s.adt_args[start as usize + i])
+}
+
+// A single fixed Self cannot supply Tr<&'a T> for every 'a if the
+// impl equates 'a with a region in Self. Follow forwarding predicates.
+fn tied_trait_argument(s: &mut Solver<'_>, tr: &str, v: u32, depth: usize) -> bool {
+    if depth > 32 { return false }
+    let Some((base, start, len)) = inferred_struct(s, v) else { return false };
+    let Some((c, id)) = wrapper_impl(s.prog, tr, base, false) else { return false };
+    match c.args.as_deref() {
+        Some([Ty::Ref(..)]) => c.head.as_ref().is_some_and(|h| {
+            h.trait_args.first().and_then(|a| a.first())
+                .is_some_and(|r| (*r as usize) < h.lts.len() && h.self_slots.contains(r))
+        }),
+        Some([Ty::Param(_)]) => c.body.iter().any(|pred| {
+            pred.tr == tr && pred.args == c.args && matches!(pred.ty, Ty::Param(_))
+                && wrapper_arg(s, id, start, len, pred.ty).is_some_and(|inner| tied_trait_argument(s, tr, inner, depth + 1))
+        }),
+        _ => false,
+    }
+}
+
+// A predicate for<'r> &'r mut S: Tr<Item = T> fixes T outside
+// the binder. An identity callback preserves a borrow from S.
+fn requires_fixed_item(s: &mut Solver<'_>, tr: &str, base: u32, start: u32, len: u32) -> bool {
+    let Some((c, id)) = wrapper_impl(s.prog, tr, base, true) else { return false };
+    for pred in &c.body {
+        let Ty::Ref(true, inner) = pred.ty else { continue };
+        if pred.tr != tr || !pred.hr.as_deref().is_some_and(|(_, lts)| !lts.is_empty()) { continue }
+        let Some(source) = wrapper_arg(s, id, start, len, *inner) else { continue };
+        for (name, ty) in &pred.eqs {
+            if matches!(ty, Ty::Param(_)) && lending_item(s, tr, name, source, 0) { return true }
+        }
+    }
+    false
+}
+
+fn lending_item(s: &mut Solver<'_>, tr: &str, name: &str, var: u32, depth: usize) -> bool {
+    if depth > 32 { return false }
+    let Some((base, start, len)) = inferred_struct(s, var) else { return false };
+    let p = s.prog;
+    let Some((c, id)) = wrapper_impl(p, tr, base, true) else { return false };
+    let Some(i) = p.assocs.iter().position(|a| a.name == name && a.trait_name == tr && Some(a.self_ty) == c.self_ty) else {
+        return false;
+    };
+    let item = p.assocs[i].value;
+    if matches!(item, Ty::Ref(..)) {
+        return p.assoc_regions.get(&(i as u32)).is_some_and(|(result, input, _, _)| {
+            input.first().is_some_and(|r| result.first() == Some(r) && c.head.as_ref().is_some_and(|h| (*r as usize) < h.lts.len()))
+        });
+    }
+    // The callback returns the impl's Item and consumes the projection
+    // of the nested source. Compare resolved binders, not their spelling.
+    for &(f, ref params, output) in p.assoc_param_fn_bounds.get(&(i as u32)).into_iter().flatten() {
+        let Some([Ty::Assoc(input)]) = params.as_deref() else { continue };
+        let Ty::Ref(true, source) = input.base else { continue };
+        if output != item || input.name != name || !c.body.iter().any(|pred| pred.tr == tr && pred.ty == input.base) {
+            continue;
+        }
+        let Some(var) = wrapper_arg(s, id, start, len, Ty::Param(f)) else { continue };
+        let root = s.find(var);
+        let Some(Shape::Clo(at, 1)) = s.shape[root as usize] else { continue };
+        let arg = s.find(s.adt_args[at as usize]);
+        if arg == s.find(s.adt_args[at as usize + 1]) && matches!(s.shape[arg as usize], Some(Shape::Ref(..)))
+            && let Some(inner) = wrapper_arg(s, id, start, len, *source)
+            && lending_item(s, tr, name, inner, depth + 1) { return true }
     }
     false
 }

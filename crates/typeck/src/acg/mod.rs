@@ -1638,6 +1638,10 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     });
     let recursive_closure = texts.recursive_closure.map(|pos| origin.diagnostic_pos(pos));
     let marker_origin = texts.marker_origin.map(|(call, marker)| (origin.diagnostic_pos(call), origin.diagnostic_pos(marker)));
+    let higher_ranked_origin = texts.higher_ranked_origin.take().map(|(pos, message)| {
+        let (line, col) = origin.diagnostic_pos(pos);
+        format!("{line}:{col}: {message}")
+    });
     let ambiguity = texts.ambiguity.take().map(|(pos, message)| {
         let (line, col) = origin.diagnostic_pos(pos);
         format!("{line}:{col}: {message}")
@@ -1781,6 +1785,11 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         (Err(e), Some((line, col))) if infer_failure(&e) => {
             Err(format!("{line}:{col}: mismatched types: closure captures a value containing its own type (E0308)"))
         }
+        (r, _) => r,
+    };
+    let r = match (r, higher_ranked_origin) {
+        (Err(e), Some(bound)) if (infer_failure(&e) && bound.ends_with("is not general enough"))
+            || (e.contains("cannot infer the type of this closure parameter") && bound.ends_with("(E0599)")) => Err(bound),
         (r, _) => r,
     };
     // Report an unconstrained marker where it enters the inferred value.

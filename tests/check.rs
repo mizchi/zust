@@ -18762,3 +18762,38 @@ fn new_range_gate_only_applies_to_the_range_iterator() {
         assert!(!errors.iter().any(|d| d.msg.contains("unstable library feature `new_range_remainder`")), "{other}: {errors:?}");
     }
 }
+
+#[test]
+fn forwarded_higher_ranked_reference_is_diagnosed_at_the_requirement() {
+    let source = r#"use std::marker::PhantomData;
+trait Feed<T> {}
+struct Input<T>(PhantomData<fn(T)>);
+impl<'a, T> Feed<&'a T> for Input<&'a T> {}
+struct Adapter<I> { inner: I }
+impl<T, I: Feed<T>> Feed<T> for Adapter<I> {}
+fn consume<I: for<'r> Feed<&'r u16>>(_: I) {}
+fn main() {
+    consume(Adapter {
+        inner: Input(PhantomData),
+    });
+}"#;
+    let check = |src: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(src);
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 9 && d.msg.contains("implementation of `Feed` is not general enough")), "{errors:?}");
+    let independent = check(&source.replace("for Input<&'a T>", "for Input<T>"));
+    assert!(!independent.iter().any(|d| d.msg.contains("not general enough")), "{independent:?}");
+}
+
+#[test]
+fn reused_macro_expression_keeps_distinct_postfix_locations() {
+    let source = r#"fn take(_: usize, _: u8) {}
+macro_rules! pass {
+    ($x:expr) => {
+        take($x.len(),
+             $x.len())
+    }
+}
+fn main() { pass!([1, 2]); }"#;
+    let errors = Session::new(Options::default()).check(source);
+    assert!(errors.iter().any(|d| d.line == 5 && d.msg.contains("mismatched types")), "{errors:?}");
+}

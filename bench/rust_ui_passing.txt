@@ -4625,6 +4625,7 @@ compile-fail	higher-ranked/higher-ranked-invalid-bounds.rs
 compile-fail	higher-ranked/higher-ranked-lifetime-equality.rs
 compile-fail	higher-ranked/higher-ranked-lifetime-error.rs
 compile-fail	higher-ranked/hr-fn-ptr-trait-impl-mismatch-29061.rs
+compile-fail	higher-ranked/hrtb-associated-type-leak-check-55731.rs
 compile-fail	higher-ranked/hrtb-fn-ptr-impl-not-general-enough-57936.rs
 check-pass	higher-ranked/hrtb-projection-closure-62201.rs
 compile-fail	higher-ranked/hrtb-with-assoc-type-projection.rs
@@ -4649,6 +4650,7 @@ run-pass	higher-ranked/trait-bounds/hrtb-closure-lifetime-infer.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-conflate-regions.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-debruijn-in-receiver.rs
 run-pass	higher-ranked/trait-bounds/hrtb-debruijn-object-types-in-closures.rs
+compile-fail	higher-ranked/trait-bounds/hrtb-doesnt-borrow-self-1.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-exists-forall-fn.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-exists-forall-trait-contravariant.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-exists-forall-trait-covariant.rs
