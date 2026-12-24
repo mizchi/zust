@@ -12353,6 +12353,23 @@ impl Inf<'_> {
                 }
             }
         }
+        // The first Extend impl can constrain an unknown receiver to
+        // Set<Set<T>> when both T and Set<T> are valid item patterns.
+        // Let later uses determine the receiver before selecting the impl.
+        if n == "extend" && avs.len() == 1 && tf.is_empty()
+            && let Some(id) = callee
+            && let sig = &prog.sigs[id as usize]
+            && sig.impl_trait.as_deref() == Some("Extend") && !prog.user_traits.contains("Extend")
+            && sig.ret == Ty::Unit && self.resolve(rv).is_none()
+            && let Some(item) = self.resolve(avs[0]).and_then(|arg| self.extend_item(arg))
+            && let Some(impls) = prog.impl_targs.get("Extend")
+            && impls.iter().filter(|(owner, args, generics)| {
+                Some(*owner) == sig.self_ty && matches!(args.as_slice(), [element]
+                    if prog.match_ty_exact(*element, item, &mut vec![None; *generics]))
+            }).nth(1).is_some()
+        {
+            return self.known(Ty::Unit);
+        }
         let callee = callee.map(|id| self.pick_by_trait_args(id, &avs, 1));
         if tf.is_empty() && let Some(id) = callee && self.result_overloads_of(id).is_some() {
             return self.apply_recv_overloaded(id, avs, rv);
