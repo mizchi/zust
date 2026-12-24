@@ -41660,7 +41660,7 @@ impl<K: Debug, V: Debug> Debug for BtIter<K, V> {
         l.finish()
     }
 }
-impl<K: Debug, V: Debug> Debug for BtIterMut<K, V> {
+impl<'a, K: Debug, V: Debug> Debug for BtIterMut<'a, K, V> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         let mut l = f.debug_list();
         let mut j = self.i;

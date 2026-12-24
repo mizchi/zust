@@ -1,0 +1,5 @@
+iter_mut: [(1, "a"), (2, "b")]
+iter_mut after next: [(2, "b")]
+{1: "z", 2: "b"}
+once: Once { inner: IntoIter { inner: Item { opt: Some(7) } } }
+once after next: Once { inner: IntoIter { inner: Item { opt: None } } }
