@@ -11274,12 +11274,14 @@ impl Cx<'_> {
         {
             return Ok(r);
         }
-        // (and the qualified form of it, `<libc::c_int>::try_from(x)`: as `<c_int>::try_from(x)`)
+        // (and the qualified form of it, `<libc::c_int>::try_from(x)`: as `<c_int>::try_from(x)`. Also of one of
+        // core::ffi's C types by its imported name, `<c_int>::max_value()` after `use libc::c_int` (wait-timeout))
         if let Expr::Path(Some(q), p) = strip_paren(func) {
             if let (crate::parse::Ty::Path(None, tp), [m]) = (&**q, p.segs.as_slice()) {
                 let n = tp.segs.len();
                 if n != 0 && !tp.global && tp.segs.iter().all(|s| s.args.is_empty() && s.fn_args.is_none())
-                    && (n >= 2 || self.prog.aliases.contains_key(&tp.segs[0].name))
+                    && (n >= 2 || self.prog.aliases.contains_key(&tp.segs[0].name)
+                        || crate::ast_types::ffi_alias(&tp.segs[0].name).is_some() && !self.prog.struct_index.contains_key(tp.segs[0].name.as_str()))
                     && tp.segs[..n - 1].iter().all(|s| matches!(s.name.as_str(), "crate" | "self" | "super") || s.name.starts_with(|c: char| c.is_ascii_lowercase()) && !self.prog.struct_index.contains_key(s.name.as_str()))
                     && Ty::prim(&tp.segs[n - 1].name).is_none()
                 {
