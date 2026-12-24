@@ -206,6 +206,54 @@ fn main() { accept(None); }
 }
 
 #[test]
+fn borrowed_tuple_infers_a_function_pointer_input_from_an_associated_type() {
+    let source = r#"
+trait Promising {
+    type Resolution;
+}
+struct Value;
+impl Promising for Value {
+    type Resolution = Value;
+}
+struct Function<F>(F);
+trait Callable { type Ret; }
+trait Unary: Callable { type A; }
+impl<T, R> Callable for fn(T) -> R { type Ret = R; }
+impl<T, R> Unary for fn(T) -> R { type A = T; }
+impl<T, B, R> Callable for fn(T, B) -> R { type Ret = R; }
+impl<T, B, R> Unary for fn(T, B) -> R { type A = T; }
+trait Args<F: Callable> {}
+impl<A, R, F: Unary<Ret = R, A = A>> Args<F> for (&A,) {}
+impl<F: Callable> Function<F> {
+    fn call<A: Args<F>>(&self, _: A) {}
+}
+struct Promise<T = Value>(Option<T>);
+impl Promise {
+    fn new_typed<T: Promising>(
+        cb: &mut dyn FnMut(Function<fn(T)>, Function<fn(Value)>),
+    ) -> Promise<T::Resolution> {
+        fn take<T>(_: T) {}
+        cb(Function(take::<T>), Function(take::<Value>));
+        Promise(None)
+    }
+}
+fn main() {
+    let p: Promise = Promise::new_typed(&mut |resolve, reject| {
+        resolve.call((&Value,));
+        reject.call((&Value,));
+    });
+    println!("{}", p.0.is_none());
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let wrong = source.replace("Unary for fn(T) -> R { type A = T;", "Unary for fn(T) -> R { type A = R;");
+    let diagnostics = check(&wrong);
+    assert!(!diagnostics.is_empty(), "the argument cannot be the unit return type");
+}
+
+#[test]
 fn function_pointer_associated_types_infer_borrowed_tuple_arguments() {
     let source = r#"
 #[derive(Clone)]
