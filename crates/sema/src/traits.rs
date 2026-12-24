@@ -4717,7 +4717,17 @@ impl Cx<'_> {
                 }
             }
             self.infer_projection_parameters(clause, &mut sol);
-            let concrete = head.iter().map(|&t| self.isubst(t, &sol, 0)).collect::<Option<Vec<_>>>().ok_or(())?;
+            // Keep the caller's spelling for a matched trait object. In
+            // particular, substituting R in FnMut() -> R may produce an
+            // explicit unit return where the caller omitted it.
+            let concrete = head.iter().zip(args).map(|(&t, &given)| {
+                if matches!((t, given), (Ty::Dyn(_), Ty::Dyn(_))) && ground(self.p, given, 0)
+                    && self.p.same_dyn_alias_type(self.p.partial_subst(t, &sol), given)
+                {
+                    return Some(given);
+                }
+                self.isubst(t, &sol, 0)
+            }).collect::<Option<Vec<_>>>().ok_or(())?;
             if !args.iter().zip(&concrete).all(|(&given, &actual)| given == actual || self.p.fits_holes(given, actual, 0)) {
                 continue;
             }
@@ -6593,6 +6603,9 @@ fn constrain_open_arg(p: &Program, formal: Ty, actual: Ty, shapes: &mut [Option<
         }
         (Ty::Slice(x), Ty::Slice(y)) | (Ty::Box(x), Ty::Box(y)) | (Ty::Array(x, _), Ty::Array(y, _)) => {
             constrain_open_arg(p, *x, *y, shapes)
+        }
+        (Ty::Dyn(_), Ty::Dyn(_)) if ground(p, actual, 0) => {
+            p.same_dyn_alias_type(p.partial_subst(formal, shapes), actual)
         }
         (Ty::Assoc(_), _) => true,
         (Ty::Fn(a), Ty::Fn(b)) => a.qualifiers() == b.qualifiers(),
