@@ -1698,6 +1698,9 @@ pub struct Program {
     /// The same of std's operator traits the program imports somewhere (op_imports, op_assign_imports) whose impl gives
     /// a type a method taking `self` beside an inherent one of the name (op_named_traits), for self_method_at
     pub op_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    /// Which of std's operator traits' methods (bits as op_imports') a type has beside an inherent method of the name
+    /// (op_rival_methods): the calls whose candidates the traits' imports decide between
+    pub op_rival_methods: std::sync::OnceLock<u16>,
     /// Aggregate trait scopes in groups of 63 names, built when queried.
     struct_trait_scopes: OnceLock<(Vec<String>, Vec<OnceLock<Vec<crate::lexer::TraitNameScope>>>)>,
     pub expanded_struct_trait_source: Option<String>,
@@ -4098,9 +4101,24 @@ impl Program {
     /// of the name (op_named_traits) are named in the scope over the item (op_trait_scopes), as its call reads them.
     /// The bits, not the scopes' lines, which an edit above the item moves
     pub fn op_scope_key(&self, item: usize, text: &str) -> Option<(u16, u16, u64)> {
-        const METHODS: [&str; 12] = [".add", ".sub", ".mul", ".div", ".rem", ".bitand", ".bitor", ".bitxor", ".shl", ".shr", ".neg", ".not"];
+        const METHODS: [&[u8]; 12] = [b"add", b"sub", b"mul", b"div", b"rem", b"bitand", b"bitor", b"bitxor", b"shl", b"shr", b"neg", b"not"];
         let bits = self.op_imports | self.op_assign_imports;
-        if bits == 0 || !METHODS.iter().enumerate().any(|(i, m)| bits & 1 << i != 0 && text.contains(m)) {
+        if bits == 0 {
+            return None;
+        }
+        // (only the methods a type has beside an inherent one of the name, among which the imports choose: the text of
+        // every fn of a program that imports an operator trait was searched otherwise, the most of a build's cost of this)
+        let bits = bits & self.op_rival_methods();
+        if bits == 0 {
+            return None;
+        }
+        // (by the text's dots, one pass)
+        let bytes = text.as_bytes();
+        let called = text.match_indices('.').any(|(at, _)| {
+            let rest = &bytes[at + 1..];
+            METHODS.iter().enumerate().any(|(i, m)| bits & 1 << i != 0 && rest.starts_with(m))
+        });
+        if !called {
             return None;
         }
         let scoped = self.trait_names_at(&self.op_trait_scopes, || self.op_named_traits(), item).map_or(u64::MAX, |(_, b)| b);
@@ -4352,6 +4370,29 @@ impl Program {
                 bit => (bit, self.op_imports),
             };
             bit != 0 && (imports & bit) != 0
+        })
+    }
+
+    /// Which of std's operator traits (bits as op_imports', an assignment's at its operator's) give a type a method of
+    /// an impl beside an inherent method of the name (one overload group), made once: self_method_at's choice between
+    /// them is the only one their imports decide (std_op, hidden_traits), so op_scope_key asks of a fn's text no other
+    fn op_rival_methods(&self) -> u16 {
+        *self.op_rival_methods.get_or_init(|| {
+            let mut out = 0u16;
+            for group in self.overloads.values() {
+                if !group.iter().any(|&c| self.sigs[c as usize].impl_trait.is_none()) {
+                    continue;
+                }
+                for &c in group {
+                    let Some(t) = self.sigs[c as usize].impl_trait.as_deref() else { continue };
+                    let b = t.split('<').next().unwrap_or(t).trim();
+                    let b = b.path_tail().unwrap_or(b);
+                    if !self.user_traits.contains(b) {
+                        out |= op_trait_bit(b) | op_assign_trait_bit(b);
+                    }
+                }
+            }
+            out
         })
     }
 
@@ -4958,6 +4999,7 @@ impl Program {
             ref_trait_scopes: Default::default(),
             deref_trait_scopes: Default::default(),
             op_trait_scopes: Default::default(),
+            op_rival_methods: Default::default(),
             trait_source_mentions: Default::default(),
             struct_trait_scopes: Default::default(),
             expanded_struct_trait_source: None,
