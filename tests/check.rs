@@ -1842,6 +1842,55 @@ fn main() {}
 }
 
 #[test]
+fn a_bound_method_beside_another_traits_method_of_the_name_types_its_arguments() {
+    // (`h.update([1])` of an `h: D` with `D: Digest` is Digest's `update(&mut self, impl AsRef<[u8]>)`, the array's
+    // literal a u8, also where the instance's type has Update's `update(&mut self, &[u8])` too, through the blanket impl
+    // that makes it a Digest (ed25519-dalek's `CtxDigest::new()` and `h.update([1])` at sha2's Sha512). And
+    // `let mut h = D::new();` is a value of D, as the bound's `fn new() -> Self` gives)
+    let source = r#"
+pub trait Update { fn update(&mut self, data: &[u8]); }
+pub trait Digest {
+    fn new() -> Self;
+    fn update(&mut self, data: impl AsRef<[u8]>);
+}
+impl<D: Update + Default> Digest for D {
+    fn new() -> Self { Self::default() }
+    fn update(&mut self, data: impl AsRef<[u8]>) { Update::update(self, data.as_ref()); }
+}
+#[derive(Default)]
+pub struct Sha(u32);
+impl Update for Sha { fn update(&mut self, data: &[u8]) { self.0 += u32::from(data[0]); } }
+pub struct RCompute<C>(C);
+impl<C> RCompute<C> where C: Digest {
+    pub fn new(prehash: Option<&[u8]>) -> Self {
+        let mut h = C::new();
+        if let Some(c) = prehash {
+            h.update([1]);
+            h.update([c.len() as u8]);
+            h.update(c);
+        }
+        RCompute(h)
+    }
+}
+pub fn by_parameter<D: Digest>(h: &mut D) { h.update([2]); }
+
+fn main() {
+    let mut r = RCompute::<Sha>::new(Some(b"ab"));
+    by_parameter(&mut r.0);
+    println!("{}", r.0 .0);
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (the literal is the bound's u8: one out of its range is the lint's error, at the call)
+    let wrong = source.replace("h.update([2]);", "h.update([300]);");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.msg.contains("literal out of range for `u8`") && d.line == 26), "{diagnostics:?}");
+}
+
+#[test]
 fn bufreader_satisfies_a_bufread_bound_without_direct_method_calls() {
     let source = r#"
 use std::{fs::File, io::{BufRead, BufReader}};
