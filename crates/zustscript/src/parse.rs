@@ -644,15 +644,23 @@ impl Parser {
                 self.expect("=")?;
                 self.expect("{")?;
                 let mut fields = vec![];
+                let mut optional = vec![];
                 while !self.eat("}")? {
                     let (f, fpos) = self.ident()?;
                     at.members.push(fpos);
+                    // (`note?: T`: an `Option<T>`)
+                    let q = self.eat("?")?;
                     self.expect(":")?;
-                    fields.push((f, self.ty()?));
+                    let mut t = self.ty()?;
+                    if q {
+                        optional.push(f.clone());
+                        t = TyS::Name("Option".into(), vec![t], fpos);
+                    }
+                    fields.push((f, t));
                     self.eat(",")?;
                 }
                 self.names.item.insert(pos, at);
-                Ok(Item::Record { name, params, fields, pos, from: None })
+                Ok(Item::Record { name, params, fields, optional, pos, from: None })
             }
             "enum" => {
                 let (name, npos) = self.ident()?;

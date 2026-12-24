@@ -410,7 +410,8 @@ impl Item {
 #[derive(Clone, Debug)]
 pub enum Item {
     /// (`from`: read from a TS file by an `import type`, see tsimport.rs)
-    Record { name: String, params: Vec<String>, fields: Vec<(String, TyS)>, pos: Pos, from: Option<TsFrom> },
+    /// (`optional`: the fields written `note?: T`: an `Option<T>` a literal may leave out)
+    Record { name: String, params: Vec<String>, fields: Vec<(String, TyS)>, optional: Vec<String>, pos: Pos, from: Option<TsFrom> },
     /// `import type { User, Post } from "./model.ts";` (replaced by the records before checking, see tsimport.rs)
     /// `import { greet, Shape } from "./lib.zsc";` (`values`: functions too; replaced by the types and `extern`s of
     /// the other module before checking, see zscimport.rs)
@@ -571,7 +572,8 @@ fn jsx_mut(j: &mut Jsx, f: &mut dyn FnMut(&mut Expr)) {
 }
 
 /// After checking: a method call of an `impl`'s function, `p.len()`, becomes the call `Point$len(p)`, and
-/// `Point::origin` the name `Point$origin`, so the JS and the Rust write them as any call
+/// `Point::origin` the name `Point$origin`, so the JS and the Rust write them as any call. And a value given to an
+/// optional field as it is, `note: "x"`, becomes `Some("x")`
 pub fn desugar_methods(items: &mut [Item], info: &mut crate::check::Info) {
     let mut next = 0;
     for it in items.iter_mut() {
@@ -601,6 +603,16 @@ pub fn desugar_methods(items: &mut [Item], info: &mut crate::check::Info) {
                 && matches!(info.callee.get(&e.id), Some(crate::check::Callee::Fn))
             {
                 e.kind = EK::Var(format!("{tn}${c}"));
+            }
+            if info.implicit_some.remove(&e.id) {
+                let (id, some) = (next, next + 1);
+                next += 2;
+                let t = crate::check::Ty::Named("Option".into(), vec![info.ty[&e.id].clone()]);
+                info.ty.insert(id, t);
+                info.callee.insert(some, crate::check::Callee::Variant("Option".into()));
+                let pos = e.pos;
+                let x = std::mem::replace(e, Expr { id, pos, kind: EK::Break });
+                e.kind = EK::Call(Box::new(Expr { id: some, pos, kind: EK::Var("Some".into()) }), vec![x]);
             }
         });
     }

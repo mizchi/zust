@@ -1,0 +1,3 @@
+// expect: expected Option<i32>, found {integer}
+type T = { a: Option<i32> }
+export fn f() -> T { T { a: 1 } }

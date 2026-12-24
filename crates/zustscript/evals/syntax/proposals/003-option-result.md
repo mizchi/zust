@@ -169,7 +169,11 @@ fn titles(ds: Array<Draft>) -> Result<Array<String>, FormError> {
 
 > **表現の決定(実装済み)**: `Option<T>` は zsc の中でも `T | undefined` で持つ(`Some(x)` は `x`、`Some(None)` と `Some(())` だけ箱に入れる)。
 > 下の「zsc の中では `{ TAG }` で持ち、境界で深く変換する」は、これで置き換えた。境界の変換はなく、値の同一性も保たれる。
-> 残りは、`note?: T` の文法と、リテラルでの省略。
+>
+> **`note?: T` の文法、省略、暗黙の Some(実装済み)**: 下と違う点は 2 つ。
+>
+> - 今のリテラルは `Todo { .. }` と型の名前を書くので、印は型の宣言から分かる。候補つきの型変数は、無名のリテラル(002)を入れるときまで要らない
+> - 型引数を含む `value?: T` も書ける。禁止の理由だった境界の変換がなくなったため。省略だけができ、暗黙の Some は効かない(`T` が `Option` かもしれないため)
 
 ```zsc
 type Todo = { id: i32, title: String, note?: String, done: bool }

@@ -1,0 +1,3 @@
+// expect: expected Option<
+type Box<T> = { value?: T }
+export fn f() -> Box<String> { Box { value: "x" } }

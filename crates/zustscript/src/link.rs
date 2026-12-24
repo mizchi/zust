@@ -442,7 +442,7 @@ impl Shift<'_> {
         out.externs.extend(own.map(|(n, (s, m, js))| (name(n), (names.sig(s), m.clone(), js.clone()))));
         for (n, r) in &i.records {
             let fields = r.fields.iter().map(|(f, t)| (f.clone(), names.of(t))).collect();
-            out.records.entry(names.ty(n)).or_insert_with(|| RecordDef { params: r.params.clone(), fields });
+            out.records.entry(names.ty(n)).or_insert_with(|| RecordDef { params: r.params.clone(), fields, optional: r.optional.clone() });
         }
         for (n, e) in &i.enums {
             let variants = e.variants.iter().map(|(v, ts)| (v.clone(), types(ts))).collect();

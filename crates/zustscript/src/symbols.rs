@@ -122,8 +122,14 @@ fn decl(it: &Item) -> (bool, String, Decl) {
     let mut members = HashMap::new();
     let p0 = Pos::default();
     let (is_type, name, code, generic) = match it {
-        Item::Record { name, params, fields, .. } => {
-            let fs: Vec<String> = fields.iter().map(|(f, t)| format!("{f}: {}", ty(t))).collect();
+        Item::Record { name, params, fields, optional, .. } => {
+            let fs: Vec<String> = fields
+                .iter()
+                .map(|(f, t)| match t {
+                    TyS::Name(_, a, _) if optional.contains(f) => format!("{f}?: {}", ty(&a[0])),
+                    t => format!("{f}: {}", ty(t)),
+                })
+                .collect();
             members.extend(fields.iter().zip(&fs).map(|(f, s)| (f.0.clone(), (p0, format!("{name}.{s}")))));
             (true, name, list(format!("type {name}{} = ", gen_(params, &[])), fs, ""), false)
         }
