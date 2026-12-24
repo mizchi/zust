@@ -193,7 +193,7 @@ pub struct TraitDb {
     /// Nominal std Future impls indexed for Output normalization alone.
     future_output_clauses: FxMap<u32, Vec<Clause>>,
     /// Additional outlives obligations of those Future impls, by impl item.
-    future_static_parameters: FxMap<usize, Vec<usize>>,
+    future_static_bounds: FxMap<usize, Vec<Ty>>,
     /// Signatures demanded by a blanket impl's bound on its callable Self.
     callable_signatures: FxMap<usize, &'static crate::types::FnTy>,
     /// Callable parameter signatures on nominal impls, indexed by trait and impl item.
@@ -1014,7 +1014,7 @@ impl TraitDb {
             let tr = tr.path_tail().unwrap_or(tr).to_string();
             let future_static = (tr == "Future" && !db.user.contains("Future")
                 && defs.get(&ii).is_some_and(|defs| defs.iter().any(|def| def.name == "Output")))
-                .then(|| future_static_parameters(s)).flatten();
+                .then(|| future_static_bounds(p, s)).flatten();
             let future_binding = future_static.is_some();
             // Projection inference needs the predicates of generic Clone impls.
             // Registering concrete Clone impls outside layout queries can make
@@ -1181,7 +1181,7 @@ impl TraitDb {
                 {
                     db.future_output_clauses.entry(p.base_of(id)).or_default().push(clause);
                     if !static_parameters.is_empty() {
-                        db.future_static_parameters.insert(ii, static_parameters);
+                        db.future_static_bounds.insert(ii, static_parameters);
                     }
                 }
             } else {
@@ -1429,7 +1429,7 @@ impl TraitDb {
             auto_cycles: Cell::new(0),
             auto_proofs: RefCell::new(FxSet::default()),
         });
-        let search = Search { region_free: true, future_layout: layout.as_ref(), ..Search::default() };
+        let search = Search { region_free: true, expand_trait_defaults: layout.is_some() || args.is_some_and(|a| !a.is_empty()), future_layout: layout.as_ref(), ..Search::default() };
         let cx = Cx { db: self, p, search, steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
         cx.normalize(t, name, Some(tr), args)
     }
@@ -4123,7 +4123,7 @@ pub fn impl_where_preds(p: &Program, t: Ty, bounds: &[&str], gn: &[&str], header
 }
 
 /// Accept static type bounds and one independent lifetime of the future's self type.
-fn future_static_parameters(summary: &Summary) -> Option<Vec<usize>> {
+fn future_static_bounds(p: &Program, summary: &Summary) -> Option<Vec<Ty>> {
     let Some(regions) = &summary.hdr_regions else { return Some(Vec::new()) };
     // A single lifetime used once in Self is independent of the other arguments.
     // This includes the anonymous lifetime in `impl Future for Next<'_, S>`.
@@ -4138,7 +4138,17 @@ fn future_static_parameters(summary: &Summary) -> Option<Vec<usize>> {
         if *code != crate::types::R_STATIC {
             return None;
         }
-        summary.impl_generics.iter().position(|(parameter, _)| parameter == name)
+        if let Some(index) = summary.impl_generics.iter().position(|(parameter, _)| parameter == name) {
+            return Some(Ty::Param(index as u8));
+        }
+        // Preserve the declaring trait and its arguments on a projected
+        // bound such as S::Future: 'static until the impl is instantiated.
+        let (base, member) = name.split_once("::")?;
+        let names: Vec<_> = summary.impl_generics.iter().map(|g| g.0.as_str()).collect();
+        if !names.contains(&base) || member.contains("::") { return None; }
+        let projection = TySyn::Assoc(Box::new(TySyn::Named(base.into())), member.into());
+        let ty = p.resolve_impl_bound_ty(&projection, &names, &summary.impl_generics, summary.impl_self_ty.as_ref()).ok()?;
+        matches!(ty, Ty::Assoc(_)).then_some(ty)
     }).collect()
 }
 
@@ -5144,7 +5154,7 @@ impl Cx<'_> {
             {
                 return true;
             }
-            if !future_layout || !head.lts.is_empty() || !head.outlives.is_empty() || !head.trait_lts.is_empty()
+            if !(future_layout || self.search.expand_trait_defaults) || !head.lts.is_empty() || !head.outlives.is_empty() || !head.trait_lts.is_empty()
                 || head.ty_outlives.is_empty() || !elided_paths(&head.self_slots)
                 || !head.trait_args.iter().all(|slots| elided_paths(slots))
                 || !head.ty_outlives.iter().all(|&(index, region)| region == R_STATIC
@@ -5153,8 +5163,10 @@ impl Cx<'_> {
                 return false;
             }
         }
+        // During projection inference, an elided ADT path in a where clause
+        // introduces no named region or higher-ranked obligation to prove.
         clause.body.iter().all(|predicate| !predicate.raw.contains('\'')
-            && predicate.hr.as_deref().is_none_or(|(slots, binders)| future_layout && binders.is_empty() && elided_paths(slots)))
+            && predicate.hr.as_deref().is_none_or(|(slots, binders)| (future_layout || self.search.expand_trait_defaults) && binders.is_empty() && elided_paths(slots)))
     }
 
     /// A where clause of an impl on a projection of one of its parameters (`<P as Process<'b>>::Item: Iterator`), the
@@ -5703,13 +5715,6 @@ impl Cx<'_> {
             if !c.exact || !c.where_ok {
                 return None;
             }
-            if tr == Some("Future") && let Some(parameters) = self.db.future_static_parameters.get(&c.item)
-                && (!self.search.region_free || !parameters.iter().all(|&index| {
-                    sol.get(index).copied().flatten().is_some_and(|ty| self.p.types_without_lifetimes(ty, 0))
-                }))
-            {
-                return None;
-            }
             if self.norm_depth > NORMALIZATION_DEPTH && self.search.future_layout.is_none()
                 && (c.n != 0 || !c.body.is_empty() || self.p.has_param(v) || self.p.mentions_assoc(v))
             {
@@ -5737,6 +5742,15 @@ impl Cx<'_> {
                 Ans::Yes => {}
                 Ans::No => continue,
                 Ans::Overflow => return None,
+            }
+            // A projection equality in the body can bind a parameter that
+            // has its own static requirement. Check both with that solution.
+            if tr == Some("Future") && let Some(parameters) = self.db.future_static_bounds.get(&c.item)
+                && (!self.search.region_free || !parameters.iter().all(|&param| {
+                    sub.isubst(param, &sol, 0).is_some_and(|ty| self.p.future_bound_is_static(ty))
+                }))
+            {
+                return None;
             }
             let u = sub.isubst(v, &sol, 0)?;
             if found.is_some_and(|f| f != u) {
@@ -5810,7 +5824,17 @@ impl Cx<'_> {
                         self.closed_fn_binding(subject, name, &pred.tr, &args).or_else(|| {
                             let region_free = !matches!(subject, Ty::Fn(_)) && self.p.types_without_lifetimes(subject, 0)
                                 && args.iter().all(|&arg| self.p.types_without_lifetimes(arg, 0));
-                            region_free.then(|| self.normalize_binding(subject, name, &pred.tr, Some(&args)).map(|(value, _)| value)).flatten()
+                            if region_free {
+                                return self.normalize_binding(subject, name, &pred.tr, Some(&args)).map(|(value, _)| value);
+                            }
+                            // An unrelated impl may introduce lifetimes on a
+                            // trait. For an inference query, prove the selected
+                            // impl's region constraints before using its value.
+                            if !self.search.expand_trait_defaults { return None; }
+                            let search = Search { region_free: true, expand_trait_defaults: true, ..Search::default() };
+                            let proof = Cx { db: self.db, p: self.p, search, steps: 0, strict: true,
+                                rigid_env: false, norm_depth: self.norm_depth };
+                            proof.normalize_binding(subject, name, &pred.tr, Some(&args)).map(|(value, _)| value)
                         })
                     } else {
                         self.normalize_binding(subject, name, &pred.tr, Some(&args)).map(|(value, _)| value)
