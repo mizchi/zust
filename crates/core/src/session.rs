@@ -29916,6 +29916,14 @@ fn place_in_expansion(src: &str, text: &str, spans: &crate::macro_spans::MacroSp
             byte = tokens[k - 2].1;
         }
     }
+    // The parser stops at the operator. A range endpoint joined to
+    // an interpolated expression spans both sides, including the fragment.
+    if msg.starts_with("expected a pattern range bound") && spans.from_template(start + byte) {
+        let rhs = row.get(byte + 1..)?.trim_start();
+        if let Some((l, c)) = spans.occurrence(start + row.len() - rhs.len()) {
+            return Some((l as usize, c as usize + 1));
+        }
+    }
     let offset = start + byte;
     let unresolved = ["cannot find ", "failed to resolve", "unresolved ", "use of undeclared "].iter().any(|m| msg.starts_with(m));
     let at_place = ["cannot borrow", "cannot move out", "use of moved", "borrow of moved"].iter().any(|m| msg.starts_with(m));

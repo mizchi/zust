@@ -6208,15 +6208,24 @@ impl Cx<'_> {
             // (`<String as Default>::default` as a value, of a type whose Default is std's or a derive's, which has
             // no fn of the name (prost's `get_or_insert_with(::core::default::Default::default)`): the prelude's
             // `__exr_default::<String>`, as for `String::default`)
+            // The same applies to a qualified formatter function item of
+            // a derived or built-in type. Materialize the shim at the
+            // concrete owner, including inside a generic associated const.
             let owner: &crate::parse::Ty = q;
             if let [.., tr, member] = p.segs.as_slice()
-                && tr.name == "Default" && member.name == "default" && member.args.is_empty()
-                && !self.prog.user_traits.contains("Default")
+                && member.args.is_empty() && tr.args.is_empty()
+                && let Some(shim) = match (tr.name.as_str(), member.name.as_str()) {
+                    ("Default", "default") => Some("__exr_default"),
+                    ("Debug", "fmt") => Some("__exr_debug_fmt"),
+                    ("Display", "fmt") => Some("__exr_display_fmt"),
+                    _ => None,
+                }
+                && !self.prog.user_traits.contains(&tr.name)
                 && let Ok(t) = self.parse_ty(owner)
-                && !self.prog.has_param(t) && self.prog.implements(t, "Default")
-                && let Some(&id) = self.prog.index.get("__exr_default")
+                && !self.prog.has_param(t) && self.prog.implements(t, &tr.name)
+                && let Some(&id) = self.prog.index.get(shim)
             {
-                let mut np = crate::acg::path_of("__exr_default");
+                let mut np = crate::acg::path_of(shim);
                 np.segs[0].args = vec![crate::parse::GArg::Ty(owner.clone())];
                 let ne: &Expr = self.keep_expr(Expr::Path(None, np));
                 return self.fn_value(ne, id, _expected);

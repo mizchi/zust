@@ -224,6 +224,7 @@ compile-fail	associated-consts/no-assoc-item-bytes-on-usize.rs
 compile-fail	associated-consts/shadowed-const.rs
 check-pass	associated-consts/trait-associated-const-usage-43483.rs
 check-pass	associated-consts/trait-const-with-phantom-data-lifetime.rs
+build-pass	associated-consts/traits-associated-consts-ice-56870.rs
 compile-fail	associated-consts/wrong-projection-self-ty-invalid-bivariant-arg.rs
 compile-fail	associated-consts/wrong-projection-self-ty-invalid-bivariant-arg2.rs
 compile-fail	associated-inherent-types/dont-select-if-disabled.rs
@@ -8365,6 +8366,7 @@ compile-fail	parser/recover/recover-parens-around-match-arm-head.rs
 compile-fail	parser/recover/recover-pat-exprs.rs
 compile-fail	parser/recover/recover-pat-issues.rs
 compile-fail	parser/recover/recover-pat-lets.rs
+compile-fail	parser/recover/recover-pat-range-macro-span-overlap.rs
 compile-fail	parser/recover/recover-pat-ranges.rs
 compile-fail	parser/recover/recover-pat-wildcards.rs
 compile-fail	parser/recover/recover-quantified-closure.rs
