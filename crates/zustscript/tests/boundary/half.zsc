@@ -1,0 +1,3 @@
+// (no wasm: the test runs it with --check-externs)
+import { half } from "./lib.zsc";
+export fn eighth(n: i32) -> Option<i32> { half(half(half(Some(n)))) }

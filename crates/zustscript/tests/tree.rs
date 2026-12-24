@@ -60,6 +60,17 @@ fn a_directory_is_built_to_the_same_places() {
     assert!(read("main.d.ts").contains("from \"./model.js\"") && read("main.d.ts").contains("from \"./zsc-runtime.js\""), "{}", read("main.d.ts"));
     assert!(read("lib/greet.d.ts").contains("from \"../model.js\""), "{}", read("lib/greet.d.ts"));
 
+    // with source maps: a map's source is found from where the map is, and the JS is the same but for its last line
+    let (ok, text) = run(&d, ZSC, &["src", "-o", "maps", "--no-native-exports", "--source-map"]);
+    assert!(ok, "{text}");
+    let map = |f: &str| std::fs::read_to_string(d.join("maps").join(f)).unwrap();
+    for (f, source) in [("main", "../src/main.zsc"), ("lib/greet", "../../src/lib/greet.zsc"), ("lib/deep/mark", "../../../src/lib/deep/mark.zsc")] {
+        assert!(map(&format!("{f}.js.map")).contains(&format!("\"sources\":[\"{source}\"]")), "{}", map(&format!("{f}.js.map")));
+        let name = f.rsplit('/').next().unwrap();
+        assert_eq!(map(&format!("{f}.js")), read(&format!("{f}.js")) + &format!("//# sourceMappingURL={name}.js.map\n"));
+    }
+    assert!(!d.join("maps/zsc-runtime.js.map").exists());
+
     // again, from inside, with the output inside the input
     let (ok, text) = run(&d.join("src"), ZSC, &["--no-native-exports", ".", "-o", "./out"]);
     assert!(ok, "{text}");

@@ -306,8 +306,8 @@ fn shapes_same_in_js_and_wasm() {
         r#"area [28.274333882308138,8,0]
 center [{"x":1,"y":2},{"x":2,"y":-1},{"x":5,"y":5}]
 grow [{"TAG":"Circle","_0":{"x":1,"y":2},"_1":6},{"TAG":"Rect","_0":{"x":0,"y":0},"_1":{"x":8,"y":-4}},{"TAG":"Circle","_0":{"x":5,"y":5},"_1":2}]
-nearest [{"TAG":"Some","_0":{"index":3,"dist":0.7071067811865476,"inside":true}},{"TAG":"Some","_0":{"index":2,"dist":9,"inside":false}},{"TAG":"None"}]
-collatz_max [{"TAG":"Some","_0":"6171n"},{"TAG":"None"}]
+nearest [{"index":3,"dist":0.7071067811865476,"inside":true},{"index":2,"dist":9,"inside":false},null]
+collatz_max ["6171n",null]
 "#
     );
 }
@@ -647,6 +647,63 @@ true {"kind":"circle","r":6} {"kind":"rect","w":2,"h":5} {"kind":"empty"} "red" 
     assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
 
+/// tests/boundary: an exported function's `Option<T>` is `T | undefined` to TS code (consumer.ts, checked with tsc
+/// when it is available), and an `Option` to the other zustscript modules
+#[test]
+fn options_at_the_boundary() {
+    let d = out_dir("boundary");
+    let from = root().join("tests/boundary");
+    std::fs::copy(from.join("consumer.ts"), d.join("consumer.ts")).unwrap();
+    for f in ["lib.zsc", "users.zsc"] {
+        let o = zsc(&from.join(f), &d, &[]);
+        assert!(o.status.success(), "{f}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    let js = std::fs::read_to_string(d.join("users.js")).unwrap();
+    assert!(js.contains("import { $z_half } from \"./lib.js\";"), "{js}");
+    let app = d.join("app");
+    let o = zsc(&from.join("app.zsc"), &app, &["--target", "native"]);
+    assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8(Command::new(&app).output().unwrap().stdout).unwrap(), "3 -1 false\n");
+    let dts = std::fs::read_to_string(d.join("users.d.ts")).unwrap();
+    assert!(dts.contains("export type Option<T> = { readonly TAG: \"None\" } | { readonly TAG: \"Some\"; readonly _0: T };"), "{dts}");
+    assert!(dts.contains("export declare function find(users: readonly User[], find?: i32 | undefined): User | undefined;"), "{dts}");
+    // (the signature of `half` is read from lib.zsc: nothing to check against TS, so no checker is run)
+    let o = Command::new(env!("CARGO_BIN_EXE_zsc")).env("TSRS", "/nonexistent").arg(from.join("half.zsc")).arg("-o").arg(d.join("checked")).arg("--check-externs").output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = node(
+        &d,
+        r#"
+const m = await import('./users.js');
+const u = [{ id: 1, nick: { TAG: "None" } }];
+console.log(m.find(u) === u[0], m.find(u, 1) === u[0], m.find(u, 2), m.both(undefined, 3), m.both(null, 3), m.both(4, 3), await m.load(true), await m.load(false));
+console.log(m.call((x) => x + 1), m.call(), m.keep$i32(3, 2), m.keep$f64(3), m.nested({ TAG: "Some", _0: { TAG: "None" } }), m.quarter(8), m.quarter(6), m.quarter(3));
+console.log(m.positive(2), m.positive(-1), m.or_zero(5), m.or_zero());
+const ends = [3, 0].map((n) => { const g = m.asks("q"); return [g.next(), g.next(n)]; });
+console.log(JSON.stringify(ends), ends[1][1].value);
+"#,
+    );
+    assert_eq!(
+        out,
+        r#"true true undefined 3 3 4 x undefined
+2 0 3 undefined -1 2 -1 -2
+2 undefined 5 0
+[[{"value":{"TAG":"Ask","_0":"q"},"done":false},{"value":3,"done":true}],[{"value":{"TAG":"Ask","_0":"q"},"done":false},{"done":true}]] undefined
+"#
+    );
+    let tsc = std::env::var("TSC").unwrap_or_else(|_| "tsc".into());
+    if Command::new(&tsc).arg("--version").output().is_err() {
+        eprintln!("skipped tsc: no tsc (set TSC)");
+        return;
+    }
+    std::fs::write(d.join("package.json"), "{ \"type\": \"module\" }\n").unwrap();
+    let o = Command::new(&tsc)
+        .current_dir(&d)
+        .args(["--strict", "--noEmit", "--target", "es2022", "--module", "nodenext", "--moduleResolution", "nodenext", "consumer.ts"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}
+
 /// tests/modules: app.zsc imports types, functions, an `@wasm fn` and a component from shapes.zsc. Each module is
 /// compiled on its own into one directory; the JS imports `./shapes.js`, the .d.ts imports its types, and TS code
 /// passes a type of one module to the other (tests/modules/consumer.ts, checked with tsc when it is available)
@@ -875,7 +932,7 @@ fn regressions() {
         &d,
         r#"
 const m = await import('./regress.js');
-console.log(m.unwrap_or({ TAG: "Some", _0: 4 }, 0), m.unwrap_or({ TAG: "None" }, 9));
+console.log(m.unwrap_or(4, 0), m.unwrap_or(undefined, 9));
 console.log(m.shadow(), m.only("One"), m.range_end_once(), m.prec(-1, 2, 3));
 console.log(m.add_all([1, 2]).join(","), m.push_v([1, 2], 3).join(","));
 console.log(m.shadow_fn(), m.prec_str(3), m.push_zs([1], 2).join(","), m.re({ value: 5 }));
@@ -1017,7 +1074,7 @@ fn options_and_try() {
     assert_eq!(
         out,
         "note eval left\nnote eval left\nok 3 write; title is empty; title is longer than 8; left:one+two; none; <ONE|two>; none; 3; item is empty; true,false; 2; title is empty; three,one; none; one (computed) true true MISSING [title is empty] true true; two\n\
-         [{\"TAG\":\"Some\",\"_0\":{\"id\":1,\"title\":\"a\"}},{\"TAG\":\"None\"},{\"TAG\":\"Err\",\"_0\":{\"TAG\":\"Empty\",\"_0\":\"title\"}}]\n"
+         [{\"id\":1,\"title\":\"a\"},null,{\"TAG\":\"Err\",\"_0\":{\"TAG\":\"Empty\",\"_0\":\"title\"}}]\n"
     );
     // (the callee before the arguments; a local read before a later operand assigns it; an operand that only looks
     // like a string literal; a receiver written once; a range's bounds in order)
@@ -1029,13 +1086,13 @@ fn options_and_try() {
          [{\"TAG\":\"Ok\",\"_0\":4},{\"TAG\":\"Err\",\"_0\":\"not positive\"},{\"TAG\":\"Err\",\"_0\":\"early\"}]\n"
     );
     let out = node(&d, "const log = []; globalThis.note = (s) => log.push(s); const m = await import('./options.js'); console.log(JSON.stringify([m.ranged(true), m.ranged(false)]), log.join(' '));");
-    assert_eq!(out, "[{\"TAG\":\"Some\",\"_0\":\"0,3,6\"},{\"TAG\":\"None\"}] bound 0 bound 3 mapper bound 0 bound 3 mapper\n");
+    assert_eq!(out, "[\"0,3,6\",null] bound 0 bound 3 mapper bound 0 bound 3 mapper\n");
     let js = std::fs::read_to_string(d.join("options.js")).unwrap();
     // (`?` is statements before the one it is in; an argument before it is kept in a temporary first)
     assert!(js.contains("  const $t1 = non_empty(\"title\", d.title);\n  if ($t1.TAG === \"Err\") return $t1;\n  const t = $t1._0;\n"), "{js}");
     assert!(js.contains("  const $t1 = logged(\"left\");\n  const $t2 = find(todos, a);\n  if ($t2.TAG === \"None\") return $t2;\n"), "{js}");
     let dts = std::fs::read_to_string(d.join("options.d.ts")).unwrap();
-    assert!(dts.contains("export type Option<T> = { readonly TAG: \"None\" } | { readonly TAG: \"Some\"; readonly _0: T };"), "{dts}");
+    assert!(dts.contains("export declare function lookup(todos: readonly Todo[], id: i32): Todo | undefined;"), "{dts}");
     assert!(dts.contains("export type Result<T, E> = { readonly TAG: \"Ok\"; readonly _0: T } | { readonly TAG: \"Err\"; readonly _0: E };"), "{dts}");
     assert!(dts.contains("export declare function parse_draft(d: Draft): Result<Todo, FormError>;"), "{dts}");
     // (an imported module's Option is that module's value: not converted as a JS function's result is)
@@ -1045,7 +1102,7 @@ fn options_and_try() {
     }
     assert_eq!(node(&d, "const m = await import('./optmain.js'); console.log(m.run());"), "2 -1 true hi,-,- 1 -1 2 3\n");
     let js = std::fs::read_to_string(d.join("optmain.js")).unwrap();
-    assert!(js.contains("  } else {\n    const $t1 = half(n);\n    if ($t1.TAG === \"None\") return $t1;\n    if ($t1._0 > 2) {"), "{js}");
+    assert!(js.contains("  } else {\n    const $t1 = $z_half(n);\n    if ($t1.TAG === \"None\") return $t1;\n    if ($t1._0 > 2) {"), "{js}");
     // (an extern type reached through two modules is one type; its relative module is rebased to the importer)
     // (ext/deep/leaf.zsc's `./tok.js` reaches extmain.zsc through ext/a.zsc: rebased at each step)
     let e = d.join("ext");
@@ -1076,7 +1133,7 @@ fn options_same_in_js_and_wasm() {
         outs.push(node(&d, "const m = await import('./options_wasm.js'); console.log(JSON.stringify([m.ratio(12, 3, 2), m.ratio(1, 0, 1), m.quarter(8), m.quarter(6), m.quarter(3), m.code(4, 0), m.code(8, 2), m.chosen(1), m.chosen(0), m.fallback_width(true), m.fallback_width(false)]));"));
     }
     assert_eq!(outs[0], outs[1], "wasm and JS differ");
-    assert_eq!(outs[0], "[{\"TAG\":\"Ok\",\"_0\":2},{\"TAG\":\"Err\",\"_0\":\"ByZero\"},{\"TAG\":\"Some\",\"_0\":2},{\"TAG\":\"None\"},{\"TAG\":\"None\"},-1,4,2,-1,5,1]\n");
+    assert_eq!(outs[0], "[{\"TAG\":\"Ok\",\"_0\":2},{\"TAG\":\"Err\",\"_0\":\"ByZero\"},2,null,null,-1,4,2,-1,5,1]\n");
 }
 
 /// tests/control.zsc: `return` (from a loop, a `match` arm in a `let`, an argument, a block's value) and `loop`
@@ -1643,4 +1700,49 @@ fn std_modules() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(node(&d, "const m = await import('./two.js'); console.log(m.twice(4), 'main' in m);"), "8 false\n");
     assert!(!std::fs::read_to_string(d.join("two.js")).unwrap().contains("print"));
+}
+
+/// `--source-map` changes no JS: every file here that compiles, with and without it
+#[test]
+fn source_maps_leave_the_js_alone() {
+    fn list(d: &Path, out: &mut Vec<PathBuf>) {
+        for p in std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()) {
+            if p.is_dir() { list(&p, out) } else if p.extension().is_some_and(|e| e == "zsc") { out.push(p) }
+        }
+    }
+    let mut files = vec![];
+    ["tests", "examples", "bench"].iter().for_each(|d| list(&root().join(d), &mut files));
+    let (a, b) = (out_dir("map-without"), out_dir("map-with"));
+    let mut n = 0;
+    for f in &files {
+        // (without zustc: the JS layer is what has the marks)
+        if !zsc(f, &a, &["--no-native-exports", "--all-js"]).status.success() {
+            continue;
+        }
+        n += 1;
+        let o = zsc(f, &b, &["--no-native-exports", "--all-js", "--source-map"]);
+        assert!(o.status.success(), "{}: {}", f.display(), String::from_utf8_lossy(&o.stderr));
+        let stem = f.file_stem().unwrap().to_string_lossy();
+        let read = |d: &Path, ext: &str| std::fs::read_to_string(d.join(format!("{stem}.{ext}"))).unwrap();
+        assert_eq!(read(&b, "js"), read(&a, "js") + &format!("//# sourceMappingURL={stem}.js.map\n"), "{}", f.display());
+        assert_eq!(read(&b, "d.ts"), read(&a, "d.ts"));
+        assert!(read(&b, "js.map").contains("\"version\":3"));
+    }
+    assert!(n > 30, "{n} files");
+}
+
+/// The characters the marks are made of, in a program: others are taken, or there is no map
+#[test]
+fn source_maps_with_the_characters_of_the_marks() {
+    let d = out_dir("map-characters");
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("a.zsc");
+    for (chars, mapped) in [("\u{30ede}", true), ("\u{30ede}\u{2d001}\u{2a701}", false)] {
+        std::fs::write(&f, format!("export fn f(s: String) -> String {{ s.trim() + \"{chars}\" }}\n")).unwrap();
+        let _ = std::fs::remove_file(d.join("out/a.js.map"));
+        let o = zsc(&f, &d.join("out"), &["--source-map"]);
+        let (js, err) = (std::fs::read_to_string(d.join("out/a.js")).unwrap(), String::from_utf8_lossy(&o.stderr).to_string());
+        assert!(o.status.success() && js.contains(&format!("s.trim() + \"{chars}\"")), "{js}{err}");
+        assert_eq!((d.join("out/a.js.map").exists(), err.contains("no source map"), js.contains("sourceMappingURL")), (mapped, !mapped, mapped));
+    }
 }

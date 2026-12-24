@@ -81,8 +81,8 @@ impl Cx<'_> {
 
     /// `v.try_into()` of a `Vec<T>` into a `[T; N]` (aho-corasick's `<[Vec<PatternID>; N]>::try_from(vec![..])`), rs
     /// the Result: the elements moved into the array when the length is N (the buffer freed, as the Vec is left
-    /// empty), else Err with the Vec back
-    pub(crate) fn vec_try_into_array(&mut self, recv: &Expr, rs: u32, n: u32) -> R<V> {
+    /// empty), else Err with the Vec back. boxed: into a `Box<[T; N]>`, the elements moved to a new allocation
+    pub(crate) fn vec_try_into_array(&mut self, recv: &Expr, rs: u32, n: u32, boxed: bool) -> R<V> {
         let (v, vt) = self.expr(recv, None)?;
         let Some(v) = v else { return Ok((None, Ty::Never)) };
         let Ty::Struct(vsid) = vt else { return err(SP, "internal: a Vec's try_into") };
@@ -100,7 +100,16 @@ impl Cx<'_> {
         self.b.switch_to_block(yes);
         self.store_tag(out, rs, okv);
         let dst = self.addr_plus(out, ok_off as i32);
-        self.copy(dst, p, Ty::Array(intern(et), n));
+        let array = Ty::Array(intern(et), n);
+        if boxed {
+            let (size, align) = self.prog.size_align(array);
+            let sz = self.b.ins().iconst(types::I64, size.max(1) as i64);
+            let bx = self.alloc_box(sz, align).or_else(|e| err(SP, e))?;
+            self.copy(bx, p, array);
+            self.store_scalar(Ty::Usize, bx, dst, 0);
+        } else {
+            self.copy(dst, p, array);
+        }
         let z = self.b.ins().iconst(types::I64, 0);
         self.store_scalar(Ty::Usize, z, v, lo as i32);
         self.drop_in_place(v, vt);
@@ -129,17 +138,24 @@ impl Cx<'_> {
         {
             self.lets.insert(literal as *const Expr as usize, Ty::Array(element, 0));
         }
-        // (an array's `map(f)`: the prelude's `__exr_array_map(a, f)`, which moves the array in)
-        if name == "map" && mc_args.len() == 1 && self.prog.index.contains_key("__exr_array_map")
-            && (matches!(self.peek(mc_recv).map(|t| self.strip_refs(t)), Some(Ty::Array(..)))
+        // (an array's `map(f)`: the prelude's `__exr_array_map(a, f)`, which moves the array in. Through references
+        // too, `keys.map(..)` of a `keys: &[__m128i; RK]` (aes's VAES backends): the array copied out by `*keys`, as
+        // rustc's autoderef takes it by value)
+        // (the receiver's type peeked only for a `map`: builtin_method is asked of each method call)
+        let array_map = name == "map" && mc_args.len() == 1 && self.prog.index.contains_key("__exr_array_map");
+        let (mut refs, mut recv_ty) = (0, if array_map { self.peek(mc_recv) } else { None });
+        while let Some(Ty::Ref(_, inner)) = recv_ty {
+            refs += 1;
+            recv_ty = Some(*inner);
+        }
+        if array_map
+            && (matches!(recv_ty, Some(Ty::Array(..)))
                 || matches!(strip_paren(mc_recv), Expr::MethodCall(array, m, g, a, _)
                     if m == "clone" && g.is_empty() && a.is_empty() && matches!(self.peek(array), Some(Ty::Array(..)))))
         {
             let mut array = mc_recv.clone();
-            let mut receiver = self.peek(mc_recv);
-            while let Some(Ty::Ref(_, inner)) = receiver {
-                array = Expr::Unary("*".into(), Box::new(Expr::Paren(Box::new(array))), Default::default());
-                receiver = Some(*inner);
+            for _ in 0..refs {
+                array = Expr::Unary("*".into(), Box::new(Expr::Paren(Box::new(array))), crate::parse::Span::default());
             }
             let call: &Expr = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_array_map")), vec![array, mc_args[0].clone()]));
             // (the closure's types that inference gave the written one, by its address and its parameters' (the
@@ -156,7 +172,10 @@ impl Cx<'_> {
                     }
                 }
             }
-            return Ok(Some(self.expr(call, None)?));
+            // (an expected array decides the closure's result, `let w: [u64; 2] = rk.map(Word::broadcast)` (aes's soft
+            // backend, #2142): its U, and from it the Self of a trait's fn passed as the closure)
+            let want = expected.filter(|&t| matches!(t, Ty::Array(..)) && !self.prog.has_param(t) && !has_hole(self.prog, t));
+            return Ok(Some(self.expr(call, want)?));
         }
         // sort / binary_search of arrays / slices: prelude fns (`__exr_slice_sort(&mut a)`)
         let slice_fn = match name.as_str() {
@@ -214,6 +233,7 @@ impl Cx<'_> {
             // (a slice's splitn takes a predicate; a str's (`"a,b"[..].splitn(2, ',')`) is the str helper's, also where
             // the type of the range's receiver is not known here)
             "splitn" if self.slice_splitn(mc_recv, mc_args) => Some(("__exr_slice_splitn", false)),
+            "rsplitn" if self.slice_splitn(mc_recv, mc_args) => Some(("__exr_slice_rsplitn", false)),
             // (a slice's to_owned is its to_vec: only a receiver known to be one. An array's is a clone of it, a
             // `[T; N]`, and a str's a String, also of a `s[..n]` whose type is not known here)
             "to_owned" if matches!(self.peek(mc_recv).map(|t| self.strip_refs(t)), Some(Ty::Slice(_))) => Some(("__exr_slice_to_vec", false)),
@@ -706,6 +726,31 @@ impl Cx<'_> {
                 };
                 return self.call_fn(id, Some((fat, st)), &args, tf, result, SP).map(Some);
             }
+        }
+        // (`b.hash(state)` of a `Box<str>` / `Box<[T]>`, also a derived Hash's of its field (gimli's `Operation::
+        // ImplicitValue(Box<[u8]>)`) and a generic body's: std's `impl Hash for Box<T>` hashes the referent, as
+        // `(&**b).hash(state)`)
+        if name == "hash" && mc_tf.is_empty() && mc_args.len() == 1
+            && let Ty::Box(target @ (Ty::Str | Ty::Slice(_))) = rt
+            && let Some(id) = self.prog.trait_fn_for("Hash", "hash", *target)
+        {
+            let mut refs = 0;
+            let mut t = self.peek(mc_recv);
+            while let Some(Ty::Ref(_, i)) = t {
+                refs += 1;
+                t = Some(*i);
+            }
+            let mut inner = Expr::Paren(Box::new(Expr::clone(mc_recv)));
+            for _ in 0..=refs {
+                inner = Expr::Unary("*".into(), Box::new(inner), crate::parse::Span::default());
+            }
+            let receiver = self.keep_expr(Expr::Ref(false, Box::new(inner)));
+            let (v, t) = self.expr(receiver, None)?;
+            let Some(v) = v else { return Ok(Some((None, Ty::Never))) };
+            // (a value of an unsized type is its reference)
+            let t = if matches!(t, Ty::Str | Ty::Slice(_)) { Ty::Ref(false, intern(t)) } else { t };
+            let args: Vec<&Expr> = mc_args.iter().collect();
+            return self.call_fn(id, Some((v, t)), &args, None, None, SP).map(Some);
         }
         // (`p.hash(state)` of a raw pointer or a fn pointer, also a derived Hash's of its field: std's impls, which write
         // its address (and a fat one's metadata) by the hasher's `write_usize`. It was "no method `hash` on type `fn()`")
@@ -2451,6 +2496,24 @@ impl Cx<'_> {
                     _ => self.pair_with_bool(v, t, big)?,
                 }
             }
+            // `a.unbounded_shl(n)` / `a.unbounded_shr(n)`: 0 where n >= the width (a negative signed one's shr: -1, its
+            // sign through every bit), deflate64's `(!0u32).unbounded_shr(n)`
+            "unbounded_shl" | "unbounded_shr" => {
+                let n = arg(self, 0, Ty::U32)?;
+                let bits = t.bits() as i64;
+                let big = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, n, bits);
+                let n = self.convert(n, Ty::U32, t);
+                let n = self.b.ins().band_imm_u(n, bits - 1);
+                let (v, past) = if name == "unbounded_shl" {
+                    (self.b.ins().ishl(a, n), self.int_const(t, 0))
+                } else if s {
+                    let top = self.int_const(t, (bits - 1) as i128);
+                    (self.b.ins().sshr(a, n), self.b.ins().sshr(a, top))
+                } else {
+                    (self.b.ins().ushr(a, n), self.int_const(t, 0))
+                };
+                (Some(self.b.ins().select(big, past, v)), t)
+            }
             // bit order reversed: swap neighbouring bits, pairs, nibbles, then the bytes
             // (128 bits: each 64-bit half reversed, and the halves swapped)
             "reverse_bits" => {
@@ -3037,7 +3100,7 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
     "to_le", "signum", "is_positive", "is_negative", "abs_diff", "is_ascii_digit", "is_ascii_alphabetic",
     "is_ascii_uppercase", "is_ascii_lowercase", "to_ascii_uppercase", "to_ascii_lowercase", "is_ascii_whitespace",
     "is_ascii_alphanumeric", "is_ascii_hexdigit", "is_ascii_punctuation", "is_ascii_graphic", "is_ascii_control",
-    "is_ascii", "eq_ignore_ascii_case", "to_le_bytes", "to_be_bytes", "to_ne_bytes", "wrapping_shl", "wrapping_shr", "checked_shl",
+    "is_ascii", "eq_ignore_ascii_case", "to_le_bytes", "to_be_bytes", "to_ne_bytes", "wrapping_shl", "wrapping_shr", "unbounded_shl", "unbounded_shr", "checked_shl",
     "checked_shr", "overflowing_shl", "overflowing_shr", "reverse_bits", "checked_div_euclid", "checked_rem_euclid",
     "saturating_mul", "wrapping_div_euclid", "wrapping_rem_euclid", "overflowing_div_euclid",
     "overflowing_rem_euclid",

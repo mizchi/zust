@@ -1,0 +1,1 @@
+export fn half(n: Option<i32>) -> Option<i32> { match n { Some(k) if k % 2 == 0 => Some(k / 2), _ => None } }

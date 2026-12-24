@@ -726,6 +726,17 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
         let nm = if p.segs[n - 2].name == "rc" { "__RcWeak" } else { "__ArcWeak" };
         return Ok(TySyn::App(nm.into(), vec![tysyn(a, self_ty)?]));
     }
+    // `io::Repeat`: what `io::repeat(byte)` gives, the prelude's IoRepeat (its `Repeat` is Iterator's)
+    if n >= 2 && p.segs[n - 2].name == "io" && (n == 2 || matches!(p.segs[n - 3].name.as_str(), "std")) && last.name == "Repeat" {
+        return Ok(TySyn::Named("IoRepeat".into()));
+    }
+    // `io::Take<R>`: what Read's `take(limit)` gives, the prelude's __IoTake (its `Take` is Iterator's)
+    if n >= 2 && p.segs[n - 2].name == "io" && (n == 2 || matches!(p.segs[n - 3].name.as_str(), "std")) && last.name == "Take" {
+        let Some(a) = last.args.iter().find_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }) else {
+            return Err("`io::Take` needs a type argument".to_string());
+        };
+        return Ok(TySyn::App("__IoTake".into(), vec![tysyn(a, self_ty)?]));
+    }
     // `io::Error` / `io::Result<T>` (the prelude's IoError)
     if n >= 2 && p.segs[n - 2].name == "io" && (last.name == "Result" || last.name == "Error") {
         let io_err = TySyn::Named("IoError".into());

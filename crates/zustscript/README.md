@@ -92,6 +92,7 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
   - `.ts` からは `import { area } from "./shapes.zsc";`、`.zsc` からは `import { label } from "./unit.ts";`、`import .. from "./lib.zsc"`、`extern "./dom.js" fn ..` で読む。`./dom.js` がなければ `./dom.ts` を使う。import の書き方は `zsc` でビルドする時と同じ
   - `.zsc` の JS はその `.zsc` の場所にあるものとして動く。ファイルは残さない。横に古いビルドの `lib.js` があっても、`.zsc` の方を使う
   - `@wasm` / `@simd` も使える(`@wasm` は起動のたびに zustc を動かす)。`@native` の export は JS からは見えない
+  - スタックトレースは `.zsc` の行と列で出る(ソースマップを JS に入れ、Node のソースマップ対応を有効にする)
   - `require`、worker、`node --watch` でも使える。コンパイルエラーは import のエラーになる
 - Vite、Rollup、Rolldown、esbuild で `.zsc` を直接 import する: 同じ [node/](node/package.json) のプラグイン
 
@@ -104,7 +105,10 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
   - Vite の開発サーバーは、`.zsc` か、それが読む `.zsc` / `.ts`(型だけでも)を保存するとコンパイルし直し、ページを読み込み直す。エラーは `.zsc` の位置で画面に出る。コンポーネントの状態は保たない
   - `@wasm` の `.wasm` は、ビルドでは別のファイルになる。開発サーバー、サーバー向けのビルド、esbuild では JS に埋め込む(約 1.33 倍の大きさ)
   - zsc のオプション: `zustscript({ args: ["--jsx-runtime", "hono/jsx/jsx-runtime"] })`
-  - ソースマップはまだない
+  - ソースマップはいつもバンドラへ渡す。出力に付けるかはバンドラの設定で決まる(Vite の `build.sourcemap` など)
+- ソースマップ: `zsc x.zsc -o out --source-map`(ディレクトリのビルドでも)で `x.js.map` を書く
+  - 対応を持つのは、呼び出し、演算、添字などの式と関数の始まり。リテラルと変数だけの式は持たない
+  - `.zsc` の中身も入る(`sourcesContent`)。`@wasm` / `@simd` の中は対象外
 - テスト: `cargo test --release`
   - **Node 26** を使う(PATH 上の `node`。計測も Node 26.13.1。relaxed SIMD はフラグなしで動く)
   - app の例は zust 側の `target/release/zustc` を使う
@@ -486,6 +490,20 @@ fn first(todos: Array<Todo>) -> String {
   - `Result`: `map` `and_then` `map_err` `unwrap_or` `unwrap_or_else` `ok` `is_ok` `is_err`
   - 配列の `try_map(f)`: `f` が `Result` を返すなら `Result<Array<U>, E>`、`Option` なら `Option<Array<U>>`。最初の `Err` / `None` で止まる
   - JS では小さなヘルパー(`$o_map` など)。`@wasm` ではまだ使えない
+- **TS との境界では `T | undefined`**: `export fn` の引数と戻り値(`Promise` の中身も)に `Option<T>` と書いたところは、TS からは `T | undefined` に見える。最後の引数なら省略もできる
+
+  ```zsc
+  export fn find(users: Array<User>, id: Option<i32>) -> Option<User> { .. }
+  ```
+  ```ts
+  export declare function find(users: readonly User[], id?: i32 | undefined): User | undefined;
+  const u = find(users);
+  if (u) console.log(u.id);
+  ```
+
+  - 変換は export の外側だけ。モジュールの中と `.zsc` どうしの import では `Option` のまま(変換の手間もない)
+  - 変換するのは、そこに `Option<T>` と書いたときだけ。レコードのフィールド、配列の要素、関数の引数の中の `Option` は `{ TAG, _0 }` のまま。`Option<Option<T>>` と `Option<()>` も同じ(`undefined` では `None` と区別できない)
+  - `Result<T, E>` は変換しない。TS の `switch (r.TAG)` で絞り込め、エラーの型も残るため
 - まだないもの: `unwrap()` / `expect()`、任意のフィールド `x?: T`(提案 003 の C)、`zsc-prelude.d.ts`(今は `.d.ts` ごとに `Option` / `Result` を宣言する)
 
 ### JS の値: `extern type`、`null`、例外

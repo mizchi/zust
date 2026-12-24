@@ -1407,7 +1407,14 @@ impl TraitDb {
         if !self.lt_traits.contains(tr) {
             return self.normalize_with_args(p, t, name, Some(tr), args);
         }
-        self.normalize_layout_projection(p, t, name, tr, args)
+        self.normalize_layout_projection(p, t, name, tr, args).or_else(|| {
+            // (of a type and arguments with no lifetimes at all, whose impls' region where clauses hold whatever the
+            // regions are (`C: 'static` of a C with none): as the search that does not ask them, tonic's
+            // `<Reconnect<MakeSendRequestService<C>, Uri> as Service<Request>>::Response`)
+            let region_free = p.types_without_lifetimes(t, 0)
+                && args.is_none_or(|args| args.iter().all(|&arg| p.types_without_lifetimes(arg, 0)));
+            region_free.then(|| self.normalize_with_args(p, t, name, Some(tr), args)).flatten()
+        })
     }
 
     pub(crate) fn normalize_layout_projection(&self, p: &Program, t: Ty, name: &str, tr: &str, args: Option<&[Ty]>) -> Option<Ty> {
@@ -4306,7 +4313,7 @@ impl Cx<'_> {
             let (params, ret) = match subject {
                 Ty::Fn(actual) if actual.implements_call_traits() => (actual.params.as_slice(), actual.ret),
                 Ty::Fn(_) => return Ans::No,
-                Ty::Struct(id) if pred.tr == "FnOnce" && self.p.is_closure(self.p.base_of(id)) => {
+                Ty::Struct(id) if self.p.is_closure(self.p.base_of(id)) && self.closure_has_call_trait(id, &pred.tr) => {
                     let Some((params, ret)) = self.p.callable_sig(subject) else { return Ans::Overflow };
                     inferred = params;
                     (inferred.as_slice(), ret)
@@ -4316,8 +4323,16 @@ impl Cx<'_> {
             if formal.params.len() != params.len() {
                 return Ans::No;
             }
-            // Types with borrowed inputs may need a higher-ranked signature comparison.
-            if params.iter().any(|&ty| !self.p.types_without_lifetimes(ty, 0) && !self.layout_boxed_error(ty)) {
+            // Types with borrowed inputs may need a higher-ranked signature comparison. Not where each input is a
+            // parameter of the impl alone, `impl<I, O, F: FnMut(I) -> O> Parser<I, O> for F` of a closure
+            // `|i: &[u8]| ..`: the signature instantiates it at the input's lifetime, as the trait's argument gives
+            // it or not (cexpr's `numeric(|i| self.literal(i))` and `delimited(p("("), .., p(")"))` through nom)
+            let open_inputs = {
+                let mut seen = Vec::new();
+                formal.params.iter().all(|&ty| matches!(ty, Ty::Param(g)
+                    if (g as usize) < sol.len() && !seen.contains(&g) && { seen.push(g); true }))
+            };
+            if !open_inputs && params.iter().any(|&ty| !self.p.types_without_lifetimes(ty, 0) && !self.layout_boxed_error(ty)) {
                 return Ans::Overflow;
             }
             return self.infer_builtin_types(
@@ -4379,6 +4394,33 @@ impl Cx<'_> {
         }) && pred.raw.split('\'').skip(1).all(|part| {
             part.strip_prefix('_').is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
         })
+    }
+
+    /// Whether a closure's type is known to implement the call trait from its captures alone (inference does not
+    /// lower its body): FnOnce always; FnMut when each capture it holds by value is Copy, so that none is consumed;
+    /// Fn when, besides, none is assigned or borrowed mutably
+    fn closure_has_call_trait(&self, sid: u32, tr: &str) -> bool {
+        if tr == "FnOnce" {
+            return true;
+        }
+        let Some(closure) = self.p.closure_of_struct.get(&self.p.base_of(sid)) else { return false };
+        let Some(def) = self.p.closures.get(closure) else { return false };
+        // (the closure an `impl FnMut(I) -> ..` result is, its fn's trailing closure (the summary's result type): the
+        // bound says, whatever it holds by value (nom's `delimited(..)` in an `alt((..))`))
+        if matches!(self.p.sigs.get(def.parent as usize).map(|sig| sig.ret), Some(Ty::Struct(ret)) if self.p.base_of(ret) == def.sid)
+            && self.p.opaque_binds.get(&def.parent).is_some_and(|bounds| bounds.iter().any(|(bound, _)| bound == tr || bound == "Fn"))
+        {
+            return true;
+        }
+        let fields = &self.p.structs[sid as usize].fields;
+        let copies = def.moved.len() == def.captures.len() && def.moved.iter().enumerate().all(|(i, &moved)| {
+            !moved || fields.get(i).is_some_and(|field| self.p.evaluate(field.1, "Copy") == crate::program::Certainty::Yes)
+        });
+        match tr {
+            "FnMut" => copies,
+            "Fn" => copies && def.mutated.iter().all(|&mutated| !mutated),
+            _ => false,
+        }
     }
 
     fn infer_builtin_types(&self, mut pairs: impl Iterator<Item = (Ty, Ty)> + Clone, sol: &mut [Option<Ty>]) -> Ans {
@@ -4547,12 +4589,22 @@ impl Cx<'_> {
                 if actual.iter().all(|&t| ground(self.p, t, 0)) {
                     let mut bound = pred.clone();
                     bound.ty = subject;
-                    bound.args = Some(actual);
+                    bound.args = Some(actual.clone());
                     bound.eqs.clear();
                     let result = self.solve_pred(FUEL, &bound);
                     if result == Ans::No {
                         excluded = true;
                         break;
+                    }
+                    // (one the solver cannot decide, a closure's through a callable blanket impl: the impl's own
+                    // inference, which compares the closure's signature, at the arguments the others gave. nom's
+                    // `alt((|i| self.numeric_expr(i), delimited(..), |i| self.concat_str(i), ..))` (cexpr), whose
+                    // first elements give I, O and E)
+                    if result == Ans::Overflow && pred.eqs_read && pred.eqs.is_empty() && pred.hr.is_none()
+                        && self.infer_bound_args(subject, &pred.tr, &actual, depth - 1, assumed_trait, false)
+                            .ok().flatten().is_some_and(|inferred| inferred == actual)
+                    {
+                        discharged.push(index);
                     }
                 } else if let Some(inferred) = self.infer_bound_args(subject, &pred.tr, &actual, depth - 1, assumed_trait, false)? {
                     if !formals.iter().zip(inferred).all(|(&formal, actual)| mtch(self.p, formal, actual, &mut sol, false, 0)) {
@@ -4656,10 +4708,16 @@ impl Cx<'_> {
         if matches!(tr, "Send" | "Sync") && raw.trim() == tr {
             return self.auto_goal(t, tr, &[]);
         }
-        if tr == "Unpin" && self.search.future_layout.is_some() && !self.db.user.contains(tr)
-            && raw.path_tail().is_some_and(|tail| tail.trim() == tr)
-        {
-            return if self.proves_layout_unpin(fuel, t) { Ans::Yes } else { Ans::Overflow };
+        if tr == "Unpin" && !self.db.user.contains(tr) && raw.path_tail().is_some_and(|tail| tail.trim() == tr) {
+            if self.search.future_layout.is_some() {
+                return if self.proves_layout_unpin(fuel, t) { Ans::Yes } else { Ans::Overflow };
+            }
+            // (and of a strict search, where what `implements` says of a generic type's instance is only a hint: a type
+            // Unpin by its fields, or by the program's impl whose where clauses hold, pin-project-lite's `impl<'__pin, T>
+            // Unpin for TokioIo<T> where PinnedFieldsOf<__Origin<'__pin, T>>: Unpin` of hyper-util's `TokioIo<TcpStream>`)
+            if self.strict && self.proves_layout_unpin(fuel, t) {
+                return Ans::Yes;
+            }
         }
         let standard_as_ref = tr == "AsRef" && !self.db.user.contains(tr);
         if standard_as_ref && let Some([want]) = args {
@@ -5003,7 +5061,8 @@ impl Cx<'_> {
                 }
             }
             wp.eqs = eqs;
-            r = r.and(self.solve_pred(fuel - 1, &wp));
+            let one = self.solve_pred(fuel - 1, &wp);
+            r = r.and(one);
             if r == Ans::No {
                 return r;
             }
@@ -5157,6 +5216,20 @@ impl Cx<'_> {
                     && !by_ref(*x))
             {
                 return Ans::No;
+            }
+            // (a type of the program's that is no generic's instance, with its own impl of std's Iterator whose Item is
+            // the binding's: that impl, which no other can be for it, hyper-util's `GaiAddrs: Iterator<Item =
+            // SocketAddr>` of its `impl<S> Resolve for S where S::Response: Iterator<Item = SocketAddr>`)
+            if self.strict && w.tr == "Iterator" && w.eqs_read && args.is_none_or(<[Ty]>::is_empty)
+                && matches!(w.ty, Ty::Struct(x) if {
+                    let s = &self.p.structs[x as usize];
+                    s.base.is_none() && s.generics.is_empty() && s.placeholder.is_none()
+                        && self.p.struct_item.get(x as usize).is_some_and(|&item| item < self.p.prelude_from)
+                })
+                && self.p.implements(w.ty, "Iterator")
+                && w.eqs.iter().all(|(n, x)| n == "Item" && self.concrete(*x) && self.std_iterator_item(w.ty, "Iterator") == Some(*x))
+            {
+                return Ans::Yes;
             }
             return if self.strict && r == Ans::Yes { Ans::Overflow } else { r };
         }
@@ -5677,7 +5750,14 @@ impl Cx<'_> {
                     let projection = if self.search.rigid_parameters.is_none() && !self.search.region_free
                         && self.db.lt_traits.contains(&pred.tr)
                     {
-                        self.closed_fn_binding(subject, name, &pred.tr, &args)
+                        // (or of a subject and arguments with no lifetimes at all, whose impl's binding no region
+                        // decides: tonic's `Reconnect<M, Target>`, `M: Service<Target, Response = S>` of
+                        // `MakeSendRequestService<C>`, whose impl's `C: 'static` makes Service such a trait)
+                        self.closed_fn_binding(subject, name, &pred.tr, &args).or_else(|| {
+                            let region_free = !matches!(subject, Ty::Fn(_)) && self.p.types_without_lifetimes(subject, 0)
+                                && args.iter().all(|&arg| self.p.types_without_lifetimes(arg, 0));
+                            region_free.then(|| self.normalize_binding(subject, name, &pred.tr, Some(&args)).map(|(value, _)| value)).flatten()
+                        })
                     } else {
                         self.normalize_binding(subject, name, &pred.tr, Some(&args)).map(|(value, _)| value)
                     };
@@ -6086,7 +6166,10 @@ impl Cx<'_> {
         if source == target {
             // Equal erased references need not be the same Rust type. A rigid
             // parameter, in contrast, denotes the same type at both positions.
-            return self.p.is_placeholder_ty(source) || self.p.types_without_lifetimes(source, 0) || self.layout_boxed_error(source);
+            // So does a boxed trait object that names no region but 'static, its own being 'static by default: std's
+            // `impl<T> From<T> for T` of tonic's `BoxError: From<<M as Service<Target>>::Error>`, M's Error a BoxError
+            return self.p.is_placeholder_ty(source) || self.p.types_without_lifetimes(source, 0) || self.layout_boxed_error(source)
+                || matches!(source, Ty::Box(Ty::Dyn(object)) if !object.replace("'static", "").contains('\''));
         }
         let Ty::Box(Ty::Dyn(object)) = target else { return false };
         let (error, send, sync) = crate::types::dyn_autos(object);
@@ -6152,8 +6235,10 @@ impl Cx<'_> {
         if tr == "Clone" && raw.trim() == tr && !self.db.user.contains(tr) && self.structural_clone(t, 0) {
             return Ans::Yes;
         }
+        // (a shared reference: std's `impl<T: ?Sized> Clone for &T` and its Copy, whatever the referent and its
+        // lifetime: nom's `alt((delimited(..), ..))` of `I: Clone` at `I = &[u8]`)
         if matches!(tr, "Copy" | "Clone") && raw.trim() == tr
-            && (matches!(t, Ty::Fn(_)) || matches!(t, Ty::Struct(sid)
+            && (matches!(t, Ty::Ref(false, _) | Ty::Fn(_)) || matches!(t, Ty::Struct(sid)
                 if self.p.closure_of_struct.get(&self.p.base_of(sid))
                     .is_some_and(|id| self.p.closures[id].captures.is_empty())))
         {
@@ -6269,7 +6354,11 @@ impl Cx<'_> {
                     });
                 }
                 let declared = program.struct_item.get(base as usize).is_some_and(|&item| item < program.prelude_from);
-                (declared || program.is_tuple(base))
+                // (a type of std's that is no generic's instance, PhantomPinned's own !Unpin aside: Unpin by its fields
+                // as the prelude writes them, std's `UnixStream` in tokio's `TokioIo<UnixStream>`)
+                let plain_std = !declared && instance.args.is_empty() && instance.base.is_none()
+                    && !matches!(prelude_struct_name(program, base), "" | "PhantomPinned");
+                (declared || plain_std || program.is_tuple(base))
                     && instance.fields.iter().chain(instance.variants.iter().flat_map(|variant| &variant.fields))
                         .all(|field| self.proves_layout_unpin(fuel, field.1))
             }

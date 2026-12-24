@@ -28,6 +28,9 @@ mod parse;
 #[path = "../../../crates/zustscript/src/simd.rs"]
 #[allow(dead_code)]
 mod simd;
+#[path = "../../../crates/zustscript/src/srcmap.rs"]
+#[allow(dead_code)]
+mod srcmap;
 #[path = "../../../crates/zustscript/src/symbols.rs"]
 mod symbols;
 #[path = "../../../crates/zustscript/src/target.rs"]

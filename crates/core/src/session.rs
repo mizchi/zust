@@ -4913,6 +4913,19 @@ impl Session {
         // Reuse the tokens from the module scan when available.
         let own_tokens = src0_toks.as_deref().map(|tokens| &tokens[..tokens.partition_point(|tok| tok.2 <= own.len())]);
         prog.trait_scopes = lexer::trait_scopes_for_crate(own, has_mod_word, own_tokens, self.ctx.lib.as_deref());
+        // (and the dependencies' part, each crate a `pub mod` of its name: their generic bodies are compiled here too,
+        // ppmd-rust's `self.mem.stamp(n)` of its ppmd7's and ppmd8's private `trait Records` in zip's program)
+        if let Some(dep) = dep_part_of() {
+            let toks = src0_toks.or_else(|| src0_tok_cell.get().map(|tokens| tokens.as_slice()));
+            let mut deps = self.dep_trait_scopes(src0, &dep, toks);
+            if !deps.is_empty() {
+                for (lo, hi, _) in &mut deps {
+                    *lo += dep.lines;
+                    *hi = hi.saturating_add(dep.lines);
+                }
+                prog.trait_scopes.extend(deps);
+            }
+        }
         prog.set_hoisted_trait_scopes(if marks.is_empty() { "" } else { &src }, &items);
         if prog.os_string_into_vec.is_some() {
             let scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "os_string_ext scopes", lexer::os_string_ext_scopes);
@@ -5453,9 +5466,9 @@ impl Session {
         }
         // (the crate of each item, where traits of two crates give a blanket method of one name: Program::blanket_method
         // takes the calling item's crate's (regex-automata's and aho-corasick's `IteratorIndexExt::with_pattern_ids`))
-        if !self.ctx.dep_ranges.is_empty() && (!prog.blanket_all.is_empty() || has_unit_impl || !prog.non_exhaustive.is_empty()) {
+        let item_crates = || {
             let dr = &self.ctx.dep_ranges;
-            prog.item_crate = items
+            items
                 .iter()
                 .enumerate()
                 .map(|(i, it)| match (i < user, ext_items[i]) {
@@ -5466,7 +5479,16 @@ impl Session {
                         dr.iter().position(|r| r.0 <= line && line < r.1).map_or(u32::MAX, |c| c as u32)
                     }
                 })
-                .collect();
+                .collect::<Vec<u32>>()
+        };
+        if !self.ctx.dep_ranges.is_empty() && (!prog.blanket_all.is_empty() || has_unit_impl || !prog.non_exhaustive.is_empty()) {
+            prog.item_crate = item_crates();
+        }
+        // (and, for any blanket method, the crates that see the trait it is of: a dependency's body does not call the
+        // method of a crate it does not depend on (Program::blanket_method))
+        if !self.ctx.dep_ranges.is_empty() && !prog.blanket.is_empty() {
+            prog.blanket_item_crate = if prog.item_crate.is_empty() { item_crates() } else { prog.item_crate.clone() };
+            prog.dep_visible = self.ctx.dep_ranges.iter().map(|r| r.2.iter().map(|&c| c as u32).collect()).collect();
         }
         // (the keys of the blanket imports, a check's (blanket_check_key) and a fn's (hash_lexical_imports), read the root
         // crate's scopes of them where one of its items names a method of theirs: kept by the scopes' skeleton
@@ -24518,6 +24540,41 @@ impl Session {
         rows
     }
 
+    /// lexer::trait_scopes_for_deps of the dependencies' part of src0 (in its own lines), kept by the part's key: the
+    /// part is the same at each build of the crate, and the scan tokenizes all of it (rw-derive's serde and serde_json)
+    /// (`toks`: src0's tokens, where a scan before made them)
+    fn dep_trait_scopes(&mut self, src0: &str, dep: &DepPart, toks: Option<&[(u8, usize, usize)]>) -> Vec<(u32, u32, Vec<String>)> {
+        let mut h = KeyHasher::new();
+        h.add(&self.cid);
+        h.add("dependency trait scopes");
+        h.add(&dep.key);
+        let k = h.finish();
+        let text = &src0[dep.at..];
+        let kept = self.get(k).and_then(|b| {
+            let mut r = crate::penc::PRd::new(&b);
+            <Vec<(u32, u32, Vec<String>)> as crate::penc::PEnc>::pdec(&mut r).filter(|_| r.at_end())
+        });
+        let verify = std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some();
+        if let Some(scopes) = kept {
+            if verify && scopes != crate::lexer::trait_scopes_for_deps(text, &[], None) {
+                panic!("internal: the kept trait scopes of the dependencies differ from their own");
+            }
+            return scopes;
+        }
+        // (each crate's first line in the part, from the build's ranges of them: a crate whose trait names do not
+        // collide is not tokenized)
+        let first = dep.lines + 1;
+        let starts: Vec<u32> = self.ctx.dep_ranges.iter().map(|r| r.0.wrapping_sub(first)).collect();
+        let scopes = crate::lexer::trait_scopes_for_deps(text, &starts, toks.map(|t| (t, dep.at)));
+        if verify && scopes != crate::lexer::trait_scopes_for_deps(text, &[], None) {
+            panic!("internal: the trait scopes of the dependencies by their crates' lines differ from the part's");
+        }
+        let mut b = vec![];
+        crate::penc::PEnc::penc(&scopes, &mut b);
+        self.put(k, b);
+        scopes
+    }
+
     /// lint_source_scopes of src0, the own part's and the dependencies' (DepPart) put together
     fn lint_scopes_by_part(&mut self, src0: &str, dep: Option<DepPart>, index: &LintIndexes, name: &str, group: &str) -> Vec<crate::program::LintScope> {
         let Some(dep) = dep else { return lint_scopes_with_items(src0, name, group, &index.whole).unwrap_or_default() };
@@ -39136,6 +39193,7 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                 } else if def.placeholder.is_none() && !p.is_tuple(s)
                     && p.struct_item.get(s as usize).is_some_and(|&item| (item as usize) < user)
                     && !p.implements(t, tr)
+                    && !generic_rhs_cmp(s, tr, cmp)
                 {
                     return Some((t, None));
                 } else if p.struct_item.get(s as usize).is_some_and(|&item| item >= p.prelude_from) {
@@ -39329,6 +39387,12 @@ fn unmet_in_instance(p: &Program, t: Ty, tr: &str, user: usize, cmp: &[CmpImpl],
         return None;
     }
     unmet_impl(p, b, &def.args, tr, cmp, param).map(|(a, bound)| (a.unwrap_or(t), bound))
+}
+
+/// Whether a comparison impl of the program's for any right-hand side, `impl<T: Copy + Into<ItemId>> PartialEq<T> for
+/// ItemId` (bindgen's), is for the type s: one with s itself on the right too, as unmet_impl takes it
+fn generic_rhs_cmp(s: u32, tr: &str, cmp: &[CmpImpl]) -> bool {
+    cmp.iter().any(|(sid, trait_name, imp)| *sid == s && trait_name == tr && imp.is_some())
 }
 
 /// An impl of a comparison with another right-hand side than Self (`impl<U> PartialEq<U> for I<T>`), which Program

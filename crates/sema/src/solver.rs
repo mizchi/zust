@@ -1468,8 +1468,68 @@ impl<'p> Solver<'p> {
             }
             _ => return None,
         };
-        let assoc = self.prog.unique_assoc_of_targs(receiver, tr, trait_args, name)?;
+        let Some(assoc) = self.prog.unique_assoc_of_targs(receiver, tr, trait_args, name) else {
+            return params.iter().any(Option::is_some).then(|| self.callable_impl_projection(receiver, tr, trait_args, name, &mut params)).flatten();
+        };
         Some(self.known_g(assoc, &mut params))
+    }
+
+    /// A projection of the one impl that fits a type left open by a callable it holds, whose where clause bounds that
+    /// callable: tower's `impl<F, S, Out> Layer<S> for LayerFn<F> where F: Fn(S) -> Out { type Service = Out; }`, of
+    /// a `LayerFn` of a closure whose body is not typed yet (tonic's `ServiceBuilder::new().layer_fn(|s| ..)`). The
+    /// bound's parameters are the callable's, and its result what the callable returns, as rustc's selection of that
+    /// impl makes them. params: the variables of the receiver's open parameters
+    #[cold]
+    #[inline(never)]
+    fn callable_impl_projection(&mut self, receiver: Ty, tr: &str, trait_args: &[Ty], name: &str, params: &mut Vec<Option<u32>>) -> Option<u32> {
+        let prog = self.prog;
+        if prog.assoc_param_fn_bounds.is_empty() {
+            return None;
+        }
+        let tr = tr.path_tail().unwrap_or(tr);
+        let mut found = None;
+        for a in &prog.assocs {
+            if a.name != name || a.trait_name != tr || a.ngat != 0 {
+                continue;
+            }
+            let Some(written) = &a.trait_args else { continue };
+            if written.len() != trait_args.len() {
+                continue;
+            }
+            let mut sol = vec![None; a.ngen];
+            if !crate::traits::mtch(prog, a.self_ty, receiver, &mut sol, false, 0)
+                || !written.iter().zip(trait_args).all(|(&pattern, &arg)| crate::traits::mtch(prog, pattern, arg, &mut sol, false, 0))
+            {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some((a, sol));
+        }
+        let (a, sol) = found?;
+        let bounds = prog.assoc_callable_bounds(a);
+        if !bounds.iter().any(|(k, inputs, _)| inputs.is_some() && sol.get(*k as usize).copied().flatten().is_some()) {
+            return None;
+        }
+        let mut pv: Vec<Option<u32>> = sol.iter().map(|ty| ty.map(|ty| self.known_g(ty, params))).collect();
+        for (k, inputs, result) in bounds {
+            let Some(inputs) = inputs else { continue };
+            let Some(Some(callback)) = pv.get(*k as usize).copied() else { continue };
+            let Some((actual_inputs, output)) = self.callable(callback, inputs.len()) else { continue };
+            for (actual, &input) in actual_inputs.into_iter().zip(inputs) {
+                let input = self.known_g(input, &mut pv);
+                self.unify(actual, input);
+            }
+            match *result {
+                Ty::Param(m) if pv.get(m as usize).is_some_and(Option::is_none) => pv[m as usize] = Some(output),
+                result => {
+                    let result = self.known_g(result, &mut pv);
+                    self.unify(output, result);
+                }
+            }
+        }
+        Some(self.known_g(a.value, &mut pv))
     }
 
     /// Preserve inference variables in the standard IntoIterator projection for an open ADT.
@@ -3845,7 +3905,11 @@ impl<'p> Solver<'p> {
                             && prog.trait_ngen.get(tr) == Some(&(args.len() + 1))
                         {
                             let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
-                            args.iter().map(|arg| prog.resolve_g(arg, &names).ok().map(|ty| self.known_g(ty, &mut pv))).collect()
+                            // (a projection of another parameter by the trait its bound names: tower's `impl<S, Inner,
+                            // Outer> Layer<S> for Stack<Inner, Outer> where Inner: Layer<S>, Outer: Layer<Inner::Service>`,
+                            // `<Inner as Layer<S>>::Service`, which the impl the outer layer picks then passes on to a
+                            // `layer_fn` closure's parameter, tonic's `ServiceBuilder::new().layer_fn(|s| ..)`)
+                            args.iter().map(|arg| prog.resolve_callable_bound_type(arg, &names, generics, None).ok().map(|ty| self.known_g(ty, &mut pv))).collect()
                         } else {
                             None
                         };
@@ -4010,7 +4074,7 @@ impl<'p> Solver<'p> {
     fn hint_known_subject_args(&mut self, subject: u32, tr: &str, args: &[u32], caller: Option<u32>) -> bool {
         if self.shape[subject as usize].is_none()
             || args.iter().all(|&arg| self.known_in_full(arg, 0))
-            || !self.known_in_full(subject, 0)
+            || !self.known_in_full_m::<true>(subject, 0, &mut Default::default())
         {
             return false;
         }
@@ -4060,7 +4124,34 @@ impl<'p> Solver<'p> {
         }
         let root = self.find(v);
         let literal = self.int_lit[root as usize] && self.shape[root as usize].is_none();
-        if !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Ptr(..))) || self.known_in_full(root, 0)) {
+        // (a callable whose types are not all known yet, of the trait's one callable blanket impl, nom's `impl<I, O, E,
+        // F: FnMut(I) -> IResult<I, O, E>> Parser<I, O, E> for F`: the impl's signature at the bound's arguments, the
+        // only impl a closure can be of. What a call of an adapter gives the parsers it wraps, `preceded(char('\\'),
+        // alt((map(one_of(..), ..), ..)))(i)` of cexpr: their I, as rustc infers it)
+        if !literal && matches!(self.shape[root as usize], Some(Shape::Clo(..) | Shape::Fnp(..) | Shape::Adt(..)))
+            && let Some((signature, template)) = self.prog.tdb.callable_signature_template(tr, args.len())
+            && !self.known_in_full_m::<true>(root, 0, &mut Default::default())
+            && let Some((params, result)) = self.callable(root, signature.params.len())
+        {
+            let mut variables = vec![];
+            for (&ty, &var) in template.iter().zip(args) {
+                let Ty::Param(index) = ty else { continue };
+                if variables.len() <= index as usize {
+                    variables.resize(index as usize + 1, None);
+                }
+                variables[index as usize] = Some(var);
+            }
+            for (var, ty) in params.into_iter().zip(signature.params.iter().copied()).chain([(result, signature.ret)]) {
+                let ty = self.known_g(ty, &mut variables);
+                self.unify(var, ty);
+            }
+            return true;
+        }
+        // (a closure's type, its body inferred by now, is known with its captures: nom's `many0(|i| self.string(i))`
+        // of `F: Parser<I, O, E>`)
+        if !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Ptr(..)))
+            || self.known_in_full_m::<true>(root, 0, &mut Default::default()))
+        {
             return self.hint_known_subject_args(root, tr, args, caller);
         }
         if literal && !args.iter().all(|&arg| self.known_in_full(arg, 0)) {
@@ -4136,7 +4227,10 @@ impl<'p> Solver<'p> {
             self.unify_pat(arg, param, &mut vars, 0);
         }
         let open_callable = prog.tdb.has_nominal_callable_bounds() && self.has_open_callable(root, 0);
-        if (self.deferred_opaque.is_some() || open_callable)
+        // (an impl whose where clause puts a part of its type under a trait with a callable blanket impl: nom's `impl<I,
+        // O, E, A: Parser<I, O, E>, B: Parser<I, O, E>> Alt<I, O, E> for (A, B)`, whose parts are parsers still open)
+        let callable_parts = prog.tdb.has_callable_signatures() && matches!(*st, Ty::Struct(sid) if prog.is_tuple(sid));
+        if (self.deferred_opaque.is_some() || open_callable || callable_parts)
             && let Some((predicates, callables)) = prog.tdb.impl_head_bounds(tr, *st, params, *n)
         {
             if open_callable {
@@ -4162,6 +4256,13 @@ impl<'p> Solver<'p> {
                     }
                 } else if open_callable && !args.is_empty() && prog.impl_targs.contains_key(&predicate.tr)
                     && self.has_open_callable(subject, 0)
+                {
+                    let arguments: Vec<_> = args.iter().map(|&arg| self.known_g(arg, &mut vars)).collect();
+                    self.hint_impl_args(subject, &predicate.tr, &arguments, caller, depth + 1);
+                } else if callable_parts && !args.is_empty()
+                    && prog.tdb.callable_signature_template(&predicate.tr, args.len()).is_some()
+                    && let root = self.find(subject)
+                    && matches!(self.shape[root as usize], Some(Shape::Clo(..) | Shape::Fnp(..) | Shape::Adt(..)))
                 {
                     let arguments: Vec<_> = args.iter().map(|&arg| self.known_g(arg, &mut vars)).collect();
                     self.hint_impl_args(subject, &predicate.tr, &arguments, caller, depth + 1);
@@ -4355,13 +4456,24 @@ impl<'p> Solver<'p> {
     /// An `AsRef<[E]>` bound (E a primitive) on an array or slice whose element is not known: std's `impl<T, const N:
     /// usize> AsRef<[T]> for [T; N]` (and `[T]`'s) alone fit it, so the element is E (`Cursor::new([])` read through
     /// `impl<T: AsRef<[u8]>> Read for Cursor<T>`: a `[u8; 0]`)
+    /// Likewise a Vec, by std's `impl<T> AsRef<[T]> for Vec<T>` (`Cursor::new(Vec::new())` given to an `R: Read`, zstd's
+    /// `Decoder::new(Cursor::new(Vec::new()))`, #2179), and a `Borrow<[E]>` bound, by std's `Borrow<[T]>` impls for
+    /// the same types
     fn hint_as_ref_slice(&mut self, v: u32, b: &str) -> bool {
         let t: String = b.chars().filter(|c| !c.is_whitespace()).collect();
-        let Some(e) = t.strip_prefix("AsRef<[").and_then(|x| x.strip_suffix("]>")).and_then(Ty::from_suffix) else { return false };
+        let Some((tr, e)) = ["AsRef", "Borrow"].into_iter().find_map(|tr| {
+            let e = t.strip_prefix(tr)?.strip_prefix("<[")?.strip_suffix("]>").and_then(Ty::from_suffix)?;
+            Some((tr, e))
+        }) else {
+            return false;
+        };
+        if tr == "Borrow" && self.prog.user_traits.contains(tr) {
+            return false;
+        }
         let r = self.find(v);
         let x = match self.shape[r as usize] {
             Some(Shape::Arr(x, _) | Shape::Slc(x)) => x,
-            Some(Shape::Adt(base, start, 1)) if self.is_vec(base) => self.adt_args[start as usize],
+            Some(Shape::Adt(base, start, 1)) if self.is_vec(base) && !self.prog.user_traits.contains(tr) => self.adt_args[start as usize],
             _ => return false,
         };
         if self.resolve(x).is_some() {

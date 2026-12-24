@@ -890,6 +890,7 @@ impl Cx<'_> {
             {
                 return Err(self.at(at, "`match` arms have incompatible types (E0308)".to_owned()));
             }
+            let (v, t) = self.coerce_first_branch(v, t, result_ty, expected);
             self.finish_arm(v, t, merge, &mut result_ty, &mut param, at)?;
             for (block, target, values) in guard_exits {
                 self.b.switch_to_block(block);
@@ -1094,6 +1095,7 @@ impl Cx<'_> {
                 self.emit_owned_drop(o);
             }
         }
+        let (tv, tt) = self.coerce_first_branch(tv, tt, result_ty, expected);
         self.finish_arm(tv, tt, merge, &mut result_ty, &mut param, SP)?;
         let kv_then = self.branch_facts(kv0.clone(), tt);
         self.b.switch_to_block(else_blk);
@@ -3000,8 +3002,10 @@ impl Cx<'_> {
                         self.bk_pat_move(t, &name);
                         self.bk.mut_next = Some(*mutable);
                         let ob = self.owned_binds;
-                        // (so reset, a Copy value holding references is copied out of the place the reference
-                        // reaches: it holds what that place holds, not the loan of it (anyhow's `Linked { mut next }`))
+                        // (so reset, or under a `&` pattern, a Copy value holding references is copied out of the
+                        // place the reference reaches: it holds what that place holds, not the loan of it (anyhow's
+                        // `Linked { mut next }`; fancy-regex's `if let Some(&e) = self.map.get(&k)` of a map of
+                        // `&'a Expr`, then `self.visit(e)`))
                         let mut restore = None;
                         if (reset || self.bk.pat_ref_depth > 0) && self.bk_on() && self.bk.level >= 2 && self.bk_ty(t) == (true, true) {
                             if let Some(bs) = self.bk.bind_srcs.clone().filter(|s| !s.is_empty()) {
@@ -3078,7 +3082,7 @@ impl Cx<'_> {
                 let r = self.pat_bind(inner, q, BindMode::Move);
                 self.bk.pat_ref_depth -= 1;
                 self.rg.pat = rs.0;
-                    self.rg.pat_ref = rs.1;
+                self.rg.pat_ref = rs.1;
                 self.bk.pat_path = saved;
                 r
             }
