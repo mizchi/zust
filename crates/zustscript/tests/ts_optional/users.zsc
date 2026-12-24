@@ -1,0 +1,19 @@
+// TS's optional fields are `Option`s: the same value on both sides (`T | undefined`)
+import type { User, Shape } from "./model.ts";
+import { byCity, full } from "./model.ts";
+
+export fn nick(u: User) -> String { u.nick.unwrap_or("-") }
+export fn zip(u: User) -> String {
+  match u.address { Some(Address { zip: Some(z), .. }) => z, Some(a) => a.city, None => "nowhere" }
+}
+export fn rename(u: User, nick: Option<String>) -> User { User { nick, ..u } }
+export fn fresh(id: f64) -> User { User { id, nick: None, address: Some(Address { city: "x", zip: None }), tags: Some(["new"]), age: None } }
+export fn tags(us: Array<User>) -> i32 { us.fold(0, (n, u) => n + u.tags.map((t) => t.len()).unwrap_or(0)) }
+export fn same(a: User, b: User) -> bool { a == b }
+export fn label(s: Shape) -> String { match s { Circle(_, Some(l)) => l, Circle(r, None) => `r${r}`, Empty(why) => why.unwrap_or("empty") } }
+export fn in_city(us: Array<User>, city: String) -> String { byCity(us, city).map((u) => full(u)).unwrap_or("nobody") }
+export fn read(s: String) -> Result<User, String> { json_decode(s) }
+export fn write(u: User) -> String { json_encode(u) }
+@wasm export fn nick_w(u: User) -> String { match u.nick { Some(n) => n, None => "-" } }
+@wasm export fn back_w(u: User) -> User { u }
+@wasm export fn shape_w(s: Shape) -> Shape { s }
