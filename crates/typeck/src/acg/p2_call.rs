@@ -1454,10 +1454,26 @@ impl Cx<'_> {
         let sig = &self.prog.sigs[id as usize];
         let mut solution = vec![None; sig.generics.len()];
         sig.self_ty.is_some_and(|template| self.prog.match_ty_exact(template, receiver, &mut solution))
-            && self.bind_impl_targs(patterns, actual, &mut solution)
+            && self.bind_impl_targs(id, patterns, actual, &mut solution)
     }
 
-    fn bind_impl_targs(&self, patterns: &[Ty], actual: &[Ty], solution: &mut [Option<Ty>]) -> bool {
+    fn bind_impl_targs(&self, id: u32, patterns: &[Ty], actual: &[Ty], solution: &mut [Option<Ty>]) -> bool {
+        // A bound can spell a trailing argument that the impl leaves at
+        // its default. Compare that default in the impl's parameter space.
+        let mut expanded;
+        let patterns = if patterns.len() < actual.len() {
+            let sig = &self.prog.sigs[id as usize];
+            let (Some(tr), Some(subject)) = (sig.impl_trait.as_deref(), sig.self_ty) else { return false };
+            let tr = tr.split('<').next().unwrap_or(tr).trim();
+            if self.prog.trait_parameters(tr).len() != actual.len() || !self.prog.has_trait_type_defaults(tr) {
+                return false;
+            }
+            expanded = patterns.to_vec();
+            if self.prog.fill_trait_type_defaults(tr, subject, &mut expanded).is_err() { return false; }
+            &expanded[..]
+        } else {
+            patterns
+        };
         patterns.len() == actual.len() && patterns.iter().zip(actual).all(|(&pattern, &ty)| {
             self.prog.has_param(ty) || has_hole(self.prog, ty) || self.prog.match_ty_exact(pattern, ty, solution)
         })
@@ -13997,7 +14013,7 @@ impl Cx<'_> {
                         let method_start = s2.len().saturating_sub(args.len() - own_from);
                         if s2[..method_start].contains(&None) {
                             if let Some(patterns) = self.prog.generic_impl_fn_targs.get(&imp) {
-                                if !self.bind_impl_targs(patterns, &args[1..own_from], &mut s2) {
+                                if !self.bind_impl_targs(imp, patterns, &args[1..own_from], &mut s2) {
                                     return err(span, "selected trait implementation does not match its trait arguments (E0277)");
                                 }
                             } else if !self.prog.impl_fn_targs.contains_key(&imp) {
@@ -15693,7 +15709,7 @@ impl Cx<'_> {
         }
         if let Some(actual) = &self.seg_targs
             && let Some(patterns) = self.prog.generic_impl_fn_targs.get(&id)
-            && !self.bind_impl_targs(patterns, actual, &mut initial_types)
+            && !self.bind_impl_targs(id, patterns, actual, &mut initial_types)
         {
             return err(span, "selected trait implementation does not match its trait arguments (E0277)");
         }
