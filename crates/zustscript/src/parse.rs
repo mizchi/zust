@@ -80,7 +80,7 @@ pub struct Segment {
 }
 
 /// The parameters of a closure, and where their names are
-type ArrowParams = (Vec<(String, Option<TyS>)>, Vec<Pos>);
+type ArrowParams = (Vec<(String, Option<TyS>)>, Vec<Pos>, Vec<(usize, Pat, Pos)>);
 
 pub type PResult<X> = Result<X, (Pos, String)>;
 
@@ -745,8 +745,20 @@ impl Parser {
                 let (generics, bounds) = self.generics_bounds()?;
                 let mut at = ItemNames { name: npos, params: std::mem::take(&mut self.params), members: vec![] };
                 self.expect("(")?;
-                let mut args = vec![];
+                let start = self.peek()?.start;
+                let mut args: Vec<(String, TyS)> = vec![];
+                let mut pats = vec![];
                 while !self.eat(")")? {
+                    let ppos = self.peek()?.pos;
+                    if let Some(p) = self.param_pat()? {
+                        // (the parameter's own name is not in the text)
+                        at.members.push(Pos::default());
+                        pats.push((args.len(), p, ppos));
+                        self.expect(":")?;
+                        args.push((String::new(), self.ty()?));
+                        self.eat(",")?;
+                        continue;
+                    }
                     let (a, apos) = self.ident()?;
                     at.members.push(apos);
                     // (`self`: the impl's type, first)
@@ -765,8 +777,13 @@ impl Parser {
                 let ret = if self.eat("->")? { Some(self.ty()?) } else { None };
                 self.names.item.insert(pos, at);
                 self.in_body = true;
-                let body = self.block()?;
+                let mut body = self.block()?;
                 self.in_body = false;
+                if !pats.is_empty() {
+                    let component = args.len() == 1 && matches!(&ret, Some(TyS::Name(n, _, _)) if n == "Jsx");
+                    let names = self.pattern_params(args.iter().map(|a| a.0.clone()).collect(), pats, start, component, &mut body)?;
+                    args.iter_mut().zip(names).for_each(|(a, n)| a.0 = n);
+                }
                 Ok(Item::Fn { name, public, wasm, simd, only, relaxed, is_async, generics, bounds, args, ret, body, pos })
             }
             // `import type { User, Post } from "./model.ts";` / `import { greet, Shape } from "./lib.zsc";`
@@ -1409,9 +1426,33 @@ impl Parser {
         self.nested(|p| p.pat_one_inner())
     }
 
+    /// After the `{` of a pattern that names fields. `n`: the type, or "" when none is written
+    fn fields_pat(&mut self, n: String, pos: Pos, mut at: Vec<Pos>) -> PResult<Pat> {
+        let (mut fs, mut rest) = (vec![], false);
+        while !self.eat("}")? {
+            if self.eat("..")? {
+                rest = true;
+                self.expect("}")?;
+                break;
+            }
+            let (f, fpos) = self.ident()?;
+            at.push(fpos);
+            let p = if self.eat(":")? { self.pat()? } else { Pat::Bind(f.clone(), fpos) };
+            fs.push((f, p));
+            if !self.eat(",")? {
+                self.expect("}")?;
+                break;
+            }
+        }
+        self.names.pat.insert(pos, at);
+        Ok(Pat::Record(n, fs, rest, pos))
+    }
+
     fn pat_one_inner(&mut self) -> PResult<Pat> {
         let t = self.next()?;
         Ok(match t.t {
+            // `{ x, y: py, .. }`: the fields of a record, whatever its type
+            T::P("{") => self.fields_pat(String::new(), t.pos, vec![])?,
             T::P("(") => {
                 let mut ps = vec![];
                 while !self.eat(")")? {
@@ -1445,26 +1486,9 @@ impl Parser {
                 }
                 // `Point { x, y: py, .. }`: the fields of a record, or of a variant (see variants.rs)
                 if self.eat("{")? {
-                    let (mut fs, mut rest) = (vec![], false);
-                    let mut at = self.names.pat.remove(&t.pos).filter(|_| en.is_some()).unwrap_or_default();
+                    let at = self.names.pat.remove(&t.pos).filter(|_| en.is_some()).unwrap_or_default();
                     let vn = en.map_or(vn.clone(), |e| format!("{e}::{vn}"));
-                    while !self.eat("}")? {
-                        if self.eat("..")? {
-                            rest = true;
-                            self.expect("}")?;
-                            break;
-                        }
-                        let (f, fpos) = self.ident()?;
-                        at.push(fpos);
-                        let p = if self.eat(":")? { self.pat()? } else { Pat::Bind(f.clone(), fpos) };
-                        fs.push((f, p));
-                        if !self.eat(",")? {
-                            self.expect("}")?;
-                            break;
-                        }
-                    }
-                    self.names.pat.insert(t.pos, at);
-                    return Ok(Pat::Record(vn, fs, rest, t.pos));
+                    return self.fields_pat(vn, t.pos, at);
                 }
                 let mut subs = vec![];
                 if self.eat("(")? {
@@ -1727,8 +1751,13 @@ impl Parser {
             T::Float(f) => self.mk(pos, EK::Lit(Lit::Float(f))),
             T::Str(s) => self.mk(pos, EK::Lit(Lit::Str(s))),
             T::P("(") => {
-                if let Some((ps, at)) = self.try_arrow_params()? {
-                    let body = self.expr(no_rec)?;
+                if let Some((mut ps, at, pats)) = self.try_arrow_params()? {
+                    let start = self.peek()?.start;
+                    let mut body = self.expr(no_rec)?;
+                    if !pats.is_empty() {
+                        let names = self.pattern_params(ps.iter().map(|p| p.0.clone()).collect(), pats, start, false, &mut body)?;
+                        ps.iter_mut().zip(names).for_each(|(p, n)| p.0 = n);
+                    }
                     let e = self.mk(pos, EK::Closure(ps, Box::new(body)));
                     self.names.expr.insert(e.id, at);
                     return Ok(e);
@@ -1963,6 +1992,56 @@ impl Parser {
         Ok((parts, holes))
     }
 
+    /// A parameter that is taken apart: `{ x, y }`, `Point { x, .. }`, `(a, b)`
+    fn param_pat(&mut self) -> PResult<Option<Pat>> {
+        let pattern = match &self.peek()?.t {
+            T::P("{" | "(") => true,
+            // (a name may start with a capital too: `JSON: i32`)
+            T::Ident(n) if n.starts_with(|c: char| c.is_uppercase()) => {
+                let mut after = self.src[self.i..].iter().skip_while(|c| c.is_whitespace());
+                match after.next() {
+                    Some('{' | '(') => true,
+                    Some(':') => after.next() == Some(&':'),
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        Ok(if pattern { Some(self.pat_one()?) } else { None })
+    }
+
+    /// Gives the parameters that are patterns (`names`: "" for each) a name, and the body a `let` for each: `fn Row({ todo }:
+    /// Props)` is `fn Row(props: Props) { let { todo } = props; .. }`. The name (`props` of a component, or else `arg` and
+    /// the parameter's number) is no word of the function's text, which starts at `start`
+    fn pattern_params(&mut self, mut names: Vec<String>, pats: Vec<(usize, Pat, Pos)>, start: usize, component: bool, body: &mut Expr) -> PResult<Vec<String>> {
+        let end = self.peeked.as_ref().map_or(self.i, |t| t.start);
+        let text: String = self.src[start.min(end)..end].iter().collect();
+        let words: std::collections::HashSet<&str> = text.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
+        let mut lets = vec![];
+        let mut bound = names.clone();
+        for (k, p, pos) in pats {
+            for n in crate::own::pat_names(&p) {
+                if bound.contains(&n) {
+                    return Err((pos, format!("two parameters are named `{n}` (`{{ field: other_name }}` gives a field another name)")));
+                }
+                bound.push(n);
+            }
+            let mut n = if component { "props".to_string() } else { format!("arg{k}") };
+            while words.contains(n.as_str()) || names.contains(&n) {
+                n.push('_');
+            }
+            lets.push(Stmt::Let(p, None, self.mk(pos, EK::Var(n.clone()))));
+            names[k] = n;
+        }
+        if let EK::Block(stmts, _) = &mut body.kind {
+            stmts.splice(0..0, lets);
+        } else {
+            let e = std::mem::replace(body, self.mk(body.pos, EK::Break));
+            body.kind = EK::Block(lets, Some(Box::new(e)));
+        }
+        Ok(names)
+    }
+
     /// After `(`: the parameters of an arrow function `(a, b: i32) => ..`, up to and including `=>`; otherwise
     /// None, with the parser back where it was
     fn try_arrow_params(&mut self) -> PResult<Option<ArrowParams>> {
@@ -1970,9 +2049,17 @@ impl Parser {
         let r = (|| -> PResult<Option<ArrowParams>> {
             let mut ps = vec![];
             let mut at = vec![];
+            let mut pats = vec![];
             while !self.eat(")")? {
-                let Tok { t: T::Ident(n), pos, .. } = self.next()? else { return Ok(None) };
+                let pos = self.peek()?.pos;
                 at.push(pos);
+                let n = if let Some(p) = self.param_pat()? {
+                    pats.push((ps.len(), p, pos));
+                    String::new()
+                } else {
+                    let Tok { t: T::Ident(n), .. } = self.next()? else { return Ok(None) };
+                    n
+                };
                 let t = if self.eat(":")? { Some(self.ty()?) } else { None };
                 ps.push((n, t));
                 if !self.eat(",")? && !self.is(")")? {
@@ -1981,7 +2068,7 @@ impl Parser {
             }
             // (cut off in a parameter's type: nothing else has one there)
             let typed = ps.last().is_some_and(|p| p.1.is_some()) && self.ended()?;
-            Ok(if self.eat("=>")? || typed { Some((ps, at)) } else { None })
+            Ok(if self.eat("=>")? || typed { Some((ps, at, pats)) } else { None })
         })();
         match r {
             Ok(Some(ps)) => Ok(Some(ps)),

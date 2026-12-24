@@ -97,6 +97,9 @@ fn answer(src: &str, items: Vec<Item>, p: &Parser, path: &Path, sources: &Source
     out.offer(place);
     let mut out = out.out;
     out.retain(|c| c.label != MARK && !c.label.contains(MARK));
+    // (the name given to a parameter that is a pattern is not in the text)
+    let words: std::collections::HashSet<&str> = src.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
+    out.retain(|c| c.kind != Kind::Local || words.contains(c.label.as_str()));
     let mut seen = std::collections::HashSet::new();
     out.retain(|c| seen.insert((c.label.clone(), c.kind == Kind::Field)));
     Some(out)
@@ -372,6 +375,12 @@ fn Card(p: Props) -> Jsx { <p>{p.title}</p> }
         assert_eq!(in_types("fn f(p: P) -> i32 {\n  p.\n    ^\n}\n"), "x name sum");
         assert_eq!(in_types("fn f(p: P) -> i32 { p.\n                      ^"), "x name sum");
         assert_eq!(in_types("fn f(ps: Array<P>) -> i32 {\n  let q = ps.map((p) => p.na\n                            ^\n  let r = 1;\n  r\n}\nfn g() -> i32 { 1 }\n"), "x name sum");
+        // (a pattern's fields: of a parameter, of a closure's, of a `let`)
+        assert_eq!(in_types("fn f({  }: P) -> i32 { 1 }\n       ^\n"), "x name");
+        assert_eq!(in_types("fn f({ x, n }: P) -> i32 { 1 }\n           ^\n"), "name");
+        assert_eq!(in_types("fn f(ps: Array<P>) -> Array<i32> { ps.map(({  }) => 1) }\n                                              ^\n"), "x name");
+        assert_eq!(in_types("fn f(p: P) -> i32 { let {  } = p; 1 }\n                          ^\n"), "x name");
+        assert_eq!(in_types("fn f() -> i32 { let p = { a: 1, b: 2 }; let {  } = p; 1 }\n                                              ^\n"), "a b");
         assert_eq!(in_types("fn f(s: Shape) -> i32 {\n  match s {\n    \n    ^\n  }\n}\n"), "Dot Circle");
         assert_eq!(in_types("fn f(s: Option<Shape>) -> i32 {\n  match s { Some(C\n                 ^\n"), "Dot Circle");
         assert_eq!(in_types("fn f(b: bool) -> i32 { match b { t => 1, _ => 2 } }\n                                  ^\n"), "true false");
@@ -403,6 +412,9 @@ fn Card(p: Props) -> Jsx { <p>{p.title}</p> }
         let s = "fn f(a: i32, b: String) -> i32 {\n  let mut n = 0;\n  let b = [a];\n  for k in b { n += \n                    ^\n  let later = 1;\n  n\n}\n";
         assert_eq!(locals(s), "k: i32, b: Array<i32>, n: i32, a: i32");
         assert_eq!(locals("fn f(a: i32) -> i32 {\n  let mut n = a; let b = 1;\n   = 3;\n  ^\n  n\n}\n"), "n: i32");
+        // (the name a parameter that is a pattern has is not in the text)
+        assert_eq!(locals("fn f({ a, b: c }: { a: i32, b: i32 }) -> i32 {\n  1 + \n      ^\n}\n"), "a: i32, c: i32");
+        assert_eq!(locals("fn f(ps: Array<{ a: i32 }>) -> Array<i32> { ps.map(({ a }) => a + ) }\n                                                                  ^\n"), "a: i32, ps: Array<{ a: i32 }>");
         // (a closure cannot capture a mutable one)
         assert_eq!(locals("fn f(a: i32) -> i32 {\n  let mut n = a;\n  let g = (x: i32) => x + \n                          ^\n  n\n}\n"), "x: i32, a: i32");
     }

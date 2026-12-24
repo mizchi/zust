@@ -968,6 +968,15 @@ impl<'a> Js<'a> {
 
     /// An irrefutable pattern as a JS binding target (`[a, b]`). `nulls`: the names of fields TS may hold a `null` in,
     /// and what holds each as it is
+    /// Does `p` name a field that TS may hold a `null` in
+    fn reads_null(&self, p: &Pat) -> bool {
+        match p {
+            Pat::Record(r, fs, _, _) => fs.iter().any(|(f, p)| self.info.nulls.contains(&(r.clone(), String::new(), f.clone())) || self.reads_null(p)),
+            Pat::Tuple(ps) => ps.iter().any(|p| self.reads_null(p)),
+            _ => false,
+        }
+    }
+
     fn pat_lhs(&mut self, p: &Pat, nulls: &mut Vec<(String, String)>) -> String {
         match p {
             Pat::Bind(n, _) => self.bind(n),
@@ -1746,7 +1755,40 @@ impl<'a> Js<'a> {
                 let saved = (self.gen_, std::mem::take(&mut self.conts), std::mem::take(&mut self.dconts), std::mem::replace(&mut self.arm_tail, false));
                 self.gen_ = false;
                 let mark = self.locals.len();
-                let ps: Vec<String> = ps.iter().map(|p| self.bind(&p.0)).collect();
+                // (`({ id }) => id`: the `let`s that start the body and take a parameter apart are in its place)
+                let mut pats: Vec<Option<&Pat>> = vec![None; ps.len()];
+                let mut lets = 0;
+                if let EK::Block(ss, tail) = &body.kind {
+                    for (k, s) in ss.iter().enumerate() {
+                        let Stmt::Let(p @ (Pat::Record(..) | Pat::Tuple(_)), None, x) = s else { break };
+                        let EK::Var(n) = &x.kind else { break };
+                        let Some(at) = ps.iter().position(|p| p.0 == *n).filter(|at| pats[*at].is_none() && n.trim_end_matches('_') == format!("arg{at}")) else { break };
+                        let again = ss[k + 1..].iter().map(|s| match s { Stmt::Let(_, _, x) | Stmt::LetMut(_, _, x) | Stmt::Expr(x) => x }).chain(tail.as_deref()).any(|x| crate::check::mentions(x, n));
+                        if again || self.reads_null(p) {
+                            break;
+                        }
+                        pats[at] = Some(p);
+                        lets = k + 1;
+                    }
+                }
+                let mut rest;
+                let body: &Expr = match &body.kind {
+                    EK::Block(ss, Some(tail)) if lets > 0 && lets == ss.len() => tail,
+                    EK::Block(ss, tail) if lets > 0 => {
+                        rest = Expr { id: body.id, pos: body.pos, kind: EK::Break };
+                        rest.kind = EK::Block(ss[lets..].to_vec(), tail.clone());
+                        &rest
+                    }
+                    _ => body,
+                };
+                let ps: Vec<String> = ps
+                    .iter()
+                    .zip(&pats)
+                    .map(|(p, pat)| match pat {
+                        Some(pat) => self.pat_lhs(pat, &mut vec![]),
+                        None => self.bind(&p.0),
+                    })
+                    .collect();
                 let b = if Self::complex(body) || has_try(body) {
                     let save = (std::mem::take(&mut self.out), self.ind);
                     self.ind += 1;
@@ -2955,7 +2997,7 @@ pub fn dts(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn Fn(&std
 /// checker did not get to, in a file with errors, is left out
 pub fn dts_mapped(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn Fn(&std::path::Path) -> String, names: &HashMap<Pos, ItemNames>) -> (String, Vec<&'static str>, Vec<Mapped>) {
     let name_at = |pos: &Pos, n: &str| marked(names.get(pos).map(|a| &a.name), n);
-    let member_at = |pos: &Pos, k: usize, n: &str| marked(names.get(pos).and_then(|a| a.members.get(k)), n);
+    let member_at = |pos: &Pos, k: usize, n: &str| marked(names.get(pos).and_then(|a| a.members.get(k)).filter(|p| p.line > 0), n);
     let mut o = String::new();
     USES_JSX.with(|u| u.set(false));
     // (a record read from a TS file is that file's type: imported, not declared again)
