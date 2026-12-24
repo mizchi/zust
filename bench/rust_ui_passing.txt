@@ -4705,6 +4705,7 @@ compile-fail	hygiene/fields-numeric-borrowck.rs
 compile-fail	hygiene/for-loop.rs
 check-pass	hygiene/hir-res-hygiene.rs
 run-pass	hygiene/hygiene-dodging-1.rs
+run-pass	hygiene/hygiene.rs
 compile-fail	hygiene/hygienic-label-1.rs
 compile-fail	hygiene/hygienic-label-2.rs
 compile-fail	hygiene/hygienic-label-3.rs

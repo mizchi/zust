@@ -14,6 +14,7 @@ use crate::macro_spans::{Context, MacroSpans, TokenOrigin};
 type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 use std::str::FromStr;
 
+mod captures;
 mod splice;
 mod unused;
 pub use splice::{Splice, splice_expansion};
@@ -4407,6 +4408,9 @@ fn collect_defs(
                     }
                 }
                 let module_scope = !external && (depth[i] == 0 || item_scope(b, &toks, &close, &depth, i));
+                if !module_scope && !external && !appended && depth[i] != 0 {
+                    local.captures.collect(&mut rules, text, &toks, &depth, i, edit_count);
+                }
                 for rule in &mut rules {
                     rule.site = site.clone();
                     rule.module_scope = module_scope;
@@ -4495,6 +4499,7 @@ fn collect_defs(
 /// an unqualified use item. They keep their identity even when names repeat.
 #[derive(Default)]
 struct LocalMacros {
+    captures: captures::Captures,
     names: HashMap<String, Vec<usize>>,
     definitions: Vec<LocalMacro>,
     dependency_collisions: Vec<String>,
@@ -7163,6 +7168,7 @@ fn expand_joined(
             if let Some(usage) = &usage {
                 usage.check()?;
             }
+            local_macros.captures.finish(&mut text, &mut origins);
             blank_opaque_markers(&mut text);
             if let Some(out) = out_spans {
                 origins.finish_spans(out, src);
@@ -7302,6 +7308,7 @@ fn expand_joined(
             if let Some(usage) = &usage {
                 usage.check()?;
             }
+            local_macros.captures.finish(&mut text, &mut origins);
             blank_opaque_markers(&mut text);
             if let Some(out) = out_spans {
                 origins.finish_spans(out, src);
