@@ -48,6 +48,8 @@ pub struct Parser {
     in_raw: bool,
     /// in the body of the function being read: its name and signature were read
     in_body: bool,
+    /// the next `{` is the start of a JSX attribute's value, and of a record
+    attr_record: bool,
     /// the text ends in the middle of a declaration, at the place an editor asks about: everything open there ends
     /// with it (its brackets close, and an expression or a name that is missing is [`HOLE`])
     ends_open: bool,
@@ -96,7 +98,7 @@ const PUNCTS: &[&str] = &[
 
 impl Parser {
     pub fn new(src: &str) -> Parser {
-        Parser { src: src.chars().collect(), i: 0, line: 1, col: 0, peeked: None, next_id: 0, names: Names::default(), #[cfg(test)] idents: vec![], params: vec![], self_ty: None, depth: 0, heights: vec![], too_deep: None, in_raw: false, in_body: false, ends_open: false }
+        Parser { src: src.chars().collect(), i: 0, line: 1, col: 0, peeked: None, next_id: 0, names: Names::default(), #[cfg(test)] idents: vec![], params: vec![], self_ty: None, depth: 0, heights: vec![], too_deep: None, in_raw: false, in_body: false, attr_record: false, ends_open: false }
     }
 
     /// The items of `src`, then those of `rest` (from the start of a line on). The last declaration of `src` may stop
@@ -1757,7 +1759,7 @@ impl Parser {
                 self.mk(pos, EK::Interp(parts, holes))
             }
             T::P("{") => {
-                let record = self.record_ahead();
+                let record = std::mem::take(&mut self.attr_record) || self.record_ahead();
                 self.peeked = Some(Tok { t: T::P("{"), pos, start: t.start });
                 if record {
                     self.record(pos, String::new(), vec![])?
@@ -2030,12 +2032,8 @@ impl Parser {
                     T::P("{") => {
                         self.next()?;
                         // (`style={{ color }}`: a record, as in React, though elsewhere `{ color }` is a block)
-                        let e = if self.is("{")? && self.record_in_attr() {
-                            let pos = self.peek()?.pos;
-                            self.record(pos, String::new(), vec![])?
-                        } else {
-                            self.expr(false)?
-                        };
+                        self.attr_record = self.is("{")? && self.record_in_attr();
+                        let e = self.expr(false)?;
                         self.expect("}")?;
                         e
                     }

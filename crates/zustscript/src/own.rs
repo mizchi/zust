@@ -277,7 +277,8 @@ pub fn base_first(fs: &[(String, Expr)], base: &Expr) -> bool {
         }
     }
     fn assigns(e: &Expr) -> bool {
-        matches!(e.kind, EK::Assign(..)) || children(e).into_iter().any(assigns)
+        // (not by [`children`], which asks this of each record in it)
+        matches!(e.kind, EK::Assign(..)) || crate::check::subexprs(e).into_iter().any(assigns)
     }
     !place(base) || fs.iter().any(|f| assigns(&f.1))
 }

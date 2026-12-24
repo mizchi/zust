@@ -611,18 +611,18 @@ pub fn desugar_methods(items: &mut [Item], info: &mut crate::check::Info) {
             {
                 e.kind = EK::Var(format!("{tn}${c}"));
             }
-            // (`Stats { ...s }` of a record without a name: the fields one by one)
+            // (`Stats { ...s }` of a record without a name: the fields one by one, read before those written are evaluated)
             if let Some(names) = info.spread.remove(&e.id) {
                 let EK::Record(_, fs, base) = &mut e.kind else { unreachable!() };
                 let b = base.take().unwrap();
-                for (f, t) in names {
+                for (k, (f, t)) in names.into_iter().enumerate() {
                     let (from, id) = (next, next + 1);
                     next += 2;
                     info.ty.insert(from, info.ty[&b.id].clone());
                     info.callee.insert(from, info.callee[&b.id].clone());
                     info.ty.insert(id, t);
                     let x = Expr { id: from, pos: b.pos, kind: b.kind.clone() };
-                    fs.push((f.clone(), Expr { id, pos: b.pos, kind: EK::Field(Box::new(x), f) }));
+                    fs.insert(k, (f.clone(), Expr { id, pos: b.pos, kind: EK::Field(Box::new(x), f) }));
                 }
             }
             if let EK::Record(n, ..) = &mut e.kind

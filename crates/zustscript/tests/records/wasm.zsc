@@ -21,3 +21,12 @@ type Log = { a: i32, b: i32, s: String }
   let s = Log { ...r, a: { n = n * 10 + 3; n } };
   `${n} ${r.a} ${r.b} ${s.a}${s.s}${r.s}`
 }
+type Stats = { total: i32, done: i32, name: String }
+// what `...` starts from is read before the fields written are evaluated
+@wasm export fn read_first() -> String {
+  let mut s = { total: 1, done: 2, name: "a" };
+  let r: { total: i32, done: i32, name: String } = s;
+  s = r;
+  let t = Stats { ...s, total: { s = { total: 3, done: 4, name: "b" }; 5 } };
+  `${t.total}${t.done}${t.name}${s.name}`
+}

@@ -822,6 +822,7 @@ fn anonymous_records() {
     }
     assert_eq!(String::from_utf8(Command::new(d.join("app")).output().unwrap().stdout).unwrap(), "2/3 1 ann 62\n");
     let js = std::fs::read_to_string(d.join("ui.js")).unwrap();
+    assert!(js.contains("note: \"n\"") && js.contains("title: { a: p.text }.a"), "{js}");
     assert!(js.contains("style: { color, padding: 4 }"), "{js}");
     assert!(js.contains("style: { color }"), "{js}");
     let dts = std::fs::read_to_string(d.join("shapes.d.ts")).unwrap();

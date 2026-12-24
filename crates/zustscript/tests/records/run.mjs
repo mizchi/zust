@@ -37,4 +37,5 @@ assert.equal(w.width({ min: 1, max: 3 }), 2);
 assert.deepEqual(JSON.parse(JSON.stringify(w.named("abc"))), { name: "abc", tags: [{ k: "a", n: 3 }] });
 assert.equal(w.sum(), 8);
 assert.equal(w.from(), 4);
+assert.equal(w.read_first(), "52ab");
 assert.equal(w.order(), "123 1 12 123ss");

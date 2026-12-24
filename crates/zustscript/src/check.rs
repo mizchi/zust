@@ -890,11 +890,10 @@ impl Checker {
         let mut fs: Vec<(String, Ty)> = vec![];
         for (f, x) in fields {
             let t = self.infer(x, None);
-            if fs.iter().any(|g| g.0 == *f) {
-                self.err(x.pos, format!("the field `{f}` is there twice"));
-                continue;
+            // (one that is there twice was told of)
+            if !fs.iter().any(|g| g.0 == *f) {
+                fs.push((f.clone(), t));
             }
-            fs.push((f.clone(), t));
         }
         let t = self.fresh();
         for (nth, (f, _)) in fields.iter().enumerate() {
@@ -2890,6 +2889,11 @@ impl Checker {
                 }
             }
             EK::Record(written, fields, base) => {
+                for (k, (f, x)) in fields.iter().enumerate() {
+                    if fields[..k].iter().any(|g| g.0 == *f) {
+                        self.err(x.pos, format!("the field `{f}` is there twice"));
+                    }
+                }
                 // (one without a name is of the type wanted there, or that of what it starts from)
                 let mut known = None;
                 if written.is_empty() {
@@ -3248,7 +3252,9 @@ impl Checker {
                             let r = &self.info.records[n];
                             let m: HashMap<String, Ty> = r.params.iter().cloned().zip(targs.iter().cloned()).collect();
                             optional = r.optional.clone();
-                            takes = r.fields.iter().filter(|(f, t)| optional.contains(f) && takes_value(t)).map(|f| f.0.clone()).collect();
+                            // (of a type without a name: by the type written there)
+                            let anon = anon_fields(n).is_some();
+                            takes = r.fields.iter().filter(|(f, t)| optional.contains(f) && if anon { takes_value(&Self::subst_params(t, &m)) } else { takes_value(t) }).map(|f| f.0.clone()).collect();
                             r.fields.iter().map(|(f, t)| (f.clone(), Self::subst_params(t, &m))).collect()
                         }
                         None => vec![],
