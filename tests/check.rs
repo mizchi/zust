@@ -10465,7 +10465,7 @@ fn constant_errors_at_their_place() {
     assert_eq!(first("const A: u8 = 1;\nconst C: u8 = 1u16;\nfn main() {}\n"), Some((2, 15)), "a constant's first line");
     assert_eq!(first("pub const X: (u8, u16) = (1,\n    2u8);\nfn main() {}\n"), Some((2, 5)), "a constant's second line");
     assert_eq!(first("fn id<T>(t: T) -> T {\n    t\n}\nstruct S<'y> {\n    f: &'y dyn for<'a> Fn(&'a u8) -> &'a u8,\n}\nunsafe impl<'y> Sync for S<'y> {}\nstatic X: &S = &S {\n    f: &id,\n};\nfn main() {}\n").map(|x| x.0), Some(9), "a generic fn as a higher-ranked trait object in a static");
-    assert_eq!(first("fn main() {\n    const C: u8 = 1u16;\n}\n"), Some((2, 1)), "a constant in a fn");
+    assert_eq!(first("fn main() {\n    const C: u8 = 1u16;\n}\n"), Some((2, 19)), "a constant in a fn");
 }
 
 #[test]
@@ -19306,4 +19306,36 @@ fn import_path_component_does_not_make_a_later_macro_visible() {
     assert!(errors.iter().any(|e| e.line == 2 && e.msg.contains("cannot find macro `fmt`")), "{errors:?}");
     let valid = check("mod a { run!(); macro_rules! run { () => {} } use run; } fn main() {}");
     assert!(valid.is_empty(), "{valid:?}");
+}
+
+#[test]
+fn item_errors_match_in_check_and_build() {
+    for name in ["unused_const", "used_const", "static_and_assoc_const", "impl_self_copy", "impl_param_copy"] {
+        let path = std::path::Path::new("tests/compile_errors").join(name);
+        let src = std::fs::read_to_string(path.with_extension("rs")).unwrap();
+        let want = std::fs::read_to_string(path.with_extension("err")).unwrap();
+        let errors = Session::new(Options::default()).check(&src);
+        let got = errors.iter().map(|d| format!("{}:{}: {}", d.line, d.col, d.msg)).collect::<Vec<_>>();
+        assert_eq!(got.join("\n"), want.trim(), "{name}");
+    }
+    let check = |src: &str| Session::new(Options::default()).check(src);
+    let original = include_str!("compile_errors/impl_self_copy.rs");
+    let generic = include_str!("compile_errors/impl_param_copy.rs");
+    for ok in [
+        original.replace("struct S", "#[derive(Clone, Copy)] struct S"),
+        original.replace("Self: Copy", "Self: Sized"),
+        generic.replace("impl<X>", "impl<X: Copy>"),
+        generic.replace("for S<X> {", "for S<X> where X: Copy {"),
+        generic.replace("-> u32;", "-> u32 where Self: Copy;").replace("X: Copy", "Self: Copy"),
+    ] {
+        let errors = check(&ok);
+        assert!(errors.is_empty(), "{ok}\n{errors:?}");
+    }
+    let called = generic.replace("S(1u8)", "S(String::new()).get()");
+    assert!(check(&called).iter().any(|d| (d.line, d.col) == (10, 12) && d.msg.contains("E0276")));
+    let unsized_impl = original.replace("struct S(u32);\n", "").replace("for S {", "for str {")
+        .replace("Self: Copy", "Self: Sized").replace("self.0", "1").replace("println!(\"{}\", S(3).get());", "");
+    let errors = check(&unsized_impl);
+    assert!(errors.iter().any(|d| (d.line, d.col) == (9, 15) && d.msg.contains("E0276")), "{errors:?}");
+    assert!(errors.iter().any(|d| (d.line, d.col) == (9, 9) && d.msg.contains("E0277")), "{errors:?}");
 }

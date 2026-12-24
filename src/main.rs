@@ -292,6 +292,21 @@ fn main() {
             }
             s.finish();
         }
-        Err(e) => die(format!("{}: {e}", input.display())),
+        Err(e) => {
+            // Multiple positioned errors can come from the same declaration.
+            let mut lines = e.lines();
+            let mut message = format!("{}: {}", input.display(), lines.next().unwrap_or(""));
+            for line in lines {
+                message.push('\n');
+                if let Some((pos, _)) = line.split_once(": ")
+                    && let Some((l, c)) = pos.split_once(':')
+                    && l.parse::<usize>().is_ok() && c.parse::<usize>().is_ok()
+                {
+                    message.push_str(&format!("error: {}: ", input.display()));
+                }
+                message.push_str(line);
+            }
+            die(message)
+        }
     }
 }
