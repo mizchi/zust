@@ -1,0 +1,7 @@
+'a' [61] true
+'é' [e9] true
+'€' [20ac] true
+'😀' [d83d, de00] true
+'\u{10ffff}' [dbff, dfff] true
+[d83d, de00, e9, 61] Ok("😀éa")
+[121, 57343]

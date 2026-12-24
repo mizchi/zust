@@ -353,9 +353,13 @@ pub(crate) fn debug_clo() -> bool {
 }
 
 pub fn err<T>(_: Sp, msg: impl std::fmt::Display) -> R<T> {
-    // (ACG_PANIC_ERR=1: エラーの場所をバックトレースで調べる)
+    // (ACG_PANIC_ERR=1: エラーの場所をバックトレースで調べる。ACG_PANIC_ERR=<text>: その文字列を含むエラーだけ)
     if panic_err() {
-        panic!("{msg}");
+        let msg = msg.to_string();
+        if std::env::var("ACG_PANIC_ERR").is_ok_and(|only| only == "1" || msg.contains(only.as_str())) {
+            panic!("{msg}");
+        }
+        return Err(msg);
     }
     Err(msg.to_string())
 }
@@ -603,10 +607,176 @@ pub(crate) fn has_fat(s: &FnSig) -> bool {
     (s.ret.is_fat() && !s.is_main) || s.params.iter().any(|p| p.is_fat())
 }
 
+/// The scalars of a C-shaped type t at off: (offset, whether a float, size) each. None where it is not C-shaped (an
+/// enum other than a repr(C) one on System V x86-64, a fat pointer, an i128)
+pub(crate) fn c_leaves_of(prog: &Program, t: Ty, off: u32, out: &mut Vec<(u32, bool, u32)>) -> Option<()> {
+    match t {
+        Ty::Struct(sid) => {
+            let sd = &prog.structs[sid as usize];
+            if sd.nullable_fn_pointer {
+                out.push((off, false, sd.size));
+                return Some(());
+            }
+            if sd.is_enum {
+                // C tagged unions overlay all payloads. An integer leaf in
+                // any variant makes its eightbyte INTEGER under SysV.
+                let base = &prog.structs[prog.base_of(sid) as usize];
+                if prog.target != crate::target::Target::X86_64Linux || !prog.repr_c.contains(&base.name) {
+                    return None;
+                }
+                out.push((off, false, prog.size_align(sd.tag).0));
+                for variant in &sd.variants {
+                    for &(_, ft, fo) in &variant.fields {
+                        c_leaves_of(prog, ft, off + fo, out)?;
+                    }
+                }
+                return Some(());
+            }
+            for &(_, ft, fo) in &sd.fields {
+                c_leaves_of(prog, ft, off + fo, out)?;
+            }
+        }
+        Ty::Array(e, n) => {
+            let (es, _) = prog.size_align(*e);
+            for i in 0..n {
+                c_leaves_of(prog, *e, off + i * es, out)?;
+            }
+        }
+        t if t.is_fat() => return None,
+        t => {
+            let ct = clif_ty(t)?;
+            if ct == types::I128 {
+                return None;
+            }
+            out.push((off, t.is_float(), prog.size_align(t).0));
+        }
+    }
+    Some(())
+}
+
+/// System V x86-64: how a struct of at most 16 bytes goes in registers, one scalar per eightbyte (SSE when every
+/// scalar in it is a float, else INTEGER). None: in memory (larger, or not C-shaped)
+pub(crate) fn c_classes_x86(prog: &Program, t: Ty) -> Option<Vec<Type>> {
+    let (size, _) = prog.size_align(t);
+    if size > 16 {
+        return None;
+    }
+    let mut leaves = vec![];
+    c_leaves_of(prog, t, 0, &mut leaves)?;
+    Some(
+        (0..size.div_ceil(8))
+            .map(|k| {
+                let lv: Vec<_> = leaves.iter().filter(|l| l.0 / 8 == k).collect();
+                if !lv.is_empty() && lv.iter().all(|l| l.1) {
+                    if lv.len() == 1 && lv[0].2 == 4 { types::F32 } else { types::F64 }
+                } else {
+                    types::I64
+                }
+            })
+            .collect(),
+    )
+}
+
+/// A fn of the program's with the C calling convention that takes a C struct by value, on System V x86-64: its
+/// machine parameters are C's (c_entry_layout), as a pointer to it is called from C (clang's `clang_visitChildren`
+/// with bindgen's `visit_children::<Visitor>`), and its calls go through Cx::c_call. Not one returning a struct
+/// (the first test in line: clif_sig asks it of every signature, and few are C's)
+#[inline]
+pub(crate) fn c_entry(prog: &Program, s: &FnSig) -> bool {
+    s.foreign_abi && c_entry_of_foreign(prog, s)
+}
+
+#[inline(never)]
+fn c_entry_of_foreign(prog: &Program, s: &FnSig) -> bool {
+    !s.is_extern && !s.extern_rust && !s.is_main && !s.variadic
+        && !prog.target.is_wasm() && !prog.target.is_aarch64()
+        && !s.ret.is_agg() && !s.ret.is_fat()
+        && s.params.iter().any(|p| p.is_agg())
+        && s.params.iter().all(|&p| if p.is_agg() {
+            let (size, align) = prog.size_align(p);
+            !matches!(p, Ty::Struct(sid) if prog.structs[sid as usize].nullable_fn_pointer)
+                && align <= 8 && (size == 0 || c_leaves_of(prog, p, 0, &mut vec![]).is_some())
+        } else {
+            !p.is_fat() && clif_ty(p) != Some(types::I128)
+        })
+}
+
+/// One machine parameter of a c_entry fn: the fn's parameter it is part of (None: a general register filled so that
+/// the rest goes on the stack), its type, and whether it is a float passed as its bits
+#[derive(Clone, Copy)]
+pub(crate) struct CEntryPart {
+    pub param: Option<usize>,
+    pub ty: Type,
+    pub float_bits: Option<Type>,
+}
+
+/// The machine parameters of a c_entry fn, in Cx::c_call's order: the parameters' scalars and the eightbytes of their
+/// structs, a struct whole in registers or whole on the stack (in memory: more than 16 bytes, or more than the
+/// registers left hold). With one in memory, the register parts come first, then the general registers left are
+/// filled, then the parts on the stack in their order, a float as its bits
+pub(crate) fn c_entry_layout(prog: &Program, s: &FnSig) -> Vec<CEntryPart> {
+    let (gprs, fprs) = (6, 8);
+    let (mut ngrn, mut nsrn) = (0usize, 0usize);
+    let mut placed: Vec<(usize, Type, bool)> = vec![];
+    let mut in_memory = false;
+    for (i, &pt) in s.params.iter().enumerate() {
+        if !pt.is_agg() {
+            let Some(t) = clif_ty(pt) else { continue };
+            let fits = if t.is_float() {
+                nsrn += 1;
+                nsrn <= fprs
+            } else {
+                ngrn += 1;
+                ngrn <= gprs
+            };
+            placed.push((i, t, !fits));
+            continue;
+        }
+        let words = prog.size_align(pt).0.div_ceil(8);
+        let memory = match c_classes_x86(prog, pt) {
+            Some(cls) => {
+                let floats = cls.iter().filter(|c| c.is_float()).count();
+                let ints = cls.len() - floats;
+                if (ints > 0 && ngrn + ints > gprs) || (floats > 0 && nsrn + floats > fprs) {
+                    true
+                } else {
+                    ngrn += ints;
+                    nsrn += floats;
+                    placed.extend(cls.into_iter().map(|c| (i, c, false)));
+                    false
+                }
+            }
+            None => true,
+        };
+        if memory {
+            placed.extend((0..words).map(|_| (i, types::I64, true)));
+            in_memory = true;
+        }
+    }
+    let part = |&(i, ty, _): &(usize, Type, bool)| CEntryPart { param: Some(i), ty, float_bits: None };
+    if !in_memory {
+        return placed.iter().map(part).collect();
+    }
+    let mut out: Vec<CEntryPart> = placed.iter().filter(|p| !p.2).map(part).collect();
+    let used = out.iter().filter(|p| !p.ty.is_float()).count();
+    out.extend((used..gprs).map(|_| CEntryPart { param: None, ty: types::I64, float_bits: None }));
+    out.extend(placed.iter().filter(|p| p.2).map(|&(i, ty, _)| {
+        if ty.is_float() {
+            CEntryPart { param: Some(i), ty: if ty == types::F32 { types::I32 } else { types::I64 }, float_bits: Some(ty) }
+        } else {
+            CEntryPart { param: Some(i), ty, float_bits: None }
+        }
+    }));
+    out
+}
+
 pub fn clif_sig(prog: &Program, s: &FnSig) -> Signature {
     let mut sig = Signature::default();
     let ret_fat = !s.is_main && s.ret.is_fat();
     let scalar_result = c_scalar_result(prog, s);
+    if c_entry(prog, s) {
+        return c_entry_clif_sig(prog, s, ret_fat, scalar_result);
+    }
     if abi_sret(s, scalar_result) {
         sig.params.push(AbiParam::new(PTR));
     }
@@ -621,7 +791,18 @@ pub fn clif_sig(prog: &Program, s: &FnSig) -> Signature {
     sig
 }
 
+/// clif_sig of a c_entry fn: its parameters by c_entry_layout (out of line: few signatures are C's)
+#[cold]
+#[inline(never)]
+fn c_entry_clif_sig(prog: &Program, s: &FnSig, ret_fat: bool, scalar_result: Option<Type>) -> Signature {
+    let mut sig = Signature::default();
+    sig.params = c_entry_layout(prog, s).iter().map(|p| AbiParam::new(p.ty)).collect();
+    sig.returns = abi_rets(s, ret_fat, scalar_result);
+    sig
+}
+
 /// The machine results of a fn by s (clif_sig's returns): ret_fat is whether s returns a fat pointer
+#[inline]
 fn abi_rets(s: &FnSig, ret_fat: bool, scalar_result: Option<Type>) -> Vec<AbiParam> {
     if s.is_main {
         vec![AbiParam::new(types::I32)]
@@ -2167,7 +2348,7 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
             Expr::Macro(p, g, span) => {
                 let name = p.segs.last().map(|s| s.name.as_str()).unwrap_or("");
                 if name == "asm" {
-                    if let Some(src) = crate::ast_closure::asm_div(g)
+                    if let Some(src) = crate::ast_closure::asm_rust(g)
                         && let Ok(e) = crate::parse::parse_expr_at(&src, span.at)
                     {
                         visit(&e, out, mm);
@@ -4024,6 +4205,15 @@ impl Cx<'_> {
     }
 
     pub(crate) fn resolve_body_ty(&self, t: &crate::types::TySyn) -> R<Ty> {
+        if let Some(sig) = self.prog.sigs.get(self.root as usize)
+            && let Some(q) = self.prog.qualify_body_projections(t, &sig.generics)
+        {
+            return self.resolve_body_ty_qualified(&q);
+        }
+        self.resolve_body_ty_qualified(t)
+    }
+
+    fn resolve_body_ty_qualified(&self, t: &crate::types::TySyn) -> R<Ty> {
         if let Some(trait_name) = self.prog.sigs.get(self.root as usize).and_then(|sig| sig.trait_of.as_deref()) {
             return self.prog.resolve_trait_body_type(t, trait_name, &self.env, self.edition());
         }
@@ -4158,6 +4348,42 @@ impl Cx<'_> {
         self.keep.push(Box::new(e));
         // SAFETY: keep の Box の中身は Cx が生きている間動かない
         unsafe { &*(&**self.keep.last().unwrap() as *const Expr) }
+    }
+
+    /// Inference's records of `from`'s expressions, on those of `to`, its copy: a rewrite lowers a clone of a
+    /// part, `[].as_slice().try_into()` as `(&[][..]).try_into()` (hybrid-array), whose empty array has the type
+    /// inference gave the original (blocks and closures keep theirs)
+    pub fn copy_lets(&mut self, from: &Expr, to: &Expr) {
+        if let Some(&t) = self.lets.get(&(from as *const Expr as usize)) {
+            self.lets.entry(to as *const Expr as usize).or_insert(t);
+        }
+        match (from, to) {
+            (Expr::Unary(_, a, _), Expr::Unary(_, b, _))
+            | (Expr::Ref(_, a), Expr::Ref(_, b))
+            | (Expr::RawRef(_, a), Expr::RawRef(_, b))
+            | (Expr::Cast(a, _), Expr::Cast(b, _))
+            | (Expr::Field(a, ..), Expr::Field(b, ..))
+            | (Expr::Try(a), Expr::Try(b))
+            | (Expr::Paren(a), Expr::Paren(b)) => self.copy_lets(a, b),
+            (Expr::Binary(_, a, c, _), Expr::Binary(_, b, d, _))
+            | (Expr::Index(a, c, _), Expr::Index(b, d, _))
+            | (Expr::Repeat(a, c), Expr::Repeat(b, d)) => {
+                self.copy_lets(a, b);
+                self.copy_lets(c, d);
+            }
+            (Expr::Call(a, xs), Expr::Call(b, ys)) | (Expr::MethodCall(a, _, _, xs, _), Expr::MethodCall(b, _, _, ys, _)) => {
+                self.copy_lets(a, b);
+                for (x, y) in xs.iter().zip(ys) {
+                    self.copy_lets(x, y);
+                }
+            }
+            (Expr::Tuple(xs), Expr::Tuple(ys)) | (Expr::Array(xs), Expr::Array(ys)) => {
+                for (x, y) in xs.iter().zip(ys) {
+                    self.copy_lets(x, y);
+                }
+            }
+            _ => {}
+        }
     }
 
     // --- メモリ操作 ------------------------------------------------------
@@ -4313,6 +4539,9 @@ impl Cx<'_> {
     /// is_sret; [`Cx::return_place`] returns what it holds). Call it in the entry block.
     pub(crate) fn entry_params(&mut self, sig: &FnSig) -> Vec<Value> {
         let scalar_result = c_scalar_result(self.prog, sig);
+        if c_entry(self.prog, sig) {
+            return self.c_entry_params(sig);
+        }
         if !has_fat(sig) && scalar_result.is_none() {
             return self.b.func_params();
         }
@@ -4331,6 +4560,35 @@ impl Cx<'_> {
                 let Some(v) = ps.next() else { break };
                 out.push(v);
             }
+        }
+        out
+    }
+
+    /// The parameters of a c_entry fn from its C ones (c_entry_layout): a scalar as it is (a float given as its bits
+    /// back to its type), a struct's parts stored in a slot of the frame of whole eightbytes, its address
+    fn c_entry_params(&mut self, sig: &FnSig) -> Vec<Value> {
+        let layout = c_entry_layout(self.prog, sig);
+        let values = self.b.func_params();
+        let mut out = Vec::with_capacity(sig.params.len());
+        for (i, &pt) in sig.params.iter().enumerate() {
+            if !pt.is_agg() && clif_ty(pt).is_none() {
+                continue;
+            }
+            let parts: Vec<(CEntryPart, Value)> = layout.iter().zip(&values).filter(|(p, _)| p.param == Some(i)).map(|(p, &v)| (*p, v)).collect();
+            if !pt.is_agg() {
+                let Some(&(part, v)) = parts.first() else { continue };
+                out.push(match part.float_bits {
+                    Some(f) => self.b.ins().bitcast(f, mf(), v),
+                    None => v,
+                });
+                continue;
+            }
+            let words = self.prog.size_align(pt).0.div_ceil(8).max(1);
+            let slot = self.temp(Ty::Array(intern(Ty::U64), words));
+            for (k, (_, v)) in parts.into_iter().enumerate() {
+                self.b.ins().store(mf(), v, slot, 8 * k as i32);
+            }
+            out.push(slot);
         }
         out
     }
@@ -5816,7 +6074,16 @@ impl Cx<'_> {
         if !t.is_fat() && raw_ptr_coerces(t, want) {
             return (v, want);
         }
-        let (v, t) = self.deref_refs(v, t, want);
+        let (mut v, mut t) = self.deref_refs(v, t, want);
+        // (`&Box<T>` where a `&T` or what T derefs to is wanted: the box's pointer, `fn f(b: &Box<String>) -> &str { b }`
+        // (target-lexicon's `CustomVendor::Owned(s) => s`))
+        while let (Ty::Ref(wm, _), Ty::Ref(om, Ty::Box(inner)), Some(val)) = (want, t, v) {
+            if t == want || (wm && !om) || inner.is_unsized() {
+                break;
+            }
+            v = Some(self.load_pointer_word(val, 0));
+            t = Ty::Ref(om, *inner);
+        }
         // (`&String` を `&str` に)
         if let (Ty::Ref(false, Ty::Str), Ty::Ref(_, Ty::Struct(sid)), Some(val)) = (want, t, v) {
             let sd = &self.prog.structs[*sid as usize];
@@ -5827,6 +6094,24 @@ impl Cx<'_> {
             }
         }
         (v, t)
+    }
+
+    /// Whether deref_coerce takes a t all the way to want: through `&&T`, `&Box<T>` and `&String` (to `&str`)
+    pub(crate) fn deref_coerces_to(&self, mut t: Ty, want: Ty) -> bool {
+        let Ty::Ref(wm, target) = want else { return false };
+        loop {
+            match t {
+                _ if t == want => return true,
+                Ty::Ref(om, _) if wm && !om => return false,
+                Ty::Ref(_, inner @ Ty::Ref(..)) if !t.is_fat() => t = *inner,
+                Ty::Ref(om, Ty::Box(inner)) if !inner.is_unsized() => t = Ty::Ref(om, *inner),
+                Ty::Ref(_, Ty::Struct(sid)) if *target == Ty::Str && !wm => {
+                    let sd = &self.prog.structs[*sid as usize];
+                    return sd.name == "String" && sd.base.is_none() && self.prog.index.contains_key("String::as_str");
+                }
+                _ => return false,
+            }
+        }
     }
 
     /// 終端命令の後に続くコード用の到達不能ブロックへ移る。
@@ -7719,7 +8004,9 @@ impl Cx<'_> {
                 return Some(actual);
             }
             // Resolve a field on the instantiated receiver before a symbolic hint can hide its type arguments.
-            if matches!(e, Expr::Field(..)) && self.prog.has_param(t)
+            // (and a method's result: an instance's hint can keep a trait object of the generic body, tower's
+            // `self.inner.get_mut()` a `&mut Box<dyn Service<T, ..>>` whose T is not the instance's)
+            if matches!(e, Expr::Field(..) | Expr::MethodCall(..)) && self.prog.has_param(t) && (matches!(e, Expr::Field(..)) || !self.env.params.is_empty())
                 && let Some(actual) = self.peek_syn(e)
                 && !self.prog.has_param(actual)
             {
@@ -7779,6 +8066,37 @@ impl Cx<'_> {
             }
         }
         Some(sig.ret)
+    }
+
+    /// A call's result that names its impl's parameters, by the type its path writes before the fn: `NonZero<Uint<2>>`
+    /// of `NonZero::<Uint<2>>::from(21)` or `<NonZero<Uint<2>> as From<u64>>::from(21)` of `impl<const N: usize>
+    /// From<u64> for NonZero<Uint<N>>` (crypto-bigint's `NonZero::<Uint<1>>::from(*self).gcd(..).limbs[0]`, a field
+    /// through the Deref of the method's result)
+    fn owner_written_result(&self, f: &Expr, sig: &FnSig, ret: Ty) -> Option<Ty> {
+        if !self.prog.has_param(ret) {
+            return None;
+        }
+        let st = sig.self_ty?;
+        let Expr::Path(q, p) = strip_paren(f) else { return None };
+        let owner = match q {
+            Some(q) => self.parse_ty(q).ok()?,
+            None => {
+                let [owner, _] = p.segs.as_slice() else { return None };
+                if owner.args.is_empty() {
+                    return None;
+                }
+                let path = crate::parse::Path { segs: vec![owner.clone()], ..p.clone() };
+                self.parse_ty(&crate::parse::Ty::Path(None, path)).ok()?
+            }
+        };
+        if self.prog.has_param(owner) {
+            return None;
+        }
+        let mut sol = vec![None; sig.generics.len()];
+        if !self.prog.match_ty(st, owner, &mut sol) {
+            return None;
+        }
+        Some(self.prog.partial_subst(ret, &sol)).filter(|&t| !self.prog.has_param(t))
     }
 
     pub fn peek_syn(&self, e: &Expr) -> Option<Ty> {
@@ -7887,7 +8205,9 @@ impl Cx<'_> {
                 let Expr::Path(None, p) = &**f else { unreachable!() };
                 match self.prog.variant_by_p(&PPath::of(p), self.self_sid) {
                     Some((sid, _)) => Some(Ty::Struct(sid)),
-                    None => self.callee(f).and_then(|(id, sig)| self.syntactic_call_result(f, args, id, sig)),
+                    None => self.callee(f).and_then(|(id, sig)| {
+                        self.syntactic_call_result(f, args, id, sig).map(|r| self.owner_written_result(f, sig, r).unwrap_or(r))
+                    }),
                 }
             }
             Expr::Path(None, p) => ident_of(p).and_then(|n| {
@@ -7897,7 +8217,9 @@ impl Cx<'_> {
             }).or_else(|| self.float_const_name(e).map(|_| Ty::F64)),
             Expr::Call(..) if self.prim_method_call(e).is_some() => self.peek(&self.prim_method_call(e)?),
             Expr::Call(f, args) => match self.callee(f) {
-                Some((id, sig)) => self.syntactic_call_result(f, args, id, sig).filter(|&t| !self.prog.has_param(t)),
+                Some((id, sig)) => self.syntactic_call_result(f, args, id, sig)
+                    .map(|r| self.owner_written_result(f, sig, r).unwrap_or(r))
+                    .filter(|&t| !self.prog.has_param(t)),
                 None => {
                     let mut t = self.peek(f)?;
                     while let Ty::Ref(_, i) = t {
@@ -8076,6 +8398,15 @@ impl Cx<'_> {
                 } else if let Some(st) = sig.self_ty {
                     self.prog.match_ty(st, Ty::Struct(sid), &mut sol);
                 }
+                // (and the turbofish's arguments: ppmd-rust's `self.record_mut::<{ STATE_SIZE as usize }>(s)[2..]`,
+                // a `&mut [u8; N]` whose N the turbofish gives)
+                if !tf.is_empty() && let Ok(written) = self.turbofish_sol(sig, Some(tf)) {
+                    for (slot, w) in sol.iter_mut().zip(written) {
+                        if slot.is_none() {
+                            *slot = w;
+                        }
+                    }
+                }
                 Some(self.prog.partial_subst(sig.ret, &sol)).filter(|&t| !self.prog.has_param(t))
             }
             Expr::Paren(p) => self.peek(p),
@@ -8210,8 +8541,48 @@ impl Cx<'_> {
                 && sig.self_ty.is_some_and(|st| self.prog.match_ty_exact(st, t, &mut vec![None; sig.generics.len()]))
                 && (!blanket || self.prog.impl_bounds_hold(i, t))
         };
-        let n = self.prog.names.len() as u32;
-        (0..n).find(|&i| fits(i, false)).or_else(|| (0..n).find(|&i| fits(i, true)))
+        // (the fns of that name only, by the program's index of them)
+        let fns: Vec<u32> = self.prog.ref_fn_candidates(m).collect();
+        fns.iter().copied().find(|&i| fits(i, false)).or_else(|| fns.iter().copied().find(|&i| fits(i, true)))
+    }
+
+    /// A type with a rigid parameter in it, `A<P>`, that a where clause of the fn being checked bounds by a
+    /// non-parameterized trait, `A<P>: T`: the trait's own item at `<A<P> as T>::m`, not an impl's for an `A<u8>`.
+    /// Not of a type with a region in it, as `Slot<'static, T>: Visit` is no bound of a `Slot<'a, T>`, and types here
+    /// do not carry their regions: the impl's, as before
+    #[cold]
+    pub(crate) fn where_clause_holds_trait(&self, subject: Ty, trait_name: &str) -> bool {
+        if !self.prog.holds_placeholder(subject, 0) || self.prog.is_placeholder_ty(subject) || !self.regionless(subject, 0) {
+            return false;
+        }
+        let Some(predicates) = self.prog.fn_preds.get(&self.root) else { return false };
+        let sig = &self.prog.sigs[self.root as usize];
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        let Some(types) = names.iter().map(|name| self.env.params.iter().find(|g| g.0 == *name).map(|g| g.1)).collect::<Option<Vec<Ty>>>() else {
+            return false;
+        };
+        predicates.iter().any(|(subject_syn, qualifier, bounds)| {
+            bounds.iter().any(|bound| crate::ast_summary::bound_args(bound).is_some_and(|(name, args)| name == trait_name && args.is_empty()))
+                && self.prog.pred_subject(subject_syn, qualifier, sig, &names, &types) == Some(subject)
+        })
+    }
+
+    /// Whether a type has no region in it: no reference, object or fn pointer, and no struct with lifetime parameters
+    /// (where_clause_holds_trait)
+    fn regionless(&self, t: Ty, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match t {
+            Ty::Ref(..) | Ty::Dyn(_) | Ty::Fn(_) => false,
+            Ty::Ptr(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => self.regionless(*i, depth + 1),
+            Ty::Struct(sid) => {
+                let sid = sid & !crate::types::DST_TAG;
+                self.prog.adt_regions.get(&self.prog.base_of(sid)).is_none_or(|r| r.lts.is_empty())
+                    && self.prog.structs[sid as usize].args.iter().all(|&a| self.regionless(a, depth + 1))
+            }
+            _ => true,
+        }
     }
 
     /// A rigid parameter whose declared bounds supply a non-parameterized trait.
@@ -8272,7 +8643,8 @@ impl Cx<'_> {
             // trait's of the same name)
             if p.segs.len() >= 2 {
                 let tr = &p.segs[p.segs.len() - 2].name;
-                if p.segs.len() == 2 && p.segs[0].args.is_empty() && self.placeholder_holds_trait(t, tr)
+                if p.segs.len() == 2 && p.segs[0].args.is_empty()
+                    && (self.placeholder_holds_trait(t, tr) || self.prog.any_placeholder() && self.where_clause_holds_trait(t, tr))
                     && let Some(id) = self.prog.traits.get(tr).and_then(|items| items.iter().copied().find(|&id| {
                         self.prog.names[id as usize].rsplit("::").next() == Some(m.as_str())
                     }))

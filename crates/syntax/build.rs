@@ -289,7 +289,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
         .find_map(|w| match w {
             "Vec" | "String" | "HashMap" | "Reverse" | "AssertUnwindSafe" | "LocalKey" | "LazyCell" | "LazyLock" | "BinaryHeap" | "PeekMut" | "SplitStr" | "SplitChars" | "SplitTerminator" | "__SplitTerminatorFn" | "__SplitTerminatorStr" | "Matches" | "__SplitCharsPattern" | "RSplitStr" | "FlattenRef" | "MatchIndices" | "__MatchIndicesFn" | "__MatchesFn" | "__RSplitFn" | "__SplitInclusiveFn" | "__SplitInclusiveStr" | "CharIndices" | "EncodeUtf16"
             | "Bytes" | "ToCase" | "CharEscape" | "AsciiEscape" | "EscapeDebug" | "EscapeDefault" | "CharTryFromError" | "ParseIntError" | "IntErrorKind" | "Rev" | "StepBy" | "Peekable"
-            | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "__IoTake" | "IoLines" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "ChunksExactMut" | "RChunks" | "RChunksExact" | "RChunksMut" | "RChunksExactMut" | "Iter" | "IterMut" | "MaybeUninit"
+            | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "__IoTake" | "IoLines" | "IoRepeat" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "ChunksExactMut" | "RChunks" | "RChunksExact" | "RChunksMut" | "RChunksExactMut" | "Iter" | "IterMut" | "MaybeUninit"
             | "HashSet" | "SetIntoIter" | "BTreeMap" | "BTreeSet" | "__BtE" | "__BtOccupiedE" | "__BtVacantE" | "__BtIntoKeys" | "__BtIntoValues" | "__BtProjection" | "Entry" | "OccupiedEntry" | "VacantEntry" | "BtIter" | "BtIterMut"
             | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIterMut" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "Backtrace" | "ParseBoolError" | "ParseCharError" | "__CharErrorKind" | "TryReserveError" | "__TryReserveErrorKind" | "Location" | "PanicHookInfo" | "i128" | "u128" | "FromUtf8Error" | "FromUtf16Error" | "Utf8Error" | "Utf8Chunks" | "Utf8Chunk" | "Rc" | "Arc" | "__AllocBox" | "__AllocOwner" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "Scope" | "ScopedJoinHandle" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromCharError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "__ExrStdinBuffer" | "Stdout" | "StdoutLock" | "Stderr" | "StderrLock"
             | "BufWriter" | "BufReader" | "Cursor" | "IoError" | "IoSlice" | "IoSliceMut" | "__StrError" | "Args" | "DefaultHasher" | "SipHasher" | "BuildHasherDefault" | "VarError"
@@ -301,7 +301,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "Layout" | "LayoutError" | "__LayoutAlign" | "Infallible" | "Condvar" | "WaitTimeoutResult" | "ControlFlow"
             | "Waker" | "RawWaker" | "RawWakerVTable" | "RandomState" | "__PollFn" | "Poll"
             | "Ipv4Addr" | "Ipv6Addr" | "IpAddr" | "SocketAddrV4" | "SocketAddrV6" | "SocketAddr" | "AddrParseError"
-            | "SplitNStr" | "__RSplitNStr" | "__RSplitNFn" | "__RSplitChars" | "__SplitNChars" | "__SplitTerminatorChars" | "SliceSplitN" | "__SliceSplit" | "__SliceRSplit" | "__SliceSplitInclusive" | "__SliceSplitMut" | "PoisonError"
+            | "SplitNStr" | "__RSplitNStr" | "__RSplitNFn" | "__RSplitChars" | "__SplitNChars" | "__SplitTerminatorChars" | "SliceSplitN" | "SliceRSplitN" | "__SliceSplit" | "__SliceRSplit" | "__SliceSplitInclusive" | "__SliceSplitMut" | "PoisonError"
             | "File" | "OpenOptions" | "DirBuilder" | "Metadata" | "FileType" | "FileTimes" | "Permissions" | "FpCategory" | "ReadDir" | "DirEntry" | "DecodeUtf16" | "DecodeUtf16Error"
             | "OwnedFd" | "BorrowedFd" | "TcpStream" | "TcpListener" | "UdpSocket" | "Incoming"
             | "UnixStream" | "UnixListener" | "UnixDatagram" | "__UnixAddr" | "__UnixIncoming"
@@ -468,6 +468,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "T", "Sized", "From", "Box", "T", "for", "Pin", "Box", "T"] => Some("__pin_from_box"),
         ["impl", "I", "Iterator", "Sized", "Iterator", "for", "Box", "I"] => Some("__boxed_iterator"),
         ["impl", "W", "Write", "Sized", "Write", "for", "Box", "W"] => Some("__boxed_write"),
+        ["impl", "R", "Read", "Sized", "Read", "for", "Box", "R"] => Some("__boxed_read"),
         ["impl", "T", "From", "T", "for", "Option", "T"] => Some("__option_from"),
         // (std's From between an array and a tuple of its length, `From<(T, T)> for [T; 2]` and back: only for a
         // program that names such a conversion, not for every one with a `from` (all of their types are built in))
@@ -483,6 +484,10 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "From", .., "for", "String"] => Some("__string_from"),
         // (`io::Error::from(ErrorKind::..)`: only for a program that names ErrorKind with a conversion)
         ["impl", "From", "ErrorKind", "for", "IoError"] => Some("__io_from_kind"),
+        // (`?` of a failed reservation and of a BufWriter's into_inner error in an io::Result: only with those types,
+        // which a `try_reserve` and an `into_inner` of a BufWriter name, not with every program that has io errors)
+        ["impl", "From", "TryReserveError", "for", "IoError"] => Some("TryReserveError"),
+        ["impl", "W", "From", "IntoInnerError", "W", "for", "IoError"] => Some("IntoInnerError"),
         // (the payload of `io::Error::new` as a `dyn Error`: only for a program that asks for it, `e.get_ref()`)
         ["impl", "Display" | "Debug" | "Error", "for", "__IoCustom"] => Some("get_ref"),
         // (an Rc's / Arc's From (of a str, a String, a slice, a Vec) and AsRef, and an Option of one's
@@ -492,6 +497,9 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // (std's Default of an Rc / Arc of a str or a slice: only for a program that names one, not for every
         // `Rc<RefCell<T>>` beside a derive(Default))
         ["impl", "Default", "for", "Rc" | "Arc", "str"] | ["impl", "T", "Default", "for", "Rc" | "Arc", "T"] => Some("__rc_default_unsized"),
+        // (an Rc's / Arc's From of a Box, `Arc<dyn Error + Send + Sync>` from a boxed error: only for a program that
+        // names Box beside them with a conversion)
+        ["impl", "T", "Sized", "From", "Box", "T", "for", "Rc" | "Arc", "T"] => Some("__rc_from_boxed"),
         _ if matches!(words.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && words.contains(&"From") => Some("__rc_from"),
         _ if matches!(words.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && words.contains(&"AsRef") => Some("__rc_asref"),
         ["impl", "AsRef", "str", "for", "String"] => Some("__string_asref"),
@@ -509,6 +517,9 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "__PathComponents", "for", "str"] => Some("__PathComponents"),
         ["impl", "__CowPath"] | ["impl", "Deref" | "__AsPathStr", "for", "__CowPath"] => Some("__CowPath"),
         ["impl", "__CowOsStr"] | ["impl", "Deref" | "__AsPathStr" | "Debug" | "AsRef" | "From", .., "for", "__CowOsStr"] => Some("__CowOsStr"),
+        // (a `Cow<OsStr>`'s comparisons and a `Cow<T>`'s AsRef<T>: only for a program that compares one / names as_ref)
+        ["impl", "PartialEq", .., "for", "__CowOsStr"] => Some("__cow_os_str_eq"),
+        ["impl", "T", "AsRef", "T", "for", "__CowSized", "T"] => Some("__cow_sized_asref"),
         // (std's `+` and `+=` of a `Cow<str>` with a `&str` or another Cow: only for a program that adds to a Cow)
         ["impl", "Add" | "AddAssign", .., "for", "__CowStr"] => Some("__cow_str_add"),
         // (std's `collect()` of chars into a `Cow<str>`: only for a program that names Cow, not for every one whose

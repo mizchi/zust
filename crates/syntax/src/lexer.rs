@@ -1494,6 +1494,38 @@ fn main() { dep::ready.run(); }
         assert!(out.contains("let _u: mylibc__unix__uid_t = mylibc__unix__linux__uid(&p);"), "{out}");
     }
 
+    /// An inline assembly's const operand in a dependency crate, `k = const SHIFT_BITS` (lzma-rust2's range decoder):
+    /// a use of the module's const, renamed as any other, not a block's `const` item of that name. A block's own
+    /// `const LOCAL: u32` keeps its name
+    #[test]
+    fn asm_const_operand_names_the_module_const() {
+        let src = "mod dep {\n    pub const K: u32 = 3;\n    mod m {\n        use crate::K;\n        pub fn f(x: u32) -> u32 {\n            const LOCAL: u32 = 1;\n            let mut y = x;\n            unsafe { core::arch::asm!(\"shl {y:e}, {k}\", y = inout(reg) y, k = const K, one = const LOCAL, options(pure, nomem, nostack)); }\n            y + K + LOCAL\n        }\n    }\n    pub use m::f;\n}\nfn main() {}\n";
+        let out = rename_module_collisions_in(src, &["dep".to_string()]).unwrap();
+        assert!(out.contains("k = const dep__K,"), "{out}");
+        assert!(out.contains("y + dep__K + LOCAL"), "{out}");
+        assert!(out.contains("one = const LOCAL,"), "{out}");
+    }
+
+    /// `crate::io::Error` of a crate whose root has `use std::{error, io};` (flate2's gz module), beside another crate
+    /// that declares a `mod io` of its own (zopfli's, in zip's graph): std's io for the first crate still
+    #[test]
+    fn crate_std_alias_beside_another_crates_module_of_the_name() {
+        let src = "mod flate2 {\n    use std::{error, io};\n    mod gz {\n        use crate::io::{ErrorKind, Error};\n        pub fn bad() -> Error { Error::new(ErrorKind::InvalidInput, \"x\") }\n    }\n}\nmod zopfli {\n    mod io {\n        pub struct Error;\n    }\n    use crate::io::Error;\n}\nfn main() {}\n";
+        let out = qualify_crate_std_aliases(src, &["flate2".to_string(), "zopfli".to_string()], &mut vec![]).unwrap();
+        assert!(out.contains("use std::io::{ErrorKind, Error};"), "{out}");
+        assert!(out.contains("    use crate::io::Error;\n}"), "{out}");
+    }
+
+    /// `use crate::io;` of a crate whose root has `use std::{error, io};` (flate2's zio.rs, whose `io::Error::new` names
+    /// it), beside another crate's `mod io` (zopfli's, in zip's graph): std's io, as the module itself
+    #[test]
+    fn crate_std_alias_imported_as_the_module_itself() {
+        let src = "mod flate2 {\n    use std::{error, io};\n    mod zio {\n        use crate::io;\n        use crate::io as sio;\n        pub fn bad() -> io::Error { io::Error::new(sio::ErrorKind::InvalidInput, \"x\") }\n    }\n}\nmod zopfli {\n    mod io {\n        pub struct Error;\n    }\n    use crate::io;\n}\nfn main() {}\n";
+        let out = qualify_crate_std_aliases(src, &["flate2".to_string(), "zopfli".to_string()], &mut vec![]).unwrap();
+        assert!(out.contains("        use std::io;\n        use std::io as sio;\n"), "{out}");
+        assert!(out.contains("    use crate::io;\n}"), "{out}");
+    }
+
     /// A bare name a module's globs pass on from several levels down: libc's unix uses `time_t`, which
     /// `linux_like/linux/gnu/b64` defines, through `pub use self::linux_like::*;` and the globs below it
     #[test]
@@ -2997,7 +3029,8 @@ fn qualify_crate_std_aliases_with_spans(
         && match_indices_mm(src, "crate::").any(|(i, m)| {
             let r = &src[i + m.len()..];
             let n = r.bytes().take_while(|&c| word(c)).count();
-            r[n..].starts_with("::") && names.contains(&&r[..n])
+            let after = r[n..].trim_start();
+            (after.starts_with("::") || after.starts_with([';', ',', '}']) || after.starts_with("as ")) && names.contains(&&r[..n])
         });
     if !used {
         return None;
@@ -3011,11 +3044,15 @@ fn qualify_crate_std_aliases_with_spans(
     let ident = |k: usize| k < toks.len() && toks[k].0 == 0;
     // Imports can follow their uses. Remember only candidate paths
     // and their enclosing crate, rather than a scope for every token.
+    // (a path goes on with `::`, or ends a `use`: `use crate::io;` / `as x;` / `crate::io,` / `}` of a list)
+    let path_end = |j: usize| colons(j) || is_sym(j, b';') || is_sym(j, b',') || is_sym(j, b'}') || is_id(j, b"as");
     let mut paths = Vec::new();
     let mut root = usize::MAX;
     // (each crate root's `use std::..` imports of a lowercase name, a module: (crate, alias, path))
     let mut alias: Vec<(usize, Vec<u8>, Vec<u8>)> = vec![];
-    let mut mods: Vec<&[u8]> = vec![];
+    // (the modules each crate declares: one of another crate's, zopfli's `mod io` beside flate2 in zip's graph, is
+    // none of this crate's `crate::io`)
+    let mut mods: Vec<(usize, &[u8])> = vec![];
     let mut depth = 0i32;
     let mut k = 0;
     while k < toks.len() {
@@ -3030,9 +3067,9 @@ fn qualify_crate_std_aliases_with_spans(
             if depth == 0 && is_sym(k + 2, b'{') && crates.iter().any(|c| c.as_bytes() == tok(k + 1)) {
                 root = k;
             } else {
-                mods.push(tok(k + 1));
+                mods.push((root, tok(k + 1)));
             }
-        } else if is_id(k, b"crate") && colons(k + 1) && ident(k + 3) && colons(k + 4) && !(k >= 2 && colons(k - 2)) {
+        } else if is_id(k, b"crate") && colons(k + 1) && ident(k + 3) && path_end(k + 4) && !(k >= 2 && colons(k - 2)) {
             paths.push((k, root));
         } else if depth == i32::from(root != usize::MAX) && is_id(k, b"use") && (is_id(k + 1, b"std") || is_id(k + 1, b"core") || is_id(k + 1, b"alloc")) && colons(k + 2) {
             // (the prefix's segments, then either `name [as a];` or `{ a, b as c, .. };`)
@@ -3090,11 +3127,13 @@ fn qualify_crate_std_aliases_with_spans(
         }
         k += 1;
     }
-    alias.retain(|(_, a, _)| !mods.contains(&a.as_slice()) && a.as_slice() != b"self");
+    alias.retain(|(c, a, _)| !mods.contains(&(*c, a.as_slice())) && a.as_slice() != b"self");
     if alias.is_empty() {
         return None;
     }
-    // (`crate :: a ::`, not after `::` (a longer path's `crate`)): the span from `crate` to a, and its replacement
+    // (`crate :: a ::`, not after `::` (a longer path's `crate`)): the span from `crate` to a, and its replacement.
+    // Also the module itself at a `use` path's end, `use crate::io;` (flate2's zio.rs, whose `io::Error::new` then
+    // names it), `use crate::io as x;` and `use crate::{io, ..}`'s plain `crate::io,` / `}`)
     let mut reps: Vec<(usize, usize, &[u8])> = vec![];
     for (k, root) in paths {
         if let Some((_, _, p)) = alias.iter().find(|(c, a, _)| *c == root && a.as_slice() == tok(k + 3)) {
@@ -6491,6 +6530,51 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                 blocks[e].2.entry(r.2.as_slice()).or_default().push(ri);
             }
         }
+        // (nor an enum's variant of the name, `enum ExprVerbatim { Become(Become), .. }` beside a nested `struct Become`
+        // (prettyplease's `expr_verbatim`): a variant is no item, and its paths keep the name)
+        // (by the token's own place: the `{` that holds it, back over the groups before it, is an `enum`'s, as
+        // enum_variant_decls finds the enum after its name; then that enum's variants. A crate's text has many enums,
+        // and most blocks' names are at no `{` / `,` / `]` at the top level of an enum's braces)
+        let variant_decl_at = |k: usize| {
+            if k == 0 || toks[k - 1].0 != 1 || !matches!(tok(k - 1), b"{" | b"," | b"]") {
+                return false;
+            }
+            let (mut d, mut j) = (0i32, k);
+            let open = loop {
+                if j == 0 {
+                    return false;
+                }
+                j -= 1;
+                if toks[j].0 != 1 {
+                    continue;
+                }
+                match s[toks[j].1] {
+                    b')' | b']' | b'}' => d += 1,
+                    b'(' | b'[' if d == 0 => return false,
+                    b'{' if d == 0 => break j,
+                    b'(' | b'[' | b'{' => d -= 1,
+                    _ => {}
+                }
+            };
+            // (the `enum Name` whose first `{` / `;` after the name is that brace)
+            let mut e = open;
+            let header = loop {
+                if e == 0 {
+                    break None;
+                }
+                e -= 1;
+                if is_sym(e, b"{") || is_sym(e, b";") {
+                    break None;
+                }
+                if toks[e].0 == 0 && tok(e) == b"enum" && e + 2 <= open && toks[e + 1].0 == 0 {
+                    break Some(e);
+                }
+            };
+            header.is_some_and(|e| {
+                let close = brace_close(s, &toks, open);
+                enum_variant_decls(s, &toks[e..(close + 1).min(toks.len())]).iter().any(|&(_, v)| v + e == k)
+            })
+        };
         for (open, close, names) in &blocks {
             let anon_local = lifted_anons.contains(open);
             for k in open + 1..*close {
@@ -6498,6 +6582,9 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                     continue;
                 }
                 let Some(ris) = names.get(tok(k)) else { continue };
+                if variant_decl_at(k) {
+                    continue;
+                }
                 // A block-local item can start a path, but no module path leads into the block.
                 let qualified = anon_local && k >= 2 && is_sym(k - 1, b":") && is_sym(k - 2, b":");
                 // Labels and lifetime parameters have their own namespace, including raw labels.
@@ -6997,38 +7084,177 @@ pub fn trait_scopes_in(src: &str, has_mod: bool, src_toks: Option<&[(u8, usize, 
 }
 
 pub fn trait_scopes_for_crate(src: &str, has_mod: bool, src_toks: Option<&[(u8, usize, usize)]>, root_module: Option<&str>) -> Vec<(u32, u32, Vec<String>)> {
-    if !has_mod || !src.contains("trait") {
+    if !has_mod || !trait_names_may_collide(src) {
         return vec![];
-    }
-    // (a quick look first: the names after the word `trait` and any whitespace, newlines too, by text; no name twice,
-    // nothing to do. Most programs stop here, without tokenizing. A comment after `trait` leaves it to the tokens)
-    {
-        let b = src.as_bytes();
-        let mut names: Vec<&str> = vec![];
-        let mut unsure = false;
-        for (i, _) in match_indices_mm(src, "trait") {
-            let before_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
-            let after = &src[i + 5..];
-            if !before_ok || !after.starts_with(|c: char| c.is_whitespace() || c == '/') {
-                continue;
-            }
-            let r = after.trim_start();
-            if r.starts_with('/') {
-                unsure = true;
-                break;
-            }
-            let n = &r[..r.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(r.len())];
-            if !n.is_empty() {
-                names.push(n);
-            }
-        }
-        names.sort_unstable();
-        if !unsure && !names.windows(2).any(|w| w[0] == w[1]) {
-            return vec![];
-        }
     }
     resolve_trait_scopes::<false>(src, src_toks, root_module, &[], &[]).into_iter()
         .map(|(start, end, traits)| (start.0, end.0, traits)).collect()
+}
+
+/// A quick look before trait_scopes_for_crate tokenizes: the names after the word `trait` and any whitespace, newlines
+/// too, by text. No name twice, nothing to do; most programs stop here. A comment after `trait` leaves it to the tokens.
+/// A marker trait, `trait Sealed {}` (thiserror's three, each of its own module), is not counted: it has no item for a
+/// scope to pick
+fn trait_names_may_collide(src: &str) -> bool {
+    if !src.contains("trait") {
+        return false;
+    }
+    let b = src.as_bytes();
+    let mut names: Vec<&str> = vec![];
+    for (i, _) in match_indices_mm(src, "trait") {
+        let before_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+        let after = &src[i + 5..];
+        if !before_ok || !after.starts_with(|c: char| c.is_whitespace() || c == '/') {
+            continue;
+        }
+        let r = after.trim_start();
+        if r.starts_with('/') {
+            return true;
+        }
+        let n = &r[..r.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(r.len())];
+        // (the body after the name, its bounds and its where clause: `{` and then `}`)
+        let rest = &r[n.len()..];
+        let marker = rest.find(['{', ';']).is_some_and(|k| rest.as_bytes()[k] == b'{' && rest[k + 1..].trim_start().starts_with('}'));
+        if !n.is_empty() && !marker {
+            names.push(n);
+        }
+    }
+    names.sort_unstable();
+    names.windows(2).any(|w| w[0] == w[1])
+}
+
+/// trait_scopes_for_crate of a program's dependency part, its crates each a `pub mod <name> { .. }`, one crate at a
+/// time: a crate's `crate::` paths are its module's (wasm-bindgen's `use crate::convert::WasmAbi` in its
+/// convert::slices), and only traits of one name in one crate collide (futures-core's two `Sealed`, ppmd-rust's
+/// ppmd7 and ppmd8 `Records`), as in a crate's own program; a crate with none has no scopes. The lines are the part's
+/// (the whole part's where it is not a sequence of such modules). `starts`: the line (from 0) where each crate's
+/// module begins, as the build put them in the part: then only a crate whose trait names may collide is tokenized
+/// (rw-derive's serde_core and serde_json, not memchr or itoa beside them). Without them, or where the part is not
+/// those modules, the part's own tokens find the modules. `outer`: the tokens of a text the part is in, and where the
+/// part starts in it (the crate's whole source, where another scan tokenized it): a crate's tokens are taken from them
+pub fn trait_scopes_for_deps(src: &str, starts: &[u32], outer: Option<(&[(u8, usize, usize)], usize)>) -> Vec<(u32, u32, Vec<String>)> {
+    // (no trait name twice in the whole part, none in a crate of it: the crates' texts are not cut out by their lines.
+    // Most parts stop here, rw-errors' anyhow and thiserror, whose `trait Sealed {}` are markers)
+    if !trait_names_may_collide(src) {
+        return vec![];
+    }
+    // (by the crates' lines, each crate's text is looked at once)
+    if let Some(scopes) = trait_scopes_by_crate_lines(src, starts, outer) {
+        return scopes;
+    }
+    let b = src.as_bytes();
+    let toks = tokenize(b);
+    let word = |k: usize, w: &[u8]| k < toks.len() && toks[k].0 == 0 && &b[toks[k].1..toks[k].2] == w;
+    let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && b[toks[k].1] == c;
+    let mut out = vec![];
+    let (mut k, mut at, mut line) = (0usize, 0usize, 0u32);
+    while k < toks.len() {
+        if !(word(k, b"pub") && word(k + 1, b"mod") && k + 2 < toks.len() && toks[k + 2].0 == 0 && sym(k + 3, b'{')) {
+            return trait_scopes_for_crate(src, true, Some(&toks), None);
+        }
+        // (the module's closing `}`)
+        let (mut depth, mut end) = (0i32, k + 3);
+        loop {
+            if sym(end, b'{') {
+                depth += 1;
+            } else if sym(end, b'}') {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            end += 1;
+            if end >= toks.len() {
+                return trait_scopes_for_crate(src, true, Some(&toks), None);
+            }
+        }
+        let (lo, hi) = (toks[k].1, toks[end].2);
+        line += count_newlines(&b[at..lo]) as u32;
+        at = lo;
+        let name = std::str::from_utf8(&b[toks[k + 2].1..toks[k + 2].2]).unwrap_or("");
+        let text = &src[lo..hi];
+        let last = 1 + count_newlines(text.as_bytes()) as u32;
+        for (start, stop, traits) in trait_scopes_for_crate(text, true, None, Some(name)) {
+            out.push((start + line, stop.min(last) + line, traits));
+        }
+        k = end + 1;
+    }
+    out
+}
+
+/// trait_scopes_for_deps by the crates' first lines: each crate's text is from its line to the next crate's, a
+/// `pub mod <name> { .. }` and its newline. None where a text is not one such module (the tokens of the whole part
+/// find them then)
+fn trait_scopes_by_crate_lines(src: &str, starts: &[u32], outer: Option<(&[(u8, usize, usize)], usize)>) -> Option<Vec<(u32, u32, Vec<String>)>> {
+    if starts.first() != Some(&0) {
+        return None;
+    }
+    let b = src.as_bytes();
+    let mut at = Vec::with_capacity(starts.len() + 1);
+    at.push(0usize);
+    for w in starts.windows(2) {
+        if w[1] <= w[0] {
+            return None;
+        }
+        let from = at[at.len() - 1];
+        at.push(from + crate::newlines::after_nth(&b[from..], (w[1] - w[0]) as usize)?);
+    }
+    at.push(b.len());
+    let mut out = vec![];
+    for (k, &line) in starts.iter().enumerate() {
+        let text = &src[at[k]..at[k + 1]];
+        if !text.starts_with("pub mod ") || !text.trim_end().ends_with('}') {
+            return None;
+        }
+        if !trait_names_may_collide(text) {
+            continue;
+        }
+        let t = text.as_bytes();
+        // (the outer text's tokens from the text's start to its end, at their places in it: the text ends at a line's
+        // end, after its module's `}`, so none of them runs past it)
+        let of_outer = outer.and_then(|(all, base)| {
+            let (lo, hi) = (base + at[k], base + at[k + 1]);
+            let (a, z) = (all.partition_point(|tok| tok.1 < lo), all.partition_point(|tok| tok.1 < hi));
+            (a < z && all[z - 1].2 <= hi).then(|| all[a..z].iter().map(|&(kind, s, e)| (kind, s - lo, e - lo)).collect::<Vec<_>>())
+        });
+        let toks = of_outer.unwrap_or_else(|| tokenize(t));
+        let word = |k: usize, w: &[u8]| k < toks.len() && toks[k].0 == 0 && &t[toks[k].1..toks[k].2] == w;
+        let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && t[toks[k].1] == c;
+        if !(word(0, b"pub") && word(1, b"mod") && toks.len() > 2 && toks[2].0 == 0 && sym(3, b'{')) {
+            return None;
+        }
+        // (the module's closing `}`: the text's last token)
+        let mut depth = 0i32;
+        for e in 3..toks.len() {
+            if sym(e, b'{') {
+                depth += 1;
+            } else if sym(e, b'}') {
+                depth -= 1;
+                if depth == 0 {
+                    if e + 1 != toks.len() {
+                        return None;
+                    }
+                    break;
+                }
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        let module = &text[..toks[toks.len() - 1].2];
+        let name = std::str::from_utf8(&t[toks[2].1..toks[2].2]).unwrap_or("");
+        // (the module's lines: the text's, which the next crate's line gives, less the white space's after its `}`)
+        let lines = match starts.get(k + 1) {
+            Some(next) => next - line,
+            None => count_newlines(t) as u32,
+        };
+        let last = 1 + lines - count_newlines(&t[module.len()..]) as u32;
+        // (trait_scopes_for_crate's, whose look at the names was the one above)
+        for (start, stop, traits) in resolve_trait_scopes::<false>(module, Some(&toks), Some(name), &[], &[]) {
+            out.push((start.0 + line, stop.0.min(last) + line, traits));
+        }
+    }
+    Some(out)
 }
 
 /// A lexical source range and the selected traits in scope there.
@@ -8534,6 +8760,9 @@ fn renames_std(src: &str) -> bool {
             if words().any(|w| w == "Result" || w == "Error") && words().any(|w| matches!(w, "fmt" | "io" | "thread")) {
                 return true;
             }
+            if words().any(|w| matches!(w, "Take" | "copy" | "repeat")) && words().any(|w| w == "io") {
+                return true;
+            }
             if words().any(|w| w == "ptr") && src.contains("replace") {
                 return true;
             }
@@ -8699,6 +8928,10 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"std" | b"core", b"fmt") => NS_TYPE,
         (b"fmt", b"write") => NS_VALUE,
         (b"fmt" | b"io" | b"thread", b"Result") | (b"io", b"Error") => NS_TYPE,
+        // (`use std::io::Take;`: Read's `take` adapter, the prelude's __IoTake by the path (its own `Take` is Iterator's))
+        (b"io", b"Take") => NS_TYPE,
+        // (`use std::io::{copy, repeat};`: io's functions, not ptr's `copy` nor Iterator's `repeat`)
+        (b"io", b"copy" | b"repeat") => NS_VALUE,
         (b"std", b"process") | (b"process", b"ExitCode" | b"ExitStatus" | b"Output" | b"Stdio" | b"Child" | b"ChildStdin" | b"ChildStdout" | b"ChildStderr") => NS_TYPE,
         // (std::os::unix::net, whose `SocketAddr` is another type than std::net's: `net::SocketAddr` through it is
         // written from the root, where prelude::unix_socket_addr finds it)
@@ -9188,6 +9421,9 @@ fn rename_module_collisions_pass(
     }).collect();
     let crate_root = |m: usize| -> usize { if m == usize::MAX { usize::MAX } else { croot_v[m].0 } };
     let mut ext_alias: LMap<(usize, &[u8]), usize> = LMap::default();
+    // (a library's root's names of its crates, unrenamed ones too, by the root's node: `use super::libc;` in a module
+    // of dirs-sys, whose root has `extern crate libc;`, names the crate, which `super` reaches as an item of the root)
+    let mut root_ext: LMap<(u32, &[u8]), usize> = LMap::default();
     let mut root_externs = LMap::default();
     for e in crates {
         let Some((owner, rest)) = e.split_once(':') else { continue };
@@ -9200,7 +9436,14 @@ fn rename_module_collisions_pass(
                 // crate has declared a module of the same name.
                 let target = shadowed_crates.get(target.as_bytes()).copied().unwrap_or(t);
                 root_externs.insert((root, name.as_bytes()), target);
+                // (and by `super::name` from the root's modules, below)
+                if root != usize::MAX {
+                    root_ext.insert((trie.node(root), name.as_bytes()), target);
+                }
                 continue;
+            }
+            if root != usize::MAX {
+                root_ext.insert((trie.node(root), alias.as_bytes()), t);
             }
             // An unrenamed dependency already resolves at the source root.
             // Keep it here when a same-named module at the crate root would
@@ -9315,7 +9558,16 @@ fn rename_module_collisions_pass(
         if base == ModTrie::ROOT && rest.is_empty() {
             return Some(usize::MAX);
         }
-        trie.get(base, rest)
+        // (a crate root's extern crate: not from the source's root, which root_ext has none of, where the paths that
+        // are no module's end, std's among them)
+        trie.get(base, rest).or_else(|| {
+            if base == ModTrie::ROOT || root_ext.is_empty() {
+                return None;
+            }
+            let (first, tail) = rest.split_first()?;
+            let &t = root_ext.get(&(base, first.as_slice()))?;
+            trie.get(trie.node(t), tail)
+        })
     };
     // (a path from `::` (`::common::block`, edition 2018 on): the name of the crate's extern prelude, else a crate's
     // module; never a module or alias of the scope's. Then the crate root's module, as edition 2015 reads it)
@@ -9446,7 +9698,16 @@ fn rename_module_collisions_pass(
             }
         }
     }
-    let renamed_in = |m: usize, n: &[u8]| -> Option<Vec<u8>> { renamed_map.get(&(m, n)).cloned() };
+    // (block_mods' entries by (scope, name), by their block's start: resolve_mod_at looks for a path's first name
+    // there)
+    let mut block_mods_by: LMap<(usize, &[u8]), Vec<u32>> = LMap::default();
+    for (i, b) in block_mods.iter().enumerate() {
+        block_mods_by.entry((b.4, b.2.as_slice())).or_default().push(i as u32);
+    }
+    for ids in block_mods_by.values_mut() {
+        ids.sort_by_key(|&i| (block_mods[i as usize].0, i));
+    }
+    let renamed_in =|m: usize, n: &[u8]| -> Option<Vec<u8>> { renamed_map.get(&(m, n)).cloned() };
     // use 文で取り込んだ名前: (スコープ, 使う名前) → 新しい名前。use 文のトークン範囲は書き換えない
     let mut imports: Vec<(usize, Vec<u8>, Vec<u8>)> = vec![];
     // `use crate::m::*;` で取り込んだモジュール: (スコープ, モジュール)
@@ -9631,17 +9892,42 @@ fn rename_module_collisions_pass(
             return resolve_lead(from, segs);
         }
         let alias = segs.first().and_then(|f| {
-            // (the innermost block's alias or module of that name, then the module's alias)
-            names.block_alias
-                .iter()
-                .chain(block_mods.iter())
-                .filter(|b| b.0 < at && at < b.1 && b.2 == *f && b.4 == from)
-                .max_by_key(|b| b.0)
-                .map(|b| b.3)
-                .or_else(|| names.mod_alias.get(&(from, f.clone())).copied())
+            // (the innermost block's alias or module of that name, then the module's alias. By the scope and the name
+            // first: a crate's text has many, a derive's `extern crate serde as _serde;` each. Of the innermost, the
+            // last, block_mods' after block_alias's. Most texts have none of them: no lookup then. A module alias's
+            // key is a copy of the name, made only for a name some alias has)
+            let mod_alias = || if names.may_alias_module(f) { names.mod_alias.get(&(from, f.clone())).copied() } else { None };
+            if names.block_alias.is_empty() && block_mods.is_empty() {
+                return mod_alias();
+            }
+            let alias = names.block_alias_at(from, f, at);
+            let module = (!block_mods.is_empty()).then(|| block_mods_by.get(&(from, f.as_slice()))).flatten().and_then(|ids| {
+                let before = ids.partition_point(|&i| block_mods[i as usize].0 < at);
+                ids[..before].iter().rev().map(|&i| &block_mods[i as usize]).find(|b| at < b.1).map(|b| (b.0, b.3))
+            });
+            match (alias, module) {
+                (Some(a), Some(m)) => Some(if m.0 >= a.0 { m } else { a }),
+                (a, m) => a.or(m),
+            }
+                .map(|b| b.1)
+                .or_else(mod_alias)
         });
         if let Some(m) = alias {
             return if segs.len() == 1 { Some(m) } else { trie.get(trie.node(m), &segs[1..]) };
+        }
+        // (a module a glob of the scope brings in comes before the crate root's and the source root's (the crates'):
+        //  prost's `mod string { use super::*; .. bytes::merge_one_copy(..) }` is its sibling `encoding::bytes`, with
+        //  the crate `bytes` a dependency)
+        // (a scope with no glob first: most have none, and the lookups below are each path's)
+        if let Some(f) = segs.first().filter(|f| !matches!(f.as_slice(), b"crate" | b"self" | b"super"))
+            && from != usize::MAX
+            && names.adj.contains_key(&from)
+            && names.may_name_module(f)
+            && trie.get(trie.node(from), &segs[..1]).is_none()
+            && !ty_defs.contains(&(from, f.as_slice()))
+            && let ModHit::One(m) = names.module_via_globs(from, from, f)
+        {
+            return if segs.len() == 1 { Some(m) } else { names.walk(from, m, &segs[1..]) };
         }
         let direct = resolve_mod(from, segs);
         // A glob can import a module named like an external crate. Look
@@ -9709,6 +9995,9 @@ fn rename_module_collisions_pass(
                 modules: Default::default(),
                 active_items: Default::default(),
                 active_mods: Default::default(),
+                mod_names: Default::default(),
+                alias_names: Default::default(),
+                block_alias_by: Default::default(),
             }
         };
     }
@@ -9857,6 +10146,9 @@ fn rename_module_collisions_pass(
     // A variant's owner can itself be a type import, including a subsequent use or a re-export.
     let mut pending_variants = vec![];
     let mut unchanged_block_imports = Vec::new();
+    // (a module's `use super::Item;` of a type it names as it is, (scope, name) -> the type's module: no import is
+    //  added for it, and a block's `use Item::{Literal, Space};` there goes through it to the enum)
+    let mut plain_type_imports: LMap<(usize, Vec<u8>), usize> = LMap::default();
     let mut direct_std_module_imports = Vec::new();
     let mut block_globs: LMap<(usize, usize, usize), Vec<usize>> = LMap::default();
     let final_globs = globs.clone();
@@ -10362,6 +10654,8 @@ fn rename_module_collisions_pass(
                 {
                     // A same-named re-export still defines a binding that another import can name.
                     add(local, name[0].clone(), ns);
+                } else if in_block.is_none() && local == name[0] && ns & NS_TYPE != 0 && !variant_names.is_empty() {
+                    plain_type_imports.insert((sc, local.clone()), m);
                 }
             }
         }
@@ -10388,8 +10682,10 @@ fn rename_module_collisions_pass(
                 // (as module p.2 sees it: what its globs bring is what it imports)
                 match names.item_at(p.2, p.2, &p.3, p.5) {
                     GlobHit::Item(nn, ns) => {
-                        // (not for a `self` entry, which is the module (the type namespace) only)
-                        let second = if p.5 == NS_ANY && p.4.is_none() { other_ns_item(&names, p.2, &p.3, ns, &nn) } else { None };
+                        // (not for a `self` entry, which is the module (the type namespace) only. A block's import too:
+                        //  prettyplease's `fn expr_verbatim(..) { use syn::Ident; struct Builtin { name: Ident } .. }`,
+                        //  syn's struct in a type's place)
+                        let second = if p.5 == NS_ANY { other_ns_item(&names, p.2, &p.3, ns, &nn) } else { None };
                         hits.push((p, nn, ns, second));
                     }
                     // (an item a glob brings under its own name, imported under another: `pub use m::*; pub use S as
@@ -10407,13 +10703,15 @@ fn rename_module_collisions_pass(
             //  crate::ident::Ident;`, a fn there and proc_macro2's struct, whose struct the root's `Ident#t` names)
             let found_now: Vec<(usize, Vec<u8>)> = hits.iter().map(|h| (h.0 .0, h.0 .1.clone())).collect();
             for (p, nn, ns, second) in hits {
-                let defer = second.is_none() && p.5 == NS_ANY && p.4.is_none() && (ns == NS_TYPE || ns == NS_VALUE) && found_now.contains(&(p.2, ns_key(&p.3, NS_ANY ^ ns)));
+                let defer = second.is_none() && p.5 == NS_ANY && (ns == NS_TYPE || ns == NS_VALUE) && found_now.contains(&(p.2, ns_key(&p.3, NS_ANY ^ ns)));
                 if defer {
                     rest.push(p);
                     continue;
                 }
                 if let Some((n2, other)) = second {
-                    seconds.push((p.0, ns_key(&p.1, other), n2, other));
+                    // (a block's import keeps the name as written, with the namespace beside it)
+                    let key = if p.4.is_some() { p.1.clone() } else { ns_key(&p.1, other) };
+                    seconds.push((p.0, key, n2, other, p.4));
                 }
                 found_any.push((p, nn, ns))
             }
@@ -10462,7 +10760,9 @@ fn rename_module_collisions_pass(
                     let mut block = block_of[k];
                     loop {
                         if block == module_brace(sc) || block == usize::MAX {
-                            break module_owner(sc).or_else(|| module_owner(crate_root(sc)));
+                            break module_owner(sc)
+                                .or_else(|| plain_type_imports.get(&(sc, en.clone())).and_then(|&m| imported(renamed_in(m, en).unwrap_or_else(|| en.clone()))))
+                                .or_else(|| module_owner(crate_root(sc)));
                         }
                         if let Some(variants) = enum_variants.get(&(block, en.clone())) {
                             break Some((en.clone(), false, variants));
@@ -10506,7 +10806,11 @@ fn rename_module_collisions_pass(
             vis.imports.extend(public_variants);
             continue;
         }
-        for (sc, k2, n2, other) in seconds {
+        for (sc, k2, n2, other, in_block) in seconds {
+            if let Some((o, c)) = in_block {
+                block_imports.push((o, c, k2, n2, sc, other));
+                continue;
+            }
             import_ns.insert((sc, k2.clone()), other);
             imports.push((sc, k2, n2));
         }
@@ -10687,6 +10991,9 @@ fn rename_module_collisions_pass(
                 if !base_type && !struct_type && !value_item { continue; }
                 let name = if kw == b"static" && is_id(k + 1, b"mut") { k + 2 } else { k + 1 };
                 if name >= toks.len() || toks[name].0 != 0 || def_tok[name] { continue; }
+                // (a const item is `const NAME:`: not an inline assembly's const operand, `k = const SHIFT_BITS,`
+                // (lzma-rust2), which names a value of the module's)
+                if kw == b"const" && !(name + 1 < toks.len() && is_sym(name + 1, b':')) { continue; }
                 let ty = base_type || atomic_type || future_type || struct_type && (has_record_aliases || value_variant_aliases.contains(tok(name)));
                 let value = value_item && interest.contains(&name_hash(tok(name)))
                     // A const generic is scoped to its own item.
@@ -11122,8 +11429,10 @@ fn rename_module_collisions_pass(
                             // A named function's parameter list can include commas inside a type argument.
                             let declaration = (q >= 2 && matches!(tok(q - 2), b"fn" | b"struct" | b"union"))
                                 || (q >= 1 && variant_tok[q - 1]);
+                            // (nor a reference's lifetime, `&'pin (BytesMut)`: a parenthesized type)
+                            let lifetime = q >= 1 && toks[q - 1].1 >= 1 && s[toks[q - 1].1 - 1] == b'\'';
                             return q >= 1 && toks[q - 1].0 == 0 && s[toks[q - 1].1].is_ascii_lowercase()
-                                && !is_id(q - 1, b"fn") && !declaration;
+                                && !is_id(q - 1, b"fn") && !declaration && !lifetime;
                         }
                         d -= 1;
                     }
@@ -11244,6 +11553,8 @@ fn rename_module_collisions_pass(
                     }
                 }
                 if q == 0 || !is_sym(q, b'(') { return false; }
+                // (`&'pin (BytesMut)`, pin-project's projection fields: a reference's lifetime)
+                if toks[q - 1].0 == 0 && toks[q - 1].1 >= 1 && s[toks[q - 1].1 - 1] == b'\'' { return true; }
                 match tok(q - 1) {
                     b"mut" | b"fn" | b"dyn" | b"impl" | b"const" | b"unsafe" | b"as" => true,
                     // A loop outside a named function, such as in a const's
@@ -12262,6 +12573,13 @@ struct Names<'a> {
     /// the lookups in progress
     active_items: std::cell::RefCell<LSet<(usize, usize, Vec<u8>, u8)>>,
     active_mods: std::cell::RefCell<LSet<(usize, usize, Vec<u8>)>>,
+    /// the names of the modules and of the module aliases, made at the first may_name_module
+    mod_names: std::cell::OnceCell<LSet<&'a [u8]>>,
+    /// the names of the module aliases alone, made at the first may_alias_module
+    alias_names: std::cell::OnceCell<LSet<&'a [u8]>>,
+    /// block_alias's entries by (scope, name_hash(name)), by their block's start, made at the first block_alias_at;
+    /// with the names' lengths and first bytes, a look at which most names stop
+    block_alias_by: std::cell::OnceCell<(u64, [u64; 4], LMap<(usize, u64), Vec<u32>>)>,
 }
 
 /// What is written `pub` (rename_module_collisions), for Names
@@ -12288,8 +12606,54 @@ impl<'a> Names<'a> {
                 return Some(c);
             }
         }
+        if !self.may_alias_module(seg) {
+            return None;
+        }
         let key = (m, seg.to_vec());
         self.mod_alias.get(&key).copied().filter(|_| inner || self.vis.aliases.contains(&key))
+    }
+
+    /// Whether seg is the name of a module alias somewhere: a name that is none is not copied into a key of mod_alias
+    /// to look it up
+    fn may_alias_module(&self, seg: &[u8]) -> bool {
+        !self.mod_alias.is_empty() && self.alias_names.get_or_init(|| self.mod_alias.keys().map(|k| k.1.as_slice()).collect()).contains(seg)
+    }
+
+    /// Whether seg is the name of a module or of a module alias somewhere: child's, which are all that globs can bring
+    /// in as modules (module_via_globs)
+    fn may_name_module(&self, seg: &[u8]) -> bool {
+        self.mod_names.get_or_init(|| self.trie.children.keys().map(|k| k.1).chain(self.mod_alias.keys().map(|k| k.1.as_slice())).collect()).contains(seg)
+    }
+
+    /// The innermost alias named name of scope sc's blocks around token at, the last of those of one block (as
+    /// max_by_key over block_alias in order): (its block's start, its module)
+    fn block_alias_at(&self, sc: usize, name: &[u8], at: usize) -> Option<(usize, usize)> {
+        let all = self.block_alias;
+        if all.is_empty() {
+            return None;
+        }
+        let (lens, firsts, by) = self.block_alias_by.get_or_init(|| {
+            let (mut lens, mut firsts) = (0u64, [0u64; 4]);
+            let mut by: LMap<(usize, u64), Vec<u32>> = LMap::default();
+            for (i, b) in all.iter().enumerate() {
+                lens |= 1 << (b.2.len() & 63);
+                if let Some(&c) = b.2.first() {
+                    firsts[usize::from(c >> 6)] |= 1 << (c & 63);
+                }
+                by.entry((b.4, name_hash(&b.2))).or_default().push(i as u32);
+            }
+            for ids in by.values_mut() {
+                ids.sort_by_key(|&i| (all[i as usize].0, i));
+            }
+            (lens, firsts, by)
+        });
+        let &c = name.first()?;
+        if lens >> (name.len() & 63) & 1 == 0 || firsts[usize::from(c >> 6)] >> (c & 63) & 1 == 0 {
+            return None;
+        }
+        let ids = by.get(&(sc, name_hash(name)))?;
+        let before = ids.partition_point(|&i| all[i as usize].0 < at);
+        ids[..before].iter().rev().map(|&i| &all[i as usize]).find(|b| at < b.1 && b.2 == name).map(|b| (b.0, b.3))
     }
 
     /// m's globs that viewer sees

@@ -46,6 +46,10 @@ pub fn module<'a>(items: &[Item], info: &'a Info, o: &Options) -> Result<Output<
     let (simd_wanted, wasm_wanted): (Vec<_>, Vec<_>) = j.wasm_wanted.iter().cloned().partition(|(n, _)| is_simd(n) && !o.no_simd);
     let simd_names: Vec<String> = simd_wanted.into_iter().map(|(n, _)| n).collect();
     let simd = simd::generate(items, info, &simd_names).map_err(sorted)?;
-    let (lowered, raw) = lower::lower(items, info, &wasm_wanted, lower::Target::Wasm { scalar_simd: o.no_simd }).map_err(sorted)?;
+    let (mut lowered, raw) = lower::lower(items, info, &wasm_wanted, lower::Target::Wasm { scalar_simd: o.no_simd }).map_err(sorted)?;
+    // (exported through a function that converts its `Option`s: see `Js::boundary`)
+    for f in &mut lowered {
+        f.public &= !items.iter().any(|it| matches!(it, Item::Fn { name, bounds, .. } if it.boundary().is_some() && (*name == f.js || !bounds.is_empty() && f.js.strip_prefix(name.as_str()).is_some_and(|r| r.starts_with('$')))));
+    }
     Ok(Output { js: j, body, simd, lowered, raw })
 }
