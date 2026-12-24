@@ -19297,3 +19297,111 @@ fn main() {}
     let diagnostics = session.check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+#[test]
+fn a_constant_pattern_of_an_impl_for_every_instance_does_not_depend_on_the_parameter() {
+    // (x509-cert's `<CertificateInner<P> as FixedTag>::TAG` in der's derived Choice, of der's blanket `impl<'a, S:
+    // Sequence<'a>> FixedTag for S`: rustc evaluates it whatever P is, so it is no E0158)
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let ok = [
+        "pub trait FixedTag { const TAG: u8; }\npub struct S<P>(P);\nimpl<P> FixedTag for S<P> { const TAG: u8 = 1; }\n",
+        "pub trait Seq {}\npub trait FixedTag { const TAG: u8; }\nimpl<T: Seq> FixedTag for T { const TAG: u8 = 1; }\npub struct S<P>(P);\nimpl<P> Seq for S<P> {}\n",
+        "pub trait FixedTag { const TAG: u8 = 1; }\npub struct S<P>(P);\nimpl<P> FixedTag for S<P> {}\n",
+    ];
+    for prelude in ok {
+        let source = format!("{prelude}pub fn f<P>(x: u8) -> bool {{ match x {{ <S<P> as FixedTag>::TAG => true, _ => false }} }}\nfn main() {{}}\n");
+        let diagnostics = session.check(&source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+    // (rustc's E0158: an initializer of the impl's parameter, an impl for one instance only)
+    let depends = [
+        "pub trait N { const N: u8; }\npub trait FixedTag { const TAG: u8; }\npub struct S<P>(P);\nimpl<P: N> FixedTag for S<P> { const TAG: u8 = P::N; }\npub fn f<P: N>(x: u8) -> bool { match x { <S<P> as FixedTag>::TAG => true, _ => false } }\n",
+        "pub trait FixedTag { const TAG: u8; }\npub struct S<P>(P);\nimpl FixedTag for S<u16> { const TAG: u8 = 1; }\npub fn f<P>(x: u8) -> bool where S<P>: FixedTag { match x { <S<P> as FixedTag>::TAG => true, _ => false } }\n",
+    ];
+    for prelude in depends {
+        let source = format!("{prelude}fn main() {{}}\n");
+        let diagnostics = session.check(&source);
+        assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("(E0158)"), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
+fn try_from_and_try_into_take_std_s_blanket_impl_of_a_from_beside_a_try_from_of_another_type() {
+    // (der's derived Choice: `<Ia5StringRef>::try_from(variant)` with variant: &Ia5String, and
+    // `<Ia5StringRef>::decode(reader)?.try_into()?` into an Ia5String, with `TryFrom<AnyRef<'a>>` of each type and the
+    // From impls between them. "mismatched types: expected `AnyRef`" was no error of rustc's)
+    let source = r#"
+pub struct AnyRef<'a>(&'a [u8]);
+pub struct SRef<'a>(&'a str);
+pub struct S(String);
+pub struct E;
+impl From<std::convert::Infallible> for E { fn from(_: std::convert::Infallible) -> E { E } }
+impl<'a> TryFrom<AnyRef<'a>> for SRef<'a> { type Error = E; fn try_from(_: AnyRef<'a>) -> Result<SRef<'a>, E> { Err(E) } }
+impl<'a> TryFrom<AnyRef<'a>> for S { type Error = E; fn try_from(_: AnyRef<'a>) -> Result<S, E> { Err(E) } }
+impl<'a> From<SRef<'a>> for S { fn from(r: SRef<'a>) -> S { S(r.0.to_string()) } }
+impl<'a> From<&'a S> for SRef<'a> { fn from(s: &'a S) -> SRef<'a> { SRef(&s.0) } }
+pub trait Decode<'a>: Sized { type Error; fn decode(text: &'a str) -> Result<Self, Self::Error>; }
+pub trait DecodeValue<'a>: Sized { fn decode_value(text: &'a str) -> Result<Self, E>; }
+impl<'a, T: DecodeValue<'a>> Decode<'a> for T { type Error = E; fn decode(text: &'a str) -> Result<Self, E> { T::decode_value(text) } }
+impl<'a> DecodeValue<'a> for SRef<'a> { fn decode_value(text: &'a str) -> Result<Self, E> { Ok(SRef(text)) } }
+impl<'a> DecodeValue<'a> for S { fn decode_value(text: &'a str) -> Result<Self, E> { Ok(S(text.to_string())) } }
+pub enum D { A(S) }
+pub fn len(d: &D) -> Result<usize, E> { match d { D::A(variant) => Ok(<SRef>::try_from(variant)?.0.len() + SRef::try_from(variant)?.0.len()) } }
+pub fn decode(text: &str) -> Result<D, E> { Ok(D::A(<SRef>::decode(text)?.try_into()?)) }
+pub fn itself(text: &str) -> Result<D, E> { Ok(D::A(<S>::decode(text)?.try_into()?)) }
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (rustc's E0308 after the conversion)
+    let wrong = source.replace("Ok(D::A(<SRef>::decode(text)?.try_into()?)) }", "let d = D::A(<SRef>::decode(text)?.try_into()?); let _: u8 = 5u16; Ok(d) }");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.len() == 1 && diagnostics[0].line == 18 && diagnostics[0].msg.contains("expected `u8`, found `u16`"), "{diagnostics:?}");
+
+    // (signature's SignatureEncoding: Self, a placeholder in the trait's default, converts by its own bound
+    // `TryInto<Self::Repr>`, not by the reflexive impl: "expected `<Self as SignatureEncoding>::Repr`, found `Self`"
+    // was no error of rustc's)
+    let source = r#"
+pub trait SignatureEncoding: Clone + Sized + for<'a> TryFrom<&'a [u8]> + TryInto<Self::Repr> {
+    type Repr: 'static + AsRef<[u8]> + Clone + Send + Sync;
+    fn to_bytes(&self) -> Self::Repr { self.clone().try_into().ok().expect("signature encoding error") }
+    fn encoded_len(&self) -> usize { self.to_bytes().as_ref().len() }
+}
+fn main() {}
+"#;
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let wrong = source.replace("{ self.clone()", "{ let _: u8 = 5u16; self.clone()");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.len() == 1 && diagnostics[0].line == 4 && diagnostics[0].msg.contains("expected `u8`, found `u16`"), "{diagnostics:?}");
+}
+
+#[test]
+fn an_expression_path_through_an_ambiguous_associated_type_is_e0221() {
+    // (`T::A::new()` where two of T's bounds declare A: rustc's E0221, at T, as for the type `T::A`. A path the
+    // program qualifies, a single bound, and two bounds that share the trait declaring A are no error)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let declarations = "pub trait M { fn new() -> Self; }\npub trait Plain { type A: M; }\npub trait Generic<X> { type A; }\n";
+    for (body, line, col) in [
+        ("pub fn f<T: Plain + Generic<u8>>() { let _a = T::A::new(); }", 4, 47),
+        ("pub fn f<T>() where T: Plain + Generic<u8> { let _a = T::A::new(); }", 4, 55),
+        ("pub struct W<T>(T);\nimpl<T: Plain + Generic<u8>> W<T> { pub fn f() { let _a = T::A::new(); } }", 5, 59),
+    ] {
+        let source = format!("{declarations}{body}\nfn main() {{}}\n");
+        let errors = check(&source);
+        assert!(errors.first().is_some_and(|d| d.line == line && d.col == col && d.msg.contains("ambiguous associated type `A` in bounds of `T` (E0221)")), "{source}\n{errors:?}");
+    }
+    for body in [
+        "pub fn f<T: Plain + Generic<u8>>() { let _a = <T as Plain>::A::new(); }",
+        "pub fn f<T: Plain>() { let _a = T::A::new(); }",
+    ] {
+        let source = format!("{declarations}{body}\nfn main() {{}}\n");
+        let errors = check(&source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+    }
+    let shared = "pub trait M { fn new() -> Self; }\npub trait Base { type A: M; }\npub trait Left: Base {}\npub trait Right: Base {}\npub fn f<T: Left + Right>() { let _a = T::A::new(); }\nfn main() {}\n";
+    let errors = check(shared);
+    assert!(errors.is_empty(), "{errors:?}");
+}

@@ -1384,6 +1384,7 @@ impl Cx<'_> {
                 };
                 name.is_some_and(|n| self.param_bound_traits(n).is_some())
             })
+            && !self.qself_const_evaluates(q, tr, &item.name)
         {
             return before(qp.pos);
         }
@@ -1396,6 +1397,56 @@ impl Cx<'_> {
             [.., t] => traits.contains(&t.name) && self.prog.trait_const_types.contains_key(&format!("{}::{}", t.name, item.name)),
         };
         if found { before(qp.pos) } else { None }
+    }
+
+    /// Whether `<S<P> as Tr>::C`, P a type parameter of the fn, is a const rustc evaluates to a pattern all the same:
+    /// the impl of Tr it takes is one whatever P is, an impl for every instance of S (`impl<P> Tr for S<P>`) or, with
+    /// none of S's, a blanket impl (der's `impl<'a, S: Sequence<'a>> FixedTag for S`), and that impl's C names none of
+    /// its parameters (x509-cert's `<CertificateInner<P> as FixedTag>::TAG` in der's derived Choice). rustc's E0158 is
+    /// of a C it cannot evaluate before P is known: one whose initializer names the impl's parameters (`const TAG: u8
+    /// = P::N;`), or of an impl for some instances only (`impl Tr for S<u16>`, with `where S<P>: Tr`). (An initializer
+    /// that names them, or `Self`, is taken as one rustc cannot evaluate, also where it can: `const TAG: u8 = Self::K;`)
+    fn qself_const_evaluates(&self, q: &crate::parse::Ty, tr: &[crate::parse::Seg], item: &str) -> bool {
+        let [.., t] = tr else { return false };
+        let Some(cs) = self.prog.const_by_last.get(item) else { return false };
+        let Ok(Ty::Struct(sid)) = self.parse_ty(q) else { return false };
+        let base = self.prog.base_of(sid);
+        let tail = |s: &str| -> String {
+            let s = s.split('<').next().unwrap_or(s).trim();
+            let s = s.rsplit("::").next().unwrap_or(s);
+            s.rsplit("__").next().unwrap_or(s).to_string()
+        };
+        let written = tail(&t.name);
+        let depends = |c: u32| self.prog.const_generics.get(&c).is_some_and(|g| g.init_uses_params || g.value_ty.is_some());
+        let own: Vec<Ty> = self.prog.impl_selfs.iter().filter(|((s, tr), _)| *s == base && tail(tr) == written)
+            .flat_map(|(_, impls)| impls.iter().map(|(st, ..)| *st)).collect();
+        if !own.is_empty() {
+            let every = |st: &Ty| match st {
+                Ty::Struct(s) => {
+                    let args = &self.prog.structs[*s as usize].args;
+                    args.iter().enumerate().all(|(i, a)| matches!(a, Ty::Param(_)) && !args[..i].contains(a))
+                }
+                _ => false,
+            };
+            if !own.iter().any(every) {
+                return false;
+            }
+            let name = &self.prog.structs[base as usize].name;
+            let of_s = |c: &u32| {
+                let n = self.prog.consts[*c as usize].name.as_str();
+                let owner = n.split_once(" as ").map(|x| x.0).unwrap_or_else(|| n.rsplit_once("::").map_or(n, |x| x.0));
+                owner == name
+            };
+            let mine: Vec<u32> = cs.iter().copied().filter(of_s).collect();
+            if mine.is_empty() {
+                // (the trait's default, of an impl that writes no C of its own: one whose initializer names no `Self`)
+                return self.prog.const_index.get(&format!("{}::{item}", t.name))
+                    .is_some_and(|&c| !depends(c) && !self.prog.consts[c as usize].expr.split(|ch: char| !ch.is_alphanumeric() && ch != '_').any(|w| w == "Self"));
+            }
+            return mine.into_iter().all(|c| !depends(c));
+        }
+        let blanket: Vec<u32> = cs.iter().copied().filter(|c| self.prog.blanket_consts.get(c).is_some_and(|(tr, ..)| tail(tr) == written)).collect();
+        !blanket.is_empty() && blanket.into_iter().all(|c| !depends(c))
     }
 
     /// A NaN constant matches nothing: rustc rejects it as a pattern.
