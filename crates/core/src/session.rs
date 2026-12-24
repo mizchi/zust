@@ -20850,7 +20850,8 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
                 };
                 // (the header, then the body)
                 let head_end = if open != usize::MAX { open } else { end };
-                if let Some(e) = walk(k + 1, head_end, &ncx, 0, t, is_id, close, generics) {
+                // An item name introduces a binding. Only its generics and signature can use an outer parameter.
+                if let Some(e) = walk(lt, head_end, &ncx, 0, t, is_id, close, generics) {
                     return Some(e);
                 }
                 if open != usize::MAX {
