@@ -1,0 +1,10 @@
+// Native code made of three modules, whose enums have the shapes TS code reads
+import { Shape } from "./shape.zsc";
+import { total, wider } from "./uses.zsc";
+
+native fn print(line: &str) { println!("{line}") }
+
+@native export fn main() -> () {
+  print(if total(4.0) == 27.0 { "total" } else { "?" });
+  print(match wider(Shape::Rect { h: 5.0, w: 2.0 }) { Shape::Rect { w, h } => if w == 3.0 && h == 5.0 { "wider" } else { "?" }, _ => "?" });
+}

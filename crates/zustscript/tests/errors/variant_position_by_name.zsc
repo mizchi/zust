@@ -1,0 +1,3 @@
+// expect: the fields of `Circle` have no names
+enum Shape { Circle(f64) }
+export fn f() -> Shape { Circle { r: 1.0 } }

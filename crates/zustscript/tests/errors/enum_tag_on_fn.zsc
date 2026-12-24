@@ -1,0 +1,2 @@
+// expect: `@tag(..)` goes on an `enum`
+@tag(kind) export fn f() -> i32 { 1 }

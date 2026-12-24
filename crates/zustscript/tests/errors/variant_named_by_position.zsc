@@ -1,0 +1,3 @@
+// expect: `Rect` has named fields: write `Rect { w: .., h: .. }`
+enum Shape { Rect { w: f64, h: f64 } }
+export fn f() -> Shape { Rect(1.0, 2.0) }

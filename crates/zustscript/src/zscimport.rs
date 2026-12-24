@@ -328,15 +328,18 @@ impl Module {
         let src = read.sources.read(path).map_err(|e| vec![TsError { file: None, pos: Pos { line: 1, col: 0 }, msg: format!("{}: {e}", path.display()) }])?;
         let file = path.display().to_string();
         let at = |pos: Pos, msg: String| TsError { file: Some((file.clone(), src.clone())), pos, msg };
-        let items = crate::parse::Parser::new(&src).file().map_err(|(p, m)| vec![at(p, m)])?;
+        let mut parser = crate::parse::Parser::new(&src);
+        let items = parser.file().map_err(|(p, m)| vec![at(p, m)])?;
         let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         stack.push(key.to_path_buf());
         let items = expand_in(items, &dir, stack, read).all();
         stack.pop();
         let items = items.map_err(|es| es.into_iter().map(|e| if e.file.is_some() { e } else { at(e.pos, e.msg) }).collect::<Vec<_>>())?;
         let items = crate::tsimport::expand(items, &dir, read.sources).all().map_err(|es| es.into_iter().map(|e| if e.file.is_some() { e } else { at(e.pos, e.msg) }).collect::<Vec<_>>())?;
-        let items = crate::ast::with_prelude(items);
+        let mut items = crate::ast::with_prelude(items);
+        let named = crate::variants::positional(&mut items, &mut parser.names);
         let mut ck = crate::check::Checker::new();
+        ck.errors = named;
         ck.check_file(&items, read.typed);
         if !ck.errors.is_empty() {
             let mut es = ck.errors.clone();
