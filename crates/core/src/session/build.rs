@@ -119,7 +119,17 @@ pub fn build_object(src0: &str, opt: bool) -> R<Vec<u8>> {
 
 /// The build path also places evaluation failures diagnosed while lowering a use.
 fn build_const_err(e: String, src: &str, a: &Analysis) -> String {
-    if e.ends_with("(E0080)") { const_err_line(e, src, a) } else { e }
+    if !e.ends_with("(E0080)") { return e; }
+    let from_use = e.starts_with("0:1: in constant `");
+    let placed = const_err_line(e, src, a);
+    if from_use {
+        // Codegen can reach a bad constant before the final initializer pass.
+        let mut errors = vec![placed];
+        collect_const_errors(a, src, &mut errors, false);
+        errors.join("\n")
+    } else {
+        placed
+    }
 }
 
 /// Makes an executable from source (no cache and no parallelism)
@@ -495,13 +505,17 @@ impl Session {
         let mut errors = Vec::new();
         // (a name a constant's value writes that resolves to nothing: build_output looked before the code)
         collect_const_errors(a, src, &mut errors, false);
-        if let Some(err) = errors.into_iter().next() { return Err(err); }
+        if !errors.is_empty() { return Err(errors.join("\n")); }
         let insts = insts.into_inner().unwrap();
         self.record_bodies(a, &insts, &blobs);
         if let Some(tm) = tm {
             tm.lap("codegen", format!("{} hit / {} compiled ({} generic instances, {} jobs)", rep.fns_hit, rep.fns_compiled, insts.list.len(), self.opts.jobs));
         }
-        emit_object(a, &self.ctx, &insts, &user_live, &blobs, graph, (self.opts.module_writer, &used_statics))
+        let object = emit_object(a, &self.ctx, &insts, &user_live, &blobs, graph, (self.opts.module_writer, &used_statics))?;
+        if self.ctx.deps.is_empty() && self.ctx.lib.is_none() {
+            check_unlinked(a, insts, &blobs)?;
+        }
+        Ok(object)
     }
 
     fn build_output(&mut self, src: &str, tm: &mut Timer) -> R<(Analysis, Vec<u8>, BuildReport)> {
@@ -518,6 +532,9 @@ impl Session {
         {
             return Err(error);
         }
+        let mut mismatches = Vec::new();
+        super::const_literal_errors(&a, src, &mut mismatches);
+        if !mismatches.is_empty() { return Err(mismatches.join("\n")); }
         let obj = self.compile_object(&a, src, &mut rep, Some(tm)).map_err(|e| build_const_err(super::unhoist_err(&a, e), src, &a))?;
         if let Some(e) = &a.late_err {
             return Err(super::unhoist_err(&a, e.clone()));
@@ -868,6 +885,73 @@ fn shift_trap_lines(b: &mut Blob, from: u32, to: u32) -> bool {
     true
 }
 
+/// A body without a concrete caller is checked speculatively. Only
+/// propagate established obligations and ownership errors. A failed
+/// lowering, incomplete name resolution, or missing inference context
+/// here need not be a source error (e.g. asm or a DST coercion).
+fn definitive_body_error(error: &str) -> bool {
+    let message = error.split_once(": ").map_or(error, |(_, message)| message);
+    if let Some(types) = message.strip_prefix("mismatched types: expected `")
+        && let Some((expected, found)) = types.split_once("`, found `")
+    {
+        let found = found.split('`').next().unwrap_or("");
+        // Generic placeholders, region subtyping, unsizing and local
+        // aliases need the caller context before rejecting a coercion.
+        return ![expected, found].iter().any(|ty| ty.contains(['#', '\'', '[', '(', '*']))
+            && (expected.strip_prefix('&') == Some(found)
+                || expected.contains('<') && found.contains('<')
+                || crate::types::Ty::prim(expected).is_some());
+    }
+    ["(E0275)", "(E0277)", "(E0284)", "(E0373)", "(E0505)", "(E0512)", "(E0700)", "(E0716)", "(E0803)"]
+        .iter().any(|code| message.ends_with(code))
+        || message.starts_with("use of moved value")
+        || message.starts_with("cannot move out of")
+        || message.starts_with("lifetime may not live long enough")
+        || message.starts_with("implementation of `") && message.contains("is not general enough")
+        || message.starts_with("expected a `Fn") && message.contains("its bounds give it for one lifetime only")
+}
+
+/// Reachability controls what is linked. The rest of this crate still
+/// needs type and borrow checks. Reuse the build's instances so bodies
+/// which contributed code aren't checked twice, and use the same
+/// placeholders as check for generics that were never instantiated.
+fn check_unlinked(a: &Analysis, insts: Insts, emitted: &FxMap<u32, Blob>) -> R<()> {
+    let mut wave: Vec<_> = (0..a.prog.names.len() as u32)
+        .filter(|&id| a.prog.item_of[id as usize].is_some_and(|i| i < a.prog.prelude_from)
+            && !a.is_ext(id) && concrete(&a.prog, id as usize) && !emitted.contains_key(&id))
+        .collect();
+    let insts = Mutex::new(insts);
+    let mut checked = FxSet::default();
+    let mut mode = acg::Inline::default();
+    mode.check_only = true;
+    for generic in [false, true] {
+        if generic {
+            wave = placeholder_wave(a, &insts, false, None);
+        }
+        let mut depth = 0;
+        while !wave.is_empty() {
+            for id in wave.drain(..) {
+                if checked.insert(id) && !emitted.contains_key(&id) {
+                    if let Err(error) = compile_body(a, &insts, id, &mode)
+                        && definitive_body_error(&error)
+                    {
+                        return Err(error);
+                    }
+                }
+            }
+            let mut g = insts.lock().unwrap();
+            wave = std::mem::take(&mut g.pending);
+            if generic {
+                // As in check_bodies, follow closures but don't recursively
+                // instantiate generic callees with placeholder arguments.
+                depth += 1;
+                wave.retain(|&id| depth < 4 && a.prog.closures.contains_key(&g.body_of(id)));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Compiles one fn (instance)
 fn compile_id(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<Blob> {
     compile_id_req(a, insts, id).map(|r| r.0)
@@ -1072,7 +1156,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     if a.target.is_wasm() && let Some(backend) = a.cl {
         let mut imports: Vec<_> = reach.iter().filter_map(|&id| {
             let sig = prog.sigs.get(id as usize)?;
-            (sig.is_extern && crate::ir::wasm_import_name(&sig.symbol).1 != sig.symbol).then_some((id, sig))
+            (sig.is_extern && (sig.variadic || crate::ir::wasm_import_name(&sig.symbol).1 != sig.symbol)).then_some((id, sig))
         }).collect();
         imports.sort_unstable_by_key(|(id, _)| *id);
         for (id, sig) in imports {
@@ -1861,7 +1945,15 @@ fn wasm_c_slot(prog: &Program, builder: &mut crate::ir::Recorder, ty: Ty) -> cra
 fn wasm_c_wrapper(prog: &Program, sig: &crate::program::FnSig, backend: Backend, opt: bool, boundary: WasmCBoundary) -> R<Option<WasmFn>> {
     use crate::ir::{Recorder, Type};
 
-    if !sig.foreign_abi || sig.is_main || sig.variadic || sig.ret.is_fat() || sig.params.iter().any(|ty| ty.is_fat()) {
+    // C variadic imports receive one extra memory32 pointer even for an empty tail.
+    let mut packed;
+    let sig = if sig.variadic {
+        if !matches!(boundary, WasmCBoundary::Import(_)) { return Ok(None); }
+        packed = sig.clone();
+        packed.params.push(Ty::Usize);
+        &packed
+    } else { sig };
+    if !sig.foreign_abi || sig.is_main || sig.ret.is_fat() || sig.params.iter().any(|ty| ty.is_fat()) {
         return Ok(None);
     }
     if !std::iter::once(&sig.ret).chain(&sig.params).any(|ty| ty.is_agg() || ty.is_pointer_sized()) {

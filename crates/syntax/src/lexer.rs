@@ -1543,6 +1543,23 @@ fn main() { dep::ready.run(); }
         assert!(out.contains("    use crate::io;\n}"), "{out}");
     }
 
+    /// `super::m::` in a module of the crate's root, and `self::m::` in the root, through the root's `use std::io as m;`
+    /// (borsh's `pub mod io { pub use super::io_impl::{Error, ..}; }`): std's path. Not from deeper modules, whose
+    /// `super` is another, nor where the root's module of the name is the crate's own
+    #[test]
+    fn crate_std_alias_through_super_and_self() {
+        let src = "mod borsh {\n    use std::io as io_impl;\n    pub mod io {\n        pub use super::io_impl::{Error, ErrorKind};\n        mod deep {\n            use super::io_impl::Error;\n        }\n    }\n    fn f() -> self::io_impl::Error { todo!() }\n}\nfn main() {}\n";
+        let out = qualify_crate_std_aliases(src, &["borsh".to_string()], &mut vec![]).unwrap();
+        assert!(out.contains("        pub use std::io::{Error, ErrorKind};\n"), "{out}");
+        assert!(out.contains("            use super::io_impl::Error;\n"), "{out}");
+        assert!(out.contains("    fn f() -> std::io::Error { todo!() }\n"), "{out}");
+        let src = "use std::io as io_impl;\npub mod io {\n    pub use super::io_impl::Error;\n}\nfn main() {}\n";
+        let out = qualify_crate_std_aliases(src, &[], &mut vec![]).unwrap();
+        assert!(out.contains("    pub use std::io::Error;\n"), "{out}");
+        let src = "mod io_impl { pub struct Error; }\npub mod io {\n    pub use super::io_impl::Error;\n}\nfn main() {}\n";
+        assert!(qualify_crate_std_aliases(src, &[], &mut vec![]).is_none());
+    }
+
     /// A bare name a module's globs pass on from several levels down: libc's unix uses `time_t`, which
     /// `linux_like/linux/gnu/b64` defines, through `pub use self::linux_like::*;` and the globs below it
     #[test]
@@ -3015,7 +3032,10 @@ fn qualify_crate_std_aliases_with_spans(
     // only where some `crate::m::` names one of them are the tokens read)
     let b = src.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    if !memchr::memmem::find_iter(b, b"crate::").any(|i| i == 0 || !word(b[i - 1])) {
+    // (`crate::m::`, and `super::m::` in a module of the crate's root / `self::m::` in the root: borsh's
+    // `pub mod io { pub use super::io_impl::{Error, ..}; }` with the root's `use std::io as io_impl;`)
+    let roots = ["crate::", "super::", "self::"];
+    if !roots.iter().any(|r| memchr::memmem::find_iter(b, r.as_bytes()).any(|i| i == 0 || !word(b[i - 1]))) {
         return None;
     }
     let mut names: Vec<&str> = vec![];
@@ -3041,14 +3061,14 @@ fn qualify_crate_std_aliases_with_spans(
             }
         }
     }
-    // (one pass over the `crate::`s: the name after one, followed by `::`)
+    // (one pass over the `crate::`s (and `super::`s / `self::`s): the name after one, followed by `::`)
     let used = !names.is_empty()
-        && match_indices_mm(src, "crate::").any(|(i, m)| {
+        && roots.iter().any(|root| match_indices_mm(src, root).any(|(i, m)| {
             let r = &src[i + m.len()..];
             let n = r.bytes().take_while(|&c| word(c)).count();
             let after = r[n..].trim_start();
             (after.starts_with("::") || after.starts_with([';', ',', '}']) || after.starts_with("as ")) && names.contains(&&r[..n])
-        });
+        }));
     if !used {
         return None;
     }
@@ -3071,14 +3091,29 @@ fn qualify_crate_std_aliases_with_spans(
     // none of this crate's `crate::io`)
     let mut mods: Vec<(usize, &[u8])> = vec![];
     let mut depth = 0i32;
+    // (each open brace: whether it is a module's body, the crate's wrapper `mod name {` too; and how many are open)
+    let mut braces: Vec<bool> = vec![];
+    let mut modules = 0usize;
     let mut k = 0;
     while k < toks.len() {
         if is_sym(k, b'{') {
             depth += 1;
+            let body = k >= 2 && ident(k - 1) && is_id(k - 2, b"mod");
+            braces.push(body);
+            modules += usize::from(body);
         } else if is_sym(k, b'}') {
             depth -= 1;
+            if braces.pop() == Some(true) {
+                modules -= 1;
+            }
             if depth == 0 {
                 root = usize::MAX;
+            }
+        } else if (is_id(k, b"super") || is_id(k, b"self")) && colons(k + 1) && ident(k + 3) && path_end(k + 4) && !(k >= 2 && colons(k - 2)) {
+            // (the crate's root: `super` in a module of it, `self` in it; the wrapper's body is the root's)
+            let own = modules - usize::from(root != usize::MAX && modules > 0);
+            if own == usize::from(is_id(k, b"super")) {
+                paths.push((k, root));
             }
         } else if is_id(k, b"mod") && ident(k + 1) {
             if depth == 0 && is_sym(k + 2, b'{') && crates.iter().any(|c| c.as_bytes() == tok(k + 1)) {
@@ -7350,7 +7385,7 @@ pub fn selected_trait_places(
     if selected.is_empty() {
         return vec![];
     }
-    trait_scope_places::<true, false>(src, tokens, root_module, crates, selected)
+    trait_scope_places::<true, false, false>(src, tokens, root_module, crates, selected)
 }
 
 /// Places as the entries of their skeleton (trait_scope_skeleton's `at`), as bytes: None where one is at a token that
@@ -7586,11 +7621,11 @@ fn resolve_trait_scopes<const LEXICAL: bool>(
             &own
         }
     };
-    let places = trait_scope_places::<LEXICAL, false>(src, Some(toks), root_module, crates, selected);
+    let places = trait_scope_places::<LEXICAL, false, false>(src, Some(toks), root_module, crates, selected);
     trait_place_positions(src, toks, places)
 }
 
-fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool>(
+fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: bool>(
     src: &str, src_toks: Option<&[(u8, usize, usize)]>, root_module: Option<&str>, crates: &[String], selected: &[&str],
 ) -> Vec<TraitPlace> {
     let s = src.as_bytes();
@@ -7670,7 +7705,7 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool>(
     let keys: Vec<_> = traits.iter().filter_map(|(name, scope, public)| {
         Some((name.as_slice(), *scope, *public, trait_key(name, *scope)?))
     }).collect();
-    if keys.is_empty() && !NAMED_BORROW {
+    if keys.is_empty() && !NAMED_BORROW && !FMT {
         return vec![];
     }
     // The lexical import fixed point resolves the same module paths repeatedly.
@@ -7974,6 +8009,15 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool>(
         };
         for import in &uses {
             let glob = import.name == b"*";
+            if FMT && matches!(import.path.as_slice(), [root, module] if matches!(root.as_slice(), b"std" | b"core") && module == b"fmt") {
+                for tr in ["Debug", "Display"] {
+                    if glob || tr.as_bytes() == import.name {
+                        let name = if glob { tr.as_bytes().to_vec() } else { import.binding.clone() };
+                        add(import, name, tr.to_owned(), glob);
+                    }
+                }
+                continue;
+            }
             if NAMED_BORROW && matches!(import.path.as_slice(),
                 [root, module] if matches!(root.as_slice(), b"std" | b"core") && module == b"borrow")
                 && (glob || import.name == b"Borrow")
@@ -8100,7 +8144,7 @@ pub fn fmt_write_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec
 pub fn fmt_trait_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
     // (1 Display, 2 Debug, 4 Pointer, 8 LowerHex, 16 UpperHex, 32 Binary, 64 Octal, 128 LowerExp or UpperExp:
     // Program::fmt_imports_at)
-    trait_import_scopes(src, tokens, |path, binding| {
+    let mut scopes = trait_import_scopes(src, tokens, |path, binding| {
         if binding == b"*" && path.last().is_some_and(|last| last == b"fmt") {
             255
         } else if let [.., module, name] = path && module == b"fmt" {
@@ -8118,7 +8162,26 @@ pub fn fmt_trait_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec
         } else {
             0
         }
-    })
+    });
+    // Reuse lexical module resolution for a glob that can bring in a
+    // re-export. Keep the other formatting traits and direct imports.
+    if src.contains('*') && src.contains("pub") {
+        let owned;
+        let toks = match tokens {
+            Some(toks) => toks,
+            None => { owned = tokenize(src.as_bytes()); &owned }
+        };
+        let places = trait_scope_places::<true, false, true>(src, Some(toks), None, &[], &[]);
+        let direct = scopes.clone();
+        for (lo, hi, traits) in trait_place_positions(src, toks, places) {
+            let extra = traits.iter().fold(0, |mask, tr| mask | match tr.as_str() { "Display" => 1, "Debug" => 2, _ => 0 });
+            if extra == 0 { continue; }
+            let inherited = direct.iter().rev().find(|(start, end, _)| *start <= lo && lo <= *end).map_or(0, |s| s.2);
+            scopes.push((lo, hi, extra | inherited));
+        }
+        scopes.sort_by_key(|s| s.0);
+    }
+    scopes
 }
 
 pub fn future_import_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
@@ -8176,7 +8239,7 @@ pub fn borrow_name_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> V
             &*own
         }
     };
-    let places = trait_scope_places::<true, true>(src, Some(tokens), None, &[], &[]);
+    let places = trait_scope_places::<true, true, false>(src, Some(tokens), None, &[], &[]);
     trait_place_positions(src, tokens, places)
 }
 

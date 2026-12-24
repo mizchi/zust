@@ -771,3 +771,24 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn new_marker_impl_makes_the_cached_handler_ambiguous() {
+    let dir = std::env::temp_dir().join(format!("handler_cache_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("handler");
+    let cache = dir.join("handler.cache");
+    let source = include_str!("acg/async_handler_default.rs");
+    let options = || Options { jobs: 1, edition: 2021, ..Default::default() };
+    let mut initial = Session::new(options());
+    initial.build(source, &out).unwrap();
+    initial.save_cache(&cache).unwrap();
+
+    let changed = format!("{source}\nimpl<T, S> FromParts<S> for Json<T> {{}}\n");
+    let mut warm = Session::new(options());
+    warm.load_cache(&cache);
+    let fresh = Session::new(options()).build(&changed, &out).unwrap_err();
+    assert!(fresh.contains("cannot infer type parameter `T`"), "{fresh}");
+    assert_eq!(warm.build(&changed, &out).unwrap_err(), fresh);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -488,6 +488,18 @@ fn main() {
             assert!(diagnostics.is_empty(), "`{body}`, edition {edition}: {diagnostics:?}");
         }
     }
+    for bound in ["PrimeField", "Field"] {
+        let source = source.replace("ratio<F: PrimeField>", &format!("ratio<F: {bound}>"));
+        for body in [
+            "F::invert(div) * num", "let x = F::invert(div); x * num", "let x: F = F::invert(div); x * num",
+            "<F as Field>::invert(div) * num", "<F as Field>::invert(div) * &F::invert(num)",
+            "Field::invert(div) * num", "F::invert(div).mul(num)",
+        ] {
+            let src = source.replace("    div.invert() * num\n", &format!("    {body}\n"));
+            let diagnostics = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&src);
+            assert!(diagnostics.is_empty(), "`{body}` with {bound}: {diagnostics:?}");
+        }
+    }
 }
 
 #[test]
@@ -8683,7 +8695,13 @@ fn const_overflow_and_division_by_zero_are_e0080_at_the_operation() {
     let src = "static mut A: u8 = 255 + 1;\nfn main() {}";
     assert_eq!(all(src), vec![max1(1, 20)]);
     let src = "const B: u8 = 255+1;\nconst A: u8 = if false { B } else { 255+1 };\nfn main() { let _ = A; }";
-    assert_eq!(all(src), vec![max1(1, 15), max1(2, 37)]);
+    assert_eq!(all(src), vec![max1(1, 15)]);
+    let src = "const C: u8 = if false { B } else { 1 / 0 };\nconst B: u8 = 255 + 1;\nfn main() {}";
+    assert_eq!(all(src), vec![max1(2, 15)]);
+    let src = "struct S;\nimpl S { const A: u8 = 255 + 1; }\nfn main() {}";
+    assert_eq!(all(src), vec![(2, 24, "this arithmetic operation will overflow".into())]);
+    let src = "struct S;\nimpl S {\n    #[warn(arithmetic_overflow)]\n    const WARN: u8 = 255 + 1;\n    const FAIL: u8 = 255 + 1;\n    #[allow(arithmetic_overflow)]\n    const ALLOW: u8 = 255 + 1;\n}\nfn main() {}";
+    assert_eq!(all(src), vec![(5, 22, "this arithmetic operation will overflow".into())]);
     let src = "struct S { bytes: [u8; 2] }\nconst _: u8 = 255+1;\nconst _: (u8, u8) = (1, 255+1);\nconst X: S = S { bytes: [0, 255+1] };\nfn main() {}";
     assert_eq!(all(src), vec![max1(2, 15), max1(3, 25), max1(4, 29)]);
     let src = "#![allow(arithmetic_overflow)]\nstruct T<X>(X);\nimpl<X> T<X> { const BAD: u8 = 255+1; }\nfn main() {}";
@@ -10465,7 +10483,7 @@ fn constant_errors_at_their_place() {
     assert_eq!(first("const A: u8 = 1;\nconst C: u8 = 1u16;\nfn main() {}\n"), Some((2, 15)), "a constant's first line");
     assert_eq!(first("pub const X: (u8, u16) = (1,\n    2u8);\nfn main() {}\n"), Some((2, 5)), "a constant's second line");
     assert_eq!(first("fn id<T>(t: T) -> T {\n    t\n}\nstruct S<'y> {\n    f: &'y dyn for<'a> Fn(&'a u8) -> &'a u8,\n}\nunsafe impl<'y> Sync for S<'y> {}\nstatic X: &S = &S {\n    f: &id,\n};\nfn main() {}\n").map(|x| x.0), Some(9), "a generic fn as a higher-ranked trait object in a static");
-    assert_eq!(first("fn main() {\n    const C: u8 = 1u16;\n}\n"), Some((2, 1)), "a constant in a fn");
+    assert_eq!(first("fn main() {\n    const C: u8 = 1u16;\n}\n"), Some((2, 19)), "a constant in a fn");
 }
 
 #[test]
@@ -19296,4 +19314,110 @@ fn main() {}
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     let diagnostics = session.check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn import_path_component_does_not_make_a_later_macro_visible() {
+    let check = |src: &str| Session::new(Options { edition: 2021, ..Options::default() }).check(src);
+    let src = "use std::fmt::Display;\nfmt!();\nmacro_rules! fmt { () => {} }\nfn main() {}";
+    let errors = check(src);
+    assert!(errors.iter().any(|e| e.line == 2 && e.msg.contains("cannot find macro `fmt`")), "{errors:?}");
+    let valid = check("mod a { run!(); macro_rules! run { () => {} } use run; } fn main() {}");
+    assert!(valid.is_empty(), "{valid:?}");
+}
+
+#[test]
+fn item_errors_match_in_check_and_build() {
+    for name in ["unused_const", "used_const", "static_and_assoc_const", "impl_self_copy", "impl_param_copy"] {
+        let path = std::path::Path::new("tests/compile_errors").join(name);
+        let src = std::fs::read_to_string(path.with_extension("rs")).unwrap();
+        let want = std::fs::read_to_string(path.with_extension("err")).unwrap();
+        let errors = Session::new(Options::default()).check(&src);
+        let got = errors.iter().map(|d| format!("{}:{}: {}", d.line, d.col, d.msg)).collect::<Vec<_>>();
+        assert_eq!(got.join("\n"), want.trim(), "{name}");
+    }
+    let check = |src: &str| Session::new(Options::default()).check(src);
+    let original = include_str!("compile_errors/impl_self_copy.rs");
+    let generic = include_str!("compile_errors/impl_param_copy.rs");
+    for ok in [
+        original.replace("struct S", "#[derive(Clone, Copy)] struct S"),
+        original.replace("Self: Copy", "Self: Sized"),
+        generic.replace("impl<X>", "impl<X: Copy>"),
+        generic.replace("for S<X> {", "for S<X> where X: Copy {"),
+        generic.replace("-> u32;", "-> u32 where Self: Copy;").replace("X: Copy", "Self: Copy"),
+    ] {
+        let errors = check(&ok);
+        assert!(errors.is_empty(), "{ok}\n{errors:?}");
+    }
+    let called = generic.replace("S(1u8)", "S(String::new()).get()");
+    assert!(check(&called).iter().any(|d| (d.line, d.col) == (10, 12) && d.msg.contains("E0276")));
+    let unsized_impl = original.replace("struct S(u32);\n", "").replace("for S {", "for str {")
+        .replace("Self: Copy", "Self: Sized").replace("self.0", "1").replace("println!(\"{}\", S(3).get());", "");
+    let errors = check(&unsized_impl);
+    assert!(errors.iter().any(|d| (d.line, d.col) == (9, 15) && d.msg.contains("E0276")), "{errors:?}");
+    assert!(errors.iter().any(|d| (d.line, d.col) == (9, 9) && d.msg.contains("E0277")), "{errors:?}");
+}
+
+#[test]
+fn receiver_steps_preserve_borrow_errors_and_fmt_ambiguity() {
+    let check = |src: &str| Session::new(Options { edition: 2021, ..Options::default() }).check(src);
+    let src = "trait Tc { fn abs(&mut self, x: &u8) -> u8; }
+impl Tc for u8 { fn abs(&mut self, x: &u8) -> u8 { *self + *x } }
+fn main() { let mut n = 3u8; n.abs(&n); }";
+    let errors = check(src);
+    assert!(errors.iter().any(|e| e.msg.contains("also borrowed as immutable")), "{errors:?}");
+    let copy = src.replace("x: &u8", "x: u8").replace("+ *x", "+ x").replace("abs(&n)", "abs(n)");
+    assert!(check(&copy).is_empty());
+    for (inherent, ext, target, code) in [
+        ("self", "&self", "&mut S", "E0507"),
+        ("self", "&mut self", "&S", "E0596"),
+    ] {
+        let src = format!("struct S(u32);
+trait Tr {{ fn m({ext}) -> u32; }}
+impl S {{ fn m({inherent}) -> u32 {{ 50 }} }}
+impl Tr for {target} {{ fn m({ext}) -> u32 {{ 1 }} }}
+fn main() {{ let s = S(7); (&&s).m(); }}");
+        let errors = check(&src);
+        assert!(errors.iter().any(|e| e.msg.contains(code)), "{src}\n{errors:?}");
+    }
+    for imports in ["Debug", "Debug, Display"] {
+        let src = format!("use std::fmt::{{self, {imports}}};
+struct W(&'static str);
+impl fmt::Display for W {{
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {{ self.0.fmt(f) }}
+}}
+fn main() {{}}");
+        let errors = check(&src);
+        assert!(errors.iter().any(|e| e.line == 4 && e.msg.contains("E0034")), "{src}\n{errors:?}");
+    }
+}
+
+#[test]
+fn imported_traits_at_the_same_receiver_step_are_ambiguous() {
+    for src in [
+        "trait ToPrimitive { fn to_int(&self) -> isize { 0 } }
+impl ToPrimitive for isize {}
+trait Add { fn to_int(&self) -> isize; fn sum(&self) -> isize; }
+impl Add for isize {
+    fn to_int(&self) -> isize { *self }
+    fn sum(&self) -> isize { self.to_int() }
+}
+fn main() {}",
+        "mod t {
+    pub trait A { fn val(&self) -> u8; }
+    pub trait B { fn val(&self) -> u16; }
+    impl A for u32 { fn val(&self) -> u8 { 1 } }
+    impl B for u32 { fn val(&self) -> u16 { 1000 } }
+}
+use t::{A, B};
+fn main() { let _ = 5u32.val(); }",
+        "mod a { pub trait ExtA { fn pick(&self) -> u8 { 1 } } impl<T> ExtA for T {} }
+mod b { pub trait ExtB { fn pick(&self) -> u32 { 1000 } } impl<T> ExtB for T {} }
+use a::ExtA;
+use b::ExtB;
+fn main() { let _ = 5u8.pick(); }",
+    ] {
+        let errors = Session::new(Options { edition: 2021, ..Options::default() }).check(src);
+        assert!(errors.iter().any(|e| e.msg.contains("E0034")), "{src}\n{errors:?}");
+    }
 }

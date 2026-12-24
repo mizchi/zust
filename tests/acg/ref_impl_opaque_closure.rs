@@ -1,6 +1,3 @@
-// A closure's result that is a value of an opaque type (`impl Name`, here `&S`): rustc calls through its bound, the
-// impl for `&T` ("ref S"). zustc cannot follow the value through the closure, so it reports the call rather than run
-// S's own `name` (#144)
 trait Name {
     fn name(&self) -> String;
 }

@@ -1,0 +1,1 @@
+2:5: closure may outlive the current function, but it borrows `input`, which is owned by the current function (E0373)

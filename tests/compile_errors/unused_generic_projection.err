@@ -1,0 +1,1 @@
+10:17: lifetime may not live long enough: proving this value is `Sized` requires that `'a` must outlive `'static`

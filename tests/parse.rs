@@ -122,3 +122,21 @@ fn parses_like_syn() {
     }
     assert!(bad.is_empty(), "{} / {} files differ:\n{}", bad.len(), files.len(), bad.join("\n"));
 }
+
+#[test]
+fn destructuring_assignments_count_the_source_places() {
+    let src = r#"
+        struct Pair { x: i32, y: i32 }
+        fn swap(mut a: i32, mut b: i32, mut p: Pair, mut v: [i32; 2]) {
+            (a, b) = (b, a);
+            (p.x, p.y) = (a, b);
+            [v[0], _] = v;
+            Pair { x: a, y: b } = p;
+        }
+    "#;
+    let mut expected = SynCounts::default();
+    expected.visit_file(&syn::parse_file(src).unwrap());
+    let mut actual = Counts::default();
+    actual.file(&parse_file(src).unwrap());
+    assert_eq!(actual, expected.0);
+}

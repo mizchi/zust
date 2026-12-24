@@ -2323,9 +2323,26 @@ pub fn derive_seen(item: TokenStream) -> TokenStream {
     assert_eq!(actual, expected);
 }
 
-/// A `#[macro_export]` macro that another macro writes, with a type it passes on to a `macro_rules!` call in its body,
-/// is expanded the same in a crate that uses it (the marker of the fragment does not go with its definition), and that
-/// crate's own calls pass their fragments on
+#[test]
+fn proc_macro_group_of_the_marker_name_is_kept_where_no_marker_was_written() {
+    let sc = Scratch::new("proc-macro-marker-name");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\npm = { path = \"pm\" }\n[workspace]\n"),
+        ("src/main.rs", "macro_rules! id { ($x:tt) => { $x }; }\nfn main() { println!(\"{}\", pm::named!()); }\n"),
+        ("pm/Cargo.toml", "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+        ("pm/src/lib.rs", "extern crate proc_macro;\nuse proc_macro::TokenStream;\n\n#[proc_macro]\npub fn named(_: TokenStream) -> TokenStream {\n    \"{ let __zust_fragment = 40; id!((__zust_fragment + 2)) }\".parse().unwrap()\n}\n"),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &sc.0.join("cargo"));
+    assert!(ok, "cargo run: {err}");
+    assert_eq!(expected, "42\n");
+    let (ok, actual, err) = zago_no_server(&["run"], &manifest, &sc.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, expected);
+}
+
+/// Generated exports retain the invisible token group around a forwarded type.
+/// A dependent can still forward its own types in the same expansion.
 #[test]
 fn generated_exported_macro_passes_its_type_on_in_a_dependent() {
     let sc = Scratch::new("generated-export-forwarded-type");
@@ -2333,7 +2350,7 @@ fn generated_exported_macro_passes_its_type_on_in_a_dependent() {
         ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"dep\" }\n[workspace]\n"),
         ("src/main.rs", "macro_rules! one { ($t:ty) => { 1 }; }\nmacro_rules! two { ($t:ty) => { one!($t) }; }\nfn main() { println!(\"{} {}\", dep::gen!(), two!(&u8)); }\n"),
         ("dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
-        ("dep/src/lib.rs", "#[macro_export]\nmacro_rules! size { ($t:ty) => { core::mem::size_of::<$t>() }; }\nmacro_rules! def { ($t:ty) => { #[macro_export] macro_rules! gen { () => { $crate::size!($t) }; } }; }\ndef!(Vec<u8>);\n"),
+        ("dep/src/lib.rs", "#[macro_export]\nmacro_rules! size { ($t:tt) => { core::mem::size_of::<$t>() }; }\nmacro_rules! def { ($t:ty) => { #[macro_export] macro_rules! gen { () => { $crate::size!($t) }; } }; }\ndef!(Vec<u8>);\n"),
     ]);
     let manifest = sc.0.join("Cargo.toml");
     let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &sc.0.join("cargo"));

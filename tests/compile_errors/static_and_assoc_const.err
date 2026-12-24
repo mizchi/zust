@@ -1,0 +1,2 @@
+1:17: mismatched types: expected `u32`, found `&str`
+6:20: mismatched types: expected `u32`, found `&str`

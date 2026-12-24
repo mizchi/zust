@@ -77,12 +77,12 @@ impl<'p> Cx<'p> {
         }) {
             return Ok(None);
         }
-        let (body_id, env, fnptr, closure_param_bounds) = {
+        let (body_id, env, fnptr, path_callback, closure_param_bounds) = {
             let g = self.insts.lock().unwrap();
             let instance = g.get(target);
             if instance.is_some_and(|i| i.once) { return Ok(None); }
             let body = g.body_of(target);
-            (body, g.env(self.prog, target), instance.is_some_and(|i| i.fnptr), g.closure_param_bounds.get(&body).cloned())
+            (body, g.env(self.prog, target), instance.is_some_and(|i| i.fnptr), g.path_callbacks.contains(&body), g.closure_param_bounds.get(&body).cloned())
         };
         let Some(f) = self.inl.bodies.get(&body_id) else { return Ok(None) };
         // A user callback needs its own cleanup list when invoked from
@@ -138,7 +138,7 @@ impl<'p> Cx<'p> {
             None => {
                 let origin = self.inl.user_origins.get(&body_id).map(|origin| (origin.line_base, origin.first_col));
                 let ((lets, _, _), margs, texts, ambiguous) =
-                    crate::ast_infer::infer_ctx_margs(self.prog, f.sig.recv.is_some(), &f.sig.params, &f.block, sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params, origin, f.sig.ret.as_ref());
+                    crate::ast_infer::infer_ctx_margs(self.prog, f.sig.recv.is_some(), &f.sig.params, &f.block, sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params, origin, f.sig.ret.as_ref(), path_callback);
                 if ambiguous.is_some() {
                     // Compile the callee at its own source location.
                     return Ok(None);
@@ -163,6 +163,9 @@ impl<'p> Cx<'p> {
         self.b.switch_to_block(entry);
         // Switch to the callee's state
         let s_scopes = std::mem::replace(&mut self.scopes, vec![vec![]]);
+        // Method items bound by let are local aliases. A callee's parameter
+        // must not remove a caller's alias, even if it has the same name.
+        let s_aliases = std::mem::take(&mut self.fn_aliases);
         let s_loops = std::mem::take(&mut self.loops);
         let s_label = self.pending_label.take();
         let s_ret = std::mem::replace(&mut self.ret, sig.ret);
@@ -228,6 +231,7 @@ impl<'p> Cx<'p> {
         self.inline_depth -= 1;
         // Restore
         self.scopes = s_scopes;
+        self.fn_aliases = s_aliases;
         self.loops = s_loops;
         self.pending_label = s_label;
         self.ret = s_ret;

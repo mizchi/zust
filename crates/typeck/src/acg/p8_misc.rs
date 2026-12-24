@@ -549,6 +549,8 @@ impl Cx<'_> {
             return Ok(None);
         }
         let receiver_ty = self.peek(receiver);
+        // A derived Clone takes &S before autoderef can reach S::clone(self).
+        let derived_first = receiver_ty.is_some_and(|ty| self.prog.derived_clone_first(ty));
         // (a where clause of the fn's or of its impl's header gives the referent Clone, `impl<T> P<T> where P<T>:
         // Clone`: the value's clone, a `P<T>`, below)
         let by_where = matches!(receiver_ty, Some(Ty::Ref(false, i @ Ty::Struct(_))) if self.prog.where_clone(self.root, *i));
@@ -681,7 +683,7 @@ impl Cx<'_> {
                 t = *i;
             }
             if let Ty::Struct(sid) = t {
-                if self.prog.method(sid, "clone").is_some() || user_clone(sid) {
+                if !derived_first && (self.prog.method(sid, "clone").is_some() || user_clone(sid)) {
                     return Ok(None);
                 }
             }
@@ -702,7 +704,7 @@ impl Cx<'_> {
         let (a, t) = self.ord_addr(v, vt);
         // (when, after evaluating without knowing the type, it turns out to be a type with its own clone)
         if let Ty::Struct(sid) = t {
-            if let Some(id) = self.prog.method(sid, "clone") {
+            if !derived_first && let Some(id) = self.prog.method(sid, "clone") {
                 for source in sources {
                     self.bk.src(source);
                 }
@@ -1471,14 +1473,16 @@ impl Cx<'_> {
             }
         }
         if !prog.const_regions.is_empty() { self.rg_const_regions(p, ci, t); }
-        if matches!(t, Ty::Ref(false, Ty::Struct(_)))
+        if matches!(t, Ty::Ref(false, Ty::Struct(_) | Ty::Dyn(_)))
             && !has_hole(prog, t) && !prog.has_param(t)
             && !prog.const_generics.contains_key(&ci)
             && let Ok(data) = crate::ast_consteval::eval_promoted_src(prog, &src, t)
         {
             // Loading a shared constant reference must keep its pointee out of the stack frame.
             let address = self.data_addr_val(data)?;
-            return Ok((Some(self.load_pointer_word(address, 0)), t));
+            // Trait objects also carry the vtable emitted by the constant evaluator.
+            let value = if t.is_fat() { address } else { self.load_pointer_word(address, 0) };
+            return Ok((Some(value), t));
         }
         // Integer consts are folded (`u8::MAX.ilog10() as usize + 1` is not computed at every use). The evaluation is typed, so `!` is also
         // at the type's width (`!0u8` is 255). Out-of-range results (u128 bit patterns) and expressions that cannot be evaluated are computed at run time

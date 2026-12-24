@@ -24,7 +24,8 @@ check() {
   if grep -q '^#!\[no_std\]' "$src"; then
     rflags=(--edition 2024 -C panic=abort -C link-arg=-lc -C link-arg=-Wl,--defsym=rust_eh_personality=0)
   else
-    rflags=()
+    # Match the zustc default, including disjoint captures in move closures.
+    rflags=(--edition 2021)
   fi
   rustc -Awarnings "${rflags[@]}" "$src" -o "$out/$name.rustc" || { echo "FAIL $name (rustc)"; return 1; }
   # Compare the exit codes too (for no_std, main's return value is the exit code)

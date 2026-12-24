@@ -1283,6 +1283,7 @@ fn std_debug_names(owner: &str) -> Option<(&'static [&'static str], &'static [&'
         "SetIntoIter" => (&["hash_set"], &["IntoIter"]),
         "BtIter" => (&["btree_map"], &["Iter", "Range"]),
         "BtIterMut" => (&["btree_map"], &["IterMut", "__BtIMu"]),
+        "__BtRMut" => (&["btree_map"], &["RangeMut", "__BtRMut"]),
         "BtIntoIter" => (&["btree_map"], &["IntoIter"]),
         "__BtProjection" => (&["btree_map"], &["Keys", "Values"]),
         "__SetHeapIter" => (&["btree_set", "binary_heap"], &["Iter"]),
@@ -4007,6 +4008,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if need.contains("Keys") || need.contains("Values") || sc.has("Keys") || sc.has("Values") {
             need.extend(["__BtProjection", "Iterator", "next"]);
         }
+        // (`btree_map::ValuesMut<K, V>`, which ast_types reads as the slice's `IterMut<V>` that `values_mut()` returns)
+        if sc.has("ValuesMut") {
+            need.extend(["IterMut", "Iterator", "next"]);
+        }
     }
     let hash_map = sc.has("hash_map");
     for (m, tys) in [
@@ -4131,7 +4136,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             need.insert("__exr_fmt_ptr");
         }
         // (`{:p}`, `{pointer:p}`: a thin pointer's address, a slice's / dyn's `Pointer { addr, metadata }`)
-        if has_ptr_spec(&mut sc) {
+        if has_ptr_spec(&mut sc) || sc.has("?}") && (sc.has("*const") || sc.has("*mut") || sc.has("NonNull")) {
             need.extend(["__exr_fmt_ptr", "__exr_fmt_fat_ptr", "__exr_fmt_dyn_ptr"]);
         }
     }
@@ -4271,7 +4276,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("size_of") { need.insert("__exr_size_of_item"); }
     if sc.has("align_of") { need.insert("__exr_align_of_item"); }
     if sc.has("catch_unwind") {
-        need.extend(["__exr_panic_catch_unwind", "__exr_wasm_catch_unwind", "__exr_cleanup_head", "__exr_cleanup_restore", "__exr_cleanup_push", "__exr_cleanup_prefix", "__exr_cleanup_slice", "__exr_cleanup_replace"]);
+        need.extend(["__exr_panic_catch_unwind", "__exr_wasm_catch_unwind", "__exr_cleanup_head", "__exr_cleanup_restore", "__exr_cleanup_push", "__exr_cleanup_prefix", "__exr_cleanup_slice", "__exr_cleanup_replace", "__exr_cleanup_allocation"]);
         need.extend(FMT_NAMES.iter().copied());
     }
     // (a Peekable named in a type, `&mut Peekable<vec::IntoIter<i32>>`: its iterator's Item, through the Iterator
@@ -4502,6 +4507,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("ExitCode") && !process_name && !sc.has("__p_ExitCode") {
         need.remove("ExitCode");
     }
+    // (std::process::Termination, named by the program: the trait, its `report`, and its impls of `()`, ExitCode and
+    // Result)
+    if process_name && sc.has("Termination") {
+        need.extend(["Termination", "report", "ExitCode"]);
+    }
     if process_name {
         if sc.has("ExitStatus") {
             need.insert("__ExitStatus");
@@ -4640,7 +4650,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if sc.has("strip_prefix") {
             need.extend(["__PathStripPrefix", "__exr_path_strip_prefix", "StripPrefixError", "Error", "Formatter", "__FmtError", "__exr_path_trim_end"]);
         }
-        if sc.has("components") || sc.has("Component") || sc.has("Components") || sc.has("path::Iter") || need.contains("__exr_path_strip_prefix")
+        if sc.has("Path") && sc.any("Path", &|src| names_word(src, "Path")) {
+            need.insert("__exr_path_cmp");
+            if sc.has("starts_with") { need.insert("__exr_path_starts_with"); }
+            if sc.has("ends_with") { need.insert("__exr_path_ends_with"); }
+        }
+        if need.contains("__exr_path_cmp") || sc.has("components") || sc.has("Component") || sc.has("Components") || sc.has("path::Iter") || need.contains("__exr_path_strip_prefix")
             || sc.has("iter") && (sc.has("Path::") || sc.has("std::path") || sc.has("&Path"))
         {
             need.extend(["components", "Component", "Components", "PrefixComponent", "__PathIter", "__PathComponents", "as_os_str",
@@ -5057,9 +5072,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // (`s.parse()`, `x.try_into()`) or a caller only needs the bound to hold)
     // (and on an iterator trait, `I: ExactSizeIterator`: the methods by which the prelude's iterators are ones, `next`,
     // `len` and `next_back`, for the program's generic body to call or a caller only to need the bound to hold)
+    // (and on Future / IntoFuture, `F: Future`: `poll` and `into_future`, by which the prelude's futures are ones)
     for (tr, methods) in [
         ("TryFrom", &["try_from"][..]), ("FromStr", &["from_str"]), ("From", &["from"]), ("FusedIterator", &["next"]),
         ("ExactSizeIterator", &["next", "len"]), ("DoubleEndedIterator", &["next", "next_back"]),
+        ("Future", &["poll"]), ("IntoFuture", &["poll", "into_future"]),
     ] {
         if methods.iter().any(|m| !need.contains(m)) && sc.has(tr)
             && sc.items_any_by_part(&format!("prelude: a bound names {tr}"), user_items, &|items| names_operator_bound(user_src, items, tr))
@@ -5546,6 +5563,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     {
         need.extend(["__exr_box_pin", "Pin", "Deref", "deref", "deref_mut"]);
     }
+    // (`IntoFuture::into_future(f)` / `<F as IntoFuture>::into_future(f)` of a prelude future, which no bound names:
+    // the traits and the future's `poll`)
+    if need.contains("into_future") && sc.has("IntoFuture") {
+        need.extend(["IntoFuture", "Future", "poll"]);
+    }
     // (`fut.await` of a future the program implements or gets: `__exr_await` polls it (Program::future_output))
     if need.contains("Future") && sc.has("await") {
         need.extend(["__exr_await", "__exr_await_mut", "__core_yield_now", "Waker", "Context", "Poll", "Pin"]);
@@ -6018,7 +6040,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if dyn_cmp_super {
         need.extend(["__exr_eq_dyn", "__exr_pcmp_dyn", "__exr_pcmp_m", "__exr_pcmp_fl", "__exr_cmp", "__exr_ordering", "__exr_pord_code", "__exr_ord_i32"]);
     }
-    let cmp_impl = user_impls.iter().any(|t| matches!(t.as_str(), "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
+    let mut cmp_impl = user_impls.iter().any(|t| matches!(t.as_str(), "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
         || need.contains("Reverse") || need.contains("SipHasher") || weak_default || lock_default || dyn_cmp_super;
     // (the gates that keep `trait Default`'s declaration without a comparison impl of the program's, and so whether
     // the prelude holds it: an impl of Default of the prelude's own needs it)
@@ -6211,11 +6233,69 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         op_impls.push("AsRef");
         need.insert("__cow_sized_asref");
     }
-    if need.contains("__CowOsStr") && !need.contains("__cow_os_str_eq")
-        && (sc.has("==") || sc.has("!=") || sc.has("assert_eq!") || sc.has("assert_ne!"))
-    {
+    // (a Cow's comparisons, by an operator, a comparing macro or a bound naming the trait (`X: PartialOrd<&Path>`))
+    let cow_cmp = |sc: &mut PreludeScan| {
+        sc.has("==") || sc.has("!=") || sc.has("assert_eq!") || sc.has("assert_ne!") || sc.has("PartialEq") || sc.has("PartialOrd")
+            || sc.has("partial_cmp")
+    };
+    if need.contains("__CowOsStr") && !need.contains("__cow_os_str_eq") && cow_cmp(&mut sc) {
         op_impls.push("PartialEq");
         need.insert("__cow_os_str_eq");
+    }
+    if need.contains("__CowPath") && cow_cmp(&mut sc) {
+        need.insert("__cow_path_cmp");
+    }
+    // (their orders, with the trait's declaration: only for a program that names PartialOrd or partial_cmp)
+    if (need.contains("__CowOsStr") || need.contains("__CowPath")) && (sc.has("PartialOrd") || sc.has("partial_cmp")) {
+        // (and the glue `a < b` takes to an impl with a right-hand side)
+        need.extend(["partial_cmp", "__exr_ord_i32", "__exr_pord_code"]);
+        for (owner, gate) in [("__CowOsStr", "__cow_os_str_ord"), ("__CowPath", "__cow_path_ord")] {
+            if need.contains(owner) {
+                need.insert(gate);
+            }
+        }
+        cmp_impl = true;
+    }
+    let cow_from = ["From", "from", "Into", "into"].iter().any(|n| need.contains(n));
+    // (std's `From<u8>` of an ExitCode, for a program that converts to one or bounds by From / Into)
+    if need.contains("ExitCode") && ["From", "Into", "into"].iter().any(|n| need.contains(n)) {
+        if !op_impls.contains(&"From") {
+            op_impls.push("From");
+        }
+        need.insert("__exit_code_from");
+    }
+    if need.contains("__CowPath") && cow_from {
+        if !op_impls.contains(&"From") {
+            op_impls.push("From");
+        }
+        need.insert("__cow_path_from");
+    }
+    if need.contains("__CowOwned") && need.contains("CStr") && (cow_from || cow_cmp(&mut sc)) {
+        if !op_impls.contains(&"From") {
+            op_impls.push("From");
+        }
+        need.extend(["__cow_cstr", "to_bytes", "as_c_str"]);
+    }
+    // (the Debug of a `Cow<Path>` and a `Cow<CStr>`: for a program that has the Cow, writes one and formats with Debug)
+    if (need.contains("__CowPath") || need.contains("__CowOwned")) && sc.has("Cow") && (sc.has(":?") || sc.has("Debug") || sc.has("dbg!")) {
+        for (owner, gate) in [("__CowPath", "__cow_path_debug"), ("__CowOwned", "__cow_owned_debug")] {
+            if need.contains(owner) {
+                need.insert(gate);
+            }
+        }
+    }
+    // (a `Cow<[T]>`'s comparisons: for a program that writes one beside a comparison)
+    if need.contains("Cow") && ["Cow<[", "Cow<'static, [", "Cow<'_, [", "Cow<'a, ["].iter().any(|t| sc.has(t)) && cow_cmp(&mut sc) {
+        need.extend(["__cow_slice_eq", "__cow_slice_eq_items", "__cow_slice_of"]);
+    }
+    if need.contains("Cow") && (need.contains("collect") || sc.has("FromIterator")) {
+        need.insert("__cow_slice_from_iter");
+    }
+    // (a Cow of a sized value's comparisons, order and hash, with the traits' declarations: for a program that
+    // compares or names one of the traits)
+    if need.contains("__CowSized") && (cow_cmp(&mut sc) || ["Eq", "Ord", "Hash"].iter().any(|w| sc.has(w) && sc.any(w, &|src| names_word(src, w)))) {
+        need.extend(["__cow_sized_cmp", "eq", "partial_cmp", "cmp", "hash"]);
+        cmp_impl = true;
     }
     if (need.contains("Rc") || need.contains("Arc")) && need.contains("as_deref") {
         need.insert("__rc_as_deref");
@@ -6448,7 +6528,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     loop {
         let mut changed = false;
         if need.contains("__exr_panic_catch_unwind") && !need.contains("__exr_cleanup_head") {
-            need.extend(["__exr_cleanup_head", "__exr_cleanup_restore", "__exr_cleanup_push", "__exr_cleanup_prefix", "__exr_cleanup_slice", "__exr_cleanup_replace"]);
+            need.extend(["__exr_cleanup_head", "__exr_cleanup_restore", "__exr_cleanup_push", "__exr_cleanup_prefix", "__exr_cleanup_slice", "__exr_cleanup_replace", "__exr_cleanup_allocation"]);
             need.extend(FMT_NAMES.iter().copied());
             changed = true;
         }
@@ -6673,7 +6753,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         // may add to a Cow)
         if !cow_add && need.contains("__CowStr")
             && (((sc.has_own("Cow") || sc.has_own("_lossy")) && sc.has_own("+"))
-                || ((sc.has("Cow") || sc.has("_lossy")) && ["+ \"", "+= \"", "+ &", "+= &"].iter().any(|op| sc.has(op))))
+                || ((sc.has("Cow") || sc.has("_lossy")) && ["+ \"", "+= \"", "+ &", "+= &"].iter().any(|op| sc.has(op)))
+                // (or a bound that names the trait, `X: AddAssign<&str>` of a `Cow<str>`)
+                || (sc.has("Cow") && ["Add", "AddAssign"].iter().any(|w| sc.has(w) && sc.any(w, &|src| names_word(src, w)))))
         {
             cow_add = true;
             changed = true;
