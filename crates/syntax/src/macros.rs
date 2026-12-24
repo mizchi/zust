@@ -6143,8 +6143,57 @@ fn macro_expansion_error(src: &str, error: String) -> String {
 }
 
 /// `macro_rules !` with whitespace before the `!`, which rustc accepts, written `macro_rules!` with that whitespace
-/// after the `!`: the text keeps its length and lines, and every position past the `!`. None when there is none
+/// after the `!`: the text keeps its length and lines, and every position past the `!`. And a macro's raw name as the
+/// plain one (unraw_macro_names). None when there is none
 pub fn join_macro_rules_bang(src: &str) -> Option<String> {
+    let joined = join_bang(src);
+    unraw_macro_names(joined.as_deref().unwrap_or(src)).or(joined)
+}
+
+/// A macro's raw name written as the plain one, `macro_rules! r#try_recurse` and `r#try_recurse!(..)` as
+/// `try_recurse` (cpp_demangle), which is the same macro to rustc: two spaces in place of the `r#`, so the text keeps
+/// its length and lines. Not a keyword's (`r#try!` is no `try!`). None when there is none
+fn unraw_macro_names(src: &str) -> Option<String> {
+    let b = src.as_bytes();
+    // (the text's candidates first, a raw name with a `!` after it or `macro_rules!` before it; the tokens only then)
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let candidate = memchr::memmem::find_iter(b, b"r#").any(|at| {
+        let start = at + 2;
+        if at > 0 && ident(b[at - 1]) || !b.get(start).is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_') {
+            return false;
+        }
+        let end = start + b[start..].iter().take_while(|&&c| ident(c)).count();
+        let after = b[end..].iter().position(|c| !c.is_ascii_whitespace()).map(|i| end + i);
+        let before = b[..at].iter().rposition(|c| !c.is_ascii_whitespace());
+        after.is_some_and(|i| b[i] == b'!') || before.is_some_and(|i| b[i] == b'!' && b[..i].ends_with(b"macro_rules"))
+    });
+    if !candidate {
+        return None;
+    }
+    let toks = crate::lexer::tokenize(b);
+    let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
+    let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && b[toks[k].1] == c;
+    let mut out: Option<Vec<u8>> = None;
+    // (`r#name` is three tokens: `r`, `#` and the name, each right after the other)
+    for k in 0..toks.len().saturating_sub(2) {
+        if !(toks[k].0 == 0 && tk(k) == b"r" && sym(k + 1, b'#') && toks[k + 1].1 == toks[k].2
+            && toks[k + 2].0 == 0 && toks[k + 2].1 == toks[k + 1].2 && !crate::lexer::is_keyword(tk(k + 2)))
+        {
+            continue;
+        }
+        let defined = k >= 2 && toks[k - 2].0 == 0 && tk(k - 2) == b"macro_rules" && sym(k - 1, b'!');
+        let called = sym(k + 3, b'!') && (sym(k + 4, b'(') || sym(k + 4, b'[') || sym(k + 4, b'{'));
+        if defined || called {
+            let o = out.get_or_insert_with(|| b.to_vec());
+            o[toks[k].1] = b' ';
+            o[toks[k].1 + 1] = b' ';
+        }
+    }
+    out.map(|o| String::from_utf8(o).unwrap_or_else(|_| src.to_string()))
+}
+
+/// join_macro_rules_bang's `macro_rules !` alone
+fn join_bang(src: &str) -> Option<String> {
     let b = src.as_bytes();
     // (the text's candidates first; the tokens, only when there is one, keep a string's or a comment's text as is)
     let mut cands: Vec<(usize, usize)> = vec![];
