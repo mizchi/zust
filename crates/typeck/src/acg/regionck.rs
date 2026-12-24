@@ -2210,6 +2210,20 @@ impl RgSt {
                 }
                 return;
             }
+            // (the same for a struct whose unsized tail is the object, `&'a Archive<dyn Read + '_>` as
+            // `&'a Archive<dyn Read + 'a>` (tar): its last region, the object's, may be shortened whatever the struct's
+            // variance in it; the others are related as they are)
+            if let Ty::Ref(_, inner @ Ty::Struct(_)) | Ty::Box(inner @ Ty::Struct(_)) = from
+                && dyn_tail(prog, *inner, 0)
+                && sub.len() == sup.len()
+                && let (Some(&x), Some(&y)) = (sub.last(), sup.last())
+            {
+                let mut kept = sup.to_vec();
+                *kept.last_mut().unwrap() = x;
+                self.relate(prog, to, sub, &kept, sp);
+                self.constrain(x, y, Var::Co, sp);
+                return;
+            }
             return self.relate(prog, to, sub, sup, sp);
         }
         let (mut i, mut j) = (0, 0);
