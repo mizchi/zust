@@ -1156,6 +1156,20 @@ fn infer_block(
         if s.shape[hole as usize].is_none() && !s.int_lit[hole as usize] && !s.float_lit[hole as usize]
             && s.s.occurs(hole, owner, 0)
         {
+            // A tuple can close a cycle through a nested closure's input.
+            // Report the tuple use which would contain its own type.
+            if matches!(s.shape[owner as usize], Some(Shape::Adt(id, ..)) if prog.is_tuple(id)) {
+                for &(site, v) in &s.exprs {
+                    if s.s.find(v) != owner { continue }
+                    // SAFETY: as below, recorded expressions live throughout inference.
+                    let expr = unsafe { &*site };
+                    if !matches!(expr, Expr::Tuple(_)) { continue }
+                    let at = crate::parse::expr_pos(expr);
+                    if at.line == 0 { continue }
+                    s.ambiguity.get_or_insert_with(|| (at, "mismatched types: recursive type with infinite size (E0308)".into()));
+                    break;
+                }
+            }
             let target = match s.shape[owner as usize] {
                 Some(Shape::Ptr(m, _)) => Some(if m { "*mut _" } else { "*const _" }.to_owned()),
                 Some(Shape::Adt(id, _, 1)) => Some(format!("{}<_>", prog.structs[id as usize].name)),

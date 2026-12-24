@@ -12996,6 +12996,40 @@ impl Cx<'_> {
         }
     }
 
+    /// The output of a closure stored inside an argument can already
+    /// contradict its wrapper's impl, even if another type parameter in
+    /// the method's projection cannot be inferred. Point at the argument.
+    #[cold]
+    fn wrapped_output_mismatch(&self, sig: &FnSig, sol: &[Option<Ty>], exprs: &[&Expr], skip: usize) -> Option<(Sp, String)> {
+        let p = self.prog;
+        for (&param, &expr) in sig.params.iter().skip(skip).zip(exprs) {
+            let Ty::Param(i) = param else { continue };
+            let Some(Some(ty @ Ty::Struct(sid))) = sol.get(i as usize).copied() else { continue };
+            if !p.structs[sid as usize].args.iter().any(|t| matches!(t, Ty::Struct(id) if p.is_closure(p.base_of(*id)))) { continue }
+            for bound in &sig.generics.get(i as usize)?.1 {
+                let tr = bound.split('<').next()?.trim();
+                let Some([clause]) = p.tdb.clauses.get(tr).map(Vec::as_slice) else { continue };
+                let Some(pattern @ Ty::Struct(_)) = clause.self_ty else { continue };
+                let mut vars = vec![None; clause.n];
+                if !p.match_ty_exact(pattern, ty, &mut vars) { continue }
+                for pred in &clause.body {
+                    let Ty::Param(k) = pred.ty else { continue };
+                    let Some(Some(inner @ Ty::Struct(id))) = vars.get(k as usize).copied() else { continue };
+                    if !p.is_closure(p.base_of(id)) { continue }
+                    let Some((_, _, output)) = crate::ast_summary::parse_fn_bound(&pred.raw) else { continue };
+                    let Ok(expected) = p.resolve(&output) else { continue };
+                    let Some((_, actual)) = p.callable_sig(inner) else { continue };
+                    if expected != actual && actual != Ty::Never && !p.has_param(expected) && !p.has_param(actual)
+                        && !has_hole(p, expected) && !has_hole(p, actual)
+                    {
+                        return Some((expr_start(expr), format!("type mismatch resolving `{tr}`: expected closure to return `{}`, but it returns `{}` (E0271)", p.tn(expected), p.tn(actual))));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// A bound `X: Iterator<Item = &T>` whose X yields no reference (`it.cloned()` of an iterator of u8): rustc's
     /// E0271 (the projection's type differs), where the T it leaves unsolved would be an inference failure
     fn ref_item_mismatch(&self, sig: &FnSig, sol: &[Option<Ty>]) -> Option<String> {
@@ -13502,6 +13536,11 @@ impl Cx<'_> {
             // error of the rest of the body, which rustc reports instead of this one)
             None if crate::acg::infer_fallback() => sol.iter().map(|s| s.unwrap_or(Ty::Never)).collect(),
             None => {
+                if let Some((exprs, skip, _)) = expressions
+                    && let Some((at, message)) = self.wrapped_output_mismatch(&sig, &sol, exprs, skip)
+                {
+                    return Err(self.at(at, message));
+                }
                 let i = sol.iter().position(|s| s.is_none()).unwrap();
                 // Neither the callback's projected input nor a value of
                 // that projection determines its implementing type.

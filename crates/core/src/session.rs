@@ -2495,6 +2495,9 @@ impl Session {
             // (E0038: a `dyn` of a trait of the program's that is not dyn compatible. rustc's well-formedness check
             // reports it after the errors of resolution and the type check: as late_err below)
             dyn_err = dyncompat::check(&src, &items[..user_src], &ext_items, &mut self.dyn_memo);
+            if let Some(e) = dyn_err.take_if(|e| e.ends_with("(E0391)")) {
+                return Err(e);
+            }
             if let Some(e) = cfg_err.take().or_else(|| malformed_attr(src0, self.sel.prep.expanded_lint_source.as_deref(), &src, &items[..user_src], &ext_items, &self.ctx.map, &cfg, self.ctx.deps.is_empty() && self.ctx.lib.is_none(), self.edition(), &mut global_allocator, &externs)) {
                 return Err(e);
             }
@@ -21809,6 +21812,11 @@ fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String],
             let t = if t.starts_with("#[") { t[leading_attrs(t).len()..].trim_start() } else { t };
             let t = t.strip_prefix("pub ").unwrap_or(t);
             if let Some(rest) = t.strip_prefix("use ").filter(|r| r.starts_with("std::") || r.starts_with("core::")) {
+                if let Some(import) = rest.strip_prefix("std::range::").or_else(|| rest.strip_prefix("core::range::"))
+                    && let Some(e) = unstable_range_remainder(split, items, import)
+                {
+                    return Some(e);
+                }
                 if let Some(e) = unstable_std_use(split, text, rest, it.line) {
                     return Some(e);
                 }
@@ -21947,6 +21955,70 @@ fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String],
         }
     }
     first_err.map(first_msg)
+}
+
+/// The remainder method on the new range iterators is unstable. Check
+/// the imported types before prelude lowering erases the distinction from
+/// the legacy ranges. Slice iterators also have a stable method of this name.
+#[cold]
+fn unstable_range_remainder(src: &str, items: &[SrcItem], import: &str) -> Option<String> {
+    use crate::parse::{GParam, Ty};
+    if !src.contains("remainder") || enabled_features(src).iter().any(|f| f == "new_range_remainder") {
+        return None;
+    }
+    let items_imported = import.split(';').next()?.trim().trim_matches(['{', '}']);
+    let mut names = crate::fxhash::FxMap::default();
+    for entry in items_imported.split(',') {
+        let mut words = entry.split_whitespace();
+        let Some(name) = words.next() else { continue };
+        let alias = if words.next() == Some("as") { words.next()? } else { name };
+        match name {
+            "Range" | "RangeFrom" | "RangeInclusive" => { names.insert(alias, false); }
+            "RangeIter" | "RangeFromIter" | "RangeInclusiveIter" => { names.insert(alias, true); }
+            _ => {}
+        }
+    }
+    for item in items {
+        if !src[item.start..item.end].contains("remainder") { continue }
+        let Ok(Some(f)) = parse_fn(src, item) else { continue };
+        let mut vars = crate::fxhash::FxMap::default();
+        for (pat, ty) in &f.sig.params {
+            let Pat::Ident(_, _, param, None) = pat else { continue };
+            let mut ty = ty;
+            while let Ty::Ref(_, _, inner) = ty { ty = inner; }
+            if let Ty::Path(None, path) = ty && let [seg] = path.segs.as_slice()
+                && let Some(&iter) = names.get(seg.name.as_str())
+                && !f.sig.generics.params.iter().any(|g| matches!(g, GParam::Ty(n, ..) if n == &seg.name))
+            {
+                vars.insert(param.as_str(), iter);
+            }
+        }
+        let local = |e: &Expr, iter, vars: &crate::fxhash::FxMap<&str, bool>| {
+            matches!(e, Expr::Path(None, p) if p.segs.len() == 1 && vars.get(p.segs[0].name.as_str()) == Some(&iter))
+        };
+        let iterator = |e: &Expr, vars: &crate::fxhash::FxMap<&str, bool>| {
+            local(e, true, vars) || matches!(e, Expr::MethodCall(r, method, _, args, _)
+                if args.is_empty() && matches!(&**method, "iter" | "into_iter") && local(r, false, vars))
+        };
+        for stmt in &f.block.stmts {
+            let (binding, expr) = match stmt {
+                Stmt::Let(Pat::Ident(_, _, name, None), _, Some(e), _, _) => (Some(name), e),
+                Stmt::Expr(e, _) => (None, e),
+                _ => continue,
+            };
+            if let Expr::MethodCall(receiver, method, _, args, sp) = expr
+                && method == "remainder" && args.is_empty() && iterator(receiver, &vars)
+            {
+                return Some(relocate(format!("{}:{}: use of unstable library feature `new_range_remainder` (E0658)", sp.at.line, sp.at.col + 1), item, src));
+            }
+            if let Some(name) = binding {
+                let is_iter = iterator(expr, &vars);
+                vars.remove(name.as_str());
+                if is_iter { vars.insert(name.as_str(), true); }
+            }
+        }
+    }
+    None
 }
 
 /// std's items behind a library feature (rustc 1.100): the path as `std::..` (`core::..` reads the same), the feature, and

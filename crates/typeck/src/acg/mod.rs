@@ -1795,7 +1795,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     let r = match (r, ambiguity, cx.non_exhaustive_match.take(), cx.pending_unsafe.take()) {
         // An occurs-check failure explains why the closure input is open.
         (Err(e), Some(cycle), ..) if e.contains("cannot infer the type of this closure parameter")
-            && cycle.contains("overflow assigning") && cycle.ends_with("(E0275)") => Err(cycle),
+            && (cycle.contains("overflow assigning") && cycle.ends_with("(E0275)")
+                || cycle.ends_with("recursive type with infinite size (E0308)")) => Err(cycle),
         (Ok(_), Some(e), ..) | (Ok(_), None, Some(e), _) | (Ok(_), None, None, Some(e)) => Err(e),
         (r, ..) => r,
     };

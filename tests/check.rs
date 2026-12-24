@@ -18736,3 +18736,29 @@ fn unresolved_opaque_scrutinee_points_to_the_recursive_call() {
     let errors = Session::new(Options::default()).check(source);
     assert!(errors.iter().any(|e| e.line == 4 && e.msg.contains("impl Trait")), "{errors:?}");
 }
+
+#[test]
+fn gat_object_impl_cycle_points_to_the_trait_declaration() {
+    let source = "trait Nodes { type Ref<'a> where Self: 'a; }\nimpl Nodes for Box<dyn Nodes> {}\nfn main() {}";
+    let check = |src: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(src);
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 1 && d.msg.contains("E0391")), "{errors:?}");
+    let sized = check(&source.replace("Self: 'a", "Self: Sized + 'a"));
+    assert!(!sized.iter().any(|d| d.msg.contains("E0391")), "{sized:?}");
+}
+
+#[test]
+fn new_range_gate_only_applies_to_the_range_iterator() {
+    let source = "use std::range::Range;\nfn walk(r: Range<usize>) {\n    let i = r.iter();\n    i.remainder();\n}\nfn main() {}";
+    let check = |src: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(src);
+    let errors = check(source);
+    assert!(errors.iter().any(|d| d.line == 4 && d.msg.contains("new_range_remainder")), "{errors:?}");
+    for other in [
+        source.replace("i.remainder()", "let i = [1, 2].chunks_exact(1); i.remainder()"),
+        source.replace("std::range", "std::ops"),
+        format!("#![feature(new_range_remainder)]\n{source}"),
+    ] {
+        let errors = check(&other);
+        assert!(!errors.iter().any(|d| d.msg.contains("unstable library feature `new_range_remainder`")), "{other}: {errors:?}");
+    }
+}
