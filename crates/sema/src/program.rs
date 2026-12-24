@@ -12679,7 +12679,7 @@ impl Program {
         while let Ty::Ref(_, inner) = ty { ty = *inner; }
         if !scalar_extension_receiver(ty) { return false; }
         let Some(visible) = self.traits_imported_at(position) else { return false };
-        if candidates.iter().any(|(name, _)| visible.contains(name) || bound(name, ty)) { return false; }
+        if candidates.iter().any(|(name, _)| visible.iter().any(|tr| tr == name.strip_prefix("__u_").unwrap_or(name)) || bound(name, ty)) { return false; }
         if candidates.len() > 1 {
             let short = trait_short_name(tr);
             if !candidates.iter().all(|(name, _)| trait_short_name(name) == short)
@@ -12689,7 +12689,9 @@ impl Program {
     }
 
     pub fn scalar_extension_traits(&self) -> impl Iterator<Item = &str> {
-        self.scalar_extension_methods.values().flatten().map(|(name, _)| name.as_str())
+        // Lexical scopes are computed on the original text, before
+        // user traits colliding with a prelude name receive a prefix.
+        self.scalar_extension_methods.values().flatten().map(|(name, _)| name.strip_prefix("__u_").unwrap_or(name))
     }
 
     pub fn defer_trait_imports(&mut self, source: &str, root: Option<&str>, crates: &[String], traits: Vec<String>) {
@@ -12740,7 +12742,7 @@ impl Program {
                 }
                 let mut found = None;
                 for (name, autoref) in traits {
-                    if !visible.contains(name) {
+                    if !visible.iter().any(|tr| tr == name.strip_prefix("__u_").unwrap_or(name)) {
                         continue;
                     }
                     let owner = match (autoref, actual) {
