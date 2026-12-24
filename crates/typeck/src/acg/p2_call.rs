@@ -16997,7 +16997,16 @@ impl Cx<'_> {
                     }
                 }
             }
-            if let (Some((bps, bret)), Expr::Closure(..)) = (&fb, strip_paren(a)) {
+            // Macro expansions can wrap the callback in a block. A sole
+            // tail expression receives the same callable bound, with no
+            // preceding statement that could consume its closure hint.
+            let mut callback = strip_paren(a);
+            while let Expr::Block(None, false, block) = callback
+                && let [Stmt::Expr(tail, false)] = block.stmts.as_slice()
+            {
+                callback = strip_paren(tail);
+            }
+            if let (Some((bps, bret)), Expr::Closure(..)) = (&fb, callback) {
                 let ps: Vec<_> = bps.iter().map(|&t| self.prog.partial_subst(t, &sol)).collect();
                 // A speculative result can supply a closure instance before the
                 // receiver fixes the bound's argument types. Infer it again if they differ.
