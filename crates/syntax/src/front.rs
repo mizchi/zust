@@ -687,13 +687,25 @@ fn prepare(
         None => pre,
     };
     let mut items = split_inc_in(&pre, &mut cache.split, &mut cache.deps)?;
-    let pre = if memchr::memmem::find(pre.as_bytes(), b"global_asm").is_some()
+    // Both lowerings require an item with a specific prefix. Check the
+    // item starts together instead of scanning every function body twice.
+    // Replacing an assembly declaration never introduces an async fn.
+    let (mut has_asm, mut has_async) = (false, false);
+    for it in &items {
+        match pre.as_bytes().get(it.start) {
+            Some(b'g') if !has_asm => has_asm = pre[it.start..it.end].starts_with("global_asm"),
+            Some(b'a') if !has_async => has_async = pre[it.start..it.end].starts_with("async fn "),
+            _ => {}
+        }
+        if has_asm && has_async { break }
+    }
+    let pre = if has_asm
         && let Some(s) = lower_asm_definition(&pre, &items, spans.as_deref_mut())
     {
         items = split_inc_in(&s, &mut cache.split, &mut cache.deps)?;
         s
     } else { pre };
-    let pre = if memchr::memmem::find(pre.as_bytes(), b"async").is_some()
+    let pre = if has_async
         && let Some(s) = crate::inline_future::lower(&pre, &items, spans.as_deref_mut())
     {
         items = split_inc_in(&s, &mut cache.split, &mut cache.deps)?;
