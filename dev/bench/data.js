@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798098903025,
+  "lastUpdate": 1798098915094,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -598554,6 +598554,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/db2cc72ee4a51b3a35c2acf233217f5b4a871c6a"
         },
         "date": 1798097205127,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 99.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2603,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1875,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 98.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 150,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.55,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7589,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f30ebbde62ba41bbad4c1297ed3ec2c03211f45b",
+          "message": "zustscript: an Option<T> is `T | undefined` in JS, everywhere (#2550)\n\n`Some(x)` is `x` and `None` is `undefined`: in records, arrays, callbacks\nand generics, as the arguments and results of exported functions were\nalready. TS and zustscript hold the same values, so nothing is converted\non the way: the `$ts_` / `$z_` wrappers and the conversions of an extern's\narguments are gone. `null` from JS reads as `None` too.\n\n`Some(None)` and `Some(())` would be mistaken for `None`: they are in a box,\n`{ $some: true, _0: undefined }`. A `Some` of a type parameter's value looks\nat run time whether it needs one.\n\nA record's `Option` field is `x?: T | undefined` in the `.d.ts`. To wasm an\n`Option` goes as before; the byte schema has an `[\"opt\", schema]` for it.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-24T07:24:06Z",
+          "tree_id": "a594f5d2c6332e9b24fea79d5a9481520a9b9d54",
+          "url": "https://github.com/mizchi/zust/commit/f30ebbde62ba41bbad4c1297ed3ec2c03211f45b"
+        },
+        "date": 1798098912852,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
