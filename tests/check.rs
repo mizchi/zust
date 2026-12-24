@@ -19247,3 +19247,53 @@ fn main() { println!("{:?}", encode(&[2, 3]).unwrap()); }
     let diagnostics = session.check(&wrong);
     assert!(diagnostics.first().is_some_and(|d| d.line == 14), "{diagnostics:?}");
 }
+
+#[test]
+fn a_generic_fn_with_no_caller_is_checked_past_a_short_projection_call() {
+    // (crypto-primes' `T::MontyForm::one(&params)` in a fn nothing calls: its placeholder instance read the path as
+    // none ("cannot find value (unsupported path)"), and the rest of the body was not checked. It is
+    // `<T as UWith>::MontyForm::one(&params)` now, of the bound that declares the associated type)
+    let source = r#"
+pub trait Monty { fn one(p: &u64) -> Self; fn get(&self) -> u64; }
+pub trait UWith { type MontyForm: Monty; }
+pub fn f<T: UWith>(p: u64) -> u64 {
+    let one = T::MontyForm::one(&p);
+    let two = <T::MontyForm as Monty>::one(&p);
+    one.get() + two.get()
+}
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (rustc's E0308 after the call)
+    let wrong = source.replace("    one.get() + two.get()\n", "    let _: u8 = 5u16;\n    one.get() + two.get()\n");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 7), "{diagnostics:?}");
+}
+
+#[test]
+fn an_operator_by_a_supertrait_bound_with_a_reference_is_no_numeric_one() {
+    // (crypto-primes' lucas.rs:366 in a fn nothing calls: `one.clone() + &one` of an associated type bounded by a
+    // trait whose supertraits are `Add<Output = Self>` and `for<'a> Add<&'a Self, Output = Self>`. The numeric
+    // operator's "mismatched types: expected `<T as UWith>::MontyForm`, found `&..`" was no error of rustc's)
+    let source = r#"
+use std::ops::Add;
+pub trait Monty: Clone + Add<Output = Self> + for<'a> Add<&'a Self, Output = Self> {
+    fn one(p: &u64) -> Self;
+    fn get(&self) -> u64;
+}
+pub trait UWith { type MontyForm: Monty; }
+pub fn f<T: UWith>(p: u64) -> u64 {
+    let one = <T as UWith>::MontyForm::one(&p);
+    let two = one.clone() + &one;
+    let three = <<T as UWith>::MontyForm as Monty>::one(&p);
+    two.get() + (three.clone() + &three).get()
+}
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
