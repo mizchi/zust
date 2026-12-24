@@ -1349,6 +1349,41 @@ impl<'p> Solver<'p> {
         Some(self.adt_args[first as usize + index])
     }
 
+    // A blanket impl can forward a wrapper projection through a quantified
+    // reference, e.g. Service<&Target, Response = S> => MakeService<Target,
+    // Service = S>. Reuse the callback projection with that reference as its
+    // argument. This is an inference hint, never proof of either obligation.
+    #[cold]
+    fn forwarded_callback(&mut self, base: u32, start: u32, tr: &str, args: &[Ty], name: &str) -> Option<u32> {
+        let p = self.prog;
+        let (source, arg, member, None) = p.tdb.forwarded_reference(tr, args, name)? else { return None };
+        self.callback_future_projection(base, start, source, &[arg], member)
+    }
+
+    // For an unambiguous impl of the form Trait<A> for Wrapper<B>, the
+    // untyped closure inside A need not be materialized as a concrete Ty.
+    #[cold]
+    fn open_trait_projection(&mut self, receiver: u32, tr: &str, args: &[u32], name: &str) -> Option<u32> {
+        let p = self.prog;
+        let root = self.find(receiver);
+        let Shape::Adt(base, start, len) = self.shape[root as usize]? else { return None };
+        let [clause] = p.tdb.clauses.get(tr)?.as_slice() else { return None };
+        let Ty::Struct(sid) = clause.self_ty? else { return None };
+        if p.base_of(sid) != base || !clause.body.is_empty() { return None }
+        let outer = &p.structs[sid as usize].args;
+        let inner = clause.args.as_deref()?;
+        if len as usize != outer.len() || inner.len() != args.len() { return None }
+        let mut vars = vec![None; clause.n];
+        let actual = self.adt_vars_of(start, len);
+        for (formal, &var) in outer.iter().chain(inner).zip(actual.iter().chain(args)) {
+            let Ty::Param(k) = formal else { return None };
+            if vars.get_mut(*k as usize)?.replace(var).is_some() { return None; }
+        }
+        let (_, value) = clause.assocs.iter().find(|(n, _)| n == name)?;
+        if vars.contains(&None) { return None; }
+        Some(self.known_g(*value, &mut vars))
+    }
+
     /// Keep unresolved receiver arguments rigid while matching the impl, then
     /// reconnect the selected associated type to their inference variables.
     pub(crate) fn projection_var(&mut self, var: u32, tr: &str, trait_args: &[Ty], name: &str) -> Option<u32> {
@@ -1378,6 +1413,7 @@ impl<'p> Solver<'p> {
         if let Some(Shape::Adt(base, start, 1)) = self.shape[root as usize]
             && !self.known_in_full(root, 0)
             && let Some(projected) = self.callback_future_projection(base, start, tr, trait_args, name)
+                .or_else(|| self.forwarded_callback(base, start, tr, trait_args, name))
         {
             return Some(projected);
         }
@@ -1648,7 +1684,7 @@ impl<'p> Solver<'p> {
                             let qualified = format!("{}{tr}:{member}", crate::ast_types::TRAIT_ASSOC);
                             return self.assoc_var_at(receiver, &qualified, depth + 1);
                         }
-                        return None;
+                        return self.open_trait_projection(receiver, tr, args, member);
                     };
                     return self.projection_var(receiver, tr, &args, member);
                 }

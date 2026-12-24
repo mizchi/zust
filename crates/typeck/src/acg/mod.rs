@@ -1565,7 +1565,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // item, an instance's being its body's: Program::blanket_method)
     let _scope = prog.scope_guard(body_id);
     if crate::ast_summary::is_naked(&f.attrs) {
-        return naked::compile(prog, &sig, f, line_base);
+        return naked::compile(prog, &sig, &env, f, line_base);
     }
     // (zustc check's last round: instances with placeholders for type parameters, and those they request (only
     // there are placeholders): see below)
@@ -1638,6 +1638,10 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     });
     let recursive_closure = texts.recursive_closure.map(|pos| origin.diagnostic_pos(pos));
     let marker_origin = texts.marker_origin.map(|(call, marker)| (origin.diagnostic_pos(call), origin.diagnostic_pos(marker)));
+    let higher_ranked_origin = texts.higher_ranked_origin.take().map(|(pos, message)| {
+        let (line, col) = origin.diagnostic_pos(pos);
+        format!("{line}:{col}: {message}")
+    });
     let ambiguity = texts.ambiguity.take().map(|(pos, message)| {
         let (line, col) = origin.diagnostic_pos(pos);
         format!("{line}:{col}: {message}")
@@ -1783,6 +1787,11 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         }
         (r, _) => r,
     };
+    let r = match (r, higher_ranked_origin) {
+        (Err(e), Some(bound)) if (infer_failure(&e) && bound.ends_with("is not general enough"))
+            || (e.contains("cannot infer the type of this closure parameter") && bound.ends_with("(E0599)")) => Err(bound),
+        (r, _) => r,
+    };
     // Report an unconstrained marker where it enters the inferred value.
     let r = match (r, marker_origin) {
         (Err(e), Some(((line, col), (l, c)))) if infer_failure(&e) && e.starts_with(&format!("{line}:{col}: ")) => {
@@ -1795,7 +1804,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     let r = match (r, ambiguity, cx.non_exhaustive_match.take(), cx.pending_unsafe.take()) {
         // An occurs-check failure explains why the closure input is open.
         (Err(e), Some(cycle), ..) if e.contains("cannot infer the type of this closure parameter")
-            && cycle.contains("overflow assigning") && cycle.ends_with("(E0275)") => Err(cycle),
+            && (cycle.contains("overflow assigning") && cycle.ends_with("(E0275)")
+                || cycle.ends_with("recursive type with infinite size (E0308)")) => Err(cycle),
         (Ok(_), Some(e), ..) | (Ok(_), None, Some(e), _) | (Ok(_), None, None, Some(e)) => Err(e),
         (r, ..) => r,
     };
@@ -2366,6 +2376,11 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
                                 if let Some(name) = root(place) { out.insert(name); }
                                 visit(place, out, mm);
                             }
+                        }
+                        if let p5_loops_macros::AsmEffect::AccumulatorCall { .. } = &effect
+                            && let Some(name) = root(&operands[1].value)
+                        {
+                            out.insert(name);
                         }
                         if let p5_loops_macros::AsmEffect::X86Transfer { transfer, .. } = &effect
                             && transfer.has_output() && let Some(name) = root(&operands[1].value)

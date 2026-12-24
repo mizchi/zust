@@ -438,3 +438,50 @@ fn main() {{ unsafe {{ f() }} }}
         assert!(!build.status.success(), "{body}");
     }
 }
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn accumulator_calls_use_the_selected_symbol_and_generic_instance() {
+    let dir = directory("custom-abi");
+    let src = dir.join("custom.rs");
+    std::fs::write(&src, r#"
+use std::arch::{asm, global_asm, naked_asm};
+global_asm!(".global {0}", "{0}:", "sub rax, 5", "ret", sym sub_five);
+unsafe extern "custom" { fn sub_five(); }
+#[unsafe(naked)]
+unsafe extern "C" fn constant<const N: u64>() {
+    naked_asm!("mov rax, {}", "ret", const N);
+}
+#[unsafe(naked)]
+unsafe extern "C" fn width<T>() {
+    naked_asm!("mov rax, {}", "ret", const size_of::<T>());
+}
+fn indirect(f: unsafe extern "custom" fn(), mut n: u64) -> u64 {
+    unsafe { asm!("call {}", in(reg) f, inout("rax") n); }
+    n
+}
+fn main() {
+    assert_eq!(indirect(sub_five, 14), 9);
+    unsafe {
+        let byte: u8;
+        asm!("call {}", sym sub_five, inout("al") 8u8 => byte);
+        assert_eq!(byte, 3);
+        let a: u64;
+        let b: u64;
+        let c: usize;
+        asm!("call {}", sym constant::<71>, out("rax") a);
+        asm!("call {}", sym constant::<93>, out("rax") b);
+        asm!("call {}", sym width::<[u64; 3]>, out("rax") c);
+        assert_eq!((a, b, c), (71, 93, 24));
+    }
+}
+"#).unwrap();
+    for backend in ["minclif", "cranelift"] {
+        let exe = dir.join(backend);
+        let build = Command::new(ZUSTC).arg(&src)
+            .args(["--edition=2024", "--no-cache", "-O", &format!("--backend={backend}"), "-o"])
+            .arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{backend}: {}", String::from_utf8_lossy(&build.stderr));
+        assert!(Command::new(exe).status().unwrap().success(), "{backend}");
+    }
+}

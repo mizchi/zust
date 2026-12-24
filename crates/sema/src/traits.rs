@@ -1436,6 +1436,39 @@ impl TraitDb {
         let search = Search { expand_trait_defaults: true, ..Search::default() };
         let cx = Cx { db: self, p, search, steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
         cx.normalize_binding(t, name, tr, Some(args)).map(|(value, _)| value)
+            .or_else(|| {
+                let (source, arg, member, projection) = self.forwarded_reference(tr, args, name)?;
+                let value = p.unique_assoc_of_targs(t, source, &[arg], member)?;
+                match projection {
+                    Some(next) => p.assoc_of(value, next),
+                    None => Some(value),
+                }
+            })
+    }
+
+    /// An associated type provided through a unique reference predicate,
+    /// directly or via another associated type on the predicate's result.
+    #[cold]
+    pub(crate) fn forwarded_reference(&self, tr: &str, args: &[Ty], name: &str) -> Option<(&str, Ty, &str, Option<&str>)> {
+        let [clause] = self.clauses.get(tr)?.as_slice() else { return None };
+        let Some(receiver @ Ty::Param(_)) = clause.self_ty else { return None };
+        let [Ty::Param(target)] = clause.args.as_deref()? else { return None };
+        let [arg] = args else { return None };
+        let (_, result) = clause.assocs.iter().find(|(a, _)| a == name)? else { return None };
+        if !clause.exact || !clause.where_ok || receiver == Ty::Param(*target) { return None; }
+        let (slot, projection) = match result {
+            Ty::Param(_) => (result, None),
+            Ty::Assoc(a) if matches!(a.base, Ty::Param(_)) => (&a.base, Some(a.name.as_ref())),
+            _ => return None,
+        };
+        let mut predicates = clause.body.iter().filter(|b| b.ty == receiver && b.eqs_read
+            && b.eqs.iter().any(|(_, value)| value == slot));
+        let (Some(pred), None) = (predicates.next(), predicates.next()) else { return None };
+        let [Ty::Ref(m, Ty::Param(k))] = pred.args.as_deref()? else { return None };
+        if k != target { return None; }
+        let mut bindings = pred.eqs.iter().filter(|(_, value)| value == slot);
+        let (Some((member, _)), None) = (bindings.next(), bindings.next()) else { return None };
+        Some((&pred.tr, Ty::Ref(*m, crate::types::intern(*arg)), member, projection))
     }
 
     /// Resolve a binding of a concrete function pointer when no region information is needed.

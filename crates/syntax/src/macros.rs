@@ -2406,6 +2406,11 @@ struct DefinitionEditions<'a> {
     locations: Option<LocationTranscription<'a>>,
     /// The `$x` occurrence for the next argument token, the first of a fragment (OriginMark::Occurrence)
     occurrence: Option<(u32, u32)>,
+    // A substituted expression reused within one transcription has the
+    // same input span. A standalone substitution can supply the start
+    // of a later joined span. Two separate postfix chains have their
+    // own starts (e.g. `$a.as_ptr()` and `$a.len()`).
+    fragment_starts: HashMap<usize, usize>,
     /// Whether the template tokens being transcribed are a struct literal's fields, `S { $x }`
     struct_fields: bool,
 }
@@ -3527,9 +3532,20 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                             (Some(Pt::Tok(amp @ TokenTree::Punct(p))), Some(Pt::Tok(TokenTree::Ident(m)))) if p.as_char() == '&' && m == "mut" => Some(amp),
                             _ => None,
                         };
+                        let mut site = span_start(*var_span);
+                        if *origin == FragmentOrigin::Parsed && !*ty
+                            && let (Some(at), Some(first)) = (site, ts.first())
+                            && let Some(key) = span_start(first.span())
+                        {
+                            if joined {
+                                site = editions.fragment_starts.get(&key).copied().or(site);
+                            } else {
+                                editions.fragment_starts.entry(key).or_insert(at);
+                            }
+                        }
                         editions.occurrence_at(match reference {
                             Some(amp) => span_start(amp.span()),
-                            None if joined => span_start(*var_span),
+                            None if joined => site,
                             None => None,
                         });
                         // (the parentheses that keep its precedence stand for the fragment)
@@ -6798,6 +6814,7 @@ fn expand_joined(
                                 marks: Vec::new(),
                                 locations: track_locations.then_some(LocationTranscription { template: &template_location, input: &input_location }),
                                 occurrence: None,
+                                fragment_starts: HashMap::default(),
                                 struct_fields: false,
                             });
                             if (!binds.is_empty() || r.pat.is_empty()) && let Some((span, input, msg)) = restricted_path(r, &binds, src, || matches_pattern(b, &toks, &close, &depth, i)) {
