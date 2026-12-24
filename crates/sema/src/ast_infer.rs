@@ -7394,10 +7394,16 @@ impl Inf<'_> {
                 return self.apply(callee, vec![vv], 0);
             }
         }
+        // (the path alone is rewritten: the argument is inferred, and recorded, as itself, so the type checker's copy of
+        // it takes its records, bstr's `std::borrow::Cow::from(BString::from(vec![7u8]))` the From impl of a Vec)
         if let (Expr::Path(None, p), [_]) = (f, args)
             && let Some(path) = self.prog.qualified_cow_from(p)
         {
-            return self.expr_kept(Expr::Call(Box::new(Expr::Path(None, path)), args.to_vec()), false);
+            let ki = self.keep.len();
+            self.keep.push(vec![Expr::Path(None, path)]);
+            let short: *const Expr = &self.keep[ki][0];
+            // SAFETY: as expr_kept's, keep's elements stay where they are until the inference ends
+            return self.call(unsafe { &*short }, args, None);
         }
         // (and through a type parameter that is one of them, `X::from(a)` with `X: From<[T; N]>` and X a VecDeque<T>:
         // the array as a Vec of its elements, as the code generator moves it into one)

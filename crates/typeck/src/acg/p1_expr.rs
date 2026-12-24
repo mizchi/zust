@@ -11660,6 +11660,7 @@ impl Cx<'_> {
             && let Some(path) = self.prog.qualified_cow_from(p)
         {
             let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path)), cargs.clone()));
+            self.copy_lets(c, call);
             return self.cow_conversion(c, call, expected);
         }
         // (`Cow::from(c)` with c a Cow, a prelude type written without its arguments: std's `impl<T> From<T> for T`, the
