@@ -2271,6 +2271,8 @@ struct UseScopes<'a> {
     uses: Vec<(bool, bool)>,
     /// The blocks with a `use super::*;`: a module's body that has one sees its parent's imports
     super_globs: Vec<bool>,
+    /// The blocks with a `use crate::*;`: a module's body that has one sees its crate root's imports
+    crate_globs: Vec<bool>,
     imports: Vec<(usize, usize)>,
     from_module: Vec<usize>,
     modules: Vec<(usize, &'a str, ModuleTarget)>,
@@ -2404,6 +2406,17 @@ impl UseScopes<'_> {
                 return from_m && !other;
             }
             if module && !self.super_globs[slot] {
+                // (flume's `use crate::*;` in a module: the root's `use std::sync::atomic::Ordering` is its own. A
+                // dependency's root is the outermost module around it, its `pub mod name { .. }` in a workspace)
+                if self.crate_globs[slot] {
+                    let wrapper = self.enclosing_blocks(i).filter(|&(_, module)| module).last().map(|(s, _)| s);
+                    for root in wrapper.filter(|&s| s != slot).into_iter().chain([0]) {
+                        let (from_m, other) = self.uses[root];
+                        if from_m || other {
+                            return from_m && !other;
+                        }
+                    }
+                }
                 return false;
             }
         }
@@ -2621,6 +2634,7 @@ fn use_scopes_base<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> UseScopesBa
     let mut sc = UseScopes {
         uses: vec![(false, false); blocks.len() + 1],
         super_globs: vec![false; blocks.len() + 1],
+        crate_globs: vec![false; blocks.len() + 1],
         blocks,
         parents,
         imports: vec![],
@@ -2654,6 +2668,9 @@ fn use_scopes_base<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> UseScopesBa
             // (`use super::*;`: the module's parent's imports are its own too)
             if tree.chars().filter(|c| !c.is_whitespace()).eq("super::*".chars()) {
                 sc.super_globs[slot] = true;
+            }
+            if tree.chars().filter(|c| !c.is_whitespace()).eq("crate::*".chars()) {
+                sc.crate_globs[slot] = true;
             }
             next = j + 1;
         } else if word(k, b"mod") && toks.get(k + 2).is_some()
