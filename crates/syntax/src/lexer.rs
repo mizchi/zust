@@ -538,6 +538,8 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
             if c == b'r' && i + 2 < n && s[i + 1] == b'#' && is_ident_start(s[i + 2]) {
                 i += 2; // raw ident
             }
+            // The first byte (also after r#) already passed is_ident_start.
+            i += 1;
             while i < n && is_ident_cont(s[i]) {
                 i += 1;
             }
@@ -571,6 +573,7 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
             continue;
         }
         if c.is_ascii_digit() {
+            i += 1;
             while i < n
                 && (is_ident_cont(s[i]) || (s[i] == b'.' && i + 1 < n && s[i + 1].is_ascii_digit()))
             {
