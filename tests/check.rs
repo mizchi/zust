@@ -750,6 +750,16 @@ fn future_output_equality_rejects_conflicting_branches() {
 }
 
 #[test]
+fn slice_callback_checks_competing_bounds_before_instantiation() {
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    let source = include_str!("acg/slice_callback_bounds.rs");
+    assert!(check(source).is_empty());
+    let ambiguous = source.replace("T: A>", "T: A + B>");
+    let errors = check(&ambiguous);
+    assert!(errors.iter().any(|d| d.msg.contains("E0034")), "{errors:?}");
+}
+
+#[test]
 fn iterator_callback_parameter_requires_the_method_bound() {
     let source = r#"
 trait BitBlock { fn count_ones(self) -> u32; }

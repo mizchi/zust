@@ -2190,15 +2190,23 @@ impl Cx<'_> {
         if self.prog.ref_dispatch.contains_key(method) || self.prog.multi_blanket_methods.contains(method) {
             return false;
         }
-        let Some(bounds) = self.parameter_bounds(receiver) else { return false };
-        let Expr::Path(None, path) = strip_paren(receiver) else { return false };
-        let Some(name) = ident_of(path) else { return false };
-        let Some(declared) = self.generic_body.and_then(|body| body.sig.params.iter().find_map(|(pat, ty)| {
-            matches!(pat, Pat::Ident(_, _, argument, None) if argument == name).then_some(ty)
-        })) else { return false };
-        let (depth, last_ref) = match declared {
-            crate::parse::Ty::Ref(_, mutable, _) => (1, Some(*mutable)),
-            _ => (0, None),
+        let (bounds, depth, last_ref) = if let Some(bounds) = self.parameter_bounds(receiver) {
+            let Expr::Path(None, path) = strip_paren(receiver) else { return false };
+            let Some(name) = ident_of(path) else { return false };
+            let Some(declared) = self.generic_body.and_then(|body| body.sig.params.iter().find_map(|(pat, ty)| {
+                matches!(pat, Pat::Ident(_, _, argument, None) if argument == name).then_some(ty)
+            })) else { return false };
+            match declared {
+                crate::parse::Ty::Ref(_, mutable, _) => (bounds, 1, Some(*mutable)),
+                _ => (bounds, 0, None),
+            }
+        } else if let Some(Ty::Ref(mutable, Ty::Param(index))) = self.gen_ty(receiver, 0) {
+            // An inferred callback parameter can be a reference to the
+            // enclosing function's type parameter, with competing bounds.
+            let Some((_, bounds)) = self.prog.sigs[self.root as usize].generics.get(*index as usize) else { return false };
+            (bounds.as_slice(), 1, Some(mutable))
+        } else {
+            return false;
         };
         let mut first = None;
         let mut rank = usize::MAX;
