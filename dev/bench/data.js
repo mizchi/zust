@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798101302219,
+  "lastUpdate": 1798103286535,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -256943,6 +256943,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 65.108,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f26556ae4e312fabf7fab721bae2b65b6cccb079",
+          "message": "feat(zustscript): optional fields `note?: T` (#2553)\n\n* zustscript: an Option<T> is `T | undefined` in JS, everywhere\n\n`Some(x)` is `x` and `None` is `undefined`: in records, arrays, callbacks\nand generics, as the arguments and results of exported functions were\nalready. TS and zustscript hold the same values, so nothing is converted\non the way: the `$ts_` / `$z_` wrappers and the conversions of an extern's\narguments are gone. `null` from JS reads as `None` too.\n\n`Some(None)` and `Some(())` would be mistaken for `None`: they are in a box,\n`{ $some: true, _0: undefined }`. A `Some` of a type parameter's value looks\nat run time whether it needs one.\n\nA record's `Option` field is `x?: T | undefined` in the `.d.ts`. To wasm an\n`Option` goes as before; the byte schema has an `[\"opt\", schema]` for it.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: read TS's optional fields as Option\n\n`import type` reads a field `x?: T` or `x: T | undefined` as `Option<T>`,\nwhose JS value is the same, in records and in a union's members. It was an\nerror that made the whole type unusable. `null` beside `undefined` reads as\n`None`. A field that takes only `null` is still an error: zsc writes\n`undefined` for `None`.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* feat(zustscript): optional fields `note?: T`\n\n`note?: T` in a record type is an `Option<T>` that a record literal or a JSX element may leave out, and that takes a\n`T` as it is (`note: \"x\"` is `Some(\"x\")`). A TS field `x?: T` read with `import type` may be left out too.\n\nAlso: an optional tag of a TS union (`kind?: \"a\"`) at the end of a line was read as a required one.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* fix(zustscript): a TS field's `null` is read as `undefined`\n\nA field `zip?: string | null` returned as it is gave TS a `null` under the type `string | undefined`.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-24T08:40:48Z",
+          "tree_id": "935a0fd8448cb2986c89c47f2dd8134d87cd966b",
+          "url": "https://github.com/mizchi/zust/commit/f26556ae4e312fabf7fab721bae2b65b6cccb079"
+        },
+        "date": 1798103284887,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 99.142,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.674,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 13.996,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 12.061,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 45.27,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.375,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.5,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.547,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 131.48,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 771.21,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 382.503,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.731,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 51.462,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 56.46,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 94.152,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.719,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2014.969,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.547,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 557.24,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3842.366,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 52.521,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 88.145,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 39.581,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 50.493,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 94.126,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 137.34,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 35.751,
             "unit": "ms"
           }
         ]
