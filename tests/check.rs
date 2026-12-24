@@ -1443,6 +1443,18 @@ fn main() {}"#;
 }
 
 #[test]
+fn future_layout_checks_projected_static_bounds() {
+    let valid = include_str!("acg/future_static_projection.rs");
+    let mut session = Session::new(Options { edition: 2021, ..Options::default() });
+    let errors = session.check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
+    let borrowed = valid.replace("let mut conn", "let n = 42; let mut conn")
+        .replace("Server(std::future::ready(()))", "Server(&n)");
+    assert_ne!(borrowed, valid);
+    assert!(!session.check(&borrowed).is_empty());
+}
+
+#[test]
 fn projection_inference_checks_the_selected_impl_lifetimes() {
     let valid = include_str!("acg/projection_unrelated_lifetime.rs");
     let check = |source: &str| Session::new(Options::default()).check(source);
