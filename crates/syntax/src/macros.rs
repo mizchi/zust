@@ -6519,6 +6519,15 @@ fn expand_joined(
                     if qualified && aliases.has_local_alias(key) {
                         return None;
                     }
+                    // A local location macro shadows the built-in only inside
+                    // the textual range of its definition. An aliased import
+                    // elsewhere must not change earlier uses.
+                    if !qualified && matches!(key, "module_path" | "file" | "line" | "column")
+                        && local_macros.names.contains_key(key)
+                        && local_macros.target(key, ident_start, &origins.edits).is_none()
+                    {
+                        return None;
+                    }
                     let direct = macros.get(key)?;
                     // A generated local macro can be defined at several sites. Its
                     // literal references belong to the definition visible here.
@@ -8123,6 +8132,11 @@ fn find_calls(
                     };
                     let direct = || {
                         if !unqualified && aliases.is_some_and(|(aliases, _)| aliases.has_local_alias(key)) {
+                            None
+                        } else if unqualified && matches!(key, "module_path" | "file" | "line" | "column")
+                            && local_macros.names.contains_key(key)
+                            && local_macros.target(key, name.span().byte_range().start, &origins.edits).is_none()
+                        {
                             None
                         } else if unqualified && local_macros.names.get(key).is_some_and(|defs| defs.len() > 1)
                             && let Some(target) = local_macros.target(key, name.span().byte_range().start, &origins.edits)
