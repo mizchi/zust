@@ -1452,6 +1452,11 @@ fn future_layout_checks_projected_static_bounds() {
         .replace("Server(std::future::ready(()))", "Server(&n)");
     assert_ne!(borrowed, valid);
     assert!(!session.check(&borrowed).is_empty());
+    let empty = valid.replace("Server(std::future::ready(()))", "Server(|| 42)");
+    let errors = session.check(&empty);
+    assert!(errors.is_empty(), "{errors:?}");
+    let capture = borrowed.replace("Server(&n)", "Server(|| n)");
+    assert!(!session.check(&capture).is_empty());
 }
 
 #[test]

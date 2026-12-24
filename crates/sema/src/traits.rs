@@ -5741,7 +5741,7 @@ impl Cx<'_> {
             // has its own static requirement. Check both with that solution.
             if tr == Some("Future") && let Some(parameters) = self.db.future_static_bounds.get(&c.item)
                 && (!self.search.region_free || !parameters.iter().all(|&param| {
-                    sub.isubst(param, &sol, 0).is_some_and(|ty| self.p.types_without_lifetimes(ty, 0))
+                    sub.isubst(param, &sol, 0).is_some_and(|ty| self.p.future_bound_is_static(ty))
                 }))
             {
                 return None;
