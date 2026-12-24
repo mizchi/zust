@@ -1425,7 +1425,7 @@ impl TraitDb {
             auto_cycles: Cell::new(0),
             auto_proofs: RefCell::new(FxSet::default()),
         });
-        let search = Search { region_free: true, expand_trait_defaults: layout.is_some(), future_layout: layout.as_ref(), ..Search::default() };
+        let search = Search { region_free: true, expand_trait_defaults: layout.is_some() || args.is_some_and(|a| !a.is_empty()), future_layout: layout.as_ref(), ..Search::default() };
         let cx = Cx { db: self, p, search, steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
         cx.normalize(t, name, Some(tr), args)
     }
