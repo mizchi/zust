@@ -6160,6 +6160,10 @@ impl Cx<'_> {
         // (Bk::confined))
         if self.bk_on() && self.user_code {
             if let Some(&rt) = args.get(ri) {
+                let removal = match c {
+                    Expr::Closure(_, _, _, body, _) => self.removal_receiver(body),
+                    _ => None,
+                };
                 if !self.bk_ty(rt).1 || matches!(c, Expr::Closure(_, _, _, b, _) if borrowck::static_results(b)) {
                     if let Some(ls) = self.bk.cap_loans.get(&(c as *const Expr as usize)).cloned() {
                         for ln in ls {
@@ -6217,6 +6221,15 @@ impl Cx<'_> {
                         }).collect();
                         let Some(l) = self.bk.locals.get(lo.place.local as usize) else { continue };
                         let (name, lt) = (l.name.clone(), l.ty);
+                        if let Some(receiver) = removal && fs.is_empty() {
+                            if receiver == name {
+                                self.bk.confined.insert(ln, sid);
+                                self.bk.confined_as.insert(ln, lo.place.local);
+                            } else {
+                                self.bk_confine_capture(c as *const Expr as usize, Some(ln), lo.place.local, sid);
+                            }
+                            continue;
+                        }
                         if fs.is_empty() && predicate == Some(name.as_str()) {
                             self.bk.confined.insert(ln, sid);
                             continue;
@@ -6378,6 +6391,10 @@ impl Cx<'_> {
                         let Some(l) = self.bk.locals.get(local as usize) else { continue };
                         let (name, lt) = (l.name.clone(), l.ty);
                         if name.starts_with('<') || !cd.captures.contains(&name) {
+                            continue;
+                        }
+                        if removal.is_some_and(|receiver| receiver != name) {
+                            self.bk_confine_capture(c as *const Expr as usize, None, local, sid);
                             continue;
                         }
                         if let Some(future) = self.pinned_future(lt, true).filter(|_| crate::ast_closure::pin_poll_uses_only(c, &name)) {
