@@ -4454,6 +4454,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if sc.has("Cow") {
         need.extend(["Cow", "__CowStr", "__CowSized", "__CowOwned", "Deref", "deref", "into_owned", "to_vec", "__exr_slice_to_vec", "Vec", "String"]);
+        // (the Debug of a `Cow<Path>` and a `Cow<CStr>`)
+        if sc.has(":?") || sc.has("Debug") || sc.has("dbg!") {
+            need.insert("__cow_debug");
+        }
     }
     if need.contains("CStr") && (need.contains("Cow") || need.contains("ToOwned")) {
         need.extend(["CString", "ToOwned", "Owned", "to_owned", "Borrow", "borrow", "as_c_str"]);
@@ -6018,7 +6022,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if dyn_cmp_super {
         need.extend(["__exr_eq_dyn", "__exr_pcmp_dyn", "__exr_pcmp_m", "__exr_pcmp_fl", "__exr_cmp", "__exr_ordering", "__exr_pord_code", "__exr_ord_i32"]);
     }
-    let cmp_impl = user_impls.iter().any(|t| matches!(t.as_str(), "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
+    let mut cmp_impl = user_impls.iter().any(|t| matches!(t.as_str(), "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Clone" | "Copy" | "Default"))
         || need.contains("Reverse") || need.contains("SipHasher") || weak_default || lock_default || dyn_cmp_super;
     // (the gates that keep `trait Default`'s declaration without a comparison impl of the program's, and so whether
     // the prelude holds it: an impl of Default of the prelude's own needs it)
@@ -6211,11 +6215,54 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         op_impls.push("AsRef");
         need.insert("__cow_sized_asref");
     }
-    if need.contains("__CowOsStr") && !need.contains("__cow_os_str_eq")
-        && (sc.has("==") || sc.has("!=") || sc.has("assert_eq!") || sc.has("assert_ne!"))
-    {
+    // (a Cow's comparisons, by an operator, a comparing macro or a bound naming the trait (`X: PartialOrd<&Path>`))
+    let cow_cmp = |sc: &mut PreludeScan| {
+        sc.has("==") || sc.has("!=") || sc.has("assert_eq!") || sc.has("assert_ne!") || sc.has("PartialEq") || sc.has("PartialOrd")
+            || sc.has("partial_cmp")
+    };
+    if need.contains("__CowOsStr") && !need.contains("__cow_os_str_eq") && cow_cmp(&mut sc) {
         op_impls.push("PartialEq");
         need.insert("__cow_os_str_eq");
+    }
+    if need.contains("__CowPath") && cow_cmp(&mut sc) {
+        need.insert("__cow_path_cmp");
+    }
+    // (their orders, with the trait's declaration: only for a program that names PartialOrd or partial_cmp)
+    if (need.contains("__CowOsStr") || need.contains("__CowPath")) && (sc.has("PartialOrd") || sc.has("partial_cmp")) {
+        // (and the glue `a < b` takes to an impl with a right-hand side)
+        need.extend(["partial_cmp", "__exr_ord_i32", "__exr_pord_code"]);
+        for (owner, gate) in [("__CowOsStr", "__cow_os_str_ord"), ("__CowPath", "__cow_path_ord")] {
+            if need.contains(owner) {
+                need.insert(gate);
+            }
+        }
+        cmp_impl = true;
+    }
+    let cow_from = ["From", "from", "Into", "into"].iter().any(|n| need.contains(n));
+    if need.contains("__CowPath") && cow_from {
+        if !op_impls.contains(&"From") {
+            op_impls.push("From");
+        }
+        need.insert("__cow_path_from");
+    }
+    if need.contains("__CowOwned") && need.contains("CStr") && (cow_from || cow_cmp(&mut sc)) {
+        if !op_impls.contains(&"From") {
+            op_impls.push("From");
+        }
+        need.extend(["__cow_cstr", "to_bytes", "as_c_str"]);
+    }
+    // (a `Cow<[T]>`'s comparisons: for a program that writes one beside a comparison)
+    if need.contains("Cow") && ["Cow<[", "Cow<'static, [", "Cow<'_, [", "Cow<'a, ["].iter().any(|t| sc.has(t)) && cow_cmp(&mut sc) {
+        need.extend(["__cow_slice_eq", "__cow_slice_eq_items", "__cow_slice_of"]);
+    }
+    if need.contains("Cow") && (need.contains("collect") || sc.has("FromIterator")) {
+        need.insert("__cow_slice_from_iter");
+    }
+    // (a Cow of a sized value's comparisons, order and hash, with the traits' declarations: for a program that
+    // compares or names one of the traits)
+    if need.contains("__CowSized") && (cow_cmp(&mut sc) || ["Eq", "Ord", "Hash"].iter().any(|w| sc.has(w) && sc.any(w, &|src| names_word(src, w)))) {
+        need.extend(["__cow_sized_cmp", "eq", "partial_cmp", "cmp", "hash"]);
+        cmp_impl = true;
     }
     if (need.contains("Rc") || need.contains("Arc")) && need.contains("as_deref") {
         need.insert("__rc_as_deref");
@@ -6673,7 +6720,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         // may add to a Cow)
         if !cow_add && need.contains("__CowStr")
             && (((sc.has_own("Cow") || sc.has_own("_lossy")) && sc.has_own("+"))
-                || ((sc.has("Cow") || sc.has("_lossy")) && ["+ \"", "+= \"", "+ &", "+= &"].iter().any(|op| sc.has(op))))
+                || ((sc.has("Cow") || sc.has("_lossy")) && ["+ \"", "+= \"", "+ &", "+= &"].iter().any(|op| sc.has(op)))
+                // (or a bound that names the trait, `X: AddAssign<&str>` of a `Cow<str>`)
+                || (sc.has("Cow") && ["Add", "AddAssign"].iter().any(|w| sc.has(w) && sc.any(w, &|src| names_word(src, w)))))
         {
             cow_add = true;
             changed = true;

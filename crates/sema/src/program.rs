@@ -10585,6 +10585,18 @@ impl Program {
                 return self.implements(t, n);
             }
             let head = |s: &str| s.split('<').next().unwrap_or(s).to_string();
+            // (X as a type, resolved when its text does not tell: written with a path or a lifetime
+            // (`std::borrow::Cow<'static, [i32]>`), or matched against an impl's argument that is no named type with
+            // parameters (`impl<T: PartialEq<U>, U> PartialEq<&[U]> for Cow<[T]>`))
+            let xt = std::cell::OnceCell::new();
+            let x_ty = || *xt.get_or_init(|| {
+                crate::ast_summary::bound_args(&format!("{n}<{x}>"))
+                    .and_then(|(_, inputs)| match inputs.as_slice() { [input] => self.resolve(input).ok(), _ => None })
+                    .filter(|&xt| !self.has_param(xt) && !self.names_placeholder(xt, 0))
+            });
+            if (x.contains("::") || x.contains('\'')) && x_ty() == Some(t) {
+                return self.implements(t, n);
+            }
             // (the impls' `eq` / `partial_cmp`, `fn eq(&self, other: &Rhs)`: Self matched by t, Rhs by X)
             let fits = if n == "PartialEq" { &self.peq } else { &self.pord }.iter().any(|&id| {
                 let sg = &self.sigs[id as usize];
@@ -10593,7 +10605,12 @@ impl Program {
                 self.match_ty(*st, t, &mut sol)
                     && match self.partial_subst(*rt, &sol) {
                         Ty::Param(_) => true,
-                        at if self.has_param(at) => head(&squeeze(&self.tn(at))) == head(&x2),
+                        at if self.has_param(at) => {
+                            let named = head(&squeeze(&self.tn(at)));
+                            named == head(&x2)
+                                || (named.starts_with(['&', '[']) || x.contains("::") || x.contains('\''))
+                                    && x_ty().is_some_and(|xt| self.match_ty_exact(at, xt, &mut sol))
+                        }
                         at => squeeze(&self.tn(at)) == x2,
                     }
             });
@@ -10635,7 +10652,8 @@ impl Program {
                 // (and std's LinkedList, PathBuf (of anything AsRef<Path>), `Rc<[T]>` and `Arc<[T]>`, whose collect the
                 // prelude's `__FromIter` impls are)
                 let prelude = self.is_prelude_struct(sid);
-                if prelude && (matches!(n, "LinkedList" | "PathBuf")
+                // (and a `Cow<str>`'s, of chars, strs or Strings, and a `Cow<[T]>`'s, both Owned)
+                if prelude && (matches!(n, "LinkedList" | "PathBuf" | "__CowStr" | "Cow")
                     || matches!(n, "Rc" | "Arc") && matches!(self.structs[sid as usize].args.first(), Some(Ty::Slice(_))))
                 {
                     return true;
@@ -10891,9 +10909,12 @@ impl Program {
                 self.structs[sid as usize].args.iter().all(|&a| self.implements(a, tr))
             }
             // Vec, String and Cow<str> compare by their contents.
+            // (and the Cow of a sized type is Eq when what it holds is: the prelude's `impl<T: Eq> Eq for __CowSized<T>
+            // {}`, which has no member to keep it)
             Ty::Struct(sid)
                 if matches!(tr, "PartialOrd" | "Ord" | "Eq" | "Hash" | "PartialEq" | "Clone")
-                    && matches!(self.structs[self.base_of(sid) as usize].name.as_str(), "Vec" | "String" | "__CowStr") =>
+                    && matches!(self.structs[self.base_of(sid) as usize].name.as_str(), "Vec" | "String" | "__CowStr")
+                    || tr == "Eq" && self.structs[self.base_of(sid) as usize].name == "__CowSized" && self.is_prelude_struct(sid) =>
             {
                 self.structs[sid as usize].args.iter().all(|&a| self.implements(a, tr))
             }
