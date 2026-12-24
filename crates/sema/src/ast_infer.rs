@@ -5350,6 +5350,15 @@ impl Inf<'_> {
                         return self.known(t);
                     }
                 }
+                // (an integer's own, `Self::MIN` in clap_builder's `impl ValueParserFactory for u8`, where the name is
+                // also NonZero's `MIN`: the integer, so `let start: i64 = Self::MIN.into();` takes `From<u8>`)
+                if let Some(it) = inst.filter(|t| t.is_int()) {
+                    match p.segs[1].name.as_str() {
+                        "MIN" | "MAX" => return self.known(it),
+                        "BITS" => return self.known(Ty::U32),
+                        _ => {}
+                    }
+                }
                 let t = self.prog.consts[cs[0] as usize].ty;
                 if t.is_int() && cs.iter().all(|&c| self.prog.consts[c as usize].ty == t) {
                     self.known(t)
