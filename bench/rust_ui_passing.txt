@@ -5450,6 +5450,7 @@ check-pass	intrinsics/issue-84297-reifying-copy.rs
 compile-fail	intrinsics/transmute-phantomdata-generic-unequal-size.rs
 compile-fail	intrinsics/unchecked_math_unstable.rs
 run-pass	intrinsics/volatile-composite-types.rs
+run-pass	io-checks/write-macro-error.rs
 check-pass	iterators/array-of-ranges.rs
 check-pass	iterators/array.rs
 compile-fail	iterators/bound.rs

@@ -4343,7 +4343,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if need.contains("write") || need.contains("writeln") || need.contains("write_fmt") {
         if need.contains("Write") {
-            need.extend(["write_fmt", "write_all", "__exr_fmt_arguments"]);
+            need.extend(["write_fmt", "write_all", "__exr_fmt_arguments", "__exr_fmt_status", "__exr_io_piece", "__exr_io_start"]);
         } else if need.contains("__FWr") || need.contains("write_fmt") {
             need.extend(["write_fmt", "__exr_fmt_arguments"]);
         }

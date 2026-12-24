@@ -487,6 +487,20 @@ impl Cx<'_> {
             }
             rt = *i;
         }
+        // Follow an owning pointer to a borrowed string, e.g. Box<&str>.
+        if boxed && matches!(string_rt, Ty::Ref(_, Ty::Str))
+            && (matches!(name.as_str(), "contains" | "split_whitespace" | "len" | "is_empty")
+                || self.prog.index.contains_key(&format!("__exr_str_{}", crate::prelude::str_method_name(&name))))
+        {
+            let mut receiver = Expr::Paren(Box::new(mc_recv.clone()));
+            for _ in 0..layers {
+                receiver = Expr::Unary("*".into(), Box::new(receiver), Default::default());
+            }
+            let mut call = mc.clone();
+            if let Expr::MethodCall(r, ..) = &mut call { **r = receiver; }
+            let call = self.keep_expr(call);
+            return self.str_method(call);
+        }
         // Methods of String that String itself does not have (split etc.) are &str's methods
         if let st @ Ty::Struct(sid) = if boxed { string_rt } else { rt } {
             let rt = st;

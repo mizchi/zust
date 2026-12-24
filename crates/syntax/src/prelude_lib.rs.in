@@ -7513,6 +7513,7 @@ fn __exr_str_chars<G>(s: &str) -> Chars {
 pub struct __FmtError;
 
 pub struct Formatter {
+    failed: bool,
     buf: &mut String,
     // 書式指定 ({:>8} / {:08.3x} など)
     width: usize,
@@ -7837,8 +7838,27 @@ fn __exr_string_cap<G>(n: usize) -> String {
     s
 }
 
+fn __exr_fmt_status<G>(f: &mut Formatter, result: Result<(), __FmtError>) {
+    if result.is_err() { f.failed = true; }
+}
+
+fn __exr_io_start<G>() -> Result<(), IoError> { Ok(()) }
+
+fn __exr_io_piece<W: Write>(w: &mut W, f: &mut Formatter, result: &mut Result<(), IoError>) -> bool {
+    if !f.buf.is_empty() {
+        *result = w.write_all(f.buf.as_str().as_bytes());
+        if result.is_err() { return false; }
+        f.buf.clear();
+    }
+    if f.failed {
+        panic!("a formatting trait implementation returned an error when the underlying stream did not");
+    }
+    true
+}
+
 fn __exr_formatter<G>(buf: &mut String) -> Formatter {
     Formatter {
+        failed: false,
         buf: buf,
         width: 0,
         fill_c: ' ',
