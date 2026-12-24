@@ -3824,7 +3824,7 @@ impl Session {
             return Err(e);
         }
         // (E0276: an impl's method whose own type parameter has a bound the trait's does not give)
-        if let Some(e) = stricter_impl_bound(&src, &items[..user_src], &ext_items) {
+        if let Some(e) = stricter_impl_bound(&src, &items[..user_src], &sums[..user_src], &ext_items) {
             return Err(e);
         }
         // (E0276: an impl's method whose where clause bounds the impl's lifetimes or types by a lifetime the trait's,
@@ -26402,21 +26402,21 @@ fn sig_type_pieces(t: &str) -> Vec<&str> {
 /// lifetimes, nor the impl's own parameters. Then a parameter the impl leaves Sized where the trait's is `?Sized`.
 /// Only read for a program with a trait with a generic method
 /// ext: the dependencies' items (ext_items): their traits are read, their impls not checked (their own builds did)
-fn stricter_impl_bound(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
+fn stricter_impl_bound(src: &str, items: &[SrcItem], sums: &[Summary], ext: &[bool]) -> Option<String> {
     let text = |it: &SrcItem| src.get(it.start..it.end).unwrap_or("");
     // (a trait member with type parameters of its own: `fn f<T` before its `(`)
     let generic_fn = |t: &str| t.find('(').is_some_and(|p| t[..p].contains('<') && t[..p].contains("fn "));
     let own_member = items.iter().enumerate().any(|(i, it)| matches!(it.kind, crate::lexer::ItemKind::ImplMember(_)) && !ext.get(i).copied().unwrap_or(false));
-    if !own_member || !items.iter().any(|it| matches!(it.kind, crate::lexer::ItemKind::TraitMember(_)) && generic_fn(text(it))) {
+    if !own_member || !items.iter().any(|it| matches!(it.kind, crate::lexer::ItemKind::ImplMember(_)) && text(it).contains("where")) && !items.iter().any(|it| matches!(it.kind, crate::lexer::ItemKind::TraitMember(_)) && generic_fn(text(it))) {
         return None;
     }
-    let (line, col, m) = stricter_impl_bound_in(src, items, ext)?;
+    let (line, col, m) = stricter_impl_bound_in(src, items, sums, ext)?;
     Some(format!("{line}:{col}: {m}"))
 }
 
 #[cold]
 #[inline(never)]
-fn stricter_impl_bound_in(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<(usize, usize, String)> {
+fn stricter_impl_bound_in(src: &str, items: &[SrcItem], sums: &[Summary], ext: &[bool]) -> Option<(usize, usize, String)> {
     use crate::lexer::ItemKind as K;
     let text = |it: &SrcItem| src.get(it.start..it.end).unwrap_or("");
     let generic_fn = |t: &str| t.find('(').is_some_and(|p| t[..p].contains('<') && t[..p].contains("fn "));
@@ -26597,14 +26597,12 @@ fn stricter_impl_bound_in(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<
         let r = t[k..].trim_start();
         Some(&r[..r.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(r.len())])
     }
-    // (the generic methods of the program's traits, by trait and name; their signatures parsed once each)
+    // (the methods of the program's traits, by trait and name; their signatures parsed once each)
     let mut decls: crate::fxhash::FxMap<(u32, &str), &SrcItem> = Default::default();
     for d in items {
         if let K::TraitMember(th) = d.kind {
-            if generic_fn(text(d)) {
-                if let Some(n) = fn_name(text(d)) {
-                    decls.insert((th, n), d);
-                }
+            if let Some(n) = fn_name(text(d)) {
+                decls.insert((th, n), d);
             }
         }
     }
@@ -26668,6 +26666,71 @@ fn stricter_impl_bound_in(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<
         let key = &mt[..fn_body_start(mt).unwrap_or(mt.len())];
         // (whether the impl's header gives the trait `'static`: part of the verdict, with the signature)
         let header = items.get(h as usize).map(|it| text(it)).unwrap_or("");
+        // A method can also constrain the enclosing impl's parameters or Self.
+        // Compare those before the method-only cache: identical signatures on
+        // two different impls need not have the same obligations.
+        if key.contains("where") && let Some(ms) = sig(mt)
+            && let Some(ds) = decl_sigs.entry((th, name)).or_insert_with(|| sig(text(d))).as_ref()
+            && let Some(head) = header.split('{').next()
+            && let Ok(parsed) = crate::parse::parse_file(&format!("{head}{{}}"))
+            && let Some(crate::parse::ItemKind::Impl(g, Some((_, tr)), self_ty, _)) = parsed.items.first().map(|i| &i.kind)
+        {
+            let bounds = |g: &crate::parse::Generics, n: &str| -> Vec<String> {
+                let inline = g.params.iter().filter_map(|param| match param {
+                    GParam::Ty(name, bs, _) if name == n => Some(bs), _ => None,
+                });
+                let preds = g.preds.iter().filter_map(|(t, bs)| match t {
+                    PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == n => Some(bs), _ => None,
+                });
+                inline.chain(preds).flatten().filter_map(|b| match b {
+                    Bound::Trait(false, p) => bound_trait_name(p), _ => None,
+                }).collect()
+            };
+            let at = |pos: crate::parse::Pos| {
+                let offset = if pos.line == 1 { m.start - src[..m.start].rfind('\n').map_or(0, |k| k + 1) } else { 0 };
+                (m.line + pos.line as usize - 1, offset + pos.col as usize + 1)
+            };
+            for (ty, bs) in &ms.generics.preds {
+                let PTy::Path(None, p) = ty else { continue };
+                let [param] = &p.segs[..] else { continue };
+                let n = &param.name;
+                let mut given = bounds(g, n);
+                if n == "Self" {
+                    given.extend(bounds(&ds.generics, n));
+                    given.extend(trait_of.get(&th).cloned());
+                } else if !g.params.iter().any(|q| matches!(q, GParam::Ty(x, ..) if x == n))
+                    || tr.segs.iter().any(|s| !s.args.is_empty()) {
+                    // A trait argument may itself imply a bound on this parameter.
+                    continue;
+                }
+                let given = close(given);
+                for b in bs {
+                    let Bound::Trait(false, path) = b else { continue };
+                    let Some(bound) = bound_trait_name(path) else { continue };
+                    if given.contains(&bound) || path.segs.iter().any(|s| !s.args.is_empty()) { continue; }
+                    let mut msg = "impl has stricter requirements than trait (E0276)".to_string();
+                    if n == "Self" {
+                        let name = crate::parse::ty_text(self_ty);
+                        match bound.as_str() {
+                            "Sized" if impl_self_unsized(src, items, sums, &items[h as usize]) => {}
+                            "Copy" | "Clone" if sums.iter().any(|s| s.structs.iter().any(|(x, _)| *x == name) || s.enums.iter().any(|(x, _)| *x == name))
+                                && !sums.iter().any(|s| s.derives.iter().any(|(x, ts)| *x == name && ts.contains(&bound))
+                                    || s.impl_trait.as_ref() == Some(&bound) && s.impl_self.as_ref() == Some(&name)) => {}
+                            _ => continue,
+                        }
+                        let (l, c) = at(p.pos);
+                        msg.push_str(&format!("\n{l}:{c}: the trait bound `{name}: {bound}` is not satisfied (E0277)"));
+                    } else if bound == "Sized" || supers.contains_key(&bound) {
+                        // Type parameters are Sized by default. A local trait may
+                        // have a blanket impl that covers this parameter.
+                        continue;
+                    }
+                    let (l, c) = at(path.pos);
+                    return Some((l, c, msg));
+                }
+            }
+        }
+        if !generic_fn(text(d)) { continue; }
         let header_static = header[..header.find('{').unwrap_or(header.len())].contains("'static");
         let at = verdicts.entry((th, key, header_static)).or_insert_with(|| {
             let ms = sig(mt)?;
@@ -30122,6 +30185,9 @@ impl Session {
                 if let Some(u) = undeclared_std_collection(src).map(|u| Diagnostic::parse(&u)).filter(|u| (u.line, u.col) < (d.line, d.col)) {
                     return vec![u, d];
                 }
+                if let Some((first, second)) = d.msg.split_once('\n') && first.ends_with("(E0276)") && second.ends_with("(E0277)") {
+                    return vec![Diagnostic { msg: first.to_string(), ..d }, Diagnostic::parse(second)];
+                }
                 return vec![d];
             }
         };
@@ -30169,6 +30235,7 @@ impl Session {
         }
         self.chk_took = n_memo > 0;
         collect_const_errors(&a, src, &mut errs, self.ctx.map.inputs.len() <= 1 && self.ctx.deps.is_empty());
+        const_literal_errors(&a, src, &mut errs);
         merge_const_call_errors(&a, src, &mut errs);
         self.const_lines.clear();
         if errs.is_empty() {
@@ -31046,6 +31113,51 @@ fn const_borrow_error(a: &Analysis, src: &str, c: &crate::program::ConstDef) -> 
     }
     let mode = ConstValueCheck::Borrow { mutable_static: c.stat == Some(true) };
     const_initializer_diagnostic(a, src, c, |expr| const_value_check(&a.prog, expr, c.ty, mode))
+}
+
+/// A literal stored in a scalar constant has to match the declared type even
+/// if no function ever reads the value. Check before lowering uses (which can
+/// fold the literal into the caller) and include impl members without probes.
+fn const_literal_errors(a: &Analysis, src: &str, errors: &mut Vec<String>) {
+    for c in a.prog.consts.iter().take_while(|c| c.item < a.prog.prelude_from) {
+        let ty = c.ty;
+        if a.ext_items.get(c.item as usize) == Some(&true)
+            || !(ty.is_int() || ty.is_float() || matches!(ty, Ty::Bool | Ty::Char | Ty::Ref(false, Ty::Str)))
+        {
+            continue;
+        }
+        if !c.expr.trim_start().starts_with(|ch: char| ch.is_ascii_digit() || matches!(ch, '"' | '\'' | '-' | '(' | 't' | 'f' | 'r')) { continue; }
+        let Some(error) = const_initializer_diagnostic(a, src, c, |expr| {
+            let mut e = crate::acg::strip_paren(expr);
+            if let Expr::Unary(op, x, _) = e && op == "-" { e = crate::acg::strip_paren(x); }
+            let Expr::Lit(token, pos) = e else { return None };
+            let found = lit_ty(e)?;
+            // Unsuffixed numeric literals take their type from the declaration.
+            if token.starts_with(|ch: char| ch.is_ascii_digit())
+                && !token.ends_with(&found)
+                && (if found.starts_with('f') { ty.is_float() } else { ty.is_int() })
+            {
+                return None;
+            }
+            let expected = a.prog.tn(ty);
+            (expected != found).then(|| format!("{}:{}: mismatched types: expected `{expected}`, found `{found}`", pos.line, pos.col + 1))
+        }) else { continue };
+        // A read of the bad constant may have reported the same mismatch
+        // at the reference. Keep independent errors of the same two types.
+        let (init, msg) = error.split_once(": ").unwrap();
+        let name = c.name.rsplit("::").next().unwrap();
+        errors.retain(|e| {
+            let Some(place) = e.strip_suffix(msg).and_then(|s| s.strip_suffix(": ")) else { return true };
+            let Some((l, col)) = place.split_once(':') else { return true };
+            let (Ok(l), Ok(col)) = (l.parse::<usize>(), col.parse::<usize>()) else { return true };
+            let Some(line) = src.lines().nth(l.saturating_sub(1)) else { return true };
+            // A hoisted local may only have the line of the declaration.
+            if col == 1 && init.split_once(':').is_some_and(|(line, _)| line.parse() == Ok(l)) { return false; }
+            let reference = line.get(col.saturating_sub(1)..).unwrap_or("");
+            !reference.strip_prefix(name).is_some_and(|s| !s.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_'))
+        });
+        if !errors.contains(&error) { errors.push(error); }
+    }
 }
 
 fn const_initializer_diagnostic(
