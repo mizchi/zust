@@ -326,8 +326,7 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
     does not infer `V = v128` ("expected `T0`, found `v128`"); an annotation or an intrinsic's value does;
   - `fn f<'a>(x: &&'a T) -> &'a T { x }`: the deref coercion is applied, but the region check takes the outer
     reference's lifetime ("`'_` must outlive `'a`"). With elided lifetimes (`fn as_slice(&self) -> &[u8]`) it passes;
-  - `None => &[]` in a match whose type is `&'a [u8]`: "type annotations needed for an empty array";
-  - zustc's own parser counts the destructuring assignment `(a.x, a.y) = t;` as a `let` (tests/parse.rs).
+  - `None => &[]` in a match whose type is `&'a [u8]`: "type annotations needed for an empty array".
 - `cratebench/ui/run.py` does not run build scripts: a crate gets cargo's variables (`CARGO_PKG_*`) but not what its
   script would give (zago does both).
 - `x.as_ref()` on text takes the `AsRef` targets of all the bounds in scope, not those of `x`'s own parameter: in
@@ -408,9 +407,5 @@ test by test (`cratebench/test_result.md`). fnv, rustc-hash, cfg-if and adler2 m
 - `bench/rust_ui.py --check` checks nothing without `--baseline`: it exits 0 whatever passes. CI runs
   `python3 bench/rust_ui.py --baseline bench/rust_ui_passing.txt --check`, which compares test by test and against
   `bench/rust_ui_ratchet.txt`; run that locally before pushing a change to the compiler.
-- `tests/parse.rs` (`parses_like_syn`) compares zust's parse of the repository's own sources with syn's. zust counts a
-  destructuring assignment (`(a, b) = (c, d);`) as a `let`, so writing one in zust's sources fails the test; assign
-  the parts one by one, through temporaries when a part reads another (`let t = b; b = a; a = t;` for
-  `(a, b) = (b, a)`).
 - `scripts/docs_check.sh --update` may leave the pair `docs/language.md` / `docs/ja/language.md` unjudged
   (`excerpt-budget`), and then fails with 3: the pair is large. A change there may need to be made smaller.

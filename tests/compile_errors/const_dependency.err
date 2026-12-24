@@ -1,0 +1,2 @@
+2:19: attempt to compute `u8::MAX + 1_u8`, which would overflow (E0080)
+3:21: attempt to divide `1_u8` by zero (E0080)
