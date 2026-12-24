@@ -13755,6 +13755,38 @@ impl Error for StripPrefixError {
     fn __err_mark(&self) {}
 }
 
+pub fn __exr_path_starts_with<P: __AsPathStr>(path: &str, base: P) -> bool {
+    let mut remaining = Components::new(path);
+    for part in Components::new(base.__as_path_str()) {
+        if remaining.next() != Some(part) { return false; }
+    }
+    true
+}
+
+pub fn __exr_path_ends_with<P: __AsPathStr>(path: &str, child: P) -> bool {
+    let mut remaining = Components::new(path);
+    let mut suffix = Components::new(child.__as_path_str());
+    while let Some(part) = suffix.next_back() {
+        if remaining.next_back() != Some(part) { return false; }
+    }
+    true
+}
+
+pub fn __exr_path_cmp(left: &str, right: &str) -> i32 {
+    let mut a = Components::new(left);
+    let mut b = Components::new(right);
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return 0,
+            (None, Some(_)) => return -1,
+            (Some(_), None) => return 1,
+            (Some(x), Some(y)) => {
+                if x != y { return if x < y { -1 } else { 1 }; }
+            }
+        }
+    }
+}
+
 pub fn __exr_path_strip_prefix<'a, P: __AsPathStr>(path: &'a str, prefix: P) -> Result<&'a str, StripPrefixError> {
     let mut remaining = Components::new(path);
     for component in Components::new(prefix.__as_path_str()) {

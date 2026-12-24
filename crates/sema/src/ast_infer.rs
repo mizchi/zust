@@ -500,6 +500,7 @@ struct Inf<'p> {
     // binding over one is a path value, `obj.strip_prefix(dir)` std's Path::strip_prefix (cc))
     path_slice_vars: crate::fxhash::FxSet<u32>,
     path_to_owned_calls: Vec<u64>,
+    path_ops: Vec<(crate::parse::Pos, u64)>,
     as_ref_text_results: crate::fxhash::FxMap<usize, crate::program::TextTarget>,
     os_texts: Option<Box<OsTextHints>>,
     /// `b.try_into()` of a `Box<[T]>`: (the Ok type's variable, T's), T taken from the Ok's `Box<[E; N]>` once the uses
@@ -639,6 +640,7 @@ pub struct TextTypes {
     pub os_string_calls: Box<[(crate::parse::Pos, u64)]>,
     pub types: crate::fxhash::FxMap<u64, Option<Ty>>,
     pub path_to_owned: Vec<u64>,
+    pub path_ops: Vec<(crate::parse::Pos, u64)>,
     pub as_ref_text_results: crate::fxhash::FxMap<usize, crate::program::TextTarget>,
     pub opaque_call_types: Option<Box<Vec<OpaqueCallTypes>>>,
     pub future_operand_hints: Option<Box<crate::fxhash::FxMap<usize, Ty>>>,
@@ -867,6 +869,7 @@ fn infer_block(
         path_values: Default::default(),
         path_slice_vars: Default::default(),
         path_to_owned_calls: Vec::new(),
+        path_ops: Vec::new(),
         as_ref_text_results: Default::default(),
         os_texts: None,
         box_try_into: vec![],
@@ -1321,6 +1324,7 @@ fn infer_block(
         future_operand_hints: (!future_operand_hints.is_empty()).then(|| Box::new(future_operand_hints)),
         types: texts,
         path_to_owned: s.path_to_owned_calls,
+        path_ops: s.path_ops,
         as_ref_text_results: s.as_ref_text_results,
         os_string_calls: s.os_texts.map_or_else(Box::default, |hints| hints.calls.into_boxed_slice()),
         opaque_call_types: s.opaque_call_types,
@@ -5963,6 +5967,16 @@ impl Inf<'_> {
                 }
                 v
             }
+            Expr::Binary(op, l, r, sp) if self.prog.track_path_values && matches!(op.as_str(), "==" | "!=" | "<" | ">" | "<=" | ">=") => {
+                let left = self.expr(l);
+                let right = self.expr(r);
+                if (self.is_path(left) || self.path_value(l)) && (self.is_path(right) || self.path_value(r))
+                    && (self.no_record == 0 || self.pos_record > 0)
+                {
+                    self.path_ops.push((sp.at, expr_hash(e)));
+                }
+                self.binary_vars(op, left, right)
+            }
             Expr::Binary(op, l, r, _) => self.binary(op, l, r),
             // (構文木の AssignOp の演算子は `=` を除いたもの: `+=` は "+")
             Expr::AssignOp(op, l, r, _) => self.binary(&format!("{op}="), l, r),
@@ -6183,6 +6197,19 @@ impl Inf<'_> {
                         self.path_values.insert(result, path);
                     }
                     return result;
+                }
+                if self.prog.track_path_values && matches!(name.as_str(), "starts_with" | "ends_with")
+                    && args.len() == 1 && self.named_trait.is_none()
+                {
+                    let receiver = self.expr(recv);
+                    if self.is_path(receiver) || self.path_value(recv) {
+                        if self.no_record == 0 || self.pos_record > 0 {
+                            self.path_ops.push((sp.at, expr_hash(e)));
+                        }
+                        let _ = self.expr(&args[0]);
+                        return self.known(Ty::Bool);
+                    }
+                    self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
                 }
                 if let Some(id) = self.prog.path_to_owned
                     && name == "to_owned" && tf.is_empty() && args.is_empty()
@@ -8177,7 +8204,14 @@ impl Inf<'_> {
                     } else {
                         sid
                     };
+                    // Preserve the borrowed Path behind Some even after its type erases to &str.
+                    let nested = if self.prog.track_path_values && xs.len() == 1
+                        && self.prog.struct_index.get("Option") == Some(&self.prog.base_of(sid))
+                    {
+                        self.path_values.get(&xs[0].1).and_then(|path| path.wrap(PathWrapper::Option))
+                    } else { None };
                     let v = self.adt_ctor(sid, Some(vi), xs);
+                    if let Some(path) = nested { self.path_values.insert(v, path); }
                     // A variant selected through Self constructs the enclosing impl's
                     // instance, even when its fields do not use every type parameter.
                     if let [owner, _] = segs.as_slice()

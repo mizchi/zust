@@ -8816,7 +8816,7 @@ impl Program {
                 }
             }
         }
-        p.track_path_values = p.path_strip_prefix.is_some() || p.path_to_owned.is_some();
+        p.track_path_values = p.path_strip_prefix.is_some() || p.path_to_owned.is_some() || p.index.contains_key("__exr_path_cmp");
         if p.track_path_values || p.struct_index.contains_key("__CowPath") {
             p.path_option_map = p.index.get("Option::map").copied()
                 .filter(|&id| p.item_of[id as usize].is_some_and(|item| item as usize >= user));
