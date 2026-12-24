@@ -3452,6 +3452,8 @@ compile-fail	dst/dst-bad-coerce2.rs
 compile-fail	dst/dst-bad-coerce3.rs
 compile-fail	dst/dst-bad-coerce4.rs
 compile-fail	dst/dst-bad-coercions.rs
+compile-fail	dst/dst-bad-deep-2.rs
+compile-fail	dst/dst-bad-deep.rs
 run-pass	dst/dst-coerce-rc.rs
 run-pass	dst/dst-coercions.rs
 run-pass	dst/dst-deref-mut.rs

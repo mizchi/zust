@@ -17862,7 +17862,12 @@ impl Cx<'_> {
                 if let Some(t) = sol0.get(k).copied().flatten() {
                     if self.prog.maybe_unsized(t) {
                         let n = crate::traits::display_ty(self.prog, t);
-                        return Err(self.at(span, format!("the size for values of type `{n}` cannot be known at compilation time {}", crate::traits::SOLVED_NO)));
+                        let at = turbofish.and_then(|args| {
+                            let arg = args.iter().filter(|a| !matches!(a, GArg::Lifetime(_))).nth(k)?;
+                            let GArg::Ty(ty) = arg else { return None };
+                            crate::wf::pos_of(ty)
+                        }).unwrap_or(span);
+                        return Err(self.at(at, format!("the size for values of type `{n}` cannot be known at compilation time {}", crate::traits::SOLVED_NO)));
                     }
                 }
             }
