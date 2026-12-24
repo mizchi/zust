@@ -617,6 +617,7 @@ compile-fail	async-await/async-drop/ex-ice1.rs
 compile-fail	async-await/async-error-span.rs
 check-pass	async-await/async-fn-elided-impl-lifetime-parameter.rs
 compile-fail	async-await/async-fn-path-elision.rs
+run-pass	async-await/async-fn-size.rs
 compile-fail	async-await/async-fn/closure-arg-type-mismatch.rs
 compile-fail	async-await/async-fn/dyn-in-return-type.rs
 compile-fail	async-await/async-fn/dyn-pos.rs
@@ -669,6 +670,7 @@ build-pass	async-await/field-assign.rs
 compile-fail	async-await/field-in-sync.rs
 check-pass	async-await/format-await-send.rs
 compile-fail	async-await/future-contains-err-issue-115188.rs
+run-pass	async-await/future-sizes/future-as-arg.rs
 run-pass	async-await/futures-api.rs
 check-pass	async-await/gat-is-send-across-await.rs
 compile-fail	async-await/impl-future-escaping-bound-vars-ice.rs

@@ -622,6 +622,12 @@ fn prepare(
         None => pre,
     };
     let mut items = split_inc_in(&pre, &mut cache.split, &mut cache.deps)?;
+    let pre = if memchr::memmem::find(pre.as_bytes(), b"async").is_some()
+        && let Some(s) = crate::inline_future::lower(&pre, &items, spans.as_deref_mut())
+    {
+        items = split_inc_in(&s, &mut cache.split, &mut cache.deps)?;
+        s
+    } else { pre };
     // (the program's types named as the prelude's: renamed, and split again)
     let pre = match crate::prelude::rename_user_collisions_with_spans(&pre, &items, orig, crates, spans.as_deref_mut()) {
         Some(r) => {
