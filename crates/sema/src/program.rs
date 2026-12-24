@@ -3050,8 +3050,8 @@ impl Insts {
                 // A rigid parameter assumes its own declared callback bound.
                 // Comparing its unnormalized Self projection to the concrete
                 // impl's argument here would skip checking the body entirely.
-                if b.impl_trait.is_some() && tr.contains("::") && let Ty::Struct(s) = t
-                    && prog.placeholder_owner(s) == Some((base, param as u32))
+                if b.impl_trait.is_some() && tr.starts_with("Fn") && tr.contains("::") && let Ty::Struct(s) = t
+                    && prog.structs.placeholders.lock().unwrap().get(&(base, param as u32)) == Some(&s)
                     && let Some((_, inputs, _)) = crate::ast_summary::parse_fn_bound(tr)
                     && inputs.iter().any(|ty| matches!(ty, TySyn::Assoc(subject, _) if matches!(&**subject, TySyn::Named(n) if n == "Self")))
                 {
@@ -10282,21 +10282,21 @@ impl Program {
 
     /// implements, not counting a blanket impl of tr (`impl<T: Marker> Other for T`): an impl for t's type itself
     pub fn implements_concrete(&self, t: Ty, tr: &str) -> bool {
-        if let Ty::Struct(sid) = t && let Some(id) = self.function_item_target(sid)
-            && self.function_item_bound(id, tr)
-        {
-            return true;
-        }
         // (a placeholder implements the traits its parameter's bounds name, and the auto traits)
         if let Ty::Struct(sid) = t {
             if let Some(bs) = &self.structs[sid as usize].placeholder {
-                let name = |b: &str| b.split('<').next().unwrap_or(b).trim().to_string();
+                fn name(b: &str) -> &str { b.split_once('<').map_or(b, |(head, _)| head).trim() }
                 // (and those their supertraits give: `O: ByteOrder` with `trait ByteOrder: Copy + ..` is Copy, as
                 // zerocopy's `self.get()` of a `&U16<O>` with `#[derive(Copy)] struct U16<O>` needs)
                 return matches!(tr, "Sized" | "Send" | "Sync" | "Unpin")
                     || bs.iter().any(|b| b == tr || name(b) == name(tr))
                     || (!tr.contains('<') && bs.iter().any(|b| self.bound_implies(b, &[tr], false, 0)));
             }
+        }
+        if let Ty::Struct(sid) = t && let Some(id) = self.function_item_target(sid)
+            && self.function_item_bound(id, tr)
+        {
+            return true;
         }
         // (std's Pointer of references, raw pointers and Box, whose address the compiler writes itself; `__p_Pointer`
         // where the program has a Pointer of its own, which this is not)
@@ -20858,6 +20858,7 @@ impl Program {
             && self.resolve(&result) == Ok(sig.ret)
     }
 
+    #[inline]
     pub fn function_item_target(&self, sid: u32) -> Option<u32> {
         let name = self.structs[sid as usize].name.strip_prefix("#const_fn_item:")?;
         self.index.get(name).copied()
@@ -23891,8 +23892,14 @@ impl Program {
         {
             return Some(ty);
         }
-        if let (Ty::Struct(sid), Some(owner)) = (t, tr)
-            && self.is_placeholder(sid) && self.assoc_placeholder_of(sid).is_some()
+        // A nested where-clause supplies a projection only along its declared path.
+        // Other associated types (including Future::Output) keep their usual normalization.
+        if !self.nested_assoc_bounds.is_empty()
+            && let (Ty::Struct(sid), Some(owner)) = (t, tr)
+            && self.is_placeholder(sid)
+            && let Some((_, parent, member)) = self.assoc_placeholder_of(sid)
+            && self.nested_assoc_bounds.get(&(parent, member)).is_some_and(|preds|
+                preds.iter().any(|(provider, field, _)| provider == owner && field == name))
             && self.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| b == owner))
             && let Some(projection) = self.assoc_placeholder(sid, name)
             && self.assoc_placeholder_of(projection).is_some_and(|(_, bound, _)| bound == owner)
