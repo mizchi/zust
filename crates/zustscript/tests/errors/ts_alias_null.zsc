@@ -1,0 +1,2 @@
+// expect: `OnlyNull` takes `null` but not `undefined`
+import type { OnlyNull } from "../ts/unsupported.ts";

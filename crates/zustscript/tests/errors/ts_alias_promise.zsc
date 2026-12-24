@@ -1,0 +1,2 @@
+// expect: a `Promise` is read as the result only
+import type { Later } from "../ts/unsupported.ts";

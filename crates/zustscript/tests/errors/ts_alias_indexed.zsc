@@ -1,0 +1,2 @@
+// expect: `Pick2` is not a type zsc reads
+import type { Pick2 } from "../ts/unsupported.ts";

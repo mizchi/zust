@@ -607,6 +607,53 @@ fn ts_optional_fields() {
     assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
 
+/// tests/ts_alias: TS's names for other types (`type Id = number`, `type OnPick = (id: Id) => void`), read in fields and
+/// functions as what they stand for, and by name in the zsc file and in another that imports from it. The .d.ts keeps
+/// TS's names, but not in a type that TS does not export (consumer.ts runs, and is checked with tsc when it is available)
+#[test]
+fn ts_aliases() {
+    let d = out_dir("ts_alias");
+    let from = root().join("tests/ts_alias");
+    for f in ["ids.ts", "model.ts", "app.zsc", "lib.zsc", "consumer.ts"] {
+        std::fs::copy(from.join(f), d.join(f)).unwrap();
+    }
+    for f in ["app.zsc", "lib.zsc"] {
+        let o = zsc(&d.join(f), &d, &[]);
+        assert!(o.status.success(), "{f}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    let dts = |f: &str| std::fs::read_to_string(d.join(f)).unwrap();
+    for (f, want) in [
+        ("app.d.ts", "import type { Id } from \"./ids.js\";\nimport type { Figure, Ids, Label, OnPick, Owner, Props, Span, Step, User } from \"./model.js\";"),
+        ("app.d.ts", "export interface Row {\n  id: number;\n  label: (string | undefined);\n  nick?: (string | null | undefined);\n  on?: ((id: number, tags: (readonly string[])) => void);\n"),
+        ("app.d.ts", "  readonly span?: Span | undefined;"),
+        // (`Nick` may be `null` in TS)
+        ("app.d.ts", "export declare function shown(n?: string | undefined): Label;"),
+        ("app.d.ts", "export declare function all(xs: Ids, f: OnPick): boolean;"),
+        ("lib.d.ts", "import type { Id } from \"./ids.js\";\nimport type { OnPick } from \"./model.js\";\n\nexport declare function entry(id: Id, on: OnPick): Entry;"),
+    ] {
+        assert!(dts(f).contains(want), "{f}: {want}\n{}", dts(f));
+    }
+    for m in ["model", "ids"] {
+        std::fs::write(d.join(format!("{m}.js")), format!("export * from './{m}.ts';")).unwrap();
+    }
+    std::fs::write(d.join("package.json"), "{ \"type\": \"module\" }\n").unwrap();
+    assert_eq!(node(&d, "await import('./consumer.ts');"), "ok\n");
+    for m in ["model.js", "ids.js"] {
+        std::fs::remove_file(d.join(m)).unwrap();
+    }
+    let tsc = std::env::var("TSC").unwrap_or_else(|_| "tsc".into());
+    if Command::new(&tsc).arg("--version").output().is_err() {
+        eprintln!("skipped tsc: no tsc (set TSC)");
+        return;
+    }
+    let o = Command::new(&tsc)
+        .current_dir(&d)
+        .args(["--strict", "--noEmit", "--target", "es2022", "--module", "nodenext", "--moduleResolution", "nodenext", "--allowImportingTsExtensions", "consumer.ts"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}
+
 /// tests/shape: an enum with named fields, `@tag(kind)` and `= "circle"` is the discriminated union TS code writes, in
 /// the JS, the .d.ts (tests/shape/consumer.ts, checked with tsc when it is available), JSON, `==` and across to wasm.
 /// The members of a union read from TS go by their names

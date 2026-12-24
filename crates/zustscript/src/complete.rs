@@ -421,6 +421,12 @@ fn Card(p: Props) -> Jsx { <p>{p.title}</p> }
         s.open(Path::new("/nonexistent/lib.zsc"), "export type On = (id: Id) => ()\ntype Id = i32\n".into());
         let v: Vec<_> = at_mark("import {  } from \"./lib.zsc\";\n         ^\n", &s).into_iter().map(|c| c.detail).collect();
         assert_eq!(v, ["type Id = i32", "type On = (id: i32) => ()"]);
+        // (a TS file's; `Hid` is not exported, and `Bad` cannot be read, nor what uses it)
+        s.open(Path::new("/nonexistent/ids.ts"), "export type Id = number;\n".into());
+        s.open(Path::new("/nonexistent/m.ts"), "import { Id } from \"./ids\";\nexport type On = (id: Id, n: Hid) => void;\ntype Hid = string | undefined;\nexport type Bad = Date;\nexport interface R { bad: Bad[] }\nexport type Two = [Id, Id];\nexport function f(x: Two): Hid {}\n".into());
+        let m = |n: &str| at_mark(&format!("import {{  }} from \"./{n}.ts\";\n         ^\n"), &s).into_iter().map(|c| c.detail).collect::<Vec<_>>();
+        assert_eq!(m("ids"), ["type Id = f64"]);
+        assert_eq!(m("m"), ["type Two = (f64, f64)", "fn f((f64, f64)) -> Option<String>"]);
     }
 
     #[test]

@@ -1,0 +1,2 @@
+// expect: `UserId` is not a type zsc reads
+import type { UserId } from "../ts/unsupported.ts";
