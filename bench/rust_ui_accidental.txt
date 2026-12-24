@@ -20,7 +20,6 @@ compile-fail	imports/issue-13404.rs
 compile-fail	simd/portable-intrinsics-arent-exposed.rs
 compile-fail	attributes/crate-name-macro-call.rs
 compile-fail	attributes/lint_on_root.rs
-compile-fail	feature-gates/issue-43106-gating-of-builtin-attrs-error.rs
 compile-fail	associated-types/issue-59324.rs
 compile-fail	layout/issue-84108.rs
 compile-fail	typeck/issue-75889.rs
@@ -30,9 +29,6 @@ compile-fail	attributes/attr-eq-token-tree.rs
 compile-fail	attributes/unused-item-in-attr.rs
 compile-fail	conditional-compilation/cfg_accessible-unstable.rs
 compile-fail	const-generics/mgca/bad-type_const-syntax.rs
-compile-fail	feature-gates/feature-gate-cfi_encoding.rs
-compile-fail	feature-gates/feature-gate-custom_test_frameworks.rs
-compile-fail	feature-gates/feature-gate-mgca-type-const-syntax.rs
 compile-fail	lint/must_not_suspend/feature-gate-must_not_suspend.rs
 compile-fail	traits/const-traits/const_derives/derive-const-gate.rs
 compile-fail	traits/const-traits/partial/attr-gate.rs

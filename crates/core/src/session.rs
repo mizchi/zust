@@ -3712,6 +3712,7 @@ impl Session {
         // The CMSE calling conventions can also be named by a function
         // pointer nested in a signature or expression.
         let cmse = memchr::memmem::find(user_bytes, b"cmse-nonsecure-").is_some();
+        let gca = item_attrs && memchr::memmem::find(user_bytes, b"rustc_always_gca").is_some();
         let loop_hints = item_attrs && memchr::memmem::find(user_bytes, b"rustc_unroll").is_some();
         let splat = item_attrs && memchr::memmem::find(user_bytes, b"rustc_splat").is_some();
         if has_attrs && let Some(e) = stripped_item_attr_gate(src0, self.ctx.own_lines as usize, !cfg.target.is_wasm()) {
@@ -3746,6 +3747,11 @@ impl Session {
                 if let Some(e) = end.and_then(|end| gated_attr(&src, it.start, end, !cfg.target.is_wasm(), &mut feats, None)) {
                     return Err(e);
                 }
+            }
+            if gca && (sums[i].trait_decl.is_some() || sums[i].impl_self.is_some()) && head.contains("rustc_always_gca")
+                && let Some(e) = gated_attr(&src, it.start, it.end, !cfg.target.is_wasm(), &mut feats, Some((src0, it, "rustc_always_gca")))
+            {
+                return Err(e);
             }
             if !ext && loop_hints && head.contains("rustc_unroll")
                 && let Some(e) = gated_attr(&src, it.start, it.end, !cfg.target.is_wasm(), &mut feats, Some((src0, it, "rustc_unroll")))
@@ -15764,7 +15770,7 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             "type_const", "define_opaque", "align", "loop_match", "const_continue", "sanitize", "no_sanitize", "export_stable", "rustc_align",
             "async_trait", "allow_internal_unstable", "allow_internal_unsafe", "compiler_builtins", "needs_allocator", "panic_runtime",
             "needs_panic_runtime", "profiler_runtime", "no_core", "prelude_import", "rustc_std_internal_symbol", "unstable_feature_bound",
-            "rustc_main", "test_runner", "reexport_test_harness_main", "default", "main", "plugin", "plugin_registrar",
+            "rustc_main", "cfi_encoding", "test_case", "test_runner", "reexport_test_harness_main", "default", "main", "plugin", "plugin_registrar",
             "zust_test_entry",
         ];
         // (`rustc_*`: rustc's internal attributes; without `#![feature(rustc_attrs)]` the gate's E0658, at the same
@@ -15975,6 +15981,15 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
                     }
                 }
             }
+        }
+        if matches!(name, "test_runner" | "reexport_test_harness_main")
+            && !enabled_features(head).iter().any(|f| f == "custom_test_frameworks")
+        {
+            let pos = at + head[at..].find(name).unwrap_or(0);
+            let line = head[..pos].matches('\n').count() + 1;
+            let start = head[..pos].rfind('\n').map_or(0, |i| i + 1);
+            let col = head[start..pos].chars().count() + 1;
+            return Some(format!("{line}:{col}: custom test frameworks are an unstable feature (E0658)"));
         }
         // (the attribute macros an item takes, not a crate: `#![derive(Debug)]`)
         if matches!(name, "derive" | "test" | "test_case" | "bench" | "global_allocator") {
@@ -40252,6 +40267,8 @@ fn lint_bits_for_edition(p: &Program, edition: u16, cast_lints: (bool, bool)) ->
 
 /// The attributes behind a feature gate, and the feature
 const GATED: &[(&str, &str)] = &[
+    ("cfi_encoding", "cfi_encoding"),
+    ("rustc_always_gca", "gca_min_const_items"),
     ("default_lib_allocator", "allocator_internals"),
     ("export_stable", "export_stable"),
     ("ffi_const", "ffi_const"),
@@ -41128,7 +41145,7 @@ fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<V
         }
         let name = tx(j);
         if let Some((_, _, attr)) = nested {
-            if name != attr || (attr == "rustc_splat" && depth_at(k) != 1) {
+            if name != attr || (matches!(attr, "rustc_splat" | "rustc_always_gca") && depth_at(k) != 1) {
                 continue;
             }
         } else if name == "rustc_splat" && depth_at(k) > 1 {
@@ -41293,7 +41310,7 @@ fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<V
         }
         let Some((feat, msg, pos)) = linkage.or_else(|| attr_gate(name, &args).map(|(f, m)| {
             let pos = match name {
-                "bench" | "export_stable" | "rustc_align_static" | "allow_internal_unsafe" | "allow_internal_unstable" => from + toks[j].1,
+                "test_case" | "cfi_encoding" | "rustc_always_gca" | "bench" | "export_stable" | "rustc_align_static" | "allow_internal_unsafe" | "allow_internal_unstable" => from + toks[j].1,
                 "rustc_splat" if nested.is_some() => from + toks[path_start].1,
                 _ => attr_start,
             };
@@ -41360,6 +41377,7 @@ fn attr_gate(name: &str, args: &[&str]) -> Option<(&'static str, String)> {
         "needs_allocator" => experimental("allocator_internals"),
         "panic_runtime" => experimental("panic_runtime"),
         "needs_panic_runtime" => experimental("needs_panic_runtime"),
+        "test_case" => Some(("custom_test_frameworks", "use of unstable library feature `custom_test_frameworks`: custom test frameworks are an unstable feature".into())),
         "bench" => Some(("test", "use of unstable library feature `test`: `bench` is a part of custom test frameworks which are unstable".into())),
         "export_stable" => experimental("export_stable"),
         "rustc_align_static" => experimental("static_align"),

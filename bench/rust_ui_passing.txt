@@ -4015,6 +4015,7 @@ compile-fail	feature-gates/feature-gate-cfg_overflow_checks.rs
 compile-fail	feature-gates/feature-gate-cfg_sanitize.rs
 compile-fail	feature-gates/feature-gate-cfg_target_object_format.rs
 compile-fail	feature-gates/feature-gate-cfg_ub_checks.rs
+compile-fail	feature-gates/feature-gate-cfi_encoding.rs
 compile-fail	feature-gates/feature-gate-check-nested-macro-invocation.rs
 compile-fail	feature-gates/feature-gate-clflushopt_target_feature.rs
 compile-fail	feature-gates/feature-gate-closure_lifetime_binder.rs
@@ -4024,12 +4025,15 @@ compile-fail	feature-gates/feature-gate-const-c-variadic.rs
 compile-fail	feature-gates/feature-gate-contracts.rs
 compile-fail	feature-gates/feature-gate-custom_attribute.rs
 compile-fail	feature-gates/feature-gate-custom_attribute2.rs
+compile-fail	feature-gates/feature-gate-custom_test_frameworks.rs
 compile-fail	feature-gates/feature-gate-decl_macro.rs
 compile-fail	feature-gates/feature-gate-deref_patterns.rs
 compile-fail	feature-gates/feature-gate-derive-coerce-pointee.rs
 compile-fail	feature-gates/feature-gate-derive-from.rs
 compile-fail	feature-gates/feature-gate-diagnostic-on-const.rs
 compile-fail	feature-gates/feature-gate-diagnostic-on-move.rs
+compile-fail	feature-gates/feature-gate-mgca-type-const-syntax.rs
+compile-fail	feature-gates/issue-43106-gating-of-builtin-attrs-error.rs
 check-pass	feature-gates/feature-gate-diagnostic-on-type-error-malformed-args.rs
 compile-fail	feature-gates/feature-gate-diagnostic-on-type-error.rs
 compile-fail	feature-gates/feature-gate-diagnostic-on-unknown.rs
