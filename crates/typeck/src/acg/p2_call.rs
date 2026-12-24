@@ -5431,6 +5431,21 @@ impl Cx<'_> {
                 _ => false,
             };
             let target = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied());
+            // (`<Ia5StringRef>::decode(reader)?.try_into()?` of der's derived Choice, into a `Result<U, E>`: a receiver
+            // whose type is known only once it is compiled, bound to a let first, so that its conversion is chosen by
+            // its type below (std's blanket TryFrom of the program's From, or the reflexive one), not by U's own
+            // `TryFrom<AnyRef<'a>>`. Only a `?`'s, which borrows from no temporary of its own)
+            if !recv_own && gargs.is_empty() && matches!(strip_paren(recv), Expr::Try(_)) && self.peek(recv).is_none()
+                && let Some(Ty::Struct(rs)) = target
+                && self.prog.structs[self.prog.base_of(rs) as usize].name == "Result"
+                && self.prog.structs[rs as usize].args.first().is_some_and(|&u| matches!(u, Ty::Struct(_)) && !self.prog.has_param(u) && !self.prog.names_placeholder(u, 0))
+            {
+                let tmp = "__exr_ti";
+                let call = mcall(path_expr(tmp), "try_into", vec![]);
+                let block = Expr::Block(None, false, PBlock { stmts: vec![let_stmt(tmp, recv.clone()), Stmt::Expr(call, false)], spos: Default::default() });
+                let block = self.keep_expr(block);
+                return self.expr(block, expected);
+            }
             if !recv_own && gargs.is_empty() && (self.edition() >= 2021 || self.prog.use_names.contains("TryInto"))
                 && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr.rsplit("::").next() == Some("TryInto"))
                 && let Some(source) = self.peek(recv)
@@ -5452,9 +5467,15 @@ impl Cx<'_> {
                 // `Result<String, _>` there may guess another error type)
                 let hinted = self.try_into_hint == Some(source) && target.is_none_or(|t| matches!(t, Ty::Struct(rs)
                     if self.prog.structs[self.prog.base_of(rs) as usize].name == "Result" && self.prog.structs[rs as usize].args.first() == Some(&source)));
+                // (and into a `Result<S, E>` of the receiver's own type S, a struct, whatever E: no impl but the
+                // reflexive one converts S into S, whose error the `?` converts (der's `<UtcTime>::decode(reader)?
+                // .try_into()?`, beside UtcTime's own `TryFrom<AnyRef<'a>>`). Not of a placeholder, whose bounds may
+                // name another TryInto (signature's `Self: TryInto<Self::Repr>`, where the guess is S's own)
+                let into_itself = matches!(source, Ty::Struct(_)) && !self.prog.has_param(source) && !self.prog.names_placeholder(source, 0) && matches!(target, Some(Ty::Struct(rs))
+                    if self.prog.structs[self.prog.base_of(rs) as usize].name == "Result" && self.prog.structs[rs as usize].args.first() == Some(&source));
                 if self.prog.std_reflexive_try_error(source, "TryInto", &[source]).is_some()
                     && let Some(result) = self.result_of(source, "Infallible")
-                    && (target == Some(result) || destination == Some(source) || hinted)
+                    && (target == Some(result) || destination == Some(source) || hinted || into_itself)
                 {
                     if hinted {
                         self.try_into_hint = None;

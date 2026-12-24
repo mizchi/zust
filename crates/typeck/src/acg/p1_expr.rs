@@ -10535,6 +10535,25 @@ impl Cx<'_> {
         })
     }
 
+    /// `S::try_from(x)` / `<S>::try_from(x)` where the program converts x's type into S (`impl From<X> for S`, or
+    /// `impl Into<S> for X`): std's blanket `impl<T, U: Into<T>> TryFrom<U> for T`, `Ok(x.into())`, never an error.
+    /// Also beside S's own TryFrom of another type, which the path names otherwise (der's derived Choice:
+    /// `<Ia5StringRef>::try_from(&ia5)` with `impl TryFrom<AnyRef<'a>> for Ia5StringRef<'a>` and `impl From<&'a
+    /// Ia5String> for Ia5StringRef<'a>`, "mismatched types: expected `AnyRef`")
+    fn try_from_by_from(&mut self, target: Ty, x: &Expr) -> Option<R<V>> {
+        if !matches!(target, Ty::Struct(_)) || ["From", "Into", "TryFrom", "TryInto"].iter().any(|t| self.prog.user_traits.contains(*t)) {
+            return None;
+        }
+        let source = self.peek(x)?;
+        if source == target || [source, target].iter().any(|&t| self.prog.has_param(t) || self.prog.names_placeholder(t, 0)) || !self.prog.program_converts(source, target) {
+            return None;
+        }
+        let result = self.result_of(target, "Infallible")?;
+        let into = mcall(x.clone(), "into", vec![]);
+        let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![into]));
+        Some(self.expr(ok, Some(result)))
+    }
+
     /// `T::A::f` of a type parameter T whose instance is a placeholder, A an associated type that one trait of its
     /// bounds declares (its supertraits too, Program::assoc_bounds_of) and that trait written with no arguments: the
     /// path `<<T as Tr>::A>::f`, as the parser reads `<T as Tr>::A::f`. Only where f is a fn of n parameters that a
@@ -10551,10 +10570,16 @@ impl Cx<'_> {
             return None;
         }
         let bounds = self.prog.structs[sid as usize].placeholder.as_ref()?;
-        let mut declaring = bounds.iter().map(|b| b.trim()).filter(|b| !b.contains('<') && !b.starts_with(['?', '\'']) && !b.starts_with("for"))
-            .filter(|b| self.prog.assoc_bounds_of(b.path_tail().unwrap_or(b), &assoc.name).is_some());
+        // (each bound that declares A, a bound written with arguments too: two of them make `T::A` ambiguous, rustc's
+        // E0221, which this does not read as either)
+        let head = |b: &str| -> String {
+            let b = b.split('<').next().unwrap_or(b).trim();
+            b.path_tail().unwrap_or(b).to_string()
+        };
+        let mut declaring = bounds.iter().map(|b| b.trim()).filter(|b| !b.starts_with(['?', '\'']) && !b.starts_with("for"))
+            .filter(|b| self.prog.assoc_bounds_of(&head(b), &assoc.name).is_some());
         let tr = declaring.next()?;
-        if declaring.next().is_some() {
+        if declaring.next().is_some() || tr.contains('<') {
             return None;
         }
         let tail = |b: &str| -> String {
@@ -11918,6 +11943,11 @@ impl Cx<'_> {
                         return self.owned_slice_try_into(x, rs, n);
                     }
                 }
+                if let Some(target) = self.path_owner_ty(p)
+                    && let Some(converted) = self.try_from_by_from(target, x)
+                {
+                    return converted;
+                }
                 // An impl for a primitive may call a different TryFrom impl imported from another crate.
                 if n == 2 && p.segs[0].name == "Self" && p.segs[1].args.is_empty() && self.callee(func).is_none()
                     && let Some(target) = self.env.self_ty.filter(|ty| ty.is_int())
@@ -11995,6 +12025,15 @@ impl Cx<'_> {
         {
             let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![arg.clone()]));
             return self.expr(ok, Some(result));
+        }
+        // (`<S>::try_from(x)`: as `S::try_from(x)` above, std's blanket TryFrom of the program's From)
+        if let (Expr::Path(Some(owner), path), [arg]) = (strip_paren(func), cargs.as_slice())
+            && let [method] = path.segs.as_slice()
+            && method.name == "try_from" && method.args.is_empty()
+            && let Ok(target) = self.parse_ty(owner)
+            && let Some(converted) = self.try_from_by_from(target, arg)
+        {
+            return converted;
         }
         // The standard reflexive conversion accepts a reference of the exact target type.
         if let (Expr::Path(Some(owner), path), [arg]) = (strip_paren(func), cargs.as_slice())
