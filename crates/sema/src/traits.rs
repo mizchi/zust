@@ -5159,8 +5159,10 @@ impl Cx<'_> {
                 return false;
             }
         }
+        // During projection inference, an elided ADT path in a where clause
+        // introduces no named region or higher-ranked obligation to prove.
         clause.body.iter().all(|predicate| !predicate.raw.contains('\'')
-            && predicate.hr.as_deref().is_none_or(|(slots, binders)| future_layout && binders.is_empty() && elided_paths(slots)))
+            && predicate.hr.as_deref().is_none_or(|(slots, binders)| (future_layout || self.search.expand_trait_defaults) && binders.is_empty() && elided_paths(slots)))
     }
 
     /// A where clause of an impl on a projection of one of its parameters (`<P as Process<'b>>::Item: Iterator`), the
