@@ -18020,3 +18020,39 @@ fn main() {
     let diagnostics = check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+#[test]
+fn an_array_written_as_a_chain_argument_is_iterated_by_value() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (`.chain([s.len()])` and `.zip([n, n + 1])` iterate the array by value, with its owning iterator, whose
+    // item is the receiver's: x509-cert's `split` was "cannot infer the `impl Trait` return type"
+    // (rustc: `["a", "b\\,c", "d"] [3, 5] [0, 1, 9, 4]`))
+    let source = r#"fn find(s: &str, b: u8) -> impl '_ + Iterator<Item = usize> {
+    (0..s.len()).filter(move |i| s.as_bytes()[*i] == b).filter(|i| {
+        let x = i.checked_sub(2).map(|i| s.as_bytes()[i]).unwrap_or_default();
+        let y = i.checked_sub(1).map(|i| s.as_bytes()[i]).unwrap_or_default();
+        y != b'\\' || x == b'\\'
+    })
+}
+
+fn split(s: &str, b: u8) -> impl '_ + Iterator<Item = &'_ str> {
+    let mut prev = 0;
+    find(s, b).chain([s.len()]).map(move |i| {
+        let x = &s[prev..i];
+        prev = i + 1;
+        x
+    })
+}
+
+fn ends(n: usize) -> impl Iterator<Item = usize> {
+    (0..n).zip([n, n + 1]).map(|(a, b)| a + b)
+}
+
+fn main() {
+    let v: Vec<u64> = (0..2u64).chain(vec![9]).chain([4]).collect();
+    println!("{:?} {:?} {:?}", split("a,b\\,c,d", b',').collect::<Vec<_>>(), ends(3).collect::<Vec<_>>(), v);
+}
+"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
