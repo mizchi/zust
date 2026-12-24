@@ -22,6 +22,7 @@ pub(super) struct AsmOperand {
     byte_register: bool,
     xmm_register: bool,
     pub(super) value: Expr,
+    pub(super) split: Option<Box<Expr>>,
 }
 
 pub(super) enum SyscallOutput {
@@ -167,7 +168,7 @@ fn parse_linux_syscall(
         };
         registers.push(slot);
         operands.push(AsmOperand {
-            name: None, inout: false, discard: false, byte_register: false, xmm_register: false, value,
+            split: None, name: None, inout: false, discard: false, byte_register: false, xmm_register: false, value,
         });
     }
     if !registers.contains(&0) || options & NOSTACK == 0 || (options & NORETURN != 0) != ud2
@@ -239,7 +240,7 @@ fn parse_x86_transfer(
         let start = value.lo as usize;
         let at = crate::parse::pos_at(source, offset + start, base);
         let value = crate::parse::parse_expr_at(&text[start..], at).ok()?;
-        Some(AsmOperand { name: None, inout: false, discard: false, byte_register: false, xmm_register: false, value })
+        Some(AsmOperand { split: None, name: None, inout: false, discard: false, byte_register: false, xmm_register: false, value })
     };
     let first_offset = offset + template.len() + 1;
     let second_offset = first_offset + first.len() + 1;
@@ -495,16 +496,25 @@ pub(super) fn parse_asm(g: &str, base: crate::parse::Pos) -> Option<(AsmEffect, 
         };
         let expression = toks.get(k + 4..)?;
         let from = expression.first()?.lo as usize;
-        let (end, discard) = match expression.windows(2).position(|pair| pair[0].text == "=" && pair[1].text == ">") {
-            Some(arrow) if dir == "inout" && expression.len() == arrow + 3 && expression[arrow + 2].text == "_" => {
-                (expression[arrow].lo as usize, true)
+        let (end, discard, split) = match expression.windows(2).position(|pair| pair[0].text == "=" && pair[1].text == ">") {
+            Some(arrow) if inout => {
+                let output = expression.get(arrow + 2)?;
+                let discard = output.text == "_" && expression.len() == arrow + 3;
+                let split = if discard {
+                    None
+                } else {
+                    let start = output.lo as usize;
+                    let at = crate::parse::pos_at(g, original + start, base);
+                    Some(Box::new(crate::parse::parse_expr_at(&part[start..], at).ok()?))
+                };
+                (expression[arrow].lo as usize, discard, split)
             }
             Some(_) => return None,
-            None => (part.len(), false),
+            None => (part.len(), false, None),
         };
         let at = crate::parse::pos_at(g, original + from, base);
         let value = crate::parse::parse_expr_at(&part[from..end], at).ok()?;
-        operands.push(AsmOperand { name, inout, discard, byte_register, xmm_register, value });
+        operands.push(AsmOperand { name, inout, discard, byte_register, xmm_register, value, split });
     }
     if templates.is_empty() || options.iter().any(|x| x == "nomem") && options.iter().any(|x| x == "readonly") {
         return None;
@@ -546,6 +556,9 @@ pub(super) fn parse_asm(g: &str, base: crate::parse::Pos) -> Option<(AsmEffect, 
             return None;
         }
     };
+    if !matches!(effect, AsmEffect::Barrier) && operands.iter().any(|o| o.split.is_some()) {
+        return None;
+    }
     Some((effect, operands))
 }
 
@@ -3019,7 +3032,7 @@ impl Cx<'_> {
                 for operand in operands {
                     let e: &Expr = self.keep_expr(operand.value);
                     let at = expr_start(e);
-                    let (place, value, ty) = if operand.inout && !operand.discard {
+                    let (place, value, ty) = if operand.inout && !operand.discard && operand.split.is_none() {
                         let constant = self.const_of(e).is_some_and(|id| self.prog.consts[id as usize].stat.is_none());
                         if !is_place_expr(e) || constant {
                             return err(at, "invalid asm output");
@@ -3052,10 +3065,10 @@ impl Cx<'_> {
                     if !legal {
                         return err(self.mstart, format!("cannot use value of type `{}` for inline assembly", self.prog.tn(ty)));
                     }
-                    if let Some(place) = place {
+                    if place.is_some() || operand.split.is_some() {
                         let saved = Place::Mem(self.temp(ty), 0, ty);
                         self.write(saved, value);
-                        outputs.push((place, saved));
+                        outputs.push((place, operand.split, saved));
                     }
                 }
                 if let AsmEffect::ConditionalMove { nonzero, comparison_bits, move_bits } = effect {
@@ -3107,8 +3120,23 @@ impl Cx<'_> {
                 }
                 // Keep the compiler barrier even when the template contains no machine instructions.
                 self.b.ins().fence();
-                for (place, saved) in outputs {
-                    let (value, _) = self.read(saved);
+                // Evaluate split output places after all inputs, in source
+                // order. An output may overwrite a later operand's input.
+                for (place, split, saved) in outputs {
+                    let (value, ty) = self.read(saved);
+                    let place = if let Some(output) = split {
+                        let output = self.keep_expr(*output);
+                        let place = self.asm_output_place(output)?;
+                        let other = place.ty();
+                        let integer = |t: Ty| t.is_int() || matches!(t, Ty::Ptr(..) | Ty::Ref(..) | Ty::Fn(_));
+                        if ty != other && !(integer(ty) && integer(other) && clif_ty(ty) == clif_ty(other) && !other.is_fat()) {
+                            return err(expr_start(output), "incompatible types for asm inout argument");
+                        }
+                        self.bk_assign(output, &[]);
+                        place
+                    } else {
+                        place.expect("tied asm output")
+                    };
                     self.write(place, value);
                 }
                 Ok((None, Ty::Unit))
@@ -3332,10 +3360,19 @@ impl Cx<'_> {
         self.b.switch_to_block(ok);
     }
 
+    pub(crate) fn tag_eq(&mut self, tag: Value, discr: i128) -> Value {
+        if self.b.value_type(tag) == types::I128 {
+            let value = self.int_const(Ty::I128, discr);
+            self.b.ins().icmp(IntCC::Equal, tag, value)
+        } else {
+            self.b.ins().icmp_imm_s(IntCC::Equal, tag, discr as i64)
+        }
+    }
+
     pub(crate) fn load_tag(&mut self, addr: Value, offset: i32, inst: u32) -> Value {
         let sd = &self.prog.structs[inst as usize];
         if self.prog.tagless_enum(inst) {
-            return self.b.ins().iconst(clif_ty(sd.tag).unwrap(), sd.variants[0].discr);
+            return self.int_const(sd.tag, sd.variants[0].discr);
         }
         if sd.nullable_fn_pointer {
             let pointer = self.load_pointer_word(addr, offset);
@@ -3358,7 +3395,7 @@ impl Cx<'_> {
         let discr = sd.variants[vi].discr;
         if self.prog.tagless_enum(inst) { return; }
         if let Some((at, scalar, none, empty)) = sd.discriminant_niche() {
-            if discr == i64::from(empty) {
+            if discr == i128::from(empty) {
                 let ct = clif_ty(scalar).unwrap();
                 let value = self.b.ins().iconst(ct, none as i64);
                 self.b.ins().store(mf(), value, addr, at as i32);
@@ -3374,7 +3411,7 @@ impl Cx<'_> {
         } else {
             clif_ty(sd.tag).unwrap()
         };
-        let value = self.b.ins().iconst(tag, discr);
+        let value = if tag == types::I128 { self.int_const(sd.tag, discr) } else { self.b.ins().iconst(tag, discr as i64) };
         self.b.ins().store(mf(), value, addr, 0);
     }
 
@@ -4869,7 +4906,7 @@ impl Cx<'_> {
     /// `fn() {foo}`, the type of a fn item as rustc writes it
     pub(crate) fn fn_item_ty_shown(&self, item: u32) -> String {
         let sig = &self.prog.sigs[item as usize];
-        let ptr = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
+        let ptr = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: sig.variadic, static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.pointer_params().to_vec(), ret: sig.ret }));
         format!("{} {{{}}}", self.prog.tn(ptr), self.fn_item_shown(item))
     }
 
@@ -5144,6 +5181,7 @@ impl Cx<'_> {
         let wasm_address = self.prog.target.is_wasm()
             && matches!(expected, Some(Ty::Ptr(_, pointee)) if !pointee.is_unsized());
         if sig.is_extern != sig.foreign_abi
+            && !sig.variadic
             && !wasm_address
             && c_scalar_result(self.prog, &sig).is_none()
             && !super::c_entry(self.prog, &sig)
@@ -5151,14 +5189,14 @@ impl Cx<'_> {
         {
             return err(SP, "a pointer to an extern fn that takes or returns a struct by value is not supported");
         }
-        let f = self.fref(target, &sig);
+        let f = if sig.variadic { self.b.import_function(&sym_name('f', target), vec![]) } else { self.fref(target, &sig) };
         let v = self.b.ins().func_addr(PTR, f);
         let is_unsafe = if matches!(expected, Some(Ty::Fn(_))) {
             self.prog.pointer_is_unsafe_in(&sig, self.root)
         } else {
             sig.pointer_is_unsafe()
         };
-        let pointer = crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe, params: sig.params.clone(), ret: sig.ret });
+        let pointer = crate::types::intern_fn(crate::types::FnTy { variadic: sig.variadic, static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe, params: sig.pointer_params().to_vec(), ret: sig.ret });
         let t = match expected {
             Some(Ty::Fn(want)) if pointer.coerces_to(want) => Ty::Fn(want),
             _ => Ty::Fn(pointer),
@@ -5179,7 +5217,7 @@ impl Cx<'_> {
             return None;
         }
         let &identity = self.prog.index.get("__core_identity")?;
-        let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![source], ret: source }));
+        let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![source], ret: source }));
         let expression = self.keep_expr(path_expr("__core_identity"));
         Some(self.fn_value_with_owner(expression, identity, Some(signature), None))
     }
@@ -5516,7 +5554,7 @@ impl Cx<'_> {
             };
             if let Some(id) = function {
                 let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy {
-                    static_adt_output: false,
+                    variadic: false, static_adt_output: false,
                     foreign_abi: false,
                     is_unsafe: false,
                     params: vec![source], ret: target,
@@ -5916,7 +5954,7 @@ impl Cx<'_> {
                 glue.pos = p.pos;
                 let expected = if inferred.is_some() {
                     Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy {
-                        static_adt_output: false,
+                        variadic: false, static_adt_output: false,
                         foreign_abi: false, is_unsafe: false, params: vec![Ty::Ref(false, intern(ty))], ret: ty,
                     })))
                 } else {

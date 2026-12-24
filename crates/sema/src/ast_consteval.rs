@@ -127,12 +127,55 @@ pub fn fn_of(prog: &Program, e: &Expr) -> Option<u32> {
     None
 }
 
+/// A function item passed to a tuple constructor is a zero-sized type
+/// argument. A const method may return a monomorphized function pointer
+/// using that argument, without reading the receiver.
+fn const_method_function(prog: &Program, receiver: &Expr, method: &str, expected: &crate::types::FnTy) -> Option<DRef> {
+    let Expr::Call(ctor, args) = strip_parens(receiver) else { return None };
+    let Expr::Path(None, constructor) = strip_parens(ctor) else { return None };
+    let [arg] = args.as_slice() else { return None };
+    let Expr::Path(None, item) = strip_parens(arg) else { return None };
+    if expected.foreign_abi || expected.is_unsafe || expected.variadic
+        || item.segs.iter().any(|s| !s.args.is_empty() || s.fn_args.is_some())
+    { return None; }
+    let function = prog.fn_by_p(&crate::program::PPath::of(item), None)?;
+    let callback = &prog.sigs[function as usize];
+    if callback.is_generic() || callback.is_unsafe || callback.foreign_abi || callback.variadic || !callback.has_body { return None; }
+    let base = *prog.struct_index.get(ident(constructor)?)?;
+    let id = prog.method(base, method)?;
+    let sig = &prog.sigs[id as usize];
+    let [(param, bounds)] = sig.generics.as_slice() else { return None };
+    let [Ty::Struct(receiver)] = sig.params.as_slice() else { return None };
+    if !sig.is_const || !sig.has_self || sig.is_unsafe || sig.trait_of.is_some() || prog.drop_impls.contains(&base)
+        || prog.base_of(*receiver) != base || prog.structs[*receiver as usize].args != [Ty::Param(0)]
+        || !matches!(sig.ret, Ty::Fn(ft) if ft == expected)
+        || !matches!(prog.structs[base as usize].fields.as_slice(), [(_, Ty::Param(0), _)])
+    { return None; }
+    let key = &prog.names[id as usize];
+    let (_, body) = prog.const_generic_fns.get(key)?;
+    let Expr::Block(_, _, block) = crate::parse::parse_expr(body).ok()? else { return None };
+    let [crate::parse::Stmt::Expr(Expr::Path(None, path), false)] = block.stmts.as_slice() else { return None };
+    let [crate::parse::GArg::Ty(crate::parse::Ty::Path(None, ty))] = path.segs.last()?.args.as_slice() else { return None };
+    if ident(ty)? != param || path.segs.iter().rev().skip(1).any(|s| !s.args.is_empty()) { return None; }
+    let target = prog.fn_by_p(&crate::program::PPath::of(path), None)?;
+    let callee = &prog.sigs[target as usize];
+    if callee.is_extern || callee.is_unsafe || callee.variadic || callee.generics.len() != 1
+        || callee.trait_of.is_some() || prog.fn_preds.contains_key(&target)
+        || callee.params != expected.params || callee.ret != expected.ret || !callee.has_body
+    { return None; }
+    if bounds.iter().chain(&callee.generics[0].1).any(|b| !prog.function_item_bound(function, b)) { return None; }
+    let ty = Ty::Struct(prog.function_item_struct(function));
+    Some(DRef::FuncInst(target, vec![ty]))
+}
+
 fn function_instance(prog: &Program, e: &Expr, expected: &crate::types::FnTy) -> Option<DRef> {
     let mut expr = e;
     while let Expr::Paren(inner) = expr {
         expr = inner;
     }
     let (id, callback) = match expr {
+        Expr::MethodCall(receiver, method, types, args, _) if args.is_empty() && types.is_empty() =>
+            return const_method_function(prog, receiver, method, expected),
         Expr::Macro(path, tokens, _) if ident(path) == Some(crate::ast_summary::STATIC_CALLBACK_MACRO) => {
             let name = tokens.strip_prefix('(')?.strip_suffix(')')?.trim();
             let (false, name) = str_lit(name)? else { return None };
@@ -763,7 +806,7 @@ fn const_byte_enum_array(prog: &Program, pointer: &Expr, ty: Ty, depth: u32) -> 
     }
     Some((|| {
         let value = eval_at(prog, bytes, source_ty, depth)?;
-        if value.bytes.iter().any(|&byte| !def.variants.iter().any(|variant| variant.discr == i64::from(byte))) {
+        if value.bytes.iter().any(|&byte| !def.variants.iter().any(|variant| variant.discr == i128::from(byte))) {
             return Err("invalid enum discriminant in a constant (E0080)".into());
         }
         Ok(value.bytes)
@@ -1745,7 +1788,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                                 && let Some((_, inputs, result)) = crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(tr).0) => {
                                 let params = inputs.iter().map(|t| prog.resolve(t)).collect::<Result<Vec<_>, _>>()?;
                                 let ret = prog.resolve(&result)?;
-                                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, params, ret, foreign_abi: false, is_unsafe: false }))
+                                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, params, ret, foreign_abi: false, is_unsafe: false }))
                             }
                             None => crate::ast_infer::const_pointee(prog, x).ok_or_else(|| format!("cannot infer the concrete type for `dyn {tr}`"))?,
                         };
@@ -1824,11 +1867,11 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                         put_int(value, off, prog.size_align(Ty::Usize).0, 0);
                     }
                 } else if let Some((at, scalar, none, empty)) = sd.discriminant_niche() {
-                    if discr == i64::from(empty) {
+                    if discr == i128::from(empty) {
                         put_int(value, off + at, scalar.bits() / 8, none as i128);
                     }
                 } else {
-                    put_int(value, off, sd.tag.bits() / 8, discr as i128);
+                    put_int(value, off, sd.tag.bits() / 8, discr);
                 }
             };
             match e {
@@ -3111,7 +3154,7 @@ fn array_view_value(prog: &Program, array: &Expr, ty: Ty, depth: u32) -> R<CVal>
             && prog.reprs.get(&definition.name) == Some(&Ty::U8)
         {
             let items = packed.bytes.iter().map(|&byte| {
-                let variant = definition.variants.iter().find(|variant| variant.discr == i64::from(byte))
+                let variant = definition.variants.iter().find(|variant| variant.discr == i128::from(byte))
                     .ok_or("invalid discriminant in a constant array")?;
                 crate::parse::parse_expr(&format!("{}::{}", definition.name, variant.name))
             }).collect::<R<Vec<_>>>()?;

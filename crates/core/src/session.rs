@@ -27,6 +27,7 @@ fn expansion_contexts(map: &crate::srcmap::SrcMap) -> Option<&crate::macro_spans
 }
 
 mod associated_names;
+mod drop_projections;
 mod bodies;
 mod const_argument_types;
 /// ビルド (機械語・オブジェクト・リンク・ワークスペース)。feature `build` (既定) のときだけ
@@ -4447,6 +4448,9 @@ impl Session {
                     // An invalid constant can block signature evaluation before the
                     // full escape check runs. A literal is always a temporary.
                     if e.contains("unsupported expression in constant") {
+                        if let Some(error) = receiver::early_generic_error(&src, &items[..user_src]) {
+                            return error;
+                        }
                         for (item, summary) in items[..user_src].iter().zip(&sums) {
                             for (_, ty, initializer) in &summary.consts {
                                 if matches!(ty, crate::types::TySyn::Ref(true, _))
@@ -5713,6 +5717,9 @@ impl Session {
             return Err(e);
         }
         if let Some(e) = hr_assoc_error(&prog, &sums, &src, &items, user, &ext_items) {
+            return Err(e);
+        }
+        if let Some(e) = drop_projections::check(&prog, &sums[..user], &src, &items[..user], &ext_items) {
             return Err(e);
         }
         if (!prog.user_traits.is_empty() || self.sel.sel.associated_trait)
@@ -7758,6 +7765,32 @@ fn non_defining_self_use(f: &ItemFn, me: &str) -> Option<(crate::parse::Pos, Str
     }, 0)
 }
 
+/// A recursive call used as a match scrutinee has to satisfy the
+/// constructors in the patterns even when no return expression is reached.
+fn recursive_match_site(block: &crate::parse::Block, name: &str) -> Option<crate::parse::Pos> {
+    use crate::parse::{Expr, Pat, Stmt};
+    fn visit(e: &Expr, name: &str, depth: u32) -> Option<crate::parse::Pos> {
+        if depth > 64 || matches!(e, Expr::Closure(..)) { return None; }
+        if let Expr::Match(scrutinee, arms) = e
+            && let Expr::Call(callee, _) = &**scrutinee
+            && let Expr::Path(None, path) = &**callee
+            && matches!(path.segs.as_slice(), [seg] if seg.name == name)
+            && arms.iter().any(|arm| matches!(&arm.pat, Pat::Path(_) | Pat::TupleStruct(..) | Pat::Struct(..)))
+        {
+            return Some(path.pos);
+        }
+        let mut found = None;
+        crate::ast_closure::each_child_pub(e, &mut |child| {
+            if found.is_none() { found = visit(child, name, depth + 1); }
+        });
+        found
+    }
+    block.stmts.iter().find_map(|st| match st {
+        Stmt::Let(_, _, Some(e), ..) | Stmt::Expr(e, _) => visit(e, name, 0),
+        _ => None,
+    })
+}
+
 /// Where a fn body's first returned value is: the first `return`'s value, outside closures, in the order of the source,
 /// else the block's tail
 fn first_return_site(b: &crate::parse::Block) -> Option<crate::parse::Pos> {
@@ -8249,7 +8282,15 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
         };
         let at = prog.item_of[ids[k] as usize].map(|ii| {
             let it = &items[ii as usize];
-            let site = (!cyclic).then(|| parse_fn(src, it).ok().flatten().filter(|f| !f.sig.ret.as_ref().is_some_and(user_bound)).and_then(|f| first_return_site(&f.block))).flatten().filter(|p| p.line != 0);
+            let site = parse_fn(src, it).ok().flatten().and_then(|f| {
+                if cyclic {
+                    recursive_match_site(&f.block, &me(k))
+                } else if f.sig.ret.as_ref().is_some_and(user_bound) {
+                    None
+                } else {
+                    first_return_site(&f.block)
+                }
+            }).filter(|p| p.line != 0);
             match site {
                 Some(p) => format!("{}:{}: ", it.line + p.line as usize - 1, p.col + 1),
                 None => fn_name_at(src, it),
@@ -24964,6 +25005,14 @@ fn sig_part(text: &str, part: &str) -> Option<usize> {
             }
         }
     }
+    if let Some(name) = part.strip_prefix("where subject ") {
+        // A projected member of the same name may occur in a parameter
+        // before the actual unresolved type in the where clause.
+        let start = (k..toks.len()).find(|&i| tk(i) == "where")?;
+        return (start + 1..toks.len().saturating_sub(1))
+            .find(|&i| matches!(tk(i - 1), "where" | ",") && tk(i) == name && tk(i + 1) == ":")
+            .map(|i| toks[i].1);
+    }
     if part == "f" {
         return toks.get(k).map(|t| t.1);
     }
@@ -35305,6 +35354,28 @@ fn global_clause_error(prog: &Program, sums: &[Summary], src: &str, items: &[Src
     None
 }
 
+fn forces_const(e: &crate::parse::Expr, used: &dyn Fn(&crate::parse::Path) -> bool) -> bool {
+    use crate::parse::{Expr, Pat, Stmt};
+    fn pattern(p: &Pat, used: &dyn Fn(&crate::parse::Path) -> bool) -> bool {
+        match p {
+            Pat::Path(path) => used(path),
+            Pat::Ref(_, inner) | Pat::Ident(_, _, _, Some(inner)) => pattern(inner, used),
+            Pat::Tuple(ps) | Pat::TupleStruct(_, ps) | Pat::Slice(ps) | Pat::Or(ps, _) => ps.iter().any(|p| pattern(p, used)),
+            Pat::Struct(_, fields, _) => fields.iter().any(|(_, p)| pattern(p, used)),
+            _ => false,
+        }
+    }
+    let mut found = match e {
+        Expr::Let(p, _) => pattern(p, used),
+        Expr::Match(_, arms) => arms.iter().any(|a| pattern(&a.pat, used)),
+        Expr::Block(_, _, b) | Expr::Const(b) => b.stmts.iter().any(|s| matches!(s, Stmt::Let(p, ..) if pattern(p, used))),
+        Expr::Repeat(_, n) => matches!(crate::acg::strip_paren(n), Expr::Path(None, p) if used(p)),
+        _ => false,
+    };
+    crate::ast_closure::each_child_pub(e, &mut |x| found = found || forces_const(x, used));
+    found
+}
+
 /// E0277 of a where clause that names none of its item's parameters (nor `Self`, nor a lifetime other than
 /// 'static) and does not hold: `fn f() where String: Copy`, `struct S where u8: Wf`, `impl T for S where i32:
 /// Iterator` (rustc's check_false_global_bounds, at the clause; a type alias's clauses are not checked, nor any
@@ -35452,6 +35523,36 @@ fn false_global_bound_error(prog: &Program, sums: &[Summary], src: &str, items: 
     // (a binder, `for<'a> Inherent: Clone`, even of a lifetime the clause does not use: rustc leaves such a clause
     // to its uses (late-bound-lifetimes/predicate-is-global.rs))
     let binder = |s: &str| s.contains("for<") || s.contains("for <");
+    // A higher-ranked bound can make an impl unreachable without making its
+    // declaration ill-formed. A pattern or a repeat count still forces CTFE,
+    // even when the containing function is never called.
+    if !prog.consts.is_empty() && !prog.user_traits.contains("Copy") && memchr::memmem::find(bytes, b"Copy").is_some() {
+        for def in &prog.consts {
+            let Some(item) = user_items.get(def.item as usize) else { continue };
+            let LK::ImplMember(h) = item.kind else { continue };
+            let h = h as usize;
+            if ext.get(h) == Some(&true) || !binder(text_of(h)) { continue; }
+            let Some(g) = header(h) else { continue };
+            if !g.predicate_subjects.iter().any(|&(i, _, late)| late &&
+                matches!(g.preds.get(i), Some((crate::parse::Ty::Ref(_, true, _), bs))
+                    if bs.iter().any(|b| matches!(b, Bound::Trait(false, p)
+                        if matches!(crate::parse::path_text(p).as_str(), "Copy" | "core::marker::Copy" | "std::marker::Copy")))))
+            { continue; }
+            let Some((owner, name)) = def.name.rsplit_once("::") else { continue };
+            let used = |p: &crate::parse::Path| {
+                matches!(p.segs.as_slice(), [ty, c] if ty.name == owner && c.name == name)
+                    && prog.const_index.get(&def.name).is_some_and(|&i| prog.consts[i as usize].item == def.item)
+            };
+            for (i, it) in user_items.iter().enumerate() {
+                if ext.get(i) == Some(&true) || !text_of(i).contains(name) { continue; }
+                if let Ok(Some(f)) = parse_fn(src, it)
+                    && forces_const(&crate::parse::Expr::Block(None, false, f.block), &used)
+                {
+                    return Some(format!("{}:1: entering unreachable code during evaluation of `{}` (E0080)", item.line, def.name));
+                }
+            }
+        }
+    }
     for ii in cands {
         let it = &user_items[ii];
         let text = text_of(ii);
@@ -39864,6 +39965,9 @@ fn gated_declarations(
             const_items.push((i, false));
         }
         let (feature, message) = match item.kind {
+            _ if sums[i].fns.iter().any(|(_, f)| f.variadic && f.is_const && !f.is_extern) => {
+                ("const_c_variadic", "c-variadic const function definitions are unstable")
+            }
             ItemKind::TraitMember(_) if text.contains('=') => {
                 let (declaration, _) = after_attrs(text);
                 if after_word(declaration, "type").is_none() {
@@ -39883,10 +39987,8 @@ fn gated_declarations(
         if enabled().iter().any(|f| f == feature) {
             continue;
         }
-        let (declaration, skipped) = after_attrs(text);
-        let at = item.end - declaration.len();
-        let line = item.line + skipped;
-        let col = src[..at].rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        let (declaration, _) = after_attrs(text);
+        let (line, col) = item_pos(src, original, marks, item, text.len() - declaration.len());
         return Some(format!("{line}:{col}: {message} (E0658)"));
     }
     collect_generic_self_const_items(src, items, sums, imported, &mut const_items);

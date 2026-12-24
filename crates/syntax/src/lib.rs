@@ -14,6 +14,7 @@ pub mod ctors;
 pub mod slice_index;
 pub mod enc;
 pub mod front;
+mod inline_future;
 pub mod lexer;
 pub mod lit;
 pub mod macros;

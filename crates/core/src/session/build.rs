@@ -18,9 +18,95 @@ pub(super) fn blob_fns(b: &Blob) -> Vec<u32> {
     v
 }
 
+// Enter a variadic definition with its last internal parameter pointing
+// to the SysV va_list. Save the entire register area before either backend
+// can reuse an argument register. The wrapped body uses the ordinary ABI.
+fn sysv_va_entry(params: &[crate::ir::Type], aggregate: u8, sret: bool) -> R<Vec<u8>> {
+    use crate::ir::Type;
+    let Some((&Type::I64, named)) = params.split_last() else { return Err("invalid VaList parameter".into()) };
+    let mut gp = 0usize;
+    let mut fp = 0usize;
+    for p in named {
+        match p {
+            Type::F32 | Type::F64 => fp += 1,
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 => gp += 1,
+            _ => return Err("unsupported named variadic parameter".into()),
+        }
+    }
+    let regs = [7u8, 6, 2, 1, 8, 9]; // rdi, rsi, rdx, rcx, r8, r9
+    if gp >= regs.len() || fp > 8 {
+        return Err("stack-passed named variadic parameters are not supported".into());
+    }
+    // 24 bytes of va_list, 8 bytes of padding, 176 register bytes,
+    // and 8 more to align rsp before the call.
+    let mut code = vec![0x48, 0x81, 0xec, 216, 0, 0, 0];
+    for (i, &reg) in regs.iter().enumerate() {
+        code.extend_from_slice(&[0x48 | ((reg >> 3) << 2), 0x89, 0x44 | ((reg & 7) << 3), 0x24, (32 + 8 * i) as u8]);
+    }
+    for (i, &reg) in regs.iter().enumerate().take(gp) {
+        if aggregate & (1 << i) != 0 {
+            // lea reg, [rsp + saved argument offset]
+            code.extend_from_slice(&[0x48 | ((reg >> 3) << 2), 0x8d, 0x44 | ((reg & 7) << 3), 0x24, (32 + 8 * i) as u8]);
+        }
+    }
+    for i in fp..8 {
+        // movaps [rsp + 32 + 48 + 16*i], xmm_i
+        code.extend_from_slice(&[0x0f, 0x29, 0x84 | ((i as u8) << 3), 0x24]);
+        code.extend_from_slice(&(80u32 + 16 * i as u32).to_le_bytes());
+    }
+    code.extend_from_slice(&[0xc7, 0x04, 0x24, (gp * 8) as u8, 0, 0, 0]);
+    code.extend_from_slice(&[0xc7, 0x44, 0x24, 4, (48 + fp * 16) as u8, 0, 0, 0]);
+    code.extend_from_slice(&[0x48, 0x8d, 0x84, 0x24, 224, 0, 0, 0, 0x48, 0x89, 0x44, 0x24, 8]);
+    code.extend_from_slice(&[0x48, 0x8d, 0x44, 0x24, 32, 0x48, 0x89, 0x44, 0x24, 16]);
+    let reg = regs[gp];
+    code.extend_from_slice(&[0x48 | (reg >> 3), 0x89, 0xe0 | (reg & 7)]); // mov arg, rsp
+    let epilogue = if sret { 13 } else { 8 };
+    while (code.len() + 5 + epilogue) % 16 != 0 { code.push(0x90); }
+    code.extend_from_slice(&[0xe8, epilogue as u8, 0, 0, 0]);
+    if sret { code.extend_from_slice(&[0x48, 0x8b, 0x44, 0x24, 32]); } // return saved rdi
+    code.extend_from_slice(&[0x48, 0x81, 0xc4, 216, 0, 0, 0, 0xc3]);
+    Ok(code)
+}
+
 /// Turns the record into machine code and makes a Blob
 pub(super) fn lower_blob(a: &Analysis, c: acg::Compiled, req: Vec<u32>) -> R<(Blob, Vec<u32>)> {
+    if let Some(body) = &c.naked {
+        let (code, relocs) = assemble_naked(&body.text, &body.symbols)?;
+        return Ok((c.into_blob(code, relocs, vec![])?, req));
+    }
     let (code, relocs, traps) = crate::lower::lower(&c.rec, &c.late, a.prog.opt, a.cl)?;
+    let mut code = code;
+    let mut relocs = relocs;
+    let mut traps = traps;
+    for r in &mut relocs {
+        if let Some(name) = r.name.strip_prefix("\x03win64") {
+            if !matches!(r.kind, 2 | 4) || r.addend != -4 { return Err("unsupported win64 call relocation".into()); }
+            // Adapt the caller, keeping the callee's entry point naked.
+            // 32 bytes of home space, two stack slots and call alignment.
+            let at = r.offset as usize;
+            let delta = i32::try_from(code.len() as i64 - at as i64 - 4).map_err(|_| "win64 thunk out of range")?;
+            code[at..at + 4].copy_from_slice(&delta.to_le_bytes());
+            code.extend_from_slice(&[
+                0x48, 0x83, 0xec, 56,                         // sub rsp, 56
+                0x4c, 0x89, 0x44, 0x24, 32,                   // mov [rsp + 32], r8
+                0x4c, 0x89, 0x4c, 0x24, 40,                   // mov [rsp + 40], r9
+                0x49, 0x89, 0xc9, 0x49, 0x89, 0xd0,           // mov r9, rcx / mov r8, rdx
+                0x48, 0x89, 0xf9, 0x48, 0x89, 0xf2, 0xe8,     // mov rcx, rdi / mov rdx, rsi / call
+            ]);
+            r.name = name.to_owned();
+            r.offset = code.len() as u32;
+            code.extend_from_slice(&[0, 0, 0, 0, 0x48, 0x83, 0xc4, 56, 0xc3]); // add rsp, 56 / ret
+        }
+    }
+    if let Some((aggregate, sret)) = c.va_start {
+        if a.target != crate::target::Target::X86_64Linux { return Err("variadic definitions need x86-64 System V".into()); }
+        let mut entry = sysv_va_entry(&c.rec.params, aggregate, sret)?;
+        let prefix = entry.len() as u32;
+        for r in &mut relocs { r.offset += prefix; }
+        for (offset, _) in &mut traps { *offset += prefix; }
+        entry.append(&mut code);
+        code = entry;
+    }
     Ok((c.into_blob(code, relocs, traps)?, req))
 }
 
@@ -6751,4 +6837,45 @@ fn cached_load(
         None => drop(bytes.drain(..a)),
     }
     Some((String::from_utf8(bytes).ok()?, map, inputs.env, facts))
+}
+
+/// Assemble a validated instruction stream without a compiler prologue.
+/// Only relocations for explicit sym operands can leave the function.
+fn assemble_naked(text: &str, symbols: &[String]) -> R<(Vec<u8>, Vec<crate::ir::Reloc>)> {
+    use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
+    use std::process::{Command, Stdio};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static INDEX: AtomicUsize = AtomicUsize::new(0);
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    let mut dir = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+    let path = std::env::temp_dir().join(format!("zust-asm-{}-{}", std::process::id(), INDEX.fetch_add(1, Ordering::Relaxed)));
+    dir.create(&path).map_err(|e| e.to_string())?;
+    let scratch = Scratch(path);
+    let output = scratch.0.join("body.o");
+    let mut child = Command::new("as").args(["--64", "-o"]).arg(&output).stdin(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|e| format!("cannot start x86-64 assembler: {e}"))?;
+    let write = writeln!(child.stdin.take().unwrap(), ".intel_syntax noprefix\n.text\n{text}");
+    let status = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !status.status.success() { return Err(String::from_utf8_lossy(&status.stderr).into_owned()); }
+    write.map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(&output).map_err(|e| e.to_string())?;
+    let file = object::read::elf::ElfFile64::<object::LittleEndian>::parse(bytes.as_slice()).map_err(|e| e.to_string())?;
+    let section = file.section_by_name(".text").ok_or("missing naked text section")?;
+    let mut relocs = Vec::new();
+    for (offset, reloc) in section.relocations() {
+        let RelocationTarget::Symbol(i) = reloc.target() else { return Err("unsupported naked relocation".into()) };
+        let symbol = file.symbol_by_index(i).map_err(|e| e.to_string())?;
+        let name = symbol.name().map_err(|e| e.to_string())?;
+        let id = name.strip_prefix("__zust_sym_").and_then(|n| n.parse::<usize>().ok())
+            .and_then(|i| symbols.get(i)).ok_or_else(|| format!("unresolved assembly symbol `{name}`"))?;
+        let object::RelocationFlags::Elf { r_type: object::elf::RelocationType(kind @ (2 | 4)) } = reloc.flags() else { return Err("unsupported naked symbol relocation".into()) };
+        relocs.push(crate::ir::Reloc { name: id.clone(), offset: offset as u32, kind, addend: reloc.addend() });
+    }
+    Ok((section.data().map_err(|e| e.to_string())?.to_vec(), relocs))
 }

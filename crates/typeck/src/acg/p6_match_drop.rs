@@ -1817,7 +1817,7 @@ impl Cx<'_> {
             unreachable!()
         };
         let tv = self.load_tag(a, o, sid);
-        let d = self.b.ins().iconst(clif_ty(tag).unwrap(), discr);
+        let d = self.int_const(tag, discr);
         let c = self.b.ins().icmp(IntCC::Equal, tv, d);
         self.require(c, fail);
         Ok(())
@@ -3647,7 +3647,7 @@ impl Cx<'_> {
                 let ok = |fs: &[(String, Ty, u32)]| fs.iter().all(|f| !self.needs_drop(f.1) || self.zeroable(f.1));
                 // (zeros are None in an Option whose niche's None is 0, Some of a zeroed payload in another)
                 let zeroed = match sd.niche {
-                    Some((_, _, none, empty)) => i64::from(empty) ^ (none != 0) as i64,
+                    Some((_, _, none, empty)) => i128::from(empty) ^ (none != 0) as i128,
                     None => 0,
                 };
                 if sd.is_enum { sd.variants.iter().find(|v| v.discr == zeroed).is_some_and(|v| ok(&v.fields)) } else { ok(&sd.fields) }
@@ -5442,7 +5442,7 @@ impl Cx<'_> {
             let next = tag.zip(discr).map(|(tag, d)| {
                 let yes = self.b.create_block();
                 let next = self.b.create_block();
-                let c = self.b.ins().icmp_imm_s(IntCC::Equal, tag, d);
+                let c = self.tag_eq(tag, d);
                 self.b.ins().brif(c, yes, &[], next, &[]);
                 self.b.switch_to_block(yes);
                 next
@@ -5633,7 +5633,7 @@ impl Cx<'_> {
                 }
                 let sd = &self.prog.structs[sid as usize];
                 if sd.is_enum {
-                    let vs: Vec<(i64, Vec<(Ty, u32)>)> = sd
+                    let vs: Vec<(i128, Vec<(Ty, u32)>)> = sd
                         .variants
                         .iter()
                         .map(|v| (v.discr, v.fields.iter().filter(|f| self.needs_drop(f.1)).map(|f| (f.1, f.2)).collect()))
@@ -5645,7 +5645,7 @@ impl Cx<'_> {
                         }
                         let yes = self.b.create_block();
                         let next = self.b.create_block();
-                        let c = self.b.ins().icmp_imm_s(IntCC::Equal, tag, d);
+                        let c = self.tag_eq(tag, d);
                         self.b.ins().brif(c, yes, &[], next, &[]);
                         self.b.switch_to_block(yes);
                         self.drop_fields(p, &fs);
