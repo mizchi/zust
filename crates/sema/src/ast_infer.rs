@@ -11018,42 +11018,6 @@ impl Inf<'_> {
                 }
                 return self.array_into_iter_type(element, xs.len() as u32);
             }
-            // Only infer places here. Inferring a method-chain receiver again below would repeat the whole chain.
-            let mut place = recv;
-            while let Expr::Paren(inner) = place {
-                place = inner;
-            }
-            if matches!(place, Expr::Path(..) | Expr::Field(..) | Expr::Index(..)) {
-                let receiver = self.expr(recv);
-                let root = self.find(receiver);
-                if let Some(Shape::Arr(element, len)) = self.shape[root as usize] {
-                    return self.array_into_iter_type(element, len);
-                }
-                if let Some(Ty::Array(element, len)) = self.resolve(receiver) {
-                    let element = self.known(*element);
-                    return self.array_into_iter_type(element, len);
-                }
-                let r = receiver;
-                // (a reference to a collection whose own into_iter takes it by value, `v.into_iter()` of `v: &Vec<T>`:
-                // std's `impl IntoIterator for &Vec<T>`, the slice's iterator, not the Vec's by value (regex-automata's
-                // `Properties::union(&props)` with `let mut it = props.into_iter().peekable()`))
-                if let Some(t @ Ty::Ref(_, Ty::Struct(_))) = self.resolve(r) {
-                    if let Some(it) = self.prog.std_into_iter_assoc(t, "IntoIter").filter(|&it| it != t) {
-                        return self.known(it);
-                    }
-                }
-                // (an iterator's, std's `impl<I: Iterator> IntoIterator for I`: itself, `streams.into_iter().map(..)` of
-                // an instance's `I = Once<T>` (proc-macro2's Extend<TokenStream>, which quote calls))
-                let root = self.find(r);
-                let sid = match self.shape[root as usize] {
-                    Some(Shape::Known(Ty::Struct(sid))) => Some(sid),
-                    Some(Shape::Adt(b, _, _)) => Some(b),
-                    _ => None,
-                };
-                if sid.is_some_and(|sid| self.prog.method(sid, "next").is_some() && self.prog.method(sid, "into_iter").is_none()) {
-                    return r;
-                }
-            }
         }
         // `v.get(a..b)`: Option<&[T]>
         if (n == "get" || n == "get_mut")
@@ -11155,6 +11119,43 @@ impl Inf<'_> {
             None
         };
         let r = receiver.unwrap_or_else(|| self.expr(recv));
+        // A method or function can also return an array. Use the receiver
+        // inferred above so a nested method chain is visited only once.
+        if n == "into_iter" && args.is_empty() && self.prog.struct_index.contains_key("IntoIter") {
+            let root = self.find(r);
+            if let Some(Shape::Arr(element, len)) = self.shape[root as usize] {
+                return self.array_into_iter_type(element, len);
+            }
+            if let Some(Ty::Array(element, len)) = self.resolve(r) {
+                let element = self.known(*element);
+                return self.array_into_iter_type(element, len);
+            }
+            let mut place = recv;
+            while let Expr::Paren(inner) = place {
+                place = inner;
+            }
+            if matches!(place, Expr::Path(..) | Expr::Field(..) | Expr::Index(..)) {
+                // (a reference to a collection whose own into_iter takes it by value, `v.into_iter()` of `v: &Vec<T>`:
+                // std's `impl IntoIterator for &Vec<T>`, the slice's iterator, not the Vec's by value (regex-automata's
+                // `Properties::union(&props)` with `let mut it = props.into_iter().peekable()`))
+                if let Some(t @ Ty::Ref(_, Ty::Struct(_))) = self.resolve(r) {
+                    if let Some(it) = self.prog.std_into_iter_assoc(t, "IntoIter").filter(|&it| it != t) {
+                        return self.known(it);
+                    }
+                }
+                // (an iterator's, std's `impl<I: Iterator> IntoIterator for I`: itself, `streams.into_iter().map(..)` of
+                // an instance's `I = Once<T>` (proc-macro2's Extend<TokenStream>, which quote calls))
+                let root = self.find(r);
+                let sid = match self.shape[root as usize] {
+                    Some(Shape::Known(Ty::Struct(sid))) => Some(sid),
+                    Some(Shape::Adt(b, _, _)) => Some(b),
+                    _ => None,
+                };
+                if sid.is_some_and(|sid| self.prog.method(sid, "next").is_some() && self.prog.method(sid, "into_iter").is_none()) {
+                    return r;
+                }
+            }
+        }
         // A repeat's Copy obligation is evaluated after method lookup.
         // A still unknown result extracted from its element needs a type
         // before we can choose a method on that result.
