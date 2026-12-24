@@ -2613,9 +2613,9 @@ impl Cx<'_> {
                     None => false,
                 };
                 if fmt && texts.len() >= 2 {
-                    let sp = crate::parse::Span { start: self.mstart, at: self.mbase };
-                    let message = crate::ast_closure::macro_tail_in(g)
-                        .unwrap_or_else(|| format!("({})", texts[1..].join(",")).into());
+                    let (message, at) = crate::ast_closure::macro_tail_after(g, 1, self.mbase)
+                        .unwrap_or_else(|| (format!("({})", texts[1..].join(",")).into(), self.mbase));
+                    let sp = crate::parse::Span { start: self.mstart, at };
                     let pm = Expr::Macro(path_of("panic"), message, sp);
                     let not = Expr::Unary("!".into(), Box::new(Expr::Paren(Box::new(c.clone()))), crate::parse::Span::default());
                     let body = crate::parse::Block { stmts: vec![crate::parse::Stmt::Expr(pm, true)], spos: Default::default() };
@@ -2691,17 +2691,20 @@ impl Cx<'_> {
                     let cmp = Expr::Binary(op.to_string(), Box::new(deref("__exr_l")), Box::new(deref("__exr_r")), crate::parse::Span::default());
                     let fail_src = if args.len() > 2 {
                         let fmt = format!("assertion `left {op} right` failed: {{}}\n  left: {{:?}}\n right: {{:?}}");
-                        let rest = crate::ast_closure::macro_tail_after(g, 2)
-                            .and_then(|tail| tail.get(1..tail.len().saturating_sub(1)).map(str::to_string))
-                            .unwrap_or_else(|| macro_arg_texts(g)[2..].join(","));
-                        format!("{{ let __exr_m = format!({rest}); __exr_panic_fmt::<()>(\"\", &format!({fmt:?}, __exr_m, __exr_l, __exr_r), {l}u32, {c}u32); }}")
+                        format!("{{ let __exr_m = (); __exr_panic_fmt::<()>(\"\", &format!({fmt:?}, __exr_m, __exr_l, __exr_r), {l}u32, {c}u32); }}")
                     } else {
                         let fmt = format!("assertion `left {op} right` failed\n  left: {{:?}}\n right: {{:?}}");
                         format!("{{ __exr_panic_fmt::<()>(\"\", &format!({fmt:?}, __exr_l, __exr_r), {l}u32, {c}u32); }}")
                     };
-                    let Expr::Block(_, _, fail) = crate::parse::parse_expr(&fail_src)? else {
+                    let Expr::Block(_, _, mut fail) = crate::parse::parse_expr(&fail_src)? else {
                         return err(SP, "internal: cannot build the assert_eq! message");
                     };
+                    if args.len() > 2 {
+                        let (message, at) = crate::ast_closure::macro_tail_after(g, 2, self.mbase)
+                            .unwrap_or_else(|| (format!("({})", macro_arg_texts(g)[2..].join(",")).into(), self.mbase));
+                        let sp = crate::parse::Span { start: self.mstart, at };
+                        fail.stmts[0] = let_stmt("__exr_m", Expr::Macro(path_of("format"), message, sp));
+                    }
                     // (a number literal only on the left: the right goes first and gives the left its type (`assert_eq!(2, n)`))
                     let num_lit = |e: &Expr| matches!(e, Expr::Lit(t, _) if matches!(lit::lit(t), Some(Lit::Int(_) | Lit::Float(_))));
                     let lets = if num_lit(a) && !num_lit(b) {

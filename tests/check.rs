@@ -4948,6 +4948,26 @@ fn rustc_splat_gates_parameters_in_definitions() {
 }
 
 #[test]
+fn encoding_custom_test_and_generic_const_gates() {
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    for (feature, item, col) in [
+        ("cfi_encoding", r#"#[cfi_encoding = "3Bar"] pub struct Foo(i32);"#, 3),
+        ("custom_test_frameworks", "#[test_case] fn f() {}", 3),
+        ("custom_test_frameworks", "#![test_runner(main)]", 4),
+        ("custom_test_frameworks", r#"#![reexport_test_harness_main = "run"]"#, 4),
+        ("gca_min_const_items", "trait T { #[rustc_always_gca] const X: bool; }", 13),
+    ] {
+        let src = format!("{item}\nfn main() {{}}");
+        let errors = s.check(&src);
+        let error = &errors[0];
+        assert_eq!((error.line, error.col), (1, col), "{item}");
+        assert!(error.msg.contains("E0658"), "{item}: {}", error.msg);
+        assert!(s.check(&format!("#![feature({feature})]\n{src}")).is_empty(), "{item}");
+    }
+    assert!(s.check("fn main() { let _ = stringify!(#[rustc_always_gca]); }").is_empty());
+}
+
+#[test]
 fn linkage_attribute_argument_feature_gates() {
     let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
     let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()));
