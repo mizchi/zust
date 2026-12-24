@@ -19724,3 +19724,30 @@ fn main() {}
     accept(&source.replace("for &'a u8", "for &u8"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn where_self_bound_implies_the_parent_of_a_blanket_impl() {
+    let source = r#"
+trait Ranged { type Value; }
+trait Discrete where Self: Ranged { fn first(&self) -> Self::Value; }
+trait Inverse: Ranged { fn unmap(&self) -> Self::Value; }
+impl<T: Discrete> Inverse for T {
+    fn unmap(&self) -> Self::Value { self.first() }
+}
+struct Axis;
+impl Ranged for Axis { type Value = i32; }
+impl Discrete for Axis { fn first(&self) -> i32 { 42 } }
+fn main() { assert_eq!(Axis.unmap(), 42); }
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for (invalid, missing) in [
+        (source.replace("impl Ranged for Axis { type Value = i32; }", ""), "Axis: Ranged"),
+        (source.replace("where Self: Ranged", "").replace("first(&self) -> Self::Value", "first(&self) -> i32")
+            .replace("self.first()", "panic!()"), "T: Ranged"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(missing)), "{diagnostics:?}");
+    }
+}
