@@ -22213,10 +22213,21 @@ impl Cx<'_> {
                 }
             }
         };
-        for (k, (_, bs)) in sig.generics.iter().enumerate() {
-            if let Some(t) = sol.get(k).copied().flatten() {
-                solve(t, bs, sol);
+        // (again while one solves another: a chain of bindings in any order of the generics, `impl<S, T, P> .. where
+        // T: Tracer<Span = S>, P: TracerProvider<Tracer = T>` (opentelemetry's ObjectSafeTracerProvider): P's
+        // binding gives T, then T's gives S)
+        let mut known = sol.iter().filter(|x| x.is_some()).count();
+        loop {
+            for (k, (_, bs)) in sig.generics.iter().enumerate() {
+                if let Some(t) = sol.get(k).copied().flatten() {
+                    solve(t, bs, sol);
+                }
             }
+            let now = sol.iter().filter(|x| x.is_some()).count();
+            if now == known || now == sol.len() {
+                break;
+            }
+            known = now;
         }
         // An impl parameter can be determined solely by a projection
         // on a concrete type in a where clause (Service: Api<Body = B>).
