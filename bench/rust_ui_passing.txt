@@ -4343,6 +4343,7 @@ compile-fail	fully-qualified-type/fully-qualified-type-name1.rs
 compile-fail	fully-qualified-type/fully-qualified-type-name2.rs
 compile-fail	fully-qualified-type/fully-qualified-type-name4.rs
 run-pass	function-pointer/function-pointer-comparison-54696.rs
+check-pass	function-pointer/issue-102289.rs
 compile-fail	function-pointer/signature-mismatch.rs
 compile-fail	functional-struct-update/fru-on-enum-variant.rs
 compile-fail	functional-struct-update/fru-unknown-field-in-closure.rs

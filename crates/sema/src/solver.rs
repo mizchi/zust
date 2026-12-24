@@ -1702,6 +1702,12 @@ impl<'p> Solver<'p> {
                     && let Some(Some(callback)) = pv.get(*input as usize).copied()
                     && let Some((args, result)) = self.callable(callback, parameters.len())
                     && parameters.iter().zip(args).all(|(&param, arg)| {
+                        // The impl may introduce an input parameter through
+                        // an equality on its source (S: Source<Item = A>).
+                        if let Ty::Param(i) = param && i != output && let Some(slot @ None) = pv.get_mut(i as usize) {
+                            *slot = Some(arg);
+                            return true;
+                        }
                         let expected = self.known_g(param, &mut pv);
                         self.find(expected) == self.find(arg)
                             || self.known_in_full(expected, 0) && self.known_in_full(arg, 0)
@@ -3350,9 +3356,37 @@ impl<'p> Solver<'p> {
         self.apply_self(callee, args, skip, None)
     }
 
-    /// メソッド呼び出し: recv はレシーバ (auto-deref 済み) の型変数。`Self` (impl の self 型 / trait の Self) と単一化する
+    /// A projection can itself be callable. Link its signature to the
+    /// call's other projections before defaulting integer literals.
+    #[cold]
+    fn projected_fn_bounds(&mut self, id: u32, predicates: &[(crate::types::TySyn, String, Vec<String>)], pv: &mut Vec<Option<u32>>) {
+        use crate::types::TySyn;
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        for (subject, _, bounds) in predicates {
+            if !matches!(subject, TySyn::Assoc(..)) { continue; }
+            let Some((kind, inputs, result)) = bounds.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b)) else { continue };
+            if prog.user_traits.contains(&kind) { continue; }
+            let names: Vec<_> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+            let resolve = |t| prog.resolve_callable_bound_type(t, &names, &sig.generics, sig.self_ty).ok();
+            let Some(target) = resolve(subject) else { continue };
+            let Some(args) = inputs.iter().map(resolve).collect::<Option<Vec<_>>>() else { continue };
+            let Some(output) = resolve(&result) else { continue };
+            let v = self.known_g(target, pv);
+            let args = args.into_iter().map(|ty| self.known_g(ty, pv)).collect();
+            let ret = self.known_g(output, pv);
+            if self.fn_bound_waits.len() < 64 {
+                self.fn_bound_waits.push((v, args, ret));
+                self.finish_fn_bound_waits();
+            }
+        }
+    }
+
     /// 関連型の境界 (`U: __Flat<Item = B>`) は、クロージャの本体を推論した後でもう一度見る
-    pub fn late_bounds(&mut self, id: u32, pv: Vec<Option<u32>>) {
+    pub fn late_bounds(&mut self, id: u32, mut pv: Vec<Option<u32>>) {
+        if let Some(predicates) = self.prog.fn_preds.get(&id) {
+            self.projected_fn_bounds(id, predicates, &mut pv);
+        }
         let gs = &self.prog.sigs[id as usize].generics;
         let general = gs.iter().any(|g| g.1.iter().any(|b| (b.contains("Item") || is_future_bound(b)) && b.contains('=')));
         if general || self.prog.has_future_output_equalities()
@@ -3389,6 +3423,7 @@ impl<'p> Solver<'p> {
         }
     }
 
+    /// メソッド呼び出し: recv はレシーバ (auto-deref 済み) の型変数。`Self` (impl の self 型 / trait の Self) と単一化する
     pub fn apply_self(
         &mut self,
         callee: Option<u32>,
