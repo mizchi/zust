@@ -1698,6 +1698,9 @@ pub struct Program {
     /// The same of std's Deref and DerefMut, whose impls for Box, String and references give `b.deref()` where the
     /// trait is in scope (std_deref_hidden)
     pub deref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    /// The same of std's operator traits, whose impls give a type a method beside its inherent one of the name where
+    /// the trait is in scope (std_op_hidden)
+    pub op_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// Aggregate trait scopes in groups of 63 names, built when queried.
     struct_trait_scopes: OnceLock<(Vec<String>, Vec<OnceLock<Vec<crate::lexer::TraitNameScope>>>)>,
     pub expanded_struct_trait_source: Option<String>,
@@ -4095,6 +4098,20 @@ impl Program {
             || self.hidden_traits(&self.deref_trait_scopes, || vec!["Deref".to_string(), "DerefMut".to_string()], std::iter::once(tr)) != 0
     }
 
+    /// Whether std's operator trait tr (`Add`, `AddAssign`), which the program imports somewhere, is surely not in
+    /// scope at the item being compiled: imported by another module than the call's
+    fn std_op_hidden(&self, tr: &str) -> bool {
+        let names = || {
+            ["Add", "Sub", "Mul", "Div", "Rem", "BitAnd", "BitOr", "BitXor", "Shl", "Shr", "Neg", "Not"].into_iter()
+                .filter(|name| self.op_imports & op_trait_bit(name) != 0)
+                .chain(["AddAssign", "SubAssign", "MulAssign", "DivAssign", "RemAssign", "BitAndAssign", "BitOrAssign",
+                    "BitXorAssign", "ShlAssign", "ShrAssign"].into_iter().filter(|name| self.op_assign_imports & op_assign_trait_bit(name) != 0))
+                .map(str::to_string)
+                .collect()
+        };
+        self.hidden_traits(&self.op_trait_scopes, names, std::iter::once(tr)) != 0
+    }
+
     /// Whether the program's trait tr, implemented for a reference type, is surely not in scope at the item being
     /// compiled: rustc's probe passes over its method there (`r.read(&mut buf)` in a module that imports `io::Read` but
     /// not the crate's `ReadRef`, object's)
@@ -4879,6 +4896,7 @@ impl Program {
             pin_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
             deref_trait_scopes: Default::default(),
+            op_trait_scopes: Default::default(),
             trait_source_mentions: Default::default(),
             struct_trait_scopes: Default::default(),
             expanded_struct_trait_source: None,
@@ -27276,7 +27294,9 @@ impl Program {
                     0 => (op_assign_trait_bit(b), self.op_assign_imports),
                     bit => (bit, self.op_imports),
                 };
-                bit != 0 && (imports & bit) == 0
+                // (or imports it in another module only: opentelemetry_sdk's `CONTROLS.add(b' ').add(b'"')` beside
+                // its metrics module's `use std::ops::Add`)
+                bit != 0 && ((imports & bit) == 0 || self.std_op_hidden(b))
             })
         };
         let inherent_self = group.iter().any(|&c| self.sigs[c as usize].has_self && self.sigs[c as usize].impl_trait.is_none());
