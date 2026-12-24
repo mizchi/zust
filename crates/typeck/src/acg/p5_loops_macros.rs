@@ -5109,7 +5109,7 @@ impl Cx<'_> {
     fn fn_value_with_owner(&mut self, e: &Expr, id: u32, expected: Option<Ty>, owner: Option<Ty>) -> R<V> {
         let Expr::Path(q, p) = e else { unreachable!() };
         // (an overloaded fn passed where a closure-trait bound gives its parameters: the one they fit)
-        let bound_params = self.fn_value_bound.take();
+        let (bound_params, bound_result) = self.fn_value_bound.take().unzip();
         if let Some(r) = self.reflexive_from_fn(e, bound_params.as_deref(), expected) {
             return r;
         }
@@ -5157,7 +5157,7 @@ impl Cx<'_> {
             }
         } else {
             match &bound_params {
-                Some(bp) => self.overload_fitting(id, bp),
+                Some(bp) => self.overload_fitting(id, bp, bound_result),
                 None => id,
             }
         };
@@ -5317,7 +5317,7 @@ impl Cx<'_> {
             if own {
                 return false;
             }
-            let id = self.overload_fitting(id, &[source]);
+            let id = self.overload_fitting(id, &[source], None);
             let sig = &self.prog.sigs[id as usize];
             !matches!(sig.params.as_slice(), [arg] if self.prog.match_ty_exact(*arg, source, &mut vec![None; sig.generics.len()]))
         })
@@ -5570,7 +5570,7 @@ impl Cx<'_> {
         }
         // (`Foo::from` of a type with no fn of the name, given a Foo: std's reflexive From)
         let bound = self.fn_value_bound.take();
-        if let Some(r) = self.reflexive_from_fn(e, bound.as_deref(), _expected) {
+        if let Some(r) = self.reflexive_from_fn(e, bound.as_ref().map(|(args, _)| args.as_slice()), _expected) {
             return r;
         }
         self.fn_value_bound = bound;
@@ -6006,7 +6006,7 @@ impl Cx<'_> {
             let inferred = if owner.args.is_empty() {
                 let receiver = match _expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied()) {
                     Some(Ty::Fn(signature)) => signature.params.first().copied(),
-                    _ => self.fn_value_bound.as_ref().and_then(|args| args.first().copied()),
+                    _ => self.fn_value_bound.as_ref().and_then(|(args, _)| args.first().copied()),
                 };
                 match receiver {
                     Some(Ty::Ref(false, value @ Ty::Struct(sid)))

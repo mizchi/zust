@@ -4780,7 +4780,7 @@ impl Cx<'_> {
                 let recv = self.keep_expr(Expr::Ref(m, recv));
                 self.lets.insert(&**ix as *const Expr as usize, key);
                 let previous = self.keep_overload.replace(Some(method));
-                let result = self.call_fn_mode(method, None, &[recv, ix], None, expected.filter(|t| matches!(t, Ty::Ref(..))), err_pos(rexpr), false, true, None, None, None);
+                let result = self.call_fn_mode(method, None, &[recv, ix], None, expected.filter(|t| matches!(t, Ty::Ref(..))), err_pos(rexpr), None, true, None, None, None);
                 self.keep_overload.set(previous);
                 return result;
             }
@@ -9242,7 +9242,7 @@ impl Cx<'_> {
             }
         }
         let t0 = self.bk.call_temps.len();
-        let r = self.call_value_inner(c, expected);
+        let r = self.call_value_inner(c, expected, false);
         self.bk_call_temps_end(t0);
         r
     }
@@ -9459,7 +9459,7 @@ impl Cx<'_> {
     }
 
     /// A callee's value down to what is called: through references and Boxes, and, called without arguments, through
-    /// `AssertUnwindSafe` (std's `impl FnOnce<()> for AssertUnwindSafe<F>`). Also how many Boxes it went through, and
+    /// `AssertUnwindSafe` (std's `impl FnOnce<()> for AssertUnwindSafe<F>`). Keep each Box allocation with its layout, and
     /// whether through a reference
     /// A call of the fn's parameter `f: F` with `F: FnOnce(&X, ..) -> R` (R made of the fn's type parameters): the
     /// arguments of the bound's elided reference parameters, whose regions are the call's own (higher-ranked), so
@@ -9588,14 +9588,14 @@ impl Cx<'_> {
         })().unwrap_or_default()
     }
 
-    fn callee_peel(&mut self, mut v: Value, mut t: Ty, no_args: bool) -> (Value, Ty, u32, bool) {
-        let (mut boxes, mut refs) = (0, false);
+    fn callee_peel(&mut self, mut v: Value, mut t: Ty, no_args: bool) -> (Value, Ty, Vec<(Value, Ty)>, bool) {
+        let (mut boxes, mut refs) = (Vec::new(), false);
         loop {
             match t {
                 Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)) => break,
                 Ty::Ref(_, i) | Ty::Box(i) => {
                     if matches!(t, Ty::Box(_)) {
-                        boxes += 1;
+                        boxes.push((v, *i));
                     } else {
                         refs = true;
                     }
@@ -9644,7 +9644,7 @@ impl Cx<'_> {
         found
     }
 
-    fn call_value_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
+    fn call_value_inner(&mut self, c: &Expr, expected: Option<Ty>, explicit_deref: bool) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
         // Hold a temporary callee while its arguments are evaluated.
         let outer_len = self.bk.frames.last().map(|f| f.len());
@@ -9851,16 +9851,23 @@ impl Cx<'_> {
                 if callee_refs && self.gives_capture_away(t) {
                     return err(err_pos(func), "cannot move out of a closure that only implements `FnOnce`, which is behind a reference (E0507)");
                 }
-                // (the call takes the closure where the callee is it, or one Box of it (freed after the call), each
-                // maybe inside `AssertUnwindSafe`, whose one field is at its start. Through two Boxes it does not)
-                let boxed_env = callee_boxes == 1 && !callee_refs;
-                let owns_env = owner.is_some() && !callee_refs && callee_boxes <= 1;
-                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env, false, None, None, None);
+                // A concrete Box call requires Fn, but a call through F: FnOnce
+                // selects the owning entry even for nested Box layers.
+                if !explicit_deref && callee_boxes.last().is_some_and(|&(_, inner)| inner == t)
+                    && self.gives_capture_away(t)
+                    && !self.gen_ty(func, 0).is_some_and(|ty| self.prog.has_param(ty))
+                    && !self.opaque_once_expr(func)
+                    && matches!(raw_callee.1, Ty::Box(_))
+                {
+                    return err(err_pos(func), "expected a closure that implements the `Fn` trait, but this closure only implements `FnOnce` (E0525)");
+                }
+                let owns_env = owner.is_some() && !callee_refs;
+                let once = owner.filter(|_| owns_env).map(|o| (o.flag, callee_boxes.as_slice()));
+                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, once, false, None, None, None);
                 if let Some(o) = owner && matches!(&r, Ok((_, rt)) if *rt != Ty::Never) {
                     if owns_env {
-                        self.clear_flag(o.flag);
-                        if boxed_env {
-                            self.free(v, t, None);
+                        for (ptr, inner) in callee_boxes.into_iter().rev() {
+                            self.free(ptr, inner, None);
                         }
                     } else {
                         self.emit_owned_drop(o);
@@ -11342,6 +11349,16 @@ impl Cx<'_> {
         if let Expr::Unary(op, inner, _) = strip_paren(func) {
             if op == "*" && matches!(self.peek(inner), Some(Ty::Box(_) | Ty::Ref(..))) {
                 let ne = self.keep_expr(Expr::Call(inner.clone(), cargs.clone()));
+                // An explicit deref calls the closure itself, with the Box still
+                // responsible for cleanup until the arguments have been evaluated.
+                if let Some(Ty::Box(Ty::Struct(sid))) = self.peek(inner)
+                    && self.prog.closure_of_struct.contains_key(&self.prog.base_of(*sid))
+                {
+                    let t0 = self.bk.call_temps.len();
+                    let result = self.call_value_inner(ne, expected, true);
+                    self.bk_call_temps_end(t0);
+                    return result;
+                }
                 return self.expr(ne, expected);
             }
         }
@@ -11656,7 +11673,7 @@ impl Cx<'_> {
                                     && matches!(sig.params.as_slice(), [ty] if self.prog.match_ty_exact(*ty, source, &mut solved))
                             });
                             if let Some(id) = selected {
-                                return self.call_fn_mode(id, None, &[x], None, Some(result), p.pos, false, true, None, None, None);
+                                return self.call_fn_mode(id, None, &[x], None, Some(result), p.pos, None, true, None, None, None);
                             }
                             if Self::slice_to_array_ref(source, *target)
                                 && self.result_of(*target, "TryFromSliceError") == Some(result)
@@ -12779,7 +12796,7 @@ impl Cx<'_> {
         let inferred = self.texts.opaque_call_types.as_deref()
             .and_then(|calls| calls.iter().rev().find(|types| types.site == &**func as *const Expr as usize && types.callee == id))
             .cloned().map(Box::new);
-        let r = self.call_fn_mode(id, None, &args, tf, expected, SP, false, fixed_trait_args, None, inferred, alias_owner);
+        let r = self.call_fn_mode(id, None, &args, tf, expected, SP, None, fixed_trait_args, None, inferred, alias_owner);
         if kept {
             self.keep_overload.set(None);
         }

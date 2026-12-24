@@ -304,7 +304,7 @@ fn wasm_runs_like_rustc() {
             Some("literal_inference") => Reference::Diagnostic("literal out of range for `isize`"),
             _ => Reference::Native,
         };
-        progs.push(Prog { path: p, edition: None, args: vec![], safe: false, reference });
+        progs.push(Prog { path: p, edition: Some("2021"), args: vec![], safe: false, reference });
     }
     // the runtime cases of the security tests (the CVE cases among them), except the TODOs (a `todo(valgrind)` one is
     // run: its failure is a leak, which nothing here sees)

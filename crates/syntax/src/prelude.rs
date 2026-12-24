@@ -4131,7 +4131,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             need.insert("__exr_fmt_ptr");
         }
         // (`{:p}`, `{pointer:p}`: a thin pointer's address, a slice's / dyn's `Pointer { addr, metadata }`)
-        if has_ptr_spec(&mut sc) {
+        if has_ptr_spec(&mut sc) || sc.has("?}") && (sc.has("*const") || sc.has("*mut") || sc.has("NonNull")) {
             need.extend(["__exr_fmt_ptr", "__exr_fmt_fat_ptr", "__exr_fmt_dyn_ptr"]);
         }
     }

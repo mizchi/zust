@@ -3022,9 +3022,9 @@ pub struct Cx<'p> {
     pub explicit_trait: Option<(String, String)>,
     /// an overload already chosen (`X::__ref_eq#1`, PartialEq's among a reference's `eq`s): pick_overload keeps it once
     pub keep_overload: std::cell::Cell<Option<u32>>,
-    /// The parameter types a closure-trait bound gives the argument being lowered (`F: FnMut(String) -> P` of
+    /// The input and result types a closure-trait bound gives the argument being lowered (`F: FnMut(String) -> P` of
     /// `.map(P::from)`): of an overloaded fn passed by its path, the one they fit
-    pub fn_value_bound: Option<Vec<Ty>>,
+    pub fn_value_bound: Option<(Vec<Ty>, Ty)>,
     pub closure_hint: Option<(Vec<Ty>, Option<Ty>)>,
     /// The type a raw pointer's `cast()` with no turbofish is expected to give (`Box::from_raw(p.cast())` where a
     /// `Box<[T; N]>` is returned), for when the type inference recorded none: taken by ptr_method
