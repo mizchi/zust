@@ -1,0 +1,7 @@
+export type Count = i32
+type Counts = Array<Count>
+type Num = f64
+export type Pt = { x: Num, y: Num }
+export fn move_by(p: Pt, by: Num) -> Pt { { x: p.x + by, y: p.y + by } }
+export fn total(xs: Counts) -> Count { xs.fold(0, (n, x) => n + x) }
+export fn best(xs: Counts) -> Option<Count> { if xs.len() == 0 { None } else { Some(xs.fold(xs[0], (n, x) => if x > n { x } else { n })) } }

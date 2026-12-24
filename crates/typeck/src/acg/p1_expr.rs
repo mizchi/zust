@@ -10292,6 +10292,15 @@ impl Cx<'_> {
         {
             self.fallback_never_use(f)?;
         }
+        // (`T::A::f(..)` of a placeholder T: as the qualified `<T as Tr>::A::f(..)`, of the trait Tr of T's bounds that
+        // declares A, which the placeholder's path reading does not find (crypto-primes' `T::MontyForm::one(&params)`,
+        // "cannot find value (unsupported path)", which left the body unchecked))
+        if let Expr::Call(f, args) = c
+            && let Some(qualified) = self.placeholder_projection_path(strip_paren(f), args.len())
+        {
+            let call = self.keep_expr(Expr::Call(Box::new(qualified), args.clone()));
+            return self.call(call, expected);
+        }
         // Cloning a function item preserves its identity. An immediate call
         // still supplies the inference context for the item's type parameters.
         if let Expr::Call(f, args) = c
@@ -10500,6 +10509,56 @@ impl Cx<'_> {
             let hi = crate::program::prim_assoc_const(t, "MAX").unwrap_or(0);
             (t == Ty::U128 && v >= 0) || (lo <= v && v <= hi)
         })
+    }
+
+    /// `T::A::f` of a type parameter T whose instance is a placeholder, A an associated type that one trait of its
+    /// bounds declares (its supertraits too, Program::assoc_bounds_of) and that trait written with no arguments: the
+    /// path `<<T as Tr>::A>::f`, as the parser reads `<T as Tr>::A::f`. Only where f is a fn of n parameters that a
+    /// trait of the program's declares, one of A's bounds or their supertraits: std's `T::A::default(1)` (`type A:
+    /// Default`) is default_with_arguments' E0061, and a call with another number of arguments is not read either
+    fn placeholder_projection_path(&self, f: &Expr, n: usize) -> Option<Expr> {
+        let Expr::Path(None, path) = f else { return None };
+        let [owner, assoc, member] = path.segs.as_slice() else { return None };
+        if path.global || !owner.args.is_empty() || !assoc.args.is_empty() || owner.fn_args.is_some() || assoc.fn_args.is_some() {
+            return None;
+        }
+        let &(_, Ty::Struct(sid)) = self.env.params.iter().find(|(name, _)| *name == owner.name)? else { return None };
+        if !self.prog.is_placeholder(sid) || self.lookup(&owner.name).is_some() {
+            return None;
+        }
+        let bounds = self.prog.structs[sid as usize].placeholder.as_ref()?;
+        let mut declaring = bounds.iter().map(|b| b.trim()).filter(|b| !b.contains('<') && !b.starts_with(['?', '\'']) && !b.starts_with("for"))
+            .filter(|b| self.prog.assoc_bounds_of(b.path_tail().unwrap_or(b), &assoc.name).is_some());
+        let tr = declaring.next()?;
+        if declaring.next().is_some() {
+            return None;
+        }
+        let tail = |b: &str| -> String {
+            let b = b.split('<').next().unwrap_or(b).trim();
+            b.path_tail().unwrap_or(b).to_string()
+        };
+        let mut todo: Vec<String> = self.prog.assoc_bounds_of(tr.path_tail().unwrap_or(tr), &assoc.name)?.iter().map(|b| tail(b)).collect();
+        let mut seen: Vec<String> = vec![];
+        let mut declared = false;
+        while let Some(b) = todo.pop() {
+            if seen.contains(&b) {
+                continue;
+            }
+            declared |= self.prog.user_traits.contains(&b) && self.prog.traits.get(&b).is_some_and(|ds| ds.iter()
+                .any(|&d| self.prog.names[d as usize].path_tail() == Some(member.name.as_str()) && self.prog.sigs[d as usize].params.len() == n));
+            todo.extend(self.prog.trait_supers.get(&b).into_iter().flatten().map(|s| tail(s)));
+            seen.push(b);
+        }
+        if !declared {
+            return None;
+        }
+        let seg = |name: &str| crate::parse::Seg { name: name.to_string(), args: vec![], fn_args: None, text: name.to_string() };
+        let mut segs: Vec<crate::parse::Seg> = tr.split("::").map(seg).collect();
+        segs.push(assoc.clone());
+        let at = |segs: Vec<crate::parse::Seg>| Path { call_origin: None, global: false, segs, pos: path.pos };
+        let param = crate::parse::Ty::Path(None, at(vec![owner.clone()]));
+        let projection = crate::parse::Ty::Path(Some(Box::new(param)), at(segs));
+        Some(Expr::Path(Some(Box::new(projection)), at(vec![member.clone()])))
     }
 
     /// The `&mut` place `Tr::m(v, ..)` passes for a `self` the trait's declaration takes by value (`Tr::h(v)` of an

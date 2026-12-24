@@ -1171,7 +1171,14 @@ impl Cx<'_> {
         }
         let at = own_ty(self, &margs[0], 0);
         let Some(Ty::Ref(_, rhs)) = at else { return Ok(None) };
-        if *rhs == st || self.prog.has_param(*rhs) || self.prog.has_param(st) {
+        // (of the type itself on the right, only where no impl of the trait for the type alone gives the method:
+        // `impl<Rhs: AsRef<UintRef> + ?Sized> PartialEq<Rhs> for BoxedUint` (crypto-bigint) has no `BoxedUint::eq`,
+        // and `self.eq(&b)` of a `b: BoxedUint` is that impl's)
+        let own = |this: &Self| {
+            this.prog.method(sid, if tr == "PartialEq" { "eq" } else { "partial_cmp" }).is_some()
+                || this.prog.derived.get(&this.prog.base_of(sid)).is_some_and(|ds| ds.iter().any(|d| d == tr))
+        };
+        if *rhs == st && own(self) || self.prog.has_param(*rhs) || self.prog.has_param(st) {
             return Ok(None);
         }
         // (a type parameter's placeholder on the right that a bound gives (`impl<'a, T: ?Sized> PartialOrd<&'a T> for
@@ -4510,6 +4517,38 @@ impl Cx<'_> {
                     // (the call's span: an unsafe method's check needs it)
                     let m2 = self.keep_expr(Expr::MethodCall(Box::new(paren(nr)), method.to_string(), gargs.clone(), margs.clone(), msp));
                     if let Expr::MethodCall(_, _, _, args2, _) = m2 {
+                        for (x, y) in margs.iter().zip(args2) {
+                            self.copy_lets(x, y);
+                        }
+                    }
+                    if let Some(&t) = self.lets.get(&(e as *const Expr as usize)) {
+                        self.lets.insert(m2 as *const Expr as usize, t);
+                    }
+                    return self.method_call(m2, expected);
+                }
+            }
+            // (a boxed slice's `as_mut()` / `as_ref()`, `self.limbs.as_mut().fill(Limb::ZERO)` of crypto-bigint's
+            // `Box<[Limb]>`: the slice through `(&mut *b)`, a deref per reference and the Box's, so the method is the
+            // slice's, as it is of a `&mut [T]` local)
+            if iargs.is_empty() && matches!(iname.as_str(), "as_mut" | "as_ref") && self.explicit_trait.is_none()
+                && let Some(t0) = self.peek(ir)
+            {
+                let (mut t, mut d) = (t0, (**ir).clone());
+                while let Ty::Ref(_, i) = t {
+                    t = *i;
+                    d = Expr::Unary("*".into(), Box::new(paren(d)), Default::default());
+                }
+                if let Ty::Box(Ty::Slice(el)) = t {
+                    let mutable = iname == "as_mut";
+                    let d = Expr::Unary("*".into(), Box::new(paren(d)), Default::default());
+                    let nr = paren(Expr::Ref(mutable, Box::new(d)));
+                    let m2 = self.keep_expr(Expr::MethodCall(Box::new(nr), method.to_string(), gargs.clone(), margs.clone(), msp));
+                    if let Expr::MethodCall(r, _, _, args2, _) = m2 {
+                        let rt = Ty::Ref(mutable, intern(Ty::Slice(el)));
+                        self.lets.insert(&**r as *const Expr as usize, rt);
+                        if let Expr::Paren(i) = &**r {
+                            self.lets.insert(&**i as *const Expr as usize, rt);
+                        }
                         for (x, y) in margs.iter().zip(args2) {
                             self.copy_lets(x, y);
                         }
@@ -14158,6 +14197,15 @@ impl Cx<'_> {
             .collect();
         if standard_borrow {
             wanted.dedup();
+        }
+        // (a bound of a std operator trait without its argument, `X: Add<Output = X>` beside `for<'a> Add<&'a X, Output
+        // = X>` (crypto-primes' Monty): its Rhs is the default, Self, so the bounds name two impls, and the argument
+        // chooses between them, `a.clone() + a` the one for X)
+        let default_rhs = (crate::program::op_trait_bit(tr) | crate::program::op_assign_trait_bit(tr) != 0 || matches!(tr, "PartialEq" | "PartialOrd"))
+            && !self.prog.tdb.user.contains(tr)
+            && bounds.iter().filter_map(|b| crate::ast_summary::bound_args(b)).any(|(n, xs)| n == tr && xs.is_empty());
+        if default_rhs && wanted.iter().any(|w| w.as_slice() != [bare]) {
+            return None;
         }
         let by_method = |wanted: &[Ty]| {
             let mut selected = fit.iter().copied().filter(|id| {

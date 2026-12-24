@@ -1,0 +1,2 @@
+// expect: two parameters are named `x`
+export fn f() -> i32 { let g = ({ x }: { x: i32 }, x) => x; 1 }

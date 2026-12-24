@@ -1,8 +1,8 @@
 // A React component: `export fn main() -> Jsx` is rendered in the preview
-extern "react" fn useState<T>(init: T) -> (T, fn(T) -> ()) = "useState";
+extern "react" fn useState<T>(init: T) -> (T, (next: T) => ()) = "useState";
 
 type Item = { label: String, done: bool }
-type RowProps = { item: Item, onToggle: fn(String) -> () }
+type RowProps = { item: Item, onToggle: (id: String) => () }
 
 // A plain numeric function runs as JS here; zsc --emit-rust can lower it to Rust.
 export fn score(xs: Array<i32>) -> i32 {

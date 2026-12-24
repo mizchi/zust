@@ -1,0 +1,24 @@
+// the same types in a native program and in JS, over two files
+import { Count, Pt, best, move_by, total } from "./lib.zsc";
+
+type Grid = Array<Array<f64>>
+type Wrap<T> = Option<T>
+type Table = Map<String, Count>
+// (lib.zsc has a `Num` of its own)
+type Num = i32
+
+fn cell(g: Grid, i: Num) -> f64 { g[i].fold(0.0, (n, x) => n + x) }
+fn half<T: Float>(xs: Array<T>) -> Array<T> { xs.map((x) => x * 0.5) }
+fn known(t: Table, k: String) -> Count { t.get(k).unwrap_or(-1) }
+fn over(n: Num) -> Wrap<Num> { if n > 2 { Some(n) } else { None } }
+
+export fn report() -> String {
+  let g: Grid = [[1.0, 2.0], [3.5]];
+  let p: Pt = move_by({ x: 1.0, y: 2.0 }, 0.5);
+  let t: Table = Map::new().insert("a", 4);
+  let b = match best([1, 5, 3]) { Some(n) => n, None => 0 };
+  let o = match over(1) { Some(n) => n, None => 0 };
+  `${cell(g, 0) as Num} ${(p.x * 2.0) as Num} ${half([3.0, 10.0])[1] as i32} ${known(t, "a")} ${known(t, "b")} ${total([1, 2, 3])} ${b} ${o}`
+}
+native fn say(s: &str) { println!("{s}") }
+@native export fn main() -> () { say(report()); }

@@ -5596,7 +5596,16 @@ impl Inf<'_> {
                             [member] => ["", member.name.as_str()],
                             [] => unreachable!(),
                         };
-                        match Ty::from_suffix(first).or((first == "char").then_some(Ty::Char)) {
+                        // (and an alias of an integer's, `Word::MAX` with crypto-bigint's `type Word = u64`: the
+                        // integer's constant, so a method called on it is found with its arguments typed by it,
+                        // `Word::MAX.ilog(radix.into())`)
+                        let written = match (Ty::from_suffix(first).or((first == "char").then_some(Ty::Char)), path) {
+                            (None, [owner, _]) if owner.args.is_empty() && self.prog.aliases.get(first).is_some_and(|(params, _)| params.is_empty()) => {
+                                self.parse_ty(&PTy::Path(None, Path { segs: vec![owner.clone()], ..p.clone() })).filter(|t| t.is_int())
+                            }
+                            (written, _) => written,
+                        };
+                        match written {
                             Some(t) if t.is_int() && p.segs.len() == 2 && second == "saturating_add"
                                 && p.segs.iter().all(|seg| seg.args.is_empty()) && self.fn_by(p).is_none() =>
                             {
@@ -5655,6 +5664,22 @@ impl Inf<'_> {
                                         let ty = self.prog.partial_subst(value_ty, &sol);
                                         return self.known(ty);
                                     }
+                                }
+                                // (and its arguments not written, of a constant of the type itself: `Uint::MAX` of
+                                // `const MAX: Self`, an instance whose arguments a later use decides, so a method called
+                                // on it is the type's (crypto-bigint's `mf.bitand(&Uint::MAX.shr_vartime(n))`))
+                                if let [.., owner, _] = path
+                                    && owner.args.is_empty()
+                                    && let Some(ci) = self.assoc_const_index(&tail)
+                                    && let Some(decl) = self.prog.const_generics.get(&ci)
+                                    && decl.value_ty == Some(decl.self_ty)
+                                    && let Ty::Struct(sid) = decl.self_ty
+                                    && let Some(&base) = self.prog.struct_index.get(&owner.name)
+                                    && self.prog.base_of(sid) == base
+                                {
+                                    let n = self.prog.structs[base as usize].generics.len();
+                                    let vars = (0..n).map(|_| self.var()).collect();
+                                    return self.adt(base, vars);
                                 }
                                 // Read a qualified unit constructor's written arguments before method lookup.
                                 if !p.segs.last().unwrap().args.is_empty()
@@ -7157,31 +7182,56 @@ impl Inf<'_> {
     /// A static method on an associated type can constrain its argument
     /// expressions before the lowering resolves the call (`M::Wide::from_lanes`).
     #[cold]
-    fn projection_call_signature(&self, path: &Path, args: &[Expr]) -> Option<(Vec<Ty>, Ty)> {
+    fn projection_call_signature(&self, path: &Path, args: &[Expr]) -> Option<(Vec<Option<Ty>>, Ty)> {
         let [owner, _, member] = path.segs.as_slice() else { return None };
-        if path.global || !member.args.is_empty() || !self.env.params.iter().any(|(name, _)| *name == owner.name) {
+        if path.global || !self.env.params.iter().any(|(name, _)| *name == owner.name) {
             return None;
         }
         let mut prefix = path.clone();
         prefix.segs.pop();
-        let ty @ Ty::Struct(sid) = self.parse_ty(&PTy::Path(None, prefix))? else { return None };
-        let instantiate = |id: u32, sol: &[Option<Ty>]| {
+        self.projection_member_signature(&PTy::Path(None, prefix), member, None, args)
+    }
+
+    /// q names an associated type of a type parameter (`<T as Tr>::A` / `T::A`)
+    fn names_projection(&self, q: &PTy) -> bool {
+        match q {
+            PTy::Path(Some(_), p) => !p.global && p.segs.len() == 2,
+            PTy::Path(None, p) => {
+                !p.global && p.segs.len() == 2 && self.env.params.iter().any(|(name, _)| *name == p.segs[0].name)
+            }
+            _ => false,
+        }
+    }
+
+    /// The signature of the fn member of the type prefix names, an associated type's (`T::A` / `<T as Tr>::A`)
+    fn projection_member_signature(&self, prefix: &PTy, member: &crate::parse::Seg, in_trait: Option<&str>, args: &[Expr]) -> Option<(Vec<Option<Ty>>, Ty)> {
+        if !member.args.is_empty() {
+            return None;
+        }
+        let ty @ Ty::Struct(sid) = self.parse_ty(prefix)? else { return None };
+        // (with partial, a parameter whose type stays open, the associated type's own projection `&Self::Params`,
+        // constrains nothing, while the return type still types the call)
+        let instantiate = |id: u32, sol: &[Option<Ty>], partial: bool| {
             let sig = &self.prog.sigs[id as usize];
             if sig.has_self || sig.params.len() != args.len() {
                 return None;
             }
             let ret = self.prog.partial_subst(sig.ret, sol);
             let params: Vec<_> = sig.params.iter().map(|&p| self.prog.partial_subst(p, sol)).collect();
-            let known = params.iter().chain([&ret]).all(|&t| !self.prog.has_param(t));
+            let open = |t: Ty| self.prog.has_param(t);
+            let known = !open(ret) && (partial || !params.iter().any(|&t| open(t)));
             let array_lengths_fit = args.iter().zip(&params).all(|(arg, param)| {
                 match (arg, param) {
                     (Expr::Array(items), Ty::Array(_, len)) => items.len() == *len as usize,
                     _ => true,
                 }
             });
-            (known && array_lengths_fit).then_some((params, ret))
+            (known && array_lengths_fit).then(|| (params.into_iter().map(|t| (!open(t)).then_some(t)).collect(), ret))
         };
         if !self.prog.is_placeholder(sid) {
+            if in_trait.is_some() {
+                return None;
+            }
             let id = self.prog.method(sid, &member.name)?;
             let overloads = self.prog.overloads.get(&self.prog.names[id as usize]);
             let mut candidates = overloads.map(Vec::as_slice).unwrap_or(std::slice::from_ref(&id)).iter().filter_map(|&id| {
@@ -7190,7 +7240,7 @@ impl Inf<'_> {
                 if !self.prog.match_ty(sig.self_ty?, ty, &mut sol) || !self.prog.impl_bounds_hold(id, ty) {
                     return None;
                 }
-                instantiate(id, &sol)
+                instantiate(id, &sol, false)
             });
             return match (candidates.next(), candidates.next()) {
                 (Some(signature), None) => Some(signature),
@@ -7212,6 +7262,9 @@ impl Inf<'_> {
                     continue;
                 }
                 let declaring_trait = sig.trait_of.as_deref()?;
+                if in_trait.is_some_and(|t| t != declaring_trait) {
+                    continue;
+                }
                 let written: Vec<String> = bound_args.iter().map(|&a| a.to_string()).collect();
                 let args = if declaring_trait == tr { written } else { self.prog.super_args(&tr, &written, declaring_trait, 0)? };
                 if args.len() + 1 != sig.generics.len() { return None; }
@@ -7220,7 +7273,7 @@ impl Inf<'_> {
                     let syn = crate::ast_summary::ty_of_text(&arg, Some(&TySyn::Named("Self".into())))?;
                     sol.push(Some(self.prog.resolve_env_edition(&syn, &env, self.edition).ok()?));
                 }
-                let candidate = instantiate(id, &sol)?;
+                let candidate = instantiate(id, &sol, true)?;
                 if selected.as_ref().is_some_and(|old| *old != candidate) { return None; }
                 selected = Some(candidate);
             }
@@ -8287,13 +8340,22 @@ impl Inf<'_> {
             return self.apply_with(Some(id), arguments, 0, None, vec![Some(owner)]);
         }
         if callee.is_none()
-            && let Expr::Path(None, p) = f
-            && p.segs.len() == 3
-            && let Some((params, ret)) = self.projection_call_signature(p, args)
+            && let Expr::Path(q, p) = f
+            && let Some((params, ret)) = match (q, p.segs.as_slice()) {
+                (None, [_, _, _]) => self.projection_call_signature(p, args),
+                // (and through a qualified path, `<T as UWith>::MontyForm::one(&p)` (crypto-primes' lucas.rs), which the
+                // parser gives as the projection's `<<T as UWith>::MontyForm>::one`)
+                (Some(q), [member]) if !p.global && matches!(&**q, PTy::Path(Some(_), _)) => self.projection_member_signature(q, member, None, args),
+                // (and with the trait named, `<<T as UWith>::MontyForm as Monty>::one(&p)` / `<T::MontyForm as Monty>::one(&p)`)
+                (Some(q), [tr, member]) if !p.global && tr.args.is_empty() && self.names_projection(q) => {
+                    self.projection_member_signature(q, member, Some(&tr.name), args)
+                }
+                _ => None,
+            }
         {
             for (arg, param) in args.iter().zip(params) {
-                let var = self.known(param);
-                self.expr_for_param(arg, Some(var));
+                let var = param.map(|param| self.known(param));
+                self.expr_for_param(arg, var);
             }
             return self.known(ret);
         }

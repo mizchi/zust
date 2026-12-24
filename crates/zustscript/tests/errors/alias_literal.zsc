@@ -1,0 +1,4 @@
+// expect: `M` is another name for `Ms`: a record is written with the type's own name, or none (`{ x: 1 }`)
+type Ms = { x: i32 }
+type M = Ms
+fn f() -> Ms { M { x: 1 } }

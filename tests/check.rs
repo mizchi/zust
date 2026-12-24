@@ -1940,6 +1940,176 @@ fn main() {
 }
 
 #[test]
+fn an_unsigned_integer_divides_by_a_nonzero() {
+    // (std's `impl Rem<NonZero<u32>> for u32` and the other unsigned integers' `/`, `%`, `/=` and `%=` by a NonZero,
+    // crypto-primes' `residue % d` of a `d: NonZero<u32>` (mismatched types: expected `u32`, found `NonZero<u32>`), and
+    // an integer's `|` with one)
+    let source = r#"
+use std::num::NonZero;
+fn main() {
+    let d = NonZero::new(7u32).unwrap();
+    let x: u32 = 100;
+    let mut y = 50u64;
+    y %= NonZero::new(3u64).unwrap();
+    println!("{} {} {} {}", x % d, x / d, y, 5u8 | NonZero::new(2u8).unwrap());
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (a signed integer's are not std's: rustc's E0277, "cannot calculate the remainder of `i32` divided by `NonZero<i32>`")
+    let wrong = source.replace("7u32", "7i32").replace("let x: u32", "let x: i32").replace(", x / d", "");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 8), "{diagnostics:?}");
+}
+
+#[test]
+fn a_std_operator_trait_imported_in_another_module_is_not_in_scope() {
+    // (crypto-bigint's `modulus.shr(k)` of an inherent `BoxedUint::shr(&self, u32)` through a `&NonZero<BoxedUint>`,
+    // in a module that does not import `Shr` (cannot move out of dereference of `NonZero<BoxedUint>`): the trait's
+    // `shr(self)` is a candidate only where `Shr` is in scope)
+    let source = r#"
+mod m {
+    use core::ops::{Deref, Shr};
+    pub struct B(pub Vec<u64>);
+    impl B {
+        pub fn shr(&self, k: u32) -> B { B(self.0.iter().map(|x| x >> k).collect()) }
+    }
+    impl Shr<u32> for B {
+        type Output = B;
+        fn shr(self, k: u32) -> B { B(self.0.into_iter().map(|x| x << k).collect()) }
+    }
+    pub struct NonZero<T>(pub T);
+    impl<T> Deref for NonZero<T> {
+        type Target = T;
+        fn deref(&self) -> &T { &self.0 }
+    }
+}
+mod n {
+    use super::m::{B, NonZero};
+    pub fn f(m: &NonZero<B>) -> B { m.shr(1) }
+}
+fn main() {
+    let z = m::NonZero(m::B(vec![8, 4]));
+    println!("{:?}", n::f(&z).0);
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (with `Shr` imported there too, the by-value trait method comes first: rustc's E0507 at the receiver. In the same
+    // session, the body the same: the check's record and the fn's key take the operator traits in scope)
+    let wrong = source.replace("    use super::m::{B, NonZero};\n", "    use super::m::{B, NonZero};\n    use core::ops::Shr;\n");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 21 && d.col == 37 && d.msg.contains("E0507")), "{diagnostics:?}");
+}
+
+#[test]
+fn a_boxed_slices_as_mut_and_an_integer_aliass_constant_are_receivers() {
+    // (crypto-bigint's `self.limbs.as_mut().fill(Limb::ZERO)` of a `Box<[Limb]>`: the slice's method through `&mut *b`
+    // (no method `fill` on type `[Limb]`), so that a `b` not declared mutable is rustc's E0596 at the receiver; and
+    // `Word::MAX.ilog(radix.into())` of `type Word = u64` (no method `ilog` on type `u64`))
+    let source = r#"
+#[derive(Clone, Copy, Debug)]
+pub struct Limb(pub u64);
+pub type Word = u64;
+fn main() {
+    let mut b: Box<[Limb]> = vec![Limb(1), Limb(2)].into_boxed_slice();
+    b.as_mut().fill(Limb(0));
+    b.as_mut().reverse();
+    let n = b.as_ref().len();
+    let radix: u32 = 10;
+    println!("{:?} {} {}", b, n, Word::MAX.ilog(radix.into()));
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (one mutable use, which rustc points at: with two, it points at the declaration)
+    let wrong = source.replace("let mut b", "let b").replace("    b.as_mut().reverse();\n", "");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 7 && d.col == 5 && d.msg.contains("cannot borrow `*b` as mutable")), "{diagnostics:?}");
+}
+
+#[test]
+fn a_comparison_generic_over_its_right_hand_side_compares_the_type_with_itself() {
+    // (`impl<Rhs: L + ?Sized> PartialEq<Rhs> for B`, crypto-bigint's BoxedUint's: B is a PartialEq of itself by it,
+    // `a.eq(&a)` is that impl's eq (no method named `eq` found for `B`), and a derived `Odd<B>` compares, as a Vec of
+    // them does (the trait bound `Odd<B>: PartialEq` is not satisfied))
+    let source = r#"
+pub trait L { fn l(&self) -> &[u64]; }
+#[derive(Clone, Debug, PartialEq)]
+pub struct Odd<T>(T);
+#[derive(Clone, Debug)]
+pub struct B { l: Vec<u64> }
+impl L for B { fn l(&self) -> &[u64] { &self.l } }
+impl<Rhs: L + ?Sized> PartialEq<Rhs> for B {
+    fn eq(&self, o: &Rhs) -> bool { self.l.as_slice() == o.l() }
+}
+impl PartialEq<Odd<B>> for B {
+    fn eq(&self, o: &Odd<B>) -> bool { self.eq(&o.0) }
+}
+pub struct Key { primes: Vec<Odd<B>>, n: B }
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool { self.n == other.n && self.primes == other.primes }
+}
+fn need<T: PartialEq>(a: &T, b: &T) -> bool { a == b }
+fn main() {
+    let a = B { l: vec![1] };
+    let k = Key { primes: vec![Odd(a.clone())], n: a.clone() };
+    println!("{} {} {} {}", k == k, a.eq(&a), need(&a, &a), a == Odd(a.clone()));
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (without `B: L`, the impl is not for B: `self.eq(&o.0)` is rustc's E0277, "can't compare `B` with `B`")
+    let wrong = source.replace("impl L for B { fn l(&self) -> &[u64] { &self.l } }\n", "");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 11 && d.msg.contains("E0277")), "{diagnostics:?}");
+}
+
+#[test]
+fn a_comparison_generic_over_its_right_hand_side_asks_stds_bounds_and_its_where_clauses() {
+    // (`impl<Rhs: Copy> PartialEq<Rhs> for B` is a PartialEq of B by itself only where B is Copy, and
+    // `impl<Rhs> PartialEq<Rhs> for C where Vec<Rhs>: L` only where `Vec<C>: L`: std's derivable bounds and the where
+    // clauses on other than a parameter are asked of the solution, the program's traits' as before)
+    let source = r#"
+pub trait L {}
+#[derive(Clone, Copy)]
+pub struct B;
+impl<Rhs: Copy> PartialEq<Rhs> for B {
+    fn eq(&self, _: &Rhs) -> bool { true }
+}
+pub struct C;
+impl L for Vec<C> {}
+impl<Rhs> PartialEq<Rhs> for C where Vec<Rhs>: L {
+    fn eq(&self, _: &Rhs) -> bool { false }
+}
+fn need<T: PartialEq>(a: &T) -> bool { a == a }
+fn main() {
+    println!("{} {}", need(&B), need(&C));
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (B not Copy: rustc's E0277 "can't compare `B` with `B`"; no `impl L for Vec<C>`: rustc's E0277 "the trait bound
+    // `Vec<C>: L` is not satisfied")
+    let wrong = source.replace("#[derive(Clone, Copy)]", "#[derive(Clone)]");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 15 && d.msg.contains("`B: PartialEq`")), "{diagnostics:?}");
+    let wrong = source.replace("impl L for Vec<C> {}\n", "");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 14 && d.msg.contains("`C: PartialEq`")), "{diagnostics:?}");
+}
+
+#[test]
 fn an_iterators_chain_or_cmp_of_other_items_is_e0271_and_std_collections_chain() {
     // (std's `chain` / `cmp` take `U: IntoIterator<Item = Self::Item>`: an argument of other items is E0271 at it,
     // "type mismatch resolving `<[&str; 1] as IntoIterator>::Item == u8`". And std's other collections, `zip(&set)` /
@@ -18979,4 +19149,151 @@ fn method_self_bound_can_compete_with_the_enclosing_trait() {
         let errors = check(generics, bound);
         assert!(errors.is_empty(), "{generics} {bound}: {errors:?}");
     }
+}
+
+
+#[test]
+fn a_fn_of_an_associated_type_through_a_qualified_path_gives_its_result_type() {
+    // (crypto-primes' lucas.rs, `let one = <T as UnsignedWithMontyForm>::MontyForm::one(&p); one.clone() + &one`:
+    // the parser gives the call as the projection's `<<T as UWith>::MontyForm>::one`, whose result's type the
+    // inference had no record of, and the operator was the numeric one (mismatched types: expected `M`, found `&M`))
+    let source = r#"
+use std::ops::Add;
+pub trait Monty: Clone + Add<Output = Self> + for<'a> Add<&'a Self, Output = Self> {
+    fn one(p: &u64) -> Self;
+    fn get(&self) -> u64;
+}
+pub trait UWith { type MontyForm: Monty; }
+#[derive(Clone, Debug)]
+pub struct M(u64);
+impl Add for M { type Output = M; fn add(self, o: M) -> M { M(self.0 + o.0) } }
+impl<'a> Add<&'a M> for M { type Output = M; fn add(self, o: &M) -> M { M(self.0 * 10 + o.0) } }
+impl Monty for M { fn one(p: &u64) -> M { M(*p) } fn get(&self) -> u64 { self.0 } }
+impl UWith for u64 { type MontyForm = M; }
+fn lucas<T: UWith>(p: u64) -> u64 {
+    let one = <T as UWith>::MontyForm::one(&p);
+    let two = one.clone() + &one;
+    two.get()
+}
+fn main() {
+    let concrete = <u64 as UWith>::MontyForm::one(&2);
+    println!("{} {}", lucas::<u64>(1), (concrete.clone() + &concrete).get());
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (the result is the associated type's, not a value of any type: rustc's E0308)
+    let wrong = source.replace("    let two = one.clone() + &one;\n", "    let _: () = one.clone();\n    let two = one.clone() + &one;\n");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 16), "{diagnostics:?}");
+}
+
+#[test]
+fn an_operator_bound_without_its_argument_beside_one_with_a_reference_takes_the_argument() {
+    // (crypto-primes' `X: Add<Output = X> + for<'a> Add<&'a X, Output = X>`: `a.clone() + a` is the bound without an
+    // argument's, whose Rhs is X, not the one with `&X`, which the instance's overload took (mismatched types: expected
+    // `&M`, found `M`))
+    let source = r#"
+use std::ops::Add;
+#[derive(Clone, Debug)]
+pub struct M(u64);
+impl Add for M { type Output = M; fn add(self, o: M) -> M { M(self.0 + o.0) } }
+impl<'a> Add<&'a M> for M { type Output = M; fn add(self, o: &M) -> M { M(self.0 * 10 + o.0) } }
+fn by_value<X: Clone + Add<Output = X> + for<'a> Add<&'a X, Output = X>>(a: X) -> X { a.clone() + a }
+fn by_ref<X: Clone + Add<Output = X> + for<'a> Add<&'a X, Output = X>>(a: X) -> X { a.clone() + &a }
+fn main() { println!("{:?} {:?}", by_value(M(3)), by_ref(M(3))); }
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (with the bound with `&X` alone, `a.clone() + a` is rustc's E0308 at `a`)
+    let wrong = source.replacen("Clone + Add<Output = X> + ", "Clone + ", 1);
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 7), "{diagnostics:?}");
+}
+
+#[test]
+fn a_struct_literal_through_an_alias_converts_by_its_instance() {
+    // (rsa's `SubjectPublicKeyInfoRef { .. }.try_into()` of `type SubjectPublicKeyInfoRef<'a> =
+    // SubjectPublicKeyInfo<AnyRef<'a>, BitStringRef<'a>>`: the literal's type, which the target's conversions are
+    // chosen by, was not known before it was compiled, and the target's other conversion was taken (mismatched types:
+    // expected `&[u8]`, found `SubjectPublicKeyInfo<..>`))
+    let source = r#"
+#[derive(Debug)]
+pub struct Document(Vec<u8>);
+#[derive(Debug)]
+pub struct Error;
+pub struct BitRef<'a>(&'a [u8]);
+impl TryFrom<&[u8]> for Document { type Error = Error; fn try_from(b: &[u8]) -> Result<Self, Error> { Ok(Document(b.to_vec())) } }
+pub struct Info<P, K> { p: P, k: K }
+pub type InfoRef<'a> = Info<u8, BitRef<'a>>;
+impl<'a> TryFrom<Info<u8, BitRef<'a>>> for Document {
+    type Error = Error;
+    fn try_from(info: Info<u8, BitRef<'a>>) -> Result<Self, Error> { let mut v = vec![info.p]; v.extend_from_slice(info.k.0); Ok(Document(v)) }
+}
+fn encode(k: &[u8]) -> Result<Document, Error> { InfoRef { p: 1, k: BitRef(k) }.try_into() }
+fn main() { println!("{:?}", encode(&[2, 3]).unwrap()); }
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (an alias to an instance without a conversion: rustc's E0271 at it, std's blanket `TryFrom<U>` of an `Into` one,
+    // whose Error is not this one)
+    let wrong = source.replace("pub type InfoRef<'a> = Info<u8, BitRef<'a>>;", "pub type InfoRef<'a> = Info<u16, BitRef<'a>>;");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 14), "{diagnostics:?}");
+}
+
+#[test]
+fn a_generic_fn_with_no_caller_is_checked_past_a_short_projection_call() {
+    // (crypto-primes' `T::MontyForm::one(&params)` in a fn nothing calls: its placeholder instance read the path as
+    // none ("cannot find value (unsupported path)"), and the rest of the body was not checked. It is
+    // `<T as UWith>::MontyForm::one(&params)` now, of the bound that declares the associated type)
+    let source = r#"
+pub trait Monty { fn one(p: &u64) -> Self; fn get(&self) -> u64; }
+pub trait UWith { type MontyForm: Monty; }
+pub fn f<T: UWith>(p: u64) -> u64 {
+    let one = T::MontyForm::one(&p);
+    let two = <T::MontyForm as Monty>::one(&p);
+    one.get() + two.get()
+}
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (rustc's E0308 after the call)
+    let wrong = source.replace("    one.get() + two.get()\n", "    let _: u8 = 5u16;\n    one.get() + two.get()\n");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 7), "{diagnostics:?}");
+}
+
+#[test]
+fn an_operator_by_a_supertrait_bound_with_a_reference_is_no_numeric_one() {
+    // (crypto-primes' lucas.rs:366 in a fn nothing calls: `one.clone() + &one` of an associated type bounded by a
+    // trait whose supertraits are `Add<Output = Self>` and `for<'a> Add<&'a Self, Output = Self>`. The numeric
+    // operator's "mismatched types: expected `<T as UWith>::MontyForm`, found `&..`" was no error of rustc's)
+    let source = r#"
+use std::ops::Add;
+pub trait Monty: Clone + Add<Output = Self> + for<'a> Add<&'a Self, Output = Self> {
+    fn one(p: &u64) -> Self;
+    fn get(&self) -> u64;
+}
+pub trait UWith { type MontyForm: Monty; }
+pub fn f<T: UWith>(p: u64) -> u64 {
+    let one = <T as UWith>::MontyForm::one(&p);
+    let two = one.clone() + &one;
+    let three = <<T as UWith>::MontyForm as Monty>::one(&p);
+    two.get() + (three.clone() + &three).get()
+}
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }

@@ -2,7 +2,7 @@
 // is seen by no one else, a pair as a tuple; generic functions bounded by Eq / Ord / Hash
 type Group<K, T> = { key: K, items: Array<T> }
 
-fn group_by<T, K: Hash>(xs: Array<T>, key: fn(T) -> K) -> Array<Group<K, Array<T>>> {
+fn group_by<T, K: Hash>(xs: Array<T>, key: (T) => K) -> Array<Group<K, Array<T>>> {
   let mut m: Map<K, Array<T>> = Map::new();
   for x in xs {
     let k = key(x);

@@ -97,6 +97,9 @@ fn answer(src: &str, items: Vec<Item>, p: &Parser, path: &Path, sources: &Source
     out.offer(place);
     let mut out = out.out;
     out.retain(|c| c.label != MARK && !c.label.contains(MARK));
+    // (the name given to a parameter that is a pattern is not in the text)
+    let words: std::collections::HashSet<&str> = src.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
+    out.retain(|c| c.kind != Kind::Local || words.contains(c.label.as_str()));
     let mut seen = std::collections::HashSet::new();
     out.retain(|c| seen.insert((c.label.clone(), c.kind == Kind::Field)));
     Some(out)
@@ -267,7 +270,7 @@ impl Offer<'_> {
         let mut ns: Vec<(String, Kind)> = i.records.keys().filter(|n| crate::check::anon_fields(n).is_none()).map(|n| (n.clone(), Kind::Record)).collect();
         ns.extend(i.enums.iter().filter(|e| !e.1.is_effect()).map(|e| (e.0.clone(), Kind::Enum)));
         if written {
-            ns.extend(i.ext_types.keys().map(|n| (n.clone(), Kind::Type)));
+            ns.extend(i.ext_types.keys().chain(i.aliases.keys()).map(|n| (n.clone(), Kind::Type)));
         }
         ns.sort_by(|a, b| a.0.cmp(&b.0));
         for (n, kind) in ns {
@@ -311,7 +314,7 @@ fn importable(names: &[(String, Pos)], from: &str, values: bool, path: &Path, ba
     }
     let mut out = vec![];
     for (k, n) in all.iter().enumerate() {
-        let item = got.items.iter().find(|it| matches!(it, Item::Record { name, .. } | Item::Enum { name, .. } | Item::ExternType { name, .. } | Item::Extern { name, .. } | Item::NativeFn { name, .. } if name == n));
+        let item = got.items.iter().find(|it| matches!(it, Item::Record { name, .. } | Item::Enum { name, .. } | Item::ExternType { name, .. } | Item::Alias { name, .. } | Item::Extern { name, .. } | Item::NativeFn { name, .. } if name == n));
         let Some(item) = item.filter(|_| !bad.contains(&(k as u32 + 2))) else { continue };
         let kind = match item {
             Item::Record { .. } => Kind::Record,
@@ -357,7 +360,7 @@ mod tests {
 type P = { x: i32, name: String }
 enum Shape { Dot, Circle(f64) }
 enum Log { Say(String) -> (), Ask() -> i32 }
-type Props = { title: String, onPick: fn(i32) -> () }
+type Props = { title: String, onPick: (id: i32) => () }
 impl P { fn sum(self) -> i32 { self.x } fn zero_p() -> P { P { x: 0, name: \"\" } } }
 fn Card(p: Props) -> Jsx { <p>{p.title}</p> }
 ";
@@ -372,6 +375,12 @@ fn Card(p: Props) -> Jsx { <p>{p.title}</p> }
         assert_eq!(in_types("fn f(p: P) -> i32 {\n  p.\n    ^\n}\n"), "x name sum");
         assert_eq!(in_types("fn f(p: P) -> i32 { p.\n                      ^"), "x name sum");
         assert_eq!(in_types("fn f(ps: Array<P>) -> i32 {\n  let q = ps.map((p) => p.na\n                            ^\n  let r = 1;\n  r\n}\nfn g() -> i32 { 1 }\n"), "x name sum");
+        // (a pattern's fields: of a parameter, of a closure's, of a `let`)
+        assert_eq!(in_types("fn f({  }: P) -> i32 { 1 }\n       ^\n"), "x name");
+        assert_eq!(in_types("fn f({ x, n }: P) -> i32 { 1 }\n           ^\n"), "name");
+        assert_eq!(in_types("fn f(ps: Array<P>) -> Array<i32> { ps.map(({  }) => 1) }\n                                              ^\n"), "x name");
+        assert_eq!(in_types("fn f(p: P) -> i32 { let {  } = p; 1 }\n                          ^\n"), "x name");
+        assert_eq!(in_types("fn f() -> i32 { let p = { a: 1, b: 2 }; let {  } = p; 1 }\n                                              ^\n"), "a b");
         assert_eq!(in_types("fn f(s: Shape) -> i32 {\n  match s {\n    \n    ^\n  }\n}\n"), "Dot Circle");
         assert_eq!(in_types("fn f(s: Option<Shape>) -> i32 {\n  match s { Some(C\n                 ^\n"), "Dot Circle");
         assert_eq!(in_types("fn f(b: bool) -> i32 { match b { t => 1, _ => 2 } }\n                                  ^\n"), "true false");
@@ -398,11 +407,31 @@ fn Card(p: Props) -> Jsx { <p>{p.title}</p> }
     }
 
     #[test]
+    fn aliases() {
+        let types = "type P = { x: i32 }\ntype On = (p: P) => ()\ntype Two<T> = (T, T)\n";
+        let at = |s: &str| labels(&format!("{types}{s}"));
+        assert_eq!(at("fn f(x: Array<\n              ^\n"), "On Option P Result Two");
+        // (in an alias, its own parameters too; none is written where a value is)
+        assert_eq!(at("type T<K> = Map<i32, (n: \n                         ^\n"), "K On Option P Result T Two");
+        assert_eq!(at("fn f() -> i32 { let  }\n                    ^\n"), "P");
+        assert_eq!(at("fn f(on: On, t: Two<P>) -> i32 { t.\n                                   ^\n"), "0 1");
+        let v = at_mark(&format!("{types}fn f(x: O\n         ^\n"), &Sources::default());
+        assert_eq!(v.iter().find(|c| c.label == "On").unwrap().detail, "type On = (p: P) => ()");
+        let mut s = Sources::default();
+        s.open(Path::new("/nonexistent/lib.zsc"), "export type On = (id: Id) => ()\ntype Id = i32\n".into());
+        let v: Vec<_> = at_mark("import {  } from \"./lib.zsc\";\n         ^\n", &s).into_iter().map(|c| c.detail).collect();
+        assert_eq!(v, ["type Id = i32", "type On = (id: i32) => ()"]);
+    }
+
+    #[test]
     fn locals_in_scope() {
         let locals = |s: &str| at_mark(s, &Sources::default()).into_iter().filter(|c| c.kind == Kind::Local).map(|c| c.detail).collect::<Vec<_>>().join(", ");
         let s = "fn f(a: i32, b: String) -> i32 {\n  let mut n = 0;\n  let b = [a];\n  for k in b { n += \n                    ^\n  let later = 1;\n  n\n}\n";
         assert_eq!(locals(s), "k: i32, b: Array<i32>, n: i32, a: i32");
         assert_eq!(locals("fn f(a: i32) -> i32 {\n  let mut n = a; let b = 1;\n   = 3;\n  ^\n  n\n}\n"), "n: i32");
+        // (the name a parameter that is a pattern has is not in the text)
+        assert_eq!(locals("fn f({ a, b: c }: { a: i32, b: i32 }) -> i32 {\n  1 + \n      ^\n}\n"), "a: i32, c: i32");
+        assert_eq!(locals("fn f(ps: Array<{ a: i32 }>) -> Array<i32> { ps.map(({ a }) => a + ) }\n                                                                  ^\n"), "a: i32, ps: Array<{ a: i32 }>");
         // (a closure cannot capture a mutable one)
         assert_eq!(locals("fn f(a: i32) -> i32 {\n  let mut n = a;\n  let g = (x: i32) => x + \n                          ^\n  n\n}\n"), "x: i32, a: i32");
     }
@@ -446,7 +475,7 @@ fn Card(p: Props) -> Jsx { <p>{p.title}</p> }
         let got = show("import { now_ms } from \"std:time\";\n@native fn f() -> i64 { no\n                          ^\n");
         assert!(got.contains(&"now_ms|export native fn now_ms() -> i64|// The time since 1970".to_string()), "{got:?}");
         let m = at_mark("fn f(xs: Array<i32>) -> i32 { xs.\n                                 ^\n", &s);
-        assert_eq!(m.iter().find(|c| c.label == "map").unwrap().detail, "fn map(fn(i32) -> _) -> Array<_>");
+        assert_eq!(m.iter().find(|c| c.label == "map").unwrap().detail, "fn map((i32) => _) -> Array<_>");
     }
 
     /// `METHODS` has every name the checker gives a type to

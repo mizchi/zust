@@ -6789,6 +6789,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 op_impls.extend(["Neg", "BitOr", "BitOrAssign"]);
                 need.extend(["__nz_ops", "neg", "bitor", "bitor_assign"]);
             }
+            // (and an unsigned integer's `/` and `%` by a NonZero and their assignments, `x % n`, `__nz_div`)
+            if sc.has_crate("NonZero") && [" / ", " % ", "/=", "%=", "Div", "Rem"].iter().any(|t| sc.has_crate(t)) {
+                changed = true;
+                op_impls.extend(["Div", "Rem", "DivAssign", "RemAssign"]);
+                need.extend(["__nz_div", "div", "rem", "div_assign", "rem_assign"]);
+            }
         }
         // (NonZero's conversions from another width and from its integer, gated_impl's `__nz_conv`: for a program that
         // names one, by a bound (`X: From<NonZero<u8>>`, `X: TryFrom<u8>`) or a call (`NonZeroU64::from(n)`,

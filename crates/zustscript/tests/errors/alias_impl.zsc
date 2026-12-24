@@ -1,0 +1,4 @@
+// expect: `M` is another name for `Ms`: write the `impl` of a type that has a name of its own
+type Ms = { x: i32 }
+type M = Ms
+impl M { fn one() -> i32 { 1 } }

@@ -1392,7 +1392,10 @@ impl Cx<'_> {
             ty
         } else {
             let value_ty = decl.value_ty?;
-            let want = hint.filter(|&ty| !prog.has_param(ty))?;
+            // (with no type expected, the one the inference gave the use: a method's receiver,
+            // `Uint::MAX.shr_vartime(n)` of crypto-bigint's `impl<const LIMBS: usize> Uint<LIMBS> { const MAX: Self }`)
+            let inferred = || self.lets.get(&(p as *const Expr as usize)).copied().filter(|&ty| !has_hole(prog, ty));
+            let want = hint.filter(|&ty| !prog.has_param(ty)).or_else(inferred).filter(|&ty| !prog.has_param(ty))?;
             if !prog.match_ty_exact(value_ty, want, &mut sol) {
                 return None;
             }

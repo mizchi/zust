@@ -50,7 +50,8 @@ pub enum TyS {
     Tuple(Vec<TyS>),
     /// `{ x: f64, note?: String }`: the fields, which are optional (each with its `T`), and where
     Rec(Vec<(String, TyS, bool, Pos)>),
-    Fn(Vec<TyS>, Box<TyS>),
+    /// `(id: i32) => ()`: the parameters, each with its name ("" when none is written), and the result
+    Fn(Vec<(String, TyS)>, Box<TyS>),
     Unit,
 }
 
@@ -419,6 +420,8 @@ pub enum Item {
     /// (`from`: read from a TS file by an `import type`, see tsimport.rs)
     /// (`optional`: the fields written `note?: T`: an `Option<T>` a literal may leave out)
     Record { name: String, params: Vec<String>, fields: Vec<(String, TyS)>, optional: Vec<String>, pos: Pos, from: Option<TsFrom> },
+    /// `type OnToggle = (id: i32) => ()`: another name for a type that is not a record's fields (those are a type of their own)
+    Alias { name: String, params: Vec<String>, ty: TyS, pos: Pos, from: Option<TsFrom> },
     /// `import type { User, Post } from "./model.ts";` (replaced by the records before checking, see tsimport.rs)
     /// `import { greet, Shape } from "./lib.zsc";` (`values`: functions too; replaced by the types and `extern`s of
     /// the other module before checking, see zscimport.rs)
@@ -432,7 +435,7 @@ pub enum Item {
     /// (`is_async`: written `async fn`: its callers get a `Promise<T>` of its result `T`, and its body may `await`)
     /// (`only`: written `@js fn` / `@native fn`: it runs only there, see target.rs)
     Fn { name: String, public: bool, wasm: bool, simd: bool, only: Option<Only>, relaxed: bool, is_async: bool, generics: Vec<String>, bounds: Vec<(String, String)>, args: Vec<(String, TyS)>, ret: Option<TyS>, body: Expr, pos: Pos },
-    /// `extern "react" fn useState<T>(init: T) -> (T, fn(T) -> ()) = "useState";`
+    /// `extern "react" fn useState<T>(init: T) -> (T, (next: T) => ()) = "useState";`
     /// (`zsc`: Some: an `export fn` of another zustscript module (zscimport.rs): its values are zustscript's, not converted
     /// as JS's are)
     Extern { name: String, module: Option<String>, generics: Vec<String>, args: Vec<TyS>, ret: TyS, js: String, pos: Pos, zsc: Option<ZscFn> },
@@ -489,7 +492,7 @@ pub fn with_prelude(items: Vec<Item>) -> Vec<Item> {
     let mut out = vec![];
     for (name, ps, vs) in PRELUDE {
         let taken = items.iter().any(|it| match it {
-            Item::Record { name: n, .. } => n == name,
+            Item::Record { name: n, .. } | Item::Alias { name: n, .. } => n == name,
             Item::Enum { name: n, variants, .. } => n == name || variants.iter().any(|v| vs.iter().any(|pv| pv.0 == v.0)),
             _ => false,
         });
@@ -588,9 +591,31 @@ pub fn desugar_methods(items: &mut [Item], info: &mut crate::check::Info) {
             each_expr_mut(body, &mut |e| next = next.max(e.id + 1));
         }
     }
+    // (`{ x, y }` as a pattern: of the type of what it takes apart)
+    fn name_pat(p: &mut Pat, info: &crate::check::Info) {
+        match p {
+            Pat::Record(n, fs, _, pos) => {
+                if n.is_empty()
+                    && let Some(t) = info.pat_rec.get(pos)
+                {
+                    n.clone_from(t);
+                }
+                fs.iter_mut().for_each(|f| name_pat(&mut f.1, info));
+            }
+            Pat::Tuple(ps) | Pat::Variant(_, _, ps, _) | Pat::Or(ps) => ps.iter_mut().for_each(|p| name_pat(p, info)),
+            _ => {}
+        }
+    }
     for it in items.iter_mut() {
         let Item::Fn { body, .. } = it else { continue };
         each_expr_mut(body, &mut |e| {
+            match &mut e.kind {
+                _ if info.pat_rec.is_empty() => {}
+                EK::Block(ss, _) => ss.iter_mut().for_each(|s| if let Stmt::Let(p, ..) = s { name_pat(p, info) }),
+                EK::Match(_, arms) => arms.iter_mut().for_each(|a| name_pat(&mut a.pat, info)),
+                EK::Handle(_, arms) => arms.iter_mut().for_each(|a| a.pats.iter_mut().for_each(|p| name_pat(p, info))),
+                _ => {}
+            }
             if let Some((fname, ft)) = info.method_fn.remove(&e.id) {
                 let EK::Method(recv, _, args) = std::mem::replace(&mut e.kind, EK::Break) else { unreachable!() };
                 let id = next;

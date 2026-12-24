@@ -8,7 +8,7 @@ export enum Op { Ask(String) -> i32 }
 export fn find(users: Array<User>, find: Option<i32>) -> Option<User> { users.find((u) => u.id == find.unwrap_or(1)) }
 export fn both(a: Option<i32>, b: i32) -> i32 { a.unwrap_or(b) }
 export async fn load(ok: bool) -> Option<String> { if ok { Some("x") } else { None } }
-export fn call(f: Option<fn(i32) -> i32>) -> i32 { match f { Some(g) => g(1), None => 0 } }
+export fn call(f: Option<(i32) => i32>) -> i32 { match f { Some(g) => g(1), None => 0 } }
 export fn keep<T: Num>(a: T, d: Option<T>) -> Option<T> { if a > d.unwrap_or(a) { Some(a) } else { None } }
 export fn asks(q: String) -> Option<i32> { let n = perform Ask(q); if n > 0 { Some(n) } else { None } }
 // (`undefined` cannot tell `None` from `Some(None)`: the latter is in a box, see tests/option_repr)

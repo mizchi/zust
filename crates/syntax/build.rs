@@ -392,6 +392,10 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
             if matches!(*tr, "Div" | "Rem" | "DivAssign" | "RemAssign" | "ShlAssign" | "ShrAssign") => Some("__wrap_div"),
         ["impl", "Neg", "for", "NonZero", _] => Some("__nz_ops"),
         ["impl", "T", "__ZeroablePrimitive", "BitOr", "Output", "T", "BitOr" | "BitOrAssign", .., "for", "NonZero", "T"] => Some("__nz_ops"),
+        // (an integer's `|` with a NonZero, and an unsigned integer's `/` and `%` by one and their assignments, `x % n`:
+        // the same, `__nz_ops` and `__nz_div`)
+        ["impl", "BitOr", "NonZero", _, "for", _] => Some("__nz_ops"),
+        ["impl", "Div" | "Rem" | "DivAssign" | "RemAssign", "NonZero", _, "for", _] => Some("__nz_div"),
         ["impl", "BitAnd" | "BitOr" | "BitAndAssign" | "BitOrAssign" | "Not", .., "for", "Ipv4Addr" | "Ipv6Addr"] => Some("__ip_ops"),
         // (a VecDeque's io, `impl Read for VecDeque<u8>`, and the writes through a shared standard stream or sink, `impl
         // Write for &Stdout`: only for a program whose own text names one (`__dq_read` and the others, `__stdio_ref`), not for every one

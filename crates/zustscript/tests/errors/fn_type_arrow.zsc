@@ -1,0 +1,2 @@
+// expect: a function's type is written `(n: i32) => i32`
+fn f(g: (n: i32) -> i32) -> i32 { g(1) }

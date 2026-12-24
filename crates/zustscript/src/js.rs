@@ -12,7 +12,7 @@
 //!   value of a `let` or of the function, and an immediately called function otherwise.
 
 use crate::ast::*;
-use crate::check::{Builtin, Callee, Info, Ty, anon_types, bound_types};
+use crate::check::{Aliases, Builtin, Callee, Info, Ty, anon_types, bound_types};
 use crate::srcmap::Marks;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
@@ -968,6 +968,15 @@ impl<'a> Js<'a> {
 
     /// An irrefutable pattern as a JS binding target (`[a, b]`). `nulls`: the names of fields TS may hold a `null` in,
     /// and what holds each as it is
+    /// Does `p` name a field that TS may hold a `null` in
+    fn reads_null(&self, p: &Pat) -> bool {
+        match p {
+            Pat::Record(r, fs, _, _) => fs.iter().any(|(f, p)| self.info.nulls.contains(&(r.clone(), String::new(), f.clone())) || self.reads_null(p)),
+            Pat::Tuple(ps) => ps.iter().any(|p| self.reads_null(p)),
+            _ => false,
+        }
+    }
+
     fn pat_lhs(&mut self, p: &Pat, nulls: &mut Vec<(String, String)>) -> String {
         match p {
             Pat::Bind(n, _) => self.bind(n),
@@ -1746,7 +1755,40 @@ impl<'a> Js<'a> {
                 let saved = (self.gen_, std::mem::take(&mut self.conts), std::mem::take(&mut self.dconts), std::mem::replace(&mut self.arm_tail, false));
                 self.gen_ = false;
                 let mark = self.locals.len();
-                let ps: Vec<String> = ps.iter().map(|p| self.bind(&p.0)).collect();
+                // (`({ id }) => id`: the `let`s that start the body and take a parameter apart are in its place)
+                let mut pats: Vec<Option<&Pat>> = vec![None; ps.len()];
+                let mut lets = 0;
+                if let EK::Block(ss, tail) = &body.kind {
+                    for (k, s) in ss.iter().enumerate() {
+                        let Stmt::Let(p @ (Pat::Record(..) | Pat::Tuple(_)), None, x) = s else { break };
+                        let EK::Var(n) = &x.kind else { break };
+                        let Some(at) = ps.iter().position(|p| p.0 == *n).filter(|at| pats[*at].is_none() && n.trim_end_matches('_') == format!("arg{at}")) else { break };
+                        let again = ss[k + 1..].iter().map(|s| match s { Stmt::Let(_, _, x) | Stmt::LetMut(_, _, x) | Stmt::Expr(x) => x }).chain(tail.as_deref()).any(|x| crate::check::mentions(x, n));
+                        if again || self.reads_null(p) {
+                            break;
+                        }
+                        pats[at] = Some(p);
+                        lets = k + 1;
+                    }
+                }
+                let mut rest;
+                let body: &Expr = match &body.kind {
+                    EK::Block(ss, Some(tail)) if lets > 0 && lets == ss.len() => tail,
+                    EK::Block(ss, tail) if lets > 0 => {
+                        rest = Expr { id: body.id, pos: body.pos, kind: EK::Break };
+                        rest.kind = EK::Block(ss[lets..].to_vec(), tail.clone());
+                        &rest
+                    }
+                    _ => body,
+                };
+                let ps: Vec<String> = ps
+                    .iter()
+                    .zip(&pats)
+                    .map(|(p, pat)| match pat {
+                        Some(pat) => self.pat_lhs(pat, &mut vec![]),
+                        None => self.bind(&p.0),
+                    })
+                    .collect();
                 let b = if Self::complex(body) || has_try(body) {
                     let save = (std::mem::take(&mut self.out), self.ind);
                     self.ind += 1;
@@ -2524,6 +2566,71 @@ thread_local! {
 }
 
 pub fn ts(t: &Ty) -> String {
+    ts_as(t, As::default())
+}
+
+/// How a type is written in the source: its aliases, and the names of the parameters of its functions, which [`Ty`] does
+/// not have
+#[derive(Clone, Copy, Default)]
+struct As<'a>(Option<(&'a TyS, &'a Aliases)>);
+
+impl<'a> As<'a> {
+    fn new(t: &'a TyS, info: &'a Info) -> As<'a> {
+        As(Some((t, &info.aliases)))
+    }
+
+    /// The parts `f` finds
+    fn part(self, f: impl FnOnce(&'a TyS) -> Option<&'a TyS>) -> As<'a> {
+        As(self.0.and_then(|(t, a)| Some((f(t)?, a))))
+    }
+
+    /// Type argument `k` of `n<..>`
+    fn arg(self, n: &str, k: usize) -> As<'a> {
+        self.part(|t| if let TyS::Name(m, ts, _) = t { ts.get(k).filter(|_| m == n) } else { None })
+    }
+
+    /// The alias it is written with, when `t` is what that stands for
+    fn alias(self, t: &Ty) -> Option<String> {
+        let (TyS::Name(n, args, _), aliases) = self.0? else { return None };
+        let (params, def) = aliases.get(n).filter(|a| a.0.len() == args.len())?;
+        let mut of = HashMap::new();
+        if !fits(def, t, &mut of) || boxes(def, &of) {
+            return None;
+        }
+        let args: Option<Vec<String>> = params.iter().zip(args).map(|(p, a)| Some(ts_as(of.get(p.as_str())?, As(Some((a, aliases)))))).collect();
+        Some(if params.is_empty() { n.clone() } else { format!("{n}<{}>", args?.join(", ")) })
+    }
+}
+
+/// Is `t` the type `def` with some types for its parameters (`of`)
+fn fits<'a>(def: &'a Ty, t: &'a Ty, of: &mut HashMap<&'a str, &'a Ty>) -> bool {
+    let all = |a: &'a [Ty], b: &'a [Ty], of: &mut HashMap<&'a str, &'a Ty>| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| fits(a, b, of));
+    match (def, t) {
+        (Ty::Param(p), t) => *of.entry(p).or_insert(t) == t,
+        (Ty::Array(a), Ty::Array(b)) | (Ty::Typed(a), Ty::Typed(b)) => fits(a, b, of),
+        (Ty::Tuple(a), Ty::Tuple(b)) => all(a, b, of),
+        (Ty::Named(n, a), Ty::Named(m, b)) => n == m && all(a, b, of),
+        (Ty::Fn(a, r), Ty::Fn(b, s)) => all(a, b, of) && fits(r, s, of),
+        (a, b) => a == b,
+    }
+}
+
+/// Has `def` an `Option` of a parameter that stands for what a `Some` of boxes? (`type Maybe<T> = Option<T>` is
+/// `T | undefined` in TS: `Maybe<Option<i32>>` is not)
+fn boxes(def: &Ty, of: &HashMap<&str, &Ty>) -> bool {
+    match def {
+        Ty::Named(_, a) => is_option(def) && matches!(&a[0], Ty::Param(p) if of.get(p.as_str()).is_some_and(|t| boxable(t))) || a.iter().any(|t| boxes(t, of)),
+        Ty::Array(a) => boxes(a, of),
+        Ty::Tuple(ts) => ts.iter().any(|t| boxes(t, of)),
+        Ty::Fn(a, r) => a.iter().chain([&**r]).any(|t| boxes(t, of)),
+        _ => false,
+    }
+}
+
+fn ts_as(t: &Ty, w: As) -> String {
+    if let Some(s) = w.alias(t) {
+        return s;
+    }
     match t {
         // (branded: `i32` is `number & { __zsc_num: "i32" }`, so TS keeps integers and floats apart too)
         Ty::I32 => "i32".into(),
@@ -2540,15 +2647,32 @@ pub fn ts(t: &Ty) -> String {
             USES_JSX.with(|u| u.set(true));
             "$ReactElement".into()
         }
-        Ty::Array(a) => format!("readonly {}[]", ts_inner(a)),
-        Ty::Tuple(ts_) => format!("readonly [{}]", ts_.iter().map(ts).collect::<Vec<_>>().join(", ")),
-        Ty::Fn(a, r) => format!("({}) => {}", a.iter().enumerate().map(|(k, t)| format!("a{k}: {}", ts(t))).collect::<Vec<_>>().join(", "), ts(r)),
-        t if is_option(t) => ts_undefined(t, &ts),
+        Ty::Array(a) => format!("readonly {}[]", ts_inner(a, w.arg("Array", 0))),
+        Ty::Tuple(ts_) => format!("readonly [{}]", ts_.iter().enumerate().map(|(k, t)| ts_as(t, w.part(|w| if let TyS::Tuple(ts) = w { ts.get(k) } else { None }))).collect::<Vec<_>>().join(", ")),
+        Ty::Fn(a, r) => {
+            let of = if let Some((TyS::Fn(a, _), _)) = w.0 { &a[..] } else { &[] };
+            // (named all, or none)
+            let named = of.len() == a.len() && of.iter().all(|a| !a.0.is_empty());
+            let ps: Vec<String> = a
+                .iter()
+                .enumerate()
+                .map(|(k, t)| {
+                    let n = if named { ident(&of[k].0) } else { format!("a{k}") };
+                    format!("{n}: {}", ts_as(t, w.part(|_| of.get(k).map(|a| &a.1))))
+                })
+                .collect();
+            format!("({}) => {}", ps.join(", "), ts_as(r, w.part(|w| if let TyS::Fn(_, r) = w { Some(r) } else { None })))
+        }
+        t if is_option(t) => ts_undefined(t, &|t| ts_as(t, w.arg("Option", 0))),
         Ty::Named(n, a) if a.is_empty() => n.clone(),
         // (the built-in collections: JS's own, read-only to TS as they are immutable here)
-        Ty::Named(n, a) if (n == "Map" && a.len() == 2) || (n == "Set" && a.len() == 1) => format!("Readonly{n}<{}>", a.iter().map(ts).collect::<Vec<_>>().join(", ")),
-        t if let Some(fs) = anon_types(t) => ts_anon(&fs, &mut |t| ts(t)),
-        Ty::Named(n, a) => format!("{n}<{}>", a.iter().map(ts).collect::<Vec<_>>().join(", ")),
+        Ty::Named(n, a) if (n == "Map" && a.len() == 2) || (n == "Set" && a.len() == 1) => format!("Readonly{n}<{}>", a.iter().enumerate().map(|(k, t)| ts_as(t, w.arg(n, k))).collect::<Vec<_>>().join(", ")),
+        t if let Some(fs) = anon_types(t) => ts_anon(&fs, &mut |f, t| {
+            let of = w.part(|w| if let TyS::Rec(fs) = w { fs.iter().find(|x| x.0 == f).map(|x| &x.1) } else { None });
+            // (`note?: T`: written without the `Option` it is)
+            if is_option(t) && matches!(w.0, Some((TyS::Rec(fs), _)) if fs.iter().any(|x| x.0 == f && x.2)) { ts_undefined(t, &|t| ts_as(t, of)) } else { ts_as(t, of) }
+        }),
+        Ty::Named(n, a) => format!("{n}<{}>", a.iter().enumerate().map(|(k, t)| ts_as(t, w.arg(n, k))).collect::<Vec<_>>().join(", ")),
         Ty::Param(p) => p.clone(),
         Ty::Var(_) => "unknown".into(),
     }
@@ -2562,7 +2686,8 @@ fn ts_undefined(t: &Ty, ts: &dyn Fn(&Ty) -> String) -> String {
             let b = format!("{{ readonly $some: true; readonly _0: {} }}", ts_boxed(t));
             if *t == Ty::Unit { format!("{b} | undefined") } else { format!("{b} | {}", ts(t)) }
         }
-        t @ Ty::Fn(..) => format!("({}) | undefined", ts(t)),
+        // (an alias needs no parentheses)
+        t @ Ty::Fn(..) if ts(t).contains("=>") => format!("({}) | undefined", ts(t)),
         t => format!("{} | undefined", ts(t)),
     }
 }
@@ -2581,17 +2706,17 @@ fn ts_boxed(t: &Ty) -> String {
 }
 
 /// Parameter `k` of an exported function. An `Option` can be left out, when what follows it can
-fn ts_arg(name: &str, args: &[Ty], k: usize) -> String {
-    format!("{name}{}: {}", if args[k..].iter().all(is_option) { "?" } else { "" }, ts(&args[k]))
+fn ts_arg(name: &str, args: &[Ty], k: usize, w: As) -> String {
+    format!("{name}{}: {}", if args[k..].iter().all(is_option) { "?" } else { "" }, ts_as(&args[k], w))
 }
 
 /// A record type without a name
-fn ts_anon(fs: &[(String, Ty, bool)], ts: &mut dyn FnMut(&Ty) -> String) -> String {
+fn ts_anon(fs: &[(String, Ty, bool)], ts: &mut dyn FnMut(&str, &Ty) -> String) -> String {
     let fs: Vec<String> = fs
         .iter()
         .map(|(f, t, o)| {
             let t = if *o { Ty::Named("Option".into(), vec![t.clone()]) } else { t.clone() };
-            let s = ts(&t);
+            let s = ts(f, &t);
             ts_field(f, &t, s)
         })
         .collect();
@@ -2603,9 +2728,10 @@ fn ts_field(name: &str, t: &Ty, ts: String) -> String {
     format!("readonly {name}{}: {ts}", if is_option(t) { "?" } else { "" })
 }
 
-fn ts_inner(t: &Ty) -> String {
-    let s = ts(t);
-    if matches!(t, Ty::Fn(..)) || is_option(t) { format!("({s})") } else { s }
+fn ts_inner(t: &Ty, w: As) -> String {
+    let s = ts_as(t, w);
+    // (an alias needs no parentheses)
+    if matches!(t, Ty::Fn(..)) && s.contains("=>") || is_option(t) && s.contains(" | ") { format!("({s})") } else { s }
 }
 
 /// The numeric brands: (name, what it holds, the JS check of the constructor)
@@ -2651,7 +2777,7 @@ fn ts_plain(t: &Ty, named: &mut BTreeSet<String>) -> String {
             let named = std::cell::RefCell::new(named);
             ts_undefined(t, &|t| ts_plain(t, &mut named.borrow_mut()))
         }
-        t if let Some(fs) = anon_types(t) => ts_anon(&fs, &mut |t| ts_plain(t, named)),
+        t if let Some(fs) = anon_types(t) => ts_anon(&fs, &mut |_, t| ts_plain(t, named)),
         // (a local copy of the record or enum with its numbers unbranded: TS's values carry no brands)
         Ty::Named(n, a) => {
             named.insert(n.clone());
@@ -2889,7 +3015,7 @@ pub fn brand_runtime(used: &[&str]) -> String {
 }
 
 /// An enum's type in the `.d.ts`: a union of string literals, or of `{ TAG, _0, .. }` objects (`shown`: its name there)
-fn enum_dts(name: &str, shown: &str, params: &[String], info: &Info) -> String {
+fn enum_dts(name: &str, shown: &str, params: &[String], written: &[(String, Vec<TyS>, Option<TyS>)], info: &Info) -> String {
     let e = &info.enums[name];
     let r = e.js();
     let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
@@ -2903,7 +3029,8 @@ fn enum_dts(name: &str, shown: &str, params: &[String], info: &Info) -> String {
         .enumerate()
         .map(|(n, (_, fs))| {
             let Some(key) = &r.key else { return js_str(&r.tags[n]) };
-            let fs = r.fields[n].iter().zip(fs).map(|(f, t)| format!("; readonly {f}: {}", ts(t)));
+            let of = |k: usize| written.get(n).and_then(|v| v.1.get(k)).map_or(As::default(), |t| As::new(t, info));
+            let fs = r.fields[n].iter().zip(fs).enumerate().map(|(k, (f, t))| format!("; readonly {f}: {}", ts_as(t, of(k))));
             format!("{{ readonly {key}: {}{} }}", js_str(&r.tags[n]), fs.collect::<String>())
         })
         .collect();
@@ -2955,14 +3082,14 @@ pub fn dts(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn Fn(&std
 /// checker did not get to, in a file with errors, is left out
 pub fn dts_mapped(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn Fn(&std::path::Path) -> String, names: &HashMap<Pos, ItemNames>) -> (String, Vec<&'static str>, Vec<Mapped>) {
     let name_at = |pos: &Pos, n: &str| marked(names.get(pos).map(|a| &a.name), n);
-    let member_at = |pos: &Pos, k: usize, n: &str| marked(names.get(pos).and_then(|a| a.members.get(k)), n);
+    let member_at = |pos: &Pos, k: usize, n: &str| marked(names.get(pos).and_then(|a| a.members.get(k)).filter(|p| p.line > 0), n);
     let mut o = String::new();
     USES_JSX.with(|u| u.set(false));
     // (a record read from a TS file is that file's type: imported, not declared again)
     let mut ts_imports: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for it in items {
         match it {
-            Item::Record { from: Some(f), name, .. } | Item::Enum { from: Some(f), name, .. } if f.exported => {
+            Item::Record { from: Some(f), name, .. } | Item::Enum { from: Some(f), name, .. } | Item::Alias { from: Some(f), name, .. } if f.exported => {
                 ts_imports.entry(spec(&f.path)).or_default().insert(name.clone());
             }
             // (a union the file does not export: declared again as the file writes it)
@@ -2978,39 +3105,48 @@ pub fn dts_mapped(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn 
                 }
                 o.push_str("}\n\n");
             }
-            Item::Record { name, params, pos, .. } => {
+            Item::Alias { name, params, ty, pos, from: None } => {
+                let Some((_, t)) = info.aliases.get(name) else { continue };
+                let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
+                let _ = writeln!(o, "export type {}{g} = {};\n", name_at(pos, name), ts_as(t, As::new(ty, info)));
+            }
+            Item::Record { name, params, fields, pos, .. } => {
                 let Some(r) = info.records.get(name) else { continue };
                 let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
                 let _ = writeln!(o, "export interface {}{g} {{", name_at(pos, name));
                 for (k, (f, t)) in r.fields.iter().enumerate() {
-                    let _ = writeln!(o, "  {};", ts_field(&member_at(pos, k, f), t, ts(t)));
+                    let _ = writeln!(o, "  {};", ts_field(&member_at(pos, k, f), t, ts_as(t, As::new(&fields[k].1, info))));
                 }
                 o.push_str("}\n\n");
             }
             // (the prelude's: declared below, when the declarations use it)
             Item::Enum { pos, .. } if crate::ast::is_prelude(*pos) => {}
-            Item::Enum { name, params, pos, .. } if info.enums.contains_key(name) => o.push_str(&enum_dts(name, &name_at(pos, name), params, info)),
+            Item::Enum { name, params, variants, pos, .. } if info.enums.contains_key(name) => o.push_str(&enum_dts(name, &name_at(pos, name), params, variants, info)),
             // (a build that exports one is refused: this is for a reader of the types alone)
             Item::Fn { only: Some(Only::Native), .. } => {}
-            Item::Fn { name, public: true, generics, bounds, args, pos, .. } if !bounds.is_empty() => {
+            Item::Fn { name, public: true, generics, bounds, args, ret, pos, .. } if !bounds.is_empty() => {
                 let Some(s) = info.fns.get(name) else { continue };
                 for targs in all_instances(generics, bounds) {
                     let m: HashMap<String, Ty> = generics.iter().cloned().zip(targs.iter().cloned()).collect();
                     let ts_: Vec<Ty> = s.args.iter().map(|t| subst_ty(t, &m)).collect();
-                    let ps = args.iter().take(ts_.len()).enumerate().map(|(k, (n, _))| ts_arg(&member_at(pos, k, &ident(n)), &ts_, k)).collect::<Vec<_>>();
-                    let _ = writeln!(o, "export declare function {}({}): {};", name_at(pos, &inst_name(name, &targs)), ps.join(", "), ts(&subst_ty(&s.ret, &m)));
+                    let ps = args.iter().take(ts_.len()).enumerate().map(|(k, (n, t))| ts_arg(&member_at(pos, k, &ident(n)), &ts_, k, As::new(t, info))).collect::<Vec<_>>();
+                    let _ = writeln!(o, "export declare function {}({}): {};", name_at(pos, &inst_name(name, &targs)), ps.join(", "), ts_as(&subst_ty(&s.ret, &m), ret.as_ref().map_or(As::default(), |t| As::new(t, info))));
                 }
             }
-            Item::Fn { name, public: true, generics, args, pos, .. } => {
+            Item::Fn { name, public: true, generics, args, ret, is_async, pos, .. } => {
                 let (Some(s), Some(effects)) = (info.fns.get(name), info.effects.get(name)) else { continue };
                 let g = if generics.is_empty() { String::new() } else { format!("<{}>", generics.join(", ")) };
-                let ps: Vec<String> = args.iter().take(s.args.len()).enumerate().map(|(k, (n, _))| ts_arg(&member_at(pos, k, &ident(n)), &s.args, k)).collect();
+                let ps: Vec<String> = args.iter().take(s.args.len()).enumerate().map(|(k, (n, t))| ts_arg(&member_at(pos, k, &ident(n)), &s.args, k, As::new(t, info))).collect();
+                let of = ret.as_ref().map_or(As::default(), |t| As::new(t, info));
                 let r = if effects.is_empty() {
-                    ts(&s.ret)
+                    match crate::check::promised(&s.ret).filter(|_| *is_async) {
+                        Some(t) => format!("Promise<{}>", ts_as(&t, of)),
+                        None => ts_as(&s.ret, of),
+                    }
                 } else {
                     // (an effectful function is a generator of the effects' operations)
                     let ops: Vec<&String> = effects.iter().collect();
-                    format!("Generator<{}, {}, unknown>", ops.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" | "), ts(&s.ret))
+                    format!("Generator<{}, {}, unknown>", ops.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" | "), ts_as(&s.ret, of))
                 };
                 let _ = writeln!(o, "export declare function {}{g}({}): {r};", name_at(pos, &ident(name)), ps.join(", "));
             }
@@ -3024,11 +3160,11 @@ pub fn dts_mapped(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn 
     }
     // (`Result<T, E>` may hold an `Option`: the prelude's types that are used, the last first)
     for it in items.iter().rev() {
-        if let Item::Enum { name, params, pos, .. } = it
+        if let Item::Enum { name, params, variants, pos, .. } = it
             && crate::ast::is_prelude(*pos)
             && uses_word(&o, name)
         {
-            o = enum_dts(name, name, params, info) + &o;
+            o = enum_dts(name, name, params, variants, info) + &o;
         }
     }
     // (an extern type is TS's: imported from its module, or named as TS names it)

@@ -8534,7 +8534,12 @@ impl Cx<'_> {
             }
             Expr::Struct(p, _, _) => {
                 let pp = PPath::of(p);
-                self.prog.struct_by_p(&pp, self.self_sid).or_else(|| self.prog.variant_by_p(&pp, self.self_sid).map(|v| v.0)).map(Ty::Struct)
+                self.prog.struct_by_p(&pp, self.self_sid).or_else(|| self.prog.variant_by_p(&pp, self.self_sid).map(|v| v.0))
+                    // (or the instance an alias names, `SubjectPublicKeyInfoRef { .. }.try_into()` of `type
+                    // SubjectPublicKeyInfoRef<'a> = SubjectPublicKeyInfo<AnyRef<'a>, BitStringRef<'a>>` (rsa's encoding.rs):
+                    // the conversion's impl is chosen by it)
+                    .or_else(|| self.alias_struct_instance(p))
+                    .map(Ty::Struct)
             }
             Expr::Binary(op, _, _, _) if is_cmp(op) || op == "&&" || op == "||" => Some(Ty::Bool),
             Expr::If(_, then, otherwise) => match then.stmts.last() {

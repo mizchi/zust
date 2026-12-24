@@ -1,0 +1,2 @@
+// expect: takes a record apart, found i32
+export fn f({ a }: i32) -> i32 { 1 }
