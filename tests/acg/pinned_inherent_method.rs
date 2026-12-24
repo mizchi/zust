@@ -28,9 +28,34 @@ impl<F: Future + Unpin> Future for Job<F> {
         self.try_poll(cx, |fut, cx| fut.poll(cx))
     }
 }
+struct Wrap<F> {
+    future: F,
+}
+struct Project<'a, F> {
+    future: Pin<&'a mut F>,
+}
+impl<F: Unpin> Wrap<F> {
+    fn project(self: Pin<&mut Self>) -> Project<'_, F> {
+        Project {
+            future: Pin::new(&mut self.get_mut().future),
+        }
+    }
+}
+impl<F: TryFuture + Unpin> Future for Wrap<F> {
+    type Output = F::Output;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.project().future.try_poll(cx)
+    }
+}
+fn dispatch<F: TryFuture>(future: Pin<&mut F>, cx: &mut Context<'_>) -> Poll<F::Output> {
+    future.try_poll(cx)
+}
 fn main() {
-    let fut = Job(std::future::ready(42));
-    let mut fut = Box::pin(fut);
     let mut ctx = Context::from_waker(std::task::Waker::noop());
-    println!("{:?}", TryFuture::try_poll(fut.as_mut(), &mut ctx));
+    let mut fut = Box::pin(Wrap {
+        future: Job(std::future::ready(42)),
+    });
+    println!("{:?}", fut.as_mut().poll(&mut ctx));
+    let mut fut = Box::pin(Job(std::future::ready(43)));
+    println!("{:?}", dispatch(fut.as_mut(), &mut ctx));
 }
