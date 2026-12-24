@@ -7097,7 +7097,7 @@ impl Cx<'_> {
             let flows = self.bk_ret_from(id, 0);
             // (a result of what self points to only (bk_ret_skips_self_region), of a receiver that is a local
             // reference: what that referent holds, not the reference's loan nor a reborrow of it)
-            let referent_only = self.bk_ret_skips_self_region(id)
+            let referent_only = (self.bk_ret_skips_self_region(id) || self.bk_ret_is_own_self(id))
                 && matches!(strip_paren(recv), Expr::Path(None, _))
                 && self.bk_place(recv).is_some_and(|(p, t)| p.proj.is_empty() && matches!(t, Some(Ty::Ref(..))));
             let flows = flows && !referent_only;

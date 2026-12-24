@@ -5614,6 +5614,44 @@ fn main() {}
 }
 
 #[test]
+fn a_value_cloned_through_a_reference_does_not_hold_the_reference() {
+    // (rustc accepts the first of each and rejects the second)
+    let check = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        s.check(src).first().map(|d| d.msg.clone())
+    };
+    let items = r##"use std::borrow::Cow;
+#[derive(Clone)] struct I(u8);
+struct W<T>(T);
+impl<T: Clone> Clone for W<T> { fn clone(&self) -> Self { W(self.0.clone()) } }
+impl<T: Clone> W<T> { fn dup(&self) -> Self { W(self.0.clone()) } fn dup_mut(&mut self) -> W<T> { W(self.0.clone()) } }
+struct L<'a>(&'a u8);
+impl<'a> L<'a> { fn tied(&'a self) -> Self { L(self.0) } fn view(&self) -> L<'_> { L(self.0) } }
+fn main() {}
+"##;
+    // (what a pattern bound through `&mut self` cloned and stored back in `*self`: pyo3's FnArg::to_varargs_mut)
+    for (ty, call) in [
+        ("Cow<'a, I>", "clone"), ("Cow<'a, str>", "clone"), ("Cow<'a, [u8]>", "clone"),
+        ("W<&'a u8>", "clone"), ("W<&'a u8>", "dup"), ("W<&'a u8>", "dup_mut"),
+    ] {
+        let src = format!("{items}enum E<'a> {{ A {{ c: {ty}, n: &'a u8 }}, B {{ c: {ty}, n: &'a u8 }} }}
+impl<'a> E<'a> {{ fn n(&self) -> u8 {{ match self {{ E::A {{ n, .. }} | E::B {{ n, .. }} => **n }} }}
+fn to_b(&mut self) -> Result<&mut Self, u8> {{ if let Self::A {{ c, n }} = self {{ *self = Self::B {{ c: c.{call}(), n }}; Ok(self) }} else {{ Err(self.n()) }} }} }}");
+        assert_eq!(check(&src), None, "{ty} {call}");
+    }
+    for body in [
+        "let mut x = 1; let mut w = W(&x); let r = &mut w; let o = r.dup(); x = 3; drop(o);",
+        "let mut x = I(1); let mut w = Cow::Borrowed(&x); let r = &mut w; let o = r.clone(); x.0 = 3; drop(o);",
+        "let x = 1; let mut l = L(&x); let r = &mut l; let o = r.tied(); *r = L(&2); drop(o);",
+        "let x = 1; let mut l = L(&x); let r = &mut l; let o = r.view(); *r = L(&2); drop(o);",
+    ] {
+        let msg = check(&format!("{items}fn f() {{ {body} }}"));
+        assert!(msg.as_ref().is_some_and(|msg| msg.contains("because it is borrowed")), "{body}: {msg:?}");
+    }
+    assert!(check(&format!("{items}fn f<'a>() -> W<&'a u8> {{ let x = 1; let y = &x; let w = W(y); let r = &w; r.clone() }}")).is_some_and(|msg| msg.contains("E0515")));
+}
+
+#[test]
 fn a_borrow_that_ends_in_a_closure_is_not_in_its_result() {
     // (rustc accepts the first of each and rejects the second)
     let check = |src: &str| {

@@ -5504,6 +5504,24 @@ impl Cx<'_> {
         self.prog.sigs[id as usize].has_self && self.bk_ret_skips_reference_region(id, 0)
     }
 
+    /// A method that gives another value of its own type, `fn clone(&self) -> Self`: what the result holds is what the
+    /// referent holds, by the type's lifetimes and type parameters, not the reference's loan (a `Cow<'a, Ident>` cloned
+    /// out of a `&mut` and stored back: pyo3's `*self = Self::VarArgs(VarargsArg { name: name.clone(), ty })`). Not
+    /// where the reference's lifetime is written, which may be the type's own (`&'a self`); of the prelude's, whose
+    /// types are written without lifetimes, `clone` alone
+    pub(crate) fn bk_ret_is_own_self(&self, id: u32) -> bool {
+        let sig = &self.prog.sigs[id as usize];
+        let prelude = self.prog.item_of[id as usize].is_none_or(|item| item >= self.prog.prelude_from);
+        sig.has_self && matches!(sig.params.first(), Some(Ty::Ref(_, own)) if **own == sig.ret && matches!(own, Ty::Struct(_)))
+            && sig.ret_from & crate::types::OPAQUE_FROM == 0 && !self.bk_ret_from(id, 0)
+            && sig.regions.as_deref().is_none_or(|rs| {
+                rs.slots.len() == sig.params.len() + 1 && rs.slots[0].first() == Some(&crate::types::R_ELIDED)
+                    // (`fn view(&mut self) -> View` with a lifetime left out is of self's)
+                    && !rs.slots[sig.params.len()].iter().any(|&c| matches!(c, crate::types::R_ELIDED | crate::types::R_ELIDED_ADT))
+            })
+            && (!prelude || self.prog.names[id as usize].rsplit("::").next().is_some_and(|name| name.split('#').next() == Some("clone")))
+    }
+
     /// A shared reference argument whose outer borrow cannot flow into the result.
     pub(crate) fn bk_ret_skips_argument_region(&self, id: u32, index: usize) -> bool {
         let sig = &self.prog.sigs[id as usize];
