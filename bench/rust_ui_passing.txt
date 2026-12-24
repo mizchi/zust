@@ -11708,6 +11708,7 @@ compile-fail	typeck/str-no-field-desc-14721.rs
 compile-fail	typeck/struct-enum-wrong-args.rs
 compile-fail	typeck/struct-index-err-ice-issue-126744.rs
 compile-fail	typeck/struct-pattern-mismatch-37026.rs
+compile-fail	typeck/sugg-swap-equality-in-macro-issue-139050.rs
 compile-fail	typeck/suggest-method-name-with-maybe-ty-mismatch-146008.rs
 compile-fail	typeck/suggestions/macro-shorthand-issue-140659.rs
 compile-fail	typeck/suggestions/suggest-add-wrapper-issue-145294.rs

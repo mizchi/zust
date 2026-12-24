@@ -5742,7 +5742,7 @@ impl Program {
                 if !p.struct_index.contains_key(n) && !p.aliases.contains_key(n) && !p.traits.contains_key(n)
                     && crate::simd_sig::vector_name(n).is_none()
                 {
-                    return Err(format!("{}:1: cannot find type `{n}` in this scope", it.line));
+                    return Err(format!("{}:1: \u{6}where subject {n}\u{6}cannot find type `{n}` in this scope", it.line));
                 }
             }
         }

@@ -18675,3 +18675,10 @@ fn main() {}"#;
     let errors = Session::new(Options::default()).check(source);
     assert!(errors.iter().any(|e| e.line == 3 && e.msg.contains("self")), "{errors:?}");
 }
+
+#[test]
+fn unresolved_where_subject_points_to_the_predicate() {
+    let source = "fn check<I: Iterator>(_: I::Item)\nwhere\n    Item: Eq,\n{}\nfn main() {}";
+    let errors = Session::new(Options::default()).check(source);
+    assert!(errors.iter().any(|e| e.line == 3 && e.msg.contains("cannot find type `Item`")), "{errors:?}");
+}

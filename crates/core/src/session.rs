@@ -24971,6 +24971,14 @@ fn sig_part(text: &str, part: &str) -> Option<usize> {
             }
         }
     }
+    if let Some(name) = part.strip_prefix("where subject ") {
+        // A projected member of the same name may occur in a parameter
+        // before the actual unresolved type in the where clause.
+        let start = (k..toks.len()).find(|&i| tk(i) == "where")?;
+        return (start + 1..toks.len().saturating_sub(1))
+            .find(|&i| matches!(tk(i - 1), "where" | ",") && tk(i) == name && tk(i + 1) == ":")
+            .map(|i| toks[i].1);
+    }
     if part == "f" {
         return toks.get(k).map(|t| t.1);
     }
