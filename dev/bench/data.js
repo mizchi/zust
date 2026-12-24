@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798130510632,
+  "lastUpdate": 1798130522685,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -370660,6 +370660,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 485.176,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cf5550ec4ef168e1a69c68a9a97b9b51acd307f2",
+          "message": "zustscript: function types as in TS, `(id: i32) => ()`, and other names for types (#2565)\n\n* zustscript: function types as in TS, `(id: i32) => ()`, and other names for types\n\n- A function's type is written `(id: i32) => ()`; the names may be left out. The\n  one before, `fn(i32) -> ()`, is an error that says how it is written now\n- `type OnPick = (id: i32) => ()`, `type Id = i32`, `type Env = Array<..>`: any\n  type but a record's fields gets another name. It is the same type everywhere,\n  and keeps its name and its parameters' names in the `.d.ts`\n- `(T)` is `T`, and a tuple of one is `(T,)`, in types and in patterns\n- An alias can be imported from another `.zsc`; two modules may have one of the\n  same name\n- The editor and the grammar follow; the examples and tests are rewritten\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: review of the other names for types\n\n- `.d.ts`: `Maybe<Option<i32>>` for `type Maybe<T> = Option<T>` is written out:\n  the alias is `T | undefined` in TS, without the box of `Some(None)`\n- An imported signature keeps what its names stand for: a function's type\n  parameter does not take the place of a type of that name inside an alias, and\n  an alias's type parameter may not have a built-in type's name\n- `i32<T, T>` is an error (the arguments were dropped, and 20 aliases of it took\n  10 s to import)\n- A comment may stand between a parameter's name and its `:`\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-24T16:17:08Z",
+          "tree_id": "25f14ed5044719e01cb24f00f4fb2c547b658e2d",
+          "url": "https://github.com/mizchi/zust/commit/cf5550ec4ef168e1a69c68a9a97b9b51acd307f2"
+        },
+        "date": 1798130521248,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.315,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.376,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.529,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 36.478,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 3.08,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.524,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 6.994,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 660.675,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 498.156,
             "unit": "MiB"
           }
         ]
