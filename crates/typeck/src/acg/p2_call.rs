@@ -13571,7 +13571,13 @@ impl Cx<'_> {
         // gave: `mk(|x| move |_| Some(x))` of `fn mk<U, B: FnMut(i32) -> Option<U>, F: FnMut(u8) -> B>(f: F)`, whose
         // B is the inner closure and U what it returns)
         if sol.contains(&None) && !sig.has_self {
+            let open = sol.iter().filter(|ty| ty.is_none()).count();
             self.solve_from_fn_bounds(&sig, &mut sol);
+            // A static trait method can get Fut from F: FnOnce(Arg) -> Fut
+            // only now. Revisit Fut: Future<Output = R> with that subject.
+            if (1..open).contains(&sol.iter().filter(|ty| ty.is_none()).count()) {
+                self.solve_assoc_bounds(&sig, &mut sol);
+            }
             if sol.contains(&None) { self.infer_projected_tuple(id, &sig, &mut sol); }
         }
         if sol.contains(&None) && sig.generics.iter().any(|(_, bs)| bs.iter().any(|b| b == "__const")) {

@@ -4543,7 +4543,11 @@ impl Cx<'_> {
             if !mtch(self.p, clause.self_ty.ok_or(())?, subject, &mut sol, false, 0) {
                 continue;
             }
-            let head = clause.args.as_ref().ok_or(())?;
+            // An omitted trailing argument belongs to the impl's namespace, just
+            // like its written arguments. Expand it before matching the goal's holes.
+            let written = clause.args.as_deref().ok_or(())?;
+            let defaulted = self.defaulted_impl_args(name, clause.self_ty.ok_or(())?, written, args.len());
+            let head = defaulted.as_deref().unwrap_or(written);
             if head.len() != args.len() || !head.iter().zip(args).all(|(&formal, &actual)| {
                 !ground(self.p, actual, 0) || mtch(self.p, formal, actual, &mut sol, false, 0)
             }) {
