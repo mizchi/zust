@@ -8142,8 +8142,9 @@ pub fn os_string_ext_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) ->
             b"hermit" | b"vxworks" if rest.first().is_some_and(|segment| segment == b"ext") => &rest[1..],
             _ => return 0,
         };
-        u8::from(matches!(tail, [ffi] if ffi == b"ffi" && binding == b"*")
-            || matches!(tail, [ffi, name] if ffi == b"ffi" && name == b"OsStringExt"))
+        // (`ffi::*`, `ffi::OsStringExt`, or the platform's prelude, which has it: tar's `use std::os::unix::prelude::*`)
+        u8::from(matches!(tail, [module] if (module == b"ffi" || module == b"prelude") && binding == b"*")
+            || matches!(tail, [module, name] if (module == b"ffi" || module == b"prelude") && name == b"OsStringExt"))
     })
 }
 
