@@ -848,10 +848,29 @@ impl Cx<'_> {
                 }
                 // (a bound with the operator's right side, `A: Add<B>` / where `Ul: Add<Ur>` (typenum): as its method,
                 // `a.add(b)`, whose Rhs is the bound's, not the numeric path's `A + A`)
-                let rhs_arg = |b: &String| b.split_once('<').is_some_and(|(n, a)| n.rsplit("::").next().unwrap_or(n).trim() == want && !a.trim_start().starts_with("Output"));
+                let rhs_arg = |b: &str| b.split_once('<').is_some_and(|(n, a)| n.rsplit("::").next().unwrap_or(n).trim() == want && !a.trim_start().starts_with("Output"));
+                // (or a supertrait of a bound with it, `type MontyForm: MontyForm` of `trait MontyForm: Add<Output = Self> +
+                // for<'a> Add<&'a Self, Output = Self>` (crypto-bigint, crypto-primes' `one.clone() + &one`): not the
+                // numeric path, whose E0308 for the `&` right side is no error of rustc's. A placeholder's lookup does not
+                // find std's `add` through the supertrait, and its instance is then not checked, as one of a fn with the
+                // bound `T: Add<&T>` written on it is not)
+                fn super_rhs(prog: &Program, b: &str, rhs_arg: &dyn Fn(&str) -> bool, depth: u32) -> bool {
+                    let n = b.split('<').next().unwrap_or(b).trim();
+                    let n = n.rsplit("::").next().unwrap_or(n);
+                    let bare = |s: &str| -> String {
+                        let s = s.trim_start();
+                        match s.strip_prefix("for").map(str::trim_start).filter(|r| r.starts_with('<')).and_then(|r| r.split_once('>')) {
+                            Some((_, rest)) => rest.trim_start().to_string(),
+                            None => s.to_string(),
+                        }
+                    };
+                    depth < 8
+                        && (prog.trait_super_args.get(n).is_some_and(|(_, sups)| sups.iter().any(|s| rhs_arg(&bare(s))))
+                            || prog.trait_supers.get(n).is_some_and(|ss| ss.iter().any(|s| !s.starts_with('#') && super_rhs(prog, s, rhs_arg, depth + 1))))
+                }
                 // (and `a op= b` by a bound with the right side, `T: MulAssign<u8>` (moxcms' Rgb<T>): `a.mul_assign(b)`;
                 // not of a right side of the left's own type, which `T: MulAssign` may give as well)
-                if bs.iter().any(rhs_arg) && (!assign || self.peek(right).is_some_and(|r| r != lt)) {
+                if bs.iter().any(|b| rhs_arg(b) || super_rhs(prog, b, &rhs_arg, 0)) && (!assign || self.peek(right).is_some_and(|r| r != lt)) {
                     let m = if assign { format!("{}_assign", tr.to_ascii_lowercase()) } else { tr.to_ascii_lowercase() };
                     let ne = self.keep_expr(mcall(paren(left), &m, vec![right.clone()]));
                     // (a compound assignment reserves its mutable borrow while the right side is evaluated)
