@@ -9921,7 +9921,8 @@ impl Cx<'_> {
         let visible = |id| trait_name(id).is_some_and(|tr| enclosing_trait == Some(tr)
             // The standard conversion traits are in the prelude even when
             // their impl for () was declared inside an unrelated function.
-            || (matches!(tr, "AsRef" | "AsMut") && !self.prog.user_traits.contains(tr) && one_impl(tr))
+            // (and std::process::Termination, whose impl for () is the prelude's: `().report()`)
+            || (matches!(tr, "AsRef" | "AsMut" | "Termination") && !self.prog.user_traits.contains(tr) && one_impl(tr))
             || caller_dependency.is_some_and(|caller| dependency(id) == Some(caller))
             // A unit impl can come from a module imported at the call site,
             // including a dependency re-exported by an anonymous import.
