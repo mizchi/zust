@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798142173381,
+  "lastUpdate": 1798142184177,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -603748,6 +603748,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/ebc4b2612eafe94b9876538a59247d8fbfb56673"
         },
         "date": 1798138006724,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 99.96,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2621,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.87,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7613,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0ac0ab1811281b29b3397d67259c5308c8272dfb",
+          "message": "Poison exclusive locks during panic cleanup and report errors after Condvar waits (#2575)\n\nPart of #3 and #8.",
+          "timestamp": "2026-12-25T03:46:30+09:00",
+          "tree_id": "4d81b9b5d692973a4935ec6cdb1de8bfd6744c81",
+          "url": "https://github.com/mizchi/zust/commit/0ac0ab1811281b29b3397d67259c5308c8272dfb"
+        },
+        "date": 1798142182567,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
