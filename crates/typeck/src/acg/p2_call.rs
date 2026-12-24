@@ -19323,8 +19323,27 @@ impl Cx<'_> {
                 {
                     return self.prog.std_collection_output(sid).map(|v| Ty::Ref(m == "index_mut", intern(v)));
                 }
-                if !self.prog.ref_dispatch.is_empty() && generic_args.is_empty()
+                // A callback taken from Option<F> is still F in the generic
+                // body, even when monomorphization chooses Box<closure>.
+                if m == "take" && generic_args.is_empty() && arguments.is_empty()
+                    && let Some(Ty::Struct(sid)) = self.gen_ty(r, depth + 1).map(|t| self.strip_refs(t))
+                    && self.std_struct_name(sid) == "Option"
+                {
+                    return Some(Ty::Struct(sid));
+                }
+                if generic_args.is_empty()
                     && matches!((m.as_str(), arguments.len()), ("unwrap", 0) | ("expect", 1))
+                    && let Expr::MethodCall(option, op, types, args, _) = strip_paren(r)
+                    && matches!(op.as_str(), "as_mut" | "as_ref") && types.is_empty() && args.is_empty()
+                    && let Some(Ty::Struct(sid)) = self.gen_ty(option, depth + 1).map(|t| self.strip_refs(t))
+                    && self.std_struct_name(sid) == "Option"
+                    && let [inner] = self.prog.structs[sid as usize].args.as_slice()
+                {
+                    return Some(Ty::Ref(op == "as_mut", intern(*inner)));
+                }
+                if generic_args.is_empty()
+                    && matches!((m.as_str(), arguments.len()), ("unwrap", 0) | ("expect", 1))
+                    && (!self.prog.ref_dispatch.is_empty() || matches!(strip_paren(r), Expr::MethodCall(_, name, ..) if name == "take"))
                     && let Some(Ty::Struct(sid)) = self.gen_ty(r, depth + 1)
                     && matches!(self.std_struct_name(sid), "Option" | "Result")
                 {
@@ -19401,7 +19420,7 @@ impl Cx<'_> {
                     t = *i;
                 }
                 let Ty::Struct(mut sid) = t else { return None };
-                if self.prog.is_prelude_pin(sid) && self.tracks_associated_receiver()
+                if self.prog.is_prelude_pin(sid) && (self.tracks_associated_receiver() || !self.prog.ref_impls_of.is_empty())
                     && let [Ty::Ref(_, Ty::Struct(pointee))] = self.prog.structs[sid as usize].args.as_slice()
                 {
                     sid = *pointee;
@@ -19421,7 +19440,9 @@ impl Cx<'_> {
         // field, when it is a type parameter of the definition under references, `inner: &'a mut T`)
         let base = &self.prog.structs[sd.base? as usize];
         let ft = base.fields.iter().find(|x| x.0 == f)?.1;
-        if self.tracks_associated_receiver() && sd.args.len() == base.generics.len() {
+        if sd.args.len() == base.generics.len()
+            && (self.tracks_associated_receiver() || matches!(ft, Ty::Struct(field) if self.std_struct_name(field) == "Option"))
+        {
             return Some(self.prog.subst(ft, &sd.args));
         }
         if !self.prog.has_param(ft) && !self.prog.mentions_assoc(ft) {
@@ -20444,9 +20465,19 @@ impl Cx<'_> {
             }
             trs
         };
+        // A generic &mut T receiver can become &mut &mut S. In that case
+        // resolve the written bound on T before trying methods of S.
+        let forwards_mut = || !self.prog.ref_impls_of.is_empty()
+            && self.env.params.iter().any(|(_, ty)| matches!(ty, Ty::Ref(true, _)))
+            && self.prog.sigs[self.root as usize].generics.iter().any(|(_, bounds)| bounds.iter().any(|bound| {
+                let Some((tr, _)) = bound.split_once('<') else { return false };
+                let tr = tr.trim();
+                self.prog.ref_impls_of.get(tr).is_some_and(|impls| impls.iter().any(|(m, _)| *m)) && declares(tr).is_some()
+            }));
         let declared_param = || -> Option<String> {
             // (also a name two traits declare, a field's or a dereference's receiver, `self.0.m()` of `T: Foo + Bar`)
-            if !self.prog.num_trait_methods.contains(method) && !self.prog.bound_inherent_methods.contains(method) && !self.prog.multi_blanket_methods.contains(method) && !self.prog.multi_trait_methods.contains(method) { return None; }
+            if !self.prog.num_trait_methods.contains(method) && !self.prog.bound_inherent_methods.contains(method) && !self.prog.multi_blanket_methods.contains(method) && !self.prog.multi_trait_methods.contains(method)
+                && !forwards_mut() { return None; }
             let mut g = self.gen_ty(recv, 0)?;
             while let Ty::Ref(_, i) = g {
                 g = *i;
@@ -20489,7 +20520,14 @@ impl Cx<'_> {
         };
         let declared = direct.map(|d| d.1.clone()).or_else(declared_param).or_else(by_type)?;
         let t = self.env.params.iter().find(|p| p.0 == declared)?.1;
-        let mut actual = self.peek(recv)?;
+        let mut actual = self.peek(recv).or_else(|| {
+            if !forwards_mut() { return None; }
+            let Ty::Ref(m, Ty::Param(index)) = self.gen_ty(recv, 0)? else { return None };
+            if self.prog.sigs[self.root as usize].generics.get(*index as usize)?.0 != declared {
+                return None;
+            }
+            Some(Ty::Ref(m, intern(t)))
+        })?;
         let mut references = 0;
         while actual != t {
             let Ty::Ref(_, inner) = actual else { return None };
@@ -20514,7 +20552,7 @@ impl Cx<'_> {
         let unsized_ref = by_ref && (matches!(t, Ty::Str | Ty::Slice(_)) || matches!(t, Ty::Struct(sid) if self.prog.self_method(sid, method).is_none()));
         // A bound can be implemented for a reference to a sequence or its wrapper.
         let bound_on_reference = matches!(t, Ty::Ref(..))
-            && (sequence_wrapper || matches!(self.strip_refs(t), Ty::Slice(_) | Ty::Array(..) | Ty::Unit));
+            && (sequence_wrapper || matches!(t, Ty::Ref(true, _)) && forwards_mut() || matches!(self.strip_refs(t), Ty::Slice(_) | Ty::Array(..) | Ty::Unit));
         // (a reference the parameter is, `x: T` with `T = &u32`, and a name two traits declare: the bound's trait, by
         // its impl for the reference, not a blanket impl of the other trait the lookup would take for the referent
         // (quote's `ToTokens for &T` beside syn's `impl<T: ToTokens> Spanned for T`))
@@ -20657,7 +20695,7 @@ impl Cx<'_> {
                     let id = if ref_id.is_some() || (ref_own.is_some() && !others) {
                         ref_id
                     } else if bound_on_reference {
-                        let forwarded = matches!(t, Ty::Ref(_, Ty::Ref(..))) && self.prog.ref_impls_of.contains_key(tr);
+                        let forwarded = matches!(t, Ty::Ref(_, Ty::Ref(..)) | Ty::Ref(true, _)) && self.prog.ref_impls_of.contains_key(tr);
                         forwarded.then(|| self.ref_blanket_fn(t, method, Some(tr))).flatten()
                             .or_else(|| self.prog.trait_fn_for(tr, method, t))
                     } else if ref_inherent {
