@@ -9052,10 +9052,12 @@ impl Cx<'_> {
                 if let Some(&t) = self.bk.block_val.get(&(e as *const Expr as usize)) {
                     out.push(Src::Local(t));
                 }
-                // (the then block's value by its hidden local, as a block's: its tail's names are the block's, gone
-                // after it. `let inner = ..; State::Rest { index, inner }` there is not the arm's `ref mut inner`
-                // (typed-arena's IterMut::next))
-                if let Some(&t) = self.bk.block_val.get(&(b as *const crate::parse::Block as usize)) {
+                // (the then block's value by its hidden local, as a block's, where a `let` there may bind its tail's
+                // names: they are the block's, gone after it. `let inner = ..; State::Rest { index, inner }` there is
+                // not the arm's `ref mut inner` (typed-arena's IterMut::next). Not otherwise: the tail's own reading
+                // keeps a coercion's (`if let [c, ..] = &parts[..] { Some(c) }` to an `Option<&'a str>`))
+                let rebinds = b.stmts.iter().any(|s| matches!(s, crate::parse::Stmt::Let(..)));
+                if let Some(&t) = self.bk.block_val.get(&(b as *const crate::parse::Block as usize)).filter(|_| rebinds) {
                     out.push(Src::Local(t));
                 } else if let Some(crate::parse::Stmt::Expr(t, false)) = b.stmts.last() {
                     self.bk_direct(t, out);
