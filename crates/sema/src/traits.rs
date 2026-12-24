@@ -5140,7 +5140,7 @@ impl Cx<'_> {
             {
                 return true;
             }
-            if !future_layout || !head.lts.is_empty() || !head.outlives.is_empty() || !head.trait_lts.is_empty()
+            if !(future_layout || self.search.expand_trait_defaults) || !head.lts.is_empty() || !head.outlives.is_empty() || !head.trait_lts.is_empty()
                 || head.ty_outlives.is_empty() || !elided_paths(&head.self_slots)
                 || !head.trait_args.iter().all(|slots| elided_paths(slots))
                 || !head.ty_outlives.iter().all(|&(index, region)| region == R_STATIC

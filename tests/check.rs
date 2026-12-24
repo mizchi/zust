@@ -1450,6 +1450,13 @@ fn projection_inference_checks_the_selected_impl_lifetimes() {
     assert!(errors.is_empty(), "{errors:?}");
     let invalid = valid.replace("impl<T> Service<u8>", "impl<T: 'static> Service<u8>");
     assert!(!check(&invalid).is_empty());
+    // The other argument's borrow need not satisfy the bound on T.
+    let independent = valid.replace("Wrapper<T>", "Wrapper<T, U>").replace("(T);", "(T, U);")
+        .replace("impl<T> Service<u8>", "impl<T: 'static, U> Service<u8>")
+        .replace("Wrapper(text.as_str())", "Wrapper(3u32, text.as_str())");
+    let errors = check(&independent);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(!check(&independent.replace("3u32, text.as_str()", "text.as_str(), 3u32")).is_empty());
 }
 
 #[test]
