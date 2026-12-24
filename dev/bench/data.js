@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798137975684,
+  "lastUpdate": 1798137986813,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -371116,6 +371116,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 507.652,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ebc4b2612eafe94b9876538a59247d8fbfb56673",
+          "message": "Resolve standard library renames through crate globs and root module aliases (#2564)\n\nPart of #2128. Restore flume and borsh builds.",
+          "timestamp": "2026-12-25T02:43:30+09:00",
+          "tree_id": "624635bb9f52d48d260d04cedb6ad30dd29893a3",
+          "url": "https://github.com/mizchi/zust/commit/ebc4b2612eafe94b9876538a59247d8fbfb56673"
+        },
+        "date": 1798137985355,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.199,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.377,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.132,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 36.831,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.444,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.471,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.046,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 637.12,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 507.945,
             "unit": "MiB"
           }
         ]
