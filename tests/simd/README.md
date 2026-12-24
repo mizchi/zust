@@ -44,6 +44,7 @@ work within each 128-bit half (`_mm256_packs_epi32`). The subset, for `_mm_` (12
 | scalar | the `_ss` / `_sd` forms of `add`, `sub`, `mul`, `div`, `min`, `max`, `sqrt`, the compares, `cmp`, the FMAs: lane 0 of the packed result into a's lanes; `load_ss` / `_sd` and `store_ss` / `_sd` read and write one element; `set_ss` / `_sd`, `move_ss` / `_sd` |
 | SHA-1 | `sha1msg1_epu32`, `sha1msg2_epu32`, `sha1nexte_epu32`, `sha1rnds4_epu32::<IMM>` on 128-bit vectors, lowered to integer operations |
 | SHA-256 | `sha256msg1_epu32`, `sha256msg2_epu32`, `sha256rnds2_epu32` on 128-bit vectors, lowered to integer operations |
+| AES | `aesenc`, `aesenclast`, `aesdec`, `aesdeclast` (`_mm_` `si128`; VAES's `_mm256_` / `_mm512_` `epi128`, on each 128-bit part), `aesimc_si128`, `aeskeygenassist_si128::<IMM>`, lowered to byte-lane operations: SubBytes as 16 swizzles of the S-box's 16-byte rows, ShiftRows as a byte shuffle, MixColumns with xtime |
 | other | `mulhi_epi16` / `epu16`, `mulhrs_epi16` (`-32768 * -32768` wraps, as pmulhrsw), `sad_epu8`, `maddubs_epi16` (saturating), `dp_ps` / `dp_pd::<IMM>` (summed in Intel's order: `(t3 + t2) + (t1 + t0)`) |
 
 A shuffle by an immediate is a table of the elements it picks (Intel's definitions; the 256-bit forms of most work
@@ -53,9 +54,9 @@ reads (two at a time). Cranelift lowers those masks to the instruction that does
 indices computed from the lane indices (`permutevar8x32` swizzles each half and joins them).
 
 Not in the subset: the rounding-mode forms (`round_ps::<_MM_FROUND_*>`, `floor` / `ceil_ps`), the approximations (`rcp_ps`, `rsqrt_ps`), `sign_epi*`, `minpos_epu16`, `mpsadbw`, SSE4.2's string
-and CRC instructions, AES, and streaming stores. `_mm_prefetch` checks its pointer and hint constant
+and CRC instructions, and streaming stores. `_mm_prefetch` checks its pointer and hint constant
 and evaluates its pointer argument. The backends ignore the cache hint. Selected AVX-512 integer operations work on four 128-bit parts, including
-unaligned load and store, XOR, construction, and extraction. Carry-less multiplication forms an independent
+unaligned load and store, XOR, construction, extraction, and `broadcast_i32x4` (a 128-bit vector to each part). Carry-less multiplication forms an independent
 polynomial product in each 128-bit lane at all three widths. The gathers and
 `sllv` / `srav` are lane by lane, a few instructions per lane rather than one `vpgatherdd` / `vpsllvd`. `#[target_feature]` is accepted and changes
 nothing (the intrinsics are always available). Intrinsics that read, write, or prefetch through a raw pointer need `unsafe`.

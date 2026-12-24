@@ -1,0 +1,6 @@
+Some(1) Some(2) ["ab", "ef", "cd"]
+Some(1) Some(0)
+Some(1) ["r", "q"]
+Some("hi") Some("yo") Some("yo") Some("s")
+None Some("ok")
+vec slice ref slice

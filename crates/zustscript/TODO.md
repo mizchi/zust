@@ -173,7 +173,7 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
 - **済: 判別キー、タグの文字列、フィールドの名前を enum ごとに選ぶ**(README の「enum の JS での形」)。`@tag(kind)`、`Circle { .. } = "circle"`。書かなければ今までの形
 - 既定の形(`TAG`、`_0`)を変えるか。別の enum の同名のバリアントが同じ TAG になること(`Parsed.None` と `Hit.None`)と、データなしの enum にデータつきのバリアントを足すと `.d.ts` の形が変わることは、`@tag` を書けば避けられる
 - TS 側でバリアントの値を作るコンストラクタ(`Shape.Circle(…)`、`Option` / `Result`)
-- 公開関数の境界の `Option<T>` を `T | undefined` にするか、`Result` を JS の例外にするか(`@throws` のような印。wasm_bindgen と同じ)
+- **済: 公開関数の境界の `Option<T>` を `T | undefined` にする**(README の「Option / Result と `?`」)。`Result` は判別共用体のまま。JS の例外にする印(`@throws`。wasm_bindgen と同じ)は、要るとわかったら
 
 ### 001 バリアント
 

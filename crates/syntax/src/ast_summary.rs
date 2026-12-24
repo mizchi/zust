@@ -184,6 +184,12 @@ pub fn const_int(e: &Expr) -> R<i64> {
             crate::parse::Stmt::Expr(x, false) => const_int(x),
             _ => err("only integer literals are supported as discriminants"),
         },
+        // (an array literal's length: a macro's count of its repetitions, bindgen's `[(Self, u64); [$($minor,)*].len()]`)
+        Expr::MethodCall(x, m, g, args, _) if m == "len" && g.is_empty() && args.is_empty() => match &**x {
+            Expr::Array(items) => Ok(items.len() as i64),
+            Expr::Repeat(_, n) => const_int(n),
+            _ => err("only integer literals are supported as discriminants"),
+        },
         // Constructing a capture-free closure does not execute its body.
         Expr::Match(value, arms) if let Expr::Closure(_, _, _, body, _) = &**value
             && matches!(**body, Expr::Lit(..))
@@ -4300,10 +4306,22 @@ fn lifetimes(t: &PTy, out: &mut Vec<String>, elided: &mut bool, opaque: &mut boo
                 lifetimes(t, out, elided, opaque);
             }
         }
-        PTy::Impl(bs) | PTy::Dyn(bs) => {
+        PTy::Impl(bs) => {
             *opaque = true;
             for b in bs {
                 match b {
+                    Bound::Lifetime(l) => out.push(l.clone()),
+                    Bound::Trait(_, p) => lifetimes(&PTy::Path(None, p.clone()), out, elided, opaque),
+                }
+            }
+        }
+        // (a trait object's lifetime is the bound written, else the default of where it is: `'static` in a `Box`, the
+        // reference's in `&dyn Tr`, which the reference gives. `Box<dyn Fn(&Info)>` names none: a result of that type
+        // borrows no argument (png's `create_transform_fn(self.info(), ..)` stored in a field of self))
+        PTy::Dyn(bs) => {
+            for b in bs {
+                match b {
+                    Bound::Lifetime(l) if l == "'_" => *elided = true,
                     Bound::Lifetime(l) => out.push(l.clone()),
                     Bound::Trait(_, p) => lifetimes(&PTy::Path(None, p.clone()), out, elided, opaque),
                 }
@@ -4368,7 +4386,8 @@ fn ret_from(sig: &PSig, self_ty: Option<&TySyn>, self_lts: &[String]) -> u64 {
             let (mut l, mut e, mut o) = (vec![], false, false);
             lifetimes(t, &mut l, &mut e, &mut o);
             l.retain(|x| x != "'static");
-            if e || o || !l.is_empty() {
+            // (a trait object argument too, as one that may hold what it was made of)
+            if e || o || !l.is_empty() || has_dyn_syn(t) {
                 mask |= 1 << i;
             }
         }
@@ -6217,6 +6236,10 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
         };
         let const_generic_tuple_constructor = simple_owner && !sig.has_self && sig.ret == ow.self_ty
             && sig.params.iter().any(|ty| matches!(ty, TySyn::Ref(false, ty) if matches!(&**ty, TySyn::Array(..))));
+        // (and a const fn of no parameters whose const parameters, of any integer type, a turbofish gives:
+        // curve25519-dalek's `u32x8::splat_const::<0>()` of its avx2 constant tables)
+        let turbofish_constructor = sig.is_const && simple_owner && !sig.has_self && sig.ret == ow.self_ty && sig.params.is_empty()
+            && !sig.generics.is_empty() && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| bound.starts_with(CONST_GENERIC)));
         let returns_array = matches!(&sig.ret, TySyn::Array(..))
             || matches!(&sig.ret, TySyn::Ref(false, result) if matches!(&**result, TySyn::Array(..)));
         let array_view = returns_array && matches!(sig.params.as_slice(), [TySyn::Ref(false, owner)] if **owner == ow.self_ty);
@@ -6238,6 +6261,7 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
         }
         if (!sig.has_self && const_generic_result || const_generic_method || const_generic_tuple_constructor) && !sig.generics.is_empty()
             && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC])
+            || turbofish_constructor
         {
             note_const_fn(item, sm, fs, &format!("{name}#const-generic"), sig.has_self);
         } else if (simple_owner && (!sig.has_self || bool_method || value_method || array_view
@@ -6301,8 +6325,12 @@ fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> 
     let owned_object = g.params.is_empty() && crate::regions::dyn_default_owned(t, 0);
     // The reference in a higher-ranked subject gets its lifetime from the alias body.
     let reference_alias = matches!(t, PTy::Ref(..)) && g.params.iter().all(|p| matches!(p, GParam::Lifetime(_)));
+    // (and of a struct or enum whose lifetimes it fixes to 'static, without parameters: `Simple` in a signature is
+    // `Opts<'static, ()>`, not of an elided region (zip's `type SimpleFileOptions = FileOptions<'static, 'static, ()>`
+    // returned by `fn options(&self)`))
+    let static_adt = g.params.is_empty() && matches!(t, PTy::Path(..)) && !named.is_empty() && named.iter().all(|l| l == "'static");
     if (g.params.is_empty() && crate::regions::has_fn_ptr(t, 0)) || (lt_only && crate::regions::has_dyn_or_fn_ptr(t, 0))
-        || owned_object || reference_alias
+        || owned_object || reference_alias || static_adt
     {
         let mut s = crate::regions::Slots::new(g, None, &[]);
         let mut codes = vec![];

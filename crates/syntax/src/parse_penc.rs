@@ -39,12 +39,16 @@ impl PEnc for BlockSource {
                 w.push(1);
                 PEnc::penc(f0, w);
             }
-            BlockSource::ArrayLength(f0) => {
+            BlockSource::WhileChain(f0) => {
                 w.push(2);
                 PEnc::penc(f0, w);
             }
-            BlockSource::ForHeader { body, pattern, iterator } => {
+            BlockSource::ArrayLength(f0) => {
                 w.push(3);
+                PEnc::penc(f0, w);
+            }
+            BlockSource::ForHeader { body, pattern, iterator } => {
+                w.push(4);
                 PEnc::penc(body, w);
                 PEnc::penc(pattern, w);
                 PEnc::penc(iterator, w);
@@ -55,8 +59,9 @@ impl PEnc for BlockSource {
         Some(match r.u8()? {
             0 => BlockSource::Positions { entries: PEnc::pdec(r)?, edition: PEnc::pdec(r)? },
             1 => BlockSource::Assignment(PEnc::pdec(r)?),
-            2 => BlockSource::ArrayLength(PEnc::pdec(r)?),
-            3 => BlockSource::ForHeader { body: PEnc::pdec(r)?, pattern: PEnc::pdec(r)?, iterator: PEnc::pdec(r)? },
+            2 => BlockSource::WhileChain(PEnc::pdec(r)?),
+            3 => BlockSource::ArrayLength(PEnc::pdec(r)?),
+            4 => BlockSource::ForHeader { body: PEnc::pdec(r)?, pattern: PEnc::pdec(r)?, iterator: PEnc::pdec(r)? },
             _ => return None,
         })
     }

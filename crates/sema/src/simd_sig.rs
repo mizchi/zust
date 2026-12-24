@@ -231,6 +231,8 @@ fn x86_sig(x: X86) -> Option<(Vec<SArg>, Ty)> {
             ("loadu", "si512") => Some((vec![pc(Ty::Vec(512))], Ty::Vec(512))),
             ("storeu", "si512") => Some((vec![pm(Ty::Vec(512)), V(512)], Ty::Unit)),
             ("xor", "si512") => vs(2),
+            ("aesenc" | "aesenclast" | "aesdec" | "aesdeclast", "epi128") => vs(2),
+            ("broadcast", "i32x4") => Some((vec![V(128)], Ty::Vec(512))),
             ("set", "epi64") => Some((vec![S(Ty::I64); 8], Ty::Vec(512))),
             ("castsi128", "si512") | ("castsi512", "si128") | ("extracti32x4", "epi32") => vs(1),
             _ => None,
@@ -291,6 +293,9 @@ fn x86_sig(x: X86) -> Option<(Vec<SArg>, Ty)> {
         "sha1msg1" | "sha1msg2" | "sha1nexte" | "sha1rnds4" if x.bits == 128 && x.suffix == "epu32" => vs(2),
         "sha256msg1" | "sha256msg2" if x.bits == 128 && x.suffix == "epu32" => vs(2),
         "sha256rnds2" if x.bits == 128 && x.suffix == "epu32" => vs(3),
+        // (AES-NI: a state and a round key; VAES's 256-bit form, `_mm256_aesenc_epi128`, on each 128-bit half)
+        "aesenc" | "aesenclast" | "aesdec" | "aesdeclast" if (x.bits, x.suffix) == (128, "si128") || (x.bits, x.suffix) == (256, "epi128") => vs(2),
+        "aesimc" | "aeskeygenassist" if (x.bits, x.suffix) == (128, "si128") => vs(1),
         "movemask" | "testz" => to(if x.op == "testz" { 2 } else { 1 }, Ty::I32),
         "extract" => to(1, if x.suffix == "epi64" { Ty::I64 } else { Ty::I32 }),
         "insert" if x.bits == 128 && matches!(x.suffix, "epi32" | "epi64") => Some((vec![V(128), S(lt)], Ty::V128)),

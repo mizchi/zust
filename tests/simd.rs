@@ -60,6 +60,12 @@ fn x86_simd_like_rustc() {
         if n == "f16c" && !std::is_x86_feature_detected!("f16c") {
             continue;
         }
+        if n == "aes" && !(std::is_x86_feature_detected!("aes")
+            && std::is_x86_feature_detected!("vaes")
+            && std::is_x86_feature_detected!("avx512f"))
+        {
+            continue;
+        }
         if n == "clmul" && !(std::is_x86_feature_detected!("avx512f")
             && std::is_x86_feature_detected!("pclmulqdq")
             && std::is_x86_feature_detected!("vpclmulqdq"))

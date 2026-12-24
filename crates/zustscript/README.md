@@ -486,6 +486,20 @@ fn first(todos: Array<Todo>) -> String {
   - `Result`: `map` `and_then` `map_err` `unwrap_or` `unwrap_or_else` `ok` `is_ok` `is_err`
   - 配列の `try_map(f)`: `f` が `Result` を返すなら `Result<Array<U>, E>`、`Option` なら `Option<Array<U>>`。最初の `Err` / `None` で止まる
   - JS では小さなヘルパー(`$o_map` など)。`@wasm` ではまだ使えない
+- **TS との境界では `T | undefined`**: `export fn` の引数と戻り値(`Promise` の中身も)に `Option<T>` と書いたところは、TS からは `T | undefined` に見える。最後の引数なら省略もできる
+
+  ```zsc
+  export fn find(users: Array<User>, id: Option<i32>) -> Option<User> { .. }
+  ```
+  ```ts
+  export declare function find(users: readonly User[], id?: i32 | undefined): User | undefined;
+  const u = find(users);
+  if (u) console.log(u.id);
+  ```
+
+  - 変換は export の外側だけ。モジュールの中と `.zsc` どうしの import では `Option` のまま(変換の手間もない)
+  - 変換するのは、そこに `Option<T>` と書いたときだけ。レコードのフィールド、配列の要素、関数の引数の中の `Option` は `{ TAG, _0 }` のまま。`Option<Option<T>>` と `Option<()>` も同じ(`undefined` では `None` と区別できない)
+  - `Result<T, E>` は変換しない。TS の `switch (r.TAG)` で絞り込め、エラーの型も残るため
 - まだないもの: `unwrap()` / `expect()`、任意のフィールド `x?: T`(提案 003 の C)、`zsc-prelude.d.ts`(今は `.d.ts` ごとに `Option` / `Result` を宣言する)
 
 ### JS の値: `extern type`、`null`、例外
