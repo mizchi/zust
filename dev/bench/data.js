@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798097196014,
+  "lastUpdate": 1798097206785,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -598183,6 +598183,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/7b5aef847ac383f745b573c261f0198ba6826f3d"
         },
         "date": 1798095949968,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 99.28,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2603,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1875,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 98.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 150,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.55,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7589,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "db2cc72ee4a51b3a35c2acf233217f5b4a871c6a",
+          "message": "Dashboard: std API coverage measured on dbf0343 (#2547)\n\nsite/dashboard/stdapi.json named da142ad, a commit of #2435's branch\nbefore the squash. scripts/stdapi/recheck.py, run again with zustc built\nfrom main at dbf0343, gives 12,720 of 13,143 rows passing (96.8%, from\n96.7%): trait impls 7,690 of 7,983 (96.3%), the other items 5,030 of\n5,160 (97.5%).\n\n19 rows pass now that did not: std::alloc's Global, AllocError and the\nAllocator trait with its impls, AsRef for Cow, and btree_map::RangeMut\nwith its iterator impls.\n\n2 rows fail now that passed:\n\n- Debug for btree_map::IterMut: BtIterMut took a lifetime parameter, and\n  its Debug impl still names BtIterMut<K, V>.\n- Debug for iter::Once: a program's std::iter::Once is renamed __I1\n  before the prelude is chosen, so the Debug impl, chosen for a program\n  that writes Once, is not.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-24T06:43:19Z",
+          "tree_id": "85e08798e26577054d65f137658dd82d2ac2ecb8",
+          "url": "https://github.com/mizchi/zust/commit/db2cc72ee4a51b3a35c2acf233217f5b4a871c6a"
+        },
+        "date": 1798097205127,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
