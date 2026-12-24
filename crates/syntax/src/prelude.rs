@@ -1249,7 +1249,8 @@ fn std_debug_names(owner: &str) -> Option<(&'static [&'static str], &'static [&'
         "__SliceRSplit" => (NO, &["RSplit"]),
         "__SliceSplitInclusive" => (NO, &["SplitInclusive"]),
         "__VecDrain" => (NO, &["Drain"]),
-        "__IterOnce" => (NO, &["Once"]),
+        // (`std::iter::Once` and `btree_map::IterMut` are written `__I1` / `__BtIMu` by then (STD_RENAMES))
+        "__IterOnce" => (NO, &["Once", "__I1"]),
         "__IterRepeat" => (NO, &["Repeat"]),
         "RepeatN" => (NO, &["RepeatN"]),
         "__IterSuccessors" => (NO, &["Successors"]),
@@ -1281,7 +1282,7 @@ fn std_debug_names(owner: &str) -> Option<(&'static [&'static str], &'static [&'
         "HmSetIter" => (&["hash_set"], &["Iter"]),
         "SetIntoIter" => (&["hash_set"], &["IntoIter"]),
         "BtIter" => (&["btree_map"], &["Iter", "Range"]),
-        "BtIterMut" => (&["btree_map"], &["IterMut"]),
+        "BtIterMut" => (&["btree_map"], &["IterMut", "__BtIMu"]),
         "BtIntoIter" => (&["btree_map"], &["IntoIter"]),
         "__BtProjection" => (&["btree_map"], &["Keys", "Values"]),
         "__SetHeapIter" => (&["btree_set", "binary_heap"], &["Iter"]),
