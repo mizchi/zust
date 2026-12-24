@@ -2639,7 +2639,9 @@ impl Cx<'_> {
                 if self.bk_on() {
                     self.bk.awaited.insert(e as *const Expr as usize, call);
                 }
+                let from = self.bk_mark();
                 let value = self.expr(call, expected)?;
+                self.bk_await_pinned_tuple(future, value.1, from);
                 if by_mut_ref && let Some((place, _)) = self.bk_place(future) {
                     // Polling the referent uses a borrow internally; the await operand still moves its reference.
                     self.bk_acc_place(place, borrowck::Acc::Move, err_pos(future));
@@ -2656,6 +2658,7 @@ impl Cx<'_> {
                         .or(expected),
                     _ => expected,
                 };
+                let from = self.bk_mark();
                 let (value, ty) = self.expr(future, want)?;
                 if let (Some(value), Ty::Struct(sid)) = (value, ty) {
                     if self.prog.is_std_ready(sid) {
@@ -2676,7 +2679,11 @@ impl Cx<'_> {
                             }
                             Ok(result)
                         }
-                        _ => self.call_named("__exr_await", vec![ty], &[(value, ty)], span.at),
+                        _ => {
+                            let result = self.call_named("__exr_await", vec![ty], &[(value, ty)], span.at)?;
+                            self.bk_await_pinned_tuple(future, result.1, from);
+                            Ok(result)
+                        }
                     };
                 }
                 if let Some(value) = value
