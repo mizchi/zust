@@ -210,10 +210,76 @@ fn projected_outlives(prog: &Program, sums: &[Summary], src: &str, items: &[SrcI
     None
 }
 
+/// Follow an auto-trait's structural dependencies back to the field that
+/// introduced a projection. Ordinary recursive types are coinductive. A
+/// projection that requires its own impl to be selected first is not.
+fn projection_cycle(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
+    use crate::types::Ty;
+    use crate::ast_types::TARGS_PREFIX;
+
+    fn reaches(p: &Program, ty: Ty, owner: u32, tr: &str, seen: &mut Vec<u32>) -> bool {
+        match ty {
+            Ty::Box(inner) | Ty::Array(inner, _) => reaches(p, *inner, owner, tr, seen),
+            Ty::Struct(id) if !seen.contains(&id) && seen.len() < 64 => {
+                if p.impls.contains(&(p.base_of(id), tr.to_owned())) { return false; }
+                seen.push(id);
+                id == owner || p.structs[id as usize].fields.iter().any(|f| reaches(p, f.1, owner, tr, seen))
+            }
+            _ => false,
+        }
+    }
+
+    fn requires_field<'a>(p: &'a Program, owner: u32, subject: Ty, tr: &'a str, args: &[Ty], depth: usize) -> Option<&'a str> {
+        if depth > 12 { return None; }
+        if matches!(tr, "RefUnwindSafe" | "Send" | "Sync") && !p.user_traits.contains(tr) {
+            // A direct auto bound on the projection impl can be assumed
+            // coinductively. A separate trait obligation in the cycle cannot.
+            return (depth > 1 && reaches(p, subject, owner, tr, &mut vec![])).then_some(tr);
+        }
+        let Some([clause]) = p.tdb.clauses.get(tr).map(Vec::as_slice) else { return None };
+        let (Some(head), Some(params)) = (clause.self_ty, &clause.args) else { return None };
+        let mut sol = vec![None; clause.n];
+        if !clause.exact || !clause.where_ok || params.len() != args.len()
+            || !p.match_ty_exact(head, subject, &mut sol)
+            || !params.iter().zip(args).all(|(&formal, &actual)| p.match_ty_exact(formal, actual, &mut sol))
+        { return None; }
+        let Some(types) = sol.into_iter().collect::<Option<Vec<_>>>() else { return None };
+        clause.body.iter().find_map(|pred| {
+            let Ty::Param(k) = pred.ty else { return None };
+            if pred.raw != pred.tr { return None; }
+            requires_field(p, owner, types[k as usize], &pred.tr, &[], depth + 1)
+        })
+    }
+
+    for (i, sm) in sums.iter().enumerate() {
+        if ext.get(i) == Some(&true) || !sm.adt_generics.is_empty() { continue; }
+        for (name, fields) in &sm.structs {
+            for (k, (_, ty)) in fields.iter().enumerate() {
+                let T::Assoc(tuple, member) = ty else { continue };
+                let Some((tr, _)) = member.strip_prefix(TARGS_PREFIX).and_then(|s| s.split_once('#')) else { continue };
+                let T::Tuple(parts) = &**tuple else { continue };
+                let Some(&owner) = prog.struct_index.get(name) else { continue };
+                let Ok(types) = parts.iter().map(|t| prog.resolve(t)).collect::<Result<Vec<_>, _>>() else { continue };
+                let Some((&subject, args)) = types.split_first() else { continue };
+                let Some(auto) = requires_field(prog, owner, subject, tr, args, 0) else { continue };
+                let item = &items[i];
+                let (l, c) = super::field_pos(&src[item.start..item.end], false, 0, k)?;
+                return Some(format!("{}:{}: overflow evaluating the requirement `{name}: {auto}` (E0275)", item.line + l, c + 1));
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn check(prog: &Program, sums: &[Summary], src: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
     let bytes = &src.as_bytes()[..items.last()?.end];
     if memchr::memmem::find(bytes, b"'static").is_some()
         && let Some(error) = projected_outlives(prog, sums, src, items, ext)
+    {
+        return Some(error);
+    }
+    if !prog.tdb.clauses.is_empty()
+        && let Some(error) = projection_cycle(prog, sums, src, items, ext)
     {
         return Some(error);
     }

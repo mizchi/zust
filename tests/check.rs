@@ -18227,3 +18227,28 @@ fn nested_impl_projection_requires_outlives_proof() {
     let errors = check(&src.replace("type Error;", "type Error: 'static;"));
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn auto_trait_cycle_requires_an_inductive_obligation() {
+    let source = r#"
+        trait Query<T> { type Value; }
+        struct Parser;
+        struct Data { result: <Parser as Query<Root>>::Value }
+        struct Root { data: Box<Data> }
+        trait Bound {}
+        impl<T: Send> Bound for T {}
+        impl<T: Bound> Query<T> for Parser { type Value = u8; }
+        fn main() {}
+    "#;
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let errors = check(source);
+    assert!(errors.iter().any(|e| e.msg.contains("E0275")), "{errors:?}");
+    for valid in [
+        source.replace("T: Bound", "T: Send"),
+        source.replace("Box<Data>", "Box<u8>"),
+        format!("{source} unsafe impl Send for Root {{}}"),
+    ] {
+        let errors = check(&valid);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}

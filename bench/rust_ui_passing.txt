@@ -10916,6 +10916,7 @@ run-pass	traits/copy-trait-implicit-copy.rs
 run-pass	traits/core-marker-name-shadowing-issue-2284.rs
 compile-fail	traits/cross-fn-cache-hole.rs
 compile-fail	traits/cycle-cache-err-150907.rs
+compile-fail	traits/cycle-cache-err-60010.rs
 check-pass	traits/cycle-generic-bound.rs
 compile-fail	traits/cycle-guaranteed-unsized-self-type-116914.rs
 run-pass	traits/cycle-type-trait.rs
