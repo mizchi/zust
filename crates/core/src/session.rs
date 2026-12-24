@@ -5058,8 +5058,10 @@ impl Session {
                 }
                 let receiver = &prog.structs[base];
                 for (field, ..) in &receiver.fields {
+                    // (a generic impl's target, `InitPtr<Init>` of serde_yaml's `impl<T, Init> Deref for Owned<T,
+                    // Init>`, is an instance of parameters with no fields of its own: its definition's)
                     if !field.starts_with(|c: char| c.is_ascii_digit()) && match target {
-                        Ty::Struct(id) => prog.structs[*id as usize].fields.iter().any(|(name, ..)| name == field),
+                        Ty::Struct(id) => [*id, prog.base_of(*id)].iter().any(|&id| prog.structs[id as usize].fields.iter().any(|(name, ..)| name == field)),
                         Ty::Param(_) => true,
                         _ => false,
                     } {

@@ -5123,6 +5123,21 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if ["default", "Default", "unwrap_or_default", "take"].iter().any(|n| need.contains(n)) {
         need.insert("__exr_default");
     }
+    // (`ptr::null` / `ptr::null_mut` named and not called, `map_or_else(ptr::null, ..)`: the prelude's fns of them)
+    // (looked up first: most sources have no `ptr::`, and the scan reads all of the source)
+    if ptr_path && sc.has("ptr::null") && sc.any_pre("ptr_null_value", &["ptr::null"], &|src| {
+        src.match_indices("ptr::null").any(|(i, m)| {
+            let rest = &src[i + m.len()..];
+            let rest = rest.strip_prefix("_mut").unwrap_or(rest);
+            let rest = match rest.strip_prefix("::<") {
+                Some(r) => r.find('>').map_or("", |j| &r[j + 1..]),
+                None => rest,
+            };
+            !rest.starts_with(|c: char| c == '(' || c == '_' || c.is_alphanumeric())
+        })
+    }) {
+        need.extend(["__exr_ptr_null", "__exr_ptr_null_mut"]);
+    }
     // (`a.clone_from(&b)` of a type with no `clone_from` of its own: Clone's default, `*a = b.clone()`, a prelude
     // function, so the program calls `clone` though it may not name it)
     if need.contains("clone_from") {
@@ -5575,10 +5590,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             need.extend(["IntoFuture", "__exr_await_into"]);
         }
     }
-    // (`r.len()` of a `Range<usize>`: ExactSizeIterator's, which std's prelude has in scope)
+    // (`r.len()` of a `Range<usize>`: ExactSizeIterator's, which std's prelude has in scope; and of a char's escape,
+    // serde_yaml's `let esc = ch.escape_debug(); esc.len()`)
     let mut range_len = false;
     if need.contains("len") && sc.has(".len()") {
-        if sc.has("Range<") {
+        if sc.has("Range<") || ["escape_debug", "escape_default", "escape_unicode"].iter().any(|n| need.contains(n)) {
             need.insert("ExactSizeIterator");
         } else if sc.any_pre("range_field", &[".start", ".end"], &range_field) {
             // (of a range the program never writes the type of, `let (bounds, ..) = (1..n, ..);` then `bounds.len()`

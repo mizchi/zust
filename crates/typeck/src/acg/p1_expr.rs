@@ -10983,6 +10983,17 @@ impl Cx<'_> {
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
+        // (`core::primitive::i32::from(u)`, as a module's `pub use core::primitive::{i32 as c_int}` is read through
+        // (unsafe-libyaml's `libc::c_int::from`): the primitive's, `i32::from(u)`; str's own reading is below)
+        if let Expr::Path(None, path) = strip_paren(func)
+            && let [root, module, ty, _, ..] = path.segs.as_slice()
+            && !path.global && matches!(root.name.as_str(), "std" | "core") && module.name == "primitive"
+            && root.args.is_empty() && module.args.is_empty() && ty.name != "str" && Ty::prim(&ty.name).is_some()
+        {
+            let np = crate::parse::Path { call_origin: path.call_origin.clone(), global: false, segs: path.segs[2..].to_vec(), pos: path.pos };
+            let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, np)), cargs.clone()));
+            return self.expr(ne, expected);
+        }
         // (`X::from(a)` with `X: From<[T; N]>` and X one of std's collections, a VecDeque<T>: the prelude's `from(Vec<T>)`
         // of the array moved into a Vec, as `VecDeque::from([..])` is)
         if let Expr::Path(None, path) = strip_paren(func)

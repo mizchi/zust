@@ -2787,6 +2787,36 @@ impl Cx<'_> {
                 return err(msp.at, format!("this method takes 0 arguments but {} supplied (E0061)", margs.len()));
             }
         }
+        // (`b.hash(state)` of a `Box<S>`, an `Rc<S>` or an `Arc<S>` whose Hash S derives: std's `impl<T: Hash> Hash for
+        // Box<T>` (Rc's, Arc's) hashes the contents, `(**b).hash(state)`. The derived impl gives S no method for the
+        // pointer's autoderef to find (serde_yaml's `Value::Tagged(v) => v.hash(state)`, v: `&Box<TaggedValue>`))
+        let pointee = |t: Ty| match t {
+            Ty::Box(&Ty::Struct(sid)) => Some(sid),
+            Ty::Struct(p) if matches!(self.std_struct_name(p), "Rc" | "Arc") => match self.prog.structs[p as usize].args.first() {
+                Some(&Ty::Struct(sid)) => Some(sid),
+                _ => None,
+            },
+            _ => None,
+        };
+        if method == "hash" && margs.len() == 1 && gargs.is_empty()
+            && let Some(t) = self.peek(recv)
+            && let Some(sid) = pointee(self.strip_refs(t))
+            && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|ds| ds.iter().any(|d| d == "Hash"))
+            && self.prog.method(sid, "hash").is_none()
+        {
+            let mut value = paren((**recv).clone());
+            let mut ty = t;
+            while let Ty::Ref(_, i) = ty {
+                value = paren(Expr::Unary("*".into(), Box::new(value), Default::default()));
+                ty = *i;
+            }
+            let value = Expr::Ref(false, Box::new(paren(Expr::Unary("*".into(), Box::new(value), Default::default()))));
+            let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(value), method.to_string(), vec![], margs.clone(), *msp));
+            if let Expr::MethodCall(place, ..) = ne {
+                self.lets.insert(&**place as *const Expr as usize, Ty::Ref(false, intern(Ty::Struct(sid))));
+            }
+            return self.expr(ne, expected);
+        }
         if self.user_code && self.prog.recursion_limit < 128 && let Some(mut ty) = self.peek(recv) {
             let mut depth = 0;
             while let Ty::Ref(_, inner) = ty {
@@ -5292,6 +5322,16 @@ impl Cx<'_> {
                     return self.expr(recv, Some(t));
                 }
             }
+            // (and a clone of a reference to a struct of that type, whose type inference may not record: serde_yaml's
+            // `map.entry(index.to_owned().into())` with `index: &Value`, beside Value's `From<i8>`)
+            if let (Some(t @ Ty::Struct(_)), None) = (target, rt)
+                && let Expr::MethodCall(x, m, g, a, _) = strip_paren(recv)
+                && matches!(m.as_str(), "to_owned" | "clone") && g.is_empty() && a.is_empty()
+                && self.peek(x).is_some_and(|xt| xt == t || xt == Ty::Ref(false, intern(t)) || xt == Ty::Ref(true, intern(t)))
+                && !self.prog.has_param(t) && self.prog.implements(t, "Clone") && !self.inherent_into_on(t)
+            {
+                return self.expr(recv, Some(t));
+            }
             // (else, with no number or struct expected of it, the U of the fn's bound `T: Into<U>` on x's type: in an
             // instance the receiver is the parameter's type (u8), and foldhash's `x.into() << n` expects no useful type)
             let target = match (target, rt) {
@@ -7254,12 +7294,23 @@ impl Cx<'_> {
                     _ => false,
                 }
             }
-            if derefs == 0 && !via_deref && pure_place(recv) {
+            // (and of a temporary, a call's result, `self.jump(&mut pos)?.deserialize_unit(visitor)` of serde_yaml's
+            // `impl Deserializer for &mut DeserializerFromEvents`: the value evaluated once, which the impl's method
+            // takes a reference to, as rustc's autoref of the temporary)
+            fn temporary(e: &Expr) -> bool {
+                match e {
+                    Expr::Call(..) | Expr::MethodCall(..) | Expr::Try(_) => true,
+                    Expr::Paren(i) => temporary(i),
+                    _ => false,
+                }
+            }
+            if derefs == 0 && !via_deref && (pure_place(recv) || temporary(recv)) {
                 let named = self.explicit_trait.as_ref().filter(|(m, _)| *m == name).map(|(_, tr)| tr.clone());
                 let st = Ty::Struct(sid);
                 let key = format!("{}::__ref_{name}", self.prog.structs[self.prog.base_of(sid) as usize].name);
                 let own: Vec<u32> = self.prog.index.get(&key).copied().into_iter().chain(self.prog.overloads.get(&key).into_iter().flatten().copied()).collect();
                 let mut pick = None;
+                let mut pick_id = None;
                 for m in [false, true] {
                     let rt = Ty::Ref(m, intern(st));
                     let takes = |c: &u32| {
@@ -7271,12 +7322,46 @@ impl Cx<'_> {
                         };
                         self.prog.match_ty_exact(self_t, rt, &mut vec![None; sig.generics.len()])
                     };
-                    if own.iter().any(takes) || self.prog.ref_self_default(rt, &name, named.as_deref(), |_| true)
-                        .map_err(|_| self.at(msp.at, format!("multiple applicable items in scope for `{name}` (E0034)")))?.is_some()
-                    {
+                    let found = match own.iter().copied().find(|c| takes(c)) {
+                        Some(c) => Some(c),
+                        None => self.prog.ref_self_default(rt, &name, named.as_deref(), |_| true)
+                            .map_err(|_| self.at(msp.at, format!("multiple applicable items in scope for `{name}` (E0034)")))?,
+                    };
+                    if found.is_some() {
                         pick = Some(m);
+                        pick_id = found;
                         break;
                     }
+                }
+                // (of a temporary, only a method whose result shares no region with the reference to it, its `self`:
+                // rustc's E0716 where a result that borrows from the temporary outlives the statement, which the borrow
+                // check does not see through the reference made here. Such a call keeps the error of before)
+                let shares_self_region = |id: u32| {
+                    let sig = &self.prog.sigs[id as usize];
+                    match sig.regions.as_deref() {
+                        Some(r) => {
+                            let (Some(own), Some(ret)) = (r.slots.first(), r.slots.last()) else { return true };
+                            r.slots.len() < 2 || ret.iter().any(|code| own.contains(code))
+                        }
+                        None => matches!(sig.ret, Ty::Ref(..)) || sig.ret == sig.params.first().copied().unwrap_or(Ty::Never),
+                    }
+                };
+                if pick.is_some() && !pure_place(recv) && pick_id.is_none_or(shares_self_region) {
+                    pick = None;
+                }
+                if let Some(m) = pick && !pure_place(recv) {
+                    let address = self.addr_plus(a, o);
+                    self.scopes.push(vec![]);
+                    let temporary = "__exr_autoref_receiver";
+                    self.bind(temporary.to_string(), Ty::Ref(m, intern(st)), Some(address));
+                    let ne = Expr::MethodCall(Box::new(path_expr(temporary)), name.clone(), gargs.clone(), margs.clone(), msp);
+                    let ne: &Expr = self.keep_expr(ne);
+                    if let Some(tr) = named {
+                        self.explicit_traits.insert(ne as *const Expr as usize, tr);
+                    }
+                    let result = self.expr(ne, expected);
+                    self.scopes.pop();
+                    return result;
                 }
                 if let Some(m) = pick {
                     let ne = Expr::MethodCall(Box::new(Expr::Ref(m, Box::new(recv.clone()))), name.clone(), gargs.clone(), margs.clone(), msp);

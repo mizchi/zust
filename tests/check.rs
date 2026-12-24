@@ -19529,3 +19529,194 @@ fn main() { let _ = 5u8.pick(); }",
         assert!(errors.iter().any(|e| e.msg.contains("E0034")), "{src}\n{errors:?}");
     }
 }
+
+#[test]
+fn serde_yaml_and_unsafe_libyaml_forms_check() {
+    // (programs rustc accepts, each from a form serde_yaml or unsafe-libyaml uses; an error added to main is still
+    // reported at its line)
+    let sources = [
+        // (`index.to_owned().into()` where `Value: From<I::Owned>` and I is `?Sized + ToOwned` (serde_yaml's index_or_insert))
+        r#"
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value { Null, Int(i64), Str(String), Map(Vec<(Value, Value)>) }
+impl From<i8> for Value { fn from(n: i8) -> Value { Value::Int(n as i64) } }
+impl From<i64> for Value { fn from(n: i64) -> Value { Value::Int(n) } }
+impl From<String> for Value { fn from(s: String) -> Value { Value::Str(s) } }
+fn entry(map: &mut Vec<(Value, Value)>, k: Value) -> &mut Value { map.push((k, Value::Null)); &mut map.last_mut().unwrap().1 }
+pub fn index_or_insert<'a, I>(v: &'a mut Value, index: &I) -> &'a mut Value
+where I: ?Sized + ToOwned + std::fmt::Debug, Value: From<I::Owned> {
+    if let Value::Null = *v { *v = Value::Map(Vec::new()); }
+    match v {
+        Value::Map(map) => entry(map, index.to_owned().into()),
+        _ => panic!("{:?}", index),
+    }
+}
+fn main() {
+    let mut v = Value::Null;
+    *index_or_insert(&mut v, &Value::Int(1)) = Value::Str("a".into());
+    *index_or_insert(&mut v, "k") = Value::Int(2);
+    println!("{:?}", v);
+}
+"#,
+        // (the ExactSizeIterator of `char::escape_debug` (serde_yaml's emitter))
+        r#"
+fn main() {
+    let v = [1, 2, 3];
+    let w = v.windows(2);
+    let e = 'a'.escape_debug();
+    println!("{} {}", w.len(), ExactSizeIterator::len(&e));
+}
+"#,
+        // (a by-value method of an impl for `&mut D` or `&D` on a temporary, `make("a").bump()`)
+        r#"
+struct D { n: u8, name: String }
+impl Drop for D { fn drop(&mut self) { println!("drop {} {}", self.name, self.n); } }
+trait Bump { fn bump(self) -> u8; }
+impl Bump for &mut D { fn bump(self) -> u8 { self.n += 1; self.n } }
+trait Peek { fn peek(self) -> usize; }
+impl Peek for &D { fn peek(self) -> usize { self.name.len() } }
+fn make(name: &str) -> D { println!("make {}", name); D { n: 1, name: name.to_string() } }
+fn maybe(name: &str) -> Option<D> { Some(make(name)) }
+fn run() -> Option<u8> {
+    let a = make("a").bump();
+    println!("a {}", a);
+    let b = maybe("b")?.bump() + 1;
+    println!("b {}", b);
+    let c = make("c").peek();
+    println!("c {}", c);
+    Some(a + b)
+}
+fn main() { println!("{:?}", run()); }
+"#,
+        // (the same through a returned `D<'b>`, `self.jump(&mut pos).unwrap().deser_unit(v)` (serde_yaml's de.rs))
+        r#"
+pub trait Visitor { fn visit(self) -> u8; }
+pub trait Deser { fn deser_unit<V: Visitor>(self, v: V) -> Result<u8, ()>; }
+pub struct D<'a> { pos: &'a mut usize }
+impl<'a> D<'a> {
+    fn jump<'b>(&'b mut self, pos: &'b mut usize) -> Result<D<'b>, ()> { Ok(D { pos }) }
+    fn go<V: Visitor>(&mut self, v: V, mut pos: usize) -> Result<u8, ()> { self.jump(&mut pos).unwrap().deser_unit(v) }
+}
+impl<'a> Deser for &mut D<'a> { fn deser_unit<V: Visitor>(self, v: V) -> Result<u8, ()> { *self.pos += 1; Ok(v.visit()) } }
+struct U;
+impl Visitor for U { fn visit(self) -> u8 { 5 } }
+fn main() {
+    let mut p = 0;
+    let mut d = D { pos: &mut p };
+    println!("{:?}", d.go(U, 3));
+}
+"#,
+        // (`ptr::null` / `ptr::null_mut` as a value (unsafe-libyaml's `map_or_else(ptr::null, ..)`))
+        r#"
+use std::ptr;
+struct Tag(Vec<u8>);
+impl Tag { fn as_ptr(&self) -> *const u8 { self.0.as_ptr() } }
+fn main() {
+    let mut s: Option<Tag> = Some(Tag(vec![1]));
+    let tag = s.as_mut().map_or_else(ptr::null, |tag| { tag.0.push(0); tag.as_ptr() });
+    let n: *mut u8 = None::<u8>.map_or_else(ptr::null_mut, |_| ptr::null_mut());
+    println!("{} {}", tag.is_null(), n.is_null());
+}
+"#,
+        // (`hash` of a Box, Rc or Arc of a struct that derives Hash (serde_yaml's `Value::Tagged(v) => v.hash(state)`))
+        r#"
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+use std::sync::Arc;
+#[derive(Hash)]
+pub struct S { a: u8, b: String }
+fn of<T: Hash + ?Sized>(t: &T) -> u64 { let mut h = DefaultHasher::new(); t.hash(&mut h); h.finish() }
+fn main() {
+    let s = S { a: 1, b: "x".into() };
+    let b = Box::new(S { a: 1, b: "x".into() });
+    let r = Rc::new(S { a: 1, b: "x".into() });
+    let a = Arc::new(S { a: 1, b: "x".into() });
+    let mut h = DefaultHasher::new(); b.hash(&mut h); let hb = h.finish();
+    let mut h = DefaultHasher::new(); (&b).hash(&mut h); let hbr = h.finish();
+    let mut h = DefaultHasher::new(); r.hash(&mut h); let hr = h.finish();
+    let mut h = DefaultHasher::new(); a.hash(&mut h); let ha = h.finish();
+    println!("{} {} {} {} {}", of(&s) == hb, hb == hbr, hr == hb, ha == hb, of(&b) == hb);
+    println!("{}", hb);
+}
+"#,
+        // (a macro whose expression starts with an `if`, `if .. { } else { } as i32` (unsafe-libyaml's AS_HEX_AT))
+        r#"
+macro_rules! HEX {
+    ($b:expr) => {
+        if $b >= b'A' && $b <= b'F' {
+            $b - b'A' + 10
+        } else {
+            $b - b'0'
+        } as i32
+    };
+}
+fn main() {
+    let x: u8 = b'B';
+    let y = b'7';
+    let o = ((HEX!(x) << 4) + HEX!(y)) as u8;
+    let p: i32 = HEX!(y);
+    println!("{} {}", o, p);
+}
+"#,
+        // (`addr_of_mut!` of a place behind a raw pointer's method, `*(*qp).head.wrapping_offset(1)` (unsafe-libyaml's DEQUEUE))
+        r#"
+#[derive(Copy, Clone)]
+struct Tok { a: i32 }
+struct Q { head: *mut Tok }
+fn main() {
+    let mut v = [Tok { a: 1 }, Tok { a: 2 }];
+    let mut q = Q { head: v.as_mut_ptr() };
+    let qp: *mut Q = &mut q;
+    let r = unsafe { core::ptr::addr_of_mut!(*(*qp).head.wrapping_offset(1)) };
+    let s = unsafe { core::ptr::addr_of_mut!(*{ (*qp).head }) };
+    let t = unsafe { core::ptr::addr_of_mut!(*{ let h = (*qp).head; h.wrapping_offset(1) }) };
+    println!("{} {} {}", unsafe { (*r).a }, unsafe { (*s).a }, unsafe { (*t).a });
+}
+"#,
+        // (`libc::c_int::MAX` and `libc::c_int::from(u)` through `pub use core::primitive::{i32 as c_int}` (unsafe-libyaml))
+        r#"
+mod libc {
+    pub use core::ffi::c_void;
+    pub use core::primitive::{i32 as c_int, i64 as c_long, u8 as c_uchar};
+}
+#[allow(non_camel_case_types)]
+type ptrdiff_t = i64;
+fn main() {
+    let m = libc::c_int::MAX;
+    let n: libc::c_long = 5;
+    let c: ptrdiff_t = 7;
+    let u: libc::c_uchar = 200;
+    println!("{} {} {} {}", m, n, c > ptrdiff_t::from(libc::c_int::MAX), libc::c_int::from(u));
+}
+"#,
+        // (`Debug::fmt(&msg, f)` of a String with Display and Debug both imported (serde_yaml's error.rs))
+        r#"
+use std::fmt::{self, Display, Debug};
+pub trait Expected { fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result; }
+impl Expected for &str {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result { formatter.write_str(self) }
+}
+struct ErrorImpl(String);
+impl ErrorImpl {
+    fn debug(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let msg = self.0.to_string();
+        Debug::fmt(&msg, f)?;
+        Display::fmt(&msg, f)?;
+        f.write_str(")")
+    }
+}
+impl Debug for ErrorImpl { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { self.debug(f) } }
+fn main() { println!("{:?}", ErrorImpl("a\"b".into())); let e: &dyn Expected = &"x"; let _ = e; }
+"#,
+    ];
+    for source in sources {
+        let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+        let line = source[..source.find("fn main() {").unwrap()].matches('\n').count() + 1;
+        let wrong = source.replacen("fn main() {", "fn main() { let _: u8 = 5u16;", 1);
+        let diagnostics = check(&wrong);
+        assert!(diagnostics.len() == 1 && diagnostics[0].line == line && diagnostics[0].msg.contains("expected `u8`, found `u16`"), "{wrong}\n{diagnostics:?}");
+    }
+}

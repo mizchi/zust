@@ -2839,6 +2839,12 @@ impl Cx<'_> {
                 let Some(x) = a.first() else {
                     return err(SP, format!("`{name}!` takes a place"));
                 };
+                // (the `&raw` type inference read, kept by the invocation: the place's subexpressions with their types)
+                if let Some(args) = self.macro_args_of(g)
+                    && let [raw @ Expr::RawRef(..)] = args.as_slice()
+                {
+                    return self.expr(raw, expected.filter(|t| matches!(t, Ty::Ptr(..))));
+                }
                 // (`&x` as a raw pointer: the same address)
                 let src = if name == "addr_of_mut" { format!("&mut ({x})") } else { format!("&({x})") };
                 let e = crate::parse::parse_expr_at(&src, self.mbase)?;
@@ -6078,6 +6084,29 @@ impl Cx<'_> {
             let ne: &Expr = self.keep_expr(crate::parse::parse_expr(&tuple).map_err(|e| self.at(p.pos, e))?);
             return self.expr(ne, _expected);
         }
+        // (`ptr::null` / `ptr::null_mut` as a value, `tag.as_mut().map_or_else(ptr::null, |tag| tag.as_ptr())` (serde_yaml's
+        // emitter): the compiler's own fn has no item to name, so the prelude's `__exr_ptr_null`, with the type argument
+        // as written. Not a fn of the program's of that path)
+        if q.is_none() && !p.global && matches!(segs.last().map(String::as_str), Some("null" | "null_mut"))
+            && match segs.as_slice() {
+                [m, _] => m == "ptr",
+                [r, m, _] => matches!(r.as_str(), "std" | "core") && m == "ptr",
+                _ => false,
+            }
+            && p.segs[..p.segs.len() - 1].iter().all(|s| s.args.is_empty())
+            && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_none()
+        {
+            let last = p.segs.last().unwrap();
+            let helper = if last.name == "null" { "__exr_ptr_null" } else { "__exr_ptr_null_mut" };
+            if self.prog.index.contains_key(helper) {
+                let mut seg = last.clone();
+                seg.name = helper.to_string();
+                seg.text = seg.text.replacen(last.name.as_str(), helper, 1);
+                let np = Path { call_origin: None, global: false, segs: vec![seg], pos: p.pos };
+                let ne: &Expr = self.keep_expr(Expr::Path(None, np));
+                return self.expr(ne, _expected);
+            }
+        }
         // (`Self::MANTISSA_DIGITS` where Self is a primitive (zmij's `impl Float for f64`): the primitive's, by its name)
         if q.is_none() && segs.len() == 2 && segs[0] == "Self" {
             if let Some(t) = self.path_self_ty(p).filter(|t| (t.is_int() || t.is_float() || *t == Ty::Char)
@@ -6201,6 +6230,15 @@ impl Cx<'_> {
                 let e: &Expr = self.keep_expr(Expr::Path(None, np));
                 return self.expr(e, _expected);
             }
+        }
+        // (`core::primitive::i32::MAX`, as a module's `pub use core::primitive::{i32 as c_int}` is read through
+        // (unsafe-libyaml's `libc::c_int::MAX`): the primitive's, `i32::MAX`)
+        if q.is_none() && segs.len() >= 4 && matches!(segs[0].as_str(), "std" | "core") && segs[1] == "primitive"
+            && Ty::prim(&segs[2]).is_some() && p.segs[..2].iter().all(|s| s.args.is_empty())
+        {
+            let np = Path { call_origin: None, global: false, segs: p.segs[2..].to_vec(), pos: p.pos };
+            let e: &Expr = self.keep_expr(Expr::Path(None, np));
+            return self.expr(e, _expected);
         }
         // `std::time::UNIX_EPOCH` / `std::time::SystemTime::UNIX_EPOCH` / `core::time::Duration::MAX`: the prelude's item
         // by the path past std's modules (the lowercase segments), a type's constant with its type (#265); after the
