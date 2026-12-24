@@ -3834,6 +3834,30 @@ fn anonymous_constants_require_a_nongeneric_self_type() {
 }
 
 #[test]
+fn generic_array_length_and_default_diagnostics() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let generic = "generic parameters may not be used in const operations";
+    for (src, line, col, error) in [
+        ("fn bytes<const N:usize>() -> [u8; N + 1] { [0; N + 1] }\nfn main() {}", 1, 35, generic),
+        ("fn bytes<T>() -> [u8; std::mem::size_of::<T>()] { loop {} }\nfn main() {}", 1, 43, generic),
+        ("struct S<T>(T);\nimpl<T> S<T> {\n    const C: [u8; { std::mem::size_of::<T>() }] = [];\n}\nfn main() {}", 3, 41, generic),
+        ("fn run<T>() { let _ = [0u8; std::mem::size_of::<T>()]; }\nfn main() {}", 1, 29, "constant expression depends on a generic parameter"),
+        ("#![deny(non_upper_case_globals)]\nfn f<const n: usize>() {}\nfn main() {}", 2, 12, "upper case name"),
+        ("struct C<const N:usize = { let s = String::new(); let p = &s; drop(s); p.len() }>;\nfn main() {}", 1, 63, "E0658"),
+    ] {
+        let errors = session.check(src);
+        assert!(errors.iter().any(|e| (e.line, e.col) == (line, col) && e.msg.contains(error)), "{src}: {errors:?}");
+    }
+    for valid in [
+        "struct S(u32); impl S { fn bytes() -> [u8; std::mem::size_of::<Self>()] { [7; std::mem::size_of::<Self>()] } } fn main() {}",
+        "const fn drop(_: u8) {} struct C<const N:usize = { drop(1); 0 }>; fn main() {}",
+    ] {
+        let errors = session.check(valid);
+        assert!(errors.is_empty(), "{valid}: {errors:?}");
+    }
+}
+
+#[test]
 fn stable_const_arguments_require_standalone_parameters() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let valid = r#"

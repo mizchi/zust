@@ -528,11 +528,12 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
             continue;
         }
         let pos = tokens[k].1;
-        let error = |msg: &str| {
+        let error_at = |pos: usize, msg: &str| {
             let line = src[..pos].matches('\n').count() + 1;
             let col = pos - src[..pos].rfind('\n').map_or(0, |p| p + 1) + 1;
             Some(format!("{line}:{col}: {msg}"))
         };
+        let error = |msg: &str| error_at(pos, msg);
         if edition >= 2021 && name == "." && next == "." && word(k + 2) == "."
             && tokens[k].2 == tokens[k + 1].1 && tokens[k + 1].2 == tokens[k + 2].1
             && !matches!(prev, "(" | "," | "[" | "{" | "=" | ":" | ";" | ">" | "return")
@@ -941,7 +942,7 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
             && word(k + 2) == ":" && next.chars().any(char::is_lowercase)
             && level(src, pos, "non_upper_case_globals", "nonstandard_style", 1)
         {
-            return error(&format!("const parameter `{next}` should have an upper case name"));
+            return error_at(tokens[k + 1].1, &format!("const parameter `{next}` should have an upper case name"));
         }
         // In a destructuring let, a same-name binding may be written once,
         // even when the pattern has `ref` or `mut`. Exclude value expressions.
