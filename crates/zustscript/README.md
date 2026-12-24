@@ -223,10 +223,11 @@ import type { User, Post } from "./model.ts";   // model.ts の interface / type
 export fn display(u: User) -> String { u.name + " #" + (u.id as i32).to_string() }
 ```
 
-- **レコード型** (src/tsimport.rs): `interface X { .. }` か `type X = { .. }` で、型引数、`extends`、任意のフィールド(`?`)がないもの
+- **レコード型** (src/tsimport.rs): `interface X { .. }` か `type X = { .. }` で、型引数と `extends` がないもの
   - フィールドの型: `string` は `String`、`number` は `f64`(JS の number は倍精度。整数にするときは `as i32`)、`boolean` は `bool`、`bigint` は `i64`。配列(`T[]`、`readonly T[]`、`Array<T>`、`ReadonlyArray<T>`)と、同じファイルの別のレコード型
+  - 任意のフィールド `x?: T` と `x: T | undefined` は `Option<T>`。JS での値は同じなので変換はない。zustscript で作るときは省略せず `None` を書き、JS では `undefined` になる(キーはある)。`null` は `undefined` と並んでいれば(`x?: T | null`)読める。`None` として読み、書くときは `undefined` になる。`T | null` だけのフィールドはエラー
   - 読み込む型が使う型(`Post` の `author: User`)も一緒に読む。export されていない型でもよい
-  - ファイルの残り(union、総称型など)は、import しない限り読まない。import した型が部分集合の外なら、TS のファイルのその位置でエラーになる(`` `Opt.name` is optional ``、tests/errors/ts_*.zsc)
+  - ファイルの残り(union、総称型など)は、import しない限り読まない。import した型が部分集合の外なら、TS のファイルのその位置でエラーになる(`` `Sub` extends another type ``、tests/errors/ts_*.zsc)
   - パスは zsc のファイルからの相対パス。パッケージ(`"react"`)からはまだ読まない
 - **union は enum として読む**(JS では TS の値そのまま)
   - 文字列リテラルの union `type Status = "draft" | "published"`: データのない enum。バリアントはタグの先頭を大文字にした名前(`Draft`、`Published`)で、JS の値は TS の文字列そのもの(`"draft"`)

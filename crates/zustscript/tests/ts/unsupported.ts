@@ -1,5 +1,7 @@
 // Types outside what zsc reads from TS (tests/errors/ts_*.zsc): each import of one is an error at its place here
-export interface Opt { name?: string }
+export interface Null { name: string | null }
+export interface Two { name: string | number }
+export type OptTag = { kind?: "a" } | { kind: "b" };
 export interface Uni { status: "a" | "b" }
 export interface Box<T> { value: T }
 export interface Base { id: number }

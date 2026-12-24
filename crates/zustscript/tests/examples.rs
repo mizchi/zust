@@ -575,6 +575,36 @@ console.log(m.same_user(u, { ...u, tags: ["a"] }), m.same_user(u, m.promote(u)),
     assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
 
+/// tests/ts_optional: a TS field `x?: T` or `x: T | undefined` is an `Option<T>`, in records, a union's members, JSON,
+/// TS's own functions and across to wasm (consumer.ts runs, and is checked with tsc when it is available)
+#[test]
+fn ts_optional_fields() {
+    let d = out_dir("ts_optional");
+    for f in ["model.ts", "users.zsc", "consumer.ts"] {
+        std::fs::copy(root().join("tests/ts_optional").join(f), d.join(f)).unwrap();
+    }
+    let o = zsc(&d.join("users.zsc"), &d, &[]);
+    assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
+    // (a type model.ts does not export, as it writes it)
+    let dts = std::fs::read_to_string(d.join("users.d.ts")).unwrap();
+    assert!(dts.contains("export interface Address {\n  city: string;\n  zip?: string | null;\n}"), "{dts}");
+    std::fs::write(d.join("model.js"), "export * from './model.ts';").unwrap();
+    std::fs::write(d.join("package.json"), "{ \"type\": \"module\" }\n").unwrap();
+    assert_eq!(node(&d, "await import('./consumer.ts');"), "ok\n");
+    std::fs::remove_file(d.join("model.js")).unwrap();
+    let tsc = std::env::var("TSC").unwrap_or_else(|_| "tsc".into());
+    if Command::new(&tsc).arg("--version").output().is_err() {
+        eprintln!("skipped tsc: no tsc (set TSC)");
+        return;
+    }
+    let o = Command::new(&tsc)
+        .current_dir(&d)
+        .args(["--strict", "--noEmit", "--target", "es2022", "--module", "nodenext", "--moduleResolution", "nodenext", "consumer.ts"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}
+
 /// tests/shape: an enum with named fields, `@tag(kind)` and `= "circle"` is the discriminated union TS code writes, in
 /// the JS, the .d.ts (tests/shape/consumer.ts, checked with tsc when it is available), JSON, `==` and across to wasm.
 /// The members of a union read from TS go by their names

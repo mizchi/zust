@@ -80,7 +80,7 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
      - async の React コンポーネント(Server Components)は対象外
 3. **済: `Option` / `Result` と `?`**(README の「Option / Result と `?`」。提案 003 の A / B / D)。prelude、`?`、`if let`、メソッドと `try_map`
    - 残り
-     - `import type` で TS の任意のフィールド `x?: T` を `Option<T>` として読む。`.zsc` での `x?: T`(リテラルで省略できる。提案 003 の C)
+     - **済: `import type` で TS の任意のフィールド `x?: T` を `Option<T>` として読む**。残り: `T | null` だけのフィールド、`(T | undefined)[]`、`.zsc` での `x?: T`(リテラルで省略できる。提案 003 の C)
      - `zsc-prelude.d.ts`(今は `.d.ts` ごとに `Result` を宣言するので、TS 側で 2 つのモジュールを `export *` すると衝突する)
      - `@wasm` での `Option` / `Result` のメソッド(今は Rust の enum `ZsOption`。std の `Option` に下ろすか)
      - `unwrap()` / `expect()`、`while let`、JSX の子の `Option<Jsx>`(提案 003 の E)
@@ -209,7 +209,7 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
 
 - **済: 文字列の補間 `` `hi ${name}` ``**(README の「文字列と `==`」)。`@wasm` では `format!` を使わず `push_str` と `zs_push_int` で組み立てる。残り: `@wasm` の中の浮動小数点数の穴(下の P2)
 - モジュールと import(`import { a } from "./b.zsc"`、npm の型との接続)
-  - **済: TS のファイルのプレーンなレコード型を `import type` で読む**(README の「TS の型の取り込み」)。残り: 任意のフィールド(003 の `Option` と一緒に)、総称型、`extends`、union(**済: 文字列リテラルの union と判別キーつきの union を enum として読む**。**済: その enum を `@wasm` との境界で渡す**。**済: zustscript の enum の表現を `@tag` で選べるようにする**)、パッケージの .d.ts からの読み込み、関数の型(`extern` の代わり)
+  - **済: TS のファイルのプレーンなレコード型を `import type` で読む**(README の「TS の型の取り込み」)。**任意のフィールドも**。残り: 総称型、`extends`、union(**済: 文字列リテラルの union と判別キーつきの union を enum として読む**。**済: その enum を `@wasm` との境界で渡す**。**済: zustscript の enum の表現を `@tag` で選べるようにする**)、パッケージの .d.ts からの読み込み、関数の型(`extern` の代わり)
   - **済: 文字列や配列を含むレコードを `@wasm` との境界で渡す**: 補助のパッケージ zustscript-helper(TS)と crate zustscript_helper(Rust)の、1 つの固定したバイト列の形式で(README の「バイト列で越える値」)。**済: enum もこの形式に載せる**。残り: typed array をこの形式に載せる、zustscript-helper を npm に公開する(今は helper/ts をそのまま置く)
 - ML 用途の文法: [docs/plan.md](docs/plan.md) の「TODO: ML 用途」
 

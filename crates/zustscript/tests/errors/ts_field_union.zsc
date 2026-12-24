@@ -1,0 +1,2 @@
+// expect: the type of `Two.name` is a union
+import type { Two } from "../ts/unsupported.ts";
