@@ -24171,7 +24171,10 @@ impl Program {
                 return Some(value);
             }
             return self.tdb.normalize_open_projection(self, t, name, tr, args).or_else(|| {
-                if args.is_some_and(|args| !args.is_empty()) { return None; }
+                if let Some(args @ [_, ..]) = args {
+                    if self.has_param(t) || args.iter().any(|&arg| self.has_param(arg)) { return None; }
+                    return self.tdb.normalize_layout_projection(self, t, name, tr, Some(args));
+                }
                 self.wrapper_item_projection(t, tr, name)
             });
         }
