@@ -1737,6 +1737,29 @@ impl<'p> Solver<'p> {
                     }
                     return Some(result);
                 }
+                // A free output parameter may be determined by the result
+                // of a future stored by the adapter, e.g. Fut: Future<Output = Option<T>>.
+                if let Ty::Param(output) = value
+                    && pv.get(output as usize) == Some(&None)
+                    && !prog.user_traits.contains("Future")
+                    && defs.clone().next().is_none()
+                    && let Some(clauses) = prog.tdb.clauses.get(&def.trait_name)
+                    && let Some(clause) = clauses.iter().find(|c| c.self_ty == Some(def.self_ty) && c.args == def.trait_args && c.n == def.ngen)
+                {
+                    for pred in &clause.body {
+                        if pred.tr != "Future" || !pred.eqs_read { continue; }
+                        let Ty::Param(index) = pred.ty else { continue };
+                        let Some(Some(input)) = pv.get(index as usize).copied() else { continue };
+                        for (member, pattern) in &pred.eqs {
+                            if member == "Output" && prog.names_param(*pattern, output)
+                                && let Some(actual) = self.assoc_var_at(input, FUTURE_OUTPUT, depth + 1)
+                            {
+                                let expected = self.known_g(*pattern, &mut pv);
+                                self.unify(actual, expected);
+                            }
+                        }
+                    }
+                }
                 // Match the input iterator's Item against its bound, which can wrap T in another type.
                 if let Ty::Param(output) = value
                     && pv.get(output as usize) == Some(&None)
@@ -3425,6 +3448,34 @@ impl<'p> Solver<'p> {
         let sig = &prog.sigs[id as usize];
         for (subject, _, bounds) in predicates {
             if !matches!(subject, TySyn::Assoc(..)) { continue; }
+            // A predicate on a projection can relate two outputs of the
+            // receiver, e.g. Self::Item: Stream<Error = Self::Error>.
+            if let TySyn::Assoc(root, member) = subject
+                && let TySyn::Named(param) = &**root
+                && let Some(slot) = sig.generics.iter().position(|(n, _)| n == param)
+                && let Some(Some(receiver)) = pv.get(slot).copied()
+                && !self.known_in_full(receiver, 0)
+            {
+                for bound in bounds.iter().filter(|b| b.contains('=')) {
+                    let tr = crate::traits::trait_name(bound);
+                    if !prog.user_traits.contains(tr)
+                        || !crate::ast_summary::bound_args(bound).is_some_and(|(_, args)| args.is_empty())
+                    {
+                        continue;
+                    }
+                    for (field, rhs) in crate::ast_summary::assoc_bindings(bound) {
+                        let TySyn::Assoc(ref base, ref other) = rhs else { continue };
+                        if base != root { continue; }
+                        let Some(item) = self.assoc_var(receiver, member) else { continue };
+                        let qualified = format!("{}{tr}:{field}", crate::ast_types::TRAIT_ASSOC);
+                        if let Some(actual) = self.assoc_var(item, &qualified)
+                            && let Some(expected) = self.assoc_var(receiver, other)
+                        {
+                            self.unify(actual, expected);
+                        }
+                    }
+                }
+            }
             let Some((kind, inputs, result)) = bounds.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b)) else { continue };
             if prog.user_traits.contains(&kind) { continue; }
             let names: Vec<_> = sig.generics.iter().map(|g| g.0.as_str()).collect();
@@ -4902,6 +4953,19 @@ impl<'p> Solver<'p> {
                 }
                 _ => {}
             }
+        } else if !self.known_in_full(r, 0) && let Some(impls) = self.prog.impl_targs.get("FromIterator") {
+            // A single impl like FromIterator<T> for Container<T> links
+            // the element even when neither side has a concrete type yet.
+            let mut matches = impls.iter().filter(|(target, _, _)|
+                matches!(target, Ty::Struct(sid) if self.prog.base_of(*sid) == b));
+            let (Some((Ty::Struct(sid), arguments, _)), None) = (matches.next(), matches.next()) else { return false };
+            let slots = &self.prog.structs[*sid as usize].args;
+            let [element] = arguments.as_slice() else { return false };
+            if slots.len() != vars.len() || slots.iter().enumerate().any(|(i, a)|
+                !matches!(a, Ty::Param(_)) || slots[..i].contains(a)) { return false; }
+            let Some(index) = slots.iter().position(|a| a == element) else { return false };
+            self.unify(item, vars[index]);
+            self.finish_fn_bound_waits();
         } else if let Some(collection) = self.resolve(r) {
             let Some(element) = self.from_iter_element(collection, item) else { return false };
             let element = self.known(element);

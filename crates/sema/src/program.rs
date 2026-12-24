@@ -24167,7 +24167,9 @@ impl Program {
     fn note_iterator_item_bounds(&mut self, items: &[SrcItem], sums: &[Summary], item: usize, names: &[&str]) {
         let Some(def) = self.assocs.last() else { return };
         let Ty::Param(output) = def.value else { return };
-        if def.name != "Item" || def.trait_name != "Iterator" || self.names_param(def.self_ty, output) {
+        // A wrapper can project a parameter out of Iterator::Item through
+        // another trait too (for example, the error of Result<T, E>).
+        if def.trait_name.is_empty() || self.names_param(def.self_ty, output) {
             return;
         }
         let crate::lexer::ItemKind::ImplMember(header) = items[item].kind else { return };

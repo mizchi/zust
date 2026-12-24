@@ -2885,12 +2885,12 @@ impl TraitDb {
     }
 
     /// An anonymous closure's return can supply the associated type of an impl
-    /// whose only predicate is `F: FnOnce(A...) -> R`.
+    /// whose only predicate is a callable signature. Closure kind is checked separately.
     pub(crate) fn projects_callable_output(&self, tr: &str, arity: usize, member: &str) -> bool {
         let Some(clause) = self.callable_blanket(tr, arity) else { return false };
         let Some(signature) = self.callable_signatures.get(&clause.item) else { return false };
         let [predicate] = clause.body.as_slice() else { return false };
-        clause.head.is_none() && predicate.tr == "FnOnce" && Some(predicate.ty) == clause.self_ty
+        clause.head.is_none() && matches!(predicate.tr.as_str(), "Fn" | "FnMut" | "FnOnce") && Some(predicate.ty) == clause.self_ty
             && predicate.hr.is_none() && !predicate.raw.contains('\'')
             && clause.args.as_deref() == Some(&signature.params)
             && signature.params.iter().enumerate().all(|(i, arg)| {

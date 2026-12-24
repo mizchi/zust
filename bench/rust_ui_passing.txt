@@ -714,6 +714,7 @@ compile-fail	async-await/in-trait/warn.rs
 compile-fail	async-await/incorrect-move-async-order-issue-79694.rs
 compile-fail	async-await/inference_var_self_argument.rs
 compile-fail	async-await/issue-101715.rs
+check-pass	async-await/issue-105501.rs
 check-pass	async-await/issue-107036.rs
 compile-fail	async-await/issue-108572.rs
 check-pass	async-await/issue-54239-private-type-triggers-lint.rs
@@ -4929,6 +4930,7 @@ compile-fail	impl-trait/multiple-lifetimes/ordinary-bounds-unsuited.rs
 compile-fail	impl-trait/must_outlive_least_region_or_bound.rs
 compile-fail	impl-trait/name-mentioning-macro.rs
 check-pass	impl-trait/needs_least_region_or_bound.rs
+check-pass	impl-trait/nested-hkl-lifetime.rs
 check-pass	impl-trait/nested-return-type.rs
 check-pass	impl-trait/nested-return-type3.rs
 compile-fail	impl-trait/nested-return-type4.rs
@@ -8963,6 +8965,7 @@ compile-fail	reachable/unreachable-ret-after-panic.rs
 compile-fail	reachable/unreachable-variant.rs
 compile-fail	reachable/unwarned-match-on-never.rs
 run-pass	reborrow/reborrow-mutable-reference.rs
+run-pass	recursion/future-stream-buffer-unordered-40003.rs
 run-pass	recursion/instantiable.rs
 compile-fail	recursion/issue-23122-1.rs
 compile-fail	recursion/issue-23302-1.rs
