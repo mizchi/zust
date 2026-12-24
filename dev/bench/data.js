@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798101280373,
+  "lastUpdate": 1798101291287,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -496036,6 +496036,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 92.784,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bb33a729315e15a30c092849347496ba12fda7a6",
+          "message": "zustscript: read TS's optional fields as Option (#2551)\n\n* zustscript: an Option<T> is `T | undefined` in JS, everywhere\n\n`Some(x)` is `x` and `None` is `undefined`: in records, arrays, callbacks\nand generics, as the arguments and results of exported functions were\nalready. TS and zustscript hold the same values, so nothing is converted\non the way: the `$ts_` / `$z_` wrappers and the conversions of an extern's\narguments are gone. `null` from JS reads as `None` too.\n\n`Some(None)` and `Some(())` would be mistaken for `None`: they are in a box,\n`{ $some: true, _0: undefined }`. A `Some` of a type parameter's value looks\nat run time whether it needs one.\n\nA record's `Option` field is `x?: T | undefined` in the `.d.ts`. To wasm an\n`Option` goes as before; the byte schema has an `[\"opt\", schema]` for it.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: read TS's optional fields as Option\n\n`import type` reads a field `x?: T` or `x: T | undefined` as `Option<T>`,\nwhose JS value is the same, in records and in a union's members. It was an\nerror that made the whole type unusable. `null` beside `undefined` reads as\n`None`. A field that takes only `null` is still an error: zsc writes\n`undefined` for `None`.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-24T07:48:02Z",
+          "tree_id": "6927e7e8349a6f03ca63850ebbc0851bf51ef6f9",
+          "url": "https://github.com/mizchi/zust/commit/bb33a729315e15a30c092849347496ba12fda7a6"
+        },
+        "date": 1798101289678,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.921,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 96.154,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 75,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 90.625,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.67,
             "unit": "%"
           }
         ]
