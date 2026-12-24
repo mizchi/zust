@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798097175064,
+  "lastUpdate": 1798097185710,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -367924,6 +367924,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 545.688,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "db2cc72ee4a51b3a35c2acf233217f5b4a871c6a",
+          "message": "Dashboard: std API coverage measured on dbf0343 (#2547)\n\nsite/dashboard/stdapi.json named da142ad, a commit of #2435's branch\nbefore the squash. scripts/stdapi/recheck.py, run again with zustc built\nfrom main at dbf0343, gives 12,720 of 13,143 rows passing (96.8%, from\n96.7%): trait impls 7,690 of 7,983 (96.3%), the other items 5,030 of\n5,160 (97.5%).\n\n19 rows pass now that did not: std::alloc's Global, AllocError and the\nAllocator trait with its impls, AsRef for Cow, and btree_map::RangeMut\nwith its iterator impls.\n\n2 rows fail now that passed:\n\n- Debug for btree_map::IterMut: BtIterMut took a lifetime parameter, and\n  its Debug impl still names BtIterMut<K, V>.\n- Debug for iter::Once: a program's std::iter::Once is renamed __I1\n  before the prelude is chosen, so the Debug impl, chosen for a program\n  that writes Once, is not.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-24T06:43:19Z",
+          "tree_id": "85e08798e26577054d65f137658dd82d2ac2ecb8",
+          "url": "https://github.com/mizchi/zust/commit/db2cc72ee4a51b3a35c2acf233217f5b4a871c6a"
+        },
+        "date": 1798097184215,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.138,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.024,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.926,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 50.072,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.371,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.398,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.479,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 642.927,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 531.094,
             "unit": "MiB"
           }
         ]
