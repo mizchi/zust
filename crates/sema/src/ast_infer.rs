@@ -10503,6 +10503,12 @@ impl Inf<'_> {
                 return None;
             }
             match (m.as_str(), args.len()) {
+                // The slice's element remains the same parameter through
+                // item-preserving adapters. The iterator borrows that element.
+                ("iter", 0) => {
+                    let Ty::Slice(item @ Ty::Param(_)) = Self::strip_refs_ty(self.gen_ty(r, depth + 1)?) else { return None };
+                    return Some((Ty::Ref(false, item), false));
+                }
                 ("by_ref" | "rev" | "fuse" | "peekable" | "into_iter", 0)
                 | ("skip" | "take" | "step_by" | "filter" | "skip_while" | "take_while" | "inspect", 1) => return self.gen_iter_item(r, depth + 1),
                 ("enumerate", 0) => return match self.gen_iter_item(r, depth + 1)? {
@@ -10666,6 +10672,7 @@ impl Inf<'_> {
     fn written_item_origin(&self, receiver: &Expr) -> Option<(u8, u8)> {
         match self.gen_iter_item(receiver, 0)? {
             (Ty::Param(parameter), false) => Some((0, parameter)),
+            (Ty::Ref(false, Ty::Param(parameter)), false) => Some((crate::program::REF_TO_ORIGIN, *parameter)),
             (Ty::Assoc(item), false) if item.name == "Item" => match item.base {
                 Ty::Param(parameter) => Some((crate::program::ITEM_OF_PARAM, parameter)),
                 _ => None,
@@ -10759,6 +10766,7 @@ impl Inf<'_> {
                     written.map(|parameter| (0, parameter)).or_else(|| self.written_item_origin(receiver))
                 }))?;
                 let input = u8::try_from(i).ok().filter(|&input| input <= crate::program::CLOSURE_INPUT)?;
+                if flags & reference != 0 { return None; }
                 Some((input | flags | reference, parameter))
             }).collect::<Vec<_>>();
             if !origins.is_empty() {
@@ -11813,9 +11821,14 @@ impl Inf<'_> {
             // (a supertrait's method takes the arguments the supertrait is written with: `trait Bar: Foo<u8>`)
             let sup = match own {
                 Some(_) => None,
-                None if self.prog.trait_super_args.is_empty() => None,
+                None if !self.prog.trait_supers.contains_key(trn) => None,
                 None => self.prog.dyn_methods(trn).into_iter().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(n)).and_then(|d| {
                     let dt = self.prog.sigs[d as usize].trait_of.as_deref()?;
+                    // A supertrait can declare the method without taking
+                    // type arguments. Its return type still constrains uses.
+                    if self.prog.trait_parameters(dt).is_empty() {
+                        return Some((d, String::new()));
+                    }
                     let oargs = crate::program::written_type_args(written.unwrap_or(""));
                     let w = self.prog.super_written(trn, &oargs, dt.rsplit("::").next().unwrap_or(dt))?;
                     let (_, rest) = w.split_once('<')?;

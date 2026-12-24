@@ -750,6 +750,16 @@ fn future_output_equality_rejects_conflicting_branches() {
 }
 
 #[test]
+fn slice_callback_checks_competing_bounds_before_instantiation() {
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    let source = include_str!("acg/slice_callback_bounds.rs");
+    assert!(check(source).is_empty());
+    let ambiguous = source.replace("T: A>", "T: A + B>");
+    let errors = check(&ambiguous);
+    assert!(errors.iter().any(|d| d.msg.contains("E0034")), "{errors:?}");
+}
+
+#[test]
 fn iterator_callback_parameter_requires_the_method_bound() {
     let source = r#"
 trait BitBlock { fn count_ones(self) -> u32; }
@@ -819,6 +829,60 @@ fn main() {}
     let diagnostics = Session::new(Options::default()).check(&wrong_argument);
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     assert!(diagnostics[0].msg.contains("Service<u32>` is not satisfied (E0277)"), "{diagnostics:?}");
+}
+
+#[test]
+fn mapped_trait_object_lifetimes_keep_static_constraints_in_legacy_bounds() {
+    let valid = include_str!("acg/mapped_object_lifetimes.rs");
+    let invalid = r#"
+trait Arg<'a> { fn text(&self) -> &'a str; }
+struct Word<'a>(&'a str);
+impl<'a> Arg<'a> for Word<'a> { fn text(&self) -> &'a str { self.0 } }
+fn as_arg<'a, 'b>(t: &'b Word<'a>) -> &'b dyn Arg<'a> { t }
+fn show<'d, I: 'd>(args: I) where I: Iterator<Item = &'d dyn Arg<'static>> {
+    for arg in args { println!("{}", arg.text()); }
+}
+fn main() {
+    let s = String::from("abc");
+    show([Word(&s)].iter().map(as_arg));
+}
+"#;
+    for keyword in ["dyn ", ""] {
+        let check = |text: &str| Session::new(Options { edition: 2018, ..Options::default() }).check(&text.replace("dyn ", keyword));
+        let errors = check(valid);
+        assert!(errors.is_empty(), "{errors:?}");
+        let errors = check(invalid);
+        assert!(errors.iter().any(|d| d.msg.contains("E0271")), "{errors:?}");
+    }
+}
+
+#[test]
+fn impl_method_signatures_resolve_aliases_in_callable_objects() {
+    let source = r#"
+use std::rc::Rc;
+use std::result::Result as StdResult;
+trait Arg {
+    fn validator(&self) -> Option<&Rc<dyn Fn(String) -> Result<(), String>>>;
+}
+struct Flag;
+impl Arg for Flag {
+    fn validator(&self) -> Option<&Rc<dyn Fn(String) -> StdResult<(), String>>> { None }
+}
+fn main() { assert!(Flag.validator().is_none()); }
+"#;
+    let check = |text: &str| Session::new(Options::default()).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let borrowed = source.replace("Fn(String)", "Fn(&str)");
+    let diagnostics = check(&borrowed);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let different = borrowed.replacen("Fn(&str)", "Fn(&mut str)", 1);
+    assert!(check(&different).iter().any(|d| d.msg.contains("E0053")));
+    for wrong in ["StdResult<u8, String>", "StdResult<(), u8>"] {
+        let invalid = source.replace("StdResult<(), String>", wrong);
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("E0053")), "{diagnostics:?}");
+    }
 }
 
 #[test]
@@ -16880,6 +16944,33 @@ fn moves_across_try_closure_patterns_and_trait_calls() {
 }
 
 #[test]
+fn legacy_callable_in_a_shared_pointer_obeys_edition_and_lint_level() {
+    let check = |source: &str, edition| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+    for pointer in ["std::rc::Rc", "std::sync::Arc"] {
+        let source = format!(r#"
+use {pointer};
+#[derive(Clone)]
+struct Valued {{ validator: Option<Ptr<Fn(String) -> Result<(), String>>> }}
+fn main() {{
+    let v = Valued {{ validator: Some(Ptr::new(|s| if s.is_empty() {{ Err(s) }} else {{ Ok(()) }})) }};
+    assert!(v.clone().validator.unwrap()("ok".into()).is_ok());
+}}
+"#).replace("Ptr", pointer.rsplit("::").next().unwrap());
+        for edition in [2015, 2018] {
+            let ds = check(&source, edition);
+            assert!(ds.is_empty(), "{edition}: {ds:?}");
+            let ds = check(&format!("#![deny(bare_trait_objects)]\n{source}"), edition);
+            assert!(ds.iter().any(|d| d.msg.contains("bare_trait_objects")), "{edition}: {ds:?}");
+        }
+        for edition in [2021, 2024] {
+            assert!(!check(&source, edition).is_empty());
+            let ds = check(&source.replace("Fn(", "dyn Fn("), edition);
+            assert!(ds.is_empty(), "{edition}: {ds:?}");
+        }
+    }
+}
+
+#[test]
 fn bare_callable_objects_respect_edition_and_extension_traits_infer_float_receivers() {
     let check = |src: &str, edition| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
     let bare = "fn invoke(f: &mut FnMut(u32)) { f(5); } fn main() {}";
@@ -19719,4 +19810,88 @@ fn main() { println!("{:?}", ErrorImpl("a\"b".into())); let e: &dyn Expected = &
         let diagnostics = check(&wrong);
         assert!(diagnostics.len() == 1 && diagnostics[0].line == line && diagnostics[0].msg.contains("expected `u8`, found `u16`"), "{wrong}\n{diagnostics:?}");
     }
+}
+
+#[test]
+fn escaping_borrows_and_higher_ranked_obligations_in_both_modes() {
+    let dir = std::env::temp_dir().join(format!("zust-borrow-pairs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let session = || Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let reject = |source: &str, reason: &str| {
+        let diagnostics = session().check(source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(reason)), "{source}\n{diagnostics:?}");
+        let error = session().build(source, &dir.join("bad")).unwrap_err();
+        assert!(error.contains(reason), "{source}\n{error}");
+    };
+    let accept = |source: &str| {
+        let diagnostics = session().check(source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+        session().build(source, &dir.join("good")).unwrap();
+    };
+
+    let source = r#"
+fn visit() {
+    let lines = vec![String::from("hi")];
+    let _ = lines.into_iter().filter_map(|ref line| Some(line.as_str())).count();
+}
+fn main() { visit(); }
+"#;
+    for view in ["line.as_str()", "line.as_bytes()", "line.trim()", "&line[..]", "&**line"] {
+        let owned = source.replace("line.as_str()", view);
+        reject(&owned, "E0515");
+        accept(&owned.replace("into_iter()", "iter()"));
+    }
+    let bytes = source.replace("String::from(\"hi\")", "vec![1u8]").replace("line.as_str()", "&**line");
+    reject(&bytes, "E0515");
+    accept(&bytes.replace("into_iter()", "iter()"));
+    for owned in ["line.len()", "line.clone()"] {
+        accept(&source.replace("line.as_str()", owned));
+    }
+
+    let source = r#"
+struct Bytes(Vec<u8>);
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &self.0 }
+}
+fn first(b: &Bytes) -> Option<&'static u8> { b.first() }
+fn main() {}
+"#;
+    reject(source, "lifetime may not live long enough");
+    accept(&source.replace("&'static u8", "&u8"));
+
+    let source = r#"
+fn once<S, T, F: FnOnce(S, T)>(f: F, s: S, t: T) { f(s, t) }
+fn escape() -> &'static [i32] {
+    let local = [1, 2];
+    let mut out: &'static [i32] = &[];
+    once(|mut z: &[i32], slot: &mut &[i32]| {
+        z = &local;
+        *slot = &local;
+    }, &[] as &[i32], &mut out);
+    out
+}
+fn main() { let _ = escape(); }
+"#;
+    reject(source, "does not live long enough");
+    accept(&source.replace("let local =", "static local: [i32; 2] ="));
+
+    let source = r#"
+use std::future::Future;
+trait LoadQuery<'a>: Sized {
+    type LoadFuture: Future;
+    fn get_future(self) -> Self::LoadFuture { loop {} }
+}
+impl<'a> LoadQuery<'a> for &'a u8 { type LoadFuture = std::future::Ready<()>; }
+fn send<T: Send>(_: T) {}
+async fn load<'a, T: LoadQuery<'a>>(v: T) { v.get_future().await; }
+async fn test() {
+    let x = 0u8;
+    send(load(&x));
+}
+fn main() {}
+"#;
+    reject(source, "not general enough");
+    accept(&source.replace("for &'a u8", "for &u8"));
+    let _ = std::fs::remove_dir_all(dir);
 }

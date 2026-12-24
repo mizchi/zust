@@ -6,8 +6,8 @@
 |---|---|---:|---|
 | adler2 | match | 6 / 0 / 0 | テスト 6 個 |
 | cfg-if | match | 3 / 0 / 0 | テスト 3 個 |
-| either | zago-fails | 8 / 0 / 0 | error: crate `either`: src/lib.rs:1843:23: the trait bound `Stdin: Read` is not satisfied (for `L`) |
+| either | match | 8 / 0 / 0 | テスト 8 個 |
 | fnv | match | 1 / 0 / 0 | テスト 1 個 |
-| hex | zago-fails | 16 / 0 / 0 | error: two packages give the library `bitflags`: `bitflags v1.3.2` and `bitflags v2.13.2`. Two versions of one crate are not supported yet (mizchi/zust#28) |
-| itoa | zago-fails | 11 / 0 / 0 | error: two packages give the library `itoa`: `itoa v1.0.19` and `itoa v1.0.19`. Two versions of one crate are not supported yet (mizchi/zust#28) |
+| hex | zago-fails | 16 / 0 / 0 | error: crate `clap`: ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/clap-2.34.0/src/args/arg_builder/valued.rs:8:1: cannot find type `Fn (String) -> Result < () , String >` |
+| itoa | zago-fails | 11 / 0 / 0 | error: crate `ciborium`: ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/ciborium-0.2.2/src/value/canonical.rs:14:22: cannot infer type parameter `T` |
 | rustc-hash | match | 7 / 0 / 0 | テスト 7 個 |

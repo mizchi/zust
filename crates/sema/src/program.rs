@@ -3472,7 +3472,14 @@ impl Insts {
                 // program's fns only: the prelude's bindings are hints for inference, not std's bounds (`sum<S>` asks
                 // `Self: Iterator<Item = S>` where std asks `S: Sum<Self::Item>`)
                 let own = prog.item_of.get(base as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from);
-                if let Some((proj, want, got)) = (own && !by_opaque_bound).then(|| prog.binding_mismatch(t, tr, &gn, &args)).flatten() {
+                if let Some((proj, want, got)) = (own && !by_opaque_bound).then(|| {
+                    // Keep lifetime arguments when parsing a borrowed trait
+                    // object in a legacy associated type binding.
+                    let explicit = if tr.contains('=') && tr.contains('\'') && prog.edition_of_fn(base) < 2021 {
+                        prog.explicit_legacy_dyn_bounds(tr, &|name| gn.iter().position(|&n| n == name).map(|i| Ty::Param(i as u8))).ok().flatten()
+                    } else { None };
+                    prog.binding_mismatch(t, explicit.as_deref().unwrap_or(tr), &gn, &args)
+                }).flatten() {
                     return Err(format!("type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", prog.tn(want), prog.tn(got)));
                 }
                 // (a trait object for the bound: its bindings against its trait's bounds on them)
@@ -14662,7 +14669,13 @@ impl Program {
                 if let Some(declarations) = self.const_param_tys.get(&id) {
                     self.check_named_const_arguments(args, declarations, names)?;
                 }
-                let mut args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
+                // Before Rust 2021 a trait in a ?Sized slot, e.g. Rc<Fn(...)>,
+                // is a trait object under the same lint as Box<Trait>.
+                let mut args = if edition < 2021 && self.unsized_params.get(&id).is_some_and(|p| p.contains(&0)) && let [inner] = args.as_slice() {
+                    vec![self.bare_dyn(inner, names, edition).unwrap_or_else(|| r(inner))?]
+                } else {
+                    args.iter().map(r).collect::<R<Vec<Ty>>>()?
+                };
                 if let Some(ds) = self.struct_defaults.get(&id) {
                     if args.len() < ds.len() && ds[args.len()..].iter().all(Option::is_some) {
                         let declaring_edition = self.struct_item.get(id as usize).map_or(edition, |&item| self.edition_of_item(item as usize, edition));
@@ -23318,11 +23331,43 @@ impl Program {
             // normalized only part of the way, through impls whose where clauses it could not prove (tonic's
             // `<AddOrigin<..Reconnect<MakeSendRequestService<C>, Uri>..> as Service<Request<Body>>>::Response`))
             let Some(got) = got.filter(|&got| !self.has_param(got) || self.has_param(t)) else { continue };
+            if got != want && tr == "Iterator" && name == "Item" && self.mapped_dyn_item_lifetimes(t, want, got) {
+                continue;
+            }
             if got != want {
                 return Some((format!("<{} as {owner}>::{name}", self.tn(t)), want, got));
             }
         }
         None
+    }
+
+    /// The function mapped over an iterator and the function accepting
+    /// that iterator bind their lifetime names independently. Only compare
+    /// distinct region parameters of the same borrowed principal here.
+    fn mapped_dyn_item_lifetimes(&self, iterator: Ty, want: Ty, got: Ty) -> bool {
+        let (Ty::Struct(id), Ty::Ref(false, Ty::Dyn(w)), Ty::Ref(false, Ty::Dyn(g))) = (iterator, want, got) else { return false };
+        let base = self.base_of(id);
+        if !self.is_prelude_ty(Ty::Struct(base)) || self.structs[base as usize].name != "Map"
+            || !self.structs[id as usize].args.iter().any(|t| matches!(t, Ty::Fn(sig) if sig.ret == got))
+        {
+            return false;
+        }
+        let split = |s: &'static str| {
+            let (principal, rest) = s.split_once('<')?;
+            let mut regions = Vec::new();
+            for a in rest.strip_suffix('>')?.split(',').map(str::trim) {
+                let name = a.strip_prefix('\'')?;
+                if name.is_empty() || name == "static" || !name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    || regions.contains(&name)
+                {
+                    return None;
+                }
+                regions.push(name);
+            }
+            Some((principal.trim(), regions.len()))
+        };
+        let Some((principal, count)) = split(g) else { return false };
+        split(w) == Some((principal, count))
     }
 
     /// Resolve a conversion's associated input using its declaring trait and arguments.
@@ -23473,6 +23518,17 @@ impl Program {
                 // (an impl for the type itself beside a blanket impl of the trait for any type, `impl<P> FilterDsl<P>
                 // for Qy` beside `impl<T: Table, P> FilterDsl<P> for T`: coherence lets both be only where the blanket's
                 // where clauses do not hold of the type, so the type's own impl is the one (project-recursion-limit-non-fatal))
+                // A generic RHS can match the operator head but fail its
+                // bounds. Resolve the complete predicate before falling back
+                // to a projection that only considers Self.
+                if name == "Output" && !self.user_traits.contains(tr)
+                    && matches!(tr, "Sub" | "Add" | "Mul" | "Div" | "Rem" | "Shl" | "Shr" | "BitAnd" | "BitOr" | "BitXor")
+                    && let Some((clause, solution)) = self.tdb.select(self, t, tr, Some(args))
+                    && let Some((_, value)) = clause.assocs.iter().find(|(member, _)| member == name)
+                    && let Some(types) = solution.into_iter().collect::<Option<Vec<_>>>()
+                {
+                    return Some(self.subst(*value, &types));
+                }
                 return if unique { None } else { self.own_impl_over_blanket(t, tr, args, name) };
             }
             found = Some(v);
@@ -25606,6 +25662,7 @@ impl Program {
         let nested = |a, b| self.same_dyn_alias_type_at(a, b, inside_object, depth + 1);
         match (a, b) {
             (Ty::Dyn(a), Ty::Dyn(b)) => self.same_closed_dyn_arguments(a, b, depth + 1),
+            (Ty::Str, Ty::Str) => true,
             (Ty::Struct(a), Ty::Struct(b)) if self.base_of(a) == self.base_of(b) => {
                 let base = self.base_of(a);
                 if inside_object && (self.is_placeholder(a) || self.is_async_fut(a) || self.is_closure(base)
@@ -25664,9 +25721,21 @@ impl Program {
         if a.global != b.global || !a.segs.iter().map(|seg| &seg.name).eq(b.segs.iter().map(|seg| &seg.name)) {
             return false;
         }
+        // Matching elided references in callable inputs bind the same late
+        // lifetime. An alias that hides a reference does not establish that.
+        let inputs = a.segs.last().and_then(|s| s.fn_args.as_ref())
+            .zip(b.segs.last().and_then(|s| s.fn_args.as_ref()));
         let (Some(a), Some(b)) = (self.dyn_trait_parts(&a), self.dyn_trait_parts(&b)) else { return false };
-        a.len() == b.len() && a.into_iter().zip(b).all(|((ak, at), (bk, bt))| {
-            ak == bk && self.same_dyn_alias_type_at(at, bt, true, depth + 1)
+        a.len() == b.len() && a.into_iter().zip(b).enumerate().all(|(i, ((ak, at), (bk, bt)))| {
+            if ak != bk { return false; }
+            if let Some(((left, _), (right, _))) = inputs
+                && matches!(left.get(i), Some(PTy::Ref(None, _, _)))
+                && matches!(right.get(i), Some(PTy::Ref(None, _, _)))
+                && let (Ty::Ref(am, a), Ty::Ref(bm, b)) = (at, bt)
+            {
+                return am == bm && self.same_dyn_alias_type_at(*a, *b, true, depth + 1);
+            }
+            self.same_dyn_alias_type_at(at, bt, true, depth + 1)
         })
     }
 
@@ -25681,8 +25750,6 @@ impl Program {
             TySyn::App(n, a) => (n, a),
             _ => return None,
         };
-        // (not a module's trait (`m__Bar` flattened), whose privacy is not checked here: a private one named through a
-        // glob import is an error)
         if !self.is_bare_dyn_trait(n, names) {
             return None;
         }
@@ -25712,7 +25779,7 @@ impl Program {
         {
             return true;
         }
-        !name.contains("__") && (self.traits.contains_key(name) || self.trait_decls.contains(name))
+        (self.traits.contains_key(name) || self.trait_decls.contains(name))
             && !self.struct_index.contains_key(name) && !self.aliases.contains_key(name) && names(name).is_none()
     }
 
@@ -30525,6 +30592,9 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
         let a = ds.params.get(parameter).copied().unwrap_or(ds.ret);
         let b = ms.params.get(parameter).copied().unwrap_or(ms.ret);
         if a == b && header.is_none() || a != b && (p.has_param(a) || p.has_param(b)) { return false; }
+        // Closed trait objects retain the spelling of callable arguments and
+        // outputs. Resolve their aliases before comparing concrete signatures.
+        if a != b && p.same_dyn_alias_type(a, b) { return false; }
         let (an, bn) = (p.tn(a), p.tn(b));
         // Trait-object arguments retain their region spelling. The region
         // checker compares method lifetimes. Header lifetimes correspond to
@@ -31984,7 +32054,15 @@ impl Program {
                 }
                 // Associated functions belong to the underlying type, even
                 // when the path reaches it through several aliases.
-                self.alias_base(&ty)
+                // A concrete alias can end in an associated projection.
+                // Its nominal owner is only known after normalization.
+                let owner = self.alias_base(&ty).or_else(|| {
+                    let (params, _) = self.aliases.get(&ty)?;
+                    if !params.is_empty() { return None; }
+                    let Ty::Struct(sid) = self.resolve(&TySyn::Named(ty.clone())).ok()? else { return None };
+                    Some(self.structs[self.base_of(sid) as usize].name.clone())
+                });
+                owner
                     .filter(|owner| owner != &ty)
                     .and_then(|owner| self.index.get(&format!("{owner}::{m}")).copied())
             }
