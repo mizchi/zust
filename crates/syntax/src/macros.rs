@@ -14,6 +14,7 @@ use crate::macro_spans::{Context, MacroSpans, TokenOrigin};
 type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 use std::str::FromStr;
 
+mod alternatives;
 mod captures;
 mod splice;
 mod unused;
@@ -1588,6 +1589,12 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str, in_pat
 /// A committed fragment parse error, at the call (col counted from 0)
 #[cold]
 fn bad_fragment_error(line: usize, col: usize, name: &[u8], kind: &str) -> String {
+    if kind == "local ambiguity" {
+        return format!("{line}:{}: local ambiguity when calling macro `{}`: multiple parsing options", col + 1, String::from_utf8_lossy(name));
+    }
+    if kind == "multiple parses" {
+        return format!("{line}:{}: ambiguity: multiple successful parses", col + 1);
+    }
     if kind == "test attribute" {
         return format!("{line}:{}: macro attributes on expressions are unstable (E0658)", col + 1);
     }
@@ -1982,6 +1989,9 @@ pub fn matching_rule_in_edition(definition: &str, arguments: &str, edition: u16)
     })
 }
 fn match_pat(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind>, edition: u16) -> bool {
+    if alternatives::overlaps(pat) && let Some(result) = alternatives::matches(pat, toks, binds, edition) {
+        return result;
+    }
     let mut statements = StatementMatcher { tokens: toks, source: None };
     match match_prefix(pat, toks, binds, None, true, edition, &mut statements) {
         Some(n) => n == toks.len(),
