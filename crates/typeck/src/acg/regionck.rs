@@ -2264,8 +2264,10 @@ impl RgSt {
             // than the references it goes through from the inside out, and a shared one stops that (NLL's reborrow
             // constraints): of `&'1 &'a str` only 'a)
             // (not an unsizing to a trait object (`x: &'a &'static u32` as `&dyn Tr`, with `&u32: Tr`): that keeps the
-            // outer reference, whose region is the object's)
-            (Ty::Ref(..), Ty::Ref(m, b)) if refs(from) > refs(to) && !(matches!(base(to), Ty::Dyn(_)) && !matches!(base(from), Ty::Dyn(_))) => {
+            // outer reference, whose region is the object's. So too of a reference to one, which rustc unsizes rather
+            // than derefs: `&mut dst` of `dst: &mut dyn Write` as a `&mut dyn Write` (tar) is an object of the `&mut dyn
+            // Write`, whose regions outlive its own, not a reborrow of the one inside that must be as long)
+            (Ty::Ref(..), Ty::Ref(m, b)) if refs(from) > refs(to) && !matches!(base(to), Ty::Dyn(_)) => {
                 let mut f = from;
                 let mut crossed: Vec<(u32, bool)> = vec![];
                 while refs(f) >= refs(to) {
