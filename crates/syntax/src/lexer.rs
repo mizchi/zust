@@ -2332,6 +2332,20 @@ fn dep__two<T>() -> u32 { fn imp<U>() -> u32 { fn imp() -> u32 { 5 } imp() } imp
     }
 
     #[test]
+    fn where_subject_after_shift_is_not_a_binding_key() {
+        let source = b"fn shift(n: u8) -> u8 { n << 1 } fn use_it<T>() where T: Copy, Alias<T>: Tr<Item: Clone> {}";
+        let tokens = tokenize(source);
+        let table = angle_scopes(&tokens, source);
+        for (k, &(_, start, end)) in tokens.iter().enumerate() {
+            let name = &source[start..end];
+            if name == b"Alias" || name == b"Item" {
+                assert_eq!(assoc_binding_key(&tokens, source, k), name == b"Item");
+                assert_eq!(table[k], name == b"Item");
+            }
+        }
+    }
+
+    #[test]
     fn lifted_type_names_preserve_associated_binding_keys() {
         let src = "struct A; const _: () = { type Item = u8; impl A { fn get() -> impl Iterator<Item = Item> { [7u8].into_iter() } } };";
         let out = hoist_nested_items(src).unwrap();
@@ -4861,6 +4875,11 @@ fn in_angle_scope_within(toks: &[(u8, usize, usize)], s: &[u8], k: usize, limit:
         if k - i > limit {
             return None;
         }
+        // A where clause starts a new predicate list. An unmatched
+        // comparison in a preceding body cannot introduce a binding here.
+        if depth == 0 && toks[i].0 == 0 && &s[toks[i].1..toks[i].2] == b"where" {
+            return Some((false, k - i));
+        }
         match sym(i) {
             Some(b'<') if depth == 0 => return Some((true, k - i)),
             Some(b'(' | b'[' | b'{' | b';') if depth == 0 => return Some((false, k - i)),
@@ -4889,6 +4908,11 @@ fn angle_scopes(toks: &[(u8, usize, usize)], s: &[u8]) -> Vec<bool> {
             }
             Some(b')' | b']' | b'}') => {
                 open.pop();
+            }
+            _ if toks[i].0 == 0 && &s[toks[i].1..toks[i].2] == b"where" => {
+                if let Some(top) = open.last_mut() {
+                    top.1 = true;
+                }
             }
             Some(b';') => {
                 if let Some(top) = open.last_mut() {

@@ -5232,6 +5232,15 @@ impl Cx<'_> {
             return if actual == *expected { Ans::Yes } else { Ans::No };
         }
         let mut r = self.solve(fuel, w.ty, &w.tr, &w.raw, args);
+        // A nested operator obligation without an Output binding can
+        // still be proved by its fully normalized impl for this RHS.
+        if r == Ans::Overflow && self.norm_depth > 0 && w.eqs_read && w.eqs.is_empty()
+            && matches!(args, Some([_])) && crate::program::op_trait_bit(&w.tr) != 0
+            && !self.db.user.contains(&w.tr) && self.db.clauses.contains_key(&w.tr)
+            && self.normalize(w.ty, "Output", Some(&w.tr), args).is_some()
+        {
+            return Ans::Yes;
+        }
         if r == Ans::No || w.eqs.is_empty() {
             return r;
         }
