@@ -353,7 +353,8 @@ pub(crate) fn prep_after_flattening(
                 };
                 let newlines = count_nl(item.as_bytes());
                 info.push((source_line, newlines));
-                has_mod |= item.contains("mod ");
+                // (a `mod` of its own: the keyword, not the word in a comment or a literal (lexer::has_mod_token))
+                has_mod |= item.contains("mod ") && lexer::has_mod_token(&item);
                 body.push('\n');
                 if let (Some(spans), Some(prior)) = (spans.as_deref_mut(), &before_move) {
                     let prefix = lexer::hoist_trait_scope(&item).map_or(0, |(_, len)| len);

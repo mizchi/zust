@@ -8370,6 +8370,16 @@ pub(crate) fn use_walk_leaves(
     j
 }
 
+/// Whether a text has the token `mod`, the keyword: not the word in a comment or a literal, nor `r#mod`. A hoisted
+/// item's (prep_after_flattening), which flattens the whole text again for a module of its own: der's fn-body
+/// `/// 2000-03-01 (mod 400 year, ..)` on a `const` did, and the root `use core::fmt::{.., Result}` of its dependency
+/// flagset then renamed der's own `Result<T>`
+pub(crate) fn has_mod_token(text: &str) -> bool {
+    let s = text.as_bytes();
+    let toks = tokenize(s);
+    toks.iter().enumerate().any(|(i, t)| t.0 == 0 && &s[t.1..t.2] == b"mod" && !(i > 0 && toks[i - 1].0 == 1 && s[toks[i - 1].1] == b'#'))
+}
+
 /// モジュールの中の名前を平らにしてもぶつからないようにする: 2 つ以上のスコープ (モジュール・ルート) で定義される名前は、
 /// モジュールの中の定義を `m__Name` (入れ子なら `a__b__Name`) に変え、参照も直す:
 /// - そのモジュールの中の裸の名前、`use crate::m::{Name, X as Y}` で取り込んだ名前 (別名も)
