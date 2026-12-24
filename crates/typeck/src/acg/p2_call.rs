@@ -19815,14 +19815,29 @@ impl Cx<'_> {
         for bound in declared_bounds.chain(where_bounds) {
             let head = bound.split('<').next().unwrap_or(bound).trim();
             let Some((tr, _)) = self.trait_for_assoc_bound(head) else { continue };
-            if self.explicit_trait.as_ref().is_some_and(|(name, requested)| name == method && requested != tr) {
-                continue;
-            }
-            if let Some(id) = self.trait_candidate(&method_path, tr).or_else(|| self.trait_default(tr, method, t)) {
-                if found.as_ref().is_some_and(|(_, other)| other != tr) {
-                    return None;
+            // (and its supertraits, whose methods the bound gives too: `type Scalar: CtEq + Field` with `trait Field:
+            // ConstantTimeEq` has two `ct_eq`s, which the trait in scope at the call decides, the call's own lowering)
+            let mut traits = vec![tr];
+            let mut k = 0;
+            while k < traits.len() && traits.len() < 32 {
+                for sup in self.prog.trait_supers.get(traits[k]).into_iter().flatten() {
+                    let sup = sup.split('<').next().unwrap_or(sup).trim();
+                    if let Some((s, _)) = self.trait_for_assoc_bound(sup) && !traits.contains(&s) {
+                        traits.push(s);
+                    }
                 }
-                found = Some((id, tr.clone()));
+                k += 1;
+            }
+            for tr in traits {
+                if self.explicit_trait.as_ref().is_some_and(|(name, requested)| name == method && requested != tr) {
+                    continue;
+                }
+                if let Some(id) = self.trait_candidate(&method_path, tr).or_else(|| self.trait_default(tr, method, t)) {
+                    if found.as_ref().is_some_and(|(_, other)| other != tr) {
+                        return None;
+                    }
+                    found = Some((id, tr.clone()));
+                }
             }
         }
         let (id, tr) = found?;
