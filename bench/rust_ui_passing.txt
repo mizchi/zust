@@ -1616,10 +1616,12 @@ run-pass	c-variadic/inherent-method.rs
 compile-fail	c-variadic/issue-32201.rs
 compile-fail	c-variadic/issue-86053-1.rs
 compile-fail	c-variadic/issue-86053-2.rs
+run-pass	c-variadic/naked.rs
 compile-fail	c-variadic/no-closure.rs
 compile-fail	c-variadic/not-async.rs
 compile-fail	c-variadic/not-dyn-compatible.rs
 compile-fail	c-variadic/reject-varargs-without-pattern-post-expansion.rs
+run-pass	c-variadic/same-program-multiple-abis-x86_64.rs
 run-pass	c-variadic/trait-method.rs
 run-pass	c-variadic/valid.rs
 compile-fail	c-variadic/variadic-ffi-4.rs

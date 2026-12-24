@@ -28,6 +28,7 @@ mod p2_call;
 mod p3_ops;
 mod p4_methods;
 mod p5_loops_macros;
+mod naked;
 mod p6_match_drop;
 mod p7_fmt_hash_cmp;
 mod p8_misc;
@@ -1053,7 +1054,7 @@ fn compile_record_only(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn
             let s = g.sig(prog, id);
             let sig = s.params.iter().flat_map(|&t| if t.is_fat() { [Some(PTR), Some(PTR)] } else { [clif_ty(t), None] }).flatten().collect();
             drop(g);
-            (Compiled { va_start: None, rec: crate::ir::Recorder::new(sig, vec![]), late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base: origin.line_base }, vec![])
+            (Compiled { naked: None, va_start: None, rec: crate::ir::Recorder::new(sig, vec![]), late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base: origin.line_base }, vec![])
         }
     })
 }
@@ -1563,6 +1564,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // (a blanket method of a name that traits of two modules give is the one whose trait is in scope at this fn's
     // item, an instance's being its body's: Program::blanket_method)
     let _scope = prog.scope_guard(body_id);
+    if crate::ast_summary::is_naked(&f.attrs) {
+        return naked::compile(prog, &sig, f, line_base);
+    }
     // (zustc check's last round: instances with placeholders for type parameters, and those they request (only
     // there are placeholders): see below)
     let placeholder = lenient;
@@ -1879,7 +1883,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 .replace(RIGID_METHOD_AMBIGUITY, "(E0034)").replace(RIGID_OPERATOR, "(E0369)").replace(RIGID_CALLABLE, "(E0618)").replace(RIGID_FN_ARITY, "(E0593)"));
         }
         let b = cx.b;
-        return Ok((Compiled { va_start: None, rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base }, vec![]));
+        return Ok((Compiled { naked: None, va_start: None, rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base }, vec![]));
     }
     // (a placeholder's mismatch holds, unless a bound equates its parameter with another type (`Tr<X = T>`))
     let mut bound_eqs: Vec<&str> = vec![];
@@ -2116,7 +2120,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             eprintln!("regionck: placeholder instance of an unknown result not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
         let b = cx.b;
-        return Ok((Compiled { va_start: None, rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base }, vec![]));
+        return Ok((Compiled { naked: None, va_start: None, rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base }, vec![]));
     }
     // (and of those, one of a type with no placeholder in it (`n.nope()` of `n: u8`) is the same in each instance, unless
     // a where clause of the fn's gives it the method)
@@ -2146,7 +2150,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
         let b = cx.b;
-        return Ok((Compiled { va_start: None, rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base }, vec![]));
+        return Ok((Compiled { naked: None, va_start: None, rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base }, vec![]));
     }
     // (a placeholder's type by its parameter's name: `T`, not `T#`)
     // (and a trait object's spaced arguments, `dyn Fn(& T #)`)
@@ -2202,12 +2206,13 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         Some((aggregate, sret))
     } else { None };
     let b = cx.b;
-    Ok((Compiled { va_start, rec: b.m, late, datas, data_relocs, data_syms, vtables, infos, loc_used, loc_trap, line_base }, requested))
+    Ok((Compiled { naked: None, va_start, rec: b.m, late, datas, data_relocs, data_syms, vtables, infos, loc_used, loc_trap, line_base }, requested))
 }
 
 /// コード生成の結果: 記録した命令の列と、Blob を作るのに要るもの。機械語にするのはバックエンド
 /// (codegen の lower)、check はしない (empty_blob)
 pub struct Compiled {
+    pub naked: Option<Box<naked::NakedBody>>,
     /// Variadic entry adaptation: integer-register aggregate mask and
     /// whether to return the hidden result pointer.
     pub va_start: Option<(u8, bool)>,

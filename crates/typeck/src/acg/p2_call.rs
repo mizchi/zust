@@ -17773,6 +17773,11 @@ impl Cx<'_> {
                 return Ok((Some(self.b.ins().imul(n, k)), Ty::Usize));
             }
         }
+        let win64 = sig.naked_win64 && self.prog.target == crate::target::Target::X86_64Linux;
+        if win64 && (vals.len() > 6 || vals.iter().any(|(_, t, _)| !t.is_int() || matches!(t, Ty::I128 | Ty::U128))
+            || !sig.ret.is_int() || matches!(sig.ret, Ty::I128 | Ty::U128)) {
+            return err(span, "unsupported win64 call outside the integer register subset");
+        }
         let mut cv = vec![];
         let sret = if is_sret(&sig) {
             let a = match hint {
@@ -17934,7 +17939,10 @@ impl Cx<'_> {
         } else if self.caller_in.is_some() && self.prog.names.get(id as usize).is_some_and(|n| n == "__exr_panic_fmt") {
             self.restore_caller();
         }
-        let f = self.fref(target, &sig);
+        let f = if win64 {
+            let name = format!("\x03win64{}", sym_name('f', target));
+            self.b.import_function(&name, clif_ty(sig.ret).into_iter().collect())
+        } else { self.fref(target, &sig) };
         let call = self.call_abi(f, &sig, &cv);
         if sig.ret == Ty::Never {
             self.b.ins().trap(TrapCode::unwrap_user(1));

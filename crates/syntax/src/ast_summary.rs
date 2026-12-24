@@ -1149,6 +1149,10 @@ fn lift_bound_impls(g: &Generics) -> Option<Generics> {
     Some(g)
 }
 
+pub fn is_naked(attrs: &[String]) -> bool {
+    attrs.iter().any(|a| a.contains("naked") && a.split_whitespace().collect::<String>() == "#[unsafe(naked)]")
+}
+
 fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) -> R<SigSyn> {
     let lifted_sig;
     let sig = match lift_bound_impls(&sig.generics) {
@@ -1496,6 +1500,7 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         extern_rust: false,
         foreign_abi: sig.quals.iter().any(|qualifier| qualifier.starts_with("extern ") && qualifier != "extern \"Rust\""),
         target_features: None,
+        naked_win64: false,
         async_no_suspend: false,
         // Both a declaration and a definition accept additional arguments.
         variadic: sig.quals.iter().any(|q| q == crate::parse::VARIADIC),
@@ -6174,6 +6179,7 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
     concrete_tail(fs, body, Some(ow))?;
     let mut sig = parse_sig(fs, false, false, Some(ow))?;
     sig.target_features = target_features(&item.attrs);
+    sig.naked_win64 = fs.quals.iter().any(|q| q == "extern \"win64\"") && is_naked(&item.attrs);
     sig.async_no_suspend = fs.quals.iter().any(|qualifier| qualifier == "async") && !crate::ast_closure::may_suspend(body);
     check_exported_generics(item, &sig)?;
     // Associated functions keep their qualified lookup key, but their
@@ -7170,6 +7176,7 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     concrete_tail(fs, body, None)?;
     let mut sig = parse_sig(fs, false, (named_main && !generic) || entry, None)?;
     sig.target_features = target_features(&item.attrs);
+    sig.naked_win64 = fs.quals.iter().any(|q| q == "extern \"win64\"") && is_naked(&item.attrs);
     sig.async_no_suspend = fs.quals.iter().any(|qualifier| qualifier == "async") && !crate::ast_closure::may_suspend(body);
     let const_array = sig.is_const && matches!(sig.ret, TySyn::Array(..)) && !sig.generics.is_empty();
     if const_array && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC]) {
@@ -7992,6 +7999,7 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
             ItemKind::Fn(fs, body) => {
                 let mut sig = parse_sig(fs, false, false, Some(ow))?;
                 sig.target_features = target_features(&item.attrs);
+                sig.naked_win64 = fs.quals.iter().any(|q| q == "extern \"win64\"") && is_naked(&item.attrs);
                 sig.async_no_suspend = fs.quals.iter().any(|qualifier| qualifier == "async")
                     && body.as_ref().is_some_and(|body| !crate::ast_closure::may_suspend(body));
                 sig.has_body = body.is_some();

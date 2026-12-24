@@ -391,3 +391,50 @@ fn main() {
         assert!(Command::new(exe).status().unwrap().success(), "{backend}");
     }
 }
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn naked_entries_use_native_registers_and_preserve_symbol_relocations() {
+    let dir = directory("naked");
+    let src = dir.join("naked.rs");
+    std::fs::write(&src, r#"
+#[unsafe(naked)]
+unsafe extern "C" fn delta(_: u64, _: ...) -> u64 {
+    core::arch::naked_asm!("mov rax, rdi", "sub rax, rsi", "ret")
+}
+#[unsafe(naked)]
+unsafe extern "C" fn forward(_: u64, _: ...) -> u64 {
+    core::arch::naked_asm!("jmp {}", sym delta)
+}
+#[unsafe(naked)]
+unsafe extern "win64" fn combine(_: u64, _: ...) -> u64 {
+    core::arch::naked_asm!(
+        "mov rax, rcx", "sub rax, rdx", "add rax, r8", "sub rax, r9",
+        "add rax, [rsp + 40]", "sub rax, [rsp + 48]", "ret"
+    )
+}
+fn main() {
+    unsafe {
+        assert_eq!(forward(100, 8u64), 92);
+        assert_eq!(combine(100, 1u64, 2u64, 4u64, 8u64, 16u64), 89);
+    }
+}
+"#).unwrap();
+    for backend in ["minclif", "cranelift"] {
+        let exe = dir.join(backend);
+        let build = Command::new(ZUSTC).arg(&src)
+            .args(["--edition=2024", "--no-cache", "-O", &format!("--backend={backend}"), "-o"])
+            .arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{backend}: {}", String::from_utf8_lossy(&build.stderr));
+        assert!(Command::new(exe).status().unwrap().success(), "{backend}");
+    }
+    for body in [".section .data", "call missing", "ret; .byte 0"] {
+        std::fs::write(&src, format!(r#"
+#[unsafe(naked)]
+unsafe extern "C" fn f() {{ core::arch::naked_asm!("{body}") }}
+fn main() {{ unsafe {{ f() }} }}
+"#)).unwrap();
+        let build = Command::new(ZUSTC).arg(&src).args(["--no-cache", "-o"]).arg(dir.join("bad")).output().unwrap();
+        assert!(!build.status.success(), "{body}");
+    }
+}

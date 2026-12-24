@@ -112,7 +112,7 @@ impl PEnc for RSigSyn {
 
 impl PEnc for SigSyn {
     fn penc(&self, w: &mut Vec<u8>) {
-        let SigSyn { track_caller, params, ret, symbol, is_extern, extern_rust, foreign_abi, target_features, async_no_suspend, variadic, is_main, impl_of, has_self, generics, argument_opaques, trait_of, has_body, impl_trait, self_ty, export, panic_handler, is_unsafe, is_const, ret_from, regions, opaque_static, preds, hr_outlives, own_unsized } = self;
+        let SigSyn { track_caller, params, ret, symbol, is_extern, extern_rust, foreign_abi, target_features, naked_win64, async_no_suspend, variadic, is_main, impl_of, has_self, generics, argument_opaques, trait_of, has_body, impl_trait, self_ty, export, panic_handler, is_unsafe, is_const, ret_from, regions, opaque_static, preds, hr_outlives, own_unsized } = self;
         PEnc::penc(track_caller, w);
         PEnc::penc(params, w);
         PEnc::penc(ret, w);
@@ -121,6 +121,7 @@ impl PEnc for SigSyn {
         PEnc::penc(extern_rust, w);
         PEnc::penc(foreign_abi, w);
         PEnc::penc(target_features, w);
+        PEnc::penc(naked_win64, w);
         PEnc::penc(async_no_suspend, w);
         PEnc::penc(variadic, w);
         PEnc::penc(is_main, w);
@@ -144,7 +145,7 @@ impl PEnc for SigSyn {
         PEnc::penc(own_unsized, w);
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
-        Some(SigSyn { track_caller: PEnc::pdec(r)?, params: PEnc::pdec(r)?, ret: PEnc::pdec(r)?, symbol: PEnc::pdec(r)?, is_extern: PEnc::pdec(r)?, extern_rust: PEnc::pdec(r)?, foreign_abi: PEnc::pdec(r)?, target_features: PEnc::pdec(r)?, async_no_suspend: PEnc::pdec(r)?, variadic: PEnc::pdec(r)?, is_main: PEnc::pdec(r)?, impl_of: PEnc::pdec(r)?, has_self: PEnc::pdec(r)?, generics: PEnc::pdec(r)?, argument_opaques: PEnc::pdec(r)?, trait_of: PEnc::pdec(r)?, has_body: PEnc::pdec(r)?, impl_trait: PEnc::pdec(r)?, self_ty: PEnc::pdec(r)?, export: PEnc::pdec(r)?, panic_handler: PEnc::pdec(r)?, is_unsafe: PEnc::pdec(r)?, is_const: PEnc::pdec(r)?, ret_from: PEnc::pdec(r)?, regions: PEnc::pdec(r)?, opaque_static: PEnc::pdec(r)?, preds: PEnc::pdec(r)?, hr_outlives: PEnc::pdec(r)?, own_unsized: PEnc::pdec(r)? })
+        Some(SigSyn { track_caller: PEnc::pdec(r)?, params: PEnc::pdec(r)?, ret: PEnc::pdec(r)?, symbol: PEnc::pdec(r)?, is_extern: PEnc::pdec(r)?, extern_rust: PEnc::pdec(r)?, foreign_abi: PEnc::pdec(r)?, target_features: PEnc::pdec(r)?, naked_win64: PEnc::pdec(r)?, async_no_suspend: PEnc::pdec(r)?, variadic: PEnc::pdec(r)?, is_main: PEnc::pdec(r)?, impl_of: PEnc::pdec(r)?, has_self: PEnc::pdec(r)?, generics: PEnc::pdec(r)?, argument_opaques: PEnc::pdec(r)?, trait_of: PEnc::pdec(r)?, has_body: PEnc::pdec(r)?, impl_trait: PEnc::pdec(r)?, self_ty: PEnc::pdec(r)?, export: PEnc::pdec(r)?, panic_handler: PEnc::pdec(r)?, is_unsafe: PEnc::pdec(r)?, is_const: PEnc::pdec(r)?, ret_from: PEnc::pdec(r)?, regions: PEnc::pdec(r)?, opaque_static: PEnc::pdec(r)?, preds: PEnc::pdec(r)?, hr_outlives: PEnc::pdec(r)?, own_unsized: PEnc::pdec(r)? })
     }
 }
 

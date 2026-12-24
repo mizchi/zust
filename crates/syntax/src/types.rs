@@ -431,6 +431,8 @@ pub struct SigSyn {
     pub foreign_abi: bool,
     /// Additional target features required to call this function without `unsafe`.
     pub target_features: Option<Box<Vec<String>>>,
+    /// A naked definition with an explicit Windows x64 calling convention.
+    pub naked_win64: bool,
     /// The coroutine of an async item without any suspension point stores only its inputs.
     pub async_no_suspend: bool,
     /// A C variadic fn's (parse::VARIADIC): the arguments past the named ones are passed as they are
