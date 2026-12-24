@@ -2738,6 +2738,22 @@ impl Cx<'_> {
         (!self.prog.has_param(ty) && !has_hole(self.prog, ty)).then_some(ty)
     }
 
+    /// Whether each `into` of r's own is a method of the program's impls of std's Into (`impl Into<U> for R`), each
+    /// of a U other than t, its type known
+    fn std_into_impls_elsewhere(&self, r: Ty, t: Ty) -> bool {
+        let Ty::Struct(_) = r else { return false };
+        if self.prog.user_traits.contains("Into") {
+            return false;
+        }
+        let key = format!("{}::into", self.ty_key(r));
+        let mut ids = self.prog.index.get(&key).into_iter().copied().chain(self.prog.overloads.get(&key).into_iter().flatten().copied()).peekable();
+        ids.peek().is_some() && ids.all(|id| {
+            let sig = &self.prog.sigs[id as usize];
+            sig.impl_trait.as_deref().is_some_and(|tr| tr.split('<').next().is_some_and(|n| n.trim().rsplit("::").next() == Some("Into")))
+                && !self.prog.has_param(sig.ret) && sig.ret != t
+        })
+    }
+
     /// An inherent `into` whose receiver matches the method probe before conversions.
     fn inherent_into_on(&self, r: Ty) -> bool {
         match r {
@@ -5279,8 +5295,11 @@ impl Cx<'_> {
                 return err(expr_start(e), format!("mismatched types: expected `{}`, found `{}` (E0308)", self.prog.tn(want), self.prog.tn(found)));
             }
             let rt = self.peek(recv);
-            let recv_own = rt.is_some_and(|ty| self.inherent_into_on(ty));
             let target = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied());
+            // (not the program's `impl Into<&str> for UniCase<&str>` where the type itself is expected: std's `impl<T>
+            // From<T> for T` is the impl of Into the target picks (unicase's, mime_guess's `(*k).into()` of `K:
+            // Into<UniCase<&'static str>>` with K = UniCase<&str>))
+            let recv_own = rt.is_some_and(|ty| self.inherent_into_on(ty) && !target.is_some_and(|t| t == ty && self.std_into_impls_elsewhere(ty, t)));
             // A constructor on an associated type may only become
             // concrete in this instance. Its From result is the owner.
             let rt = rt.or_else(|| {
