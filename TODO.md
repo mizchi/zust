@@ -371,22 +371,18 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
 ## zago test against cargo test (cratebench)
 
 `cratebench/test.py` runs each cratebench crate's own tests under `cargo test` and `zago test`, and compares them
-test by test (`cratebench/test_result.md`). fnv, rustc-hash, cfg-if and adler2 match, and CI keeps them so
+test by test (`cratebench/test_result.md`). fnv, rustc-hash, cfg-if, adler2 and either match, and CI keeps them so
 (`--check`). Tracking issue for the rest: #200.
 
-- either's tests do not build under zago yet. Stdin and Stdout have their Read / Write impls now, and serde_core and
-  the std types it wanted (`CString` / `CStr`, net addresses, `SystemTime`, `LinkedList`, `RwLock`, `Weak`, `Bound`)
-  are there. The build used to stop in the dev-dependency serde_json's own dependency zmij, which builds in the
-  survey now (2026-12-14), so either needs a new run of `cratebench/test.py either --write`;
-  `cratebench/test_result.md` still shows its older error.
 - A method of a trait with several impls for one type that differ only in the trait's arguments is not chosen by a
   bound: `fn f<T: AsMut<[u8]>>(t: &mut T) { t.as_mut() }` with `T = Either<..>` (either's `AsMut<str>` /
   `AsMut<[Target]>` / `AsMut<Target>` ..) takes the first impl's `as_mut`, or cannot infer `Target`. The expected
   type chooses (`let x: u16 = s.get()`), and a bound does when the impls' arguments are concrete; an impl's trait
   arguments are not kept per method (FnSig has the trait's name only), so a generic one (`AsMut<[Target]>`) cannot
   be matched against the bound.
-- hex and itoa: their dev-dependency criterion needs two versions of one crate, which zago builds since
-  [#1005](https://github.com/mizchi/zust/pull/1005); they need a new run of `cratebench/test.py hex itoa --write`.
+- The remaining dev-dependency builds for hex and itoa fail in clap and ciborium respectively.
+  The first errors from the locked graphs are in `cratebench/test_result.md`. Compare them again
+  with `python3 cratebench/test.py hex itoa --write` as #200 advances.
 - Smaller gaps found on the way: inherent impls on instances of one type (associated fns, implicit `Sized`: #201),
   an integer literal's type from a later use (#202), a Cursor seek past `i64::MAX` (#203), `Read` / `BufRead`
   through `&mut &[u8]` (#173), and items the hoister misses (#198).
