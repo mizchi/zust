@@ -4792,6 +4792,14 @@ impl<'p> Solver<'p> {
                 true
             }
             (Some(Shape::Known(t)), p) => self.fits_ty(t, p, depth, fit),
+            // A partly inferred function pointer can occur inside an
+            // adapter argument. Match the entire signature before unifying.
+            (Some(Shape::Fnp(start, count, abi)), Ty::Fn(f)) => {
+                count as usize == f.params.len() && abi == f.qualifiers()
+                    && f.params.iter().chain([&f.ret]).enumerate().all(|(i, &ty)| {
+                        self.fits_in(self.adt_args[start as usize + i], ty, depth + 1, fit)
+                    })
+            }
             (Some(Shape::Adt(b, st, l)), Ty::Struct(sid)) => {
                 if prog.base_of(sid) != b {
                     return false;
