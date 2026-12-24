@@ -21314,21 +21314,19 @@ impl Program {
     /// resolve_impl_object_type's, and where an array's length names the impl's self type, of that type when it is
     /// known in full: funty's `impl Numeric for u8 { type Bytes = [u8; core::mem::size_of::<Self>()]; }`, and
     /// `fn to_be_bytes(self) -> Self::Bytes` of it, whose own type that is
-    /// (in line: the type resolves at once in nearly every impl, and the length's case is asked only of one that does not)
+    /// (in line: the type resolves at once in nearly every impl, and the length's case is asked only of one that does not.
+    /// By or_else: the type that resolves is handed back as it is, not moved through a match)
     #[inline(always)]
     fn resolve_impl_type_of_self(&self, value: &TySyn, self_syn: Option<&TySyn>, generics: &[&str], items: &[SrcItem], item: usize) -> R<Ty> {
-        let resolved = self.resolve_impl_object_type(value, generics, items, item);
-        match self_syn {
-            Some(self_syn) if resolved.is_err() => self.resolve_length_of_self(value, self_syn, generics).unwrap_or(resolved),
-            _ => resolved,
-        }
+        self.resolve_impl_object_type(value, generics, items, item).or_else(|e| self.resolve_length_of_self(value, self_syn, generics, e))
     }
 
     /// resolve_impl_type_of_self's type whose array length names Self, with the impl's self type, self_syn, known in
-    /// full. None: the type names no Self in a length, or the self type has a parameter
+    /// full. The error e of the type as it is written: the type names no Self in a length, or the self type has a
+    /// parameter
     #[cold]
     #[inline(never)]
-    fn resolve_length_of_self(&self, value: &TySyn, self_syn: &TySyn, generics: &[&str]) -> Option<R<Ty>> {
+    fn resolve_length_of_self(&self, value: &TySyn, self_syn: Option<&TySyn>, generics: &[&str], e: String) -> R<Ty> {
         fn length_names_self(t: &TySyn) -> bool {
             match t {
                 TySyn::Array(inner, len) => matches!(len, ArrLen::Const(text) if names_word(text, "Self")) || length_names_self(inner),
@@ -21337,13 +21335,11 @@ impl Program {
                 _ => false,
             }
         }
-        if !length_names_self(value) {
-            return None;
-        }
-        let owner = self.resolve_g(self_syn, generics).ok().filter(|&owner| !self.has_param(owner))?;
-        Some(self.resolve_with(value, &|name| {
+        let Some(self_syn) = self_syn.filter(|_| length_names_self(value)) else { return Err(e) };
+        let Some(owner) = self.resolve_g(self_syn, generics).ok().filter(|&owner| !self.has_param(owner)) else { return Err(e) };
+        self.resolve_with(value, &|name| {
             if name == "Self" { Some(owner) } else { generics.iter().position(|g| *g == name).map(|i| Ty::Param(i as u8)) }
-        }))
+        })
     }
 
     fn resolve_impl_object_type(&self, value: &TySyn, generics: &[&str], items: &[SrcItem], item: usize) -> R<Ty> {

@@ -10652,6 +10652,11 @@ impl Cx<'_> {
             && let Some(decl) = self.prog.traits.get(&p.segs[0].name).and_then(|ds| {
                 ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(p.segs[1].name.as_str()))
             })
+            // (only a trait with a default of the method, as trait_default below asks: `Display::fmt(&self.0, f)`, a
+            // derive's call of each field, peeks at no argument)
+            && self.prog.traits.get(&p.segs[0].name).is_some_and(|ds| ds.iter().any(|&d| {
+                self.prog.sigs[d as usize].has_body && self.prog.names[d as usize].rsplit("::").next() == Some(p.segs[1].name.as_str())
+            }))
             && let Some(arg) = self.peek(first)
         {
             let (tr, m) = (&p.segs[0].name, &p.segs[1].name);

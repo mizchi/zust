@@ -5477,8 +5477,9 @@ impl Cx<'_> {
                 let l = p.local;
                 // (a receiver behind the shared reference a struct's Deref gives, `type Target = &'a Unit<R>`: gimli's
                 // `read_unit.entries_raw(None)` of a `read_unit: UnitRef<'a, R>`, whose `&Unit` is of what the struct
-                // holds, not a borrow of it, as rustc's reborrow through a shared reference)
-                let behind_shared = !m && matches!(t, Some(Ty::Struct(sid)) if self.deref_target(sid)
+                // holds, not a borrow of it, as rustc's reborrow through a shared reference. Asked only where the loan
+                // flows and the method is not the struct's own: a Deref target is looked up for neither)
+                let behind_shared = flows && !m && matches!(t, Some(Ty::Struct(sid)) if *target != Ty::Struct(sid) && self.deref_target(sid)
                     .is_some_and(|d| matches!(d, Ty::Ref(false, _)) && self.strip_refs(d) == *target));
                 if flows && !behind_shared {
                     self.bk.src(Src::Loan(ln));

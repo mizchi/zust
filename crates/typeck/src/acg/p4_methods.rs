@@ -131,13 +131,14 @@ impl Cx<'_> {
         // (an array's `map(f)`: the prelude's `__exr_array_map(a, f)`, which moves the array in. Through references
         // too, `keys.map(..)` of a `keys: &[__m128i; RK]` (aes's VAES backends): the array copied out by `*keys`, as
         // rustc's autoderef takes it by value)
-        let mut refs = 0;
-        let mut recv_ty = self.peek(mc_recv);
+        // (the receiver's type peeked only for a `map`: builtin_method is asked of each method call)
+        let array_map = name == "map" && mc_args.len() == 1 && self.prog.index.contains_key("__exr_array_map");
+        let (mut refs, mut recv_ty) = (0, if array_map { self.peek(mc_recv) } else { None });
         while let Some(Ty::Ref(_, inner)) = recv_ty {
             refs += 1;
             recv_ty = Some(*inner);
         }
-        if name == "map" && mc_args.len() == 1 && self.prog.index.contains_key("__exr_array_map")
+        if array_map
             && (matches!(recv_ty, Some(Ty::Array(..)))
                 || matches!(strip_paren(mc_recv), Expr::MethodCall(array, m, g, a, _)
                     if m == "clone" && g.is_empty() && a.is_empty() && matches!(self.peek(array), Some(Ty::Array(..)))))

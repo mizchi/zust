@@ -5385,8 +5385,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("copy") && sc.has("io") && sc.any("io_copy", &|src| crate::lexer::may_have_module_function(src, "io", "copy") && has_module_function(src, b"io", b"copy")) {
         need.extend(["__exr_io_copy", "Read", "Write", "read", "write_all", "IoError", "Result"]);
     }
-    // (`io::repeat(byte)`: its reader, IoRepeat, not Iterator's `repeat`)
-    if sc.has("repeat") && sc.has("io") && sc.any("io_repeat", &|src| crate::lexer::may_have_module_function(src, "io", "repeat") && has_module_function(src, b"io", b"repeat")) {
+    // (`io::repeat(byte)`: its reader, IoRepeat, not Iterator's `repeat`. Asked of the items' names first: a search of
+    // the text for a word it does not have looks at every place of the word's rarest letter)
+    if need.contains("repeat") && sc.has("io") && sc.any("io_repeat", &|src| crate::lexer::may_have_module_function(src, "io", "repeat") && has_module_function(src, b"io", b"repeat")) {
         need.extend(["__exr_io_repeat", "IoRepeat", "Read", "read", "IoError", "Result"]);
     }
     let env_path = sc.has("env::");
@@ -6087,10 +6088,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     // (std's `From<Box<T>>` of an Rc / Arc, a trait object's too: for a program that names Box beside them with a
     // conversion, tonic's `Some(err.into())` of a `Box<dyn Error + Send + Sync>` for an `Arc<dyn Error + Send + Sync>`;
-    // a `from` by the Rc's own path, not a `String::from` or an `impl From` beside an `Rc<RefCell<T>>`)
+    // a `from` by the Rc's own path, not a `String::from` or an `impl From` beside an `Rc<RefCell<T>>`. Each path only
+    // where the items name its type: a search of the text for a path it does not have looks at every place of its
+    // rarest letter)
     if (need.contains("Rc") || need.contains("Arc")) && need.contains("Box")
         && (need.contains("into") || need.contains("Into")
-            || ["Rc::from", "Arc::from", "Rc::<", "Arc::<", "From::from"].iter().any(|p| sc.has(p)))
+            || need.contains("Rc") && (sc.has("Rc::from") || sc.has("Rc::<"))
+            || need.contains("Arc") && (sc.has("Arc::from") || sc.has("Arc::<"))
+            || need.contains("From") && sc.has("From::from"))
     {
         op_impls.push("From");
         need.insert("__rc_from_boxed");
@@ -6401,9 +6406,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         {
             changed |= need.insert("__boxed_write");
         }
-        // (a `Box<dyn Read>` read from by value, as `take`'s reader or a `R: Read`: where the source writes the object type)
+        // (a `Box<dyn Read>` read from by value, as `take`'s reader or a `R: Read`: where the source writes the object type.
+        // Its paths only in a text with an `io::`, which the scan has looked for already)
         if need.contains("Box") && need.contains("Read") && !need.contains("__boxed_read")
-            && *dyn_read.get_or_insert_with(|| sc.has_text("dyn Read") || sc.has_text("dyn io::Read") || sc.has_text("dyn std::io::Read"))
+            && *dyn_read.get_or_insert_with(|| sc.has_text("dyn Read")
+                || sc.has("io::") && (sc.has_text("dyn io::Read") || sc.has_text("dyn std::io::Read")))
         {
             changed |= need.insert("__boxed_read");
         }
