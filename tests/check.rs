@@ -826,6 +826,11 @@ fn main() { assert!(Flag.validator().is_none()); }
     let check = |text: &str| Session::new(Options::default()).check(text);
     let diagnostics = check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let borrowed = source.replace("Fn(String)", "Fn(&str)");
+    let diagnostics = check(&borrowed);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let different = borrowed.replacen("Fn(&str)", "Fn(&mut str)", 1);
+    assert!(check(&different).iter().any(|d| d.msg.contains("E0053")));
     for wrong in ["StdResult<u8, String>", "StdResult<(), u8>"] {
         let invalid = source.replace("StdResult<(), String>", wrong);
         let diagnostics = check(&invalid);

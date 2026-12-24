@@ -25575,6 +25575,7 @@ impl Program {
         let nested = |a, b| self.same_dyn_alias_type_at(a, b, inside_object, depth + 1);
         match (a, b) {
             (Ty::Dyn(a), Ty::Dyn(b)) => self.same_closed_dyn_arguments(a, b, depth + 1),
+            (Ty::Str, Ty::Str) => true,
             (Ty::Struct(a), Ty::Struct(b)) if self.base_of(a) == self.base_of(b) => {
                 let base = self.base_of(a);
                 if inside_object && (self.is_placeholder(a) || self.is_async_fut(a) || self.is_closure(base)
@@ -25633,9 +25634,21 @@ impl Program {
         if a.global != b.global || !a.segs.iter().map(|seg| &seg.name).eq(b.segs.iter().map(|seg| &seg.name)) {
             return false;
         }
+        // Matching elided references in callable inputs bind the same late
+        // lifetime. An alias that hides a reference does not establish that.
+        let inputs = a.segs.last().and_then(|s| s.fn_args.as_ref())
+            .zip(b.segs.last().and_then(|s| s.fn_args.as_ref()));
         let (Some(a), Some(b)) = (self.dyn_trait_parts(&a), self.dyn_trait_parts(&b)) else { return false };
-        a.len() == b.len() && a.into_iter().zip(b).all(|((ak, at), (bk, bt))| {
-            ak == bk && self.same_dyn_alias_type_at(at, bt, true, depth + 1)
+        a.len() == b.len() && a.into_iter().zip(b).enumerate().all(|(i, ((ak, at), (bk, bt)))| {
+            if ak != bk { return false; }
+            if let Some(((left, _), (right, _))) = inputs
+                && matches!(left.get(i), Some(PTy::Ref(None, _, _)))
+                && matches!(right.get(i), Some(PTy::Ref(None, _, _)))
+                && let (Ty::Ref(am, a), Ty::Ref(bm, b)) = (at, bt)
+            {
+                return am == bm && self.same_dyn_alias_type_at(*a, *b, true, depth + 1);
+            }
+            self.same_dyn_alias_type_at(at, bt, true, depth + 1)
         })
     }
 
