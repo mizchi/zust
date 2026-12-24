@@ -10872,6 +10872,28 @@ impl Inf<'_> {
             let rr = self.with(Shape::Ref(n == "get_mut", sl));
             return self.option_of(rr);
         }
+        // (`v.index(r)` / `v.index_mut(r)` of a Vec with `r` a Range value, std's Index (pest's
+        // `self.cache.index(range)`): `&[T]`, as `&v[r]`, which the lowering makes of it)
+        if matches!(n, "index" | "index_mut") && named_trait.is_none() && tf.is_empty()
+            && let [a] = args
+            && matches!(a, Expr::Path(..) | Expr::Field(..) | Expr::MethodCall(..) | Expr::Paren(..) | Expr::Unary(..))
+        {
+            let r = self.expr(recv);
+            let d = self.deref_expr(r);
+            let root = self.find(d);
+            let vec = match self.shape[root as usize] {
+                Some(Shape::Known(Ty::Struct(sid))) => Some(sid),
+                Some(Shape::Adt(b, _, _)) => Some(b),
+                _ => None,
+            };
+            if vec.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)) && self.prog.method(sid, n).is_none()) {
+                let v = self.expr(a);
+                if self.is_range_value(v) && let Some(el) = self.elem_of(d) {
+                    let sl = self.with(Shape::Slc(el));
+                    return self.with(Shape::Ref(n == "index_mut", sl));
+                }
+            }
+        }
         // (a Vec's `try_into()`, into an array: `Result<[T; N], Vec<T>>`, its T the array's the uses decide
         // (finish_box_try_into))
         if n == "try_into" && args.is_empty() && self.prog.struct_index.contains_key("Result") {
