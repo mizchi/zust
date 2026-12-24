@@ -7,7 +7,7 @@
 //! or imports. `T | undefined`, and what may be left out, is `Option<T>`. In a function, `void` is `()`, and there are
 //! `Promise<T>` and type parameters.
 
-use super::{Files, MAX_NEST, PLAIN, T, TYPES, Tok, TsError, TsFile, Use};
+use super::{Files, MAX_NEST, PLAIN, T, TYPES, Tok, TsError, TsFile, Use, past_args};
 use crate::ast::{Pos, TyS};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -74,7 +74,7 @@ pub fn functions(toks: &[Tok], listed: &HashSet<String>) -> HashMap<String, FnDe
     }
     // (a `const` that is no function is not one that cannot be read)
     out.retain(|_, d| {
-        d.named = d.value && toks[d.at].t == T::P(':') && matches!(toks[d.at + 1].t, T::Ident(_)) && toks[d.at + 2].t == T::P('=');
+        d.named = d.value && toks[d.at].t == T::P(':') && matches!(toks[d.at + 1].t, T::Ident(_)) && toks[past_args(toks, d.at + 2)].t == T::P('=');
         !d.value || d.named || is_function(toks, d.at)
     });
     out
@@ -155,16 +155,65 @@ enum At {
     Field,
     /// `type X = ..`, where the zsc file names `X`
     Alias,
+    /// an argument of an alias: it is read where the parameter is
+    TypeArg,
     Inner,
 }
 
 /// What a type is, but for the `null` and `undefined` beside it
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Union {
     ty: Option<TyS>,
     /// where the `null` is (or the alias that has it)
     null: Option<Pos>,
     undefined: bool,
+}
+
+/// What a type parameter of an alias, or of a union's member, stands for
+#[derive(Clone)]
+pub struct Arg {
+    ty: Union,
+    /// as TS writes it
+    text: String,
+    size: usize,
+}
+
+/// The type parameters where a type is read: the declaration's own, and those that stand for a type
+#[derive(Default)]
+pub struct Scope {
+    generics: Vec<String>,
+    args: HashMap<String, Arg>,
+}
+
+/// The type parameters of `file`'s `n`, which stand for `args`
+fn scope(file: &TsFile, n: &str, args: &[Arg]) -> Scope {
+    Scope { generics: vec![], args: file.decls[n].params.iter().map(|p| p.name.clone()).zip(args.iter().cloned()).collect() }
+}
+
+/// A type's text, which may stand beside others
+fn plain(text: String) -> String {
+    if text.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') || text.starts_with('(') && text.ends_with(')') && !text[1..].contains('(') { text } else { format!("({text})") }
+}
+
+/// How many types `t` is made of
+fn size(t: &TyS) -> usize {
+    1 + match t {
+        TyS::Name(_, ts, _) | TyS::Tuple(ts) => ts.iter().map(size).sum(),
+        TyS::Rec(fs) => fs.iter().map(|f| size(&f.1)).sum(),
+        TyS::Fn(a, r) => a.iter().map(|a| size(&a.1)).sum::<usize>() + size(r),
+        TyS::Unit => 0,
+    }
+}
+
+/// Is `n` in `t`
+pub fn has_name(t: &TyS, n: &str) -> bool {
+    match t {
+        TyS::Name(m, args, _) => m == n || args.iter().any(|t| has_name(t, n)),
+        TyS::Tuple(ts) => ts.iter().any(|t| has_name(t, n)),
+        TyS::Rec(fs) => fs.iter().any(|f| has_name(&f.1, n)),
+        TyS::Fn(a, r) => a.iter().any(|a| has_name(&a.1, n)) || has_name(r, n),
+        TyS::Unit => false,
+    }
 }
 
 /// Reads the types of one declaration
@@ -177,12 +226,15 @@ pub struct Reader<'a> {
     /// what of it is read, for the errors: a field's name, or `parameter `x``
     what: String,
     at: At,
-    generics: Vec<String>,
+    pub generics: Vec<String>,
+    /// the type parameters of the alias being read
+    args: HashMap<String, Arg>,
     pub uses: Vec<Use>,
     /// the aliases whose types are being read
     inside: Vec<(usize, String)>,
-    /// an alias's use (the file, the token) → the type it stands for as TS writes it, without the names of aliases
-    texts: HashMap<(usize, usize), String>,
+    /// where an alias or a parameter of one is used (the file, the token) → the type it stands for as TS writes it,
+    /// without the names of aliases, and the last token of the use
+    texts: HashMap<(usize, usize), (String, usize)>,
     /// how large the type is so far
     size: usize,
 }
@@ -201,16 +253,17 @@ impl TsFile {
     }
 
     /// A reader at the function type of `const name: Name`, past the names of it
-    fn typed<'a>(self: &Rc<Self>, d: &FnDecl, name: &str, files: &'a Files<'a>) -> Option<(Reader<'a>, usize)> {
+    fn typed<'a>(self: &Rc<Self>, d: &FnDecl, name: &str, files: &'a Files<'a>) -> Option<Res<(Reader<'a>, usize)>> {
         let mut r = Reader::new(self, name, files);
+        r.start(At::Ret, "type");
         let mut k = d.at + 1;
         loop {
             match r.t(k).clone() {
-                T::P('<') => return Some((r, k)),
+                T::P('<') => return Some(Ok((r, k))),
                 T::P('(') => {
                     let end = matching(&r.f.toks, k) + 1;
                     match r.t(end) {
-                        T::P('=') => return Some((r, k)),
+                        T::P('=') => return Some(Ok((r, k))),
                         // (`(Name)`)
                         T::P(')') => k += 1,
                         _ if r.f.ends(end) => k += 1,
@@ -220,9 +273,14 @@ impl TsFile {
                 T::Ident(n) => {
                     let file = r.f.has_type(&n).then(|| files.home(&r.f, &n).ok()).flatten().filter(|f| f.is_alias(&n))?;
                     // (`Name[]`, `Name | undefined`)
-                    if !(r.f.ends(k + 1) || matches!(r.t(k + 1), T::P(')' | '='))) {
+                    let end = past_args(&r.f.toks, k + 1);
+                    if !(r.f.ends(end) || matches!(r.t(end), T::P(')' | '='))) {
                         return None;
                     }
+                    let inner = match r.args(k, &n, Some(&file), true, 0) {
+                        Ok(a) => scope(&file, &n, &a.0),
+                        Err(e) => return Some(Err(e)),
+                    };
                     let id = (file.id, n.clone());
                     if r.inside.contains(&id) {
                         return None;
@@ -230,6 +288,7 @@ impl TsFile {
                     r.inside.push(id);
                     k = file.decls[&n].body;
                     r.f = file;
+                    r.enter(inner);
                 }
                 _ => return None,
             }
@@ -251,7 +310,10 @@ impl TsFile {
         if d.named {
             match self.typed(d, name, files) {
                 // (`k`: as if at the `:`)
-                Some((reader, at)) => (r, k) = (reader, at - 1),
+                Some(found) => {
+                    let (reader, at) = found?;
+                    (r, k) = (reader, at - 1);
+                }
                 None => return Err(self.err(d.pos, format!("`{name}` is not a function"))),
             }
         }
@@ -278,7 +340,7 @@ impl TsFile {
 
 impl<'a> Reader<'a> {
     pub fn new(f: &Rc<TsFile>, name: &str, files: &'a Files<'a>) -> Reader<'a> {
-        Reader { files, f: f.clone(), name: name.into(), what: String::new(), at: At::Alias, generics: vec![], uses: vec![], inside: vec![], texts: HashMap::new(), size: 0 }
+        Reader { files, f: f.clone(), name: name.into(), what: String::new(), at: At::Alias, generics: vec![], args: HashMap::new(), uses: vec![], inside: vec![], texts: HashMap::new(), size: 0 }
     }
 
     /// Another type of the declaration
@@ -329,8 +391,69 @@ impl<'a> Reader<'a> {
         if self.f.ends(k) { Ok(()) } else { self.bad(k, "") }
     }
 
-    /// What the alias `n` at token `use_` stands for: `body`, of the file `file`, read as if it were written here
-    fn alias(&mut self, use_: usize, n: &str, file: Rc<TsFile>, at: At, depth: usize) -> Res<Union> {
+    /// Reads what follows with these type parameters. The ones before
+    pub fn enter(&mut self, s: Scope) -> Scope {
+        Scope { generics: std::mem::replace(&mut self.generics, s.generics), args: std::mem::replace(&mut self.args, s.args) }
+    }
+
+    /// The type arguments of the `n` at token `k`, by the parameters of `file`'s `n`, and the token after them (no file:
+    /// `n` cannot be read, and its arguments are only read past). `alias`: each is read as if it were written where its
+    /// parameter is
+    fn args(&mut self, k: usize, n: &str, file: Option<&Rc<TsFile>>, alias: bool, depth: usize) -> Res<(Vec<Arg>, usize)> {
+        let mut args: Vec<Arg> = vec![];
+        let mut end = k + 1;
+        if *self.t(end) == T::P('<') {
+            loop {
+                let (a, next) = self.arg(end + 1, alias, depth)?;
+                args.push(a);
+                // (`<A, B,>`)
+                end = next + (*self.t(next) == T::P(',') && *self.t(next + 1) == T::P('>')) as usize;
+                match self.t(end) {
+                    T::P(',') => {}
+                    T::P('>') => break,
+                    _ => return self.bad(end, ""),
+                }
+            }
+            end += 1;
+        }
+        let Some(f) = file else { return Ok((args, end)) };
+        let params = &f.decls[n].params;
+        if args.len() > params.len() || params[args.len()..].iter().any(|p| p.default.is_none()) {
+            return self.bad(k, &format!(": `{n}` takes {} type argument(s)", params.len()));
+        }
+        if args.len() < params.len() {
+            // (a default is the file's that declares it, and may name the parameters before)
+            let here = std::mem::replace(&mut self.f, f.clone());
+            for p in &params[args.len()..] {
+                let outer = self.enter(scope(f, n, &args));
+                let (a, next) = self.arg(p.default.unwrap(), alias, depth)?;
+                if !matches!(self.t(next), T::P(',' | '>')) {
+                    return self.bad(next, "");
+                }
+                args.push(a);
+                self.enter(outer);
+            }
+            self.f = here;
+            // (a type that TS does not export is declared again without its defaults)
+            let texts: Vec<&str> = args.iter().map(|a| a.text.as_str()).collect();
+            self.texts.insert((self.f.id, k), (format!("{n}<{}>", texts.join(", ")), end - 1));
+        }
+        Ok((args, end))
+    }
+
+    fn arg(&mut self, k: usize, alias: bool, depth: usize) -> Res<(Arg, usize)> {
+        let (mut ty, next) = self.union(k, if alias { At::TypeArg } else { At::Inner }, depth + 1)?;
+        if !alias {
+            ty = Union { ty: Some(self.whole(k, ty, At::Inner)?), ..Union::default() };
+        }
+        let size = ty.ty.as_ref().map_or(1, size);
+        Ok((Arg { ty, text: plain(self.text(k, next - 1)), size }, next))
+    }
+
+    /// What the alias `n` at token `use_` stands for, read as if it were written here, and the token after it and its
+    /// arguments
+    fn alias(&mut self, use_: usize, n: &str, file: Rc<TsFile>, at: At, depth: usize) -> Res<(Union, usize)> {
+        let (args, end) = self.args(use_, n, Some(&file), true, depth)?;
         let id = (file.id, n.to_string());
         let d = &file.decls[n];
         if self.inside.contains(&id) {
@@ -338,29 +461,55 @@ impl<'a> Reader<'a> {
         }
         let body = d.body;
         self.inside.push(id);
+        let inner = scope(&file, n, &args);
         let here = std::mem::replace(&mut self.f, file);
         // (the function's type parameters are not the alias's)
-        let generics = std::mem::take(&mut self.generics);
+        let outer = self.enter(inner);
         let (u, next) = self.union(body, at, depth + 1)?;
         self.ends(next)?;
-        let text = self.text(body, next - 1);
-        (self.f, self.generics) = (here, generics);
+        let text = plain(self.text(body, next - 1));
+        self.enter(outer);
+        self.f = here;
         self.inside.pop();
-        let plain = text.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
-        self.texts.insert((self.f.id, use_), if plain { text } else { format!("({text})") });
-        Ok(u)
+        self.texts.insert((self.f.id, use_), (text, end - 1));
+        Ok((u, end))
+    }
+
+    /// The object type that the name at `k` is, of the same file, with its type parameters, and the token after it and
+    /// its arguments (a union's member: `Ok<T>` of `type Res<T> = Ok<T> | Failed`)
+    pub fn member(&mut self, mut k: usize) -> Res<(String, Scope, usize)> {
+        let f = self.f.clone();
+        let (mut outer, mut after) = (None, 0);
+        for _ in 0..MAX_NEST {
+            let T::Ident(n) = &f.toks[k].t else { break };
+            let (args, end) = self.args(k, n, Some(&f), true, 0)?;
+            let before = self.enter(scope(&f, n, &args));
+            if outer.is_none() {
+                // (a parameter of the union may be in the arguments)
+                (outer, after) = (Some(before), end);
+            }
+            if f.renames(n).is_none() {
+                let scope = self.enter(outer.unwrap_or_default());
+                return Ok((n.clone(), scope, after));
+            }
+            k = f.decls[n].body;
+        }
+        self.bad(k, "")
     }
 
     /// The tokens `a` to `b` as the file writes them, but for the aliases read in them, which are the types they stand for
     pub fn text(&self, a: usize, b: usize) -> String {
-        let chars = |a: usize, b: usize| self.f.chars[a..b].iter().collect::<String>();
+        let chars = |a: usize, b: usize| self.f.chars[a..b.max(a)].iter().collect::<String>();
         let (mut out, mut from) = (String::new(), self.f.toks[a].start);
-        for k in a..=b {
-            if let Some(t) = self.texts.get(&(self.f.id, k)) {
+        let mut k = a;
+        while k <= b {
+            if let Some((t, end)) = self.texts.get(&(self.f.id, k)) {
                 out += &chars(from, self.f.toks[k].start);
                 out += t;
+                k = *end;
                 from = self.f.toks[k].end;
             }
+            k += 1;
         }
         out + &chars(from, self.f.toks[b].end)
     }
@@ -572,7 +721,7 @@ impl<'a> Reader<'a> {
                 k += 1;
                 let of = *self.t(k) == T::P('<');
                 let ty = match n.as_str() {
-                    "void" if matches!(at, At::Ret | At::Result) => TyS::Unit,
+                    "void" if matches!(at, At::Ret | At::Result | At::TypeArg) => TyS::Unit,
                     "Array" | "ReadonlyArray" | "Promise" if of => {
                         let promise = n == "Promise";
                         if promise && at != At::Ret {
@@ -585,29 +734,45 @@ impl<'a> Reader<'a> {
                         k = next + 1;
                         name(if promise { "Promise" } else { "Array" }, vec![t])
                     }
-                    _ if of => return self.bad(start, ""),
-                    "string" => name("String", vec![]),
-                    "number" => name("f64", vec![]),
-                    "boolean" => name("bool", vec![]),
-                    "bigint" => name("i64", vec![]),
-                    "Float64Array" => name("F64Array", vec![]),
-                    "Float32Array" => name("F32Array", vec![]),
-                    "Int32Array" => name("I32Array", vec![]),
-                    n if self.generics.iter().any(|g| g == n) => name(n, vec![]),
+                    n if self.generics.iter().any(|g| g == n) && !of => name(n, vec![]),
+                    n if !of && self.args.contains_key(n) => {
+                        let a = self.args[n].clone();
+                        self.size += a.size;
+                        self.texts.insert((self.f.id, start), (a.text, start));
+                        u = a.ty;
+                        u.null = u.null.map(|_| pos);
+                        match u.ty.take() {
+                            Some(TyS::Unit) if !matches!(at, At::Ret | At::Result | At::TypeArg) => return self.bad(start, ""),
+                            Some(t) if self.size <= MAX_SIZE => t,
+                            Some(_) => return self.bad(start, ": it is too large"),
+                            None => return self.bad(start, ""),
+                        }
+                    }
+                    "string" if !of => name("String", vec![]),
+                    "number" if !of => name("f64", vec![]),
+                    "boolean" if !of => name("bool", vec![]),
+                    "bigint" if !of => name("i64", vec![]),
+                    "Float64Array" if !of => name("F64Array", vec![]),
+                    "Float32Array" if !of => name("F32Array", vec![]),
+                    "Int32Array" if !of => name("I32Array", vec![]),
                     n if self.f.has_type(n) && *self.t(k) != T::P('.') => match self.files.home(&self.f, n) {
                         Ok(file) if file.is_alias(n) => {
-                            u = self.alias(start, n, file, at, depth)?;
+                            (u, k) = self.alias(start, n, file, at, depth)?;
                             u.null = u.null.map(|_| pos);
                             // (all of it is `undefined`)
                             let Some(t) = u.ty.take() else { return self.bad(start, "") };
                             t
                         }
                         // (an error of the import is one of the type's, where it is looked up)
-                        _ => {
+                        home => {
                             self.uses.push(Use { file: self.f.at.clone(), name: n.into(), pos });
-                            name(n, vec![])
+                            let file = home.ok().filter(|f| f.decls[n].bad_param.is_none());
+                            let (args, next) = self.args(start, n, file.as_ref(), false, depth)?;
+                            k = next;
+                            name(n, args.into_iter().filter_map(|a| a.ty.ty).collect())
                         }
                     },
+                    _ if of => return self.bad(start, ""),
                     _ if self.at == At::Field && *self.t(k) != T::P('.') => {
                         let (name, what) = (&self.name, &self.what);
                         return Err(self.f.err(pos, format!("`{n}` (the type of `{name}.{what}`) is not declared in this file, or imported by this name from another TS file")));
@@ -653,11 +818,13 @@ mod tests {
         for (src, some) in [
             (include_str!("../tests/node/ts/api.ts"), ["Shape", "area", "pick", "sum"]),
             (include_str!("../tests/ts_alias/model.ts"), ["Figure", "OnPick", "load", "name_of"]),
+            (include_str!("../tests/ts_generic/model.ts"), ["Res", "Visit", "Grid", "mapPage"]),
         ] {
             let read = |text: String| {
                 let mut s = Sources::default();
                 s.open(p, text.into());
                 s.open(Path::new("/nonexistent/ids.ts"), include_str!("../tests/ts_alias/ids.ts").into());
+                s.open(Path::new("/nonexistent/page.ts"), include_str!("../tests/ts_generic/page.ts").into());
                 crate::tsimport::declared(p, &s)
             };
             let all = read(src.into());

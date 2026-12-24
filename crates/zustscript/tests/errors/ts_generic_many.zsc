@@ -1,0 +1,2 @@
+// expect: the type of `Many.list` is not one zsc reads: `List` takes 1 type argument(s)
+import type { Many } from "../ts/unsupported.ts";

@@ -1,0 +1,3 @@
+// expect: where TS cannot tell `Some` of () from `None`
+import type { List } from "../ts/unsupported.ts";
+export fn f(xs: List<()>) -> i32 { xs.items.len() }

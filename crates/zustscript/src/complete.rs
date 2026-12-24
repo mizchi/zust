@@ -424,9 +424,14 @@ fn Card(p: Props) -> Jsx { <p>{p.title}</p> }
         // (a TS file's; `Hid` is not exported, and `Bad` cannot be read, nor what uses it)
         s.open(Path::new("/nonexistent/ids.ts"), "export type Id = number;\n".into());
         s.open(Path::new("/nonexistent/m.ts"), "import { Id } from \"./ids\";\nexport type On = (id: Id, n: Hid) => void;\ntype Hid = string | undefined;\nexport type Bad = Date;\nexport interface R { bad: Bad[] }\nexport type Two = [Id, Id];\nexport function f(x: Two): Hid {}\n".into());
+        // (with type parameters: `Wide` has one that cannot be read, and `Few` too few arguments)
+        s.open(Path::new("/nonexistent/g.ts"), "export type On<E> = (e: E) => void;\nexport interface Page<T> { items: T[]; on: On<T> }\nexport type Wide<T extends Id> = T[];\nexport interface Few { on: On }\nexport type Res<T> = { kind: \"ok\"; value: T } | { kind: \"no\" };\nexport function g<T>(p: Page<T>): On<string> {}\n".into());
         let m = |n: &str| at_mark(&format!("import {{  }} from \"./{n}.ts\";\n         ^\n"), &s).into_iter().map(|c| c.detail).collect::<Vec<_>>();
         assert_eq!(m("ids"), ["type Id = f64"]);
         assert_eq!(m("m"), ["type Two = (f64, f64)", "fn f((f64, f64)) -> Option<String>"]);
+        assert_eq!(m("g"), ["type On<E> = (e: E) => ()", "type Page<T> = { items: Array<T>, on: (e: T) => () }", "@tag(kind) enum Res<T> { Ok { value: T } = \"ok\", No = \"no\" }", "fn g<T>(Page<T>) -> (e: String) => ()"]);
+        let v = at_mark("import type { On, Page } from \"./g.ts\";\nfn f(p: Page<f64>) -> f64 { p. }\n                              ^\n", &s);
+        assert_eq!(v.iter().map(|c| c.detail.as_str()).collect::<Vec<_>>(), ["items: Array<f64>", "on: (f64) => ()"]);
     }
 
     #[test]
