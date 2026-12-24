@@ -8502,6 +8502,16 @@ impl Cx<'_> {
                         None => self.unsized_deref_of(t, m).and_then(|(_, _, ret)| match ret {
                             Ty::Ref(_, inner @ (Ty::Str | Ty::Slice(_))) if !self.prog.has_param(*inner) => Some(Ty::Ref(m, inner)),
                             _ => None,
+                        })
+                        // (or to a Vec or a String: the range of that, globset's `self.tokens[start..].is_empty()` of
+                        // `struct Tokens(Vec<Token>)` with `type Target = Vec<Token>`)
+                        .or_else(|| match self.deref_target(sid)? {
+                            Ty::Struct(target) => match self.vec_fields(target) {
+                                Some((_, _, e)) => Some(Ty::Ref(m, intern(Ty::Slice(intern(e))))),
+                                None if self.builtin_string(Ty::Struct(target)) => Some(Ty::Ref(m, intern(Ty::Str))),
+                                None => None,
+                            },
+                            _ => None,
                         }),
                     },
                     _ => None,
