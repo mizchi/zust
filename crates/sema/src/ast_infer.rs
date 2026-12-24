@@ -11386,7 +11386,11 @@ impl Inf<'_> {
         // bindgen's `input_headers.split_last()` of a `Vec<Box<str>>`, whose `header.clone().into()` is a String)
         if callee.is_none() && (matches!(n, "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut"
             | "split_first" | "split_last" | "split_first_mut" | "split_last_mut") && args.is_empty()
-            || matches!(n, "get_unchecked" | "get_unchecked_mut") && args.len() == 1)
+            || matches!(n, "get_unchecked" | "get_unchecked_mut") && args.len() == 1
+            // (and its splits by a predicate, `machine_info.split(|b| *b == b'\n')` of whoami's `fs::read` Vec: the
+            // `&[T]` items, whose `strip_prefix(..).unwrap_or(i)` is a slice's)
+            || matches!(n, "split" | "rsplit" | "split_mut" | "rsplit_mut" | "split_inclusive" | "split_inclusive_mut") && args.len() == 1
+            || matches!(n, "splitn" | "rsplitn" | "splitn_mut" | "rsplitn_mut") && args.len() == 2)
             && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)))
             && let Some(elem) = self.elem_of(rv)
         {
