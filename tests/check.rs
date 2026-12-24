@@ -1530,6 +1530,16 @@ fn main() {}"#;
 }
 
 #[test]
+fn projection_inference_checks_the_selected_impl_lifetimes() {
+    let valid = include_str!("acg/projection_unrelated_lifetime.rs");
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    let errors = check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
+    let invalid = valid.replace("impl<T> Service<u8>", "impl<T: 'static> Service<u8>");
+    assert!(!check(&invalid).is_empty());
+}
+
+#[test]
 fn generic_receiver_reports_ambiguity_from_its_supertraits() {
     let source = r#"trait A { fn get(&self); }
 trait B: A { fn get(&self); }

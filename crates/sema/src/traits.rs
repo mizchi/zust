@@ -5810,7 +5810,17 @@ impl Cx<'_> {
                         self.closed_fn_binding(subject, name, &pred.tr, &args).or_else(|| {
                             let region_free = !matches!(subject, Ty::Fn(_)) && self.p.types_without_lifetimes(subject, 0)
                                 && args.iter().all(|&arg| self.p.types_without_lifetimes(arg, 0));
-                            region_free.then(|| self.normalize_binding(subject, name, &pred.tr, Some(&args)).map(|(value, _)| value)).flatten()
+                            if region_free {
+                                return self.normalize_binding(subject, name, &pred.tr, Some(&args)).map(|(value, _)| value);
+                            }
+                            // An unrelated impl may introduce lifetimes on a
+                            // trait. For an inference query, prove the selected
+                            // impl's region constraints before using its value.
+                            if !self.search.expand_trait_defaults { return None; }
+                            let search = Search { region_free: true, expand_trait_defaults: true, ..Search::default() };
+                            let proof = Cx { db: self.db, p: self.p, search, steps: 0, strict: true,
+                                rigid_env: false, norm_depth: self.norm_depth };
+                            proof.normalize_binding(subject, name, &pred.tr, Some(&args)).map(|(value, _)| value)
                         })
                     } else {
                         self.normalize_binding(subject, name, &pred.tr, Some(&args)).map(|(value, _)| value)
