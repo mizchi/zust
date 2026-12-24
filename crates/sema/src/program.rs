@@ -7602,7 +7602,16 @@ impl Program {
             if matches!(sn.as_str(), "__fnptr" | "__ptr" | "__never") {
                 // (a std trait for a fn pointer / raw pointer / `!`: none of them is local (E0117))
                 const STD: &[&str] = &["Display", "Debug", "Clone", "Copy", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Default", "Drop", "Iterator", "From", "Into", "Add", "Sub", "Mul", "Div", "Deref", "Send", "Sync", "Fn", "FnMut", "FnOnce"];
-                if STD.contains(&tr.as_str()) {
+                // (unless the program's own type is one of the trait's arguments, through a reference or not: jni's
+                // `impl From<&AutoElements<..>> for *mut T`)
+                let local_arg = sm.impl_trait_args.iter().any(|a| {
+                    let mut a = a;
+                    while let TySyn::Ref(_, inner) = a {
+                        a = &**inner;
+                    }
+                    matches!(a, TySyn::Named(n) | TySyn::App(n, _) if sums[..user.min(sums.len())].iter().any(|s| s.structs.iter().any(|d| d.0 == *n) || s.enums.iter().any(|d| d.0 == *n)))
+                });
+                if STD.contains(&tr.as_str()) && !local_arg {
                     return Err(format!("{}:1: only traits defined in the current crate can be implemented for arbitrary types (E0117)", it.line));
                 }
                 let t = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &[]).ok());
