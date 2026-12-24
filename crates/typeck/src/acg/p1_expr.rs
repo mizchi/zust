@@ -2707,7 +2707,20 @@ impl Cx<'_> {
                     Expr::Ref(*m, Box::new(Expr::Index(Box::new(yb), Box::new(Expr::Range(None, None, false)), crate::parse::Span::default())))
                 };
                 let ne: &Expr = self.keep_expr(ne);
-                self.expr(ne, expected)
+                let result = self.expr(ne, expected)?;
+                // The return check walks the original &*place. Preserve the
+                // loan created by the lowered as_str() or range borrow there.
+                if self.bk_on() {
+                    let mut sources = Vec::new();
+                    self.bk_direct_pub(ne, &mut sources);
+                    if let Some(loan) = sources.into_iter().find_map(|src| match src {
+                        borrowck::Src::Loan(loan) => Some(loan),
+                        _ => None,
+                    }) {
+                        self.bk.loan_of.insert(&**x as *const Expr as usize, loan);
+                    }
+                }
+                Ok(result)
             }
             // (deref coercion of a guard: `&g` where a `&T` (or `&[U]` / `&str` of a Vec / String T) is expected, with
             // g a RefCell's Ref / RefMut or a MutexGuard: `&*g`)

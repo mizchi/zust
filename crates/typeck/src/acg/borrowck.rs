@@ -2892,7 +2892,16 @@ impl Bk {
                             }) {
                                 errs.push(BkError { sp: *sp, msg: "captured variable cannot escape `FnMut` closure body (what is returned holds a mutable borrow of a capture)".to_string() });
                             }
-                            for &ln in &ls {
+                            // A closure parameter pattern such as |ref line| borrows
+                            // the owned argument. A view like line.as_str() reborrows
+                            // that argument through the binding. An argument containing
+                            // references can instead return a borrow of the input data.
+                            let owned_parameters = through[ls.len()..].iter().filter(|&&ln| {
+                                let place = &self.loans[ln as usize].place;
+                                let local = &self.locals[place.local as usize];
+                                !local.refs && synthetic_param(&local.name)
+                            });
+                            for &ln in ls.iter().chain(owned_parameters) {
                                 let lo = &self.loans[ln as usize];
                                 if lo.place.owned_len() == lo.place.proj.len() {
                                     if lo.capture && self.ret_data && lo.place.proj.is_empty() && matches!(self.locals[lo.place.local as usize].ty, Ty::Ref(false, _)) {
