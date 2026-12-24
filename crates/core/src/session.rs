@@ -30625,6 +30625,8 @@ struct CheckedBodies {
 /// Check concrete constant initializers even if no function refers to them. An associated
 /// constant is evaluated when a non-generic use needs its value.
 fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>, standalone: bool) {
+    let mut failures = Vec::new();
+    let mut overflows = Vec::new();
     let named = a.prog.consts.iter().take_while(|c| c.item < a.prog.prelude_from);
     let n_named = a.prog.consts.iter().take_while(|c| c.item < a.prog.prelude_from).count();
     for (ci, c) in named.chain(&a.prog.anonymous_consts).enumerate() {
@@ -30645,7 +30647,28 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>, stand
             if !errors.iter().any(|e| e == &error || e.contains(&used)) { errors.push(error); }
             continue;
         }
-        if c.name.contains("::") { continue; }
+        if c.name.contains("::") {
+            // Unused associated constants are not evaluated, but rustc lints
+            // arithmetic on literals even in a generic impl.
+            if c.ty.is_int() && c.expr.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'<' | b'>'))
+                && let Ok(expr) = crate::parse::parse_expr(&c.expr)
+                && let Expr::Binary(_, l, r, _) = crate::acg::strip_paren(&expr)
+                && matches!(crate::acg::strip_paren(l), Expr::Lit(..))
+                && matches!(crate::acg::strip_paren(r), Expr::Lit(..))
+                && let Err(msg) = a.prog.eval_const_placed(&expr, c.ty)
+                && msg.ends_with("which would overflow (E0080)")
+                && let Some(eq) = const_init_eq(src, &c.name, Some(a.items[c.item as usize].line), Some(&c.expr))
+                && let Some(error) = const_op_err(&a.prog, c.ty, src, eq)
+            {
+                let prefix = &src[..eq];
+                let pos = (prefix.lines().count() as u32, prefix.rsplit('\n').next().unwrap().chars().count() as u32);
+                let level = lint_source_scopes(src, "arithmetic_overflow", "").into_iter()
+                    .filter(|&(start, end, _, names)| start <= pos && pos < end && names & 1 != 0)
+                    .fold(1, |prev, (_, _, level, _)| if prev == 2 { prev } else { level });
+                if level > 0 { overflows.push(error); }
+            }
+            continue;
+        }
         if c.expr.contains('[') && c.expr.contains(';') && let Some(error) = const_initializer_diagnostic(a, src, c, huge_repeat) {
             errors.push(error);
             continue;
@@ -30712,7 +30735,63 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>, stand
         let root = root.unwrap_or(c);
         let msg = msg.split_once(": ").filter(|(p, _)| p.split(':').all(|x| x.parse::<usize>().is_ok())).map_or(msg.as_str(), |(_, m)| m);
         let diagnostic = place_const_error(a, src, root, msg);
-        if !errors.contains(&diagnostic) { errors.push(diagnostic); }
+        if !errors.contains(&diagnostic) { errors.push(diagnostic.clone()); }
+        failures.push((root, diagnostic));
+    }
+    if failures.len() > 1 {
+        suppress_dependent_const_errors(&failures, errors);
+    }
+    for overflow in overflows {
+        if let Some((pos, _)) = overflow.split_once(": ")
+            && !errors.iter().any(|e| e.starts_with(pos) && e[pos.len()..].starts_with(": "))
+        {
+            errors.push(format!("{pos}: this arithmetic operation will overflow"));
+        }
+    }
+}
+
+/// rustc checks the named constants in a body before executing its branches.
+/// A failure in an untaken arm can thus prevent a second operation from running.
+/// Inspect paths only on a failing compile, after collecting forward references.
+#[cold]
+fn suppress_dependent_const_errors(failures: &[(&crate::program::ConstDef, String)], errors: &mut Vec<String>) {
+    fn reads_failed(e: &Expr, failed: &FxSet<&str>, own: &str) -> bool {
+        match e {
+            Expr::Path(None, path) if path.segs.len() == 1 => {
+                let name = path.segs[0].name.as_str();
+                return name != own && failed.contains(name);
+            }
+            Expr::Closure(..) => return false,
+            _ => {}
+        }
+        let mut found = false;
+        crate::ast_closure::each_child_pub(e, &mut |x| found = found || reads_failed(x, failed, own));
+        found
+    }
+    let failed = failures.iter().filter(|(c, _)| c.stat.is_none() && c.name != "_")
+        .map(|(c, _)| c.name.as_str()).collect::<FxSet<_>>();
+    // Keep the original diagnostics for cycles. Only discard a dependent
+    // diagnostic if its cause is itself going to be reported.
+    let mut causes = FxSet::default();
+    let mut dependents = Vec::new();
+    for (c, diagnostic) in failures {
+        if let Ok(e) = crate::parse::parse_expr(&c.expr)
+            && reads_failed(&e, &failed, &c.name)
+        {
+            dependents.push((e, diagnostic, c.name.as_str()));
+        } else if failed.contains(c.name.as_str()) {
+            causes.insert(c.name.as_str());
+        }
+    }
+    loop {
+        let before = dependents.len();
+        dependents.retain(|(expr, diagnostic, name)| {
+            if !reads_failed(expr, &causes, name) { return true; }
+            errors.retain(|error| error != *diagnostic);
+            if failed.contains(name) { causes.insert(*name); }
+            false
+        });
+        if dependents.len() == before { break; }
     }
 }
 

@@ -8683,7 +8683,13 @@ fn const_overflow_and_division_by_zero_are_e0080_at_the_operation() {
     let src = "static mut A: u8 = 255 + 1;\nfn main() {}";
     assert_eq!(all(src), vec![max1(1, 20)]);
     let src = "const B: u8 = 255+1;\nconst A: u8 = if false { B } else { 255+1 };\nfn main() { let _ = A; }";
-    assert_eq!(all(src), vec![max1(1, 15), max1(2, 37)]);
+    assert_eq!(all(src), vec![max1(1, 15)]);
+    let src = "const C: u8 = if false { B } else { 1 / 0 };\nconst B: u8 = 255 + 1;\nfn main() {}";
+    assert_eq!(all(src), vec![max1(2, 15)]);
+    let src = "struct S;\nimpl S { const A: u8 = 255 + 1; }\nfn main() {}";
+    assert_eq!(all(src), vec![(2, 24, "this arithmetic operation will overflow".into())]);
+    let src = "struct S;\nimpl S {\n    #[warn(arithmetic_overflow)]\n    const WARN: u8 = 255 + 1;\n    const FAIL: u8 = 255 + 1;\n    #[allow(arithmetic_overflow)]\n    const ALLOW: u8 = 255 + 1;\n}\nfn main() {}";
+    assert_eq!(all(src), vec![(5, 22, "this arithmetic operation will overflow".into())]);
     let src = "struct S { bytes: [u8; 2] }\nconst _: u8 = 255+1;\nconst _: (u8, u8) = (1, 255+1);\nconst X: S = S { bytes: [0, 255+1] };\nfn main() {}";
     assert_eq!(all(src), vec![max1(2, 15), max1(3, 25), max1(4, 29)]);
     let src = "#![allow(arithmetic_overflow)]\nstruct T<X>(X);\nimpl<X> T<X> { const BAD: u8 = 255+1; }\nfn main() {}";

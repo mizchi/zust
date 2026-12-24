@@ -119,7 +119,17 @@ pub fn build_object(src0: &str, opt: bool) -> R<Vec<u8>> {
 
 /// The build path also places evaluation failures diagnosed while lowering a use.
 fn build_const_err(e: String, src: &str, a: &Analysis) -> String {
-    if e.ends_with("(E0080)") { const_err_line(e, src, a) } else { e }
+    if !e.ends_with("(E0080)") { return e; }
+    let from_use = e.starts_with("0:1: in constant `");
+    let placed = const_err_line(e, src, a);
+    if from_use {
+        // Codegen can reach a bad constant before the final initializer pass.
+        let mut errors = vec![placed];
+        collect_const_errors(a, src, &mut errors, false);
+        errors.join("\n")
+    } else {
+        placed
+    }
 }
 
 /// Makes an executable from source (no cache and no parallelism)
@@ -495,7 +505,7 @@ impl Session {
         let mut errors = Vec::new();
         // (a name a constant's value writes that resolves to nothing: build_output looked before the code)
         collect_const_errors(a, src, &mut errors, false);
-        if let Some(err) = errors.into_iter().next() { return Err(err); }
+        if !errors.is_empty() { return Err(errors.join("\n")); }
         let insts = insts.into_inner().unwrap();
         self.record_bodies(a, &insts, &blobs);
         if let Some(tm) = tm {
