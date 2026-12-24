@@ -1211,6 +1211,7 @@ impl<'p> Cx<'p> {
             clo_ret_param: vec![],
             clo_ret_from: vec![],
             clo_ret_no_caps: vec![],
+            opaque_closure_returns: vec![],
             poll_cx_apart: None,
             seg_self: None,
             seg_targs: None,
@@ -3059,6 +3060,8 @@ pub struct Cx<'p> {
     /// The closures whose result is made of none of their captures, as the body is written
     /// (borrowck::closure_value_uses): a call's result holds nothing the closure borrows
     pub clo_ret_no_caps: Vec<u32>,
+    /// Closure base types returning an opaque value from a call in this body.
+    pub opaque_closure_returns: Vec<u32>,
     /// Whether no `poll` method of the program has a result that borrows its context argument (Cx::polls_keep_context_apart)
     pub poll_cx_apart: Option<bool>,
     pub seg_self: Option<Ty>,

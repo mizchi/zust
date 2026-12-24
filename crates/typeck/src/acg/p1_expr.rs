@@ -5704,6 +5704,13 @@ impl Cx<'_> {
         }
         let param_bounds = self.texts.closure_param_bounds.get(&(c as *const Expr as usize)).cloned();
         let cd = &prog.closures[&cid];
+        if !prog.ref_dispatch.is_empty() && !prog.opaque.is_empty()
+            && let Expr::Call(callee, _) = strip_paren(body)
+            && let Some((id, _)) = self.callee(callee)
+            && prog.opaque.contains(&id)
+        {
+            self.opaque_closure_returns.push(cd.sid);
+        }
         let sig0 = &prog.sigs[cid as usize];
         let ng = sig0.generics.len();
         let mut sol: Vec<Option<Ty>> = vec![None; ng];
