@@ -22,7 +22,8 @@ Only deterministic numbers are logged (wall-clock times move by 10-30% between r
   (the least of 3) and of a build after editing the app.
 - with --lsp: the instructions of one zust-analyzer session of bench/lsp_parity.py on zustc's sources as of REF_COMMIT
   (a snapshot unpacked once under the work directory: the checkout's own sources grow with the code, which would move
-  the count without any change to the server). It moves by ~0.1% run to run (the client polls until the index is ready).
+  the count without any change to the server), with that commit's dependencies in a CARGO_HOME of its own and without
+  the server's crate-level check. It moves by ~0.1% run to run (the client polls until the index is ready).
 - patterns: bench/gen_patterns.py mix 4 (the shapes of application code: an interpreter, record processing, error
   handling with `?`, state machines, trait-object plugins, zero-copy parsing with lifetimes, macro_rules!, nested
   modules, generic containers; 2600 lines): `check` (the least of 3) and a build after editing one function.
@@ -196,6 +197,17 @@ def lsp_tree():
     return d
 
 
+def lsp_cargo_home(tree):
+    """a CARGO_HOME with the crates of the snapshot's Cargo.lock and nothing else. The server indexes the sources of the
+    workspace's dependencies that it finds in the registry, so with the runner's own ~/.cargo the count depended on what
+    else had left them there: 5% more in a job that built wild (its dependency syn is one of the snapshot's) than in one
+    that took wild from the cache"""
+    d = os.path.join(WORK, f"lsp-cargo-{REF_COMMIT}")
+    subprocess.run(["cargo", "fetch", "--locked", "--quiet", "--target", "x86_64-unknown-linux-gnu"], check=True, cwd=tree,
+                   env=dict(os.environ, CARGO_HOME=d))
+    return d
+
+
 def lsp_kpi():
     """instructions (G) of one zust-analyzer session: the server binary is wrapped in cachegrind for one run"""
     za = os.path.join(ROOT, "target/release/zust-analyzer")
@@ -211,7 +223,11 @@ def lsp_kpi():
             f.write(f'#!/bin/sh\nexec env {tun} valgrind --tool=cachegrind --cache-sim=no --cachegrind-out-file={out} {real} "$@"\n')
         os.chmod(za + ".wrap", 0o755)
         os.replace(za + ".wrap", za)
-        env = dict(os.environ, ZUST_LSP_ROOT=lsp_tree())
+        tree = lsp_tree()
+        # (ZUST_ANALYZER_NO_CRATES: the crate-level check, which runs beside the requests: with it one binary counted 9.1
+        # to 10.7 G. It does not start while a dependency's sources are missing, as criterion's, a dev-dependency, were
+        # from the runners' ~/.cargo; here none are)
+        env = dict(os.environ, ZUST_LSP_ROOT=tree, CARGO_HOME=lsp_cargo_home(tree), ZUST_ANALYZER_NO_CRATES="1")
         subprocess.run([sys.executable, os.path.join(ROOT, "bench/lsp_parity.py"), "--servers", "zustc", "--targets", "zustc",
                         "--timeout", "600", "--json", os.path.join(WORK, "lsp.json"), "--out", os.path.join(WORK, "lsp.md")],
                        check=True, capture_output=True, cwd=ROOT, env=env)
