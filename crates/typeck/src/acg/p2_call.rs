@@ -10624,7 +10624,7 @@ impl Cx<'_> {
                             // required by the declared receiver.
                             if vt == receiver { break; }
                             let next = self.load_pointer_word(v, 0);
-                            self.free(v);
+                            self.free(v, Ty::Box(i), None);
                             v = next;
                             vt = Ty::Box(i);
                         }

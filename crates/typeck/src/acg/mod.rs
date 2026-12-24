@@ -2532,6 +2532,7 @@ pub enum Loc {
 const FOR_TAIL_START: i32 = 8;
 const FOR_TAIL_END: i32 = 16;
 const FOR_TAIL_ALLOCATION: i32 = 24;
+const FOR_TAIL_CAPACITY: i32 = 32;
 
 #[derive(Clone, Copy)]
 pub enum Place {
@@ -4184,7 +4185,18 @@ impl Cx<'_> {
         self.b.ins().call(f, args);
     }
 
+    fn global_hook(&self, name: &str) -> Option<u32> {
+        let id = *self.prog.index.get(name)?;
+        self.prog.item_of[id as usize].is_some_and(|i| i >= self.prog.prelude_from).then_some(id)
+    }
+
     fn alloc_box(&mut self, size: Value, align: u32) -> R<Value> {
+        if let Some(id) = self.global_hook("__exr_global_box_alloc") {
+            let f = self.fref(id, &self.prog.sigs[id as usize].clone());
+            let a = self.b.ins().iconst(types::I64, align as i64);
+            let call = self.b.ins().call(f, &[size, a]);
+            return Ok(self.b.inst_results(call)[0]);
+        }
         if align > 16 {
             return Ok(self.alloc_overaligned_box(size, align));
         }

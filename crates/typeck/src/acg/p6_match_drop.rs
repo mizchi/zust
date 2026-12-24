@@ -3580,8 +3580,11 @@ impl Cx<'_> {
     }
 
     /// Own the unvisited elements until the current loop's scope exits.
-    pub(crate) fn own_for_tail(&mut self, ptr: Value, len: Value, elem: Ty, heap: bool) -> StackSlot {
-        let tail = self.b.create_stack_slot(32, 8);
+    pub(crate) fn own_for_tail(&mut self, ptr: Value, len: Value, elem: Ty, heap: bool, capacity: Option<Value>) -> StackSlot {
+        let tail = self.b.create_stack_slot(if capacity.is_some() { 40 } else { 32 }, 8);
+        if let Some(n) = capacity {
+            self.b.ins().stack_store(n, tail, FOR_TAIL_CAPACITY);
+        }
         let zero = self.b.ins().iconst(PTR, 0);
         self.b.ins().stack_store(ptr, tail, 0);
         self.b.ins().stack_store(zero, tail, FOR_TAIL_START);
@@ -5209,7 +5212,10 @@ impl Cx<'_> {
                 let release = self.b.create_block();
                 self.b.ins().brif(allocation, release, &[], done, &[]);
                 self.b.switch_to_block(release);
-                self.free(allocation);
+                let capacity = if self.global_hook("__exr_global_box_free").is_some() {
+                    self.b.ins().stack_load(types::I64, tail, FOR_TAIL_CAPACITY)
+                } else { end };
+                self.free(allocation, Ty::Slice(intern(o.ty)), Some(capacity));
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(done);
                 return;
@@ -5362,7 +5368,20 @@ impl Cx<'_> {
         }
     }
 
-    pub(crate) fn free(&mut self, p: Value) {
+    /// GlobalAlloc::dealloc needs the layout used for allocation. For a
+    /// trait object or slice recover it from the live pointer metadata.
+    pub(crate) fn free(&mut self, p: Value, ty: Ty, metadata: Option<Value>) {
+        if let Some(id) = self.global_hook("__exr_global_box_free") {
+            let (size, align) = if let Some(meta) = metadata {
+                self.unsized_size_align(meta, ty)
+            } else {
+                let (size, align) = self.prog.size_align(ty);
+                (self.b.ins().iconst(types::I64, size as i64), self.b.ins().iconst(types::I64, align as i64))
+            };
+            let f = self.fref(id, &self.prog.sigs[id as usize].clone());
+            self.b.ins().call(f, &[p, size, align]);
+            return;
+        }
         if let Some(&fr) = self.prog.index.get(crate::prelude::BOX_FREE) {
             let sig = self.prog.sigs[fr as usize].clone();
             let f = self.fref(fr, &sig);
@@ -5490,7 +5509,7 @@ impl Cx<'_> {
                 self.b.ins().call_indirect(sr, dfn, &[data]);
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(done);
-                self.free(data);
+                self.free(data, Ty::Dyn(tr), Some(vt));
                 self.b.ins().jump(out, &[]);
                 self.b.switch_to_block(out);
             }
@@ -5531,7 +5550,8 @@ impl Cx<'_> {
                 let release = self.b.create_block();
                 self.b.ins().brif(allocated, release, &[], out, &[]);
                 self.b.switch_to_block(release);
-                self.free(ptr);
+                let length = self.load_fat_metadata(p, 0);
+                self.free(ptr, Ty::Slice(e), Some(length));
                 self.b.ins().jump(out, &[]);
                 self.b.switch_to_block(out);
             }
@@ -5544,7 +5564,7 @@ impl Cx<'_> {
                 self.b.switch_to_block(live);
                 let meta = self.load_fat_metadata(p, 0);
                 self.drop_dst_struct(ptr, meta, *inner)?;
-                self.free(ptr);
+                self.free(ptr, *inner, Some(meta));
                 self.b.ins().jump(out, &[]);
                 self.b.switch_to_block(out);
             }
@@ -5555,7 +5575,8 @@ impl Cx<'_> {
                 self.b.ins().brif(ptr, live, &[], out, &[]);
                 self.b.switch_to_block(live);
                 self.drop_in_place(ptr, *inner);
-                self.free(ptr);
+                let meta = if *inner == Ty::Str { Some(self.load_fat_metadata(p, 0)) } else { None };
+                self.free(ptr, *inner, meta);
                 self.b.ins().jump(out, &[]);
                 self.b.switch_to_block(out);
             }

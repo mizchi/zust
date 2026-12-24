@@ -853,7 +853,7 @@ impl Cx<'_> {
                 // (no bytes for zero-sized elements: the allocation is one byte, at the least)
                 let bytes = self.b.ins().imul_imm_s(n, es as i64);
                 let one = self.b.ins().iconst(types::I64, 1);
-                let sz = self.b.ins().umax(bytes, one);
+                let sz = if self.global_hook("__exr_global_box_alloc").is_some() { bytes } else { self.b.ins().umax(bytes, one) };
                 let np = self.alloc_box(sz, align)?;
                 if !self.clone_trivial(e, 0) {
                     let head = self.b.create_block();
@@ -883,7 +883,8 @@ impl Cx<'_> {
             }
             Ty::Box(inner) if !matches!(inner, Ty::Dyn(_)) => {
                 let (size, align) = self.prog.size_align(*inner);
-                let sz = self.b.ins().iconst(types::I64, size.max(1) as i64);
+                let n = if self.global_hook("__exr_global_box_alloc").is_some() { size } else { size.max(1) };
+                let sz = self.b.ins().iconst(types::I64, n as i64);
                 let np = self.alloc_box(sz, align)?;
                 let op = self.load_pointer_word(src, 0);
                 self.clone_elem(op, np, *inner)?;
@@ -1281,7 +1282,8 @@ impl Cx<'_> {
             }
             Ty::Box(inner) => {
                 let (size, align) = self.prog.size_align(*inner);
-                let sz = self.b.ins().iconst(types::I64, size.max(1) as i64);
+                let n = if self.global_hook("__exr_global_box_alloc").is_some() { size } else { size.max(1) };
+                let sz = self.b.ins().iconst(types::I64, n as i64);
                 let np = self.alloc_box(sz, align)?;
                 self.default_into(np, *inner)?;
                 self.b.ins().store(mf(), np, dst, 0);

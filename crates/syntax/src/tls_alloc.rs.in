@@ -1,0 +1,20 @@
+// The allocator can itself use a LocalKey. Keep runtime key bookkeeping on
+// the system heap, just like the thread context and individual key slots.
+unsafe fn __exr_tls_push<T>(v: &mut Vec<T>, item: T) {
+    unsafe {
+        if v.len == v.cap {
+            let n = if v.cap == 0 { 4 } else { v.cap * 2 };
+            v.ptr = __exr_realloc_ok(v.ptr as *mut u8, n * core::mem::size_of::<T>()) as *mut T;
+            v.cap = n;
+        }
+        v.ptr.add(v.len).write(item);
+        v.len += 1;
+    }
+}
+
+unsafe fn __exr_tls_free<T>(v: &mut Vec<T>) {
+    unsafe { __exr_free(v.ptr as *mut u8) };
+    v.ptr = 0usize as *mut T;
+    v.len = 0;
+    v.cap = 0;
+}

@@ -1329,6 +1329,10 @@ impl Cx<'_> {
         } else {
             rev
         };
+        // A consumed Vec's capacity can exceed its length, and neither is
+        // available from the loop's start/end indices after iteration.
+        let custom = self.global_hook("__exr_global_box_free").is_some();
+        let mut capacity = None;
         let (ptr, len, elem) = if let Some((ptr_off, len_off, elem)) = take_vec {
             let (base, off) = if is_place_expr(base_e) && self.const_of(base_e).is_none() {
                 let Place::Mem(base, off, _) = self.place(base_e)? else {
@@ -1346,6 +1350,10 @@ impl Cx<'_> {
             let len_off = off + len_off as i32;
             let ptr = self.load_pointer_word(base, ptr_off);
             let len = self.load_pointer_word(base, len_off);
+            if custom && let Some(Ty::Struct(sid)) = base_ty {
+                let field = self.prog.structs[sid as usize].fields.iter().find(|f| f.0 == "cap").ok_or("Vec needs a capacity")?;
+                capacity = Some(self.load_pointer_word(base, off + field.2 as i32));
+            }
             // Transfer the allocation and elements to the loop. The emptied Vec's drop is a no-op.
             let zero = self.b.ins().iconst(PTR, 0);
             self.store_scalar(Ty::Usize, zero, base, ptr_off);
@@ -1412,7 +1420,7 @@ impl Cx<'_> {
             && matches!(base_ty, Some(Ty::Array(..))) && self.needs_drop(elem)
         {
             self.scopes.push(vec![]);
-            Some(self.own_for_tail(ptr, len, elem, take_vec.is_some()))
+            Some(self.own_for_tail(ptr, len, elem, take_vec.is_some(), if custom { Some(capacity.unwrap_or(len)) } else { None }))
         } else {
             None
         };
@@ -4190,7 +4198,8 @@ impl Cx<'_> {
                 self.fn_kind_move_check(&cargs[0], want)?;
             }
             let (size, align) = self.prog.size_align(t);
-            let sz = self.b.ins().iconst(types::I64, size.max(1) as i64);
+            let n = if self.global_hook("__exr_global_box_alloc").is_some() { size } else { size.max(1) };
+            let sz = self.b.ins().iconst(types::I64, n as i64);
             let ptr = self.alloc_box(sz, align).or_else(|e| err(SP, e))?;
             self.write(Place::Mem(ptr, 0, t), v);
             self.rg_box(c, &cargs[0], t);
