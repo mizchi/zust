@@ -5625,6 +5625,10 @@ impl Inf<'_> {
         if matches!(name, "line" | "column") {
             return self.known(Ty::U32);
         }
+        // (`offset_of!(T, f).try_into()`, `mem::offset_of!(T, f)`: a usize, for the method's receiver)
+        if p.segs.last().is_some_and(|s| s.name == "offset_of") {
+            return self.known(Ty::Usize);
+        }
         // (`concat!("a", "b").to_string()`: a string literal's type, for the method's receiver)
         if matches!(name, "concat" | "stringify") {
             return self.known(Ty::Ref(false, intern(Ty::Str)));
