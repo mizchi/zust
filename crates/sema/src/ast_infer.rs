@@ -6319,9 +6319,19 @@ impl Inf<'_> {
             _ => "",
         };
         if matches!(pointer_macro, "addr_of" | "addr_of_mut") {
-            let Some(arguments) = ast_closure::macro_args_in(g, self.mbase) else { return self.var() };
-            let [place] = arguments.as_slice() else { return self.var() };
-            return self.expr_kept(Expr::RawRef(pointer_macro == "addr_of_mut", Box::new(place.clone())), false);
+            // (kept in margs and recorded, as try!'s, so the type checker reads the same tree: a place through a
+            // pointer, `addr_of_mut!(*{ let head = q.head; q.head = q.head.wrapping_offset(1); head })` (unsafe-libyaml's
+            // DEQUEUE!) and `addr_of_mut!((*p.wrapping_offset(i)).references)`, whose method calls need their records)
+            let k = g.as_ptr() as usize;
+            if !self.margs.contains_key(&k) {
+                let Some(arguments) = ast_closure::macro_args_in(g, self.mbase) else { return self.var() };
+                let [place] = arguments.as_slice() else { return self.var() };
+                self.keep.push(vec![Expr::RawRef(pointer_macro == "addr_of_mut", Box::new(place.clone()))]);
+                self.margs.insert(k, self.keep.len() - 1);
+            }
+            let x: *const Expr = &self.keep[self.margs[&k]][0];
+            // SAFETY: keep の要素は推論の終わりまで動かさない
+            return self.expr(unsafe { &*x });
         }
         // (x86's `div` by inline assembly, num-bigint's div_wide: the Rust block that divides and assigns the two
         //  places, as the code generator lowers it; recorded by position for it. Likewise an SSE2 instruction's, asm_sse2)

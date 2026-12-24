@@ -2839,6 +2839,13 @@ impl Cx<'_> {
                 let Some(x) = a.first() else {
                     return err(SP, format!("`{name}!` takes a place"));
                 };
+                // (the tree type inference read and recorded: `&raw mut *{ .. }` of unsafe-libyaml's DEQUEUE!, whose
+                // block's `q.head.wrapping_offset(1)` needs its records)
+                if let Some(args) = self.macro_args_of(g)
+                    && let [raw @ Expr::RawRef(..)] = args.as_slice()
+                {
+                    return self.expr(raw, expected.filter(|t| matches!(t, Ty::Ptr(..))));
+                }
                 // (`&x` as a raw pointer: the same address)
                 let src = if name == "addr_of_mut" { format!("&mut ({x})") } else { format!("&({x})") };
                 let e = crate::parse::parse_expr_at(&src, self.mbase)?;

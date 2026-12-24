@@ -2746,6 +2746,10 @@ impl Cx<'_> {
                     return err(expr_start(ptr), "expected raw pointer");
                 }
                 let r = self.keep_expr(Expr::Ref(*m, x.clone()));
+                // (the place's records on the copy: `(*p.wrapping_offset(i)).references`'s method call)
+                if let Expr::Ref(_, copy) = r {
+                    self.copy_lets(x, copy);
+                }
                 self.raw_ref += 1;
                 let v = self.reference(r, None);
                 self.raw_ref -= 1;
