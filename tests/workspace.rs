@@ -406,6 +406,218 @@ fn main() { println!("{:?}", worker::results()); }
     assert_eq!(actual, "(31, 32)\n");
 }
 
+/// serde_with's duration impls: a library's generic impl calls a trait's function through a where clause on the type
+/// the path names (`Secs::<F, S>::de(v)` under `where Secs<F, S>: De<Signed>`), beside an impl of the trait with other
+/// arguments for an instance of that type, which comes first (`impl De<Duration> for Secs<u64, Strict>`). The bound's
+/// impl is the one called, also in the check of the generic body, whose type arguments are placeholders
+#[test]
+fn dependency_impl_projection_by_trait_args_in_fields_and_bodies() {
+    // brotli-decompressor: alloc-no-stdlib's `trait Allocator<T> { type AllocatedMemory; }`, alloc-stdlib's
+    // `impl<T> Allocator<T> for StandardAlloc { type AllocatedMemory = WrapBox<T>; }`, and the decompressor's struct
+    // field `<StandardAlloc as Allocator<u8>>::AllocatedMemory` and generic body `AHC::AllocatedMemory`
+    let (actual, expected) = zustc_and_rustc(
+        "dependency_impl_projection_targs",
+        &[
+            ("ws.txt", "lib api api.rs edition=2021\nlib stdalloc stdalloc.rs api edition=2021\nlib decomp decomp.rs api stdalloc edition=2021\nbin app app.rs api stdalloc decomp edition=2021\n"),
+            ("api.rs", r#"
+pub trait SliceWrapper<T> {
+    fn slice(&self) -> &[T];
+}
+pub trait Allocator<T> {
+    type AllocatedMemory: SliceWrapper<T> + Default;
+    fn alloc_cell(&mut self, len: usize) -> Self::AllocatedMemory;
+}
+"#),
+            ("stdalloc.rs", r#"
+use api::{Allocator, SliceWrapper};
+#[derive(Default)]
+pub struct WrapBox<T>(Box<[T]>);
+impl<T> SliceWrapper<T> for WrapBox<T> {
+    fn slice(&self) -> &[T] {
+        &self.0
+    }
+}
+#[derive(Default, Clone, Copy)]
+pub struct StandardAlloc {}
+impl<T: Clone + Default> Allocator<T> for StandardAlloc {
+    type AllocatedMemory = WrapBox<T>;
+    fn alloc_cell(&mut self, len: usize) -> WrapBox<T> {
+        WrapBox(vec![T::default(); len].into_boxed_slice())
+    }
+}
+"#),
+            ("decomp.rs", r#"
+use api::{Allocator, SliceWrapper};
+use stdalloc::StandardAlloc;
+
+pub struct Decompressor<R>(Custom<R, <StandardAlloc as Allocator<u8>>::AllocatedMemory, StandardAlloc>);
+pub struct Custom<R, B: SliceWrapper<u8>, A: Allocator<u8>>(R, B, A);
+impl<R> Decompressor<R> {
+    pub fn new(r: R, n: usize) -> Self {
+        let mut alloc = StandardAlloc::default();
+        let buffer = <StandardAlloc as Allocator<u8>>::alloc_cell(&mut alloc, n);
+        Decompressor(Custom(r, buffer, alloc))
+    }
+    pub fn len(&self) -> usize {
+        (self.0).1.slice().len()
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct HuffmanCode {
+    pub bits: u8,
+}
+pub struct State<A8: Allocator<u8>, AHC: Allocator<HuffmanCode>> {
+    pub a8: A8,
+    pub ahc: AHC,
+    pub codes: AHC::AllocatedMemory,
+    pub bytes: A8::AllocatedMemory,
+}
+pub fn decode<A8: Allocator<u8>, AHC: Allocator<HuffmanCode>>(s: &mut State<A8, AHC>) -> usize {
+    let codes: AHC::AllocatedMemory = core::mem::replace(&mut s.codes, AHC::AllocatedMemory::default());
+    let n = codes.slice().len();
+    s.codes = s.ahc.alloc_cell(n + 2);
+    n * 10 + s.bytes.slice().len()
+}
+"#),
+            ("app.rs", r#"
+use api::{Allocator, SliceWrapper};
+use decomp::{decode, Decompressor, HuffmanCode, State};
+use stdalloc::StandardAlloc;
+fn main() {
+    println!("{}", Decompressor::new((), 6).len());
+    let (mut a8, mut ahc) = (StandardAlloc::default(), StandardAlloc::default());
+    let codes = <StandardAlloc as Allocator<HuffmanCode>>::alloc_cell(&mut ahc, 3);
+    let bytes = <StandardAlloc as Allocator<u8>>::alloc_cell(&mut a8, 4);
+    let mut s = State { a8, ahc, codes, bytes };
+    println!("{} {}", decode(&mut s), s.codes.slice().len());
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "6\n34 5\n");
+}
+
+#[test]
+fn where_clause_on_a_path_type_picks_the_impl_with_its_trait_arguments() {
+    let (actual, expected) = zustc_and_rustc(
+        "where_clause_trait_args",
+        &[
+            ("ws.txt", "lib dur dur.rs edition=2021\nbin app app.rs dur edition=2021\n"),
+            ("dur.rs", r#"
+use std::marker::PhantomData;
+use std::time::Duration;
+
+#[derive(Copy, Clone, Debug)]
+pub struct Signed {
+    pub neg: bool,
+    pub d: Duration,
+}
+
+impl Signed {
+    fn checked_div(mut self, rhs: u32) -> Option<Self> {
+        self.d = self.d.checked_div(rhs)?;
+        Some(self)
+    }
+}
+
+pub trait De<T> {
+    fn de(v: i64) -> Result<T, String>;
+}
+
+pub struct Strict;
+pub struct Secs<F, S>(PhantomData<(F, S)>);
+pub struct Milli<F, S>(PhantomData<(F, S)>);
+
+impl De<Duration> for Secs<u64, Strict> {
+    fn de(v: i64) -> Result<Duration, String> {
+        u64::try_from(v).map(Duration::from_secs).map_err(|_| "negative".to_string())
+    }
+}
+
+impl De<Signed> for Secs<u64, Strict> {
+    fn de(v: i64) -> Result<Signed, String> {
+        Ok(Signed { neg: v < 0, d: Duration::from_secs(v.unsigned_abs()) })
+    }
+}
+
+impl<F, S> De<Signed> for Milli<F, S>
+where
+    Secs<F, S>: De<Signed>,
+{
+    fn de(v: i64) -> Result<Signed, String> {
+        let dur = Secs::<F, S>::de(v)?;
+        let dur = dur.checked_div(1000).ok_or_else(|| "div".to_string())?;
+        Ok(dur)
+    }
+}
+"#),
+            ("app.rs", r#"
+use dur::{De, Milli, Secs, Signed, Strict};
+use std::time::Duration;
+
+fn main() {
+    let s = <Milli<u64, Strict> as De<Signed>>::de(-3000).unwrap();
+    println!("{} {:?}", s.neg, s.d);
+    println!("{:?}", <Secs<u64, Strict> as De<Duration>>::de(5));
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "true 3s\nOk(5s)\n");
+}
+
+/// tungstenite's util: an impl of a trait for `Result` under the name a `use` gives it (`use std::result::Result as
+/// StdResult;`), whose method a library's generic fn calls (`buf.read_from(&mut self.stream).no_block()`), is reached
+/// by the method's name when another crate instantiates the fn, as one written for `Result<T, E>` is
+#[test]
+fn blanket_impl_for_an_imported_std_type_name_reaches_dependents() {
+    let (actual, expected) = zustc_and_rustc(
+        "imported_std_type_impl",
+        &[
+            ("ws.txt", "lib nonblock nonblock.rs edition=2021\nbin app app.rs nonblock edition=2021\n"),
+            ("nonblock.rs", r#"
+mod util {
+    use std::{io::{Error as IoError, ErrorKind as IoErrorKind}, result::Result as StdResult};
+    pub trait NonBlockingError: Sized { fn into_non_blocking(self) -> Option<Self>; }
+    impl NonBlockingError for IoError {
+        fn into_non_blocking(self) -> Option<Self> { match self.kind() { IoErrorKind::WouldBlock => None, _ => Some(self) } }
+    }
+    pub trait NonBlockingResult { type Result; fn no_block(self) -> Self::Result; }
+    impl<T, E> NonBlockingResult for StdResult<T, E> where E: NonBlockingError {
+        type Result = StdResult<Option<T>, E>;
+        fn no_block(self) -> Self::Result {
+            match self { Ok(x) => Ok(Some(x)), Err(e) => match e.into_non_blocking() { Some(e) => Err(e), None => Ok(None) } }
+        }
+    }
+}
+pub mod machine {
+    use std::io::Read;
+    use crate::util::NonBlockingResult;
+    pub struct Machine<Stream> { pub stream: Stream }
+    impl<Stream: Read> Machine<Stream> {
+        pub fn round(mut self) -> std::io::Result<Option<usize>> {
+            let mut buf = [0u8; 8];
+            let read = self.stream.read(&mut buf).no_block()?;
+            Ok(read)
+        }
+    }
+}
+"#),
+            ("app.rs", r#"
+fn main() {
+    let machine = nonblock::machine::Machine { stream: std::io::Cursor::new(vec![1u8, 2, 3]) };
+    println!("{:?}", machine.round().unwrap());
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "Some(3)\n");
+}
+
 #[test]
 fn same_named_reference_traits_resolve_in_library_scope() {
     let (actual, expected) = zustc_and_rustc(
@@ -489,6 +701,265 @@ fn main() {
     );
     assert_eq!(actual, expected);
     assert_eq!(actual, "Choice(11) Choice(10) Choice(11)\nChoice(20) Choice(21)\nChoice(31)\n");
+}
+
+// (lzma-rust2's ppmd7 / ppmd8: each module's private `Records`, implemented for the same generic type with methods
+// of the same names; a dependent's program holds the library after its own lines, where each call still takes the
+// trait in its module's scope (`m.stamp(4) != EMPTY` a u32, not ppmd7's u16))
+#[test]
+fn same_named_private_traits_resolve_in_a_dependency_part() {
+    let (actual, expected) = zustc_and_rustc(
+        "private_trait_scope_dep",
+        &[
+            ("ws.txt", "lib ppmd ppmd.rs edition=2021\nbin app app.rs ppmd edition=2021\n"),
+            ("ppmd.rs", r#"
+pub struct Memory<B> {
+    bytes: B,
+}
+
+pub fn memory(n: usize) -> Memory<Vec<u8>> {
+    Memory { bytes: vec![0; n] }
+}
+
+pub fn bytes(m: &Memory<Vec<u8>>) -> &[u8] {
+    &m.bytes
+}
+
+pub mod ppmd7 {
+    use super::Memory;
+
+    trait Records {
+        fn stamp(&self, at: usize) -> u16;
+        fn set_stamp(&mut self, at: usize, v: u16);
+    }
+
+    impl<B: AsRef<[u8]> + AsMut<[u8]>> Records for Memory<B> {
+        fn stamp(&self, at: usize) -> u16 {
+            let b = self.bytes.as_ref();
+            u16::from_le_bytes([b[at], b[at + 1]])
+        }
+        fn set_stamp(&mut self, at: usize, v: u16) {
+            self.bytes.as_mut()[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    pub fn run<B: AsRef<[u8]> + AsMut<[u8]>>(m: &mut Memory<B>) -> u16 {
+        m.set_stamp(0, 0xfffe);
+        if m.stamp(0) != 0xffff { m.stamp(0) + 1 } else { 0 }
+    }
+}
+
+pub mod ppmd8 {
+    use super::Memory;
+
+    trait Records {
+        fn stamp(&self, at: usize) -> u32;
+        fn set_stamp(&mut self, at: usize, v: u32);
+    }
+
+    impl<B: AsRef<[u8]> + AsMut<[u8]>> Records for Memory<B> {
+        fn stamp(&self, at: usize) -> u32 {
+            let b = self.bytes.as_ref();
+            u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+        }
+        fn set_stamp(&mut self, at: usize, v: u32) {
+            self.bytes.as_mut()[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    const EMPTY: u32 = 0xffff_ffff;
+
+    pub fn run<B: AsRef<[u8]> + AsMut<[u8]>>(m: &mut Memory<B>) -> u32 {
+        m.set_stamp(4, 70000);
+        let mut n = 0;
+        while m.stamp(4) != EMPTY && n < 3 {
+            n += 1;
+        }
+        m.stamp(4) + n
+    }
+}
+"#),
+            ("app.rs", r#"
+fn main() {
+    let mut m = ppmd::memory(8);
+    println!("{} {}", ppmd::ppmd7::run(&mut m), ppmd::ppmd8::run(&mut m));
+    println!("{:?}", ppmd::bytes(&m));
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "65535 70003\n[254, 255, 0, 0, 112, 17, 1, 0]\n");
+}
+
+// (tracing-subscriber's program: sharded-slab's `C::validate()` of `impl<C: Config> CfgPrivate for C {}` in its
+// generic `Pool::new_with_config`, compiled in the dependent's program beside tracing-core's and tracing-log's
+// `trait Sealed`, two crates' traits of one name, which collide in no crate)
+#[test]
+fn blanket_trait_default_of_a_parameter_beside_same_named_traits_of_two_dependencies() {
+    let (actual, expected) = zustc_and_rustc(
+        "blanket_default_beside_two_crates_sealed",
+        &[
+            ("ws.txt", "lib core1 core1.rs edition=2021\nlib log1 log1.rs edition=2021\nlib slab slab.rs edition=2021\nbin app app.rs core1 log1 slab edition=2021\n"),
+            ("core1.rs", r#"
+mod private {
+    pub trait Sealed {}
+    impl Sealed for u8 {}
+}
+pub trait Field: private::Sealed {
+    fn get(&self) -> u8;
+}
+impl Field for u8 {
+    fn get(&self) -> u8 {
+        *self + 1
+    }
+}
+pub fn first<T: Field>(xs: &[T]) -> u8 {
+    xs[0].get()
+}
+"#),
+            ("log1.rs", r#"
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for u16 {}
+}
+pub trait Level: sealed::Sealed {
+    fn rank(&self) -> u16;
+}
+impl Level for u16 {
+    fn rank(&self) -> u16 {
+        *self * 2
+    }
+}
+pub fn top<T: Level>(xs: &[T]) -> u16 {
+    xs.iter().map(|x| x.rank()).max().unwrap_or(0)
+}
+"#),
+            ("slab.rs", r#"
+use std::marker::PhantomData;
+
+pub trait Config: Sized {
+    const PAGE: usize = 4;
+}
+
+pub(crate) trait CfgPrivate: Config {
+    const SIZE: usize = Self::PAGE * 2;
+    fn validate() {
+        assert!(Self::SIZE.is_power_of_two(), "invalid config");
+    }
+    fn size() -> usize {
+        Self::SIZE
+    }
+}
+
+impl<C: Config> CfgPrivate for C {}
+
+pub struct DefaultConfig;
+impl Config for DefaultConfig {}
+
+pub struct Pool<C> {
+    pub size: usize,
+    _cfg: PhantomData<C>,
+}
+
+pub fn new_with_config<C: Config>() -> Pool<C> {
+    C::validate();
+    Pool { size: C::size(), _cfg: PhantomData }
+}
+"#),
+            ("app.rs", r#"
+struct Big;
+impl slab::Config for Big {
+    const PAGE: usize = 16;
+}
+fn main() {
+    let p = slab::new_with_config::<Big>();
+    let q = slab::new_with_config::<slab::DefaultConfig>();
+    println!("{} {} {} {}", p.size, q.size, core1::first(&[3u8, 4]), log1::top(&[5u16, 9, 2]));
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "32 8 4 18\n");
+}
+
+// (js-sys's program: wasm-bindgen's `T::Abi::join(..)` of `impl<T: WasmPrimitive> WasmAbi for T` in its convert::slices,
+// compiled in the dependent's program, where a crate's own two `Sealed` (futures-core's) give the part scopes of the
+// traits whose names collide: WasmAbi's collides with none, so no scope hides it)
+#[test]
+fn crate_paths_and_a_blanket_assoc_fn_on_a_primitive_in_a_dependency_part() {
+    let (actual, expected) = zustc_and_rustc(
+        "crate_path_blanket_assoc_fn_dep",
+        &[
+            ("ws.txt", "lib wb wb.rs edition=2021\nbin app app.rs wb edition=2021\n"),
+            ("wb.rs", r#"
+pub mod sealed_a {
+    pub trait Sealed {
+        fn tag(&self) -> u8 {
+            1
+        }
+    }
+    impl Sealed for u32 {}
+}
+
+pub mod sealed_b {
+    pub trait Sealed {
+        fn tag(&self) -> u8 {
+            2
+        }
+    }
+    impl Sealed for u32 {}
+}
+
+pub mod convert {
+    mod traits {
+        pub trait Prim: Copy {}
+        impl Prim for u32 {}
+        pub trait WasmAbi {
+            fn join(p: u32) -> Self;
+        }
+        impl<T: Prim + From<u32>> WasmAbi for T {
+            fn join(p: u32) -> Self {
+                T::from(p + 1)
+            }
+        }
+        pub trait FromWasmAbi {
+            type Abi: WasmAbi;
+            fn from_abi(a: Self::Abi) -> Self;
+        }
+    }
+    pub use self::traits::*;
+
+    pub mod slices {
+        use crate::convert::{FromWasmAbi, WasmAbi};
+
+        pub fn decode<T: FromWasmAbi>(ps: &[u32]) -> Vec<T> {
+            ps.iter().map(|&p| T::from_abi(T::Abi::join(p))).collect()
+        }
+    }
+}
+"#),
+            ("app.rs", r#"
+use wb::convert::FromWasmAbi;
+
+struct W(u32);
+impl FromWasmAbi for W {
+    type Abi = u32;
+    fn from_abi(a: u32) -> W {
+        W(a * 10)
+    }
+}
+
+fn main() {
+    let v: Vec<W> = wb::convert::slices::decode(&[1, 2]);
+    println!("{:?}", v.iter().map(|w| w.0).collect::<Vec<_>>());
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "[20, 30]\n");
 }
 
 // (clap's `impl From<OsStr> for std::ffi::OsString` beside the prelude's `String::from(&str)`, OsString being String
@@ -582,6 +1053,193 @@ pub fn run() -> (Option<u8>, Option<u8>, u32) {
     );
     assert_eq!(actual, expected);
     assert_eq!(actual, "(Some(4), Some(3), 7)\n");
+}
+
+#[test]
+fn glob_imported_module_shadows_an_extern_crate_of_its_name() {
+    // (prost's `mod string { use super::*; .. bytes::merge_one_copy(..) }`: `bytes` is the sibling module the glob
+    //  brings in, not the crate `bytes` the library depends on)
+    let (actual, expected) = zustc_and_rustc(
+        "glob_module_over_extern_crate",
+        &[
+            ("ws.txt", "lib bytes bytes.rs edition=2021\nlib codec codec.rs bytes edition=2021\nbin app app.rs codec edition=2021\n"),
+            ("bytes.rs", r#"
+pub trait Buf {
+    fn remaining(&self) -> usize;
+}
+pub fn merge_one_copy() -> &'static str {
+    "the crate's"
+}
+"#),
+            ("codec.rs", r#"
+pub mod encoding {
+    pub trait Buf {
+        fn take_byte(&mut self) -> u8;
+    }
+    impl Buf for &[u8] {
+        fn take_byte(&mut self) -> u8 {
+            let b = self[0];
+            *self = &self[1..];
+            b
+        }
+    }
+    pub mod bytes {
+        use super::Buf;
+        pub(super) fn merge_one_copy<B: Buf>(value: &mut Vec<u8>, buf: &mut B) -> Result<(), String> {
+            let n = buf.take_byte();
+            for _ in 0..n {
+                value.push(buf.take_byte());
+            }
+            Ok(())
+        }
+    }
+    pub mod string {
+        use super::*;
+        #[allow(unused_imports)]
+        use ::bytes::Buf as _;
+        pub fn merge<B: Buf>(value: &mut String, buf: &mut B) -> Result<(), String> {
+            let mut v = std::mem::take(value).into_bytes();
+            bytes::merge_one_copy(&mut v, buf)?;
+            *value = String::from_utf8(v).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+    }
+}
+"#),
+            ("app.rs", r#"
+fn main() {
+    let mut s = String::from("ab");
+    let mut buf: &[u8] = &[3, b'x', b'y', b'z'];
+    codec::encoding::string::merge(&mut s, &mut buf).unwrap();
+    println!("{s}");
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "abxyz\n");
+}
+
+#[test]
+fn root_extern_crate_by_super_and_crate_paths_in_a_library() {
+    // (dirs-sys's `mod target_unix { use super::libc; .. libc::sysconf(..) }` beside the root's `extern crate libc;`,
+    //  edition 2015: `super` / `crate` reach the crate the root's item names)
+    let (actual, expected) = zustc_and_rustc(
+        "root_extern_crate_by_super",
+        &[
+            ("ws.txt", "lib sys sys.rs edition=2015\nlib dirsys dirsys.rs sys edition=2015\nbin app app.rs dirsys edition=2021\n"),
+            ("sys.rs", r#"
+pub const SC: i32 = 70;
+pub unsafe fn sysconf(n: i32) -> i64 {
+    n as i64 * 2
+}
+"#),
+            ("dirsys.rs", r#"
+extern crate sys;
+mod unix {
+    use super::sys;
+    pub fn home() -> i64 {
+        return fallback();
+        fn fallback() -> i64 {
+            unsafe { sys::sysconf(sys::SC) }
+        }
+    }
+    pub fn twice() -> i64 {
+        ::sys::SC as i64 + crate::sys::SC as i64 + self::super::sys::SC as i64
+    }
+}
+pub use self::unix::{home, twice};
+"#),
+            ("app.rs", r#"
+fn main() {
+    println!("{} {}", dirsys::home(), dirsys::twice());
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "140 210\n");
+}
+
+#[test]
+fn blanket_trait_of_a_crate_the_body_does_not_see_is_not_its_method() {
+    // (tower's `self.inner.get_mut().call(request)` in BoxService, instantiated by tonic, whose `impl<T: Service<..>, ..>
+    //  GrpcService<ReqBody> for T` gives a `call` too: a dependency's body does not see the trait of a crate it does not
+    //  depend on, and calls the Box's `Service::call`)
+    let (actual, expected) = zustc_and_rustc(
+        "blanket_trait_of_an_unseen_crate",
+        &[
+            ("ws.txt", "lib svc svc.rs edition=2021\nlib boxed boxed.rs svc edition=2021\nbin app app.rs boxed svc edition=2021\n"),
+            ("svc.rs", r#"
+pub trait Service<R> {
+    type Response;
+    fn call(&mut self, req: R) -> Self::Response;
+}
+impl<S: Service<R> + ?Sized, R> Service<R> for Box<S> {
+    type Response = S::Response;
+    fn call(&mut self, req: R) -> S::Response {
+        (**self).call(req)
+    }
+}
+"#),
+            ("boxed.rs", r#"
+use svc::Service;
+pub struct Wrapper<T>(T);
+impl<T> Wrapper<T> {
+    pub fn get_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+pub struct BoxService<R, U> {
+    inner: Wrapper<Box<dyn Service<R, Response = U>>>,
+}
+impl<R, U> BoxService<R, U> {
+    pub fn new<S: Service<R, Response = U> + 'static>(s: S) -> Self {
+        BoxService { inner: Wrapper(Box::new(s)) }
+    }
+}
+impl<R, U> Service<R> for BoxService<R, U> {
+    type Response = U;
+    fn call(&mut self, req: R) -> U {
+        self.inner.get_mut().call(req)
+    }
+}
+"#),
+            ("app.rs", r#"
+use svc::Service;
+pub struct Resp<B>(B);
+trait Grpc<B> {
+    type Body;
+    fn call(&mut self, req: B) -> Self::Body;
+}
+impl<T, B, Body> Grpc<B> for T
+where
+    T: Service<B, Response = Resp<Body>>,
+{
+    type Body = Body;
+    fn call(&mut self, req: B) -> Body {
+        Service::call(self, req).0
+    }
+}
+struct Echo;
+impl Service<u32> for Echo {
+    type Response = Resp<u64>;
+    fn call(&mut self, req: u32) -> Resp<u64> {
+        Resp(req as u64 * 3)
+    }
+}
+fn main() {
+    let mut b = boxed::BoxService::new(Echo);
+    let r: Resp<u64> = Service::call(&mut b, 5);
+    println!("{}", r.0);
+    let via: u64 = Grpc::call(&mut b, 7);
+    println!("{via}");
+}
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "15\n21\n");
 }
 
 #[test]

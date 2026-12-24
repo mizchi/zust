@@ -144,3 +144,13 @@ fn typescript_functions_are_imported() {
     let (ok, err) = zsc(&d.join("e.zsc"));
     assert!(!ok && err.contains("e.zsc:2:"), "{err}");
 }
+
+/// A stack trace has the lines of the .zsc file, and none of the JS made of it
+#[test]
+fn stack_traces_are_in_the_zsc_file() {
+    let (d, tmp) = project("node-register-trace");
+    let (ok, out, err) = run(&d, &tmp, "trace.ts");
+    assert!(ok, "{err}");
+    // (`ys[k]`; `boom(x)`, `xs.map`, after a character of two units; `boom(n)`, and the function TS calls)
+    assert_eq!(out, "6:5\n9:54 9:28\n13:28 12:8\n");
+}

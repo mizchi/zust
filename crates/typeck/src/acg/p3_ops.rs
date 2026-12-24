@@ -1949,7 +1949,10 @@ impl Cx<'_> {
         }
         let Some(preds) = self.prog.fn_preds.get(&self.root) else { return false };
         let names: Vec<&str> = self.prog.sigs[self.root as usize].generics.iter().map(|g| g.0.as_str()).collect();
-        preds.iter().any(|(syn, q, bs)| q.is_empty() && gives(bs) && self.prog.resolve_g(syn, &names).is_ok_and(|t| t == a))
+        // (a where clause's type of the fn's parameters, as the placeholder instance has it: tonic's `impl<'a, VE:
+        // ValueEncoding, T: ?Sized> PartialEq<&'a T> for MetadataValue<VE> where MetadataValue<VE>: PartialEq<T>`)
+        let is_a = |t: Ty| t == a || self.prog.has_param(t) && self.prog.match_ty(t, a, &mut vec![None; names.len()]);
+        preds.iter().any(|(syn, q, bs)| q.is_empty() && gives(bs) && self.prog.resolve_g(syn, &names).is_ok_and(is_a))
     }
 
     pub(crate) fn rhs_hint_from_impls(&self, cands: &[u32], lt: Ty, rhs: &Expr) -> Option<Ty> {
@@ -2706,6 +2709,7 @@ impl Cx<'_> {
                 return Err(self.at(at, format!("mismatched types: expected `()`, found `{t}`")));
             }
         }
+        let (tv, tt) = self.coerce_first_branch(tv, tt, result_ty, expected);
         self.finish_arm(tv, tt, merge, &mut result_ty, &mut param, SP)?;
         let kv_then = self.branch_facts(kv0.clone(), tt);
 
@@ -2779,6 +2783,16 @@ impl Cx<'_> {
     pub(crate) fn branch_common(&self, e: &Expr) -> Option<Ty> {
         // (the inference's own record of the expression, not peek's: it is asked of every if and match)
         self.lets.get(&(e as *const Expr as usize)).copied().filter(|t| matches!(t, Ty::Ref(false, Ty::Str) | Ty::Ref(_, Ty::Slice(_))))
+    }
+
+    /// A first branch's value, coerced to the reference expected of the match / if where it derefs to it: `Owned(s) =>
+    /// s` with `s: &Box<String>` in a fn returning `&str` (target-lexicon's CustomVendor::as_str). The branches after
+    /// are coerced to the type it gives, in finish_arm
+    pub(crate) fn coerce_first_branch(&mut self, v: Option<Value>, t: Ty, result_ty: Option<Ty>, expected: Option<Ty>) -> (Option<Value>, Ty) {
+        match (result_ty, expected) {
+            (None, Some(want @ Ty::Ref(..))) if t != want && self.deref_coerces_to(t, want) => self.deref_coerce(v, t, want),
+            _ => (v, t),
+        }
     }
 
     pub(crate) fn finish_arm(
@@ -3818,6 +3832,16 @@ impl Cx<'_> {
                 let m = if self.bk.place_mut && self.prog.method(sid, "deref_mut").is_some() { "deref_mut" } else { "deref" };
                 if let Some(did) = self.deref_impl_method(sid, m) {
                     let ret = self.prog.sigs[did as usize].ret;
+                    // (or to a Vec / an array: `self[..]` of bstr's `BString`, `Deref<Target = Vec<u8>>`)
+                    let seq = match self.strip_refs(ret) {
+                        Ty::Slice(_) | Ty::Array(..) => true,
+                        Ty::Struct(v) => self.vec_fields(v).is_some(),
+                        _ => false,
+                    };
+                    if seq && self.prog.sigs[did as usize].impl_trait.as_deref().is_some_and(|t| t == "Deref" || t == "DerefMut") {
+                        let d = self.keep_expr(mcall(paren(e), m, vec![]));
+                        return self.try_indexable_as(d, None);
+                    }
                     if matches!(self.strip_refs(ret), Ty::Slice(_)) {
                         let d = self.keep_expr(self.deref_call(e, sid, m));
                         return self.try_indexable_as(d, None);

@@ -1967,6 +1967,24 @@ const _: () = assert!(N > 1);
     }
 
     #[test]
+    fn an_impl_for_a_std_type_under_an_imported_name_is_open() {
+        // (tungstenite's util: an impl for `Result` under the name a `use` gives it is reached by its members' names,
+        // as one written for `Result<T, E>` is; not for a type the text defines under that name)
+        let src = r#"
+use std::{io::{Error as IoError}, result::Result as StdResult};
+pub trait NonBlockingResult { type Result; fn no_block(self) -> Self::Result; }
+impl<T, E> NonBlockingResult for StdResult<T, E> { type Result = StdResult<Option<T>, E>; fn no_block(self) -> Self::Result { todo!() } }
+impl<T> NonBlockingResult for Wrapped<T> { type Result = (); fn no_block(self) {} }
+pub struct Wrapped<T>(T);
+"#;
+        let items = items(src);
+        let impls: Vec<&StubItem> = items.iter().filter(|it| it.is_impl).collect();
+        assert_eq!(impls.len(), 2);
+        assert_eq!(impls[0].open_trait.as_deref(), Some("NonBlockingResult"));
+        assert_eq!(impls[1].open_trait, None);
+    }
+
+    #[test]
     fn const_argument_blocks_stay_with_their_impl() {
         let src = r#"
 struct Bytes<const N: usize>([u8; N]);

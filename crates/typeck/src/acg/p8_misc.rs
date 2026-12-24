@@ -212,6 +212,47 @@ impl Cx<'_> {
     }
 }
 
+/// Whether e calls an inherent fn without `self` that has impls for several instances of its type (std's
+/// `NonZero::new` of each `NonZero<T>`): which impl it is, its literal arguments and where the result goes tell, as
+/// only inference sees (zip's `const DEFAULT: Self = DateTime { datepart: NonZero::new(0b..).unwrap(), .. }` for a
+/// `NonZero<u16>` field)
+fn calls_instance_overload(prog: &crate::program::Program, e: &Expr, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let go = |x: &Expr| calls_instance_overload(prog, x, depth + 1);
+    match e {
+        Expr::Call(f, args) => {
+            let overloaded = match &**f {
+                Expr::Path(None, p) if let [.., owner, name] = p.segs.as_slice() && !args.is_empty() => {
+                    prog.overloads.get(&format!("{}::{}", owner.name, name.name)).is_some_and(|group| {
+                        let mut selfs = group.iter().filter_map(|&c| {
+                            let s = &prog.sigs[c as usize];
+                            (!s.has_self && s.impl_trait.is_none()).then_some(s.self_ty).flatten()
+                        });
+                        selfs.next().is_some_and(|first| selfs.any(|t| t != first))
+                    })
+                    // (or the one generic impl's, `impl<T: ZeroablePrimitive> NonZero<T> { const fn new(n: T) }`, of a
+                    // literal argument: T is the one the expected result gives, as for a `let`'s)
+                    || owner.args.is_empty() && args.iter().any(|a| matches!(a, Expr::Lit(..)))
+                        && prog.index.get(&format!("{}::{}", owner.name, name.name)).is_some_and(|&id| {
+                            let s = &prog.sigs[id as usize];
+                            !s.has_self && s.impl_trait.is_none() && s.self_ty.is_some_and(|t| prog.has_param(t))
+                        })
+                }
+                _ => false,
+            };
+            overloaded || go(f) || args.iter().any(go)
+        }
+        Expr::MethodCall(r, _, _, args, _) => go(r) || args.iter().any(go),
+        Expr::Struct(_, fields, base) => fields.iter().any(|(_, x)| go(x)) || base.as_deref().is_some_and(go),
+        Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().any(go),
+        Expr::Paren(x) | Expr::Ref(_, x) | Expr::Unary(_, x, _) | Expr::Cast(x, _) | Expr::Field(x, _, _) | Expr::Try(x) => go(x),
+        Expr::Binary(_, a, b, _) | Expr::Index(a, b, _) | Expr::Repeat(a, b) => go(a) || go(b),
+        _ => false,
+    }
+}
+
 /// The (leading elements, `..` (and `x @ ..`), trailing elements) of a slice pattern
 pub(crate) fn slice_parts(sp: &Pat) -> (Vec<&Pat>, Option<&Pat>, Vec<&Pat>) {
     let mut pre = vec![];
@@ -853,7 +894,7 @@ impl Cx<'_> {
                 // (no bytes for zero-sized elements: the allocation is one byte, at the least)
                 let bytes = self.b.ins().imul_imm_s(n, es as i64);
                 let one = self.b.ins().iconst(types::I64, 1);
-                let sz = self.b.ins().umax(bytes, one);
+                let sz = if self.global_hook("__exr_global_box_alloc").is_some() { bytes } else { self.b.ins().umax(bytes, one) };
                 let np = self.alloc_box(sz, align)?;
                 if !self.clone_trivial(e, 0) {
                     let head = self.b.create_block();
@@ -883,7 +924,8 @@ impl Cx<'_> {
             }
             Ty::Box(inner) if !matches!(inner, Ty::Dyn(_)) => {
                 let (size, align) = self.prog.size_align(*inner);
-                let sz = self.b.ins().iconst(types::I64, size.max(1) as i64);
+                let n = if self.global_hook("__exr_global_box_alloc").is_some() { size } else { size.max(1) };
+                let sz = self.b.ins().iconst(types::I64, n as i64);
                 let np = self.alloc_box(sz, align)?;
                 let op = self.load_pointer_word(src, 0);
                 self.clone_elem(op, np, *inner)?;
@@ -1019,13 +1061,25 @@ impl Cx<'_> {
             return Ok(None);
         }
         // For `X::default()`, if X has its own default (a hand-written impl Default for X / its own fn), call it
+        // (but not an impl for another instance of X: in bstr's `impl Default for Box<BStr>`, `Box::default()` where a
+        // `Box<[u8]>` is expected is std's)
+        let written = expected.or_else(|| self.lets.get(&(c as *const Expr as usize)).copied());
+        let other_instance = |prog: &crate::program::Program, id: u32| {
+            prog.sigs[id as usize].self_ty.is_some_and(|own| {
+                !prog.has_param(own) && written.is_some_and(|w| w != own && !prog.has_param(w) && !has_hole(prog, w) && match (w, own) {
+                    (Ty::Box(_), Ty::Box(_)) => true,
+                    (Ty::Struct(a), Ty::Struct(b)) => prog.base_of(a) == prog.base_of(b),
+                    _ => false,
+                } && prog.implements(w, "Default"))
+            })
+        };
         if qself.is_none() && path.segs.len() == 2 && path.segs[0].name != "Default" {
             if let Some(id) = self.prog.fn_by_p(&PPath::of(path), self.self_sid) {
-                if self.prog.sigs[id as usize].has_body {
+                if self.prog.sigs[id as usize].has_body && !other_instance(self.prog, id) {
                     return Ok(None);
                 }
             }
-            if self.callee(func).is_some_and(|(id, _)| self.prog.sigs[id as usize].has_body) {
+            if self.callee(func).is_some_and(|(id, _)| self.prog.sigs[id as usize].has_body && !other_instance(self.prog, id)) {
                 return Ok(None);
             }
         }
@@ -1281,7 +1335,8 @@ impl Cx<'_> {
             }
             Ty::Box(inner) => {
                 let (size, align) = self.prog.size_align(*inner);
-                let sz = self.b.ins().iconst(types::I64, size.max(1) as i64);
+                let n = if self.global_hook("__exr_global_box_alloc").is_some() { size } else { size.max(1) };
+                let sz = self.b.ins().iconst(types::I64, n as i64);
                 let np = self.alloc_box(sz, align)?;
                 self.default_into(np, *inner)?;
                 self.b.ins().store(mf(), np, dst, 0);
@@ -1456,7 +1511,7 @@ impl Cx<'_> {
         // A match arm can also carry the constant's declared type back into the scrutinee.
         // (and a `break` out of a loop with a literal value, `loop { break 5; }` of a `u32` constant)
         let infer_locals = crate::program::names_word(&src, "let") || matches!(ce, Expr::Match(..))
-            || crate::program::names_word(&src, "break");
+            || crate::program::names_word(&src, "break") || calls_instance_overload(prog, &ce, 0);
         let ce = match ce {
             Expr::Block(..) => ce,
             ce if infer_locals => Expr::Block(None, false, PBlock {
@@ -1469,7 +1524,7 @@ impl Cx<'_> {
         // (no line numbers for now: Sp carries no location)
         // (an impl's const: `Self` in it is the impl's type, `const ALIGN: usize = Self::BYTES - 1;` of `S::ALIGN` /
         // `v128 as Vector::ALIGN`)
-        let saved = (self.self_sid, self.env.self_ty);
+        let saved = (self.self_sid, self.env.self_ty, self.env.self_sid);
         // (the type the use names: `T` of `T::C`, `Holder<u8>` of `Holder::<u8>::C`, `u8` of `<u8 as Tr>::C`)
         let use_ty = |this: &Self| match p {
             Expr::Path(Some(q), _) => this.parse_ty(q).ok(),
@@ -1522,8 +1577,11 @@ impl Cx<'_> {
             None => None,
         };
         if let Some(st) = st {
+            // (the env's too, which the inference of an initializer's locals reads: `Self { limbs }` after `let mut limbs
+            // = [0; N];` is the impl's type, whose field makes the zeros u64s, not i32s (crypto-bigint's `Uint::ONE`))
             if let Ty::Struct(sid) = st {
                 self.self_sid = Some(sid);
+                self.env.self_sid = Some(sid);
             }
             self.env.self_ty = Some(st);
         }
@@ -1552,6 +1610,7 @@ impl Cx<'_> {
         self.cast_lints = saved_cast_lints;
         self.self_sid = saved.0;
         self.env.self_ty = saved.1;
+        self.env.self_sid = saved.2;
         if let Some(ps) = saved_params {
             self.env.params = ps;
         }

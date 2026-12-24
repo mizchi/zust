@@ -55,9 +55,9 @@ export default function zustscript({ args = [] } = {}) {
       const inside = serve || this.environment?.config?.consumer === "server";
       const asset = (wasm) => `import.meta.ROLLUP_FILE_URL_${this.emitFile({ type: "asset", name: basename(wasm), source: readFileSync(wasm) })}`;
       try {
-        const { js, deps } = await compileAsync(file, inside ? inline : asset, args);
+        const { js, map, deps } = await compileAsync(file, inside ? inline : asset, args);
         read(this, id, deps);
-        return { code: js, map: null };
+        return { code: js, map };
       } catch (e) {
         read(this, id, e.deps);
         this.error({ message: e.message, id: file, loc: e.loc });

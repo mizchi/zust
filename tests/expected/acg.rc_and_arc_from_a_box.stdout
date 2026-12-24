@@ -1,0 +1,8 @@
+oops 7 8 1 16
+Some(15)
+drops 0 count 1
+drops 1
+bad
+oops 1 2 Some(2)
+drops 2
+hey [] [3, 4] 5

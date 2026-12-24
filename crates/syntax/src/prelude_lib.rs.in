@@ -1812,15 +1812,29 @@ impl<T> Vec<T> {
     }
     // `v.splice(a..b, it)`: the range's elements as an iterator; `it` is put in their place when that is dropped, as
     // std's (the elements are taken out now: the Vec is borrowed while the iterator lives, so nothing sees it)
-    pub fn splice<I: IntoIterator<Item = T>>(&mut self, r: Range<usize>, replace_with: I) -> __VecSplice<T, I> {
-        if r.start > r.end {
-            panic!("slice index starts at {} but ends at {}", r.start, r.end);
+    // (any range of usize, `v.splice(..0, it)` too, as std's `R: RangeBounds<usize>`)
+    pub fn splice<R: RangeBounds<usize>, I: IntoIterator<Item = T>>(&mut self, r: R, replace_with: I) -> __VecSplice<T, I> {
+        let n = self.len;
+        let lo = match r.start_bound() {
+            Bound::Included(s) => *s,
+            Bound::Excluded(s) if *s == usize::MAX => panic!("range start index {} out of range for slice of length {}", *s, n),
+            Bound::Excluded(s) => *s + 1,
+            Bound::Unbounded => 0,
+        };
+        let hi = match r.end_bound() {
+            Bound::Included(e) if *e == usize::MAX => panic!("range end index {} out of range for slice of length {}", *e, n),
+            Bound::Included(e) => *e + 1,
+            Bound::Excluded(e) => *e,
+            Bound::Unbounded => n,
+        };
+        if lo > hi {
+            panic!("slice index starts at {} but ends at {}", lo, hi);
         }
-        if r.end > self.len {
-            panic!("range end index {} out of range for slice of length {}", r.end, self.len);
+        if hi > n {
+            panic!("range end index {} out of range for slice of length {}", hi, n);
         }
-        let mut removed = self.split_off(r.start);
-        let tail = removed.split_off(r.end - r.start);
+        let mut removed = self.split_off(lo);
+        let tail = removed.split_off(hi - lo);
         __VecSplice { vec: self as *mut Vec<T>, removed: removed.into_iter(), replace: Some(replace_with), tail: Some(tail) }
     }
     pub fn __flat_prep(&mut self) {
@@ -2595,6 +2609,42 @@ impl<T, F: FnMut(&T) -> bool> Iterator for SliceSplitN<T, F> {
 
 fn __exr_slice_splitn<T, F: FnMut(&T) -> bool>(s: &[T], n: usize, pred: F) -> SliceSplitN<T, F> {
     SliceSplitN { ptr: s.as_ptr(), len: s.len(), n: n, pred: pred }
+}
+
+// `s.rsplitn(n, |x| ..)`: at most n pieces from the back between the elements pred takes, the last one the rest
+// (typed-path's `file.rsplitn(2, |b| *b == b'.')`)
+pub struct SliceRSplitN<T, F> {
+    ptr: *const T,
+    len: usize,
+    n: usize,
+    pred: F,
+}
+
+impl<T, F: FnMut(&T) -> bool> Iterator for SliceRSplitN<T, F> {
+    type Item = &[T];
+    fn next(&mut self) -> Option<&[T]> {
+        if self.n == 0 {
+            return None;
+        }
+        self.n -= 1;
+        if self.n > 0 {
+            let mut i = self.len;
+            while i > 0 {
+                if (self.pred)(unsafe { &*self.ptr.add(i - 1) }) {
+                    let piece = unsafe { core::slice::from_raw_parts(self.ptr.add(i), self.len - i) };
+                    self.len = i - 1;
+                    return Some(piece);
+                }
+                i -= 1;
+            }
+            self.n = 0;
+        }
+        Some(unsafe { core::slice::from_raw_parts(self.ptr, self.len) })
+    }
+}
+
+fn __exr_slice_rsplitn<T, F: FnMut(&T) -> bool>(s: &[T], n: usize, pred: F) -> SliceRSplitN<T, F> {
+    SliceRSplitN { ptr: s.as_ptr(), len: s.len(), n: n, pred: pred }
 }
 
 fn __exr_slice_windows<T>(s: &[T], n: usize) -> Windows<T> {
@@ -4746,8 +4796,9 @@ pub trait Iterator {
         }
     }
     // (`a.to_lowercase().ne(b.to_lowercase())` (nom): the negation of eq)
+    // (Iterator's eq by its path: Self's own `PartialEq::eq(&self)` would be taken otherwise, typed-path's components)
     fn ne<I: Iterator>(self, other: I) -> bool {
-        !self.eq(other)
+        !Iterator::eq(self, other)
     }
     // (std's lexicographic lt / le / gt / ge of two sequences: by partial_cmp, false where it is None)
     fn lt<I: IntoIterator>(self, other: I) -> bool
@@ -6471,6 +6522,18 @@ impl<I: Iterator, P: FnMut(&I::Item) -> bool> Filter<I, P> {
         while let Some(x) = self.iter.next_back() {
             if (self.p)(&x) {
                 return Some(x);
+            }
+        }
+        None
+    }
+}
+
+// (bindgen's `self.parse_callbacks.iter().filter_map(|cb| f(cb.as_ref())).next_back()`)
+impl<I: Iterator, F: FnMut(I::Item) -> Option<B>, B> FilterMap<I, F, B> {
+    pub fn next_back(&mut self) -> Option<B> {
+        while let Some(x) = self.iter.next_back() {
+            if let Some(y) = (self.f)(x) {
+                return Some(y);
             }
         }
         None
@@ -9828,6 +9891,7 @@ pub trait Read {
     fn read_to_string(&mut self, buf: &mut String) -> Result<usize, IoError> { __exr_read_to_string(self, buf) }
     fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
     fn bytes(self) -> IoBytes<Self> where Self: Sized { IoBytes { inner: self } }
+    fn take(self, limit: u64) -> __IoTake<Self> where Self: Sized { __IoTake { inner: self, remaining: limit } }
 }
 
 // std::io::Write (bytes; Stdout and the others have methods of their own)
@@ -9879,6 +9943,22 @@ impl<W: Write + ?Sized> Write for &mut W {
     }
     fn write_fmt<'a>(&mut self, args: Arguments<'a>) -> Result<(), IoError> {
         (**self).write_fmt(args)
+    }
+}
+
+// (std's `impl<R: Read + ?Sized> Read for Box<R>`: a `Box<dyn Read>` is a reader by value, for `take` and a `R: Read`)
+impl<R: Read + ?Sized> Read for Box<R> {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize, IoError> {
+        (**self).read(out)
+    }
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), IoError> {
+        (**self).read_exact(out)
+    }
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize, IoError> {
+        (**self).read_to_end(out)
+    }
+    fn read_to_string(&mut self, out: &mut String) -> Result<usize, IoError> {
+        (**self).read_to_string(out)
     }
 }
 
@@ -10865,6 +10945,26 @@ impl From<NulError> for IoError {
     }
 }
 
+// (std's: a BufWriter's into_inner error as the io::Error of its flush, and its Debug)
+impl<W> From<IntoInnerError<W>> for IoError {
+    fn from(e: IntoInnerError<W>) -> IoError {
+        e.1
+    }
+}
+
+impl<W> Debug for IntoInnerError<W> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Debug::fmt(&self.1, f)
+    }
+}
+
+// (std's: a failed reservation is an OutOfMemory error, lzma-rust2's `blocks.try_reserve(1)?` in an io::Result)
+impl From<TryReserveError> for IoError {
+    fn from(_: TryReserveError) -> IoError {
+        IoError { code: 0, os: false, cx: (ErrorKind::OutOfMemory as usize) << 1 | 1 }
+    }
+}
+
 impl From<ErrorKind> for IoError {
     fn from(kind: ErrorKind) -> IoError {
         let code = if matches!(kind, ErrorKind::Interrupted) { 4 } else { 0 };
@@ -11372,6 +11472,13 @@ impl<T> Deref for __CowSized<T> {
     }
 }
 
+// (std's `impl<T: ?Sized + ToOwned> AsRef<T> for Cow<'_, T>`: zip's `self.data.as_ref()` of a `Cow<'a, ZipFileData>`)
+impl<T> AsRef<T> for __CowSized<T> {
+    fn as_ref(&self) -> &T {
+        &**self
+    }
+}
+
 impl<T: Clone> __CowSized<T> {
     pub fn to_mut(&mut self) -> &mut T {
         if let Self::Borrowed(value) = self {
@@ -11545,6 +11652,26 @@ impl From<String> for __CowOsStr {
 impl Debug for __CowOsStr {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         write!(f, "{:?}", &**self)
+    }
+}
+
+// (std's `impl PartialEq<&OsStr> for Cow<'_, OsStr>` and the like: `component == OsStr::new(".")`, an OsStr being a
+// str here)
+impl PartialEq<&str> for __CowOsStr {
+    fn eq(&self, other: &&str) -> bool {
+        &**self == *other
+    }
+}
+
+impl PartialEq<str> for __CowOsStr {
+    fn eq(&self, other: &str) -> bool {
+        &**self == other
+    }
+}
+
+impl PartialEq for __CowOsStr {
+    fn eq(&self, other: &__CowOsStr) -> bool {
+        &**self == &**other
     }
 }
 
@@ -14060,9 +14187,13 @@ pub fn __exr_fs_rename<P, Q>(from: P, to: Q) -> Result<(), IoError> {
     Ok(())
 }
 
+// (one fn per block: a block is selected by its first fn's name, and soft_link / symlink name only symlink)
 unsafe extern "C" {
     #[link_name = "link"]
     fn __exr_link(from: *const u8, to: *const u8) -> i32;
+}
+
+unsafe extern "C" {
     #[link_name = "symlink"]
     fn __exr_symlink(from: *const u8, to: *const u8) -> i32;
 }
@@ -14084,6 +14215,16 @@ pub fn __core_hard_link<P, Q>(from: P, to: Q) -> Result<(), IoError> {
 pub fn __core_soft_link<P, Q>(from: P, to: Q) -> Result<(), IoError> {
     let from = __exr_checked_fs_path(from.__as_bytes())?;
     let to = __exr_checked_fs_path(to.__as_bytes())?;
+    if unsafe { __exr_symlink(from.as_ptr(), to.as_ptr()) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(())
+}
+
+// std::os::unix::fs::symlink(original, link): fs::soft_link's
+pub fn __core_symlink<P, Q>(original: P, link: Q) -> Result<(), IoError> {
+    let from = __exr_checked_fs_path(original.__as_bytes())?;
+    let to = __exr_checked_fs_path(link.__as_bytes())?;
     if unsafe { __exr_symlink(from.as_ptr(), to.as_ptr()) } != 0 {
         return Err(IoError::last_os_error());
     }
@@ -15899,8 +16040,8 @@ impl<W: Write> BufWriter<W> {
     pub fn buffer(&self) -> &[u8] {
         &[]
     }
-    // (std's error is `IntoInnerError<BufWriter<W>>`, for a failed flush of the buffer; there is none here)
-    pub fn into_inner(self) -> Result<W, IoError> {
+    // (std's error, `IntoInnerError<BufWriter<W>>`, is for a failed flush of the buffer; there is none here)
+    pub fn into_inner(self) -> Result<W, IntoInnerError<BufWriter<W>>> {
         Ok(self.w)
     }
     // (`write!` into it: through the inner writer's io::Write, which a Vec<u8> or a File has and a str's write_str not)
@@ -17378,6 +17519,36 @@ impl<T, const N: usize> From<[T; N]> for Arc<[T]> {
             v.push(x);
         }
         Arc { p: __rc_vec(v) }
+    }
+}
+
+// (std's `impl<T: ?Sized> From<Box<T>> for Rc<T>` and Arc's, `Arc<dyn Error + Send + Sync>` from a boxed error: the
+// value's bytes moved into a box with the counts, keeping a trait object's vtable or a slice's length, and the Box's
+// allocation freed without dropping the value. An empty value's Box holds no allocation: a `Box<str>` of "" points
+// nowhere)
+fn __rc_from_box<T: ?Sized>(b: Box<T>) -> *mut T {
+    let raw = Box::into_raw(b);
+    let n = unsafe { core::mem::size_of_val(&*raw) };
+    let a = unsafe { core::mem::align_of_val(&*raw) };
+    let d = __rc_new_box(n, a);
+    unsafe {
+        core::ptr::copy_nonoverlapping(raw as *const u8, d, n);
+        if n != 0 {
+            __exr_free(raw as *mut u8);
+        }
+    }
+    raw.with_addr(d as usize)
+}
+
+impl<T: ?Sized> From<Box<T>> for Rc<T> {
+    fn from(b: Box<T>) -> Rc<T> {
+        Rc { p: __rc_from_box(b) }
+    }
+}
+
+impl<T: ?Sized> From<Box<T>> for Arc<T> {
+    fn from(b: Box<T>) -> Arc<T> {
+        Arc { p: __rc_from_box(b) }
     }
 }
 
@@ -18937,6 +19108,16 @@ fn __exr_thread_end(c: *mut __ThreadCtx) {
             __exr_free(p);
         }
         __exr_thread_release((*c).th);
+        // Keys without drop glue stay accessible while other destructors
+        // run. Only their storage remains to be released.
+        let mut i = 0;
+        while i < (*c).tls.len() {
+            let p = (*c).tls[i];
+            if p as usize > 1 {
+                __exr_free(p);
+            }
+            i += 1;
+        }
         __exr_drop_in_place(c);
         __exr_free(c as *mut u8);
         __exr_pthread_setspecific(__EXR_TLS_KEY, 0usize as *mut u8);
@@ -19022,6 +19203,9 @@ pub fn __exr_tls_slot<T>(k: &__TlsKey) -> *mut Option<T> {
 // (the value of the key has been made on this thread: its drop is registered now, after its initializer, as std's
 // lazy thread-locals do, so a value another one's initializer made first is dropped after it)
 pub fn __exr_tls_made<T>(k: &__TlsKey) {
+    if !core::mem::needs_drop::<T>() {
+        return;
+    }
     let i = __exr_atomic_load(&k.__tk as *const usize as *mut usize);
     let c = __exr_thread_ctx();
     unsafe {
@@ -33185,10 +33369,28 @@ fn __exr_str_starts_with<G>(s: &str, t: &str) -> bool {
 fn __exr_char_encode_utf8<G>(c: char, dst: &mut [u8]) -> &mut str {
     let n = __exr_char_len_utf8::<G>(c);
     if dst.len() < n {
-        panic!("encode_utf8: need {} bytes to encode U+{:X}, but the buffer has {}", n, c as u32, dst.len());
+        panic!("encode_utf8: need {} bytes to encode U+{:04X} but buffer has just {}", n, c as u32, dst.len());
     }
     __exr_char_utf8::<G>(c, dst.as_mut_ptr());
     unsafe { &mut *(&mut dst[..n] as *mut [u8] as *mut str) }
+}
+
+// (`c.encode_utf16(&mut buf)`: its one or two code units at the start of buf, a surrogate pair past U+FFFF
+// (unicode-bidi's utf16 reordering). Too short a buf panics, as std's)
+fn __exr_char_encode_utf16<G>(c: char, dst: &mut [u16]) -> &mut [u16] {
+    let code = c as u32;
+    let n = if code < 0x10000 { 1 } else { 2 };
+    if dst.len() < n {
+        panic!("encode_utf16: need {} bytes to encode U+{:04X} but buffer has just {}", n, code, dst.len());
+    }
+    if n == 1 {
+        dst[0] = code as u16;
+    } else {
+        let rest = code - 0x10000;
+        dst[0] = 0xD800 | (rest >> 10) as u16;
+        dst[1] = 0xDC00 | (rest & 0x3FF) as u16;
+    }
+    &mut dst[..n]
 }
 
 fn __exr_char_utf8<G>(c: char, p: *mut u8) -> usize {
@@ -33636,13 +33838,29 @@ impl<H> BuildHasherDefault<H> {
     pub fn new() -> BuildHasherDefault<H> {
         BuildHasherDefault { _h: PhantomData }
     }
-    pub fn default() -> BuildHasherDefault<H> {
-        BuildHasherDefault { _h: PhantomData }
-    }
-    pub fn clone(&self) -> BuildHasherDefault<H> {
+}
+
+// (std's, with no bound on H: a `S: Default` / `S: Clone` bound holds of it (gimli's
+// `IndexSet::<T, BuildHasherDefault<FnvHasher>>::default()`))
+impl<H> Default for BuildHasherDefault<H> {
+    fn default() -> BuildHasherDefault<H> {
         BuildHasherDefault { _h: PhantomData }
     }
 }
+
+impl<H> Clone for BuildHasherDefault<H> {
+    fn clone(&self) -> BuildHasherDefault<H> {
+        BuildHasherDefault { _h: PhantomData }
+    }
+}
+
+impl<H> PartialEq for BuildHasherDefault<H> {
+    fn eq(&self, _other: &BuildHasherDefault<H>) -> bool {
+        true
+    }
+}
+
+impl<H> Eq for BuildHasherDefault<H> {}
 
 
 impl<H> Debug for BuildHasherDefault<H> {
@@ -36780,6 +36998,32 @@ fn __exr_io_copy<R: Read + ?Sized, W: Write + ?Sized>(r: &mut R, w: &mut W) -> R
         };
         w.write_all(&chunk[..n])?;
         total += n as u64;
+    }
+}
+
+// std::io::repeat(byte): a reader of that byte without end (its `Repeat`; the prelude's own `repeat` is Iterator's)
+pub struct IoRepeat {
+    byte: u8,
+}
+
+fn __exr_io_repeat(byte: u8) -> IoRepeat {
+    IoRepeat { byte: byte }
+}
+
+impl Read for IoRepeat {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        let mut i = 0;
+        while i < buf.len() {
+            buf[i] = self.byte;
+            i += 1;
+        }
+        Ok(buf.len())
+    }
+}
+
+impl Debug for IoRepeat {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("Repeat { .. }")
     }
 }
 
@@ -40909,8 +41153,17 @@ impl Debug for Command {
             d.field("create_pidfd", &false);
             return d.finish();
         }
+        // (the directory, the program and arg0 are C strings in std's, written as a CStr's Debug writes them,
+        // `"it\'s"`; the other arguments and the variables' values as an OsStr's, `"it's"`)
+        let c_str = |s: &str, f: &mut Formatter| {
+            let mut b = s.as_bytes().to_vec();
+            b.push(0);
+            __exr_cstr_debug(&b, f)
+        };
         if let Some(cwd) = &self.__cwd {
-            write!(f, "cd {:?} && ", cwd)?;
+            f.write_str("cd ")?;
+            c_str(cwd.as_str(), f)?;
+            f.write_str(" && ")?;
         }
         let vars = self.__dbg_vars();
         if self.__env_clear {
@@ -40933,9 +41186,11 @@ impl Debug for Command {
             }
         }
         if self.prog.as_str() != arg0 {
-            write!(f, "[{:?}] ", self.prog)?;
+            f.write_str("[")?;
+            c_str(self.prog.as_str(), f)?;
+            f.write_str("] ")?;
         }
-        write!(f, "{:?}", arg0)?;
+        c_str(arg0, f)?;
         for a in self.args.iter() {
             write!(f, " {:?}", a)?;
         }
@@ -42140,3 +42395,4 @@ impl<T> IterMut<T> {
         unsafe { core::slice::from_raw_parts_mut(self.ptr.add(self.i), self.len - self.i) }
     }
 }
+

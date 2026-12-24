@@ -1,0 +1,4 @@
+DateTime { datepart: 33, timepart: 0 } 1 0
+Some(5) 255 5 4 900 None Some('x')
+7 8
+DateTime { datepart: 33, timepart: 1 }

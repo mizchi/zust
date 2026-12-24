@@ -100,7 +100,16 @@ fn iter_chain(src: &str) -> bool {
     // macro expansions with spaces between the method and its arguments.
     for at in memchr::memmem::find_iter(b, b"iter") {
         let end = at + if b[at + 4..].starts_with(b"_mut") { 8 } else { 4 };
-        let Some(end) = empty_call(end) else { continue };
+        let Some(end) = empty_call(end) else {
+            // (a path's call of a collection, `Vec::into_iter(v).fold(..)` (cexpr): its IntoIter by value, which
+            // the code generator makes only with the iterators)
+            if !b[at + 4..].starts_with(b"_mut") && src[..at].ends_with("into_") && src[..at - 5].trim_end().ends_with("::")
+                && src[at + 4..].trim_start().starts_with('(')
+            {
+                return true;
+            }
+            continue;
+        };
         let mut j = end;
         // Direct loops over slices (including simple adapters) lower to
         // indexing. Other uses need the actual iterator constructor, even
@@ -1311,7 +1320,7 @@ const SHADOWABLE: &[&str] = &[
     "SocketAddr", "AddrParseError", "RwLock", "SystemTime", "SystemTimeError", "Bound", "Arguments", "Thread", "ThreadId",
     "Once", "OnceState", "Layout", "LayoutError", "System", "GlobalAlloc", "Global", "Allocator", "AllocError", "Condvar", "WaitTimeoutResult", "RandomState", "ControlFlow", "Repeat",
     "File", "OpenOptions", "Metadata", "FileType", "FileTimes", "Permissions", "RawFd", "AsRawFd", "FromRawFd", "IntoRawFd", "OwnedFd", "BorrowedFd", "AsFd", "TcpStream", "TcpListener", "UdpSocket", "Shutdown", "ToSocketAddrs", "Incoming", "UnixStream", "UnixListener", "UnixDatagram", "SocketAddrExt", "CommandExt", "ReadDir", "DirEntry", "DecodeUtf16", "DecodeUtf16Error",
-    "DirBuilder", "DirBuilderExt", "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FpCategory", "JoinPathsError", "EscapeAscii",
+    "DirBuilder", "DirBuilderExt", "MetadataExt", "OpenOptionsExt", "PermissionsExt", "FileExt", "FpCategory", "JoinPathsError", "EscapeAscii",
     "Instant", "Any",
     "Binary", "Octal", "LowerHex", "UpperHex", "LowerExp", "UpperExp", "Pointer",
     "LockResult", "TryLockResult", "TryLockError", "ErrorKind", "Alignment", "Backtrace", "BacktraceStatus", "Location", "ParseBoolError", "ParseCharError",
@@ -3564,6 +3573,53 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     select_with_in(user_src, user_items, cache, None)
 }
 
+/// Pick the configured static after cfg expansion. The session diagnoses
+/// duplicates, malformed attributes and invalid allocator types separately.
+#[cold]
+fn allocator_static<'a>(src: &'a str, items: &[SrcItem]) -> Option<&'a str> {
+    for item in items {
+        let text = &src[item.start..item.end];
+        if !text.contains("global_allocator") { continue; }
+        let tokens = crate::lexer::tokenize_shared(text.as_bytes());
+        let word = |i: usize| tokens.get(i).map_or("", |&(_, a, b)| &text[a..b]);
+        for i in 0..tokens.len() {
+            if word(i) == "#" && word(i + 1) == "[" && word(i + 2) == "global_allocator" && word(i + 3) == "]" {
+                let at = (i + 4..tokens.len()).find(|&k| word(k) == "static")?;
+                return Some(word(at + 1));
+            }
+        }
+    }
+    None
+}
+
+#[cold]
+fn with_global_allocator(mut out: String, name: &str) -> String {
+    if !out.contains("pub struct Vec<T>") { return out; }
+    out = out.replace("__exr_realloc_ok(self.ptr as *mut u8, bytes)", "__exr_global_resize::<T>(self.ptr as *mut u8, self.cap, c, true)")
+        .replace("__exr_realloc_ok(self.ptr as *mut u8, cap * sz)", "__exr_global_resize::<T>(self.ptr as *mut u8, self.cap, cap, true)")
+        .replace("__exr_realloc(self.ptr as *mut u8, capacity * size)", "__exr_global_resize::<T>(self.ptr as *mut u8, self.cap, capacity, false)")
+        // A boxed slice has no capacity word. Its deallocator must be
+        // given the same byte count as the original allocation.
+        .replace("let p = self.ptr;\n        let n = self.len;\n        __core_forget(self);",
+            "let n = self.len; let p = unsafe { __exr_global_resize::<T>(self.ptr as *mut u8, self.cap, n, true) as *mut T }; __core_forget(self);")
+        .replace("let p = self.vec.ptr;\n        let n = self.vec.len;\n        __core_forget(self);",
+            "let n = self.vec.len; let p = unsafe { __exr_global_resize::<u8>(self.vec.ptr, self.vec.cap, n, true) }; __core_forget(self);")
+        .replacen("__exr_free(self.ptr as *mut u8);", "__exr_global_release::<T>(self.ptr as *mut u8, self.cap);", 1);
+    // The allocator's System fallback must not dispatch back to itself.
+    for function in ["alloc", "alloc_zeroed", "dealloc", "realloc"] {
+        out = out.replace(&format!("__core_{function}("), &format!("__exr_system_raw_{function}("));
+    }
+    out.push_str(&include_str!("global_alloc.rs.in").replace("__EXR_ALLOCATOR", name));
+    if out.contains("struct __ThreadCtx {") {
+        for field in ["tls", "tls_drop", "tls_order"] {
+            out = out.replace(&format!("(*c).{field}.push("), &format!("__exr_tls_push(&mut (*c).{field}, "));
+        }
+        out = out.replace("__exr_drop_in_place(c);", "__exr_tls_free(&mut (*c).tls); __exr_tls_free(&mut (*c).tls_drop); __exr_tls_free(&mut (*c).tls_order); __exr_drop_in_place(c);");
+        out.push_str(include_str!("tls_alloc.rs.in"));
+    }
+    out
+}
+
 /// select_with, its texts looked for by part where deps has a dependencies' part (PreludeScan::by_part)
 pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCache, deps: Option<&mut crate::front::DepMemo>) -> String {
     let all = items();
@@ -4285,7 +4341,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             "allocate", "deallocate", "deref", "deref_mut", "__core_handle_alloc_error"]);
     }
     // An implementation can name GlobalAlloc without using System.
-    if sc.has_text("GlobalAlloc") {
+    let global_trait = sc.has_text("GlobalAlloc");
+    let custom_allocator = global_trait && sc.has_text("global_allocator");
+    if global_trait {
         need.extend(["GlobalAlloc", "System", "Layout", "alloc", "dealloc"]);
     }
     // A coercion to dyn Allocator also needs both vtable entries.
@@ -4507,7 +4565,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("IntoIter<") || ((sc.has("?}") || sc.has("dbg!")) && sc.has("into_iter")) {
         need.insert("__intoiter_debug");
     }
-    if ["OsStringExt>", ": OsStringExt", "+ OsStringExt"].iter().any(|p| sc.has(p)) {
+    // (and for a call by the trait's path, `OsStringExt::from_vec(bytes)` (dirs-sys's), which takes String's impl)
+    if sc.has("OsStringExt") && ["OsStringExt>", ": OsStringExt", "+ OsStringExt", "OsStringExt::"].iter().any(|p| sc.has(p)) {
         need.insert("__os_string_ext_impl");
     }
     if need.contains("into_vec") && need.contains("OsString") {
@@ -5090,8 +5149,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("drain") && need.contains("VecDeque") {
         need.extend(["RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound", "DqIntoIter"]);
     }
-    // (String::replace_range takes any range of usize)
-    if need.contains("replace_range") {
+    // (String::replace_range and Vec::splice take any range of usize)
+    if need.contains("replace_range") || need.contains("splice") {
         need.extend(["RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
     }
     cache.vec_drain = sc.has("vec::Drain");
@@ -5132,6 +5191,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         ("split_inclusive", "__exr_slice_split_inclusive"),
         ("split_mut", "__exr_slice_split_mut"),
         ("splitn", "__exr_slice_splitn"),
+        ("rsplitn", "__exr_slice_rsplitn"),
         ("starts_with", "__exr_slice_starts_with"),
         ("ends_with", "__exr_slice_ends_with"),
         ("strip_prefix", "__exr_slice_strip_prefix"),
@@ -5394,6 +5454,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("copy") && sc.has("io") && sc.any("io_copy", &|src| crate::lexer::may_have_module_function(src, "io", "copy") && has_module_function(src, b"io", b"copy")) {
         need.extend(["__exr_io_copy", "Read", "Write", "read", "write_all", "IoError", "Result"]);
     }
+    // (`io::repeat(byte)`: its reader, IoRepeat, not Iterator's `repeat`. Asked of the items' names first: a search of
+    // the text for a word it does not have looks at every place of the word's rarest letter)
+    if need.contains("repeat") && sc.has("io") && sc.any("io_repeat", &|src| crate::lexer::may_have_module_function(src, "io", "repeat") && has_module_function(src, b"io", b"repeat")) {
+        need.extend(["__exr_io_repeat", "IoRepeat", "Read", "read", "IoError", "Result"]);
+    }
     let env_path = sc.has("env::");
     if env_path {
         need.extend(["__exr_env_args", "Args", "__exr_env_var", "VarError", "Iterator", "next", "String", "__AsBytes", "Result", "Option"]);
@@ -5573,6 +5638,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
         need.insert("IoBytes");
+    }
+    // (Read's `take(limit)` and the __IoTake it makes: only beside a `take`, which Iterator's and Option's are too,
+    // and an io path, which std's Read is named through: not for a `Perm::Read` variant beside an iterator's take)
+    if need.contains("Read") && need.contains("take") && sc.has("io::") {
+        need.insert("__IoTake");
     }
     // `thread::Result<T>`'s boxed payload is implicit in the source.
     if need.contains("Result") && sc.has("thread") {
@@ -6088,6 +6158,20 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         op_impls.push("From");
         need.insert("__rc_from_value");
     }
+    // (std's `From<Box<T>>` of an Rc / Arc, a trait object's too: for a program that names Box beside them with a
+    // conversion, tonic's `Some(err.into())` of a `Box<dyn Error + Send + Sync>` for an `Arc<dyn Error + Send + Sync>`;
+    // a `from` by the Rc's own path, not a `String::from` or an `impl From` beside an `Rc<RefCell<T>>`. Each path only
+    // where the items name its type: a search of the text for a path it does not have looks at every place of its
+    // rarest letter)
+    if (need.contains("Rc") || need.contains("Arc")) && need.contains("Box")
+        && (need.contains("into") || need.contains("Into")
+            || need.contains("Rc") && (sc.has("Rc::from") || sc.has("Rc::<"))
+            || need.contains("Arc") && (sc.has("Arc::from") || sc.has("Arc::<"))
+            || need.contains("From") && sc.has("From::from"))
+    {
+        op_impls.push("From");
+        need.insert("__rc_from_boxed");
+    }
     // (only where the program writes an Rc / Arc of a str or a slice, the targets of these impls: `Rc<RefCell<T>>`
     // beside a `String::from` takes none of them)
     if (need.contains("Rc") || need.contains("Arc"))
@@ -6120,6 +6204,16 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("String") && need.contains("as_ref") && type_function_path(&mut sc, "String", "as_ref") {
         op_impls.push("AsRef");
         need.extend(["__string_asref", "as_str"]);
+    }
+    if need.contains("__CowSized") && need.contains("as_ref") && !need.contains("__cow_sized_asref") {
+        op_impls.push("AsRef");
+        need.insert("__cow_sized_asref");
+    }
+    if need.contains("__CowOsStr") && !need.contains("__cow_os_str_eq")
+        && (sc.has("==") || sc.has("!=") || sc.has("assert_eq!") || sc.has("assert_ne!"))
+    {
+        op_impls.push("PartialEq");
+        need.insert("__cow_os_str_eq");
     }
     if (need.contains("Rc") || need.contains("Arc")) && need.contains("as_deref") {
         need.insert("__rc_as_deref");
@@ -6345,6 +6439,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let mut std_module_text: Vec<(&'static str, bool)> = vec![];
     let mut clone_text: Option<bool> = None;
     let mut dyn_write: Option<bool> = None;
+    let mut dyn_read: Option<bool> = None;
     let mut string_from_text: Option<bool> = None;
     let mut string_from_chars: Option<bool> = None;
     let mut cow_text: Option<bool> = None;
@@ -6386,6 +6481,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             && *dyn_write.get_or_insert_with(|| sc.has_text("dyn Write") || sc.has_text("dyn io::Write") || sc.has_text("dyn std::io::Write"))
         {
             changed |= need.insert("__boxed_write");
+        }
+        // (a `Box<dyn Read>` read from by value, as `take`'s reader or a `R: Read`: where the source writes the object type.
+        // Its paths only in a text with an `io::`, which the scan has looked for already)
+        if need.contains("Box") && need.contains("Read") && !need.contains("__boxed_read")
+            && *dyn_read.get_or_insert_with(|| sc.has_text("dyn Read")
+                || sc.has("io::") && (sc.has_text("dyn io::Read") || sc.has_text("dyn std::io::Read")))
+        {
+            changed |= need.insert("__boxed_read");
         }
         let option_from = need.contains("Option") && (need.contains("into") || need.contains("From") || written_option_from);
         if option_from {
@@ -6463,6 +6566,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             let before = need.len();
             need.extend(["__err_mark", "description", "source", "__err_type_id"]);
             changed |= need.len() != before;
+        }
+        // (std::os::unix::fs::FileExt: its defaults, read_exact_at and write_all_at, call the impl's read_at and
+        // write_at, which a program calling `FileExt::read_exact_at(file, ..)` never names (jiff's tz database))
+        if need.contains("read_exact_at") && need.insert("read_at") {
+            changed = true;
+        }
+        if need.contains("write_all_at") && need.insert("write_at") {
+            changed = true;
         }
         // (the descriptor traits' and ToSocketAddrs' impls are chosen by their methods' names, which a program that
         // only bounds by the trait (`T: AsRawFd`, `A: ToSocketAddrs`) never writes: with the trait, its method)
@@ -6640,8 +6751,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if !wrap_bits && wrapper {
             wrap_bits = true;
             changed = true;
-            op_impls.extend(["BitAnd", "BitOr", "Not"]);
-            need.extend(["bitand", "bitor", "not"]);
+            op_impls.extend(["BitAnd", "BitOr", "Not", "Div", "Rem", "DivAssign", "RemAssign", "BitAndAssign", "BitOrAssign", "ShlAssign", "ShrAssign"]);
+            need.extend(["bitand", "bitor", "not", "div", "rem", "div_assign", "rem_assign", "bitand_assign", "bitor_assign", "shl_assign", "shr_assign"]);
         }
         if !wrap_xor && wrapper && (sc.has("^") || need.contains("BitXor") || need.contains("BitXorAssign") || sc.has("BitXorAssign")) {
             wrap_xor = true;
@@ -6746,7 +6857,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     // module. `env::current_dir` with neither stays a path to nothing, as rustc's "cannot find module
                     // or crate `env`" (tests/ui macros/builtin-prelude-no-accidents.rs); a Command's `current_dir`
                     // brings neither function)
-                    Some("current_dir" | "set_current_dir" | "current_exe") => *env_text.get_or_insert_with(|| {
+                    Some("current_dir" | "set_current_dir" | "current_exe" | "home_dir" | "join_paths") => *env_text.get_or_insert_with(|| {
                         sc.has("std::env") || sc.has("std") && sc.has("env") && sc.any("std_env_import", &mentions_std_env)
                     }),
                     Some("alloc" | "alloc_zeroed" | "dealloc" | "realloc" | "handle_alloc_error") => {
@@ -6778,6 +6889,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     // (NonNull's own PartialOrd / Ord, for its `cmp` / `partial_cmp` called by name)
                     && !(matches!(name.as_deref(), Some("cmp" | "partial_cmp")) && need.contains("NonNull"))
                     && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop"))
+                    // (BuildHasherDefault's Default / Clone / PartialEq impls, std's: a bound of them holds of it)
+                    && !(matches!(name.as_deref(), Some("clone" | "default" | "eq")) && need.contains("BuildHasherDefault"))
                     && !(name.as_deref() == Some("default") && (default_exc || need.contains("__range_default")))
                 {
                     continue;
@@ -6798,7 +6911,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 if let Some(tn) = gated_trait(h as usize) {
                     // (ExactSizeIterator also for a range's `len` alone)
                     let wanted = need.contains(tn) || (range_len && tn == "ExactSizeIterator");
-                    if !wanted || (tn == "Read" && name.as_deref() == Some("bytes") && !need.contains("IoBytes")) {
+                    if !wanted
+                        || (tn == "Read" && name.as_deref() == Some("bytes") && !need.contains("IoBytes"))
+                        || (tn == "Read" && name.as_deref() == Some("take") && !need.contains("__IoTake"))
+                    {
                         continue;
                     }
                 }
@@ -7181,6 +7297,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if open_impl {
         out.push_str("}\n");
+    }
+    if custom_allocator && let Some(name) = allocator_static(user_src, user_items) {
+        return with_global_allocator(out, name);
     }
     if whole && !out.is_empty() {
         cache.items = Some(picked);

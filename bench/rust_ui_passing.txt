@@ -10756,6 +10756,7 @@ run-pass	threads-sendsync/thread-local-syntax.rs
 run-pass	threads-sendsync/threads.rs
 run-pass	threads-sendsync/tls-dont-move-after-init.rs
 run-pass	threads-sendsync/tls-dtors-are-run-in-a-static-binary.rs
+run-pass	threads-sendsync/tls-in-global-alloc.rs
 run-pass	threads-sendsync/tls-init-on-init.rs
 run-pass	threads-sendsync/tls-try-with.rs
 run-pass	threads-sendsync/trivial-message.rs

@@ -267,6 +267,19 @@ fn const_path<'a>(prog: &'a Program, qualifier: Option<&crate::parse::Ty>, path:
     }
 }
 
+/// The pointer a chain of casts to raw pointers starts from: `P` of `(P as *const U) as *const T`; None without one
+fn raw_pointer_cast_source(e: &Expr) -> Option<&Expr> {
+    let Expr::Cast(source, target) = strip_parens(e) else { return None };
+    if !matches!(target.as_ref(), crate::parse::Ty::Ptr(..)) {
+        return None;
+    }
+    let mut source: &Expr = source;
+    while let Expr::Cast(inner, target) = strip_parens(source) && matches!(target.as_ref(), crate::parse::Ty::Ptr(..)) {
+        source = inner;
+    }
+    Some(strip_parens(source))
+}
+
 /// Follow copies of references between statics, retaining the allocation
 /// that owns the value. Each dereference selects one nested allocation.
 pub fn copied_static_ref(prog: &Program, expr: &Expr, ty: Ty) -> Option<(u32, usize, DataVal)> {
@@ -1699,6 +1712,31 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     while let Expr::Paren(inner) = x {
                         x = inner;
                     }
+                    // (`&*(P as *const U as *const T)` of a reference P to a static, or of `&S` itself: the same place, as
+                    // a type of its layout (curve25519-dalek's `RISTRETTO_BASEPOINT_TABLE`, a `#[repr(transparent)]`
+                    // newtype's view of ED25519_BASEPOINT_TABLE))
+                    let thin = |t: Ty| !matches!(t, Ty::Slice(_) | Ty::Str | Ty::Dyn(_));
+                    if thin(t)
+                        && let Expr::Unary(op, pointer, _) = x
+                        && op == "*"
+                        && let Some(source) = raw_pointer_cast_source(pointer)
+                    {
+                        match source {
+                            Expr::Ref(false, place) if let Some((ci, place_ty, addend)) = static_place(prog, strip_parens(place))
+                                && thin(place_ty) =>
+                            {
+                                v.relocs.push((off, DRef::Static(ci, addend)));
+                                return Ok(());
+                            }
+                            Expr::Path(q, path) if let Some((id, _)) = const_path(prog, q.as_deref(), path)
+                                && let reference @ Ty::Ref(false, referent) = prog.consts[id as usize].ty
+                                && thin(*referent) =>
+                            {
+                                return write(prog, source, reference, v, off, depth + 1);
+                            }
+                            _ => {}
+                        }
+                    }
                     let named = static_place(prog, x);
                     if let Ty::Dyn(tr) = t {
                         let concrete = match named {
@@ -1929,7 +1967,16 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                             let name = prog.structs[base as usize].name.split('<').next().unwrap_or("");
                             p.segs.len() >= 2 || p.segs.last().is_some_and(|seg| seg.name == name || seg.name == "Self")
                         };
-                        if !constructor {
+                        // (not a function of the program's whose arguments cannot be the fields: `W::splat_const::<9>()`
+                        // would leave them zero. One without a turbofish is still taken so, its fields zero: heapless's
+                        // `Vec::new()` in embassy-time's `static DRIVER`, an empty vector)
+                        let turbofish = p.segs.last().is_some_and(|segment| !segment.args.is_empty());
+                        let unwritten = || turbofish && (args.len() > sd.fields.len()
+                            || sd.fields[args.len()..].iter().any(|(_, field, _)| prog.size_align(*field).0 > 0));
+                        if !constructor || unwritten()
+                            && prog.fn_by_p(&crate::program::PPath::of(p), Some(base))
+                                .is_some_and(|id| prog.item_of[id as usize].is_some_and(|item| item < prog.prelude_from))
+                        {
                             return Err("unsupported constant (a call of a function)".to_string());
                         }
                     }
@@ -2074,6 +2121,25 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 return Ok(());
             }
             Err(format!("constants of type `{}` are not supported", prog.tn(ty)))
+        }
+        // (a SIMD vector by `transmute::<[u32; 8], __m256i>([..])` of a value of its size (curve25519-dalek's
+        // `u32x8::new_const` in its avx2 backend's constant tables): that value's bytes)
+        Ty::Vec(_) => {
+            let unsupported = || format!("constants of type `{}` are not supported", prog.tn(ty));
+            let (callee, source) = transmute_input(prog, e).ok_or_else(unsupported)?;
+            let Some(crate::parse::GArg::Ty(written)) = callee.args.first() else { return Err(unsupported()) };
+            let source_ty = written_type(prog, written).filter(|&t| !prog.has_param(t)).ok_or_else(unsupported)?;
+            let (source_size, _) = prog.known_size_align(source_ty, 0).ok_or_else(unsupported)?;
+            let (target_size, _) = prog.known_size_align(ty, 0).ok_or_else(unsupported)?;
+            if source_size != target_size {
+                return Err("cannot transmute between types of different sizes (E0512)".into());
+            }
+            let value = eval_at(prog, source, source_ty, depth + 1)?;
+            if !value.relocs.is_empty() {
+                return Err(unsupported());
+            }
+            v.bytes[off as usize..off as usize + value.bytes.len()].copy_from_slice(&value.bytes);
+            Ok(())
         }
         t => Err(format!("constants of type `{}` are not supported", prog.tn(t))),
     }
@@ -2634,9 +2700,13 @@ fn generic_const_function<'a>(prog: &'a Program, path: &Path, result: Ty, env: O
     let function = prog.const_generic_fns.get(name)?;
     let signature = &prog.sigs[id as usize];
     let solved = const_call_type_arguments(prog, path, signature, result, env)?;
-    let bindings = signature.generics.iter().zip(solved).map(|((name, _), value)| {
+    // (a parameter's value as its type's literal: `const N: u32` is `9u32`)
+    let bindings = signature.generics.iter().zip(solved).map(|((name, bounds), value)| {
         let value = u64::try_from(value.const_argument_bits()?).ok()?;
-        Some((name.clone(), Expr::Lit(format!("{value}usize"), path.pos)))
+        let ty = bounds.iter().find_map(|bound| bound.strip_prefix(crate::types::CONST_GENERIC)?.strip_prefix(':'))
+            .filter(|ty| matches!(*ty, "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize"))
+            .unwrap_or("usize");
+        Some((name.clone(), Expr::Lit(format!("{value}{ty}"), path.pos)))
     }).collect::<Option<_>>()?;
     Some((name, function, bindings))
 }
@@ -2664,7 +2734,7 @@ fn written_const_arguments(prog: &Program, path: &Path, signature: &crate::progr
                 crate::ast_types::const_arg_syn(expr).ok()?
             }
             GArg::Ty(crate::parse::Ty::Infer) => continue,
-            GArg::Ty(crate::parse::Ty::Path(None, name)) if bounds.as_slice() == [crate::types::CONST_GENERIC] => {
+            GArg::Ty(crate::parse::Ty::Path(None, name)) if bounds.first().map(String::as_str) == Some(crate::types::CONST_GENERIC) => {
                 crate::ast_types::const_arg_syn(&Expr::Path(None, name.clone())).ok()?
             }
             GArg::Ty(ty) => crate::ast_types::tysyn(ty, None).ok()?,
@@ -3110,9 +3180,14 @@ fn run_enum_const_fn(prog: &Program, path: &Path, result: Ty, (parameters, body)
     let self_ty = signature.self_ty.map(|owner| prog.subst(owner, &const_args));
     let self_sid = match self_ty { Some(Ty::Struct(sid)) => Some(sid), _ => None };
     let type_env = crate::program::TyEnv { self_ty, self_sid, params: const_params };
-    let param_types: Vec<_> = parameters.iter().zip(&signature.params)
+    let mut param_types: Vec<_> = parameters.iter().zip(&signature.params)
         .map(|(name, &ty)| (name.clone(), prog.subst(ty, &const_args)))
         .collect();
+    // (a const parameter of another type than usize, `const N: u32`, as its type: `let n = N + 1;` is a u32)
+    param_types.extend(signature.generics.iter().filter_map(|(name, bounds)| {
+        let ty = bounds.iter().find_map(|bound| bound.strip_prefix(crate::types::CONST_GENERIC)?.strip_prefix(':'))?;
+        Some((name.clone(), Ty::prim(ty).filter(|ty| ty.is_int())?))
+    }));
     let locals = crate::ast_infer::const_fn_locals(prog, &type_env, &block, &param_types, result);
     let mut env = parameters.iter().cloned().zip(args.iter().cloned()).chain(bindings).map(|(name, value)| {
         let local = match const_string_bytes(prog, &value, depth) {

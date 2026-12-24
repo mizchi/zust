@@ -122,7 +122,7 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
 - トップレベルの定数(`const N: i32 = 3;`)、関数の中の関数
 - 可変のローカル変数をクロージャが捕まえられないこと(`let mut s = 0; xs.map((x) => { s += x; .. })` は型エラー)。イベントハンドラでは React の state を使うので困りにくいが、ガイドに書く
 - 道具
-  - フォーマッタ、source map(段階 2)
+  - フォーマッタ(段階 2)
   - LSP: `zsc lsp` として zsc に内蔵する(zust の crate には依存しない)
     1. **済: 編集途中のファイルを安全に検査する関数**(src/analysis.rs の `analyze`。CLI とプレイグラウンドも使う)
        - ファイルを書かず、何も実行しない。import は、エディタが開いている未保存の内容を優先して読む(`Sources`)
@@ -152,7 +152,8 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
   - Node の読み込みフック: `node --import zustscript/register app.ts`(node/)
   - TS の関数の `import`: `import { label } from "./unit.ts"`(src/tsfn.rs)
   - ディレクトリ単位のビルド: `zsc src -o dist`(src/tree.rs)。続き: `--watch`、変わったファイルだけのビルド
-  - Vite、Rollup、Rolldown、esbuild のプラグイン(node/)。続き: ソースマップ、React Fast Refresh、npm への公開
+  - ソースマップ: `--source-map`(src/srcmap.rs)。式の JS の前に印を付け、最後に外して対応表にする。続き: `@wasm` の中、`.d.ts` の対応表(エディタの定義へ移動)、ブラウザの開発者ツールでのステップ実行の確認
+  - Vite、Rollup、Rolldown、esbuild のプラグイン(node/)。続き: React Fast Refresh、npm への公開
   - テストの書き方(`#[test]` 相当か、TS のテストから呼ぶか)
 - プレイグラウンド: 複数ファイルと、`import type` で読む TS ファイルのタブ
 
@@ -173,7 +174,7 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
 - **済: 判別キー、タグの文字列、フィールドの名前を enum ごとに選ぶ**(README の「enum の JS での形」)。`@tag(kind)`、`Circle { .. } = "circle"`。書かなければ今までの形
 - 既定の形(`TAG`、`_0`)を変えるか。別の enum の同名のバリアントが同じ TAG になること(`Parsed.None` と `Hit.None`)と、データなしの enum にデータつきのバリアントを足すと `.d.ts` の形が変わることは、`@tag` を書けば避けられる
 - TS 側でバリアントの値を作るコンストラクタ(`Shape.Circle(…)`、`Option` / `Result`)
-- 公開関数の境界の `Option<T>` を `T | undefined` にするか、`Result` を JS の例外にするか(`@throws` のような印。wasm_bindgen と同じ)
+- **済: 公開関数の境界の `Option<T>` を `T | undefined` にする**(README の「Option / Result と `?`」)。`Result` は判別共用体のまま。JS の例外にする印(`@throws`。wasm_bindgen と同じ)は、要るとわかったら
 
 ### 001 バリアント
 

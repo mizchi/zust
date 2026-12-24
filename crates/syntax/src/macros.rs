@@ -2658,7 +2658,8 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
             }
             // (a match arm binding just a name, `_x => ..` or `y if $e > 100 => ..`: in a match's body, not a macro
             // call's arguments, enumflags2's `implement! { u8 => }` in the body of the `for_each_uint!` it calls,
-            // which binds no `u8`)
+            // which binds no `u8`; and not the end of a guard, `v if v == $variant as u16 => ..` (zip's
+            // `extra_field_match!`), `Some(_) if ready => ..`, whose name is an expression's)
             Pt::Tok(TokenTree::Ident(n))
                 if in_match
                     && (arrow_at(i + 1) || matches!(body.get(i + 1), Some(Pt::Tok(TokenTree::Ident(k))) if k == "if")
@@ -2711,6 +2712,9 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
                         arms.push(n);
                     }
                 } else {
+                    // (and one nested in it, `Err(Err::Error(e)) => { let err = $err.or(e); .. }` (nom's
+                    // `alt_trait_inner!`, whose caller passes its own arm's `e` for `$err`))
+                    nested_arm_names(inner, arms);
                     body_lets(inner, out, arms, kept, functions, false);
                 }
             }
@@ -2720,6 +2724,24 @@ fn body_lets(body: &[Pt], out: &mut Vec<String>, arms: &mut Vec<String>, kept: &
             _ => {}
         }
         i += 1;
+    }
+}
+
+/// The names an arm's pattern binds alone in a tuple struct's parentheses below its top, `Err::Error(e)` of
+/// `Err(Err::Error(e))`: the arm's own, as a top one
+fn nested_arm_names(pattern: &[Pt], arms: &mut Vec<String>) {
+    for (k, t) in pattern.iter().enumerate() {
+        let Pt::Group(Delimiter::Parenthesis, inner, _) = t else { continue };
+        let names: Vec<&Pt> = inner.iter().filter(|t| !matches!(t, Pt::Tok(TokenTree::Ident(k)) if k == "ref" || k == "mut")).collect();
+        match names[..] {
+            [Pt::Tok(TokenTree::Ident(n))] if k > 0 && matches!(&pattern[k - 1], Pt::Tok(TokenTree::Ident(_))) => {
+                let n = n.to_string();
+                if !matches!(n.as_str(), "_" | "true" | "false" | "self" | "super" | "crate") && n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && !arms.contains(&n) {
+                    arms.push(n);
+                }
+            }
+            _ => nested_arm_names(inner, arms),
+        }
     }
 }
 
@@ -4702,15 +4724,17 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
     while i < toks.len() && toks[i].1 < dependency_start {
         if toks[i].0 == 0 && tk(i) == b"use" && !opaque[i] {
             let mut j = i + 1;
-            let standard_import = (track_file || track_module_path) && {
-                let root = if sym(j, b':') && sym(j + 1, b':') { j + 2 } else { j };
-                root < toks.len() && matches!(tk(root), b"std" | b"core")
-            };
+            let root = if sym(j, b':') && sym(j + 1, b':') { j + 2 } else { j };
+            let from_std = root < toks.len() && matches!(tk(root), b"std" | b"core" | b"alloc");
+            let standard_import = (track_file || track_module_path) && from_std && !matches!(tk(root), b"alloc");
             while j < toks.len() && !sym(j, b';') {
                 // Only a binding can name a local macro. A path segment in
-                // `use std::error::Error` does not import the macro `error!`.
+                // `use std::error::Error` does not import the macro `error!`,
+                // nor does a binding of a standard crate's item: `use
+                // core::fmt;` beside bitvec's two `macro_rules! fmt`.
                 if toks[j].0 == 0 && !sym(j + 1, b':')
                     && !(standard_import && matches!(builtin(tk(j)), Some("file" | "module_path")))
+                    && !(from_std && builtin(tk(j)).is_none())
                 {
                     used.push(tk(j));
                 }
@@ -8803,7 +8827,12 @@ fn include_path(after: &str) -> Option<(String, &str, bool)> {
         path.push_str(std::str::from_utf8(&bytes).ok()?);
         t = t[end..].trim_start();
         match t.strip_prefix(',') {
-            Some(x) if concat => t = x.trim_start(),
+            // (and a trailing comma: `concat!("a", "b",)`)
+            Some(x) if concat && !x.trim_start().starts_with(')') => t = x.trim_start(),
+            Some(x) if concat => {
+                t = x.trim_start();
+                break;
+            }
             _ => break,
         }
     }
@@ -9083,6 +9112,21 @@ const VALUE: V = include!("value.rs");
         assert!(expanded.ends_with(&format!("\n{});\n", " ".repeat(call.len()))), "{expanded:?}");
         assert_eq!(lines.files, [std::path::Path::new("items.rs"), std::path::Path::new("value.rs")]);
         assert_eq!(lines.segs, [(1, 1, 1), (2, 0, 1), (4, 2, 1), (5, 0, 2)]);
+    }
+
+    /// `include_str!` / `include_bytes!` of a `concat!` of literals, as `include!` takes it: bindgen's
+    /// `include_str!(concat!(env!("OUT_DIR"), "/host-target.txt"))`, once `env!` has given the directory
+    #[test]
+    fn include_str_of_a_concat() {
+        let source = "const T: &str = include_str!(concat!(\"out\", \"/t.txt\"));\nconst B: &[u8] = include_bytes!(concat!(\"out/\", \"b.bin\",));\n";
+        let read = |path: &std::path::Path| match path.to_str().unwrap() {
+            "out/t.txt" => Ok(b"x86_64\n".to_vec()),
+            "out/b.bin" => Ok(vec![1, b'"']),
+            other => unreachable!("{other}"),
+        };
+        let mut lines = IncludeLines::default();
+        let expanded = expand_includes_with(source, std::path::Path::new(""), &read, &mut lines).unwrap().unwrap();
+        assert_eq!(expanded, "const T: &str = \"x86_64\\n\";\nconst B: &[u8] = b\"\\x01\\\"\";\n");
     }
 
     /// The lines and columns of the code `include!` puts in are its file's, and those after the call the including

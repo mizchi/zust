@@ -1,0 +1,3 @@
+[99, 100, 101]
+[98, 99, 100]
+[102, 99, 100] Err(MyErr("failed to fill whole buffer"))

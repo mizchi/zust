@@ -1,0 +1,8 @@
+1
+two
+3.5
+Err("nested")
+Err("matched")
+Err("through") true
+Err("closed")
+Ok(7)

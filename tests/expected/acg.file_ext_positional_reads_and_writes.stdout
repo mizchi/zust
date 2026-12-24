@@ -1,0 +1,8 @@
+5 "world"
+2 "ld"
+"hello"
+UnexpectedEof failed to fill whole buffer
+[101, 108, 108]
+1
+"LO, world!"
+HELLO, world!

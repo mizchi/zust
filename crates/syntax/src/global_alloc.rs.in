@@ -1,0 +1,71 @@
+// Selected for a program that supplies a global allocator. System itself
+// still calls libc, including when the allocator delegates to System.
+unsafe fn __exr_global_resize<T>(ptr: *mut u8, old: usize, new: usize, required: bool) -> *mut u8 {
+    let size = core::mem::size_of::<T>();
+    let align = core::mem::align_of::<T>();
+    if size == 0 {
+        return align as *mut u8;
+    }
+    if new == old {
+        return ptr;
+    }
+    if new == 0 {
+        unsafe { __exr_global_release::<T>(ptr, old) };
+        return align as *mut u8;
+    }
+    let layout = Layout { __l_size: size * new, __l_align: align };
+    let next = unsafe { __EXR_ALLOCATOR.alloc(layout) };
+    if next.is_null() {
+        if required {
+            unsafe { __exr_abort() };
+        }
+        return next;
+    }
+    if old != 0 {
+        unsafe {
+            let count = if old < new { old } else { new };
+            __exr_memcpy(next, ptr as *const u8, count * size);
+            __exr_global_release::<T>(ptr, old);
+        }
+    }
+    next
+}
+
+unsafe fn __exr_global_release<T>(ptr: *mut u8, capacity: usize) {
+    let size = core::mem::size_of::<T>() * capacity;
+    if size != 0 {
+        let layout = Layout { __l_size: size, __l_align: core::mem::align_of::<T>() };
+        unsafe { __EXR_ALLOCATOR.dealloc(ptr, layout) };
+    }
+}
+
+fn __exr_global_box_alloc(size: usize, align: usize) -> *mut u8 {
+    if size == 0 {
+        return align as *mut u8;
+    }
+    let ptr = unsafe { __EXR_ALLOCATOR.alloc(Layout { __l_size: size, __l_align: align }) };
+    if ptr.is_null() {
+        unsafe { __exr_abort() };
+    }
+    ptr
+}
+
+fn __exr_global_box_free(ptr: *mut u8, size: usize, align: usize) {
+    if size != 0 {
+        unsafe { __EXR_ALLOCATOR.dealloc(ptr, Layout { __l_size: size, __l_align: align }) };
+    }
+}
+
+// Keep explicit std::alloc operations compatible with from_raw_parts.
+pub unsafe fn __core_alloc(layout: Layout) -> *mut u8 {
+    unsafe { __EXR_ALLOCATOR.alloc(layout) }
+}
+pub unsafe fn __core_alloc_zeroed(layout: Layout) -> *mut u8 {
+    unsafe { __EXR_ALLOCATOR.alloc_zeroed(layout) }
+}
+pub unsafe fn __core_realloc(ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+    unsafe { __EXR_ALLOCATOR.realloc(ptr, layout, size) }
+}
+pub unsafe fn __core_dealloc(ptr: *mut u8, layout: Layout) {
+    unsafe { __EXR_ALLOCATOR.dealloc(ptr, layout) }
+}
